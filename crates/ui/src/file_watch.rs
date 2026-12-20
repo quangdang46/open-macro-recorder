@@ -72,11 +72,18 @@
 //!   immediately before the rename commits, and aborts the save
 //!   (document stays dirty, external bytes stay on disk) instead
 //!   of renaming over a change nobody saw; the end-of-write
-//!   recheck then queues the usual reload prompt. The remaining
-//!   race is the recheck-to-rename gap itself, plus the
-//!   in-place fallback shapes the guarded writer delegates to
-//!   the engine writer (hard-linked / other-owned / read-only
-//!   directory), where it can only recheck before delegating.
+//!   recheck then queues the usual reload prompt. The in-place
+//!   fallback shapes (hard-linked / other-owned / read-only
+//!   directory / rename denied) have no rename commit to
+//!   recheck before, so they overwrite in verified chunks:
+//!   each chunk's range must still hold the snapshot bytes
+//!   before it is replaced, and an external write landing
+//!   mid-save aborts at the next chunk instead of being
+//!   overwritten unseen. The remaining races are the
+//!   recheck-to-rename gap itself, an external change confined
+//!   to the single chunk being written, and snapshot-less
+//!   (unreadable / over-cap) files, whose delegated write can
+//!   only be post-checked for identity and content.
 //! - Canonicalisation is bounded and cached ([`canon`]): the
 //!   gratuitous callers — every notify event for a sibling file,
 //!   answering No after the share died while the prompt was up —
@@ -369,6 +376,15 @@ pub fn read_macro_bytes_capped(path: &Path) -> Option<Vec<u8>> {
     read_macro_bytes_bounded(path, openrecorder_engine::mcr::MAX_MACRO_FILE_BYTES)
 }
 
+/// (Device, inode) identity of a file, for the in-place
+/// writers that must land on the very file a snapshot
+/// described rather than a replacement at the same path.
+#[cfg(unix)]
+fn metadata_identity(md: &std::fs::Metadata) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt;
+    (md.dev(), md.ino())
+}
+
 /// Permission/ownership shape of the file a save is about to
 /// replace. Compared at the pre-rename recheck alongside the
 /// bytes: an external chmod/chown/new-hard-link during the save
@@ -449,10 +465,16 @@ enum DiskState {
     /// the save's job, but a file APPEARING during the window is
     /// an external write the rename must not clobber unseen.
     Missing,
-    /// Exact bytes (bounded read) plus the mode shape.
+    /// Exact bytes (bounded read) plus the mode shape. The
+    /// identity is not part of the pre-rename recheck (a
+    /// replacement holding identical bytes and mode loses
+    /// nothing to the rename); the in-place writers use it to
+    /// insist they land on the very file that was snapshot.
     Bytes {
         bytes: Vec<u8>,
         mode: ModeFingerprint,
+        #[cfg(unix)]
+        identity: (u64, u64),
     },
     /// Present but bytes unavailable — see [`PresentFingerprint`].
     Present(PresentFingerprint),
@@ -511,6 +533,8 @@ pub(crate) fn capture_disk_snapshot(path: &Path) -> DiskSnapshot {
                         Some(bytes) => DiskState::Bytes {
                             bytes,
                             mode: mode_fingerprint(&md),
+                            #[cfg(unix)]
+                            identity: metadata_identity(&md),
                         },
                         None => DiskState::Present(present_fingerprint(&md)),
                     }
@@ -531,6 +555,17 @@ impl DiskSnapshot {
         match &self.inner.state {
             DiskState::Bytes { bytes, .. } => bytes.len() as u64,
             _ => 0,
+        }
+    }
+
+    /// (Device, inode) of the snapshot file, when it was
+    /// present and the platform exposes one.
+    #[cfg(unix)]
+    fn identity(&self) -> Option<(u64, u64)> {
+        match &self.inner.state {
+            DiskState::Bytes { identity, .. } => Some(*identity),
+            DiskState::Present(fp) => Some((fp.dev, fp.ino)),
+            DiskState::Missing | DiskState::Unknown => None,
         }
     }
 
@@ -563,10 +598,11 @@ impl DiskSnapshot {
         match (&self.inner.state, &now.inner.state) {
             (DiskState::Missing, DiskState::Missing) => true,
             (
-                DiskState::Bytes { bytes, mode },
+                DiskState::Bytes { bytes, mode, .. },
                 DiskState::Bytes {
                     bytes: now_bytes,
                     mode: now_mode,
+                    ..
                 },
             ) => bytes == now_bytes && mode == now_mode,
             (DiskState::Present(fp), DiskState::Present(now_fp)) => fp == now_fp,
@@ -577,17 +613,16 @@ impl DiskSnapshot {
 }
 
 /// The save-abort error for an external change caught by the
-/// pre-rename recheck. The document stays dirty (the caller
-/// only clears dirty on `Ok`), so saving again deliberately
-/// overwrites, and the queued reload prompt offers the other
-/// resolution.
+/// pre-rename recheck or during a verified in-place write.
+/// The document stays dirty (the caller only clears dirty on
+/// `Ok`), so saving again deliberately overwrites, and the
+/// queued reload prompt offers the other resolution.
 fn external_change_error(path: &Path) -> std::io::Error {
     std::io::Error::new(
         std::io::ErrorKind::Interrupted,
         format!(
-            "{} was changed by another program while saving; \
-             nothing was overwritten. Save again to overwrite it, \
-             or reload it first.",
+            "{} was changed by another program while saving. \
+             Save again to overwrite it, or reload it first.",
             path.display()
         ),
     )
@@ -650,6 +685,307 @@ fn sweep_orphan_tmp_for_once(path: &Path) {
     openrecorder_engine::sweep_orphan_tmp_files_for(path, now_nanos);
 }
 
+/// Post-check for a save delegated to the engine writer (the
+/// snapshot-less shapes: unreadable or over-cap existing file,
+/// and the refusal shapes if the file's shape changed under
+/// us). The engine commit cannot be rechecked mid-write, so
+/// verify afterwards that the path still names the snapshot
+/// file (an external rename-over landing after the
+/// pre-delegation recheck but before the engine opened the
+/// file would otherwise be overwritten unseen, with the
+/// end-of-write recheck seeing exactly our bytes) and holds
+/// exactly the written bytes where readable. A mismatch
+/// reports the save as aborted — document stays dirty — even
+/// though our bytes landed; saving again deliberately
+/// overwrites. An external in-place write to the same inode
+/// that the delegation fully overwrote remains undetectable
+/// here; that residual is confined to files whose bytes
+/// could not be snapshot.
+fn verify_delegated_write(
+    path: &Path,
+    effective: &Path,
+    bytes: &[u8],
+    before: &DiskSnapshot,
+) -> std::io::Result<()> {
+    #[cfg(not(unix))]
+    let _ = before;
+    let md = std::fs::metadata(effective).map_err(|_| external_change_error(path))?;
+    #[cfg(unix)]
+    if let Some(identity) = before.identity() {
+        if metadata_identity(&md) != identity {
+            return Err(external_change_error(path));
+        }
+    }
+    if !md.is_file() || md.len() != bytes.len() as u64 {
+        return Err(external_change_error(path));
+    }
+    // Content where readable: a write-only destination cannot
+    // be read back, and its identity + length above are the
+    // only post-check available.
+    if let Ok(mut file) = std::fs::File::open(effective) {
+        use std::io::Read as _;
+        let mut current = Vec::new();
+        let read = std::io::Read::by_ref(&mut file)
+            .take(bytes.len() as u64 + 1)
+            .read_to_end(&mut current);
+        if read.is_err() || current != bytes {
+            return Err(external_change_error(path));
+        }
+    }
+    Ok(())
+}
+
+/// Delegate to the engine writer, then [`verify_delegated_write`].
+fn write_delegated(
+    path: &Path,
+    effective: &Path,
+    bytes: &[u8],
+    before: &DiskSnapshot,
+) -> std::io::Result<()> {
+    openrecorder_engine::write_file_atomic(path, bytes)?;
+    verify_delegated_write(path, effective, bytes, before)
+}
+
+/// Verified in-place overwrite of a regular writable file
+/// whose exact before-bytes are known — the commit shape for
+/// hard-linked, other-owned, read-only-directory and
+/// rename-denied saves, where no rename can make the commit
+/// atomic. The engine writer's order is mirrored (growth tail
+/// first, then the prefix, then the shrink truncation, syncing
+/// between phases, rolling back to the before-bytes on a write
+/// error) and inode/owner/mode are preserved by construction,
+/// but the write proceeds in chunks with verification around
+/// each one: before a chunk overwrites its range, that range
+/// must still hold the before-bytes (and the file length must
+/// be exactly the expected intermediate length); after
+/// writing, the chunk is read back. An external write landing
+/// mid-save therefore aborts the save at the next chunk —
+/// document stays dirty, external bytes outside the chunk
+/// already written stay on disk, and the end-of-write recheck
+/// queues the reload prompt — instead of being overwritten
+/// unseen while its notify event is dropped by the self-write
+/// window. The residual race is an external change whose
+/// differing bytes are confined to the single chunk being
+/// written, landing between that chunk's verification and its
+/// write completing; the final whole-file verification catches
+/// anything persisting outside that window.
+fn write_in_place_verified(
+    path: &Path,
+    effective: &Path,
+    bytes: &[u8],
+    before: &DiskSnapshot,
+    hook: &mut dyn FnMut(GuardedWritePhase),
+) -> std::io::Result<()> {
+    let DiskState::Bytes {
+        bytes: before_bytes,
+        ..
+    } = &before.inner.state
+    else {
+        // Caller routes snapshot-less shapes to the engine.
+        return write_delegated(path, effective, bytes, before);
+    };
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(effective)?;
+    let md = file.metadata()?;
+    if !md.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{} is not a regular file", effective.display()),
+        ));
+    }
+    if md.permissions().readonly() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("{} is read-only", effective.display()),
+        ));
+    }
+    #[cfg(unix)]
+    if let Some(identity) = before.identity() {
+        if metadata_identity(&md) != identity {
+            return Err(external_change_error(path));
+        }
+    }
+    let old_len = before_bytes.len();
+    let new_len = bytes.len();
+    if md.len() != old_len as u64 {
+        return Err(external_change_error(path));
+    }
+    // ~256 chunks, bounded: small macros still split into
+    // several verified chunks, large ones keep the syscall
+    // count (and the verification reads, ~3x the file size)
+    // proportional.
+    let chunk = (old_len.max(new_len) / 256).clamp(512, 64 * 1024);
+    let mut buf = vec![0u8; chunk];
+    let mut chunk_index = 0usize;
+
+    // One verified chunk write at `start`: `expected` is what
+    // the range must still hold (`None` for the growth tail,
+    // where the length check is the guard), `content` what
+    // replaces it.
+    macro_rules! write_chunk {
+        ($start:expr, $expected:expr, $content:expr, $expected_len:expr) => {{
+            let start: usize = $start;
+            let content: &[u8] = $content;
+            if file.metadata()?.len() != $expected_len as u64 {
+                return Err(external_change_error(path));
+            }
+            if let Some(expected) = $expected {
+                use std::io::{Read as _, Seek as _};
+                file.seek(std::io::SeekFrom::Start(start as u64))?;
+                if file.read_exact(&mut buf[..content.len()]).is_err()
+                    || buf[..content.len()] != *expected
+                {
+                    return Err(external_change_error(path));
+                }
+            }
+            {
+                use std::io::{Seek as _, Write as _};
+                file.seek(std::io::SeekFrom::Start(start as u64))?;
+                if let Err(e) = file.write_all(content) {
+                    rollback_in_place(&mut file, before_bytes);
+                    return Err(e);
+                }
+            }
+            {
+                use std::io::{Read as _, Seek as _};
+                file.seek(std::io::SeekFrom::Start(start as u64))?;
+                if file.read_exact(&mut buf[..content.len()]).is_err()
+                    || buf[..content.len()] != *content
+                {
+                    return Err(external_change_error(path));
+                }
+            }
+            hook(GuardedWritePhase::InPlaceChunk(chunk_index));
+            chunk_index += 1;
+        }};
+    }
+
+    // Growth tail first (the engine writer's order): a failure
+    // here leaves the old prefix untouched.
+    if new_len > old_len {
+        let mut start = old_len;
+        while start < new_len {
+            let end = (start + chunk).min(new_len);
+            write_chunk!(start, None::<&[u8]>, &bytes[start..end], start);
+            start = end;
+        }
+        if let Err(e) = file.sync_all() {
+            rollback_in_place(&mut file, before_bytes);
+            return Err(e);
+        }
+    }
+    // Prefix overwrite.
+    let prefix_len = old_len.min(new_len);
+    let intermediate_len = old_len.max(new_len);
+    let mut start = 0;
+    while start < prefix_len {
+        let end = (start + chunk).min(prefix_len);
+        write_chunk!(
+            start,
+            Some(&before_bytes[start..end]),
+            &bytes[start..end],
+            intermediate_len
+        );
+        start = end;
+    }
+    if let Err(e) = file.sync_all() {
+        rollback_in_place(&mut file, before_bytes);
+        return Err(e);
+    }
+    // Shrink: verify the tail about to be truncated away still
+    // holds the before-bytes, so an external write confined to
+    // it is not silently discarded by the truncation.
+    if new_len < old_len {
+        let mut start = new_len;
+        while start < old_len {
+            let end = (start + chunk).min(old_len);
+            if file.metadata()?.len() != old_len as u64 {
+                return Err(external_change_error(path));
+            }
+            use std::io::{Read as _, Seek as _};
+            file.seek(std::io::SeekFrom::Start(start as u64))?;
+            if file.read_exact(&mut buf[..end - start]).is_err()
+                || buf[..end - start] != before_bytes[start..end]
+            {
+                return Err(external_change_error(path));
+            }
+            start = end;
+        }
+        if let Err(e) = file.set_len(new_len as u64).and_then(|()| file.sync_all()) {
+            rollback_in_place(&mut file, before_bytes);
+            return Err(e);
+        }
+    }
+    // Final verification: exact length and bytes through the
+    // open file, and the path still naming that same file (an
+    // external rename-over during the write leaves our bytes
+    // on the old inode and theirs at the path — the
+    // end-of-write recheck would queue the prompt, but the
+    // save must not report success over it).
+    if file.metadata()?.len() != new_len as u64 {
+        return Err(external_change_error(path));
+    }
+    {
+        use std::io::{Read as _, Seek as _};
+        file.seek(std::io::SeekFrom::Start(0))?;
+        let mut start = 0;
+        while start < new_len {
+            let end = (start + chunk).min(new_len);
+            if file.read_exact(&mut buf[..end - start]).is_err()
+                || buf[..end - start] != bytes[start..end]
+            {
+                return Err(external_change_error(path));
+            }
+            start = end;
+        }
+    }
+    #[cfg(unix)]
+    {
+        let path_md = std::fs::metadata(effective).map_err(|_| external_change_error(path))?;
+        if metadata_identity(&path_md) != metadata_identity(&file.metadata()?) {
+            return Err(external_change_error(path));
+        }
+    }
+    #[cfg(not(unix))]
+    if read_macro_bytes_bounded(effective, new_len as u64).is_none_or(|current| current != bytes) {
+        return Err(external_change_error(path));
+    }
+    Ok(())
+}
+
+/// Best-effort restore of the before-bytes after a write error
+/// mid-overwrite (the engine writer's rollback, with the
+/// snapshot as the backup). Never used after an external
+/// change is detected — restoring would overwrite it.
+fn rollback_in_place(file: &mut std::fs::File, before_bytes: &[u8]) {
+    use std::io::{Seek as _, Write as _};
+    let _ = file.seek(std::io::SeekFrom::Start(0));
+    let _ = file.write_all(before_bytes);
+    let _ = file.set_len(before_bytes.len() as u64);
+    let _ = file.sync_all();
+}
+
+/// Commit shape for a regular writable existing file whose
+/// save cannot rename (hard-linked, other-owned, read-only
+/// directory, rename denied): verified in-place when the
+/// exact before-bytes are known, engine delegation with its
+/// post-check when they are not (unreadable / over-cap).
+fn write_in_place_or_delegated(
+    path: &Path,
+    effective: &Path,
+    bytes: &[u8],
+    before: &DiskSnapshot,
+    hook: &mut dyn FnMut(GuardedWritePhase),
+) -> std::io::Result<()> {
+    if matches!(before.inner.state, DiskState::Bytes { .. }) {
+        write_in_place_verified(path, effective, bytes, before, hook)
+    } else {
+        write_delegated(path, effective, bytes, before)
+    }
+}
+
 /// Atomic save of `bytes` to `path`, guarded against an
 /// external write landing while the replacement is staged:
 /// the new content is written and synced in a tmp sibling
@@ -661,35 +997,51 @@ fn sweep_orphan_tmp_for_once(path: &Path) {
 /// the external bytes (or the external deletion/creation)
 /// exactly as found.
 ///
-/// Shapes whose commit is not a rename delegate to the engine
-/// writer after the same recheck, preserving its semantics
-/// exactly: a non-regular or read-only existing file (refused
-/// there), a hard-linked or other-owned file (written in
-/// place there — other-owned is detected by comparing the
-/// existing owner against the staged tmp's owner, which is
-/// this process's effective uid), and the read-only-directory
-/// / rename-denied in-place fallbacks. For those, an external
-/// write landing during the delegated in-place write itself
-/// is still overwritten — only the window before delegation
-/// is closed. The staged path's residual race is the gap
-/// between the recheck and the rename syscall.
+/// Shapes whose commit is not a rename keep the engine
+/// writer's semantics after the same recheck: a non-regular
+/// or read-only existing file is refused (delegated, with a
+/// post-check if its shape changed under us), and a
+/// hard-linked or other-owned file (other-owned is detected
+/// by comparing the existing owner against the staged tmp's
+/// owner, which is this process's effective uid) and the
+/// read-only-directory / rename-denied fallbacks are written
+/// in place — verified chunk by chunk against the snapshot
+/// when its exact bytes are known
+/// ([`write_in_place_verified`]), delegated to the engine
+/// writer with an identity/content post-check when they are
+/// not. Residual races: the staged path's recheck-to-rename
+/// gap; an external change confined to the single in-place
+/// chunk being written; and, for snapshot-less files, an
+/// external in-place write the delegation fully overwrites.
 pub(crate) fn write_file_guarded(
     path: &Path,
     bytes: &[u8],
     before: &DiskSnapshot,
 ) -> std::io::Result<()> {
-    write_file_guarded_with_hook(path, bytes, before, &mut || {})
+    write_file_guarded_with_hook(path, bytes, before, &mut |_| {})
 }
 
-/// [`write_file_guarded`] with a seam invoked after the tmp is
-/// durable and immediately before the pre-rename recheck, so
-/// tests can land an external write inside the staging window
-/// deterministically instead of racing a real writer thread.
+/// Points inside [`write_file_guarded`] where the test seam
+/// fires, so tests can land an external write inside a specific
+/// window deterministically instead of racing a real writer
+/// thread.
+#[derive(Clone, Copy, PartialEq)]
+enum GuardedWritePhase {
+    /// Tmp durable, immediately before the pre-rename recheck.
+    BeforeRecheck,
+    /// In-place chunk `n` (0-based, in write order) has been
+    /// written and read back verified; the rest of the file
+    /// still holds the before-state.
+    InPlaceChunk(usize),
+}
+
+/// [`write_file_guarded`] with a seam invoked at each
+/// [`GuardedWritePhase`].
 fn write_file_guarded_with_hook(
     path: &Path,
     bytes: &[u8],
     before: &DiskSnapshot,
-    before_recheck: &mut dyn FnMut(),
+    hook: &mut dyn FnMut(GuardedWritePhase),
 ) -> std::io::Result<()> {
     let effective = openrecorder_engine::resolve_symlink_target(path)?;
     // The link was retargeted (or the snapshot is for another
@@ -708,11 +1060,23 @@ fn write_file_guarded_with_hook(
         };
         #[cfg(not(unix))]
         let hard_linked = false;
-        if !md.is_file() || md.permissions().readonly() || hard_linked {
+        if !md.is_file() || md.permissions().readonly() {
+            // Refusal shapes: the engine writer errors without
+            // touching the file, so an external write during
+            // the refusal is left for the end-of-write recheck
+            // to prompt on. If the shape changed under us and
+            // the delegation unexpectedly lands, its post-check
+            // still catches a replaced file.
             if !before.matches_current(path) {
                 return Err(external_change_error(path));
             }
-            return openrecorder_engine::write_file_atomic(path, bytes);
+            return write_delegated(path, &effective, bytes, before);
+        }
+        if hard_linked {
+            if !before.matches_current(path) {
+                return Err(external_change_error(path));
+            }
+            return write_in_place_or_delegated(path, &effective, bytes, before, hook);
         }
     }
     static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -741,22 +1105,22 @@ fn write_file_guarded_with_hook(
         Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && existing.is_some() => {
             // Read-only directory, writable existing file: the
-            // engine writer's in-place fallback, after the
-            // recheck so an external change that already landed
-            // is not overwritten by the fallback either.
+            // in-place fallback, after the recheck so an
+            // external change that already landed is not
+            // overwritten by the fallback either.
             if !before.matches_current(path) {
                 return Err(external_change_error(path));
             }
-            return openrecorder_engine::write_file_atomic(path, bytes);
+            return write_in_place_or_delegated(path, &effective, bytes, before, hook);
         }
         Err(e) => return Err(e),
     };
     // Other-owned existing file: the rename would swap in a
     // file we own, locking the owner out (and succeeding where
-    // the file was not writable by us at all). Delegate to the
-    // engine writer's in-place path. The tmp we just created
-    // is owned by our effective uid, which is the comparison
-    // the engine makes against `geteuid()`.
+    // the file was not writable by us at all). Write in place
+    // instead. The tmp we just created is owned by our
+    // effective uid, which is the comparison the engine makes
+    // against `geteuid()`.
     #[cfg(unix)]
     if let Some(md) = &existing {
         use std::os::unix::fs::MetadataExt;
@@ -766,7 +1130,7 @@ fn write_file_guarded_with_hook(
             if !before.matches_current(path) {
                 return Err(external_change_error(path));
             }
-            return openrecorder_engine::write_file_atomic(path, bytes);
+            return write_in_place_or_delegated(path, &effective, bytes, before, hook);
         }
     }
     if let Some(md) = &existing {
@@ -787,7 +1151,7 @@ fn write_file_guarded_with_hook(
         // restored; re-apply the existing mode before the rename.
         let _ = std::fs::set_permissions(&tmp, md.permissions());
     }
-    before_recheck();
+    hook(GuardedWritePhase::BeforeRecheck);
     if !before.matches_current(path) {
         let _ = std::fs::remove_file(&tmp);
         return Err(external_change_error(path));
@@ -799,15 +1163,15 @@ fn write_file_guarded_with_hook(
         }
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && existing.is_some() => {
             // Rename denied after staging (directory permission
-            // changed mid-save, destination locked): the engine
-            // writer's in-place fallback, rechecked first so the
-            // fallback does not overwrite an external change
-            // that landed while staging.
+            // changed mid-save, destination locked): the
+            // in-place fallback, rechecked first so the fallback
+            // does not overwrite an external change that landed
+            // while staging.
             let _ = std::fs::remove_file(&tmp);
             if !before.matches_current(path) {
                 return Err(external_change_error(path));
             }
-            openrecorder_engine::write_file_atomic(path, bytes)
+            write_in_place_or_delegated(path, &effective, bytes, before, hook)
         }
         Err(e) => {
             let _ = std::fs::remove_file(&tmp);
@@ -2717,7 +3081,7 @@ mod tests {
 
         // In-place external write during staging.
         let before = w.begin_self_write(&file, b"DELAY : 2\n");
-        let written = write_file_guarded_with_hook(&file, b"DELAY : 2\n", &before, &mut || {
+        let written = write_file_guarded_with_hook(&file, b"DELAY : 2\n", &before, &mut |_| {
             std::fs::write(&file, "DELAY : 9\n").unwrap();
         });
         w.end_self_write(written.is_ok());
@@ -2768,7 +3132,7 @@ mod tests {
         // External atomic rename-over during staging.
         let before = capture_disk_snapshot(&file);
         let external = dir.join("external.mcr");
-        let written = write_file_guarded_with_hook(&file, b"DELAY : 2\n", &before, &mut || {
+        let written = write_file_guarded_with_hook(&file, b"DELAY : 2\n", &before, &mut |_| {
             std::fs::write(&external, "DELAY : 9\n").unwrap();
             std::fs::rename(&external, &file).unwrap();
         });
@@ -2781,7 +3145,7 @@ mod tests {
         // External deletion during staging: the save must not
         // silently resurrect over the deletion unseen.
         let before = capture_disk_snapshot(&file);
-        let written = write_file_guarded_with_hook(&file, b"DELAY : 2\n", &before, &mut || {
+        let written = write_file_guarded_with_hook(&file, b"DELAY : 2\n", &before, &mut |_| {
             std::fs::remove_file(&file).unwrap();
         });
         assert!(written.is_err(), "deletion during staging was overwritten");
@@ -2789,7 +3153,7 @@ mod tests {
 
         // External creation where the snapshot saw no file.
         let before = capture_disk_snapshot(&file);
-        let written = write_file_guarded_with_hook(&file, b"DELAY : 2\n", &before, &mut || {
+        let written = write_file_guarded_with_hook(&file, b"DELAY : 2\n", &before, &mut |_| {
             std::fs::write(&file, "DELAY : 9\n").unwrap();
         });
         assert!(written.is_err(), "creation during staging was overwritten");
@@ -2836,7 +3200,7 @@ mod tests {
         let other = dir.join("other.mcr");
         std::fs::write(&other, "DELAY : 7\n").unwrap();
         let before = capture_disk_snapshot(&link);
-        let written = write_file_guarded_with_hook(&link, b"DELAY : 3\n", &before, &mut || {
+        let written = write_file_guarded_with_hook(&link, b"DELAY : 3\n", &before, &mut |_| {
             std::fs::remove_file(&link).unwrap();
             std::os::unix::fs::symlink(&other, &link).unwrap();
         });
@@ -2890,6 +3254,165 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// An external write landing DURING a delegated in-place
+    /// write (hard-linked shape: no rename commit, the file is
+    /// overwritten chunk by chunk) must not be silently
+    /// overwritten either: the pre-delegation recheck has
+    /// already passed, its notify event is dropped by the
+    /// `writing` window, and an end-of-write recheck would see
+    /// exactly our bytes. The verified in-place writer detects
+    /// the change at the next chunk, aborts with the document
+    /// still dirty, leaves the external bytes beyond the chunk
+    /// already written untouched, and the end-of-write recheck
+    /// queues the reload prompt. The hook lands the external
+    /// write deterministically after the first chunk.
+    #[cfg(unix)]
+    #[test]
+    fn external_write_during_in_place_write_is_not_overwritten() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = std::env::temp_dir().join(format!("orw-inplace-ext-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("macro.mcr");
+        std::fs::write(&file, vec![b'1'; 4096]).unwrap();
+        let alias = dir.join("alias.mcr");
+        std::fs::hard_link(&file, &alias).unwrap();
+        let ino = std::fs::metadata(&file).unwrap().ino();
+        let w = FileWatch::watch(&file).expect("watcher");
+        let _ = w.take_pending();
+
+        let before = w.begin_self_write(&file, &vec![b'2'; 4096]);
+        let written =
+            write_file_guarded_with_hook(&file, &vec![b'2'; 4096], &before, &mut |phase| {
+                if phase == GuardedWritePhase::InPlaceChunk(0) {
+                    std::fs::write(&file, vec![b'9'; 4096]).unwrap();
+                }
+            });
+        w.end_self_write(written.is_ok());
+        assert!(
+            written.is_err(),
+            "save over an unseen external in-place write succeeded"
+        );
+        let disk = std::fs::read(&file).unwrap();
+        assert!(
+            disk[512..].iter().all(|&b| b == b'9'),
+            "external bytes beyond the first chunk were overwritten"
+        );
+        assert_eq!(
+            std::fs::metadata(&file).unwrap().ino(),
+            ino,
+            "hard link inode swapped"
+        );
+        assert_eq!(std::fs::read(&alias).unwrap(), disk);
+        assert_eq!(w.pending_len(), 1, "aborted save queued no reload prompt");
+        let _ = w.take_pending();
+
+        // Saving again (the deliberate overwrite) now succeeds
+        // in place with no prompt: the snapshot describes the
+        // current disk content.
+        let before = w.begin_self_write(&file, &vec![b'2'; 4096]);
+        let written = write_file_guarded(&file, &vec![b'2'; 4096], &before);
+        w.end_self_write(written.is_ok());
+        written.unwrap();
+        assert_eq!(std::fs::read(&alias).unwrap(), vec![b'2'; 4096]);
+        assert_eq!(w.pending_len(), 0, "deliberate re-save queued a prompt");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The verified in-place writer's growth and shrink orders
+    /// detect an external write landing mid-save too: during
+    /// the growth tail (the length no longer matches the
+    /// expected intermediate length) and during the prefix
+    /// overwrite of a shrink (the next chunk no longer holds
+    /// the snapshot bytes, so the truncation never discards
+    /// the external tail unseen). Uninterrupted growth and
+    /// shrink through the same hard-linked shape still land
+    /// exactly.
+    #[cfg(unix)]
+    #[test]
+    fn external_write_during_in_place_growth_and_shrink_aborts() {
+        let dir = std::env::temp_dir().join(format!("orw-inplace-gs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("macro.mcr");
+        let alias = dir.join("alias.mcr");
+
+        // Growth with an external write after the first tail
+        // chunk: abort, external bytes intact.
+        std::fs::write(&file, vec![b'1'; 4096]).unwrap();
+        std::fs::hard_link(&file, &alias).unwrap();
+        let before = capture_disk_snapshot(&file);
+        let written =
+            write_file_guarded_with_hook(&file, &vec![b'2'; 8192], &before, &mut |phase| {
+                if phase == GuardedWritePhase::InPlaceChunk(0) {
+                    std::fs::write(&file, vec![b'9'; 4096]).unwrap();
+                }
+            });
+        assert!(written.is_err(), "growth over external write succeeded");
+        assert_eq!(std::fs::read(&file).unwrap(), vec![b'9'; 4096]);
+
+        // Uninterrupted growth lands exactly, through both links.
+        let before = capture_disk_snapshot(&file);
+        write_file_guarded(&file, &vec![b'2'; 8192], &before).unwrap();
+        assert_eq!(std::fs::read(&alias).unwrap(), vec![b'2'; 8192]);
+
+        // Shrink with an external write after the first prefix
+        // chunk: abort before the truncation, external bytes
+        // beyond the first chunk intact.
+        let before = capture_disk_snapshot(&file);
+        let written =
+            write_file_guarded_with_hook(&file, &vec![b'3'; 1024], &before, &mut |phase| {
+                if phase == GuardedWritePhase::InPlaceChunk(0) {
+                    std::fs::write(&file, vec![b'9'; 8192]).unwrap();
+                }
+            });
+        assert!(written.is_err(), "shrink over external write succeeded");
+        let disk = std::fs::read(&file).unwrap();
+        assert_eq!(disk.len(), 8192, "aborted shrink truncated the file");
+        assert!(
+            disk[512..].iter().all(|&b| b == b'9'),
+            "external bytes beyond the first chunk were overwritten"
+        );
+
+        // Uninterrupted shrink lands exactly.
+        let before = capture_disk_snapshot(&file);
+        write_file_guarded(&file, &vec![b'3'; 1024], &before).unwrap();
+        assert_eq!(std::fs::read(&alias).unwrap(), vec![b'3'; 1024]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The delegated write's post-check: a file replaced by an
+    /// external rename-over after the snapshot (same bytes, new
+    /// inode — the shape an external save landing between the
+    /// pre-delegation recheck and the engine opening the file
+    /// takes, after which the delegation overwrites it and the
+    /// end-of-write recheck sees exactly our bytes) is reported
+    /// as an aborted save instead of success. The untouched
+    /// file passes.
+    #[cfg(unix)]
+    #[test]
+    fn delegated_write_post_check_catches_replaced_file() {
+        let dir = std::env::temp_dir().join(format!("orw-delegated-id-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("macro.mcr");
+        std::fs::write(&file, vec![b'2'; 4096]).unwrap();
+        let before = capture_disk_snapshot(&file);
+        verify_delegated_write(&file, &file, &vec![b'2'; 4096], &before).unwrap();
+
+        let external = dir.join("external.mcr");
+        std::fs::write(&external, vec![b'2'; 4096]).unwrap();
+        std::fs::rename(&external, &file).unwrap();
+        assert!(
+            verify_delegated_write(&file, &file, &vec![b'2'; 4096], &before).is_err(),
+            "replaced file passed the delegated post-check"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A present file past the macro cap cannot be byte-snapshot
     /// (the bounded read refuses it), so the recheck compares
     /// its fingerprint: an unchanged oversize file still saves
@@ -2913,7 +3436,7 @@ mod tests {
 
         make_oversize(oversize);
         let before = capture_disk_snapshot(&file);
-        let written = write_file_guarded_with_hook(&file, b"DELAY : 2\n", &before, &mut || {
+        let written = write_file_guarded_with_hook(&file, b"DELAY : 2\n", &before, &mut |_| {
             make_oversize(oversize + 1);
         });
         assert!(written.is_err(), "oversize external change was overwritten");

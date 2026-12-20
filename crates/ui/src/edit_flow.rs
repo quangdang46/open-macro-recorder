@@ -4424,10 +4424,12 @@ impl AppState {
         // the truncating `fs::write`: a crash or full disk mid-save
         // must not destroy the user's only copy of the macro. The
         // guarded variant additionally rechecks the disk against
-        // `before` immediately before the rename, so an external
-        // write landing while the replacement was staged aborts
-        // the save (dirty stays set, reload prompt queues) instead
-        // of being silently overwritten. The watcher suppression
+        // `before` immediately before the rename — and verifies
+        // each chunk of an in-place commit (hard-linked /
+        // other-owned / read-only-directory shapes) against it —
+        // so an external write landing mid-save aborts the save
+        // (dirty stays set, reload prompt queues) instead of
+        // being silently overwritten. The watcher suppression
         // above is content-keyed, so the rename echo is dropped
         // the same way.
         let written = crate::file_watch::write_file_guarded(path, text.as_bytes(), &before);
