@@ -616,6 +616,22 @@ mod linux_imp {
         visible && !available
     }
 
+    /// Whether a show that just transitioned the icon Passive ->
+    /// Active must roll the flag back because availability was lost
+    /// during the show. The host hides the window only when
+    /// `set_visible(true)` reports success, so a failed transition
+    /// leaves the window shown (plain-minimised) and nobody calls
+    /// `set_visible(false)` for it: leaving Active latched would
+    /// pop the icon up over the shown window when a watcher
+    /// returns, and a later watcher death would queue a spurious
+    /// restore. An already-Active icon is NOT rolled back: the
+    /// window is genuinely hidden to the tray then, and
+    /// `watcher_offline` must still see the latched flag to queue
+    /// the restore (the host's show path clears it).
+    fn show_must_roll_back(previous: bool, requested: bool, available_after: bool) -> bool {
+        requested && !previous && !available_after
+    }
+
     /// Live StatusNotifierItem equivalent of the tray icon. The
     /// service runs on its own thread; this handle is UI-thread only
     /// by convention, like the Windows/macOS backend.
@@ -692,14 +708,17 @@ mod linux_imp {
         /// before the ksni update so a watcher dying mid-show sees
         /// "icon shown" in `watcher_offline` and queues a restore;
         /// the availability re-check after the update then reports
-        /// `false` so the host does not hide in the first place.
+        /// `false` so the host does not hide in the first place —
+        /// and a show this call transitioned rolls the flag back
+        /// (see `show_must_roll_back`), because the host's
+        /// plain-minimise fallback never calls `set_visible(false)`
+        /// to clear it.
         pub fn set_visible(&self, visible: bool) -> bool {
             if icon_show_refused(visible, self.is_available()) {
                 return false;
             }
-            if self.visible.swap(visible, Ordering::Relaxed) != visible
-                && self.handle.update(|_| {}).is_none()
-            {
+            let previous = self.visible.swap(visible, Ordering::Relaxed);
+            if previous != visible && self.handle.update(|_| {}).is_none() {
                 // Tray service is gone: report unavailable from now
                 // on so the strand guard plain-minimises, and do not
                 // leave the shown flag latched for a dead service.
@@ -707,6 +726,13 @@ mod linux_imp {
                 if visible {
                     self.visible.store(false, Ordering::Relaxed);
                 }
+                return false;
+            }
+            if show_must_roll_back(previous, visible, self.is_available()) {
+                self.visible.store(false, Ordering::Relaxed);
+                // Push the Passive status out too, in case the
+                // watcher is already back by the time this lands.
+                let _ = self.handle.update(|_| {});
                 return false;
             }
             !visible || self.is_available()
@@ -815,6 +841,27 @@ mod linux_imp {
             assert!(!icon_show_refused(true, true));
             assert!(!icon_show_refused(false, false));
             assert!(!icon_show_refused(false, true));
+        }
+
+        #[test]
+        fn failed_show_transition_rolls_back_but_latched_show_does_not() {
+            // Watcher dies during a show the host has not acted on
+            // yet (previous = Passive): `set_visible` reports
+            // failure and the host plain-minimises without ever
+            // calling `set_visible(false)`, so the Active flag must
+            // roll back or the icon pops up over the shown window
+            // when a watcher returns.
+            assert!(show_must_roll_back(false, true, false));
+            // Show landed while a watcher can display it: keep.
+            assert!(!show_must_roll_back(false, true, true));
+            // Already Active (window genuinely hidden to the tray)
+            // and the watcher just died: keep the flag latched so
+            // `watcher_offline` still sees "hidden to tray" and
+            // queues the restore; the host's show path clears it.
+            assert!(!show_must_roll_back(true, true, false));
+            // Hiding never rolls back, whatever availability says.
+            assert!(!show_must_roll_back(true, false, false));
+            assert!(!show_must_roll_back(false, false, false));
         }
 
         #[test]
