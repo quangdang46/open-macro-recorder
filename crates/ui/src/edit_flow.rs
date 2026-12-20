@@ -72,7 +72,7 @@ use openrecorder_engine::recording::{merge_recorded, RecordMergeMode};
 use openrecorder_engine::settings::Settings;
 use openrecorder_engine::settings_store;
 use openrecorder_engine::HotkeyModifiers;
-use openrecorder_engine::PlatformHost;
+use openrecorder_engine::{ClipboardTextRead, PlatformHost};
 
 use crate::command_list::{
     click_selection, indent_apply_insert_rule, indent_note_clear, indent_note_insert,
@@ -1331,10 +1331,15 @@ fn clipboard_read_back_landed(host: &dyn PlatformHost, want: &str) -> bool {
         if attempt > 0 {
             std::thread::sleep(std::time::Duration::from_millis(25));
         }
-        if host
-            .clipboard_get_text()
-            .is_some_and(|got| clipboard_copy_landed(&got, want))
-        {
+        // Bounded read: the copy just written is `want`, so a
+        // read-back past it (plus slack for a manager's BOM /
+        // trailing blank lines / NULs) is a concurrent overwrite,
+        // not the copy — refuse it instead of allocating an
+        // unbounded clipboard on every poll.
+        if matches!(
+            host.clipboard_get_text_capped(want.len() + 64 * 1024),
+            ClipboardTextRead::Text(Some(got)) if clipboard_copy_landed(&got, want)
+        ) {
             return true;
         }
     }
@@ -3761,8 +3766,18 @@ impl AppState {
         // clones a huge clipboard first.
         let owned: String;
         let clipboard_text: &str = match &self.clipboard_host {
-            Some(host) => match host.clipboard_get_text() {
-                Some(text) if !text.is_empty() => {
+            // Bounded at the host where the backend can tell up
+            // front (Windows HGLOBAL scan, Wayland portal drain):
+            // an oversize clipboard is refused without being
+            // materialized, and reported instead of collapsing
+            // into the empty-clipboard silent no-op below.
+            Some(host) => match host.clipboard_get_text_capped(max_bytes) {
+                ClipboardTextRead::TooLarge => {
+                    return abort(format!(
+                        "the clipboard text is too large (limit {max_bytes} bytes)"
+                    ));
+                }
+                ClipboardTextRead::Text(Some(text)) if !text.is_empty() => {
                     owned = text;
                     &owned
                 }
@@ -7628,6 +7643,41 @@ mod tests {
             _ => panic!("paste exactly at the byte cap must proceed"),
         }
         assert_eq!(names(&state), vec!["COMMENT", "DELAY"]);
+    }
+
+    #[test]
+    fn paste_host_refused_oversize_clipboard_notifies() {
+        // A backend that can bound its read (Wayland portal drain,
+        // Windows HGLOBAL size) refuses an over-cap clipboard
+        // WITHOUT materializing it. That refusal must reach the
+        // user as a paste abort, not collapse into the empty/
+        // unreadable clipboard silent no-op.
+        use openrecorder_engine::{ClipboardTextRead, PlatformHost};
+        struct OversizeHost;
+        impl PlatformHost for OversizeHost {
+            fn clipboard_get_text(&self) -> Option<String> {
+                None
+            }
+            fn clipboard_get_text_capped(&self, _max_bytes: usize) -> ClipboardTextRead {
+                ClipboardTextRead::TooLarge
+            }
+        }
+        let mut state = state_with_commands(&["DELAY : 1", "DELAY : 2", "DELAY : 3"]);
+        state.set_selection(&[0, 2]);
+        state.set_clipboard_host(Arc::new(OversizeHost));
+        match state.paste() {
+            MenuOutcome::Notify(msg) => {
+                assert!(msg.text.contains("too large"), "msg: {}", msg.text);
+                assert!(msg.text.contains("Nothing was pasted"), "msg: {}", msg.text);
+            }
+            _ => panic!("oversize clipboard paste must notify the user"),
+        }
+        assert_eq!(
+            state.collection().to_lines(),
+            "DELAY : 1\nDELAY : 2\nDELAY : 3\n"
+        );
+        assert_eq!(state.selection(), &[0, 2]);
+        assert!(!state.undo_engine().undo_enabled());
     }
 
     #[test]

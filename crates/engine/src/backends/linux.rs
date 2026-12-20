@@ -63,8 +63,8 @@ use super::linux_wayland_hotkeys::PortalHotkeyClient;
 use super::linux_wayland_input_capture::{PortalCaptureStatus, PortalInputCapture};
 use super::screen_iface::capture_rect_within_limits;
 use crate::host::{
-    monotonic_tick_ms, InputWatch, PlatformHost, ScreenCapture, ScreenCaptureRgb24, WarningClaim,
-    WarningGate,
+    monotonic_tick_ms, ClipboardTextRead, InputWatch, PlatformHost, ScreenCapture,
+    ScreenCaptureRgb24, WarningClaim, WarningGate,
 };
 use crate::primitives::{
     canonical_hotkey_vk, HotkeyModifiers, KeyboardEventType, MouseEventCodes, Rect,
@@ -1065,6 +1065,31 @@ impl LinuxHost {
                 None
             }
             None => None,
+        }
+    }
+
+    /// [`Self::portal_clipboard_get_text`] bounded to `max_bytes`:
+    /// an oversize selection is `TooLarge` (the caller tells the
+    /// user), not the unavailable-clipboard warning + `None` an
+    /// over-cap drain used to collapse into.
+    fn portal_clipboard_get_text_capped(&self, max_bytes: usize) -> ClipboardTextRead {
+        match self.with_portal(|p| Ok::<_, String>(p.clipboard_get_text_capped(max_bytes))) {
+            Some(Ok(ClipboardTextRead::Text(text))) => {
+                ClipboardTextRead::Text(Some(text.unwrap_or_default()))
+            }
+            Some(Ok(read @ ClipboardTextRead::TooLarge)) => read,
+            Some(Err(e)) => {
+                self.warn_backend(
+                    "portal-clipboard",
+                    format!(
+                        "Wayland portal clipboard unavailable ({e}) — clipboard \
+                         commands will be no-ops; enable XWayland or use an \
+                         X11 session for full function"
+                    ),
+                );
+                ClipboardTextRead::Text(None)
+            }
+            None => ClipboardTextRead::Text(None),
         }
     }
 
@@ -5482,6 +5507,21 @@ impl PlatformHost for LinuxHost {
         // stayed in the clipboard after the dance instead of the
         // prior empty state being restored.
         self.with_clipboard(|c| c.get_text().unwrap_or_default())
+    }
+    fn clipboard_get_text_capped(&self, max_bytes: usize) -> ClipboardTextRead {
+        if portal_enabled() {
+            return self.portal_clipboard_get_text_capped(max_bytes);
+        }
+        // X11 through arboard has no bounded read: the selection
+        // is materialized before the cap can apply (the Wayland
+        // portal and Windows paths above/beside this one refuse
+        // before allocating). The cap still bounds what the
+        // caller retains and, unlike an empty read, an oversize
+        // clipboard is reported as such.
+        match self.with_clipboard(|c| c.get_text().unwrap_or_default()) {
+            Some(text) if text.len() > max_bytes => ClipboardTextRead::TooLarge,
+            other => ClipboardTextRead::Text(other),
+        }
     }
     fn clipboard_set_text(&self, text: &str) {
         self.clipboard_set_text_inner(text, true);

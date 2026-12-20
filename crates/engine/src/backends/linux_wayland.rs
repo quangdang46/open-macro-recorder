@@ -472,6 +472,13 @@ impl PortalInjector {
         self.clipboard()?.get_text()
     }
 
+    pub fn clipboard_get_text_capped(
+        &self,
+        max_bytes: usize,
+    ) -> PortalResult<crate::host::ClipboardTextRead> {
+        self.clipboard()?.get_text_capped(max_bytes)
+    }
+
     pub fn clipboard_set_text(&self, text: &str) -> PortalResult<()> {
         self.clipboard()?.set_text(text)
     }

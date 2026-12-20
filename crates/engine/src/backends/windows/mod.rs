@@ -515,6 +515,9 @@ impl PlatformHost for WindowsHost {
     fn clipboard_get_text(&self) -> Option<String> {
         clipboard::clipboard_get_text()
     }
+    fn clipboard_get_text_capped(&self, max_bytes: usize) -> crate::host::ClipboardTextRead {
+        clipboard::clipboard_get_text_capped(max_bytes)
+    }
     fn clipboard_set_text(&self, text: &str) {
         clipboard::clipboard_set_text(text);
     }

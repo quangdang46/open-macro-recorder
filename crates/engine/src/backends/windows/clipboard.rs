@@ -19,9 +19,10 @@ use windows::Win32::System::Memory::{
 use windows::Win32::UI::Input::KeyboardAndMouse::GetKeyboardLayout;
 
 use crate::backends::windows_pure::{
-    clipboard_locale_payload, CF_LOCALE, CF_OEMTEXT, CF_TEXT, CF_UNICODETEXT,
-    CLIPBOARD_TEXT_FORMATS,
+    clipboard_locale_payload, utf16_lossy_utf8_len_capped, CF_LOCALE, CF_OEMTEXT, CF_TEXT,
+    CF_UNICODETEXT, CLIPBOARD_TEXT_FORMATS,
 };
+use crate::host::ClipboardTextRead;
 
 /// `GMEM_MOVEABLE | GMEM_DDESHARE` — 0x2002, the flags the specified
 /// `GlobalAlloc(8194)` used for clipboard payloads (not ZEROINIT).
@@ -56,24 +57,37 @@ fn close_clipboard() {
 /// empty text (`Some("")`), matching `ClipboardHelper.GetText`'s
 /// null→empty mapping for all engine consumers.
 pub fn clipboard_get_text() -> Option<String> {
+    match clipboard_get_text_capped(usize::MAX) {
+        ClipboardTextRead::Text(text) => text,
+        // Unreachable: no finite text passes a usize::MAX cap.
+        ClipboardTextRead::TooLarge => Some(String::new()),
+    }
+}
+
+/// [`clipboard_get_text`] bounded to `max_bytes` of UTF-8. The
+/// HGLOBAL is already resident (the clipboard owner allocated
+/// it); scanning its UTF-16 units for the lossy UTF-8 length
+/// rejects an oversize payload before this process allocates a
+/// String for it, so a several-hundred-MB clipboard cannot OOM
+/// or stall a caller that would refuse it anyway (editor paste).
+pub fn clipboard_get_text_capped(max_bytes: usize) -> ClipboardTextRead {
     if !open_clipboard() {
-        return Some(String::new());
+        return ClipboardTextRead::Text(Some(String::new()));
     }
     let result = (|| {
         // SAFETY: clipboard is open; handle is valid until CloseClipboard.
         let Some(handle) = unsafe { GetClipboardData(CF_UNICODETEXT) }.ok() else {
-            return Some(String::new());
+            return ClipboardTextRead::Text(Some(String::new()));
         };
         let hglobal = HGLOBAL(handle.0);
         let ptr = unsafe { GlobalLock(hglobal) };
         if ptr.is_null() {
-            return Some(String::new());
+            return ClipboardTextRead::Text(Some(String::new()));
         }
         // Read UTF-16 code units up to the NUL terminator, bounded by the
         // HGLOBAL size so a non-NUL-terminated CF_UNICODETEXT can't read
         // past the allocation (compatibility guard; well-formed data always has
-        // the terminator inside `GlobalSize`). No artificial cap — the
-        // specified marshals the full buffer.
+        // the terminator inside `GlobalSize`).
         let max_units = unsafe { GlobalSize(hglobal) } / 2;
         let mut len = 0usize;
         // SAFETY: `len < max_units` keeps the read inside the GlobalLock'ed
@@ -83,12 +97,20 @@ pub fn clipboard_get_text() -> Option<String> {
             len += 1;
         }
         let units = unsafe { std::slice::from_raw_parts(ptr as *const u16, len) };
+        // Cap check on the resident units, before allocating.
+        if utf16_lossy_utf8_len_capped(units, max_bytes).is_none() {
+            // SAFETY: balances GlobalLock.
+            unsafe {
+                let _ = GlobalUnlock(hglobal);
+            };
+            return ClipboardTextRead::TooLarge;
+        }
         let text = String::from_utf16_lossy(units);
         // SAFETY: balances GlobalLock.
         unsafe {
             let _ = GlobalUnlock(hglobal);
         };
-        Some(text)
+        ClipboardTextRead::Text(Some(text))
     })();
     close_clipboard();
     result
