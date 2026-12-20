@@ -19,10 +19,17 @@
 //! class. The method only queues the request (see
 //! [`take_pending_dock_reopen`]); the launcher tick drains it into
 //! the same `show_window` path as the tray "Show" item. It returns
-//! `NO` so AppKit's default reopen behaviour (deminiaturise / bring
-//! visible windows front) still runs for the states it already
-//! handles — the queued request only adds the hidden-to-tray
-//! restore AppKit cannot do on its own. If a future winit
+//! `YES`: per AppKit's contract for this delegate method, `YES`
+//! lets NSApplication perform its normal reopen handling
+//! (deminiaturise / bring visible windows front) while `NO` tells
+//! it to do nothing at all. The queued request only adds the
+//! hidden-to-tray restore AppKit cannot do on its own — returning
+//! `NO` would additionally suppress the default handling for the
+//! states the queue cannot cover, e.g. a modal dialog already up
+//! (the tick's restore is gated while a dialog is open, so the
+//! Dock click would bring nothing front). This is not a
+//! document-based app, so the default handling has no untitled
+//! document to create when no window is visible. If a future winit
 //! implements the method itself, installation detects the existing
 //! method and leaves it alone.
 //!
@@ -36,6 +43,17 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// A Dock reopen waiting for the launcher tick. Coalesced: several
 /// clicks before one tick are one restore.
 static PENDING: AtomicBool = AtomicBool::new(false);
+
+/// Value the delegate method returns to AppKit: `true` (`YES`)
+/// runs NSApplication's normal reopen handling (deminiaturise /
+/// bring visible windows front) in addition to the queued
+/// hidden-to-tray restore; `false` (`NO`) would suppress that
+/// default handling entirely. Kept outside the macOS module so
+/// the contract stays unit-testable everywhere.
+#[cfg(any(target_os = "macos", test))]
+const fn appkit_should_handle_reopen() -> bool {
+    true
+}
 
 /// Queue one Dock reopen request. Called from the AppKit delegate
 /// method on the main thread; safe from any thread.
@@ -79,9 +97,10 @@ mod macos {
     static INSTALLED: AtomicBool = AtomicBool::new(false);
 
     /// `applicationShouldHandleReopen:hasVisibleWindows:` — queue
-    /// the restore for the launcher tick and return `NO` so AppKit
-    /// still performs its default reopen behaviour (deminiaturise,
-    /// bring visible windows front) for the states it handles.
+    /// the restore for the launcher tick and return `YES` so
+    /// AppKit still performs its default reopen behaviour
+    /// (deminiaturise, bring visible windows front) for the
+    /// states it handles; `NO` would tell it to do nothing.
     unsafe extern "C-unwind" fn should_handle_reopen(
         _this: *mut AnyObject,
         _cmd: Sel,
@@ -89,7 +108,7 @@ mod macos {
         _has_visible_windows: Bool,
     ) -> Bool {
         super::queue_dock_reopen();
-        Bool::NO
+        Bool::new(super::appkit_should_handle_reopen())
     }
 
     pub fn install() -> bool {
@@ -154,6 +173,30 @@ mod tests {
         queue_dock_reopen();
         assert!(take_pending_dock_reopen());
         assert!(!take_pending_dock_reopen());
+    }
+
+    #[test]
+    fn reopen_returns_yes_so_appkit_default_still_runs() {
+        // AppKit contract: returning YES from
+        // `applicationShouldHandleReopen:hasVisibleWindows:` lets
+        // NSApplication do its normal reopen handling
+        // (deminiaturise / bring visible windows — including a
+        // modal dialog the tick's gated restore cannot surface —
+        // front); NO tells it to do nothing. The queued request
+        // only adds the hidden-to-tray restore on top.
+        assert!(appkit_should_handle_reopen());
+        // The macOS handler must actually return that value, not
+        // a hard-coded opposite (source guard; the handler itself
+        // only compiles on macOS).
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/dock_reopen.rs");
+        let text = std::fs::read_to_string(src).unwrap();
+        assert!(
+            text.contains(concat!(
+                "Bool::new(super::appkit_should_",
+                "handle_reopen())"
+            )),
+            "Dock reopen handler does not return the pinned YES value"
+        );
     }
 
     #[test]
