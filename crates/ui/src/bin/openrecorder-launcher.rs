@@ -2088,6 +2088,24 @@ fn marquee_cancelled(state: &Rc<RefCell<LauncherState>>, window: &LauncherWindow
     }
 }
 
+/// View position keyboard actions start from: the anchor (focused
+/// item) when it still has a row, else the first selected row in
+/// VIEW order — the same pick Play/Edit and the sort reveal make.
+/// The anchor can be gone while a multi-selection survives (the
+/// anchored row was deleted, or a marquee selected rows without
+/// anchoring); falling back to the smallest selected entry id
+/// instead would start arrows/type-ahead/Space from a row further
+/// down the sorted view than the first selected row the user sees.
+fn focus_position(
+    view_order: &[usize],
+    selection: &BTreeSet<usize>,
+    anchor: Option<usize>,
+) -> Option<usize> {
+    anchor
+        .and_then(|a| view_order.iter().position(|&e| e == a))
+        .or_else(|| view_order.iter().position(|e| selection.contains(e)))
+}
+
 /// `ListView` keyboard navigation (`lstHotKeys` has no KeyDown handler —
 /// the grid's native arrow/space processing applies): plain arrows collapse
 /// the selection onto the moved item, Shift extends the range from the
@@ -2106,14 +2124,7 @@ fn key_navigate(state: &Rc<RefCell<LauncherState>>, window: &LauncherWindow, key
         // Focus position = anchor, else first selected. With neither,
         // the desktop UI has no focused item yet: the first arrow press lands
         // ON row 0 (not row 1) — model that with `has_focus` below.
-        let focus_pos = st
-            .anchor
-            .and_then(|a| st.view_order.iter().position(|&e| e == a))
-            .or_else(|| {
-                st.selection
-                    .iter()
-                    .find_map(|s| st.view_order.iter().position(|&e| e == *s))
-            });
+        let focus_pos = focus_position(&st.view_order, &st.selection, st.anchor);
         let has_focus = focus_pos.is_some();
         let cur = focus_pos.unwrap_or(0) as i32;
         // Page step = visible rows (17px pitch — the desktop UI ListView
@@ -2183,14 +2194,7 @@ fn key_toggle(state: &Rc<RefCell<LauncherState>>, window: &LauncherWindow) {
     state.borrow_mut().reset_type_ahead();
     let idx = {
         let st = state.borrow();
-        let pos = st
-            .anchor
-            .and_then(|a| st.view_order.iter().position(|&e| e == a))
-            .or_else(|| {
-                st.selection
-                    .iter()
-                    .find_map(|s| st.view_order.iter().position(|&e| e == *s))
-            });
+        let pos = focus_position(&st.view_order, &st.selection, st.anchor);
         pos.and_then(|p| st.view_order.get(p).copied())
     };
     let Some(idx) = idx else { return };
@@ -2256,14 +2260,7 @@ fn type_ahead(state: &Rc<RefCell<LauncherState>>, window: &LauncherWindow, text:
     // Start searching AFTER the focused/anchored row, wrap around.
     // No anchor/selection stays `None`: the search then starts AT
     // the first row instead of after it.
-    let cur = st
-        .anchor
-        .and_then(|a| st.view_order.iter().position(|&e| e == a))
-        .or_else(|| {
-            st.selection
-                .iter()
-                .find_map(|s| st.view_order.iter().position(|&e| e == *s))
-        });
+    let cur = focus_position(&st.view_order, &st.selection, st.anchor);
     let texts = type_ahead_texts(&entries, &st.ghosts, &st.view_order);
     if let Some(row) = type_ahead_target(&texts, &needle, cur) {
         drop(st);
@@ -3607,11 +3604,12 @@ fn set_dock_icon() {
 mod tests {
     use super::{
         apply_delete_remap, click_selection, delete_reveal_target, focus_changed,
-        focus_changed_anchor, marquee_selection, marquee_started, minimize_to_tray_action,
-        recover_edit_dialog_open_failure, resize_reveal_target, row_entry, should_exit_after_save,
-        sort_reveal_target, sorted_row_order, type_ahead_active, type_ahead_extend,
-        type_ahead_target, type_ahead_texts, view_position_of, with_exit_prompt_latched,
-        HotkeyEntry, LauncherRuntime, LauncherState, MinimizeToTrayAction,
+        focus_changed_anchor, focus_position, marquee_selection, marquee_started,
+        minimize_to_tray_action, recover_edit_dialog_open_failure, resize_reveal_target, row_entry,
+        should_exit_after_save, sort_reveal_target, sorted_row_order, type_ahead_active,
+        type_ahead_extend, type_ahead_target, type_ahead_texts, view_position_of,
+        with_exit_prompt_latched, HotkeyEntry, LauncherRuntime, LauncherState,
+        MinimizeToTrayAction,
     };
     use openrecorder_ui::launcher_runtime::GHOST_ROW_ID_BASE;
     use std::cell::RefCell;
@@ -4169,6 +4167,62 @@ mod tests {
         // Macro column descending: z.mcr, m.mcr(ghost), a.mcr.
         let order = sorted_row_order(&entries, &ghosts, &view_order, &hidden, 1, false);
         assert_eq!(order, vec![0, ghost_id, 1]);
+    }
+
+    /// Sort keys are the displayed text, case-insensitively: digits
+    /// order lexicographically (`macro10` before `macro2`), a
+    /// case-only duplicate pair orders deterministically, a
+    /// non-ASCII name orders by its lowercased text, and an entry
+    /// whose file is missing still displays and sorts by its path
+    /// text (only Play gates on existence). Equal hotkey text keeps
+    /// the prior display order in BOTH directions (stable sort).
+    #[test]
+    fn sorted_row_order_text_keys_duplicates_unicode_missing() {
+        let entries = vec![
+            entry(0x58, "macro10.mcr"),
+            entry(0x58, "Macro2.mcr"),
+            entry(0x58, "macro2.mcr"),
+            entry(0x58, "émacro.mcr"),
+            entry(0x58, "missing-sort-pin.mcr"),
+        ];
+        assert!(!entries[4].macro_file_exists());
+        assert_eq!(entries[4].path_display(), "missing-sort-pin.mcr");
+        let hidden = BTreeSet::new();
+        let view_order: Vec<usize> = (0..entries.len()).collect();
+        let asc = sorted_row_order(&entries, &[], &view_order, &hidden, 1, true);
+        assert_eq!(asc, vec![0, 1, 2, 4, 3]);
+        let desc = sorted_row_order(&entries, &[], &view_order, &hidden, 1, false);
+        assert_eq!(desc, vec![3, 4, 2, 1, 0]);
+        // Every hotkey displays "X": ties keep the prior display
+        // order ascending AND descending.
+        let prior = vec![2, 0, 1, 4, 3];
+        assert_eq!(
+            sorted_row_order(&entries, &[], &prior, &hidden, 0, true),
+            prior
+        );
+        assert_eq!(
+            sorted_row_order(&entries, &[], &prior, &hidden, 0, false),
+            prior
+        );
+    }
+
+    /// With the anchor gone but a multi-selection surviving (the
+    /// anchored row was deleted, or a marquee selected without
+    /// anchoring), keyboard actions start from the first selected
+    /// row in VIEW order — under a sort that is not the smallest
+    /// selected entry id.
+    #[test]
+    fn focus_position_falls_back_to_first_selected_in_view_order() {
+        // Sorted view: entry 2 shows first, entry 0 second.
+        let view_order = vec![2, 0, 1];
+        let selection = BTreeSet::from([0, 2]);
+        assert_eq!(focus_position(&view_order, &selection, None), Some(0));
+        // A live anchor wins over the selection fallback.
+        assert_eq!(focus_position(&view_order, &selection, Some(1)), Some(2));
+        // An anchor with no row (hidden orphan) falls back too.
+        assert_eq!(focus_position(&view_order, &selection, Some(9)), Some(0));
+        // Nothing selected or anchored: no focus position.
+        assert_eq!(focus_position(&view_order, &BTreeSet::new(), None), None);
     }
 
     /// A plain click on the empty list area below the last row clears
