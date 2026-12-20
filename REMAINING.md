@@ -6,6 +6,27 @@ verified on the target platform.
 
 ## Snapshot (2026-12-17)
 
+- Six more audit slices merged 2026-12-20 (targeted tests green
+  on the merged head a481832: engine clipboard/csharp_runner/
+  command_parsers 119/0, ui edit_flow/fallback_prompt/popup_nav
+  200/0 under Xvfb, `-j1`): GOTO/PLAY MACRO/IF FILE EXISTS no
+  longer truncate label/filename text containing the field
+  separator on reload, and REPEAT anchors its last two fields so
+  separator text in the prompt cannot shift the random flag;
+  the fallback prompt bounds extreme text and keeps the first
+  answer; stale popup highlight is cleared instead of pinned;
+  the paste chord aborts with a warn-once when a checked key
+  injection fails instead of typing a literal `v`, pasting
+  nothing silently, or leaving the held-key registry lying;
+  RUN CSHARP keeps head+tail of capped build output so late
+  `Line N: msg` diagnostics survive warning spew; and a pending
+  edit dialog resolves its row by identity after a record merge
+  shifts the list instead of overwriting an innocent row (or a
+  just-recorded one) and collapsing selection onto it.
+  Residuals: compile-error message length uncapped, a narrow
+  temp-dir leak window if quit lands during post-exit drain,
+  clipboard owner-death/binary behaviour lives in the backends,
+  and real Windows/macOS/desktop behaviour remains DOC-20.
 - Four more audit slices merged 2026-12-20 (targeted tests green
   on the merged head 3d1a9e4: engine interrupt 8/0, ui
   palette/insert_spec 12/0, launcher bin click filters 6/0
