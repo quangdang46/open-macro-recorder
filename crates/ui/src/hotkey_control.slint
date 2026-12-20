@@ -212,11 +212,40 @@ export component HotkeyControl inherits Rectangle {
                 // Unmapped key (e.g. non-ASCII char, IME): swallow but keep state.
                 return accept;
             }
+            if (event.modifiers.meta) {
+                // Meta (Win/Super, or physical Control under the macOS
+                // Cmd/Ctrl swap) has no bit in the capture modifier set
+                // below, so committing here would silently bind the
+                // BARE key (Meta+X -> X, firing on every X press) and
+                // a bare Meta press would commit vk 91/92, which
+                // displays as "None" yet persists as an invisible
+                // binding. Treat Meta like the other invalid chords:
+                // clear the key, show the held modifiers, and let
+                // key-release settle back to "None". Programmatic
+                // loads of vk 91/92 / Win-modified chords are
+                // unaffected — only capture is guarded.
+                root.mods-keys = (event.modifiers.shift ? 65536 : 0)
+                    + (event.modifiers.control ? 131072 : 0)
+                    + (event.modifiers.alt ? 262144 : 0);
+                root.mods-keys-valid = true;
+                root.vk-code = 0;
+                if (vk == 91 || vk == 92) {
+                    root.set-override(root.mods-keys == 0
+                        ? "None"
+                        : root.mods-keys-name(root.mods-keys) + " + None");
+                } else {
+                    root.set-override(root.mods-keys == 0
+                        ? "Invalid key"
+                        : root.mods-keys-name(root.mods-keys) + " + Invalid key");
+                }
+                root.modifier-flags = root.decode-mods(root.mods-keys);
+                root.chord-changed(root.vk-code, root.modifier-flags);
+                return accept;
+            }
 
             // `_modifiers = e.Modifiers` — the Keys HIGH flag bits. Win is
-            // never part of `KeyData & Keys.Modifiers`, so meta is dropped
-            // even on platforms exposing Meta (the specified control has no
-            // Win path at all).
+            // never part of `KeyData & Keys.Modifiers`; Meta presses are
+            // guarded above instead of being dropped into a bare chord.
             root.mods-keys = (event.modifiers.shift ? 65536 : 0)
                 + (event.modifiers.control ? 131072 : 0)
                 + (event.modifiers.alt ? 262144 : 0);
@@ -310,11 +339,12 @@ export component HotkeyControl inherits Rectangle {
 
         key-released(event) => {
             // Port of HotkeyControl_KeyUp: once nothing is held and no chord was
-            // captured, go back to "None". `Control.ModifierKeys` only covers
-            // Shift/Control/Alt — Win is not part of the mask.
+            // captured, go back to "None". Meta is included so the
+            // Meta-guard override above stays up until Meta itself is
+            // released, not just the key pressed with it.
             if (root.vk-code == 0
                 && !event.modifiers.control && !event.modifiers.alt
-                && !event.modifiers.shift) {
+                && !event.modifiers.shift && !event.modifiers.meta) {
                 root.modifier-flags = 0;
                 root.mods-keys-valid = false;
                 root.override-label = "";

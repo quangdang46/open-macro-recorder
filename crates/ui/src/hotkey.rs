@@ -1198,6 +1198,31 @@ mod tests {
         );
     }
 
+    /// Meta (Win/Super/Cmd-swapped Control) is not representable in
+    /// the capture control's modifier set: `mods-keys` only encodes
+    /// Shift/Control/Alt, so without a guard a Meta+X press commits
+    /// the BARE X chord (every later X press fires the action) and a
+    /// bare Meta press commits vk 91/92, which displays as "None"
+    /// yet persists as an invisible binding. The capture logic lives
+    /// in `hotkey_control.slint`, so pin its Meta guard by source
+    /// scan (the established pattern for Slint-only logic).
+    #[test]
+    fn meta_capture_is_not_committed_as_bare_key() {
+        assert_eq!(vk_for_text("Meta"), 91);
+        assert_eq!(vk_for_text("MetaR"), 92);
+        assert_eq!(vk_for_text("x"), 88);
+        let slint = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/hotkey_control.slint"),
+        )
+        .unwrap();
+        assert!(
+            slint.contains("if (event.modifiers.meta) {"),
+            "hotkey_control.slint must guard Meta presses before \
+             committing a chord, or Meta+X binds bare X and bare \
+             Meta binds an invisible vk 91/92 chord"
+        );
+    }
+
     /// `push_keys_converter_name`/`menu_label` alias spellings — the
     /// `KeysConverter.ConvertToString` names differ from BOTH
     /// `Keys.ToString` (`key_name`) and the Slint `Key` names. Spot-check
