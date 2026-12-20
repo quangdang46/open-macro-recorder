@@ -6,6 +6,23 @@ verified on the target platform.
 
 ## Snapshot (2026-12-17)
 
+- Three more audit slices merged 2026-12-21 (merged head e272b45;
+  per-slice targeted tests green under Xvfb `-j1`: dialogs_edit3
+  41/0, dialogs_edit4 50/0, dialogs_misc 39/0; merged-head
+  re-verify was killed by run timeout — still owed): batch-3
+  edit dialogs (FindPixel/IfPixel/FindImage/IfImage) and batch-4
+  (13 dialogs incl. code editor) close paths are single-shot — a
+  queued OK/Test after Cancel/X no longer commits a cancelled
+  edit, queued pick/capture/help/browse/Test-launch no longer run
+  on a closed dialog, and a picker/overlay restore can no longer
+  re-show a finished dialog as a zombie; the About dialog now
+  sanitises the registered name at its boundary (one bounded
+  line, no forged lines/bidi/zero-width). Residuals:
+  dialogs_edit2 close paths still unaudited; the display-name
+  sanitiser is duplicated (licensing.rs copy is private — make
+  pub(crate) and share); stale licensed state after a refused
+  exit (dialog_shell apply_register_result); real
+  Windows/macOS/desktop behaviour remains DOC-20.
 - Three more audit slices merged 2026-12-21 (targeted tests green
   on merged head 74dc9c2: ui dialogs_edit1/licensing/context_menu
   72/0 under Xvfb, `-j1`): batch-1 edit dialogs (Mouse/Keyboard/
