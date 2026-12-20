@@ -512,7 +512,9 @@ thread_local! {
 /// new depth and whether this acquire is the one that must disable
 /// the owner (0 -> 1).
 fn owner_disable_acquire_depth(depth: u32) -> (u32, bool) {
-    (depth + 1, depth == 0)
+    // Saturating: a leaked acquire must never panic (debug) or wrap
+    // to 0 and re-disable an already-disabled owner (release).
+    (depth.saturating_add(1), depth == 0)
 }
 
 /// Pure depth transition for [`owner_disable_release`] — returns the
@@ -821,6 +823,12 @@ fn schedule_linux_x11_modality<T: ComponentHandle + 'static>(weak: slint::Weak<T
 /// `false` = native handles not realised yet — keep retrying.
 #[cfg(target_os = "linux")]
 fn try_apply_linux_x11_modality<T: ComponentHandle>(form: &T) -> bool {
+    // A dialog closed before its native handle realised must not
+    // gain a modal transient afterwards — the retry loop would
+    // otherwise stamp modality onto a hidden window.
+    if !form.window().is_visible() {
+        return true;
+    }
     // Parent must be visible (see `apply_linux_x11_modality`); a
     // hidden/absent parent is a permanent skip, not a retry.
     let parent = PARENT_WINDOW.with(|p| {
@@ -1690,6 +1698,11 @@ fn center_dialog_retry<T: ComponentHandle + 'static>(
         return;
     };
     let child = form.window();
+    if !child.is_visible() {
+        // Closed before placement settled — do not keep moving a
+        // hidden window (or fight a later re-show's placement).
+        return;
+    }
     // `size()` is the *content* size for decorated windows — the
     // CenterParent target is the outer frame, so add the native
     // titlebar/border extras (0 for `no-frame` windows).
@@ -1804,6 +1817,9 @@ fn center_dialog_screen_retry<T: ComponentHandle + 'static>(weak: slint::Weak<T>
         return;
     };
     let child = form.window();
+    if !child.is_visible() {
+        return;
+    }
     let inner = child.size();
     let (ex, ey) = crate::strips::native_frame_extra(child);
     let child_size = slint::PhysicalSize::new(
@@ -2560,6 +2576,13 @@ fn attach_ok_cancel<C>(
 ) where
     C: Edit2Chrome + FocusField + ComponentHandle + 'static,
 {
+    // Once-guard shared by OK/Cancel/native-X: a queued second
+    // event after the first close must not re-run `commit` (the
+    // stale-`dialog_id` check in `finish_edit` only drops the
+    // bookkeeping, after the draft already mutated the command).
+    // Claimed only at the actual close, so a rejected OK or an
+    // armed prevent-close latch leaves the dialog fully live.
+    let close_claimed = Rc::new(Cell::new(false));
     let weak = form.as_weak();
     let closed_ok = closed.clone();
     let hooks = EditDialogHooks {
@@ -2570,8 +2593,12 @@ fn attach_ok_cancel<C>(
         prevent_form_close: prevent_close.clone(),
     };
     let prevent_ok = prevent_close.clone();
+    let claimed_ok = close_claimed.clone();
     form.on_ok_cb(move || {
         crate::dialog_shell::guard_dialog_action(|| {
+            if claimed_ok.get() {
+                return;
+            }
             let Some(f) = weak.upgrade() else {
                 return;
             };
@@ -2585,6 +2612,7 @@ fn attach_ok_cancel<C>(
                     if take_prevent_close(&prevent_ok) {
                         return;
                     }
+                    claimed_ok.set(true);
                     // Close callback (hotkey resume + pending-dialog
                     // heal via `finish_edit`) BEFORE `hide()`: a `hide`
                     // panic must not skip `resume_main_hotkeys` — that
@@ -2606,13 +2634,18 @@ fn attach_ok_cancel<C>(
     let weak = form.as_weak();
     let closed_cancel = closed.clone();
     let prevent_cancel = prevent_close.clone();
+    let claimed_cancel = close_claimed.clone();
     form.on_cancel_cb(move || {
         crate::dialog_shell::guard_dialog_action(|| {
+            if claimed_cancel.get() {
+                return;
+            }
             if let Some(f) = weak.upgrade() {
                 // `OnClosing` cancels the close once when armed.
                 if take_prevent_close(&prevent_cancel) {
                     return;
                 }
+                claimed_cancel.set(true);
                 // Same resume-before-hide ordering as the OK path.
                 closed_cancel(DialogOutcome::Cancelled);
                 let _ = f.hide();
@@ -2626,14 +2659,19 @@ fn attach_ok_cancel<C>(
         let weak = form.as_weak();
         let closed_x = closed.clone();
         let prevent_x = prevent_close.clone();
+        let claimed_x = close_claimed.clone();
         form.window().on_close_requested(move || {
             crate::dialog_shell::guard_dialog_action_close(|| {
+                if claimed_x.get() {
+                    return slint::CloseRequestResponse::HideWindow;
+                }
                 if weak.upgrade().is_some() {
                     // `OnClosing`: `e.Cancel = PreventFormClose` keeps
                     // the window up for exactly one armed attempt.
                     if take_prevent_close(&prevent_x) {
                         return slint::CloseRequestResponse::KeepWindowShown;
                     }
+                    claimed_x.set(true);
                     closed_x(DialogOutcome::Cancelled);
                 }
                 slint::CloseRequestResponse::HideWindow
@@ -3089,6 +3127,11 @@ fn open_settings_dialog(ctx: &ShellCtx) {
     };
     crate::bind_chrome_dark!(form);
     dialogs_misc::load_settings_form(&form, ctx.state.borrow().settings());
+    // Once-guard: a queued second OK/Cancel after the close must
+    // not re-persist settings or double-decrement the modal count
+    // into a concurrently-open dialog's slot. Claimed only when
+    // the dialog actually closes (conflict/persist errors stay up).
+    let close_claimed = Rc::new(Cell::new(false));
 
     {
         let weak = form.as_weak();
@@ -3104,8 +3147,12 @@ fn open_settings_dialog(ctx: &ShellCtx) {
     {
         let weak = form.as_weak();
         let ctx2 = ctx.clone();
+        let claimed_ok = close_claimed.clone();
         form.on_ok(move || {
             crate::dialog_shell::guard_dialog_action(|| {
+                if claimed_ok.get() {
+                    return;
+                }
                 let Some(f) = weak.upgrade() else {
                     return;
                 };
@@ -3158,12 +3205,14 @@ fn open_settings_dialog(ctx: &ShellCtx) {
                 }));
                 match committed {
                     Ok(true) => {
+                        claimed_ok.set(true);
                         modal_dialog_close(&ctx2);
                         resume_main_hotkeys(&ctx2);
                         ctx2.refresh.set(true);
                     }
                     Ok(false) => {}
                     Err(payload) => {
+                        claimed_ok.set(true);
                         modal_dialog_close(&ctx2);
                         resume_main_hotkeys(&ctx2);
                         std::panic::resume_unwind(payload);
@@ -3175,8 +3224,12 @@ fn open_settings_dialog(ctx: &ShellCtx) {
     {
         let weak = form.as_weak();
         let ctx3 = ctx.clone();
+        let claimed_cancel = close_claimed.clone();
         form.on_cancel(move || {
             crate::dialog_shell::guard_dialog_action(|| {
+                if !claim_once(&claimed_cancel) {
+                    return;
+                }
                 if let Some(f) = weak.upgrade() {
                     // Close modal + resume BEFORE hide: a `hide` panic
                     // must not latch `hotkeys_suspended`/the modal count.
@@ -3277,12 +3330,19 @@ fn open_schedule_dialog(ctx: &ShellCtx) {
         &file_path.clone().unwrap_or_default(),
     );
     dialogs_misc::apply_schedule_draft_to_form(&draft, &form);
+    // Once-guard (see Settings): a queued second OK must not
+    // create the scheduled task twice; claimed only on close.
+    let close_claimed = Rc::new(Cell::new(false));
 
     {
         let weak = form.as_weak();
         let ctx2 = ctx.clone();
+        let claimed_ok = close_claimed.clone();
         form.on_ok(move || {
             crate::dialog_shell::guard_dialog_action(|| {
+                if claimed_ok.get() {
+                    return;
+                }
                 let Some(form) = weak.upgrade() else { return };
                 let draft = dialogs_misc::schedule_draft_from_form(&form);
                 // C#'s DateTimePicker can't emit an invalid date so OK never
@@ -3307,6 +3367,7 @@ fn open_schedule_dialog(ctx: &ShellCtx) {
                         if matches!(created, Ok(false)) {
                             return;
                         }
+                        claimed_ok.set(true);
                         // Modal close BEFORE hide (`ShowDialog` owner
                         // re-enabled when the form closes).
                         modal_dialog_close(&ctx2);
@@ -3334,8 +3395,12 @@ fn open_schedule_dialog(ctx: &ShellCtx) {
     {
         let weak = form.as_weak();
         let ctx3 = ctx.clone();
+        let claimed_cancel = close_claimed.clone();
         form.on_cancel(move || {
             crate::dialog_shell::guard_dialog_action(|| {
+                if !claim_once(&claimed_cancel) {
+                    return;
+                }
                 if let Some(form) = weak.upgrade() {
                     modal_dialog_close(&ctx3);
                     let _ = form.hide();
@@ -3348,9 +3413,12 @@ fn open_schedule_dialog(ctx: &ShellCtx) {
         // drawn-X `cancel` callback — route it through the same close
         // so the modal count can't leak.
         let ctx4 = ctx.clone();
+        let claimed_x = close_claimed.clone();
         form.window().on_close_requested(move || {
             crate::dialog_shell::guard_dialog_action_close(|| {
-                modal_dialog_close(&ctx4);
+                if claim_once(&claimed_x) {
+                    modal_dialog_close(&ctx4);
+                }
                 slint::CloseRequestResponse::HideWindow
             })
         });
@@ -3641,11 +3709,16 @@ fn open_hotkey_bind_dialog(ctx: &ShellCtx) {
     };
     crate::bind_chrome_dark!(form);
     dialogs_misc::apply_hotkey_bind_rows(&form, &entries);
+    let close_claimed = Rc::new(Cell::new(false));
     {
         let weak = form.as_weak();
         let ctx2 = ctx.clone();
+        let claimed = close_claimed.clone();
         form.on_closed(move || {
             crate::dialog_shell::guard_dialog_action(|| {
+                if !claim_once(&claimed) {
+                    return;
+                }
                 if let Some(f) = weak.upgrade() {
                     modal_dialog_close(&ctx2);
                     let _ = f.hide();
@@ -3657,9 +3730,12 @@ fn open_hotkey_bind_dialog(ctx: &ShellCtx) {
         // Native caption close bypasses the drawn-X `closed` callback —
         // same close semantics (C# AcceptButton=Close just dismisses).
         let ctx3 = ctx.clone();
+        let claimed = close_claimed.clone();
         form.window().on_close_requested(move || {
             crate::dialog_shell::guard_dialog_action_close(|| {
-                modal_dialog_close(&ctx3);
+                if claim_once(&claimed) {
+                    modal_dialog_close(&ctx3);
+                }
                 slint::CloseRequestResponse::HideWindow
             })
         });
@@ -3758,11 +3834,16 @@ fn open_about_dialog(ctx: &ShellCtx) {
     crate::bind_chrome_dark!(form);
     let license = crate::licensing::LicenseState::load();
     dialogs_misc::load_about_form(&form, license.registered_user());
+    let close_claimed = Rc::new(Cell::new(false));
     {
         let weak = form.as_weak();
         let ctx2 = ctx.clone();
+        let claimed = close_claimed.clone();
         form.on_ok(move || {
             crate::dialog_shell::guard_dialog_action(|| {
+                if !claim_once(&claimed) {
+                    return;
+                }
                 if let Some(f) = weak.upgrade() {
                     modal_dialog_close(&ctx2);
                     let _ = f.hide();
@@ -3773,9 +3854,12 @@ fn open_about_dialog(ctx: &ShellCtx) {
     {
         // Native caption close bypasses the drawn-X `ok` callback.
         let ctx3 = ctx.clone();
+        let claimed = close_claimed.clone();
         form.window().on_close_requested(move || {
             crate::dialog_shell::guard_dialog_action_close(|| {
-                modal_dialog_close(&ctx3);
+                if claim_once(&claimed) {
+                    modal_dialog_close(&ctx3);
+                }
                 slint::CloseRequestResponse::HideWindow
             })
         });
@@ -3802,6 +3886,12 @@ fn open_register_dialog(ctx: &ShellCtx) {
     crate::bind_chrome_dark!(form);
     let view = crate::licensing::LicenseState::load().register_view();
     dialogs_misc::load_trial_form(&form, &view);
+    // Once-guard for the closing paths (Evaluate/X/native): a
+    // queued second close must not double-decrement the modal
+    // count, and a queued Register after a close must not run.
+    // Register itself does not claim — Invalid/Expired and a
+    // refused exit keep the form live for a retry.
+    let close_claimed = Rc::new(Cell::new(false));
 
     {
         let weak = form.as_weak();
@@ -3818,8 +3908,12 @@ fn open_register_dialog(ctx: &ShellCtx) {
     {
         let weak = form.as_weak();
         let ctx2 = ctx.clone();
+        let claimed_register = close_claimed.clone();
         form.on_register(move || {
             crate::dialog_shell::guard_dialog_action(|| {
+                if claimed_register.get() {
+                    return;
+                }
                 let Some(f) = weak.upgrade() else {
                     return;
                 };
@@ -3871,6 +3965,7 @@ fn open_register_dialog(ctx: &ShellCtx) {
     {
         let weak = form.as_weak();
         let ctx3 = ctx.clone();
+        let claimed = close_claimed.clone();
         form.on_evaluate(move || {
             crate::dialog_shell::guard_dialog_action(|| {
                 // `btnEvaluate.DialogResult = OK` closes the form.
@@ -3878,6 +3973,9 @@ fn open_register_dialog(ctx: &ShellCtx) {
                 // force-disables it, `DisableEvaluateBtn()`); the
                 // startup gate uses the live view, where Evaluate is
                 // enabled while trial days remain.
+                if !claim_once(&claimed) {
+                    return;
+                }
                 if let Some(f) = weak.upgrade() {
                     modal_dialog_close(&ctx3);
                     let _ = f.hide();
@@ -3890,8 +3988,12 @@ fn open_register_dialog(ctx: &ShellCtx) {
         // the form (DialogResult.Cancel); no state is applied.
         let weak = form.as_weak();
         let ctx4 = ctx.clone();
+        let claimed = close_claimed.clone();
         form.on_closed(move || {
             crate::dialog_shell::guard_dialog_action(|| {
+                if !claim_once(&claimed) {
+                    return;
+                }
                 if let Some(f) = weak.upgrade() {
                     modal_dialog_close(&ctx4);
                     let _ = f.hide();
@@ -3899,9 +4001,12 @@ fn open_register_dialog(ctx: &ShellCtx) {
             })
         });
         let ctx5 = ctx.clone();
+        let claimed = close_claimed.clone();
         form.window().on_close_requested(move || {
             crate::dialog_shell::guard_dialog_action_close(|| {
-                modal_dialog_close(&ctx5);
+                if claim_once(&claimed) {
+                    modal_dialog_close(&ctx5);
+                }
                 slint::CloseRequestResponse::HideWindow
             })
         });
@@ -3937,6 +4042,12 @@ fn open_startup_trial_gate(ctx: &ShellCtx) {
     crate::bind_chrome_dark!(form);
     let view = crate::licensing::LicenseState::load().trial_view();
     dialogs_misc::load_trial_form(&form, &view);
+    // Once-guard for the closing paths (Evaluate/X/native): a
+    // queued second close must not double-decrement the modal
+    // count, and a queued Register after a close must not run.
+    // Register itself does not claim — Invalid/Expired and a
+    // refused exit keep the form live for a retry.
+    let close_claimed = Rc::new(Cell::new(false));
 
     {
         let weak = form.as_weak();
@@ -3953,8 +4064,12 @@ fn open_startup_trial_gate(ctx: &ShellCtx) {
     {
         let weak = form.as_weak();
         let ctx2 = ctx.clone();
+        let claimed_register = close_claimed.clone();
         form.on_register(move || {
             crate::dialog_shell::guard_dialog_action(|| {
+                if claimed_register.get() {
+                    return;
+                }
                 let Some(f) = weak.upgrade() else {
                     return;
                 };
@@ -4006,12 +4121,18 @@ fn open_startup_trial_gate(ctx: &ShellCtx) {
     {
         let weak = form.as_weak();
         let ctx3 = ctx.clone();
+        let claimed = close_claimed.clone();
         form.on_evaluate(move || {
             crate::dialog_shell::guard_dialog_action(|| {
                 // `btnEvaluate.DialogResult = OK` closes the form and
                 // `Program.Main` proceeds to `MainForm` — the gate
                 // resolves. Evaluate is only enabled while trial days
-                // remain (`trial_view`).
+                // remain (`trial_view`). Claimed once: a queued
+                // second Evaluate must not resolve the gate (show
+                // main + autoplay + Welcome) twice.
+                if !claim_once(&claimed) {
+                    return;
+                }
                 if let Some(f) = weak.upgrade() {
                     modal_dialog_close(&ctx3);
                     let _ = f.hide();
@@ -4029,8 +4150,12 @@ fn open_startup_trial_gate(ctx: &ShellCtx) {
         // so no dirty prompt appears.
         let weak = form.as_weak();
         let ctx4 = ctx.clone();
+        let claimed = close_claimed.clone();
         form.on_closed(move || {
             crate::dialog_shell::guard_dialog_action(|| {
+                if !claim_once(&claimed) {
+                    return;
+                }
                 if let Some(f) = weak.upgrade() {
                     modal_dialog_close(&ctx4);
                     let _ = f.hide();
@@ -4039,10 +4164,13 @@ fn open_startup_trial_gate(ctx: &ShellCtx) {
             })
         });
         let ctx5 = ctx.clone();
+        let claimed = close_claimed.clone();
         form.window().on_close_requested(move || {
             crate::dialog_shell::guard_dialog_action_close(|| {
-                modal_dialog_close(&ctx5);
-                exit_from_startup_gate(&ctx5);
+                if claim_once(&claimed) {
+                    modal_dialog_close(&ctx5);
+                    exit_from_startup_gate(&ctx5);
+                }
                 slint::CloseRequestResponse::HideWindow
             })
         });
@@ -4161,10 +4289,14 @@ fn open_check_updates_dialog(ctx: &ShellCtx) {
 /// opens the purchase URL (dialog stays up 4s like the specified
 /// `Thread.Sleep(4000)`), EnterSerial calls `license_register` inline
 /// and discards the result.
-/// U8 once-gate: returns `true` only for the first claim. The
-/// UpdateFail CheckPricing arm keeps the dialog up for 4s (the
-/// original froze the UI with `Thread.Sleep(4000)`); without a gate
-/// a second OK click re-opened the purchase URL.
+/// Once-gate for dialog close paths: returns `true` only for the
+/// first claim. Slint dialogs here are modeless, so a queued second
+/// OK/Cancel/X event can fire after the first close hid the form —
+/// without a gate it would re-run the close action (re-apply a
+/// bulk shift, re-create a scheduled task, start recording twice)
+/// and double-decrement the modal count into a concurrently-open
+/// dialog's slot. Dialogs that stay open on a validation error
+/// claim only at the actual close, never on the rejected attempt.
 fn claim_once(flag: &Cell<bool>) -> bool {
     !flag.replace(true)
 }
@@ -4192,8 +4324,12 @@ fn open_update_fail_dialog(ctx: &ShellCtx) {
         let weak = form.as_weak();
         let ctx2 = ctx.clone();
         let modal_closed = modal_closed.clone();
+        let ok_claimed_dismiss = ok_claimed.clone();
         form.on_dismissed(move || {
             crate::dialog_shell::guard_dialog_action(|| {
+                // Dismissing also claims OK: a queued OK after the
+                // X must not apply the choice / open the URL.
+                let _ = claim_once(&ok_claimed_dismiss);
                 if !modal_closed.replace(true) {
                     modal_dialog_close(&ctx2);
                 }
@@ -4311,8 +4447,10 @@ fn open_update_fail_dialog(ctx: &ShellCtx) {
         // Native caption close bypasses the drawn-X `dismissed` callback.
         let ctx5 = ctx.clone();
         let modal_closed = modal_closed.clone();
+        let ok_claimed_x = ok_claimed.clone();
         form.window().on_close_requested(move || {
             crate::dialog_shell::guard_dialog_action_close(|| {
+                let _ = claim_once(&ok_claimed_x);
                 if !modal_closed.replace(true) {
                     modal_dialog_close(&ctx5);
                 }
@@ -4436,6 +4574,10 @@ pub fn maybe_show_welcome(ctx: &ShellCtx) {
     let draft = dialogs_misc::WelcomeDraft::from_recent_files(&recent);
     dialogs_misc::apply_welcome_draft_to_form(&draft, &form);
 
+    // Once-guard across record/recent/Close/native-X: a queued
+    // second event must not start a second recording, reopen the
+    // file, or re-run the close tail.
+    let close_claimed = Rc::new(Cell::new(false));
     // `WelcomeForm_FormClosed` writes `DisableStartupScreen` on EVERY
     // close path — record, recent-pick and Close alike.
     let commit_disable = |ctx: &ShellCtx, form: &WelcomeForm| {
@@ -4449,8 +4591,12 @@ pub fn maybe_show_welcome(ctx: &ShellCtx) {
     {
         let weak = form.as_weak();
         let ctx2 = ctx.clone();
+        let claimed = close_claimed.clone();
         form.on_record(move || {
             crate::dialog_shell::guard_dialog_action(|| {
+                if !claim_once(&claimed) {
+                    return;
+                }
                 if let Some(f) = weak.upgrade() {
                     commit_disable(&ctx2, &f);
                     set_welcome_open(false);
@@ -4468,8 +4614,12 @@ pub fn maybe_show_welcome(ctx: &ShellCtx) {
     {
         let weak = form.as_weak();
         let ctx2 = ctx.clone();
+        let claimed = close_claimed.clone();
         form.on_recent_picked(move |path| {
             crate::dialog_shell::guard_dialog_action(|| {
+                if !claim_once(&claimed) {
+                    return;
+                }
                 if let Some(f) = weak.upgrade() {
                     commit_disable(&ctx2, &f);
                     set_welcome_open(false);
@@ -4514,8 +4664,12 @@ pub fn maybe_show_welcome(ctx: &ShellCtx) {
     {
         let weak = form.as_weak();
         let ctx2 = ctx.clone();
+        let claimed = close_claimed.clone();
         form.on_closed(move || {
             crate::dialog_shell::guard_dialog_action(|| {
+                if !claim_once(&claimed) {
+                    return;
+                }
                 let Some(f) = weak.upgrade() else {
                     return;
                 };
@@ -4527,10 +4681,13 @@ pub fn maybe_show_welcome(ctx: &ShellCtx) {
         // Window chrome close (X) — `FormClosed` fires identically.
         let weak = form.as_weak();
         let ctx2 = ctx.clone();
+        let claimed = close_claimed.clone();
         form.window().on_close_requested(move || {
             crate::dialog_shell::guard_dialog_action_close(|| {
-                if let Some(f) = weak.upgrade() {
-                    finish_welcome(&ctx2, &f);
+                if claim_once(&claimed) {
+                    if let Some(f) = weak.upgrade() {
+                        finish_welcome(&ctx2, &f);
+                    }
                 }
                 slint::CloseRequestResponse::HideWindow
             })
@@ -4599,6 +4756,12 @@ fn release_welcome_modality(ctx: &ShellCtx, form: &WelcomeForm) {
 fn schedule_welcome_modality(ctx: ShellCtx, weak: slint::Weak<WelcomeForm>, attempt: u8) {
     const MAX_ATTEMPTS: u8 = 60;
     const RETRY: std::time::Duration = std::time::Duration::from_millis(50);
+    // Closed before the native handles realised: applying modality
+    // now would disable/sheet the owner with no dialog up to
+    // release it.
+    if !welcome_dialog_open() {
+        return;
+    }
     let Some(form) = weak.upgrade() else {
         return;
     };
@@ -4761,8 +4924,12 @@ fn show_prompt_form(
     dialogs_misc::apply_prompt_spec_to_form(spec, &form);
     let on_result = std::sync::Arc::new(on_result);
     // Once-guard: the three close paths (native X / drawn X / OK) all
-    // hide the window — a queued second event must not double-decrement
-    // the modal count into a concurrently-open dialog's slot.
+    // hide the window — a queued second event must not
+    // double-decrement the modal count into a concurrently-open
+    // dialog's slot, nor fire `on_result` twice (bulk X/Y would
+    // shift coordinates by twice the delta, Play-X-times would
+    // start twice). Claimed only at the actual close, so the
+    // invalid-integer OK retry stays live.
     let modal_once = Rc::new(Cell::new(false));
     {
         // Caption X — C# PromptForm has AcceptButton=btnOK and NO
@@ -4774,7 +4941,10 @@ fn show_prompt_form(
         let modal_once = modal_once.clone();
         form.window().on_close_requested(move || {
             crate::dialog_shell::guard_dialog_action_close(|| {
-                if let (Some(mc), false) = (&modal_ctx, modal_once.replace(true)) {
+                if modal_once.replace(true) {
+                    return slint::CloseRequestResponse::HideWindow;
+                }
+                if let Some(mc) = &modal_ctx {
                     modal_dialog_close(mc);
                 }
                 let Some(f) = weak.upgrade() else {
@@ -4796,6 +4966,9 @@ fn show_prompt_form(
         let modal_once = modal_once.clone();
         form.on_ok(move || {
             crate::dialog_shell::guard_dialog_action(|| {
+                if modal_once.get() {
+                    return;
+                }
                 let Some(f) = weak.upgrade() else {
                     return;
                 };
@@ -4809,7 +4982,10 @@ fn show_prompt_form(
                     notify_user_titled("Invalid number.", "Error");
                     return;
                 }
-                if let (Some(mc), false) = (&modal_ctx, modal_once.replace(true)) {
+                if modal_once.replace(true) {
+                    return;
+                }
+                if let Some(mc) = &modal_ctx {
                     modal_dialog_close(mc);
                 }
                 let _ = f.hide();
@@ -4827,7 +5003,10 @@ fn show_prompt_form(
         let modal_once = modal_once.clone();
         form.on_dismissed(move || {
             crate::dialog_shell::guard_dialog_action(|| {
-                if let (Some(mc), false) = (&modal_ctx, modal_once.replace(true)) {
+                if modal_once.replace(true) {
+                    return;
+                }
+                if let Some(mc) = &modal_ctx {
                     modal_dialog_close(mc);
                 }
                 let Some(f) = weak.upgrade() else {
@@ -4846,6 +5025,8 @@ fn show_prompt_form(
     // C# PromptForm defaults to CenterScreen + TopMost + taskbar entry;
     // only `MainForm.Find` overrides StartPosition to CenterParent.
     if let Err(e) = show_placed(&form, center_screen, DialogChromePick::Taskbar) {
+        // Claim before replying so no queued event can answer twice.
+        modal_once.set(true);
         report_dialog_failure("show prompt dialog", &e);
         // Same hang guard as the `PromptForm::new` failure above: no
         // window means no OK/close event will ever fire `on_result`.
@@ -4897,6 +5078,9 @@ fn open_bulk_timeouts_dialog(ctx: &ShellCtx) {
         }
     };
     crate::bind_chrome_dark!(form);
+    // Once-guard (see Settings): claimed only on close, so the
+    // invalid-number OK retry stays live.
+    let close_claimed = Rc::new(Cell::new(false));
     dialogs_misc::apply_bulk_draft_to_form(
         &dialogs_misc::BulkTimeoutsDraft {
             mode: 0,
@@ -4908,8 +5092,12 @@ fn open_bulk_timeouts_dialog(ctx: &ShellCtx) {
     {
         let weak = form.as_weak();
         let ctx2 = ctx.clone();
+        let claimed_ok = close_claimed.clone();
         form.on_ok(move || {
             crate::dialog_shell::guard_dialog_action(|| {
+                if claimed_ok.get() {
+                    return;
+                }
                 let Some(f) = weak.upgrade() else {
                     return;
                 };
@@ -4930,11 +5118,13 @@ fn open_bulk_timeouts_dialog(ctx: &ShellCtx) {
                         return;
                     }
                     Err(payload) => {
+                        claimed_ok.set(true);
                         modal_dialog_close(&ctx2);
                         let _ = f.hide();
                         std::panic::resume_unwind(payload);
                     }
                 };
+                claimed_ok.set(true);
                 modal_dialog_close(&ctx2);
                 let _ = f.hide();
                 ctx2.state.borrow_mut().bulk_set_delays(mode, value);
@@ -4945,8 +5135,12 @@ fn open_bulk_timeouts_dialog(ctx: &ShellCtx) {
     {
         let weak = form.as_weak();
         let ctx3 = ctx.clone();
+        let claimed_cancel = close_claimed.clone();
         form.on_cancel(move || {
             crate::dialog_shell::guard_dialog_action(|| {
+                if !claim_once(&claimed_cancel) {
+                    return;
+                }
                 if let Some(f) = weak.upgrade() {
                     modal_dialog_close(&ctx3);
                     let _ = f.hide();
@@ -4957,9 +5151,12 @@ fn open_bulk_timeouts_dialog(ctx: &ShellCtx) {
     {
         // Native caption close bypasses the drawn-X `cancel` callback.
         let ctx4 = ctx.clone();
+        let claimed_x = close_claimed.clone();
         form.window().on_close_requested(move || {
             crate::dialog_shell::guard_dialog_action_close(|| {
-                modal_dialog_close(&ctx4);
+                if claim_once(&claimed_x) {
+                    modal_dialog_close(&ctx4);
+                }
                 slint::CloseRequestResponse::HideWindow
             })
         });
@@ -7034,6 +7231,40 @@ mod tests {
         assert!(!claim_once(&flag));
     }
 
+    /// Every modeless dialog opener in this file single-shots its
+    /// close paths: a queued second OK/Cancel/X after the first
+    /// close must not re-run the action or double-decrement the
+    /// modal count. Source pin (the callbacks need a live window):
+    /// each opener declares the shared `close_claimed` cell, the
+    /// prompt guards `on_result` itself (not just the modal
+    /// count), and the modality/centering retries stop once the
+    /// dialog is hidden/closed.
+    #[test]
+    fn dialog_close_paths_are_single_shot() {
+        let shell = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/dialog_shell.rs"),
+        )
+        .unwrap();
+        // Settings, Schedule, HotkeyBind, About, Register, Trial
+        // gate, Welcome, BulkTimeouts, batch-2 edit chrome.
+        assert!(
+            shell.matches("let close_claimed = Rc::new(Cell::new(false));").count() >= 9,
+            "every misc/edit dialog opener must declare a close once-guard"
+        );
+        assert!(
+            shell.matches("if modal_once.replace(true)").count() >= 3,
+            "prompt OK/X/dismiss must all claim before on_result"
+        );
+        assert!(
+            shell.contains("if !welcome_dialog_open() {"),
+            "welcome modality retry must stop after the dialog closes"
+        );
+        assert!(
+            shell.matches("if !child.is_visible()").count() >= 2,
+            "centering retries must stop once the dialog is hidden"
+        );
+    }
+
     /// Handoff audit: Tools > Restart as administrator and Tools >
     /// Bind macros to hotkeys used to exit this instance as soon as
     /// the helper SPAWNED — cancelling the UAC/pkexec/osascript auth
@@ -7846,6 +8077,7 @@ mod tests {
         assert_eq!(owner_disable_release_depth(2), (1, false));
         assert_eq!(owner_disable_release_depth(1), (0, true));
         assert_eq!(owner_disable_release_depth(0), (0, false));
+        assert_eq!(owner_disable_acquire_depth(u32::MAX), (u32::MAX, false));
     }
 
     /// UI-10: the Win32 style bits must stay the exact `MB_*` values
