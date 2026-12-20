@@ -9519,6 +9519,34 @@ mod tests {
         );
 
         let launcher = read("launcher_window.slint");
+        // Right-click select-under-cursor, same contract as the
+        // recorder list: an unselected row goes through
+        // `selection-changed` (plain selects only, Ctrl toggles in,
+        // Shift ranges from the anchor), an already-selected row
+        // keeps the multi-selection and only moves the focused item
+        // via `focus-changed` so a following Shift+click/Shift+arrow
+        // ranges from the right-clicked row. Both hit areas (row
+        // body and the state-image checkbox zone) must wire it, and
+        // the launcher has no row context menu for the click to open
+        // — Delete/Play act on the kept selection.
+        assert!(launcher.contains("callback focus-changed(int);"));
+        assert_eq!(
+            launcher.matches("root.focus-changed(i);").count(),
+            2,
+            "launcher row + checkbox right-clicks must move the anchor \
+             on an already-selected row"
+        );
+        assert_eq!(
+            launcher.matches("if (!row.selected)").count(),
+            2,
+            "launcher right-click must branch on the row's selected state \
+             in both hit areas"
+        );
+        assert!(
+            !launcher.contains("context-menu-request"),
+            "launcher rows have no context menu; right-click only \
+             selects/focuses"
+        );
         // Double-click edit (row + empty space) already wired.
         assert!(launcher.contains("root.edit-requested(i);"));
         assert!(launcher.contains("root.edit-requested(-1);"));

@@ -4253,6 +4253,99 @@ mod tests {
         assert_eq!(focus_changed_anchor(&view_order, anchor, 99), Some(1));
     }
 
+    /// Right-click on an UNSELECTED row selects under the cursor
+    /// exactly like a left click (the Slint side routes it through
+    /// `selection-changed` with the live modifiers, pinned in
+    /// `dialog_shell`'s right-click parity test): plain collapses
+    /// the multi-selection onto that row and anchors there, Ctrl
+    /// toggles it into the selection and re-anchors, Shift ranges
+    /// from the existing anchor without moving it. A Ctrl/Shift
+    /// right-click on an already-selected row never reaches this
+    /// path — the Slint branch sends `focus-changed` instead, so it
+    /// cannot toggle the row off or re-range. Sorted view rows show
+    /// entries [2, 0, 1, 3].
+    #[test]
+    fn right_click_on_unselected_row_selects_under_cursor() {
+        let view_order = vec![2, 0, 1, 3];
+        // Plain right-click row 1 (entry 0) with rows 0+2 selected:
+        // selection collapses to entry 0, anchor follows — Delete
+        // then removes only that row, Play replays only it.
+        let (sel, anchor) = click_selection(
+            &view_order,
+            &BTreeSet::from([2, 1]),
+            Some(2),
+            1,
+            false,
+            false,
+        );
+        assert_eq!(sel, BTreeSet::from([0]));
+        assert_eq!(anchor, Some(0));
+        // Ctrl+right-click the unselected last row (entry 3): it
+        // joins the selection and becomes the anchor, so a following
+        // Shift+click ranges from there.
+        let (sel, anchor) = click_selection(&view_order, &sel, anchor, 3, true, false);
+        assert_eq!(sel, BTreeSet::from([0, 3]));
+        assert_eq!(anchor, Some(3));
+        // Shift+right-click the unselected first row (entry 2):
+        // range from the anchor row to it, anchor unmoved.
+        let (sel, anchor) = click_selection(&view_order, &sel, anchor, 0, false, true);
+        assert_eq!(sel, BTreeSet::from([0, 1, 2, 3]));
+        assert_eq!(anchor, Some(3));
+    }
+
+    /// Shift+arrow after a right-click on a selected row ranges
+    /// from the right-clicked row: the focus move makes it both the
+    /// keyboard position (`key_navigate` derives the focus row from
+    /// the anchor, pinned below) and the range anchor, so
+    /// Shift+Down extends one row past it instead of re-ranging from
+    /// the stale plain-click anchor (which would reselect rows the
+    /// user had already ranged over, and Delete would take them
+    /// too). The arrow step itself is `key_navigate` computing
+    /// anchor_pos +/- 1 and handing it to the same shift transition
+    /// exercised here; a live-window version needs the X11 xkb
+    /// library this VM lacks, like the other harness tests.
+    #[test]
+    fn shift_arrow_after_right_click_ranges_from_clicked_row() {
+        let view_order = vec![0, 1, 2, 3, 4];
+        // Plain click row 0, Shift+click row 2: rows 0..=2 selected,
+        // anchor still row 0.
+        let (sel, anchor) = click_selection(&view_order, &BTreeSet::new(), None, 0, false, false);
+        let (sel, anchor) = click_selection(&view_order, &sel, anchor, 2, false, true);
+        assert_eq!(sel, BTreeSet::from([0, 1, 2]));
+        assert_eq!(anchor, Some(0));
+        // Right-click the selected row 2: selection (the Delete/Play
+        // target set) untouched, anchor moves to row 2.
+        let anchor = focus_changed_anchor(&view_order, anchor, 2);
+        assert_eq!(sel, BTreeSet::from([0, 1, 2]));
+        assert_eq!(anchor, Some(2));
+        // Shift+Down: target row is anchor_pos + 1 = 3, range 2..=3.
+        let (sel, anchor) = click_selection(&view_order, &sel, anchor, 3, false, true);
+        assert_eq!(sel, BTreeSet::from([2, 3]));
+        assert_eq!(anchor, Some(2));
+        // Shift+Up: target row is anchor_pos - 1 = 1, range 1..=2.
+        let (sel, anchor) = click_selection(&view_order, &sel, anchor, 1, false, true);
+        assert_eq!(sel, BTreeSet::from([1, 2]));
+        assert_eq!(anchor, Some(2));
+        // Source pin: `key_navigate` really does take its keyboard
+        // position from the anchor (falling back to the selection
+        // only when there is no anchor), which is what makes the
+        // right-click focus move steer the next arrow press.
+        let src = include_str!("openrecorder-launcher.rs");
+        let nav = src
+            .split(concat!("fn key", "_navigate("))
+            .nth(1)
+            .and_then(|rest| rest.split(concat!("fn type", "_ahead_active(")).next())
+            .expect("key_navigate fn body");
+        let anchor_pos = nav.find(".anchor").expect("key_navigate reads the anchor");
+        let selection_pos = nav
+            .find(".selection")
+            .expect("key_navigate falls back to the selection");
+        assert!(
+            anchor_pos < selection_pos,
+            "key_navigate must prefer the anchor over the selection              for its focus position"
+        );
+    }
+
     /// Marquee (selection rectangle) drag from the empty client area —
     /// comctl32 ListView default, same as the recorder's command list.
     /// The rectangle reports VIEW rows; the selection stores entry ids,
