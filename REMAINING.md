@@ -6,6 +6,50 @@ verified on the target platform.
 
 ## Snapshot (2026-12-17)
 
+- Five more audit slices merged 2026-12-20 (targeted tests green
+  on the merged head 1195960: engine recent/lossy/preserve/
+  single_instance 82/0, app scheduler 128/0, ui file_watch 35/0
+  under Xvfb, `-j1`): a save now aborts when the file changes
+  while the replacement is staged — the pre-rename recheck
+  compares bytes plus mode/owner/link shape (fingerprint for
+  unreadable or over-cap files, missing-file and symlink-target
+  identity), removes the tmp and keeps the document dirty so the
+  end-of-write recheck queues the reload prompt instead of the
+  external write being renamed over unseen; delegated in-place
+  saves (hard-linked, other-owned, read-only-directory shapes)
+  now write in verified chunks — each chunk re-verifies the
+  before-bytes and expected intermediate length, growth-tail
+  first, rollback on write error but not on an external change —
+  so an external write landing mid-save aborts with the document
+  dirty and the external bytes intact, while snapshot-less
+  delegated saves gained a post-check that catches a replaced
+  file; single-instance connection handlers are capped at 16
+  concurrent slots claimed before spawn, so a local connection
+  flood can no longer force unbounded thread growth while
+  legitimate forwards below the cap are unchanged; scheduler OS
+  registrations no longer outlive their entries — a slot
+  duplicate is pruned only once the winner is settled, register
+  and remove respect a slot held by a kept entry and remove
+  also clears same-file aliases, a proven-missing replacement
+  clears the stale slot registration on Windows/Linux, and a
+  launchd label change unloads the old plist before replacing
+  it; and the Recent alias-duplicate preserve check now probes
+  same-file-name alias candidates before unique names within
+  the same shared budget and keys unresolved spellings by
+  normalised form (`..` collapse, case-fold only where the
+  platform folds), so an alias pair behind a dead spelling is
+  reached instead of missing the preserve. Residuals: the
+  recheck-to-rename gap and an external change confined to the
+  chunk being written remain unclosable without cooperative
+  locking, a snapshot-less file's same-inode external in-place
+  write can still be overwritten undetected, an OS schedule
+  orphan with no store entry is deliberately not enumerated
+  (a user-deleted task stays deleted), macOS proven-missing
+  same-slot replacement and case-sensitive-volume label
+  orphans remain, a renamed-file Recent alias pair behind a
+  dead spelling still misses the preserve (only the redundant
+  spelling's `.bak` trace is lost), and real
+  Windows/macOS/desktop behaviour remains DOC-20.
 - Three more audit slices merged 2026-12-20 (targeted tests green
   on the merged head 6e4b851: engine recording/single_instance
   87/0, ui file_watch 30/0, `-j1`; slice cross-checks for
