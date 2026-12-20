@@ -2508,6 +2508,33 @@ evidence from the named platform before it is marked done.
   Exec arguments still expand; real Windows/macOS/desktop behaviour
   remains DOC-20.
 
+- Three more audit slices merged 2026-12-20 (targeted tests green on
+  the merged head 295175d: engine linux_desktop 4/0, ui lib autostart
+  8/0 Xvfb, ui bin type_ahead 5/0 Xvfb, `-j1`): the launcher
+  autostart `.desktop` writer now escapes Exec backslashes to spec
+  (four in file; `a\\b` no longer collapses and `a\"b` no longer
+  produces an invalid keyfile escape the desktop rejects), its
+  reader is a strict two-layer first-token tokenizer (invalid
+  escapes decline to no target instead of guessing, quoted+unquoted
+  concatenation reads whole), and a non-UTF8 exe path is refused
+  before anything is written instead of a lossy entry that launches
+  nothing (non-UTF8 icon omitted, edge spaces via `\s`); quoted
+  Exec field codes stay literal (`"%f"`/`"%i"`/`"%c"`/deprecated no
+  longer expand or place the document, a quoted program path
+  containing `%f` is no longer declined, codes split across a quote
+  boundary stay literal, `%%` still collapses everywhere); and
+  main-menu type-ahead accepts printable Unicode (Vietnamese/IME
+  commits included), cycles on same-letter different-case, resets
+  synchronously on any nav key and on menu/submenu identity change,
+  and caps the buffer at 256 chars. Residuals: context-menu and
+  popup type-ahead buffers in main.rs are still ASCII-only without
+  nav-key reset (next slice, can share the new helper); decomposed
+  or dead-key sequences do not match precomposed labels (needs
+  Unicode normalization); embedded unquoted `%F`/`%U`/`%i` still
+  expand; an autostart entry with missing/invalid Exec still counts
+  as registered (heal leaves it); real Windows/macOS/desktop
+  behaviour remains DOC-20.
+
 ## Hard platform limits (documented, not bugs)
 
 - Wayland: window operations, `block_input`, any-input and
