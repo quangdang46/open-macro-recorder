@@ -391,7 +391,10 @@ pub fn nav_key(st: &ContextNavState, key: NavKey, ctx: &ContextNavCtx) -> Contex
 /// (already lowercase), searching AFTER `from` and wrapping (an extended
 /// multi-char needle stays on `from` while it still matches) —
 /// the desktop UI menu/dropdown incremental search cycles. -1 when none.
-fn type_match(rows: &[NavRow], needle: &str, from: i32) -> i32 {
+/// `extend` is whether the needle as typed had more than one char —
+/// judged before lowercasing, since lowering can expand a single char
+/// (İ -> i + combining dot) without making it an extended prefix.
+fn type_match(rows: &[NavRow], needle: &str, from: i32, extend: bool) -> i32 {
     let n = rows.len() as i32;
     if n == 0 {
         return -1;
@@ -406,7 +409,7 @@ fn type_match(rows: &[NavRow], needle: &str, from: i32) -> i32 {
     // same-prefix rows (Save / Save as...) and never settles. A
     // fresh or same-char-restarted buffer (one char) still cycles
     // to the next match. Same rule as the command list type-ahead.
-    if needle.chars().count() > 1 && from >= 0 {
+    if extend && from >= 0 {
         let r = &rows[from as usize];
         if r.selectable && r.text.to_lowercase().starts_with(needle) {
             return from;
@@ -423,7 +426,9 @@ fn type_match(rows: &[NavRow], needle: &str, from: i32) -> i32 {
 }
 
 /// Context-menu incremental search (the desktop UI `ToolStripMenuItem`
-/// type-ahead). `needle` is the caller's accumulated lowercase buffer.
+/// type-ahead). `needle` is the caller's accumulated buffer; matching
+/// is case-insensitive (lowered here, so callers need not pre-lower —
+/// the shared buffer keeps the typed case).
 /// Only moves the highlight — a matched row with a popup does NOT
 /// auto-open its submenu (same as arrow-key navigation, which requires
 /// Right/Enter to descend).
@@ -432,9 +437,11 @@ pub fn type_ahead(st: &ContextNavState, needle: &str, ctx: &ContextNavCtx) -> Co
     if needle.is_empty() {
         return s;
     }
+    let extend = needle.chars().count() > 1;
+    let needle = &needle.to_lowercase();
     match level(st) {
         Level::Top => {
-            let hit = type_match(ctx.top, needle, s.sel_top);
+            let hit = type_match(ctx.top, needle, s.sel_top, extend);
             if hit >= 0 {
                 s.sel_top = hit;
                 s.sel_sub = -1;
@@ -444,7 +451,7 @@ pub fn type_ahead(st: &ContextNavState, needle: &str, ctx: &ContextNavCtx) -> Co
             }
         }
         Level::Sub => {
-            let hit = type_match(ctx.sub, needle, s.sel_sub);
+            let hit = type_match(ctx.sub, needle, s.sel_sub, extend);
             if hit >= 0 {
                 s.sel_sub = hit;
                 s.sel_leaf = -1;
@@ -452,7 +459,7 @@ pub fn type_ahead(st: &ContextNavState, needle: &str, ctx: &ContextNavCtx) -> Co
             }
         }
         Level::Leaf => {
-            let hit = type_match(ctx.leaf, needle, s.sel_leaf);
+            let hit = type_match(ctx.leaf, needle, s.sel_leaf, extend);
             if hit >= 0 {
                 s.sel_leaf = hit;
             }
@@ -805,6 +812,44 @@ mod tests {
         assert_eq!(ns.sel_top, 0);
         let ns = type_ahead(&ns, "s", &c);
         assert_eq!(ns.sel_top, 1);
+    }
+
+    #[test]
+    fn type_ahead_unicode_uppercase_needle_matches_and_cycles() {
+        // The shared buffer keeps the typed case (Shift+letter,
+        // IME-committed syllables), so matching must fold case here
+        // like `menu_nav` — an uppercase/accented needle is not a
+        // dead search.
+        let mut t = top();
+        for (i, r) in t.iter_mut().enumerate() {
+            r.text = ["Đóng", "Đổi tên", "İstanbul", "İzmir", "Istanbul"][i].to_string();
+            r.selectable = true;
+        }
+        let st = ContextNavState::default();
+        let s = vec![];
+        let l = vec![];
+        let c = ctx(&t, &s, &l);
+        let ns = type_ahead(&st, "Đ", &c);
+        assert_eq!(ns.sel_top, 0);
+        // Extended prefix stays on the match.
+        let ns = type_ahead(&ns, "ĐỔ", &c);
+        assert_eq!(ns.sel_top, 1);
+        // A single char whose lowercase expands (İ -> i + combining
+        // dot) still counts as a fresh search, so repeating it
+        // cycles instead of sticking on the first match.
+        let ns = type_ahead(&st, "İ", &c);
+        assert_eq!(ns.sel_top, 2);
+        let ns = type_ahead(&ns, "İ", &c);
+        assert_eq!(ns.sel_top, 3);
+        // Plain "I" folds to "i", which also prefixes the lowered
+        // İ rows (i + combining dot) — same as `menu_nav` — so it
+        // lands on the first of them and cycles through to Istanbul.
+        let ns = type_ahead(&st, "I", &c);
+        assert_eq!(ns.sel_top, 2);
+        let ns = type_ahead(&ns, "I", &c);
+        assert_eq!(ns.sel_top, 3);
+        let ns = type_ahead(&ns, "I", &c);
+        assert_eq!(ns.sel_top, 4);
     }
 
     #[test]
