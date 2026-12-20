@@ -656,6 +656,9 @@ pub fn apply_selection(rows: &mut [CommandRow], indices: &[usize]) {
 /// - plain click: select only `index`, anchor := index
 /// - Ctrl+click: toggle `index`, anchor := index
 /// - Shift+click: select the anchor..=index range (anchor unchanged)
+/// - Ctrl+Shift+click: add the anchor..=index range to the current
+///   selection (anchor unchanged); a stale anchor falls back to the
+///   Ctrl toggle, and rows past `count` never ride along
 ///
 /// Returns `(new_selection_sorted, new_anchor)`. `anchor` is the index the
 /// last plain/Ctrl click landed on (the desktop UI `AnchorIndex`-ish).
@@ -676,10 +679,22 @@ pub fn click_selection(
         } else {
             (index, anchor)
         };
-        return ((lo..=hi).collect(), anchor);
+        let mut selection: Vec<usize> = (lo..=hi).collect();
+        if control {
+            // Ctrl+Shift adds the range to the existing selection
+            // instead of replacing it, so rows picked with earlier
+            // Ctrl+clicks survive. Rows past `count` are stale (the
+            // list shrank under the selection) and must not ride
+            // along as phantom selected indices.
+            selection.extend(current.iter().copied().filter(|&i| i < count));
+            selection.sort_unstable();
+            selection.dedup();
+        }
+        return (selection, anchor);
     }
     let mut selection: Vec<usize> = if control {
-        let mut s = current.to_vec();
+        // Drop stale rows past `count` for the same reason as above.
+        let mut s: Vec<usize> = current.iter().copied().filter(|&i| i < count).collect();
         match s.iter().position(|&i| i == index) {
             Some(pos) => {
                 s.remove(pos);
@@ -1433,6 +1448,35 @@ mod tests {
         let (sel, anchor) = click_selection(&[0], 9, false, false, 0, 3);
         assert_eq!(sel, vec![0]);
         assert_eq!(anchor, 0);
+    }
+
+    #[test]
+    fn click_selection_ctrl_shift_adds_range_and_drops_stale_rows() {
+        // Ctrl+Shift+click adds the anchor..=index range to the
+        // existing selection instead of replacing it: rows picked
+        // with earlier Ctrl+clicks must survive, and the anchor
+        // stays put so the range can be re-extended.
+        let (sel, anchor) = click_selection(&[0, 5], 8, true, true, 5, 10);
+        assert_eq!(sel, vec![0, 5, 6, 7, 8]);
+        assert_eq!(anchor, 5);
+        // Same upwards, overlapping the existing selection.
+        let (sel, anchor) = click_selection(&[0, 5, 9], 3, true, true, 5, 10);
+        assert_eq!(sel, vec![0, 3, 4, 5, 9]);
+        assert_eq!(anchor, 5);
+        // A stale anchor leaves no range origin: Ctrl+Shift falls
+        // back to the Ctrl toggle rather than ranging from a row
+        // that no longer exists.
+        let (sel, anchor) = click_selection(&[0], 2, true, true, 99, 5);
+        assert_eq!(sel, vec![0, 2]);
+        assert_eq!(anchor, 2);
+        // Stale rows past the current count (the list shrank under
+        // the selection) must not ride along on a Ctrl+click: the
+        // phantom index would keep counting as selected while no
+        // row shows it.
+        let (sel, _) = click_selection(&[0, 9], 1, true, false, 0, 5);
+        assert_eq!(sel, vec![0, 1]);
+        let (sel, _) = click_selection(&[0, 9], 3, true, true, 0, 5);
+        assert_eq!(sel, vec![0, 1, 2, 3]);
     }
 
     #[test]
