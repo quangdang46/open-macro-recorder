@@ -2211,6 +2211,33 @@ evidence from the named platform before it is marked done.
   restore saved content still prompt conservatively, and the
   32 MiB undo-cap dirty path is pinned only at engine level.
 
+- Three more audit slices merged 2026-12-20 (targeted tests green on
+  the merged head: engine mapper/mouse/clipboard 76/0+1 ignored, ui
+  lib paste/clipboard/right-click 24/0, launcher bin right-click/
+  shift-arrow 3/0 Xvfb; slice cross-checks for x86_64-pc-windows-gnu
+  and aarch64-apple-darwin pass): Wayland libei recording no longer
+  seeds a synthetic cursor at the zone origin (or (0,0)) when an
+  activation carries no cursor position — mouse events drop with a
+  warn-once until a real position is known, scroll accumulates to
+  the seed point, and a stale anchor is cleared on re-activation
+  (playback relative-move and macOS send_mouse_button anchor
+  residuals were already stale); launcher right-click anchor /
+  select-under-cursor behaviour was already correct and is now
+  pinned end to end (right-click, Ctrl/Shift variants, Shift+click
+  and Shift+arrow ranging, Delete/Play targets); and paste now
+  reads the clipboard through a capped API — Windows refuses an
+  oversize HGLOBAL before allocating the String, the Wayland
+  portal drains only up to the caller's cap and reports TooLarge
+  instead of a silent empty paste, and copy read-back polls are
+  bounded (paste byte/command caps, abort notification and
+  one-entry replace undo were already in place). Residuals: Linux
+  X11 and macOS clipboard reads still materialize once before the
+  cap applies (bounded X11 selection / NSPasteboard length check
+  not done), non-paste clipboard snapshot/restore stays uncapped
+  by design, the Wayland portal relative-move anchor is the last
+  injected position, and real Wayland/Windows/macOS desktop
+  behaviour remains DOC-20.
+
 ## Hard platform limits (documented, not bugs)
 
 - Wayland: window operations, `block_input`, any-input and
