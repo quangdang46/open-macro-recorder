@@ -95,8 +95,11 @@ impl RecordingMouse {
         let mut cmd = MouseCommand::default();
         if settings.record_mouse_offsets && self.last_x.is_some() && self.last_y.is_some() {
             // last_x/last_y are set/cleared together; unwrap is safe.
-            cmd.mouse_x = x - self.last_x.unwrap_or(x);
-            cmd.mouse_y = y - self.last_y.unwrap_or(y);
+            // Saturating: extreme coordinates from a misbehaving
+            // backend must not overflow-panic / wrap to the opposite
+            // screen edge.
+            cmd.mouse_x = x.saturating_sub(self.last_x.unwrap_or(x));
+            cmd.mouse_y = y.saturating_sub(self.last_y.unwrap_or(y));
             cmd.coordinates_mode = CoordinatesMode::RelativeToCurrentMousePosition;
         } else if settings.record_relative_mouse_coords {
             let fg = if host.is_foreground_window_special() {
@@ -106,8 +109,8 @@ impl RecordingMouse {
             };
             match fg {
                 Some(rect) if rect.contains(x, y) => {
-                    cmd.mouse_x = x - rect.left;
-                    cmd.mouse_y = y - rect.top;
+                    cmd.mouse_x = x.saturating_sub(rect.left);
+                    cmd.mouse_y = y.saturating_sub(rect.top);
                     cmd.coordinates_mode = CoordinatesMode::RelativeToForegroundWnd;
                 }
                 _ => {
@@ -153,7 +156,15 @@ fn swap_mouse_buttons(code: MouseEventCodes) -> MouseEventCodes {
 /// same as Rust `/`). `units_per_notch` is platform-specific: 120 on Windows,
 /// a different scale on macOS (see `MacInputRecorder.RecordScroll`).
 pub fn wheel_delta_units(raw_delta: i32, units_per_notch: i32) -> i32 {
-    raw_delta / units_per_notch
+    // A degenerate scale from a platform backend (0, or -1 against
+    // i32::MIN) must not panic the recording thread mid-session.
+    raw_delta.checked_div(units_per_notch).unwrap_or_else(|| {
+        if units_per_notch == 0 {
+            0
+        } else {
+            i32::MAX
+        }
+    })
 }
 
 /// Windows `MSLLHOOKSTRUCT.mouseData` → the value the reference
@@ -933,18 +944,19 @@ impl Recorder {
         // must NOT move to `now` — that would eat the gap to the next
         // event. Inter-event DELAYs recorded pre-ready are real and
         // stay.
-        while self
+        // Count first, then drain once: `remove(0)` in a loop is
+        // O(n^2) when a long pre-ready gap split into many chunks
+        // ahead of a long pre-ready event list.
+        let leading_delays = self
             .commands
-            .first()
-            .map(|c| {
+            .iter()
+            .take_while(|c| {
                 c.lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .is_delay_command()
             })
-            .unwrap_or(false)
-        {
-            self.commands.remove(0);
-        }
+            .count();
+        self.commands.drain(..leading_delays);
     }
 }
 
@@ -1145,11 +1157,13 @@ pub fn merge_recorded(
                     (0, format!("replace with {recorded_len} recorded commands"))
                 }
                 Some(first) => {
-                    // C#: `sel[0] + 1`, clamped into range.
-                    let at = (first + 1).min(commands.len());
-                    for (offset, cmd) in recorded.into_iter().enumerate() {
-                        commands.insert(at + offset, cmd);
-                    }
+                    // `sel[0] + 1`, clamped into range (saturating: a
+                    // stale huge selection must append, not overflow).
+                    let at = first.saturating_add(1).min(commands.len());
+                    // One splice, not per-command inserts: inserting a
+                    // long recording command-by-command is O(n*m)
+                    // memmoves and visibly hangs the UI on stop.
+                    commands.splice(at..at, recorded);
                     (
                         at,
                         format!("insert {recorded_len} recorded commands at index {at}"),
@@ -2494,5 +2508,78 @@ mod tests {
         host.tick_ms = 50;
         rec.on_macos_modifier_event(0xA1, true, &host, &settings);
         assert_eq!(rec.command_count(), 4);
+    }
+
+    /// Extreme coordinates from a misbehaving backend must saturate, not
+    /// overflow-panic (debug) or wrap to the opposite screen edge
+    /// (release): offsets mode subtracts the previous point and
+    /// foreground-relative mode subtracts the rect origin.
+    #[test]
+    fn extreme_coordinates_saturate_instead_of_overflowing() {
+        let host = MockHost::new();
+        let settings = Settings {
+            record_mouse_offsets: true,
+            ..Default::default()
+        };
+        let mut mouse = RecordingMouse::new();
+        mouse.create(
+            i32::MIN,
+            i32::MAX,
+            MouseEventCodes::Move,
+            0,
+            &host,
+            &settings,
+        );
+        let cmd = mouse.create(
+            i32::MAX,
+            i32::MIN,
+            MouseEventCodes::Move,
+            0,
+            &host,
+            &settings,
+        );
+        assert_eq!((cmd.mouse_x, cmd.mouse_y), (i32::MAX, i32::MIN));
+
+        let mut host = MockHost::new();
+        host.foreground_rect = Some(Rect::new(i32::MIN, i32::MIN, i32::MAX, i32::MAX));
+        let settings = Settings {
+            record_relative_mouse_coords: true,
+            ..Default::default()
+        };
+        let mut mouse = RecordingMouse::new();
+        let cmd = mouse.create(
+            i32::MAX,
+            i32::MAX,
+            MouseEventCodes::Move,
+            0,
+            &host,
+            &settings,
+        );
+        assert_eq!((cmd.mouse_x, cmd.mouse_y), (i32::MAX, i32::MAX));
+    }
+
+    /// A zero (or sign-flipping) `units_per_notch` from a platform
+    /// backend must not panic the recording thread mid-session.
+    #[test]
+    fn wheel_delta_units_survives_degenerate_notch_scale() {
+        assert_eq!(wheel_delta_units(240, 0), 0);
+        assert_eq!(wheel_delta_units(i32::MIN, -1), i32::MAX);
+    }
+
+    /// A stale/huge selected index must clamp to append, not overflow;
+    /// and a long recording inserted at the cursor keeps its order.
+    #[test]
+    fn merge_insert_at_cursor_clamps_huge_selection() {
+        let (existing, recorded) = merge_test_commands();
+        let out = merge_recorded(
+            &existing,
+            recorded,
+            RecordMergeMode::InsertAtCursor,
+            &[usize::MAX],
+        );
+        assert_eq!(out.commands.len(), 5);
+        assert_eq!(out.undo_index, 3);
+        assert_eq!(key(&out.commands[3]), (65, KeyboardEventType::KeyDown));
+        assert_eq!(key(&out.commands[4]), (66, KeyboardEventType::KeyDown));
     }
 }
