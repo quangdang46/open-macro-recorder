@@ -115,6 +115,28 @@ pub enum TrayEvent {
     Exit,
 }
 
+/// Most raw tray/menu events one `poll_events` call drains from a
+/// single upstream queue. The Windows/macOS queues are global and
+/// unbounded upstream (mouse-move over the icon alone feeds them),
+/// so a stalled UI tick followed by a burst must not turn one tick
+/// into unbounded work; anything past the cap stays queued for the
+/// next tick. The menu queue is drained separately, so a tray-icon
+/// burst can never starve a queued Exit past one tick.
+#[cfg(any(windows, target_os = "macos"))]
+const TRAY_EVENT_DRAIN_CAP: usize = 256;
+
+/// Append `event` unless it repeats the previous one. Consecutive
+/// duplicates are idempotent for the host (show an already-shown
+/// window, exit an already-exiting app), so a click/activate burst
+/// queued while the UI tick was stalled coalesces to one host
+/// action instead of replaying every queued click. Alternating
+/// events keep their order.
+fn push_tray_event(events: &mut Vec<TrayEvent>, event: TrayEvent) {
+    if events.last() != Some(&event) {
+        events.push(event);
+    }
+}
+
 /// Tray artwork target edge in pixels. The shell draws the icon at
 /// ~16-24px logical (Windows notification area, macOS menu bar,
 /// Linux StatusNotifier hosts), i.e. up to ~48px physical on HiDPI —
@@ -274,6 +296,13 @@ mod imp {
         /// Cleared by the next `set_visible(false)` — the restore
         /// path — so a later minimise tries showing again.
         show_failed: Cell<bool>,
+        /// Latched when hiding the icon failed, so the failure is
+        /// logged once instead of on every restore (the host calls
+        /// `set_visible(false)` on each show) — and instead of
+        /// never, which left an icon stuck over the shown window
+        /// with no diagnostic. Cleared by the next successful
+        /// visibility change.
+        hide_failed: Cell<bool>,
     }
 
     impl LauncherTray {
@@ -341,6 +370,7 @@ mod imp {
                 #[cfg(target_os = "macos")]
                 last_left_click: Cell::new(None),
                 show_failed: Cell::new(false),
+                hide_failed: Cell::new(false),
             })
         }
 
@@ -358,16 +388,23 @@ mod imp {
             match self.icon.set_visible(visible) {
                 Ok(()) => {
                     self.show_failed.set(false);
+                    self.hide_failed.set(false);
                     true
                 }
                 Err(e) => {
-                    if visible && !self.show_failed.replace(true) {
-                        openrecorder_engine::err_line!(
-                            "openrecorder-launcher: tray icon cannot be shown: {e}"
-                        );
-                    }
-                    if !visible {
+                    if visible {
+                        if !self.show_failed.replace(true) {
+                            openrecorder_engine::err_line!(
+                                "openrecorder-launcher: tray icon cannot be shown: {e}"
+                            );
+                        }
+                    } else {
                         self.show_failed.set(false);
+                        if !self.hide_failed.replace(true) {
+                            openrecorder_engine::err_line!(
+                                "openrecorder-launcher: tray icon cannot be hidden: {e}"
+                            );
+                        }
                     }
                     false
                 }
@@ -393,9 +430,12 @@ mod imp {
             // routes WM_L/R/MBUTTONDBLCLK to `WmMouseDown(_, 2)` ->
             // `OnDoubleClick` for ANY button, so right/middle
             // double-clicks restore the window too.
-            while let Ok(event) = TrayIconEvent::receiver().try_recv() {
+            for _ in 0..super::TRAY_EVENT_DRAIN_CAP {
+                let Ok(event) = TrayIconEvent::receiver().try_recv() else {
+                    break;
+                };
                 if matches!(event, TrayIconEvent::DoubleClick { .. }) {
-                    events.push(TrayEvent::ShowWindow);
+                    super::push_tray_event(&mut events, TrayEvent::ShowWindow);
                 }
                 // macOS: `tray-icon` never emits `DoubleClick` (the
                 // backend reports every `NSEvent` mouse down/up as a
@@ -419,7 +459,7 @@ mod imp {
                                 // Consume the pair so a third click
                                 // can't chain off the second.
                                 self.last_left_click.set(None);
-                                events.push(TrayEvent::ShowWindow);
+                                super::push_tray_event(&mut events, TrayEvent::ShowWindow);
                             } else {
                                 self.last_left_click.set(Some(now));
                             }
@@ -431,11 +471,14 @@ mod imp {
                     }
                 }
             }
-            while let Ok(event) = MenuEvent::receiver().try_recv() {
+            for _ in 0..super::TRAY_EVENT_DRAIN_CAP {
+                let Ok(event) = MenuEvent::receiver().try_recv() else {
+                    break;
+                };
                 if event.id == *self.show_item.id() {
-                    events.push(TrayEvent::ShowWindow);
+                    super::push_tray_event(&mut events, TrayEvent::ShowWindow);
                 } else if event.id == *self.exit_item.id() {
-                    events.push(TrayEvent::Exit);
+                    super::push_tray_event(&mut events, TrayEvent::Exit);
                 }
             }
             events
@@ -494,15 +537,31 @@ mod linux_imp {
     };
     use ksni::blocking::{Handle, TrayMethods};
     use ksni::menu::StandardItem;
+    use std::cell::Cell;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{mpsc, Arc};
+
+    /// Most queued Show requests held for the UI tick. Activate /
+    /// menu actions arrive over D-Bus, so any session process can
+    /// flood them while the tick is stalled; an unbounded queue
+    /// would grow without limit and then replay every stale click.
+    /// Shows past the cap are dropped — they are idempotent and at
+    /// least one is already queued. Exit never travels this queue
+    /// (see `exit_pending`), so a flood can never drop it.
+    const TRAY_SHOW_QUEUE_CAP: usize = 16;
 
     /// The StatusNotifierItem itself. Runs on ksni's service thread;
     /// every user action is forwarded to the UI thread over `events`
     /// and drained by [`LauncherTray::poll_events`], mirroring the
     /// Windows/macOS event-queue shape.
     struct SniTray {
-        events: mpsc::Sender<TrayEvent>,
+        events: mpsc::SyncSender<TrayEvent>,
+        /// Latched Exit request, shared with
+        /// [`LauncherTray::poll_events`]. Kept out of the bounded
+        /// Show queue so an activate flood filling that queue can
+        /// never make the user's Exit click the one that gets
+        /// dropped; repeated Exit clicks coalesce into one.
+        exit_pending: Arc<AtomicBool>,
         icon: Option<ksni::Icon>,
         /// Shared with [`LauncherTray::set_visible`]: `true` while the
         /// launcher window is hidden to the tray (icon shown).
@@ -516,8 +575,34 @@ mod linux_imp {
 
     impl SniTray {
         fn send(&self, event: TrayEvent) {
-            let _ = self.events.send(event);
+            match event {
+                TrayEvent::Exit => self.exit_pending.store(true, Ordering::Relaxed),
+                // Non-blocking: this runs on ksni's service thread,
+                // which must not stall behind a full queue.
+                TrayEvent::ShowWindow => {
+                    let _ = self.events.try_send(event);
+                }
+            }
         }
+    }
+
+    /// Drain queued Shows (coalesced) plus a latched Exit, if any.
+    /// Exit is reported after the queued Shows: if the user clicked
+    /// Show after Exit and then cancels the exit at the save
+    /// prompt, the window is shown either way, and if the exit
+    /// proceeds a trailing Show would be moot.
+    fn drain_tray_events(
+        events: &mpsc::Receiver<TrayEvent>,
+        exit_pending: &AtomicBool,
+    ) -> Vec<TrayEvent> {
+        let mut drained = Vec::new();
+        for event in events.try_iter() {
+            super::push_tray_event(&mut drained, event);
+        }
+        if exit_pending.swap(false, Ordering::Relaxed) {
+            super::push_tray_event(&mut drained, TrayEvent::Exit);
+        }
+        drained
     }
 
     impl ksni::Tray for SniTray {
@@ -638,8 +723,14 @@ mod linux_imp {
     pub struct LauncherTray {
         handle: Handle<SniTray>,
         events: mpsc::Receiver<TrayEvent>,
+        exit_pending: Arc<AtomicBool>,
         visible: Arc<AtomicBool>,
         online: Arc<AtomicBool>,
+        /// Latched once the tray service is found gone, so that
+        /// terminal failure is logged once instead of silently
+        /// degrading every later minimise to a plain minimise
+        /// with no diagnostic (or re-logging on every restore).
+        service_gone_logged: Cell<bool>,
     }
 
     impl LauncherTray {
@@ -668,11 +759,13 @@ mod linux_imp {
                 },
                 None => None,
             };
-            let (tx, rx) = mpsc::channel();
+            let (tx, rx) = mpsc::sync_channel(TRAY_SHOW_QUEUE_CAP);
+            let exit_pending = Arc::new(AtomicBool::new(false));
             let visible = Arc::new(AtomicBool::new(false));
             let online = Arc::new(AtomicBool::new(true));
             let tray = SniTray {
                 events: tx,
+                exit_pending: Arc::clone(&exit_pending),
                 icon,
                 visible: Arc::clone(&visible),
                 online: Arc::clone(&online),
@@ -681,8 +774,10 @@ mod linux_imp {
             Ok(Self {
                 handle,
                 events: rx,
+                exit_pending,
                 visible,
                 online,
+                service_gone_logged: Cell::new(false),
             })
         }
 
@@ -722,6 +817,11 @@ mod linux_imp {
                 // Tray service is gone: report unavailable from now
                 // on so the strand guard plain-minimises, and do not
                 // leave the shown flag latched for a dead service.
+                if !self.service_gone_logged.replace(true) {
+                    openrecorder_engine::err_line!(
+                        "openrecorder-launcher: tray service stopped;                          minimise-to-tray unavailable"
+                    );
+                }
                 self.online.store(false, Ordering::Relaxed);
                 if visible {
                     self.visible.store(false, Ordering::Relaxed);
@@ -740,7 +840,7 @@ mod linux_imp {
 
         /// Drain pending activate/menu events for the UI tick.
         pub fn poll_events(&self) -> Vec<TrayEvent> {
-            self.events.try_iter().collect()
+            drain_tray_events(&self.events, &self.exit_pending)
         }
     }
 
@@ -755,33 +855,58 @@ mod linux_imp {
         use super::*;
         use ksni::Tray as _;
 
-        fn tray() -> (SniTray, mpsc::Receiver<TrayEvent>) {
-            let (tx, rx) = mpsc::channel();
+        fn tray() -> (SniTray, mpsc::Receiver<TrayEvent>, Arc<AtomicBool>) {
+            let (tx, rx) = mpsc::sync_channel(TRAY_SHOW_QUEUE_CAP);
+            let exit_pending = Arc::new(AtomicBool::new(false));
             (
                 SniTray {
                     events: tx,
+                    exit_pending: Arc::clone(&exit_pending),
                     icon: None,
                     visible: Arc::new(AtomicBool::new(false)),
                     online: Arc::new(AtomicBool::new(true)),
                 },
                 rx,
+                exit_pending,
             )
         }
 
         #[test]
         fn activate_and_secondary_activate_restore() {
-            let (mut t, rx) = tray();
+            let (mut t, rx, exit_pending) = tray();
             t.activate(0, 0);
             t.secondary_activate(0, 0);
+            // Consecutive duplicate Shows coalesce: one restore.
             assert_eq!(
-                rx.try_iter().collect::<Vec<_>>(),
-                [TrayEvent::ShowWindow, TrayEvent::ShowWindow]
+                drain_tray_events(&rx, &exit_pending),
+                [TrayEvent::ShowWindow]
             );
         }
 
         #[test]
+        fn activate_flood_is_bounded_and_never_drops_exit() {
+            // Activate arrives over D-Bus: a flood while the UI
+            // tick is stalled must neither grow the queue without
+            // limit nor make the user's Exit click the dropped
+            // one, and the drain must not replay every stale
+            // click as its own host action.
+            let (mut t, rx, exit_pending) = tray();
+            for _ in 0..(TRAY_SHOW_QUEUE_CAP * 100) {
+                t.activate(0, 0);
+            }
+            t.send(TrayEvent::Exit);
+            t.send(TrayEvent::Exit);
+            assert_eq!(
+                drain_tray_events(&rx, &exit_pending),
+                [TrayEvent::ShowWindow, TrayEvent::Exit]
+            );
+            // The latch cleared: no phantom second Exit next tick.
+            assert!(drain_tray_events(&rx, &exit_pending).is_empty());
+        }
+
+        #[test]
         fn menu_matches_shared_model_and_fires_events() {
-            let (mut t, rx) = tray();
+            let (mut t, rx, exit_pending) = tray();
             let menu = t.menu();
             assert_eq!(menu.len(), 3);
             let labels: Vec<Option<String>> = menu
@@ -806,14 +931,14 @@ mod linux_imp {
                 }
             }
             assert_eq!(
-                rx.try_iter().collect::<Vec<_>>(),
+                drain_tray_events(&rx, &exit_pending),
                 [TrayEvent::ShowWindow, TrayEvent::Exit]
             );
         }
 
         #[test]
         fn status_tracks_visibility() {
-            let (t, _rx) = tray();
+            let (t, _rx, _exit_pending) = tray();
             assert_eq!(t.status(), ksni::Status::Passive);
             t.visible.store(true, Ordering::Relaxed);
             assert_eq!(t.status(), ksni::Status::Active);
@@ -821,12 +946,15 @@ mod linux_imp {
 
         #[test]
         fn watcher_offline_restores_only_when_hidden_to_tray() {
-            let (t, rx) = tray();
+            let (t, rx, exit_pending) = tray();
             assert!(t.watcher_offline(ksni::OfflineReason::No));
-            assert!(rx.try_recv().is_err());
+            assert!(drain_tray_events(&rx, &exit_pending).is_empty());
             t.visible.store(true, Ordering::Relaxed);
             assert!(t.watcher_offline(ksni::OfflineReason::No));
-            assert_eq!(rx.try_recv(), Ok(TrayEvent::ShowWindow));
+            assert_eq!(
+                drain_tray_events(&rx, &exit_pending),
+                [TrayEvent::ShowWindow]
+            );
         }
 
         #[test]
@@ -871,7 +999,7 @@ mod linux_imp {
             // the tray unavailable (normal minimise fallback) until a
             // watcher returns, or the window hides into an icon no
             // host displays.
-            let (t, _rx) = tray();
+            let (t, _rx, _exit_pending) = tray();
             assert!(t.online.load(Ordering::Relaxed));
             assert!(t.watcher_offline(ksni::OfflineReason::No));
             assert!(!t.online.load(Ordering::Relaxed));
@@ -905,6 +1033,30 @@ mod tests {
         assert_eq!(tray_menu_label(TrayMenuItem::Exit), Some("Exit"));
         assert_eq!(tray_menu_label(TrayMenuItem::Separator), None);
         assert_eq!(TRAY_TOOLTIP, "Hotkey Macro Launcher");
+    }
+
+    #[test]
+    fn consecutive_duplicate_tray_events_coalesce() {
+        // A burst queued while the UI tick was stalled replays as
+        // one host action per run; alternating events keep order.
+        let mut events = Vec::new();
+        for event in [
+            TrayEvent::ShowWindow,
+            TrayEvent::ShowWindow,
+            TrayEvent::Exit,
+            TrayEvent::Exit,
+            TrayEvent::ShowWindow,
+        ] {
+            push_tray_event(&mut events, event);
+        }
+        assert_eq!(
+            events,
+            [
+                TrayEvent::ShowWindow,
+                TrayEvent::Exit,
+                TrayEvent::ShowWindow
+            ]
+        );
     }
 
     #[test]
