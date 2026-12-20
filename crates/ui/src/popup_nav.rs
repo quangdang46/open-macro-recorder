@@ -131,9 +131,20 @@ fn get(rows: &[PopupRow], i: i32) -> Option<&PopupRow> {
     }
 }
 
+/// Whether `i` currently highlights a selectable row of `rows`. A
+/// highlight can go stale when the row set rebuilds under an open
+/// popup (the highlighted row is removed, disabled or turned into a
+/// separator); such a highlight names nothing Enter could activate.
+fn sel_valid(rows: &[PopupRow], i: i32) -> bool {
+    get(rows, i).map(|r| r.selectable).unwrap_or(false)
+}
+
 /// Up/Down: move the highlight skipping non-selectable rows. From -1,
 /// Down lands on the first selectable row and Up on the last (the desktop UI
-/// dropdown behaviour); at the ends the highlight clamps — no wrap.
+/// dropdown behaviour); at the ends the highlight clamps — no wrap. A
+/// stale highlight on a now-non-selectable row with nowhere to step to
+/// clears to -1 instead of pinning on a row Enter can never activate
+/// (same rule as `menu_nav::vertical_step`).
 fn vertical(rows: &[PopupRow], from: i32, dir: i32) -> i32 {
     // `from` can go stale when the row set shrinks under an open popup
     // (palette overflow rebuilds on resize) — an out-of-range index would
@@ -153,7 +164,11 @@ fn vertical(rows: &[PopupRow], from: i32, dir: i32) -> i32 {
         }
         i += dir;
     }
-    from
+    if sel_valid(rows, from) {
+        from
+    } else {
+        -1
+    }
 }
 
 /// Home/End target: first/last selectable row.
@@ -180,10 +195,13 @@ fn page(rows: &[PopupRow], from: i32, dir: i32) -> i32 {
     }
     let mut cur = from;
     for _ in 0..crate::menu_nav::PAGE_ROWS {
-        // `vertical` clamps at the ends by returning `from` — detect the
-        // stall and stop.
+        // `vertical` clamps at the ends by returning `from`, and clears
+        // a stale non-selectable highlight to -1 — stop on either, or
+        // the next iteration would restart from the edge row and turn
+        // the clear into a page move.
         let next = vertical(rows, cur, dir);
-        if next == cur {
+        if next < 0 || next == cur {
+            cur = next;
             break;
         }
         cur = next;
@@ -313,9 +331,11 @@ pub fn nav_key(nav: &PopupNav, key: NavKey) -> PopupResult {
 /// type-ahead). `needle` is the caller's accumulated buffer; matching
 /// is case-insensitive (lowered here, so callers need not pre-lower —
 /// the shared buffer keeps the typed case).
-/// Returns the new highlight — unchanged when nothing matches. A match
-/// only moves the highlight; a submenu row does NOT auto-open (same as
-/// arrow-key navigation — Right/Enter descends).
+/// Returns the new highlight — unchanged when nothing matches, except
+/// that a stale highlight (row removed/disabled under the open popup)
+/// clears to -1 instead of being written back. A match only moves the
+/// highlight; a submenu row does NOT auto-open (same as arrow-key
+/// navigation — Right/Enter descends).
 pub fn type_ahead(nav: &PopupNav, needle: &str) -> i32 {
     if needle.is_empty() {
         return nav.highlight;
@@ -324,8 +344,10 @@ pub fn type_ahead(nav: &PopupNav, needle: &str) -> i32 {
     let hit = type_match(nav.rows, &needle.to_lowercase(), nav.highlight, extend);
     if hit >= 0 {
         hit
-    } else {
+    } else if sel_valid(nav.rows, nav.highlight) {
         nav.highlight
+    } else {
+        -1
     }
 }
 
@@ -656,5 +678,121 @@ mod tests {
         // "d" only matches the disabled row, so the highlight stays.
         assert_eq!(type_ahead(&nav(Surface::Overflow, &rows, 0, false), "g"), 2);
         assert_eq!(type_ahead(&nav(Surface::Overflow, &rows, 0, false), "d"), 0);
+    }
+
+    #[test]
+    fn stale_nonselectable_highlight_clears_instead_of_pinning() {
+        // The highlighted row can stop being selectable under an open
+        // popup (a caret item's `enabled` binding flips, a rebuilt row
+        // set puts a separator/disabled row at the kept index). With no
+        // selectable row in the pressed direction the highlight must
+        // clear to "none" — pinning it on a row Enter can never
+        // activate leaves every later Down/Up press equally stuck,
+        // because the scan keeps starting from the dead row.
+        let rows = vec![
+            row(true, false, -1, "a", "Alpha"),
+            row(false, false, -1, "", "Beta"), // highlighted, now disabled
+            row(false, false, -1, "", ""),     // separator
+        ];
+        for key in [NavKey::Down, NavKey::PageDown] {
+            let res = nav_key(&nav(Surface::Caret, &rows, 1, false), key);
+            assert_eq!(res.highlight, -1, "{key:?} must clear stale highlight");
+        }
+        // The next press then recovers from an edge as usual.
+        let res = nav_key(&nav(Surface::Caret, &rows, -1, false), NavKey::Down);
+        assert_eq!(res.highlight, 0);
+        // Symmetric upward: stale separator highlight, selectable only
+        // below it.
+        let rows = vec![
+            row(false, false, -1, "", ""),
+            row(false, false, -1, "", ""), // highlighted separator
+            row(true, false, -1, "c", "Gamma"),
+        ];
+        for key in [NavKey::Up, NavKey::PageUp] {
+            let res = nav_key(&nav(Surface::Palette, &rows, 1, false), key);
+            assert_eq!(res.highlight, -1, "{key:?} must clear stale highlight");
+        }
+        // A selectable row in the pressed direction is still reached
+        // from the stale row, and a valid highlight at the end still
+        // clamps instead of clearing.
+        let res = nav_key(&nav(Surface::Palette, &rows, 1, false), NavKey::Down);
+        assert_eq!(res.highlight, 2);
+        let res = nav_key(&nav(Surface::Palette, &rows, 2, false), NavKey::Down);
+        assert_eq!(res.highlight, 2);
+        // All-disabled surface: every move key clears a stale highlight.
+        let rows = vec![
+            row(false, false, -1, "", "Alpha"),
+            row(false, false, -1, "", "Beta"),
+        ];
+        for key in [
+            NavKey::Down,
+            NavKey::Up,
+            NavKey::Home,
+            NavKey::End,
+            NavKey::PageDown,
+            NavKey::PageUp,
+        ] {
+            let res = nav_key(&nav(Surface::Caret, &rows, 1, false), key);
+            assert_eq!(res.highlight, -1, "{key:?} must clear stale highlight");
+        }
+    }
+
+    #[test]
+    fn type_ahead_no_match_clears_stale_highlight() {
+        // No match keeps a VALID highlight (pinned above), but a stale
+        // one — past the shrunken row set or on a now-disabled row —
+        // must clear instead of being written back unchanged, or it
+        // outlives the rebuild indefinitely.
+        let rows = caret(); // selectable: 0, 2; disabled: 1
+        assert_eq!(
+            type_ahead(&nav(Surface::Caret, &rows, 99, false), "zzz"),
+            -1
+        );
+        assert_eq!(type_ahead(&nav(Surface::Caret, &rows, 1, false), "zzz"), -1);
+        assert_eq!(type_ahead(&nav(Surface::Caret, &[], 3, false), "a"), -1);
+        // A match from a stale highlight still lands normally.
+        assert_eq!(type_ahead(&nav(Surface::Caret, &rows, 99, false), "g"), 2);
+    }
+
+    #[test]
+    fn page_moves_exactly_page_rows_and_extreme_highlight_never_panics() {
+        // 15 selectable rows with a separator after every fifth:
+        // selectable indices 0..=4, 6..=10, 12..=16.
+        let mut rows = Vec::new();
+        for i in 0..15 {
+            rows.push(row(true, false, -1, "x", &format!("Item{i}")));
+            if i % 5 == 4 {
+                rows.push(row(false, false, -1, "", ""));
+            }
+        }
+        // PageDown advances PAGE_ROWS (10) selectable rows, skipping
+        // separators without counting them: 0 -> 12 (the 11th selectable).
+        let res = nav_key(&nav(Surface::Overflow, &rows, 0, false), NavKey::PageDown);
+        assert_eq!(res.highlight, 12);
+        let res = nav_key(
+            &nav(Surface::Overflow, &rows, res.highlight, false),
+            NavKey::PageUp,
+        );
+        assert_eq!(res.highlight, 0);
+        // From no highlight a page key lands on the edge row only.
+        let res = nav_key(&nav(Surface::Overflow, &rows, -1, false), NavKey::PageDown);
+        assert_eq!(res.highlight, 0);
+        let res = nav_key(&nav(Surface::Overflow, &rows, -1, false), NavKey::PageUp);
+        assert_eq!(res.highlight, 16);
+        // Extreme stale highlights recover to an edge / stay inert,
+        // never panic or overflow.
+        for hl in [i32::MIN, -2, i32::MAX] {
+            let res = nav_key(&nav(Surface::Overflow, &rows, hl, false), NavKey::Down);
+            assert_eq!(res.highlight, 0, "Down from {hl}");
+            let res = nav_key(&nav(Surface::Overflow, &rows, hl, false), NavKey::Up);
+            assert_eq!(res.highlight, 16, "Up from {hl}");
+            let res = nav_key(&nav(Surface::Overflow, &rows, hl, false), NavKey::Enter);
+            assert!(res.activate.is_none() && !res.close, "Enter from {hl}");
+            assert_eq!(
+                type_ahead(&nav(Surface::Overflow, &rows, hl, false), "item1"),
+                1,
+                "type-ahead from {hl}"
+            );
+        }
     }
 }
