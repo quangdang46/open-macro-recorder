@@ -51,9 +51,17 @@ fn format_local_now(format: &str) -> String {
     // offsets, 'K', fraction digits, year widths) are emitted as
     // private-use sentinels and expanded against `now`. Pick a
     // sentinel character absent from the format so a literal
-    // private-use character in the format cannot be mistaken for one.
+    // private-use character in the format cannot be mistaken for
+    // one. The pool spans all three private-use areas: a format
+    // containing every BMP private-use character (pasted symbol
+    // tables do) must not fall back to a character the format
+    // already uses, or literal text shaped like a marker would be
+    // expanded as if it were a specifier.
+    let present: std::collections::HashSet<char> = format.chars().collect();
     let sentinel_char = ('\u{E000}'..='\u{F8FF}')
-        .find(|c| !format.contains(*c))
+        .chain('\u{F0000}'..='\u{FFFFD}')
+        .chain('\u{100000}'..='\u{10FFFD}')
+        .find(|c| !present.contains(c))
         .unwrap_or('\u{E000}');
     let mut out = now
         .format(&dotnet_to_chrono_format(format, sentinel_char))
@@ -181,8 +189,20 @@ fn expand_format_sentinels(
     now: &chrono::DateTime<chrono::Local>,
     sentinel_char: char,
 ) -> String {
-    let mut s = out.to_string();
-    for (kind, value) in [
+    use chrono::Datelike;
+
+    // Fixed-kind values, computed once. 'K' on a local value is
+    // always the signed ±hh:mm offset — "+00:00" at a zero
+    // offset, never "Z" (that is UTC kind only). 'f'..'fffffff' =
+    // n fractional digits, no decimal point. 'F'..'FFFFFFF' = up to
+    // n most-significant fraction digits with trailing zeros
+    // dropped (empty when the fraction is zero); when an 'F'
+    // emits nothing, a '.' immediately before it is removed too
+    // ("ss.FFF" at a zero fraction types no decimal point). 'y' =
+    // unpadded two-digit year; 'yyy'+ = full year zero-padded to
+    // at least the run length (run lengths are unbounded, so the
+    // width rides inside the marker).
+    let fixed: [(&str, String); 11] = [
         ("t1", {
             let p = now.format("%p").to_string();
             p.chars().next().unwrap_or('A').to_string()
@@ -195,10 +215,7 @@ fn expand_format_sentinels(
             "z2",
             dotnet_offset_hours(now.offset().local_minus_utc(), true),
         ),
-        // 'K' on a local value is always the signed ±hh:mm offset —
-        // "+00:00" at a zero offset, never "Z" (that is UTC kind only).
         ("K1", now.format("%:z").to_string()),
-        // 'f'..'fffffff' = n fractional digits, no decimal point.
         ("f1", frac_digits(now, 1)),
         ("f2", frac_digits(now, 2)),
         ("f3", frac_digits(now, 3)),
@@ -206,48 +223,61 @@ fn expand_format_sentinels(
         ("f5", frac_digits(now, 5)),
         ("f6", frac_digits(now, 6)),
         ("f7", frac_digits(now, 7)),
-    ] {
-        s = s.replace(&sentinel(kind, sentinel_char), &value);
-    }
-    // 'F'..'FFFFFFF' = up to n most-significant fraction digits with
-    // trailing zeros dropped (empty when the fraction is zero) — same
-    // sentinel wrap, expanded after the fixed table. When nothing is
-    // emitted, a '.' immediately before the specifier is removed too
-    // ("ss.FFF" at a zero fraction types no decimal point).
-    for n in 1..=7 {
-        let tag = format!("F{n}");
-        let token = sentinel(&tag, sentinel_char);
-        while let Some(pos) = s.find(&token) {
-            let value = frac_most_significant(now, n as u32);
-            if value.is_empty() && s[..pos].ends_with('.') {
-                s.replace_range(pos - 1..pos + token.len(), &value);
-            } else {
-                s.replace_range(pos..pos + token.len(), &value);
+    ];
+    let frac_trimmed: [String; 7] =
+        std::array::from_fn(|i| frac_most_significant(now, i as u32 + 1));
+
+    // Single left-to-right pass: rescanning from the start for
+    // every marker made expansion quadratic in the number of
+    // 'F'/'y' specifiers, so a long pasted format could stall
+    // playback (formatting runs inside the clipboard dance, past
+    // the stop checks). A sentinel that does not wrap a known
+    // kind is copied verbatim.
+    let mut result = String::with_capacity(out.len());
+    let mut rest = out;
+    while let Some(pos) = rest.find(sentinel_char) {
+        result.push_str(&rest[..pos]);
+        let after = &rest[pos + sentinel_char.len_utf8()..];
+        let Some(end) = after.find(sentinel_char) else {
+            result.push(sentinel_char);
+            rest = after;
+            continue;
+        };
+        let kind = &after[..end];
+        let value: Option<String> = if let Some((_, v)) = fixed.iter().find(|(k, _)| *k == kind) {
+            Some(v.clone())
+        } else if kind.len() == 2
+            && kind.starts_with('F')
+            && matches!(kind.as_bytes()[1], b'1'..=b'7')
+        {
+            Some(frac_trimmed[(kind.as_bytes()[1] - b'1') as usize].clone())
+        } else if let Some(width) = kind.strip_prefix('Y') {
+            width.parse::<usize>().ok().filter(|&n| n >= 1).map(|n| {
+                if n == 1 {
+                    (now.year().rem_euclid(100)).to_string()
+                } else {
+                    format!("{:0width$}", now.year(), width = n)
+                }
+            })
+        } else {
+            None
+        };
+        match value {
+            Some(v) => {
+                if v.is_empty() && kind.starts_with('F') && result.ends_with('.') {
+                    result.pop();
+                }
+                result.push_str(&v);
+                rest = &after[end + sentinel_char.len_utf8()..];
+            }
+            None => {
+                result.push(sentinel_char);
+                rest = after;
             }
         }
     }
-    // 'y' = unpadded two-digit year; 'yyy'+ = full year zero-padded
-    // to at least the run length. Run lengths are unbounded in .NET,
-    // so scan for the sentinel shape instead of a fixed table.
-    use chrono::Datelike;
-    let year_marker = format!("{sentinel_char}Y");
-    while let Some(start) = s.find(&year_marker) {
-        let rest = &s[start + year_marker.len()..];
-        let Some(end_rel) = rest.find(sentinel_char) else {
-            break;
-        };
-        let Ok(n) = rest[..end_rel].parse::<usize>() else {
-            break;
-        };
-        let value = if n == 1 {
-            (now.year().rem_euclid(100)).to_string()
-        } else {
-            format!("{:0width$}", now.year(), width = n)
-        };
-        let token_len = year_marker.len() + end_rel + sentinel_char.len_utf8();
-        s.replace_range(start..start + token_len, &value);
-    }
-    s
+    result.push_str(rest);
+    result
 }
 
 /// .NET 'F' specifiers: first `n` digits of the 9-digit nanosecond
@@ -3379,6 +3409,68 @@ mod tests {
         assert_eq!(
             format_local_now("'\u{E000}f1\u{E000}'"),
             "\u{E000}f1\u{E000}"
+        );
+    }
+
+    #[test]
+    fn dotnet_date_format_all_bmp_private_use_literals_survive() {
+        // A format that happens to contain every BMP private-use
+        // character must still not have its literal text mistaken
+        // for an internal marker: the literal
+        // `U+E000 f1 U+E000` sequence stays verbatim and only the
+        // real `f` specifier expands to a fraction digit.
+        let mut format: String = ('\u{E000}'..='\u{F8FF}').collect();
+        format.push_str("'\u{E000}f1\u{E000}' f");
+        let out = format_local_now(&format);
+        let mut expected: String = ('\u{E000}'..='\u{F8FF}').collect();
+        expected.push_str("\u{E000}f1\u{E000} ");
+        assert_eq!(out.len(), expected.len() + 1, "output tail {out:?}");
+        assert!(out.starts_with(&expected), "literal PUA text changed");
+        assert!(out.ends_with(|c: char| c.is_ascii_digit()), "{out:?}");
+    }
+
+    #[test]
+    fn dotnet_date_format_many_fraction_and_year_tokens_expand() {
+        // Many sentinel-backed tokens in one format all expand (and
+        // an empty `F` still drops its dot) — the expansion is a
+        // single pass, so a long pasted format cannot stall
+        // playback quadratically.
+        let format = "ss.FFF yyyy ".repeat(2_000);
+        let out = format_local_now(&format);
+        assert!(!out.contains('\u{E000}'), "marker leaked into output");
+        let fields: Vec<&str> = out.split(' ').filter(|f| !f.is_empty()).collect();
+        assert_eq!(fields.len(), 4_000, "{out:.80}");
+        assert!(
+            fields
+                .iter()
+                .skip(1)
+                .step_by(2)
+                .all(|y| y.len() == 4 && y.chars().all(|c| c.is_ascii_digit())),
+            "{out:.80}"
+        );
+    }
+
+    #[test]
+    fn type_text_special_key_syntax_and_unicode_paste_verbatim() {
+        // TYPE TEXT has no special-key syntax: brace/modifier
+        // spellings, tab, CRLF and astral emoji are pasted exactly
+        // as authored, never interpreted as keystrokes.
+        let commands = Vec::new();
+        let host = mock_host();
+        let mut playback = mock_playback();
+        let settings = Settings::default();
+        let text = "{ENTER} {F1} +^%~\tline1\r\n\u{1F600} e\u{301}";
+        let mut t = TypeTextCommand {
+            text: text.to_string(),
+        };
+        run(&mut t, 0, &commands, &host, &mut playback, &settings);
+        assert!(
+            host.events
+                .lock()
+                .unwrap()
+                .contains(&format!("clip:set:{text}")),
+            "events {:?}",
+            host.events.lock().unwrap()
         );
     }
 }
