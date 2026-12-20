@@ -1510,8 +1510,8 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
 
                 // OS file drop: arm delivery (idempotent) and drain.
                 openrecorder_ui::file_drop::try_install_file_drop(win.window(), &drop_queue);
-                for paths in openrecorder_ui::file_drop::drain_drops(&drop_queue) {
-                    handle_launcher_file_drop(&state, &win, paths);
+                for drop in openrecorder_ui::file_drop::drain_drops(&drop_queue) {
+                    handle_launcher_file_drop(&state, &win, drop.paths, drop.overflow);
                 }
 
                 // Playing-state / entry-count diff -> row tint refresh.
@@ -2704,6 +2704,7 @@ fn handle_launcher_file_drop(
     state: &Rc<RefCell<LauncherState>>,
     window: &LauncherWindow,
     paths: Vec<std::path::PathBuf>,
+    overflow: usize,
 ) {
     let notice = |text: String| {
         openrecorder_ui::dialog_shell::message_dialog()
@@ -2723,7 +2724,10 @@ fn handle_launcher_file_drop(
         .into_iter()
         .map(|e| e.path)
         .collect();
-    let plan = openrecorder_ui::file_drop::plan_launcher_drop(&paths, &existing);
+    let mut plan = openrecorder_ui::file_drop::plan_launcher_drop(&paths, &existing);
+    if let Some(notice) = openrecorder_ui::file_drop::overflow_notice(overflow) {
+        plan.notices.push(notice);
+    }
     if !plan.add.is_empty() {
         let mut st = state.borrow_mut();
         let mut added = Vec::new();

@@ -17,9 +17,10 @@
 //!   extra `.mcr` beyond the first, duplicate launcher entry). A
 //!   non-UTF-8 name is taken verbatim by both windows, like the
 //!   argv/Open-picker paths — the launcher entry store is
-//!   `PathBuf`-typed. Nothing dropped is ever
-//!   silently swallowed, and a drop with no openable `.mcr` never
-//!   touches the document — the
+//!   `PathBuf`-typed. Nothing dropped is ever silently swallowed
+//!   (paths past the queue bound are counted and named in a
+//!   notice, like the open-documents queue), and a drop with no
+//!   openable `.mcr` never touches the document — the
 //!   dirty-document prompt only runs when a file will actually open.
 //! - Delivery on every platform goes through the winit event filter:
 //!   winit 0.30 already implements the OS side (XDND with
@@ -98,29 +99,88 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 /// Batches of dropped paths waiting for the shell tick. One batch per
-/// OS drop gesture, in drop order.
-pub type DropQueue = Arc<Mutex<Vec<Vec<PathBuf>>>>;
+/// OS drop gesture, in drop order, plus a count of paths turned away
+/// at the queue bound so the tick can name them in a notice instead
+/// of silently swallowing part of a large drop.
+#[derive(Clone, Default)]
+pub struct DropQueue {
+    inner: Arc<Mutex<DropQueueInner>>,
+}
+
+#[derive(Default)]
+struct DropQueueInner {
+    batches: Vec<Vec<PathBuf>>,
+    /// Unique paths refused because the queue was already at
+    /// [`MAX_PATHS_PER_DROP`] (plus any the Windows query itself had
+    /// to truncate). Reset by [`drain_drops`].
+    overflow: usize,
+}
 
 pub fn new_drop_queue() -> DropQueue {
-    Arc::new(Mutex::new(Vec::new()))
+    DropQueue::default()
 }
 
 /// Bound one gesture / the queue so a pathological drop cannot queue
-/// unbounded work for the tick. Excess is dropped at the OS boundary;
-/// 256 files is far past any real macro drop.
+/// unbounded work for the tick; 256 files is far past any real macro
+/// drop. Paths past the bound are counted in the queue's overflow
+/// and surfaced by [`overflow_notice`] — never silently dropped.
 const MAX_PATHS_PER_DROP: usize = 256;
-#[cfg(windows)]
-const MAX_QUEUED_BATCHES: usize = 16;
 
 /// Queue one dropped path as its own batch (the winit delivery shape:
 /// one `DroppedFile` event per path, no end-of-gesture signal).
-/// Bounded by total queued paths, not batch count, so a large
-/// multi-file drop is not truncated at `MAX_QUEUED_BATCHES` files.
+/// Bounded by total queued paths, not batch count.
 fn queue_dropped_path(queue: &DropQueue, path: PathBuf) {
-    let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
-    if q.iter().map(Vec::len).sum::<usize>() < MAX_PATHS_PER_DROP {
-        q.push(vec![path]);
+    queue_dropped_batch(queue, vec![path], 0);
+}
+
+/// Queue one gesture's paths under the total-path bound.
+/// `already_overflow` counts paths the delivery route itself could
+/// not even hand over (the Windows `HDROP` query cap). A path that
+/// is already queued is a double delivery of one dropped file (see
+/// [`drain_drops`]), not a new file: it neither consumes queue room
+/// nor counts as overflow, so the duplicate route cannot inflate
+/// the notice or crowd out real paths behind it.
+fn queue_dropped_batch(queue: &DropQueue, paths: Vec<PathBuf>, already_overflow: usize) {
+    let mut q = queue.inner.lock().unwrap_or_else(|e| e.into_inner());
+    q.overflow = q.overflow.saturating_add(already_overflow);
+    let mut accepted: Vec<PathBuf> = Vec::new();
+    for path in paths {
+        let already_queued =
+            q.batches.iter().flatten().any(|p| p == &path) || accepted.contains(&path);
+        if already_queued {
+            continue;
+        }
+        let queued: usize = q.batches.iter().map(Vec::len).sum::<usize>() + accepted.len();
+        if queued < MAX_PATHS_PER_DROP {
+            accepted.push(path);
+        } else {
+            q.overflow = q.overflow.saturating_add(1);
+        }
     }
+    if !accepted.is_empty() {
+        q.batches.push(accepted);
+    }
+}
+
+/// Notice naming the paths a drop lost to the queue bound, for the
+/// caller to show alongside the plan notices. `None` when nothing
+/// overflowed.
+pub fn overflow_notice(overflow: usize) -> Option<String> {
+    (overflow > 0).then(|| {
+        format!(
+            "\u{2026}and {overflow} more dropped item(s) were not acted on \
+             because too many files were dropped at once."
+        )
+    })
+}
+
+/// One coalesced drop for the shell tick: the paths to plan, plus
+/// how many further dropped paths the queue bound turned away
+/// (surface via [`overflow_notice`]).
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct DrainedDrop {
+    pub paths: Vec<PathBuf>,
+    pub overflow: usize,
 }
 
 /// Take every queued drop batch (oldest first), coalesced into ONE
@@ -139,19 +199,20 @@ fn queue_dropped_path(queue: &DropQueue, path: PathBuf) {
 /// dropped file, not two — without this the duplicate would draw a
 /// spurious "only the first dropped macro opens" / "already in the
 /// launcher" notice for a file that was in fact acted on.
-pub fn drain_drops(queue: &DropQueue) -> Vec<Vec<PathBuf>> {
-    let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
-    let batches = std::mem::take(&mut *q);
+pub fn drain_drops(queue: &DropQueue) -> Vec<DrainedDrop> {
+    let mut q = queue.inner.lock().unwrap_or_else(|e| e.into_inner());
+    let batches = std::mem::take(&mut q.batches);
+    let overflow = std::mem::take(&mut q.overflow);
     let mut paths: Vec<PathBuf> = Vec::new();
     for path in batches.into_iter().flatten() {
         if !paths.contains(&path) {
             paths.push(path);
         }
     }
-    if paths.is_empty() {
+    if paths.is_empty() && overflow == 0 {
         Vec::new()
     } else {
-        vec![paths]
+        vec![DrainedDrop { paths, overflow }]
     }
 }
 
@@ -433,7 +494,7 @@ fn dropped_path_from_event(event: &slint::winit_030::winit::event::WindowEvent) 
 
 #[cfg(windows)]
 mod win {
-    use super::{DropQueue, MAX_PATHS_PER_DROP, MAX_QUEUED_BATCHES};
+    use super::{queue_dropped_batch, DropQueue};
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use std::collections::HashMap;
     use std::ffi::OsString;
@@ -533,13 +594,8 @@ mod win {
         if msg == WM_DROPFILES {
             // SAFETY: wparam is the HDROP the shell handed us; it is
             // ours to finish exactly once.
-            let paths = unsafe { query_dropped_paths(wparam as HDROP) };
-            if !paths.is_empty() {
-                let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
-                if q.len() < MAX_QUEUED_BATCHES {
-                    q.push(paths);
-                }
-            }
+            let (paths, truncated) = unsafe { query_dropped_paths(wparam as HDROP) };
+            queue_dropped_batch(&queue, paths, truncated);
             return 0;
         }
         // SAFETY: `prev_proc` is the winit proc captured at install;
@@ -567,16 +623,26 @@ mod win {
         result
     }
 
+    /// Cap on paths extracted from one `HDROP`. Far above the queue
+    /// bound so the queue — not the query — decides what overflows
+    /// (and can de-duplicate a double-delivered gesture before
+    /// counting); anything past this is reported as truncated
+    /// overflow rather than vanishing.
+    const MAX_QUERIED_PATHS_PER_DROP: u32 = 4096;
+
     /// Extract every path from an `HDROP`, finishing it exactly once
-    /// even when a query fails mid-list.
-    unsafe fn query_dropped_paths(hdrop: HDROP) -> Vec<PathBuf> {
+    /// even when a query fails mid-list. Returns the paths plus how
+    /// many further entries the query cap truncated.
+    unsafe fn query_dropped_paths(hdrop: HDROP) -> (Vec<PathBuf>, usize) {
         let mut paths = Vec::new();
+        let mut truncated = 0usize;
         // SAFETY: caller owns `hdrop`; `0xFFFF_FFFF` asks for the
         // count, then each index for its length (excluding the NUL)
         // and contents, per DragQueryFileW's contract.
         unsafe {
-            let count = DragQueryFileW(hdrop, 0xFFFF_FFFF, std::ptr::null_mut(), 0)
-                .min(MAX_PATHS_PER_DROP as u32);
+            let total = DragQueryFileW(hdrop, 0xFFFF_FFFF, std::ptr::null_mut(), 0);
+            let count = total.min(MAX_QUERIED_PATHS_PER_DROP);
+            truncated = (total - count) as usize;
             for i in 0..count {
                 let len = DragQueryFileW(hdrop, i, std::ptr::null_mut(), 0);
                 if len == 0 {
@@ -592,7 +658,7 @@ mod win {
             }
             DragFinish(hdrop);
         }
-        paths
+        (paths, truncated)
     }
 }
 
@@ -820,19 +886,23 @@ mod tests {
         // (Windows) queued between ticks drain as ONE batch, order
         // preserved, so a multi-file drop plans as one gesture.
         let queue = new_drop_queue();
-        queue.lock().unwrap().push(vec![PathBuf::from("a.mcr")]);
-        queue
-            .lock()
-            .unwrap()
-            .push(vec![PathBuf::from("b.mcr"), PathBuf::from("c.txt")]);
+        queue_dropped_batch(&queue, vec![PathBuf::from("a.mcr")], 0);
+        queue_dropped_batch(
+            &queue,
+            vec![PathBuf::from("b.mcr"), PathBuf::from("c.txt")],
+            0,
+        );
         let drained = drain_drops(&queue);
         assert_eq!(
             drained,
-            vec![vec![
-                PathBuf::from("a.mcr"),
-                PathBuf::from("b.mcr"),
-                PathBuf::from("c.txt")
-            ]]
+            vec![DrainedDrop {
+                paths: vec![
+                    PathBuf::from("a.mcr"),
+                    PathBuf::from("b.mcr"),
+                    PathBuf::from("c.txt")
+                ],
+                overflow: 0,
+            }]
         );
         assert!(drain_drops(&queue).is_empty());
     }
@@ -857,16 +927,55 @@ mod tests {
 
     #[test]
     fn queued_drop_paths_are_bounded_by_total_not_batches() {
-        // A drop larger than the Windows batch bound still queues in
-        // full (per-path batches), up to the total-path bound.
+        // A large multi-file drop queues in full (per-path batches),
+        // up to the total-path bound; the rest is counted overflow.
         let queue = new_drop_queue();
         for i in 0..MAX_PATHS_PER_DROP + 10 {
             queue_dropped_path(&queue, PathBuf::from(format!("f{i}.mcr")));
         }
         let drained = drain_drops(&queue);
         assert_eq!(drained.len(), 1);
-        assert_eq!(drained[0].len(), MAX_PATHS_PER_DROP);
-        assert_eq!(drained[0][0], PathBuf::from("f0.mcr"));
+        assert_eq!(drained[0].paths.len(), MAX_PATHS_PER_DROP);
+        assert_eq!(drained[0].paths[0], PathBuf::from("f0.mcr"));
+        assert_eq!(drained[0].overflow, 10);
+    }
+
+    #[test]
+    fn drop_past_the_queue_bound_is_counted_not_silently_swallowed() {
+        // Every dropped path must be accounted for — queued, or
+        // reported as overflow for a notice — never silently
+        // truncated at the bound (a 266-file drop onto the launcher
+        // used to add 256 entries and say nothing about the rest).
+        let queue = new_drop_queue();
+        for i in 0..MAX_PATHS_PER_DROP + 10 {
+            queue_dropped_path(&queue, PathBuf::from(format!("f{i}.mcr")));
+        }
+        // A double-delivered duplicate of an already-queued path is
+        // not a new file: it must not inflate the overflow count.
+        queue_dropped_path(&queue, PathBuf::from("f0.mcr"));
+        let drained = drain_drops(&queue);
+        assert_eq!(drained.len(), 1);
+        assert_eq!(
+            drained[0].paths.len() + drained[0].overflow,
+            MAX_PATHS_PER_DROP + 10
+        );
+        assert_eq!(drained[0].overflow, 10);
+        let notice = overflow_notice(drained[0].overflow).expect("overflow must be named");
+        assert!(notice.contains("10 more"), "{notice}");
+        assert_eq!(overflow_notice(0), None);
+        // Overflow resets with the drain: the next gesture starts clean.
+        assert!(drain_drops(&queue).is_empty());
+
+        // The batch route (Windows `WM_DROPFILES`) accounts the same
+        // way, including paths its query cap truncated.
+        let queue = new_drop_queue();
+        let batch: Vec<PathBuf> = (0..MAX_PATHS_PER_DROP + 4)
+            .map(|i| PathBuf::from(format!("g{i}.mcr")))
+            .collect();
+        queue_dropped_batch(&queue, batch, 3);
+        let drained = drain_drops(&queue);
+        assert_eq!(drained[0].paths.len(), MAX_PATHS_PER_DROP);
+        assert_eq!(drained[0].overflow, 7);
     }
 
     #[test]
@@ -879,13 +988,17 @@ mod tests {
         let queue = new_drop_queue();
         queue_dropped_path(&queue, PathBuf::from("a.mcr"));
         queue_dropped_path(&queue, PathBuf::from("b.mcr"));
-        queue
-            .lock()
-            .unwrap()
-            .push(vec![PathBuf::from("a.mcr"), PathBuf::from("b.mcr")]);
+        queue_dropped_batch(
+            &queue,
+            vec![PathBuf::from("a.mcr"), PathBuf::from("b.mcr")],
+            0,
+        );
         assert_eq!(
             drain_drops(&queue),
-            vec![vec![PathBuf::from("a.mcr"), PathBuf::from("b.mcr")]]
+            vec![DrainedDrop {
+                paths: vec![PathBuf::from("a.mcr"), PathBuf::from("b.mcr")],
+                overflow: 0,
+            }]
         );
     }
 
