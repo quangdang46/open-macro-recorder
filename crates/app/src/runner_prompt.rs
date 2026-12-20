@@ -335,13 +335,27 @@ fn message_dialog_height_px(text: &str) -> i32 {
     const LINE_PX: i32 = 15;
     // 14px top margin + 12px gap + 23px button + 11px bottom margin.
     const CHROME_PX: i32 = 60;
-    let lines: usize = text
-        .split('\n')
-        .map(|seg| {
-            let seg = seg.strip_suffix('\r').unwrap_or(seg);
-            seg.chars().count().div_ceil(CHARS_PER_LINE).max(1)
-        })
-        .sum();
+    // Count only up to the line count that already reaches the
+    // 480px cap: message text is macro-controlled (it can embed a
+    // huge clipboard/file payload), so an unbounded count both
+    // overflowed the height arithmetic past ~143M lines (debug
+    // panic, release wrap back to the 96px floor) and scanned the
+    // whole payload on the UI thread for a height that caps anyway.
+    const MAX_LINES: usize = ((480 - CHROME_PX) / LINE_PX) as usize;
+    let mut lines: usize = 0;
+    for seg in text.split('\n') {
+        let seg = seg.strip_suffix('\r').unwrap_or(seg);
+        let remaining = MAX_LINES - lines;
+        lines += seg
+            .chars()
+            .take(remaining * CHARS_PER_LINE)
+            .count()
+            .div_ceil(CHARS_PER_LINE)
+            .max(1);
+        if lines >= MAX_LINES {
+            break;
+        }
+    }
     (CHROME_PX + lines as i32 * LINE_PX).clamp(96, 480)
 }
 
@@ -1031,6 +1045,17 @@ mod tests {
         );
         // Cap: the Flickable body scrolls past this.
         assert_eq!(message_dialog_height_px(&"x\n".repeat(200)), 480);
+        // Extreme line counts (a MESSAGE BOX embedding a huge
+        // clipboard/file payload) must still cap, not overflow the
+        // height arithmetic (debug panic / release wrap to the floor).
+        assert_eq!(message_dialog_height_px(&"\n".repeat(150_000_000)), 480);
+        // Cap boundary is exact: 27 wrapped lines fit under the cap,
+        // the 28th reaches it — whether the lines come from explicit
+        // newlines or one long wrapped paragraph.
+        assert_eq!(message_dialog_height_px(&"x\n".repeat(26)), 465);
+        assert_eq!(message_dialog_height_px(&"x\n".repeat(27)), 480);
+        assert_eq!(message_dialog_height_px(&"x".repeat(42 * 27)), 465);
+        assert_eq!(message_dialog_height_px(&"x".repeat(42 * 27 + 1)), 480);
         // The slint side must wrap + scroll + take the Rust height.
         let slint = std::fs::read_to_string(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("ui/runner_prompt.slint"),
