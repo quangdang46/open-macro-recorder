@@ -48,9 +48,36 @@ impl OpenDocumentsBatch {
 /// it without limit. Excess batches merge into the last queued one
 /// (order preserved; the drop planner opens the first macro and
 /// names the rest), and paths past the total cap become one
-/// counted notice instead of vanishing.
+/// counted notice instead of vanishing. Skipped notices are
+/// retained state too, so they are capped the same way: notices
+/// past the cap collapse into the counted summary rather than
+/// accumulating for as long as draining stays deferred.
 const MAX_QUEUED_BATCHES: usize = 16;
 const MAX_QUEUED_PATHS: usize = 256;
+const MAX_QUEUED_SKIPPED: usize = 256;
+
+/// The counted summary for documents that were not opened (and, past
+/// the notice cap, not named individually either).
+fn overflow_notice(count: usize) -> String {
+    format!("…and {count} more document(s) were not opened.")
+}
+
+/// The count in a notice written by [`overflow_notice`], if it is
+/// one. Notices from `classify_open_document_urls` always carry a
+/// different suffix, so they never parse as a summary.
+fn overflow_notice_count(notice: &str) -> Option<usize> {
+    notice
+        .strip_prefix("…and ")?
+        .strip_suffix(" more document(s) were not opened.")?
+        .parse()
+        .ok()
+}
+
+/// How many documents a dropped notice stands for: a summary stands
+/// for its whole count, any other notice for the one it names.
+fn notice_document_count(notice: &str) -> usize {
+    overflow_notice_count(notice).unwrap_or(1)
+}
 
 /// Batches delivered by the OS "open documents" event, oldest first.
 /// One batch per Apple Event, in event order.
@@ -70,9 +97,45 @@ fn push_batch(queue: &mut Vec<OpenDocumentsBatch>, mut batch: OpenDocumentsBatch
     if batch.paths.len() > room {
         let overflow = batch.paths.len() - room;
         batch.paths.truncate(room);
-        batch
-            .skipped
-            .push(format!("…and {overflow} more document(s) were not opened."));
+        batch.skipped.push(overflow_notice(overflow));
+    }
+    // Cap the retained notices as well as the paths. The first
+    // notices keep naming their documents; the rest collapse into
+    // one counted summary, so nothing is silently dropped.
+    let queued_skipped: usize = queue.iter().map(|b| b.skipped.len()).sum();
+    let notice_room = MAX_QUEUED_SKIPPED.saturating_sub(queued_skipped);
+    if batch.skipped.len() > notice_room {
+        if notice_room == 0 {
+            // The queue is already at the cap: fold every new
+            // notice into the summary already queued, or — when the
+            // cap was reached with named notices only — replace the
+            // last named notice with a summary counting it too.
+            let overflow: usize = batch.skipped.iter().map(|s| notice_document_count(s)).sum();
+            batch.skipped.clear();
+            let mut folded = false;
+            for notice in queue.iter_mut().flat_map(|b| b.skipped.iter_mut()).rev() {
+                if let Some(count) = overflow_notice_count(notice) {
+                    *notice = overflow_notice(count.saturating_add(overflow));
+                    folded = true;
+                    break;
+                }
+            }
+            if !folded {
+                if let Some(last) = queue.iter_mut().rev().find_map(|b| b.skipped.last_mut()) {
+                    *last = overflow_notice(overflow.saturating_add(1));
+                }
+            }
+        } else {
+            // Keep as many named notices as fit beside one summary
+            // slot; a dropped summary contributes its whole count.
+            let dropped = batch.skipped.split_off(notice_room - 1);
+            let overflow: usize = dropped.iter().map(|s| notice_document_count(s)).sum();
+            batch.skipped.push(overflow_notice(overflow));
+        }
+    }
+    if batch.is_empty() {
+        // Everything in this batch folded into the queued summary.
+        return;
     }
     if queue.len() >= MAX_QUEUED_BATCHES {
         if let Some(last) = queue.last_mut() {
@@ -456,6 +519,59 @@ mod tests {
         // Empty batches never queue.
         push_batch(&mut queue, OpenDocumentsBatch::default());
         assert_eq!(queue.len(), 1);
+    }
+
+    /// Skipped notices are retained queue state just like paths:
+    /// repeated events arriving while draining is deferred must not
+    /// grow them without limit. Excess notices collapse into one
+    /// counted summary instead of vanishing or accumulating.
+    #[test]
+    fn queue_caps_skipped_notices_and_counts_overflow() {
+        let skipped_batch = |range: std::ops::Range<usize>| OpenDocumentsBatch {
+            paths: Vec::new(),
+            skipped: range.map(|i| format!("doc{i} was not opened.")).collect(),
+        };
+        let total_skipped =
+            |queue: &[OpenDocumentsBatch]| queue.iter().map(|b| b.skipped.len()).sum::<usize>();
+
+        let mut queue = Vec::new();
+        push_batch(&mut queue, skipped_batch(0..200));
+        push_batch(&mut queue, skipped_batch(200..400));
+        assert_eq!(total_skipped(&queue), MAX_QUEUED_SKIPPED);
+        assert_eq!(queue[0].skipped[0], "doc0 was not opened.");
+        let summary = queue.last().unwrap().skipped.last().unwrap();
+        assert!(summary.contains("145 more"), "{summary}");
+
+        // Further events while still deferred only grow the count.
+        push_batch(&mut queue, skipped_batch(400..410));
+        assert_eq!(total_skipped(&queue), MAX_QUEUED_SKIPPED);
+        let summary = queue
+            .iter()
+            .flat_map(|b| &b.skipped)
+            .find(|s| s.contains("more document(s)"))
+            .unwrap();
+        assert!(summary.contains("155 more"), "{summary}");
+
+        // A queue filled exactly to the cap with named notices has
+        // no summary slot yet: the next overflow replaces the last
+        // named notice, counting it too, and later overflow only
+        // grows that summary.
+        let mut queue = Vec::new();
+        push_batch(&mut queue, skipped_batch(0..MAX_QUEUED_SKIPPED));
+        push_batch(
+            &mut queue,
+            skipped_batch(MAX_QUEUED_SKIPPED..MAX_QUEUED_SKIPPED + 3),
+        );
+        assert_eq!(total_skipped(&queue), MAX_QUEUED_SKIPPED);
+        let summary = queue.last().unwrap().skipped.last().unwrap();
+        assert!(summary.contains("4 more"), "{summary}");
+        push_batch(
+            &mut queue,
+            skipped_batch(MAX_QUEUED_SKIPPED + 3..MAX_QUEUED_SKIPPED + 5),
+        );
+        assert_eq!(total_skipped(&queue), MAX_QUEUED_SKIPPED);
+        let summary = queue.last().unwrap().skipped.last().unwrap();
+        assert!(summary.contains("6 more"), "{summary}");
     }
 
     #[test]
