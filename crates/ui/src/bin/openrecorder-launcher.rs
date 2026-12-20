@@ -1884,8 +1884,10 @@ fn sorted_row_order(
 }
 
 /// `lstHotKeys_ItemChecked`-adjacent selection logic — plain click
-/// selects only, Ctrl toggles, Shift extends from the anchor (the desktop UI
-/// `ListView` semantics, approximated: shift replaces with the range).
+/// selects only, Ctrl toggles, Shift extends from the anchor, and
+/// Ctrl+Shift adds the anchor range to the existing selection (the
+/// desktop UI `ListView` semantics, same as the recorder's command
+/// list).
 fn selection_changed(
     state: &Rc<RefCell<LauncherState>>,
     window: &LauncherWindow,
@@ -1929,7 +1931,14 @@ fn focus_changed_anchor(view_order: &[usize], anchor: Option<usize>, row: i32) -
 /// Pure click-selection transition for [`selection_changed`] — split
 /// out for unit tests. `row` is the VIEW position clicked; `-1` is the
 /// empty-area sentinel (a plain left-down below the last row, filtered
-/// for Ctrl/Shift Slint-side like `command_list.slint`).
+/// for Ctrl/Shift Slint-side like `command_list.slint`). Plain click
+/// selects only the row and anchors there, Ctrl toggles and anchors,
+/// Shift replaces with the anchor..=row VIEW range (anchor kept),
+/// Ctrl+Shift adds that range to the existing selection (anchor
+/// kept); a missing/stale anchor falls back to the Ctrl/plain click,
+/// and selected ids with no row in the view never ride along on Ctrl
+/// paths — the recorder's `command_list::click_selection` semantics
+/// over entry ids instead of row indices.
 fn click_selection(
     view_order: &[usize],
     selection: &BTreeSet<usize>,
@@ -1959,22 +1968,34 @@ fn click_selection(
         return (selection.clone(), anchor);
     };
     if shift {
-        if let Some(anchor_id) = anchor {
-            // the desktop UI selects the contiguous VIEW range between the
-            // anchor item and the clicked item — under a sort that is a
-            // position range in `view_order`, not an entry-index range.
-            let anchor_pos = view_order.iter().position(|&e| e == anchor_id);
-            match anchor_pos {
-                Some(ap) => {
-                    let (lo, hi) = if ap <= row { (ap, row) } else { (row, ap) };
-                    let hi = hi.min(view_order.len().saturating_sub(1));
-                    return (view_order[lo..=hi].iter().copied().collect(), anchor);
-                }
-                None => return (BTreeSet::from([idx]), anchor),
+        // the desktop UI selects the contiguous VIEW range between the
+        // anchor item and the clicked item — under a sort that is a
+        // position range in `view_order`, not an entry-index range.
+        // A missing/stale anchor (no row in the current view) leaves
+        // no range origin: fall through to the Ctrl toggle / plain
+        // click below, which re-anchors on the clicked row — keeping
+        // the dead anchor would make every later Shift+click select
+        // only its own row. Same rule as the recorder's
+        // `command_list::click_selection`.
+        if let Some(ap) = anchor.and_then(|a| view_order.iter().position(|&e| e == a)) {
+            let (lo, hi) = if ap <= row { (ap, row) } else { (row, ap) };
+            let mut next: BTreeSet<usize> = view_order[lo..=hi].iter().copied().collect();
+            if ctrl {
+                // Ctrl+Shift adds the range to the existing selection
+                // instead of replacing it, so rows picked with earlier
+                // Ctrl+clicks survive; the anchor stays put so the
+                // range can be re-extended. Selected ids with no row
+                // in the current view are stale (the list shrank
+                // under the selection) and must not ride along as
+                // phantom selected entries — a ghost row still in
+                // the view is a real row and is kept.
+                let live: BTreeSet<usize> = view_order.iter().copied().collect();
+                next.extend(selection.iter().copied().filter(|i| live.contains(i)));
             }
+            return (next, anchor);
         }
-        (BTreeSet::from([idx]), anchor)
-    } else if ctrl {
+    }
+    if ctrl {
         // Ctrl+click toggles selection AND moves the anchor to the
         // clicked row — it starts a new range, so a following
         // Shift+click/Shift+arrow ranges from here, not from a stale
@@ -1982,11 +2003,19 @@ fn click_selection(
         // first interaction). The anchor doubles as the focused item
         // for Space/arrow/type-ahead, which is also the clicked row.
         // Same rule as the recorder's `command_list::click_selection`.
-        let mut selection = selection.clone();
-        if !selection.remove(&idx) {
-            selection.insert(idx);
+        // Stale selected ids with no row in the current view drop
+        // here too, for the same reason as the Ctrl+Shift union
+        // above.
+        let live: BTreeSet<usize> = view_order.iter().copied().collect();
+        let mut next: BTreeSet<usize> = selection
+            .iter()
+            .copied()
+            .filter(|i| live.contains(i))
+            .collect();
+        if !next.remove(&idx) {
+            next.insert(idx);
         }
-        (selection, Some(idx))
+        (next, Some(idx))
     } else {
         (BTreeSet::from([idx]), Some(idx))
     }
@@ -4289,6 +4318,89 @@ mod tests {
         assert_eq!(sel, BTreeSet::from([1, 3]));
     }
 
+    /// Ctrl+Shift+click adds the anchor..=clicked VIEW range to the
+    /// existing selection instead of replacing it, like the
+    /// recorder's command list: rows picked with earlier Ctrl+clicks
+    /// must survive, and the anchor stays put so the range can be
+    /// re-extended. A stale/missing anchor leaves no range origin, so
+    /// Ctrl+Shift falls back to the Ctrl toggle and plain Shift to a
+    /// plain click — both anchoring on the clicked row, or every
+    /// later Shift+click would keep selecting only its own row.
+    /// Selected ids with no row in the current view are stale (the
+    /// list shrank under the selection) and must not ride along on
+    /// Ctrl paths as phantom selected entries; a ghost row still in
+    /// the view is a real row and survives. Sorted view rows show
+    /// entries [4, 0, 1, 2, 3].
+    #[test]
+    fn ctrl_shift_click_adds_range_and_drops_stale_rows() {
+        let view_order = vec![4, 0, 1, 2, 3];
+        // Entry 4 (row 0) was Ctrl-picked, anchor is entry 1 (row 2):
+        // Ctrl+Shift on the last row unions rows 2..=4 with {4, 1}.
+        let (sel, anchor) =
+            click_selection(&view_order, &BTreeSet::from([4, 1]), Some(1), 4, true, true);
+        assert_eq!(sel, BTreeSet::from([1, 2, 3, 4]));
+        assert_eq!(anchor, Some(1));
+        // Anchor kept: a following plain Shift+click re-extends from
+        // entry 1 and replaces with just that range.
+        let (sel, anchor) = click_selection(&view_order, &sel, anchor, 3, false, true);
+        assert_eq!(sel, BTreeSet::from([1, 2]));
+        assert_eq!(anchor, Some(1));
+        // Same upwards, overlapping the existing selection.
+        let (sel, anchor) =
+            click_selection(&view_order, &BTreeSet::from([3, 1]), Some(1), 0, true, true);
+        assert_eq!(sel, BTreeSet::from([0, 1, 3, 4]));
+        assert_eq!(anchor, Some(1));
+        // Stale anchor: Ctrl+Shift toggles like Ctrl+click (existing
+        // picks survive) and re-anchors on the clicked row.
+        let (sel, anchor) =
+            click_selection(&view_order, &BTreeSet::from([4]), Some(99), 1, true, true);
+        assert_eq!(sel, BTreeSet::from([0, 4]));
+        assert_eq!(anchor, Some(0));
+        // No anchor (Shift+click as the first interaction): selects
+        // only the clicked row but anchors there, so the next
+        // Shift+click ranges from it instead of starting over.
+        let (sel, anchor) =
+            click_selection(&view_order, &BTreeSet::from([4]), None, 2, false, true);
+        assert_eq!(sel, BTreeSet::from([1]));
+        assert_eq!(anchor, Some(1));
+        let (sel, anchor) = click_selection(&view_order, &sel, anchor, 4, false, true);
+        assert_eq!(sel, BTreeSet::from([1, 2, 3]));
+        assert_eq!(anchor, Some(1));
+        // Stale selected ids (no row in the view) drop on Ctrl and
+        // Ctrl+Shift paths instead of riding along as phantoms.
+        let (sel, _) = click_selection(
+            &view_order,
+            &BTreeSet::from([4, 99]),
+            Some(4),
+            1,
+            true,
+            false,
+        );
+        assert_eq!(sel, BTreeSet::from([0, 4]));
+        let (sel, _) = click_selection(
+            &view_order,
+            &BTreeSet::from([4, 99]),
+            Some(1),
+            4,
+            true,
+            true,
+        );
+        assert_eq!(sel, BTreeSet::from([1, 2, 3, 4]));
+        // A ghost row still in the view is not stale: Ctrl+clicking
+        // another row keeps it selected.
+        let ghost = GHOST_ROW_ID_BASE;
+        let view_order = vec![ghost, 0, 1];
+        let (sel, _) = click_selection(
+            &view_order,
+            &BTreeSet::from([ghost]),
+            Some(ghost),
+            2,
+            true,
+            false,
+        );
+        assert_eq!(sel, BTreeSet::from([1, ghost]));
+    }
+
     /// Right-click on an already-selected row keeps the
     /// multi-selection but moves the anchor (focused item) to that
     /// row, like the recorder's command list — otherwise a following
@@ -4393,22 +4505,20 @@ mod tests {
         assert_eq!(sel, BTreeSet::from([1, 2]));
         assert_eq!(anchor, Some(2));
         // Source pin: `key_navigate` really does take its keyboard
-        // position from the anchor (falling back to the selection
-        // only when there is no anchor), which is what makes the
-        // right-click focus move steer the next arrow press.
+        // position from `focus_position` (anchor first, selection
+        // only as fallback — pinned directly by
+        // `focus_position_falls_back_to_first_selected_in_view_order`),
+        // which is what makes the right-click focus move steer the
+        // next arrow press.
         let src = include_str!("openrecorder-launcher.rs");
         let nav = src
             .split(concat!("fn key", "_navigate("))
             .nth(1)
             .and_then(|rest| rest.split(concat!("fn type", "_ahead_active(")).next())
             .expect("key_navigate fn body");
-        let anchor_pos = nav.find(".anchor").expect("key_navigate reads the anchor");
-        let selection_pos = nav
-            .find(".selection")
-            .expect("key_navigate falls back to the selection");
         assert!(
-            anchor_pos < selection_pos,
-            "key_navigate must prefer the anchor over the selection              for its focus position"
+            nav.contains("focus_position(&st.view_order, &st.selection, st.anchor)"),
+            "key_navigate must derive its focus position from the anchor"
         );
     }
 
