@@ -270,7 +270,11 @@ pub(crate) fn expand_open_file_arguments(arguments: &str) -> Cow<'_, str> {
 /// `%USERPROFILE%\page.html` — `ShellExecuteW` expands and opens
 /// the file). A target with a scheme (`https://…?a=$HOME`) is
 /// returned verbatim: `$`/`%` in a URL query are data, not
-/// spellings to expand.
+/// spellings to expand. A local target also gets the `\` -> `/`
+/// separator resolution `OPEN FILE` applies after expansion:
+/// without it the expanded `%USERPROFILE%\page.html` reached the
+/// Unix launcher as a literal backslash-named file and missed,
+/// even though the intended file existed.
 #[cfg_attr(windows, allow(dead_code))]
 pub(crate) fn expand_open_url(url: &str) -> Cow<'_, str> {
     // A quoted URL (`"https://…"`) unwraps like a quoted path;
@@ -287,9 +291,19 @@ pub(crate) fn expand_open_url(url: &str) -> Cow<'_, str> {
     if url_scheme(&candidate).is_some() {
         return candidate;
     }
-    match expand_open_file_path(&candidate) {
+    let expanded = match expand_open_file_path(&candidate) {
         Cow::Borrowed(_) => candidate,
         Cow::Owned(expanded) => Cow::Owned(expanded),
+    };
+    // Same separator resolution as the `OPEN FILE` callers apply
+    // after expansion (see the doc above): the literal spelling
+    // still wins when it names a real entry, and a target missing
+    // in both spellings stays verbatim.
+    let resolved = resolve_existing(&expanded);
+    if matches!(resolved, Cow::Owned(_)) {
+        Cow::Owned(resolved.into_owned())
+    } else {
+        expanded
     }
 }
 
@@ -871,6 +885,38 @@ mod expand_tests {
         // `\\"` ends it (the tilde after it expands).
         assert_eq!(args(r#""a\" ~/x""#), r#""a\" ~/x""#);
         assert_eq!(args(r#""a\\" ~/x"#), r#""a\\" /home/u/x"#);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_url_local_path_resolves_windows_separator_spelling() {
+        // Regression: `OPEN FILE` resolves the `\` -> `/` spelling
+        // after expansion, but `OPEN WEBSITE` handed the expanded
+        // local target to the launcher verbatim, so a shared macro
+        // opening `sub\page.html` (or an expanded
+        // `%USERPROFILE%\page.html`) looked up a literal
+        // backslash-named file and missed silently.
+        let dir =
+            std::env::temp_dir().join(format!("or-macro-path-open-url-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("sub").join("page.html"), b"x").unwrap();
+        let authored = format!("{}\\sub\\page.html", dir.display());
+        assert_eq!(
+            expand_open_url(&authored),
+            format!("{}/sub/page.html", dir.display())
+        );
+        // A literal backslash-named file still wins, and a target
+        // missing in both spellings stays verbatim for the
+        // launcher's own missing-target handling.
+        let literal = dir.join("sub\\literal.html");
+        std::fs::write(&literal, b"x").unwrap();
+        assert_eq!(
+            expand_open_url(literal.to_str().unwrap()),
+            literal.to_str().unwrap()
+        );
+        let missing = format!("{}\\sub\\nope.html", dir.display());
+        assert_eq!(expand_open_url(&missing), missing);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
