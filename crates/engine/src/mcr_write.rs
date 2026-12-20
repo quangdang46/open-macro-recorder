@@ -193,14 +193,22 @@ impl From<&Settings> for CompiledExeSettings {
 impl CompiledExeSettings {
     /// The trailer line exactly as the specification writes it —
     /// `string.Format("abortkey={0};abortkeymod={1};pausekey={2};pausekeymod={3};hideplaybox={4};blockinput={5}", …)`
-    /// with bools as `"1"`/`"0"` and NO trailing newline.
+    /// with bools as `"1"`/`"0"` and NO trailing newline. Hotkey
+    /// values are written in the same sanitized ranges every
+    /// reader applies (`sanitize_trailer_vk`/`_mods`, as in
+    /// `From<&Settings>`): the fields are pub and callers set them
+    /// directly (e.g. an explicit `-1` unbind), so emitting them
+    /// verbatim produced payload text (`abortkey=-1`,
+    /// `abortkeymod=999999`) that the runner read back as a
+    /// different value (0 / masked) than the text stated.
+    /// In-range values are byte-identical to the verbatim form.
     pub fn trailer_line(&self) -> String {
         format!(
             "abortkey={};abortkeymod={};pausekey={};pausekeymod={};hideplaybox={};blockinput={}",
-            self.abort_play_key,
-            self.abort_play_key_mod.0,
-            self.pause_play_key,
-            self.pause_play_key_mod.0,
+            sanitize_trailer_vk(self.abort_play_key),
+            sanitize_trailer_mods(self.abort_play_key_mod).0,
+            sanitize_trailer_vk(self.pause_play_key),
+            sanitize_trailer_mods(self.pause_play_key_mod).0,
             if self.hide_play_wnd { "1" } else { "0" },
             if self.block_input_on_playback {
                 "1"
@@ -657,6 +665,65 @@ mod tests {
         let (text, settings) = extract_compiled_exe_trailer("abortkey=2\nDELAY : 5");
         assert_eq!(text, "DELAY : 5");
         assert_eq!(settings.unwrap().abort_play_key, 2);
+    }
+
+    #[test]
+    fn trailer_writer_canonicalizes_out_of_range_hotkeys_like_parser() {
+        // Every other trailer entry point sanitizes to the
+        // representable ranges (`From<&Settings>`, parse, apply):
+        // VKs outside 0..=255 drop to unbound 0 and modifiers mask
+        // to the four real flags. The writer was the odd one out —
+        // a directly-constructed settings value (e.g. the compile
+        // CLI's explicit `--abortkey=-1` unbind, or any caller
+        // setting the pub fields) was emitted verbatim, so the
+        // payload text disagreed with what the runner would read
+        // back (`abortkey=-1`/`999999` -> 0, `abortkeymod=999999`
+        // -> masked). The written trailer must already be the
+        // canonical form the parser produces.
+        let settings = CompiledExeSettings {
+            abort_play_key: -1,
+            abort_play_key_mod: HotkeyModifiers(999_999),
+            pause_play_key: 999_999,
+            pause_play_key_mod: HotkeyModifiers(-8),
+            hide_play_wnd: true,
+            block_input_on_playback: false,
+        };
+        assert_eq!(
+            settings.trailer_line(),
+            format!(
+                "abortkey=0;abortkeymod={};pausekey=0;pausekeymod={};\
+                 hideplaybox=1;blockinput=0",
+                999_999 & 0xF,
+                -8 & 0xF
+            )
+        );
+        // Serialize -> extract round-trips to the sanitized value,
+        // not to a second, different interpretation of the text.
+        let payload = serialize_with_trailer(&[delay(5)], &settings);
+        let (text, parsed) = extract_compiled_exe_trailer(&payload);
+        assert_eq!(text, "DELAY : 5");
+        let parsed = parsed.unwrap();
+        assert_eq!(parsed.abort_play_key, 0);
+        assert_eq!(parsed.abort_play_key_mod.0, 999_999 & 0xF);
+        assert_eq!(parsed.pause_play_key, 0);
+        assert_eq!(parsed.pause_play_key_mod.0, -8 & 0xF);
+        assert!(parsed.hide_play_wnd);
+        assert!(!parsed.block_input_on_playback);
+        // In-range values (incl. VK 0 = unbound, OEM 255, all four
+        // modifier flags) are written byte-identically to before.
+        let ok = CompiledExeSettings {
+            abort_play_key: 255,
+            abort_play_key_mod: HotkeyModifiers(15),
+            pause_play_key: 0,
+            pause_play_key_mod: HotkeyModifiers(0),
+            hide_play_wnd: false,
+            block_input_on_playback: true,
+        };
+        assert_eq!(
+            ok.trailer_line(),
+            "abortkey=255;abortkeymod=15;pausekey=0;pausekeymod=0;\
+             hideplaybox=0;blockinput=1"
+        );
     }
 
     #[test]
