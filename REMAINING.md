@@ -7,6 +7,31 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Three more audit slices merged 2026-12-20 (targeted tests green
+  on the merged head c269364: engine flow_edges 46/0, engine
+  date/text/environment/keyboard 42/0, app compile/licensed
+  32/0, `-j1`): TYPE DATE (and the compiled runner's TYPE
+  ENVIRONMENT format) no longer expands literal private-use
+  characters as format specifiers when a pasted format contains
+  the whole BMP private-use block — the marker pool now spans
+  all three private-use areas — and format expansion is
+  single-pass instead of quadratic on long pasted formats full
+  of fraction/year tokens, so playback no longer hangs past
+  the stop check; compile-to-EXE now rejects an executable
+  image as input instead of reporting "Build successful" with
+  zero commands, rejects an unreplaceable output (FIFO,
+  hard-linked) before reading the runner template or prompting
+  to overwrite, and `--licensed` overrides no longer load (or
+  sweep/import into) the persisted licence store; and playback
+  control flow was audited clean — multiple ELSE, pause/resume
+  and breakpoint inside nested REPEAT, REPEAT prompt counts
+  0/negative, and side effects inside a skipped IF branch are
+  now pinned by tests with no behaviour change. Residuals: a
+  format containing every private-use character of all three
+  areas could still collide (longer than the macro file cap),
+  compile peak memory is template plus a copy, `-o -x.exe`
+  reports a misleading missing-value error, and real
+  Windows/macOS/desktop behaviour remains DOC-20.
+- Three more audit slices merged 2026-12-20 (targeted tests green
   on the merged head 7a255cb: engine wait/if/open-file filters
   61/0, ui launcher bin focus/sort/type-ahead 11/0 under Xvfb,
   `-j1`; slice cross-check for aarch64-apple-darwin pass): WAIT
