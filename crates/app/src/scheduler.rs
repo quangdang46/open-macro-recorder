@@ -782,8 +782,10 @@ impl ScheduledMacros {
     ///   gate is "plist exists" — a user-deleted agent is NOT
     ///   resurrected; an existing-but-changed plist is healed
     ///   ([`write_launchd`] itself skips byte-identical rewrites).
-    /// - **Windows**: `schtasks` has no cheap unelevated existence probe
-    ///   (the runner cannot capture `/query` output), so the gate is a
+    /// - **Windows**: a `/query` exit code can probe existence (the
+    ///   removal paths use it), but the runner cannot capture its
+    ///   output to tell whether the installed task still matches
+    ///   this entry, so the gate is a
     ///   spec-marker check — [`schtasks_spec_is_current`] compares the
     ///   entry+exe fingerprint recorded at the last successful
     ///   `/create` ([`record_schtasks_marker`]). An unchanged spec is
@@ -1024,31 +1026,27 @@ impl ScheduledMacros {
         Self::apply_all_outcome_warning(m, &ApplyOutcome::SkippedMissingFile)
     }
 
-    /// Remove a superseded entry's OS registration, returning
-    /// whether it is confirmed gone (so the caller may prune the
-    /// store entry). A confirmed removal leaves the superseded
-    /// tombstone in the marker ([`SUPERSEDED_REMOVED_SUFFIX`])
-    /// instead of clearing it, so an identical entry re-added
-    /// later does not look already applied while its registration
-    /// is gone.
+    /// Remove `m`'s OS registration, returning whether it is
+    /// confirmed gone. Marker bookkeeping is the caller's: each
+    /// caller records a different outcome (superseded/expired
+    /// tombstone, or dropping the marker), and only on `true`.
     ///
     /// Linux confirms through the crontab script's exit status
     /// (removing an absent block still succeeds), so a failed
-    /// removal — no `crontab` binary, say — records no tombstone
-    /// and is retried at the next startup. Windows probes task
-    /// existence by exit code (`schtasks /query /tn <name>`):
-    /// absent is confirmed gone with no delete at all, present
-    /// is deleted, and a refused/unknown delete records no
-    /// tombstone and retries next startup — tombstoning an
-    /// unconfirmed delete (the previous behaviour) left a
-    /// refused task firing alongside the winner forever, only
-    /// cleanable by re-registering. On macOS the plist's absence
-    /// is itself the record, so a failed plist removal is
-    /// naturally retried while it exists. No backend confirms
-    /// nothing, so the entry is kept.
-    fn remove_superseded_registration(&self, m: &ScheduledMacro, env: &SchedulerEnv) -> bool {
-        let confirmed = if cfg!(target_os = "macos") {
-            self.remove_os_registration(m, env)
+    /// removal — no `crontab` binary, say — is unconfirmed.
+    /// Windows probes task existence by exit code
+    /// (`schtasks /query /tn <name>`): absent is confirmed gone
+    /// with no delete at all (a bare `/delete` also fails for an
+    /// absent task, indistinguishable from a refused delete),
+    /// present is deleted, and a refused/unknown probe or delete
+    /// is unconfirmed. On macOS the agent is unloaded and the
+    /// plist removed; its absence afterwards is the confirmation,
+    /// so an unremovable plist stays unconfirmed. A platform with
+    /// no backend confirms nothing.
+    fn remove_registration_confirmed(&self, m: &ScheduledMacro, env: &SchedulerEnv) -> bool {
+        if cfg!(target_os = "macos") {
+            self.remove_launchd(m, env);
+            !Self::plist_path(m, &env.launchd_dir).exists()
         } else if cfg!(windows) {
             let name = task_name(m);
             match env.runner.try_run_argv(
@@ -1076,7 +1074,24 @@ impl ScheduledMacros {
                 == Some(true)
         } else {
             false
-        };
+        }
+    }
+
+    /// Remove a superseded entry's OS registration, returning
+    /// whether it is confirmed gone (so the caller may prune the
+    /// store entry). A confirmed removal leaves the superseded
+    /// tombstone in the marker ([`SUPERSEDED_REMOVED_SUFFIX`])
+    /// instead of clearing it, so an identical entry re-added
+    /// later does not look already applied while its registration
+    /// is gone. An unconfirmed removal
+    /// ([`Self::remove_registration_confirmed`]) records no
+    /// tombstone and is retried at the next startup —
+    /// tombstoning it (the previous behaviour) left a refused
+    /// task firing alongside the winner forever, only cleanable
+    /// by re-registering. On macOS the marker is dropped instead
+    /// (the plist's absence is itself the record the gate reads).
+    fn remove_superseded_registration(&self, m: &ScheduledMacro, env: &SchedulerEnv) -> bool {
+        let confirmed = self.remove_registration_confirmed(m, env);
         if confirmed {
             if cfg!(any(windows, target_os = "linux")) {
                 if let Some(spec) = self.platform_spec_key(m, env) {
@@ -1085,6 +1100,8 @@ impl ScheduledMacros {
                         &format!("{spec}{SUPERSEDED_REMOVED_SUFFIX}"),
                     );
                 }
+            } else if cfg!(target_os = "macos") {
+                self.remove_applied_marker(&task_name(m));
             }
         } else {
             openrecorder_engine::err_line!(
@@ -1132,14 +1149,23 @@ impl ScheduledMacros {
     /// a year late, and registrations made by this build always
     /// record their boundary.
     ///
-    /// Removal is attempted once and then tombstoned in the marker
-    /// (see the OneTime bookkeeping notes at
-    /// [`marker_with_onetime_boundary`]), even when the OS delete
-    /// reports failure — e.g. `schtasks /delete` on a task the user
-    /// already deleted exits nonzero, and retrying on every app
-    /// start would spam the delete forever. The outcome is logged
-    /// either way so a missed macro is never silently dropped. The
-    /// store entry is kept; re-scheduling overwrites it.
+    /// The expired tombstone is recorded in the marker (see the
+    /// OneTime bookkeeping notes at
+    /// [`marker_with_onetime_boundary`]) only once the removal is
+    /// confirmed gone ([`Self::remove_registration_confirmed`] —
+    /// on Windows an already-deleted task is confirmed by the
+    /// existence probe, so it is not retried forever). An
+    /// unconfirmed removal leaves the marker untouched, so the
+    /// next startup retries instead of the store considering the
+    /// entry done while a leftover OS registration can still
+    /// fire the macro late. Until a retry succeeds that leftover
+    /// registration is outside this process's control and may
+    /// still fire; the entry is nevertheless reported handled
+    /// (`true`) for this startup, because falling through to
+    /// `apply` would re-register it rolled forward and run the
+    /// overdue macro about a minute later. The outcome is logged
+    /// either way so a missed macro is never silently dropped.
+    /// The store entry is kept; re-scheduling overwrites it.
     fn heal_expired_onetime(&self, m: &ScheduledMacro, env: &SchedulerEnv) -> bool {
         let Some(spec) = self.platform_spec_key(m, env) else {
             return false; // no backend on this platform, nothing installed
@@ -1180,41 +1206,24 @@ impl ScheduledMacros {
         // macro, mirroring what the cron guard does at its next
         // annual invocation — just now instead of up to a year
         // later (and, for a pre-bound block, instead of running).
-        let removed = if cfg!(target_os = "macos") {
-            let path = Self::plist_path(m, &env.launchd_dir);
-            if path.exists() {
-                self.remove_launchd(m, env);
-            }
-            !path.exists()
-        } else if cfg!(windows) {
-            env.runner.try_run_argv(
-                "schtasks",
-                &[
-                    "/delete".to_string(),
-                    "/tn".to_string(),
-                    task_name(m),
-                    "/f".to_string(),
-                ],
-            ) == Some(true)
-        } else {
-            // Linux (platform_spec_key returned Some, so not "other").
-            env.runner
-                .try_run_argv("sh", &["-c".to_string(), cron_remove_script(m)])
-                == Some(true)
-        };
-        self.record_applied_marker(
-            &task_name(m),
-            &format!("{spec}{ONETIME_EXPIRED_SEP}{}", start_stamp(boundary)),
-        );
+        let removed = self.remove_registration_confirmed(m, env);
+        if removed {
+            self.record_applied_marker(
+                &task_name(m),
+                &format!("{spec}{ONETIME_EXPIRED_SEP}{}", start_stamp(boundary)),
+            );
+        }
         openrecorder_engine::err_line!(
             "openrecorder: scheduled macro {} was set to run once at {} and that \
-             time has passed; {} its scheduled task without running it",
+             time has passed; {}",
             m.file,
             boundary.format("%Y-%m-%d %H:%M"),
             if removed {
-                "removed"
+                "removed its scheduled task without running it".to_string()
             } else {
-                "could not confirm removal of"
+                "could not confirm removal of its scheduled task; \
+                 will retry at the next startup"
+                    .to_string()
             }
         );
         true
@@ -1339,14 +1348,14 @@ impl ScheduledMacros {
     /// firing forever, with nothing left that lists it or could
     /// retry the delete. Keeping the marker also keeps the
     /// `apply_all` gate closed, so the kept entry is not
-    /// re-registered meanwhile. On Windows `schtasks /delete` also
-    /// fails for a task that is already gone, which cannot be
-    /// distinguished from a refused delete; re-scheduling the macro
-    /// (recreating the task) and removing again, or deleting the
-    /// task in Task Scheduler and re-scheduling, clears that state.
-    /// A store-save failure is likewise returned so the caller
+    /// re-registered meanwhile. On Windows an already-gone task is
+    /// confirmed by the existence probe
+    /// ([`Self::remove_registration_confirmed`]), so only a
+    /// refused/unknown probe or delete keeps the entry. A
+    /// store-save failure is likewise returned so the caller
     /// knows the entry may reappear (retrying `remove` is
-    /// idempotent: removing an absent cron block still succeeds).
+    /// idempotent: removing an absent registration still
+    /// confirms).
     pub fn remove(&mut self, m: &ScheduledMacro, env: &SchedulerEnv) -> io::Result<()> {
         if !self.remove_os_registration(m, env) {
             return Err(io::Error::other(format!(
@@ -1375,26 +1384,7 @@ impl ScheduledMacros {
     /// confirms nothing — a marker recorded by another OS sharing
     /// the home directory must not be dropped here.
     fn remove_os_registration(&self, m: &ScheduledMacro, env: &SchedulerEnv) -> bool {
-        let removed = if cfg!(target_os = "macos") {
-            self.remove_launchd(m, env);
-            !Self::plist_path(m, &env.launchd_dir).exists()
-        } else if cfg!(windows) {
-            env.runner.try_run_argv(
-                "schtasks",
-                &[
-                    "/delete".to_string(),
-                    "/tn".to_string(),
-                    task_name(m),
-                    "/f".to_string(),
-                ],
-            ) == Some(true)
-        } else if cfg!(target_os = "linux") {
-            env.runner
-                .try_run_argv("sh", &["-c".to_string(), cron_remove_script(m)])
-                == Some(true)
-        } else {
-            false
-        };
+        let removed = self.remove_registration_confirmed(m, env);
         if removed {
             // Drop the marker too (boundary/tombstone included): a
             // re-added identical entry must not inherit stale
@@ -1560,9 +1550,11 @@ impl ScheduledMacros {
 
     // ---------------- Windows: applied-spec marker ----------------
     //
-    // `schtasks /query` cannot be probed for existence without output
-    // capture the runner lacks, so `apply_all` dedup is driven by a
-    // sidecar file recording WHICH spec each task name was last
+    // `schtasks /query`'s exit code probes existence (removal paths
+    // use it), but without output capture the runner cannot tell
+    // whether the installed task matches this entry, so `apply_all`
+    // dedup is driven by a sidecar file recording WHICH spec each
+    // task name was last
     // `/create`-d with — the Windows analogue of the macOS
     // identical-plist skip (b2q). It lives next to `scheduled.json` as
     // `scheduled.applied.json` (`{ "<task name>": "<spec fingerprint>" }`)
@@ -8922,6 +8914,64 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// An expired OneTime whose removal cannot be confirmed (the
+    /// crontab backend fails, or its status is unknown) must not
+    /// be tombstoned: the block may still be installed and fire
+    /// late, so the marker stays untouched and the next startup
+    /// retries — while still never re-arming the overdue entry.
+    /// A later startup with a working backend completes the heal
+    /// and tombstones it once.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn apply_all_linux_retries_unconfirmed_expired_onetime_removal() {
+        let dir = tmpdir("onetime_heal_retry_linux");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mcr = dir.join("test.mcr");
+        fs::write(&mcr, "DELAY : 1\n").unwrap();
+
+        let rec = Rec::default();
+        let env = test_env(rec.clone(), dir.join("LaunchAgents"));
+        let mut m = entry(Frequency::OneTime);
+        m.file = mcr.to_string_lossy().into_owned();
+        m.first_run = "2020-01-01T00:00:00".into();
+        let mut store = ScheduledMacros::at_path(dir.join("scheduled.json"));
+        store.all.push(m.clone());
+        store.record_cron_marker(&m, &env, None);
+        let marker_before = store.applied_marker(&task_name(&m)).unwrap();
+
+        for status in [Some(false), None] {
+            let failing = StatusRec {
+                rec: Rec::default(),
+                status,
+            };
+            let failing_env = test_env(failing.clone(), dir.join("LaunchAgents"));
+            store.apply_all(&failing_env);
+            let calls = failing.calls();
+            assert_eq!(calls.len(), 1, "removal attempted: {calls:?}");
+            assert_eq!(calls[0].1, cron_remove_script(&m), "no re-arm: {calls:?}");
+            assert_eq!(
+                store.applied_marker(&task_name(&m)).as_deref(),
+                Some(marker_before.as_str()),
+                "no tombstone for an unconfirmed removal"
+            );
+            assert_eq!(store.all.len(), 1, "entry kept for retry");
+        }
+
+        // Working backend: removal confirmed, tombstoned, then quiet.
+        store.apply_all(&env);
+        assert_eq!(rec.calls().len(), 1, "{:?}", rec.calls());
+        assert!(
+            store
+                .applied_marker(&task_name(&m))
+                .is_some_and(|marker| marker.contains("onetime-expired:202001011430")),
+            "tombstone after confirmed removal"
+        );
+        store.apply_all(&env);
+        assert_eq!(rec.calls().len(), 1, "heal must happen once");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// The heal must NOT cancel a rolled-forward OneTime that is
     /// still pending: registering a past pick rolls the boundary to
     /// "now + 1 minute" (run-ASAP-once), and that effective boundary
@@ -9184,11 +9234,12 @@ mod tests {
 
         store.apply_all(&env);
         let calls = rec.calls();
-        assert_eq!(calls.len(), 1, "missed task must be deleted: {calls:?}");
+        assert_eq!(calls.len(), 2, "probe then delete: {calls:?}");
         assert_eq!(calls[0].0, "schtasks");
-        assert!(calls[0].1.contains("/delete"), "{:?}", calls[0]);
+        assert!(calls[0].1.contains("/query"), "{:?}", calls[0]);
+        assert!(calls[1].1.contains("/delete"), "{:?}", calls[1]);
         store.apply_all(&env);
-        assert_eq!(rec.calls().len(), 1, "heal must happen once");
+        assert_eq!(rec.calls().len(), 2, "heal must happen once");
 
         // Explicit re-register rolls forward; restart must not delete
         // the pending task.
@@ -9200,6 +9251,182 @@ mod tests {
             after_apply,
             "pending rolled-forward OneTime must not be healed away"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// An expired OneTime whose plist cannot be removed must not
+    /// be tombstoned: the marker stays untouched and the next
+    /// startup retries the unload/removal, without re-arming the
+    /// entry. Once the plist is removable the heal completes and
+    /// tombstones once.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn apply_all_macos_retries_unremovable_expired_onetime_plist() {
+        let dir = tmpdir("onetime_heal_retry_macos");
+        let _ = fs::remove_dir_all(&dir);
+        let launchd = dir.join("LaunchAgents");
+        fs::create_dir_all(&launchd).unwrap();
+        let mcr = dir.join("test.mcr");
+        fs::write(&mcr, "DELAY : 1\n").unwrap();
+
+        let rec = Rec::default();
+        let env = test_env(rec.clone(), launchd.clone());
+        let mut m = entry(Frequency::OneTime);
+        m.file = mcr.to_string_lossy().into_owned();
+        m.first_run = "2020-01-01T00:00:00".into();
+        let boundary = NaiveDate::from_ymd_opt(2020, 1, 1)
+            .unwrap()
+            .and_hms_opt(14, 30, 0)
+            .unwrap();
+        let mut store = ScheduledMacros::at_path(dir.join("scheduled.json"));
+        store.all.push(m.clone());
+        store.record_launchd_marker(&m, &env, Some(boundary));
+        let marker_before = store.applied_marker(&task_name(&m)).unwrap();
+        // A directory at the plist path cannot be removed as a file.
+        let plist_path = launchd.join("test.mcr - Macro.plist");
+        fs::create_dir_all(&plist_path).unwrap();
+
+        store.apply_all(&env);
+        store.apply_all(&env);
+        assert_eq!(rec.calls().len(), 2, "removal retried: {:?}", rec.calls());
+        assert!(
+            rec.calls().iter().all(|(_, a)| a.contains("unload")),
+            "no re-arm: {:?}",
+            rec.calls()
+        );
+        assert_eq!(
+            store.applied_marker(&task_name(&m)).as_deref(),
+            Some(marker_before.as_str()),
+            "no tombstone for an unconfirmed removal"
+        );
+        assert_eq!(store.all.len(), 1, "entry kept for retry");
+
+        // Removable again: heal completes, tombstones, then quiet.
+        fs::remove_dir_all(&plist_path).unwrap();
+        fs::write(&plist_path, "plist").unwrap();
+        store.apply_all(&env);
+        assert!(!plist_path.exists(), "missed plist must be removed");
+        assert!(
+            store
+                .applied_marker(&task_name(&m))
+                .is_some_and(|marker| marker.contains("onetime-expired:202001011430")),
+            "tombstone after confirmed removal"
+        );
+        let calls = rec.calls().len();
+        store.apply_all(&env);
+        assert_eq!(rec.calls().len(), calls, "heal must happen once");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// An expired OneTime whose Windows delete is refused (or
+    /// whose existence probe cannot report a status) must not be
+    /// tombstoned: the task may still be registered and fire
+    /// late, so the marker stays untouched and the next startup
+    /// retries — without re-registering the overdue entry. A
+    /// task already gone is confirmed by the probe alone, with
+    /// no delete, and tombstoned once.
+    #[cfg(windows)]
+    #[test]
+    fn apply_all_windows_retries_unconfirmed_expired_onetime_removal() {
+        #[derive(Clone)]
+        struct QueryRec {
+            rec: Rec,
+            query: Option<bool>,
+            delete_ok: bool,
+        }
+        impl CommandRunner for QueryRec {
+            fn run(&self, program: &str, args: &str) {
+                self.rec.run(program, args);
+            }
+            fn run_argv(&self, program: &str, args: &[String]) {
+                self.rec.run_argv(program, args);
+            }
+            fn try_run_argv(&self, program: &str, args: &[String]) -> Option<bool> {
+                self.run_argv(program, args);
+                match args.first().map(String::as_str) {
+                    Some("/query") => self.query,
+                    Some("/delete") => Some(self.delete_ok),
+                    _ => Some(true),
+                }
+            }
+        }
+
+        let dir = tmpdir("onetime_heal_retry_win");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mcr = dir.join("test.mcr");
+        fs::write(&mcr, "DELAY : 1\n").unwrap();
+
+        let rec = Rec::default();
+        let env = test_env(rec.clone(), dir.join("LaunchAgents"));
+        let mut m = entry(Frequency::OneTime);
+        m.file = mcr.to_string_lossy().into_owned();
+        m.first_run = "2020-01-01T00:00:00".into();
+        let mut store = ScheduledMacros::at_path(dir.join("scheduled.json"));
+        store.all.push(m.clone());
+        store.record_schtasks_marker(&m, &env, None);
+        let marker_before = store.applied_marker(&task_name(&m)).unwrap();
+
+        // Task exists, delete refused: retried, never tombstoned
+        // or re-registered.
+        let refused = QueryRec {
+            rec: Rec::default(),
+            query: Some(true),
+            delete_ok: false,
+        };
+        let refused_env = test_env(refused.clone(), dir.join("LaunchAgents"));
+        store.apply_all(&refused_env);
+        store.apply_all(&refused_env);
+        let calls = refused.rec.calls();
+        assert_eq!(calls.len(), 4, "probe+delete retried: {calls:?}");
+        assert!(
+            !calls.iter().any(|(_, a)| a.contains("/create")),
+            "no re-arm: {calls:?}"
+        );
+        assert_eq!(
+            store.applied_marker(&task_name(&m)).as_deref(),
+            Some(marker_before.as_str()),
+            "no tombstone for a refused delete"
+        );
+        assert_eq!(store.all.len(), 1, "entry kept for retry");
+
+        // Probe status unknown: no delete is attempted on a guess,
+        // and still no tombstone.
+        let unknown = QueryRec {
+            rec: Rec::default(),
+            query: None,
+            delete_ok: true,
+        };
+        let unknown_env = test_env(unknown.clone(), dir.join("LaunchAgents"));
+        store.apply_all(&unknown_env);
+        let calls = unknown.rec.calls();
+        assert_eq!(calls.len(), 1, "probe only: {calls:?}");
+        assert!(calls[0].1.contains("/query"), "{calls:?}");
+        assert_eq!(
+            store.applied_marker(&task_name(&m)).as_deref(),
+            Some(marker_before.as_str()),
+            "no tombstone for an unknown probe"
+        );
+
+        // Task already gone: probe confirms, no delete, tombstoned
+        // once and quiet afterwards.
+        let gone = QueryRec {
+            rec: Rec::default(),
+            query: Some(false),
+            delete_ok: false,
+        };
+        let gone_env = test_env(gone.clone(), dir.join("LaunchAgents"));
+        store.apply_all(&gone_env);
+        let calls = gone.rec.calls();
+        assert_eq!(calls.len(), 1, "probe only: {calls:?}");
+        assert!(
+            store
+                .applied_marker(&task_name(&m))
+                .is_some_and(|marker| marker.contains("onetime-expired:202001011430")),
+            "tombstone after confirmed removal"
+        );
+        store.apply_all(&gone_env);
+        assert_eq!(gone.rec.calls().len(), 1, "heal must happen once");
         let _ = fs::remove_dir_all(&dir);
     }
 
