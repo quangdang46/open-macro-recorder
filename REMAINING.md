@@ -2469,6 +2469,24 @@ evidence from the named platform before it is marked done.
   waits for it to finish, long runner prompt labels can still clip
   in the prompt dialog, and real Windows/macOS/desktop behaviour
   remains DOC-20.
+- Three more audit slices merged 2026-12-20 (targeted tests green
+  on the merged head 1529288: app file_assoc/ui_scale 24/0, engine
+  primitives/culture 15/0, ui fonts 5/0, `-j1`): `.mcr`
+  association entries now escape Exec backslashes to spec (four in
+  file), escape the Icon keyfile value, refuse a non-UTF8 exe path
+  instead of writing a lossy entry, and map verbatim UNC paths
+  back to `\\server\share`; culture-aware search is KMP streaming
+  with O(needle) memory instead of quadratic time plus a
+  whole-haystack char table (IF CLIPBOARD at its 32 MiB cap);
+  UI-scale env handling trims padded overrides, never exports
+  NaN/inf/non-positive factors, clamps to 0.5–3.0 and clears
+  non-UTF8 env at native; and the font fallback chain only counts
+  files the font collection actually accepts, probes absolute
+  HOME/XDG dirs (incl. `$XDG_DATA_HOME/fonts`) and matches
+  `.otf`/`.ttc`/variable-font substitute names. Residuals: the
+  engine headless Exec tokenizer still parses one escape layer, so
+  a spec-correct entry with backslashes tokenizes doubled there;
+  real Windows/macOS/desktop behaviour remains DOC-20.
 
 ## Hard platform limits (documented, not bugs)
 
