@@ -1708,13 +1708,19 @@ fn recent_document_is_lossy(text: &str) -> bool {
 /// probing the next dead spelling behind the one the add just
 /// registered as timed out. Past the deadline the check still
 /// catches blank/lexical-duplicate/over-cap damage lexically,
-/// and an alias-duplicate pair an earlier phase resolved via
-/// the canonical cache (see [`RecentCanonicalizeState`]); only
-/// an alias pair never resolved in this process and sitting
-/// behind a dead spelling can still slip past — and then the
-/// spelling the save drops is a redundant alias of the
-/// retained entry, so no distinct file is lost, only the
-/// duplicate spelling's `.bak` trace.
+/// an alias-duplicate pair an earlier phase resolved via the
+/// canonical cache (see [`RecentCanonicalizeState`]), and a
+/// `..`/case-variant alias pair via the normalised lexical
+/// fallback; while budget remains it also probes same-file-name
+/// alias candidates before unique-name spellings, so a fast
+/// local pair behind a dead entry resolves before the dead
+/// entry can eat the budget. Only an alias pair never resolved
+/// in this process, with distinct file names (a renamed file
+/// symlink), sitting behind a dead spelling that already ate
+/// the budget can still slip past — and then the spelling the
+/// save drops is a redundant alias of the retained entry, so
+/// no distinct file is lost, only the duplicate spelling's
+/// `.bak` trace.
 fn recent_document_is_lossy_within(
     text: &str,
     deadline: Instant,
@@ -5326,13 +5332,103 @@ enum RecentPathKey {
 }
 
 fn lexical_recent_key(p: &str) -> RecentPathKey {
-    RecentPathKey::Lexical(
-        Path::new(p)
-            .components()
-            .filter(|c| *c != std::path::Component::CurDir)
-            .map(|c| c.as_os_str().to_os_string())
-            .collect(),
-    )
+    RecentPathKey::Lexical(recent_path_components(Path::new(p)))
+}
+
+fn recent_path_components(p: &Path) -> Vec<std::ffi::OsString> {
+    p.components()
+        .filter(|c| *c != std::path::Component::CurDir)
+        .map(|c| c.as_os_str().to_os_string())
+        .collect()
+}
+
+/// Case-fold path components where the platform filesystem is
+/// conventionally case-insensitive, so a case-variant spelling
+/// normalises onto its sibling. On case-sensitive platforms
+/// components pass through verbatim: `A.mcr`/`a.mcr` there are
+/// usually distinct files, and the lossy check must not
+/// preserve on their account.
+#[cfg(any(windows, target_os = "macos"))]
+fn fold_recent_components(components: &[std::ffi::OsString]) -> Vec<std::ffi::OsString> {
+    components
+        .iter()
+        .map(|c| match c.to_str() {
+            Some(text) => std::ffi::OsString::from(text.to_lowercase()),
+            None => c.clone(),
+        })
+        .collect()
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn fold_recent_components(components: &[std::ffi::OsString]) -> Vec<std::ffi::OsString> {
+    components.to_vec()
+}
+
+/// Lexically normalised components for the preserve/lossy
+/// check's unresolved fallback: `.` dropped, `..` collapsed
+/// against the preceding normal component (kept when it would
+/// escape a relative path, dropped at a root), case folded per
+/// [`fold_recent_components`]. Collapsing `..` is wrong across
+/// symlinks, which is exactly why load/add dedupe never uses
+/// this — but the lossy check only decides whether to keep a
+/// `.bak` trace, so a false positive there costs one unneeded
+/// backup, while a true `..` alias pair behind a dead spelling
+/// is recognised with no filesystem probe at all.
+fn normalised_recent_components(p: &str) -> Vec<std::ffi::OsString> {
+    use std::path::Component;
+    // (component, is a normal name a `..` may collapse)
+    let mut out: Vec<(std::ffi::OsString, bool)> = Vec::new();
+    let mut rooted = false;
+    for component in Path::new(p).components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if out.last().is_some_and(|(_, normal)| *normal) {
+                    out.pop();
+                } else if !rooted {
+                    out.push((component.as_os_str().to_os_string(), false));
+                }
+            }
+            Component::Normal(name) => out.push((name.to_os_string(), true)),
+            prefix_or_root => {
+                rooted = true;
+                out.push((prefix_or_root.as_os_str().to_os_string(), false));
+            }
+        }
+    }
+    let components: Vec<std::ffi::OsString> = out.into_iter().map(|(c, _)| c).collect();
+    fold_recent_components(&components)
+}
+
+/// Which spellings could be an alias of another spelling in the
+/// same batch: two distinct spellings sharing a file name
+/// (case-insensitively) are the alias candidates — a symlinked
+/// directory, a `..` detour, or a case variant all keep the
+/// file's name. Only a renamed file symlink does not, and no
+/// lexical signal can spot that one. Used by the lossy check
+/// alone to order its probes (see [`recent_path_keys_bounded`]).
+fn recent_alias_candidates(spellings: &[String]) -> Vec<bool> {
+    let mut by_name: HashMap<String, Vec<&str>> = HashMap::new();
+    for spelling in spellings {
+        if let Some(name) = Path::new(spelling).file_name() {
+            let distinct = by_name
+                .entry(name.to_string_lossy().to_lowercase())
+                .or_default();
+            if !distinct.contains(&spelling.as_str()) {
+                distinct.push(spelling.as_str());
+            }
+        }
+    }
+    spellings
+        .iter()
+        .map(|spelling| {
+            Path::new(spelling).file_name().is_some_and(|name| {
+                by_name
+                    .get(&name.to_string_lossy().to_lowercase())
+                    .is_some_and(|distinct| distinct.len() > 1)
+            })
+        })
+        .collect()
 }
 
 /// Total time one Recent load / record may spend canonicalising
@@ -5474,14 +5570,23 @@ fn recent_canonicalize_deadline() -> Instant {
 /// spawn) probes nothing.
 ///
 /// With `cached_fallback` (the save's preserve/lossy check
-/// only — see [`RecentCanonicalizeState`]), a spelling this
-/// batch could not resolve (past the deadline, inside its skip
-/// window, or behind the spelling that ate the budget) keys by
-/// its cached canonical path when one exists, so an
-/// alias-duplicate pair resolved by an earlier phase is still
-/// recognised without probing. A spelling the batch DID resolve
-/// — including to "missing" — never falls back: the fresh
-/// answer wins over the cache.
+/// only — see [`RecentCanonicalizeState`]), two extra defences
+/// keep an alias-duplicate pair behind a dead spelling from
+/// slipping past the preserve, neither probing anything extra:
+/// same-file-name alias candidates (see
+/// [`recent_alias_candidates`]) probe before unique-name
+/// spellings, so a fast local pair resolves before a dead
+/// unique entry ahead of it in the document can eat the whole
+/// budget; and a spelling the batch still could not resolve
+/// (past the deadline, inside its skip window, or behind the
+/// spelling that ate the budget) keys by its cached canonical
+/// path when one exists, else by its lexically normalised form
+/// (see [`normalised_recent_components`]), seeded against the
+/// keys the rest of the document already produced. A spelling
+/// the batch DID resolve — including to "missing" — never
+/// falls back: the fresh answer wins over cache and lexical
+/// normalisation alike. Load/add never take either defence, so
+/// their dedupe semantics and probe order are unchanged.
 fn recent_path_keys_bounded(
     spellings: &[String],
     budget: Duration,
@@ -5494,7 +5599,7 @@ fn recent_path_keys_bounded(
     // only the rest may take the cached fallback.
     let mut resolved = vec![false; spellings.len()];
     if budget.is_zero() {
-        apply_recent_canonical_cache(spellings, &resolved, registry, cached_fallback, &mut keys);
+        apply_recent_lossy_fallback(spellings, &resolved, registry, cached_fallback, &mut keys);
         return keys;
     }
     // Distinct spellings worth probing, each with every index it
@@ -5513,7 +5618,17 @@ fn recent_path_keys_bounded(
         state
             .timed_out
             .retain(|_, skip| skip.retry_at > now || !skip.worker_done.load(Ordering::Relaxed));
-        for (idx, spelling) in spellings.iter().enumerate() {
+        // Probe order: document order, except the lossy check
+        // probes alias candidates first (stable within each
+        // group) so a dead unique-name spelling cannot eat the
+        // budget ahead of a fast alias pair behind it.
+        let candidates = cached_fallback.then(|| recent_alias_candidates(spellings));
+        let mut order: Vec<usize> = (0..spellings.len()).collect();
+        if let Some(candidates) = &candidates {
+            order.sort_by_key(|&idx| !candidates[idx]);
+        }
+        for idx in order {
+            let spelling = &spellings[idx];
             if state.timed_out.contains_key(spelling.as_str()) {
                 continue;
             }
@@ -5531,7 +5646,7 @@ fn recent_path_keys_bounded(
         }
     }
     if work.is_empty() {
-        apply_recent_canonical_cache(spellings, &resolved, registry, cached_fallback, &mut keys);
+        apply_recent_lossy_fallback(spellings, &resolved, registry, cached_fallback, &mut keys);
         return keys;
     }
     let work = Arc::new(work);
@@ -5557,7 +5672,7 @@ fn recent_path_keys_bounded(
             }
         });
     if spawned.is_err() {
-        apply_recent_canonical_cache(spellings, &resolved, registry, cached_fallback, &mut keys);
+        apply_recent_lossy_fallback(spellings, &resolved, registry, cached_fallback, &mut keys);
         return keys;
     }
     let deadline = Instant::now() + budget;
@@ -5624,16 +5739,20 @@ fn recent_path_keys_bounded(
         }
     }
     cancelled.store(true, Ordering::Relaxed);
-    apply_recent_canonical_cache(spellings, &resolved, registry, cached_fallback, &mut keys);
+    apply_recent_lossy_fallback(spellings, &resolved, registry, cached_fallback, &mut keys);
     keys
 }
 
-/// Key every spelling the batch did not resolve by its cached
-/// canonical path, when the caller asked for the fallback (the
-/// preserve/lossy check; see [`RecentCanonicalizeState`]).
-/// Probes nothing, so it is safe past the deadline and inside a
-/// skip window.
-fn apply_recent_canonical_cache(
+/// Key every spelling the batch did not resolve for the
+/// preserve/lossy check (see [`RecentCanonicalizeState`]): by
+/// its cached canonical path when an earlier phase resolved it,
+/// else by its lexically normalised form — adopting another
+/// entry's key outright when that entry's canonical/lexical
+/// components normalise to the same form, so an unresolved
+/// `..`/case-variant spelling still collides with the resolved
+/// sibling it aliases. Probes nothing, so it is safe past the
+/// deadline and inside a skip window.
+fn apply_recent_lossy_fallback(
     spellings: &[String],
     resolved: &[bool],
     registry: &RecentCanonicalizeRegistry,
@@ -5643,20 +5762,32 @@ fn apply_recent_canonical_cache(
     if !cached_fallback {
         return;
     }
-    let state = recent_canonicalize_state(registry);
-    let Some(state) = state.as_ref() else {
-        return;
-    };
-    if state.canonical.is_empty() {
-        return;
-    }
     for (idx, spelling) in spellings.iter().enumerate() {
         if resolved.get(idx).copied().unwrap_or(false) {
             continue;
         }
-        if let Some(canonical) = state.canonical.get(spelling.as_str()) {
-            keys[idx] = RecentPathKey::Canonical(canonical.clone());
+        let cached = {
+            let state = recent_canonicalize_state(registry);
+            state
+                .as_ref()
+                .and_then(|state| state.canonical.get(spelling.as_str()).cloned())
+        };
+        if let Some(canonical) = cached {
+            keys[idx] = RecentPathKey::Canonical(canonical);
+            continue;
         }
+        let normalised = normalised_recent_components(spelling);
+        let adopted = keys.iter().enumerate().find_map(|(other, key)| {
+            if other == idx {
+                return None;
+            }
+            let components = match key {
+                RecentPathKey::Canonical(path) => recent_path_components(path),
+                RecentPathKey::Lexical(components) => components.clone(),
+            };
+            (fold_recent_components(&components) == normalised).then(|| key.clone())
+        });
+        keys[idx] = adopted.unwrap_or(RecentPathKey::Lexical(normalised));
     }
 }
 
@@ -7512,10 +7643,12 @@ mod tests {
     #[test]
     fn recent_alias_cache_scope_and_unresolved_residual() {
         // Pin the cache's scope and the remaining residual:
-        // - an alias pair NEVER resolved in this process is
-        //   still missed past the deadline (nothing paid for its
-        //   identity yet, and probing it is exactly the hang the
-        //   budget exists to avoid);
+        // - an alias pair NEVER resolved in this process, with
+        //   distinct file names and no `..` detour for the
+        //   lexical fallback to collapse, is still missed past
+        //   the deadline (nothing paid for its identity yet, and
+        //   probing it is exactly the hang the budget exists to
+        //   avoid);
         // - once resolved, the lossy check recognises the pair
         //   past the deadline from the cache;
         // - load dedupe never uses the cache, so a stale entry
@@ -7583,6 +7716,117 @@ mod tests {
             Instant::now() + Duration::from_secs(5),
             &registry,
             &canonicalize
+        ));
+    }
+
+    #[test]
+    fn recent_lossy_check_reaches_alias_pair_behind_dead_spelling() {
+        // An alias pair never resolved in this process, sitting
+        // behind a dead spelling, used to miss the preserve: the
+        // lossy check probed in document order, the dead spelling
+        // ate the whole budget, and the pair keyed lexically as
+        // two distinct entries. Two cheap, probe-free/order-only
+        // defences, scoped to the lossy check alone:
+        // - spellings sharing a file name with another entry (the
+        //   alias candidates) probe before unique-name spellings,
+        //   so a fast local pair resolves before a dead unique
+        //   entry can eat the budget — same budget, same single
+        //   worker, no extra probes;
+        // - a spelling still unresolved past the deadline keys by
+        //   its lexically normalised form (`..` collapsed), so a
+        //   `..` alias pair is recognised with no probe at all.
+        //   A fresh resolution proving the pair distinct still
+        //   wins, and load dedupe never sees either defence.
+        let registry: RecentCanonicalizeRegistry = Mutex::new(None);
+        let probed: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let probed_in_worker = Arc::clone(&probed);
+        let canonicalize: RecentCanonicalizer = Arc::new(move |p: &str| {
+            probed_in_worker.lock().unwrap().push(p.to_string());
+            if p.starts_with("dead") {
+                std::thread::sleep(Duration::from_secs(3));
+            }
+            if p.contains("same.mcr") {
+                Some(PathBuf::from("/canonical/same.mcr"))
+            } else {
+                Some(PathBuf::from(format!("/canonical/{p}")))
+            }
+        });
+
+        // Symlink-style alias pair behind a dead spelling, budget
+        // intact when the check starts: candidates probe first.
+        let text = r#"["dead/other.mcr","link/same.mcr","real/same.mcr"]"#;
+        let started = Instant::now();
+        assert!(recent_document_is_lossy_within(
+            text,
+            Instant::now() + Duration::from_millis(300),
+            &registry,
+            &canonicalize
+        ));
+        assert!(
+            started.elapsed() < Duration::from_millis(900),
+            "candidate-first probing must stay in budget: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(
+            *probed.lock().unwrap(),
+            [
+                "link/same.mcr".to_string(),
+                "real/same.mcr".to_string(),
+                "dead/other.mcr".to_string()
+            ]
+        );
+
+        // `..` alias pair with the deadline already past (an
+        // earlier phase ate it): recognised lexically, probing
+        // nothing, even though neither spelling ever resolved.
+        let registry: RecentCanonicalizeRegistry = Mutex::new(None);
+        probed.lock().unwrap().clear();
+        let text = r#"["dead/other.mcr","/macros/sub/../same.mcr","/macros/same.mcr"]"#;
+        assert!(recent_document_is_lossy_within(
+            text,
+            Instant::now() - Duration::from_secs(1),
+            &registry,
+            &canonicalize
+        ));
+        assert!(probed.lock().unwrap().is_empty());
+
+        // Load dedupe is untouched: past the deadline both `..`
+        // spellings survive (collapsing `..` lexically would be
+        // wrong across symlinks, so only the preserve check —
+        // where a false positive costs one `.bak` — may do it).
+        let store = temp_file("recent-alias-behind-dead");
+        fs::write(&store, text).unwrap();
+        let files = load_recent_files_from_within(
+            &store,
+            Instant::now() - Duration::from_secs(1),
+            &registry,
+            &canonicalize,
+        );
+        assert_eq!(
+            files,
+            [
+                "dead/other.mcr",
+                "/macros/sub/../same.mcr",
+                "/macros/same.mcr"
+            ]
+        );
+
+        // A fresh resolution proving a `..` pair distinct (the
+        // `..` crosses a symlink to elsewhere) beats the lexical
+        // fallback: no preserve for two genuinely distinct files.
+        let registry: RecentCanonicalizeRegistry = Mutex::new(None);
+        let distinct: RecentCanonicalizer = Arc::new(|p: &str| {
+            if p.contains("sub") {
+                Some(PathBuf::from("/elsewhere/same.mcr"))
+            } else {
+                Some(PathBuf::from("/macros/same.mcr"))
+            }
+        });
+        assert!(!recent_document_is_lossy_within(
+            r#"["/macros/sub/../same.mcr","/macros/same.mcr"]"#,
+            Instant::now() + Duration::from_secs(5),
+            &registry,
+            &distinct
         ));
     }
 
