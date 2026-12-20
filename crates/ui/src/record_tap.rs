@@ -127,21 +127,7 @@ impl InputTapHandle {
     /// left a silently dead session recording nothing.
     #[cfg(target_os = "linux")]
     pub(crate) fn portal_recording_error(&self) -> Option<String> {
-        use openrecorder_engine::PortalCaptureState;
-        let status = self.recorder.as_ref()?.portal_status()?;
-        match status.state {
-            PortalCaptureState::Disabled
-            | PortalCaptureState::Revoked
-            | PortalCaptureState::Failed => Some(format!(
-                "Wayland input recording stopped ({}) — the desktop \
-                 revoked or disabled input capture; stop and start \
-                 recording again to re-grant consent",
-                status
-                    .last_error
-                    .unwrap_or_else(|| "capture session ended".to_string())
-            )),
-            _ => None,
-        }
+        portal_error_text(&self.recorder.as_ref()?.portal_status()?)
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -163,6 +149,56 @@ impl InputTapHandle {
 impl Drop for InputTapHandle {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+/// User-facing text for a mid-session portal capture failure, `None`
+/// while the session is healthy (armed/active/establishing) or idle.
+#[cfg(target_os = "linux")]
+fn portal_error_text(status: &openrecorder_engine::PortalCaptureStatus) -> Option<String> {
+    use openrecorder_engine::PortalCaptureState;
+    match status.state {
+        PortalCaptureState::Disabled | PortalCaptureState::Revoked | PortalCaptureState::Failed => {
+            Some(format!(
+                "Wayland input recording stopped ({}) — the desktop \
+                 revoked or disabled input capture; stop and start \
+                 recording again to re-grant consent",
+                bounded_reason(status.last_error.as_deref())
+            ))
+        }
+        _ => None,
+    }
+}
+
+/// The failure reason comes from the compositor/portal over D-Bus, so
+/// it is untrusted display text: an unbounded or control-character
+/// laden string would blow up the warning dialog (and the caller's
+/// seen-warning set that retains it), and an empty one rendered as a
+/// bare `stopped ()`. Flatten to one line, cap the length, and fall
+/// back to a generic reason when nothing printable remains.
+#[cfg(target_os = "linux")]
+fn bounded_reason(raw: Option<&str>) -> String {
+    const MAX_CHARS: usize = 512;
+    let mut out = String::new();
+    let mut chars = 0usize;
+    // Trim first so leading blank/control padding cannot consume the
+    // whole cap and hide the printable reason behind it.
+    let raw = raw
+        .unwrap_or_default()
+        .trim_matches(|c: char| c.is_whitespace() || c.is_control());
+    for ch in raw.chars() {
+        if chars == MAX_CHARS {
+            out.push('…');
+            break;
+        }
+        out.push(if ch.is_control() { ' ' } else { ch });
+        chars += 1;
+    }
+    let out = out.trim();
+    if out.is_empty() {
+        "capture session ended".to_string()
+    } else {
+        out.to_string()
     }
 }
 
@@ -320,4 +356,115 @@ pub(crate) fn start_input_tap(
 #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 pub(crate) fn start_input_tap(_inner: Weak<Inner>) -> Result<InputTapHandle, String> {
     Err("input recording is not supported on this platform".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(target_os = "linux")]
+    fn status(
+        state: openrecorder_engine::PortalCaptureState,
+        last_error: Option<&str>,
+    ) -> openrecorder_engine::PortalCaptureStatus {
+        openrecorder_engine::PortalCaptureStatus {
+            state,
+            capabilities: 0,
+            last_error: last_error.map(str::to_string),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn portal_error_only_for_terminal_states() {
+        use openrecorder_engine::PortalCaptureState as S;
+        for state in [S::Idle, S::Establishing, S::Enabled, S::Active] {
+            assert_eq!(portal_error_text(&status(state, Some("boom"))), None);
+        }
+        for state in [S::Disabled, S::Revoked, S::Failed] {
+            let text = portal_error_text(&status(state, Some("boom"))).unwrap();
+            assert!(text.contains("(boom)"), "{text}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn portal_error_reason_is_bounded_single_line() {
+        use openrecorder_engine::PortalCaptureState as S;
+        // Empty / whitespace / control-only reasons fall back instead
+        // of rendering a bare `stopped ()`.
+        for raw in [None, Some(""), Some("  \n\t "), Some("\u{0}\u{7}")] {
+            let text = portal_error_text(&status(S::Failed, raw)).unwrap();
+            assert!(text.contains("(capture session ended)"), "{text}");
+        }
+        // Embedded newlines/control chars flatten to spaces.
+        let text = portal_error_text(&status(S::Revoked, Some("line1\nline2\u{1b}[31m"))).unwrap();
+        assert!(text.contains("(line1 line2 [31m)"), "{text}");
+        assert!(!text.contains('\n') && !text.contains('\u{1b}'), "{text}");
+        // A compositor-supplied mega-string is capped (char-boundary
+        // safe with multibyte input) and marked as truncated.
+        let huge = "é".repeat(100_000);
+        let text = portal_error_text(&status(S::Disabled, Some(&huge))).unwrap();
+        assert!(text.chars().count() < 700, "{}", text.chars().count());
+        assert!(text.contains('…'), "{text}");
+        // Leading blank/control padding must not consume the cap and
+        // hide the printable reason behind it.
+        let padded = format!("{}\u{0}real reason", " ".repeat(600));
+        let text = portal_error_text(&status(S::Failed, Some(&padded))).unwrap();
+        assert!(text.contains("(real reason)"), "{text}");
+        // Exactly at the cap: no truncation marker.
+        let exact = "a".repeat(512);
+        let text = portal_error_text(&status(S::Failed, Some(&exact))).unwrap();
+        assert!(!text.contains('…'), "{text}");
+    }
+
+    /// Stop/flush latch invariants on a handle whose tap never
+    /// started (and after it has stopped): every entry point is a
+    /// no-op rather than a panic, hang, or resurrected recorder, in
+    /// any order and repeated — pause/stop/shutdown/drop can race
+    /// these calls against each other.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_handle_stop_flush_idempotent_any_order() {
+        let mut tap = InputTapHandle {
+            recorder: Some(openrecorder_engine::LinuxInputRecorder::new()),
+        };
+        tap.flush();
+        tap.flush_discard();
+        assert_eq!(tap.portal_recording_error(), None);
+        tap.stop_discard_queued();
+        // After stop the recorder is gone: flushes and a second
+        // (deliver-mode) stop must not resurrect or re-drain it.
+        tap.flush();
+        tap.flush_discard();
+        tap.stop();
+        tap.stop_discard_queued();
+        assert_eq!(tap.portal_recording_error(), None);
+        drop(tap);
+
+        let mut empty = InputTapHandle { recorder: None };
+        empty.flush();
+        empty.flush_discard();
+        empty.stop();
+        empty.stop_discard_queued();
+        assert_eq!(empty.portal_recording_error(), None);
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn portal_recording_error_none_off_linux() {
+        #[cfg(windows)]
+        let mut tap = InputTapHandle { hook: None };
+        #[cfg(target_os = "macos")]
+        let mut tap = InputTapHandle {
+            stop_tx: std::sync::mpsc::channel().0,
+            join: None,
+        };
+        #[cfg(not(any(windows, target_os = "macos")))]
+        let mut tap = InputTapHandle;
+        assert_eq!(tap.portal_recording_error(), None);
+        tap.stop();
+        tap.stop_discard_queued();
+        tap.stop();
+    }
 }
