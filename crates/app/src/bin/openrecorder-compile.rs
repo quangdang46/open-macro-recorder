@@ -439,6 +439,23 @@ fn resolve_output_path(requested: &Path) -> Result<PathBuf> {
     }
 }
 
+/// Resolve the trial-cap licence gate: an explicit
+/// `--licensed[=true|false]` override wins WITHOUT consulting the
+/// persisted store (`load_persisted` is not called — loading it
+/// sweeps config-dir orphans and, on Windows, can import the
+/// registry licence and write `license.json`, which an override
+/// invocation must not do); without an override the persisted
+/// licence decides.
+fn resolve_licensed(
+    licensed_override: Option<bool>,
+    load_persisted: impl FnOnce() -> bool,
+) -> bool {
+    match licensed_override {
+        Some(v) => v,
+        None => load_persisted(),
+    }
+}
+
 fn run() -> Result<()> {
     let args = match parse_args()? {
         Parsed::Help => {
@@ -470,6 +487,11 @@ fn run() -> Result<()> {
     // asks to confirm it, and `--force` does not override it
     // (`compile_commands` guards this too for API/UI callers).
     app::ensure_compile_output_not_app_binary(&output)?;
+    // A FIFO / hard-linked `-o` can never be rename-replaced —
+    // refuse it before the overwrite prompt below asks the user
+    // to confirm replacing it (`compile_commands` re-checks the
+    // resolved target before writing and before the rename).
+    app::ensure_compile_output_replaceable_path(&output)?;
 
     // `MainForm.CompileToEXE` shows the trial reminder BEFORE touching
     // the runner template (the specification precedes
@@ -477,27 +499,32 @@ fn run() -> Result<()> {
     // when the template is missing. `compile_macro` is
     // read+parse+`compile_commands` — do the read/parse here so the
     // command count (and the reminder) are known up front.
+    // Bytes + `decode_csharp_bytes` (same StreamReader decode
+    // `read_text_csharp` performs) — avoids `to_string_lossy` baking
+    // U+FFFD into a non-UTF-8 input path before the open (zmp).
+    // An executable image is not a `.mcr` document: reject it
+    // instead of lossy-decoding the image and reporting success
+    // for whatever command-looking strings are inside it.
+    let bytes = app::read_macro_file_bytes(&input)
+        .with_context(|| format!("cannot read {}", input.display()))?;
+    app::ensure_compile_input_not_executable(&bytes, &input)?;
+    let text = eng::mcr::decode_csharp_bytes(&bytes);
+    let commands = eng::mcr::parse_commands(&text)
+        .with_context(|| format!("cannot parse {}", input.display()))?;
     // `verifyResult != VerifyResult.OK` gates the 30-command cap — the
     // CLI reads the same persisted licence (`license.json` / HKCU
     // import) the UI uses, unless `--licensed[=true|false]` overrides
     // it (scripted/CI builds where the store isn't the licence to
     // consult — e.g. `--licensed` on a licensed build machine whose
-    // licence lives outside this VM's store).
-    let record = eng::load_license();
-    let licensed = match args.licensed_override {
-        Some(v) => v,
-        None => {
-            eng::verify_credentials(&record.email, &record.code) == eng::VerifyResult::Ok
-        }
-    };
-    // Bytes + `decode_csharp_bytes` (same StreamReader decode
-    // `read_text_csharp` performs) — avoids `to_string_lossy` baking
-    // U+FFFD into a non-UTF-8 input path before the open (zmp).
-    let bytes = app::read_macro_file_bytes(&input)
-        .with_context(|| format!("cannot read {}", input.display()))?;
-    let text = eng::mcr::decode_csharp_bytes(&bytes);
-    let commands = eng::mcr::parse_commands(&text)
-        .with_context(|| format!("cannot parse {}", input.display()))?;
+    // licence lives outside this VM's store). The store is loaded
+    // only when no override was given, and only after the input
+    // parsed: `load_license` is not a pure read (orphan sweep, and
+    // on Windows a registry import that writes `license.json`), so
+    // an override — or a missing/corrupt input — must not touch it.
+    let licensed = resolve_licensed(args.licensed_override, || {
+        let record = eng::load_license();
+        eng::verify_credentials(&record.email, &record.code) == eng::VerifyResult::Ok
+    });
     if !licensed && commands.len() > app::TRIAL_COMMAND_LIMIT {
         openrecorder_engine::err_line!("{}", app::TRIAL_LIMIT_MESSAGE);
     }
@@ -718,6 +745,35 @@ mod tests {
         // No flag -> no override (persisted licence decides).
         let a = args_of(parse(&["in.mcr", "-o", "out.exe"]).unwrap());
         assert_eq!(a.licensed_override, None);
+    }
+
+    #[test]
+    fn licensed_override_does_not_load_persisted_store() {
+        // `--licensed[=true|false]` means "the store isn't the
+        // licence to consult": resolving it must not load the
+        // persisted licence at all (that load sweeps orphans and,
+        // on Windows, can import + write `license.json`).
+        use std::cell::Cell;
+        for (override_value, want) in [(Some(true), true), (Some(false), false)] {
+            let loaded = Cell::new(false);
+            let got = resolve_licensed(override_value, || {
+                loaded.set(true);
+                !want
+            });
+            assert_eq!(got, want);
+            assert!(
+                !loaded.get(),
+                "override {override_value:?} loaded the store"
+            );
+        }
+        // No override: the persisted licence decides, loaded once.
+        let loaded = Cell::new(0);
+        let got = resolve_licensed(None, || {
+            loaded.set(loaded.get() + 1);
+            true
+        });
+        assert!(got);
+        assert_eq!(loaded.get(), 1);
     }
 
     #[test]

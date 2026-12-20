@@ -758,6 +758,7 @@ pub fn compile_macro(
     // before the parse cap can apply.
     let bytes =
         read_macro_file_bytes(input).with_context(|| format!("cannot read {}", input.display()))?;
+    ensure_compile_input_not_executable(&bytes, input)?;
     let text = eng::mcr::decode_csharp_bytes(&bytes);
     // `ReadCommandsFromFile` semantics (delay prefix honoured, first bad
     // line aborts) — the compile input is a `.mcr` document, not a
@@ -776,6 +777,30 @@ pub fn compile_macro(
         licensed,
         &expectation,
     )
+}
+
+/// Reject an executable image passed as the compile input.
+///
+/// The input contract is a `.mcr` text document. Lossy-decoding a
+/// compiled exe (or any foreign binary) and strict-parsing it as
+/// macro text silently skips every unknown binary line, so the
+/// compile reported success for whatever command-looking strings
+/// happened to be inside the image — commonly zero commands for a
+/// compiled exe, whose payload line is glued to the binary length
+/// field. That is the input-side twin of the template-side
+/// rejection of an already-compiled exe: name the real problem
+/// and point at the source `.mcr` instead. The magic gate is the
+/// same one [`payload_from_bytes`] applies, so a text file the
+/// runner would refuse as an executable is refused here too.
+pub fn ensure_compile_input_not_executable(bytes: &[u8], input: &Path) -> Result<()> {
+    if is_executable_image(bytes) {
+        bail!(
+            "input is an executable image, not a .mcr macro: {} — \
+             compile the source .mcr instead",
+            input.display()
+        );
+    }
+    Ok(())
 }
 
 /// Reject a compiled-exe settings pair whose abort and pause
@@ -924,6 +949,13 @@ fn compile_commands_inner(
     // the rename below. Also resolves the symlink target the
     // rename lands on.
     let (effective_output, _) = expectation.verify(output)?;
+    // A non-regular or hard-linked output can never be replaced
+    // by the rename — reject it here, before serializing the
+    // payload and reading the (potentially hundreds of MB)
+    // template, like the directory / app-binary / same-chord
+    // guards above; a missing template must not mask the real
+    // problem. Re-checked immediately before the rename below.
+    ensure_compile_output_replaceable(output, &effective_output)?;
 
     let payload = eng::serialize_with_trailer(compiled, settings);
     let template = read_bytes_capped(
@@ -979,7 +1011,6 @@ fn compile_commands_inner(
     }
 
     let exe = append_payload(&template, payload.as_bytes());
-    ensure_compile_output_replaceable(output, &effective_output)?;
     // Write-then-rename so a crash mid-write can't leave a truncated
     // exe that fails payload extraction (settings_store precedent).
     // The tmp is created `create_new` + owner-only (see
@@ -1179,7 +1210,7 @@ fn compile_output_mode(previous: Option<u32>, acl_mask: Option<u32>) -> u32 {
 /// replaced, so a symlink onto a hard-linked target is rejected
 /// too. A missing destination (or unreadable metadata, where the
 /// rename itself will surface the real error) is allowed. Called
-/// once before writing the tmp and again immediately before the
+/// before the template is read and again immediately before the
 /// rename, so a link created during the write is still caught.
 fn ensure_compile_output_replaceable(output: &Path, effective_output: &Path) -> Result<()> {
     if let Ok(md) = std::fs::metadata(effective_output) {
@@ -1195,6 +1226,19 @@ fn ensure_compile_output_replaceable(output: &Path, effective_output: &Path) -> 
         }
     }
     Ok(())
+}
+
+/// Pre-prompt form of the replaceable-output guard for callers
+/// that ask before overwriting (the compile CLI): a FIFO or
+/// hard-linked `-o` must be refused before the user is asked to
+/// confirm replacing it, like the directory and app-binary
+/// guards. Metadata follows symlinks, so a link onto a FIFO or
+/// hard-linked target is caught here too; a missing or dangling
+/// output is allowed. This is only the early check —
+/// [`compile_commands`] re-verifies the symlink-resolved target
+/// before writing and again immediately before the rename.
+pub fn ensure_compile_output_replaceable_path(output: &Path) -> Result<()> {
+    ensure_compile_output_replaceable(output, output)
 }
 
 /// Rename `tmp` onto `dest` only if `dest` still does not
@@ -4153,6 +4197,115 @@ mod tests {
             assert!(
                 String::from_utf8_lossy(payload).contains("abortkey="),
                 "{name}: trailer missing"
+            );
+        }
+        std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    /// An executable image is not a `.mcr` document: feeding a
+    /// compiled exe (or any foreign binary) as the compile input
+    /// used to lossy-decode the image and strict-parse it as macro
+    /// text, where unknown binary lines are skipped — so the
+    /// compile reported success for whatever command-looking
+    /// strings happened to be inside the image (often zero, for a
+    /// foreign exe), instead of telling the user to compile the
+    /// source `.mcr`. The template side already rejects a compiled
+    /// exe the same way; the input side must too.
+    #[test]
+    fn compile_macro_rejects_executable_image_input() {
+        let tmp = std::env::temp_dir().join(format!("or_compile_exeinput_{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let runner = fake_runner_template(&tmp);
+        // A compiled exe: runner bytes + embedded payload. The
+        // old code lossy-decoded the whole image as macro text
+        // and reported success with zero commands (the payload's
+        // first line is glued to the binary length field, the
+        // trailer line is unknown and skipped).
+        let template = std::fs::read(&runner).unwrap();
+        let compiled = tmp.join("already-compiled.exe");
+        std::fs::write(
+            &compiled,
+            append_payload(
+                &template,
+                b"DELAY : 1\nabortkey=81;abortkeymod=2;pausekey=80;pausekeymod=2;hideplaybox=0;blockinput=0",
+            ),
+        )
+        .unwrap();
+        // A foreign executable with no payload at all.
+        let foreign = tmp.join("foreign.exe");
+        std::fs::write(&foreign, b"MZforeign-image-bytes").unwrap();
+        for input in [&compiled, &foreign] {
+            let out = tmp.join("out.exe");
+            let err = compile_macro(
+                input,
+                &out,
+                &runner,
+                &eng::CompiledExeSettings::default(),
+                true,
+            )
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("executable"),
+                "{}: unexpected error: {err:#}",
+                input.display()
+            );
+            assert!(!out.exists(), "rejected compile must not write output");
+        }
+        std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    /// A non-regular or hard-linked output can never be replaced
+    /// by the compile rename, so it must be rejected before the
+    /// runner template is read — like the directory / app-binary /
+    /// same-chord guards — not after the (potentially hundreds of
+    /// MB) template read, where a missing template also masked
+    /// the real problem with a template error.
+    #[test]
+    fn compile_rejects_unreplaceable_output_before_template_read() {
+        let tmp = std::env::temp_dir().join(format!("or_compile_unrepl_{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let missing_runner = tmp.join("no-such-runner");
+        let commands = eng::mcr::parse_commands("DELAY : 1\n").unwrap();
+
+        // Hard-linked output (another name for the same inode).
+        let original = tmp.join("original.exe");
+        std::fs::write(&original, b"previous").unwrap();
+        let linked = tmp.join("linked.exe");
+        std::fs::hard_link(&original, &linked).unwrap();
+        let err = compile_commands(
+            &commands,
+            &linked,
+            &missing_runner,
+            &eng::CompiledExeSettings::default(),
+            true,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("hard-linked"),
+            "unexpected error: {err:#}"
+        );
+        assert_eq!(std::fs::read(&original).unwrap(), b"previous");
+
+        // FIFO output: the rename must not destroy the node.
+        #[cfg(unix)]
+        {
+            let fifo = tmp.join("fifo.exe");
+            assert!(std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success());
+            let err = compile_commands(
+                &commands,
+                &fifo,
+                &missing_runner,
+                &eng::CompiledExeSettings::default(),
+                true,
+            )
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("not a regular file"),
+                "unexpected error: {err:#}"
             );
         }
         std::fs::remove_dir_all(&tmp).ok();
