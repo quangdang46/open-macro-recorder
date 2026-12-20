@@ -7,6 +7,21 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Three more audit slices merged 2026-12-20 (targeted tests green
+  on the merged head 52bd9ae: ui icons/record_tap 14/0 under
+  Xvfb, `-j1`; chrome_monitor is macOS-cfg-gated so it was
+  verified by `cargo check --target aarch64-apple-darwin`
+  instead): the macOS dialog close button no longer fires on
+  mouse-down — press arms, release inside the button closes,
+  drag-off cancels, and armed drag/close state cannot latch
+  across AppKit's tracking loop; unknown icon names are no
+  longer cached, so distinct bogus names cannot grow the
+  thread-local icon cache without bound (bundled names still
+  decode once); and the Wayland portal recording-error reason
+  is trimmed, flattened to one line and capped at 512 chars
+  instead of interpolating an unbounded compositor string into
+  the warning dialog. Residuals: real macOS press/drag-off
+  feel and Wayland portal behaviour remain DOC-20.
+- Three more audit slices merged 2026-12-20 (targeted tests green
   on the merged head a589193: engine macro_path 17/0, ui
   file_watch/open_documents 50/0, `-j1`): the file-watch
   self-write window no longer drops external writes at its
