@@ -6,10 +6,27 @@ verified on the target platform.
 
 ## Snapshot (2026-12-17)
 
+- Two more audit slices merged 2026-12-21 (targeted tests green on
+  merged head 090d61d: ui dialogs_edit2 48/0, dialog_shell 67/0
+  under Xvfb, `-j1`; the previous batch's owed merged-head
+  re-verify also closed on 16aa2aa: dialogs_edit3/4/misc 130/0):
+  batch-2 edit-dialog aux callbacks are single-shot — a queued
+  Test/IF-Test/browse/refresh/title-picked/get-size after
+  Cancel/X no longer commits a cancelled edit, launches a file,
+  or opens a zombie picker; and a refused exit after a successful
+  Register now syncs the licensed snapshot (menu + title suffix)
+  before the exit attempt instead of staying stale until restart.
+  Residuals: `attach_if_chrome` in dialog_shell still lacks the
+  shared close-claimed guard (queued Help can show a zombie popup;
+  queued IF Test can surface a zombie error popup); the
+  display-name sanitiser is still duplicated; TrialForm caption
+  stays stale after a refused register exit (deliberate — refresh
+  would clear the retry fields); real Windows/macOS/desktop
+  behaviour remains DOC-20.
 - Three more audit slices merged 2026-12-21 (merged head e272b45;
   per-slice targeted tests green under Xvfb `-j1`: dialogs_edit3
   41/0, dialogs_edit4 50/0, dialogs_misc 39/0; merged-head
-  re-verify was killed by run timeout — still owed): batch-3
+  re-verify closed on 16aa2aa, 130/0): batch-3
   edit dialogs (FindPixel/IfPixel/FindImage/IfImage) and batch-4
   (13 dialogs incl. code editor) close paths are single-shot — a
   queued OK/Test after Cancel/X no longer commits a cancelled
