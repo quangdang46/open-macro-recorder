@@ -6,6 +6,24 @@ verified on the target platform.
 
 ## Snapshot (2026-12-17)
 
+- Three more audit slices merged 2026-12-20 (targeted tests green
+  on the merged head a589193: engine macro_path 17/0, ui
+  file_watch/open_documents 50/0, `-j1`): the file-watch
+  self-write window no longer drops external writes at its
+  open/close edges (snapshot before the window opens, recheck
+  after it closes), and reload prompts coalesce across path
+  spellings of the same file instead of prompting twice; the
+  deferred open-documents queue caps retained skipped notices
+  at 256 and folds overflow into the counted summary instead
+  of growing without limit while a modal defers the drain; and
+  OPEN WEBSITE local paths resolve Windows separator spelling
+  like OPEN FILE already did, instead of handing the launcher a
+  literal backslash name that misses silently. Residuals: an
+  external change landing before a deliberate save's snapshot is
+  still overwritten by that save (caller behaviour), notice/path
+  string length is uncapped (count only), UNC spelling on Unix
+  still translates when it exists, and real Windows/macOS/
+  desktop behaviour remains DOC-20.
 - Six more audit slices merged 2026-12-20 (targeted tests green
   on the merged head a481832: engine clipboard/csharp_runner/
   command_parsers 119/0, ui edit_flow/fallback_prompt/popup_nav
