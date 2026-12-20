@@ -213,10 +213,13 @@ pub trait PlatformHost: Send + Sync {
     /// caller with a size limit (editor paste) can tell the user
     /// rather than treating an oversize clipboard as empty.
     /// Backends that know the size before allocating (Windows
-    /// HGLOBAL, Wayland portal drain) override this and never
-    /// materialize the oversize text; the default reads first and
-    /// checks after, which still bounds what the caller retains
-    /// but not the transient allocation.
+    /// HGLOBAL scan, Wayland portal drain, X11 property-size peek
+    /// / INCR abort) override this and never materialize the
+    /// oversize text in this process; macOS checks the fetched
+    /// `NSData` length before converting to `String` (the
+    /// pasteboard offers no size query without fetching). The
+    /// default reads first and checks after, which still bounds
+    /// what the caller retains but not the transient allocation.
     fn clipboard_get_text_capped(&self, max_bytes: usize) -> ClipboardTextRead {
         match self.clipboard_get_text() {
             Some(text) if text.len() > max_bytes => ClipboardTextRead::TooLarge,

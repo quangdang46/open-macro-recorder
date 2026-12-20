@@ -477,6 +477,29 @@ pub fn invalid_window_pattern_warning(
     }
 }
 
+/// Capped decode of pasteboard string data (`NSPasteboardTypeString`
+/// payloads are UTF-8) for the macOS capped clipboard read. The
+/// length is checked before any `String` is built, so an oversize
+/// pasteboard is refused from the `NSData` length alone instead of
+/// after an `NSString`-to-`String` conversion of the whole text.
+/// `Text(None)` is invalid UTF-8 — the caller moves on to the next
+/// pasteboard item, like the uncapped reader does when an item
+/// yields no string. Pure so the cap decision is testable off
+/// macOS; the pasteboard fetch itself stays in `backends/macos`.
+pub fn pasteboard_utf8_text_capped(
+    data: &[u8],
+    max_bytes: usize,
+) -> crate::host::ClipboardTextRead {
+    use crate::host::ClipboardTextRead;
+    if data.len() > max_bytes {
+        return ClipboardTextRead::TooLarge;
+    }
+    match std::str::from_utf8(data) {
+        Ok(text) => ClipboardTextRead::Text(Some(text.to_owned())),
+        Err(_) => ClipboardTextRead::Text(None),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -875,6 +898,41 @@ mod tests {
         assert_eq!(
             invalid_window_pattern_warning("(?(a|b)c|d)Notepad", true),
             None
+        );
+    }
+
+    #[test]
+    fn pasteboard_utf8_text_capped_checks_length_before_decode() {
+        use crate::host::ClipboardTextRead;
+        // Exactly at the cap decodes (BOM included: it is payload
+        // at this layer, the paste caller strips it).
+        assert_eq!(
+            pasteboard_utf8_text_capped("\u{feff}hi".as_bytes(), 5),
+            ClipboardTextRead::Text(Some("\u{feff}hi".to_owned()))
+        );
+        assert_eq!(
+            pasteboard_utf8_text_capped(b"hello", 5),
+            ClipboardTextRead::Text(Some("hello".to_owned()))
+        );
+        // One byte past the cap is refused by length, even when
+        // the bytes are also invalid UTF-8.
+        assert_eq!(
+            pasteboard_utf8_text_capped(b"hello!", 5),
+            ClipboardTextRead::TooLarge
+        );
+        assert_eq!(
+            pasteboard_utf8_text_capped(&[0xff; 6], 5),
+            ClipboardTextRead::TooLarge
+        );
+        // Invalid UTF-8 within the cap is "no string on this
+        // item", not a refusal.
+        assert_eq!(
+            pasteboard_utf8_text_capped(&[0xff, 0xfe], 5),
+            ClipboardTextRead::Text(None)
+        );
+        assert_eq!(
+            pasteboard_utf8_text_capped(b"", 0),
+            ClipboardTextRead::Text(Some(String::new()))
         );
     }
 }

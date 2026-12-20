@@ -51,8 +51,8 @@ use xcap::Monitor;
 use crate::backends::pixel_rgb_from_located_capture;
 use crate::command::{fold_case_simple, like, window_exists_in_titles_warned};
 use crate::host::{
-    InputWatch, PlatformHost, PlaybackHost, ScreenCapture, ScreenCaptureRgb24, WarningClaim,
-    WarningGate,
+    ClipboardTextRead, InputWatch, PlatformHost, PlaybackHost, ScreenCapture, ScreenCaptureRgb24,
+    WarningClaim, WarningGate,
 };
 use crate::primitives::{
     canonical_hotkey_vk, HotkeyModifiers, KeyboardEventType, MouseEventCodes, Rect,
@@ -796,6 +796,48 @@ impl PlatformHost for MacosHost {
         // `None` is reserved for hosts that genuinely can't read back.
         let text = Clipboard::new().ok().and_then(|mut cb| cb.get_text().ok());
         Some(text.unwrap_or_default())
+    }
+
+    fn clipboard_get_text_capped(&self, max_bytes: usize) -> ClipboardTextRead {
+        // Bounded counterpart of the arboard read above, which
+        // converts the whole pasteboard string to a `String`
+        // before any cap can apply. `NSPasteboard` has no size
+        // query that avoids fetching the data, so `dataForType`
+        // still materializes one `NSData` in this process; its
+        // length is checked before any `String` is built, which
+        // refuses an oversize pasteboard without the second full
+        // copy (NSString + String) the uncapped read makes. The
+        // first item carrying string data wins, like the uncapped
+        // reader; no such item (or an unreadable pasteboard) is
+        // empty-but-readable `Some("")`, never `None`.
+        use objc2_app_kit::{NSPasteboard, NSPasteboardTypeString};
+        objc2::rc::autoreleasepool(|_| {
+            let pasteboard = NSPasteboard::generalPasteboard();
+            let Some(items) = pasteboard.pasteboardItems() else {
+                return ClipboardTextRead::Text(Some(String::new()));
+            };
+            // SAFETY: framework constant, valid for the process
+            // lifetime.
+            let string_type = unsafe { NSPasteboardTypeString };
+            for item in items.iter() {
+                let Some(data) = item.dataForType(string_type) else {
+                    continue;
+                };
+                if data.len() > max_bytes {
+                    return ClipboardTextRead::TooLarge;
+                }
+                // SAFETY: the data is not mutated while the slice
+                // is alive; it is only read for the decode below.
+                let bytes = unsafe { data.as_bytes_unchecked() };
+                match crate::backends::macos_pure::pasteboard_utf8_text_capped(bytes, max_bytes) {
+                    // Invalid UTF-8: no string on this item, try
+                    // the next like the uncapped reader.
+                    ClipboardTextRead::Text(None) => continue,
+                    read => return read,
+                }
+            }
+            ClipboardTextRead::Text(Some(String::new()))
+        })
     }
 
     fn clipboard_set_text(&self, text: &str) {

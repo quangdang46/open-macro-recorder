@@ -5512,15 +5512,26 @@ impl PlatformHost for LinuxHost {
         if portal_enabled() {
             return self.portal_clipboard_get_text_capped(max_bytes);
         }
-        // X11 through arboard has no bounded read: the selection
-        // is materialized before the cap can apply (the Wayland
-        // portal and Windows paths above/beside this one refuse
-        // before allocating). The cap still bounds what the
-        // caller retains and, unlike an empty read, an oversize
-        // clipboard is reported as such.
-        match self.with_clipboard(|c| c.get_text().unwrap_or_default()) {
-            Some(text) if text.len() > max_bytes => ClipboardTextRead::TooLarge,
-            other => ClipboardTextRead::Text(other),
+        // X11 through arboard has no bounded read, so the capped
+        // path reads the selection directly: the property size
+        // (or the INCR lower bound) refuses an oversize clipboard
+        // before it is drained, and an in-cap one arrives in
+        // bounded chunks (`linux_x11_clipboard`). The uncapped
+        // read above keeps arboard, so snapshot/restore semantics
+        // are unchanged.
+        warn_session_once();
+        match super::linux_x11_clipboard::clipboard_get_text_capped(max_bytes) {
+            Ok(read) => read,
+            Err(e) => {
+                self.warn_backend(
+                    "clipboard-unavailable",
+                    format!(
+                        "Linux clipboard unavailable ({e}) — \
+                         clipboard commands will be no-ops"
+                    ),
+                );
+                ClipboardTextRead::Text(None)
+            }
         }
     }
     fn clipboard_set_text(&self, text: &str) {
