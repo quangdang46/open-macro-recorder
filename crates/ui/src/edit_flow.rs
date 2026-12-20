@@ -1027,10 +1027,11 @@ enum PendingDialog {
     /// is a no-op for the draft — but a Test button's `SaveCommand`
     /// commits onto the live command before Cancel can happen, so the
     /// content at open is kept to tell that leak apart from an
-    /// untouched cancel (see `cancel_dialog`).
+    /// untouched cancel (see `cancel_dialog`). No dialog-open index is
+    /// kept: OK resolves the row by `command` identity, since rows can
+    /// shift or vanish under the modeless dialog (record merge).
     Edit {
         id: u64,
-        index: usize,
         command: SharedCommand,
         content_at_open: String,
     },
@@ -2836,7 +2837,6 @@ impl AppState {
                 self.next_dialog_id += 1;
                 self.pending_dialog = Some(PendingDialog::Edit {
                     id: dialog_id,
-                    index,
                     command: command.clone(),
                     content_at_open: Self::serialize_commands(self.collection.commands()),
                 });
@@ -2989,15 +2989,19 @@ impl AppState {
                 let at = self.index_of_command(&command).unwrap_or(index);
                 self.finish_insert(at, &command, num);
             }
-            PendingDialog::Edit { index, command, .. } => {
+            PendingDialog::Edit { command, .. } => {
                 // `EditCommandAt` marks dirty on OK, then
                 // RefreshGrid + `Items[idx].Selected = true;
                 // Focused = true` — collapsing any multi-selection to
                 // the single edited row. Resolve the LIVE index: rows
                 // may have shifted while the modeless dialog was open.
-                let index = self.index_of_command(&command).unwrap_or(index);
-                if index < self.collection.len() {
-                    self.refresh_dirty_from_saved();
+                // When the edited Arc is gone entirely (a Replace
+                // record merge removed it), the stored index names an
+                // innocent row — leave the selection untouched, like
+                // `finish_insert`, instead of collapsing it onto that
+                // row so the next edit/delete acts on it.
+                self.refresh_dirty_from_saved();
+                if let Some(index) = self.index_of_command(&command) {
                     self.selection = vec![index];
                     self.selection_anchor = Some(index);
                     self.current = Some(index);
@@ -3096,22 +3100,26 @@ impl AppState {
         // search anchor. The dialog path resets on confirm/cancel
         // anyway; this covers a standalone/live-commit replace.
         self.reset_type_ahead();
-        // Batch-3 INSERT dialogs: the pending row may have shifted under
-        // a record merge while the modeless dialog was open — resolve
-        // the LIVE index of the pending command (`IndexOf(cmd)`)
-        // instead of trusting the dialog-open position, or the edited
-        // command lands on an innocent row and the unedited pending row
-        // survives. A Replace merge removes the Arc entirely: skip the
-        // collection write but still sync `pending_command` below so
+        // Pending insert AND edit dialogs: the pending row may have
+        // shifted under a record merge while the modeless dialog was
+        // open — resolve the LIVE index of the pending command
+        // (`IndexOf(cmd)`) instead of trusting the dialog-open
+        // position, or the edited command lands on an innocent row
+        // (overwriting it) and the unedited pending row survives. A
+        // Replace merge removes the Arc entirely: skip the collection
+        // write but still sync `pending_command` below so
         // `finish_insert` serializes the edited command (`final =
-        // edited` still logs for undo). For `PendingDialog::Edit` the
-        // positional index IS spec-faithful (`_commands[idx] = edited`,
-        // the specification — including the stale-index quirk).
+        // edited` still logs for undo) and `confirm_dialog` can tell
+        // the edited row is gone. Only a standalone replace with no
+        // pending dialog keeps the caller's positional index.
         let target = match &self.pending_dialog {
             Some(PendingDialog::Insert {
                 command: pending, ..
+            })
+            | Some(PendingDialog::Edit {
+                command: pending, ..
             }) => self.index_of_command(pending),
-            _ => Some(index),
+            None => Some(index),
         };
         if let Some(pos) = target {
             if pos < self.collection.len() {
@@ -10901,6 +10909,78 @@ mod tests {
         assert_eq!(last.kind, UndoActionKind::AddCommands);
         assert_eq!(last.commands_str, expected);
         assert!(last.commands_str.contains("edited"));
+    }
+
+    /// Mirror of the pending-INSERT live-index rule for a pending EDIT
+    /// dialog: rows can shift under the modeless dialog (record merge
+    /// via the global hotkey), so `replace_command` must land on the
+    /// edited command's live position — a positional write at the
+    /// dialog-open index overwrites an innocent neighbour and leaves
+    /// the row the user actually edited unchanged.
+    #[test]
+    fn replace_command_resolves_pending_edit_live_index() {
+        let mut state = state_with_commands(&["DELAY : 1", "DELAY : 2", "DELAY : 3"]);
+        state.set_selection(&[1]);
+        assert!(matches!(
+            state.edit_command(1),
+            MenuOutcome::ShowEditDialog { index: 1, .. }
+        ));
+
+        // Shift every row down: the edited command moves 1 -> 2 while
+        // the dialog-open index stays 1 (now the innocent DELAY : 1).
+        let shift = mcr::parse_multiline("COMMENT : shift").unwrap().remove(0);
+        state.collection_mut().insert_at(0, shift);
+
+        let replacement = mcr::parse_multiline("COMMENT : edited").unwrap().remove(0);
+        state.replace_command(1, replacement);
+
+        assert_eq!(
+            state.collection().to_lines(),
+            "COMMENT : shift\nDELAY : 1\nCOMMENT : edited\nDELAY : 3\n"
+        );
+        // Confirm selects the edited row at its live index.
+        assert!(matches!(state.confirm_dialog(), MenuOutcome::Handled));
+        assert_eq!(state.selection(), &[2]);
+        assert_eq!(state.current_index(), Some(2));
+    }
+
+    /// Replace-merge case for a pending EDIT dialog: the edited Arc is
+    /// gone entirely, so `replace_command` must skip the collection
+    /// write (the dialog-open index names a live, innocent recorded
+    /// row) and confirm must leave the selection untouched instead of
+    /// collapsing it onto that row.
+    #[test]
+    fn replace_command_with_pending_edit_arc_removed_skips_write() {
+        let mut state = state_with_commands(&["DELAY : 1", "DELAY : 2"]);
+        state.set_selection(&[1]);
+        assert!(matches!(
+            state.edit_command(1),
+            MenuOutcome::ShowEditDialog { index: 1, .. }
+        ));
+
+        let merged = mcr::parse_multiline("DELAY : 8\nDELAY : 9").unwrap();
+        state.adopt_recording(
+            merged,
+            0,
+            "DELAY : 8\nDELAY : 9\n".to_string(),
+            RecordMergeMode::Replace,
+            2,
+        );
+        state.set_selection(&[0]);
+        state.set_current_index(Some(0));
+
+        let replacement = mcr::parse_multiline("COMMENT : edited").unwrap().remove(0);
+        state.replace_command(1, replacement);
+        assert_eq!(
+            state.collection().to_lines(),
+            "DELAY : 8\nDELAY : 9\n",
+            "recorded rows must survive the orphaned edit OK"
+        );
+
+        assert!(matches!(state.confirm_dialog(), MenuOutcome::Handled));
+        assert_eq!(state.selection(), &[0]);
+        assert_eq!(state.current_index(), Some(0));
+        assert!(state.dirty(), "the recording merge stays unsaved");
     }
 
     // ---------- wave-22 regressions: pending-dialog play guards ----------
