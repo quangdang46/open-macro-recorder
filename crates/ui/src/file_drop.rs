@@ -300,14 +300,20 @@ fn plan_main_drop_with(
     let mut plan = MainDropPlan::default();
     for path in paths {
         if let Some(reason) = reject_reason_with(path, probe_readable) {
-            plan.notices.push(reason);
+            // Notices are bounded escaped lines from birth (see
+            // [`notice_line`]), not only once a caller renders them
+            // through [`notices_text`]: a crafted name must not be
+            // able to forge a line in ANY message a notice is
+            // spliced into. Rendering re-applies the same transform,
+            // which is idempotent on an already-escaped line.
+            plan.notices.push(notice_line(&reason));
         } else if plan.open.is_none() {
             plan.open = Some(path.clone());
         } else {
-            plan.notices.push(format!(
+            plan.notices.push(notice_line(&format!(
                 "{} was not opened; only the first dropped macro opens.",
                 path.display()
-            ));
+            )));
         }
     }
     plan
@@ -334,16 +340,17 @@ fn plan_launcher_drop_with(
     let mut plan = LauncherDropPlan::default();
     for path in paths {
         if let Some(reason) = reject_reason_with(path, probe_readable) {
-            plan.notices.push(reason);
+            // Bounded escaped line from birth, as in the main plan.
+            plan.notices.push(notice_line(&reason));
             continue;
         }
         let duplicate = existing.iter().any(|e| same_path_spelling(e, path))
             || plan.add.iter().any(|p| same_path_spelling(p, path));
         if duplicate {
-            plan.notices.push(format!(
+            plan.notices.push(notice_line(&format!(
                 "{} is already in the launcher and was not added again.",
                 path.display()
-            ));
+            )));
         } else {
             plan.add.push(path.clone());
         }
@@ -473,6 +480,18 @@ fn notice_line(notice: &str) -> String {
     let head: String = escaped.chars().take(255).collect();
     let tail: String = escaped.chars().skip(chars - 128).collect();
     format!("{head}\u{2026}{tail}")
+}
+
+/// Render a dropped/opened path for splicing into a multi-line
+/// message (the load-error and not-found bodies, and the matching
+/// log line): the same single bounded escaped line the drop notices
+/// use, so a newline or control in the name cannot forge a message
+/// or log line there either, and an extreme-length path cannot hand
+/// the dialog an unbounded first line. An ordinary path renders
+/// exactly as `path.display()`. The path itself is untouched — this
+/// is display only, opening still uses the verbatim `PathBuf`.
+pub fn path_notice_line(path: &Path) -> String {
+    notice_line(&path.display().to_string())
 }
 
 /// Join notices into one message-box body, capping the list so a
@@ -1050,6 +1069,101 @@ mod tests {
         let text = notices_text(&plan.notices);
         assert_eq!(text.lines().count(), 1, "{text:?}");
         assert!(text.contains("evil\\nfake"), "{text:?}");
+        // The notice is already a bounded escaped line before any
+        // rendering, and rendering it is idempotent (no double
+        // escaping of the `\n` it now contains).
+        assert_eq!(plan.notices.len(), 1);
+        assert_eq!(plan.notices[0].lines().count(), 1, "{:?}", plan.notices);
+        assert_eq!(text, plan.notices[0]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn path_notice_line_bounds_and_escapes_a_load_error_path() {
+        // Ordinary paths render exactly as `display()`.
+        let normal = Path::new("/tmp/macros/hello world.mcr");
+        assert_eq!(path_notice_line(normal), normal.display().to_string());
+        // A crafted name cannot forge a line in the load-error body
+        // (or the matching log line) it is spliced into: newline,
+        // CR, tab, ESC and a bidi override all render escaped, so
+        // the composed message keeps exactly its own two lines.
+        let evil = Path::new("/tmp/evil\nCannot load fake.mcr:\r\t\u{1b}\u{202e}x.mcr");
+        let line = path_notice_line(evil);
+        assert_eq!(line.lines().count(), 1, "{line:?}");
+        assert!(
+            line.contains("evil\\nCannot load fake.mcr:\\r\\t\\u{1b}\\u{202e}x.mcr"),
+            "{line:?}"
+        );
+        let body = format!("Cannot load {line}:\nparse failed");
+        assert_eq!(body.lines().count(), 2, "{body:?}");
+        assert!(body.ends_with("\nparse failed"), "{body:?}");
+        // An extreme-length path is elided in the middle, keeping
+        // the file-name tail, instead of an unbounded first line.
+        let long = PathBuf::from(format!("/tmp/{}tail.mcr", "a".repeat(1000)));
+        let line = path_notice_line(&long);
+        assert!(line.chars().count() <= 384, "{}", line.chars().count());
+        assert!(line.contains('\u{2026}'), "{line}");
+        assert!(line.ends_with("tail.mcr"), "{line}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn plan_notices_are_bounded_lines_on_every_branch() {
+        // Reject, extra-macro and launcher-duplicate notices all
+        // carry the crafted name as one escaped line, and a missing
+        // macro under an extreme-length path is elided with its
+        // reason kept — before any `notices_text` rendering.
+        let dir = temp_dir("bounded-notices");
+        let evil = dir.join("evil\nfake.mcr");
+        fs::write(&evil, "COMMENT : x\n").unwrap();
+        let junk = dir.join("junk\r\u{1b}.txt");
+        fs::write(&junk, "hi").unwrap();
+        let missing_long = PathBuf::from(format!("/tmp/{}gone.mcr", "b".repeat(1000)));
+
+        let plan = plan_main_drop(&[junk, evil.clone(), evil.clone(), missing_long]);
+        assert_eq!(plan.open, Some(evil.clone()));
+        assert_eq!(plan.notices.len(), 3, "{:?}", plan.notices);
+        for notice in &plan.notices {
+            assert_eq!(notice.lines().count(), 1, "{notice:?}");
+            assert!(notice.chars().count() <= 384, "{notice:?}");
+            assert!(!notice.contains('\u{1b}'), "{notice:?}");
+        }
+        assert!(
+            plan.notices[0].contains("junk\\r\\u{1b}.txt"),
+            "{:?}",
+            plan.notices
+        );
+        assert!(
+            plan.notices[1].contains("evil\\nfake.mcr"),
+            "{:?}",
+            plan.notices
+        );
+        assert!(
+            plan.notices[1].contains("only the first"),
+            "{:?}",
+            plan.notices
+        );
+        assert!(plan.notices[2].contains('\u{2026}'), "{:?}", plan.notices);
+        assert!(
+            plan.notices[2].ends_with("gone.mcr could not be found and was not opened."),
+            "{:?}",
+            plan.notices
+        );
+
+        let plan = plan_launcher_drop(std::slice::from_ref(&evil), std::slice::from_ref(&evil));
+        assert!(plan.add.is_empty());
+        assert_eq!(plan.notices.len(), 1, "{:?}", plan.notices);
+        assert_eq!(plan.notices[0].lines().count(), 1, "{:?}", plan.notices);
+        assert!(
+            plan.notices[0].contains("evil\\nfake.mcr"),
+            "{:?}",
+            plan.notices
+        );
+        assert!(
+            plan.notices[0].contains("already in the launcher"),
+            "{:?}",
+            plan.notices
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
