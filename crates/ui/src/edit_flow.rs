@@ -4414,16 +4414,23 @@ impl AppState {
         // `EnableRaisingEvents = false` — arm
         // the watcher first so its suppression covers this write.
         self.sync_file_watch(path);
-        if let Some(w) = &self.file_watch {
-            w.begin_self_write(path, text.as_bytes());
-        }
+        let before = match &self.file_watch {
+            Some(w) => w.begin_self_write(path, text.as_bytes()),
+            // No watcher could arm (unwatchable parent): the
+            // guarded write still needs its before-state.
+            None => crate::file_watch::capture_disk_snapshot(path),
+        };
         // Atomic tmp+rename (symlink/permission-preserving) instead of
         // the truncating `fs::write`: a crash or full disk mid-save
         // must not destroy the user's only copy of the macro. The
-        // watcher suppression above is content-keyed, so the rename
-        // echo is dropped the same way.
-        let written =
-            openrecorder_engine::write_file_atomic(path, text.as_bytes());
+        // guarded variant additionally rechecks the disk against
+        // `before` immediately before the rename, so an external
+        // write landing while the replacement was staged aborts
+        // the save (dirty stays set, reload prompt queues) instead
+        // of being silently overwritten. The watcher suppression
+        // above is content-keyed, so the rename echo is dropped
+        // the same way.
+        let written = crate::file_watch::write_file_guarded(path, text.as_bytes(), &before);
         if let Some(w) = &self.file_watch {
             w.end_self_write(written.is_ok());
         }
