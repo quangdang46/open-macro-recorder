@@ -6,6 +6,26 @@ verified on the target platform.
 
 ## Snapshot (2026-12-17)
 
+- Four more audit slices merged 2026-12-20 (targeted tests green
+  on the merged head e3aa708: engine recording 52/0, ui
+  command_list/type_ahead/tray/context_nav/popup_nav 85/0,
+  `-j1`): recording saturates extreme mouse coordinates instead
+  of overflowing offsets/foreground-relative subtractions,
+  guards a degenerate wheel units-per-notch against division by
+  zero, and splices a long merge-at-cursor in one pass instead
+  of O(n*m) inserts; Ctrl+Shift+click in the command list now
+  adds the anchor range to the existing selection (anchor kept
+  for re-extend, stale rows dropped) instead of replacing it;
+  context-menu and dropdown-popup type-ahead lowercase the
+  needle like the menu strip, so Shift/uppercase/IME input
+  matches again; and the Linux tray icon flag rolls back when
+  the StatusNotifierWatcher dies mid-show, so the icon cannot
+  latch Active and pop over a restored window. Residuals: the
+  launcher has its own click_selection copy with the same
+  Ctrl+Shift pattern (separate slice), plain `I` also matches
+  `İ...` rows (consistent with menu_nav), ksni swallows D-Bus
+  update errors, and real watcher-restart/Windows/macOS tray
+  behaviour remains DOC-20.
 - Three more audit slices merged 2026-12-20 (targeted tests green
   on the merged head 5082263: engine license/collection 55/0,
   app cli 33/0, compile bin 21/0, run bin 8/0, `-j1`): CLI parse
