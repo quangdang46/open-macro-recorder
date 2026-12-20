@@ -4425,7 +4425,7 @@ impl AppState {
         let written =
             openrecorder_engine::write_file_atomic(path, text.as_bytes());
         if let Some(w) = &self.file_watch {
-            w.end_self_write();
+            w.end_self_write(written.is_ok());
         }
         written?;
         // Drop reload prompts queued while the tick was blocked
