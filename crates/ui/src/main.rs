@@ -62,6 +62,102 @@ const SHELL_TICK: Duration = Duration::from_millis(50);
 /// `RestoreBounds` a `StartMaximized` window un-maximizes to (W3-M7).
 const DESIGNER_WINDOW_LOGICAL: (f32, f32) = (984.0, 781.0);
 
+/// Whether one char of `menu-nav-char` text feeds the type-ahead
+/// buffer. Printable text in any script does (accented/Vietnamese
+/// letters, IME-committed syllables, combining marks); named keys
+/// arrive as PUA/control text and must fall through, Space is the
+/// activation key, and invisible format chars would only poison
+/// the prefix. Joiners (ZWNJ/ZWJ) stay — some scripts need them
+/// inside a word.
+fn is_type_ahead_char(c: char) -> bool {
+    !c.is_control()
+        && !c.is_whitespace()
+        && !matches!(
+            c,
+            '\u{e000}'..='\u{f8ff}'
+                | '\u{f0000}'..='\u{ffffd}'
+                | '\u{100000}'..='\u{10fffd}'
+                | '\u{200b}'
+                | '\u{2060}'
+                | '\u{feff}'
+        )
+}
+
+/// Incremental-search buffer for the main menu strip
+/// (`menu-nav-char`): the typed prefix, when the last accepted
+/// keystroke landed, and which dropdown it belongs to
+/// (`menu-open-index`, `menu-sub1`, `menu-sub2`).
+struct MenuTypeAhead {
+    text: String,
+    last: std::time::Instant,
+    identity: Option<(i32, i32, i32)>,
+}
+
+impl MenuTypeAhead {
+    fn new() -> Self {
+        MenuTypeAhead {
+            text: String::new(),
+            last: std::time::Instant::now(),
+            identity: None,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.text.clear();
+    }
+
+    /// Feed one `menu-nav-char` event; `Some(needle)` when the event
+    /// carried type-ahead text (the key is consumed), `None` when it
+    /// must fall through to other handlers.
+    fn push(
+        &mut self,
+        text: &str,
+        identity: (i32, i32, i32),
+        now: std::time::Instant,
+    ) -> Option<String> {
+        let chars: Vec<char> = text.chars().filter(|c| is_type_ahead_char(*c)).collect();
+        if chars.is_empty() {
+            return None;
+        }
+        // The buffer belongs to one dropdown: switching menus or
+        // entering/leaving a submenu starts a fresh search at once,
+        // not on the next shell tick. Within one dropdown the
+        // prefix expires after a 1s pause.
+        if self.identity != Some(identity) {
+            self.text.clear();
+            self.identity = Some(identity);
+        } else if now.duration_since(self.last) > Duration::from_millis(1000) {
+            self.text.clear();
+        }
+        self.last = now;
+        for c in chars {
+            // A repeated final char restarts the buffer so "sss"
+            // cycles S-items. The comparison folds case per char
+            // (é/É, s/S) but the needle keeps the typed case —
+            // matching lowercases downstream, and pre-lowering a
+            // char like İ would expand it to two code points and
+            // break the single-char cycling rule there.
+            if !self.text.is_empty()
+                && self
+                    .text
+                    .chars()
+                    .all(|b| b.to_lowercase().eq(c.to_lowercase()))
+            {
+                self.text.clear();
+            }
+            // Bound the prefix: past the longest plausible label
+            // extra chars cannot narrow the match, and an
+            // ever-growing needle would stay dead until the
+            // timeout. Keeping the capped prefix preserves a
+            // match already found.
+            if self.text.chars().count() < 256 {
+                self.text.push(c);
+            }
+        }
+        Some(self.text.clone())
+    }
+}
+
 /// Gather the `menu_nav` inputs from the live window: current nav state,
 /// drop-level rows for all seven titles, and mid/leaf rows for the open
 /// sub1/sub2 popups. Shared by `menu-nav-key` and `menu-nav-char`.
@@ -1224,7 +1320,7 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
     // close buttons) reset the `menu-*`/`context-*`/palette open-state
     // properties Slint-side with no Rust callback — the tick watches
     // the open->closed edges and clears the matching buffer.
-    let menu_type_buf = Rc::new(RefCell::new((String::new(), std::time::Instant::now())));
+    let menu_type_buf = Rc::new(RefCell::new(MenuTypeAhead::new()));
     let context_type_buf = Rc::new(RefCell::new((String::new(), std::time::Instant::now())));
     let popup_type_buf = Rc::new(RefCell::new((String::new(), std::time::Instant::now())));
 
@@ -1237,12 +1333,22 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
     // applies the resulting `menu-*` properties and fires activation.
     {
         let weak = window.as_weak();
+        let type_buf = Rc::clone(&menu_type_buf);
         window.on_menu_nav_key(move |code| {
             guard_ui_action(|| {
                 let Some(win) = weak.upgrade() else { return };
                 let Some(key) = ui::menu_nav::NavKey::from_code(code) else {
                     return;
                 };
+                // Any navigation key (arrows/Home/End/Page keys,
+                // Esc, Enter/Space, Alt/F10) ends the current
+                // incremental search: the next typed letter starts
+                // a fresh prefix from wherever the highlight now
+                // sits, instead of extending the pre-move prefix
+                // and jumping back. Synchronous — the shell tick's
+                // close/identity edges only fire up to a tick later
+                // and never fire for Up/Down within one dropdown.
+                type_buf.borrow_mut().reset();
                 let (st, menus, mid, leaf) = gather_menu_nav_ctx(&win);
                 let ctx = ui::menu_nav::NavCtx {
                     menus: &menus,
@@ -1266,9 +1372,10 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
     }
     {
         let weak = window.as_weak();
-        // Incremental-search buffer: (text, last-keystroke). Resets after
-        // a 1s pause; a repeated final char restarts the buffer so
-        // "sss" cycles S-items like the desktop UI. Menu-close reset happens
+        // Incremental-search buffer: resets after a 1s pause, on
+        // any nav key, and when the open dropdown/submenu changes;
+        // a repeated final char restarts it so "sss" cycles
+        // S-items like the desktop UI. Menu-close reset also happens
         // in the shell tick (see `menu_type_buf` above).
         let type_buf = Rc::clone(&menu_type_buf);
         window.on_menu_nav_char(move |text| {
@@ -1276,28 +1383,15 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                 let Some(win) = weak.upgrade() else {
                     return false;
                 };
-                // ASCII graphic only — named keys arrive as PUA/control
-                // text and must fall through to other handlers.
-                let chars: Vec<char> = text.chars().filter(|c| c.is_ascii_graphic()).collect();
-                if chars.is_empty() {
-                    return false;
-                }
-                let needle = {
-                    let mut b = type_buf.borrow_mut();
-                    if b.1.elapsed() > Duration::from_millis(1000) {
-                        b.0.clear();
-                    }
-                    b.1 = std::time::Instant::now();
-                    for c in chars {
-                        let lc = c.to_ascii_lowercase();
-                        if b.0.chars().all(|b| b == lc) {
-                            b.0.clear();
-                        }
-                        b.0.push(lc);
-                    }
-                    b.0.clone()
-                };
                 let (st, menus, mid, leaf) = gather_menu_nav_ctx(&win);
+                let identity = (st.open_index, st.sub1, st.sub2);
+                let Some(needle) =
+                    type_buf
+                        .borrow_mut()
+                        .push(&text, identity, std::time::Instant::now())
+                else {
+                    return false;
+                };
                 let ctx = ui::menu_nav::NavCtx {
                     menus: &menus,
                     mid: &mid,
@@ -1954,7 +2048,7 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                 // `main_window.slint` that forward the `*-nav-char` keys.
                 let menu_open = win.get_menu_open_index() >= 0 || win.get_menu_kb();
                 if menu_open_was && !menu_open {
-                    menu_type_buf.borrow_mut().0.clear();
+                    menu_type_buf.borrow_mut().reset();
                 }
                 menu_open_was = menu_open;
                 let context_open = win.get_context_menu_visible();
@@ -1985,7 +2079,7 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                 );
                 if menu_nav_id != Some(menu_id) {
                     menu_nav_id = Some(menu_id);
-                    menu_type_buf.borrow_mut().0.clear();
+                    menu_type_buf.borrow_mut().reset();
                 }
                 let context_id = (win.get_context_nav_sub1(), win.get_context_nav_sub2());
                 if context_nav_id != Some(context_id) {
@@ -3942,5 +4036,136 @@ mod tests {
             assert_eq!(window.get_command_current_index(), current.unwrap() as i32);
         }
         window.hide().unwrap();
+    }
+
+    // ---- main-menu type-ahead buffer ----------------------------------
+
+    #[test]
+    fn menu_type_ahead_accepts_unicode_and_cycles_case_insensitively() {
+        let t0 = std::time::Instant::now();
+        let id = (0, -1, -1);
+        let mut b = MenuTypeAhead::new();
+        // Precomposed Vietnamese / accented letters are type-ahead
+        // text, not fall-through keys; the needle keeps the typed
+        // case (matching lowercases downstream).
+        assert_eq!(b.push("Đ", id, t0).as_deref(), Some("Đ"));
+        assert_eq!(
+            b.push("ấ", id, t0 + Duration::from_millis(100)).as_deref(),
+            Some("Đấ")
+        );
+        // A whole IME-committed syllable in one event accumulates.
+        let mut b = MenuTypeAhead::new();
+        assert_eq!(b.push("tiếng", id, t0).as_deref(), Some("tiếng"));
+        // Repeating the same letter in the other case restarts the
+        // buffer so it cycles, instead of extending to a dead
+        // two-char prefix.
+        let mut b = MenuTypeAhead::new();
+        assert_eq!(b.push("é", id, t0).as_deref(), Some("é"));
+        assert_eq!(
+            b.push("É", id, t0 + Duration::from_millis(100)).as_deref(),
+            Some("É")
+        );
+        // A single char whose lowercase expands (İ) stays one char
+        // in the needle, so downstream it still counts as a fresh
+        // single-char search and cycles on repeat.
+        let mut b = MenuTypeAhead::new();
+        assert_eq!(b.push("İ", id, t0).as_deref(), Some("İ"));
+        assert_eq!(
+            b.push("İ", id, t0 + Duration::from_millis(100)).as_deref(),
+            Some("İ")
+        );
+        // ASCII case behaviour is unchanged.
+        let mut b = MenuTypeAhead::new();
+        assert_eq!(b.push("S", id, t0).as_deref(), Some("S"));
+        assert_eq!(
+            b.push("s", id, t0 + Duration::from_millis(100)).as_deref(),
+            Some("s")
+        );
+        assert_eq!(
+            b.push("a", id, t0 + Duration::from_millis(200)).as_deref(),
+            Some("sa")
+        );
+    }
+
+    #[test]
+    fn menu_type_ahead_rejects_named_keys_and_space() {
+        let t0 = std::time::Instant::now();
+        let id = (0, -1, -1);
+        let mut b = MenuTypeAhead::new();
+        // Named keys arrive as PUA/control text; Space is the
+        // activation key. None of them feed or refresh the buffer.
+        for text in [
+            "\u{f700}", "\u{f729}", "\u{1b}", "\u{8}", "\t", " ", "\u{a0}",
+        ] {
+            assert_eq!(b.push(text, id, t0), None, "{text:?}");
+        }
+        assert_eq!(b.push("s", id, t0).as_deref(), Some("s"));
+        // A rejected key inside the window does not extend it: the
+        // next letter after the original deadline starts fresh.
+        assert_eq!(
+            b.push("\u{f701}", id, t0 + Duration::from_millis(900)),
+            None
+        );
+        assert_eq!(
+            b.push("a", id, t0 + Duration::from_millis(1001)).as_deref(),
+            Some("a")
+        );
+        // Mixed text keeps only the type-ahead chars.
+        let mut b = MenuTypeAhead::new();
+        assert_eq!(b.push("s\u{f700}a", id, t0).as_deref(), Some("sa"));
+    }
+
+    #[test]
+    fn menu_type_ahead_timeout_and_identity_reset() {
+        let t0 = std::time::Instant::now();
+        let file = (0, -1, -1);
+        let edit = (1, -1, -1);
+        let mut b = MenuTypeAhead::new();
+        assert_eq!(b.push("s", file, t0).as_deref(), Some("s"));
+        // Exactly at the deadline the prefix still extends; past it
+        // the buffer restarts.
+        assert_eq!(
+            b.push("a", file, t0 + Duration::from_millis(1000))
+                .as_deref(),
+            Some("sa")
+        );
+        assert_eq!(
+            b.push("v", file, t0 + Duration::from_millis(2001))
+                .as_deref(),
+            Some("v")
+        );
+        // Switching dropdown (or entering a submenu) starts a fresh
+        // search immediately, without waiting for a tick edge.
+        assert_eq!(
+            b.push("e", edit, t0 + Duration::from_millis(2100))
+                .as_deref(),
+            Some("e")
+        );
+        assert_eq!(
+            b.push("x", (1, 2, -1), t0 + Duration::from_millis(2200))
+                .as_deref(),
+            Some("x")
+        );
+        // Explicit reset (nav keys / close) drops the prefix even
+        // inside the same dropdown and window.
+        b.reset();
+        assert_eq!(
+            b.push("y", (1, 2, -1), t0 + Duration::from_millis(2300))
+                .as_deref(),
+            Some("y")
+        );
+    }
+
+    #[test]
+    fn menu_type_ahead_buffer_is_bounded() {
+        let t0 = std::time::Instant::now();
+        let id = (0, -1, -1);
+        let mut b = MenuTypeAhead::new();
+        let long: String = (0..600)
+            .map(|i| char::from(b'a' + (i % 26) as u8))
+            .collect();
+        let needle = b.push(&long, id, t0).unwrap();
+        assert_eq!(needle.chars().count(), 256);
+        assert!(long.starts_with(&needle));
     }
 }
