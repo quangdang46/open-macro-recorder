@@ -1012,8 +1012,12 @@ fn desktop_entry_argv(
         };
         match key.trim() {
             "Exec" => exec = Some(value.trim().to_string()),
-            "Name" => name = Some(value.trim().to_string()),
-            "Icon" => icon = Some(value.trim().to_string()),
+            // Name/Icon are plain keyfile strings: undo the
+            // string escapes once, so `%c`/`%i` expand to the
+            // value the desktop shows. An invalid escape makes
+            // that one key unreadable, not the whole entry.
+            "Name" => name = desktop_string_unescape(value.trim()),
+            "Icon" => icon = desktop_string_unescape(value.trim()),
             "Terminal" => terminal = value.trim() == "true",
             "Hidden" => hidden = value.trim() == "true",
             _ => {}
@@ -1022,13 +1026,8 @@ fn desktop_entry_argv(
     if terminal || hidden {
         return None;
     }
-    let tokens = tokenize_desktop_exec(&exec?);
-    if tokens.is_empty()
-        || tokens[0].contains("%f")
-        || tokens[0].contains("%F")
-        || tokens[0].contains("%u")
-        || tokens[0].contains("%U")
-    {
+    let tokens = tokenize_desktop_exec(&exec?)?;
+    if tokens.is_empty() || has_file_field_code(&tokens[0]) {
         return None;
     }
     let mut argv: Vec<OsString> = Vec::new();
@@ -1128,12 +1127,70 @@ fn expand_desktop_token(
     (out, placed)
 }
 
-/// Split a desktop entry `Exec=` value into argv tokens per the
-/// Desktop Entry Specification: whitespace separates, double
-/// quotes group, backslash escapes the next character (the
-/// value-level `\s`/`\n`/`\t`/`\r` escapes included).
+/// Undo the desktop-entry string escapes (the keyfile layer
+/// every string value passes through): `\s` is a space, `\n`,
+/// `\t` and `\r` the control characters, `\\` one backslash.
+/// Any other escape — `\"`, `\$`, a trailing backslash — is
+/// invalid in the file and makes the value unreadable (`None`),
+/// matching how the desktop's own keyfile parser rejects it.
 #[cfg(target_os = "linux")]
-fn tokenize_desktop_exec(exec: &str) -> Vec<String> {
+fn desktop_string_unescape(value: &str) -> Option<String> {
+    let mut out = String::with_capacity(value.len());
+    let mut chars = value.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next()? {
+            's' => out.push(' '),
+            'n' => out.push('\n'),
+            't' => out.push('\t'),
+            'r' => out.push('\r'),
+            '\\' => out.push('\\'),
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+/// Whether one `Exec=` token carries a file/URI field code
+/// (`%f`/`%F`/`%u`/`%U`). `%%` is a literal percent, so a
+/// program path containing `%f` — written `%%f` — is not a
+/// field code and must not decline the entry.
+#[cfg(target_os = "linux")]
+fn has_file_field_code(token: &str) -> bool {
+    let mut chars = token.chars();
+    while let Some(c) = chars.next() {
+        if c == '%' {
+            match chars.next() {
+                Some('f' | 'F' | 'u' | 'U') => return true,
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+/// Split a desktop entry `Exec=` value into argv tokens per the
+/// Desktop Entry Specification, undoing both escape layers in
+/// order: first the keyfile string escapes
+/// ([`desktop_string_unescape`]), then the Exec quoting rule —
+/// whitespace separates arguments, double quotes group, and
+/// inside quotes a backslash escapes only `"`, `` ` ``, `$`
+/// and `\` (before any other character both stay literal).
+/// That is why a literal backslash in a quoted argument is
+/// four backslashes in the file and `\\"` in the file is a
+/// literal quote, not the end of the quoted argument. Outside
+/// quotes the spec defines no escaping (a backslash there is a
+/// reserved character that should have been quoted), so it
+/// stays literal rather than eating the next character the way
+/// a shell would; single quotes likewise group nothing.
+/// `None` for a value that cannot be read faithfully: an
+/// invalid keyfile escape or an unterminated quote.
+#[cfg(target_os = "linux")]
+fn tokenize_desktop_exec(exec: &str) -> Option<Vec<String>> {
+    let exec = desktop_string_unescape(exec)?;
     let mut tokens = Vec::new();
     let mut current = String::new();
     let mut in_quotes = false;
@@ -1145,18 +1202,18 @@ fn tokenize_desktop_exec(exec: &str) -> Vec<String> {
                 in_quotes = !in_quotes;
                 started = true;
             }
-            '\\' => {
+            '\\' if in_quotes => {
                 started = true;
                 match chars.next() {
-                    Some('s') => current.push(' '),
-                    Some('n') => current.push('\n'),
-                    Some('t') => current.push('\t'),
-                    Some('r') => current.push('\r'),
-                    Some(other) => current.push(other),
-                    None => current.push('\\'),
+                    Some(next @ ('"' | '`' | '$' | '\\')) => current.push(next),
+                    Some(next) => {
+                        current.push('\\');
+                        current.push(next);
+                    }
+                    None => return None,
                 }
             }
-            c if c.is_whitespace() && !in_quotes => {
+            c if matches!(c, ' ' | '\t' | '\n' | '\r') && !in_quotes => {
                 if started {
                     tokens.push(std::mem::take(&mut current));
                     started = false;
@@ -1168,10 +1225,13 @@ fn tokenize_desktop_exec(exec: &str) -> Vec<String> {
             }
         }
     }
+    if in_quotes {
+        return None;
+    }
     if started {
         tokens.push(current);
     }
-    tokens
+    Some(tokens)
 }
 
 /// Whether an executable file can only run via a shell: no `#!`
@@ -2481,6 +2541,146 @@ mod tests {
         // the plain document open exactly as before.
         assert_eq!(associated_document_argv(&editor, "  ", &cwd, None), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A spec-correct `Exec=` value carries two escape layers:
+    /// the keyfile string escapes (`\\` -> `\`, `\s` -> space,
+    /// `\n`/`\t`/`\r`) apply first, then the Exec quoting rule
+    /// (inside double quotes, `\"`, `` \` ``, `\$` and `\\`).
+    /// The entry below is byte-for-byte what a conforming writer
+    /// emits for the program path
+    /// `/opt/a\b "q" $x `y` 100%f/app` — four backslashes for
+    /// the literal one, `\\"`/`\\$`/`` \\` `` for quote/dollar/
+    /// backtick, `%%` for the literal percent — and the reader
+    /// must hand that exact path back, with `%f` still placing
+    /// the document (the `%%f` in the path is not a field code).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_desktop_entry_argv_undoes_both_exec_escape_layers() {
+        use std::ffi::OsString;
+        let dir = std::env::temp_dir().join(format!(
+            "openrecorder-desktop-exec-escapes-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = AssociatedTarget {
+            file: OsString::from("/home/u/notes.txt"),
+            uri: file_uri(std::path::Path::new("/home/u/notes.txt")),
+        };
+        let write_entry = |rel: &str, body: &str| {
+            let path = dir.join(rel);
+            std::fs::write(&path, body).unwrap();
+            path
+        };
+
+        let entry = write_entry(
+            "quoted.desktop",
+            "[Desktop Entry]\nExec=\"/opt/a\\\\\\\\b \\\\\"q\\\\\" \\\\$x \\\\`y\\\\` 100%%f/app\" %f\n",
+        );
+        assert_eq!(
+            desktop_entry_argv(&entry, Some(&target), &[]),
+            Some(vec![
+                OsString::from("/opt/a\\b \"q\" $x `y` 100%f/app"),
+                OsString::from("/home/u/notes.txt"),
+            ])
+        );
+
+        // Name/Icon are plain keyfile strings: their escapes
+        // undo once (`\s` is a space inside the value, `\\` one
+        // backslash), and `%%`/`%F`/`%U` expand as field codes.
+        let named = write_entry(
+            "named.desktop",
+            "[Desktop Entry]\nName=My\\sApp\nIcon=/opt/a\\\\b.png\nExec=app %i %c %% %F\n",
+        );
+        assert_eq!(
+            desktop_entry_argv(&named, Some(&target), &[]),
+            Some(vec![
+                OsString::from("app"),
+                OsString::from("--icon"),
+                OsString::from("/opt/a\\b.png"),
+                OsString::from("My App"),
+                OsString::from("%"),
+                OsString::from("/home/u/notes.txt"),
+            ])
+        );
+
+        // An invalid keyfile escape (`\"` with a single
+        // backslash) or an unterminated quote cannot be read
+        // faithfully: decline so the caller falls back.
+        for (rel, body) in [
+            (
+                "bad-escape.desktop",
+                "[Desktop Entry]\nExec=app \\\"oops\\\" %f\n",
+            ),
+            (
+                "unterminated.desktop",
+                "[Desktop Entry]\nExec=app \"oops %f\n",
+            ),
+        ] {
+            let path = write_entry(rel, body);
+            assert_eq!(
+                desktop_entry_argv(&path, Some(&target), &[]),
+                None,
+                "{rel} must decline"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Tokenizer edges around the two escape layers. The raw
+    /// strings are the exact bytes of the `Exec=` value in the
+    /// file, as a conforming writer emits them.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_desktop_exec_tokenizer_edges() {
+        let tokens = |exec: &str| tokenize_desktop_exec(exec);
+        let some = |items: &[&str]| {
+            Some(
+                items
+                    .iter()
+                    .map(|item| item.to_string())
+                    .collect::<Vec<_>>(),
+            )
+        };
+        // Four backslashes in the file are one literal
+        // backslash in the argument; eight are two.
+        assert_eq!(
+            tokens(r#""/opt/a\\\\b/app" %f"#),
+            some(&[r"/opt/a\b/app", "%f"])
+        );
+        assert_eq!(
+            tokens(r#""/opt/a\\\\\\\\b/app" %f"#),
+            some(&[r"/opt/a\\b/app", "%f"])
+        );
+        // Keyfile `\n`/`\t` inside quotes are the control
+        // characters themselves; `\\n` in the file is a literal
+        // backslash followed by `n` (the Exec layer only escapes
+        // `"`, backtick, `$` and `\`).
+        assert_eq!(tokens(r#""/opt/a\nb\tc/app""#), some(&["/opt/a\nb\tc/app"]));
+        assert_eq!(tokens(r#""/opt/a\\nb/app""#), some(&[r"/opt/a\nb/app"]));
+        // Outside quotes the keyfile layer still applies first:
+        // `\s`/`\t` become separators, while a backslash (from
+        // `\\` in the file) stays literal instead of escaping
+        // the next character shell-style.
+        assert_eq!(tokens(r"foo\sbar %f"), some(&["foo", "bar", "%f"]));
+        assert_eq!(tokens(r"foo\tbar"), some(&["foo", "bar"]));
+        assert_eq!(tokens(r"foo\\bar %f"), some(&[r"foo\bar", "%f"]));
+        // Empty quotes are an empty argument, quotes can group
+        // part of a token, and single quotes group nothing.
+        assert_eq!(tokens(r#"app "" %f"#), some(&["app", "", "%f"]));
+        assert_eq!(tokens(r#"app a"b c"d"#), some(&["app", "ab cd"]));
+        assert_eq!(tokens("app 'a b' %f"), some(&["app", "'a", "b'", "%f"]));
+        // Only space/tab/newline/CR separate arguments; other
+        // Unicode spaces are ordinary characters.
+        assert_eq!(tokens("app a\u{a0}b"), some(&["app", "a\u{a0}b"]));
+        // Unreadable values decline: invalid keyfile escapes
+        // and an unterminated quote.
+        assert_eq!(tokens(r#"app \"oops\""#), None);
+        assert_eq!(tokens(r"app \$HOME"), None);
+        assert_eq!(tokens(r"app foo\"), None);
+        assert_eq!(tokens(r#"app "oops"#), None);
+        assert_eq!(tokens(""), some(&[]));
     }
 
     /// Regression: an elevated shebang-less script was handed to
