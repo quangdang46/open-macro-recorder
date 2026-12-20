@@ -59,9 +59,12 @@
 //! - An external overwrite landing inside the self-write window
 //!   (after our rename, before the window closes) has its event
 //!   dropped with the rest of the window, so
-//!   [`FileWatch::end_self_write`] rechecks the disk against both
-//!   the pre-write snapshot and the written bytes and queues the
-//!   prompt itself when neither matches.
+//!   [`FileWatch::end_self_write`] rechecks the disk and queues
+//!   the prompt itself: after a successful write, anything but
+//!   exactly the written bytes (including a revert to the exact
+//!   pre-write bytes, which is not a failed save); after a failed
+//!   write, anything matching neither the pre-write snapshot nor
+//!   the written bytes (a rename that landed before the error).
 //! - Canonicalisation is bounded and cached ([`canon`]): the
 //!   gratuitous callers — every notify event for a sibling file,
 //!   answering No after the share died while the prompt was up —
@@ -287,11 +290,11 @@ pub struct FileWatch {
     writing: Arc<AtomicBool>,
     /// `(canonical path, bytes on disk before the write)` captured by
     /// [`FileWatch::begin_self_write`] for the end-of-write recheck:
-    /// at [`FileWatch::end_self_write`], disk content matching
-    /// neither this snapshot (failed write) nor the written bytes
-    /// (normal save) means an external overwrite landed inside the
-    /// window and its event was dropped. `None` bytes = the file
-    /// did not exist (or could not be read) before the write.
+    /// at [`FileWatch::end_self_write`] a failed write whose disk
+    /// content matches neither this snapshot nor the written bytes
+    /// means an external overwrite landed inside the window and
+    /// its event was dropped. `None` bytes = the file did not
+    /// exist (or could not be read) before the write.
     write_snapshot: Mutex<Option<(PathBuf, Option<Vec<u8>>)>>,
     /// Set when the notify backend reports an error (inotify watch
     /// limit/queue overflow, watched directory removed, …): the OS
@@ -759,8 +762,12 @@ impl FileWatch {
         writes.insert(key, (content.to_vec(), now));
     }
 
-    /// Re-arm event delivery after [`FileWatch::begin_self_write`].
-    pub fn end_self_write(&self) {
+    /// Re-arm event delivery after [`FileWatch::begin_self_write`];
+    /// `write_succeeded` is whether the caller's write reported
+    /// success, which the end-of-write recheck needs to tell a
+    /// failed save (disk still holds the pre-write bytes) from an
+    /// external revert to those same bytes after a landed save.
+    pub fn end_self_write(&self, write_succeeded: bool) {
         // The suppression TTL runs from the END of the write, not
         // its start: echoes arrive after the write returns, so a
         // slow save (large macro with embedded images, network
@@ -783,10 +790,15 @@ impl FileWatch {
         // our rename but before this call had its notify event
         // dropped by the `writing` window, so no prompt would ever
         // queue and the next Save would silently overwrite the
-        // external version. Disk content matching neither the
-        // pre-write snapshot (the write failed and nothing landed)
-        // nor the written bytes (a normal save) is exactly that
-        // external overwrite — queue the prompt here. Content an
+        // external version. After a SUCCESSFUL write the disk must
+        // hold exactly the written bytes — anything else is that
+        // external overwrite, including a revert to the exact
+        // pre-write bytes (a sync client or checkout restoring the
+        // old version), which matching the snapshot alone cannot
+        // tell from a failed save. After a FAILED write, disk
+        // content matching neither the pre-write snapshot (nothing
+        // landed) nor the written bytes (the rename landed before
+        // the error) is the external overwrite. Content an
         // external writer landed BEFORE our rename is overwritten
         // by the save itself and cannot be detected this way.
         let snapshot = self
@@ -801,8 +813,22 @@ impl FileWatch {
                 .unwrap_or_else(|e| e.into_inner())
                 .get(&key)
                 .map(|(bytes, _)| bytes.clone());
-            let current = read_macro_bytes_capped(&key);
-            if current != before && current != written {
+            // Bound the recheck read by the larger known content
+            // (both already in RAM), not the macro cap: a save
+            // larger than the cap must still compare equal to
+            // itself instead of reading back as `None` and
+            // prompting for its own echo.
+            let cap = before
+                .as_ref()
+                .map_or(0, |b| b.len() as u64)
+                .max(written.as_ref().map_or(0, |b| b.len() as u64));
+            let current = read_macro_bytes_bounded(&key, cap);
+            let external = if write_succeeded && written.is_some() {
+                current != written
+            } else {
+                current != before && current != written
+            };
+            if external {
                 queue_pending(&self.pending, key);
             }
         }
@@ -1041,7 +1067,7 @@ mod tests {
         // delivers, so this empty drain isn't vacuous.
         w.begin_self_write(&file, b"DELAY : 2\n");
         std::fs::write(&file, "DELAY : 2\n").unwrap();
-        w.end_self_write();
+        w.end_self_write(true);
         assert!(
             drain_until_quiet(&w, Duration::from_millis(500), Duration::from_secs(5)).is_empty(),
             "self write echoed"
@@ -1071,7 +1097,7 @@ mod tests {
         // processed — the content compare must still fire.
         w.begin_self_write(&file, b"DELAY : 2\n");
         std::fs::write(&file, "DELAY : 2\n").unwrap();
-        w.end_self_write();
+        w.end_self_write(true);
         std::fs::write(&file, "DELAY : 9\n").unwrap();
         let pending = wait_pending(&w, Duration::from_secs(5));
         assert!(!pending.is_empty(), "external overwrite missed");
@@ -1129,7 +1155,7 @@ mod tests {
         w.begin_self_write(&file, b"DELAY : 2\n");
         std::fs::write(&tmp, "DELAY : 2\n").unwrap();
         std::fs::rename(&tmp, &file).unwrap();
-        w.end_self_write();
+        w.end_self_write(true);
         assert!(
             drain_until_quiet(&w, Duration::from_millis(500), Duration::from_secs(5)).is_empty(),
             "own atomic save echoed as external change"
@@ -1617,7 +1643,7 @@ mod tests {
         for (_, at) in w.self_writes.lock().unwrap().values_mut() {
             *at = stale;
         }
-        w.end_self_write();
+        w.end_self_write(true);
 
         // The post-write echo, delivered directly for determinism.
         let ev = notify::Event::new(EventKind::Modify(ModifyKind::Any)).add_path(canon(&file));
@@ -1754,7 +1780,8 @@ mod tests {
     /// silently overwrites the external version. The recheck must
     /// queue it, while a normal save (disk holds exactly our bytes)
     /// and a failed save (disk still holds the pre-write bytes)
-    /// queue nothing.
+    /// queue nothing. A revert to the exact pre-write bytes after
+    /// a landed save is an external overwrite, not a failed save.
     #[test]
     fn end_self_write_rechecks_for_external_overwrite_during_write() {
         let dir = std::env::temp_dir().join(format!("orw-during-write-{}", std::process::id()));
@@ -1767,12 +1794,12 @@ mod tests {
         // Normal save: disk holds exactly the written bytes.
         w.begin_self_write(&file, b"DELAY : 2\n");
         std::fs::write(&file, "DELAY : 2\n").unwrap();
-        w.end_self_write();
+        w.end_self_write(true);
         assert_eq!(w.pending_len(), 0, "normal save queued a prompt");
 
         // Failed save: the write never landed, disk is unchanged.
         w.begin_self_write(&file, b"DELAY : 3\n");
-        w.end_self_write();
+        w.end_self_write(false);
         assert_eq!(w.pending_len(), 0, "failed save queued a prompt");
 
         // External overwrite after our write landed but before the
@@ -1781,11 +1808,50 @@ mod tests {
         w.begin_self_write(&file, b"DELAY : 4\n");
         std::fs::write(&file, "DELAY : 4\n").unwrap();
         std::fs::write(&file, "DELAY : 9\n").unwrap();
-        w.end_self_write();
+        w.end_self_write(true);
         assert_eq!(
             w.pending_len(),
             1,
             "external overwrite during the write window was swallowed"
+        );
+        let _ = w.take_pending();
+
+        // External REVERT to the exact pre-write bytes after our
+        // write landed (a sync client or checkout restoring the old
+        // version): disk no longer holds the just-saved document,
+        // so this must prompt too — it is not a failed save, even
+        // though the bytes match the pre-write snapshot. The sleep
+        // lets the revert's notify event arrive (and be dropped)
+        // while the write window is still open, so only the
+        // end-of-write recheck can surface it.
+        w.begin_self_write(&file, b"DELAY : 4\n");
+        std::fs::write(&file, "DELAY : 4\n").unwrap();
+        std::fs::write(&file, "DELAY : 9\n").unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        w.end_self_write(true);
+        assert_eq!(
+            w.pending_len(),
+            1,
+            "external revert to pre-write bytes during the write window was swallowed"
+        );
+        let _ = w.take_pending();
+
+        // Failed save whose rename landed before the error (disk
+        // holds exactly the written bytes): no prompt.
+        w.begin_self_write(&file, b"DELAY : 5\n");
+        std::fs::write(&file, "DELAY : 5\n").unwrap();
+        w.end_self_write(false);
+        assert_eq!(w.pending_len(), 0, "failed-but-landed save queued a prompt");
+
+        // Failed save with an external overwrite inside the
+        // window: disk matches neither snapshot nor written bytes.
+        w.begin_self_write(&file, b"DELAY : 6\n");
+        std::fs::write(&file, "DELAY : 9\n").unwrap();
+        w.end_self_write(false);
+        assert_eq!(
+            w.pending_len(),
+            1,
+            "external overwrite during a failed save was swallowed"
         );
 
         let _ = std::fs::remove_dir_all(&dir);
