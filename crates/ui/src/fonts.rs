@@ -98,8 +98,22 @@ fn font_files_matching(dirs: &[PathBuf], pred: impl Fn(&str) -> bool) -> Vec<Pat
         dir: &std::path::Path,
         depth: usize,
         pred: &impl Fn(&str) -> bool,
+        // Canonical dir -> greatest remaining depth it was walked
+        // with. A symlinked dir pointing at an ancestor (a common
+        // way to share a font collection) would otherwise be
+        // re-walked at every level: the depth bound stops it, but
+        // branching multiplies the scan and registers the same
+        // faces many times over at startup.
+        visited: &mut std::collections::HashMap<PathBuf, usize>,
         out: &mut Vec<PathBuf>,
     ) {
+        let Ok(canonical) = std::fs::canonicalize(dir) else {
+            return;
+        };
+        if visited.get(&canonical).is_some_and(|&seen| seen >= depth) {
+            return;
+        }
+        visited.insert(canonical, depth);
         let Ok(entries) = std::fs::read_dir(dir) else {
             return;
         };
@@ -107,7 +121,7 @@ fn font_files_matching(dirs: &[PathBuf], pred: impl Fn(&str) -> bool) -> Vec<Pat
             let path = entry.path();
             if path.is_dir() {
                 if depth > 0 {
-                    walk(&path, depth - 1, pred, out);
+                    walk(&path, depth - 1, pred, visited, out);
                 }
             } else if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
                 if pred(&name.to_ascii_lowercase()) {
@@ -117,8 +131,9 @@ fn font_files_matching(dirs: &[PathBuf], pred: impl Fn(&str) -> bool) -> Vec<Pat
         }
     }
     let mut out = Vec::new();
+    let mut visited = std::collections::HashMap::new();
     for dir in dirs {
-        walk(dir, 4, &pred, &mut out);
+        walk(dir, 4, &pred, &mut visited, &mut out);
     }
     out.sort();
     out.dedup();
@@ -179,6 +194,32 @@ fn substitute_priority(lower_name: &str) -> Option<usize> {
     }
 }
 
+/// Largest font file we will load. The faces probed here are all
+/// well under a few MiB (even as `.ttc` collections); anything bigger
+/// is not one of them.
+const MAX_FONT_FILE_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Read a candidate font file, bounded. Only regular files are read:
+/// a FIFO, device or socket that happens to carry a font file name
+/// (or a symlink to one, e.g. `/dev/zero`) must not hang or OOM
+/// startup before the first window opens, and neither must a huge
+/// regular file. The `take` bound also covers a file that grows
+/// between the metadata check and the read.
+fn read_font_file(path: &Path) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let metadata = std::fs::metadata(path).ok()?;
+    if !metadata.is_file() || metadata.len() > MAX_FONT_FILE_BYTES {
+        return None;
+    }
+    let mut data = Vec::with_capacity(metadata.len() as usize);
+    std::fs::File::open(path)
+        .ok()?
+        .take(MAX_FONT_FILE_BYTES + 1)
+        .read_to_end(&mut data)
+        .ok()?;
+    (data.len() as u64 <= MAX_FONT_FILE_BYTES).then_some(data)
+}
+
 /// Register every file in `files` into the shared collection,
 /// optionally under an overridden family name. Returns how many
 /// files actually contributed a face: a corrupt/empty file that
@@ -201,7 +242,7 @@ fn register_files_into(
     use slint::fontique_011::fontique::{self, FontInfoOverride};
     let mut registered = 0;
     for path in files {
-        let Ok(data) = std::fs::read(path) else {
+        let Some(data) = read_font_file(path) else {
             continue;
         };
         let blob = fontique::Blob::new(Arc::new(data));
@@ -402,5 +443,46 @@ mod tests {
         });
         let _ = std::fs::remove_dir_all(&root);
         assert_eq!(files.len(), 2);
+    }
+
+    #[test]
+    fn read_font_file_rejects_non_regular_and_oversized() {
+        let root =
+            std::env::temp_dir().join(format!("openrecorder-fonts-bounded-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        // A directory carrying a font name is not a regular file.
+        let dir = root.join("tahoma.ttf");
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(read_font_file(&dir), None);
+        // Oversized regular file (sparse, so this stays cheap).
+        let huge = root.join("segoeui.ttf");
+        let file = std::fs::File::create(&huge).unwrap();
+        file.set_len(MAX_FONT_FILE_BYTES + 1).unwrap();
+        drop(file);
+        assert_eq!(read_font_file(&huge), None);
+        // Ordinary small file still reads.
+        let small = root.join("arimo-regular.ttf");
+        std::fs::write(&small, b"font bytes").unwrap();
+        assert_eq!(read_font_file(&small).as_deref(), Some(&b"font bytes"[..]));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn font_files_matching_does_not_rewalk_symlink_cycles() {
+        let root =
+            std::env::temp_dir().join(format!("openrecorder-fonts-cycle-{}", std::process::id()));
+        let nested = root.join("truetype");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(nested.join("LiberationSans-Regular.ttf"), b"x").unwrap();
+        // Symlinked dir back to the root: without the visited set
+        // the same face is collected once per cycle level.
+        std::os::unix::fs::symlink(&root, nested.join("loop")).unwrap();
+        std::os::unix::fs::symlink(&nested, root.join("alias")).unwrap();
+        let files = font_files_matching(std::slice::from_ref(&root), |name| {
+            name.starts_with("liberationsans-") && name.ends_with(".ttf")
+        });
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(files.len(), 1, "{files:?}");
     }
 }
