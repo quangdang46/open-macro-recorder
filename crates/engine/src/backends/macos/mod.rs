@@ -2118,6 +2118,17 @@ fn output_with_timeout_stoppable(
     if is_stopped() {
         return None;
     }
+    // The drain below only sees output the child was piped, but
+    // several callers (the `open` launcher, the elevated
+    // `osascript` launch) never set stdio up: they inherited the
+    // recorder's stdin/stdout/stderr, and the elevated launch's
+    // stderr detail — the declined-password reason — was read
+    // from a pipe that never existed, so it never surfaced. Set
+    // the contract up here, where it is documented, instead of
+    // relying on every caller.
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     let mut child = cmd.spawn().ok()?;
     // Stored output is capped (callers read a status or a short AX
     // reply); draining continues past the cap so the child never

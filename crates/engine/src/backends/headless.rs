@@ -853,6 +853,7 @@ fn xdg_mime_query(args: &[&str], is_stopped: &dyn Fn() -> bool) -> Option<String
     let mut child = std::process::Command::new("xdg-mime")
         .arg("query")
         .args(args)
+        .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .spawn()
@@ -1227,11 +1228,38 @@ fn spawn_detached_reaped_labelled(
     spawn_detached_reaped_inner(cmd, Some(label))
 }
 
+/// Detach a launched child from the recorder: own session and
+/// stdio on `/dev/null`. Without this the program (or the
+/// `xdg-open` launcher, whose app inherits both) stays in the
+/// recorder's session with the recorder's fds — a terminal
+/// Ctrl-C / SIGHUP aimed at a `--play` run kills the program the
+/// macro just opened, a program reading stdin steals the
+/// playback prompt's input, and one holding the recorder's
+/// stdout pipe keeps a piped `--play` from seeing EOF until it
+/// exits. The other backends' shell launch detaches the same
+/// way; a launch failure still surfaces through the exit status
+/// the callers already check.
+#[cfg(target_os = "linux")]
+fn detach_launched_child(cmd: &mut std::process::Command) {
+    use std::os::unix::process::CommandExt as _;
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    // SAFETY: setsid in the forked child before exec.
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn spawn_detached_reaped_inner(
     mut cmd: std::process::Command,
     label: Option<&'static str>,
 ) -> Result<(), std::io::Error> {
+    detach_launched_child(&mut cmd);
     let mut child = cmd.spawn()?;
     std::thread::spawn(move || {
         if let Ok(status) = child.wait() {
@@ -1272,6 +1300,7 @@ fn run_launcher_stoppable(
     if is_stopped() {
         return Ok(());
     }
+    detach_launched_child(&mut cmd);
     let mut child = cmd.spawn().map_err(|e| e.to_string())?;
     let deadline = std::time::Instant::now() + timeout;
     loop {
@@ -1791,6 +1820,77 @@ mod tests {
             "launched program (pid {pid}) was killed by the launcher"
         );
         let _ = std::process::Command::new("kill").arg(&pid).status();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Regression: a launched program (and the `xdg-open`
+    /// launcher, whose app inherits its session/fds) used to stay
+    /// in the recorder's session with the recorder's stdio: a
+    /// terminal Ctrl-C / SIGHUP aimed at a `--play` run killed the
+    /// program the macro had just opened, a program reading stdin
+    /// stole the playback prompt's input, and one holding the
+    /// recorder's stdout pipe kept `openrecorder --play … | tee`
+    /// from seeing EOF until it exited. The launch is detached:
+    /// own session, stdio on `/dev/null`, like the other
+    /// backends' shell launch.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_open_file_launches_detached_from_recorder_session_and_stdio() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "openrecorder-open-file-detached-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Records pid, session id and the three stdio targets.
+        let probe = |out: &std::path::Path| {
+            format!(
+                "printf '%s\\n%s\\n%s\\n%s\\n%s\\n' \"$$\" \
+                 \"$(awk '{{print $6}}' /proc/$$/stat)\" \
+                 \"$(readlink /proc/$$/fd/0)\" \"$(readlink /proc/$$/fd/1)\" \
+                 \"$(readlink /proc/$$/fd/2)\" > {}",
+                out.display()
+            )
+        };
+        let wait_lines = |out: &std::path::Path| -> Vec<String> {
+            for _ in 0..100 {
+                if let Ok(s) = std::fs::read_to_string(out) {
+                    let lines: Vec<String> = s.lines().map(str::to_string).collect();
+                    if lines.len() == 5 {
+                        return lines;
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            panic!("launched probe never reported to {}", out.display());
+        };
+        let assert_detached = |lines: &[String], what: &str| {
+            assert_eq!(lines[0], lines[1], "{what} is not its own session leader");
+            assert_eq!(
+                &lines[2..],
+                ["/dev/null", "/dev/null", "/dev/null"],
+                "{what} inherited the recorder's stdio"
+            );
+        };
+
+        // Direct program arm.
+        let out = dir.join("program");
+        let script = dir.join("probe.sh");
+        std::fs::write(&script, format!("#!/bin/sh\n{}\n", probe(&out))).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let host = HeadlessHost::new_without_backend_warning();
+        host.open_file_checked(script.to_str().unwrap(), "", false)
+            .unwrap();
+        assert_detached(&wait_lines(&out), "launched program");
+
+        // Launcher arm (`xdg-open` stand-in).
+        let out = dir.join("launcher");
+        let mut launcher = std::process::Command::new("/bin/sh");
+        launcher.args(["-c", &probe(&out)]);
+        run_launcher(launcher, std::time::Duration::from_secs(5)).unwrap();
+        assert_detached(&wait_lines(&out), "launcher");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
