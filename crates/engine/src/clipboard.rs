@@ -13,7 +13,7 @@ use std::any::Any;
 use std::time::Duration;
 
 use crate::command::{parse_integer, parse_numeric, pause_execution};
-use crate::host::{PlatformHost, PlaybackHost};
+use crate::host::{ClipboardFormatsSnapshot, ClipboardTextRead, PlatformHost, PlaybackHost};
 use crate::primitives::{culture_contains, ClipboardCompareType, KeyboardEventType};
 
 /// `Clipboard.SetDataObject(value, copy, 20, 150)`:
@@ -22,6 +22,29 @@ use crate::primitives::{culture_contains, ClipboardCompareType, KeyboardEventTyp
 /// loop — there is NO read-back verify anywhere in the specified behaviour.
 const SET_CLIPBOARD_RETRIES: u32 = 20;
 const SET_CLIPBOARD_RETRY_DELAY: Duration = Duration::from_millis(150);
+
+/// Cap on the clipboard snapshot the TYPE TEXT dance takes before
+/// clearing the clipboard (total format payload on the
+/// all-formats path, UTF-8 bytes on the text fallback), and on
+/// the whole-clipboard reads that have no tighter bound
+/// (IF CLIPBOARD Contains/GreaterThan, [`clipboard_text`]).
+/// Matches the Wayland portal's long-standing uncapped-read cap:
+/// an ordinary copied document/image set fits comfortably, while
+/// a several-hundred-MB clipboard is refused up front instead of
+/// being materialized (on Windows, once per duplicated format)
+/// and re-published seconds later, with the OOM/hang that risks
+/// mid-playback. Past the cap the dance still types, but the
+/// restore is skipped or degraded to the in-cap text and the
+/// loss is warned about once — see [`ClipboardSnapshot::TooLarge`].
+pub const MAX_CLIPBOARD_SNAPSHOT_BYTES: usize = 32 * 1024 * 1024;
+
+/// Cap on a clipboard read that only needs an integer
+/// (INCREMENT CLIPBOARD, REPEAT count from clipboard). Generous
+/// next to any real counter — leading zeros and padding included
+/// — so the parse result is unchanged for plausible contents,
+/// while a huge clipboard is refused before allocation instead
+/// of being copied just to fail `int.TryParse`.
+pub(crate) const MAX_CLIPBOARD_NUMERIC_BYTES: usize = 64 * 1024;
 
 /// Opaque clipboard snapshot — implementation of the `object` returned by
 /// `ClipboardHelper.Snapshot()`. `Formats` wraps whatever
@@ -36,15 +59,51 @@ pub enum ClipboardSnapshot {
     /// `None` mirrors a null C# snapshot (`ClipboardGetText` returned null):
     /// `restore` is then a no-op, exactly like `Restore(null)`.
     Text(Option<String>),
+    /// The clipboard passed [`MAX_CLIPBOARD_SNAPSHOT_BYTES`], so
+    /// no faithful snapshot was retained: `restore` puts back
+    /// only `fallback_text` (the in-cap text channel, when the
+    /// all-formats payload alone was oversize — duplicated text
+    /// formats, a large image beside a caption) and reports
+    /// `false`, so the dance warns that the previous contents
+    /// could not be fully restored instead of losing them
+    /// silently. `None` fallback = nothing is restored (the
+    /// typed text stays on the clipboard).
+    TooLarge {
+        fallback_text: Option<String>,
+    },
 }
 
 /// Port of `ClipboardHelper.Snapshot()`: prefer the all-formats snapshot,
-/// fall back to the current clipboard text.
+/// fall back to the current clipboard text. Both reads are
+/// bounded by [`MAX_CLIPBOARD_SNAPSHOT_BYTES`]; past it the
+/// snapshot is [`ClipboardSnapshot::TooLarge`] rather than an
+/// unbounded copy of the user's clipboard.
 pub fn snapshot_all(host: &dyn PlatformHost) -> ClipboardSnapshot {
-    if let Some(snap) = host.clipboard_snapshot_formats() {
-        return ClipboardSnapshot::Formats(snap);
+    snapshot_all_capped(host, MAX_CLIPBOARD_SNAPSHOT_BYTES)
+}
+
+fn snapshot_all_capped(host: &dyn PlatformHost, max_bytes: usize) -> ClipboardSnapshot {
+    match host.clipboard_snapshot_formats_capped(max_bytes) {
+        ClipboardFormatsSnapshot::Snapshot(snap) => ClipboardSnapshot::Formats(snap),
+        ClipboardFormatsSnapshot::TooLarge => {
+            // The formats together are oversize, but the text
+            // channel alone may fit (the same text duplicated
+            // across formats, a large non-text payload beside a
+            // caption): keep it as a degraded restore rather
+            // than dropping everything.
+            let fallback_text = match host.clipboard_get_text_capped(max_bytes) {
+                ClipboardTextRead::Text(text) => text,
+                ClipboardTextRead::TooLarge => None,
+            };
+            ClipboardSnapshot::TooLarge { fallback_text }
+        }
+        ClipboardFormatsSnapshot::Unsupported => match host.clipboard_get_text_capped(max_bytes) {
+            ClipboardTextRead::Text(text) => ClipboardSnapshot::Text(text),
+            ClipboardTextRead::TooLarge => ClipboardSnapshot::TooLarge {
+                fallback_text: None,
+            },
+        },
     }
-    ClipboardSnapshot::Text(host.clipboard_get_text())
 }
 
 /// Port of `ClipboardHelper.Restore()`: string snapshots go back through
@@ -53,12 +112,21 @@ pub fn snapshot_all(host: &dyn PlatformHost) -> ClipboardSnapshot {
 /// means the backend knows it did not land and the clipboard no
 /// longer holds the snapshot contents, so the TYPE TEXT dance
 /// surfaces a one-time warning. A null text snapshot restores
-/// nothing and reports success, exactly like `Restore(null)`.
+/// nothing and reports success, exactly like `Restore(null)`. A
+/// [`ClipboardSnapshot::TooLarge`] restores only its fallback
+/// text (if any) and reports `false`: the previous contents are
+/// not fully back either way.
 pub fn restore(snapshot: ClipboardSnapshot, host: &dyn PlatformHost) -> bool {
     match snapshot {
         ClipboardSnapshot::Formats(snap) => host.clipboard_try_restore_formats(snap),
         ClipboardSnapshot::Text(Some(text)) => host.clipboard_try_restore_text(&text),
         ClipboardSnapshot::Text(None) => true,
+        ClipboardSnapshot::TooLarge { fallback_text } => {
+            if let Some(text) = fallback_text {
+                let _ = host.clipboard_try_restore_text(&text);
+            }
+            false
+        }
     }
 }
 
@@ -67,15 +135,33 @@ pub fn restore(snapshot: ClipboardSnapshot, host: &dyn PlatformHost) -> bool {
 /// then gone (the clipboard holds the typed text or the cleared
 /// state), which must not happen silently. Distinct from the
 /// write-failed warning — a failed write AND a failed restore
-/// queue both, since they report different losses.
+/// queue both, since they report different losses. An oversize
+/// snapshot gets its own warning naming the size limit, since
+/// that loss was decided at snapshot time, not by a failed
+/// write; it is only queued here, once the clipboard has
+/// actually been disturbed (an abort during the snapshot pause
+/// leaves the contents untouched and stays quiet).
 fn restore_or_warn(snapshot: ClipboardSnapshot, host: &dyn PlatformHost) {
+    let too_large = matches!(snapshot, ClipboardSnapshot::TooLarge { .. });
     if !restore(snapshot, host) {
-        host.queue_backend_warning(
-            "type-text-clipboard-restore-failed",
-            "TYPE TEXT could not restore the previous clipboard \
-             contents, so the clipboard may no longer hold them"
-                .to_string(),
-        );
+        if too_large {
+            host.queue_backend_warning(
+                "type-text-clipboard-snapshot-too-large",
+                format!(
+                    "TYPE TEXT could not restore the previous clipboard \
+                     contents in full: they were too large to snapshot \
+                     (limit {} bytes)",
+                    MAX_CLIPBOARD_SNAPSHOT_BYTES
+                ),
+            );
+        } else {
+            host.queue_backend_warning(
+                "type-text-clipboard-restore-failed",
+                "TYPE TEXT could not restore the previous clipboard \
+                 contents, so the clipboard may no longer hold them"
+                    .to_string(),
+            );
+        }
     }
 }
 
@@ -528,9 +614,7 @@ pub(crate) fn increment_clipboard_stoppable(
     if playback.is_some_and(|p| p.is_stopped()) {
         return false;
     }
-    let parsed = host
-        .clipboard_get_text()
-        .and_then(|text| parse_integer(&text));
+    let parsed = clipboard_integer(host);
     let Some(result) = parsed else {
         // The no-op itself is the specified behaviour (nothing is
         // written), but silent it reads as a hang in a counter
@@ -560,9 +644,26 @@ pub(crate) fn increment_clipboard_stoppable(
     written
 }
 
+/// The clipboard parsed as an integer (INCREMENT CLIPBOARD,
+/// REPEAT count from clipboard), read through the capped API:
+/// only a counter is wanted, so a clipboard past
+/// [`MAX_CLIPBOARD_NUMERIC_BYTES`] is refused before allocation
+/// and parses as `None`, exactly like non-integer contents.
+pub(crate) fn clipboard_integer(host: &dyn PlatformHost) -> Option<i64> {
+    match host.clipboard_get_text_capped(MAX_CLIPBOARD_NUMERIC_BYTES) {
+        ClipboardTextRead::Text(text) => text.and_then(|text| parse_integer(&text)),
+        ClipboardTextRead::TooLarge => None,
+    }
+}
+
 /// Port of `ClipboardHelper.GetText` for the IF/INCREMENT commands.
+/// Bounded by [`MAX_CLIPBOARD_SNAPSHOT_BYTES`]: an oversize
+/// clipboard reads as `None` instead of being materialized whole.
 pub fn clipboard_text(host: &dyn PlatformHost) -> Option<String> {
-    host.clipboard_get_text()
+    match host.clipboard_get_text_capped(MAX_CLIPBOARD_SNAPSHOT_BYTES) {
+        ClipboardTextRead::Text(text) => text,
+        ClipboardTextRead::TooLarge => None,
+    }
 }
 
 /// Evaluate the `IfClipboardCommand.CompareType` flag (the part before the
@@ -619,16 +720,53 @@ pub fn clipboard_value_matches(
 
 /// Same as `clipboard_value_matches` but reads the text from the host —
 /// drop-in for `IfClipboardCommand.EvaluateCondition`'s flag computation.
+///
+/// The read is bounded per compare type, so evaluating the
+/// condition never materializes an unbounded clipboard:
+/// `Empty` needs one byte of evidence, `Equals` only as much as
+/// could still normalize to the compared text (line-ending
+/// normalization at most halves the clipboard, so anything past
+/// twice the compared length is provably unequal), and
+/// `Contains`/`GreaterThan` — which may need the whole text —
+/// the snapshot cap. Past that cap those two report `false`
+/// with a one-time warning instead of allocating without bound
+/// (the Wayland portal already refused such reads at the same
+/// size); the exact compare types stay silent, their `false`
+/// is not an approximation.
 pub fn clipboard_matches(
     host: &dyn PlatformHost,
     compared_text: &str,
     compare_type: ClipboardCompareType,
 ) -> bool {
-    clipboard_value_matches(
-        host.clipboard_get_text().as_deref(),
-        compared_text,
-        compare_type,
-    )
+    let max_bytes = match compare_type {
+        ClipboardCompareType::Empty => 0,
+        ClipboardCompareType::Equals => compared_text.len().saturating_mul(2),
+        ClipboardCompareType::Contains | ClipboardCompareType::GreaterThan => {
+            MAX_CLIPBOARD_SNAPSHOT_BYTES.max(compared_text.len())
+        }
+    };
+    match host.clipboard_get_text_capped(max_bytes) {
+        ClipboardTextRead::Text(text) => {
+            clipboard_value_matches(text.as_deref(), compared_text, compare_type)
+        }
+        ClipboardTextRead::TooLarge => {
+            if matches!(
+                compare_type,
+                ClipboardCompareType::Contains | ClipboardCompareType::GreaterThan
+            ) {
+                host.queue_backend_warning(
+                    "if-clipboard-text-too-large",
+                    format!(
+                        "IF CLIPBOARD could not compare the clipboard \
+                         contents: they are too large to read (limit \
+                         {max_bytes} bytes), so the condition was \
+                         treated as false"
+                    ),
+                );
+            }
+            false
+        }
+    }
 }
 
 #[cfg(test)]
@@ -676,6 +814,13 @@ mod tests {
         /// formats) fails and leaves the current contents in
         /// place.
         restore_fails: AtomicBool,
+        /// When set, the capped all-formats snapshot reports
+        /// `TooLarge` (a clipboard whose formats together pass
+        /// the cap, whatever the text channel holds).
+        formats_too_large: AtomicBool,
+        /// When set, every capped text read reports `TooLarge`
+        /// (a clipboard past any cap the caller passes).
+        text_too_large: AtomicBool,
         /// `(key, message)` pairs queued via `queue_backend_warning`
         /// (recorded verbatim; dedup is the real hosts' job).
         warnings: Mutex<Vec<(String, String)>>,
@@ -693,9 +838,11 @@ mod tests {
                 reads: AtomicU64::new(0),
                 stop_on_modifier_down: Mutex::new(None),
                 panic_on_v_down: AtomicBool::new(false),
-            fail_keybd_up_checked: Mutex::new(Vec::new()),
+                fail_keybd_up_checked: Mutex::new(Vec::new()),
                 clear_fails: AtomicBool::new(false),
                 restore_fails: AtomicBool::new(false),
+                formats_too_large: AtomicBool::new(false),
+                text_too_large: AtomicBool::new(false),
                 warnings: Mutex::new(Vec::new()),
             }
         }
@@ -721,6 +868,14 @@ mod tests {
         }
         fn restore_fails(self) -> Self {
             self.restore_fails.store(true, Ordering::Relaxed);
+            self
+        }
+        fn formats_too_large(self) -> Self {
+            self.formats_too_large.store(true, Ordering::Relaxed);
+            self
+        }
+        fn text_too_large(self) -> Self {
+            self.text_too_large.store(true, Ordering::Relaxed);
             self
         }
         fn fail_keybd_up_checked(self, vk: i32) -> Self {
@@ -753,6 +908,31 @@ mod tests {
         fn clipboard_get_text(&self) -> Option<String> {
             self.reads.fetch_add(1, Ordering::Relaxed);
             Some(self.text.lock().unwrap().clone())
+        }
+        fn clipboard_get_text_capped(&self, max_bytes: usize) -> ClipboardTextRead {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            if self.text_too_large.load(Ordering::Relaxed) {
+                return ClipboardTextRead::TooLarge;
+            }
+            let text = self.text.lock().unwrap().clone();
+            if text.len() > max_bytes {
+                ClipboardTextRead::TooLarge
+            } else {
+                ClipboardTextRead::Text(Some(text))
+            }
+        }
+        fn clipboard_snapshot_formats_capped(&self, _max_bytes: usize) -> ClipboardFormatsSnapshot {
+            if self.formats_too_large.load(Ordering::Relaxed) {
+                self.log
+                    .lock()
+                    .unwrap()
+                    .push("snapshot_formats".to_string());
+                return ClipboardFormatsSnapshot::TooLarge;
+            }
+            match self.clipboard_snapshot_formats() {
+                Some(snap) => ClipboardFormatsSnapshot::Snapshot(snap),
+                None => ClipboardFormatsSnapshot::Unsupported,
+            }
         }
         fn clipboard_set_text(&self, text: &str) {
             self.log.lock().unwrap().push(format!("set_text({text})"));
@@ -1815,6 +1995,144 @@ mod tests {
         *host.text.lock().unwrap() = "changed".to_string();
         restore(snap, &host);
         assert_eq!(host.text.lock().unwrap().clone(), "original");
+    }
+
+    #[test]
+    fn snapshot_text_at_cap_restores_past_cap_is_too_large() {
+        // Exactly at the cap the text snapshot is retained and
+        // restores; one byte past it nothing is retained, the
+        // restore reports the loss instead of materializing the
+        // oversize clipboard.
+        let host = MockHost::new(false).with_text("12345");
+        let snap = snapshot_all_capped(&host, 5);
+        assert!(matches!(snap, ClipboardSnapshot::Text(Some(ref t)) if t == "12345"));
+        *host.text.lock().unwrap() = "changed".to_string();
+        assert!(restore(snap, &host));
+        assert_eq!(host.text.lock().unwrap().clone(), "12345");
+
+        let snap = snapshot_all_capped(&host, 4);
+        assert!(matches!(
+            snap,
+            ClipboardSnapshot::TooLarge {
+                fallback_text: None
+            }
+        ));
+        *host.text.lock().unwrap() = "changed".to_string();
+        assert!(!restore(snap, &host));
+        assert_eq!(host.text.lock().unwrap().clone(), "changed");
+    }
+
+    #[test]
+    fn type_text_oversize_clipboard_types_skips_restore_and_warns() {
+        // A clipboard past the snapshot cap used to be copied
+        // whole before the dance (OOM/hang risk mid-playback).
+        // Now the typed text still pastes, the restore is
+        // skipped, and the loss surfaces once naming the limit —
+        // without carrying clipboard contents.
+        let host = MockHost::new(false).with_text("huge-keep").text_too_large();
+        let mut playback = MockPlayback::running();
+        type_text_via_clipboard(|| "typed".to_string(), &host, &mut playback);
+        let entries = host.entries();
+        assert!(
+            entries.iter().any(|e| e == "keybd_event(86,KeyDown)"),
+            "paste chord must fire: {entries:?}"
+        );
+        assert_eq!(host.text.lock().unwrap().clone(), "typed");
+        let warnings = host.warnings();
+        assert_eq!(warnings.len(), 1, "warnings {warnings:?}");
+        assert_eq!(warnings[0].0, "type-text-clipboard-snapshot-too-large");
+        assert!(warnings[0]
+            .1
+            .contains(&MAX_CLIPBOARD_SNAPSHOT_BYTES.to_string()));
+        assert!(!warnings[0].1.contains("huge-keep"));
+        assert!(!warnings[0].1.contains("typed"));
+    }
+
+    #[test]
+    fn type_text_oversize_formats_restore_text_fallback_and_warn() {
+        // Formats together past the cap (duplicated text formats,
+        // a large image beside a caption) degrade to the in-cap
+        // text channel instead of dropping the restore entirely;
+        // the partial loss still warns once.
+        let host = MockHost::new(true).with_text("keep").formats_too_large();
+        let mut playback = MockPlayback::running();
+        type_text_via_clipboard(|| "typed".to_string(), &host, &mut playback);
+        let entries = host.entries();
+        assert!(
+            entries.iter().any(|e| e == "keybd_event(86,KeyDown)"),
+            "paste chord must fire: {entries:?}"
+        );
+        assert_eq!(host.text.lock().unwrap().clone(), "keep");
+        let warnings = host.warnings();
+        assert_eq!(warnings.len(), 1, "warnings {warnings:?}");
+        assert_eq!(warnings[0].0, "type-text-clipboard-snapshot-too-large");
+    }
+
+    #[test]
+    fn type_text_oversize_snapshot_abort_before_clear_stays_quiet() {
+        // Abort during the snapshot pause: the clipboard was
+        // never disturbed, so the oversize snapshot must not
+        // warn about a loss that did not happen.
+        let host = MockHost::new(false).with_text("huge-keep").text_too_large();
+        let mut playback = MockPlayback::running();
+        let flag = playback.stop_flag();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            flag.store(true, Ordering::Relaxed);
+        });
+        type_text_via_clipboard(|| "typed".to_string(), &host, &mut playback);
+        assert!(host.entries().is_empty(), "entries {:?}", host.entries());
+        assert_eq!(host.text.lock().unwrap().clone(), "huge-keep");
+        assert!(host.warnings().is_empty(), "warnings {:?}", host.warnings());
+    }
+
+    #[test]
+    fn increment_clipboard_oversize_read_is_not_integer() {
+        // Only a counter is wanted: a clipboard past the numeric
+        // cap (here a zero run long enough to parse uncapped)
+        // is refused before allocation and takes the existing
+        // not-integer path — no write, one warning.
+        let huge = format!("{}41", "0".repeat(MAX_CLIPBOARD_NUMERIC_BYTES));
+        let host = MockHost::new(false).with_text(&huge);
+        assert!(!increment_clipboard(1, &host));
+        assert_eq!(host.text.lock().unwrap().clone(), huge);
+        assert_eq!(host.set_count(), 0);
+        let warnings = host.warnings();
+        assert_eq!(warnings.len(), 1, "warnings {warnings:?}");
+        assert_eq!(warnings[0].0, "increment-clipboard-not-integer");
+    }
+
+    #[test]
+    fn clipboard_matches_bounded_reads_stay_exact_where_possible() {
+        use ClipboardCompareType::*;
+        // Empty/Equals decide from a bounded read with no
+        // approximation and no warning: a long clipboard is
+        // provably non-empty and unequal to a short compared
+        // text, and CRLF clipboard text still equals its LF
+        // compared form within twice the compared length.
+        let host = MockHost::new(false).with_text(&"x".repeat(1000));
+        assert!(!clipboard_matches(&host, "x", Empty));
+        assert!(!clipboard_matches(&host, "x", Equals));
+        assert!(host.warnings().is_empty(), "warnings {:?}", host.warnings());
+
+        let host = MockHost::new(false).with_text("a\r\nb");
+        assert!(clipboard_matches(&host, "a\nb", Equals));
+        let host = MockHost::new(false).with_text("");
+        assert!(clipboard_matches(&host, "x", Empty));
+
+        // Contains/GreaterThan past the cap report false with a
+        // one-time warning instead of reading without bound.
+        let host = MockHost::new(false).with_text("hello").text_too_large();
+        assert!(!clipboard_matches(&host, "hell", Contains));
+        assert!(!clipboard_matches(&host, "1", GreaterThan));
+        let keys: Vec<String> = host.warnings().into_iter().map(|w| w.0).collect();
+        assert_eq!(
+            keys,
+            vec![
+                "if-clipboard-text-too-large".to_string(),
+                "if-clipboard-text-too-large".to_string(),
+            ]
+        );
     }
 
     #[test]

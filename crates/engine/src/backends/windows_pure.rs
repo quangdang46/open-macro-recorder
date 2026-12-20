@@ -191,6 +191,17 @@ pub fn clipboard_format_is_snapshotable(format: u32) -> bool {
     !CLIPBOARD_SKIPPED_FORMATS.contains(&format)
 }
 
+/// Running total for the capped all-formats snapshot: adding a
+/// format payload of `size` bytes to the `used` bytes already
+/// copied stays within `max_bytes`, or `None` when it would pass
+/// the cap (checked before the payload is copied, from its
+/// HGLOBAL size, so an oversize clipboard is refused without
+/// materializing it). Exactly at the cap is allowed.
+pub fn clipboard_snapshot_budget_add(used: usize, size: usize, max_bytes: usize) -> Option<usize> {
+    let total = used.checked_add(size)?;
+    (total <= max_bytes).then_some(total)
+}
+
 /// UTF-8 byte length of `units` under lossy conversion (the
 /// `String::from_utf16_lossy` the clipboard read applies: a lone
 /// surrogate becomes U+FFFD, 3 bytes), or `None` as soon as the
@@ -892,6 +903,22 @@ mod tests {
         for f in [0u32, 1, 3, 8, 13, 17, 0xC000_0001] {
             assert!(clipboard_format_is_snapshotable(f), "format {f}");
         }
+    }
+
+    #[test]
+    fn clipboard_snapshot_budget_bounds_total_before_copy() {
+        // Under and exactly at the cap accumulate; one byte past
+        // it (in one format or across several) refuses, as does
+        // a size that would overflow the running total.
+        assert_eq!(clipboard_snapshot_budget_add(0, 10, 32), Some(10));
+        assert_eq!(clipboard_snapshot_budget_add(22, 10, 32), Some(32));
+        assert_eq!(clipboard_snapshot_budget_add(23, 10, 32), None);
+        assert_eq!(clipboard_snapshot_budget_add(0, 33, 32), None);
+        assert_eq!(clipboard_snapshot_budget_add(0, 0, 0), Some(0));
+        assert_eq!(
+            clipboard_snapshot_budget_add(usize::MAX, 1, usize::MAX),
+            None
+        );
     }
 
     #[test]

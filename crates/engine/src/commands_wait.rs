@@ -9,8 +9,7 @@ use std::sync::Arc;
 use rand::Rng;
 
 use crate::command::{
-    parse_integer, pause_execution, CommandContext, CommandKind, ItemColor, MacroCommand,
-    RepeatState,
+    pause_execution, CommandContext, CommandKind, ItemColor, MacroCommand, RepeatState,
 };
 use crate::host::{PlatformHost, PlaybackHost};
 use crate::primitives::keys_representation;
@@ -162,10 +161,9 @@ impl MacroCommand for RepeatCommand {
             // yields 1, not 0.
             self.repeat_count = ctx.playback.prompt_int(&self.prompt_text, 1) as i64;
         } else if self.clipboard_number_repeats {
-            let parsed = ctx
-                .host
-                .clipboard_get_text()
-                .and_then(|text| parse_integer(&text));
+            // Capped read: only a counter is wanted, a huge
+            // clipboard must not be materialized to fail the parse.
+            let parsed = crate::clipboard::clipboard_integer(ctx.host);
             match parsed {
                 Some(v) => self.repeat_count = v,
                 None => {

@@ -81,6 +81,21 @@ pub enum ClipboardTextRead {
     TooLarge,
 }
 
+/// Outcome of a size-bounded all-formats clipboard snapshot
+/// ([`PlatformHost::clipboard_snapshot_formats_capped`]).
+pub enum ClipboardFormatsSnapshot {
+    /// All-formats snapshots are unsupported (or the clipboard
+    /// could not be opened to take one); the caller falls back to
+    /// a text-only snapshot.
+    Unsupported,
+    /// Opaque all-formats snapshot payload, within the cap.
+    Snapshot(Box<dyn Any + Send>),
+    /// The formats' total payload passes the cap; no snapshot was
+    /// retained (on backends that know each format's size before
+    /// copying it, the oversize payload was never copied either).
+    TooLarge,
+}
+
 pub trait PlatformHost: Send + Sync {
     // ---- cursor / mouse ----
     fn set_cursor_pos(&self, _x: i32, _y: i32) {}
@@ -284,6 +299,24 @@ pub trait PlatformHost: Send + Sync {
     /// means unsupported; ClipboardHelper falls back to text-only.
     fn clipboard_snapshot_formats(&self) -> Option<Box<dyn Any + Send>> {
         None
+    }
+    /// [`Self::clipboard_snapshot_formats`] bounded to `max_bytes`
+    /// of total format payload: a clipboard past the cap reports
+    /// [`ClipboardFormatsSnapshot::TooLarge`] instead of its
+    /// snapshot, so the TYPE TEXT dance can skip (or degrade) the
+    /// restore with a warning rather than materializing a
+    /// several-hundred-MB clipboard — every format duplicated —
+    /// just to put it back seconds later. Backends that know a
+    /// format's size before copying it (Windows HGLOBAL sizes)
+    /// override this and never copy the oversize payload. The
+    /// default delegates to the uncapped snapshot, which still
+    /// bounds nothing for a custom host; every shipped backend
+    /// either overrides this or has no all-formats snapshot.
+    fn clipboard_snapshot_formats_capped(&self, _max_bytes: usize) -> ClipboardFormatsSnapshot {
+        match self.clipboard_snapshot_formats() {
+            Some(snapshot) => ClipboardFormatsSnapshot::Snapshot(snapshot),
+            None => ClipboardFormatsSnapshot::Unsupported,
+        }
     }
     fn clipboard_restore_formats(&self, _snapshot: Box<dyn Any + Send>) {}
     /// ONE snapshot-restore attempt of the text fallback, the
