@@ -6,6 +6,28 @@ verified on the target platform.
 
 ## Snapshot (2026-12-17)
 
+- Two more audit slices merged 2026-12-21 (merged head 784c58c
+  targeted green `-j1`: ui open_documents 14/0 Xvfb, engine
+  clipboard/windows_pure/linux_wayland 159/0+4 ignored; slice
+  macOS/Windows cross-checks pass): empty macOS open-documents
+  events (empty list/null direct object, blank URL entries) are
+  now a no-op instead of queueing a spurious could-not-resolve
+  notice, while broken aliases and malformed/non-local URLs
+  still notice; and the last clipboard error-vs-empty folds are
+  split — the Wayland portal propagates owner-answered drain/
+  decode failures to the snapshot warn-once path (refused calls
+  before any owner signal still read as empty/non-text, UTF-8
+  MIME types decode strict instead of lossy-restoring U+FFFD),
+  and a Windows snapshot retaining nothing but skipped GDI
+  formats reads as partial instead of clean-empty. File-assoc
+  residuals (mimeapps race, current_exe silent skip) audited
+  stale — already fixed in ab18097, pin tests rerun green
+  (app file_assoc 23/0, ui 1/0), no commit. Residuals: portal
+  refused-before-owner-signal still folds silently by design,
+  mimeapps re-read-to-rename window has no cross-process lock
+  other writers honour, empty-record open-documents payloads
+  still notice as malformed; real Windows/macOS/desktop
+  behaviour remains DOC-20.
 - Three more audit slices merged 2026-12-21 (merged head 0165f78
   targeted green `-j1`: ui autostart/open_documents 30/0 Xvfb,
   app scheduler 134/0): autostart heal preserves user comment
