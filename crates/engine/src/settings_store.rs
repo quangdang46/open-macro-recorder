@@ -2226,6 +2226,17 @@ fn pid_is_alive(pid: u32) -> bool {
 /// decide, exactly as for the long shape.
 const SHORT_STAGING_PREFIX: &str = ".omr-save.";
 
+/// Base of the legacy short staging name the guarded UI save
+/// minted before the base carried the destination hash: the
+/// plain `.omr-save.tmp.<pid>.<counter>.<nanos>` sibling, which
+/// names no destination. No writer mints it any more, but a
+/// crash orphan in that shape still sits in some user
+/// directory, and the per-destination sweep is the only trigger
+/// that ever scans such a directory — so the sweep recognises
+/// the legacy base too (under the same dead-pid/age/mtime
+/// guards), instead of leaving the orphan there forever.
+const LEGACY_SHORT_STAGING_BASE: &str = ".omr-save";
+
 /// FNV-1a 64-bit: tiny, stable across processes and releases
 /// (unlike the std hasher, whose output is not), which the sweep
 /// needs to recognise a short staging orphan a previous process
@@ -2400,7 +2411,11 @@ pub fn sweep_orphan_tmp_files(dir: &Path, now_nanos: u128) -> usize {
 /// staging variant carrying this destination's name hash (see
 /// [`SHORT_STAGING_PREFIX`]) — a near-limit destination's orphans
 /// are still recognisably its own, and another destination's
-/// short staging orphan (different hash) is left alone. This is
+/// short staging orphan (different hash) is left alone. The
+/// legacy plain `.omr-save.tmp.…` base (see
+/// [`LEGACY_SHORT_STAGING_BASE`]) is recognised too: it names no
+/// destination, but it is unambiguously this app's staging shape
+/// and no other sweep ever scans the directory. This is
 /// the form safe to run in arbitrary user directories (macro save, COPY FILE
 /// destination, compile output), where sweeping every stale
 /// tmp-shaped name would reach files this save has no business
@@ -2448,15 +2463,23 @@ fn sweep_orphan_tmp_files_filtered(
         else {
             continue;
         };
-        let Some(dest) = base
-            .strip_suffix(".tmp")
-            .or_else(|| base.strip_suffix(".snap"))
-            .filter(|dest| !dest.is_empty())
-        else {
-            continue;
+        let (dest, is_tmp) = match base.strip_suffix(".tmp") {
+            Some(dest) => (dest, true),
+            None => match base.strip_suffix(".snap") {
+                Some(dest) => (dest, false),
+                None => continue,
+            },
         };
+        if dest.is_empty() {
+            continue;
+        }
         if let Some(only) = only_base {
-            if dest != only && Some(dest) != only_short.as_deref() {
+            // The legacy plain short staging base names no
+            // destination (see [`LEGACY_SHORT_STAGING_BASE`]);
+            // only its `.tmp` shape was ever minted, and the
+            // dead-pid/age/mtime guards below still decide.
+            let legacy = is_tmp && dest == LEGACY_SHORT_STAGING_BASE;
+            if dest != only && Some(dest) != only_short.as_deref() && !legacy {
                 continue;
             }
         }
@@ -9842,6 +9865,62 @@ mod tests {
             "unfiltered sweep recognises the short shape too"
         );
         assert!(!other.exists());
+    }
+
+    /// Before the short staging base carried the destination
+    /// hash, the guarded UI save staged a near-limit destination
+    /// under the plain fixed `.omr-save.tmp.…` sibling. A crash
+    /// orphan in that legacy shape names no destination, so the
+    /// per-destination sweep must still reclaim it (under the
+    /// same dead-pid/age/mtime guards) or it litters the user's
+    /// directory forever; a legacy-shaped `.snap` was never
+    /// minted and stays untouched, as does a fresh-mtime legacy
+    /// tmp a live writer may still rename.
+    #[test]
+    fn sweep_orphan_tmp_files_for_recognises_legacy_short_staging() {
+        let dir = temp_file("orphan-sweep-legacy-short")
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let now_nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let hour: u128 = 3_600_000_000_000;
+        let age_mtime = |path: &Path| {
+            fs::OpenOptions::new()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(
+                    std::time::UNIX_EPOCH
+                        + std::time::Duration::from_nanos((now_nanos - 2 * hour) as u64),
+                )
+                .unwrap();
+        };
+        let legacy = dir.join(format!(".omr-save.tmp.4242.1a.{}", now_nanos - 2 * hour));
+        let legacy_snap = dir.join(format!(".omr-save.snap.4242.1b.{}", now_nanos - 2 * hour));
+        let legacy_fresh = dir.join(format!(".omr-save.tmp.4242.1c.{}", now_nanos - 2 * hour));
+        for p in [&legacy, &legacy_snap, &legacy_fresh] {
+            fs::write(p, "x").unwrap();
+        }
+        age_mtime(&legacy);
+        age_mtime(&legacy_snap);
+        // `legacy_fresh` keeps its fresh mtime despite the old stamp.
+        assert_eq!(
+            sweep_orphan_tmp_files_filtered(&dir, Some("macro.mcr"), now_nanos, &|_| false),
+            1,
+            "the legacy short-staging orphan is reclaimed"
+        );
+        assert!(!legacy.exists());
+        assert!(
+            legacy_snap.exists(),
+            "no legacy .snap shape was ever minted"
+        );
+        assert!(
+            legacy_fresh.exists(),
+            "fresh mtime is not proof of orphanhood"
+        );
     }
 
     /// The in-place fallback must refuse BEFORE touching the file

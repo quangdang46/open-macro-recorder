@@ -1569,7 +1569,14 @@ fn auto_start_probe() -> Option<bool> {
 //   A target that still exists (another install copy the user may
 //   run on purpose, a symlink, a dev build run once beside the
 //   installed copy) is never stolen; Settings OK remains the
-//   explicit way to repoint a live entry. Relative/PATH-lookup
+//   explicit way to repoint a live entry. The target probed is
+//   the one the desktop launches: field codes embedded in the
+//   program token expand as at login (`%f`-style codes removed,
+//   `%c`/`%k` from the entry name / file location), and a token
+//   embedding a code that cannot be expanded faithfully
+//   (unknown name/location, embedded `%i`) is undecidable and
+//   left alone rather than probed by its literal text.
+//   Relative/PATH-lookup
 //   targets are left alone too, as is an entry that cannot be read
 //   back (it may be a disabled entry in a form we cannot parse, and
 //   rewriting it would re-enable what the user turned off). A
@@ -1866,17 +1873,101 @@ fn autostart_token_field_codes_only(token: &[(char, bool)]) -> bool {
     }
 }
 
+/// Values the `%c`/`%k` field codes expand from when they are
+/// embedded in the program token: the entry's (unlocalised)
+/// `Name` and the desktop file's own location. Either may be
+/// unknown — a localised `Name[xx]` may be the one the desktop
+/// picks for the session locale, and a caller may not know
+/// where the entry lives — in which case a token embedding the
+/// code is undecidable rather than guessed.
 #[cfg(any(target_os = "linux", test))]
-fn autostart_exec_target(value: &str) -> Option<PathBuf> {
-    let token = autostart_exec_tokens(value)?.into_iter().next()?;
+#[derive(Default)]
+struct AutostartExecExpansion<'a> {
+    name: Option<&'a str>,
+    location: Option<&'a Path>,
+}
+
+/// What an `Exec` value's program token resolves to.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, PartialEq, Eq)]
+enum AutostartExecTarget {
+    /// The program the desktop launches (field codes embedded
+    /// in the token expanded as at login).
+    Program(PathBuf),
+    /// No program at all: missing/empty/unparseable `Exec`, or
+    /// expansion leaves nothing. The entry launches nothing.
+    NoProgram,
+    /// A program token embedding a code this reader cannot
+    /// expand faithfully (`%c`/`%k` without a known name or
+    /// location, or `%i`, which expands to two arguments and
+    /// is only meaningful standing alone, never embedded in
+    /// the program name). Undecidable: the entry may launch
+    /// fine, so it must never be probed by its literal text
+    /// and healed away as stale or broken.
+    Unknown,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl AutostartExecTarget {
+    #[cfg(test)]
+    fn program(self) -> Option<PathBuf> {
+        match self {
+            AutostartExecTarget::Program(path) => Some(path),
+            _ => None,
+        }
+    }
+}
+
+/// The entry's `Name` for `%c` expansion, keyfile-unescaped.
+/// `None` when the name is missing/empty/unparseable, or any
+/// localised `Name[xx]` is present: `%c` is the *translated*
+/// name, and which localisation the session locale picks is
+/// not something this reader can reproduce faithfully, so a
+/// token embedding `%c` then declines instead of probing a
+/// guessed program path. Last `Name` wins, like the probe's
+/// duplicate-key handling.
+#[cfg(any(target_os = "linux", test))]
+fn autostart_entry_name(text: &str) -> Option<String> {
+    let mut in_entry = false;
+    let mut name = None;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            in_entry = line == "[Desktop Entry]";
+            continue;
+        }
+        if !in_entry {
+            continue;
+        }
+        if let Some((k, value)) = line.split_once('=') {
+            let k = k.trim();
+            if k.starts_with("Name[") {
+                return None;
+            }
+            if k == "Name" {
+                name = Some(value.trim().to_string());
+            }
+        }
+    }
+    desktop_string_unescape(&name?).filter(|name| !name.is_empty())
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn autostart_exec_target(value: &str, expansion: &AutostartExecExpansion) -> AutostartExecTarget {
+    let Some(token) = autostart_exec_tokens(value).and_then(|tokens| tokens.into_iter().next())
+    else {
+        return AutostartExecTarget::NoProgram;
+    };
     // A program token that is only field codes keeps its literal
     // text: beside a real program (`Exec=%f /opt/launcher`) some
     // desktops drop the code and launch the program, so the
     // entry is left alone rather than healed as broken (the
-    // all-tokens case is classified broken separately).
+    // all-tokens case is classified broken separately). That
+    // includes a lone `%c`/`%k`/`%i`: standing alone it is not
+    // a program name to expand into.
     if autostart_token_field_codes_only(&token) {
         let target: String = token.iter().map(|&(c, _)| c).collect();
-        return Some(PathBuf::from(target));
+        return AutostartExecTarget::Program(PathBuf::from(target));
     }
     // Otherwise expand the token the way the desktop does at
     // login, where there is no file or URL to hand over: an
@@ -1885,13 +1976,20 @@ fn autostart_exec_target(value: &str) -> Option<PathBuf> {
     // shape) and the deprecated codes are removed, so the
     // existence probe sees the program that actually launches
     // instead of a literal `%f` suffix that never exists and
-    // would heal a working entry away. `%%` is the
+    // would heal a working entry away. An unquoted `%c`/`%k`
+    // embedded in the token expands to the entry's name / the
+    // desktop file's location for the same reason
+    // (`Exec=/opt/%c/run`, `Exec=%k-helper` launch the expanded
+    // path, not a literal `%c`/`%k` one); when that value is
+    // unknown the token is undecidable. An embedded `%i` is
+    // likewise undecidable: it expands to two arguments
+    // (`--icon` plus the icon), so inside a program name it
+    // has no faithful single-path reading. `%%` is the
     // literal-percent escape and collapses quoted or not (our
     // writer doubles `%` before quoting), even split across the
     // quote boundary. A quoted or split code (`--opt="%f"`,
-    // `pre"%f"post`) stays literal text, as do `%c`/`%k`/`%i`
-    // and unknown codes, whose expansion this reader cannot
-    // know (name/location/icon) or must not invent.
+    // `pre"%f"post`, `"/opt/%c/run"`) stays literal text, as do
+    // unknown codes, whose expansion must not be invented.
     let mut target = String::new();
     let mut index = 0;
     while index < token.len() {
@@ -1908,21 +2006,37 @@ fn autostart_exec_target(value: &str) -> Option<PathBuf> {
         index += 2;
         if code == '%' {
             target.push('%');
-        } else if !quoted
-            && !code_quoted
-            && matches!(
-                code,
-                'f' | 'F' | 'u' | 'U' | 'd' | 'D' | 'n' | 'N' | 'v' | 'm'
-            )
-        {
-            // Removed at login: no file/URL argument, and the
-            // deprecated codes are dropped by definition.
+        } else if !quoted && !code_quoted {
+            match code {
+                'f' | 'F' | 'u' | 'U' | 'd' | 'D' | 'n' | 'N' | 'v' | 'm' => {
+                    // Removed at login: no file/URL argument, and
+                    // the deprecated codes are dropped by
+                    // definition.
+                }
+                'c' => match expansion.name {
+                    Some(name) => target.push_str(name),
+                    None => return AutostartExecTarget::Unknown,
+                },
+                'k' => match expansion.location.and_then(Path::to_str) {
+                    Some(location) => target.push_str(location),
+                    None => return AutostartExecTarget::Unknown,
+                },
+                'i' => return AutostartExecTarget::Unknown,
+                _ => {
+                    target.push('%');
+                    target.push(code);
+                }
+            }
         } else {
             target.push('%');
             target.push(code);
         }
     }
-    (!target.is_empty()).then(|| PathBuf::from(target))
+    if target.is_empty() {
+        AutostartExecTarget::NoProgram
+    } else {
+        AutostartExecTarget::Program(PathBuf::from(target))
+    }
 }
 
 /// Whether an `Exec` value names no program at all because every
@@ -2429,10 +2543,11 @@ fn autostart_desktop_restriction(text: &str) -> Option<Option<AutostartDesktopRe
 /// directly, so an exotic path the parser would mangle never
 /// triggers a rewrite-every-launch.
 #[cfg(any(target_os = "linux", test))]
-fn linux_autostart_registration(
+fn linux_autostart_registration_at(
     text: &str,
     current_exe: &Path,
     current_desktops: &[&str],
+    entry_path: Option<&Path>,
 ) -> AutostartRegistration {
     if !autostart_entry_enabled(text) {
         return AutostartRegistration::default();
@@ -2494,12 +2609,39 @@ fn linux_autostart_registration(
                     desktop_restriction,
                 };
             }
-            let target = autostart_exec_target(&value);
-            AutostartRegistration {
-                exec_broken: target.is_none(),
-                target,
-                try_exec,
-                desktop_restriction,
+            // `%c`/`%k` embedded in the program token expand
+            // from the entry's name and the entry file's own
+            // location; a token this reader cannot expand
+            // faithfully (unknown name/location, embedded
+            // `%i`) is undecidable — never broken, never
+            // probed by its literal text, so a working entry
+            // is not healed away. A stale `TryExec` guard can
+            // still heal it: the desktop skips the entry
+            // whatever `Exec` expands to.
+            let name = autostart_entry_name(text);
+            let expansion = AutostartExecExpansion {
+                name: name.as_deref(),
+                location: entry_path,
+            };
+            match autostart_exec_target(&value, &expansion) {
+                AutostartExecTarget::Program(target) => AutostartRegistration {
+                    target: Some(target),
+                    exec_broken: false,
+                    try_exec,
+                    desktop_restriction,
+                },
+                AutostartExecTarget::NoProgram => AutostartRegistration {
+                    target: None,
+                    exec_broken: true,
+                    try_exec,
+                    desktop_restriction,
+                },
+                AutostartExecTarget::Unknown => AutostartRegistration {
+                    target: None,
+                    exec_broken: false,
+                    try_exec,
+                    desktop_restriction,
+                },
             }
         }
         // No `Exec` in [Desktop Entry] at all (one parked in a
@@ -2513,12 +2655,24 @@ fn linux_autostart_registration(
     }
 }
 
+/// [`linux_autostart_registration_at`] without a known entry
+/// location (`%k` embedded in the program token then declines).
+#[cfg(test)]
+fn linux_autostart_registration(
+    text: &str,
+    current_exe: &Path,
+    current_desktops: &[&str],
+) -> AutostartRegistration {
+    linux_autostart_registration_at(text, current_exe, current_desktops, None)
+}
+
 /// Registration of the entry inside `dir` (split out for tests).
 /// Missing/unreadable/non-UTF-8 reads as the default registration:
 /// never broken, so the heal leaves it exactly as found.
 #[cfg(target_os = "linux")]
 fn linux_autostart_registration_in(dir: &Path, current_exe: &Path) -> AutostartRegistration {
-    match std::fs::read_to_string(dir.join(AUTOSTART_DESKTOP_FILE)) {
+    let entry_path = dir.join(AUTOSTART_DESKTOP_FILE);
+    match std::fs::read_to_string(&entry_path) {
         Ok(text) => {
             let desktops = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
             let desktops: Vec<&str> = desktops
@@ -2526,7 +2680,7 @@ fn linux_autostart_registration_in(dir: &Path, current_exe: &Path) -> AutostartR
                 .map(str::trim)
                 .filter(|name| !name.is_empty())
                 .collect();
-            linux_autostart_registration(&text, current_exe, &desktops)
+            linux_autostart_registration_at(&text, current_exe, &desktops, Some(&entry_path))
         }
         Err(_) => AutostartRegistration::default(),
     }
@@ -3882,8 +4036,9 @@ mod tests {
             "/opt/My Apps/launcher",
         ] {
             let text = autostart_desktop_entry_text(Path::new(exe), None);
-            let target =
-                autostart_entry_exec_value(&text).and_then(|value| autostart_exec_target(&value));
+            let target = autostart_entry_exec_value(&text).and_then(|value| {
+                autostart_exec_target(&value, &AutostartExecExpansion::default()).program()
+            });
             assert_eq!(target.as_deref(), Some(Path::new(exe)), "{exe:?}");
         }
 
@@ -4163,50 +4318,86 @@ mod tests {
         // writer's double-escaped quote/$, args after the target,
         // duplicate Exec (last wins), other sections ignored.
         assert_eq!(
-            autostart_exec_target(r#""/opt/My Apps/launcher""#),
-            Some(PathBuf::from("/opt/My Apps/launcher"))
+            autostart_exec_target(
+                r#""/opt/My Apps/launcher""#,
+                &AutostartExecExpansion::default()
+            ),
+            AutostartExecTarget::Program(PathBuf::from("/opt/My Apps/launcher"))
         );
         assert_eq!(
-            autostart_exec_target("/opt/100%%/launcher"),
-            Some(PathBuf::from("/opt/100%/launcher"))
+            autostart_exec_target("/opt/100%%/launcher", &AutostartExecExpansion::default()),
+            AutostartExecTarget::Program(PathBuf::from("/opt/100%/launcher"))
         );
         assert_eq!(
-            autostart_exec_target(r#""/opt/a\\"b\\$c/launcher""#),
-            Some(PathBuf::from("/opt/a\"b$c/launcher"))
+            autostart_exec_target(
+                r#""/opt/a\\"b\\$c/launcher""#,
+                &AutostartExecExpansion::default()
+            ),
+            AutostartExecTarget::Program(PathBuf::from("/opt/a\"b$c/launcher"))
         );
         assert_eq!(
-            autostart_exec_target("/usr/bin/launcher nominimize"),
-            Some(PathBuf::from("/usr/bin/launcher"))
+            autostart_exec_target(
+                "/usr/bin/launcher nominimize",
+                &AutostartExecExpansion::default()
+            ),
+            AutostartExecTarget::Program(PathBuf::from("/usr/bin/launcher"))
         );
-        assert_eq!(autostart_exec_target(r#""/unterminated"#), None);
-        assert_eq!(autostart_exec_target(""), None);
+        assert_eq!(
+            autostart_exec_target(r#""/unterminated"#, &AutostartExecExpansion::default()),
+            AutostartExecTarget::NoProgram
+        );
+        assert_eq!(
+            autostart_exec_target("", &AutostartExecExpansion::default()),
+            AutostartExecTarget::NoProgram
+        );
         // Spec-correct backslash: four in the file read back as
         // one; two in the file (keyfile layer only, as older or
         // simpler writers emit) still name the same path — inside
         // quotes a backslash before an ordinary character stays
         // literal, it does not eat the character.
         assert_eq!(
-            autostart_exec_target(r#""/opt/a\\\\b/launcher""#),
-            Some(PathBuf::from(r"/opt/a\b/launcher"))
+            autostart_exec_target(
+                r#""/opt/a\\\\b/launcher""#,
+                &AutostartExecExpansion::default()
+            ),
+            AutostartExecTarget::Program(PathBuf::from(r"/opt/a\b/launcher"))
         );
         assert_eq!(
-            autostart_exec_target(r#""/opt/a\\b/launcher""#),
-            Some(PathBuf::from(r"/opt/a\b/launcher"))
+            autostart_exec_target(
+                r#""/opt/a\\b/launcher""#,
+                &AutostartExecExpansion::default()
+            ),
+            AutostartExecTarget::Program(PathBuf::from(r"/opt/a\b/launcher"))
         );
         assert_eq!(
-            autostart_exec_target(r"/opt/a\\b/launcher"),
-            Some(PathBuf::from(r"/opt/a\b/launcher"))
+            autostart_exec_target(r"/opt/a\\b/launcher", &AutostartExecExpansion::default()),
+            AutostartExecTarget::Program(PathBuf::from(r"/opt/a\b/launcher"))
         );
         // An invalid keyfile escape (`\"`, `\$`) makes the
         // desktop reject the entry: don't guess a target from it.
-        assert_eq!(autostart_exec_target(r#""/opt/a\"b/launcher""#), None);
-        assert_eq!(autostart_exec_target(r"/opt/a\$b/launcher"), None);
-        assert_eq!(autostart_exec_target(r"/opt/launcher\"), None);
+        assert_eq!(
+            autostart_exec_target(
+                r#""/opt/a\"b/launcher""#,
+                &AutostartExecExpansion::default()
+            ),
+            AutostartExecTarget::NoProgram
+        );
+        assert_eq!(
+            autostart_exec_target(r"/opt/a\$b/launcher", &AutostartExecExpansion::default()),
+            AutostartExecTarget::NoProgram
+        );
+        assert_eq!(
+            autostart_exec_target(r"/opt/launcher\", &AutostartExecExpansion::default()),
+            AutostartExecTarget::NoProgram
+        );
         // Quoted and unquoted parts of one argument join, like
         // the desktop's own Exec parser.
         assert_eq!(
-            autostart_exec_target(r#""/opt/My Apps/launcher"extra"#),
-            Some(PathBuf::from("/opt/My Apps/launcherextra"))
+            autostart_exec_target(
+                r#""/opt/My Apps/launcher"extra"#,
+                &AutostartExecExpansion::default()
+            ),
+            AutostartExecTarget::Program(PathBuf::from("/opt/My Apps/launcherextra"))
         );
         let entry = "[Desktop Entry]\nExec=/old/launcher\nExec=/new/launcher\n\
                      [Desktop Action x]\nExec=/action/launcher\n";
@@ -4229,8 +4420,9 @@ mod tests {
         apply_auto_start_linux_in(&dir, None, stale, true).unwrap();
         assert!(auto_start_probe_in(&dir));
         let text = fs::read_to_string(dir.join(AUTOSTART_DESKTOP_FILE)).unwrap();
-        let target =
-            autostart_entry_exec_value(&text).and_then(|value| autostart_exec_target(&value));
+        let target = autostart_entry_exec_value(&text).and_then(|value| {
+            autostart_exec_target(&value, &AutostartExecExpansion::default()).program()
+        });
         assert_eq!(target.as_deref(), Some(stale));
         assert!(autostart_heal_needed(
             auto_start_probe_in(&dir),
@@ -4243,7 +4435,9 @@ mod tests {
         let text = fs::read_to_string(dir.join(AUTOSTART_DESKTOP_FILE)).unwrap();
         assert_eq!(
             autostart_entry_exec_value(&text)
-                .and_then(|value| autostart_exec_target(&value))
+                .and_then(|value| {
+                    autostart_exec_target(&value, &AutostartExecExpansion::default()).program()
+                })
                 .as_deref(),
             Some(current)
         );
@@ -4773,6 +4967,138 @@ mod tests {
             let r = reg(exec);
             assert!(r.exec_broken, "{exec:?}");
             assert_eq!(r.target, None, "{exec:?}");
+        }
+    }
+
+    /// `%c`/`%k` embedded in the program token expand as the
+    /// desktop expands them at login (entry name / desktop file
+    /// location), so the probe sees the program that actually
+    /// launches instead of a literal `%c`/`%k` path that never
+    /// exists and would heal a working entry away. When the
+    /// expansion cannot be known faithfully — no/empty/invalid
+    /// `Name`, a localised `Name[xx]` the session locale might
+    /// pick instead, no known entry location, or an embedded
+    /// `%i` (two arguments, only meaningful standing alone) —
+    /// the entry declines: not broken, no target, never healed
+    /// over. Quoted or split codes and `%%` stay literal, as
+    /// pinned for the other codes.
+    #[test]
+    fn autostart_exec_name_location_icon_codes() {
+        let current = Path::new("/opt/new/openrecorder-launcher");
+        let location = Path::new("/home/u/.config/autostart/launcher.desktop");
+        let reg = |body: &str| {
+            linux_autostart_registration_at(
+                &format!("[Desktop Entry]\nType=Application\n{body}"),
+                current,
+                &["GNOME"],
+                Some(location),
+            )
+        };
+        // Embedded %c expands from Name (last Name wins, keyfile
+        // escapes undone, spaces stay inside the one argument).
+        for (body, target) in [
+            ("Name=MyLauncher\nExec=/opt/%c/run\n", "/opt/MyLauncher/run"),
+            ("Name=Old\nName=New\nExec=/opt/%c/run\n", "/opt/New/run"),
+            (
+                "Name=My\\sLauncher\nExec=/opt/%c/run\n",
+                "/opt/My Launcher/run",
+            ),
+            ("Name=launcher\nExec=%c-helper\n", "launcher-helper"),
+            // Embedded %k expands from the entry file location.
+            (
+                "Exec=%k-helper\n",
+                "/home/u/.config/autostart/launcher.desktop-helper",
+            ),
+            (
+                "Exec=/opt/%k/run\n",
+                "/opt//home/u/.config/autostart/launcher.desktop/run",
+            ),
+            // Quoted/split codes and %% stay literal.
+            ("Name=MyLauncher\nExec=\"/opt/%c/run\"\n", "/opt/%c/run"),
+            ("Name=MyLauncher\nExec=/opt/%\"c\"/run\n", "/opt/%c/run"),
+            ("Name=MyLauncher\nExec=/opt/%%c/run\n", "/opt/%c/run"),
+            ("Exec=\"/opt/%k/run\"\n", "/opt/%k/run"),
+            ("Exec=\"/opt/%i/run\"\n", "/opt/%i/run"),
+            // A lone code beside a real program keeps its literal
+            // text, as with %f.
+            ("Name=MyLauncher\nExec=%c /opt/launcher\n", "%c"),
+            ("Exec=%i /opt/launcher\n", "%i"),
+        ] {
+            let r = reg(body);
+            assert!(!r.exec_broken, "{body:?}");
+            assert_eq!(r.target.as_deref(), Some(Path::new(target)), "{body:?}");
+        }
+        // The expanded target is what the heal decision probes:
+        // a live expanded program is never stolen, a gone one
+        // heals like any stale absolute target.
+        let r = reg("Name=MyLauncher\nExec=/opt/%c/run\n");
+        assert!(!autostart_heal_needed(
+            true,
+            r.target.as_deref(),
+            current,
+            true
+        ));
+        assert!(autostart_heal_needed(
+            true,
+            r.target.as_deref(),
+            current,
+            false
+        ));
+        // Undecidable expansions decline: not broken, no target,
+        // and the heal decision never probes or rewrites them.
+        for body in [
+            // %c without a usable unlocalised Name.
+            "Exec=/opt/%c/run\n",
+            "Name=\nExec=/opt/%c/run\n",
+            "Name=Bad\\qName\nExec=/opt/%c/run\n",
+            "Name=MyLauncher\nName[vi]=TrinhChay\nExec=/opt/%c/run\n",
+            // Embedded %i, Icon present or not.
+            "Exec=/opt/%i/run\n",
+            "Icon=/opt/icon.png\nExec=/opt/%i/run\n",
+            "Exec=pre%i\n",
+        ] {
+            let r = reg(body);
+            assert!(!r.exec_broken, "{body:?}");
+            assert_eq!(r.target, None, "{body:?}");
+            assert!(
+                !autostart_heal_needed_probed(
+                    true,
+                    r.target.as_deref(),
+                    r.exec_broken,
+                    current,
+                    |_| panic!("probe must not run for an undecidable entry")
+                ),
+                "{body:?}"
+            );
+        }
+        // %k without a known entry location declines the same way.
+        let r = linux_autostart_registration(
+            "[Desktop Entry]\nType=Application\nExec=/opt/%k/run\n",
+            current,
+            &["GNOME"],
+        );
+        assert!(!r.exec_broken);
+        assert_eq!(r.target, None);
+        // Codes alone still name no program, name/location known
+        // or not: broken, heal rewrites it.
+        for body in ["Name=MyLauncher\nExec=%c\n", "Exec=%k\n", "Exec=%i\n"] {
+            let r = reg(body);
+            assert!(r.exec_broken, "{body:?}");
+            assert_eq!(r.target, None, "{body:?}");
+        }
+        // End to end: the entry file's own path is the %k value.
+        #[cfg(target_os = "linux")]
+        {
+            let dir = temp_dir("autostart-exec-k");
+            let path = dir.join(AUTOSTART_DESKTOP_FILE);
+            fs::write(&path, "[Desktop Entry]\nType=Application\nExec=%k-helper\n").unwrap();
+            let r = linux_autostart_registration_in(&dir, current);
+            assert!(!r.exec_broken);
+            assert_eq!(
+                r.target.as_deref(),
+                Some(Path::new(&format!("{}-helper", path.display())))
+            );
+            let _ = fs::remove_dir_all(&dir);
         }
     }
 
