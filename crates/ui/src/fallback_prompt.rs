@@ -478,33 +478,86 @@ fn portal_file_declares_file_chooser(text: &str) -> bool {
     })
 }
 
+/// Total budget for one portal probe: connect, SASL auth, the bus
+/// `Hello`, and the `version` read together. A healthy local bus
+/// answers in milliseconds, so this only bites a broken one.
+#[cfg(target_os = "linux")]
+const PORTAL_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// Probe the portal over D-Bus: read the FileChooser `version`
 /// property. This activates the portal service exactly as rfd's
 /// first dialog request would; a portal that crashes on activation,
 /// hangs, or does not implement FileChooser fails here instead of
-/// silently swallowing the user's Open/Save. Bounded by a short
-/// method timeout and cached by the caller — it runs at most once,
-/// on the first file prompt, never at startup.
+/// silently swallowing the user's Open/Save. Cached by the caller —
+/// it runs at most once, on the first file prompt, never at
+/// startup, but that first prompt is on the UI thread, so the
+/// whole probe is deadline-bound (see
+/// [`portal_file_chooser_answers_within`]).
 #[cfg(target_os = "linux")]
 fn portal_file_chooser_answers_at(address: Option<&str>) -> bool {
+    portal_file_chooser_answers_within(address, PORTAL_PROBE_TIMEOUT)
+}
+
+/// [`portal_file_chooser_answers_at`] under an explicit budget.
+///
+/// zbus's `method_timeout` alone does not bound this probe: it
+/// only covers method calls on an established connection, while
+/// connecting, SASL auth and the bus `Hello` all happen inside
+/// `build()` — a bus peer that accepts the socket and then never
+/// answers (or answers auth and stalls on `Hello`, or trickles a
+/// partial line) would freeze the UI thread indefinitely on the
+/// first file prompt. Race the whole probe against one deadline
+/// instead: on expiry the probe future is dropped, which closes
+/// the socket, and the caller takes the fallback prompt exactly
+/// as for a portal that answered "no". No worker thread is left
+/// behind holding the connection.
+#[cfg(target_os = "linux")]
+fn portal_file_chooser_answers_within(address: Option<&str>, budget: std::time::Duration) -> bool {
+    use std::future::Future;
+    use std::task::Poll;
+
+    let address = address.map(ToOwned::to_owned);
+    async_io::block_on(async move {
+        let mut probe = std::pin::pin!(portal_file_chooser_probe(address.as_deref(), budget));
+        let mut timer = std::pin::pin!(async_io::Timer::after(budget));
+        std::future::poll_fn(|cx| {
+            if let Poll::Ready(answers) = probe.as_mut().poll(cx) {
+                return Poll::Ready(Some(answers));
+            }
+            if timer.as_mut().poll(cx).is_ready() {
+                return Poll::Ready(None);
+            }
+            Poll::Pending
+        })
+        .await
+        .unwrap_or(false)
+    })
+}
+
+/// The unbounded probe itself; callers must race it against a
+/// deadline. `method_timeout` stays as a backstop for the
+/// property read, but the deadline race is what bounds connect,
+/// auth and `Hello`.
+#[cfg(target_os = "linux")]
+async fn portal_file_chooser_probe(address: Option<&str>, budget: std::time::Duration) -> bool {
     let builder = match address {
-        Some(address) => zbus::blocking::connection::Builder::address(address),
-        None => zbus::blocking::connection::Builder::session(),
+        Some(address) => zbus::connection::Builder::address(address),
+        None => zbus::connection::Builder::session(),
     };
     let Ok(builder) = builder else { return false };
-    let Ok(conn) = builder
-        .method_timeout(std::time::Duration::from_secs(2))
-        .build()
-    else {
+    let Ok(conn) = builder.method_timeout(budget).build().await else {
         return false;
     };
-    let Ok(reply) = conn.call_method(
-        Some("org.freedesktop.portal.Desktop"),
-        "/org/freedesktop/portal/desktop",
-        Some("org.freedesktop.DBus.Properties"),
-        "Get",
-        &("org.freedesktop.portal.FileChooser", "version"),
-    ) else {
+    let Ok(reply) = conn
+        .call_method(
+            Some("org.freedesktop.portal.Desktop"),
+            "/org/freedesktop/portal/desktop",
+            Some("org.freedesktop.DBus.Properties"),
+            "Get",
+            &("org.freedesktop.portal.FileChooser", "version"),
+        )
+        .await
+    else {
         return false;
     };
     reply
@@ -973,6 +1026,96 @@ mod tests {
         assert!(portal_file_chooser_answers_at(Some(&address)));
 
         let _ = daemon.kill();
+    }
+
+    /// A bus peer that accepts the socket and then stalls — during
+    /// SASL auth, mid-line, or on the bus `Hello` after auth —
+    /// must fail the probe at the deadline instead of freezing
+    /// the UI thread: `method_timeout` never covered `build()`.
+    /// The fake server also pins that expiry closes the socket
+    /// (it observes EOF), so no connection or thread leaks.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn portal_probe_times_out_on_hanging_bus() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::os::unix::net::UnixListener;
+
+        for mode in ["auth", "partial-auth", "hello"] {
+            let dir = std::env::temp_dir().join(format!(
+                "openrecorder-portal-hang-{mode}-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let socket = dir.join("bus.sock");
+            let listener = UnixListener::bind(&socket).unwrap();
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                // A client that never closes must fail this test,
+                // not hang it.
+                stream
+                    .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+                    .unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                assert!(line.contains("AUTH"), "{mode}: {line:?}");
+                match mode {
+                    "auth" => {}
+                    "partial-auth" => {
+                        // Half an OK line, then silence: the
+                        // handshake reader buffers and waits.
+                        stream.write_all(b"OK 0123456789abcdef").unwrap();
+                    }
+                    "hello" => {
+                        stream
+                            .write_all(b"OK 0123456789abcdef0123456789abcdef\r\n")
+                            .unwrap();
+                        // Answer fd negotiation, then stall on the
+                        // pipelined Hello that follows BEGIN.
+                        loop {
+                            line.clear();
+                            if reader.read_line(&mut line).unwrap() == 0 {
+                                break;
+                            }
+                            if line.starts_with("NEGOTIATE_UNIX_FD") {
+                                stream.write_all(b"AGREE_UNIX_FD\r\n").unwrap();
+                            }
+                            if line.starts_with("BEGIN") {
+                                break;
+                            }
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+                // True once the client socket closes (EOF); a read
+                // timeout means the probe leaked the connection.
+                let mut rest = Vec::new();
+                reader.read_to_end(&mut rest).is_ok()
+            });
+
+            let address = format!("unix:path={}", socket.display());
+            let started = std::time::Instant::now();
+            let answers = portal_file_chooser_answers_within(
+                Some(&address),
+                std::time::Duration::from_millis(300),
+            );
+            let elapsed = started.elapsed();
+            assert!(!answers, "{mode}: hanging bus must not answer");
+            assert!(
+                elapsed >= std::time::Duration::from_millis(250),
+                "{mode}: probe returned before its deadline ({elapsed:?})"
+            );
+            assert!(
+                elapsed < std::time::Duration::from_secs(5),
+                "{mode}: probe outlived its deadline ({elapsed:?})"
+            );
+            assert!(
+                server.join().unwrap(),
+                "{mode}: deadline expiry must close the socket"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     /// A helper whose request write failed is killed AND reaped —
