@@ -62,105 +62,15 @@ const SHELL_TICK: Duration = Duration::from_millis(50);
 /// `RestoreBounds` a `StartMaximized` window un-maximizes to (W3-M7).
 const DESIGNER_WINDOW_LOGICAL: (f32, f32) = (984.0, 781.0);
 
-/// Whether one char of `*-nav-char` text feeds a type-ahead
-/// buffer. Printable text in any script does (accented/Vietnamese
-/// letters, IME-committed syllables, combining marks); named keys
-/// arrive as PUA/control text and must fall through, Space is the
-/// activation key, and invisible format chars would only poison
-/// the prefix. Joiners (ZWNJ/ZWJ) stay — some scripts need them
-/// inside a word.
-fn is_type_ahead_char(c: char) -> bool {
-    !c.is_control()
-        && !c.is_whitespace()
-        && !matches!(
-            c,
-            '\u{e000}'..='\u{f8ff}'
-                | '\u{f0000}'..='\u{ffffd}'
-                | '\u{100000}'..='\u{10fffd}'
-                | '\u{200b}'
-                | '\u{2060}'
-                | '\u{feff}'
-        )
-}
-
-/// Incremental-search buffer shared by the three type-ahead
-/// surfaces (main menu strip, context menu, toolbar popups): the
-/// typed prefix, when the last accepted keystroke landed, and
-/// which dropdown it belongs to. The identity tuple is per
-/// surface — menu (`menu-open-index`, `menu-sub1`, `menu-sub2`),
-/// context (`context-nav-sub1`, `context-nav-sub2`), popup
-/// (`open-menu`, `palette-open-index`, `palette-overflow-open`) —
-/// so switching dropdowns starts a fresh search instead of
-/// extending the previous dropdown's prefix.
-struct TypeAheadBuffer<I> {
-    text: String,
-    last: std::time::Instant,
-    identity: Option<I>,
-}
-
-type MenuTypeAhead = TypeAheadBuffer<(i32, i32, i32)>;
-type ContextTypeAhead = TypeAheadBuffer<(i32, i32)>;
-type PopupTypeAhead = TypeAheadBuffer<(i32, i32, bool)>;
-
-impl<I: PartialEq> TypeAheadBuffer<I> {
-    fn new() -> Self {
-        TypeAheadBuffer {
-            text: String::new(),
-            last: std::time::Instant::now(),
-            identity: None,
-        }
-    }
-
-    fn reset(&mut self) {
-        self.text.clear();
-    }
-
-    /// Feed one `*-nav-char` event; `Some(needle)` when the event
-    /// carried type-ahead text (the key is consumed), `None` when it
-    /// must fall through to other handlers.
-    fn push(&mut self, text: &str, identity: I, now: std::time::Instant) -> Option<String> {
-        let chars: Vec<char> = text.chars().filter(|c| is_type_ahead_char(*c)).collect();
-        if chars.is_empty() {
-            return None;
-        }
-        // The buffer belongs to one dropdown: switching menus or
-        // entering/leaving a submenu starts a fresh search at once,
-        // not on the next shell tick. Within one dropdown the
-        // prefix expires after a 1s pause.
-        if self.identity.as_ref() != Some(&identity) {
-            self.text.clear();
-            self.identity = Some(identity);
-        } else if now.duration_since(self.last) > Duration::from_millis(1000) {
-            self.text.clear();
-        }
-        self.last = now;
-        for c in chars {
-            // A repeated final char restarts the buffer so "sss"
-            // cycles S-items. The comparison folds case per char
-            // (é/É, s/S) but the needle keeps the typed case —
-            // matching lowercases downstream, and pre-lowering a
-            // char like İ would expand it to two code points and
-            // break the single-char cycling rule there.
-            if !self.text.is_empty()
-                && self
-                    .text
-                    .chars()
-                    .all(|b| b.to_lowercase().eq(c.to_lowercase()))
-            {
-                self.text.clear();
-            }
-            // Bound the prefix: past the longest plausible label
-            // extra chars cannot narrow the match, and an
-            // ever-growing needle would stay dead until the
-            // timeout. Keeping the capped prefix preserves a
-            // match already found.
-            if self.text.chars().count() < 256 {
-                self.text.push(c);
-            }
-        }
-        Some(self.text.clone())
-    }
-}
+/// Type-ahead buffers for the three dropdown surfaces, keyed by
+/// each surface's open-dropdown identity tuple (see
+/// `menu_nav::TypeAheadBuffer`): menu (`menu-open-index`,
+/// `menu-sub1`, `menu-sub2`), context (`context-nav-sub1`,
+/// `context-nav-sub2`), popup (`open-menu`,
+/// `palette-open-index`, `palette-overflow-open`).
+type MenuTypeAhead = ui::menu_nav::TypeAheadBuffer<(i32, i32, i32)>;
+type ContextTypeAhead = ui::menu_nav::TypeAheadBuffer<(i32, i32)>;
+type PopupTypeAhead = ui::menu_nav::TypeAheadBuffer<(i32, i32, bool)>;
 
 /// Gather the `menu_nav` inputs from the live window: current nav state,
 /// drop-level rows for all seven titles, and mid/leaf rows for the open
@@ -1321,15 +1231,37 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
         });
     }
 
-    // Type-ahead buffers shared with the shell tick below: the desktop UI
-    // resets each dropdown's incremental-search buffer when it closes,
-    // but the close paths that matter most (body click-away, popup
-    // close buttons) reset the `menu-*`/`context-*`/palette open-state
-    // properties Slint-side with no Rust callback — the tick watches
-    // the open->closed edges and clears the matching buffer.
+    // Type-ahead buffers: the desktop UI resets each dropdown's
+    // incremental-search buffer when it closes. The close paths
+    // that matter most (body click-away, popup close buttons,
+    // title toggle) reset the `menu-*`/`context-*`/palette
+    // open-state properties Slint-side, so the Slint `changed`
+    // handlers report every open-state change through
+    // `dropdown-open-state-changed` (on the event-loop pump,
+    // before the next keystroke) and the matching buffer resets
+    // — a close+reopen of the same dropdown
+    // between two shell ticks restores the same identity tuple
+    // and would otherwise extend the pre-close prefix. The tick
+    // edge watch below stays as a backstop for closes that change
+    // no open-state property (leaving menu mode via a list click).
     let menu_type_buf = Rc::new(RefCell::new(MenuTypeAhead::new()));
     let context_type_buf = Rc::new(RefCell::new(ContextTypeAhead::new()));
     let popup_type_buf = Rc::new(RefCell::new(PopupTypeAhead::new()));
+    {
+        let menu_type_buf = Rc::clone(&menu_type_buf);
+        let context_type_buf = Rc::clone(&context_type_buf);
+        let popup_type_buf = Rc::clone(&popup_type_buf);
+        // Surface codes are part of the .slint/Rust contract:
+        // 0 = menu strip, 1 = context menu, 2 = toolbar popups.
+        window.on_dropdown_open_state_changed(move |surface| {
+            guard_ui_action(|| match surface {
+                0 => menu_type_buf.borrow_mut().reset(),
+                1 => context_type_buf.borrow_mut().reset(),
+                2 => popup_type_buf.borrow_mut().reset(),
+                _ => {}
+            });
+        });
+    }
 
     // MenuStrip keyboard navigation: Alt/F10
     // toggles menu mode, arrows move the highlight skipping
@@ -1352,9 +1284,8 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                 // incremental search: the next typed letter starts
                 // a fresh prefix from wherever the highlight now
                 // sits, instead of extending the pre-move prefix
-                // and jumping back. Synchronous — the shell tick's
-                // close/identity edges only fire up to a tick later
-                // and never fire for Up/Down within one dropdown.
+                // and jumping back. Synchronous — the open-state
+                // reset never fires for Up/Down within one dropdown.
                 type_buf.borrow_mut().reset();
                 let (st, menus, mid, leaf) = gather_menu_nav_ctx(&win);
                 let ctx = ui::menu_nav::NavCtx {
@@ -1382,8 +1313,9 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
         // Incremental-search buffer: resets after a 1s pause, on
         // any nav key, and when the open dropdown/submenu changes;
         // a repeated final char restarts it so "sss" cycles
-        // S-items like the desktop UI. Menu-close reset also happens
-        // in the shell tick (see `menu_type_buf` above).
+        // S-items like the desktop UI. Menu-close/reopen resets
+        // via `dropdown-open-state-changed` (see `menu_type_buf`
+        // above).
         let type_buf = Rc::clone(&menu_type_buf);
         window.on_menu_nav_char(move |text| {
             guard_ui_callback(|| {
@@ -1622,8 +1554,9 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
         // menu (`TypeAheadBuffer`): printable Unicode text, resets
         // after a 1s pause, on any nav key, and when the open popup
         // changes; a repeated final char restarts it so "sss"
-        // cycles S-items like the desktop UI. Popup-close reset also
-        // happens in the shell tick (see `popup_type_buf` above).
+        // cycles S-items like the desktop UI. Popup-close/reopen
+        // resets via `dropdown-open-state-changed` (see
+        // `popup_type_buf` above).
         let type_buf = Rc::clone(&popup_type_buf);
         window.on_popup_nav_char(move |text| {
             guard_ui_callback(|| {
@@ -2023,24 +1956,21 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                 if last_caption_theme.get() != theme {
                     last_caption_theme.set(theme);
                     apply_main_caption_theme(&win, theme);
-                    if let Some(strip) =
-                        record_strip_weak.as_ref().and_then(|w| w.upgrade())
-                    {
+                    if let Some(strip) = record_strip_weak.as_ref().and_then(|w| w.upgrade()) {
                         apply_strip_hc!(&strip, theme);
                     }
-                    if let Some(strip) =
-                        playback_strip_weak.as_ref().and_then(|w| w.upgrade())
-                    {
+                    if let Some(strip) = playback_strip_weak.as_ref().and_then(|w| w.upgrade()) {
                         apply_strip_hc!(&strip, theme);
                     }
                 }
-                // the desktop UI resets each dropdown's incremental-search
-                // buffer when it closes. Esc/activation close through
-                // the nav callbacks, but click-away and popup close
-                // buttons reset the open-state properties Slint-side —
-                // no Rust callback fires — so watch the edges here. The
-                // predicates mirror the `key-pressed` gates in
-                // `main_window.slint` that forward the `*-nav-char` keys.
+                // Backstop for the synchronous open-state reset
+                // (`dropdown-open-state-changed` above): closes that
+                // change no open-state property — leaving keyboard
+                // menu mode via a command-list click clears only
+                // `menu-kb` — still drop the buffer on the sampled
+                // open->closed edge. The predicates mirror the
+                // `key-pressed` gates in `main_window.slint` that
+                // forward the `*-nav-char` keys.
                 let menu_open = win.get_menu_open_index() >= 0 || win.get_menu_kb();
                 if menu_open_was && !menu_open {
                     menu_type_buf.borrow_mut().reset();
@@ -2061,11 +1991,9 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                 // Dropdown-identity resets (switching title/submenu/
                 // popup while still open) happen synchronously in
                 // `TypeAheadBuffer::push`, which keys the prefix to
-                // the identity tuple — a tick-side identity reset
-                // would only wipe a prefix typed between the switch
-                // and the next tick. The close edges above stay:
-                // click-away closes fire no Rust callback, and a
-                // reopened dropdown can carry the same identity.
+                // the identity tuple, and on the open-state change
+                // itself; a tick-side identity reset would only wipe
+                // a prefix typed between the switch and the next tick.
                 // `item-avail` is a float px length; the rail hides a row
                 // when `bottom > item-avail`, so floor the cutoff — for
                 // integer row bottoms `bottom > floor(x)` is exactly
@@ -4026,6 +3954,102 @@ mod tests {
             assert_eq!(state.borrow().selection(), &[current.unwrap()]);
             assert_eq!(window.get_command_current_index(), current.unwrap() as i32);
         }
+        window.hide().unwrap();
+    }
+
+    /// The type-ahead reset on dropdown close/reopen is only as
+    /// good as the Slint `changed` handlers reporting it: pin that
+    /// every open-state property reports on the event-loop pump,
+    /// including
+    /// a close+reopen of the same dropdown (same identity tuple)
+    /// and the context menu's close+reopen-in-one-handler replay,
+    /// which a 50ms tick sampling the open state would miss.
+    #[test]
+    fn dropdown_open_state_changed_reports_close_and_reopen() {
+        ui::ui_test_harness::run_on_ui_thread(
+            dropdown_open_state_changed_reports_close_and_reopen_body,
+        );
+    }
+
+    fn dropdown_open_state_changed_reports_close_and_reopen_body() {
+        let window = ui::MainWindow::new().unwrap();
+        let events = Rc::new(RefCell::new(Vec::new()));
+        {
+            let events = Rc::clone(&events);
+            window.on_dropdown_open_state_changed(move |surface| {
+                events.borrow_mut().push(surface);
+            });
+        }
+        window.show().unwrap();
+        // `changed` handlers are deferred: they run when the event
+        // loop pumps, between input events — not synchronously on
+        // the property write.
+        let pump = || {
+            for _ in 0..5 {
+                slint::platform::update_timers_and_animations();
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            slint::platform::update_timers_and_animations();
+        };
+        pump();
+        // Menu strip: open, close, reopen the same dropdown, then
+        // a submenu opens and closes.
+        window.set_menu_open_index(0);
+        pump();
+        window.set_menu_open_index(-1);
+        pump();
+        window.set_menu_open_index(0);
+        pump();
+        window.set_menu_sub1(2);
+        pump();
+        window.set_menu_sub1(-1);
+        pump();
+        // Context menu: open, then the right-press replay shape
+        // (close and reopen back to back).
+        window.set_context_menu_visible(true);
+        pump();
+        window.set_context_menu_visible(false);
+        pump();
+        window.set_context_menu_visible(true);
+        pump();
+        window.set_context_menu_visible(false);
+        pump();
+        // Toolbar popups: caret (which also closes the menu strip
+        // dropdown above), palette entry, overflow.
+        window.set_open_menu(0);
+        pump();
+        window.set_open_menu(-1);
+        pump();
+        window.set_palette_open_index(3);
+        pump();
+        window.set_palette_open_index(-1);
+        pump();
+        window.set_palette_overflow_open(true);
+        pump();
+        window.set_palette_overflow_open(false);
+        pump();
+        assert_eq!(
+            *events.borrow(),
+            vec![0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 0, 2, 2, 2, 2, 2],
+            "every open-state change must report its surface at once"
+        );
+        // Close+reopen with no event-loop pump in between (the
+        // context-menu right-press replay shape) is coalesced by
+        // the deferred `changed` handler into no report at all —
+        // which is why `open-context-menu` reports directly. Pin
+        // the coalescing so that direct report is not removed as
+        // redundant.
+        events.borrow_mut().clear();
+        window.set_context_menu_visible(true);
+        pump();
+        events.borrow_mut().clear();
+        window.set_context_menu_visible(false);
+        window.set_context_menu_visible(true);
+        pump();
+        assert!(
+            events.borrow().is_empty(),
+            "deferred changed handler coalesces same-handler close+reopen"
+        );
         window.hide().unwrap();
     }
 

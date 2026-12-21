@@ -622,6 +622,18 @@ export component MainWindow inherits Window {
     // open or menu mode is active (the desktop UI MenuStrip type-ahead).
     // Returns true when consumed so non-printable keys fall through.
     callback menu-nav-char(string) -> bool;
+    // Fired from the `changed` handlers below on every dropdown
+    // open-state change (open, close, submenu switch), so Rust can
+    // reset that surface's type-ahead buffer: a close+reopen of
+    // the same dropdown between two shell ticks restores the same
+    // identity and would otherwise extend the pre-close prefix.
+    // `changed` handlers run on the event-loop pump between input
+    // events, so the reset lands before the next keystroke; the
+    // one close+reopen inside a single handler (context-menu
+    // right-press replay) reports directly from open-context-menu
+    // instead, as the deferred handler would coalesce it away.
+    // Surface: 0 = menu strip, 1 = context menu, 2 = toolbar popups.
+    callback dropdown-open-state-changed(int);
 
     // `ShortcutKeys` fallback for the three configured app hotkeys —
     // returns the menu action id ("" = no match). Args: key text +
@@ -645,6 +657,7 @@ export component MainWindow inherits Window {
     // index back to -1) skips the `>= 0`/`true` branches, so clicking
     // the open owner still just closes it.
     changed menu-open-index => {
+        root.dropdown-open-state-changed(0);
         if (root.menu-open-index >= 0) {
             root.open-menu = -1;
             root.caret-hl = -1;
@@ -656,6 +669,7 @@ export component MainWindow inherits Window {
         }
     }
     changed open-menu => {
+        root.dropdown-open-state-changed(2);
         if (root.open-menu >= 0) {
             // A caret dropdown closes the MenuStrip popup AND any rail
             // popup — previously only the MenuStrip side was cleared,
@@ -669,6 +683,7 @@ export component MainWindow inherits Window {
         }
     }
     changed palette-open-index => {
+        root.dropdown-open-state-changed(2);
         if (root.palette-open-index >= 0) {
             // A PalettePopup closes the caret dropdowns, the "»"
             // overflow popup and the MenuStrip popup. The flag is
@@ -689,6 +704,7 @@ export component MainWindow inherits Window {
         }
     }
     changed palette-overflow-open => {
+        root.dropdown-open-state-changed(2);
         if (root.palette-overflow-open) {
             // Opening the "»" dropdown closes every other popup —
             // including any PalettePopup, so the overflow-parent flag
@@ -706,6 +722,18 @@ export component MainWindow inherits Window {
             root.overflow-hl = -1;
         }
     }
+
+    // Submenu open/close and context-menu visibility carry no
+    // mutual-exclusion work, but they are open-state changes for
+    // the type-ahead reset above: hovering a submenu closed and
+    // back open (or right-clicking another row, which closes and
+    // reopens the context menu in one handler) restores the same
+    // identity tuple the pre-close prefix was typed under.
+    changed menu-sub1 => { root.dropdown-open-state-changed(0); }
+    changed menu-sub2 => { root.dropdown-open-state-changed(0); }
+    changed context-menu-visible => { root.dropdown-open-state-changed(1); }
+    changed context-nav-sub1 => { root.dropdown-open-state-changed(1); }
+    changed context-nav-sub2 => { root.dropdown-open-state-changed(1); }
 
     // Hiding a toolbar closes its open popups — `toolStrip*.Visible
     // = false` closes any dropdown that strip owns (PalettePopup /
@@ -2105,6 +2133,12 @@ export component MainWindow inherits Window {
         root.context-nav-sub1 = -1;
         root.context-nav-sub2 = -1;
         root.reset-menu-mode();
+        // Report directly, not only via `changed context-menu-visible`:
+        // the right-press replay closes and reopens inside one
+        // handler, which the deferred `changed` handler coalesces
+        // into no net change — the type-ahead buffer must still
+        // reset for the reopened menu.
+        root.dropdown-open-state-changed(1);
         root.context-menu-visible = true;
     }
 
