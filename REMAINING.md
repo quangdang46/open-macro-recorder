@@ -6,6 +6,28 @@ verified on the target platform.
 
 ## Snapshot (2026-12-17)
 
+- Three more audit slices merged 2026-12-22 (merged head f4da080
+  targeted green `-j1`: app scheduler 136/0, ui autostart/
+  dialog_text/menu_nav/recent/launcher 171/0 Xvfb): invisible-
+  format chars (zero-width, bidi, soft hyphen, deprecated format,
+  annotation anchors) are now bounded/escaped in message-box and
+  prompt titles and in Recent/Welcome/launcher row labels,
+  tooltips and accessible names, while ZWJ/ZWNJ in a joining
+  context (emoji sequences, Indic conjuncts) stay intact and the
+  stored path/action payload remains verbatim; the stale
+  relative-TryExec and OnlyShowIn-heal residuals turned out
+  already fixed, now pinned by a combined heal test (stale
+  relative guard dropped, restriction and user keys preserved);
+  and the crontab lockfile open is hardened against a FIFO swap
+  (`exec 9<>`, no indefinite block in the timeout-less OneTime
+  self-delete) and age-cleanup split-brain (touch after acquire),
+  fingerprint cron8. Residuals: message-body text stays verbatim
+  by design, tag chars/Hangul fillers/braille blank unescaped,
+  manual `crontab -e` still races the app lock, deliberate
+  lockfile unlink still split-brains, scheduled.applied.json
+  marker RMW unlocked (idempotent re-apply), real
+  Windows/macOS/desktop behaviour remains DOC-20, maintainer
+  decisions, glyph/halftone oracle.
 - Three more audit slices merged 2026-12-22 (merged head 36f0a1d
   targeted green `-j1`: engine sweep/orphan/staging/bare_name
   12/0, ui autostart 21/0 Xvfb, engine windows-gnu and slice
