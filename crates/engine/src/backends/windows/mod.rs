@@ -48,7 +48,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::backends::windows_pure as pure;
 use crate::host::{
-    InputWatch, PlatformHost, ScreenCapture, ScreenCaptureRgb24, WarningClaim, WarningGate,
+    bounded_warning_line, InputWatch, PlatformHost, ScreenCapture, ScreenCaptureRgb24,
+    WarningClaim, WarningGate,
 };
 use crate::primitives::{HotkeyModifiers, KeyboardEventType, MouseEventCodes, Rect};
 
@@ -207,9 +208,10 @@ impl WindowsHost {
     /// Log every failure, queue the GUI warning once per
     /// kind+subject within the dialog caps (OPEN FILE).
     fn log_and_queue_warning(&self, key: &str, msg: String) {
-        crate::err_line!("openrecorder: warning: {msg}");
+        let line = bounded_warning_line(&msg);
+        crate::err_line!("openrecorder: warning: {line}");
         match self.claim_warning(key, &msg) {
-            WarningClaim::Show => self.push_backend_warning(msg),
+            WarningClaim::Show => self.push_backend_warning(line),
             WarningClaim::Duplicate => {}
             WarningClaim::Capped { summary } => {
                 if let Some(summary) = summary {
@@ -716,7 +718,10 @@ impl PlatformHost for WindowsHost {
         // failure in the log (the checked form is what playback/UI
         // report from), matching the Linux/macOS arms.
         if let Err(e) = self.open_url_checked(url) {
-            crate::err_line!("openrecorder: warning: could not open {url}: {e}");
+            crate::err_line!(
+                "openrecorder: warning: {}",
+                bounded_warning_line(&format!("could not open {url}: {e}"))
+            );
         }
     }
     /// OPEN WEBSITE error surface — `Process.Start(url)` throws
@@ -858,14 +863,17 @@ impl PlatformHost for WindowsHost {
         }
     }
     fn queue_backend_warning(&self, key: &str, msg: String) {
+        // Bounded/escaped rendering for log + GUI queue; dedup
+        // still keys on the raw key+message.
+        let line = bounded_warning_line(&msg);
         match self.claim_warning(key, &msg) {
             WarningClaim::Show => {
-                crate::err_line!("openrecorder: warning: {msg}");
-                self.push_backend_warning(msg);
+                crate::err_line!("openrecorder: warning: {line}");
+                self.push_backend_warning(line);
             }
             WarningClaim::Duplicate => {}
             WarningClaim::Capped { summary } => {
-                crate::err_line!("openrecorder: warning: {msg}");
+                crate::err_line!("openrecorder: warning: {line}");
                 if let Some(summary) = summary {
                     crate::err_line!("openrecorder: warning: {summary}");
                     self.push_backend_warning(summary.to_string());

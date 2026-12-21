@@ -63,8 +63,8 @@ use super::linux_wayland_hotkeys::PortalHotkeyClient;
 use super::linux_wayland_input_capture::{PortalCaptureStatus, PortalInputCapture};
 use super::screen_iface::capture_rect_within_limits;
 use crate::host::{
-    monotonic_tick_ms, ClipboardTextRead, InputWatch, PlatformHost, ScreenCapture,
-    ScreenCaptureRgb24, WarningClaim, WarningGate,
+    bounded_warning_line, monotonic_tick_ms, ClipboardTextRead, InputWatch, PlatformHost,
+    ScreenCapture, ScreenCaptureRgb24, WarningClaim, WarningGate,
 };
 use crate::primitives::{
     canonical_hotkey_vk, HotkeyModifiers, KeyboardEventType, MouseEventCodes, Rect,
@@ -441,14 +441,18 @@ impl LinuxHost {
     /// kind+subject for this host's lifetime (dialog-capped;
     /// capped warnings still log, with one summary queued).
     fn warn_backend(&self, key: &str, msg: String) {
+        // Render bounded/escaped for both surfaces (the message
+        // may embed an untrusted path/title/OS error); dedup
+        // still keys on the raw key+message.
+        let line = bounded_warning_line(&msg);
         match self.claim_warning(key, &msg) {
             WarningClaim::Show => {
-                crate::err_line!("openrecorder: warning: {msg}");
-                self.push_backend_warning(msg);
+                crate::err_line!("openrecorder: warning: {line}");
+                self.push_backend_warning(line);
             }
             WarningClaim::Duplicate => {}
             WarningClaim::Capped { summary } => {
-                crate::err_line!("openrecorder: warning: {msg}");
+                crate::err_line!("openrecorder: warning: {line}");
                 if let Some(summary) = summary {
                     crate::err_line!("openrecorder: warning: {summary}");
                     self.push_backend_warning(summary.to_string());
@@ -480,7 +484,7 @@ impl LinuxHost {
     fn queue_pending_backend_warnings(&self, pending: Vec<(String, String)>) {
         for (key, msg) in pending {
             match self.claim_warning(&key, &msg) {
-                WarningClaim::Show => self.push_backend_warning(msg),
+                WarningClaim::Show => self.push_backend_warning(bounded_warning_line(&msg)),
                 WarningClaim::Duplicate => {}
                 WarningClaim::Capped { summary } => {
                     if let Some(summary) = summary {
@@ -500,9 +504,10 @@ impl LinuxHost {
     /// every time but dialogs once, a different subject gets
     /// its own dialog within the caps.
     fn log_and_queue_first_warning(&self, key: &str, msg: String) {
-        crate::err_line!("openrecorder: warning: {msg}");
+        let line = bounded_warning_line(&msg);
+        crate::err_line!("openrecorder: warning: {line}");
         match self.claim_warning(key, &msg) {
-            WarningClaim::Show => self.push_backend_warning(msg),
+            WarningClaim::Show => self.push_backend_warning(line),
             WarningClaim::Duplicate => {}
             WarningClaim::Capped { summary } => {
                 if let Some(summary) = summary {
@@ -2468,7 +2473,9 @@ pub(super) fn warn_pending_once(key: &str, msg: &str) {
 /// logged); a repeat while still pending stays silent.
 fn warn_pending_once_into(slot: &Mutex<Vec<(String, String)>>, key: &str, msg: &str) -> bool {
     if stash_pending_into(slot, key, msg) {
-        crate::err_line!("{msg}");
+        // The stash keeps the raw message for dedup/gate
+        // identity; only the rendered log line is bounded.
+        crate::err_line!("{}", bounded_warning_line(msg));
         true
     } else {
         false
@@ -4568,7 +4575,7 @@ fn warn_block_once_into(
         .get_or_insert_with(Default::default)
         .insert(format!("{kind}\0{msg}"));
     if claimed {
-        crate::err_line!("{msg}");
+        crate::err_line!("{}", bounded_warning_line(msg));
         if matches!(
             kind,
             "block-input-regrab" | "block-input-hotplug-watch" | "block-input-grab-lost"
@@ -6170,6 +6177,62 @@ mod tests {
             ]
         );
         assert!(drain_warnings(&host).is_empty());
+    }
+
+    #[test]
+    fn backend_warnings_queue_bounded_escaped_line_dedup_on_raw() {
+        // A warning embedding an untrusted subject (path/title/
+        // OS error) must reach the GUI queue as one bounded
+        // escaped line, like the headless default — while dedup
+        // still keys on the raw message, so two subjects that
+        // render alike past the elision warn separately and an
+        // exact repeat stays silent. Ordinary text is verbatim
+        // (pinned by the queue tests above).
+        let host = LinuxHost::new();
+        host.warn_backend(
+            "open-file-failed",
+            "could not open /tmp/a\nopenrecorder: warning: forged\u{1b}[31m\u{202e}x: missing"
+                .to_string(),
+        );
+        let long_a = format!(
+            "could not open /tmp/{}a{}.txt: missing",
+            "x".repeat(500),
+            "y".repeat(500)
+        );
+        let long_b = format!(
+            "could not open /tmp/{}b{}.txt: missing",
+            "x".repeat(500),
+            "y".repeat(500)
+        );
+        host.warn_backend("open-file-failed", long_a.clone());
+        host.warn_backend("open-file-failed", long_b);
+        host.warn_backend("open-file-failed", long_a);
+        // The pending-stash drain and the log-every-time path
+        // render the same way.
+        host.queue_pending_backend_warnings(vec![(
+            "portal-hotkeys".to_string(),
+            "denied\r\nforged".to_string(),
+        )]);
+        host.log_and_queue_first_warning(
+            "shutdown-failed",
+            format!("shutdown failed: {}\u{200b}", "y".repeat(600)),
+        );
+        let warnings = drain_warnings(&host);
+        assert_eq!(warnings.len(), 5, "warnings: {warnings:?}");
+        assert_eq!(
+            warnings[0],
+            "could not open /tmp/a\\nopenrecorder: warning: forged\\u{1b}[31m\\u{202e}x: missing"
+        );
+        // Rendered alike past the elision, yet both queued.
+        assert_eq!(warnings[1], warnings[2]);
+        assert!(warnings[1].chars().count() <= 384, "{}", warnings[1]);
+        assert!(warnings[1].contains('\u{2026}'));
+        assert_eq!(warnings[3], "denied\\r\\nforged");
+        assert!(warnings[4].chars().count() <= 384, "{}", warnings[4]);
+        assert!(!warnings[4].contains('\u{200b}'));
+        assert!(warnings
+            .iter()
+            .all(|w| !w.contains('\n') && !w.contains('\r')));
     }
 
     #[test]

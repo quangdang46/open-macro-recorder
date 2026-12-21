@@ -9,8 +9,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use crate::host::{
-    ClipboardFormatsSnapshot, InputWatch, PlatformHost, PlaybackHost, ScreenCapture,
-    ScreenCaptureRgb24, WarningClaim, WarningGate,
+    bounded_warning_line, ClipboardFormatsSnapshot, InputWatch, PlatformHost, PlaybackHost,
+    ScreenCapture, ScreenCaptureRgb24, WarningClaim, WarningGate,
 };
 use crate::primitives::{
     canonical_hotkey_vk, HotkeyModifiers, KeyboardEventType, MouseEventCodes, Rect,
@@ -853,11 +853,14 @@ impl PlatformHost for MockHost {
             .claim(key, &msg);
         match claim {
             WarningClaim::Show => {
-                self.record("queue_backend_warning", format!("({key:?}, {msg:?})"));
+                // Mirror the real backends' bounded/escaped
+                // rendering; dedup above keyed on the raw message.
+                let line = bounded_warning_line(&msg);
+                self.record("queue_backend_warning", format!("({key:?}, {line:?})"));
                 self.backend_warnings
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .push(msg);
+                    .push(line);
             }
             WarningClaim::Duplicate => {}
             WarningClaim::Capped { summary } => {
@@ -964,6 +967,30 @@ mod tests {
     use crate::primitives::KeyboardEventType;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
+
+    #[test]
+    fn backend_warnings_queue_bounded_escaped_line_dedup_on_raw() {
+        // Mirror the real backends: the queued/recorded warning
+        // is one bounded escaped line, dedup keys on the raw
+        // message (subjects rendering alike past the elision
+        // still queue separately, exact repeats do not), and
+        // ordinary short warnings stay verbatim.
+        let host = MockHost::new();
+        host.queue_backend_warning("k", "plain warning".to_string());
+        host.queue_backend_warning("k", "forged\nline\u{202e}".to_string());
+        let long_a = format!("{}a{}", "x".repeat(500), "y".repeat(500));
+        let long_b = format!("{}b{}", "x".repeat(500), "y".repeat(500));
+        host.queue_backend_warning("k", long_a.clone());
+        host.queue_backend_warning("k", long_b);
+        host.queue_backend_warning("k", long_a);
+        let warnings = host.take_backend_warnings();
+        assert_eq!(warnings.len(), 4, "warnings: {warnings:?}");
+        assert_eq!(warnings[0], "plain warning");
+        assert_eq!(warnings[1], "forged\\nline\\u{202e}");
+        assert_eq!(warnings[2], warnings[3]);
+        assert!(warnings[2].chars().count() <= 384);
+        assert!(warnings.iter().all(|w| !w.contains('\n')));
+    }
 
     #[test]
     fn records_calls_in_order() {

@@ -78,9 +78,13 @@ pub(crate) fn unsupported_process_pattern_key(pattern: &str) -> String {
 
 fn log_unsupported_process_pattern(pattern: &str, what: &str) {
     if unsupported_pattern_log_owed(pattern) {
+        // The pattern is Debug-quoted inside the warning, but
+        // that leaves bidi/zero-width chars verbatim and the
+        // line unbounded; render like every warning surface.
+        // (The GUI-sink path is bounded by the queue override.)
         crate::err_line!(
             "openrecorder: {}",
-            unsupported_process_pattern_warning(pattern, what)
+            crate::host::bounded_warning_line(&unsupported_process_pattern_warning(pattern, what))
         );
     }
 }

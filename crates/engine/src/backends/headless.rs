@@ -10,6 +10,8 @@
 use std::fmt;
 use std::io::{BufRead, IsTerminal, Write};
 
+#[cfg(target_os = "linux")]
+use crate::host::bounded_warning_line;
 use crate::host::{PlatformHost, PlaybackHost};
 
 /// IPlaybackHost for headless playback. `PlatformHost` is
@@ -234,7 +236,10 @@ impl PlatformHost for HeadlessHost {
         // Like `open_file` below: the unchecked form keeps the
         // failure in the log instead of dropping it entirely.
         if let Err(e) = self.open_url_checked(url) {
-            crate::err_line!("openrecorder: warning: could not open {url}: {e}");
+            crate::err_line!(
+                "openrecorder: warning: {}",
+                bounded_warning_line(&format!("could not open {url}: {e}"))
+            );
         }
     }
     #[cfg(target_os = "linux")]
@@ -272,7 +277,10 @@ impl PlatformHost for HeadlessHost {
         // dropping it entirely. The UI paths use the checked form
         // and show an error box.
         if let Err(e) = self.open_file_checked(path, arguments, run_as_admin) {
-            crate::err_line!("openrecorder: warning: could not open {path}: {e}");
+            crate::err_line!(
+                "openrecorder: warning: {}",
+                bounded_warning_line(&format!("could not open {path}: {e}"))
+            );
         }
     }
     #[cfg(target_os = "linux")]
@@ -285,7 +293,10 @@ impl PlatformHost for HeadlessHost {
     ) {
         if let Err(e) = self.open_file_checked_stoppable(path, arguments, run_as_admin, is_stopped)
         {
-            crate::err_line!("openrecorder: warning: could not open {path}: {e}");
+            crate::err_line!(
+                "openrecorder: warning: {}",
+                bounded_warning_line(&format!("could not open {path}: {e}"))
+            );
         }
     }
     #[cfg(target_os = "linux")]
@@ -345,9 +356,12 @@ impl PlatformHost for HeadlessHost {
                 );
                 if resolved.is_none() && !is_stopped() {
                     crate::err_line!(
-                        "openrecorder: warning: could not resolve an associated \
-                         application for {}; opening it without the macro's arguments",
-                        target.display()
+                        "openrecorder: warning: {}",
+                        bounded_warning_line(&format!(
+                            "could not resolve an associated application for {}; \
+                             opening it without the macro's arguments",
+                            target.display()
+                        ))
                     );
                 }
                 resolved
@@ -1549,7 +1563,10 @@ impl PlaybackHost for HeadlessHost {
         }
     }
 
-    /// `ShowMessage(text) => Console.WriteLine(text)`.
+    /// `ShowMessage(text) => Console.WriteLine(text)`. The text
+    /// is macro-authored message content, printed verbatim by
+    /// design (stdout parity, like the GUI dialog) — unlike
+    /// warning lines, which bound/escape untrusted subjects.
     fn show_message(&self, text: &str) {
         // `Console.WriteLine` -> stdout, not stderr.
         crate::out_line!("{text}");
