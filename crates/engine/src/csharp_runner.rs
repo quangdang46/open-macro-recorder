@@ -51,7 +51,7 @@
 //! folder, the import-disabling MSBuild properties, `-noautoresponse`,
 //! and a `global.json` pinning the probed SDK close those searches.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -101,8 +101,172 @@ pub enum RunCSharpOutcome {
     Error(String),
 }
 
+/// The `dotnet` executable to spawn for every phase, resolved to
+/// an absolute path whenever it can be found.
+///
+/// A GUI launched from the desktop does not inherit the shell
+/// `PATH` (notably on macOS, where the SDK installer puts
+/// `dotnet` in `/usr/local/share/dotnet` and only shell profiles
+/// learn about it), so a bare `"dotnet"` reported a missing SDK on
+/// machines where one is installed in the standard location. When
+/// `PATH` has no usable `dotnet`, the standard install locations
+/// are tried before giving up. Resolving once to an absolute path
+/// also pins the same executable across phases: the build and run
+/// children run with the throwaway project as their working
+/// directory, so a relative override or a relative `PATH` entry
+/// would otherwise be reinterpreted against that directory and
+/// fail (or find something else) after the probe succeeded.
 fn dotnet_exe() -> String {
-    std::env::var(DOTNET_ENV_VAR).unwrap_or_else(|_| "dotnet".to_string())
+    let override_var = std::env::var(DOTNET_ENV_VAR).ok();
+    let path_var = std::env::var_os("PATH");
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    resolve_dotnet_exe(
+        override_var.as_deref(),
+        path_var.as_deref(),
+        &dotnet_candidates(),
+        &cwd,
+        &is_executable_file,
+    )
+}
+
+/// Pure resolution behind [`dotnet_exe`]; `is_executable` is
+/// injected so the search order is unit-testable without touching
+/// the real filesystem layout.
+fn resolve_dotnet_exe(
+    override_var: Option<&str>,
+    path_var: Option<&std::ffi::OsStr>,
+    candidates: &[PathBuf],
+    cwd: &Path,
+    is_executable: &dyn Fn(&Path) -> bool,
+) -> String {
+    // An empty/whitespace override is a configuration slip, not a
+    // request to spawn nothing: treat it as unset.
+    if let Some(over) = override_var.map(str::trim).filter(|s| !s.is_empty()) {
+        if over.contains('/') || (cfg!(windows) && over.contains('\\')) {
+            // Explicit path: honour it exactly (a missing one
+            // reports `DotnetMissing` rather than silently using
+            // a different SDK), made absolute against the
+            // recorder's working directory — the phases that
+            // change directory must not reinterpret it.
+            let path = Path::new(over);
+            let absolute = if path.is_absolute() {
+                path.to_path_buf()
+            } else {
+                cwd.join(path)
+            };
+            return absolute.to_string_lossy().into_owned();
+        }
+        // Bare name: resolve it on `PATH` like the default, but
+        // never fall back to the standard locations — the user
+        // asked for that specific executable.
+        return search_path(over, path_var, cwd, is_executable).unwrap_or_else(|| over.to_string());
+    }
+    if let Some(found) = search_path("dotnet", path_var, cwd, is_executable) {
+        return found;
+    }
+    for candidate in candidates {
+        if is_executable(candidate) {
+            return candidate.to_string_lossy().into_owned();
+        }
+    }
+    "dotnet".to_string()
+}
+
+/// Find `name` on `PATH`, returning an absolute path. Relative
+/// (and empty, i.e. current-directory) entries are pinned against
+/// `cwd` — the recorder's working directory at resolution time —
+/// instead of being reinterpreted by each phase child. Entries
+/// that name a directory or a non-executable file are skipped
+/// rather than stopping the search with a spawn error.
+fn search_path(
+    name: &str,
+    path_var: Option<&std::ffi::OsStr>,
+    cwd: &Path,
+    is_executable: &dyn Fn(&Path) -> bool,
+) -> Option<String> {
+    #[cfg(windows)]
+    let file_name = if name.contains('.') {
+        name.to_string()
+    } else {
+        format!("{name}.exe")
+    };
+    #[cfg(not(windows))]
+    let file_name = name.to_string();
+    let path_var = path_var?;
+    for dir in std::env::split_paths(path_var) {
+        let base = if dir.as_os_str().is_empty() {
+            cwd.to_path_buf()
+        } else if dir.is_absolute() {
+            dir
+        } else {
+            cwd.join(dir)
+        };
+        let candidate = base.join(&file_name);
+        if is_executable(&candidate) {
+            return Some(candidate.to_string_lossy().into_owned());
+        }
+    }
+    None
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// Standard `dotnet` install locations, tried when `PATH` has no
+/// usable executable (see [`dotnet_exe`]). `DOTNET_ROOT` — the
+/// variable the install script tells users to set alongside the
+/// `PATH` entry a GUI launch loses — wins over the fixed paths.
+fn dotnet_candidates() -> Vec<PathBuf> {
+    let exe_name = if cfg!(windows) {
+        "dotnet.exe"
+    } else {
+        "dotnet"
+    };
+    let mut candidates = Vec::new();
+    if let Some(root) = std::env::var_os("DOTNET_ROOT").filter(|v| !v.is_empty()) {
+        candidates.push(PathBuf::from(root).join(exe_name));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        candidates.push(PathBuf::from("/usr/local/share/dotnet/dotnet"));
+        candidates.push(PathBuf::from("/opt/homebrew/opt/dotnet/libexec/dotnet"));
+        candidates.push(PathBuf::from("/usr/local/opt/dotnet/libexec/dotnet"));
+    }
+    #[cfg(target_os = "linux")]
+    {
+        candidates.push(PathBuf::from("/usr/share/dotnet/dotnet"));
+        candidates.push(PathBuf::from("/usr/lib/dotnet/dotnet"));
+        candidates.push(PathBuf::from("/usr/local/share/dotnet/dotnet"));
+    }
+    #[cfg(windows)]
+    {
+        for var in ["ProgramFiles", "ProgramFiles(x86)"] {
+            if let Some(root) = std::env::var_os(var).filter(|v| !v.is_empty()) {
+                candidates.push(PathBuf::from(root).join("dotnet").join(exe_name));
+            }
+        }
+    }
+    // The install-script location (`~/.dotnet`).
+    let home_var = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    if let Some(home) = std::env::var_os(home_var).filter(|v| !v.is_empty()) {
+        candidates.push(PathBuf::from(home).join(".dotnet").join(exe_name));
+    }
+    candidates
 }
 
 /// The `dotnet` child currently running (probe/build/run) and the
@@ -3191,6 +3355,102 @@ mod tests {
             Some(((8, 0, 404), None))
         );
         assert!(parse_sdk_line("garbage").is_none());
+    }
+
+    #[test]
+    fn resolve_dotnet_exe_searches_path_then_standard_locations() {
+        // A GUI launched from the desktop does not inherit the
+        // shell PATH (macOS SDK installs live in
+        // /usr/local/share/dotnet, known only to shell profiles),
+        // so a bare "dotnet" reported a missing SDK where one is
+        // installed. Resolution must search PATH, then the
+        // standard locations, and pin an absolute path so the
+        // build/run phases (working directory = throwaway
+        // project) cannot reinterpret a relative entry.
+        let cwd = PathBuf::from("/work");
+        let exe_name = if cfg!(windows) {
+            "dotnet.exe"
+        } else {
+            "dotnet"
+        };
+        let in_path = PathBuf::from("/opt/tools").join(exe_name);
+        let standard = PathBuf::from("/usr/local/share/dotnet").join(exe_name);
+        let candidates = vec![standard.clone()];
+        let path_var = std::env::join_paths(["/opt/tools", "/usr/bin"]).unwrap();
+
+        // PATH wins over the standard locations.
+        let found = resolve_dotnet_exe(None, Some(&path_var), &candidates, &cwd, &|p: &Path| {
+            p == in_path || p == standard
+        });
+        assert_eq!(found, in_path.to_string_lossy());
+
+        // No usable PATH entry (the GUI-launch case): the
+        // standard location is used instead of giving up.
+        let found = resolve_dotnet_exe(None, Some(&path_var), &candidates, &cwd, &|p: &Path| {
+            p == standard
+        });
+        assert_eq!(found, standard.to_string_lossy());
+
+        // Nothing anywhere: the bare name, so spawn reports the
+        // usual missing-SDK outcome.
+        let found = resolve_dotnet_exe(None, Some(&path_var), &candidates, &cwd, &|_: &Path| false);
+        assert_eq!(found, "dotnet");
+
+        // An empty override is a configuration slip, not a
+        // request to spawn nothing.
+        let found = resolve_dotnet_exe(
+            Some("  "),
+            Some(&path_var),
+            &candidates,
+            &cwd,
+            &|p: &Path| p == in_path,
+        );
+        assert_eq!(found, in_path.to_string_lossy());
+
+        // A relative override path is pinned against the
+        // recorder's working directory, not the throwaway
+        // project's (where the build/run children run).
+        let found = resolve_dotnet_exe(
+            Some("tools/dotnet"),
+            Some(&path_var),
+            &candidates,
+            &cwd,
+            &|_: &Path| false,
+        );
+        assert_eq!(found, cwd.join("tools").join("dotnet").to_string_lossy());
+
+        // A relative PATH entry is pinned the same way, and a
+        // non-executable namesake earlier on PATH does not stop
+        // the search.
+        let relative_path = std::env::join_paths(["bin", "/opt/tools"]).unwrap();
+        let found = resolve_dotnet_exe(
+            None,
+            Some(&relative_path),
+            &candidates,
+            &cwd,
+            &|p: &Path| p == in_path,
+        );
+        assert_eq!(found, in_path.to_string_lossy());
+        let in_relative = cwd.join("bin").join(exe_name);
+        let found = resolve_dotnet_exe(
+            None,
+            Some(&relative_path),
+            &candidates,
+            &cwd,
+            &|p: &Path| p == in_relative,
+        );
+        assert_eq!(found, in_relative.to_string_lossy());
+
+        // A bare-name override never falls back to the standard
+        // locations: the user asked for that executable.
+        let found = resolve_dotnet_exe(
+            Some("dotnet-custom"),
+            Some(&path_var),
+            &candidates,
+            &cwd,
+            &|p: &Path| p == standard,
+        );
+        assert_eq!(found, "dotnet-custom");
     }
 
     #[test]
