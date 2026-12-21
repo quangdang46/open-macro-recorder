@@ -6,6 +6,23 @@ verified on the target platform.
 
 ## Snapshot (2026-12-17)
 
+- Three more audit slices merged 2026-12-21 (merged head 0165f78
+  targeted green `-j1`: ui autostart/open_documents 30/0 Xvfb,
+  app scheduler 134/0): autostart heal preserves user comment
+  lines verbatim per group (preamble/entry/action, comment-only
+  entries carried, commented-out disabling/Exec keys stay
+  comments, oversize/control-char comments decline the heal
+  instead of being dropped; blank lines and key order remain
+  formatting-only); crontab no-crontab recognition is anchored
+  (bare/prefixed `no crontab for`, BusyBox can't-open ENOENT,
+  empty-stdout guard, fingerprint cron7) so a real read error
+  whose spool path contains those words no longer reads as
+  empty and clobbers existing jobs; and open-document file URLs
+  reject percent escapes with a leading `+` instead of decoding
+  them into control bytes. Residuals: unverified cron wordings
+  still abort safely, empty macOS open-documents events can add
+  a spurious notice; real Windows/macOS/desktop behaviour
+  remains DOC-20.
 - Three more audit slices merged 2026-12-21 (merged head 75f8320
   targeted green `-j1`: ui autostart/heal/dialog_text/file_drop/
   bounded 59/0 Xvfb, app scheduler 134/0): autostart heal now
