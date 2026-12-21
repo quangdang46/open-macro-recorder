@@ -2248,6 +2248,19 @@ fn short_staging_base(dest_name: &str) -> String {
     )
 }
 
+/// The short staging base for a destination PATH: the same
+/// `.omr-save.<hash>` base [`create_atomic_tmp`] mints, exposed
+/// so a writer outside this crate staging beside a near-limit
+/// destination (the guarded UI save) mints exactly the base the
+/// per-destination orphan sweep recomputes, instead of a
+/// look-alike the sweep cannot attribute to that destination.
+pub fn short_staging_base_for(path: &Path) -> String {
+    format!(
+        "{SHORT_STAGING_PREFIX}{:016x}",
+        staging_name_hash(&dest_name_bytes(path))
+    )
+}
+
 /// Bytes identifying `path`'s file name for [`short_staging_base`]:
 /// the UTF-8 bytes when the name is UTF-8 (so the sweep, which
 /// only ever sees `&str` names, recomputes the same hash), else
@@ -2323,10 +2336,10 @@ fn create_atomic_tmp(
     match open(&tmp) {
         Ok(file) => Ok((tmp, file)),
         Err(e) if e.kind() == io::ErrorKind::InvalidFilename => {
-            let short = dest.parent().unwrap_or_else(|| Path::new("")).join(format!(
-                "{SHORT_STAGING_PREFIX}{:016x}{suffix}",
-                staging_name_hash(&dest_name_bytes(dest))
-            ));
+            let short = dest
+                .parent()
+                .unwrap_or_else(|| Path::new(""))
+                .join(format!("{}{suffix}", short_staging_base_for(dest)));
             let file = open(&short)?;
             Ok((short, file))
         }
