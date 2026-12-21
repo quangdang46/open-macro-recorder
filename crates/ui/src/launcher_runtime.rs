@@ -63,6 +63,9 @@ use openrecorder_engine::single_instance::{
 
 #[cfg(test)]
 use crate::launcher::rows_from_entries;
+use crate::dialog_text::{
+    backend_warning_dialog_texts, bounded_display_line, bounded_error_line,
+};
 use crate::launcher::LauncherStore;
 use crate::record_play::UiRequest;
 #[cfg(test)]
@@ -80,25 +83,6 @@ pub const GHOST_ROW_ID_BASE: usize = usize::MAX / 4;
 
 /// `on_fatal` sink — `Program.Main`'s `ExceptionForm` path.
 type FatalCallback = dyn Fn(String) + Send + Sync;
-
-/// Render untrusted display text (a stored macro path, or an error
-/// string that embeds one) as one bounded escaped line for a dialog
-/// body: verbatim, a newline/control/bidi char in the name could
-/// forge extra dialog lines or visually reorder its own message,
-/// and an extreme-length path could hand the dialog an unbounded
-/// body. Ordinary text renders exactly as before. Display only —
-/// callers keep using the verbatim value.
-fn bounded_display_line(text: &str) -> String {
-    crate::file_drop::path_notice_line(std::path::Path::new(text))
-}
-
-/// [`bounded_display_line`] for an error value: read/parse errors
-/// embed the target path (and, for a parse error, the offending
-/// source line) verbatim, so bounding only the separately-named
-/// path would still let the error half forge lines.
-fn bounded_error_line(error: &dyn std::fmt::Display) -> String {
-    bounded_display_line(&error.to_string())
-}
 
 /// The fatal text for a macro file that could not be read/parsed,
 /// shown in the exception dialog. Both halves are bounded escaped
@@ -159,61 +143,6 @@ fn duplicate_chord_warning_text(groups: &[(String, Vec<String>)]) -> String {
          macros, give one of them a different hotkey.",
         lines.join("\n")
     )
-}
-
-/// Dialog texts for one drain of backend warnings. A warning can
-/// embed untrusted text (a window title, a stored path, an OS error
-/// string), so each renders as one bounded escaped line via
-/// [`bounded_display_line`] — verbatim, a newline/control/bidi char
-/// could forge extra dialog lines or reorder its own message, and
-/// an extreme-length warning would hand the dialog an unbounded
-/// body. Zero-width format chars, which the shared line helper
-/// leaves in place, are dropped first so they cannot hide inside
-/// the shown text. Ordinary warnings render exactly as before.
-///
-/// Dedup keys on the rendered line: two warnings that would show
-/// identically are one dialog. The number of dialogs per drain is
-/// capped (with the omitted count stated in one summary dialog) so
-/// a warning flood cannot stack unbounded modal dialogs; omitted
-/// warnings are still marked seen, since the summary accounted for
-/// them. The seen set itself is bounded — past the cap it resets,
-/// so a long-running launcher cannot retain warning text without
-/// limit (worst case a re-raised warning dialogs once more).
-fn backend_warning_dialog_texts(
-    warnings: Vec<String>,
-    seen: &mut std::collections::HashSet<String>,
-) -> Vec<String> {
-    const MAX_DIALOGS_PER_DRAIN: usize = 8;
-    const MAX_SEEN_WARNINGS: usize = 1024;
-    if seen.len() >= MAX_SEEN_WARNINGS {
-        seen.clear();
-    }
-    let mut texts = Vec::new();
-    let mut omitted = 0usize;
-    for warning in warnings {
-        let stripped: String = warning
-            .chars()
-            .filter(|c| !matches!(c, '\u{200b}'..='\u{200d}' | '\u{2060}'))
-            .collect();
-        if stripped.trim().is_empty() {
-            continue;
-        }
-        let line = bounded_display_line(&stripped);
-        if !seen.insert(line.clone()) {
-            continue;
-        }
-        if texts.len() < MAX_DIALOGS_PER_DRAIN {
-            texts.push(line);
-        } else {
-            omitted += 1;
-        }
-    }
-    if omitted > 0 {
-        texts.push(format!(
-            "\u{2026}and {omitted} more backend warning(s) were not shown."
-        ));
-    }
-    texts
 }
 
 /// Shared runtime state — everything behind `Arc` so hotkey callbacks,
@@ -4459,86 +4388,6 @@ mod tests {
         assert!(!capped.contains("/tmp/m19.mcr"), "{capped}");
         // Header, blank, 8 groups, omitted line, blank, advice.
         assert_eq!(capped.lines().count(), 13, "{capped:?}");
-    }
-
-    #[test]
-    fn backend_warning_dialog_texts_bound_escape_and_dedup() {
-        let mut seen = std::collections::HashSet::new();
-        // Ordinary warnings render exactly as before, in order, and
-        // an exact repeat surfaces once.
-        let texts = backend_warning_dialog_texts(
-            vec![
-                "portal session lost".to_string(),
-                "hotkey bind failed".to_string(),
-                "portal session lost".to_string(),
-            ],
-            &mut seen,
-        );
-        assert_eq!(texts, vec!["portal session lost", "hotkey bind failed"]);
-        // A warning embedding untrusted text cannot forge a dialog
-        // line or reorder/hide inside its own: newline, CR, tab,
-        // ESC and bidi render escaped, zero-width chars drop.
-        let texts = backend_warning_dialog_texts(
-            vec![
-                "bind failed for \u{200b}evil\nWarning: fake\r\t\u{1b}[31m\u{202e}\u{2060}x"
-                    .to_string(),
-            ],
-            &mut seen,
-        );
-        assert_eq!(texts.len(), 1, "{texts:?}");
-        assert_eq!(texts[0].lines().count(), 1, "{:?}", texts[0]);
-        assert!(
-            texts[0].contains("evil\\nWarning: fake\\r\\t\\u{1b}[31m\\u{202e}x"),
-            "{:?}",
-            texts[0]
-        );
-        assert!(
-            !texts[0].contains(['\u{200b}', '\u{2060}']),
-            "{:?}",
-            texts[0]
-        );
-        // An extreme-length warning is elided to the shared line
-        // bound instead of handing the dialog an unbounded body,
-        // and empty/whitespace warnings show no dialog at all.
-        let texts = backend_warning_dialog_texts(
-            vec!["w".repeat(5000), String::new(), "  \t ".to_string()],
-            &mut seen,
-        );
-        assert_eq!(texts.len(), 1, "{texts:?}");
-        assert!(texts[0].chars().count() <= 384, "{}", texts[0].len());
-    }
-
-    #[test]
-    fn backend_warning_dialog_texts_cap_flood_with_omitted_count() {
-        let mut seen = std::collections::HashSet::new();
-        // Duplicates do not consume dialog slots or inflate the
-        // omitted count; distinct warnings past the cap collapse
-        // into one summary dialog stating how many were omitted.
-        let mut warnings: Vec<String> = (0..20).map(|i| format!("warning {i}")).collect();
-        warnings.extend((0..5).map(|_| "warning 0".to_string()));
-        let texts = backend_warning_dialog_texts(warnings.clone(), &mut seen);
-        assert_eq!(texts.len(), 9, "{texts:?}");
-        assert_eq!(texts[0], "warning 0");
-        assert_eq!(texts[7], "warning 7");
-        assert_eq!(
-            texts[8],
-            "\u{2026}and 12 more backend warning(s) were not shown."
-        );
-        // Omitted warnings were accounted for by the summary, so a
-        // re-drain of the same warnings shows nothing again.
-        assert!(backend_warning_dialog_texts(warnings, &mut seen).is_empty());
-    }
-
-    #[test]
-    fn backend_warning_seen_set_resets_at_cap() {
-        // The seen set cannot retain warning text without limit in
-        // a long-running launcher: at the cap it resets, so the
-        // next drain starts from an empty set.
-        let mut seen: std::collections::HashSet<String> =
-            (0..1024).map(|i| format!("old warning {i}")).collect();
-        let texts = backend_warning_dialog_texts(vec!["old warning 0".to_string()], &mut seen);
-        assert_eq!(texts, vec!["old warning 0"]);
-        assert_eq!(seen.len(), 1, "{seen:?}");
     }
 
     #[test]
