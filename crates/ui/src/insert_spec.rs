@@ -832,4 +832,383 @@ mod tests {
         sorted.dedup();
         assert_eq!(sorted.len(), 45);
     }
+
+    // ---- spec <-> Slint menu drift ----------------------------------
+    //
+    // The Insert menu (`menu-items-insert`) and the Edit > Insert
+    // clone (`menu-items-edit` > "Insert") in `ui/main_window.slint`
+    // are hand-written copies of `view_insert_spec()` /
+    // `clone_insert_spec()`: a Slint model literal cannot be built
+    // from the Rust spec, so those two trees exist twice. (The
+    // palette rail and the context menu are fed from the spec in
+    // Rust, so they cannot drift this way.) The test below parses
+    // both literal trees and compares them row by row — order,
+    // nesting, label, action id, separator placement, dispatch
+    // `kind`, popup size — so editing one side without the other
+    // fails here instead of silently shipping a menu that disagrees
+    // with the palette. The parser is deliberately narrow: it
+    // understands exactly the one-node-per-line literal shape
+    // `main_window.slint` uses today and panics on anything else,
+    // rather than skipping rows it does not recognise.
+
+    #[derive(Debug)]
+    struct SlintMenuNode {
+        label: String,
+        tip: String,
+        action: String,
+        shortcut: String,
+        sep: bool,
+        kind: i32,
+        /// Raw token (`true`, `root.undo-enabled`, ...); the insert
+        /// trees must stay literal `true`.
+        enabled: String,
+        visible: String,
+        children: Vec<SlintMenuNode>,
+        sub_h: Option<i32>,
+        sub_w: Option<i32>,
+        line: usize,
+    }
+
+    /// Parse the next `field: "..."` string literal at or after
+    /// `*pos`, advancing `*pos` past the closing quote. Fields are
+    /// consumed in literal order, so a label that happens to contain
+    /// a later field's name cannot be mistaken for that field.
+    fn slint_string_field(line: &str, field: &str, pos: &mut usize, line_no: usize) -> String {
+        let needle = format!("{field}: \"");
+        let start = line[*pos..]
+            .find(&needle)
+            .map(|i| *pos + i + needle.len())
+            .unwrap_or_else(|| {
+                panic!("main_window.slint:{line_no}: expected `{needle}...` in node line: {line}")
+            });
+        let mut out = String::new();
+        let mut chars = line[start..].char_indices();
+        while let Some((i, c)) = chars.next() {
+            match c {
+                '"' => {
+                    *pos = start + i + 1;
+                    return out;
+                }
+                '\\' => {
+                    let (_, esc) = chars
+                        .next()
+                        .unwrap_or_else(|| panic!("main_window.slint:{line_no}: dangling escape"));
+                    match esc {
+                        '"' => out.push('"'),
+                        '\\' => out.push('\\'),
+                        'n' => out.push('\n'),
+                        'r' => out.push('\r'),
+                        't' => out.push('\t'),
+                        other => panic!(
+                            "main_window.slint:{line_no}: unsupported escape \\{other} in {field}"
+                        ),
+                    }
+                }
+                _ => out.push(c),
+            }
+        }
+        panic!("main_window.slint:{line_no}: unterminated {field} string: {line}");
+    }
+
+    /// Parse the next `field: <token>,` scalar at or after `*pos`.
+    fn slint_token_field(line: &str, field: &str, pos: &mut usize, line_no: usize) -> String {
+        let needle = format!("{field}: ");
+        let start = line[*pos..]
+            .find(&needle)
+            .map(|i| *pos + i + needle.len())
+            .unwrap_or_else(|| {
+                panic!("main_window.slint:{line_no}: expected `{needle}...` in node line: {line}")
+            });
+        let end = line[start..]
+            .find([',', '}'])
+            .map(|i| start + i)
+            .unwrap_or(line.len());
+        *pos = end;
+        line[start..end].trim().to_string()
+    }
+
+    fn slint_int_field(line: &str, field: &str, line_no: usize) -> i32 {
+        let mut pos = 0;
+        let token = slint_token_field(line, field, &mut pos, line_no);
+        token
+            .parse()
+            .unwrap_or_else(|_| panic!("main_window.slint:{line_no}: bad {field} value {token:?}"))
+    }
+
+    /// Parse one level of node literals starting at `*idx`, stopping
+    /// (without consuming) at the level's closing `];` or
+    /// `], sub-h: ..., sub-w: ..., },` line.
+    fn parse_slint_menu_level(lines: &[&str], idx: &mut usize) -> Vec<SlintMenuNode> {
+        let mut nodes = Vec::new();
+        loop {
+            let line = lines
+                .get(*idx)
+                .unwrap_or_else(|| panic!("main_window.slint: unterminated menu tree"));
+            let line_no = *idx + 1;
+            let trimmed = line.trim();
+            if trimmed == "];" || trimmed.starts_with("], sub-") {
+                return nodes;
+            }
+            if trimmed.is_empty() || trimmed.starts_with("//") {
+                *idx += 1;
+                continue;
+            }
+            assert!(
+                trimmed.starts_with("{ label:"),
+                "main_window.slint:{line_no}: unexpected line inside menu tree \
+                 (drift-test parser only knows one-node-per-line literals): {trimmed}"
+            );
+            let mut pos = 0;
+            let label = slint_string_field(trimmed, "label", &mut pos, line_no);
+            let tip = slint_string_field(trimmed, "tip", &mut pos, line_no);
+            let action = slint_string_field(trimmed, "action", &mut pos, line_no);
+            let shortcut = slint_string_field(trimmed, "shortcut", &mut pos, line_no);
+            let enabled = slint_token_field(trimmed, "enabled", &mut pos, line_no);
+            let sep = match slint_token_field(trimmed, "sep", &mut pos, line_no).as_str() {
+                "true" => true,
+                "false" => false,
+                other => panic!("main_window.slint:{line_no}: bad sep value {other:?}"),
+            };
+            let kind: i32 = slint_token_field(trimmed, "kind", &mut pos, line_no)
+                .parse()
+                .unwrap_or_else(|_| panic!("main_window.slint:{line_no}: bad kind value"));
+            let visible = slint_token_field(trimmed, "visible", &mut pos, line_no);
+            let (children, sub_h, sub_w) = if trimmed.ends_with("children: [") {
+                *idx += 1;
+                let children = parse_slint_menu_level(lines, idx);
+                let closing = lines[*idx].trim();
+                assert!(
+                    closing.starts_with("], sub-"),
+                    "main_window.slint:{}: submenu {label:?} must close with \
+                     `], sub-h: ..., sub-w: ..., }},`, got: {closing}",
+                    *idx + 1
+                );
+                let sub_h = slint_int_field(closing, "sub-h", *idx + 1);
+                let sub_w = slint_int_field(closing, "sub-w", *idx + 1);
+                *idx += 1;
+                (children, Some(sub_h), Some(sub_w))
+            } else if trimmed.contains("children: []") {
+                *idx += 1;
+                (
+                    Vec::new(),
+                    Some(slint_int_field(trimmed, "sub-h", line_no)),
+                    Some(slint_int_field(trimmed, "sub-w", line_no)),
+                )
+            } else {
+                // Deepest leaf rows carry no children/sub fields at all.
+                assert!(
+                    trimmed.ends_with("},"),
+                    "main_window.slint:{line_no}: unrecognised node shape: {trimmed}"
+                );
+                *idx += 1;
+                (Vec::new(), None, None)
+            };
+            nodes.push(SlintMenuNode {
+                label,
+                tip,
+                action,
+                shortcut,
+                sep,
+                kind,
+                enabled,
+                visible,
+                children,
+                sub_h,
+                sub_w,
+                line: line_no,
+            });
+        }
+    }
+
+    /// The node tree of one `menu-items-*` property literal.
+    fn slint_menu_property(src: &str, name: &str) -> Vec<SlintMenuNode> {
+        let lines: Vec<&str> = src.lines().collect();
+        let needle = format!("{name}: [");
+        let starts: Vec<usize> = lines
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| l.contains(&needle))
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(
+            starts.len(),
+            1,
+            "expected exactly one `{needle}` property in ui/main_window.slint, found {}",
+            starts.len()
+        );
+        let mut idx = starts[0] + 1;
+        let nodes = parse_slint_menu_level(&lines, &mut idx);
+        assert_eq!(
+            lines[idx].trim(),
+            "];",
+            "main_window.slint:{}: `{name}` tree must close with `];`",
+            idx + 1
+        );
+        nodes
+    }
+
+    /// Flatten a spec tree to comparable rows. Menu rows carry no
+    /// shortcut and are always enabled/visible; the only explicit
+    /// menu tips are the Pause/Break leaves (every other spec `tip`
+    /// is rail tooltip text, and the menu falls back to the label).
+    /// Popup height is the hand-computed literal the Slint side
+    /// needs: 30px rows, 6px separators, 2px of border
+    /// (metrics in `ui/menu_strip.slint`).
+    fn flatten_spec(entries: &[PaletteEntry], depth: usize, out: &mut Vec<String>) {
+        for e in entries {
+            let indent = "  ".repeat(depth);
+            match e.kind {
+                EntryKind::Separator => out.push(format!(
+                    "{indent}[separator] label=\"\" action=\"\" tip=\"\" shortcut=\"\" \
+                     enabled=true visible=true sub-w=0 sub-h=0"
+                )),
+                EntryKind::Button => {
+                    let action = e.action_id.unwrap_or_default();
+                    let tip = match action {
+                        "BREAKPOINT" | "PAUSE PLAYBACK" => e.tip.unwrap_or_default(),
+                        _ => "",
+                    };
+                    out.push(format!(
+                        "{indent}[button] {:?} action={action:?} kind=1 tip={tip:?} \
+                         shortcut=\"\" enabled=true visible=true sub-w=0 sub-h=0",
+                        e.label.unwrap_or_default()
+                    ));
+                }
+                EntryKind::Submenu => {
+                    let sub_h = 2 + e
+                        .children
+                        .iter()
+                        .map(|c| {
+                            if c.kind == EntryKind::Separator {
+                                6
+                            } else {
+                                30
+                            }
+                        })
+                        .sum::<i32>();
+                    out.push(format!(
+                        "{indent}[submenu] {:?} action=\"\" kind=0 tip=\"\" shortcut=\"\" \
+                         enabled=true visible=true sub-w={} sub-h={sub_h}",
+                        e.label.unwrap_or_default(),
+                        e.popup_w
+                    ));
+                    flatten_spec(e.children, depth + 1, out);
+                }
+            }
+        }
+    }
+
+    fn flatten_slint(nodes: &[SlintMenuNode], depth: usize, out: &mut Vec<String>) {
+        for n in nodes {
+            let indent = "  ".repeat(depth);
+            // `kind` is omitted for separators: they never dispatch,
+            // and the literals mix 0/1 there.
+            if n.sep {
+                out.push(format!(
+                    "{indent}[separator] label={:?} action={:?} tip={:?} shortcut={:?} \
+                     enabled={} visible={} sub-w={} sub-h={}",
+                    n.label,
+                    n.action,
+                    n.tip,
+                    n.shortcut,
+                    n.enabled,
+                    n.visible,
+                    n.sub_w.unwrap_or(0),
+                    n.sub_h.unwrap_or(0)
+                ));
+            } else if !n.children.is_empty() {
+                out.push(format!(
+                    "{indent}[submenu] {:?} action={:?} kind={} tip={:?} shortcut={:?} \
+                     enabled={} visible={} sub-w={} sub-h={}",
+                    n.label,
+                    n.action,
+                    n.kind,
+                    n.tip,
+                    n.shortcut,
+                    n.enabled,
+                    n.visible,
+                    n.sub_w.unwrap_or(-1),
+                    n.sub_h.unwrap_or(-1)
+                ));
+            } else {
+                out.push(format!(
+                    "{indent}[button] {:?} action={:?} kind={} tip={:?} shortcut={:?} \
+                     enabled={} visible={} sub-w={} sub-h={}",
+                    n.label,
+                    n.action,
+                    n.kind,
+                    n.tip,
+                    n.shortcut,
+                    n.enabled,
+                    n.visible,
+                    n.sub_w.unwrap_or(0),
+                    n.sub_h.unwrap_or(0)
+                ));
+            }
+            flatten_slint(&n.children, depth + 1, out);
+        }
+    }
+
+    fn assert_spec_matches_slint_menu(name: &str, spec: &[PaletteEntry], slint: &[SlintMenuNode]) {
+        let mut expected = Vec::new();
+        flatten_spec(spec, 0, &mut expected);
+        let mut actual = Vec::new();
+        flatten_slint(slint, 0, &mut actual);
+        if expected != actual {
+            let first = (0..expected.len().max(actual.len()))
+                .find(|&i| expected.get(i) != actual.get(i))
+                .unwrap();
+            panic!(
+                "{name} in ui/main_window.slint drifted from insert_spec \
+                 (first difference at flattened row {first}; spec has {} rows, \
+                 Slint has {}):\n  spec:  {}\n  slint: {}\n\
+                 --- insert_spec ---\n{}\n--- ui/main_window.slint {name} ---\n{}\n\
+                 Update both sides so the menu and the palette agree.",
+                expected.len(),
+                actual.len(),
+                expected.get(first).map_or("<missing>", String::as_str),
+                actual.get(first).map_or("<missing>", String::as_str),
+                expected.join("\n"),
+                actual.join("\n"),
+            );
+        }
+    }
+
+    #[test]
+    fn insert_spec_matches_slint_menu_trees() {
+        let src = include_str!("../ui/main_window.slint");
+
+        let insert = slint_menu_property(src, "menu-items-insert");
+        assert_spec_matches_slint_menu(
+            "menu-items-insert (Insert menu)",
+            view_insert_spec(),
+            &insert,
+        );
+
+        let edit = slint_menu_property(src, "menu-items-edit");
+        let parents: Vec<&SlintMenuNode> = edit.iter().filter(|n| n.label == "Insert").collect();
+        assert_eq!(
+            parents.len(),
+            1,
+            "expected exactly one Edit > Insert parent row, found {}",
+            parents.len()
+        );
+        let parent = parents[0];
+        assert!(
+            !parent.sep
+                && parent.action.is_empty()
+                && parent.kind == 0
+                && parent.tip.is_empty()
+                && parent.shortcut.is_empty()
+                && parent.enabled == "true"
+                && parent.visible == "true",
+            "Edit > Insert parent row (main_window.slint:{}) changed shape: {parent:?}",
+            parent.line
+        );
+        assert_spec_matches_slint_menu(
+            "menu-items-edit > Insert (Edit > Insert clone)",
+            &clone_insert_spec(),
+            &parent.children,
+        );
+    }
 }
