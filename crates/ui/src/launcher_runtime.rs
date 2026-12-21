@@ -81,6 +81,86 @@ pub const GHOST_ROW_ID_BASE: usize = usize::MAX / 4;
 /// `on_fatal` sink — `Program.Main`'s `ExceptionForm` path.
 type FatalCallback = dyn Fn(String) + Send + Sync;
 
+/// Render untrusted display text (a stored macro path, or an error
+/// string that embeds one) as one bounded escaped line for a dialog
+/// body: verbatim, a newline/control/bidi char in the name could
+/// forge extra dialog lines or visually reorder its own message,
+/// and an extreme-length path could hand the dialog an unbounded
+/// body. Ordinary text renders exactly as before. Display only —
+/// callers keep using the verbatim value.
+fn bounded_display_line(text: &str) -> String {
+    crate::file_drop::path_notice_line(std::path::Path::new(text))
+}
+
+/// [`bounded_display_line`] for an error value: read/parse errors
+/// embed the target path (and, for a parse error, the offending
+/// source line) verbatim, so bounding only the separately-named
+/// path would still let the error half forge lines.
+fn bounded_error_line(error: &dyn std::fmt::Display) -> String {
+    bounded_display_line(&error.to_string())
+}
+
+/// The fatal text for a macro file that could not be read/parsed,
+/// shown in the exception dialog. Both halves are bounded escaped
+/// lines (see [`bounded_display_line`]); an ordinary path and error
+/// render exactly as the plain interpolation did.
+fn macro_file_error_text(
+    action: &str,
+    path: &std::path::Path,
+    error: &dyn std::fmt::Display,
+) -> String {
+    format!(
+        "cannot {action} macro '{}': {}",
+        crate::file_drop::path_notice_line(path),
+        bounded_error_line(error)
+    )
+}
+
+/// Body of the stored-duplicate-chord warning: one line per chord
+/// group naming the entries that share it. Stored paths are
+/// untrusted display text, so each renders as a bounded escaped
+/// line, and both the paths per group and the groups listed are
+/// capped (with the omitted count stated) — a hand-edited store
+/// can hold thousands of enabled duplicates, and naming every one
+/// would hand the dialog an unbounded body. An ordinary store
+/// renders exactly as the plain join did.
+fn duplicate_chord_warning_text(groups: &[(String, Vec<String>)]) -> String {
+    const MAX_GROUPS_SHOWN: usize = 8;
+    const MAX_PATHS_SHOWN: usize = 8;
+    let mut lines: Vec<String> = groups
+        .iter()
+        .take(MAX_GROUPS_SHOWN)
+        .map(|(display, paths)| {
+            let mut shown: Vec<String> = paths
+                .iter()
+                .take(MAX_PATHS_SHOWN)
+                .map(|path| bounded_display_line(path))
+                .collect();
+            if paths.len() > MAX_PATHS_SHOWN {
+                shown.push(format!(
+                    "\u{2026}and {} more",
+                    paths.len() - MAX_PATHS_SHOWN
+                ));
+            }
+            format!("{display}: {}", shown.join(", "))
+        })
+        .collect();
+    if groups.len() > MAX_GROUPS_SHOWN {
+        lines.push(format!(
+            "\u{2026}and {} more hotkey group(s) with duplicate entries were not listed.",
+            groups.len() - MAX_GROUPS_SHOWN
+        ));
+    }
+    format!(
+        "Warning: multiple enabled launcher entries share the same \
+         hotkey, so only the first of each group will respond:\n\n{}\n\n\
+         Disable or remove the first entry and the next enabled entry \
+         with that hotkey takes over automatically. To use both \
+         macros, give one of them a different hotkey.",
+        lines.join("\n")
+    )
+}
+
 /// Shared runtime state — everything behind `Arc` so hotkey callbacks,
 /// the playback worker and the UI thread can all reach it (same pattern
 /// as `PlaybackEngine`'s `Shared`).
@@ -1742,7 +1822,7 @@ impl Inner {
                 }
             }
         }
-        let fresh: Vec<String> = {
+        let fresh: Vec<(String, Vec<String>)> = {
             let mut warned = self
                 .duplicate_chords_warned
                 .lock()
@@ -1751,20 +1831,13 @@ impl Inner {
                 .into_iter()
                 .filter(|(_, _, paths)| paths.len() > 1)
                 .filter(|(chord, _, _)| warned.insert(*chord))
-                .map(|(_, display, paths)| format!("{display}: {}", paths.join(", ")))
+                .map(|(_, display, paths)| (display, paths))
                 .collect()
         };
         if fresh.is_empty() {
             return;
         }
-        self.queue_warning_message(&format!(
-            "Warning: multiple enabled launcher entries share the same \
-             hotkey, so only the first of each group will respond:\n\n{}\n\n\
-             Disable or remove the first entry and the next enabled entry \
-             with that hotkey takes over automatically. To use both \
-             macros, give one of them a different hotkey.",
-            fresh.join("\n")
-        ));
+        self.queue_warning_message(&duplicate_chord_warning_text(&fresh));
     }
 
     /// `MacroHotkeyCollection.UnregisterAllHotkeys` — every live entry
@@ -2434,9 +2507,9 @@ impl Inner {
         // Verbatim path: a non-UTF-8 macro name replays the file
         // actually named; only the error text is lossy.
         let text = mcr::read_text_csharp_path(path)
-            .map_err(|e| format!("cannot read macro '{}': {e}", path.display()))?;
-        let commands = mcr::parse_commands(&text)
-            .map_err(|e| format!("cannot parse macro '{}': {e}", path.display()))?;
+            .map_err(|e| macro_file_error_text("read", path, &e))?;
+        let commands =
+            mcr::parse_commands(&text).map_err(|e| macro_file_error_text("parse", path, &e))?;
         let mut collection = MacroCommandsCollection::new();
         // PLAY MACRO children parse strict-all-or-nothing like the specified
         // `ReadCommandsFromFile` throw — a bad child line drops the whole
@@ -4243,5 +4316,95 @@ mod tests {
         assert!(rt.is_playing());
         wait_until_stopped(&rt);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn macro_file_error_text_bounds_path_and_error() {
+        // Ordinary path and error render exactly as the plain
+        // interpolation did.
+        let ordinary = macro_file_error_text(
+            "read",
+            std::path::Path::new("/tmp/macros/hello world.mcr"),
+            &"permission denied",
+        );
+        assert_eq!(
+            ordinary,
+            "cannot read macro '/tmp/macros/hello world.mcr': permission denied"
+        );
+        // A crafted stored path (and an error echoing a crafted
+        // source line) cannot forge extra lines in the exception
+        // dialog: newline/CR/tab/ESC/bidi all render escaped, so
+        // the whole text stays one line.
+        let evil_path = std::path::Path::new("/tmp/evil\nSystem.Exception: fake\u{202e}x.mcr");
+        let evil_error = "bad line\r\t\u{1b}[31m\u{2066}forged";
+        let text = macro_file_error_text("parse", evil_path, &evil_error);
+        assert_eq!(text.lines().count(), 1, "{text:?}");
+        assert!(
+            text.contains("evil\\nSystem.Exception: fake\\u{202e}x.mcr"),
+            "{text:?}"
+        );
+        assert!(
+            text.contains("bad line\\r\\t\\u{1b}[31m\\u{2066}forged"),
+            "{text:?}"
+        );
+        // Extreme lengths are elided instead of handing the dialog
+        // an unbounded body.
+        let long_path = std::path::PathBuf::from(format!("/tmp/{}tail.mcr", "a".repeat(1000)));
+        let long_error = "e".repeat(1000);
+        let text = macro_file_error_text("read", &long_path, &long_error.as_str());
+        assert!(
+            text.chars().count() <= 384 * 2 + 32,
+            "{}",
+            text.chars().count()
+        );
+        assert!(text.contains("tail.mcr"), "{text}");
+    }
+
+    #[test]
+    fn duplicate_chord_warning_bounds_and_caps_stored_paths() {
+        // An ordinary store renders exactly as the plain join did.
+        let ordinary = duplicate_chord_warning_text(&[(
+            "Ctrl+Alt+X".to_string(),
+            vec!["/tmp/a.mcr".to_string(), "/tmp/b.mcr".to_string()],
+        )]);
+        assert_eq!(
+            ordinary,
+            "Warning: multiple enabled launcher entries share the same \
+             hotkey, so only the first of each group will respond:\n\n\
+             Ctrl+Alt+X: /tmp/a.mcr, /tmp/b.mcr\n\n\
+             Disable or remove the first entry and the next enabled entry \
+             with that hotkey takes over automatically. To use both \
+             macros, give one of them a different hotkey."
+        );
+        // A crafted stored path cannot forge a warning line or
+        // reorder its own: the list block keeps one line per group.
+        let evil = duplicate_chord_warning_text(&[(
+            "Ctrl+Alt+X".to_string(),
+            vec![
+                "/tmp/evil\nCtrl+Alt+Y: /tmp/fake.mcr".to_string(),
+                "/tmp/b\u{202e}c.mcr".to_string(),
+            ],
+        )]);
+        assert_eq!(evil.lines().count(), 5, "{evil:?}");
+        assert!(
+            evil.contains("evil\\nCtrl+Alt+Y: /tmp/fake.mcr"),
+            "{evil:?}"
+        );
+        assert!(evil.contains("b\\u{202e}c.mcr"), "{evil:?}");
+        // Pathological stores are capped with the omitted counts
+        // stated: paths per group and groups listed alike.
+        let many_paths: Vec<String> = (0..20).map(|i| format!("/tmp/m{i}.mcr")).collect();
+        let many_groups: Vec<(String, Vec<String>)> = (0..20)
+            .map(|i| (format!("Ctrl+{i}"), many_paths.clone()))
+            .collect();
+        let capped = duplicate_chord_warning_text(&many_groups);
+        assert!(capped.contains("\u{2026}and 12 more"), "{capped}");
+        assert!(
+            capped.contains("\u{2026}and 12 more hotkey group(s)"),
+            "{capped}"
+        );
+        assert!(!capped.contains("/tmp/m19.mcr"), "{capped}");
+        // Header, blank, 8 groups, omitted line, blank, advice.
+        assert_eq!(capped.lines().count(), 13, "{capped:?}");
     }
 }
