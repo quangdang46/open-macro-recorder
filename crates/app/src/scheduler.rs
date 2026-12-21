@@ -86,7 +86,12 @@
 //!   `grep -vE ': <marker>$'` filter — not the block filter, so the
 //!   embedded marker text cannot cut the range short), since a
 //!   date-specific cron line would otherwise re-fire every year.
-//!   Like the Windows
+//!   Every crontab read/filter/install — upsert, remove, and the
+//!   OneTime self-deletion running under cron — first takes a
+//!   shared advisory `flock` (see [`CRON_LOCK_SETUP`]), so two of
+//!   this app's processes (GUI, launcher heal, a firing OneTime)
+//!   cannot lose each other's update; a manual `crontab -e` does
+//!   not take that lock and can still race. Like the Windows
 //!   backend, `apply_all` dedups through the `scheduled.applied.json`
 //!   sidecar fingerprint — a user-deleted block is not resurrected
 //!   (the recorded spec no longer matches once the entry is edited,
@@ -526,9 +531,11 @@ pub struct ScheduledMacros {
 /// against a freshly loaded store, so without this it could load
 /// an expired entry, lose the race with the schedule dialog
 /// re-registering that same macro, and then delete the fresh OS
-/// registration (and tombstone its marker). Cross-process races
-/// (a scheduled firing vs. the GUI) predate the sweep and are
-/// unchanged. OS calls under the lock are already bounded by the
+/// registration (and tombstone its marker). Cross-process crontab
+/// races are handled separately, inside the crontab scripts
+/// themselves ([`CRON_LOCK_SETUP`]), because the OneTime
+/// self-deletion runs under cron with no app process involved.
+/// OS calls under the lock are already bounded by the
 /// runner's 10s timeout.
 static SCHEDULER_MUTATION_LOCK: Mutex<()> = Mutex::new(());
 
@@ -2113,7 +2120,7 @@ impl ScheduledMacros {
 
     /// Linux analogue of [`record_schtasks_marker`]: persist the cron
     /// spec fingerprint after a crontab install that did not report
-    /// failure. The fingerprint is prefixed `cron4:` so a home
+    /// failure. The fingerprint is prefixed `cron5:` so a home
     /// directory shared across a dual-boot (same `scheduled.json` +
     /// sidecar, different OS) cannot mistake a schtasks fingerprint
     /// for a cron one.
@@ -2228,17 +2235,18 @@ fn schtasks_spec_key(m: &ScheduledMacro, exe: &str) -> String {
 /// Stable fingerprint of everything the cron block derives from the
 /// entry + exe — same shape as [`schtasks_spec_key`] (the raw entry
 /// fields, so the fingerprint stays stable across launches), prefixed
-/// `cron4:` so the shared sidecar map cannot confuse it with a
+/// `cron5:` so the shared sidecar map cannot confuse it with a
 /// schtasks fingerprint on a dual-booted home directory.
 fn cron_spec_key(m: &ScheduledMacro, exe: &str) -> String {
-    // `cron4:` — the checked read/filter/install shape of the
-    // OneTime self-deletion changed the emitted block without
-    // changing any entry field (as the OneTime run-window bound
-    // did at `cron3:` and the recurring start-date guard at
-    // `cron2:`), so the fingerprint version bumps or `apply_all`
-    // would dedup-skip existing pipeline-shaped blocks forever.
+    // `cron5:` — the advisory-lock prefix in the OneTime
+    // self-deletion changed the emitted block without changing
+    // any entry field (as the checked read/filter/install shape
+    // did at `cron4:`, the OneTime run-window bound at `cron3:`
+    // and the recurring start-date guard at `cron2:`), so the
+    // fingerprint version bumps or `apply_all` would dedup-skip
+    // existing unlocked-self-delete blocks forever.
     format!(
-        "cron4:{}",
+        "cron5:{}",
         serde_json::to_string(&(exe, m)).unwrap_or_default()
     )
 }
@@ -2591,6 +2599,46 @@ fn cron_schedule_exprs_at(
     }
 }
 
+/// Advisory-lock prefix shared by every crontab
+/// read/filter/install script (upsert, remove, OneTime
+/// self-deletion): take an exclusive `flock` on
+/// `/tmp/openrecorder-crontab-<uid>.lock` (fd 9, held until the
+/// script exits) before reading the crontab, so two of this
+/// app's processes — GUI vs launcher heal vs a OneTime firing
+/// under cron — serialise their read-modify-write instead of
+/// the later install silently discarding the earlier one's
+/// block (or a user job added in between). The lock lives in
+/// the scripts, not in Rust, because the self-deletion runs
+/// under cron with no app process to hold a Rust-side lock;
+/// scripts run one at a time per process, so there is no
+/// nesting to deadlock (`apply_all`'s upserts are sequential,
+/// and the OneTime lock is taken only around the deletion,
+/// never around the macro run). The path is a fixed `/tmp`
+/// name keyed by uid — NOT `TMPDIR`/`XDG_RUNTIME_DIR`/
+/// `XDG_CONFIG_HOME`, which differ between a desktop session
+/// and cron's sparse environment and would silently split the
+/// lock in two. A manual `crontab -e` does not take this lock
+/// and can still race; nothing here can change that.
+///
+/// Fallbacks keep scheduling working where the lock cannot be
+/// taken, at the pre-lock race exposure: no `flock` binary
+/// (minimal/BusyBox-without-flock systems), or a lock path that
+/// is a symlink, a non-regular file (a planted FIFO would block
+/// the open forever), or unwritable (planted by another user)
+/// all proceed unlocked. The openability checks run BEFORE
+/// `exec 9>>...` because a failed redirection on the special
+/// builtin `exec` kills a non-interactive `sh` outright — there
+/// is no `||` recovery. When `flock` IS available but the lock
+/// stays held past the wait (8s, inside the runner's 10s kill
+/// so the caller gets a definitive failure and retries instead
+/// of an unknown status), the script aborts before touching
+/// the crontab rather than clobbering the holder's update.
+/// No double quotes, like [`CRON_TMP_SETUP`].
+const CRON_LOCK_SETUP: &str = "lk=/tmp/openrecorder-crontab-$(id -u 2>/dev/null).lock; \
+    if command -v flock >/dev/null 2>&1 && [ ! -L $lk ] && \
+    { { [ -f $lk ] && [ -w $lk ]; } || { [ ! -e $lk ] && [ -w /tmp ]; }; }; \
+    then exec 9>>$lk; flock -w 8 9 || exit 1; fi; ";
+
 /// Temp-file setup shared by every crontab read/filter/install
 /// script: `$t` = current crontab, `$u` = filtered result, `$e` =
 /// `crontab -l` stderr. The steps are sequenced through files
@@ -2704,7 +2752,7 @@ fn cron_command_at(m: &ScheduledMacro, exe: &str, marker: &str, start: NaiveDate
         // startup heal to retry. No crontab at all means the
         // block is already gone.
         let delete = format!(
-            "({CRON_TMP_SETUP}if LC_ALL=C crontab -l >$t 2>$e; then \
+            "({CRON_LOCK_SETUP}{CRON_TMP_SETUP}if LC_ALL=C crontab -l >$t 2>$e; then \
              grep -vE ': {}$' <$t >$u; s=$?; \
              [ $s -le 1 ] && crontab - <$u; \
              elif grep -qiE 'no crontab|no such file' <$e; then :; \
@@ -2803,7 +2851,7 @@ fn cron_upsert_script_at(
     lines.push(format!("# openrecorder-end: {marker}"));
     let quoted: Vec<String> = lines.iter().map(|l| sh_single_quote(l)).collect();
     Ok(format!(
-        "{CRON_TMP_SETUP}{}{} <$t >$u || exit 1; \
+        "{CRON_LOCK_SETUP}{CRON_TMP_SETUP}{}{} <$t >$u || exit 1; \
          printf '%s\\n' {} >>$u || exit 1; crontab - <$u",
         cron_read_current(": >$t"),
         cron_block_delete_filter(m),
@@ -2823,7 +2871,7 @@ fn cron_upsert_script_at(
 /// "no crontab").
 pub fn cron_remove_script(m: &ScheduledMacro) -> String {
     format!(
-        "{CRON_TMP_SETUP}{}{} <$t >$u || exit 1; crontab - <$u",
+        "{CRON_LOCK_SETUP}{CRON_TMP_SETUP}{}{} <$t >$u || exit 1; crontab - <$u",
         cron_read_current("exit 0"),
         cron_block_delete_filter(m)
     )
@@ -8353,7 +8401,7 @@ mod tests {
         // subshell, not a pipeline whose last command masks a
         // failed read/filter (see `CRON_TMP_SETUP`).
         let delete = format!(
-            "({CRON_TMP_SETUP}if LC_ALL=C crontab -l >$t 2>$e; then \
+            "({CRON_LOCK_SETUP}{CRON_TMP_SETUP}if LC_ALL=C crontab -l >$t 2>$e; then \
              grep -vE ': test\\.mcr_u20_-_u20_Macro$' <$t >$u; s=$?; \
              [ $s -le 1 ] && crontab - <$u; \
              elif grep -qiE 'no crontab|no such file' <$e; then :; \
@@ -8509,6 +8557,252 @@ mod tests {
     }
 
     #[test]
+    fn cron_scripts_share_one_advisory_lock() {
+        // Upsert, remove and the OneTime self-deletion must all
+        // serialise on the SAME lockfile, taken before the
+        // crontab is read — a lock on only some paths (or after
+        // the read) leaves the lost-update race open between the
+        // others. The self-deletion lock must wrap only the
+        // deletion, not the macro run before it.
+        let m = entry(Frequency::Daily);
+        let upsert = cron_upsert_script(&m, "/usr/local/bin/openrecorder", 14, 30).unwrap();
+        let remove = cron_remove_script(&m);
+        let onetime = entry(Frequency::OneTime);
+        let cmd = cron_command(
+            &onetime,
+            "/usr/local/bin/openrecorder",
+            &cron_marker(&onetime),
+        );
+        for script in [&upsert, &remove, &cmd] {
+            assert!(
+                script.contains("lk=/tmp/openrecorder-crontab-$(id -u"),
+                "{script}"
+            );
+            assert!(script.contains("flock -w 8 9 || exit 1"), "{script}");
+            // OneTime embeds the deletion twice (run window and
+            // missed window); upsert/remove lock once.
+            let want = if script.contains("openrecorder-onetime") {
+                2
+            } else {
+                1
+            };
+            assert_eq!(script.matches("flock -w").count(), want, "{script}");
+            assert!(
+                script.find("flock -w").unwrap() < script.find("crontab -l").unwrap(),
+                "lock must precede the read: {script}"
+            );
+        }
+        // Upsert/remove keep the no-double-quotes invariant the
+        // default runner's naive quoting relies on.
+        assert!(!upsert.contains('"'), "{upsert}");
+        assert!(!remove.contains('"'), "{remove}");
+        // In the OneTime line the macro invocation comes first;
+        // the lock is inside the deletion subshell after it.
+        assert!(
+            cmd.find("/a /c").unwrap() < cmd.find("flock -w").unwrap(),
+            "macro run must not hold the crontab lock: {cmd}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cron_concurrent_upserts_do_not_lose_each_other() {
+        // Two processes upserting different schedules at once:
+        // the stub's slow `crontab -l` widens the read-modify-
+        // write window so both read the seed before either
+        // installs. Without the shared flock the second install
+        // silently discards the first block; with it, both land
+        // and the unrelated user job survives.
+        if !std::process::Command::new("sh")
+            .args(["-c", "command -v flock && command -v id"])
+            .stdout(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+        {
+            return; // no flock on this host: fallback path, nothing to pin
+        }
+        let dir = tmpdir("cron_concurrent");
+        let _ = fs::remove_dir_all(&dir);
+        let bin = dir.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let cron_file = dir.join("crontab.txt");
+        let stub = bin.join("crontab");
+        fs::write(
+            &stub,
+            "#!/bin/sh\nif [ \"$1\" = \"-l\" ]; then cat \"$CRON_FILE\" 2>/dev/null; sleep 0.3; else cat > \"$CRON_FILE.tmp.$$\" && mv \"$CRON_FILE.tmp.$$\" \"$CRON_FILE\"; fi\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        fs::write(&cron_file, "0 0 * * * /usr/bin/user-backup\n").unwrap();
+        let path = format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let run = |script: String| {
+            let path = path.clone();
+            let cron_file = cron_file.clone();
+            std::thread::spawn(move || {
+                std::process::Command::new("sh")
+                    .args(["-c", &script])
+                    .env("PATH", path)
+                    .env("CRON_FILE", &cron_file)
+                    .status()
+                    .unwrap()
+            })
+        };
+        let a = file_entry("/tmp/concurrent-a.mcr", Frequency::Daily);
+        let mut b = file_entry("/tmp/concurrent-b.mcr", Frequency::Daily);
+        b.time = "15:45".into();
+        let ha = run(cron_upsert_script(&a, "/usr/local/bin/openrecorder", 14, 30).unwrap());
+        let hb = run(cron_upsert_script(&b, "/usr/local/bin/openrecorder", 15, 45).unwrap());
+        assert!(ha.join().unwrap().success());
+        assert!(hb.join().unwrap().success());
+        let text = fs::read_to_string(&cron_file).unwrap();
+        assert!(text.contains("/usr/bin/user-backup"), "{text}");
+        assert!(text.contains("'/tmp/concurrent-a.mcr'"), "{text}");
+        assert!(text.contains("'/tmp/concurrent-b.mcr'"), "{text}");
+        assert_eq!(text.matches("openrecorder-begin").count(), 2, "{text}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cron_upsert_waits_for_lock_holder_and_works_without_flock() {
+        // While another process holds the crontab lock the
+        // upsert must wait (not read/install over it); once
+        // released it completes. And on a host without `flock`
+        // the script must still install (unlocked fallback)
+        // instead of failing scheduling outright.
+        let uid = std::process::Command::new("id")
+            .arg("-u")
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
+        let Some(uid) = uid.filter(|u| !u.is_empty()) else {
+            return;
+        };
+        if !std::process::Command::new("sh")
+            .args(["-c", "command -v flock"])
+            .stdout(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+        {
+            return;
+        }
+        let dir = tmpdir("cron_lockwait");
+        let _ = fs::remove_dir_all(&dir);
+        let bin = dir.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let cron_file = dir.join("crontab.txt");
+        let stub = bin.join("crontab");
+        fs::write(
+            &stub,
+            "#!/bin/sh\nif [ \"$1\" = \"-l\" ]; then cat \"$CRON_FILE\" 2>/dev/null || { echo \"no crontab for user\" >&2; exit 1; }; else cat > \"$CRON_FILE.tmp.$$\" && mv \"$CRON_FILE.tmp.$$\" \"$CRON_FILE\"; fi\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        fs::write(&cron_file, "0 0 * * * /usr/bin/user-backup\n").unwrap();
+        let path = format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let m = entry(Frequency::Daily);
+        let script = cron_upsert_script(&m, "/usr/local/bin/openrecorder", 14, 30).unwrap();
+
+        // Hold the shared lock from another process.
+        let lock_path = format!("/tmp/openrecorder-crontab-{uid}.lock");
+        let mut holder = std::process::Command::new("sh")
+            .args(["-c", "exec 9>>$1; flock 9; exec sleep 30", "sh", &lock_path])
+            .spawn()
+            .unwrap();
+        std::thread::sleep(StdDuration::from_millis(300));
+        let (tx, rx) = mpsc::channel();
+        {
+            let script = script.clone();
+            let path = path.clone();
+            let cron_file = cron_file.clone();
+            std::thread::spawn(move || {
+                let status = std::process::Command::new("sh")
+                    .args(["-c", &script])
+                    .env("PATH", path)
+                    .env("CRON_FILE", &cron_file)
+                    .status()
+                    .unwrap();
+                let _ = tx.send(status);
+            });
+        }
+        // Still blocked after 500ms, crontab untouched.
+        assert!(
+            rx.recv_timeout(StdDuration::from_millis(500)).is_err(),
+            "upsert must wait for the lock holder"
+        );
+        assert_eq!(
+            fs::read_to_string(&cron_file).unwrap(),
+            "0 0 * * * /usr/bin/user-backup\n"
+        );
+        holder.kill().unwrap();
+        let _ = holder.wait();
+        let status = rx
+            .recv_timeout(StdDuration::from_secs(10))
+            .expect("upsert must complete once the lock is released");
+        assert!(status.success());
+        let text = fs::read_to_string(&cron_file).unwrap();
+        assert!(text.contains("/usr/bin/user-backup"), "{text}");
+        assert!(text.contains("openrecorder-begin"), "{text}");
+
+        // No flock on PATH: unlocked fallback still installs.
+        let bin2 = dir.join("bin2");
+        fs::create_dir_all(&bin2).unwrap();
+        let mut linked_all = true;
+        for tool in ["sh", "id", "mktemp", "rm", "grep", "awk", "cat", "mv"] {
+            let src = ["/usr/bin", "/bin"]
+                .iter()
+                .map(|d| Path::new(d).join(tool))
+                .find(|p| p.exists());
+            match src {
+                Some(src) => {
+                    #[cfg(unix)]
+                    std::os::unix::fs::symlink(&src, bin2.join(tool)).unwrap();
+                }
+                None => linked_all = false,
+            }
+        }
+        if linked_all {
+            fs::copy(&stub, bin2.join("crontab")).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(bin2.join("crontab"), fs::Permissions::from_mode(0o755))
+                    .unwrap();
+            }
+            let remove = cron_remove_script(&m);
+            let status = std::process::Command::new(bin2.join("sh"))
+                .args(["-c", &remove])
+                .env("PATH", bin2.to_string_lossy().into_owned())
+                .env("CRON_FILE", &cron_file)
+                .status()
+                .unwrap();
+            assert!(status.success(), "remove without flock must still work");
+            let text = fs::read_to_string(&cron_file).unwrap();
+            assert_eq!(text, "0 0 * * * /usr/bin/user-backup\n", "{text}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn cron_upsert_script_installs_marker_block() {
         let m = entry(Frequency::Daily);
         let script = cron_upsert_script(&m, "/usr/local/bin/openrecorder", 14, 30).unwrap();
@@ -8524,7 +8818,10 @@ mod tests {
         assert!(script.contains("/usr/local/bin/openrecorder"), "{script}");
         assert!(script.contains("/tmp/macros/test.mcr"), "{script}");
         assert!(script.contains("/a /c"), "{script}");
-        assert!(script.starts_with("set -f; t=$(mktemp)"), "{script}");
+        assert!(
+            script.starts_with("lk=/tmp/openrecorder-crontab-"),
+            "{script}"
+        );
         assert!(script.ends_with("crontab - <$u"), "{script}");
         // No double quotes anywhere in the script — the default
         // `run_argv` naive quoting round-trips it unchanged.
@@ -9785,10 +10082,10 @@ mod tests {
         assert_eq!(calls[0].0, "sh");
         assert!(calls[0].1.contains("crontab"), "{}", calls[0].1);
         assert!(calls[0].1.contains("30 14 * * *"), "{}", calls[0].1);
-        // Marker sidecar recorded with the cron4: prefix (v4 =
-        // checked read/filter/install self-deletion in the block).
+        // Marker sidecar recorded with the cron5: prefix (v5 =
+        // flock-guarded self-deletion in the block).
         let markers = fs::read_to_string(dir.join("scheduled.applied.json")).unwrap();
-        assert!(markers.contains("cron4:"), "{markers}");
+        assert!(markers.contains("cron5:"), "{markers}");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -10615,7 +10912,7 @@ mod tests {
         assert_eq!(calls.len(), 2, "{calls:?}");
         assert_eq!(calls[1].0, "sh");
         assert!(
-            calls[1].1.starts_with("set -f; t=$(mktemp)")
+            calls[1].1.starts_with("lk=/tmp/openrecorder-crontab-")
                 && calls[1].1.contains("test.mcr_u20_-_u20_Macro")
                 && calls[1].1.ends_with("crontab - <$u"),
             "{}",
@@ -13797,7 +14094,10 @@ mod tests {
         assert!(!warning.contains('\n'), "{warning}");
         assert!(!warning.contains('\u{1b}'), "{warning}");
         assert!(!warning.contains('\u{202e}'), "{warning}");
-        assert!(warning.chars().count() <= crate::MAX_DISPLAY_LINE_CHARS, "{warning}");
+        assert!(
+            warning.chars().count() <= crate::MAX_DISPLAY_LINE_CHARS,
+            "{warning}"
+        );
         let described = describe(&m);
         assert!(!described.contains('\n'), "{described}");
         assert!(!described.contains('\u{1b}'), "{described}");
