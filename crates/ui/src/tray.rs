@@ -137,6 +137,30 @@ fn push_tray_event(events: &mut Vec<TrayEvent>, event: TrayEvent) {
     }
 }
 
+/// How long a failed attempt to show the tray icon suppresses
+/// further attempts on Windows/macOS. The latch exists so the
+/// host's minimise poll does not retry (and re-log) a failing
+/// show every tick, but it must not be permanent: the plain
+/// minimise the host falls back to is restored by the OS
+/// (taskbar/Dock), and that restore never calls
+/// `set_visible(false)` — the only other place the latch
+/// cleared. A transient failure (Explorer restarting, a macOS
+/// status item that could not be created yet) therefore used
+/// to disable minimise-to-tray for the whole session. After
+/// this interval the next minimise retries the show; a repeat
+/// failure re-arms the interval.
+#[cfg(any(windows, target_os = "macos", test))]
+const TRAY_SHOW_FAILURE_RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Whether a show failure `elapsed` ago still suppresses a new
+/// show attempt (see [`TRAY_SHOW_FAILURE_RETRY_AFTER`]). No
+/// recorded failure never suppresses; at the boundary the retry
+/// is due.
+#[cfg(any(windows, target_os = "macos", test))]
+fn tray_show_failure_blocks(elapsed: Option<std::time::Duration>) -> bool {
+    elapsed.is_some_and(|d| d < TRAY_SHOW_FAILURE_RETRY_AFTER)
+}
+
 /// Tray artwork target edge in pixels. The shell draws the icon at
 /// ~16-24px logical (Windows notification area, macOS menu bar,
 /// Linux StatusNotifier hosts), i.e. up to ~48px physical on HiDPI —
@@ -246,7 +270,8 @@ mod imp {
     use super::{icon_rgba_from_bytes, TrayEvent, TrayMenuItem, TRAY_ICON_ICO, TRAY_TOOLTIP};
     use std::cell::Cell;
     #[cfg(target_os = "macos")]
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
+    use std::time::Instant;
     use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
     use tray_icon::{Icon, TrayIcon, TrayIconBuilder, TrayIconEvent};
     #[cfg(target_os = "macos")]
@@ -288,14 +313,23 @@ mod imp {
         /// `&self`.
         #[cfg(target_os = "macos")]
         last_left_click: Cell<Option<Instant>>,
-        /// Latched when showing the icon failed (macOS status-item
-        /// creation is the fallible path): `is_available` reports
-        /// false so the host plain-minimises instead of hiding
-        /// behind an icon that never appeared, and the tick's
-        /// minimise poll does not retry (and re-log) every 50ms.
-        /// Cleared by the next `set_visible(false)` — the restore
-        /// path — so a later minimise tries showing again.
-        show_failed: Cell<bool>,
+        /// When showing the icon last failed (macOS status-item
+        /// creation and a restarting Explorer are the fallible
+        /// paths): while the failure is fresh `is_available`
+        /// reports false so the host plain-minimises instead of
+        /// hiding behind an icon that never appeared, and the
+        /// tick's minimise poll does not retry every 50ms. The
+        /// suppression expires (see
+        /// `super::TRAY_SHOW_FAILURE_RETRY_AFTER`) because an OS
+        /// restore of that plain minimise never calls
+        /// `set_visible(false)` to clear it; that call still
+        /// clears it immediately when it does happen.
+        show_failed: Cell<Option<Instant>>,
+        /// Whether the current show-failure episode has been
+        /// logged, so retries after the suppression interval do
+        /// not log the same failure again. Cleared with
+        /// `show_failed`.
+        show_failure_logged: Cell<bool>,
         /// Latched when hiding the icon failed, so the failure is
         /// logged once instead of on every restore (the host calls
         /// `set_visible(false)` on each show) — and instead of
@@ -369,7 +403,8 @@ mod imp {
                 exit_item,
                 #[cfg(target_os = "macos")]
                 last_left_click: Cell::new(None),
-                show_failed: Cell::new(false),
+                show_failed: Cell::new(None),
+                show_failure_logged: Cell::new(false),
                 hide_failed: Cell::new(false),
             })
         }
@@ -382,24 +417,32 @@ mod imp {
         /// degrades to a plain minimise instead of stranding the
         /// window behind an icon that never appeared.
         pub fn set_visible(&self, visible: bool) -> bool {
-            if visible && self.show_failed.get() {
+            if visible && super::tray_show_failure_blocks(self.show_failure_elapsed()) {
                 return false;
             }
+            // A visibility change starts a new presentation of the
+            // icon: a left click from before it must not pair with
+            // the first click after it into a spurious restore.
+            #[cfg(target_os = "macos")]
+            self.last_left_click.set(None);
             match self.icon.set_visible(visible) {
                 Ok(()) => {
-                    self.show_failed.set(false);
+                    self.show_failed.set(None);
+                    self.show_failure_logged.set(false);
                     self.hide_failed.set(false);
                     true
                 }
                 Err(e) => {
                     if visible {
-                        if !self.show_failed.replace(true) {
+                        self.show_failed.set(Some(Instant::now()));
+                        if !self.show_failure_logged.replace(true) {
                             openrecorder_engine::err_line!(
                                 "openrecorder-launcher: tray icon cannot be shown: {e}"
                             );
                         }
                     } else {
-                        self.show_failed.set(false);
+                        self.show_failed.set(None);
+                        self.show_failure_logged.set(false);
                         if !self.hide_failed.replace(true) {
                             openrecorder_engine::err_line!(
                                 "openrecorder-launcher: tray icon cannot be hidden: {e}"
@@ -411,14 +454,18 @@ mod imp {
             }
         }
 
+        fn show_failure_elapsed(&self) -> Option<std::time::Duration> {
+            self.show_failed.get().map(|failed_at| failed_at.elapsed())
+        }
+
         /// Whether a tray icon can actually be displayed right now —
         /// the host's strand guard keys minimise-to-tray on this, not
         /// mere construction. The Windows/macOS shell tray exists
-        /// once built, unless showing the icon has already failed
+        /// once built, unless showing the icon has just failed
         /// (see `show_failed`); the Linux backend reports watcher
         /// presence instead (see its `is_available`).
         pub fn is_available(&self) -> bool {
-            !self.show_failed.get()
+            !super::tray_show_failure_blocks(self.show_failure_elapsed())
         }
 
         /// Drain pending tray-icon + menu events. Call on the UI thread
@@ -1057,6 +1104,28 @@ mod tests {
                 TrayEvent::ShowWindow
             ]
         );
+    }
+
+    #[test]
+    fn tray_show_failure_suppression_expires() {
+        // A failed icon show must suppress the host minimise
+        // poll's immediate retries, but not forever: the plain
+        // minimise it falls back to is restored by the OS
+        // (taskbar/Dock) without any `set_visible(false)` call
+        // to clear the latch, so a permanent latch would disable
+        // minimise-to-tray for the whole session after one
+        // transient failure.
+        assert!(!tray_show_failure_blocks(None));
+        assert!(tray_show_failure_blocks(Some(std::time::Duration::ZERO)));
+        assert!(tray_show_failure_blocks(Some(
+            TRAY_SHOW_FAILURE_RETRY_AFTER - std::time::Duration::from_millis(1)
+        )));
+        assert!(!tray_show_failure_blocks(Some(
+            TRAY_SHOW_FAILURE_RETRY_AFTER
+        )));
+        assert!(!tray_show_failure_blocks(Some(
+            TRAY_SHOW_FAILURE_RETRY_AFTER * 12
+        )));
     }
 
     #[test]
