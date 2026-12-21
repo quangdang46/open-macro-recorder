@@ -2976,6 +2976,28 @@ evidence from the named platform before it is marked done.
   zero-width/soft-hyphen chars, window title shows file path
   verbatim; real Windows/macOS/desktop behaviour remains DOC-20.
 
+- Five more audit slices merged 2026-12-21 (merged heads 8ba8d28
+  and 97edea8 targeted green `-j1`: app file_assoc 23/0, engine
+  clipboard 90/0 +3 X11-ignored, ui insert_spec 8/0 Xvfb, app
+  scheduler 130/0, engine csharp_runner 57/0; macOS engine
+  cross-check pass after 5432db9, Windows engine cross-check
+  pass): mimeapps.list writes preserve concurrent edits and
+  current_exe failure is surfaced; clipboard read failure is
+  split from empty with partial snapshots surfaced; insert spec
+  is pinned against the Slint menu trees by test; crontab
+  upsert/remove/OneTime self-delete abort instead of clobbering
+  the user's unrelated jobs when read/filter fails (only a
+  "no crontab" read counts as empty, fingerprint cron4); RUN
+  CSHARP builds are hermetic against parent-folder build files
+  and dotnet is found in standard locations when the GUI PATH
+  lacks it. Residuals: crontab cross-process lost-update race
+  (GUI vs launcher heal vs self-delete vs manual `crontab -e`,
+  no shared lock), crontab scripts need mktemp/grep/awk in PATH
+  and unknown "no crontab" wordings abort, RUN CSHARP not yet
+  run against a real SDK and parent nuget.config deliberately
+  left open, TempDirGuard cleanup is single-attempt; real
+  Windows/macOS/desktop behaviour remains DOC-20.
+
 ## Hard platform limits (documented, not bugs)
 
 - Wayland: window operations, `block_input`, any-input and
