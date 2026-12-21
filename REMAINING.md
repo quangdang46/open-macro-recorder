@@ -7,6 +7,16 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Three more audit slices merged 2026-12-21 (targeted tests green
+  on the merged head 8437241: ui file_drop/dialog_text/edit_flow/
+  autostart 215/0, Xvfb `-j1`): notice lines now escape zero-width
+  chars (U+200B-200D), word joiner (U+2060) and soft hyphen
+  (U+00AD) so crafted filenames cannot hide or reshape text; the
+  macro path in the window title is bounded and escaped instead
+  of verbatim lossy text; and autostart healing covers relative
+  TryExec guards while preserving desktop-entry restrictions
+  (Windows cross-check pass). Residuals: real Windows/macOS/
+  desktop behaviour remains DOC-20.
+- Three more audit slices merged 2026-12-21 (targeted tests green
   on the merged head 54efae0: engine backend_warnings 6/0, ui
   dialog_text/backend_warning/bounded 21/0, app
   bounded/malformed/scheduler_warning 7/0, Xvfb `-j1`): backend
