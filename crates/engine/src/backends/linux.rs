@@ -1582,17 +1582,36 @@ impl X11Capture {
 
     /// Raw property value, `None` when absent or the query fails
     /// (window died mid-scan is routine, never an error worth
-    /// surfacing — `EnumDesktopWindows` races the same way).
+    /// surfacing — window enumeration races the same way).
     fn prop(&self, window: u32, atom: u32) -> Option<(u32, u8, Vec<u8>)> {
-        // 1024 * 4 bytes is far beyond any title/client list we
-        // honour (titles truncate at 255 chars like MAXTITLE).
+        // 1024 * 4 bytes is far beyond any client list / state
+        // property we honour. Titles read through `prop_title`,
+        // whose budget covers the shared title bound.
+        self.prop_capped(window, atom, 1024)
+    }
+
+    /// [`Self::prop`] with an explicit read budget, in 4-byte
+    /// units as `GetProperty` counts them.
+    fn prop_capped(&self, window: u32, atom: u32, max_units: u32) -> Option<(u32, u8, Vec<u8>)> {
         let reply = self
             .conn
-            .get_property(false, window, atom, AtomEnum::ANY, 0, 1024)
+            .get_property(false, window, atom, AtomEnum::ANY, 0, max_units)
             .ok()?
             .reply()
             .ok()?;
         (reply.type_ != 0).then_some((reply.type_, reply.format, reply.value))
+    }
+
+    /// Title property value. The budget is twice the worst-case
+    /// UTF-8 size of a title at the shared character bound
+    /// (4 bytes per character), so the character that ends a
+    /// bounded title is always read whole — the fetch limit can
+    /// never split it and turn it into a replacement character.
+    /// The server only returns as many bytes as the property
+    /// actually holds, so ordinary titles cost no extra traffic.
+    fn prop_title(&self, window: u32, atom: u32) -> Option<(u32, u8, Vec<u8>)> {
+        const TITLE_PROP_MAX_UNITS: u32 = (super::window_title::MAX_WINDOW_TITLE_CHARS as u32) * 2;
+        self.prop_capped(window, atom, TITLE_PROP_MAX_UNITS)
     }
 
     fn prop_u32s(&self, window: u32, atom: u32) -> Option<Vec<u32>> {
@@ -1622,12 +1641,12 @@ impl X11Capture {
     }
 
     fn title_of(&self, atoms: &Atoms, window: u32) -> Option<String> {
-        if let Some((type_, _, value)) = self.prop(window, atoms.net_wm_name) {
+        if let Some((type_, _, value)) = self.prop_title(window, atoms.net_wm_name) {
             if let Some(t) = decode_title(&value, type_ == atoms.utf8_string) {
                 return Some(t);
             }
         }
-        let (_, _, value) = self.prop(window, u32::from(AtomEnum::WM_NAME))?;
+        let (_, _, value) = self.prop_title(window, u32::from(AtomEnum::WM_NAME))?;
         decode_title(&value, false)
     }
 
@@ -2053,8 +2072,8 @@ fn wm_window_candidates(
 /// the ICCCM `WM_NAME` STRING type (COMPOUND_TEXT is approximated
 /// the same way — its escape sequences survive as visible junk
 /// rather than dropping the window). Trailing NULs stripped,
-/// empty = no title, truncated to 255 chars like the Windows
-/// backend's MAXTITLE buffer.
+/// empty = no title, length bounded by the rule every backend
+/// shares (`window_title::bound_window_title`).
 fn decode_title(bytes: &[u8], utf8: bool) -> Option<String> {
     let bytes = match bytes.iter().rposition(|b| *b != 0) {
         Some(end) => &bytes[..=end],
@@ -2065,7 +2084,7 @@ fn decode_title(bytes: &[u8], utf8: bool) -> Option<String> {
     } else {
         bytes.iter().map(|b| char::from(*b)).collect()
     };
-    let title: String = title.chars().take(255).collect();
+    let title = super::window_title::bound_window_title(title);
     (!title.is_empty()).then_some(title)
 }
 
@@ -7794,8 +7813,19 @@ mod tests {
         assert_eq!(decode_title(b"Title\0\0", true).as_deref(), Some("Title"));
         assert_eq!(decode_title(b"", true), None);
         assert_eq!(decode_title(b"\0\0", false), None);
+        // Past the old 255-char cut the title now survives whole,
+        // up to the bound every backend shares.
         let long = vec![b'a'; 300];
-        assert_eq!(decode_title(&long, true).unwrap().chars().count(), 255);
+        assert_eq!(decode_title(&long, true).unwrap().chars().count(), 300);
+        let huge = vec![b'a'; super::super::window_title::MAX_WINDOW_TITLE_CHARS + 100];
+        assert_eq!(
+            decode_title(&huge, true).unwrap().chars().count(),
+            super::super::window_title::MAX_WINDOW_TITLE_CHARS
+        );
+        // Multi-byte titles count characters, not bytes: 400 CJK
+        // chars (1200 UTF-8 bytes) stay intact.
+        let cjk = "\u{6f22}".repeat(400);
+        assert_eq!(decode_title(cjk.as_bytes(), true).as_deref(), Some(&*cjk));
     }
 
     #[test]

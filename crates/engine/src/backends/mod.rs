@@ -52,6 +52,14 @@ pub mod windows;
 /// dead-code warnings elsewhere.
 #[cfg_attr(not(windows), allow(dead_code))]
 mod windows_pure;
+/// The shared window-title length bound — compiled on every OS
+/// so the truncation rule is unit-testable off the platform
+/// whose backend applies it. Only the real backends consume it.
+#[cfg_attr(
+    not(any(windows, target_os = "macos", target_os = "linux")),
+    allow(dead_code)
+)]
+pub(crate) mod window_title;
 
 pub use headless::HeadlessHost;
 #[cfg(target_os = "linux")]

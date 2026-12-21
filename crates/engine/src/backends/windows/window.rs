@@ -18,6 +18,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WINDOWPLACEMENT,
 };
 
+use crate::backends::window_title::{window_title_from_utf16, MAX_WINDOW_TITLE_UTF16_UNITS};
 use crate::backends::windows_pure::{
     build_matcher, show_cmd_to_window_state, window_op_failure_warning, window_state_show_cmd,
     TitleMatcher,
@@ -28,10 +29,24 @@ use crate::primitives::Rect;
 const WM_CLOSE: u32 = 0x0010;
 /// `Shell_TrayWnd` — the taskbar window class.
 const TRAY_WND_CLASS: &str = "Shell_TrayWnd";
-/// `WinApi.MAXTITLE` — GetWindowText buffer capacity. The C# built a
-/// `StringBuilder(255)` and passed `Capacity + 1` as nMaxCount, so the
-/// buffer is MAXTITLE+1 UTF-16 units and at most MAXTITLE chars survive.
-const MAXTITLE: usize = 255;
+
+/// A window's title, bounded by the rule every backend shares
+/// (`window_title::bound_window_title`). The read buffer holds
+/// enough UTF-16 units for a full bounded title even when every
+/// character is astral, plus the terminating NUL, so the shared
+/// character bound — not a small fixed buffer — decides where a
+/// long title ends, and a surrogate pair is never split by the
+/// read. Empty when the window has no title or the query fails.
+fn window_text(hwnd: HWND) -> String {
+    let mut buf = vec![0u16; MAX_WINDOW_TITLE_UTF16_UNITS + 1];
+    // SAFETY: plain Win32 query on a valid HWND; `buf` outlives
+    // the call and its length is passed by the slice.
+    let len = unsafe { GetWindowTextW(hwnd, &mut buf) };
+    if len <= 0 {
+        return String::new();
+    }
+    window_title_from_utf16(&buf[..len as usize])
+}
 
 /// `WNDENUMPROC` — identical signature to [`enum_windows_proc`].
 type WndEnumProc = unsafe extern "system" fn(HWND, LPARAM) -> BOOL;
@@ -126,12 +141,7 @@ unsafe fn enum_windows_proc_inner(hwnd: HWND, lparam: LPARAM) -> BOOL {
         if GetWindowLongPtrW(hwnd, GWLP_HWNDPARENT) == tray.0 as isize {
             return BOOL(1);
         }
-        let mut buf = [0u16; MAXTITLE + 1];
-        let len = GetWindowTextW(hwnd, &mut buf);
-        if len <= 0 {
-            return BOOL(1);
-        }
-        let title = String::from_utf16_lossy(&buf[..len as usize]);
+        let title = window_text(hwnd);
         if title.is_empty() {
             return BOOL(1);
         }
@@ -230,23 +240,16 @@ pub fn window_titles() -> Vec<String> {
 /// `Host.GetForegroundWindowTitle` — "" becomes `None` for the trait's
 /// `Option<String>` (the specified returned "" but callers treat empty as absent).
 pub fn foreground_window_title() -> Option<String> {
-    // SAFETY: plain Win32 calls.
-    unsafe {
-        let hwnd = GetForegroundWindow();
-        if hwnd.is_invalid() {
-            return None;
-        }
-        let mut buf = [0u16; MAXTITLE + 1];
-        let len = GetWindowTextW(hwnd, &mut buf);
-        if len <= 0 {
-            return None;
-        }
-        let title = String::from_utf16_lossy(&buf[..len as usize]);
-        if title.is_empty() {
-            None
-        } else {
-            Some(title)
-        }
+    // SAFETY: plain Win32 call.
+    let hwnd = unsafe { GetForegroundWindow() };
+    if hwnd.is_invalid() {
+        return None;
+    }
+    let title = window_text(hwnd);
+    if title.is_empty() {
+        None
+    } else {
+        Some(title)
     }
 }
 
