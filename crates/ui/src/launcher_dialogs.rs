@@ -1162,12 +1162,36 @@ fn desktop_string_value(value: &str) -> String {
     out
 }
 
+/// `OnlyShowIn`/`NotShowIn` desktop restriction of an existing
+/// XDG autostart entry, as the raw list values (last key wins).
+/// A heal rewrite preserves it: the user scoped autostart to
+/// those desktops on purpose, and rewriting an entry that
+/// includes the current desktop must not silently widen it to
+/// every desktop. Only the heal path preserves it — pressing OK
+/// in Settings is the explicit re-register action and writes the
+/// plain every-desktop entry.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[allow(dead_code)] // fields are read on Linux (and in tests) only
+struct AutostartDesktopRestriction {
+    only_show_in: Option<String>,
+    not_show_in: Option<String>,
+}
+
 /// Full text of the XDG autostart `.desktop` entry. `Icon` is
 /// omitted when no installed icon is available (generic fallback,
 /// never a dangling path), and likewise for a non-UTF-8 icon
 /// path — the entry is UTF-8 and a lossy path points nowhere.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(test)]
 fn autostart_desktop_entry_text(exe: &Path, icon: Option<&Path>) -> String {
+    autostart_desktop_entry_text_with_restriction(exe, icon, None)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn autostart_desktop_entry_text_with_restriction(
+    exe: &Path,
+    icon: Option<&Path>,
+    restriction: Option<&AutostartDesktopRestriction>,
+) -> String {
     let mut text = format!(
         "[Desktop Entry]\n\
          Type=Application\n\
@@ -1178,6 +1202,18 @@ fn autostart_desktop_entry_text(exe: &Path, icon: Option<&Path>) -> String {
     );
     if let Some(icon) = icon.and_then(|p| p.to_str()) {
         text.push_str(&format!("Icon={}\n", desktop_string_value(icon)));
+    }
+    // Preserved verbatim from the healed entry: the values were
+    // validated as plain desktop-name lists when read back (see
+    // `autostart_desktop_restriction`), so they cannot break out
+    // of their own line.
+    if let Some(restriction) = restriction {
+        if let Some(only) = &restriction.only_show_in {
+            text.push_str(&format!("OnlyShowIn={only}\n"));
+        }
+        if let Some(not) = &restriction.not_show_in {
+            text.push_str(&format!("NotShowIn={not}\n"));
+        }
     }
     text.push_str("Terminal=false\nX-GNOME-Autostart-enabled=true\n");
     text
@@ -1193,6 +1229,17 @@ fn apply_auto_start_linux_in(
     data_dir: Option<&Path>,
     exe: &Path,
     enabled: bool,
+) -> io::Result<()> {
+    apply_auto_start_linux_in_with_restriction(dir, data_dir, exe, enabled, None)
+}
+
+#[cfg(target_os = "linux")]
+fn apply_auto_start_linux_in_with_restriction(
+    dir: &Path,
+    data_dir: Option<&Path>,
+    exe: &Path,
+    enabled: bool,
+    restriction: Option<&AutostartDesktopRestriction>,
 ) -> io::Result<()> {
     let path = dir.join(AUTOSTART_DESKTOP_FILE);
     let icon_path = data_dir.map(|d| d.join(AUTOSTART_ICON_REL_PATH));
@@ -1228,7 +1275,7 @@ fn apply_auto_start_linux_in(
     // Atomic replace: a torn entry silently disables autostart.
     openrecorder_engine::write_file_atomic(
         &path,
-        autostart_desktop_entry_text(exe, icon).as_bytes(),
+        autostart_desktop_entry_text_with_restriction(exe, icon, restriction).as_bytes(),
     )
 }
 
@@ -1251,6 +1298,25 @@ fn apply_auto_start_platform(enabled: bool) -> io::Result<()> {
 fn apply_auto_start_platform(_enabled: bool) -> io::Result<()> {
     // No login-item mechanism wired for other platforms (documented).
     Ok(())
+}
+
+/// Heal rewrite of the autostart entry: like
+/// `apply_auto_start_platform(true)`, except a Linux entry's
+/// included-here `OnlyShowIn`/`NotShowIn` restriction is carried
+/// over instead of widened away (see
+/// [`AutostartDesktopRestriction`]).
+#[cfg(target_os = "linux")]
+fn apply_auto_start_heal(restriction: Option<&AutostartDesktopRestriction>) -> io::Result<()> {
+    let dir =
+        autostart_dir().ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no config dir"))?;
+    let exe = std::env::current_exe()?;
+    let data_dir = directories::BaseDirs::new().map(|b| b.data_dir().to_path_buf());
+    apply_auto_start_linux_in_with_restriction(&dir, data_dir.as_deref(), &exe, true, restriction)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn apply_auto_start_heal(_restriction: Option<&AutostartDesktopRestriction>) -> io::Result<()> {
+    apply_auto_start_platform(true)
 }
 
 /// `Settings` static ctor: `_autoStart = RunKey.GetValue(
@@ -1378,8 +1444,12 @@ fn auto_start_probe() -> Option<bool> {
 //   carries no usable program at all (Linux `Exec`
 //   missing/empty/unparseable or only field codes, a Windows Run
 //   value that names nothing, a LaunchAgent plist with no
-//   program), or a Linux `TryExec` guard names an absolute path
-//   that is missing/not executable — the desktop then skips the
+//   program), or a Linux `TryExec` guard names a program that
+//   is missing/not executable — absolute, or relative and found
+//   executable in none of the places the desktop resolves it
+//   (session working directory / home for a guard with a slash,
+//   the `PATH` lookup for one without; see
+//   `autostart_try_exec_candidates`) — the desktop then skips the
 //   entry entirely, so it probes on yet launches nothing: such
 //   an entry probes on — the user asked for autostart and never
 //   turned it off — yet launches nothing at login, and nothing
@@ -1395,9 +1465,13 @@ fn auto_start_probe() -> Option<bool> {
 //   `OnlyShowIn`/`NotShowIn` excludes the current desktop (or
 //   restricts desktops while the current one is unknown), is a
 //   deliberate configuration the rewrite would destroy, so it is
-//   likewise never healed;
-// - the rewrite is the same `apply_auto_start_platform(true)` the
-//   Settings OK path uses, and it happens only on that stale
+//   likewise never healed. A restriction that includes the
+//   current desktop is preserved by the heal rewrite instead of
+//   widened to every desktop; one that cannot be carried over
+//   faithfully (implausible length/characters) is never healed;
+// - the rewrite is the Settings OK registration
+//   (`apply_auto_start_platform(true)`), plus that preserved
+//   restriction, and it happens only on that stale
 //   transition — a healthy entry is not rewritten on every launch
 //   (no registry/plist/desktop-file churn, no prompts).
 
@@ -1705,6 +1779,9 @@ struct AutostartRegistration {
     /// an otherwise healthy entry (see
     /// [`autostart_try_exec_heal_needed`]).
     try_exec: Option<PathBuf>,
+    /// Linux `OnlyShowIn`/`NotShowIn` restriction that includes
+    /// the current desktop, for the heal rewrite to preserve.
+    desktop_restriction: Option<AutostartDesktopRestriction>,
 }
 
 /// Registration a Windows Run value describes. A raw value
@@ -1721,6 +1798,7 @@ fn windows_autostart_registration(value: &str, current_exe: &Path) -> AutostartR
             target: Some(current_exe.to_path_buf()),
             exec_broken: false,
             try_exec: None,
+            desktop_restriction: None,
         };
     }
     let target = windows_run_target(value);
@@ -1728,6 +1806,7 @@ fn windows_autostart_registration(value: &str, current_exe: &Path) -> AutostartR
         exec_broken: target.is_none() && !value.is_empty(),
         target,
         try_exec: None,
+        desktop_restriction: None,
     }
 }
 
@@ -1742,6 +1821,7 @@ fn macos_autostart_registration(text: &str) -> AutostartRegistration {
         exec_broken: target.is_none(),
         target,
         try_exec: None,
+        desktop_restriction: None,
     }
 }
 
@@ -1750,8 +1830,9 @@ fn macos_autostart_registration(text: &str) -> AutostartRegistration {
 /// (`XDG_CURRENT_DESKTOP`, colon-separated, exact names like
 /// `GNOME`/`KDE`). Such an entry is a deliberate per-desktop
 /// configuration: it may autostart on another desktop, and the
-/// heal rewrite (which drops the lists) must not turn it into an
-/// every-desktop entry. An empty `OnlyShowIn` list shows nowhere;
+/// heal must not turn it into an every-desktop entry (a
+/// restriction including this desktop is preserved by the heal
+/// rewrite instead). An empty `OnlyShowIn` list shows nowhere;
 /// a restriction while the current desktop is unknown is treated
 /// as excluding — the heal cannot prove the entry was meant to
 /// run here, and not healing is the recoverable side.
@@ -1790,6 +1871,45 @@ fn autostart_entry_desktop_excluded(text: &str, current_desktops: &[&str]) -> bo
     false
 }
 
+/// The `OnlyShowIn`/`NotShowIn` restriction to preserve across a
+/// heal rewrite, read from the entry's raw list values (last key
+/// wins). Outer `None` means a restriction is present but cannot
+/// be carried over faithfully — implausibly long, or characters
+/// outside a plain desktop-name list (`GNOME;KDE;`, names may
+/// carry `-`/`_`/`.`/`+`/spaces) — so the entry must not be
+/// healed at all rather than rewritten without it. An absent or
+/// empty list restricts nothing and preserves as `Some(None)`;
+/// the raw spelling (spacing, trailing `;`) is kept verbatim so
+/// the healed entry scopes exactly the desktops the old one did.
+#[cfg(any(target_os = "linux", test))]
+fn autostart_desktop_restriction(text: &str) -> Option<Option<AutostartDesktopRestriction>> {
+    let mut restriction = AutostartDesktopRestriction::default();
+    for (key, slot) in [
+        ("OnlyShowIn", &mut restriction.only_show_in),
+        ("NotShowIn", &mut restriction.not_show_in),
+    ] {
+        let Some(raw) = autostart_entry_value(text, key) else {
+            continue;
+        };
+        if raw.split(';').all(|name| name.trim().is_empty()) {
+            continue; // empty list: restricts nothing
+        }
+        let plausible = raw.len() <= 512
+            && raw.chars().all(|c| {
+                c.is_ascii_alphanumeric() || matches!(c, ';' | '-' | '_' | '.' | '+' | ' ')
+            });
+        if !plausible {
+            return None;
+        }
+        *slot = Some(raw);
+    }
+    if restriction.only_show_in.is_none() && restriction.not_show_in.is_none() {
+        Some(None)
+    } else {
+        Some(Some(restriction))
+    }
+}
+
 /// Registration an XDG autostart entry describes. A user-disabled
 /// entry (`Hidden=true` / `X-GNOME-Autostart-enabled=false`) is
 /// never broken for heal purposes, whatever its `Exec` looks
@@ -1825,6 +1945,13 @@ fn linux_autostart_registration(
     if autostart_entry_desktop_excluded(text, current_desktops) {
         return AutostartRegistration::default();
     }
+    // Included here, but scoped: the heal rewrite must preserve
+    // the restriction. One that cannot be carried over
+    // faithfully is a deliberate configuration we cannot
+    // reproduce, so it is never healed either.
+    let Some(desktop_restriction) = autostart_desktop_restriction(text) else {
+        return AutostartRegistration::default();
+    };
     // `TryExec` guard: a plain path string. An empty or
     // invalid-escape guard makes the desktop reject/skip the
     // entry outright, like a broken `Exec`.
@@ -1837,6 +1964,7 @@ fn linux_autostart_registration(
                     target: None,
                     exec_broken: true,
                     try_exec: None,
+                    desktop_restriction,
                 }
             }
         },
@@ -1846,6 +1974,7 @@ fn linux_autostart_registration(
             target: Some(current_exe.to_path_buf()),
             exec_broken: false,
             try_exec,
+            desktop_restriction,
         },
         Some(value) => {
             // Field codes alone name no program to launch at
@@ -1855,6 +1984,7 @@ fn linux_autostart_registration(
                     target: None,
                     exec_broken: true,
                     try_exec,
+                    desktop_restriction,
                 };
             }
             let target = autostart_exec_target(&value);
@@ -1862,6 +1992,7 @@ fn linux_autostart_registration(
                 exec_broken: target.is_none(),
                 target,
                 try_exec,
+                desktop_restriction,
             }
         }
         // No `Exec` in [Desktop Entry] at all (one parked in a
@@ -1870,6 +2001,7 @@ fn linux_autostart_registration(
             target: None,
             exec_broken: true,
             try_exec,
+            desktop_restriction,
         },
     }
 }
@@ -1948,22 +2080,153 @@ fn autostart_target_executable(path: &Path) -> bool {
     path.exists()
 }
 
-/// Pure `TryExec` heal decision: an enabled entry whose absolute
-/// guard program is definitely missing/not executable is skipped
+/// Places the desktop resolves a `TryExec` guard program, as
+/// candidate paths to probe for an executable file. The
+/// desktop-entry spec: a non-absolute guard is looked up in
+/// `PATH`. In practice (GLib's desktop-entry handling, verified
+/// against the system GLib): a guard without a slash is searched
+/// in each `PATH` directory (an empty `PATH` element means the
+/// session working directory, a relative element is taken
+/// relative to it); a guard with a slash is first taken relative
+/// to the session working directory and then also joined onto
+/// each `PATH` directory. The session working directory is
+/// normally the home directory, and the session `PATH` normally
+/// carries the standard directories plus `~/.local/bin`/`~/bin`
+/// even when this process was launched with a stripped `PATH` —
+/// all of those are candidates too, so a guard that resolves in
+/// the session is never healed away just because this process
+/// was launched from elsewhere with a thinner environment. Only
+/// a guard found executable in none of them is stale. `None`
+/// when `PATH` is implausibly long to probe within the startup
+/// budget: undecidable, and unknown never heals.
+#[cfg(any(target_os = "linux", test))]
+fn autostart_try_exec_candidates(
+    guard: &Path,
+    path_var: Option<&std::ffi::OsStr>,
+    cwd: Option<&Path>,
+    home: Option<&Path>,
+) -> Option<Vec<PathBuf>> {
+    if guard.is_absolute() {
+        return Some(vec![guard.to_path_buf()]);
+    }
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    let mut push = |candidate: PathBuf| {
+        if !candidates.contains(&candidate) {
+            candidates.push(candidate);
+        }
+    };
+    let has_slash = guard.components().count() > 1;
+    if has_slash {
+        // Relative to the session working directory (normally
+        // home), and to this process's, in case they differ.
+        if let Some(home) = home {
+            push(home.join(guard));
+        }
+        if let Some(cwd) = cwd {
+            push(cwd.join(guard));
+        }
+    }
+    // Standard session locations, probed before `PATH` so a
+    // guard resolving there is found even if a `PATH` entry sits
+    // on a dead share and eats the probe budget.
+    for dir in [
+        "/usr/local/bin",
+        "/usr/local/sbin",
+        "/usr/bin",
+        "/usr/sbin",
+        "/bin",
+        "/sbin",
+        "/snap/bin",
+    ] {
+        push(Path::new(dir).join(guard));
+    }
+    if let Some(home) = home {
+        push(home.join(".local/bin").join(guard));
+        push(home.join("bin").join(guard));
+    }
+    if let Some(path_var) = path_var {
+        let dirs: Vec<PathBuf> = std::env::split_paths(path_var).collect();
+        if dirs.len() > 256 {
+            return None;
+        }
+        for dir in dirs {
+            if dir.as_os_str().is_empty() {
+                // Empty element: the session working directory.
+                if let Some(home) = home {
+                    push(home.join(guard));
+                }
+                if let Some(cwd) = cwd {
+                    push(cwd.join(guard));
+                }
+            } else if dir.is_absolute() {
+                push(dir.join(guard));
+            } else {
+                // Relative element: relative to the session
+                // working directory (normally home).
+                if let Some(home) = home {
+                    push(home.join(&dir).join(guard));
+                }
+                if let Some(cwd) = cwd {
+                    push(cwd.join(&dir).join(guard));
+                }
+            }
+        }
+    }
+    Some(candidates)
+}
+
+/// Combine bounded candidate probes into the guard answer: found
+/// executable anywhere is found, whatever else timed out; not
+/// found anywhere but some candidate unknown is unknown (the
+/// guard may live on the dead share); only every candidate
+/// definitely missing/not executable is a stale guard.
+#[cfg(any(target_os = "linux", test))]
+fn autostart_try_exec_probe_combine(answers: &[Option<bool>]) -> Option<bool> {
+    if answers.iter().any(|a| *a == Some(true)) {
+        Some(true)
+    } else if answers.is_empty() || answers.iter().any(|a| a.is_none()) {
+        None
+    } else {
+        Some(false)
+    }
+}
+
+/// Whether the desktop will find the `TryExec` guard executable
+/// (see [`autostart_try_exec_candidates`]), probed bounded so a
+/// candidate on a dead share cannot hang startup. `None` =
+/// unknown, which never heals.
+#[cfg(target_os = "linux")]
+fn autostart_try_exec_found(guard: &Path) -> Option<bool> {
+    let path_var = std::env::var_os("PATH");
+    let cwd = std::env::current_dir().ok();
+    let home = directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf());
+    let candidates =
+        autostart_try_exec_candidates(guard, path_var.as_deref(), cwd.as_deref(), home.as_deref())?;
+    let answers = probe_paths_bounded(&candidates, |p| autostart_target_executable(p));
+    autostart_try_exec_probe_combine(&answers)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn autostart_try_exec_found(_guard: &Path) -> Option<bool> {
+    // `TryExec` only exists on the Linux entry; no guard is ever
+    // registered here, so this is unreachable in practice.
+    None
+}
+
+/// Pure `TryExec` heal decision: an enabled entry whose guard
+/// program is definitely missing/not executable — absolute, or
+/// relative and resolved nowhere the desktop looks — is skipped
 /// by the desktop at login, so rewrite it (dropping the stale
-/// guard, like Settings OK). A relative guard is a PATH lookup
-/// whose answer depends on the desktop session's PATH, not this
-/// process's, so it is left alone; unknown (bounded-probe
-/// timeout) never heals, matching the stale-target rule. The
-/// probe is not called for a disabled entry or a relative guard.
+/// guard, like Settings OK). Unknown (bounded-probe timeout, an
+/// unprobeable `PATH`) never heals, matching the stale-target
+/// rule. The probe is not called for a disabled entry or an
+/// entry without a guard.
 fn autostart_try_exec_heal_needed(
     enabled: bool,
     try_exec: Option<&Path>,
-    probe_executable: impl FnOnce(&Path) -> Option<bool>,
+    probe_found: impl FnOnce(&Path) -> Option<bool>,
 ) -> bool {
-    enabled
-        && try_exec
-            .is_some_and(|guard| guard.is_absolute() && probe_executable(guard) == Some(false))
+    enabled && try_exec.is_some_and(|guard| probe_found(guard) == Some(false))
 }
 
 /// Heal a stale or broken autostart entry at launcher startup
@@ -1994,12 +2257,14 @@ pub fn heal_stale_auto_start_registration() {
     if !heal {
         // Healthy `Exec`, stale `TryExec` guard: the desktop
         // skips the entry, so it still launches nothing.
-        heal = autostart_try_exec_heal_needed(true, registration.try_exec.as_deref(), |t| {
-            probe_paths_bounded(&[t.to_path_buf()], |p| autostart_target_executable(p))[0]
-        });
+        heal = autostart_try_exec_heal_needed(
+            true,
+            registration.try_exec.as_deref(),
+            autostart_try_exec_found,
+        );
     }
     if heal {
-        if let Err(e) = apply_auto_start_platform(true) {
+        if let Err(e) = apply_auto_start_heal(registration.desktop_restriction.as_ref()) {
             // The error can embed the executable path verbatim; one
             // bounded escaped line, so a newline/control/bidi char
             // in it cannot forge extra log lines and an
@@ -3702,6 +3967,51 @@ mod tests {
             assert!(reg(body, desktops).exec_broken, "{body:?} {desktops:?}");
         }
 
+        // An included-here restriction is carried for the heal
+        // rewrite to preserve (raw spelling, last key wins); an
+        // empty NotShowIn restricts nothing; a restriction that
+        // cannot be carried faithfully is never healed.
+        let r = reg("Type=Application\nOnlyShowIn=GNOME; KDE;\nExec=\n", gnome);
+        assert!(r.exec_broken);
+        assert_eq!(
+            r.desktop_restriction,
+            Some(AutostartDesktopRestriction {
+                only_show_in: Some("GNOME; KDE;".to_string()),
+                not_show_in: None,
+            })
+        );
+        let r = reg(
+            "Type=Application\nOnlyShowIn=KDE;\nOnlyShowIn=GNOME;\nNotShowIn=XFCE;\nExec=/opt/launcher\n",
+            gnome,
+        );
+        assert_eq!(
+            r.desktop_restriction,
+            Some(AutostartDesktopRestriction {
+                only_show_in: Some("GNOME;".to_string()),
+                not_show_in: Some("XFCE;".to_string()),
+            })
+        );
+        let r = reg("Type=Application\nNotShowIn=\nExec=\n", gnome);
+        assert!(r.exec_broken);
+        assert_eq!(r.desktop_restriction, None);
+        for body in [
+            "Type=Application\nOnlyShowIn=GNOME;Bad<Name>;\nExec=\n",
+            "Type=Application\nNotShowIn=KDE;\nOnlyShowIn=GNOME;\nExec=/opt/launcher\nTryExec=/nonexistent/guard\n",
+        ] {
+            // Second shape is preservable; only the first is not.
+            let r = reg(body, gnome);
+            if body.contains("Bad") {
+                assert_eq!(r, AutostartRegistration::default(), "{body:?}");
+            } else {
+                assert!(r.desktop_restriction.is_some(), "{body:?}");
+            }
+        }
+        let long = format!(
+            "Type=Application\nOnlyShowIn=GNOME;{};\nExec=\n",
+            "X".repeat(600)
+        );
+        assert_eq!(reg(&long, gnome), AutostartRegistration::default());
+
         // TryExec guard is carried through a healthy Exec (own
         // written form included); empty/invalid guards are
         // broken; spaces and keyfile escapes in the plain path
@@ -3743,9 +4053,9 @@ mod tests {
             AutostartRegistration::default()
         );
 
-        // TryExec heal decision: only a definite not-executable
-        // absolute guard heals; unknown, relative, and disabled
-        // never do (and never probe).
+        // TryExec heal decision: only a definite not-found guard
+        // heals, absolute or relative; unknown and disabled never
+        // do (disabled never probes).
         let guard = Path::new("/nonexistent-old/guard");
         assert!(autostart_try_exec_heal_needed(true, Some(guard), |_| Some(
             false
@@ -3761,10 +4071,17 @@ mod tests {
             Some(guard),
             |_| panic!("probe must not run for a disabled entry")
         ));
+        // A relative guard resolved nowhere heals like a stale
+        // absolute one; resolved in PATH it does not.
+        assert!(autostart_try_exec_heal_needed(
+            true,
+            Some(Path::new("guard")),
+            |_| Some(false)
+        ));
         assert!(!autostart_try_exec_heal_needed(
             true,
             Some(Path::new("guard")),
-            |_| panic!("probe must not run for a relative guard")
+            |_| Some(true)
         ));
         assert!(!autostart_try_exec_heal_needed(true, None, |_| panic!(
             "probe must not run without a guard"
@@ -3919,6 +4236,181 @@ mod tests {
         fs::write(&path, r#"{"AutoStart":true}"#).unwrap();
         save_launcher_settings_to(&path, &load_launcher_settings_from(&path)).unwrap();
         assert!(!bak.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Relative `TryExec` guards resolve the way the desktop
+    /// resolves them (verified against GLib): no slash means a
+    /// `PATH` lookup, a slash means relative to the session
+    /// working directory (normally home) and joined onto `PATH`
+    /// directories. A guard found executable in any of those
+    /// places — or the standard session locations — never heals;
+    /// one found nowhere, or only non-executable, heals like a
+    /// stale absolute guard; an unprobeable `PATH` never does.
+    #[cfg(unix)]
+    #[test]
+    fn autostart_relative_try_exec_resolution_and_heal() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("autostart-tryexec-rel");
+        let home = dir.join("home");
+        let cwd = dir.join("cwd");
+        let pathbin = dir.join("pathbin");
+        for d in [&home, &cwd, &pathbin] {
+            fs::create_dir_all(d).unwrap();
+        }
+        let write_exec = |path: &Path, mode: u32| {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, b"#!/bin/sh\n").unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let found = |guard: &str, path_var: Option<std::ffi::OsString>| {
+            let candidates = autostart_try_exec_candidates(
+                Path::new(guard),
+                path_var.as_deref(),
+                Some(&cwd),
+                Some(&home),
+            )?;
+            let answers: Vec<Option<bool>> = candidates
+                .iter()
+                .map(|c| Some(autostart_target_executable(c)))
+                .collect();
+            autostart_try_exec_probe_combine(&answers)
+        };
+        let path_of = |dirs: &[&Path]| std::env::join_paths(dirs.iter()).ok();
+
+        // No slash: PATH lookup. Found executable there -> no
+        // heal; absent everywhere -> heal; present but not
+        // executable -> heal.
+        write_exec(&pathbin.join("omr-guard-a"), 0o755);
+        assert_eq!(found("omr-guard-a", path_of(&[&pathbin])), Some(true));
+        assert_eq!(
+            found("omr-guard-absent-xyz", path_of(&[&pathbin])),
+            Some(false)
+        );
+        write_exec(&pathbin.join("omr-guard-noexec"), 0o644);
+        assert_eq!(found("omr-guard-noexec", path_of(&[&pathbin])), Some(false));
+        // No slash, not in this process's PATH but in the home
+        // bin a session PATH normally carries -> no heal.
+        write_exec(&home.join(".local/bin/omr-guard-home"), 0o755);
+        assert_eq!(found("omr-guard-home", path_of(&[&pathbin])), Some(true));
+        // Empty PATH element means the working directory.
+        write_exec(&cwd.join("omr-guard-cwd"), 0o755);
+        assert_eq!(
+            found(
+                "omr-guard-cwd",
+                Some(std::ffi::OsString::from(":/nonexistent"))
+            ),
+            Some(true)
+        );
+
+        // Slash: relative to home / working directory, or joined
+        // onto a PATH directory.
+        write_exec(&home.join("sub/omr-guard-b"), 0o755);
+        assert_eq!(found("sub/omr-guard-b", path_of(&[])), Some(true));
+        write_exec(&cwd.join("sub/omr-guard-c"), 0o755);
+        assert_eq!(found("./sub/omr-guard-c", path_of(&[])), Some(true));
+        write_exec(&pathbin.join("sub/omr-guard-d"), 0o755);
+        assert_eq!(found("sub/omr-guard-d", path_of(&[&pathbin])), Some(true));
+        assert_eq!(
+            found("sub/omr-guard-absent-xyz", path_of(&[&pathbin])),
+            Some(false)
+        );
+
+        // Heal decision over the resolved answer, and the
+        // unknown rules: a candidate timeout with no find is
+        // unknown, a find beats a timeout, an implausibly long
+        // PATH is undecidable.
+        assert!(autostart_try_exec_heal_needed(
+            true,
+            Some(Path::new("omr-guard-absent-xyz")),
+            |g| found(g.to_str().unwrap(), path_of(&[&pathbin]))
+        ));
+        assert!(!autostart_try_exec_heal_needed(
+            true,
+            Some(Path::new("omr-guard-a")),
+            |g| found(g.to_str().unwrap(), path_of(&[&pathbin]))
+        ));
+        assert_eq!(autostart_try_exec_probe_combine(&[Some(false), None]), None);
+        assert_eq!(
+            autostart_try_exec_probe_combine(&[None, Some(true)]),
+            Some(true)
+        );
+        let long_path =
+            std::env::join_paths((0..300).map(|i| format!("/nonexistent/{i}"))).unwrap();
+        assert_eq!(
+            autostart_try_exec_candidates(
+                Path::new("omr-guard-a"),
+                Some(&long_path),
+                Some(&cwd),
+                Some(&home),
+            ),
+            None
+        );
+        // Absolute guard: itself only, unchanged.
+        assert_eq!(
+            autostart_try_exec_candidates(Path::new("/opt/guard"), None, Some(&cwd), Some(&home),),
+            Some(vec![PathBuf::from("/opt/guard")])
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// End-to-end on the Linux entry shape: healing an entry the
+    /// user scoped to desktops including this one preserves the
+    /// `OnlyShowIn`/`NotShowIn` restriction instead of widening
+    /// the entry to every desktop; the plain Settings-OK rewrite
+    /// still writes the unrestricted entry.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_autostart_heal_preserves_desktop_restriction() {
+        let dir = temp_dir("autostart-heal-restriction");
+        let current = Path::new("/opt/new/openrecorder-launcher");
+        let path = dir.join(AUTOSTART_DESKTOP_FILE);
+        for (entry, preserved) in [
+            (
+                "[Desktop Entry]\nType=Application\nOnlyShowIn=GNOME;KDE;\nExec=/nonexistent-old/launcher\n",
+                "OnlyShowIn=GNOME;KDE;",
+            ),
+            (
+                "[Desktop Entry]\nType=Application\nNotShowIn=XFCE;\nExec=\n",
+                "NotShowIn=XFCE;",
+            ),
+        ] {
+            fs::write(&path, entry).unwrap();
+            let reg = linux_autostart_registration(entry, current, &["GNOME"]);
+            assert!(
+                reg.exec_broken || reg.target.as_deref() != Some(current),
+                "{entry:?}"
+            );
+            assert!(reg.desktop_restriction.is_some(), "{entry:?}");
+            // The heal rewrite itself (what startup applies).
+            apply_auto_start_linux_in_with_restriction(
+                &dir,
+                None,
+                current,
+                true,
+                reg.desktop_restriction.as_ref(),
+            )
+            .unwrap();
+            let text = fs::read_to_string(&path).unwrap();
+            assert!(text.contains(preserved), "{text}");
+            let reg = linux_autostart_registration(&text, current, &["GNOME"]);
+            assert!(!reg.exec_broken, "{text}");
+            assert_eq!(reg.target.as_deref(), Some(current));
+            assert!(reg.desktop_restriction.is_some(), "{text}");
+            // Still scoped away from a desktop the user excluded.
+            let excluded_desktop: &[&str] = &["XFCE"];
+            assert_eq!(
+                linux_autostart_registration(&text, current, excluded_desktop),
+                AutostartRegistration::default(),
+                "{text}"
+            );
+            // Settings OK (plain rewrite) drops the restriction:
+            // the explicit re-register action.
+            apply_auto_start_linux_in(&dir, None, current, true).unwrap();
+            let text = fs::read_to_string(&path).unwrap();
+            assert!(!text.contains("OnlyShowIn"), "{text}");
+            assert!(!text.contains("NotShowIn"), "{text}");
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 
