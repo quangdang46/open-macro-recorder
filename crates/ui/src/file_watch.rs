@@ -625,14 +625,19 @@ impl DiskSnapshot {
 /// pre-rename recheck or during a verified in-place write.
 /// The document stays dirty (the caller only clears dirty on
 /// `Ok`), so saving again deliberately overwrites, and the
-/// queued reload prompt offers the other resolution.
+/// queued reload prompt offers the other resolution. The path
+/// renders through [`crate::file_drop::path_notice_line`]:
+/// this message is shown verbatim in the Error dialog, so a
+/// crafted name must not forge extra dialog lines or hand it
+/// an unbounded body (the same rule the watcher log lines and
+/// the in-place refusal errors below follow).
 fn external_change_error(path: &Path) -> std::io::Error {
     std::io::Error::new(
         std::io::ErrorKind::Interrupted,
         format!(
             "{} was changed by another program while saving. \
              Save again to overwrite it, or reload it first.",
-            path.display()
+            crate::file_drop::path_notice_line(path)
         ),
     )
 }
@@ -801,13 +806,19 @@ fn write_in_place_verified(
     if !md.is_file() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
-            format!("{} is not a regular file", effective.display()),
+            format!(
+                "{} is not a regular file",
+                crate::file_drop::path_notice_line(effective)
+            ),
         ));
     }
     if md.permissions().readonly() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
-            format!("{} is read-only", effective.display()),
+            format!(
+                "{} is read-only",
+                crate::file_drop::path_notice_line(effective)
+            ),
         ));
     }
     #[cfg(unix)]
@@ -1018,7 +1029,10 @@ fn write_in_place_or_delegated(
 /// when its exact bytes are known
 /// ([`write_in_place_verified`]), delegated to the engine
 /// writer with an identity/content post-check when they are
-/// not. Residual races: the staged path's recheck-to-rename
+/// not. A destination name too long to carry the tmp suffix
+/// stages under a short fixed tmp name in the same directory
+/// instead of failing the save outright. Residual races: the
+/// staged path's recheck-to-rename
 /// gap; an external change confined to the single in-place
 /// chunk being written; and, for snapshot-less files, an
 /// external in-place write the delegation fully overwrites.
@@ -1089,8 +1103,7 @@ fn write_file_guarded_with_hook(
         }
     }
     static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-    let mut tmp = effective.as_os_str().to_os_string();
-    tmp.push(format!(
+    let tmp_suffix = format!(
         ".tmp.{}.{:x}.{}",
         std::process::id(),
         TMP_COUNTER.fetch_add(1, Ordering::Relaxed),
@@ -1098,8 +1111,10 @@ fn write_file_guarded_with_hook(
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0)
-    ));
-    let tmp = PathBuf::from(tmp);
+    );
+    let mut tmp_os = effective.as_os_str().to_os_string();
+    tmp_os.push(&tmp_suffix);
+    let mut tmp = PathBuf::from(tmp_os);
     #[cfg(unix)]
     let tmp_mode = {
         use std::os::unix::fs::PermissionsExt;
@@ -1112,6 +1127,35 @@ fn write_file_guarded_with_hook(
     let tmp_mode = 0o666;
     let mut file = match create_tmp_exclusive(&tmp, tmp_mode) {
         Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidFilename => {
+            // The destination name itself is legal but leaves no
+            // room for the tmp suffix under the component limit
+            // (a near-255-byte macro name), so staging beside it
+            // under its own name can never succeed and the macro
+            // could not be saved at all. Stage under a short
+            // fixed name in the same directory instead — same
+            // rename commit, same recheck; only the orphan
+            // sweep's per-destination match is lost for this
+            // shape. If the short name is refused for permission
+            // (read-only directory, which the name-length error
+            // masked), the in-place fallback below still applies.
+            tmp = effective
+                .parent()
+                .unwrap_or_else(|| Path::new(""))
+                .join(format!(".omr-save{tmp_suffix}"));
+            match create_tmp_exclusive(&tmp, tmp_mode) {
+                Ok(file) => file,
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::PermissionDenied && existing.is_some() =>
+                {
+                    if !before.matches_current(path) {
+                        return Err(external_change_error(path));
+                    }
+                    return write_in_place_or_delegated(path, &effective, bytes, before, hook);
+                }
+                Err(e) => return Err(e),
+            }
+        }
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && existing.is_some() => {
             // Read-only directory, writable existing file: the
             // in-place fallback, after the recheck so an
@@ -1346,7 +1390,7 @@ fn notify_cb(
                 openrecorder_engine::err_line!(
                     "openrecorder: watched directory {} was moved or removed; \
                      external-change prompts paused until the next open/save",
-                    parent.display()
+                    crate::file_drop::path_notice_line(parent)
                 );
             }
         }
@@ -1571,7 +1615,7 @@ impl FileWatch {
             openrecorder_engine::err_line!(
                 "openrecorder: cannot create file watcher for {}: {e}; \
                  external-change prompts paused until the next open/save",
-                path.display()
+                crate::file_drop::path_notice_line(path)
             )
         })
         .ok()?;
@@ -1581,7 +1625,7 @@ impl FileWatch {
                 openrecorder_engine::err_line!(
                     "openrecorder: cannot watch {}: {e}; \
                      external-change prompts paused until the next open/save",
-                    parent.display()
+                    crate::file_drop::path_notice_line(parent)
                 )
             })
             .ok()?;
@@ -3646,5 +3690,61 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A legal destination name near the component limit (250
+    /// bytes here) leaves no room for the staged tmp sibling's
+    /// `.tmp.<pid>.<counter>.<nanos>` suffix, so staging used to
+    /// fail with a name-too-long error and the macro could not
+    /// be saved at all — neither over an existing file nor as a
+    /// first Save-As. The save must still land, with no tmp
+    /// litter left behind.
+    #[cfg(unix)]
+    #[test]
+    fn guarded_write_saves_a_near_limit_file_name() {
+        let dir = std::env::temp_dir().join(format!("orw-long-name-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(format!("{}.mcr", "a".repeat(246)));
+        assert_eq!(file.file_name().unwrap().len(), 250);
+
+        // First Save-As: no existing file to fall back on.
+        let before = capture_disk_snapshot(&file);
+        write_file_guarded(&file, b"DELAY : 1\n", &before).unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"DELAY : 1\n");
+
+        // Saving over the existing long-named file.
+        let before = capture_disk_snapshot(&file);
+        write_file_guarded(&file, b"DELAY : 2\n", &before).unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"DELAY : 2\n");
+
+        let names: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names.len(), 1, "save left tmp litter: {names:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The save-abort error is shown verbatim in the Error
+    /// dialog, so a crafted file name must not forge extra
+    /// dialog lines or hand it an unbounded body: the path
+    /// renders as the same single bounded escaped line the
+    /// drop notices use.
+    #[test]
+    fn external_change_error_escapes_and_bounds_the_path() {
+        let evil = Path::new("/tmp/evil\nSave succeeded\r\t\u{1b}\u{202e}x.mcr");
+        let message = external_change_error(evil).to_string();
+        assert_eq!(message.lines().count(), 1, "{message:?}");
+        assert!(
+            message.contains("evil\\nSave succeeded\\r\\t\\u{1b}\\u{202e}x.mcr"),
+            "{message:?}"
+        );
+        let long = PathBuf::from(format!("/tmp/{}tail.mcr", "a".repeat(1000)));
+        let message = external_change_error(&long).to_string();
+        assert!(message.chars().count() <= 384 + 96, "{message:?}");
+        assert!(message.contains('\u{2026}'), "{message:?}");
+        assert!(message.contains("tail.mcr"), "{message:?}");
     }
 }
