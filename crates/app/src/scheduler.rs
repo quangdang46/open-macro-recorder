@@ -2023,8 +2023,41 @@ impl ScheduledMacros {
     /// [`task_names_same_slot`]) is dropped first: left behind, its
     /// stale fingerprint could later look "already applied" for a
     /// re-added entry whose OS task was overwritten in between.
+    /// The load-modify-write runs under
+    /// [`acquire_applied_marker_lock`]: the in-process mutation
+    /// lock cannot serialise the GUI's `apply_all` against the
+    /// launcher's heal sweep or a second copy's register/remove,
+    /// and a lost update here is not merely a redundant re-apply
+    /// — a dropped expired/superseded tombstone re-arms a OneTime
+    /// or makes a re-added entry look already applied while its
+    /// registration is gone (so it never registers), and a dropped
+    /// plain marker resurrects a user-deleted OS task and resets
+    /// its repetition anchor at the next `apply_all`.
     fn record_applied_marker(&self, task: &str, spec: &str) {
+        self.record_applied_marker_with_timeout(task, spec, APPLIED_MARKER_LOCK_TIMEOUT);
+    }
+
+    /// [`record_applied_marker`](Self::record_applied_marker) with
+    /// an explicit lock wait, so tests can exercise the timeout
+    /// fallback without waiting out the production bound.
+    fn record_applied_marker_with_timeout(
+        &self,
+        task: &str,
+        spec: &str,
+        lock_timeout: StdDuration,
+    ) {
         let path = self.applied_markers_path();
+        if let Some(dir) = path.parent() {
+            // Before the lock: on Unix the lock flocks this
+            // directory, and on Windows the lockfile lives in it.
+            let _ = fs::create_dir_all(dir);
+        }
+        // Held across the load-modify-write below; `None` is the
+        // unlocked fallback, not a failure. Nothing under the
+        // lock records/removes a marker again, so there is no
+        // nesting to deadlock (callers already serialise within
+        // the process via `scheduler_mutation_lock`).
+        let _lock = acquire_applied_marker_lock(&path, lock_timeout);
         let mut map = self.load_applied_markers_raw();
         map.retain(|k, _| !task_names_same_slot(k, task));
         map.insert(
@@ -2032,9 +2065,6 @@ impl ScheduledMacros {
             serde_json::Value::String(spec.to_string()),
         );
         if let Ok(json) = serde_json::to_string(&map) {
-            if let Some(dir) = path.parent() {
-                let _ = fs::create_dir_all(dir);
-            }
             // A sidecar that is not a JSON object at all loaded as
             // empty above; preserve its bytes before replacing it,
             // like the main store's save does.
@@ -2047,8 +2077,21 @@ impl ScheduledMacros {
     /// case-variant key for the same schedule slot); remove the
     /// file when the map empties so no empty sidecar lingers. Other
     /// entries (including wrong-typed ones) survive verbatim.
+    /// Runs under the same advisory lock as
+    /// [`record_applied_marker`](Self::record_applied_marker), so
+    /// a concurrent record of another entry cannot be lost (or
+    /// resurrect this one) through the shared load-modify-write.
     fn remove_applied_marker(&self, task: &str) {
         let path = self.applied_markers_path();
+        if fs::symlink_metadata(&path).is_err() {
+            // No sidecar: nothing to drop, and no lock to take
+            // (on Windows that also avoids creating the lockfile
+            // for a no-op). A record landing after this check
+            // linearises after the remove, exactly as if it had
+            // run second under the lock.
+            return;
+        }
+        let _lock = acquire_applied_marker_lock(&path, APPLIED_MARKER_LOCK_TIMEOUT);
         let mut map = self.load_applied_markers_raw();
         let before = map.len();
         map.retain(|k, _| !task_names_same_slot(k, task));
@@ -2177,6 +2220,140 @@ impl ScheduledMacros {
             Some(cron_spec_key(m, &env.exe))
         } else {
             None
+        }
+    }
+}
+
+/// How long a marker update waits for another of this app's
+/// processes to finish its own marker commit before proceeding
+/// without the lock (see [`acquire_applied_marker_lock`]). The
+/// commit is a re-read, a merge and one atomic replace of a
+/// small file, so a healthy holder releases in well under this;
+/// the bound only caps the delay when a holder is stopped or
+/// wedged on a hung filesystem. It is shorter than the
+/// `mimeapps.list` bound because `apply_all` records one marker
+/// per entry: a wedged holder must not multiply a long wait by
+/// the entry count at startup.
+const APPLIED_MARKER_LOCK_TIMEOUT: StdDuration = StdDuration::from_secs(2);
+
+/// Advisory lock serialising this app's own
+/// `scheduled.applied.json` read-modify-write across processes
+/// (GUI `apply_all`, launcher heal sweep, a second copy's
+/// register/remove), held for the commit in
+/// `record_applied_marker` / `remove_applied_marker`. Same
+/// shape as the `mimeapps.list` lock in `file_assoc`: on Unix
+/// an exclusive `flock` on the directory containing the
+/// sidecar, not on the sidecar (the atomic replace swaps its
+/// inode on every commit, so a flock on the old inode excludes
+/// nobody who opens the new one) and not on a sibling lockfile
+/// (nothing is left behind in the config directory, and there
+/// is no lock path to swap for a FIFO or symlink). A symlinked
+/// config directory still contends correctly — the flock is on
+/// the resolved directory inode, re-checked after locking so a
+/// directory replaced between open and flock is retried rather
+/// than locking an orphaned inode. Closing the fd releases
+/// the lock, so a crash mid-commit cannot leave a stale lock.
+///
+/// Windows cannot open a directory through `std`, so there the
+/// lock sits on a sibling `scheduled.applied.json.lock` file
+/// (created empty, never deleted — unlinking it under a holder
+/// would let a third process create and lock a fresh inode
+/// while a waiter still holds the unlinked one). A pre-existing
+/// symlink or non-file at that path is refused rather than
+/// followed, and the opened handle must still be a regular
+/// file; a swap in the check-to-open gap can at worst lock a
+/// different regular file in the user's own config directory,
+/// which every process following the same path still contends
+/// on, or fail the open into the unlocked fallback.
+///
+/// Only this app's processes take the lock — sync tools and
+/// hand edits do not, so their writes are still guarded only
+/// by the atomic replace. Never fails: if the lock cannot be
+/// taken — parent missing or not a directory, a filesystem
+/// without `flock`, or the holder outlasting `timeout` — the
+/// update proceeds unlocked at the pre-lock race exposure
+/// rather than not recording the marker at all (a missing
+/// marker resurrects/re-registers; a lost update is the rarer
+/// harm). The wait is bounded polling.
+fn acquire_applied_marker_lock(path: &Path, timeout: StdDuration) -> Option<fs::File> {
+    let deadline = Instant::now() + timeout;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let parent = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        // Bounded retries for the directory being replaced under
+        // us (below); contention waits on the deadline instead.
+        for _ in 0..4 {
+            let dir = fs::File::open(parent).ok()?;
+            if !dir.metadata().ok()?.is_dir() {
+                return None;
+            }
+            if !try_lock_bounded(&dir, deadline) {
+                return None;
+            }
+            // The flock must sit on the directory `parent` still
+            // names: if it was unlinked and recreated between
+            // open and flock (config cleaner, sync tool), this
+            // lock is on an orphaned inode the next process will
+            // not contend on. Drop it and retry on the current
+            // one.
+            let current = fs::metadata(parent).ok()?;
+            let locked = dir.metadata().ok()?;
+            if locked.dev() == current.dev() && locked.ino() == current.ino() {
+                return Some(dir);
+            }
+        }
+        None
+    }
+    #[cfg(windows)]
+    {
+        let mut lock_name = path.as_os_str().to_os_string();
+        lock_name.push(".lock");
+        let lock_path = PathBuf::from(lock_name);
+        match fs::symlink_metadata(&lock_path) {
+            Ok(md) if md.file_type().is_symlink() || !md.is_file() => return None,
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => return None,
+        }
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .ok()?;
+        if !file.metadata().ok()?.is_file() {
+            return None;
+        }
+        try_lock_bounded(&file, deadline).then_some(file)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (path, deadline);
+        None
+    }
+}
+
+/// Poll `file`'s exclusive advisory lock until it is taken or
+/// `deadline` passes. `false` means proceed unlocked: either
+/// the holder outlasted the bound or the filesystem refused
+/// the lock outright.
+#[cfg(any(unix, windows))]
+fn try_lock_bounded(file: &fs::File, deadline: Instant) -> bool {
+    loop {
+        match file.try_lock() {
+            Ok(()) => return true,
+            Err(fs::TryLockError::WouldBlock) => {
+                if Instant::now() >= deadline {
+                    return false;
+                }
+                std::thread::sleep(StdDuration::from_millis(10));
+            }
+            Err(fs::TryLockError::Error(_)) => return false,
         }
     }
 }
@@ -11041,6 +11218,113 @@ mod tests {
         // the future/recurring registrations stay as they are.
         store.apply_all(&env);
         assert_eq!(rec.calls().len(), 1, "heal stays selective and one-shot");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Concurrent marker read-modify-writes (GUI `apply_all` vs
+    /// launcher heal sweep vs dialog register/remove — separate
+    /// processes, so the in-process mutation lock cannot help)
+    /// must not lose each other's entries: a lost expired/
+    /// superseded tombstone re-arms a OneTime or makes a re-added
+    /// entry look already applied while its registration is gone,
+    /// and a lost plain marker resurrects a user-deleted OS task
+    /// / resets its repetition anchor on the next `apply_all`.
+    /// Threads here stand in for processes: each marker update
+    /// opens its own lock handle, and the advisory lock conflicts
+    /// across open descriptions just as it does across processes.
+    #[test]
+    fn applied_marker_concurrent_updates_do_not_lose_entries() {
+        let dir = tmpdir("applied_marker_concurrent");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let store_path = dir.join("scheduled.json");
+        // Seed entries the remove half will drop concurrently.
+        let seed = ScheduledMacros::at_path(store_path.clone());
+        for i in 0..8 {
+            seed.record_applied_marker(&format!("drop{i}.mcr - Macro"), "spec");
+        }
+        let barrier = Arc::new(std::sync::Barrier::new(16));
+        let mut handles = Vec::new();
+        for t in 0..16 {
+            let barrier = Arc::clone(&barrier);
+            let store_path = store_path.clone();
+            handles.push(std::thread::spawn(move || {
+                let store = ScheduledMacros::at_path(store_path);
+                barrier.wait();
+                for round in 0..12 {
+                    store.record_applied_marker(&format!("keep{t}_{round}.mcr - Macro"), "spec");
+                }
+                if t < 8 {
+                    store.remove_applied_marker(&format!("drop{t}.mcr - Macro"));
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let markers = seed.load_applied_markers();
+        for t in 0..16 {
+            for round in 0..12 {
+                assert!(
+                    markers.contains_key(&format!("keep{t}_{round}.mcr - Macro")),
+                    "lost keep{t}_{round}: {} entries survived",
+                    markers.len()
+                );
+            }
+        }
+        for i in 0..8 {
+            assert!(
+                !markers.contains_key(&format!("drop{i}.mcr - Macro")),
+                "drop{i} resurrected"
+            );
+        }
+        assert_eq!(markers.len(), 16 * 12);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A holder that outlasts the lock wait (stopped/wedged
+    /// process) must not block marker recording: the update
+    /// proceeds unlocked after the bound and still lands, and
+    /// recording works normally again once the holder releases.
+    /// On Unix the lock also leaves nothing behind in the config
+    /// directory — no lockfile next to the sidecar.
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn applied_marker_lock_timeout_falls_back_unlocked() {
+        let dir = tmpdir("applied_marker_lock_timeout");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let store = ScheduledMacros::at_path(dir.join("scheduled.json"));
+        let marker_path = dir.join("scheduled.applied.json");
+        let holder = acquire_applied_marker_lock(&marker_path, StdDuration::from_secs(1))
+            .expect("lock must be takeable on this platform");
+        let started = Instant::now();
+        store.record_applied_marker_with_timeout(
+            "a.mcr - Macro",
+            "spec",
+            StdDuration::from_millis(50),
+        );
+        assert!(
+            started.elapsed() < StdDuration::from_secs(2),
+            "timeout fallback must be bounded"
+        );
+        assert_eq!(
+            store.applied_marker("a.mcr - Macro").as_deref(),
+            Some("spec"),
+            "unlocked fallback still records"
+        );
+        drop(holder);
+        store.record_applied_marker("b.mcr - Macro", "spec");
+        assert_eq!(store.load_applied_markers().len(), 2);
+        #[cfg(unix)]
+        {
+            let mut names: Vec<String> = fs::read_dir(&dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            assert_eq!(names, ["scheduled.applied.json"], "no lockfile litter");
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 
