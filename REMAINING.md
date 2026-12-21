@@ -6,6 +6,32 @@ verified on the target platform.
 
 ## Snapshot (2026-12-17)
 
+- Three more audit slices merged 2026-12-22 (merged head 662a3b4
+  targeted green `-j1`: engine display_text/bounded_warning/
+  macos bare-name 8/0, app scheduler/bounded 145/0 on rerun
+  after one unnamed flaky fail at 144/1, ui dialog_text/
+  licensing 33/0 Xvfb; slice Windows/macOS cross-checks pass):
+  the bounded-line invisible set now lives in one shared
+  engine display_text module, so app bounded lines, engine
+  warning lines and the licensing display escape/drop tag
+  chars, Hangul fillers, braille blank and stray variation
+  selectors like the UI labels instead of showing blank or
+  space-lookalike text, while joining ZWJ/ZWNJ and script-
+  context marks stay intact; scheduled.json saves merge
+  across processes under a bounded advisory lock (three-way
+  merge of the saver's delta onto fresh disk state, unlocked
+  fallback with warning on timeout) so a stale snapshot can
+  no longer drop a concurrent registration or resurrect a
+  removed entry; and macOS bare-name bundle lookup folds
+  exotic case spellings (ſ, ß/ẞ→ss, Latin ligatures, İ)
+  with exact case still winning and ambiguous variants
+  declining. Residuals: ui fallback-prompt bound text, app
+  runner-prompt title and the register-username cleanup
+  still use the older invisible set, same-slot OS-side
+  scheduler races self-heal at the next apply_all, non-Latin
+  fold expansions (Armenian ligatures, Greek prosgegrammeni)
+  do not match, real Windows/macOS/desktop behaviour remains
+  DOC-20, maintainer decisions, glyph/halftone oracle.
 - Three more audit slices merged 2026-12-22 (merged head 8455449
   + stale-assert fix 15dcde9, targeted green `-j1`: ui
   dialog_text/welcome 14/0 Xvfb, app scheduler 138/0, engine
