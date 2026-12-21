@@ -825,11 +825,172 @@ pub fn prompt_spec_from_form(form: &PromptForm) -> PromptSpec {
     }
 }
 
+/// Wrapped-line estimate for the prompt label: the 268px label
+/// width at the 11px font is ~42 chars per line (deliberately
+/// conservative, so the estimate errs tall).
+const PROMPT_CHARS_PER_LINE: usize = 42;
+const PROMPT_LINE_PX: i32 = 15;
+/// Prompt-label lines shown before the label is elided; the
+/// dialog grows by one line height per extra label line up to
+/// this cap.
+const MAX_PROMPT_LABEL_LINES: usize = 6;
+
+/// Estimated wrapped line count of `text`, counting explicit
+/// newlines (CRLF counts once). Stops as soon as the count
+/// exceeds `cap`, so the scan is bounded however large `text`
+/// is — playback prompt text is macro-controlled.
+fn prompt_wrapped_lines_capped(text: &str, cap: usize) -> usize {
+    let mut completed: usize = 0;
+    let mut segment_chars: usize = 0;
+    let mut pending_cr = false;
+    for c in text.chars() {
+        if c == '\n' {
+            completed += segment_chars.div_ceil(PROMPT_CHARS_PER_LINE).max(1);
+            segment_chars = 0;
+            pending_cr = false;
+            if completed + 1 > cap {
+                return completed + 1;
+            }
+        } else if c == '\r' {
+            if pending_cr {
+                segment_chars += 1;
+            }
+            pending_cr = true;
+            if completed + (segment_chars + 1).div_ceil(PROMPT_CHARS_PER_LINE).max(1) > cap {
+                return cap + 1;
+            }
+        } else {
+            if pending_cr {
+                segment_chars += 1;
+                pending_cr = false;
+            }
+            segment_chars += 1;
+            if completed + segment_chars.div_ceil(PROMPT_CHARS_PER_LINE).max(1) > cap {
+                return cap + 1;
+            }
+        }
+    }
+    completed + segment_chars.div_ceil(PROMPT_CHARS_PER_LINE).max(1)
+}
+
+/// Longest prefix of `text` estimated to wrap within `budget`
+/// lines. Scans only until the budget is exceeded.
+fn prompt_take_prefix_lines(text: &str, budget: usize) -> &str {
+    let mut completed: usize = 0;
+    let mut segment_chars: usize = 0;
+    let mut pending_cr = false;
+    let mut safe_end = 0;
+    for (idx, c) in text.char_indices() {
+        if c == '\n' {
+            completed += segment_chars.div_ceil(PROMPT_CHARS_PER_LINE).max(1);
+            segment_chars = 0;
+            pending_cr = false;
+            if completed + 1 > budget {
+                break;
+            }
+        } else if c == '\r' {
+            if pending_cr {
+                segment_chars += 1;
+            }
+            pending_cr = true;
+            if completed + (segment_chars + 1).div_ceil(PROMPT_CHARS_PER_LINE).max(1) > budget {
+                break;
+            }
+        } else {
+            if pending_cr {
+                segment_chars += 1;
+                pending_cr = false;
+            }
+            segment_chars += 1;
+            if completed + segment_chars.div_ceil(PROMPT_CHARS_PER_LINE).max(1) > budget {
+                break;
+            }
+        }
+        safe_end = idx + c.len_utf8();
+    }
+    &text[..safe_end]
+}
+
+/// Longest suffix of `text` estimated to wrap within `budget`
+/// lines. Scans backwards only until the budget is exceeded.
+fn prompt_take_suffix_lines(text: &str, budget: usize) -> &str {
+    let mut completed: usize = 0;
+    let mut segment_chars: usize = 0;
+    let mut after_newline = false;
+    let mut safe_start = text.len();
+    for (idx, c) in text.char_indices().rev() {
+        if c == '\n' {
+            completed += segment_chars.div_ceil(PROMPT_CHARS_PER_LINE).max(1);
+            segment_chars = 0;
+            after_newline = true;
+            if completed + 1 > budget {
+                break;
+            }
+        } else if c == '\r' && after_newline {
+            after_newline = false;
+        } else {
+            after_newline = false;
+            segment_chars += 1;
+            if completed + segment_chars.div_ceil(PROMPT_CHARS_PER_LINE).max(1) > budget {
+                break;
+            }
+        }
+        safe_start = idx;
+    }
+    &text[safe_start..]
+}
+
+/// Display label for the prompt form. The label used to be a
+/// single unwrapped `Text` in the fixed 292px dialog, so a long
+/// macro-authored REPEAT / SET CLIPBOARD prompt text (and even
+/// the built-in Find label) clipped silently at the dialog edge
+/// or overlapped the input field when multiline. Now the label
+/// wraps and the dialog grows (see [`prompt_label_height_px`]),
+/// and a label still too long for [`MAX_PROMPT_LABEL_LINES`]
+/// lines is elided in the middle — head and tail (where the
+/// actual question usually sits) kept, marked with an ellipsis
+/// on its own line — so the cut is explicit, never silent.
+/// Display only: the spec's verbatim text and the answer
+/// semantics are untouched.
+fn bounded_prompt_label(text: &str) -> String {
+    if prompt_wrapped_lines_capped(text, MAX_PROMPT_LABEL_LINES) <= MAX_PROMPT_LABEL_LINES {
+        return text.to_string();
+    }
+    let head = prompt_take_prefix_lines(text, 3).trim_end_matches(['\r', '\n']);
+    let tail = prompt_take_suffix_lines(text, 2).trim_start_matches(['\r', '\n']);
+    match (head.is_empty(), tail.is_empty()) {
+        (false, false) => format!("{head}\n\u{2026}\n{tail}"),
+        (false, true) => format!("{head}\n\u{2026}"),
+        (true, false) => format!("\u{2026}\n{tail}"),
+        (true, true) => "\u{2026}".to_string(),
+    }
+}
+
+/// Height in px of the prompt-label area showing `display_label`
+/// (already bounded by [`bounded_prompt_label`]): one line for a
+/// short label, growing per wrapped line to the cap. The
+/// `.slint` side shifts the input field and OK button down by
+/// the excess over one line and grows the dialog by the same
+/// amount.
+fn prompt_label_height_px(display_label: &str) -> i32 {
+    let lines = prompt_wrapped_lines_capped(display_label, MAX_PROMPT_LABEL_LINES)
+        .min(MAX_PROMPT_LABEL_LINES)
+        .max(1);
+    lines as i32 * PROMPT_LINE_PX
+}
+
 /// Push a spec into a fresh form (`PromptForm_Shown` visibility rules are
 /// in the `.slint`).
 pub fn apply_prompt_spec_to_form(spec: &PromptSpec, form: &PromptForm) {
     form.set_mode(spec.mode.to_i32());
-    form.set_prompt_text(spec.prompt_text.as_str().into());
+    // Display label/title are bounded renderings of the verbatim
+    // spec text (see `bounded_prompt_label`); an explicit
+    // window title still wins in the `.slint`, and the read-back
+    // spec keeps the explicit title untouched.
+    let display_label = bounded_prompt_label(&spec.prompt_text);
+    form.set_label_height(prompt_label_height_px(&display_label) as f32);
+    form.set_prompt_text(display_label.into());
+    form.set_prompt_title(crate::dialog_text::bounded_message_title(&spec.prompt_text).into());
     form.set_window_title(spec.window_title.as_str().into());
     form.set_ok_button_text(spec.ok_button_text.as_str().into());
     form.set_min_value(spec.min_value);
@@ -2392,6 +2553,37 @@ mod tests {
         let mut draft = ScheduleDraft::from_spec(&spec_for(ScheduleFrequency::Daily), "/tmp/x.mcr");
         draft.hours_text = "garbage".into();
         assert!(draft.to_spec().is_ok());
+    }
+
+    #[test]
+    fn prompt_label_wraps_grows_and_elides() {
+        // Short label: verbatim, one line, established height.
+        assert_eq!(bounded_prompt_label("How many?"), "How many?");
+        assert_eq!(prompt_label_height_px("How many?"), 15);
+        // The built-in Find label alone outgrows the 292px dialog
+        // unwrapped; wrapped it is two lines and the dialog grows.
+        let find = bounded_prompt_label(&PromptSpec::for_find("").prompt_text);
+        assert_eq!(prompt_label_height_px(&find), 30);
+        // Multiline prompt text counts its lines (CRLF once).
+        assert_eq!(prompt_label_height_px("a\r\nb\nc"), 45);
+        // A long no-space label elides in the middle at the
+        // 6-line cap: head and tail kept, cut marked, height
+        // capped — never a silent clip at the dialog edge.
+        let long = format!("HEAD{}TAIL", "x".repeat(5000));
+        let label = bounded_prompt_label(&long);
+        assert!(label.starts_with("HEAD"), "{label:.40}");
+        assert!(label.ends_with("TAIL"), "{label:.40}");
+        assert!(label.contains("\n\u{2026}\n"), "{label:.40}");
+        assert_eq!(prompt_label_height_px(&label), 90);
+        // Many short lines elide the same way.
+        let many = (0..50)
+            .map(|i| format!("line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let label = bounded_prompt_label(&many);
+        assert!(label.starts_with("line 0"), "{label:.40}");
+        assert!(label.ends_with("line 49"), "{label:.40}");
+        assert!(prompt_label_height_px(&label) <= 90);
     }
 
     #[test]

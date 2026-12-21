@@ -78,7 +78,9 @@ use openrecorder_engine::command::SharedCommand;
 use openrecorder_engine::host::PlaybackHost;
 use slint::ComponentHandle;
 
-use crate::dialog_text::{bounded_display_line, bounded_error_line};
+use crate::dialog_text::{
+    bounded_display_line, bounded_error_line, bounded_message_body, bounded_message_title,
+};
 use crate::dialogs_edit1::{
     self, DialogOutcome, DialogReject, EditDialogHooks, FocusField, NotifyRequest,
 };
@@ -1032,7 +1034,16 @@ impl NativeMessageDialog {
 
     /// [`NativeMessageDialog::show`] without the latch — only for
     /// callers that already hold it (see `native_message_box`).
-    fn show_unlatched(self) -> rfd::MessageDialogResult {
+    fn show_unlatched(mut self) -> rfd::MessageDialogResult {
+        // Bound the display text at this choke point: most callers
+        // already hand over bounded lines, but macro-controlled
+        // text reaches here unbounded from a few surfaces (an
+        // edit-dialog IF/MESSAGE test, launcher playback), and a
+        // native box wraps without scrolling — megabytes would
+        // stall layout and grow it past the screen. The cut is
+        // marked, never silent; buttons/answers are untouched.
+        self.title = bounded_message_title(&self.title);
+        self.description = bounded_message_body(&self.description);
         // A second-button default also routes to the fallback prompt
         // on Linux even when zenity exists: rfd's zenity backend
         // cannot move the default off Yes, and an unsolicited prompt
@@ -1521,8 +1532,11 @@ fn native_message_box_unlatched(
         fn wide(s: &str) -> Vec<u16> {
             s.encode_utf16().chain(std::iter::once(0)).collect()
         }
-        let text_w = wide(text);
-        let caption_w = wide(title);
+        // Same display bound as the rfd/fallback choke point:
+        // `MessageBoxW` wraps without scrolling, so unbounded
+        // macro text would grow the box past the screen.
+        let text_w = wide(&bounded_message_body(text));
+        let caption_w = wide(&bounded_message_title(title));
         let owner = visible_parent_hwnd().unwrap_or(0) as HWND;
         // SAFETY: both buffers are NUL-terminated UTF-16 and outlive
         // the call; `owner` is the live visible parent HWND or NULL.
@@ -1601,7 +1615,7 @@ fn message_box_command_dialog(text: &str) {
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
-    let text_w = wide(text);
+    let text_w = wide(&bounded_message_body(text));
     let caption_w = wide("Message");
     // SAFETY: both buffers are NUL-terminated UTF-16 and outlive the
     // call; `MessageBoxW` blocks until the user dismisses the dialog,

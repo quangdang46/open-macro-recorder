@@ -92,15 +92,28 @@ export component FallbackPromptForm inherits DialogWindow {
             root.answered(root.mode == 0 ? 0 : root.mode == 1 ? 2 : 3);
         }
 
-        Text {
+        // Body wraps and scrolls (wheel): the text is capped
+        // Rust-side well past what this fixed area can show at
+        // once, so without scrolling the tail of a long message
+        // (or file hint) was clipped silently and unreadable.
+        Flickable {
             x: 12px;
             y: 12px;
             width: parent.width - 24px;
             height: root.mode == 3 ? 44px : 92px;
-            text: root.body-text;
-            color: root.chrome-high-contrast ? root.chrome-client-hc-face-text : #000000;
-            wrap: word-wrap;
-            vertical-alignment: top;
+            content-width: self.width;
+            content-height: body-label.preferred-height;
+            body-label := Text {
+                // Fixed wrap width so it cannot feed back through
+                // the Flickable.
+                width: 416px;
+                text: root.body-text;
+                color: root.chrome-high-contrast ? root.chrome-client-hc-face-text : #000000;
+                wrap: word-wrap;
+                vertical-alignment: top;
+                accessible-role: text;
+                accessible-label: root.body-text;
+            }
         }
 
         // File-path entry (mode 3 only): the typed path is read back
