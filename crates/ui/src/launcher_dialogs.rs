@@ -1374,9 +1374,13 @@ fn auto_start_probe() -> Option<bool> {
 //   true, and autostart is never turned on for a user who had it
 //   off;
 // - only when the registered target is an absolute path that no
-//   longer exists, or the entry carries no usable program at all
-//   (Linux `Exec` missing/empty/unparseable, a Windows Run value
-//   that names nothing, a LaunchAgent plist with no program): such
+//   longer exists (or is no longer an executable file), the entry
+//   carries no usable program at all (Linux `Exec`
+//   missing/empty/unparseable or only field codes, a Windows Run
+//   value that names nothing, a LaunchAgent plist with no
+//   program), or a Linux `TryExec` guard names an absolute path
+//   that is missing/not executable — the desktop then skips the
+//   entry entirely, so it probes on yet launches nothing: such
 //   an entry probes on — the user asked for autostart and never
 //   turned it off — yet launches nothing at login, and nothing
 //   ever repaired it short of opening Settings and pressing OK.
@@ -1386,7 +1390,12 @@ fn auto_start_probe() -> Option<bool> {
 //   explicit way to repoint a live entry. Relative/PATH-lookup
 //   targets are left alone too, as is an entry that cannot be read
 //   back (it may be a disabled entry in a form we cannot parse, and
-//   rewriting it would re-enable what the user turned off);
+//   rewriting it would re-enable what the user turned off). A
+//   Linux entry that is not `Type=Application`, or whose
+//   `OnlyShowIn`/`NotShowIn` excludes the current desktop (or
+//   restricts desktops while the current one is unknown), is a
+//   deliberate configuration the rewrite would destroy, so it is
+//   likewise never healed;
 // - the rewrite is the same `apply_auto_start_platform(true)` the
 //   Settings OK path uses, and it happens only on that stale
 //   transition — a healthy entry is not rewritten on every launch
@@ -1407,8 +1416,9 @@ fn autostart_heal_needed(
         })
 }
 
-/// [`autostart_heal_needed`] with the existence answer coming from
-/// a bounded probe (`None` = unknown: the registered target sits
+/// [`autostart_heal_needed`] with the launchable-target answer
+/// (exists and executable) coming from a bounded probe (`None` =
+/// unknown: the registered target sits
 /// on a share too slow to answer within the startup budget).
 /// Unknown must never heal — treating a timed-out probe as
 /// "missing" would repoint a live-but-slow registration at this
@@ -1514,12 +1524,14 @@ fn launch_agent_program_target(text: &str) -> Option<PathBuf> {
     arguments.or(program)
 }
 
-/// Raw `Exec` value of an XDG autostart entry (last key wins, like
-/// the probe's duplicate-key handling).
+/// Raw value of `key` in an XDG autostart entry's
+/// `[Desktop Entry]` group (last key wins, like the probe's
+/// duplicate-key handling; a key parked in a `[Desktop Action]`
+/// section does not autostart anything).
 #[cfg(any(target_os = "linux", test))]
-fn autostart_entry_exec_value(text: &str) -> Option<String> {
+fn autostart_entry_value(text: &str, key: &str) -> Option<String> {
     let mut in_entry = false;
-    let mut exec = None;
+    let mut found = None;
     for line in text.lines() {
         let line = line.trim();
         if line.starts_with('[') {
@@ -1529,16 +1541,50 @@ fn autostart_entry_exec_value(text: &str) -> Option<String> {
         if !in_entry {
             continue;
         }
-        if let Some((key, value)) = line.split_once('=') {
-            if key.trim() == "Exec" {
-                exec = Some(value.trim().to_string());
+        if let Some((k, value)) = line.split_once('=') {
+            if k.trim() == key {
+                found = Some(value.trim().to_string());
             }
         }
     }
-    exec
+    found
 }
 
-/// Executable an XDG `Exec` value launches: the first token,
+/// Raw `Exec` value of an XDG autostart entry.
+#[cfg(any(target_os = "linux", test))]
+fn autostart_entry_exec_value(text: &str) -> Option<String> {
+    autostart_entry_value(text, "Exec")
+}
+
+/// Desktop-entry *string* value unescaping (keyfile layer only:
+/// `\\`, `\n`, `\t`, `\r`, `\s`; any other escape is invalid in
+/// the file and makes the desktop reject the entry, so it yields
+/// `None` rather than a guessed value). Used for `TryExec`, which
+/// is a plain path string — unlike `Exec` it has no quoting or
+/// argument layer, so spaces and quotes stay literal.
+#[cfg(any(target_os = "linux", test))]
+fn desktop_string_unescape(value: &str) -> Option<String> {
+    let mut out = String::with_capacity(value.len());
+    let mut chars = value.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next()? {
+            '\\' => out.push('\\'),
+            'n' => out.push('\n'),
+            't' => out.push('\t'),
+            'r' => out.push('\r'),
+            's' => out.push(' '),
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+/// Tokens of an XDG `Exec` value (the first is the executable
+/// it launches):
 /// undoing both escape layers in order — first the keyfile
 /// string escapes (`\\`, `\n`, `\t`, `\r`, `\s`; any other
 /// escape is invalid in the file and makes the desktop reject
@@ -1550,29 +1596,17 @@ fn autostart_entry_exec_value(text: &str) -> Option<String> {
 /// character both stay literal, which is why a literal
 /// backslash in a quoted argument is four backslashes in the
 /// file. Outside quotes a backslash stays literal too.
-/// `%%` collapses back to `%`. Only the first token matters —
-/// field codes/args after it are not part of the target.
+/// `%%` is left raw here and collapses back to `%` in
+/// [`autostart_exec_target`].
 #[cfg(any(target_os = "linux", test))]
-fn autostart_exec_target(value: &str) -> Option<PathBuf> {
+fn autostart_exec_tokens(value: &str) -> Option<Vec<String>> {
     // Keyfile unescape (strict, like the desktop's parser).
-    let mut unescaped = String::with_capacity(value.len());
-    let mut chars = value.chars();
-    while let Some(c) = chars.next() {
-        if c != '\\' {
-            unescaped.push(c);
-            continue;
-        }
-        match chars.next()? {
-            '\\' => unescaped.push('\\'),
-            'n' => unescaped.push('\n'),
-            't' => unescaped.push('\t'),
-            'r' => unescaped.push('\r'),
-            's' => unescaped.push(' '),
-            _ => return None,
-        }
-    }
-    // First Exec token.
-    let mut target = String::new();
+    let unescaped = desktop_string_unescape(value)?;
+    // Exec tokens, still carrying `%%` (collapsed by the caller
+    // for the target, kept raw so a literal `%%f` program is not
+    // mistaken for the `%f` field code).
+    let mut tokens = Vec::new();
+    let mut token = String::new();
     let mut in_quotes = false;
     let mut started = false;
     let mut chars = unescaped.chars();
@@ -1585,30 +1619,72 @@ fn autostart_exec_target(value: &str) -> Option<PathBuf> {
             '\\' if in_quotes => {
                 started = true;
                 match chars.next() {
-                    Some(next @ ('"' | '`' | '$' | '\\')) => target.push(next),
+                    Some(next @ ('"' | '`' | '$' | '\\')) => token.push(next),
                     Some(next) => {
-                        target.push('\\');
-                        target.push(next);
+                        token.push('\\');
+                        token.push(next);
                     }
                     None => return None,
                 }
             }
             ' ' | '\t' | '\n' | '\r' if !in_quotes => {
                 if started {
-                    break;
+                    tokens.push(std::mem::take(&mut token));
+                    started = false;
                 }
             }
             c => {
                 started = true;
-                target.push(c);
+                token.push(c);
             }
         }
     }
     if in_quotes {
         return None; // unterminated quote: don't guess
     }
+    if started {
+        tokens.push(token);
+    }
+    Some(tokens)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn autostart_exec_target(value: &str) -> Option<PathBuf> {
+    let target = autostart_exec_tokens(value)?.into_iter().next()?;
     let target = target.replace("%%", "%");
     (!target.is_empty()).then(|| PathBuf::from(target))
+}
+
+/// Whether an `Exec` value names no program at all because every
+/// token is only field codes (`%f`, `%u`, `%i`, `%c`, `%k`, the
+/// deprecated `%d`/`%D`/`%n`/`%N`/`%v`/`%m`, …): at login there
+/// is no file/URL/icon argument to expand, so the desktop has
+/// nothing to launch, yet the entry probes on. A field code
+/// beside a real program (`Exec=/usr/bin/launcher %f`, or even
+/// `Exec=%f /usr/bin/launcher`, which some desktops expand by
+/// dropping the code) is not this case and is left alone, as is
+/// `%%`, the literal-percent program our writer emits for a `%`
+/// in a path.
+#[cfg(any(target_os = "linux", test))]
+fn autostart_exec_field_code_only(value: &str) -> bool {
+    let Some(tokens) = autostart_exec_tokens(value) else {
+        return false;
+    };
+    !tokens.is_empty()
+        && tokens.iter().all(|token| {
+            let mut chars = token.chars();
+            let mut pairs = 0;
+            loop {
+                match chars.next() {
+                    None => break pairs > 0,
+                    Some('%') => match chars.next() {
+                        Some(c) if c.is_ascii_alphabetic() => pairs += 1,
+                        _ => break false,
+                    },
+                    Some(_) => break false,
+                }
+            }
+        })
 }
 
 /// What the current OS autostart entry launches. `exec_broken`
@@ -1623,6 +1699,12 @@ fn autostart_exec_target(value: &str) -> Option<PathBuf> {
 struct AutostartRegistration {
     target: Option<PathBuf>,
     exec_broken: bool,
+    /// Linux `TryExec` guard program, when the entry carries one:
+    /// the desktop skips the entry unless this program exists and
+    /// is executable, so a stale absolute guard silently disables
+    /// an otherwise healthy entry (see
+    /// [`autostart_try_exec_heal_needed`]).
+    try_exec: Option<PathBuf>,
 }
 
 /// Registration a Windows Run value describes. A raw value
@@ -1638,12 +1720,14 @@ fn windows_autostart_registration(value: &str, current_exe: &Path) -> AutostartR
         return AutostartRegistration {
             target: Some(current_exe.to_path_buf()),
             exec_broken: false,
+            try_exec: None,
         };
     }
     let target = windows_run_target(value);
     AutostartRegistration {
         exec_broken: target.is_none() && !value.is_empty(),
         target,
+        try_exec: None,
     }
 }
 
@@ -1657,7 +1741,53 @@ fn macos_autostart_registration(text: &str) -> AutostartRegistration {
     AutostartRegistration {
         exec_broken: target.is_none(),
         target,
+        try_exec: None,
     }
+}
+
+/// Whether an XDG entry's `OnlyShowIn`/`NotShowIn` desktop lists
+/// keep it from autostarting on the current desktop
+/// (`XDG_CURRENT_DESKTOP`, colon-separated, exact names like
+/// `GNOME`/`KDE`). Such an entry is a deliberate per-desktop
+/// configuration: it may autostart on another desktop, and the
+/// heal rewrite (which drops the lists) must not turn it into an
+/// every-desktop entry. An empty `OnlyShowIn` list shows nowhere;
+/// a restriction while the current desktop is unknown is treated
+/// as excluding — the heal cannot prove the entry was meant to
+/// run here, and not healing is the recoverable side.
+#[cfg(any(target_os = "linux", test))]
+fn autostart_entry_desktop_excluded(text: &str, current_desktops: &[&str]) -> bool {
+    let list = |key: &str| {
+        autostart_entry_value(text, key).map(|value| {
+            value
+                .split(';')
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        })
+    };
+    if let Some(only) = list("OnlyShowIn") {
+        if only.is_empty()
+            || current_desktops.is_empty()
+            || !only
+                .iter()
+                .any(|name| current_desktops.contains(&name.as_str()))
+        {
+            return true;
+        }
+    }
+    if let Some(not) = list("NotShowIn") {
+        if !not.is_empty()
+            && (current_desktops.is_empty()
+                || not
+                    .iter()
+                    .any(|name| current_desktops.contains(&name.as_str())))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Registration an XDG autostart entry describes. A user-disabled
@@ -1665,25 +1795,73 @@ fn macos_autostart_registration(text: &str) -> AutostartRegistration {
 /// never broken for heal purposes, whatever its `Exec` looks
 /// like: turning autostart off outside the app is respected, and
 /// if the user turns it back on there the next launcher start
-/// heals a then-enabled broken entry. A raw `Exec` already naming
+/// heals a then-enabled broken entry. The same protection covers
+/// a non-`Application` `Type` and an `OnlyShowIn`/`NotShowIn`
+/// restriction excluding `current_desktops`. A raw `Exec` already naming
 /// `current_exe` in our own written form reports `current_exe`
 /// directly, so an exotic path the parser would mangle never
 /// triggers a rewrite-every-launch.
 #[cfg(any(target_os = "linux", test))]
-fn linux_autostart_registration(text: &str, current_exe: &Path) -> AutostartRegistration {
+fn linux_autostart_registration(
+    text: &str,
+    current_exe: &Path,
+    current_desktops: &[&str],
+) -> AutostartRegistration {
     if !autostart_entry_enabled(text) {
         return AutostartRegistration::default();
     }
+    // Not an application entry (`Type=Link`/`Directory`/…), or
+    // restricted away from this desktop: a deliberate
+    // configuration that autostarts nothing here by design.
+    // Never classify it broken — the heal rewrite would destroy
+    // it and enable autostart the user scoped elsewhere. A
+    // missing `Type` still proceeds: the entry sits in our
+    // autostart file naming a program, and parsers accept it.
+    if let Some(entry_type) = autostart_entry_value(text, "Type") {
+        if entry_type != "Application" {
+            return AutostartRegistration::default();
+        }
+    }
+    if autostart_entry_desktop_excluded(text, current_desktops) {
+        return AutostartRegistration::default();
+    }
+    // `TryExec` guard: a plain path string. An empty or
+    // invalid-escape guard makes the desktop reject/skip the
+    // entry outright, like a broken `Exec`.
+    let try_exec = match autostart_entry_value(text, "TryExec") {
+        None => None,
+        Some(raw) => match desktop_string_unescape(&raw) {
+            Some(path) if !path.is_empty() => Some(PathBuf::from(path)),
+            _ => {
+                return AutostartRegistration {
+                    target: None,
+                    exec_broken: true,
+                    try_exec: None,
+                }
+            }
+        },
+    };
     match autostart_entry_exec_value(text) {
         Some(value) if value == autostart_exec_value(current_exe) => AutostartRegistration {
             target: Some(current_exe.to_path_buf()),
             exec_broken: false,
+            try_exec,
         },
         Some(value) => {
+            // Field codes alone name no program to launch at
+            // login (see `autostart_exec_field_code_only`).
+            if autostart_exec_field_code_only(&value) {
+                return AutostartRegistration {
+                    target: None,
+                    exec_broken: true,
+                    try_exec,
+                };
+            }
             let target = autostart_exec_target(&value);
             AutostartRegistration {
                 exec_broken: target.is_none(),
                 target,
+                try_exec,
             }
         }
         // No `Exec` in [Desktop Entry] at all (one parked in a
@@ -1691,6 +1869,7 @@ fn linux_autostart_registration(text: &str, current_exe: &Path) -> AutostartRegi
         None => AutostartRegistration {
             target: None,
             exec_broken: true,
+            try_exec,
         },
     }
 }
@@ -1701,7 +1880,15 @@ fn linux_autostart_registration(text: &str, current_exe: &Path) -> AutostartRegi
 #[cfg(target_os = "linux")]
 fn linux_autostart_registration_in(dir: &Path, current_exe: &Path) -> AutostartRegistration {
     match std::fs::read_to_string(dir.join(AUTOSTART_DESKTOP_FILE)) {
-        Ok(text) => linux_autostart_registration(&text, current_exe),
+        Ok(text) => {
+            let desktops = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
+            let desktops: Vec<&str> = desktops
+                .split(':')
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .collect();
+            linux_autostart_registration(&text, current_exe, &desktops)
+        }
         Err(_) => AutostartRegistration::default(),
     }
 }
@@ -1742,6 +1929,43 @@ fn registered_autostart(_current_exe: &Path) -> AutostartRegistration {
     AutostartRegistration::default()
 }
 
+/// Whether the registered target can actually be launched: an
+/// executable regular file (symlinks followed). A target that
+/// still exists but lost its execute bit, or is a directory,
+/// launches nothing at login just like a missing one. Mode bits
+/// only — an ACL-only executable would read as broken and heal
+/// to the running exe, the recoverable side.
+#[cfg(unix)]
+fn autostart_target_executable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    fs::metadata(path)
+        .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        .unwrap_or(false)
+}
+
+#[cfg(not(unix))]
+fn autostart_target_executable(path: &Path) -> bool {
+    path.exists()
+}
+
+/// Pure `TryExec` heal decision: an enabled entry whose absolute
+/// guard program is definitely missing/not executable is skipped
+/// by the desktop at login, so rewrite it (dropping the stale
+/// guard, like Settings OK). A relative guard is a PATH lookup
+/// whose answer depends on the desktop session's PATH, not this
+/// process's, so it is left alone; unknown (bounded-probe
+/// timeout) never heals, matching the stale-target rule. The
+/// probe is not called for a disabled entry or a relative guard.
+fn autostart_try_exec_heal_needed(
+    enabled: bool,
+    try_exec: Option<&Path>,
+    probe_executable: impl FnOnce(&Path) -> Option<bool>,
+) -> bool {
+    enabled
+        && try_exec
+            .is_some_and(|guard| guard.is_absolute() && probe_executable(guard) == Some(false))
+}
+
 /// Heal a stale or broken autostart entry at launcher startup
 /// (see the section comment for the exact, narrow conditions).
 /// Launcher only: the entry launches the launcher exe, so the
@@ -1760,13 +1984,20 @@ pub fn heal_stale_auto_start_registration() {
     // synchronously at startup, before the window: probe it
     // bounded, so a target on a dead share cannot hang the launch
     // (and an unknown answer leaves the entry untouched).
-    let heal = autostart_heal_needed_probed(
+    let mut heal = autostart_heal_needed_probed(
         true,
         registration.target.as_deref(),
         registration.exec_broken,
         &current_exe,
-        |t| probe_paths_bounded(&[t.to_path_buf()], |p| p.exists())[0],
+        |t| probe_paths_bounded(&[t.to_path_buf()], |p| autostart_target_executable(p))[0],
     );
+    if !heal {
+        // Healthy `Exec`, stale `TryExec` guard: the desktop
+        // skips the entry, so it still launches nothing.
+        heal = autostart_try_exec_heal_needed(true, registration.try_exec.as_deref(), |t| {
+            probe_paths_bounded(&[t.to_path_buf()], |p| autostart_target_executable(p))[0]
+        });
+    }
     if heal {
         if let Err(e) = apply_auto_start_platform(true) {
             // The error can embed the executable path verbatim; one
@@ -3262,6 +3493,7 @@ mod tests {
             linux_autostart_registration(
                 &format!("[Desktop Entry]\nType=Application\n{body}"),
                 current,
+                &["GNOME"],
             )
         };
         // Missing / empty / unparseable Exec, enabled: broken.
@@ -3312,7 +3544,7 @@ mod tests {
             assert_eq!(reg.target.as_deref(), Some(target), "{body:?}");
         }
         let own = autostart_desktop_entry_text(current, None);
-        let reg = linux_autostart_registration(&own, current);
+        let reg = linux_autostart_registration(&own, current, &["GNOME"]);
         assert!(!reg.exec_broken);
         assert_eq!(reg.target.as_deref(), Some(current));
 
@@ -3368,6 +3600,190 @@ mod tests {
             let reg = macos_autostart_registration(text);
             assert!(!reg.exec_broken, "{text:?}");
             assert_eq!(reg.target.as_deref(), Some(Path::new(target)), "{text:?}");
+        }
+    }
+
+    /// Entry shapes that probe on yet launch nothing here, versus
+    /// deliberate configurations the heal must not destroy:
+    /// field-code-only `Exec` and a stale absolute `TryExec`
+    /// guard are broken and heal; `Type=Link`/`Directory`, an
+    /// `OnlyShowIn`/`NotShowIn` restriction excluding this
+    /// desktop (or any restriction while the desktop is
+    /// unknown), and user-disabled entries are respected exactly
+    /// as configured, guard included.
+    #[test]
+    fn autostart_restricted_entry_and_try_exec_classification() {
+        let current = Path::new("/opt/new/openrecorder-launcher");
+        let reg = |body: &str, desktops: &[&str]| {
+            linux_autostart_registration(&format!("[Desktop Entry]\n{body}"), current, desktops)
+        };
+        let gnome: &[&str] = &["GNOME"];
+
+        // Field codes alone name no program at login: broken.
+        for body in [
+            "Type=Application\nExec=%f\n",
+            "Type=Application\nExec=%u %i\n",
+            "Type=Application\nExec=\"%c\"\n",
+            "Type=Application\nExec=%d%v\n",
+            "Type=Application\nExec=%k\n",
+        ] {
+            let r = reg(body, gnome);
+            assert!(r.exec_broken, "{body:?}");
+            assert_eq!(r.target, None, "{body:?}");
+        }
+        // A field code beside a real program, and the literal
+        // `%%` program, are working registrations.
+        for (body, target) in [
+            ("Type=Application\nExec=/opt/launcher %f\n", "/opt/launcher"),
+            ("Type=Application\nExec=%f /opt/launcher\n", "%f"),
+            ("Type=Application\nExec=%%\n", "%"),
+            ("Type=Application\nExec=%%f\n", "%f"),
+        ] {
+            let r = reg(body, gnome);
+            assert!(!r.exec_broken, "{body:?}");
+            assert_eq!(r.target.as_deref(), Some(Path::new(target)), "{body:?}");
+        }
+
+        // Non-Application Type: never broken, never healed, even
+        // with no Exec or a stale TryExec. Duplicate Type: last
+        // wins. Missing Type with a program still registers.
+        for body in [
+            "Type=Link\nURL=https://example.invalid/\n",
+            "Type=Directory\nExec=/nonexistent/launcher\n",
+            "Type=\nExec=/nonexistent/launcher\n",
+            "Type=application\nExec=/nonexistent/launcher\n",
+            "Type=Application\nType=Link\n",
+            "Type=Link\nTryExec=/nonexistent/guard\n",
+            "Type=Link\nHidden=false\nExec=\n",
+        ] {
+            assert_eq!(
+                reg(body, gnome),
+                AutostartRegistration::default(),
+                "{body:?}"
+            );
+        }
+        let r = reg("Type=Link\nType=Application\nExec=/opt/launcher\n", gnome);
+        assert_eq!(r.target.as_deref(), Some(Path::new("/opt/launcher")));
+        let r = reg("Exec=/opt/launcher\n", gnome);
+        assert!(!r.exec_broken);
+        assert_eq!(r.target.as_deref(), Some(Path::new("/opt/launcher")));
+
+        // Desktop restrictions: excluded here (or desktop
+        // unknown) is respected even when Exec is missing/stale;
+        // included here heals like any broken entry.
+        for (body, desktops) in [
+            ("Type=Application\nOnlyShowIn=KDE;\n", gnome),
+            ("Type=Application\nOnlyShowIn=KDE;XFCE;\nExec=\n", gnome),
+            ("Type=Application\nNotShowIn=GNOME;\nExec=\n", gnome),
+            ("Type=Application\nOnlyShowIn=\nExec=\n", gnome),
+            ("Type=Application\nOnlyShowIn=GNOME;\nExec=\n", &[][..]),
+            ("Type=Application\nNotShowIn=KDE;\nExec=\n", &[][..]),
+            (
+                "Type=Application\nOnlyShowIn=KDE;\nTryExec=/nonexistent/guard\nExec=/opt/launcher\n",
+                gnome,
+            ),
+        ] {
+            assert_eq!(
+                reg(body, desktops),
+                AutostartRegistration::default(),
+                "{body:?} {desktops:?}"
+            );
+        }
+        for (body, desktops) in [
+            ("Type=Application\nOnlyShowIn=GNOME;\nExec=\n", gnome),
+            ("Type=Application\nOnlyShowIn=KDE;GNOME;\nExec=\n", gnome),
+            ("Type=Application\nNotShowIn=KDE;\nExec=\n", gnome),
+            ("Type=Application\nNotShowIn=\nExec=\n", gnome),
+            (
+                "Type=Application\nOnlyShowIn=GNOME;\nExec=\n",
+                &["ubuntu", "GNOME"][..],
+            ),
+        ] {
+            assert!(reg(body, desktops).exec_broken, "{body:?} {desktops:?}");
+        }
+
+        // TryExec guard is carried through a healthy Exec (own
+        // written form included); empty/invalid guards are
+        // broken; spaces and keyfile escapes in the plain path
+        // string survive.
+        let own = autostart_desktop_entry_text(current, None);
+        let r = linux_autostart_registration(
+            &format!("{own}TryExec=/nonexistent-old/guard\n"),
+            current,
+            gnome,
+        );
+        assert!(!r.exec_broken);
+        assert_eq!(r.target.as_deref(), Some(current));
+        assert_eq!(
+            r.try_exec.as_deref(),
+            Some(Path::new("/nonexistent-old/guard"))
+        );
+        for body in [
+            "Type=Application\nExec=/opt/launcher\nTryExec=\n",
+            "Type=Application\nExec=/opt/launcher\nTryExec=/opt/a\\$b/guard\n",
+        ] {
+            assert!(reg(body, gnome).exec_broken, "{body:?}");
+        }
+        let r = reg(
+            "Type=Application\nExec=/opt/launcher\nTryExec=/opt/My Apps/guard\n",
+            gnome,
+        );
+        assert_eq!(r.try_exec.as_deref(), Some(Path::new("/opt/My Apps/guard")));
+        let r = reg(
+            "Type=Application\nExec=/opt/launcher\nTryExec=/opt/a\\\\b/guard\n",
+            gnome,
+        );
+        assert_eq!(r.try_exec.as_deref(), Some(Path::new(r"/opt/a\b/guard")));
+        // User-disabled with a stale guard: untouched.
+        assert_eq!(
+            reg(
+                "Type=Application\nHidden=true\nExec=/opt/launcher\nTryExec=/nonexistent/guard\n",
+                gnome
+            ),
+            AutostartRegistration::default()
+        );
+
+        // TryExec heal decision: only a definite not-executable
+        // absolute guard heals; unknown, relative, and disabled
+        // never do (and never probe).
+        let guard = Path::new("/nonexistent-old/guard");
+        assert!(autostart_try_exec_heal_needed(true, Some(guard), |_| Some(
+            false
+        )));
+        assert!(!autostart_try_exec_heal_needed(
+            true,
+            Some(guard),
+            |_| Some(true)
+        ));
+        assert!(!autostart_try_exec_heal_needed(true, Some(guard), |_| None));
+        assert!(!autostart_try_exec_heal_needed(
+            false,
+            Some(guard),
+            |_| panic!("probe must not run for a disabled entry")
+        ));
+        assert!(!autostart_try_exec_heal_needed(
+            true,
+            Some(Path::new("guard")),
+            |_| panic!("probe must not run for a relative guard")
+        ));
+        assert!(!autostart_try_exec_heal_needed(true, None, |_| panic!(
+            "probe must not run without a guard"
+        )));
+
+        // Launchable-target probe: executable file only.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = temp_dir("autostart-exec-probe");
+            let file = dir.join("launcher");
+            fs::write(&file, b"x").unwrap();
+            fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(!autostart_target_executable(&file));
+            fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(autostart_target_executable(&file));
+            assert!(!autostart_target_executable(&dir));
+            assert!(!autostart_target_executable(&dir.join("missing")));
+            let _ = fs::remove_dir_all(&dir);
         }
     }
 
