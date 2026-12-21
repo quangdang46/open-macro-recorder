@@ -155,6 +155,10 @@ pub fn create_playback_host() -> Box<dyn PlaybackHost> {
 /// quote as the group delimiter, so a quoted path ending in a
 /// backslash (`"C:\My Dir\\" --flag`) closes where its author
 /// closed it instead of swallowing the following arguments.
+/// Only space and tab separate — `CommandLineToArgvW` knows no
+/// other delimiter, so a non-breaking space or a vertical tab
+/// inside an argument (a pasted file name, say) stays part of
+/// that argument instead of splitting it in two.
 /// Backslashes not before a quote are literal. An argument is
 /// emitted even when it ends up empty (`a "" b` ->
 /// `["a", "", "b"]`), and an unbalanced quote carries the group
@@ -166,14 +170,14 @@ pub(crate) fn split_arguments(args: &str) -> Vec<String> {
     let mut in_quotes = false;
     let mut i = 0;
     while i < chars.len() {
-        while i < chars.len() && chars[i].is_whitespace() {
+        while i < chars.len() && matches!(chars[i], ' ' | '\t') {
             i += 1;
         }
         if i == chars.len() {
             break;
         }
         let mut cur = String::new();
-        while i < chars.len() && (in_quotes || !chars[i].is_whitespace()) {
+        while i < chars.len() && (in_quotes || !matches!(chars[i], ' ' | '\t')) {
             let c = chars[i];
             if c == '\\' {
                 // Consume the whole run at once: only a run that
@@ -460,6 +464,32 @@ mod tests {
         // single `\"` is still a literal quote.
         assert_eq!(split_arguments(r"a\\b c\"), vec![r"a\\b", r"c\"]);
         assert_eq!(split_arguments(r#"c\"d plain"#), vec![r#"c"d"#, "plain"]);
+    }
+
+    #[test]
+    fn split_arguments_only_space_and_tab_separate() {
+        // Regression: the split used `char::is_whitespace`, so a
+        // non-breaking space (U+00A0, and the narrow U+202F in
+        // screenshot-style file names) or a vertical tab / form
+        // feed inside an argument separated it into two on
+        // Linux/macOS, while the Windows command-line rules the
+        // string is authored under (`CommandLineToArgvW`) treat
+        // only space and tab as delimiters — the same macro
+        // handed the program different arguments per platform.
+        assert_eq!(
+            split_arguments("report\u{a0}2026.txt --flag"),
+            vec!["report\u{a0}2026.txt", "--flag"]
+        );
+        assert_eq!(
+            split_arguments("shot\u{202f}PM.png\t--flag"),
+            vec!["shot\u{202f}PM.png", "--flag"]
+        );
+        assert_eq!(
+            split_arguments("a\u{b}b a\u{c}b a\rb a\nb"),
+            vec!["a\u{b}b", "a\u{c}b", "a\rb", "a\nb"]
+        );
+        // Space and tab still separate, runs of them included.
+        assert_eq!(split_arguments(" \t a \t b\t"), vec!["a", "b"]);
     }
 
     #[test]

@@ -462,12 +462,16 @@ fn expand_spellings<'a>(
                 }
                 i += 1;
             }
+            // Word boundaries are space/tab only, matching the
+            // argument split that runs after expansion: a vertical
+            // tab or form feed inside an argument does not start a
+            // new word there, so a tilde after one is data.
             b'~' if !in_quotes
                 && (i == 0
-                    || (tilde == Tilde::WordLeading && bytes[i - 1].is_ascii_whitespace()))
+                    || (tilde == Tilde::WordLeading && matches!(bytes[i - 1], b' ' | b'\t')))
                 && (i + 1 == bytes.len()
                     || matches!(bytes[i + 1], b'/' | b'\\')
-                    || (tilde == Tilde::WordLeading && bytes[i + 1].is_ascii_whitespace())) =>
+                    || (tilde == Tilde::WordLeading && matches!(bytes[i + 1], b' ' | b'\t'))) =>
             {
                 match lookup("HOME", false) {
                     Some(home) if !home.is_empty() => {
@@ -1109,6 +1113,14 @@ mod expand_tests {
         // `\\"` ends it (the tilde after it expands).
         assert_eq!(args(r#""a\" ~/x""#), r#""a\" ~/x""#);
         assert_eq!(args(r#""a\\" ~/x"#), r#""a\\" /home/u/x"#);
+        // Only space/tab start a new word for the split that
+        // follows, so a tilde after a vertical tab / form feed /
+        // non-breaking space is mid-argument data, not a home
+        // spelling; after a tab it still expands.
+        assert_eq!(args("a\u{b}~/x"), "a\u{b}~/x");
+        assert_eq!(args("a\u{c}~/x"), "a\u{c}~/x");
+        assert_eq!(args("a\u{a0}~/x"), "a\u{a0}~/x");
+        assert_eq!(args("a\t~/x"), "a\t/home/u/x");
     }
 
     #[cfg(unix)]
