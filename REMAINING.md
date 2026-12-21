@@ -2859,6 +2859,26 @@ evidence from the named platform before it is marked done.
   macOS open-documents caller branch and real Finder/Dock,
   Windows/macOS/desktop behaviour remain DOC-20.
 
+- Audit slices merged 2026-12-21 (merged head 22ff4ed targeted
+  green Xvfb `-j1`: engine atomic/sweep 33/0, ui lib
+  bounded/fallback_prompt 29/0, ui bins bounded 4/0 + 1/0):
+  engine atomic writers (`write_file_atomic`, `atomic_replace`,
+  streamed in-place backup) retry once with a short hashed
+  staging name when the long tmp suffix exceeds the component
+  limit, so 250/255-byte destinations save and orphan sweep
+  still recognises their staging files per destination; the
+  duplicated `bounded_display_line`/`bounded_error_line` copies
+  in dialog_shell/main/launcher are now the one shared
+  dialog_text pair re-exported at the crate root; fallback
+  prompt title/body escape controls and bidi overrides within
+  the display cap (body keeps real newline/tab/CRLF, the
+  editable initial path stays verbatim). Residuals: ui guarded
+  writer staging has no destination hash (per-destination sweep
+  misses its orphans); app-crate bounded copy and
+  `record_play::bounded_dialog_text` remain separate by design;
+  fallback portal connect/hello is not bounded by the 2s method
+  timeout; real Windows/macOS/desktop behaviour remains DOC-20.
+
 ## Hard platform limits (documented, not bugs)
 
 - Wayland: window operations, `block_input`, any-input and
