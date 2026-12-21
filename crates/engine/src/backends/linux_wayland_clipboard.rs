@@ -220,59 +220,57 @@ impl PortalClipboard {
             return Ok(ClipboardTextRead::Text(None));
         }
         let owner_known = mime_types.is_some();
-        let mut last_err = None;
-        for mime in candidates {
-            match self.selection_read(mime, max_bytes) {
-                // TooLarge is definitive for every MIME spelling of
-                // the same selection; do not drain it again.
-                Ok(read @ ClipboardTextRead::TooLarge) => return Ok(read),
-                Ok(read) => return Ok(read),
-                Err(e) => last_err = Some(e),
-            }
-        }
-        if !owner_known {
-            // No owner signal seen yet and the probe reads failed:
-            // the ordinary explanation is an empty clipboard (no
-            // selection owner at all), not a broken session.
-            // Report "no text" so the caller reads `Some("")` like
-            // the other backends instead of warning that the
-            // clipboard is unavailable on first use.
-            return Ok(ClipboardTextRead::Text(None));
-        }
-        // A known text owner whose read failed: owner vanished
-        // mid-read or the session lost clipboard access. Report
-        // the last error so the caller can warn once instead of
-        // pretending the clipboard is simply empty.
-        Err(last_err.unwrap_or_else(|| "portal SelectionRead failed".to_owned()))
+        resolve_selection_reads(
+            candidates
+                .into_iter()
+                .map(|mime| self.selection_read(mime, max_bytes)),
+            owner_known,
+        )
     }
 
-    fn selection_read(&self, mime: &str, max_bytes: usize) -> PortalResult<ClipboardTextRead> {
-        let reply = self
-            .conn
-            .call_method(
-                Some(PORTAL_DEST),
-                PORTAL_PATH,
-                Some(CLIPBOARD_IFACE),
-                "SelectionRead",
-                &(self.session.clone(), mime),
-            )
-            .map_err(|e| err("portal SelectionRead call", e))?;
-        let fd: ZOwnedFd = reply
-            .body()
-            .deserialize()
-            .map_err(|e| err("portal SelectionRead reply", e))?;
+    fn selection_read(&self, mime: &str, max_bytes: usize) -> SelectionReadOutcome {
+        let reply = match self.conn.call_method(
+            Some(PORTAL_DEST),
+            PORTAL_PATH,
+            Some(CLIPBOARD_IFACE),
+            "SelectionRead",
+            &(self.session.clone(), mime),
+        ) {
+            Ok(reply) => reply,
+            // The call itself was refused: no owner, an owner
+            // offering no such type, or a session without
+            // clipboard access — indistinguishable here.
+            Err(e) => return SelectionReadOutcome::Refused(err("portal SelectionRead call", e)),
+        };
+        // Past the call an owner answered, so every failure from
+        // here is a real read failure, never an empty clipboard:
+        // folding it into "no text" made a TYPE TEXT snapshot
+        // restore "" over contents it never retained, with no
+        // loss warning.
+        let fd: ZOwnedFd = match reply.body().deserialize() {
+            Ok(fd) => fd,
+            Err(e) => {
+                return SelectionReadOutcome::Failed(err("portal SelectionRead reply", e));
+            }
+        };
         let bytes = match read_fd_with_deadline(OwnedFd::from(fd), READ_DEADLINE, max_bytes) {
             Ok(bytes) => bytes,
-            Err(ReadFdError::TooLarge) => return Ok(ClipboardTextRead::TooLarge),
-            Err(ReadFdError::Failed(e)) => return Err(e),
+            Err(ReadFdError::TooLarge) => {
+                return SelectionReadOutcome::Read(ClipboardTextRead::TooLarge);
+            }
+            Err(ReadFdError::Failed(e)) => return SelectionReadOutcome::Failed(e),
         };
-        let text = decode_clipboard_text(&bytes);
-        // Lossy decoding can expand invalid bytes past the raw
+        let Some(text) = decode_clipboard_text(&bytes, mime) else {
+            return SelectionReadOutcome::Failed(format!(
+                "portal clipboard text ({mime}) is not valid UTF-8"
+            ));
+        };
+        // Lossy/Latin-1 decoding can expand bytes past the raw
         // cap; the decoded text is what the caller's cap bounds.
         if text.len() > max_bytes {
-            return Ok(ClipboardTextRead::TooLarge);
+            return SelectionReadOutcome::Read(ClipboardTextRead::TooLarge);
         }
-        Ok(ClipboardTextRead::Text(Some(text)))
+        SelectionReadOutcome::Read(ClipboardTextRead::Text(Some(text)))
     }
 
     /// Advertise `text` as the clipboard selection. The bytes are
@@ -327,6 +325,63 @@ impl PortalClipboard {
     }
 }
 
+/// Outcome of one `SelectionRead` attempt.
+enum SelectionReadOutcome {
+    /// Text (or the too-large verdict) was read.
+    Read(ClipboardTextRead),
+    /// The `SelectionRead` call itself was refused. With no
+    /// owner signal seen yet this is the ordinary empty/non-text
+    /// clipboard; for a known text owner it is a failed read.
+    Refused(String),
+    /// An owner answered but the transfer or decode failed —
+    /// contents exist that were not retained, so this is a
+    /// failed read even when no owner signal was seen yet.
+    Failed(String),
+}
+
+/// Fold per-MIME outcomes into the read result, pulling lazily
+/// so a decisive outcome (text, too-large) stops asking for
+/// further spellings. A failed transfer/decode always reports
+/// its error; refused calls report theirs only for a known
+/// text owner — with no owner signal yet, refusal is how an
+/// empty or non-text clipboard presents, and reporting "no
+/// text" lets the caller read `Some("")` like the other
+/// backends instead of warning on first use. Pure, for tests.
+fn resolve_selection_reads(
+    outcomes: impl Iterator<Item = SelectionReadOutcome>,
+    owner_known: bool,
+) -> PortalResult<ClipboardTextRead> {
+    let mut refused = None;
+    let mut failed = None;
+    for outcome in outcomes {
+        match outcome {
+            // TooLarge is definitive for every MIME spelling of
+            // the same selection; do not drain it again.
+            SelectionReadOutcome::Read(read) => return Ok(read),
+            SelectionReadOutcome::Refused(e) => refused = Some(e),
+            // Keep the first failure; a later spelling may still
+            // succeed (e.g. a Latin-1 `text/plain` beside a
+            // corrupt UTF-8 one).
+            SelectionReadOutcome::Failed(e) => {
+                if failed.is_none() {
+                    failed = Some(e);
+                }
+            }
+        }
+    }
+    if let Some(e) = failed {
+        return Err(e);
+    }
+    if owner_known {
+        // A known text owner whose read was refused: owner
+        // vanished mid-read or the session lost clipboard
+        // access. Report it so the caller can warn once instead
+        // of pretending the clipboard is simply empty.
+        return Err(refused.unwrap_or_else(|| "portal SelectionRead failed".to_owned()));
+    }
+    Ok(ClipboardTextRead::Text(None))
+}
+
 /// Pick the MIME type to read from an owner's advertised list.
 /// Pure, for unit tests.
 fn pick_read_mime<'a>(owner_mime_types: &[String]) -> Option<&'a str> {
@@ -335,12 +390,23 @@ fn pick_read_mime<'a>(owner_mime_types: &[String]) -> Option<&'a str> {
         .find(|mime| owner_mime_types.iter().any(|t| t == mime))
 }
 
-/// Clipboard bytes -> text: UTF-8, lossy on invalid sequences
-/// (a `text/plain` owner may not be UTF-8 in practice), with one
-/// trailing NUL stripped (some owners include the terminator).
-fn decode_clipboard_text(bytes: &[u8]) -> String {
+/// Clipboard bytes -> text, with one trailing NUL stripped
+/// (some owners include the terminator). A type that promises
+/// UTF-8 decodes strictly: `None` is a failed read, like the
+/// other backends' undecodable-text case — lossy replacement
+/// would let a snapshot "restore" corrupted text over the
+/// original with no warning. `STRING` is ISO Latin-1 (its X11
+/// meaning); the unqualified spellings stay lossy, since a
+/// `text/plain` owner may not be UTF-8 in practice.
+fn decode_clipboard_text(bytes: &[u8], mime: &str) -> Option<String> {
     let bytes = bytes.strip_suffix(b"\0").unwrap_or(bytes);
-    String::from_utf8_lossy(bytes).into_owned()
+    match mime {
+        "text/plain;charset=utf-8" | "UTF8_STRING" => {
+            std::str::from_utf8(bytes).ok().map(str::to_owned)
+        }
+        "STRING" => Some(bytes.iter().map(|&b| b as char).collect()),
+        _ => Some(String::from_utf8_lossy(bytes).into_owned()),
+    }
 }
 
 /// Why draining a selection fd stopped short of EOF.
@@ -594,11 +660,69 @@ mod tests {
     }
 
     #[test]
-    fn decode_clipboard_text_strips_one_trailing_nul_and_is_lossy() {
-        assert_eq!(decode_clipboard_text(b"hello\0"), "hello");
-        assert_eq!(decode_clipboard_text(b"hello"), "hello");
-        assert_eq!(decode_clipboard_text(b""), "");
-        assert_eq!(decode_clipboard_text(&[0xff, b'a']), "\u{fffd}a");
+    fn decode_clipboard_text_strips_one_trailing_nul_and_splits_by_mime() {
+        let utf8 = "text/plain;charset=utf-8";
+        assert_eq!(
+            decode_clipboard_text(b"hello\0", utf8).as_deref(),
+            Some("hello")
+        );
+        assert_eq!(
+            decode_clipboard_text(b"hello", utf8).as_deref(),
+            Some("hello")
+        );
+        assert_eq!(decode_clipboard_text(b"", utf8).as_deref(), Some(""));
+        // A type promising UTF-8 fails strictly instead of
+        // lossy-replacing bytes a snapshot would restore
+        // corrupted; the unqualified spelling stays lossy and
+        // STRING expands as Latin-1.
+        assert_eq!(decode_clipboard_text(&[0xff, b'a'], utf8), None);
+        assert_eq!(decode_clipboard_text(&[0xff, b'a'], "UTF8_STRING"), None);
+        assert_eq!(
+            decode_clipboard_text(&[0xff, b'a'], "text/plain").as_deref(),
+            Some("\u{fffd}a")
+        );
+        assert_eq!(
+            decode_clipboard_text(&[0xe9], "STRING").as_deref(),
+            Some("é")
+        );
+    }
+
+    #[test]
+    fn resolve_selection_reads_splits_refusal_from_failure() {
+        let refused = || SelectionReadOutcome::Refused("refused".to_owned());
+        let failed = || SelectionReadOutcome::Failed("drain failed".to_owned());
+        // No owner signal yet: refused probes are the empty /
+        // non-text clipboard, read quietly as no text.
+        assert_eq!(
+            resolve_selection_reads([refused(), refused()].into_iter(), false).unwrap(),
+            ClipboardTextRead::Text(None)
+        );
+        // But an answered transfer that then failed is a real
+        // read failure even with no owner signal — it must not
+        // fold into the empty case a snapshot restores over.
+        assert_eq!(
+            resolve_selection_reads([failed(), refused()].into_iter(), false).unwrap_err(),
+            "drain failed"
+        );
+        // A known text owner refusing is a failed read too.
+        assert_eq!(
+            resolve_selection_reads([refused()].into_iter(), true).unwrap_err(),
+            "refused"
+        );
+        // A later spelling succeeding wins over an earlier
+        // failure, and text stops the fold.
+        assert_eq!(
+            resolve_selection_reads(
+                [
+                    failed(),
+                    SelectionReadOutcome::Read(ClipboardTextRead::Text(Some("hi".to_owned()))),
+                ]
+                .into_iter(),
+                false
+            )
+            .unwrap(),
+            ClipboardTextRead::Text(Some("hi".to_owned()))
+        );
     }
 
     #[test]

@@ -382,8 +382,10 @@ pub fn clipboard_snapshot_formats() -> ClipboardSnapshot {
 /// that format away — makes the whole snapshot
 /// [`ClipboardFormatsSnapshot::TooLarge`]; the partial copy is
 /// dropped. A clipboard that cannot be opened, an enumeration
-/// that fails part-way, or any enumerated format that cannot
-/// be fetched/locked is [`ClipboardFormatsSnapshot::Partial`]:
+/// that fails part-way, any enumerated format that cannot
+/// be fetched/locked, or one whose every format was a skipped
+/// GDI-handle format with nothing retained is
+/// [`ClipboardFormatsSnapshot::Partial`]:
 /// no partial list is retained (restoring one would silently
 /// drop the missing formats), so the caller falls back to the
 /// text channel and warns instead of restoring a subset — or
@@ -396,6 +398,7 @@ pub fn clipboard_snapshot_formats_capped(max_bytes: usize) -> ClipboardFormatsSn
     let mut used = 0usize;
     let mut too_large = false;
     let mut partial = false;
+    let mut saw_skipped = false;
     // SAFETY: clipboard is open for the duration of the enumeration.
     unsafe {
         let mut format = 0u32;
@@ -414,6 +417,7 @@ pub fn clipboard_snapshot_formats_capped(max_bytes: usize) -> ClipboardFormatsSn
                 break;
             }
             if !crate::backends::windows_pure::clipboard_format_is_snapshotable(format) {
+                saw_skipped = true;
                 continue;
             }
             let Ok(handle) = GetClipboardData(format) else {
@@ -452,7 +456,11 @@ pub fn clipboard_snapshot_formats_capped(max_bytes: usize) -> ClipboardFormatsSn
     close_clipboard();
     if too_large {
         ClipboardFormatsSnapshot::TooLarge
-    } else if partial {
+    } else if crate::backends::windows_pure::clipboard_snapshot_is_partial(
+        partial,
+        saw_skipped,
+        list.len(),
+    ) {
         // Drop the partial copy: only the degraded text
         // fallback (plus the warning) may restore anything.
         ClipboardFormatsSnapshot::Partial
