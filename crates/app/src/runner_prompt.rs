@@ -315,58 +315,251 @@ pub(crate) struct PromptService {
     pending: Rc<RefCell<Vec<PendingPrompt>>>,
 }
 
-/// Height in px for a Message/Confirm dialog showing `text` — the
-/// native `MessageBox` auto-sizes to its (wrapped) text, but the
-/// runner dialog was a fixed 96px box, so any message past ~2 short
-/// lines was clipped unreadable in a compiled exe. Estimate the
-/// wrapped line count at the 268px text width (11px font, ~42 chars
-/// per line — deliberately conservative so the estimate errs tall)
-/// and grow the box, capped at 480px where the body's Flickable
-/// scroll takes over. 96px floor keeps short messages at the
-/// established size.
+/// Wrapped-line estimate shared by the message body and the prompt
+/// label: 268px text width at the 11px font is ~42 chars per line
+/// (deliberately conservative, so the estimate errs tall).
+const PROMPT_CHARS_PER_LINE: usize = 42;
+const PROMPT_LINE_PX: i32 = 15;
+/// Prompt-label lines shown before the label is elided (see
+/// [`bounded_prompt_label`]); the dialog grows by one line height
+/// per extra label line up to this cap.
+const MAX_PROMPT_LABEL_LINES: usize = 6;
+/// Most chars handed to the Slint message body. The body wraps and
+/// scrolls, but shaping/layout of a macro-controlled payload (a
+/// huge clipboard/file embed) must not stall the UI thread, so an
+/// over-long message is cut at this bound with an explicit marker
+/// instead of being passed through whole.
+const MAX_MESSAGE_DISPLAY_CHARS: usize = 16_384;
+/// Most chars in the dialog title bar. Prompt modes title the
+/// window with the prompt text itself, which is macro-controlled
+/// and unbounded; a title bar can only show a short single line.
+const MAX_PROMPT_TITLE_CHARS: usize = 96;
+
 /// Integer prompt answer: the GUI numeric field's grammar + clamp
 /// (0..=100000), falling back to the engine default on invalid text.
 fn parse_int_answer(raw: &str, default_value: i32) -> i32 {
     eng::parse_updown_int(raw, 0, 100_000).unwrap_or(default_value)
 }
 
+/// Estimated wrapped line count of `text` at
+/// [`PROMPT_CHARS_PER_LINE`], counting explicit newlines (CRLF
+/// counts once). Stops as soon as the count exceeds `cap` and
+/// returns that over-cap count, so the scan is bounded by
+/// `cap * PROMPT_CHARS_PER_LINE` chars however large `text` is —
+/// message/label text is macro-controlled and can embed a huge
+/// payload, and counting it whole on the UI thread (or letting the
+/// count overflow the height arithmetic) is never needed for a
+/// height that caps anyway.
+fn wrapped_lines_capped(text: &str, cap: usize) -> usize {
+    let mut completed: usize = 0;
+    let mut segment_chars: usize = 0;
+    let mut pending_cr = false;
+    for c in text.chars() {
+        if c == '\n' {
+            completed += segment_chars.div_ceil(PROMPT_CHARS_PER_LINE).max(1);
+            segment_chars = 0;
+            pending_cr = false;
+            if completed + 1 > cap {
+                return completed + 1;
+            }
+        } else if c == '\r' {
+            // Counted only if not the CR of a CRLF pair.
+            if pending_cr {
+                segment_chars += 1;
+            }
+            pending_cr = true;
+            if completed + (segment_chars + 1).div_ceil(PROMPT_CHARS_PER_LINE).max(1) > cap {
+                return cap + 1;
+            }
+        } else {
+            if pending_cr {
+                segment_chars += 1;
+                pending_cr = false;
+            }
+            segment_chars += 1;
+            if completed + segment_chars.div_ceil(PROMPT_CHARS_PER_LINE).max(1) > cap {
+                return cap + 1;
+            }
+        }
+    }
+    completed + segment_chars.div_ceil(PROMPT_CHARS_PER_LINE).max(1)
+}
+
+/// Longest prefix of `text` estimated to wrap within `budget`
+/// lines. Scans only until the budget is exceeded.
+fn take_prefix_wrapped_lines(text: &str, budget: usize) -> &str {
+    let mut completed: usize = 0;
+    let mut segment_chars: usize = 0;
+    let mut pending_cr = false;
+    let mut safe_end = 0;
+    for (idx, c) in text.char_indices() {
+        if c == '\n' {
+            completed += segment_chars.div_ceil(PROMPT_CHARS_PER_LINE).max(1);
+            segment_chars = 0;
+            pending_cr = false;
+            if completed + 1 > budget {
+                break;
+            }
+        } else if c == '\r' {
+            if pending_cr {
+                segment_chars += 1;
+            }
+            pending_cr = true;
+            if completed + (segment_chars + 1).div_ceil(PROMPT_CHARS_PER_LINE).max(1) > budget {
+                break;
+            }
+        } else {
+            if pending_cr {
+                segment_chars += 1;
+                pending_cr = false;
+            }
+            segment_chars += 1;
+            if completed + segment_chars.div_ceil(PROMPT_CHARS_PER_LINE).max(1) > budget {
+                break;
+            }
+        }
+        safe_end = idx + c.len_utf8();
+    }
+    &text[..safe_end]
+}
+
+/// Longest suffix of `text` estimated to wrap within `budget`
+/// lines. Scans backwards only until the budget is exceeded.
+fn take_suffix_wrapped_lines(text: &str, budget: usize) -> &str {
+    let mut completed: usize = 0;
+    let mut segment_chars: usize = 0;
+    // Previous char in reverse order was '\n', so a '\r' now is
+    // that newline's CRLF partner and does not count.
+    let mut after_newline = false;
+    let mut safe_start = text.len();
+    for (idx, c) in text.char_indices().rev() {
+        if c == '\n' {
+            completed += segment_chars.div_ceil(PROMPT_CHARS_PER_LINE).max(1);
+            segment_chars = 0;
+            after_newline = true;
+            if completed + 1 > budget {
+                break;
+            }
+        } else if c == '\r' && after_newline {
+            after_newline = false;
+        } else {
+            after_newline = false;
+            segment_chars += 1;
+            if completed + segment_chars.div_ceil(PROMPT_CHARS_PER_LINE).max(1) > budget {
+                break;
+            }
+        }
+        safe_start = idx;
+    }
+    &text[safe_start..]
+}
+
+/// Display text for the prompt label (REPEAT / SET CLIPBOARD
+/// modes). The label used to be a single unwrapped `Text` in the
+/// fixed 152px dialog, so a long macro-authored prompt text was
+/// silently clipped at the dialog edge. Now the label wraps and
+/// the dialog grows (see [`prompt_label_height_px`]), and a label
+/// still too long for [`MAX_PROMPT_LABEL_LINES`] lines is elided
+/// in the middle — head and tail (where the actual question
+/// usually sits) kept, marked with an ellipsis on its own line —
+/// so the whole displayed label is readable at once and the cut
+/// is explicit, never silent. Both scans are line-budget bounded,
+/// so a huge prompt text cannot stall the UI thread.
+fn bounded_prompt_label(text: &str) -> String {
+    if wrapped_lines_capped(text, MAX_PROMPT_LABEL_LINES) <= MAX_PROMPT_LABEL_LINES {
+        return text.to_string();
+    }
+    let head = take_prefix_wrapped_lines(text, 3).trim_end_matches(['\r', '\n']);
+    let tail = take_suffix_wrapped_lines(text, 2).trim_start_matches(['\r', '\n']);
+    match (head.is_empty(), tail.is_empty()) {
+        (false, false) => format!("{head}\n\u{2026}\n{tail}"),
+        (false, true) => format!("{head}\n\u{2026}"),
+        (true, false) => format!("\u{2026}\n{tail}"),
+        (true, true) => "\u{2026}".to_string(),
+    }
+}
+
+/// Display text for the Message/Confirm body: verbatim up to
+/// [`MAX_MESSAGE_DISPLAY_CHARS`], then cut with an explicit
+/// truncation marker (the body wraps and scrolls within the
+/// bound). The scan stops at the bound.
+fn bounded_message_text(text: &str) -> String {
+    match text.char_indices().nth(MAX_MESSAGE_DISPLAY_CHARS) {
+        None => text.to_string(),
+        Some((idx, _)) => format!(
+            "{}\n\u{2026} (truncated)",
+            text[..idx].trim_end_matches(['\r', '\n'])
+        ),
+    }
+}
+
+/// Display text for the dialog title bar: verbatim when short,
+/// otherwise middle-elided to [`MAX_PROMPT_TITLE_CHARS`] chars
+/// (head and tail kept, ellipsis marked) with control characters
+/// flattened to spaces — a title bar shows one line, so an
+/// embedded newline/control could only clip or garble it. Head
+/// and tail scans are bounded; the middle is never walked.
+fn bounded_prompt_title(title: &str) -> String {
+    fn flatten(c: char) -> char {
+        if c.is_control() {
+            ' '
+        } else {
+            c
+        }
+    }
+    if title.char_indices().nth(MAX_PROMPT_TITLE_CHARS).is_none() {
+        return title.chars().map(flatten).collect();
+    }
+    const HEAD_CHARS: usize = 64;
+    const TAIL_CHARS: usize = MAX_PROMPT_TITLE_CHARS - HEAD_CHARS - 1;
+    let head: String = title.chars().take(HEAD_CHARS).map(flatten).collect();
+    let mut tail: Vec<char> = title.chars().rev().take(TAIL_CHARS).map(flatten).collect();
+    tail.reverse();
+    let tail: String = tail.into_iter().collect();
+    format!("{head}\u{2026}{tail}")
+}
+
+/// Height in px of the prompt-label area showing `display_label`
+/// (already bounded by [`bounded_prompt_label`]): one line for a
+/// short label, growing per wrapped line to the
+/// [`MAX_PROMPT_LABEL_LINES`] cap. The `.slint` side shifts the
+/// input field and OK button down by the excess over one line and
+/// grows the dialog by the same amount, so a wrapped label never
+/// overlaps the controls below it.
+fn prompt_label_height_px(display_label: &str) -> i32 {
+    let lines = wrapped_lines_capped(display_label, MAX_PROMPT_LABEL_LINES)
+        .min(MAX_PROMPT_LABEL_LINES)
+        .max(1);
+    lines as i32 * PROMPT_LINE_PX
+}
+
+/// Height in px for a Message/Confirm dialog showing `text` — the
+/// native `MessageBox` auto-sizes to its (wrapped) text, but the
+/// runner dialog was a fixed 96px box, so any message past ~2 short
+/// lines was clipped unreadable in a compiled exe. Estimate the
+/// wrapped line count and grow the box, capped at 480px where the
+/// body's Flickable scroll takes over. 96px floor keeps short
+/// messages at the established size.
 fn message_dialog_height_px(text: &str) -> i32 {
-    const CHARS_PER_LINE: usize = 42;
-    const LINE_PX: i32 = 15;
     // 14px top margin + 12px gap + 23px button + 11px bottom margin.
     const CHROME_PX: i32 = 60;
     // Count only up to the line count that already reaches the
-    // 480px cap: message text is macro-controlled (it can embed a
-    // huge clipboard/file payload), so an unbounded count both
-    // overflowed the height arithmetic past ~143M lines (debug
-    // panic, release wrap back to the 96px floor) and scanned the
-    // whole payload on the UI thread for a height that caps anyway.
-    const MAX_LINES: usize = ((480 - CHROME_PX) / LINE_PX) as usize;
-    let mut lines: usize = 0;
-    for seg in text.split('\n') {
-        let seg = seg.strip_suffix('\r').unwrap_or(seg);
-        let remaining = MAX_LINES - lines;
-        lines += seg
-            .chars()
-            .take(remaining * CHARS_PER_LINE)
-            .count()
-            .div_ceil(CHARS_PER_LINE)
-            .max(1);
-        if lines >= MAX_LINES {
-            break;
-        }
-    }
-    (CHROME_PX + lines as i32 * LINE_PX).clamp(96, 480)
+    // 480px cap (28 lines); the capped scan also bounds the work.
+    const MAX_LINES: usize = ((480 - CHROME_PX) / PROMPT_LINE_PX) as usize;
+    let lines = wrapped_lines_capped(text, MAX_LINES).min(MAX_LINES);
+    (CHROME_PX + lines as i32 * PROMPT_LINE_PX).clamp(96, 480)
 }
 
-/// LOGICAL dialog size in px for a prompt `mode` showing `text` —
-/// must match `ui/runner_prompt.slint` (`width: 292px`; prompt modes
-/// `152px`, Message/Confirm the Rust-sized `dialog-height`). The
-/// centring in `spawn_dialog` used to hardcode 292x152 for every
-/// mode, so Message/Confirm dialogs sat below centre.
+/// LOGICAL dialog size in px for a prompt `mode` showing the
+/// bounded display `text` — must match `ui/runner_prompt.slint`
+/// (`width: 292px`; prompt modes the 152px base plus the label
+/// area's excess over one line, Message/Confirm the Rust-sized
+/// `dialog-height`). The centring in `spawn_dialog` used to
+/// hardcode 292x152 for every mode, so Message/Confirm dialogs sat
+/// below centre.
 fn dialog_size_px(mode: i32, text: &str) -> (i32, i32) {
     if mode >= 2 {
-        (292, 152)
+        (292, 152 + prompt_label_height_px(text) - PROMPT_LINE_PX)
     } else {
         (292, message_dialog_height_px(text))
     }
@@ -620,10 +813,22 @@ impl PromptService {
                 return;
             }
         };
-        dlg.set_dialog_title(title.into());
-        dlg.set_prompt_text(text.into());
+        // Bound what reaches Slint: the title bar shows one short
+        // line, the prompt label wraps within a capped area
+        // (middle-elided past it), and the message body wraps and
+        // scrolls within a char bound — macro-controlled text is
+        // unbounded and must neither clip silently nor stall
+        // layout. Sizing/centring below use the same display text.
+        let display_text = if mode >= 2 {
+            bounded_prompt_label(text)
+        } else {
+            bounded_message_text(text)
+        };
+        dlg.set_dialog_title(bounded_prompt_title(title).into());
+        dlg.set_prompt_text(display_text.clone().into());
         dlg.set_mode(mode);
-        dlg.set_dialog_height(dialog_size_px(mode, text).1 as f32);
+        dlg.set_dialog_height(dialog_size_px(mode, &display_text).1 as f32);
+        dlg.set_label_height(prompt_label_height_px(&display_text) as f32);
         dlg.set_int_text(int_text.into());
         dlg.set_string_value(string_value.into());
 
@@ -698,10 +903,10 @@ impl PromptService {
         // deferred re-centre covers realisation lag (the
         // `center_dialog` retry pattern); it no-ops if the user
         // already answered (dialog hidden).
-        center_prompt_dialog(&dlg, mode, text);
+        center_prompt_dialog(&dlg, mode, &display_text);
         {
             let weak = dlg.as_weak();
-            let text = text.to_string();
+            let text = display_text;
             slint::Timer::single_shot(std::time::Duration::from_millis(50), move || {
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     if let Some(d) = weak.upgrade() {
@@ -995,8 +1200,8 @@ mod tests {
         .unwrap();
         assert_eq!(
             slint.matches("accessible-label: root.prompt-text;").count(),
-            4,
-            "int/string/multiline prompt fields and the message body must be named by prompt-text"
+            5,
+            "int/string/multiline prompt fields, the prompt label and the message body must be named by prompt-text"
         );
         for needle in [
             "accessible-role: button;",
@@ -1018,11 +1223,15 @@ mod tests {
         // Message (0) / Confirm (1) with short text: 96px floor.
         assert_eq!(dialog_size_px(0, "hi"), (292, 96));
         assert_eq!(dialog_size_px(1, "hi"), (292, 96));
-        // Integer (2) / String (3) / Multiline (4): 152px, text-sized
-        // growth does not apply to the PromptForm geometry.
+        // Integer (2) / String (3) / Multiline (4): 152px base for
+        // a one-line label, growing per wrapped label line to the
+        // 6-line cap (152 + 5*15) so the label never clips or
+        // overlaps the input field.
         assert_eq!(dialog_size_px(2, "hi"), (292, 152));
         assert_eq!(dialog_size_px(3, "hi"), (292, 152));
-        assert_eq!(dialog_size_px(4, &"x".repeat(500)), (292, 152));
+        assert_eq!(dialog_size_px(4, "one\ntwo\nthree"), (292, 182));
+        assert_eq!(dialog_size_px(4, &"x".repeat(500)), (292, 227));
+        assert_eq!(dialog_size_px(2, &"x".repeat(1_000_000)), (292, 227));
         // Out-of-range modes fall through like the `.slint`
         // `mode >= 2` condition's else branch.
         assert_eq!(dialog_size_px(-1, "hi"), (292, 96));
@@ -1070,13 +1279,113 @@ mod tests {
         for needle in [
             "wrap: word-wrap;",
             "msg-body := Flickable",
-            "height: root.mode >= 2 ? 152px : root.dialog-height;",
+            "height: root.mode >= 2 ? 152px + root.label-extra : root.dialog-height;",
         ] {
             assert!(
                 slint.contains(needle),
                 "runner_prompt.slint missing {needle}"
             );
         }
+    }
+
+    /// Regression: a long REPEAT / SET CLIPBOARD prompt label was a
+    /// single unwrapped `Text` in the fixed 152px dialog and
+    /// clipped silently at the dialog edge. The label now wraps,
+    /// the dialog grows to a 6-line cap, and a longer label is
+    /// middle-elided with head/tail kept and the cut marked.
+    #[test]
+    fn prompt_label_wraps_grows_and_elides_explicitly() {
+        // Short and moderately multiline labels render verbatim.
+        assert_eq!(bounded_prompt_label(""), "");
+        assert_eq!(
+            bounded_prompt_label("Enter the number of iterations:"),
+            "Enter the number of iterations:"
+        );
+        let six_lines = "one\ntwo\nthree\nfour\nfive\nsix";
+        assert_eq!(bounded_prompt_label(six_lines), six_lines);
+        assert_eq!(prompt_label_height_px(six_lines), 90);
+        assert_eq!(prompt_label_height_px("hi"), 15);
+
+        // Long single paragraph (no spaces to break on either):
+        // elided to at most 6 estimated lines, head and tail kept,
+        // ellipsis on its own line marking the cut.
+        let long = format!("HEAD{}TAIL", "x".repeat(500));
+        let shown = bounded_prompt_label(&long);
+        assert!(shown.starts_with("HEAD"), "{shown}");
+        assert!(shown.ends_with("TAIL"), "{shown}");
+        assert!(shown.contains("\n\u{2026}\n"), "{shown}");
+        assert!(wrapped_lines_capped(&shown, 99) <= MAX_PROMPT_LABEL_LINES);
+        assert_eq!(prompt_label_height_px(&shown), 90);
+
+        // Many short lines elide by lines, not just chars.
+        let many = (0..20)
+            .map(|i| format!("line{i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let shown = bounded_prompt_label(&many);
+        assert!(shown.starts_with("line0\nline1\nline2"), "{shown}");
+        assert!(shown.ends_with("line19"), "{shown}");
+        assert!(shown.contains("\n\u{2026}\n"), "{shown}");
+        assert!(wrapped_lines_capped(&shown, 99) <= MAX_PROMPT_LABEL_LINES);
+
+        // Huge labels stay bounded (scan and output) with the
+        // tail still reachable.
+        let huge = format!("{}END", "y".repeat(1_000_000));
+        let shown = bounded_prompt_label(&huge);
+        assert!(shown.chars().count() <= 3 * 42 + 3 + 2 * 42, "{shown}");
+        assert!(shown.ends_with("END"), "{shown}");
+        let shown = bounded_prompt_label(&"\n".repeat(1_000_000));
+        assert!(wrapped_lines_capped(&shown, 99) <= MAX_PROMPT_LABEL_LINES);
+
+        // The slint side must wrap the label inside the Rust-sized
+        // area and shift the controls below it.
+        let slint = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("ui/runner_prompt.slint"),
+        )
+        .unwrap();
+        for needle in [
+            "lbl-prompt := Flickable",
+            "height: root.label-height;",
+            "y: 43px + root.label-extra;",
+            "y: 31px + root.label-extra;",
+            "85px + root.label-extra",
+        ] {
+            assert!(
+                slint.contains(needle),
+                "runner_prompt.slint missing {needle}"
+            );
+        }
+        assert_eq!(slint.matches("wrap: word-wrap;").count(), 2);
+    }
+
+    /// Regression: message/title text reached Slint unbounded — a
+    /// huge MESSAGE BOX payload stalled layout despite the height
+    /// cap, and a long prompt text titled the window verbatim.
+    /// Both are now bounded with the cut marked explicitly.
+    #[test]
+    fn message_and_title_display_text_bounded() {
+        assert_eq!(bounded_message_text("short"), "short");
+        let exact = "x".repeat(MAX_MESSAGE_DISPLAY_CHARS);
+        assert_eq!(bounded_message_text(&exact), exact);
+        let shown = bounded_message_text(&format!("{exact}TAIL"));
+        assert!(shown.ends_with("\u{2026} (truncated)"), "{shown}");
+        assert!(!shown.contains("TAIL"));
+        assert!(shown.chars().count() <= MAX_MESSAGE_DISPLAY_CHARS + 16);
+        let shown = bounded_message_text(&"z".repeat(1_000_000));
+        assert!(shown.chars().count() <= MAX_MESSAGE_DISPLAY_CHARS + 16);
+
+        assert_eq!(bounded_prompt_title("Message"), "Message");
+        assert_eq!(bounded_prompt_title(""), "");
+        // Newlines/controls flatten: a title bar shows one line.
+        assert_eq!(bounded_prompt_title("a\nb\tc"), "a b c");
+        let long = format!("HEAD{}TAIL", "t".repeat(500));
+        let shown = bounded_prompt_title(&long);
+        assert!(shown.starts_with("HEAD"), "{shown}");
+        assert!(shown.ends_with("TAIL"), "{shown}");
+        assert!(shown.contains('\u{2026}'), "{shown}");
+        assert_eq!(shown.chars().count(), MAX_PROMPT_TITLE_CHARS);
+        let shown = bounded_prompt_title(&"t".repeat(1_000_000));
+        assert_eq!(shown.chars().count(), MAX_PROMPT_TITLE_CHARS);
     }
 
     /// Regression: if the prompt UI received a MESSAGE BOX but died

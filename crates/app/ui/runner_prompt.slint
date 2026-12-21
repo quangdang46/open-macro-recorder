@@ -55,6 +55,15 @@ export component RunnerPromptDialog inherits Window {
     // fixed 96px box — the tail of the message was simply unreadable
     // in a compiled exe.
     in property <length> dialog-height: 96px;
+    // Prompt-label area height, sized Rust-side from the wrapped
+    // (and, past 6 lines, middle-elided) label text: 15px for a
+    // one-line label, growing per wrapped line. The input field
+    // and OK button shift down by the excess over one line and
+    // the dialog grows by the same amount, so a long REPEAT /
+    // SET CLIPBOARD prompt text wraps readably instead of
+    // clipping at the fixed 152px dialog edge (the old label was
+    // a single unwrapped Text).
+    in property <length> label-height: 15px;
 
     // affirmative=true -> OK / Yes / prompt-accepted; false -> No.
     // The caption X is routed through `close-requested` in Rust with the
@@ -64,12 +73,13 @@ export component RunnerPromptDialog inherits Window {
 
     title: root.dialog-title;
     width: 292px;
-    height: root.mode >= 2 ? 152px : root.dialog-height;
+    height: root.mode >= 2 ? 152px + root.label-extra : root.dialog-height;
     background: #f0f0f0;
     default-font-size: 11px;
     default-font-family: "Microsoft Sans Serif";
 
     property <bool> is-prompt: root.mode >= 2;
+    property <length> label-extra: root.label-height > 15px ? root.label-height - 15px : 0px;
 
     // Dialog keys, capture phase so bare Enter commits before the
     // multiline TextEdit can insert a newline (AcceptsReturn=false)
@@ -125,15 +135,30 @@ export component RunnerPromptDialog inherits Window {
             }
         }
 
-        // lblPrompt — PromptText verbatim (empty stays empty, like C#).
-        // Only in prompt modes; message/confirm use msg-body below.
-        lbl-prompt := Text {
+        // lblPrompt — PromptText (empty stays empty, like C#),
+        // bounded Rust-side. Only in prompt modes; message/confirm
+        // use msg-body below. Wraps inside the Rust-sized label
+        // area and scrolls (wheel) if the actual glyph widths
+        // outgrow the Rust line estimate, so no part of a long
+        // label is clipped silently or overlaps the input field.
+        lbl-prompt := Flickable {
             x: 12px;
             y: 14px;
             width: parent.width - 24px;
-            text: root.prompt-text;
-            color: #000000;
+            height: root.label-height;
+            content-width: self.width;
+            content-height: lbl-text.preferred-height;
             visible: root.is-prompt;
+            lbl-text := Text {
+                // 292px dialog - 24px margins; fixed so the wrap
+                // width cannot feed back through the Flickable.
+                width: 268px;
+                text: root.prompt-text;
+                color: #000000;
+                wrap: word-wrap;
+                accessible-role: text;
+                accessible-label: root.prompt-text;
+            }
         }
 
         // numericUpDown1 analogue — visible only in Integer mode. Plain
@@ -142,7 +167,7 @@ export component RunnerPromptDialog inherits Window {
         // engine default, never a crash).
         int-edit := TextInput {
             x: 15px;
-            y: 43px;
+            y: 43px + root.label-extra;
             width: 75px;
             height: 20px;
             text <=> root.int-text;
@@ -156,7 +181,7 @@ export component RunnerPromptDialog inherits Window {
         // StringMultiLine gets the designer 267x48.
         string-edit := TextInput {
             x: 13px;
-            y: 31px;
+            y: 31px + root.label-extra;
             width: 267px;
             height: 20px;
             text <=> root.string-value;
@@ -165,7 +190,7 @@ export component RunnerPromptDialog inherits Window {
         }
         string-edit-multi := TextEdit {
             x: 13px;
-            y: 31px;
+            y: 31px + root.label-extra;
             width: 267px;
             height: 48px;
             text <=> root.string-value;
@@ -207,7 +232,7 @@ export component RunnerPromptDialog inherits Window {
             // there would sit exactly under Yes.
             visible: root.mode != 1;
             x: root.is-prompt ? 205px : (parent.width - 75px) / 2;
-            y: root.is-prompt ? 85px : parent.height - 34px;
+            y: root.is-prompt ? 85px + root.label-extra : parent.height - 34px;
             width: 75px;
             height: 23px;
             background: ok-touch.has-hover ? #d6e7fb : #e1e1e1;

@@ -1792,16 +1792,20 @@ fn desktop_string_unescape(value: &str) -> Option<String> {
 /// backslash in a quoted argument is four backslashes in the
 /// file. Outside quotes a backslash stays literal too.
 /// `%%` is left raw here and collapses back to `%` in
-/// [`autostart_exec_target`].
+/// [`autostart_exec_target`]. Each character keeps whether it
+/// was quoted: field codes must not be used inside a quoted
+/// argument, so a quoted code (`"%f"`, or one split across the
+/// quote boundary) is literal program text, not a field code
+/// to expand or to classify the entry by.
 #[cfg(any(target_os = "linux", test))]
-fn autostart_exec_tokens(value: &str) -> Option<Vec<String>> {
+fn autostart_exec_tokens(value: &str) -> Option<Vec<Vec<(char, bool)>>> {
     // Keyfile unescape (strict, like the desktop's parser).
     let unescaped = desktop_string_unescape(value)?;
     // Exec tokens, still carrying `%%` (collapsed by the caller
     // for the target, kept raw so a literal `%%f` program is not
     // mistaken for the `%f` field code).
     let mut tokens = Vec::new();
-    let mut token = String::new();
+    let mut token: Vec<(char, bool)> = Vec::new();
     let mut in_quotes = false;
     let mut started = false;
     let mut chars = unescaped.chars();
@@ -1814,10 +1818,10 @@ fn autostart_exec_tokens(value: &str) -> Option<Vec<String>> {
             '\\' if in_quotes => {
                 started = true;
                 match chars.next() {
-                    Some(next @ ('"' | '`' | '$' | '\\')) => token.push(next),
+                    Some(next @ ('"' | '`' | '$' | '\\')) => token.push((next, true)),
                     Some(next) => {
-                        token.push('\\');
-                        token.push(next);
+                        token.push(('\\', true));
+                        token.push((next, true));
                     }
                     None => return None,
                 }
@@ -1830,7 +1834,7 @@ fn autostart_exec_tokens(value: &str) -> Option<Vec<String>> {
             }
             c => {
                 started = true;
-                token.push(c);
+                token.push((c, in_quotes));
             }
         }
     }
@@ -1845,7 +1849,11 @@ fn autostart_exec_tokens(value: &str) -> Option<Vec<String>> {
 
 #[cfg(any(target_os = "linux", test))]
 fn autostart_exec_target(value: &str) -> Option<PathBuf> {
-    let target = autostart_exec_tokens(value)?.into_iter().next()?;
+    let token = autostart_exec_tokens(value)?.into_iter().next()?;
+    // `%%` is the literal-percent escape and collapses quoted
+    // or not (our writer doubles `%` before quoting); a quoted
+    // field code stays literal text in the program name.
+    let target: String = token.iter().map(|&(c, _)| c).collect();
     let target = target.replace("%%", "%");
     (!target.is_empty()).then(|| PathBuf::from(target))
 }
@@ -1859,7 +1867,11 @@ fn autostart_exec_target(value: &str) -> Option<PathBuf> {
 /// `Exec=%f /usr/bin/launcher`, which some desktops expand by
 /// dropping the code) is not this case and is left alone, as is
 /// `%%`, the literal-percent program our writer emits for a `%`
-/// in a path.
+/// in a path. A code inside a quoted argument is not a field
+/// code at all — `Exec="%f"` names a literal program `%f`, and
+/// the quoted half of a mixed token (`"%f"%u`, `%"f"`) likewise
+/// survives expansion — so only a token whose every code is
+/// wholly unquoted counts here.
 #[cfg(any(target_os = "linux", test))]
 fn autostart_exec_field_code_only(value: &str) -> bool {
     let Some(tokens) = autostart_exec_tokens(value) else {
@@ -1867,13 +1879,13 @@ fn autostart_exec_field_code_only(value: &str) -> bool {
     };
     !tokens.is_empty()
         && tokens.iter().all(|token| {
-            let mut chars = token.chars();
+            let mut chars = token.iter();
             let mut pairs = 0;
             loop {
                 match chars.next() {
                     None => break pairs > 0,
-                    Some('%') => match chars.next() {
-                        Some(c) if c.is_ascii_alphabetic() => pairs += 1,
+                    Some(&('%', false)) => match chars.next() {
+                        Some(&(c, false)) if c.is_ascii_alphabetic() => pairs += 1,
                         _ => break false,
                     },
                     Some(_) => break false,
@@ -4343,7 +4355,6 @@ mod tests {
         for body in [
             "Type=Application\nExec=%f\n",
             "Type=Application\nExec=%u %i\n",
-            "Type=Application\nExec=\"%c\"\n",
             "Type=Application\nExec=%d%v\n",
             "Type=Application\nExec=%k\n",
         ] {
@@ -4352,12 +4363,30 @@ mod tests {
             assert_eq!(r.target, None, "{body:?}");
         }
         // A field code beside a real program, and the literal
-        // `%%` program, are working registrations.
+        // `%%` program, are working registrations. So is a
+        // quoted code: field codes must not be used inside a
+        // quoted argument, so `"%c"`/`"%f"` name literal
+        // programs, the quoted half of a mixed token survives,
+        // and a code split across the quote boundary is literal
+        // too — none of these is field-code-only, and the heal
+        // must not rewrite them as broken.
         for (body, target) in [
             ("Type=Application\nExec=/opt/launcher %f\n", "/opt/launcher"),
             ("Type=Application\nExec=%f /opt/launcher\n", "%f"),
             ("Type=Application\nExec=%%\n", "%"),
             ("Type=Application\nExec=%%f\n", "%f"),
+            ("Type=Application\nExec=\"%c\"\n", "%c"),
+            ("Type=Application\nExec=\"%f\"\n", "%f"),
+            ("Type=Application\nExec=\"%f\" %u\n", "%f"),
+            ("Type=Application\nExec=%\"f\"\n", "%f"),
+            (
+                "Type=Application\nExec=\"/opt/%f/launcher\" %u\n",
+                "/opt/%f/launcher",
+            ),
+            (
+                "Type=Application\nExec=\"/opt/100%%/launcher\"\n",
+                "/opt/100%/launcher",
+            ),
         ] {
             let r = reg(body, gnome);
             assert!(!r.exec_broken, "{body:?}");
