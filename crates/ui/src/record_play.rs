@@ -286,6 +286,22 @@ struct AppPlaybackHost {
     inner: Weak<Inner>,
 }
 
+/// Cap on playback dialog text handed to the shell. The text is
+/// macro-authored or an engine error report embedding a command
+/// line, so one extreme line could otherwise hand the modal dialog
+/// an unbounded body (layout hang / unreadable box) while the
+/// worker blocks behind it. Ordinary messages render exactly as
+/// before; only the display copy is truncated, with the true
+/// length noted.
+fn bounded_dialog_text(text: &str, max_chars: usize) -> String {
+    let total = text.chars().count();
+    if total <= max_chars {
+        return text.to_string();
+    }
+    let head: String = text.chars().take(max_chars).collect();
+    format!("{head}… ({total} chars total)")
+}
+
 impl AppPlaybackHost {
     fn upgrade(&self) -> Option<Arc<Inner>> {
         self.inner.upgrade()
@@ -376,7 +392,7 @@ impl PlaybackHost for AppPlaybackHost {
     fn show_message(&self, text: &str) {
         let (tx, rx) = mpsc::channel();
         self.push(UiRequest::ShowMessageModal {
-            text: text.to_string(),
+            text: bounded_dialog_text(text, 4096),
             reply: tx,
         });
         let _ = rx.recv();
@@ -389,8 +405,8 @@ impl PlaybackHost for AppPlaybackHost {
     fn show_message_captioned(&self, text: &str, caption: &str) {
         let (tx, rx) = mpsc::channel();
         self.push(UiRequest::ShowMessageTitledModal {
-            text: text.to_string(),
-            title: caption.to_string(),
+            text: bounded_dialog_text(text, 4096),
+            title: bounded_dialog_text(caption, 256),
             reply: tx,
         });
         let _ = rx.recv();
@@ -401,7 +417,7 @@ impl PlaybackHost for AppPlaybackHost {
     fn show_message_blocking(&self, text: &str) {
         let (tx, rx) = mpsc::channel();
         self.push(UiRequest::ShowMessageModal {
-            text: text.to_string(),
+            text: bounded_dialog_text(text, 4096),
             reply: tx,
         });
         let _ = rx.recv();
@@ -412,7 +428,7 @@ impl PlaybackHost for AppPlaybackHost {
     fn confirm_yes_no(&self, text: &str) -> bool {
         let (tx, rx) = mpsc::channel();
         self.push(UiRequest::ConfirmYesNo {
-            text: text.to_string(),
+            text: bounded_dialog_text(text, 4096),
             reply: tx,
         });
         rx.recv().unwrap_or(false)
@@ -421,7 +437,7 @@ impl PlaybackHost for AppPlaybackHost {
     fn prompt_string(&self, text: &str, multiline: bool) -> String {
         let (tx, rx) = mpsc::channel();
         self.push(UiRequest::PromptString {
-            text: text.to_string(),
+            text: bounded_dialog_text(text, 4096),
             multiline,
             reply: tx,
         });
@@ -431,7 +447,7 @@ impl PlaybackHost for AppPlaybackHost {
     fn prompt_int(&self, text: &str, default_value: i32) -> i32 {
         let (tx, rx) = mpsc::channel();
         self.push(UiRequest::PromptInt {
-            text: text.to_string(),
+            text: bounded_dialog_text(text, 4096),
             default_value,
             reply: tx,
         });
@@ -1226,7 +1242,7 @@ impl Inner {
                         0,
                         WheelScroll {
                             code,
-                            raw_delta: notches * MACOS_SCROLL_UNITS_PER_NOTCH,
+                            raw_delta: notches.saturating_mul(MACOS_SCROLL_UNITS_PER_NOTCH),
                             units_per_notch: MACOS_SCROLL_UNITS_PER_NOTCH,
                             use_current_position: true,
                         },
@@ -1894,7 +1910,9 @@ impl Inner {
             RecordMergeMode::InsertAtCursor if !selected.is_empty() => {
                 // merge_recorded resolved the no-selection -> Replace
                 // fallback; `at` is the raw pending index here.
-                let insert_at = (selected[0] + 1).min(self.with_collection(|c| c.len()));
+                let insert_at = selected[0]
+                    .saturating_add(1)
+                    .min(self.with_collection(|c| c.len()));
                 self.with_collection_mut(|c| c.insert_range_at(insert_at, recorded));
             }
             RecordMergeMode::InsertAtCursor => {
@@ -2187,17 +2205,34 @@ impl Inner {
         // setting it on the built collection afterwards (the old code)
         // meant the warning fired into a handler-less collection and
         // was silently dropped.
-        let weak_inner = self.weak();
+        // The warning fires once per duplicate LABEL add, so a macro
+        // with thousands of duplicates queued thousands of identical
+        // modal dialogs the user had to dismiss one by one before
+        // playback could proceed. Count during the build and queue
+        // ONE dialog for the run, naming the duplicate count.
+        let dup_warnings = Arc::new(AtomicU64::new(0));
+        let dup_counter = Arc::clone(&dup_warnings);
         let playback = self.with_collection(|c| {
-            c.playback_collection_with_message_handler(&commands, move |msg| {
-                if let Some(inner) = weak_inner.upgrade() {
-                    lock(&inner.ui_requests).push(UiRequest::ShowMessageTitled {
-                        text: msg.to_string(),
-                        title: "Warning".to_string(),
-                    });
-                }
+            c.playback_collection_with_message_handler(&commands, move |_msg| {
+                dup_counter.fetch_add(1, Ordering::SeqCst);
             })
         });
+        let dup_count = dup_warnings.load(Ordering::SeqCst);
+        if dup_count > 0 {
+            let text = if dup_count == 1 {
+                openrecorder_engine::DUP_LABEL_WARNING.to_string()
+            } else {
+                format!(
+                    "{}\n({dup_count} duplicate LABELs in this macro.)",
+                    openrecorder_engine::DUP_LABEL_WARNING
+                )
+            };
+            lock(&self.ui_requests).push(UiRequest::ShowMessageTitled {
+                text,
+                title: "Warning".to_string(),
+            });
+            self.notify();
+        }
         engine.load_collection(&playback);
 
         // Unique id for this run — the shell's finish dedup keys on it
@@ -4422,6 +4457,105 @@ mod tests {
             "duplicate-LABEL warning never reached the UI ({} requests)",
             reqs.len()
         );
+    }
+
+    #[test]
+    fn duplicate_label_warnings_coalesce_into_one_dialog_per_play() {
+        // The warning fires per duplicate add during the playback
+        // collection build — queueing one modal per duplicate trapped
+        // the user dismissing identical boxes. One dialog per play,
+        // naming the count; a single duplicate keeps the exact text.
+        use openrecorder_engine::commands::flow::LabelCommand;
+        let (app, _host) = test_app();
+        app.with_collection_mut(|c| {
+            for _ in 0..50 {
+                c.add(shared(LabelCommand {
+                    label_name: "x".to_string(),
+                }));
+            }
+        });
+        let _ = app.take_ui_requests();
+        app.play_all();
+        assert!(wait_for(|| app.playback_state().finished));
+        let warnings: Vec<String> = app
+            .take_ui_requests()
+            .into_iter()
+            .filter_map(|r| match r {
+                UiRequest::ShowMessageTitled { text, title } if title == "Warning" => Some(text),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(warnings.len(), 1, "warnings: {warnings:?}");
+        assert!(
+            warnings[0].contains("49 duplicate LABELs"),
+            "{}",
+            warnings[0]
+        );
+    }
+
+    #[test]
+    fn playback_dialog_text_is_bounded() {
+        // Macro-authored / error-report text can embed an extreme
+        // command line; the modal dialog body must stay bounded
+        // while ordinary text passes through verbatim.
+        assert_eq!(bounded_dialog_text("boom", 4096), "boom");
+        let huge = "x".repeat(100_000);
+        let bounded = bounded_dialog_text(&huge, 4096);
+        assert!(bounded.chars().count() < 4200, "{}", bounded.len());
+        assert!(bounded.contains("100000 chars total"), "{bounded:.80}");
+        // Through the host queue, not just the helper.
+        let (app, _host) = test_app();
+        let host_impl = AppPlaybackHost {
+            inner: app.inner.weak(),
+        };
+        let handle = std::thread::spawn(move || host_impl.show_message(&huge));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let reqs = app.take_ui_requests();
+            if let Some(UiRequest::ShowMessageModal { text, reply }) = reqs.into_iter().next() {
+                assert!(text.chars().count() < 4200);
+                let _ = reply.send(());
+                break;
+            }
+            assert!(Instant::now() < deadline, "no modal request queued");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn insert_at_cursor_huge_index_appends_without_overflow() {
+        // A stale/huge cursor index must clamp to append like
+        // `merge_recorded` does — plain `index + 1` overflowed
+        // (panic in debug, wrap-to-front in release).
+        let (app, _host) = test_app();
+        app.with_collection_mut(|c| c.add(key_cmd(0x20)));
+        assert_eq!(
+            app.record_start(RecordMergeMode::InsertAtCursor, Some(usize::MAX)),
+            RecordStartOutcome::Started
+        );
+        app.record_key_event(0x41, KeyboardEventType::KeyDown);
+        app.record_stop_from_strip();
+        assert!(!app.is_recording());
+        let vks: Vec<i32> = app.with_collection(|c| {
+            c.commands()
+                .iter()
+                .map(|cmd| {
+                    cmd.lock()
+                        .unwrap()
+                        .keyboard_key_info()
+                        .map(|(vk, _)| vk)
+                        .unwrap_or(-1)
+                })
+                .collect()
+        });
+        assert_eq!(
+            vks.first(),
+            Some(&0x20),
+            "existing row stays first: {vks:?}"
+        );
+        assert!(vks.iter().skip(1).all(|&v| v == 0x41 || v == -1), "{vks:?}");
+        assert_eq!(app.last_record_merge().unwrap().undo_index, 1);
     }
 
     #[test]
