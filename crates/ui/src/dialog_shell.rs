@@ -78,6 +78,7 @@ use openrecorder_engine::command::SharedCommand;
 use openrecorder_engine::host::PlaybackHost;
 use slint::ComponentHandle;
 
+use crate::dialog_text::{bounded_display_line, bounded_error_line};
 use crate::dialogs_edit1::{
     self, DialogOutcome, DialogReject, EditDialogHooks, FocusField, NotifyRequest,
 };
@@ -1137,26 +1138,6 @@ pub fn message_dialog() -> NativeMessageDialog {
         buttons: rfd::MessageButtons::Ok,
         default_second: false,
     }
-}
-
-/// Render untrusted display text (a picked/recorded/stored path, or
-/// an error string that embeds one) as one bounded escaped line for
-/// a log line or dialog body: verbatim, a newline/control/bidi char
-/// in the name could forge extra log/dialog lines or visually
-/// reorder its own message, and an extreme-length path could hand
-/// either surface an unbounded body. Same rendering as the
-/// load/import error paths; ordinary text renders exactly as
-/// before. Display only — callers keep using the verbatim value.
-fn bounded_display_line(text: &str) -> String {
-    crate::file_drop::path_notice_line(Path::new(text))
-}
-
-/// [`bounded_display_line`] for an error value. Several save /
-/// schedule / compile errors embed the target path verbatim in
-/// their message, so bounding only the separately-named path would
-/// still let the error half forge lines.
-fn bounded_error_line(error: &dyn std::fmt::Display) -> String {
-    bounded_display_line(&error.to_string())
 }
 
 /// Open an external link (Help contents / Online support / purchase /

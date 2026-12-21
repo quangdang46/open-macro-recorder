@@ -48,6 +48,7 @@ use openrecorder_ui as ui;
 use openrecorder_ui::dialog_shell::{self, ShellCtx};
 use openrecorder_ui::edit_flow::{AppState, FileOutcome};
 use openrecorder_ui::record_play::RecorderApp;
+use openrecorder_ui::{bounded_display_line, bounded_error_line};
 use raw_window_handle::HasWindowHandle;
 use slint::{ComponentHandle, Model as _};
 
@@ -349,31 +350,6 @@ macro_rules! apply_strip_hc {
             strip.set_hc_border(ui::strips::caption_slint_color(client.border));
         }
     }};
-}
-
-/// Render untrusted display text (a command-line argument, or an
-/// error string that embeds a stored/config path or file content)
-/// as one bounded escaped line for a log line or dialog body:
-/// verbatim, a newline/control/bidi char in the name could forge
-/// extra log/dialog lines or visually reorder its own message, and
-/// an extreme-length value could hand either surface an unbounded
-/// body. Ordinary text renders exactly as before. Display only —
-/// callers keep using the verbatim value. (Same rendering the
-/// launcher and dialog-shell error surfaces use; the panic text
-/// and macro-authored message text stay verbatim by
-/// design — they are the multi-line diagnostic / authored content
-/// surface, not an error splice.)
-fn bounded_display_line(text: &str) -> String {
-    ui::file_drop::path_notice_line(Path::new(text))
-}
-
-/// [`bounded_display_line`] for an error value: instance,
-/// association, strip/window-creation and event-loop errors can
-/// embed an untrusted path or backend-supplied text verbatim in
-/// their message, so the error half needs the same bounding as a
-/// separately-named path would.
-fn bounded_error_line(error: &dyn std::fmt::Display) -> String {
-    bounded_display_line(&error.to_string())
 }
 
 fn main() -> ExitCode {
