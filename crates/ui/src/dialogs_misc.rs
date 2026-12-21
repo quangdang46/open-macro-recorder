@@ -43,6 +43,7 @@ use slint::{Model as _, ModelRc, SharedString, VecModel};
 
 use crate::edit_flow::DelayResetMode;
 use crate::hotkey::{modifiers_display as hotkey_modifiers_display, redraw_text};
+use crate::licensing::display_registered_user;
 use crate::{
     AboutForm, BulkEditTimeoutsForm, ExceptionForm, HotkeyBindDialog, HotkeyBindRow, PromptForm,
     ScheduleForm, SettingsForm, TrialForm, UpdateFailForm, UpdateProgressForm, WelcomeForm,
@@ -1416,54 +1417,14 @@ pub fn version_text_for(pkg_version: &str) -> String {
 /// `lblDescription` when `VerifySerialNumber() != OK`.
 pub const ABOUT_UNREGISTERED_TEXT: &str = "UNREGISTERED";
 
-/// Registered-user name as it may appear in the About line: one
-/// line (whitespace/control runs collapse to a single space, so a
-/// stored newline cannot forge an extra line or push the fixed
-/// dialog layout around), no bidi or zero-width format characters,
-/// and length-bounded so an extreme stored name cannot blow up the
-/// dialog. Mirrors the display-name sanitiser in `licensing.rs`
-/// (private there, so replicated here; keep the two in step).
-fn display_about_registered_user(user: &str) -> String {
-    const MAX_DISPLAY_CHARS: usize = 256;
-    let mut out = String::new();
-    let mut pending_space = false;
-    for c in user.chars() {
-        if c.is_whitespace() || c.is_control() {
-            pending_space = !out.is_empty();
-            continue;
-        }
-        if matches!(
-            c,
-            '\u{200b}'..='\u{200f}'
-                | '\u{202a}'..='\u{202e}'
-                | '\u{2066}'..='\u{2069}'
-                | '\u{feff}'
-        ) {
-            continue;
-        }
-        if pending_space {
-            out.push(' ');
-            pending_space = false;
-        }
-        out.push(c);
-    }
-    if out.chars().count() > MAX_DISPLAY_CHARS {
-        let mut bounded: String = out.chars().take(MAX_DISPLAY_CHARS - 1).collect();
-        bounded.push('\u{2026}');
-        bounded
-    } else {
-        out
-    }
-}
-
 /// `AboutForm` ctor: `VerifySerialNumber() == OK` ->
 /// `"Registered to: \n" + UserName`, else `"UNREGISTERED"`. The name
-/// goes through [`display_about_registered_user`] here, at the
+/// goes through [`display_registered_user`] here, at the
 /// rendering boundary, because not every caller sanitises first:
 /// the shell passes the stored name straight to `load_about_form`.
 pub fn about_description_text(registered_user: Option<&str>) -> String {
     match registered_user {
-        Some(user) => format!("Registered to: \n{}", display_about_registered_user(user)),
+        Some(user) => format!("Registered to: \n{}", display_registered_user(user)),
         None => ABOUT_UNREGISTERED_TEXT.to_string(),
     }
 }
@@ -2991,7 +2952,7 @@ mod tests {
         // Sanitising is idempotent, so a caller that already
         // sanitised (the licensing display path) is unaffected.
         assert_eq!(
-            about_description_text(Some(&display_about_registered_user("  Jane\nSmith "))),
+            about_description_text(Some(&display_registered_user("  Jane\nSmith "))),
             "Registered to: \nJane Smith"
         );
         // C# ctor shows the assembly version, not the designer "2.2.2.2".
