@@ -133,63 +133,116 @@ pub fn run_clipboard_helper_if_requested() -> Option<i32> {
     Some(serve_clipboard_helper())
 }
 
+/// How long the parent waits for a helper to report `ready`.
+/// The helper only takes ownership after the whole text crossed
+/// the stdin pipe and was read in full, so a fixed budget makes
+/// very large writes time out, get killed, and fall back to
+/// in-process ownership (which vanishes when this process exits)
+/// even though the helper was making progress. Scale with size
+/// at a deliberately slow allowance (pipe transfer plus the
+/// helper's read/set copies run far faster than this on an
+/// unloaded machine), capped so a stuck helper still cannot
+/// stall a macro indefinitely.
+fn clipboard_helper_ready_timeout(text_len: usize) -> std::time::Duration {
+    const BASE_SECS: u64 = 5;
+    const BYTES_PER_EXTRA_SEC: usize = 16 * 1024 * 1024;
+    const MAX_SECS: u64 = 60;
+    let extra = (text_len / BYTES_PER_EXTRA_SEC) as u64;
+    std::time::Duration::from_secs((BASE_SECS + extra).min(MAX_SECS))
+}
+
+/// Whether the serving helper should exit: the selection owner
+/// recorded right after it took ownership is gone (replaced,
+/// cleared, or the display stopped answering — `None`). The
+/// helper must never re-assert ownership to find out; see
+/// [`serve_clipboard_text`].
+fn clipboard_helper_owner_gone(recorded_owner: u32, current_owner: Option<u32>) -> bool {
+    current_owner != Some(recorded_owner)
+}
+
 fn serve_clipboard_helper() -> i32 {
-    use arboard::SetExtLinux as _;
     use std::io::{Read as _, Write as _};
     let mut text = String::new();
     if std::io::stdin().read_to_string(&mut text).is_err() {
         return 1;
     }
+    serve_clipboard_text(text, || {
+        let mut stdout = std::io::stdout().lock();
+        writeln!(stdout, "ready")
+            .and_then(|_| stdout.flush())
+            .is_ok()
+    })
+}
+
+/// Own the X11 selection with `text`, report readiness via
+/// `on_ready` once ownership is taken, then serve until another
+/// owner replaces us (or the display goes away) and return 0.
+///
+/// The text is set exactly once. `arboard`'s background server
+/// thread answers paste requests for as long as the `Clipboard`
+/// stays alive, so blocking for the helper's lifetime only
+/// needs watching the selection owner window — the previous
+/// shape set the text, printed `ready`, then re-owned it with
+/// `set().wait().text(..)`, and that second ownership assertion
+/// could land *after* a newer copy (the parent proceeds at
+/// `ready`, so a following write's helper, or the user copying
+/// elsewhere, could take ownership first) and silently restore
+/// this helper's stale text over it. Polling the owner also
+/// replaces the old watchdog's full-text read-back every 10s,
+/// which materialized the whole clipboard (ours or a later
+/// owner's, unbounded) just to notice replacement, and drops
+/// two whole-text clones from the ready path.
+fn serve_clipboard_text(text: String, on_ready: impl FnOnce() -> bool) -> i32 {
     let Ok(mut clipboard) = arboard::Clipboard::new() else {
         return 1;
     };
-    if clipboard.set_text(text.clone()).is_err() {
+    if clipboard.set_text(text).is_err() {
         return 1;
     }
-    let mut stdout = std::io::stdout().lock();
-    if writeln!(stdout, "ready")
-        .and_then(|_| stdout.flush())
-        .is_err()
-    {
+    // A second connection purely to watch ownership; connecting
+    // after the set keeps a probe failure from claiming a write
+    // that then has no lifetime watcher (no `ready` yet, so the
+    // parent falls back in-process).
+    let Ok((conn, _screen)) = x11rb::connect(None) else {
+        return 1;
+    };
+    let Some(clipboard_atom) = conn
+        .intern_atom(false, b"CLIPBOARD")
+        .ok()
+        .and_then(|cookie| cookie.reply().ok())
+        .map(|reply| reply.atom)
+    else {
+        return 1;
+    };
+    let owner = |conn: &RustConnection| -> Option<u32> {
+        conn.get_selection_owner(clipboard_atom)
+            .ok()?
+            .reply()
+            .ok()
+            .map(|reply| reply.owner)
+    };
+    let Some(recorded_owner) = owner(&conn) else {
+        return 1;
+    };
+    if recorded_owner == u32::from(AtomEnum::NONE) {
+        // Cleared again before ownership could even be observed:
+        // the write did not stick, so report failure and let the
+        // parent's fallback redo it instead of claiming success.
         return 1;
     }
-    drop(stdout);
-    // Watchdog: arboard's unbounded `wait` below never notices
-    // the X server going away (logout, Xvfb teardown), which
-    // would leak the helper forever. Poll with a second
-    // connection; a dead display or a selection that no longer
-    // holds our text ends the process. (An empty selection may
-    // read as an error on some owners — that alone is not death
-    // while the display still answers.)
-    {
-        let text = text.clone();
-        std::thread::spawn(move || loop {
-            std::thread::sleep(std::time::Duration::from_secs(10));
-            // Display liveness first: arboard connects lazily, so
-            // its errors cannot tell a dead X server from an
-            // empty selection.
-            if x11rb::connect(None).is_err() {
-                std::process::exit(0);
-            }
-            let Ok(mut probe) = arboard::Clipboard::new() else {
-                std::process::exit(0);
-            };
-            match probe.get_text() {
-                Ok(current) if current == text => {}
-                Ok(_) => std::process::exit(0),
-                Err(_) if !text.is_empty() => std::process::exit(0),
-                Err(_) => {}
-            }
-        });
+    if !on_ready() {
+        return 1;
     }
-    // Re-own with `wait`: blocks serving paste requests until
-    // the selection is replaced (or cleared by another owner),
-    // which is exactly the helper's lifetime. The brief re-own
-    // gap after the first set is unobservable in practice — the
-    // parent only proceeds once `ready` was printed.
-    match clipboard.set().wait().text(text) {
-        Ok(()) => 0,
-        Err(_) => 1,
+    // Serve until replaced/cleared or the display dies (logout,
+    // Xvfb teardown — an unbounded wait would leak the helper).
+    // `clipboard` must stay alive: dropping it hands the data to
+    // a clipboard manager and ends serving.
+    let _serving = clipboard;
+    loop {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        if clipboard_helper_owner_gone(recorded_owner, owner(&conn)) {
+            return 0;
+        }
     }
 }
 
@@ -807,9 +860,16 @@ impl LinuxHost {
             });
         }
         let ready = rx
-            .recv_timeout(std::time::Duration::from_secs(5))
+            .recv_timeout(clipboard_helper_ready_timeout(text.len()))
             .unwrap_or(false);
         if !ready {
+            // Kill and reap before returning `false`: the caller
+            // falls back to an in-process write immediately, and a
+            // helper left alive could still finish reading stdin
+            // and take ownership afterwards, overwriting whatever
+            // the fallback (or a later copy) put there. SIGKILL
+            // cannot be caught, so once `wait` returns the helper
+            // can never assert ownership late.
             let _ = child.kill();
             let _ = child.wait();
             *self
@@ -8422,6 +8482,139 @@ mod tests {
             Some(now - CLIPBOARD_HELPER_RETRY_COOLDOWN),
             now
         ));
+    }
+
+    #[test]
+    fn clipboard_helper_ready_timeout_scales_with_text_size() {
+        use std::time::Duration;
+        // Small writes keep the original budget; each 16 MiB of
+        // text that must cross the helper's stdin pipe before it
+        // can report ready adds a second, so a huge write is not
+        // killed mid-transfer and demoted to in-process ownership
+        // that vanishes on exit. The cap keeps a stuck helper
+        // from stalling a macro without bound.
+        assert_eq!(clipboard_helper_ready_timeout(0), Duration::from_secs(5));
+        assert_eq!(
+            clipboard_helper_ready_timeout(16 * 1024 * 1024 - 1),
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            clipboard_helper_ready_timeout(16 * 1024 * 1024),
+            Duration::from_secs(6)
+        );
+        assert_eq!(
+            clipboard_helper_ready_timeout(256 * 1024 * 1024),
+            Duration::from_secs(21)
+        );
+        assert_eq!(
+            clipboard_helper_ready_timeout(usize::MAX),
+            Duration::from_secs(60)
+        );
+    }
+
+    #[test]
+    fn clipboard_helper_exits_only_when_owner_changes() {
+        // Still ours: keep serving. Replaced, cleared (NONE), or
+        // the display stopped answering: exit without ever
+        // re-asserting ownership over the newer copy.
+        assert!(!clipboard_helper_owner_gone(42, Some(42)));
+        assert!(clipboard_helper_owner_gone(42, Some(43)));
+        assert!(clipboard_helper_owner_gone(
+            42,
+            Some(u32::from(AtomEnum::NONE))
+        ));
+        assert!(clipboard_helper_owner_gone(42, None));
+    }
+
+    /// The helper serves from a single ownership assertion and
+    /// exits when replaced, without restoring its text over the
+    /// newer owner. Run alone under a virtual display (it owns
+    /// the CLIPBOARD selection): `xvfb-run -a cargo test -p
+    /// openrecorder-engine --lib -- --ignored --exact
+    /// backends::linux::tests::clipboard_helper_serves_until_replaced`
+    #[test]
+    #[ignore = "needs an X11 DISPLAY (xvfb-run); owns CLIPBOARD, run alone"]
+    fn clipboard_helper_serves_until_replaced() {
+        use std::time::Duration;
+        assert!(std::env::var_os("DISPLAY").is_some(), "DISPLAY required");
+        // Larger than one drain chunk, so serving is exercised
+        // through the INCR-capable read path too.
+        let text = "h".repeat(200_000);
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<()>();
+        let serving = {
+            let text = text.clone();
+            std::thread::spawn(move || {
+                serve_clipboard_text(text, || {
+                    let _ = ready_tx.send(());
+                    true
+                })
+            })
+        };
+        ready_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("helper must report ready");
+        let host = LinuxHost::new();
+        assert_eq!(
+            host.clipboard_get_text_capped(text.len()),
+            ClipboardTextRead::Text(Some(text.clone()))
+        );
+        // A newer owner takes the selection (raw window: a second
+        // in-process clipboard would share the helper's owner
+        // window and never look like a replacement).
+        let (conn, screen_num) = x11rb::connect(None).unwrap();
+        let root = conn.setup().roots[screen_num].root;
+        let win = conn.generate_id().unwrap();
+        conn.create_window(
+            x11rb::COPY_DEPTH_FROM_PARENT,
+            win,
+            root,
+            0,
+            0,
+            1,
+            1,
+            0,
+            x11rb::protocol::xproto::WindowClass::COPY_FROM_PARENT,
+            x11rb::COPY_FROM_PARENT,
+            &x11rb::protocol::xproto::CreateWindowAux::new(),
+        )
+        .unwrap();
+        let clipboard_atom = conn
+            .intern_atom(false, b"CLIPBOARD")
+            .unwrap()
+            .reply()
+            .unwrap()
+            .atom;
+        conn.set_selection_owner(
+            win,
+            clipboard_atom,
+            x11rb::protocol::xproto::Time::CURRENT_TIME,
+        )
+        .unwrap();
+        conn.flush().unwrap();
+        // The helper notices and exits on its own...
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !serving.is_finished() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "helper must exit after replacement"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(serving.join().unwrap(), 0);
+        // ...and its stale text does not come back: the raw owner
+        // serves nothing, so the read is empty, never the helper's
+        // text re-asserted over the replacement.
+        assert_eq!(
+            host.clipboard_get_text_capped(text.len()),
+            ClipboardTextRead::Text(Some(String::new()))
+        );
+        conn.set_selection_owner(
+            u32::from(AtomEnum::NONE),
+            clipboard_atom,
+            x11rb::protocol::xproto::Time::CURRENT_TIME,
+        )
+        .unwrap();
+        conn.flush().unwrap();
     }
 
     #[test]
