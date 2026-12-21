@@ -27,12 +27,16 @@
 //! replaces on the capped path: `UTF8_STRING`, the two
 //! `text/plain;charset=…` spellings, `STRING` (ISO Latin-1, where
 //! the cap is on the expanded UTF-8 length), `TEXT`, `text/plain`.
-//! A refused format tries the next; a wrong-typed reply, a timeout
-//! or invalid UTF-8 reads as empty text, exactly as the uncapped
-//! path's error-to-empty mapping did. The one deliberate
-//! difference: an oversize selection whose bytes are also invalid
-//! UTF-8 now reports too-large instead of empty, since the size
-//! is known before the bytes are decoded.
+//! A refused format tries the next; every format refused (no
+//! owner, or an owner offering no text) is empty-but-readable
+//! `Some("")`. A transfer that actually fails — wrong-typed
+//! reply, owner timeout/stall, connection error, invalid UTF-8
+//! in an advertised text format — is a failed read
+//! (`Text(None)`), NOT empty text, so a TYPE TEXT snapshot
+//! warns about the possible loss instead of silently restoring
+//! an empty clipboard over the previous contents. An oversize
+//! selection whose bytes are also invalid UTF-8 reports
+//! too-large, since the size is known before decoding.
 
 use std::time::{Duration, Instant};
 
@@ -78,10 +82,10 @@ const TEXT_FORMATS: [(&str, bool); 6] = [
 /// `Err` is only for "no X11 clipboard backend at all" (connect
 /// or setup failure) — the caller maps it to the same
 /// unavailable-clipboard warning + `Text(None)` the uncapped path
-/// produces. Every in-transfer failure (no owner, refused
-/// formats, timeout, wrong type, invalid UTF-8) is
-/// `Text(Some(""))`, matching the uncapped empty-but-readable
-/// contract.
+/// produces. No owner / every text format refused is
+/// empty-but-readable `Text(Some(""))`; an in-transfer failure
+/// (timeout, wrong type, invalid UTF-8, connection error) is
+/// `Text(None)` — a failed read, not an empty clipboard.
 pub(crate) fn clipboard_get_text_capped(max_bytes: usize) -> Result<ClipboardTextRead, String> {
     let reader = Reader::new()?;
     Ok(reader.read_capped(max_bytes))
@@ -102,7 +106,12 @@ enum FormatOutcome {
     TooLarge,
     /// Owner refused this format; try the next.
     Refused,
-    /// Transfer failed; the whole read is empty text.
+    /// Owner did not answer for this format in time; try the
+    /// next, but remember the read may have failed rather than
+    /// found an empty/non-text clipboard.
+    TimedOut,
+    /// Transfer failed; the whole read is a failed read
+    /// (`Text(None)`), not empty text.
     Failed,
 }
 
@@ -119,6 +128,40 @@ enum PropertyOutcome {
         head: Vec<u8>,
     },
     Failed,
+}
+
+/// Fold per-format outcomes into the read result, pulling
+/// lazily so a decisive outcome (text, too-large, failed
+/// transfer) stops asking the owner for further formats.
+/// Every format refused = empty/non-text clipboard
+/// (`Some("")`); a failed transfer, or timeouts with no
+/// success, = failed read (`None`) — the error-vs-empty split
+/// the snapshot warning depends on. Pure, for unit tests.
+fn resolve_format_outcomes(outcomes: impl Iterator<Item = FormatOutcome>) -> ClipboardTextRead {
+    let mut timed_out = false;
+    for outcome in outcomes {
+        match outcome {
+            FormatOutcome::Text(text) => {
+                return ClipboardTextRead::Text(Some(text));
+            }
+            FormatOutcome::TooLarge => return ClipboardTextRead::TooLarge,
+            FormatOutcome::Refused => continue,
+            FormatOutcome::TimedOut => timed_out = true,
+            // A failed transfer is a failed read: nothing was
+            // retained, and reporting empty text would let a
+            // snapshot restore "" over real contents without
+            // the loss warning.
+            FormatOutcome::Failed => return ClipboardTextRead::Text(None),
+        }
+    }
+    if timed_out {
+        // An owner that never answered is not proof of an
+        // empty/non-text clipboard (that owner refuses
+        // promptly, as does the server when there is none).
+        ClipboardTextRead::Text(None)
+    } else {
+        ClipboardTextRead::Text(Some(String::new()))
+    }
 }
 
 impl Reader {
@@ -176,17 +219,11 @@ impl Reader {
     }
 
     fn read_capped(&self, max_bytes: usize) -> ClipboardTextRead {
-        for &(format, latin1) in &self.formats {
-            match self.read_format(format, latin1, max_bytes) {
-                FormatOutcome::Text(text) => {
-                    return ClipboardTextRead::Text(Some(text));
-                }
-                FormatOutcome::TooLarge => return ClipboardTextRead::TooLarge,
-                FormatOutcome::Refused => continue,
-                FormatOutcome::Failed => break,
-            }
-        }
-        ClipboardTextRead::Text(Some(String::new()))
+        resolve_format_outcomes(
+            self.formats
+                .iter()
+                .map(|&(format, latin1)| self.read_format(format, latin1, max_bytes)),
+        )
     }
 
     fn read_format(&self, format: u32, latin1: bool, max_bytes: usize) -> FormatOutcome {
@@ -210,9 +247,10 @@ impl Reader {
         let deadline = Instant::now() + NOTIFY_TIMEOUT;
         loop {
             if Instant::now() >= deadline {
-                // No answer for this format; the uncapped reader
-                // moves on to the next format on timeout too.
-                return FormatOutcome::Refused;
+                // No answer for this format; move on to the next
+                // format, but flag it: if none answers, this was
+                // a stalled owner, not an empty clipboard.
+                return FormatOutcome::TimedOut;
             }
             let event = match self.conn.poll_for_event() {
                 Ok(Some(event)) => event,
@@ -415,7 +453,9 @@ fn incr_lower_bound(head: &[u8]) -> Option<u32> {
 /// bounded by `max_bytes`; `STRING` Latin-1 can still expand
 /// past it (each byte above ASCII becomes two UTF-8 bytes), so
 /// the expanded length is checked before the `String` is built.
-/// Invalid UTF-8 is empty text, like the uncapped reader.
+/// Invalid UTF-8 in an advertised text format is a failed read
+/// (`Failed` -> `Text(None)`), not empty text: contents exist
+/// that a snapshot could not retain.
 fn decode_capped(bytes: Vec<u8>, latin1: bool, max_bytes: usize) -> FormatOutcome {
     if latin1 {
         if latin1_utf8_len(&bytes) > max_bytes {
@@ -477,6 +517,43 @@ mod tests {
             FormatOutcome::Failed
         ));
     }
+
+    #[test]
+    fn resolve_format_outcomes_splits_error_from_empty() {
+        // Empty / non-text: every format refused promptly.
+        assert_eq!(
+            resolve_format_outcomes([FormatOutcome::Refused, FormatOutcome::Refused].into_iter()),
+            ClipboardTextRead::Text(Some(String::new()))
+        );
+        // Failed transfer and stalled owner are failed reads,
+        // never empty text.
+        assert_eq!(
+            resolve_format_outcomes([FormatOutcome::Refused, FormatOutcome::Failed].into_iter()),
+            ClipboardTextRead::Text(None)
+        );
+        assert_eq!(
+            resolve_format_outcomes([FormatOutcome::TimedOut, FormatOutcome::Refused].into_iter()),
+            ClipboardTextRead::Text(None)
+        );
+        // A later format succeeding wins over an earlier
+        // timeout; decisive outcomes stop the iteration.
+        assert_eq!(
+            resolve_format_outcomes(
+                [
+                    FormatOutcome::TimedOut,
+                    FormatOutcome::Text("hi".to_owned()),
+                    FormatOutcome::Failed,
+                ]
+                .into_iter()
+            ),
+            ClipboardTextRead::Text(Some("hi".to_owned()))
+        );
+        assert_eq!(
+            resolve_format_outcomes([FormatOutcome::TooLarge].into_iter()),
+            ClipboardTextRead::TooLarge
+        );
+    }
+
     /// A fake selection owner for the Xvfb round-trip below:
     /// serves `serves` by format name, refusing everything else,
     /// including a real `INCR` chunk flow.
@@ -733,10 +810,11 @@ mod tests {
         assert_eq!(read(5), ClipboardTextRead::Text(Some("ééa".to_owned())));
         owner.stop();
 
-        // Invalid UTF-8 reads empty in-cap; oversize is reported
-        // by size before decoding.
+        // Invalid UTF-8 in an advertised text format is a
+        // failed read in-cap (not empty text); oversize is
+        // reported by size before decoding.
         let owner = FakeOwner::spawn(vec![("UTF8_STRING", Serve::Data(vec![0xff]))]);
-        assert_eq!(read(8), ClipboardTextRead::Text(Some(String::new())));
+        assert_eq!(read(8), ClipboardTextRead::Text(None));
         assert_eq!(read(0), ClipboardTextRead::TooLarge);
         owner.stop();
 

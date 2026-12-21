@@ -77,6 +77,18 @@ pub enum ClipboardSnapshot {
     TooLarge {
         fallback_text: Option<String>,
     },
+    /// The all-formats snapshot could not be taken faithfully
+    /// (clipboard would not open, enumeration failed part-way,
+    /// or a format could not be copied —
+    /// [`ClipboardFormatsSnapshot::Partial`]), so no partial
+    /// format list was retained: `restore` puts back only
+    /// `fallback_text` (the text channel, when it could be read)
+    /// and reports `false`, so the dance warns that non-text
+    /// formats may be lost instead of silently restoring a
+    /// subset. `None` fallback = nothing is restored.
+    Incomplete {
+        fallback_text: Option<String>,
+    },
 }
 
 /// Port of `ClipboardHelper.Snapshot()`: prefer the all-formats snapshot,
@@ -89,20 +101,22 @@ pub fn snapshot_all(host: &dyn PlatformHost) -> ClipboardSnapshot {
 }
 
 fn snapshot_all_capped(host: &dyn PlatformHost, max_bytes: usize) -> ClipboardSnapshot {
+    // Text-channel fallback shared by the degraded snapshots:
+    // the text alone may fit/read even when the formats together
+    // do not (the same text duplicated across formats, a large
+    // or uncopyable non-text payload beside a caption).
+    let fallback_text = |host: &dyn PlatformHost| match host.clipboard_get_text_capped(max_bytes) {
+        ClipboardTextRead::Text(text) => text,
+        ClipboardTextRead::TooLarge => None,
+    };
     match host.clipboard_snapshot_formats_capped(max_bytes) {
         ClipboardFormatsSnapshot::Snapshot(snap) => ClipboardSnapshot::Formats(snap),
-        ClipboardFormatsSnapshot::TooLarge => {
-            // The formats together are oversize, but the text
-            // channel alone may fit (the same text duplicated
-            // across formats, a large non-text payload beside a
-            // caption): keep it as a degraded restore rather
-            // than dropping everything.
-            let fallback_text = match host.clipboard_get_text_capped(max_bytes) {
-                ClipboardTextRead::Text(text) => text,
-                ClipboardTextRead::TooLarge => None,
-            };
-            ClipboardSnapshot::TooLarge { fallback_text }
-        }
+        ClipboardFormatsSnapshot::TooLarge => ClipboardSnapshot::TooLarge {
+            fallback_text: fallback_text(host),
+        },
+        ClipboardFormatsSnapshot::Partial => ClipboardSnapshot::Incomplete {
+            fallback_text: fallback_text(host),
+        },
         ClipboardFormatsSnapshot::Unsupported => match host.clipboard_get_text_capped(max_bytes) {
             ClipboardTextRead::Text(text) => ClipboardSnapshot::Text(text),
             ClipboardTextRead::TooLarge => ClipboardSnapshot::TooLarge {
@@ -121,7 +135,8 @@ fn snapshot_all_capped(host: &dyn PlatformHost, max_bytes: usize) -> ClipboardSn
 /// nothing (`Text(None)` — the snapshot read produced no text)
 /// restores nothing and likewise reports `false`: whatever was
 /// on the clipboard before the dance is not coming back. A
-/// [`ClipboardSnapshot::TooLarge`] restores only its fallback
+/// [`ClipboardSnapshot::TooLarge`] or
+/// [`ClipboardSnapshot::Incomplete`] restores only its fallback
 /// text (if any) and reports `false`: the previous contents are
 /// not fully back either way.
 pub fn restore(snapshot: ClipboardSnapshot, host: &dyn PlatformHost) -> bool {
@@ -129,7 +144,8 @@ pub fn restore(snapshot: ClipboardSnapshot, host: &dyn PlatformHost) -> bool {
         ClipboardSnapshot::Formats(snap) => host.clipboard_try_restore_formats(snap),
         ClipboardSnapshot::Text(Some(text)) => host.clipboard_try_restore_text(&text),
         ClipboardSnapshot::Text(None) => false,
-        ClipboardSnapshot::TooLarge { fallback_text } => {
+        ClipboardSnapshot::TooLarge { fallback_text }
+        | ClipboardSnapshot::Incomplete { fallback_text } => {
             if let Some(text) = fallback_text {
                 let _ = host.clipboard_try_restore_text(&text);
             }
@@ -144,9 +160,11 @@ pub fn restore(snapshot: ClipboardSnapshot, host: &dyn PlatformHost) -> bool {
 /// state), which must not happen silently. Distinct from the
 /// write-failed warning — a failed write AND a failed restore
 /// queue both, since they report different losses. An oversize
-/// snapshot gets its own warning naming the size limit, and a
-/// snapshot whose read produced no text (`Text(None)`) gets its
-/// own naming the failed read, since both losses were decided
+/// snapshot gets its own warning naming the size limit, an
+/// incomplete all-formats snapshot its own naming the partial
+/// copy, and a snapshot whose read produced no text
+/// (`Text(None)`) its own naming the failed read, since those
+/// losses were decided
 /// at snapshot time, not by a failed write; they are only
 /// queued here, once the clipboard has actually been disturbed
 /// (an abort during the snapshot pause leaves the contents
@@ -154,6 +172,7 @@ pub fn restore(snapshot: ClipboardSnapshot, host: &dyn PlatformHost) -> bool {
 /// static, so the warning gate deduplicates repeats to one.
 fn restore_or_warn(snapshot: ClipboardSnapshot, host: &dyn PlatformHost) {
     let too_large = matches!(snapshot, ClipboardSnapshot::TooLarge { .. });
+    let incomplete = matches!(snapshot, ClipboardSnapshot::Incomplete { .. });
     let unreadable = matches!(snapshot, ClipboardSnapshot::Text(None));
     if !restore(snapshot, host) {
         if unreadable {
@@ -162,6 +181,14 @@ fn restore_or_warn(snapshot: ClipboardSnapshot, host: &dyn PlatformHost) {
                 "TYPE TEXT could not read the previous clipboard \
                  contents to snapshot them, so they could not be \
                  restored and the clipboard may no longer hold them"
+                    .to_string(),
+            );
+        } else if incomplete {
+            host.queue_backend_warning(
+                "type-text-clipboard-snapshot-incomplete",
+                "TYPE TEXT could not snapshot every clipboard format, \
+                 so the previous clipboard contents may not have been \
+                 restored in full"
                     .to_string(),
             );
         } else if too_large {
@@ -961,6 +988,9 @@ mod tests {
         /// `TooLarge` (a clipboard whose formats together pass
         /// the cap, whatever the text channel holds).
         formats_too_large: AtomicBool,
+        /// When set, the capped all-formats snapshot reports
+        /// `Partial` (a format could not be copied).
+        formats_partial: AtomicBool,
         /// When set, every capped text read reports `TooLarge`
         /// (a clipboard past any cap the caller passes).
         text_too_large: AtomicBool,
@@ -991,6 +1021,7 @@ mod tests {
                 clear_fails: AtomicBool::new(false),
                 restore_fails: AtomicBool::new(false),
                 formats_too_large: AtomicBool::new(false),
+                formats_partial: AtomicBool::new(false),
                 text_too_large: AtomicBool::new(false),
                 snapshot_unreadable: AtomicBool::new(false),
                 warnings: Mutex::new(Vec::new()),
@@ -1022,6 +1053,10 @@ mod tests {
         }
         fn formats_too_large(self) -> Self {
             self.formats_too_large.store(true, Ordering::Relaxed);
+            self
+        }
+        fn formats_partial(self) -> Self {
+            self.formats_partial.store(true, Ordering::Relaxed);
             self
         }
         fn text_too_large(self) -> Self {
@@ -1093,6 +1128,13 @@ mod tests {
                     .unwrap()
                     .push("snapshot_formats".to_string());
                 return ClipboardFormatsSnapshot::TooLarge;
+            }
+            if self.formats_partial.load(Ordering::Relaxed) {
+                self.log
+                    .lock()
+                    .unwrap()
+                    .push("snapshot_formats".to_string());
+                return ClipboardFormatsSnapshot::Partial;
             }
             match self.clipboard_snapshot_formats() {
                 Some(snap) => ClipboardFormatsSnapshot::Snapshot(snap),
@@ -2427,6 +2469,58 @@ mod tests {
         *host.text.lock().unwrap() = "changed".to_string();
         assert!(restore(snap, &host));
         assert_eq!(host.text.lock().unwrap().clone(), "");
+    }
+
+    #[test]
+    fn type_text_partial_formats_snapshot_restores_text_and_warns() {
+        // A partial all-formats snapshot must not restore a
+        // subset silently: the text channel comes back as a
+        // degraded restore and the possible loss of the other
+        // formats surfaces once under its own key.
+        let host = MockHost::new(true).with_text("keep").formats_partial();
+        let mut playback = MockPlayback::running();
+        type_text_via_clipboard(|| "typed".to_string(), &host, &mut playback);
+        assert_eq!(host.text.lock().unwrap().clone(), "keep");
+        let warnings = host.warnings();
+        assert_eq!(warnings.len(), 1, "warnings {warnings:?}");
+        assert_eq!(warnings[0].0, "type-text-clipboard-snapshot-incomplete");
+        assert!(!warnings[0].1.contains("keep"));
+
+        // Partial formats AND an unreadable text fallback:
+        // nothing is retained, the typed text stays, and the
+        // incomplete warning still fires (not silence, not the
+        // empty-clipboard path).
+        let host = MockHost::new(true)
+            .with_text("keep")
+            .formats_partial()
+            .snapshot_unreadable();
+        let snap = snapshot_all(&host);
+        assert!(matches!(
+            snap,
+            ClipboardSnapshot::Incomplete {
+                fallback_text: None
+            }
+        ));
+        let mut playback = MockPlayback::running();
+        type_text_via_clipboard(|| "typed".to_string(), &host, &mut playback);
+        assert_eq!(host.text.lock().unwrap().clone(), "typed");
+        let keys: Vec<String> = host.warnings().into_iter().map(|w| w.0).collect();
+        assert_eq!(
+            keys,
+            vec!["type-text-clipboard-snapshot-incomplete".to_string()]
+        );
+    }
+
+    #[test]
+    fn type_text_empty_clipboard_restores_quietly() {
+        // Empty-but-readable (`Some("")`) is not an error: the
+        // dance restores the empty state with no warning — the
+        // error-vs-empty split must not turn it into a loss.
+        let host = MockHost::new(false);
+        let mut playback = MockPlayback::running();
+        type_text_via_clipboard(|| "typed".to_string(), &host, &mut playback);
+        assert_eq!(host.text.lock().unwrap().clone(), "");
+        assert!(host.warnings().is_empty(), "warnings {:?}", host.warnings());
     }
 
     #[test]
