@@ -744,9 +744,20 @@ struct AssociatedTarget {
 /// is the invoking user's (`xdg-mime query default`, the same
 /// lookup `xdg-open` performs), resolved before elevation so an
 /// elevated open does not silently switch to root's associations
-/// the way `pkexec xdg-open …` did. The program is absolutised:
-/// `pkexec` only accepts an absolute program, and a bare name
-/// must not be re-resolved against a later `PATH`.
+/// the way `pkexec xdg-open …` did. That lookup already covers
+/// `[Default Applications]`, `defaults.list`/`mimeinfo.cache`
+/// and a `MimeType=` scan, but it never consults
+/// `[Added Associations]`: an application associated only there
+/// (its entry need not declare the type) is the default the
+/// desktop itself opens, yet the query comes back empty and the
+/// arguments were dropped. Only when the query finds no
+/// association at all are the added associations tried, in
+/// `mimeapps.list` precedence order; a resolved-but-stale
+/// default still declines to `xdg-open` exactly as before, it
+/// is never silently replaced by another application. The
+/// program is absolutised: `pkexec` only accepts an absolute
+/// program, and a bare name must not be re-resolved against a
+/// later `PATH`.
 #[cfg(target_os = "linux")]
 fn associated_document_argv(
     target: &std::path::Path,
@@ -773,17 +784,15 @@ fn associated_document_argv_stoppable(
     let is_desktop_entry = target
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("desktop"));
-    let (desktop_path, associated_target) = if is_desktop_entry && target.is_file() {
+    let (desktop_paths, associated_target) = if is_desktop_entry && target.is_file() {
         // Opening a `.desktop` entry itself: its own `Exec=` is
         // the program, and there is no document to substitute.
-        (target.to_path_buf(), None)
+        (vec![target.to_path_buf()], None)
     } else if let Some(scheme) = scheme_target(target) {
         let mime = format!("x-scheme-handler/{scheme}");
-        let id = xdg_mime_query(&["default", &mime], is_stopped)?;
-        let desktop_path = find_desktop_file(&id, &xdg_data_dirs())?;
         let uri = target.to_string_lossy().into_owned();
         (
-            desktop_path,
+            associated_candidate_paths(&mime, is_stopped),
             Some(AssociatedTarget {
                 file: OsString::from(uri.as_str()),
                 uri,
@@ -791,10 +800,8 @@ fn associated_document_argv_stoppable(
         )
     } else if target.exists() {
         let mime = xdg_mime_query(&["filetype", &target.to_string_lossy()], is_stopped)?;
-        let id = xdg_mime_query(&["default", &mime], is_stopped)?;
-        let desktop_path = find_desktop_file(&id, &xdg_data_dirs())?;
         (
-            desktop_path,
+            associated_candidate_paths(&mime, is_stopped),
             Some(AssociatedTarget {
                 file: target.as_os_str().to_os_string(),
                 uri: file_uri(target),
@@ -805,16 +812,77 @@ fn associated_document_argv_stoppable(
         // association to resolve from a file that is not there.
         return None;
     };
-    let AssociatedLaunch {
-        mut argv,
-        working_dir,
-    } = desktop_entry_launch(
-        &desktop_path,
+    // A stop landing during association resolution must not
+    // fall through to building (and then launching) an argv.
+    if is_stopped() {
+        return None;
+    }
+    first_usable_associated_launch(
+        &desktop_paths,
         associated_target.as_ref(),
         &extra,
         cwd,
         path_var,
-    )?;
+    )
+}
+
+/// Candidate desktop-entry paths for `mime`, in launch order.
+/// The `xdg-mime` default is the only candidate when it
+/// resolves one: if that entry then proves stale or unusable
+/// the caller declines to `xdg-open`, whose own handling of a
+/// stale default is the desktop's business, not a silent swap
+/// to a different application. Only a query that finds no
+/// association at all falls through to `[Added Associations]`
+/// (see [`associated_document_argv`]), whose entries are tried
+/// in order until one launches faithfully.
+#[cfg(target_os = "linux")]
+fn associated_candidate_paths(
+    mime: &str,
+    is_stopped: &dyn Fn() -> bool,
+) -> Vec<std::path::PathBuf> {
+    let data_dirs = xdg_data_dirs();
+    if let Some(id) = xdg_mime_query(&["default", mime], is_stopped) {
+        return find_desktop_file(&id, &data_dirs).into_iter().collect();
+    }
+    if is_stopped() {
+        return Vec::new();
+    }
+    let files = mimeapps_list_files(&xdg_config_dirs(), &data_dirs, &current_desktop_prefixes());
+    added_association_ids(mime, &files)
+        .iter()
+        .filter_map(|id| find_desktop_file(id, &data_dirs))
+        .collect()
+}
+
+/// The first candidate entry that launches faithfully, with
+/// its program absolutised and confirmed executable; `None`
+/// when every candidate declines (stale program, `TryExec=`
+/// guard, `Terminal=true`, …).
+#[cfg(target_os = "linux")]
+fn first_usable_associated_launch(
+    desktop_paths: &[std::path::PathBuf],
+    associated_target: Option<&AssociatedTarget>,
+    extra: &[String],
+    cwd: &std::path::Path,
+    path_var: Option<&std::ffi::OsStr>,
+) -> Option<AssociatedLaunch> {
+    desktop_paths.iter().find_map(|desktop_path| {
+        associated_launch_from_entry(desktop_path, associated_target, extra, cwd, path_var)
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn associated_launch_from_entry(
+    desktop_path: &std::path::Path,
+    associated_target: Option<&AssociatedTarget>,
+    extra: &[String],
+    cwd: &std::path::Path,
+    path_var: Option<&std::ffi::OsStr>,
+) -> Option<AssociatedLaunch> {
+    let AssociatedLaunch {
+        mut argv,
+        working_dir,
+    } = desktop_entry_launch(desktop_path, associated_target, extra, cwd, path_var)?;
     argv[0] = resolve_associated_program(std::path::Path::new(&argv[0]), cwd, path_var)?;
     // `Exec=env VAR=… app %f`: the real program sits behind the
     // assignments. Absolutise it too — left bare, `env` resolves
@@ -1015,35 +1083,182 @@ fn xdg_data_dirs() -> Vec<std::path::PathBuf> {
     dirs
 }
 
-/// Locate desktop file `id` under `<data-dir>/applications/`,
-/// honouring the spec's subdirectory mapping (an entry at
+/// XDG config directories in association precedence order
+/// (`$XDG_CONFIG_HOME`, then `$XDG_CONFIG_DIRS`), spec defaults
+/// when unset; relative entries are invalid per spec and
+/// skipped.
+#[cfg(target_os = "linux")]
+fn xdg_config_dirs() -> Vec<std::path::PathBuf> {
+    let mut dirs = Vec::new();
+    let config_home = std::env::var_os("XDG_CONFIG_HOME")
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .map(|home| std::path::PathBuf::from(home).join(".config"))
+                .filter(|p| p.is_absolute())
+        });
+    if let Some(dir) = config_home {
+        dirs.push(dir);
+    }
+    match std::env::var_os("XDG_CONFIG_DIRS") {
+        Some(value) if !value.is_empty() => {
+            dirs.extend(std::env::split_paths(&value).filter(|p| p.is_absolute()));
+        }
+        _ => dirs.push(std::path::PathBuf::from("/etc/xdg")),
+    }
+    dirs
+}
+
+/// Desktop-specific `mimeapps.list` prefixes from
+/// `$XDG_CURRENT_DESKTOP` (`gnome-`, `kde-`, …), in listed
+/// order. Anything that could escape the directory it prefixes
+/// a file in is skipped rather than joined into a path.
+#[cfg(target_os = "linux")]
+fn current_desktop_prefixes() -> Vec<String> {
+    std::env::var("XDG_CURRENT_DESKTOP")
+        .unwrap_or_default()
+        .split(':')
+        .map(|desktop| desktop.trim().to_ascii_lowercase())
+        .filter(|desktop| {
+            !desktop.is_empty()
+                && desktop
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        })
+        .map(|desktop| format!("{desktop}-"))
+        .collect()
+}
+
+/// `mimeapps.list` files in the precedence order `xdg-mime`
+/// reads them: each config directory (desktop-specific file
+/// before the plain one), then each data directory's
+/// `applications/` subdirectory the same way.
+#[cfg(target_os = "linux")]
+fn mimeapps_list_files(
+    config_dirs: &[std::path::PathBuf],
+    data_dirs: &[std::path::PathBuf],
+    desktop_prefixes: &[String],
+) -> Vec<std::path::PathBuf> {
+    let mut files = Vec::new();
+    let mut push_dir = |dir: &std::path::Path| {
+        for prefix in desktop_prefixes {
+            files.push(dir.join(format!("{prefix}mimeapps.list")));
+        }
+        files.push(dir.join("mimeapps.list"));
+    };
+    for dir in config_dirs {
+        push_dir(dir);
+    }
+    for dir in data_dirs {
+        push_dir(&dir.join("applications"));
+    }
+    files
+}
+
+/// Desktop-file IDs associated with `mime` under
+/// `[Added Associations]`, in file precedence then listed
+/// order, duplicates and path-shaped IDs dropped. Bounded:
+/// an oversized list file is skipped and at most a handful of
+/// candidates are ever tried, so a pathological
+/// `mimeapps.list` cannot stall playback.
+/// `[Removed Associations]` is deliberately not subtracted:
+/// it removes an entry's own `MimeType=` association, and an
+/// explicitly added association stands (the desktop's own
+/// lookup behaves the same way).
+#[cfg(target_os = "linux")]
+fn added_association_ids(mime: &str, files: &[std::path::PathBuf]) -> Vec<String> {
+    const MAX_CANDIDATES: usize = 16;
+    const MAX_FILE_BYTES: u64 = 1_000_000;
+    let mut ids: Vec<String> = Vec::new();
+    for file in files {
+        if std::fs::metadata(file).is_ok_and(|m| m.len() > MAX_FILE_BYTES) {
+            continue;
+        }
+        let Ok(contents) = std::fs::read_to_string(file) else {
+            continue;
+        };
+        let mut in_added = false;
+        for line in contents.lines() {
+            let line = line.trim();
+            if line.starts_with('[') {
+                in_added = line == "[Added Associations]";
+                continue;
+            }
+            if !in_added || line.starts_with('#') {
+                continue;
+            }
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            if key.trim() != mime {
+                continue;
+            }
+            for id in value.split(';').map(str::trim) {
+                if id.ends_with(".desktop")
+                    && !id.contains('/')
+                    && !id.contains('\\')
+                    && !ids.iter().any(|seen| seen == id)
+                {
+                    ids.push(id.to_string());
+                    if ids.len() >= MAX_CANDIDATES {
+                        return ids;
+                    }
+                }
+            }
+        }
+    }
+    ids
+}
+
+/// Locate desktop file `id` under `<data-dir>/applications/`
+/// (then the legacy `<data-dir>/applnk/`, which `xdg-mime`
+/// still validates a default association against), honouring
+/// the spec's subdirectory mapping (an entry at
 /// `applications/foo/bar.desktop` has ID `foo-bar.desktop`).
-/// The id comes from `xdg-mime`; anything path-shaped is
-/// rejected rather than followed outside the applications dirs.
+/// `xdg-mime`'s own fallback scan reports only the basename
+/// (`bar.desktop`) for such an entry, and `xdg-open` finds it
+/// by recursing into subdirectories; a basename match in a
+/// subdirectory is therefore accepted too, after any exact ID
+/// match in the same directory. The id comes from `xdg-mime`
+/// or `mimeapps.list`; anything path-shaped is rejected
+/// rather than followed outside the applications dirs.
 #[cfg(target_os = "linux")]
 fn find_desktop_file(id: &str, data_dirs: &[std::path::PathBuf]) -> Option<std::path::PathBuf> {
     if !id.ends_with(".desktop") || id.contains('/') || id.contains('\\') {
         return None;
     }
     for dir in data_dirs {
-        let applications = dir.join("applications");
-        let direct = applications.join(id);
-        if direct.is_file() {
-            return Some(direct);
-        }
-        if let Some(found) = find_desktop_file_in(&applications, &applications, id, 0) {
-            return Some(found);
+        for subdir in ["applications", "applnk"] {
+            let root = dir.join(subdir);
+            let direct = root.join(id);
+            if direct.is_file() {
+                return Some(direct);
+            }
+            let mut basename_match = None;
+            if let Some(found) = find_desktop_file_in(&root, &root, id, 0, &mut basename_match) {
+                return Some(found);
+            }
+            if let Some(found) = basename_match {
+                return Some(found);
+            }
         }
     }
     None
 }
 
+/// Recursive arm of [`find_desktop_file`]: returns an exact
+/// derived-ID match at once, and records the first (in sorted
+/// order, like the shell glob `xdg-open` recurses with)
+/// subdirectory basename match in `basename_match` for the
+/// caller to use only when no exact match exists.
 #[cfg(target_os = "linux")]
 fn find_desktop_file_in(
     root: &std::path::Path,
     dir: &std::path::Path,
     id: &str,
     depth: usize,
+    basename_match: &mut Option<std::path::PathBuf>,
 ) -> Option<std::path::PathBuf> {
     if depth > 4 {
         return None;
@@ -1055,10 +1270,11 @@ fn find_desktop_file_in(
     let Ok(entries) = std::fs::read_dir(dir) else {
         return None;
     };
-    for entry in entries.flatten() {
-        let path = entry.path();
+    let mut paths: Vec<std::path::PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
+    paths.sort();
+    for path in paths {
         if path.is_dir() {
-            if let Some(found) = find_desktop_file_in(root, &path, id, depth + 1) {
+            if let Some(found) = find_desktop_file_in(root, &path, id, depth + 1, basename_match) {
                 return Some(found);
             }
         } else if path.extension().is_some_and(|e| e == "desktop") {
@@ -1071,6 +1287,9 @@ fn find_desktop_file_in(
             };
             if derived == id {
                 return Some(path);
+            }
+            if basename_match.is_none() && path.file_name().is_some_and(|name| name == id) {
+                *basename_match = Some(path);
             }
         }
     }
@@ -2925,6 +3144,159 @@ mod tests {
         // No extra arguments: never resolve, `xdg-open` keeps
         // the plain document open exactly as before.
         assert_eq!(associated_document_argv(&editor, "  ", &cwd, None), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Regression: a document whose association `xdg-mime`
+    /// could not resolve dropped the macro's extra arguments
+    /// even when a handler existed. Its fallback scan reports
+    /// only the basename for a subdirectory entry
+    /// (`foo/bar.desktop` comes back as `bar.desktop`), an
+    /// application associated only under
+    /// `[Added Associations]` is never reported at all, and a
+    /// legacy `applnk/` entry it validates was not searched.
+    /// All three now resolve with the arguments intact, while
+    /// a resolved-but-stale default still declines instead of
+    /// being swapped for another application.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_unresolved_association_wider_lookup_keeps_arguments() {
+        use std::ffi::OsString;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "openrecorder-unresolved-association-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let share = dir.join("share");
+        let config = dir.join("config");
+        for sub in [
+            "share/applications/foo",
+            "share/applications/baz",
+            "share/applnk",
+            "config",
+        ] {
+            std::fs::create_dir_all(dir.join(sub)).unwrap();
+        }
+        let editor_bin = dir.join("editor-bin");
+        std::fs::write(&editor_bin, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&editor_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let write_entry = |rel: &str, exec: &str| {
+            let path = dir.join(rel);
+            std::fs::write(
+                &path,
+                format!("[Desktop Entry]\nName=Editor\nExec={exec} %f\n"),
+            )
+            .unwrap();
+            path
+        };
+        let nested = write_entry(
+            "share/applications/foo/bar.desktop",
+            &editor_bin.display().to_string(),
+        );
+        let data_dirs = vec![share.clone()];
+        // Basename reported for a subdirectory entry resolves;
+        // the exact derived ID still wins over a same-named
+        // basename elsewhere, and a direct entry wins over both.
+        assert_eq!(find_desktop_file("bar.desktop", &data_dirs), Some(nested));
+        write_entry(
+            "share/applications/baz/foo-bar.desktop",
+            &editor_bin.display().to_string(),
+        );
+        assert_eq!(
+            find_desktop_file("foo-bar.desktop", &data_dirs),
+            Some(dir.join("share/applications/foo/bar.desktop"))
+        );
+        let direct = write_entry(
+            "share/applications/bar.desktop",
+            &editor_bin.display().to_string(),
+        );
+        assert_eq!(find_desktop_file("bar.desktop", &data_dirs), Some(direct));
+        std::fs::remove_file(dir.join("share/applications/bar.desktop")).unwrap();
+        // Legacy applnk entry, direct and in a subdirectory.
+        let legacy = write_entry(
+            "share/applnk/legacy.desktop",
+            &editor_bin.display().to_string(),
+        );
+        assert_eq!(
+            find_desktop_file("legacy.desktop", &data_dirs),
+            Some(legacy)
+        );
+
+        // Added Associations: precedence order across files,
+        // desktop-specific file first, duplicates and
+        // path-shaped IDs dropped, other sections/types ignored.
+        std::fs::write(
+            config.join("gnome-mimeapps.list"),
+            "[Added Associations]\n\
+             application/x-test=first.desktop;../escape.desktop;\n\
+             text/plain=other.desktop;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            config.join("mimeapps.list"),
+            "[Default Applications]\n\
+             application/x-test=default.desktop;\n\
+             [Added Associations]\n\
+             application/x-test=first.desktop;second.desktop;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            share.join("applications/mimeapps.list"),
+            "[Added Associations]\napplication/x-test=third.desktop;\n",
+        )
+        .unwrap();
+        let files = mimeapps_list_files(
+            std::slice::from_ref(&config),
+            &data_dirs,
+            &["gnome-".to_string()],
+        );
+        assert_eq!(
+            added_association_ids("application/x-test", &files),
+            vec![
+                "first.desktop".to_string(),
+                "second.desktop".to_string(),
+                "third.desktop".to_string(),
+            ]
+        );
+        assert!(added_association_ids("application/x-absent", &files).is_empty());
+
+        // Candidate order: an unusable added association is
+        // skipped for the next one, arguments intact; a lone
+        // stale candidate (the resolved default) declines.
+        let stale = write_entry(
+            "share/applications/stale.desktop",
+            "/nonexistent/openrecorder-editor",
+        );
+        let good = write_entry(
+            "share/applications/good.desktop",
+            &editor_bin.display().to_string(),
+        );
+        let target = AssociatedTarget {
+            file: OsString::from("/home/u/notes.txt"),
+            uri: file_uri(std::path::Path::new("/home/u/notes.txt")),
+        };
+        let extra = vec!["--line".to_string(), "42".to_string()];
+        assert_eq!(
+            first_usable_associated_launch(
+                &[stale.clone(), good],
+                Some(&target),
+                &extra,
+                &dir,
+                None,
+            )
+            .map(|launch| launch.argv),
+            Some(vec![
+                editor_bin.clone().into_os_string(),
+                OsString::from("/home/u/notes.txt"),
+                OsString::from("--line"),
+                OsString::from("42"),
+            ])
+        );
+        assert_eq!(
+            first_usable_associated_launch(&[stale], Some(&target), &extra, &dir, None),
+            None
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
