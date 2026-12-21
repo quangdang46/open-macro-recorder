@@ -1847,14 +1847,81 @@ fn autostart_exec_tokens(value: &str) -> Option<Vec<Vec<(char, bool)>>> {
     Some(tokens)
 }
 
+/// Whether one token is nothing but wholly unquoted field
+/// codes (`%f`, `%u%i`, …; an empty quoted part joined onto it
+/// adds no characters, so `""%f` and `%f""` count too).
+#[cfg(any(target_os = "linux", test))]
+fn autostart_token_field_codes_only(token: &[(char, bool)]) -> bool {
+    let mut chars = token.iter();
+    let mut pairs = 0;
+    loop {
+        match chars.next() {
+            None => break pairs > 0,
+            Some(&('%', false)) => match chars.next() {
+                Some(&(c, false)) if c.is_ascii_alphabetic() => pairs += 1,
+                _ => break false,
+            },
+            Some(_) => break false,
+        }
+    }
+}
+
 #[cfg(any(target_os = "linux", test))]
 fn autostart_exec_target(value: &str) -> Option<PathBuf> {
     let token = autostart_exec_tokens(value)?.into_iter().next()?;
-    // `%%` is the literal-percent escape and collapses quoted
-    // or not (our writer doubles `%` before quoting); a quoted
-    // field code stays literal text in the program name.
-    let target: String = token.iter().map(|&(c, _)| c).collect();
-    let target = target.replace("%%", "%");
+    // A program token that is only field codes keeps its literal
+    // text: beside a real program (`Exec=%f /opt/launcher`) some
+    // desktops drop the code and launch the program, so the
+    // entry is left alone rather than healed as broken (the
+    // all-tokens case is classified broken separately).
+    if autostart_token_field_codes_only(&token) {
+        let target: String = token.iter().map(|&(c, _)| c).collect();
+        return Some(PathBuf::from(target));
+    }
+    // Otherwise expand the token the way the desktop does at
+    // login, where there is no file or URL to hand over: an
+    // unquoted file/URI code embedded in the program token
+    // (`"/opt/My Apps/launcher"%f`, `--opt=%u` as an argument
+    // shape) and the deprecated codes are removed, so the
+    // existence probe sees the program that actually launches
+    // instead of a literal `%f` suffix that never exists and
+    // would heal a working entry away. `%%` is the
+    // literal-percent escape and collapses quoted or not (our
+    // writer doubles `%` before quoting), even split across the
+    // quote boundary. A quoted or split code (`--opt="%f"`,
+    // `pre"%f"post`) stays literal text, as do `%c`/`%k`/`%i`
+    // and unknown codes, whose expansion this reader cannot
+    // know (name/location/icon) or must not invent.
+    let mut target = String::new();
+    let mut index = 0;
+    while index < token.len() {
+        let (c, quoted) = token[index];
+        if c != '%' {
+            target.push(c);
+            index += 1;
+            continue;
+        }
+        let Some(&(code, code_quoted)) = token.get(index + 1) else {
+            target.push('%');
+            break;
+        };
+        index += 2;
+        if code == '%' {
+            target.push('%');
+        } else if !quoted
+            && !code_quoted
+            && matches!(
+                code,
+                'f' | 'F' | 'u' | 'U' | 'd' | 'D' | 'n' | 'N' | 'v' | 'm'
+            )
+        {
+            // Removed at login: no file/URL argument, and the
+            // deprecated codes are dropped by definition.
+        } else {
+            target.push('%');
+            target.push(code);
+        }
+    }
     (!target.is_empty()).then(|| PathBuf::from(target))
 }
 
@@ -1878,20 +1945,9 @@ fn autostart_exec_field_code_only(value: &str) -> bool {
         return false;
     };
     !tokens.is_empty()
-        && tokens.iter().all(|token| {
-            let mut chars = token.iter();
-            let mut pairs = 0;
-            loop {
-                match chars.next() {
-                    None => break pairs > 0,
-                    Some(&('%', false)) => match chars.next() {
-                        Some(&(c, false)) if c.is_ascii_alphabetic() => pairs += 1,
-                        _ => break false,
-                    },
-                    Some(_) => break false,
-                }
-            }
-        })
+        && tokens
+            .iter()
+            .all(|token| autostart_token_field_codes_only(token))
 }
 
 /// What the current OS autostart entry launches. `exec_broken`
@@ -4640,6 +4696,83 @@ mod tests {
             assert!(!autostart_target_executable(&dir));
             assert!(!autostart_target_executable(&dir.join("missing")));
             let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// Mixed quoted/unquoted `Exec` tokens: the parts join into
+    /// one argument, a code in the quoted part (or split across
+    /// the boundary) stays literal, an unquoted file/URI or
+    /// deprecated code embedded in the program token is removed
+    /// as the desktop removes it at login (so the probe sees the
+    /// program that launches, not a `%f` suffix that never
+    /// exists), `%%` collapses in either part or split across
+    /// it, and an empty quoted part joins without adding a
+    /// program of its own.
+    #[test]
+    fn autostart_mixed_quoted_unquoted_exec_tokens() {
+        let current = Path::new("/opt/new/openrecorder-launcher");
+        let reg = |exec: &str| {
+            linux_autostart_registration(
+                &format!("[Desktop Entry]\nType=Application\nExec={exec}\n"),
+                current,
+                &["GNOME"],
+            )
+        };
+        for (exec, target) in [
+            // Quoted code inside a mixed token: literal text.
+            (r#"--opt="%f""#, "--opt=%f"),
+            (r#"/opt/launcher --opt="%f""#, "/opt/launcher"),
+            (r#"pre"%f"post"#, "pre%fpost"),
+            (r#""%f"post"#, "%fpost"),
+            (r#"pre"%f""#, "pre%f"),
+            // Unquoted code embedded in the program token:
+            // removed at login, quoted program part survives.
+            (r#""a b"%U"#, "a b"),
+            (r#""/opt/a b"%f"#, "/opt/a b"),
+            ("/opt/launcher%u", "/opt/launcher"),
+            ("pre%fpost", "prepost"),
+            ("--opt=%f", "--opt="),
+            (r#""a b"%d"#, "a b"),
+            (r#"%d"a b""#, "a b"),
+            (r#""%f"%u"#, "%f"),
+            (r#"%u"%f""#, "%f"),
+            // Empty quoted part joins the neighbouring text.
+            (r#"""/opt/launcher"#, "/opt/launcher"),
+            (r#"/opt/""launcher"#, "/opt/launcher"),
+            // `%%` collapses quoted, unquoted, or split.
+            (r#"""%%"#, "%"),
+            (r#"%%"""#, "%"),
+            (r#""%%"%f"#, "%"),
+            ("%%%f", "%"),
+            (r#""%"%f"#, "%f"),
+            (r#"%"%"f"#, "%f"),
+            // A code-only token beside a real program is left
+            // alone, empty quoted parts included.
+            (r#"""%f /opt/launcher"#, "%f"),
+            (r#"%f"" /opt/launcher"#, "%f"),
+            (r#"""%f%u /opt/launcher"#, "%f%u"),
+            // Escaped quote inside the quoted part, then an
+            // unquoted code; a backslash before `%` in quotes
+            // stays literal with it.
+            (r#""/opt/a\\"b"%f"#, "/opt/a\"b"),
+            (r#""\\%f""#, "\\%f"),
+        ] {
+            let r = reg(exec);
+            assert!(!r.exec_broken, "{exec:?}");
+            assert_eq!(r.target.as_deref(), Some(Path::new(target)), "{exec:?}");
+        }
+        // Nothing but codes (empty quoted parts add no program),
+        // or an empty first token: broken, heal rewrites it.
+        for exec in [
+            r#"""%f"#,
+            r#"%f"""#,
+            r#"""%f%u"#,
+            r#"""%f ""%i"#,
+            r#""" /opt/launcher"#,
+        ] {
+            let r = reg(exec);
+            assert!(r.exec_broken, "{exec:?}");
+            assert_eq!(r.target, None, "{exec:?}");
         }
     }
 
