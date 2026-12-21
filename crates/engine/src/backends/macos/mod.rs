@@ -51,8 +51,8 @@ use xcap::Monitor;
 use crate::backends::pixel_rgb_from_located_capture;
 use crate::command::{fold_case_simple, like, window_exists_in_titles_warned};
 use crate::host::{
-    ClipboardTextRead, InputWatch, PlatformHost, PlaybackHost, ScreenCapture, ScreenCaptureRgb24,
-    WarningClaim, WarningGate,
+    bounded_warning_line, ClipboardTextRead, InputWatch, PlatformHost, PlaybackHost, ScreenCapture,
+    ScreenCaptureRgb24, WarningClaim, WarningGate,
 };
 use crate::primitives::{
     canonical_hotkey_vk, HotkeyModifiers, KeyboardEventType, MouseEventCodes, Rect,
@@ -1314,7 +1314,10 @@ impl PlatformHost for MacosHost {
         // The unchecked form keeps the failure in the log (the
         // checked form below is what playback/UI report from).
         if let Err(e) = self.open_url_checked(url) {
-            crate::err_line!("openrecorder: warning: could not open {url}: {e}");
+            crate::err_line!(
+                "openrecorder: warning: {}",
+                bounded_warning_line(&format!("could not open {url}: {e}"))
+            );
         }
     }
 
@@ -1718,14 +1721,17 @@ impl PlatformHost for MacosHost {
     }
 
     fn queue_backend_warning(&self, key: &str, msg: String) {
+        // Bounded/escaped rendering for log + GUI queue; dedup
+        // still keys on the raw key+message.
+        let line = bounded_warning_line(&msg);
         match self.claim_warning(key, &msg) {
             WarningClaim::Show => {
-                crate::err_line!("openrecorder: warning: {msg}");
-                self.push_backend_warning(msg);
+                crate::err_line!("openrecorder: warning: {line}");
+                self.push_backend_warning(line);
             }
             WarningClaim::Duplicate => {}
             WarningClaim::Capped { summary } => {
-                crate::err_line!("openrecorder: warning: {msg}");
+                crate::err_line!("openrecorder: warning: {line}");
                 if let Some(summary) = summary {
                     crate::err_line!("openrecorder: warning: {summary}");
                     self.push_backend_warning(summary.to_string());
@@ -1914,9 +1920,10 @@ impl MacosHost {
     /// Log every failure, queue the GUI warning once per
     /// kind+subject within the dialog caps (OPEN FILE).
     fn log_and_queue_warning(&self, key: &str, msg: String) {
-        crate::err_line!("openrecorder: warning: {msg}");
+        let line = bounded_warning_line(&msg);
+        crate::err_line!("openrecorder: warning: {line}");
         match self.claim_warning(key, &msg) {
-            WarningClaim::Show => self.push_backend_warning(msg),
+            WarningClaim::Show => self.push_backend_warning(line),
             WarningClaim::Duplicate => {}
             WarningClaim::Capped { summary } => {
                 if let Some(summary) = summary {

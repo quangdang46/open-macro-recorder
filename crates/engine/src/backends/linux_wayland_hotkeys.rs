@@ -385,8 +385,11 @@ impl Manager {
                 if self.bound.as_ref().is_some_and(|b| b.path == session) {
                     for (id, trigger) in &shortcuts {
                         crate::err_line!(
-                            "openrecorder: global hotkey {id} now bound as \"{trigger}\" \
-                             (changed in the desktop's shortcut settings)"
+                            "openrecorder: {}",
+                            crate::host::bounded_warning_line(&format!(
+                                "global hotkey {id} now bound as \"{trigger}\" \
+                                 (changed in the desktop's shortcut settings)"
+                            ))
                         );
                     }
                     self.set_status_bound(shortcuts);
@@ -468,10 +471,13 @@ impl Manager {
                 self.conn = None;
                 self.set_status(Vec::new(), Some(e.clone()));
                 crate::err_line!(
-                    "openrecorder: warning: Wayland global hotkeys unavailable ({e}) — \
-                     hotkeys will not fire in this session; enable XWayland or use an \
-                     X11 session, or check that the desktop provides the \
-                     GlobalShortcuts portal"
+                    "openrecorder: warning: {}",
+                    crate::host::bounded_warning_line(&format!(
+                        "Wayland global hotkeys unavailable ({e}) — hotkeys will \
+                         not fire in this session; enable XWayland or use an X11 \
+                         session, or check that the desktop provides the \
+                         GlobalShortcuts portal"
+                    ))
                 );
             }
         }
@@ -592,8 +598,11 @@ impl Manager {
                     .map(|(_, t)| t.as_str())
                     .unwrap_or("");
                 crate::err_line!(
-                    "openrecorder: global hotkey {} bound via the desktop portal as \"{trigger}\"",
-                    entry.description
+                    "openrecorder: {}",
+                    crate::host::bounded_warning_line(&format!(
+                        "global hotkey {} bound via the desktop portal as \"{trigger}\"",
+                        entry.description
+                    ))
                 );
             } else {
                 super::linux::warn_pending_once(
