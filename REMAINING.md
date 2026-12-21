@@ -7,6 +7,28 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Three more audit slices merged 2026-12-21 (targeted tests green
+  on the merged head e82b31c: ui record_play 66/0, ui bin bounded
+  4/0, engine host 20/0 with 4 pre-existing X11 ignores, Xvfb
+  `-j1`): recorder-side backend warnings drained in
+  `take_ui_requests` are now bounded escaped lines (zero-width
+  dropped, dedup on the rendered line, cap 8 dialogs per drain
+  plus an omitted-count summary, seen set capped/reset, empty
+  warnings skipped; dialog and status both get the rendered
+  line); the 13 remaining verbatim `{e}`/`{error}` splices in
+  main.rs (cannot-create-main-window log + dialog, single-instance
+  forward/lock, association, instance server, startup-load,
+  strip creation, reload/ShowMe/drop load lines,
+  cannot-load error half, window.run) render as one bounded
+  escaped line; and the engine default warning queue logs a
+  bounded escaped line to stderr (dedup still on the raw key+msg)
+  with per-kind tracking keyed by hash instead of raw kind
+  strings. Residuals: backend overrides (Linux/macOS/Windows/
+  mock) still log/queue warning text verbatim — they can now call
+  the pub(crate) `bounded_warning_line`; the recorder/launcher
+  dialog-text helpers are twins pending a shared module;
+  exception/panic and macro-authored text stay verbatim by
+  design; real Windows/macOS/desktop behaviour remains DOC-20.
+- Three more audit slices merged 2026-12-21 (targeted tests green
   on the merged head c7360b6: ui dialog_shell/launcher_runtime/
   record_play 179/0, Xvfb `-j1`): the remaining verbatim `{e}`
   error strings in dialog_shell (load/import read+parse errors,
