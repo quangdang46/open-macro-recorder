@@ -1093,7 +1093,7 @@ const AUTOSTART_DESKTOP_FILE: &str = "openmacrorecorder-hotkey-launcher.desktop"
 /// non-UTF-8 exe path before writing (see
 /// `apply_auto_start_linux_in`); `display()` here would
 /// otherwise register a lossy replacement-character path.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 fn autostart_exec_value(exe: &Path) -> String {
     let s = exe.display().to_string().replace('%', "%%");
     const RESERVED: &[char] = &[
@@ -1141,7 +1141,7 @@ const AUTOSTART_ICON_REL_PATH: &str = "icons/hicolor/128x128/apps/open-macro-rec
 /// `Hidden=true` silently disabling the autostart just written.
 /// GLib unescapes `\\`/`\n`/`\t`/`\r` back to the real path, and
 /// `\s` keeps leading/trailing spaces from value trimming.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 fn desktop_string_value(value: &str) -> String {
     let chars: Vec<char> = value.chars().collect();
     let mut out = String::with_capacity(value.len());
@@ -1166,7 +1166,7 @@ fn desktop_string_value(value: &str) -> String {
 /// omitted when no installed icon is available (generic fallback,
 /// never a dangling path), and likewise for a non-UTF-8 icon
 /// path — the entry is UTF-8 and a lossy path points nowhere.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 fn autostart_desktop_entry_text(exe: &Path, icon: Option<&Path>) -> String {
     let mut text = format!(
         "[Desktop Entry]\n\
@@ -1305,7 +1305,7 @@ fn auto_start_probe() -> Option<bool> {
 /// pressing OK for an unrelated change then rewrote the entry with
 /// `X-GNOME-Autostart-enabled=true` — silently re-enabling an
 /// autostart the user had turned off outside the app.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 fn autostart_entry_enabled(text: &str) -> bool {
     let mut in_entry = false;
     // Duplicate keys (hand-edited / sync-spliced entry): GLib's
@@ -1374,11 +1374,19 @@ fn auto_start_probe() -> Option<bool> {
 //   true, and autostart is never turned on for a user who had it
 //   off;
 // - only when the registered target is an absolute path that no
-//   longer exists. A target that still exists (another install copy
-//   the user may run on purpose, a symlink, a dev build run once
-//   beside the installed copy) is never stolen; Settings OK remains
-//   the explicit way to repoint a live entry. Relative/PATH-lookup
-//   and unparseable entries are left alone too;
+//   longer exists, or the entry carries no usable program at all
+//   (Linux `Exec` missing/empty/unparseable, a Windows Run value
+//   that names nothing, a LaunchAgent plist with no program): such
+//   an entry probes on — the user asked for autostart and never
+//   turned it off — yet launches nothing at login, and nothing
+//   ever repaired it short of opening Settings and pressing OK.
+//   A target that still exists (another install copy the user may
+//   run on purpose, a symlink, a dev build run once beside the
+//   installed copy) is never stolen; Settings OK remains the
+//   explicit way to repoint a live entry. Relative/PATH-lookup
+//   targets are left alone too, as is an entry that cannot be read
+//   back (it may be a disabled entry in a form we cannot parse, and
+//   rewriting it would re-enable what the user turned off);
 // - the rewrite is the same `apply_auto_start_platform(true)` the
 //   Settings OK path uses, and it happens only on that stale
 //   transition — a healthy entry is not rewritten on every launch
@@ -1409,17 +1417,30 @@ fn autostart_heal_needed(
 /// decision cannot heal regardless of existence (disabled, no /
 /// relative target, or the target IS the running exe — probing
 /// that last one synchronously could hang startup on the very
-/// share this process was launched from).
+/// share this process was launched from), nor when the entry is
+/// broken (no program to probe). A broken entry behind a disabled
+/// probe still never heals: turning autostart off outside the app
+/// is respected whatever state the entry is in.
 fn autostart_heal_needed_probed(
     enabled: bool,
     registered_target: Option<&Path>,
+    exec_broken: bool,
     current_exe: &Path,
     probe_exists: impl FnOnce(&Path) -> Option<bool>,
 ) -> bool {
+    if !enabled {
+        return false;
+    }
+    // No usable program in an enabled entry: rewrite it. There is
+    // no target whose existence could argue otherwise, so the
+    // bounded probe is not called.
+    if exec_broken {
+        return true;
+    }
     let Some(target) = registered_target else {
         return false;
     };
-    if !enabled || !target.is_absolute() || target == current_exe {
+    if !target.is_absolute() || target == current_exe {
         return false;
     }
     // Only a definite "gone" heals; unknown counts as exists.
@@ -1454,13 +1475,18 @@ fn windows_run_target(value: &str) -> Option<PathBuf> {
     Some(PathBuf::from(value))
 }
 
-/// First `ProgramArguments` string of a LaunchAgent plist, with XML
-/// text entities undone (`&amp;` last, mirroring the writer).
+/// `<string>` value at the start of `rest` in a LaunchAgent
+/// plist, with XML text entities undone (`&amp;` last, mirroring
+/// the writer). The string must be the value itself: scanning
+/// past it would read a later key's string (e.g.
+/// `WorkingDirectory`) as the program of an entry naming none.
 #[cfg(any(target_os = "macos", test))]
-fn launch_agent_program_target(text: &str) -> Option<PathBuf> {
-    let rest = text.split("<key>ProgramArguments</key>").nth(1)?;
-    let rest = rest.split("<string>").nth(1)?;
-    let target = rest.split("</string>").next()?;
+fn launch_agent_string_value(rest: &str) -> Option<PathBuf> {
+    let target = rest
+        .trim_start()
+        .strip_prefix("<string>")?
+        .split("</string>")
+        .next()?;
     let target = target
         .replace("&lt;", "<")
         .replace("&gt;", ">")
@@ -1468,6 +1494,24 @@ fn launch_agent_program_target(text: &str) -> Option<PathBuf> {
         .replace("&apos;", "'")
         .replace("&amp;", "&");
     (!target.is_empty()).then(|| PathBuf::from(target))
+}
+
+/// Program a LaunchAgent plist launches: the first
+/// `ProgramArguments` string (what our writer emits), or the
+/// `Program` key launchd accepts instead — a hand-edited plist
+/// using `Program` autostarts fine and must not read as broken.
+#[cfg(any(target_os = "macos", test))]
+fn launch_agent_program_target(text: &str) -> Option<PathBuf> {
+    let arguments = text
+        .split("<key>ProgramArguments</key>")
+        .nth(1)
+        .and_then(|rest| rest.trim_start().strip_prefix("<array>"))
+        .and_then(launch_agent_string_value);
+    let program = text
+        .split("<key>Program</key>")
+        .nth(1)
+        .and_then(launch_agent_string_value);
+    arguments.or(program)
 }
 
 /// Raw `Exec` value of an XDG autostart entry (last key wins, like
@@ -1567,52 +1611,143 @@ fn autostart_exec_target(value: &str) -> Option<PathBuf> {
     (!target.is_empty()).then(|| PathBuf::from(target))
 }
 
-/// Target the current OS autostart entry launches, when one can be
-/// read. A raw value already naming `current_exe` in our own
-/// written form reports `current_exe` directly, so an exotic path
-/// the parsers would mangle never triggers a rewrite-every-launch.
+/// What the current OS autostart entry launches. `exec_broken`
+/// marks an entry that is present and readable yet names no
+/// usable program (missing/empty/unparseable `Exec`, a Run value
+/// naming nothing, a plist with no program): it probes on but
+/// launches nothing at login, so the heal rewrites it. An absent
+/// or unreadable entry is never `exec_broken` — unreadable may be
+/// a user-disabled entry in a form we cannot parse, and rewriting
+/// it would re-enable what the user turned off.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct AutostartRegistration {
+    target: Option<PathBuf>,
+    exec_broken: bool,
+}
+
+/// Registration a Windows Run value describes. A raw value
+/// already naming `current_exe` in our own written form reports
+/// `current_exe` directly, so an exotic path the parser would
+/// mangle never triggers a rewrite-every-launch. An empty value
+/// is simply unregistered (the probe already says off); a present
+/// value naming nothing (`""`, whitespace, an unterminated quote)
+/// is broken.
+#[cfg(any(windows, test))]
+fn windows_autostart_registration(value: &str, current_exe: &Path) -> AutostartRegistration {
+    if value == windows_run_value(&current_exe.to_string_lossy()) {
+        return AutostartRegistration {
+            target: Some(current_exe.to_path_buf()),
+            exec_broken: false,
+        };
+    }
+    let target = windows_run_target(value);
+    AutostartRegistration {
+        exec_broken: target.is_none() && !value.is_empty(),
+        target,
+    }
+}
+
+/// Registration a LaunchAgent plist describes: broken when it
+/// names no program at all. A `Disabled` plist also names a
+/// program or not, but the heal gate is the probe, which already
+/// reports a disabled entry off.
+#[cfg(any(target_os = "macos", test))]
+fn macos_autostart_registration(text: &str) -> AutostartRegistration {
+    let target = launch_agent_program_target(text);
+    AutostartRegistration {
+        exec_broken: target.is_none(),
+        target,
+    }
+}
+
+/// Registration an XDG autostart entry describes. A user-disabled
+/// entry (`Hidden=true` / `X-GNOME-Autostart-enabled=false`) is
+/// never broken for heal purposes, whatever its `Exec` looks
+/// like: turning autostart off outside the app is respected, and
+/// if the user turns it back on there the next launcher start
+/// heals a then-enabled broken entry. A raw `Exec` already naming
+/// `current_exe` in our own written form reports `current_exe`
+/// directly, so an exotic path the parser would mangle never
+/// triggers a rewrite-every-launch.
+#[cfg(any(target_os = "linux", test))]
+fn linux_autostart_registration(text: &str, current_exe: &Path) -> AutostartRegistration {
+    if !autostart_entry_enabled(text) {
+        return AutostartRegistration::default();
+    }
+    match autostart_entry_exec_value(text) {
+        Some(value) if value == autostart_exec_value(current_exe) => AutostartRegistration {
+            target: Some(current_exe.to_path_buf()),
+            exec_broken: false,
+        },
+        Some(value) => {
+            let target = autostart_exec_target(&value);
+            AutostartRegistration {
+                exec_broken: target.is_none(),
+                target,
+            }
+        }
+        // No `Exec` in [Desktop Entry] at all (one parked in a
+        // [Desktop Action] section does not autostart anything).
+        None => AutostartRegistration {
+            target: None,
+            exec_broken: true,
+        },
+    }
+}
+
+/// Registration of the entry inside `dir` (split out for tests).
+/// Missing/unreadable/non-UTF-8 reads as the default registration:
+/// never broken, so the heal leaves it exactly as found.
+#[cfg(target_os = "linux")]
+fn linux_autostart_registration_in(dir: &Path, current_exe: &Path) -> AutostartRegistration {
+    match std::fs::read_to_string(dir.join(AUTOSTART_DESKTOP_FILE)) {
+        Ok(text) => linux_autostart_registration(&text, current_exe),
+        Err(_) => AutostartRegistration::default(),
+    }
+}
+
+/// Registration the current OS autostart entry describes, when
+/// one can be read.
 #[cfg(windows)]
-fn registered_autostart_target(current_exe: &Path) -> Option<PathBuf> {
-    let data = reg_query_value(RUN_KEY, AUTOSTART_LABEL)?;
+fn registered_autostart(current_exe: &Path) -> AutostartRegistration {
+    let Some(data) = reg_query_value(RUN_KEY, AUTOSTART_LABEL) else {
+        return AutostartRegistration::default();
+    };
     let units: Vec<u16> = data
         .chunks_exact(2)
         .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
         .collect();
     let value = String::from_utf16_lossy(&units);
-    let value = value.trim_end_matches('\0');
-    if value == windows_run_value(&current_exe.to_string_lossy()) {
-        return Some(current_exe.to_path_buf());
-    }
-    windows_run_target(value)
+    windows_autostart_registration(value.trim_end_matches('\0'), current_exe)
 }
 
 #[cfg(target_os = "macos")]
-fn registered_autostart_target(_current_exe: &Path) -> Option<PathBuf> {
-    let text = std::fs::read_to_string(launch_agent_plist_path()?).ok()?;
-    launch_agent_program_target(&text)
+fn registered_autostart(_current_exe: &Path) -> AutostartRegistration {
+    match launch_agent_plist_path().and_then(|path| std::fs::read_to_string(path).ok()) {
+        Some(text) => macos_autostart_registration(&text),
+        None => AutostartRegistration::default(),
+    }
 }
 
 #[cfg(target_os = "linux")]
-fn registered_autostart_target(current_exe: &Path) -> Option<PathBuf> {
-    let text = std::fs::read_to_string(autostart_dir()?.join(AUTOSTART_DESKTOP_FILE)).ok()?;
-    let value = autostart_entry_exec_value(&text)?;
-    if value == autostart_exec_value(current_exe) {
-        return Some(current_exe.to_path_buf());
+fn registered_autostart(current_exe: &Path) -> AutostartRegistration {
+    match autostart_dir() {
+        Some(dir) => linux_autostart_registration_in(&dir, current_exe),
+        None => AutostartRegistration::default(),
     }
-    autostart_exec_target(&value)
 }
 
 #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
-fn registered_autostart_target(_current_exe: &Path) -> Option<PathBuf> {
-    None
+fn registered_autostart(_current_exe: &Path) -> AutostartRegistration {
+    AutostartRegistration::default()
 }
 
-/// Heal a stale autostart entry at launcher startup (see the
-/// section comment for the exact, narrow conditions). Launcher
-/// only: the entry launches the launcher exe, so the recorder must
-/// never call this — it would repoint the entry at itself. Best
-/// effort: a failed rewrite is logged and startup continues; the
-/// next launch (or Settings OK) retries.
+/// Heal a stale or broken autostart entry at launcher startup
+/// (see the section comment for the exact, narrow conditions).
+/// Launcher only: the entry launches the launcher exe, so the
+/// recorder must never call this — it would repoint the entry at
+/// itself. Best effort: a failed rewrite is logged and startup
+/// continues; the next launch (or Settings OK) retries.
 pub fn heal_stale_auto_start_registration() {
     if auto_start_probe() != Some(true) {
         return;
@@ -1620,14 +1755,18 @@ pub fn heal_stale_auto_start_registration() {
     let Ok(current_exe) = std::env::current_exe() else {
         return;
     };
-    let target = registered_autostart_target(&current_exe);
+    let registration = registered_autostart(&current_exe);
     // The registered target is store-controlled text and this runs
     // synchronously at startup, before the window: probe it
     // bounded, so a target on a dead share cannot hang the launch
     // (and an unknown answer leaves the entry untouched).
-    let heal = autostart_heal_needed_probed(true, target.as_deref(), &current_exe, |t| {
-        probe_paths_bounded(&[t.to_path_buf()], |p| p.exists())[0]
-    });
+    let heal = autostart_heal_needed_probed(
+        true,
+        registration.target.as_deref(),
+        registration.exec_broken,
+        &current_exe,
+        |t| probe_paths_bounded(&[t.to_path_buf()], |p| p.exists())[0],
+    );
     if heal {
         if let Err(e) = apply_auto_start_platform(true) {
             // The error can embed the executable path verbatim; one
@@ -1636,7 +1775,7 @@ pub fn heal_stale_auto_start_registration() {
             // extreme-length path cannot bloat the log. An ordinary
             // error renders exactly as before.
             openrecorder_engine::err_line!(
-                "openrecorder-launcher: cannot heal stale autostart entry: {}",
+                "openrecorder-launcher: cannot heal autostart entry: {}",
                 crate::file_drop::path_notice_line(Path::new(&e.to_string()))
             );
         }
@@ -2885,7 +3024,9 @@ mod tests {
     /// would be stolen. Only a definite `Some(false)` heals, and
     /// the probe is not called at all when the decision cannot
     /// heal regardless (disabled, no/relative target, or the
-    /// target is the running exe itself).
+    /// target is the running exe itself). A broken entry (no
+    /// usable program) heals without probing — there is no target
+    /// to probe — but only while enabled.
     #[test]
     fn autostart_heal_unknown_probe_never_heals_and_skips_pointless_probes() {
         let current = Path::new("/opt/new/openrecorder-launcher");
@@ -2893,18 +3034,21 @@ mod tests {
         assert!(autostart_heal_needed_probed(
             true,
             Some(stale),
+            false,
             current,
             |_| Some(false)
         ));
         assert!(!autostart_heal_needed_probed(
             true,
             Some(stale),
+            false,
             current,
             |_| Some(true)
         ));
         assert!(!autostart_heal_needed_probed(
             true,
             Some(stale),
+            false,
             current,
             |_| None
         ));
@@ -2917,16 +3061,34 @@ mod tests {
             assert!(!autostart_heal_needed_probed(
                 enabled,
                 target,
+                false,
                 current,
                 |_| panic!("probe must not run when heal is impossible")
             ));
         }
+        // Broken entry: heals while enabled, never while disabled,
+        // and the existence probe is pointless either way.
+        assert!(autostart_heal_needed_probed(
+            true,
+            None,
+            true,
+            current,
+            |_| panic!("probe must not run for a broken entry")
+        ));
+        assert!(!autostart_heal_needed_probed(
+            false,
+            None,
+            true,
+            current,
+            |_| panic!("probe must not run for a disabled entry")
+        ));
     }
 
     /// Stale-entry self-heal: only an enabled entry whose absolute
-    /// target is gone heals. Disabled/absent entries, a live other
-    /// copy, the current exe itself, and relative/unparseable
-    /// targets must never be rewritten at startup.
+    /// target is gone heals (the broken-entry case is classified
+    /// separately, below). Disabled/absent entries, a live other
+    /// copy, the current exe itself, and relative targets must
+    /// never be rewritten at startup.
     #[test]
     fn autostart_stale_entry_heal_decision_and_targets() {
         let current = Path::new("/opt/new/openrecorder-launcher");
@@ -2934,7 +3096,8 @@ mod tests {
         assert!(autostart_heal_needed(true, Some(stale), current, false));
         // Turned off (or never on): never re-enable at startup.
         assert!(!autostart_heal_needed(false, Some(stale), current, false));
-        // No entry / unparseable target: nothing to heal.
+        // No target: the stale decision alone never heals (a
+        // broken entry heals through `exec_broken`, not here).
         assert!(!autostart_heal_needed(true, None, current, false));
         // Target still exists (another copy, symlink): don't steal.
         assert!(!autostart_heal_needed(true, Some(stale), current, true));
@@ -3086,6 +3249,206 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// An enabled entry naming no usable program probes on yet
+    /// launches nothing at login; it must classify broken so the
+    /// startup heal rewrites it. A user-disabled entry is never
+    /// broken for heal purposes whatever its program line looks
+    /// like, and a relative/PATH-lookup or live other-copy target
+    /// is a working registration, not a broken one.
+    #[test]
+    fn autostart_broken_exec_entry_classification() {
+        let current = Path::new("/opt/My Apps/openrecorder-launcher");
+        let linux = |body: &str| {
+            linux_autostart_registration(
+                &format!("[Desktop Entry]\nType=Application\n{body}"),
+                current,
+            )
+        };
+        // Missing / empty / unparseable Exec, enabled: broken.
+        for body in [
+            "X-GNOME-Autostart-enabled=true\n",
+            "Exec=\n",
+            "Exec=   \n",
+            "Exec=\"\"\n",
+            "Exec=\"/unterminated\n",
+            "Exec=/opt/a\\$b/launcher\n",
+            // Exec parked in an action section autostarts nothing.
+            "[Desktop Action x]\nExec=/usr/bin/launcher\n",
+            // Duplicate Exec: the last value is the one that runs.
+            "Exec=/usr/bin/launcher\nExec=\n",
+        ] {
+            let reg = linux(body);
+            assert!(reg.exec_broken, "{body:?}");
+            assert_eq!(reg.target, None, "{body:?}");
+        }
+        // User-disabled: respected, never healed over.
+        for body in [
+            "Hidden=true\n",
+            "X-GNOME-Autostart-enabled=false\nExec=\"/unterminated\n",
+            "Exec=\nHidden=true\n",
+        ] {
+            assert_eq!(linux(body), AutostartRegistration::default(), "{body:?}");
+        }
+        // Working registrations are not broken: absolute other
+        // copy, relative PATH lookup, an `env` wrapper, duplicate
+        // Exec ending valid, and our own written form.
+        for (body, target) in [
+            (
+                "Exec=/opt/other/launcher\n",
+                Path::new("/opt/other/launcher"),
+            ),
+            (
+                "Exec=openrecorder-launcher\n",
+                Path::new("openrecorder-launcher"),
+            ),
+            ("Exec=env FOO=1 /opt/launcher\n", Path::new("env")),
+            (
+                "Exec=\nExec=/usr/bin/launcher\n",
+                Path::new("/usr/bin/launcher"),
+            ),
+        ] {
+            let reg = linux(body);
+            assert!(!reg.exec_broken, "{body:?}");
+            assert_eq!(reg.target.as_deref(), Some(target), "{body:?}");
+        }
+        let own = autostart_desktop_entry_text(current, None);
+        let reg = linux_autostart_registration(&own, current);
+        assert!(!reg.exec_broken);
+        assert_eq!(reg.target.as_deref(), Some(current));
+
+        // Windows Run values: empty is unregistered, a present
+        // value naming nothing is broken, anything naming a
+        // program (quoted, legacy unquoted, %-expanded) is not.
+        let win_current = Path::new(r"C:\OMR\launcher.exe");
+        assert_eq!(
+            windows_autostart_registration("", win_current),
+            AutostartRegistration::default()
+        );
+        for value in ["\"\"", "   ", "\"C:\\unterminated"] {
+            let reg = windows_autostart_registration(value, win_current);
+            assert!(reg.exec_broken, "{value:?}");
+            assert_eq!(reg.target, None, "{value:?}");
+        }
+        for value in [
+            r#""C:\Program Files\OMR\launcher.exe""#,
+            r"C:\OMR\launcher.exe nominimize",
+            r"%ProgramFiles%\OMR\launcher.exe",
+        ] {
+            let reg = windows_autostart_registration(value, win_current);
+            assert!(!reg.exec_broken, "{value:?}");
+            assert!(reg.target.is_some(), "{value:?}");
+        }
+
+        // LaunchAgent plists: no program at all is broken; the
+        // `Program` key launchd accepts instead of
+        // `ProgramArguments` is a working registration.
+        for text in [
+            "<dict/>",
+            "<key>ProgramArguments</key><array><string></string></array>",
+            "<key>Program</key><string></string>",
+            // An empty arguments array must not borrow a later
+            // key's string as its program.
+            "<key>ProgramArguments</key><array></array>             <key>WorkingDirectory</key><string>/tmp</string>",
+        ] {
+            let reg = macos_autostart_registration(text);
+            assert!(reg.exec_broken, "{text:?}");
+            assert_eq!(reg.target, None, "{text:?}");
+        }
+        for (text, target) in [
+            (
+                "<key>Program</key><string>/opt/launcher</string>",
+                "/opt/launcher",
+            ),
+            (
+                "<key>ProgramArguments</key><array><string></string></array>\
+                 <key>Program</key><string>/opt/launcher</string>",
+                "/opt/launcher",
+            ),
+        ] {
+            let reg = macos_autostart_registration(text);
+            assert!(!reg.exec_broken, "{text:?}");
+            assert_eq!(reg.target.as_deref(), Some(Path::new(target)), "{text:?}");
+        }
+    }
+
+    /// End-to-end on the Linux entry shape: an enabled entry with
+    /// a missing/invalid `Exec` probes on, classifies broken, and
+    /// the heal rewrite repoints it at the current exe; the same
+    /// entry user-disabled probes off and is left byte-for-byte
+    /// alone, and an unreadable/non-UTF-8 entry is never rewritten
+    /// blind (it may be a disabled entry we cannot parse).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_autostart_broken_exec_entry_heals_only_when_enabled() {
+        let dir = temp_dir("autostart-broken");
+        let current = Path::new("/opt/new/openrecorder-launcher");
+        let path = dir.join(AUTOSTART_DESKTOP_FILE);
+        for broken in [
+            "[Desktop Entry]\nType=Application\nX-GNOME-Autostart-enabled=true\n",
+            "[Desktop Entry]\nType=Application\nExec=\n",
+            "[Desktop Entry]\nType=Application\nExec=\"/unterminated\n",
+        ] {
+            fs::write(&path, broken).unwrap();
+            assert!(auto_start_probe_in(&dir), "{broken:?}");
+            let reg = linux_autostart_registration_in(&dir, current);
+            assert!(reg.exec_broken, "{broken:?}");
+            assert!(autostart_heal_needed_probed(
+                auto_start_probe_in(&dir),
+                reg.target.as_deref(),
+                reg.exec_broken,
+                current,
+                |_| panic!("probe must not run for a broken entry")
+            ));
+            // The heal rewrite itself (what startup applies).
+            apply_auto_start_linux_in(&dir, None, current, true).unwrap();
+            let reg = linux_autostart_registration_in(&dir, current);
+            assert!(!reg.exec_broken);
+            assert_eq!(reg.target.as_deref(), Some(current));
+            assert!(auto_start_probe_in(&dir));
+        }
+
+        // User-disabled broken entry: probe off, no heal, untouched.
+        let disabled = "[Desktop Entry]\nType=Application\nHidden=true\n";
+        fs::write(&path, disabled).unwrap();
+        assert!(!auto_start_probe_in(&dir));
+        let reg = linux_autostart_registration_in(&dir, current);
+        assert!(!autostart_heal_needed_probed(
+            auto_start_probe_in(&dir),
+            reg.target.as_deref(),
+            reg.exec_broken,
+            current,
+            |_| panic!("probe must not run for a disabled entry")
+        ));
+        assert_eq!(fs::read_to_string(&path).unwrap(), disabled);
+
+        // Unreadable-but-present (a directory where the file
+        // belongs) and non-UTF-8 entries probe on — OK must not
+        // delete them — but never classify broken.
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert!(auto_start_probe_in(&dir));
+        assert_eq!(
+            linux_autostart_registration_in(&dir, current),
+            AutostartRegistration::default()
+        );
+        fs::remove_dir(&path).unwrap();
+        fs::write(&path, b"[Desktop Entry]\nExec=/opt/\xff/launcher\n").unwrap();
+        assert!(auto_start_probe_in(&dir));
+        assert_eq!(
+            linux_autostart_registration_in(&dir, current),
+            AutostartRegistration::default()
+        );
+
+        // Missing entry: probe off, nothing to heal.
+        fs::remove_file(&path).unwrap();
+        assert!(!auto_start_probe_in(&dir));
+        assert_eq!(
+            linux_autostart_registration_in(&dir, current),
+            AutostartRegistration::default()
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// w10-settings-lenient-siblings-ftx: a wrong-typed field drops only
     /// that field (`serde(default)` fills it) instead of resetting the
     /// whole document — same per-field isolation as
@@ -3151,10 +3514,10 @@ mod tests {
         // interpolation that could forge log lines. Needles are
         // assembled so this test's own source does not match.
         let src = include_str!("launcher_dialogs.rs");
-        let verbatim = concat!("cannot heal stale autostart entry: {", "e}");
+        let verbatim = concat!("cannot heal autostart entry: {", "e}");
         assert_eq!(src.matches(verbatim).count(), 0);
         let bounded = concat!(
-            "cannot heal stale autostart entry: {}",
+            "cannot heal autostart entry: {}",
             "\",\n                crate::file_drop::path_notice_line"
         );
         assert_eq!(src.matches(bounded).count(), 1);
