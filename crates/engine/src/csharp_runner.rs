@@ -50,6 +50,17 @@
 //! run build logic of its own. Empty stop-search files in the project
 //! folder, the import-disabling MSBuild properties, `-noautoresponse`,
 //! and a `global.json` pinning the probed SDK close those searches.
+//! NuGet restore searches the same way for `nuget.config`, so the
+//! project also carries its own config clearing inherited package
+//! sources and fallback folders, with the package/http caches
+//! redirected into the throwaway folder: a parent folder's config
+//! must not redirect restore to another source (network traffic, a
+//! substituted reference pack, a poisoned shared cache) or break it
+//! by clearing sources itself. The project declares no package
+//! references — script code has no way to add one — and the
+//! framework reference packs ship with the SDK, so restore needs no
+//! source at all; a machine missing its reference pack now fails
+//! locally instead of fetching one from a parent-configured source.
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -355,14 +366,47 @@ pub(crate) fn interrupt_cleanup() {
     if let Some(dir) = temp_dir {
         // The just-killed child may still hold files open for a
         // moment (Windows DLL locks); retry briefly, then give up —
-        // the process is exiting either way.
-        for _ in 0..10 {
-            if std::fs::remove_dir_all(&dir).is_ok() || !dir.exists() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(50));
+        // the process is exiting either way, so no background
+        // retry here (see `TempDirGuard` for the normal path).
+        remove_dir_all_with_retry(
+            &dir,
+            10,
+            Duration::from_millis(50),
+            Duration::from_millis(50),
+            &mut |path| std::fs::remove_dir_all(path),
+            &mut std::thread::sleep,
+        );
+    }
+}
+
+/// Remove `dir`, retrying a bounded number of times with
+/// exponential backoff (`initial_delay`, doubling up to
+/// `max_delay`) between attempts. A single attempt lost the race
+/// against a just-killed `dotnet` child still releasing file locks
+/// (Windows DLLs, an antivirus scan, a daemonised grandchild
+/// finishing its last write), leaving the throwaway project —
+/// script source included — behind in the temp directory. Returns
+/// whether the directory is gone. `remove`/`sleep` are injected so
+/// the retry schedule is unit-testable without a real file lock.
+fn remove_dir_all_with_retry(
+    dir: &Path,
+    attempts: u32,
+    initial_delay: Duration,
+    max_delay: Duration,
+    remove: &mut dyn FnMut(&Path) -> std::io::Result<()>,
+    sleep: &mut dyn FnMut(Duration),
+) -> bool {
+    let mut delay = initial_delay;
+    for attempt in 0..attempts.max(1) {
+        if remove(dir).is_ok() || !dir.exists() {
+            return true;
+        }
+        if attempt + 1 < attempts {
+            sleep(delay);
+            delay = (delay * 2).min(max_delay);
         }
     }
+    !dir.exists()
 }
 
 #[cfg(unix)]
@@ -2107,6 +2151,16 @@ fn csproj(tfm: &str, use_windows_forms: bool) -> String {
 /// otherwise applies the nearest `global.json` above the project
 /// folder, which could select a different (or missing) SDK than
 /// the one the probe just measured the target framework against.
+/// The project's own `nuget.config` likewise closes NuGet's
+/// upward search: `<clear />` drops package sources and fallback
+/// folders inherited from parent folders (and the user profile),
+/// and the global packages folder is pinned inside the throwaway
+/// project so restore neither reads a cache another config
+/// redirected it to nor writes into a shared one. Safe because
+/// the project declares no package references (see the module
+/// docs); the build command additionally points the package and
+/// http caches at the project folder via the environment, which
+/// overrides config values outright.
 fn write_throwaway_project(
     dir: &std::path::Path,
     code: &str,
@@ -2125,6 +2179,17 @@ fn write_throwaway_project(
         std::fs::write(dir.join(name), EMPTY_PROJECT)?;
     }
     std::fs::write(dir.join(".editorconfig"), "root = true\n")?;
+    std::fs::write(
+        dir.join("nuget.config"),
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n\
+         <configuration>\n  \
+           <packageSources>\n    <clear />\n  </packageSources>\n  \
+           <fallbackPackageFolders>\n    <clear />\n  </fallbackPackageFolders>\n  \
+           <config>\n    \
+             <add key=\"globalPackagesFolder\" value=\".nuget-packages\" />\n  \
+           </config>\n\
+         </configuration>\n",
+    )?;
     if let Some(version) = sdk_version {
         std::fs::write(
             dir.join("global.json"),
@@ -2500,7 +2565,9 @@ fn dotnet_base(cmd: &str) -> Command {
     c.arg(cmd);
     // Keep a first-run SDK from stalling on telemetry / first-run
     // experience work; the build must stay local and offline (no
-    // PackageReferences, so no restore network traffic either).
+    // package references, and the project's own `nuget.config`
+    // clears inherited restore sources — see
+    // `write_throwaway_project`).
     c.env("DOTNET_CLI_TELEMETRY_OPTOUT", "1");
     c.env("DOTNET_NOLOGO", "1");
     c.env("DOTNET_SKIP_FIRST_RUN", "1");
@@ -2771,6 +2838,14 @@ pub fn run_csharp(code: &str, is_stopped: &dyn Fn() -> bool) -> RunCSharpOutcome
     // project locked (temp-dir removal then fails silently), and
     // linger for minutes after every RUN CSHARP.
     build.env("MSBUILDDISABLENODEREUSE", "1");
+    // NuGet caches inside the throwaway project (see
+    // `write_throwaway_project`): the environment overrides any
+    // `globalPackagesFolder`/http-cache location a parent folder's
+    // or the user profile's `nuget.config` would otherwise impose,
+    // so restore cannot read or poison a cache outside the temp
+    // project that is deleted with it.
+    build.env("NUGET_PACKAGES", dir.join(".nuget-packages"));
+    build.env("NUGET_HTTP_CACHE_PATH", dir.join(".nuget-http-cache"));
     build
         .args([
             "-c",
@@ -2958,7 +3033,44 @@ struct TempDirGuard {
 
 impl Drop for TempDirGuard {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
+        // Short bounded retry first: the just-finished or
+        // just-killed `dotnet` child may still be releasing file
+        // locks (Windows DLLs, antivirus, a grandchild's last
+        // write), and a single attempt left the project — script
+        // source included — behind in the temp directory. The
+        // worst case adds ~230 ms to playback finishing/stopping,
+        // only when removal is actually failing.
+        let gone = remove_dir_all_with_retry(
+            &self.dir,
+            6,
+            Duration::from_millis(10),
+            Duration::from_millis(80),
+            &mut |path| std::fs::remove_dir_all(path),
+            &mut std::thread::sleep,
+        );
+        if gone {
+            return;
+        }
+        // Still locked (a daemonised grandchild or a scanner
+        // holding a file): keep retrying on a detached thread
+        // rather than holding playback hostage or giving up at
+        // once. The directory name is unique per run, so a late
+        // removal cannot touch a later run's project; if the
+        // process exits first, the thread dies with it and the
+        // directory is left as before.
+        let dir = self.dir.clone();
+        let _ = std::thread::Builder::new()
+            .name("csharp-temp-cleanup".to_string())
+            .spawn(move || {
+                remove_dir_all_with_retry(
+                    &dir,
+                    40,
+                    Duration::from_millis(250),
+                    Duration::from_millis(250),
+                    &mut |path| std::fs::remove_dir_all(path),
+                    &mut std::thread::sleep,
+                );
+            });
     }
 }
 
@@ -3484,7 +3596,127 @@ mod tests {
             global.contains("\"version\": \"8.0.404\""),
             "SDK not pinned: {global}"
         );
+        // NuGet's upward `nuget.config` search must be closed the
+        // same way: inherited package sources and fallback folders
+        // cleared, package cache pinned inside the project. This
+        // is safe only while the project declares no package
+        // references for restore to fetch — pin that too.
+        let nuget = std::fs::read_to_string(dir.join("nuget.config"))
+            .unwrap_or_else(|e| panic!("nuget.config missing: {e}"));
+        for needle in [
+            "<packageSources>",
+            "<fallbackPackageFolders>",
+            "globalPackagesFolder",
+            ".nuget-packages",
+        ] {
+            assert!(
+                nuget.contains(needle),
+                "nuget.config lacks {needle}: {nuget}"
+            );
+        }
+        assert_eq!(
+            nuget.matches("<clear />").count(),
+            2,
+            "inherited sources/fallback folders not both cleared: {nuget}"
+        );
+        let project = std::fs::read_to_string(dir.join("run.csproj")).unwrap();
+        assert!(
+            !project.contains("PackageReference"),
+            "project gained a package reference; cleared restore \
+             sources would break it: {project}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn temp_dir_removal_retries_with_bounded_backoff() {
+        // A just-killed `dotnet` child can hold temp-project files
+        // locked briefly (Windows DLLs, antivirus, a grandchild's
+        // last write); single-attempt removal left the project —
+        // script source included — behind. Removal must retry
+        // with short backoff, stop as soon as it succeeds, and
+        // give up after a bounded number of attempts so playback
+        // stop is never held hostage.
+        let dir = fresh_temp_dir().expect("temp dir");
+        std::fs::write(dir.join("run.dll"), "x").unwrap();
+
+        // Fails twice (locked), then succeeds.
+        let mut calls = 0;
+        let mut sleeps = Vec::new();
+        let gone = remove_dir_all_with_retry(
+            &dir,
+            6,
+            Duration::from_millis(10),
+            Duration::from_millis(80),
+            &mut |path| {
+                calls += 1;
+                if calls < 3 {
+                    Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+                } else {
+                    std::fs::remove_dir_all(path)
+                }
+            },
+            &mut |delay| sleeps.push(delay),
+        );
+        assert!(
+            gone && !dir.exists(),
+            "locked-then-released dir not removed"
+        );
+        assert_eq!(calls, 3);
+        assert_eq!(
+            sleeps,
+            [Duration::from_millis(10), Duration::from_millis(20)],
+            "backoff must double from the initial delay"
+        );
+
+        // Never succeeds: bounded attempts, capped backoff, and
+        // no sleep after the final attempt.
+        let dir = fresh_temp_dir().expect("temp dir");
+        let mut calls = 0;
+        let mut sleeps = Vec::new();
+        let gone = remove_dir_all_with_retry(
+            &dir,
+            5,
+            Duration::from_millis(10),
+            Duration::from_millis(25),
+            &mut |_| {
+                calls += 1;
+                Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+            },
+            &mut |delay| sleeps.push(delay),
+        );
+        assert!(
+            !gone && dir.exists(),
+            "permanently locked dir reported gone"
+        );
+        assert_eq!(calls, 5, "attempts must be bounded");
+        assert_eq!(
+            sleeps,
+            [
+                Duration::from_millis(10),
+                Duration::from_millis(20),
+                Duration::from_millis(25),
+                Duration::from_millis(25),
+            ],
+            "backoff must cap at the maximum delay"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Already gone (interrupt cleanup raced us): success
+        // without retrying.
+        let missing = fresh_temp_dir().expect("temp dir");
+        std::fs::remove_dir_all(&missing).unwrap();
+        let mut sleeps = Vec::new();
+        let gone = remove_dir_all_with_retry(
+            &missing,
+            6,
+            Duration::from_millis(10),
+            Duration::from_millis(80),
+            &mut |path| std::fs::remove_dir_all(path),
+            &mut |delay| sleeps.push(delay),
+        );
+        assert!(gone, "already-removed dir must count as gone");
+        assert!(sleeps.is_empty(), "already-removed dir retried: {sleeps:?}");
     }
 
     #[test]
@@ -3609,6 +3841,7 @@ case "$1" in
     tfm=$(sed -n 's/.*<TargetFramework>\([^<]*\)<.*/\1/p' run.csproj)
     echo "build tfm=$tfm args=$* MSBUILDDISABLENODEREUSE=${MSBUILDDISABLENODEREUSE:-}" >> "$STUB_MARKER.build"
     echo "globaljson=$(tr -d ' \n' < global.json 2>/dev/null) dirprops=$(test -f Directory.Build.props && echo yes) editorconfig=$(tr -d ' \n' < .editorconfig 2>/dev/null)" >> "$STUB_MARKER.build"
+    echo "nugetconfig=$(tr -d ' \n' < nuget.config 2>/dev/null) nugetpackages=${NUGET_PACKAGES:-} nugethttpcache=${NUGET_HTTP_CACHE_PATH:-}" >> "$STUB_MARKER.build"
     case "$STUB_MODE" in
       compile-error)
         echo "Program.cs(3,5): error CS1002: ; expected [$PWD/run.csproj]" >&2
@@ -4975,6 +5208,27 @@ esac
             assert!(
                 build.contains("editorconfig=root=true"),
                 "stop-search .editorconfig missing: {build}"
+            );
+            // Restore must be hermetic too: the project's own
+            // `nuget.config` clears sources/fallback folders
+            // inherited from parent folders (a parent config could
+            // redirect restore to another source, break it, or
+            // point the package cache at a shared/poisoned folder),
+            // and the cache environment points inside the
+            // throwaway project. The project declares no package
+            // references, so clearing sources cannot starve a
+            // package the script needs.
+            assert!(
+                build.contains("nugetconfig=")
+                    && build.contains("<packageSources><clear/></packageSources>")
+                    && build.contains("<fallbackPackageFolders><clear/></fallbackPackageFolders>"),
+                "nuget.config does not clear inherited sources: {build}"
+            );
+            assert!(
+                build.contains("openrecorder-csharp-")
+                    && build.contains("/.nuget-packages")
+                    && build.contains("/.nuget-http-cache"),
+                "NuGet caches not redirected into the temp project: {build}"
             );
         }
 
