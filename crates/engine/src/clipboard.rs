@@ -56,8 +56,14 @@ pub(crate) const MAX_CLIPBOARD_NUMERIC_BYTES: usize = 64 * 1024;
 /// fallback used when all-formats snapshots are unsupported.
 pub enum ClipboardSnapshot {
     Formats(Box<dyn Any + Send>),
-    /// `None` mirrors a null C# snapshot (`ClipboardGetText` returned null):
-    /// `restore` is then a no-op, exactly like `Restore(null)`.
+    /// `None` = the snapshot read produced no text at all: no
+    /// clipboard backend, or the read failed. That is NOT an
+    /// empty clipboard — the shipped backends read an empty (or
+    /// non-text) clipboard as `Some("")`, which restores the
+    /// empty state — so nothing was retained to put back:
+    /// `restore` is a no-op and reports `false`, and the dance
+    /// warns once that the previous contents may be lost instead
+    /// of overwriting them silently.
     Text(Option<String>),
     /// The clipboard passed [`MAX_CLIPBOARD_SNAPSHOT_BYTES`], so
     /// no faithful snapshot was retained: `restore` puts back
@@ -111,8 +117,10 @@ fn snapshot_all_capped(host: &dyn PlatformHost, max_bytes: usize) -> ClipboardSn
 /// format restore. Returns whether the restore was issued — `false`
 /// means the backend knows it did not land and the clipboard no
 /// longer holds the snapshot contents, so the TYPE TEXT dance
-/// surfaces a one-time warning. A null text snapshot restores
-/// nothing and reports success, exactly like `Restore(null)`. A
+/// surfaces a one-time warning. A text snapshot that retained
+/// nothing (`Text(None)` — the snapshot read produced no text)
+/// restores nothing and likewise reports `false`: whatever was
+/// on the clipboard before the dance is not coming back. A
 /// [`ClipboardSnapshot::TooLarge`] restores only its fallback
 /// text (if any) and reports `false`: the previous contents are
 /// not fully back either way.
@@ -120,7 +128,7 @@ pub fn restore(snapshot: ClipboardSnapshot, host: &dyn PlatformHost) -> bool {
     match snapshot {
         ClipboardSnapshot::Formats(snap) => host.clipboard_try_restore_formats(snap),
         ClipboardSnapshot::Text(Some(text)) => host.clipboard_try_restore_text(&text),
-        ClipboardSnapshot::Text(None) => true,
+        ClipboardSnapshot::Text(None) => false,
         ClipboardSnapshot::TooLarge { fallback_text } => {
             if let Some(text) = fallback_text {
                 let _ = host.clipboard_try_restore_text(&text);
@@ -136,15 +144,27 @@ pub fn restore(snapshot: ClipboardSnapshot, host: &dyn PlatformHost) -> bool {
 /// state), which must not happen silently. Distinct from the
 /// write-failed warning — a failed write AND a failed restore
 /// queue both, since they report different losses. An oversize
-/// snapshot gets its own warning naming the size limit, since
-/// that loss was decided at snapshot time, not by a failed
-/// write; it is only queued here, once the clipboard has
-/// actually been disturbed (an abort during the snapshot pause
-/// leaves the contents untouched and stays quiet).
+/// snapshot gets its own warning naming the size limit, and a
+/// snapshot whose read produced no text (`Text(None)`) gets its
+/// own naming the failed read, since both losses were decided
+/// at snapshot time, not by a failed write; they are only
+/// queued here, once the clipboard has actually been disturbed
+/// (an abort during the snapshot pause leaves the contents
+/// untouched and stays quiet). Every key/message pair here is
+/// static, so the warning gate deduplicates repeats to one.
 fn restore_or_warn(snapshot: ClipboardSnapshot, host: &dyn PlatformHost) {
     let too_large = matches!(snapshot, ClipboardSnapshot::TooLarge { .. });
+    let unreadable = matches!(snapshot, ClipboardSnapshot::Text(None));
     if !restore(snapshot, host) {
-        if too_large {
+        if unreadable {
+            host.queue_backend_warning(
+                "type-text-clipboard-snapshot-unreadable",
+                "TYPE TEXT could not read the previous clipboard \
+                 contents to snapshot them, so they could not be \
+                 restored and the clipboard may no longer hold them"
+                    .to_string(),
+            );
+        } else if too_large {
             host.queue_backend_warning(
                 "type-text-clipboard-snapshot-too-large",
                 format!(
@@ -944,6 +964,10 @@ mod tests {
         /// When set, every capped text read reports `TooLarge`
         /// (a clipboard past any cap the caller passes).
         text_too_large: AtomicBool,
+        /// When set, every capped text read produces no text
+        /// (`Text(None)` — no backend / the read failed), whatever
+        /// `text` holds.
+        snapshot_unreadable: AtomicBool,
         /// `(key, message)` pairs queued via `queue_backend_warning`
         /// (recorded verbatim; dedup is the real hosts' job).
         warnings: Mutex<Vec<(String, String)>>,
@@ -968,6 +992,7 @@ mod tests {
                 restore_fails: AtomicBool::new(false),
                 formats_too_large: AtomicBool::new(false),
                 text_too_large: AtomicBool::new(false),
+                snapshot_unreadable: AtomicBool::new(false),
                 warnings: Mutex::new(Vec::new()),
             }
         }
@@ -1001,6 +1026,10 @@ mod tests {
         }
         fn text_too_large(self) -> Self {
             self.text_too_large.store(true, Ordering::Relaxed);
+            self
+        }
+        fn snapshot_unreadable(self) -> Self {
+            self.snapshot_unreadable.store(true, Ordering::Relaxed);
             self
         }
         fn fail_keybd_up_checked(self, vk: i32) -> Self {
@@ -1046,6 +1075,9 @@ mod tests {
             self.reads.fetch_add(1, Ordering::Relaxed);
             if self.text_too_large.load(Ordering::Relaxed) {
                 return ClipboardTextRead::TooLarge;
+            }
+            if self.snapshot_unreadable.load(Ordering::Relaxed) {
+                return ClipboardTextRead::Text(None);
             }
             let text = self.text.lock().unwrap().clone();
             if text.len() > max_bytes {
@@ -2311,6 +2343,90 @@ mod tests {
         assert!(host.entries().is_empty(), "entries {:?}", host.entries());
         assert_eq!(host.text.lock().unwrap().clone(), "huge-keep");
         assert!(host.warnings().is_empty(), "warnings {:?}", host.warnings());
+    }
+
+    #[test]
+    fn type_text_unreadable_snapshot_types_skips_restore_and_warns() {
+        // The snapshot read produced no text (`Text(None)` — no
+        // backend / read failure; an empty clipboard reads
+        // `Some("")` on the shipped backends). The dance still
+        // clears, writes and pastes, so the previous contents
+        // are overwritten with nothing retained to put back:
+        // that loss must surface once under its own key instead
+        // of the restore silently no-opping — without carrying
+        // clipboard contents.
+        let host = MockHost::new(false).with_text("keep").snapshot_unreadable();
+        let mut playback = MockPlayback::running();
+        type_text_via_clipboard(|| "typed".to_string(), &host, &mut playback);
+        let entries = host.entries();
+        assert!(
+            entries.iter().any(|e| e == "keybd_event(86,KeyDown)"),
+            "paste chord must fire: {entries:?}"
+        );
+        assert_eq!(host.text.lock().unwrap().clone(), "typed");
+        let warnings = host.warnings();
+        assert_eq!(warnings.len(), 1, "warnings {warnings:?}");
+        assert_eq!(warnings[0].0, "type-text-clipboard-snapshot-unreadable");
+        assert!(!warnings[0].1.contains("keep"));
+        assert!(!warnings[0].1.contains("typed"));
+
+        // Write never lands either: both losses queue, in that
+        // order, like the write+restore-failure pair.
+        let host = MockHost::new(false)
+            .with_text("keep")
+            .snapshot_unreadable()
+            .contended();
+        let mut playback = MockPlayback::running();
+        type_text_via_clipboard(|| "typed".to_string(), &host, &mut playback);
+        assert!(playback.noted_keys.is_empty());
+        assert_eq!(host.text.lock().unwrap().clone(), "");
+        let keys: Vec<String> = host.warnings().into_iter().map(|w| w.0).collect();
+        assert_eq!(
+            keys,
+            vec![
+                "type-text-clipboard-write-failed".to_string(),
+                "type-text-clipboard-snapshot-unreadable".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn type_text_unreadable_snapshot_abort_before_clear_stays_quiet() {
+        // Abort during the snapshot pause: the clipboard was
+        // never disturbed, so the unreadable snapshot must not
+        // warn about a loss that did not happen.
+        let host = MockHost::new(false).with_text("keep").snapshot_unreadable();
+        let mut playback = MockPlayback::running();
+        let flag = playback.stop_flag();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            flag.store(true, Ordering::Relaxed);
+        });
+        type_text_via_clipboard(|| "typed".to_string(), &host, &mut playback);
+        assert!(host.entries().is_empty(), "entries {:?}", host.entries());
+        assert_eq!(host.text.lock().unwrap().clone(), "keep");
+        assert!(host.warnings().is_empty(), "warnings {:?}", host.warnings());
+    }
+
+    #[test]
+    fn snapshot_unreadable_restore_reports_loss_empty_restores() {
+        // `Text(None)` retained nothing, so its restore is a
+        // no-op reporting the loss; an empty-but-readable
+        // clipboard (`Some("")`) restores the empty state and
+        // reports success — the two must not collapse.
+        let host = MockHost::new(false).with_text("keep").snapshot_unreadable();
+        let snap = snapshot_all(&host);
+        assert!(matches!(snap, ClipboardSnapshot::Text(None)));
+        *host.text.lock().unwrap() = "changed".to_string();
+        assert!(!restore(snap, &host));
+        assert_eq!(host.text.lock().unwrap().clone(), "changed");
+
+        let host = MockHost::new(false);
+        let snap = snapshot_all(&host);
+        assert!(matches!(snap, ClipboardSnapshot::Text(Some(ref t)) if t.is_empty()));
+        *host.text.lock().unwrap() = "changed".to_string();
+        assert!(restore(snap, &host));
+        assert_eq!(host.text.lock().unwrap().clone(), "");
     }
 
     #[test]
