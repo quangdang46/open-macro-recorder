@@ -823,15 +823,34 @@ pub fn clipboard_value_matches(
 /// with a one-time warning instead of allocating without bound
 /// (the Wayland portal already refused such reads at the same
 /// size); the exact compare types stay silent, their `false`
-/// is not an approximation.
+/// is not an approximation. Two outcomes are decided by the
+/// compared text alone and never read at all / read only for
+/// non-emptiness: `GreaterThan` against a non-numeric, `NaN`
+/// or `+Infinity` compared value is `false` for every
+/// clipboard, and `Contains` with an empty needle (reachable
+/// from a hand-edited macro file; the dialog rejects it) is
+/// exactly "clipboard is non-empty", so an oversize clipboard
+/// proves it instead of failing it.
 pub fn clipboard_matches(
     host: &dyn PlatformHost,
     compared_text: &str,
     compare_type: ClipboardCompareType,
 ) -> bool {
+    if compare_type == ClipboardCompareType::GreaterThan {
+        match parse_numeric(compared_text) {
+            // Both sides must be numeric, and nothing is greater
+            // than NaN or +Infinity: exact `false`, so do not
+            // drain a huge clipboard (or warn that it was too
+            // large to compare) for a result already decided.
+            None => return false,
+            Some(b) if b.is_nan() || b == f64::INFINITY => return false,
+            Some(_) => {}
+        }
+    }
     let max_bytes = match compare_type {
         ClipboardCompareType::Empty => 0,
         ClipboardCompareType::Equals => compared_text.len().saturating_mul(2),
+        ClipboardCompareType::Contains if compared_text.is_empty() => 0,
         ClipboardCompareType::Contains | ClipboardCompareType::GreaterThan => {
             MAX_CLIPBOARD_SNAPSHOT_BYTES.max(compared_text.len())
         }
@@ -841,6 +860,13 @@ pub fn clipboard_matches(
             clipboard_value_matches(text.as_deref(), compared_text, compare_type)
         }
         ClipboardTextRead::TooLarge => {
+            // Past a zero cap the clipboard is provably
+            // non-empty, which is all an empty-needle Contains
+            // asks; every other oversize read is the bounded
+            // approximation below.
+            if compare_type == ClipboardCompareType::Contains && compared_text.is_empty() {
+                return true;
+            }
             if matches!(
                 compare_type,
                 ClipboardCompareType::Contains | ClipboardCompareType::GreaterThan
@@ -2334,6 +2360,52 @@ mod tests {
                 "if-clipboard-text-too-large".to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn clipboard_matches_decided_by_compared_text_never_reads_or_warns() {
+        use ClipboardCompareType::*;
+        // GreaterThan against a non-numeric / NaN / +Infinity
+        // compared value is false for every clipboard: it must
+        // not drain an oversize clipboard, nor warn that the
+        // contents were too large to compare when nothing was
+        // going to be compared.
+        for compared in ["abc", "", "NaN", "Infinity", "1e999"] {
+            let host = MockHost::new(false).with_text("999").text_too_large();
+            assert!(
+                !clipboard_matches(&host, compared, GreaterThan),
+                "compared {compared:?}"
+            );
+            assert_eq!(
+                host.reads.load(Ordering::Relaxed),
+                0,
+                "compared {compared:?} must not read the clipboard"
+            );
+            assert!(
+                host.warnings().is_empty(),
+                "compared {compared:?}: {:?}",
+                host.warnings()
+            );
+        }
+        // A numeric compared value still reads (and still warns
+        // past the cap, as before).
+        let host = MockHost::new(false).with_text("999").text_too_large();
+        assert!(!clipboard_matches(&host, "1", GreaterThan));
+        assert_eq!(host.reads.load(Ordering::Relaxed), 1);
+        assert_eq!(host.warnings().len(), 1);
+
+        // Contains with an empty needle is exactly "clipboard
+        // is non-empty": an oversize clipboard proves it (the
+        // old whole-text read reported false and warned), an
+        // empty one does not, and neither warns.
+        let host = MockHost::new(false).with_text("hello").text_too_large();
+        assert!(clipboard_matches(&host, "", Contains));
+        assert!(host.warnings().is_empty(), "{:?}", host.warnings());
+        let host = MockHost::new(false).with_text("hello");
+        assert!(clipboard_matches(&host, "", Contains));
+        let host = MockHost::new(false).with_text("");
+        assert!(!clipboard_matches(&host, "", Contains));
+        assert!(host.warnings().is_empty(), "{:?}", host.warnings());
     }
 
     #[test]
