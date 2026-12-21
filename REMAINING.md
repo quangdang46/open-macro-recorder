@@ -6,6 +6,19 @@ verified on the target platform.
 
 ## Snapshot (2026-12-17)
 
+- Three more audit slices merged 2026-12-22 (merged head 93c606c
+  targeted green `-j1`: engine url 2/0, app runner_prompt 12/0,
+  ui autostart 18/0): opaque URLs with slashes but no query
+  (`custom:open/item`, fragment-only, backslash in query) now
+  dispatch to their scheme handler instead of being absolutised
+  as paths or env-expanded; long REPEAT/SET CLIPBOARD runner
+  prompt labels wrap and grow the dialog (elide past 6 lines)
+  instead of clipping silently, with message/title display
+  bounds; and quoted Exec field codes in autostart entries stay
+  literal instead of marking the entry broken. Residuals:
+  real scheme-handler/desktop and macOS dispatch, runner
+  prompt visual check, mixed quoted/unquoted Exec token pin,
+  DOC-20, maintainer decisions, glyph/halftone oracle.
 - Three more audit slices merged 2026-12-22 (merged head 3f6c34e
   targeted green `-j1`: engine linux_open_file/desktop_entry/
   window_title/decode_title 21/0; slice Windows/macOS
