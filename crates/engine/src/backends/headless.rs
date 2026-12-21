@@ -342,7 +342,14 @@ impl PlatformHost for HeadlessHost {
         // elevation, so the user's own associations decide — and
         // launch it directly with the arguments intact. Only when
         // no associated app can be resolved does the launch fall
-        // back to `xdg-open` and drop them, as before.
+        // back to `xdg-open` and drop them — and then the drop is
+        // warned about through the pending-warning queue (stderr
+        // plus the GUI dialog queue), not stderr alone, which the
+        // GUI app never shows. The warning is raised only once
+        // the fallback launch has actually succeeded, below: a
+        // failed or stopped launch must not also claim the
+        // target opened without its arguments.
+        let mut dropped_arguments_warning: Option<String> = None;
         let associated = match &plan {
             OpenFilePlan::XdgOpen(target)
                 if !crate::backends::split_arguments(arguments).is_empty() =>
@@ -354,15 +361,12 @@ impl PlatformHost for HeadlessHost {
                     path_var.as_deref(),
                     is_stopped,
                 );
-                if resolved.is_none() && !is_stopped() {
-                    crate::err_line!(
-                        "openrecorder: warning: {}",
-                        bounded_warning_line(&format!(
-                            "could not resolve an associated application for {}; \
-                             opening it without the macro's arguments",
-                            target.display()
-                        ))
-                    );
+                if resolved.is_none() {
+                    dropped_arguments_warning = Some(format!(
+                        "openrecorder: warning: could not resolve an associated \
+                         application for {}; opening it without the macro's arguments",
+                        target.display()
+                    ));
                 }
                 resolved
             }
@@ -374,7 +378,7 @@ impl PlatformHost for HeadlessHost {
         if is_stopped() {
             return Ok(());
         }
-        match open_file_launch(&plan, arguments, run_as_admin, associated) {
+        let result = match open_file_launch(&plan, arguments, run_as_admin, associated) {
             OpenFileLaunch::Direct(argv) => spawn_open_file_direct(&argv, true, is_stopped),
             OpenFileLaunch::Associated(argv) => spawn_open_file_direct(&argv, false, is_stopped),
             OpenFileLaunch::Elevated(argv) => {
@@ -394,13 +398,19 @@ impl PlatformHost for HeadlessHost {
             OpenFileLaunch::XdgOpen(argv) => {
                 // Plain document open, or the fallback when no
                 // associated app could be resolved for the extra
-                // arguments (logged above): opening the
+                // arguments (warned about below): opening the
                 // document/folder at all beats failing the launch.
                 let mut cmd = std::process::Command::new(&argv[0]);
                 cmd.args(&argv[1..]);
                 run_launcher_stoppable(cmd, std::time::Duration::from_secs(5), is_stopped)
             }
+        };
+        if result.is_ok() {
+            if let Some(warning) = dropped_arguments_warning {
+                super::linux::warn_pending_once("open-file-arguments-dropped", &warning);
+            }
         }
+        result
     }
     #[cfg(target_os = "linux")]
     fn process_exists_checked(&self, name: &str, treat_as_regex: bool) -> Option<bool> {
@@ -516,8 +526,15 @@ fn open_file_plan(
 /// and silently dropped the macro's arguments. Only the direct
 /// program arm falls back to `xdg-open` on other spawn failures
 /// (interpreter missing etc. — the shell would still hand the
-/// file to an associated app); an associated-app argv already
-/// names the app, so its spawn failure is reported as-is.
+/// file to an associated app), and only when the macro passed
+/// no arguments: `xdg-open` cannot forward them, so with
+/// arguments the spawn failure is reported instead of opening
+/// the program in an editor without them and calling it
+/// success. The no-arguments fallback warns through the
+/// pending-warning queue (stderr plus the GUI dialog queue) so
+/// it does not pass silently either. An associated-app argv
+/// already names the app, so its spawn failure is reported
+/// as-is.
 #[cfg(target_os = "linux")]
 fn spawn_open_file_direct(
     argv: &[std::ffi::OsString],
@@ -539,10 +556,28 @@ fn spawn_open_file_direct(
                 )
             })
         }
-        Err(_) if xdg_open_fallback && !is_stopped() => {
+        Err(e) if xdg_open_fallback && !is_stopped() => {
+            if argv.len() > 1 {
+                return Err(format!(
+                    "could not run {}: {e}; not opening it through xdg-open \
+                     because that would drop its arguments",
+                    argv[0].to_string_lossy()
+                ));
+            }
             let mut cmd = std::process::Command::new("xdg-open");
             cmd.arg(&argv[0]);
-            run_launcher_stoppable(cmd, std::time::Duration::from_secs(5), is_stopped)
+            let result = run_launcher_stoppable(cmd, std::time::Duration::from_secs(5), is_stopped);
+            if result.is_ok() {
+                super::linux::warn_pending_once(
+                    "open-file-xdg-open-fallback",
+                    &format!(
+                        "openrecorder: warning: could not run {}: {e}; \
+                         opened it through xdg-open instead",
+                        argv[0].to_string_lossy()
+                    ),
+                );
+            }
+            result
         }
         // Stopped while the direct spawn failed: do not fall back
         // to launching through `xdg-open` after the abort.
@@ -575,7 +610,7 @@ enum OpenFileLaunch {
     /// Hand a document/folder to `xdg-open`. Reached with extra
     /// arguments only when no associated application could be
     /// resolved; they cannot be forwarded through `xdg-open` and
-    /// are dropped (the caller logs that).
+    /// are dropped (the caller warns about that).
     XdgOpen(Vec<std::ffi::OsString>),
 }
 
@@ -771,8 +806,8 @@ fn associated_document_argv_stoppable(
 /// the shell/`xdg-open` would; a relative `PATH` entry is then
 /// absolutised against the cwd so neither `pkexec` nor a later
 /// `PATH` change can redirect it. `None` — the caller falls
-/// back to `xdg-open`, dropping the extra arguments with a log
-/// line — when the association is stale: a missing or
+/// back to `xdg-open`, dropping the extra arguments with a
+/// warning — when the association is stale: a missing or
 /// non-executable absolute program used to be handed to the
 /// spawn (or `pkexec`) verbatim and fail the whole open, where
 /// the fallback at least opens the document.
@@ -2102,6 +2137,44 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Regression: a program whose spawn fails for a reason
+    /// other than ENOEXEC (here a shebang naming a missing
+    /// interpreter) fell back to `xdg-open <program>`, which
+    /// opened it in an editor / associated app, silently
+    /// dropped the macro's arguments, and reported success.
+    /// With arguments the failure must surface as `Err` —
+    /// `xdg-open` has no way to forward them — so the checked
+    /// caller shows an error and playback queues the GUI
+    /// warning instead of carrying on as if the program ran.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_open_file_spawn_failure_with_arguments_is_not_xdg_open_fallback() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "openrecorder-open-file-bad-interpreter-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("bad-interpreter");
+        std::fs::write(
+            &script,
+            "#!/nonexistent/openrecorder-test-interpreter\necho unreachable\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let host = HeadlessHost::new_without_backend_warning();
+        let err = host
+            .open_file_checked(script.to_str().unwrap(), "--flag value", false)
+            .expect_err("spawn failure with arguments must not report success");
+        assert!(
+            err.contains("would drop its arguments"),
+            "error must name the dropped arguments: {err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// OPEN FILE resolution: programs run directly, documents /
     /// folders / `.desktop` entries go to the associated app, and a
     /// bare name resolves in the working directory before `PATH`.
@@ -2314,7 +2387,7 @@ mod tests {
         let document = OpenFilePlan::XdgOpen(std::path::PathBuf::from("/home/u/notes.txt"));
         // No associated app resolved: the `xdg-open` fallback
         // still elevates, and the extra arguments are dropped
-        // there (the caller logs that) rather than appended —
+        // there (the caller warns about that) rather than appended —
         // `xdg-open` rejects them as a syntax error.
         assert_eq!(
             open_file_launch(&document, "--ignored", true, None),
