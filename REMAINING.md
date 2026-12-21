@@ -6,6 +6,23 @@ verified on the target platform.
 
 ## Snapshot (2026-12-17)
 
+- Three more audit slices merged 2026-12-21 (merged head fadffe3;
+  verify of previous head fa17ca1: ui command_list/dialog_shell/
+  menu_nav/dropdown 134/0; merged-head targeted ui licensing/
+  dialogs_misc/launcher 165/0 and launcher bin 40/0, Xvfb `-j1`):
+  command-list phantom selection/reveal rows dropped and detail
+  text flattened; save/schedule error text bounded in the dialog
+  shell; dropdown type-ahead buffer resets on open-state change;
+  the duplicated display-name sanitiser is now one shared
+  pub(crate) helper (title + About, semantics unchanged); launcher
+  error/path/argv text is a bounded escaped line in dialogs and
+  log lines, and the duplicate-chord warning caps groups/paths
+  with an omitted count. A stale launcher re-sort source pin
+  (count 4, now 8 with added unit tests) was updated. Residuals:
+  backend warnings drained in the launcher stay verbatim (engine
+  side); PickSaveFile `{e}` strings in dialog_shell stay verbatim
+  where not yet bounded; real Windows/macOS/desktop behaviour
+  remains DOC-20.
 - Two more audit slices merged 2026-12-21 (targeted tests green on
   merged head 0eb48a4: ui dialog_shell 69/0, bin bound 4/0 and
   type_ahead 7/0 under Xvfb, `-j1`; the type_ahead run also closes
