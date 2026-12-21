@@ -6,6 +6,28 @@ verified on the target platform.
 
 ## Snapshot (2026-12-17)
 
+- Two more audit slices merged 2026-12-21 (merged head a1f766b
+  targeted green `-j1`: engine clipboard 62/0 +1 ignored, app
+  file_assoc 21/0; slice Windows/macOS cross-checks pass):
+  TYPE TEXT now warns once when the clipboard snapshot could not
+  be read, instead of overwriting the user's clipboard and
+  silently losing the original contents (empty/non-text still
+  restores quietly); and .mcr file association heals a corrupt
+  mimeapps.list (junk lines, broken group headers, BOM, CR-only
+  endings no longer make GIO ignore every default while
+  registration reports success), absolutizes exe/base/icon paths
+  before persisting, quotes control chars in Exec, and skips
+  rewriting unchanged files so re-registering over a correct
+  read-only file succeeds without inode/mtime churn. Insert-spec
+  audited clean (57 buttons/49 ids, clone view, icons, Slint menu
+  twins all match; ui insert_spec 8/0, palette/context_menu
+  14/0), no commit. Residuals: some backends fold clipboard
+  read-failure into empty text and Windows all-formats snapshot
+  can restore partial formats silently (needs backend error-vs-
+  empty split); mimeapps.list concurrent-edit race and silent
+  skip when current_exe() fails in the UI caller; no automated
+  spec-vs-Slint-menu drift test; real Windows/macOS/desktop
+  behaviour remains DOC-20.
 - Three more audit slices merged 2026-12-21 (targeted tests green
   on the merged head 8437241: ui file_drop/dialog_text/edit_flow/
   autostart 215/0, Xvfb `-j1`): notice lines now escape zero-width
