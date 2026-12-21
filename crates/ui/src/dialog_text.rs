@@ -1,10 +1,15 @@
 //! Shared rendering of untrusted text for dialog bodies, used by
-//! both the recorder (`record_play`) and the launcher runtime
-//! (`launcher_runtime`). The two used to carry twin copies of
-//! [`backend_warning_dialog_texts`] (and the launcher its own
-//! [`bounded_display_line`]/[`bounded_error_line`]); the semantics
-//! were identical, so they live here once. Callers keep using the
-//! verbatim values — everything here is display only.
+//! the recorder (`record_play`), the launcher runtime
+//! (`launcher_runtime`), the dialog shell (`dialog_shell`) and
+//! the recorder/launcher binaries. Those surfaces used to carry
+//! twin copies of [`backend_warning_dialog_texts`] and of
+//! [`bounded_display_line`]/[`bounded_error_line`]; the semantics
+//! were identical (each copy delegated to
+//! `file_drop::path_notice_line`), so they live here once. The
+//! bounded-line pair is re-exported at the crate root for the
+//! binaries, which cannot reach this `pub(crate)` module.
+//! Callers keep using the verbatim values — everything here is
+//! display only.
 
 /// Render untrusted display text (a stored macro path, or an error
 /// string that embeds one) as one bounded escaped line for a dialog
@@ -12,7 +17,7 @@
 /// forge extra dialog lines or visually reorder its own message,
 /// and an extreme-length path could hand the dialog an unbounded
 /// body. Ordinary text renders exactly as before.
-pub(crate) fn bounded_display_line(text: &str) -> String {
+pub fn bounded_display_line(text: &str) -> String {
     crate::file_drop::path_notice_line(std::path::Path::new(text))
 }
 
@@ -20,7 +25,7 @@ pub(crate) fn bounded_display_line(text: &str) -> String {
 /// embed the target path (and, for a parse error, the offending
 /// source line) verbatim, so bounding only the separately-named
 /// path would still let the error half forge lines.
-pub(crate) fn bounded_error_line(error: &dyn std::fmt::Display) -> String {
+pub fn bounded_error_line(error: &dyn std::fmt::Display) -> String {
     bounded_display_line(&error.to_string())
 }
 

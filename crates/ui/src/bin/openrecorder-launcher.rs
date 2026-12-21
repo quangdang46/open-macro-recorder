@@ -49,32 +49,15 @@ use openrecorder_ui::launcher_runtime::{LauncherRuntime, GHOST_ROW_ID_BASE};
 use openrecorder_ui::strips::{self, PlaybackStripState};
 #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 use openrecorder_ui::tray::TrayEvent;
-use openrecorder_ui::{LauncherEditHotkeyForm, LauncherRow, LauncherSettingsForm, LauncherWindow};
+use openrecorder_ui::{
+    bounded_display_line, bounded_error_line, LauncherEditHotkeyForm, LauncherRow,
+    LauncherSettingsForm, LauncherWindow,
+};
 use slint::{ComponentHandle, ModelRc, VecModel};
 
 /// Shell tick — drains tray events, runtime show/exit requests and
 /// playing-state changes (same cadence as `main.rs`'s `SHELL_TICK`).
 const TICK: Duration = Duration::from_millis(50);
-/// Render untrusted display text (a command-line argument, or an
-/// error string that embeds a stored/config path) as one bounded
-/// escaped line for a log line or dialog body: verbatim, a
-/// newline/control/bidi char in the name could forge extra
-/// log/dialog lines or visually reorder its own message, and an
-/// extreme-length value could hand either surface an unbounded
-/// body. Ordinary text renders exactly as before. Display only —
-/// callers keep using the verbatim value.
-fn bounded_display_line(text: &str) -> String {
-    openrecorder_ui::file_drop::path_notice_line(std::path::Path::new(text))
-}
-
-/// [`bounded_display_line`] for an error value: save/settings and
-/// instance errors embed the target path verbatim in their
-/// message, so the error half needs the same bounding as a
-/// separately-named path would.
-fn bounded_error_line(error: &dyn std::fmt::Display) -> String {
-    bounded_display_line(&error.to_string())
-}
-
 /// Body of the exit-anyway prompt after a failed hotkey save. The
 /// error is one bounded escaped line (see [`bounded_error_line`]),
 /// so the prompt keeps exactly its own three lines however the

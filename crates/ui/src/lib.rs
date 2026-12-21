@@ -23,6 +23,7 @@ pub mod context_menu;
 pub mod context_nav;
 pub mod dialog_shell;
 pub(crate) mod dialog_text;
+pub use dialog_text::{bounded_display_line, bounded_error_line};
 pub mod dialogs_edit1;
 pub mod dialogs_edit2;
 pub mod dialogs_edit3;
