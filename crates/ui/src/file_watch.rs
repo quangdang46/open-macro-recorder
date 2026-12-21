@@ -682,7 +682,9 @@ fn sync_parent_dir(path: &Path) {
 /// at most once per destination per process (the engine
 /// writer's rule): the staged tmp uses the same
 /// `<name>.tmp.<pid>.<counter>.<nanos>` shape the sweep
-/// recognises, so orphans from either writer are reclaimed.
+/// recognises — or, for a near-limit destination name, the
+/// engine's short `.omr-save.<name-hash>.tmp.…` staging base —
+/// so orphans from either writer are reclaimed.
 fn sweep_orphan_tmp_for_once(path: &Path) {
     static SWEPT: Mutex<Option<HashSet<PathBuf>>> = Mutex::new(None);
     {
@@ -1030,8 +1032,10 @@ fn write_in_place_or_delegated(
 /// ([`write_in_place_verified`]), delegated to the engine
 /// writer with an identity/content post-check when they are
 /// not. A destination name too long to carry the tmp suffix
-/// stages under a short fixed tmp name in the same directory
-/// instead of failing the save outright. Residual races: the
+/// stages under the engine's short hashed tmp name in the same
+/// directory instead of failing the save outright, so the
+/// per-destination orphan sweep still recognises its orphans.
+/// Residual races: the
 /// staged path's recheck-to-rename
 /// gap; an external change confined to the single in-place
 /// chunk being written; and, for snapshot-less files, an
@@ -1132,17 +1136,26 @@ fn write_file_guarded_with_hook(
             // room for the tmp suffix under the component limit
             // (a near-255-byte macro name), so staging beside it
             // under its own name can never succeed and the macro
-            // could not be saved at all. Stage under a short
-            // fixed name in the same directory instead — same
-            // rename commit, same recheck; only the orphan
-            // sweep's per-destination match is lost for this
-            // shape. If the short name is refused for permission
-            // (read-only directory, which the name-length error
-            // masked), the in-place fallback below still applies.
+            // could not be saved at all. Stage under the engine
+            // writer's short staging name in the same directory
+            // instead — same rename commit, same recheck, and
+            // the base carries a hash of the destination name
+            // so the per-destination orphan sweep still
+            // recognises (and only) this destination's orphans;
+            // two near-limit destinations in one directory mint
+            // different bases, and the pid/counter/nanos suffix
+            // plus exclusive creation keep live staging files
+            // from ever colliding. If the short name is refused
+            // for permission (read-only directory, which the
+            // name-length error masked), the in-place fallback
+            // below still applies.
             tmp = effective
                 .parent()
                 .unwrap_or_else(|| Path::new(""))
-                .join(format!(".omr-save{tmp_suffix}"));
+                .join(format!(
+                    "{}{tmp_suffix}",
+                    openrecorder_engine::short_staging_base_for(&effective)
+                ));
             match create_tmp_exclusive(&tmp, tmp_mode) {
                 Ok(file) => file,
                 Err(e)
@@ -3723,6 +3736,133 @@ mod tests {
             .map(|e| e.unwrap().file_name())
             .collect();
         assert_eq!(names.len(), 1, "save left tmp litter: {names:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The near-limit short staging name must carry the
+    /// destination's name hash (the engine writer's
+    /// `.omr-save.<hash>.tmp.…` shape): under a plain fixed
+    /// base the per-destination orphan sweep could not
+    /// attribute a crash orphan to the destination being
+    /// written again, so it was never reclaimed — and two
+    /// near-limit destinations in one directory shared one
+    /// staging base. Capture the real staging names mid-save,
+    /// then prove the sweep reclaims a stale orphan minted
+    /// under one destination's base and leaves the other's,
+    /// and that an aborted save removes its short staging
+    /// file instead of littering it.
+    #[cfg(unix)]
+    #[test]
+    fn guarded_write_short_staging_orphan_is_swept_per_destination() {
+        let dir = std::env::temp_dir().join(format!("orw-long-name-sweep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file_a = dir.join(format!("{}.mcr", "a".repeat(246)));
+        let file_b = dir.join(format!("{}.mcr", "b".repeat(246)));
+
+        // Save each destination, capturing the staging file
+        // name present in the directory at the recheck seam.
+        let staging_base = |file: &Path| -> String {
+            let before = capture_disk_snapshot(file);
+            let mut seen: Vec<String> = Vec::new();
+            write_file_guarded_with_hook(file, b"DELAY : 1\n", &before, &mut |phase| {
+                if phase == GuardedWritePhase::BeforeRecheck {
+                    seen = std::fs::read_dir(&dir)
+                        .unwrap()
+                        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                        .filter(|name| name.contains(".tmp."))
+                        .collect();
+                }
+            })
+            .unwrap();
+            assert_eq!(seen.len(), 1, "one staging file mid-save: {seen:?}");
+            let name = seen.pop().unwrap();
+            let (base, suffix) = name.split_once(".tmp.").unwrap();
+            assert!(
+                suffix.starts_with(&format!("{}.", std::process::id())),
+                "staging suffix carries the writer pid: {name}"
+            );
+            let hash = base
+                .strip_prefix(".omr-save.")
+                .unwrap_or_else(|| panic!("short staging base carries a hash: {name}"));
+            assert_eq!(hash.len(), 16, "16-hex destination hash: {name}");
+            assert!(
+                hash.bytes().all(|b| b.is_ascii_hexdigit()),
+                "destination hash is hex: {name}"
+            );
+            base.to_string()
+        };
+        let base_a = staging_base(&file_a);
+        let base_b = staging_base(&file_b);
+        assert_ne!(
+            base_a, base_b,
+            "two near-limit destinations share a staging base"
+        );
+
+        // Plant a stale crash orphan under each captured base:
+        // dead writer pid, name stamp and mtime both hours old.
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let dead_pid = child.id();
+        child.wait().unwrap();
+        let now_nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let two_hours: u128 = 2 * 3_600_000_000_000;
+        let plant = |base: &str| -> PathBuf {
+            let orphan = dir.join(format!(
+                "{base}.tmp.{dead_pid}.1a.{}",
+                now_nanos - two_hours
+            ));
+            std::fs::write(&orphan, "x").unwrap();
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&orphan)
+                .unwrap()
+                .set_modified(
+                    std::time::UNIX_EPOCH
+                        + std::time::Duration::from_nanos((now_nanos - two_hours) as u64),
+                )
+                .unwrap();
+            orphan
+        };
+        let orphan_a = plant(&base_a);
+        let orphan_b = plant(&base_b);
+        assert_eq!(
+            openrecorder_engine::sweep_orphan_tmp_files_for(&file_a, now_nanos),
+            1,
+            "the sweep reclaims this destination's short-staging orphan"
+        );
+        assert!(!orphan_a.exists(), "own short-staging orphan swept");
+        assert!(
+            orphan_b.exists(),
+            "another destination's short-staging orphan is left alone"
+        );
+
+        // An external write landing during short staging aborts
+        // the save and removes the staging file.
+        let before = capture_disk_snapshot(&file_a);
+        let aborted =
+            write_file_guarded_with_hook(&file_a, b"DELAY : 2\n", &before, &mut |phase| {
+                if phase == GuardedWritePhase::BeforeRecheck {
+                    std::fs::write(&file_a, b"external\n").unwrap();
+                }
+            });
+        assert!(aborted.is_err(), "external write during staging aborts");
+        assert_eq!(std::fs::read(&file_a).unwrap(), b"external\n");
+        let mut names: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        let mut expected = vec![
+            file_a.file_name().unwrap().to_string_lossy().into_owned(),
+            file_b.file_name().unwrap().to_string_lossy().into_owned(),
+            orphan_b.file_name().unwrap().to_string_lossy().into_owned(),
+        ];
+        expected.sort();
+        assert_eq!(names, expected, "aborted save left staging litter");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
