@@ -55,6 +55,49 @@ use slint::{ComponentHandle, ModelRc, VecModel};
 /// Shell tick — drains tray events, runtime show/exit requests and
 /// playing-state changes (same cadence as `main.rs`'s `SHELL_TICK`).
 const TICK: Duration = Duration::from_millis(50);
+/// Render untrusted display text (a command-line argument, or an
+/// error string that embeds a stored/config path) as one bounded
+/// escaped line for a log line or dialog body: verbatim, a
+/// newline/control/bidi char in the name could forge extra
+/// log/dialog lines or visually reorder its own message, and an
+/// extreme-length value could hand either surface an unbounded
+/// body. Ordinary text renders exactly as before. Display only —
+/// callers keep using the verbatim value.
+fn bounded_display_line(text: &str) -> String {
+    openrecorder_ui::file_drop::path_notice_line(std::path::Path::new(text))
+}
+
+/// [`bounded_display_line`] for an error value: save/settings and
+/// instance errors embed the target path verbatim in their
+/// message, so the error half needs the same bounding as a
+/// separately-named path would.
+fn bounded_error_line(error: &dyn std::fmt::Display) -> String {
+    bounded_display_line(&error.to_string())
+}
+
+/// Body of the exit-anyway prompt after a failed hotkey save. The
+/// error is one bounded escaped line (see [`bounded_error_line`]),
+/// so the prompt keeps exactly its own three lines however the
+/// path inside the error is spelled.
+fn save_hotkeys_confirm_text(e: &std::io::Error) -> String {
+    format!(
+        "Could not save hotkeys: {}\n\n\
+         Your hotkey changes will be lost if you exit now. \
+         Exit anyway?",
+        bounded_error_line(e)
+    )
+}
+
+/// Body of the Settings save-failure box; same bounded-error rule
+/// as [`save_hotkeys_confirm_text`].
+fn save_settings_error_text(e: &std::io::Error) -> String {
+    format!(
+        "Could not save settings: {}\n\n\
+         Fix the problem and press OK to try again, \
+         or Cancel to discard.",
+        bounded_error_line(e)
+    )
+}
 
 /// Commands marshalled onto the UI thread from `LauncherRuntime`'s
 /// show/exit handlers (which may fire on the instance-server thread).
@@ -336,7 +379,14 @@ fn main_inner() -> ExitCode {
         if arg.is_empty() {
             openrecorder_engine::err_line!("openrecorder-launcher: empty argument");
         } else {
-            openrecorder_engine::err_line!("openrecorder-launcher: unknown argument `{arg}`");
+            // Diagnostic only, but still one bounded escaped line:
+            // a crafted argument must not forge extra log lines or
+            // smuggle terminal escapes/bidi controls into stderr.
+            // An ordinary argument renders exactly as before.
+            openrecorder_engine::err_line!(
+                "openrecorder-launcher: unknown argument `{}`",
+                bounded_display_line(arg)
+            );
         }
         openrecorder_engine::err_line!("usage: openrecorder-launcher [nominimize]");
         return ExitCode::FAILURE;
@@ -371,7 +421,8 @@ fn main_inner() -> ExitCode {
         Err(AcquireError::AlreadyRunning) => {
             if let Err(e) = LauncherRuntime::forward_show_me() {
                 openrecorder_engine::err_line!(
-                    "openrecorder-launcher: cannot reach the running instance: {e}"
+                    "openrecorder-launcher: cannot reach the running instance: {}",
+                    bounded_error_line(&e)
                 );
             }
             return ExitCode::SUCCESS;
@@ -382,7 +433,8 @@ fn main_inner() -> ExitCode {
             // running launcher — try forwarding first, run unguarded
             // only when no instance server answers.
             openrecorder_engine::err_line!(
-                "openrecorder-launcher: instance lock unavailable ({e}); trying forward"
+                "openrecorder-launcher: instance lock unavailable ({}); trying forward",
+                bounded_error_line(&e)
             );
             if LauncherRuntime::forward_show_me().is_ok() {
                 return ExitCode::SUCCESS;
@@ -465,7 +517,10 @@ fn should_exit_after_save(
     match save {
         Ok(()) => true,
         Err(e) => {
-            openrecorder_engine::err_line!("openrecorder-launcher: cannot save hotkeys: {e}");
+            openrecorder_engine::err_line!(
+                "openrecorder-launcher: cannot save hotkeys: {}",
+                bounded_error_line(&e)
+            );
             confirm(&e)
         }
     }
@@ -552,11 +607,7 @@ fn tray_creation_retry_due(have_tray: bool, ticks_since_attempt: u32) -> bool {
 fn confirm_exit_despite_save_failure(e: &std::io::Error) -> bool {
     openrecorder_ui::dialog_shell::native_message_box(
         "Error",
-        &format!(
-            "Could not save hotkeys: {e}\n\n\
-             Your hotkey changes will be lost if you exit now. \
-             Exit anyway?"
-        ),
+        &save_hotkeys_confirm_text(e),
         openrecorder_ui::dialog_shell::NativeMessageIcon::Error,
         openrecorder_ui::dialog_shell::NativeMessageButtons::YesNo,
     ) == openrecorder_ui::dialog_shell::NativeMessageResult::Yes
@@ -566,10 +617,13 @@ fn confirm_exit_despite_save_failure(e: &std::io::Error) -> bool {
 /// previously these clicks only `eprintln!`'d (invisible in the GUI)
 /// and appeared to do nothing.
 fn report_dialog_failure(what: &str, e: &slint::PlatformError) {
-    openrecorder_engine::err_line!("openrecorder-launcher: cannot {what}: {e}");
+    openrecorder_engine::err_line!(
+        "openrecorder-launcher: cannot {what}: {}",
+        bounded_error_line(e)
+    );
     openrecorder_ui::dialog_shell::native_message_box(
         "Error",
-        &format!("Could not {what}: {e}"),
+        &format!("Could not {what}: {}", bounded_error_line(e)),
         openrecorder_ui::dialog_shell::NativeMessageIcon::Error,
         openrecorder_ui::dialog_shell::NativeMessageButtons::Ok,
     );
@@ -610,7 +664,8 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
         Ok(s) => Some(s),
         Err(e) => {
             openrecorder_engine::err_line!(
-                "openrecorder-launcher: instance server unavailable: {e}"
+                "openrecorder-launcher: instance server unavailable: {}",
+                bounded_error_line(&e)
             );
             None
         }
@@ -631,10 +686,12 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
         Ok(w) => w,
         Err(e) => {
             openrecorder_engine::err_line!(
-                "openrecorder-launcher: cannot create launcher window: {e}"
+                "openrecorder-launcher: cannot create launcher window: {}",
+                bounded_error_line(&e)
             );
             openrecorder_ui::dialog_shell::show_exception_dialog(&format!(
-                "openrecorder-launcher: cannot create launcher window: {e}"
+                "openrecorder-launcher: cannot create launcher window: {}",
+                bounded_error_line(&e)
             ));
             return ExitCode::FAILURE;
         }
@@ -733,7 +790,10 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
             Some(t)
         }
         Err(e) => {
-            openrecorder_engine::err_line!("openrecorder-launcher: tray icon unavailable: {e}");
+            openrecorder_engine::err_line!(
+                "openrecorder-launcher: tray icon unavailable: {}",
+                bounded_error_line(&e)
+            );
             None
         }
     };
@@ -800,7 +860,8 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
         }
         Err(e) => {
             openrecorder_engine::err_line!(
-                "openrecorder-launcher: cannot create playback strip: {e}"
+                "openrecorder-launcher: cannot create playback strip: {}",
+                bounded_error_line(&e)
             );
             None
         }
@@ -1785,7 +1846,7 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
         match result {
             Ok(Ok(())) => ExitCode::SUCCESS,
             Ok(Err(e)) => {
-                openrecorder_engine::err_line!("openrecorder-launcher: {e}");
+                openrecorder_engine::err_line!("openrecorder-launcher: {}", bounded_error_line(&e));
                 ExitCode::FAILURE
             }
             Err(payload) => {
@@ -3547,15 +3608,12 @@ fn settings_dialog_modal(state: &Rc<RefCell<LauncherState>>) {
                             // OK can be retried after fixing the
                             // cause (read-only config, full disk...).
                             openrecorder_engine::err_line!(
-                                "openrecorder-launcher: cannot save settings: {e}"
+                                "openrecorder-launcher: cannot save settings: {}",
+                                bounded_error_line(&e)
                             );
                             openrecorder_ui::dialog_shell::native_message_box(
                                 "Error",
-                                &format!(
-                                    "Could not save settings: {e}\n\n\
-                                     Fix the problem and press OK to try again, \
-                                     or Cancel to discard."
-                                ),
+                                &save_settings_error_text(&e),
                                 openrecorder_ui::dialog_shell::NativeMessageIcon::Error,
                                 openrecorder_ui::dialog_shell::NativeMessageButtons::Ok,
                             );
@@ -5720,5 +5778,69 @@ mod tests {
         assert_eq!(state.borrow().anchor, landed);
         assert_eq!(state.borrow().selection.len(), 1);
         window.hide().unwrap();
+    }
+
+    #[test]
+    fn save_failure_dialog_texts_bound_the_error() {
+        // Ordinary errors render exactly as the plain interpolation
+        // did.
+        let ordinary = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied");
+        assert_eq!(
+            super::save_hotkeys_confirm_text(&ordinary),
+            "Could not save hotkeys: denied\n\n\
+             Your hotkey changes will be lost if you exit now. Exit anyway?"
+        );
+        assert_eq!(
+            super::save_settings_error_text(&ordinary),
+            "Could not save settings: denied\n\n\
+             Fix the problem and press OK to try again, or Cancel to discard."
+        );
+        // An error embedding a crafted path cannot forge extra
+        // dialog lines or reorder its own: both bodies keep
+        // exactly their own three lines, escaped.
+        let evil = std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "/tmp/evil\nCould not save settings: fake\r\t\u{1b}\u{202e}x.json",
+        );
+        for text in [
+            super::save_hotkeys_confirm_text(&evil),
+            super::save_settings_error_text(&evil),
+        ] {
+            assert_eq!(text.lines().count(), 3, "{text:?}");
+            assert!(
+                text.contains("evil\\nCould not save settings: fake\\r\\t\\u{1b}\\u{202e}x.json"),
+                "{text:?}"
+            );
+        }
+        // An extreme-length error is elided, not an unbounded body.
+        let long = std::io::Error::new(
+            std::io::ErrorKind::Other,
+            format!("/tmp/{}tail.json", "a".repeat(1000)),
+        );
+        let text = super::save_settings_error_text(&long);
+        assert!(text.chars().count() <= 384 + 96, "{}", text.chars().count());
+        assert!(text.contains("tail.json"), "{text}");
+    }
+
+    #[test]
+    fn launcher_error_sinks_render_bounded_lines() {
+        // Every argument/error this file splices into a dialog or
+        // log line goes through the bounded escaped-line helpers:
+        // no verbatim error/argument interpolation may creep back
+        // in. Needles are assembled so this test's own source does
+        // not match.
+        let src = include_str!("openrecorder-launcher.rs");
+        for verbatim in [
+            concat!(": {", "e}"),
+            concat!("({", "e})"),
+            concat!("`{", "arg}`"),
+        ] {
+            assert_eq!(src.matches(verbatim).count(), 0, "{verbatim}");
+        }
+        assert!(
+            src.matches("bounded_error_line(").count() >= 12,
+            "error sinks must render via bounded_error_line"
+        );
+        assert_eq!(src.matches(concat!("bounded_display_line(", "arg)")).count(), 1);
     }
 }

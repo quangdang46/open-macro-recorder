@@ -1630,8 +1630,14 @@ pub fn heal_stale_auto_start_registration() {
     });
     if heal {
         if let Err(e) = apply_auto_start_platform(true) {
+            // The error can embed the executable path verbatim; one
+            // bounded escaped line, so a newline/control/bidi char
+            // in it cannot forge extra log lines and an
+            // extreme-length path cannot bloat the log. An ordinary
+            // error renders exactly as before.
             openrecorder_engine::err_line!(
-                "openrecorder-launcher: cannot heal stale autostart entry: {e}"
+                "openrecorder-launcher: cannot heal stale autostart entry: {}",
+                crate::file_drop::path_notice_line(Path::new(&e.to_string()))
             );
         }
     }
@@ -3135,5 +3141,22 @@ mod tests {
         save_launcher_settings_to(&path, &load_launcher_settings_from(&path)).unwrap();
         assert!(!bak.exists());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn heal_autostart_log_renders_bounded_error_line() {
+        // The startup heal failure is log-only and its error can
+        // embed the executable path verbatim: it must go through
+        // the bounded escaped-line helper, never a verbatim error
+        // interpolation that could forge log lines. Needles are
+        // assembled so this test's own source does not match.
+        let src = include_str!("launcher_dialogs.rs");
+        let verbatim = concat!("cannot heal stale autostart entry: {", "e}");
+        assert_eq!(src.matches(verbatim).count(), 0);
+        let bounded = concat!(
+            "cannot heal stale autostart entry: {}",
+            "\",\n                crate::file_drop::path_notice_line"
+        );
+        assert_eq!(src.matches(bounded).count(), 1);
     }
 }
