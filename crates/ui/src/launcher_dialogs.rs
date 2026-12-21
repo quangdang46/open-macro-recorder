@@ -1163,11 +1163,14 @@ fn desktop_string_value(value: &str) -> String {
 }
 
 /// `OnlyShowIn`/`NotShowIn` desktop restriction of an existing
-/// XDG autostart entry, as the raw list values (last key wins).
-/// A heal rewrite preserves it: the user scoped autostart to
-/// those desktops on purpose, and rewriting an entry that
-/// includes the current desktop must not silently widen it to
-/// every desktop. Only the heal path preserves it — pressing OK
+/// XDG autostart entry, as the raw list values (last key wins),
+/// plus the desktop-specific autostart gating/scheduling keys
+/// (`AUTOSTART_PRESERVED_KEYS`) the entry carries. A heal
+/// rewrite preserves all of it: the user scoped autostart to
+/// those desktops (or gated/delayed it) on purpose, and
+/// rewriting an entry that includes the current desktop must
+/// not silently widen it to every desktop, ungated and
+/// undelayed. Only the heal path preserves it — pressing OK
 /// in Settings is the explicit re-register action and writes the
 /// plain every-desktop entry.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1175,7 +1178,26 @@ fn desktop_string_value(value: &str) -> String {
 struct AutostartDesktopRestriction {
     only_show_in: Option<String>,
     not_show_in: Option<String>,
+    extra_keys: Vec<(&'static str, String)>,
 }
+
+/// Desktop-specific autostart keys that gate, order or delay
+/// the launch, preserved verbatim across a heal rewrite (see
+/// [`AutostartDesktopRestriction`]): a KDE condition that can
+/// keep the entry from running at all, the KDE/GNOME phase
+/// ordering, the GNOME/MATE start delay, and LXQt's
+/// wait-for-tray gate. Dropping any of them would widen or
+/// retime an autostart the user configured deliberately, the
+/// same widening preserving `OnlyShowIn` exists to prevent.
+#[cfg(any(target_os = "linux", test))]
+const AUTOSTART_PRESERVED_KEYS: &[&str] = &[
+    "X-KDE-autostart-condition",
+    "X-KDE-autostart-after",
+    "X-GNOME-Autostart-Phase",
+    "X-GNOME-Autostart-Delay",
+    "X-MATE-Autostart-Delay",
+    "X-LXQt-Need-Tray",
+];
 
 /// Full text of the XDG autostart `.desktop` entry. `Icon` is
 /// omitted when no installed icon is available (generic fallback,
@@ -1213,6 +1235,9 @@ fn autostart_desktop_entry_text_with_restriction(
         }
         if let Some(not) = &restriction.not_show_in {
             text.push_str(&format!("NotShowIn={not}\n"));
+        }
+        for (key, value) in &restriction.extra_keys {
+            text.push_str(&format!("{key}={value}\n"));
         }
     }
     text.push_str("Terminal=false\nX-GNOME-Autostart-enabled=true\n");
@@ -1467,8 +1492,11 @@ fn auto_start_probe() -> Option<bool> {
 //   deliberate configuration the rewrite would destroy, so it is
 //   likewise never healed. A restriction that includes the
 //   current desktop is preserved by the heal rewrite instead of
-//   widened to every desktop; one that cannot be carried over
-//   faithfully (implausible length/characters) is never healed;
+//   widened to every desktop, as are the desktop-specific
+//   gating/scheduling keys (`X-KDE-autostart-condition`, phase
+//   ordering, start delay, LXQt wait-for-tray); one that cannot
+//   be carried over faithfully (implausible length/characters)
+//   is never healed;
 // - the rewrite is the Settings OK registration
 //   (`apply_auto_start_platform(true)`), plus that preserved
 //   restriction, and it happens only on that stale
@@ -1780,7 +1808,8 @@ struct AutostartRegistration {
     /// [`autostart_try_exec_heal_needed`]).
     try_exec: Option<PathBuf>,
     /// Linux `OnlyShowIn`/`NotShowIn` restriction that includes
-    /// the current desktop, for the heal rewrite to preserve.
+    /// the current desktop (plus preserved gating/scheduling
+    /// keys), for the heal rewrite to preserve.
     desktop_restriction: Option<AutostartDesktopRestriction>,
 }
 
@@ -1871,16 +1900,20 @@ fn autostart_entry_desktop_excluded(text: &str, current_desktops: &[&str]) -> bo
     false
 }
 
-/// The `OnlyShowIn`/`NotShowIn` restriction to preserve across a
-/// heal rewrite, read from the entry's raw list values (last key
-/// wins). Outer `None` means a restriction is present but cannot
-/// be carried over faithfully — implausibly long, or characters
-/// outside a plain desktop-name list (`GNOME;KDE;`, names may
-/// carry `-`/`_`/`.`/`+`/spaces) — so the entry must not be
-/// healed at all rather than rewritten without it. An absent or
-/// empty list restricts nothing and preserves as `Some(None)`;
-/// the raw spelling (spacing, trailing `;`) is kept verbatim so
-/// the healed entry scopes exactly the desktops the old one did.
+/// The `OnlyShowIn`/`NotShowIn` restriction (and the
+/// `AUTOSTART_PRESERVED_KEYS` gating/scheduling keys) to
+/// preserve across a heal rewrite, read from the entry's raw
+/// values (last key wins). Outer `None` means a restriction is
+/// present but cannot be carried over faithfully — implausibly
+/// long, or characters outside a plain desktop-name list
+/// (`GNOME;KDE;`, names may carry `-`/`_`/`.`/`+`/spaces) or a
+/// plain gating value (a KDE condition's
+/// `file:group:key:default`, a phase name, a delay in seconds,
+/// `true`/`false`) — so the entry must not be healed at all
+/// rather than rewritten without it. An absent or empty value
+/// restricts nothing and preserves as `Some(None)`; the raw
+/// spelling (spacing, trailing `;`) is kept verbatim so the
+/// healed entry scopes exactly the desktops the old one did.
 #[cfg(any(target_os = "linux", test))]
 fn autostart_desktop_restriction(text: &str) -> Option<Option<AutostartDesktopRestriction>> {
     let mut restriction = AutostartDesktopRestriction::default();
@@ -1903,7 +1936,27 @@ fn autostart_desktop_restriction(text: &str) -> Option<Option<AutostartDesktopRe
         }
         *slot = Some(raw);
     }
-    if restriction.only_show_in.is_none() && restriction.not_show_in.is_none() {
+    for key in AUTOSTART_PRESERVED_KEYS {
+        let Some(raw) = autostart_entry_value(text, key) else {
+            continue;
+        };
+        if raw.is_empty() {
+            continue; // empty value: gates/delays nothing
+        }
+        let plausible = raw.len() <= 512
+            && raw.chars().all(|c| {
+                c.is_ascii_alphanumeric()
+                    || matches!(c, ';' | ':' | ',' | '-' | '_' | '.' | '+' | '/' | '=' | ' ')
+            });
+        if !plausible {
+            return None;
+        }
+        restriction.extra_keys.push((key, raw));
+    }
+    if restriction.only_show_in.is_none()
+        && restriction.not_show_in.is_none()
+        && restriction.extra_keys.is_empty()
+    {
         Some(None)
     } else {
         Some(Some(restriction))
@@ -3978,6 +4031,7 @@ mod tests {
             Some(AutostartDesktopRestriction {
                 only_show_in: Some("GNOME; KDE;".to_string()),
                 not_show_in: None,
+                extra_keys: Vec::new(),
             })
         );
         let r = reg(
@@ -3989,6 +4043,7 @@ mod tests {
             Some(AutostartDesktopRestriction {
                 only_show_in: Some("GNOME;".to_string()),
                 not_show_in: Some("XFCE;".to_string()),
+                extra_keys: Vec::new(),
             })
         );
         let r = reg("Type=Application\nNotShowIn=\nExec=\n", gnome);
@@ -4011,6 +4066,47 @@ mod tests {
             "X".repeat(600)
         );
         assert_eq!(reg(&long, gnome), AutostartRegistration::default());
+
+        // Desktop gating/scheduling keys are carried for the
+        // heal rewrite too (last key wins, empty value gates
+        // nothing); one that cannot be carried faithfully is
+        // never healed, exactly like an implausible restriction.
+        let r = reg(
+            "Type=Application\nX-KDE-autostart-condition=ksmserver:General:loginMode:default\n\
+             X-GNOME-Autostart-Delay=5\nX-GNOME-Autostart-Delay=10\n\
+             X-GNOME-Autostart-Phase=Panel\nX-LXQt-Need-Tray=true\nExec=\n",
+            gnome,
+        );
+        assert!(r.exec_broken);
+        assert_eq!(
+            r.desktop_restriction,
+            Some(AutostartDesktopRestriction {
+                only_show_in: None,
+                not_show_in: None,
+                extra_keys: vec![
+                    (
+                        "X-KDE-autostart-condition",
+                        "ksmserver:General:loginMode:default".to_string()
+                    ),
+                    ("X-GNOME-Autostart-Phase", "Panel".to_string()),
+                    ("X-GNOME-Autostart-Delay", "10".to_string()),
+                    ("X-LXQt-Need-Tray", "true".to_string()),
+                ],
+            })
+        );
+        let r = reg("Type=Application\nX-GNOME-Autostart-Delay=\nExec=\n", gnome);
+        assert!(r.exec_broken);
+        assert_eq!(r.desktop_restriction, None);
+        for body in [
+            "Type=Application\nX-GNOME-Autostart-Delay=5\\nHidden=true\nExec=\n",
+            "Type=Application\nX-KDE-autostart-condition=<bad>\nExec=\n",
+        ] {
+            assert_eq!(
+                reg(body, gnome),
+                AutostartRegistration::default(),
+                "{body:?}"
+            );
+        }
 
         // TryExec guard is carried through a healthy Exec (own
         // written form included); empty/invalid guards are
@@ -4411,6 +4507,59 @@ mod tests {
             assert!(!text.contains("OnlyShowIn"), "{text}");
             assert!(!text.contains("NotShowIn"), "{text}");
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Healing an entry the user gated/delayed with
+    /// desktop-specific keys preserves those keys (and the
+    /// `OnlyShowIn` scope) instead of rewriting it ungated and
+    /// undelayed; the plain Settings-OK rewrite still drops
+    /// them.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_autostart_heal_preserves_gating_keys() {
+        let dir = temp_dir("autostart-heal-gating");
+        let current = Path::new("/opt/new/openrecorder-launcher");
+        let path = dir.join(AUTOSTART_DESKTOP_FILE);
+        let entry = "[Desktop Entry]\nType=Application\nOnlyShowIn=GNOME;\n\
+                     X-KDE-autostart-condition=ksmserver:General:loginMode:default\n\
+                     X-GNOME-Autostart-Delay=10\nX-LXQt-Need-Tray=true\n\
+                     Exec=/nonexistent-old/launcher\n";
+        fs::write(&path, entry).unwrap();
+        let reg = linux_autostart_registration(entry, current, &["GNOME"]);
+        assert_eq!(
+            reg.target.as_deref(),
+            Some(Path::new("/nonexistent-old/launcher"))
+        );
+        assert!(reg.desktop_restriction.is_some());
+        apply_auto_start_linux_in_with_restriction(
+            &dir,
+            None,
+            current,
+            true,
+            reg.desktop_restriction.as_ref(),
+        )
+        .unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        for preserved in [
+            "OnlyShowIn=GNOME;",
+            "X-KDE-autostart-condition=ksmserver:General:loginMode:default",
+            "X-GNOME-Autostart-Delay=10",
+            "X-LXQt-Need-Tray=true",
+        ] {
+            assert!(text.contains(preserved), "{text}");
+        }
+        let reg = linux_autostart_registration(&text, current, &["GNOME"]);
+        assert!(!reg.exec_broken, "{text}");
+        assert_eq!(reg.target.as_deref(), Some(current));
+        assert!(reg.desktop_restriction.is_some(), "{text}");
+        // Settings OK (plain rewrite) drops the gating keys:
+        // the explicit re-register action.
+        apply_auto_start_linux_in(&dir, None, current, true).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("X-KDE-autostart-condition"), "{text}");
+        assert!(!text.contains("X-GNOME-Autostart-Delay"), "{text}");
+        assert!(!text.contains("X-LXQt-Need-Tray"), "{text}");
         let _ = fs::remove_dir_all(&dir);
     }
 
