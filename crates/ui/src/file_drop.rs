@@ -438,63 +438,14 @@ fn notice_item_count(notice: &str) -> usize {
     1
 }
 
-/// Render one notice as a single bounded line. A file name may
-/// legally contain a newline, other controls, or bidi overrides
-/// (Unix/macOS), and a path may be tens of thousands of characters
-/// (long-path Windows): verbatim, one dropped name could forge extra
-/// notice lines, visually reorder its own notice, or hand the
-/// message box an unbounded body despite the list cap. Controls and
-/// bidi/line-separator format chars are shown escaped, and an
-/// over-long line is elided in the middle — head and tail (where the
-/// file name sits) survive, marked with an ellipsis.
-///
-/// Zero-width format chars (U+200B..=U+200D, the U+2060 word
-/// joiner) and the U+00AD soft hyphen are escaped too, matching
-/// the other bounded-line surfaces, which drop or escape that set
-/// instead of leaving it in place: verbatim, a name carrying them
-/// is indistinguishable from the same name without them, so one
-/// file could impersonate another in the dialog or log (the soft
-/// hyphen additionally only shows at a line break, and is skipped
-/// by collation). Escaping rather than dropping keeps two such
-/// names visibly distinct (a joiner sequence in a name therefore
-/// shows its escape in the notice; the file itself is untouched).
-/// Ordinary Unicode is otherwise untouched — combining marks,
-/// RTL-script letters, emoji and variation selectors render
-/// exactly as in the name.
+/// Render one notice as a single bounded line: the shared
+/// [`crate::dialog_text::bounded_display_line`] rendering, so a
+/// crafted dropped name cannot forge extra notice lines, visually
+/// reorder its own notice, or hand the message box an unbounded
+/// body despite the list cap, and notices render exactly like
+/// every other bounded dialog/log line.
 fn notice_line(notice: &str) -> String {
-    const MAX_NOTICE_CHARS: usize = 384;
-    let mut escaped = String::with_capacity(notice.len());
-    for c in notice.chars() {
-        match c {
-            '\n' => escaped.push_str("\\n"),
-            '\r' => escaped.push_str("\\r"),
-            '\t' => escaped.push_str("\\t"),
-            c if c.is_control()
-                || matches!(
-                    c,
-                    '\u{2028}'
-                        | '\u{2029}'
-                        | '\u{202a}'..='\u{202e}'
-                        | '\u{2066}'..='\u{2069}'
-                        | '\u{200b}'..='\u{200f}'
-                        | '\u{2060}'
-                        | '\u{00ad}'
-                        | '\u{061c}'
-                        | '\u{feff}'
-                ) =>
-            {
-                escaped.push_str(&format!("\\u{{{:x}}}", c as u32));
-            }
-            c => escaped.push(c),
-        }
-    }
-    let chars = escaped.chars().count();
-    if chars <= MAX_NOTICE_CHARS {
-        return escaped;
-    }
-    let head: String = escaped.chars().take(255).collect();
-    let tail: String = escaped.chars().skip(chars - 128).collect();
-    format!("{head}\u{2026}{tail}")
+    crate::dialog_text::bounded_display_line(notice)
 }
 
 /// Render a dropped/opened path for splicing into a multi-line

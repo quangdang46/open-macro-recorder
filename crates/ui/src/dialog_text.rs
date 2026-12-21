@@ -1,24 +1,98 @@
 //! Shared rendering of untrusted text for dialog bodies, used by
 //! the recorder (`record_play`), the launcher runtime
-//! (`launcher_runtime`), the dialog shell (`dialog_shell`) and
-//! the recorder/launcher binaries. Those surfaces used to carry
-//! twin copies of [`backend_warning_dialog_texts`] and of
+//! (`launcher_runtime`), the dialog shell (`dialog_shell`), the
+//! file-drop notices (`file_drop`) and the recorder/launcher
+//! binaries. Those surfaces used to carry twin copies of
+//! [`backend_warning_dialog_texts`] and of
 //! [`bounded_display_line`]/[`bounded_error_line`]; the semantics
-//! were identical (each copy delegated to
-//! `file_drop::path_notice_line`), so they live here once. The
-//! bounded-line pair is re-exported at the crate root for the
-//! binaries, which cannot reach this `pub(crate)` module.
-//! Callers keep using the verbatim values — everything here is
-//! display only.
+//! were identical, so they live here once. The bounded-line pair
+//! is re-exported at the crate root for the binaries, which
+//! cannot reach this `pub(crate)` module. Callers keep using the
+//! verbatim values — everything here is display only.
+//!
+//! Deliberately separate renderings stay with their owners: the
+//! playback dialog cap (`record_play`) is length-only because its
+//! text may span lines, the fallback prompt (`fallback_prompt`)
+//! keeps real newlines in its body, and the registered-user
+//! display (`licensing`) collapses whitespace instead of escaping.
 
-/// Render untrusted display text (a stored macro path, or an error
-/// string that embeds one) as one bounded escaped line for a dialog
-/// body: verbatim, a newline/control/bidi char in the name could
-/// forge extra dialog lines or visually reorder its own message,
-/// and an extreme-length path could hand the dialog an unbounded
-/// body. Ordinary text renders exactly as before.
+/// Most chars one rendered display line may carry (see
+/// [`bounded_display_line`]).
+const MAX_DISPLAY_LINE_CHARS: usize = 384;
+
+/// Render untrusted display text (a stored macro path, a dropped
+/// file name, or an error string that embeds one) as one bounded
+/// escaped line for a dialog body or log line: verbatim, a
+/// newline/control/bidi char in the name could forge extra
+/// dialog lines or visually reorder its own message, and an
+/// extreme-length path could hand the dialog an unbounded body.
+/// Newline/CR/tab render as `\n`/`\r`/`\t`; other controls,
+/// line/paragraph separators, bidi controls, zero-width format
+/// chars and the soft hyphen render as `\u{...}` — escaping
+/// rather than dropping keeps two names that differ only by an
+/// invisible char visibly distinct. An over-long line is elided
+/// in the middle — head and tail (where a path's file name sits)
+/// survive, marked with an ellipsis — so the result is at most
+/// [`MAX_DISPLAY_LINE_CHARS`] chars however long the input.
+/// Ordinary text (combining marks, RTL-script letters, emoji,
+/// variation selectors) renders exactly as before.
 pub fn bounded_display_line(text: &str) -> String {
-    crate::file_drop::path_notice_line(std::path::Path::new(text))
+    // Retain only a bounded prefix plus a bounded tail ring, so
+    // even rendering an extreme-length value allocates bounded
+    // memory — escaping must not first materialize the unbounded
+    // escaped string it exists to bound.
+    const HEAD_CHARS: usize = 255;
+    const TAIL_CHARS: usize = MAX_DISPLAY_LINE_CHARS - HEAD_CHARS - 1;
+    let mut prefix = String::new();
+    let mut prefix_chars = 0_usize;
+    let mut tail: std::collections::VecDeque<char> = std::collections::VecDeque::new();
+    let mut total_chars = 0_usize;
+    let mut push_rendered = |rendered: &str| {
+        for c in rendered.chars() {
+            total_chars += 1;
+            if prefix_chars < MAX_DISPLAY_LINE_CHARS {
+                prefix.push(c);
+                prefix_chars += 1;
+            }
+            tail.push_back(c);
+            if tail.len() > TAIL_CHARS {
+                tail.pop_front();
+            }
+        }
+    };
+    for c in text.chars() {
+        match c {
+            '\n' => push_rendered("\\n"),
+            '\r' => push_rendered("\\r"),
+            '\t' => push_rendered("\\t"),
+            c if c.is_control()
+                || matches!(
+                    c,
+                    '\u{2028}'
+                        | '\u{2029}'
+                        | '\u{202a}'..='\u{202e}'
+                        | '\u{2066}'..='\u{2069}'
+                        | '\u{200b}'..='\u{200f}'
+                        | '\u{2060}'
+                        | '\u{00ad}'
+                        | '\u{061c}'
+                        | '\u{feff}'
+                ) =>
+            {
+                push_rendered(&format!("\\u{{{:x}}}", c as u32));
+            }
+            c => {
+                let mut buf = [0_u8; 4];
+                push_rendered(c.encode_utf8(&mut buf));
+            }
+        }
+    }
+    if total_chars <= MAX_DISPLAY_LINE_CHARS {
+        return prefix;
+    }
+    let head: String = prefix.chars().take(HEAD_CHARS).collect();
+    let tail: String = tail.into_iter().collect();
+    format!("{head}\u{2026}{tail}")
 }
 
 /// [`bounded_display_line`] for an error value: read/parse errors
@@ -29,8 +103,9 @@ pub fn bounded_error_line(error: &dyn std::fmt::Display) -> String {
     bounded_display_line(&error.to_string())
 }
 
-/// Drop zero-width format chars, which the shared line helper
-/// leaves in place, so they cannot hide inside shown text.
+/// Drop zero-width format chars instead of escaping them like
+/// [`bounded_display_line`] does, so they neither hide inside nor
+/// clutter shown text on the surfaces that use this.
 fn strip_zero_width(text: &str) -> String {
     text.chars()
         .filter(|c| !matches!(c, '\u{200b}'..='\u{200d}' | '\u{2060}'))
@@ -56,8 +131,8 @@ pub(crate) fn bounded_title_path_line(path: &str) -> String {
 /// could forge extra dialog lines or reorder its own message, and
 /// an extreme-length warning would hand the dialog (and, in the
 /// recorder, the status line) an unbounded body. Zero-width format
-/// chars, which the shared line helper leaves in place, are dropped
-/// first so they cannot hide inside the shown text. Ordinary
+/// chars are dropped first (rather than escaped) so they cannot
+/// hide inside the shown text. Ordinary
 /// warnings render exactly as before.
 ///
 /// Dedup keys on the rendered line: two warnings that would show
@@ -125,6 +200,46 @@ mod tests {
         // bound instead of handing the dialog an unbounded body.
         let line = bounded_error_line(&"e".repeat(5000));
         assert!(line.chars().count() <= 384, "{}", line.len());
+    }
+
+    #[test]
+    fn bounded_display_line_elision_boundary_is_exact() {
+        // Exactly at the cap nothing is elided; one char over, the
+        // middle elides to a 255-char head, an ellipsis and a
+        // 128-char tail (384 total), keeping the file-name tail.
+        let at_cap = "a".repeat(384);
+        assert_eq!(bounded_display_line(&at_cap), at_cap);
+        let over = format!("{}tail.mcr", "a".repeat(385));
+        let line = bounded_display_line(&over);
+        assert_eq!(line.chars().count(), 384, "{line:?}");
+        assert_eq!(
+            line,
+            format!("{}\u{2026}{}tail.mcr", "a".repeat(255), "a".repeat(120))
+        );
+        // The cap counts the escaped form, not the raw input: a
+        // newline renders as two chars, so 384 raw chars with one
+        // newline render as 385 and already exceed it and elide.
+        let escaped_over = format!("\n{}", "b".repeat(383));
+        let line = bounded_display_line(&escaped_over);
+        assert_eq!(line.chars().count(), 384, "{line:?}");
+        assert!(line.starts_with("\\n"), "{line:?}");
+        assert!(line.contains('\u{2026}'), "{line:?}");
+        // Zero-width format chars and the soft hyphen are escaped,
+        // not dropped, so names differing only by an invisible
+        // char stay visibly distinct; ordinary Unicode (combining
+        // marks, emoji, variation selectors) is untouched.
+        assert_eq!(
+            bounded_display_line("a\u{200b}b\u{2060}c\u{00ad}d\u{feff}e"),
+            "a\\u{200b}b\\u{2060}c\\u{ad}d\\u{feff}e"
+        );
+        assert_eq!(
+            bounded_display_line("e\u{301} \u{1f600}\u{fe0f}"),
+            "e\u{301} \u{1f600}\u{fe0f}"
+        );
+        // Idempotent on an already-rendered line, which the
+        // file-drop notices rely on when re-rendered for display.
+        let once = bounded_display_line("evil\n\u{202e}name.mcr");
+        assert_eq!(bounded_display_line(&once), once);
     }
 
     #[test]
