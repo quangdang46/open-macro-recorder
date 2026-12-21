@@ -846,6 +846,125 @@ pub fn type_ahead(st: &MenuNavState, needle: &str, ctx: &NavCtx) -> MenuNavState
     s
 }
 
+// ---- Type-ahead buffer (shared by menu / context / popup) ------------
+
+/// Whether one char of `*-nav-char` text feeds a type-ahead
+/// buffer. Printable text in any script does (accented/Vietnamese
+/// letters, IME-committed syllables, combining marks); named keys
+/// arrive as PUA/control text and must fall through, Space is the
+/// activation key, and invisible format chars would only poison
+/// the prefix. Joiners (ZWNJ/ZWJ) stay — some scripts need them
+/// inside a word.
+fn is_type_ahead_char(c: char) -> bool {
+    !c.is_control()
+        && !c.is_whitespace()
+        && !matches!(
+            c,
+            '\u{e000}'..='\u{f8ff}'
+                | '\u{f0000}'..='\u{ffffd}'
+                | '\u{100000}'..='\u{10fffd}'
+                | '\u{200b}'
+                | '\u{2060}'
+                | '\u{feff}'
+        )
+}
+
+/// Incremental-search buffer shared by the three type-ahead
+/// surfaces (main menu strip, context menu, toolbar popups): the
+/// typed prefix, when the last accepted keystroke landed, and
+/// which dropdown it belongs to. The identity tuple is per
+/// surface — menu (`menu-open-index`, `menu-sub1`, `menu-sub2`),
+/// context (`context-nav-sub1`, `context-nav-sub2`), popup
+/// (`open-menu`, `palette-open-index`, `palette-overflow-open`) —
+/// so switching dropdowns starts a fresh search instead of
+/// extending the previous dropdown's prefix.
+///
+/// Identity alone cannot tell a reopened dropdown from the same
+/// dropdown still open: closing and reopening the same menu
+/// restores the same tuple, so a prefix typed before the close
+/// would silently extend after the reopen. The shell therefore
+/// calls [`TypeAheadBuffer::reset`] on every open-state change
+/// (the Slint `changed` handlers behind
+/// `dropdown-open-state-changed`, pumped between input events);
+/// sampling the open state on a timer tick is not enough,
+/// because a close+reopen between two ticks leaves the sampled
+/// state unchanged.
+pub struct TypeAheadBuffer<I> {
+    text: String,
+    last: std::time::Instant,
+    identity: Option<I>,
+}
+
+impl<I: PartialEq> TypeAheadBuffer<I> {
+    pub fn new() -> Self {
+        TypeAheadBuffer {
+            text: String::new(),
+            last: std::time::Instant::now(),
+            identity: None,
+        }
+    }
+
+    /// Drop the prefix and its dropdown identity: the next
+    /// keystroke starts a fresh search even in the same dropdown
+    /// inside the 1s window (nav keys, close, reopen).
+    pub fn reset(&mut self) {
+        self.text.clear();
+        self.identity = None;
+    }
+
+    /// Feed one `*-nav-char` event; `Some(needle)` when the event
+    /// carried type-ahead text (the key is consumed), `None` when it
+    /// must fall through to other handlers.
+    pub fn push(&mut self, text: &str, identity: I, now: std::time::Instant) -> Option<String> {
+        let chars: Vec<char> = text.chars().filter(|c| is_type_ahead_char(*c)).collect();
+        if chars.is_empty() {
+            return None;
+        }
+        // The buffer belongs to one dropdown: switching menus or
+        // entering/leaving a submenu starts a fresh search at once,
+        // not on the next shell tick. Within one dropdown the
+        // prefix expires after a 1s pause.
+        if self.identity.as_ref() != Some(&identity) {
+            self.text.clear();
+            self.identity = Some(identity);
+        } else if now.duration_since(self.last) > std::time::Duration::from_millis(1000) {
+            self.text.clear();
+        }
+        self.last = now;
+        for c in chars {
+            // A repeated final char restarts the buffer so "sss"
+            // cycles S-items. The comparison folds case per char
+            // (é/É, s/S) but the needle keeps the typed case —
+            // matching lowercases downstream, and pre-lowering a
+            // char like İ would expand it to two code points and
+            // break the single-char cycling rule there.
+            if !self.text.is_empty()
+                && self
+                    .text
+                    .chars()
+                    .all(|b| b.to_lowercase().eq(c.to_lowercase()))
+            {
+                self.text.clear();
+            }
+            // Bound the prefix: past the longest plausible label
+            // extra chars cannot narrow the match, and an
+            // ever-growing needle would stay dead until the
+            // timeout. Keeping the capped prefix preserves a
+            // match already found.
+            if self.text.chars().count() < 256 {
+                self.text.push(c);
+            }
+        }
+        Some(self.text.clone())
+    }
+}
+
+impl<I: PartialEq> Default for TypeAheadBuffer<I> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 // ---- NavRow builders (generated Slint structs -> pure data) -----------
 
 fn first_sel_idx(count: usize, selectable: impl Fn(usize) -> bool) -> i32 {
@@ -2082,5 +2201,58 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(type_ahead(&st_top, "H", &c).open_index, 6);
+    }
+
+    #[test]
+    fn type_ahead_buffer_reopen_same_dropdown_starts_fresh() {
+        // Close+reopen of the SAME dropdown restores the same
+        // identity tuple, so identity/timeout alone would extend
+        // the pre-close prefix ("s" then "a" after reopening
+        // searching "sa"). The shell resets the buffer
+        // synchronously on the open-state change; pin that the
+        // reset makes the reopened dropdown start fresh even
+        // well inside the 1s window, for each surface's identity
+        // shape (menu / context / popup).
+        use std::time::Duration;
+        let t0 = std::time::Instant::now();
+
+        let mut menu = TypeAheadBuffer::new();
+        assert_eq!(menu.push("s", (0, -1, -1), t0).as_deref(), Some("s"));
+        // Without the open-state reset the same identity extends —
+        // this is the stale-reopen mechanism.
+        assert_eq!(
+            menu.push("a", (0, -1, -1), t0 + Duration::from_millis(50))
+                .as_deref(),
+            Some("sa")
+        );
+        menu.reset();
+        assert_eq!(
+            menu.push("a", (0, -1, -1), t0 + Duration::from_millis(100))
+                .as_deref(),
+            Some("a"),
+            "reopened menu must not extend the pre-close prefix"
+        );
+
+        let mut context = TypeAheadBuffer::new();
+        assert_eq!(context.push("d", (-1, -1), t0).as_deref(), Some("d"));
+        context.reset();
+        assert_eq!(
+            context
+                .push("e", (-1, -1), t0 + Duration::from_millis(50))
+                .as_deref(),
+            Some("e"),
+            "reopened context menu must not extend the pre-close prefix"
+        );
+
+        let mut popup = TypeAheadBuffer::new();
+        assert_eq!(popup.push("r", (0, -1, false), t0).as_deref(), Some("r"));
+        popup.reset();
+        assert_eq!(
+            popup
+                .push("e", (0, -1, false), t0 + Duration::from_millis(50))
+                .as_deref(),
+            Some("e"),
+            "reopened popup must not extend the pre-close prefix"
+        );
     }
 }
