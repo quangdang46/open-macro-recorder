@@ -342,8 +342,9 @@ fn cleaned_register_username(username: &str) -> String {
 /// About line: one line (whitespace/control runs collapse to a single
 /// space, so a stored newline cannot forge an extra line), no bidi
 /// or zero-width format characters, and length-bounded so an extreme
-/// stored name cannot blow up the title.
-fn display_registered_user(user: &str) -> String {
+/// stored name cannot blow up the title or the fixed-size About
+/// dialog. Shared by both display paths so they cannot drift apart.
+pub(crate) fn display_registered_user(user: &str) -> String {
     const MAX_DISPLAY_CHARS: usize = 256;
     let mut out = String::new();
     let mut pending_space = false;
@@ -713,6 +714,19 @@ mod tests {
         let shown = display_registered_user(&long);
         assert_eq!(shown.chars().count(), 256);
         assert!(shown.ends_with('\u{2026}'));
+        // Every stripped format range, at both ends; a name made
+        // only of whitespace/format characters displays as empty,
+        // and exactly-at-bound names are not truncated.
+        assert_eq!(
+            display_registered_user("Jane\u{200f}\u{202a}\u{2066} \u{2069}\u{feff}Smith"),
+            "Jane Smith"
+        );
+        assert_eq!(display_registered_user(" \t\u{200b}\u{202e} "), "");
+        assert_eq!(
+            display_registered_user(&"b".repeat(256)).chars().count(),
+            256
+        );
+        assert!(!display_registered_user(&"b".repeat(256)).ends_with('\u{2026}'));
     }
 
     #[test]
