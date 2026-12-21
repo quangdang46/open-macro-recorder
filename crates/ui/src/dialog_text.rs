@@ -17,8 +17,7 @@
 //! display (`licensing`) collapses whitespace instead of escaping.
 
 use openrecorder_engine::display_text::{
-    bounded_display_line as shared_bounded_display_line, escapes_in_context, flag_tag_keep_mask,
-    is_joining_context, BoundedLineMode,
+    bounded_display_line as shared_bounded_display_line, is_joining_context, BoundedLineMode,
 };
 
 /// Render untrusted display text (a stored macro path, a dropped
@@ -97,41 +96,7 @@ pub(crate) fn bounded_message_body(text: &str) -> String {
 /// render as written, and RTL-script letters are untouched.
 /// Head and tail scans are bounded; the middle is never walked.
 pub(crate) fn bounded_message_title(title: &str) -> String {
-    fn render(chars: &[char]) -> String {
-        // Tag chars survive only as a well-formed flag sequence
-        // (flag base, tag letters/digits, cancel tag); any other
-        // tag run is hidden text and drops like the rest.
-        let keep_tag = flag_tag_keep_mask(chars);
-        let mut out = String::new();
-        for (i, &c) in chars.iter().enumerate() {
-            if c.is_control() {
-                out.push(' ');
-            } else if !keep_tag[i]
-                && escapes_in_context(
-                    c,
-                    i.checked_sub(1).map(|j| chars[j]),
-                    chars.get(i + 1).copied(),
-                    true,
-                )
-            {
-                // Dropped: invisible or blank in the title bar
-                // either way, and keeping it could only reorder,
-                // hide, or impersonate a space.
-            } else {
-                out.push(c);
-            }
-        }
-        out
-    }
-    if title.char_indices().nth(MAX_MESSAGE_TITLE_CHARS).is_none() {
-        return render(&title.chars().collect::<Vec<_>>());
-    }
-    const HEAD_CHARS: usize = 192;
-    const TAIL_CHARS: usize = MAX_MESSAGE_TITLE_CHARS - HEAD_CHARS - 1;
-    let head: Vec<char> = title.chars().take(HEAD_CHARS).collect();
-    let mut tail: Vec<char> = title.chars().rev().take(TAIL_CHARS).collect();
-    tail.reverse();
-    format!("{}\u{2026}{}", render(&head), render(&tail))
+    openrecorder_engine::display_text::bounded_title_line(title, MAX_MESSAGE_TITLE_CHARS, 192)
 }
 
 /// Drop zero-width format chars instead of escaping them like

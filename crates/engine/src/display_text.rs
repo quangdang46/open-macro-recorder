@@ -1,12 +1,14 @@
-//! Shared rendering of untrusted text as one bounded display
-//! line, used by the engine warning line, the app CLI/prompt
-//! line and the UI dialog/title lines. Those surfaces used to
-//! carry twin copies whose invisible-character sets drifted
-//! apart; the classification lives here once so a name or
-//! subject renders the same way on every surface. Callers keep
-//! using the verbatim values — everything here is display only,
-//! and deliberately multi-line or macro-authored text (message
-//! bodies, prompt text) is not routed through here.
+//! Shared rendering of untrusted text as bounded display text,
+//! used by the engine warning line, the app CLI/prompt line and
+//! title, and the UI dialog/title lines and fallback prompt.
+//! Those surfaces used to carry twin copies whose
+//! invisible-character sets drifted apart; the classification
+//! lives here once so a name or subject renders the same way on
+//! every surface. Callers keep using the verbatim values —
+//! everything here is display only. Deliberately multi-line
+//! text goes through [`bounded_display_text`] only where the
+//! surface already bounds and escapes it (the fallback prompt);
+//! editable and stored text is never routed through here.
 
 /// Most chars one rendered display line may carry (see
 /// [`bounded_display_line`]).
@@ -356,6 +358,207 @@ pub fn bounded_display_line(text: &str, mode: BoundedLineMode) -> String {
     format!("{head}\u{2026}{tail}")
 }
 
+/// Cut an over-cap rendered string to `max_chars` with a trailing
+/// ellipsis marking the truncation.
+fn truncate_rendered(mut out: String, max_chars: usize) -> String {
+    if out.chars().count() >= max_chars {
+        let end = out
+            .char_indices()
+            .nth(max_chars - 1)
+            .map(|(idx, _)| idx)
+            .unwrap_or(out.len());
+        out.truncate(end);
+    }
+    out.push('\u{2026}');
+    out
+}
+
+/// Render untrusted display text bounded to `max_chars` rendered
+/// chars, keeping the prefix and marking any cut with an
+/// ellipsis. The invisible/blank-placeholder classification is
+/// the shared one: controls, bidi/zero-width format chars, the
+/// soft hyphen, tag chars outside a flag sequence and blank
+/// placeholders outside their script render as `\u{...}`, while
+/// a joining ZWNJ/ZWJ and script-context spelling (a flag tag
+/// sequence, braille/Hangul blanks beside their script, a
+/// variation selector after a base) render as written. With
+/// `multiline`, real newlines, CRLF pairs and tabs stay; without
+/// it they render escaped like the one-line surfaces. Escaping
+/// and capping share one pass, so the cap bounds the escaped
+/// form the surface actually lays out, and the scan stops at
+/// the cap however long the input. Display only: the caller
+/// keeps using the verbatim value.
+pub fn bounded_display_text(text: &str, max_chars: usize, multiline: bool) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    // Append one rendered piece; `Some` is the finished truncated
+    // string when the piece would pass the cap.
+    fn push_piece(
+        out: &mut String,
+        out_chars: &mut usize,
+        piece: &str,
+        max_chars: usize,
+    ) -> Option<String> {
+        let piece_chars = piece.chars().count();
+        if *out_chars + piece_chars > max_chars {
+            return Some(truncate_rendered(std::mem::take(out), max_chars));
+        }
+        out.push_str(piece);
+        *out_chars += piece_chars;
+        None
+    }
+    let mut out = String::new();
+    let mut out_chars = 0_usize;
+    let mut chars = text.chars().peekable();
+    let mut prev = None;
+    // Tag letters/digits collected after a flag base, not yet
+    // emitted: they render as written only if a cancel tag closes
+    // the sequence, otherwise they are hidden text and escape.
+    // The buffer is bounded by MAX_FLAG_TAG_CHARS.
+    let mut pending_flag_tags: Option<Vec<char>> = None;
+    while let Some(c) = chars.next() {
+        if let Some(pending) = &mut pending_flag_tags {
+            if is_flag_tag_char(c) && pending.len() < MAX_FLAG_TAG_CHARS {
+                pending.push(c);
+                prev = Some(c);
+                continue;
+            }
+            let pending = pending_flag_tags.take().unwrap_or_default();
+            if c == TAG_CANCEL && !pending.is_empty() {
+                for tag in pending.into_iter().chain(std::iter::once(c)) {
+                    let mut buf = [0_u8; 4];
+                    if let Some(done) = push_piece(
+                        &mut out,
+                        &mut out_chars,
+                        tag.encode_utf8(&mut buf),
+                        max_chars,
+                    ) {
+                        return done;
+                    }
+                }
+                prev = Some(c);
+                continue;
+            }
+            for tag in pending {
+                if let Some(done) = push_piece(
+                    &mut out,
+                    &mut out_chars,
+                    &format!("\\u{{{:x}}}", tag as u32),
+                    max_chars,
+                ) {
+                    return done;
+                }
+            }
+            // Fall through: `c` itself still renders below, with
+            // `prev` naming the last tag char (or the flag base).
+        }
+        if c == FLAG_BASE {
+            let mut buf = [0_u8; 4];
+            if let Some(done) =
+                push_piece(&mut out, &mut out_chars, c.encode_utf8(&mut buf), max_chars)
+            {
+                return done;
+            }
+            pending_flag_tags = Some(Vec::new());
+            prev = Some(c);
+            continue;
+        }
+        let next = chars.peek().copied();
+        let piece: std::borrow::Cow<'_, str> = match c {
+            '\n' if multiline => "\n".into(),
+            '\n' => "\\n".into(),
+            '\r' if multiline && next == Some('\n') => {
+                chars.next();
+                prev = Some('\n');
+                "\r\n".into()
+            }
+            '\r' => "\\r".into(),
+            '\t' if multiline => "\t".into(),
+            '\t' => "\\t".into(),
+            c if c.is_control() || escapes_in_context(c, prev, next, true) => {
+                format!("\\u{{{:x}}}", c as u32).into()
+            }
+            c => {
+                let mut buf = [0_u8; 4];
+                c.encode_utf8(&mut buf).to_owned().into()
+            }
+        };
+        if c != '\r' || !multiline || next != Some('\n') {
+            prev = Some(c);
+        }
+        if let Some(done) = push_piece(&mut out, &mut out_chars, &piece, max_chars) {
+            return done;
+        }
+    }
+    if let Some(pending) = pending_flag_tags {
+        for tag in pending {
+            if let Some(done) = push_piece(
+                &mut out,
+                &mut out_chars,
+                &format!("\\u{{{:x}}}", tag as u32),
+                max_chars,
+            ) {
+                return done;
+            }
+        }
+    }
+    out
+}
+
+/// Render a title-bar caption bounded to `max_chars` input chars:
+/// verbatim when short, otherwise middle-elided (`head_chars`
+/// head, ellipsis, tail) so both ends survive. Control
+/// characters flatten to spaces — a title bar shows one line —
+/// and invisible format chars and blank placeholders outside
+/// their script (the shared set: bidi/zero-width, the soft
+/// hyphen, tag chars outside a flag sequence, Hangul fillers,
+/// the braille blank, stray variation selectors) drop, so a
+/// caption cannot hide inside, visually reorder, or impersonate
+/// a space in its own title; a joining ZWNJ/ZWJ and
+/// script-context spelling render as written. Head and tail
+/// scans are bounded; the middle is never walked. Display only.
+pub fn bounded_title_line(title: &str, max_chars: usize, head_chars: usize) -> String {
+    fn render(chars: &[char]) -> String {
+        // Tag chars survive only as a well-formed flag sequence
+        // (flag base, tag letters/digits, cancel tag); any other
+        // tag run is hidden text and drops like the rest.
+        let keep_tag = flag_tag_keep_mask(chars);
+        let mut out = String::new();
+        for (i, &c) in chars.iter().enumerate() {
+            if c.is_control() {
+                out.push(' ');
+            } else if !keep_tag[i]
+                && escapes_in_context(
+                    c,
+                    i.checked_sub(1).map(|j| chars[j]),
+                    chars.get(i + 1).copied(),
+                    true,
+                )
+            {
+                // Dropped: invisible or blank in the title bar
+                // either way, and keeping it could only reorder,
+                // hide, or impersonate a space.
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    }
+    if max_chars == 0 {
+        return String::new();
+    }
+    let head_chars = head_chars.min(max_chars - 1);
+    if title.char_indices().nth(max_chars).is_none() {
+        return render(&title.chars().collect::<Vec<_>>());
+    }
+    let tail_chars = max_chars - head_chars - 1;
+    let head: Vec<char> = title.chars().take(head_chars).collect();
+    let mut tail: Vec<char> = title.chars().rev().take(tail_chars).collect();
+    tail.reverse();
+    format!("{}\u{2026}{}", render(&head), render(&tail))
+}
+
 #[cfg(test)]
 mod tests {
     use super::BoundedLineMode::*;
@@ -434,5 +637,79 @@ mod tests {
         let line = bounded_display_line(&long, DropZeroWidth);
         assert_eq!(line.chars().count(), MAX_DISPLAY_LINE_CHARS);
         assert!(line.starts_with("start") && line.ends_with("end"), "{line}");
+    }
+
+    #[test]
+    fn bounded_text_escapes_invisible_and_keeps_script_context() {
+        // The multiline/title rendering shares the bounded-line
+        // set: tag chars, blank placeholders outside their
+        // script, stray selectors, the soft hyphen and the
+        // remaining default-ignorables escape, an isolated
+        // joiner escapes, and script-context spelling (flag
+        // sequence, braille spacing, Hangul filler, selector
+        // after a base, joining ZWNJ/ZWJ) renders as written.
+        assert_eq!(
+            bounded_display_text(
+                "safe\u{e0067}\u{3164}\u{2800}\u{fe0f} \u{2065}\u{fff0}\u{17b4}\u{00ad} \u{200d} x",
+                4096,
+                true
+            ),
+            "safe\\u{e0067}\\u{3164}\\u{2800}\\u{fe0f} \\u{2065}\\u{fff0}\\u{17b4}\\u{ad} \\u{200d} x"
+        );
+        let england = "\u{1f3f4}\u{e0067}\u{e0062}\u{e0065}\u{e006e}\u{e0067}\u{e007f}";
+        let context = format!(
+            "{england} \u{2801}\u{2800}\u{2803} \u{3131}\u{3164} \u{2764}\u{fe0f} \u{645}\u{6cc}\u{200c}\u{62e} \u{1f468}\u{200d}\u{1f469}"
+        );
+        assert_eq!(bounded_display_text(&context, 4096, true), context);
+        // An unterminated tag run after the flag base is hidden
+        // text, not a flag, also at end of input.
+        assert_eq!(
+            bounded_display_text("\u{1f3f4}\u{e0067}\u{e0062}", 4096, true),
+            "\u{1f3f4}\\u{e0067}\\u{e0062}"
+        );
+        // A body keeps real newlines, CRLF pairs and tabs; a
+        // title escapes them. The cap bounds the escaped form
+        // and marks the cut.
+        assert_eq!(
+            bounded_display_text("a\nb\r\n\tc\rd", 4096, true),
+            "a\nb\r\n\tc\\rd"
+        );
+        assert_eq!(
+            bounded_display_text("a\nb\r\n\tc", 4096, false),
+            "a\\nb\\r\\n\\tc"
+        );
+        let capped = bounded_display_text(&"\u{202e}".repeat(1000), 64, true);
+        assert_eq!(capped.chars().count(), 64);
+        assert!(capped.ends_with('\u{2026}'), "{capped}");
+        assert!(!capped.contains('\u{202e}'));
+        assert_eq!(bounded_display_text("abc", 3, true), "abc");
+        assert_eq!(bounded_display_text("abcd", 3, true), "ab\u{2026}");
+    }
+
+    #[test]
+    fn bounded_title_drops_invisible_and_elides() {
+        // Controls flatten to spaces; the shared invisible set
+        // drops; script-context spelling and a joining joiner
+        // stay; an isolated joiner drops.
+        assert_eq!(bounded_title_line("a\nb\tc", 96, 64), "a b c");
+        assert_eq!(
+            bounded_title_line(
+                "Safe\u{e0067}\u{3164}\u{2800}\u{fe0f} \u{2065}\u{00ad}txt \u{200d} x",
+                96,
+                64
+            ),
+            "Safe txt  x"
+        );
+        let england = "\u{1f3f4}\u{e0067}\u{e0062}\u{e0065}\u{e006e}\u{e0067}\u{e007f}";
+        let context = format!("{england} \u{2801}\u{2800}\u{2803} \u{2764}\u{fe0f}");
+        assert_eq!(bounded_title_line(&context, 96, 64), context);
+        let long = format!("HEAD{}TAIL", "t".repeat(500));
+        let shown = bounded_title_line(&long, 96, 64);
+        assert_eq!(shown.chars().count(), 96);
+        assert!(
+            shown.starts_with("HEAD") && shown.ends_with("TAIL"),
+            "{shown}"
+        );
+        assert!(shown.contains('\u{2026}'));
     }
 }

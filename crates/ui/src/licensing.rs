@@ -318,23 +318,38 @@ const MAX_REGISTER_FIELD_CHARS: usize = 4096;
 
 /// Username with paste artefacts removed: whitespace (including
 /// non-breaking and other Unicode spaces a line wrap introduces),
-/// control characters, and invisible format characters (zero-width
-/// space/joiners, BOM, bidi controls). Used only as a retry form in
-/// [`LicenseState::register`] after the exact form fails.
+/// control characters, and invisible or blank-placeholder
+/// characters outside their script context (the shared set in
+/// [`openrecorder_engine::display_text`]: zero-width/bidi format
+/// chars, the soft hyphen, tag chars outside a flag sequence,
+/// Hangul fillers, the braille blank, stray variation selectors
+/// and the remaining default-ignorables). Script-context
+/// spelling stays — a flag tag sequence, braille word spacing,
+/// a Hangul filler beside a Hangul letter, a variation selector
+/// after a base, and a ZWNJ/ZWJ in joining context — so cleaning
+/// never decomposes a name that is spelled with them. Used only
+/// as a retry form in [`LicenseState::register`] after the exact
+/// form fails (and to tell an artefacts-only field from a real
+/// one); the exact form is tried first and persisted verbatim
+/// when it verifies.
 fn cleaned_register_username(username: &str) -> String {
-    username
-        .chars()
-        .filter(|c| {
+    let chars: Vec<char> = username.chars().collect();
+    let keep_tag = openrecorder_engine::display_text::flag_tag_keep_mask(&chars);
+    chars
+        .iter()
+        .enumerate()
+        .filter(|(i, c)| {
             !c.is_whitespace()
                 && !c.is_control()
-                && !matches!(
-                    *c,
-                    '\u{200b}'..='\u{200f}'
-                        | '\u{202a}'..='\u{202e}'
-                        | '\u{2066}'..='\u{2069}'
-                        | '\u{feff}'
-                )
+                && (keep_tag[*i]
+                    || !openrecorder_engine::display_text::escapes_in_context(
+                        **c,
+                        i.checked_sub(1).map(|j| chars[j]),
+                        chars.get(i + 1).copied(),
+                        true,
+                    ))
         })
+        .map(|(_, c)| *c)
         .collect()
 }
 
@@ -648,7 +663,15 @@ mod tests {
         // Zero-width / BOM / bidi-only usernames survive `trim`, so
         // they used to reach verification and surface the Expired
         // upgrade prompt for an effectively empty field.
-        for name in ["\u{200b}", " \u{feff}\u{200d} ", "\u{202e}"] {
+        for name in [
+            "\u{200b}",
+            " \u{feff}\u{200d} ",
+            "\u{202e}",
+            // Blank placeholders / tag chars only: empty in every
+            // sense that matters, like the zero-width-only names.
+            "\u{e0067}\u{3164}\u{2800}\u{fe0f}",
+            "\u{2065}\u{00ad}",
+        ] {
             assert_eq!(
                 lic.register(name, "AAAA-BBBB-CCCC-DDDD").unwrap(),
                 LicenseVerify::Invalid,
@@ -701,6 +724,32 @@ mod tests {
             "Nguy\u{1ec5}nV\u{0103}n"
         );
         assert_eq!(cleaned_register_username("\u{feff}\u{202e}"), "");
+        // The shared set beyond the older zero-width/bidi subset
+        // goes too — tag chars, blank placeholders outside their
+        // script, stray variation selectors, the soft hyphen and
+        // the remaining default-ignorables — and an isolated
+        // joiner goes; script-context spelling (flag sequence,
+        // braille spacing, Hangul filler, selector after a base,
+        // joining ZWNJ) stays, so cleaning never decomposes a
+        // name spelled with them.
+        assert_eq!(
+            cleaned_register_username(
+                "jane\u{e0067}\u{3164}\u{2800}\u{fe0f} \u{2065}\u{00ad}smith \u{200d} x"
+            ),
+            "janesmithx"
+        );
+        let england = "\u{1f3f4}\u{e0067}\u{e0062}\u{e0065}\u{e006e}\u{e0067}\u{e007f}";
+        assert_eq!(cleaned_register_username(england), england);
+        assert_eq!(
+            cleaned_register_username("\u{2801}\u{2800}\u{2803}"),
+            "\u{2801}\u{2800}\u{2803}"
+        );
+        assert_eq!(
+            cleaned_register_username("\u{3131}\u{3164}\u{2764}\u{fe0f}"),
+            "\u{3131}\u{3164}\u{2764}\u{fe0f}"
+        );
+        let persian = "\u{645}\u{6cc}\u{200c}\u{62e}";
+        assert_eq!(cleaned_register_username(persian), persian);
         // A bogus serial stays Invalid on both the exact and the
         // cleaned retry form, and nothing persists.
         let lic = LicenseState::new("", "");
