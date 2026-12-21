@@ -6,6 +6,23 @@ verified on the target platform.
 
 ## Snapshot (2026-12-17)
 
+- Three more audit slices merged 2026-12-21 (merged head bf87d55
+  targeted green `-j1`: ui open_documents 14/0 Xvfb, app
+  file_assoc 25/0, engine linux_wayland_clipboard 6/0; slice
+  macOS cross-check pass): empty open-documents records
+  (direct-object or list entries with no items) are now a no-op
+  like empty list/null, while non-empty records still notice as
+  malformed; mimeapps.list commits serialise between the app's
+  own processes with a bounded advisory flock on the containing
+  directory (timeout/failure falls back unlocked, no lockfile
+  left behind); and Wayland portal clipboard refusals with a
+  specific DBus error kind now surface as read failures instead
+  of folding into empty, with only the generic Failed kind
+  (ambiguous with no-owner/non-text) still folding silently.
+  Residuals: external mimeapps writers do not honour the lock
+  (re-read guard only), generic-Failed portal refusals still
+  fold by design, real Windows/macOS/desktop behaviour remains
+  DOC-20.
 - Two more audit slices merged 2026-12-21 (merged head 784c58c
   targeted green `-j1`: ui open_documents 14/0 Xvfb, engine
   clipboard/windows_pure/linux_wayland 159/0+4 ignored; slice
