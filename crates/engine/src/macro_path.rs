@@ -222,7 +222,15 @@ pub(crate) fn expand_open_file_path(path: &str) -> Cow<'_, str> {
 /// a Windows drive spelling `C:\tools\app.exe`, a drive-relative
 /// `C:notes.txt` (a one-letter "scheme" is a drive) and a relative
 /// path with a colon in a later component (`docs/a:b`) stay
-/// paths).
+/// paths). An opaque target may still carry slashes before its
+/// query (`data:text/plain,…?x=…`, `custom:open/item?id=…`): a
+/// `?` cannot appear in a Windows file name, so a slash before
+/// one is URL structure, not a path separator — without this the
+/// query's `$VAR`/`%VAR%` expanded and the target absolutised
+/// against the cwd. A slash with no query after it stays a path:
+/// `ab:cd/ef.txt` is just as plausibly a Unix relative path whose
+/// first component contains a colon, and a literal entry of that
+/// spelling wins in the callers either way.
 /// Compiled everywhere so it is unit-testable off Unix; the
 /// Linux/macOS launchers use it to hand the target to the scheme
 /// handler verbatim instead of absolutising it against the cwd.
@@ -241,9 +249,17 @@ pub(crate) fn url_scheme(target: &str) -> Option<&str> {
         Some(after) => !after.is_empty(),
         None => {
             // Opaque form: a `/` before any `?`/`#` reads as a path
-            // separator; inside the query/fragment it is data.
+            // separator; inside the query/fragment it is data. The
+            // exception is a slash before a `?` query (see the doc
+            // above): the pre-query part must still look like URL
+            // structure, so a space or backslash in it — ordinary
+            // in a hand-typed path, never in a URL — keeps the
+            // target a path.
             let head = rest.split(['?', '#']).next().unwrap_or(rest);
-            !rest.is_empty() && !head.contains('/') && !rest.contains('\\')
+            let slash_before_query = rest.split_once('?').is_some_and(|(before, _)| {
+                !before.is_empty() && !before.chars().any(char::is_whitespace)
+            });
+            !rest.is_empty() && !rest.contains('\\') && (!head.contains('/') || slash_before_query)
         }
     };
     (valid_scheme && url_shaped).then_some(scheme)
@@ -321,12 +337,41 @@ enum Tilde {
 /// defined as `MixedCase`, and the profile/temp aliases apply only
 /// when no same-named (in any case) variable is defined. `$VAR` is
 /// the Unix spelling and stays case-sensitive, like the shell. A
-/// defined-but-empty variable expands to nothing; a non-UTF-8 value
-/// does not expand (the literal spelling is kept rather than
-/// lossy-mangled, and no alias is substituted for it).
+/// defined-but-empty variable expands to nothing — except `HOME`
+/// and `TMPDIR`, whose empty value is never a usable base
+/// directory: expanding it turned `~/x`'s cousins `$HOME/x`,
+/// `%USERPROFILE%\x` and `%TMP%\x` into `/x`, a root-relative path
+/// naming a different file, so those spellings stay literal (the
+/// temp alias falls back to `/tmp`, exactly as when `TMPDIR` is
+/// unset). A non-UTF-8 value does not expand (the literal spelling
+/// is kept rather than lossy-mangled, and no alias is substituted
+/// for it).
 fn env_lookup(name: &str, percent: bool) -> Option<String> {
-    match std::env::var(name) {
-        Ok(value) => return Some(value),
+    lookup_in(name, percent, &|key| std::env::var(key), &|| {
+        std::env::vars_os()
+            .filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok())))
+            .collect()
+    })
+}
+
+/// [`env_lookup`] against an injected environment, so the
+/// empty-`HOME`/`TMPDIR` rules are testable without mutating the
+/// process environment (which parallel tests read, `TMPDIR`
+/// included via `temp_dir`).
+fn lookup_in(
+    name: &str,
+    percent: bool,
+    get: &dyn Fn(&str) -> Result<String, std::env::VarError>,
+    vars: &dyn Fn() -> Vec<(String, Option<String>)>,
+) -> Option<String> {
+    // An empty `HOME`/`TMPDIR` declines (see `env_lookup`); every
+    // other defined-but-empty variable expands to nothing.
+    let usable = |name: &str, value: String| {
+        (!value.is_empty() || !matches!(name.to_ascii_uppercase().as_str(), "HOME" | "TMPDIR"))
+            .then_some(value)
+    };
+    match get(name) {
+        Ok(value) => return usable(name, value),
         Err(std::env::VarError::NotUnicode(_)) => return None,
         Err(std::env::VarError::NotPresent) => {}
     }
@@ -341,11 +386,9 @@ fn env_lookup(name: &str, percent: bool) -> Option<String> {
     // Windows); prefer the upper-case form, then the first in
     // sorted order, so the choice is deterministic.
     let folded = name.to_lowercase();
-    let mut matches: Vec<(String, Option<String>)> = std::env::vars_os()
-        .filter_map(|(key, value)| {
-            let key = key.into_string().ok()?;
-            (key.to_lowercase() == folded).then(|| (key, value.into_string().ok()))
-        })
+    let mut matches: Vec<(String, Option<String>)> = vars()
+        .into_iter()
+        .filter(|(key, _)| key.to_lowercase() == folded)
         .collect();
     if !matches.is_empty() {
         matches.sort_by(|a, b| a.0.cmp(&b.0));
@@ -354,14 +397,16 @@ fn env_lookup(name: &str, percent: bool) -> Option<String> {
             .iter()
             .find(|(key, _)| *key == upper)
             .unwrap_or(&matches[0]);
-        return chosen.1.clone();
+        return chosen.1.clone().and_then(|value| usable(name, value));
     }
     match name.to_ascii_uppercase().as_str() {
-        "USERPROFILE" => std::env::var("HOME").ok(),
-        "TEMP" | "TMP" => match std::env::var("TMPDIR") {
-            Ok(value) => Some(value),
+        "USERPROFILE" => get("HOME").ok().and_then(|home| usable("HOME", home)),
+        "TEMP" | "TMP" => match get("TMPDIR") {
+            Ok(value) if !value.is_empty() => Some(value),
+            // Empty is as unusable as unset: the same `/tmp`
+            // fallback, never the root-relative `\x`.
+            Ok(_) | Err(std::env::VarError::NotPresent) => Some("/tmp".to_string()),
             Err(std::env::VarError::NotUnicode(_)) => None,
-            Err(std::env::VarError::NotPresent) => Some("/tmp".to_string()),
         },
         _ => None,
     }
@@ -821,6 +866,34 @@ mod expand_tests {
         assert_eq!(url_scheme(mailto), Some("mailto"));
         assert_eq!(expand_open_file_path(mailto), mailto);
         assert_eq!(expand_open_url(mailto), mailto);
+        // Regression: an opaque URL with a slash before its query
+        // (`custom:open/item?id=$HOME`) read as a local path, so
+        // the query expanded and the target absolutised against
+        // the cwd instead of reaching the scheme handler. A `?`
+        // cannot appear in a Windows file name, so the slash
+        // before one is URL structure.
+        for url in [
+            "custom:open/item?id=$HOME&next=%HOME%",
+            "data:text/plain,hello?x=$HOME",
+            "custom:/open/item?id=$HOME",
+        ] {
+            assert_eq!(expand_open_file_path(url), url, "{url}");
+            assert_eq!(expand_open_url(url), url, "{url}");
+        }
+        assert_eq!(url_scheme("custom:open/item?id=1"), Some("custom"));
+        // The guards around that exception: a drive-relative
+        // spelling stays a path even with a query (a one-letter
+        // "scheme" is a drive), a colon in a later component is
+        // not a scheme, and a space/backslash before the `?` is
+        // hand-typed path spelling, not URL structure. A slash
+        // with no query after it also stays a path — it is just
+        // as plausibly a Unix relative path whose first component
+        // contains a colon.
+        assert_eq!(url_scheme("C:notes/page.txt?x=$HOME"), None);
+        assert_eq!(url_scheme("docs/a:b/c?x=$HOME"), None);
+        assert_eq!(url_scheme("custom:my file/item?x=$HOME"), None);
+        assert_eq!(url_scheme("custom:dir\\item/page?x=$HOME"), None);
+        assert_eq!(url_scheme("custom:open/item"), None);
         // A local path that merely contains `://` in a later
         // component is still a local path for `OPEN WEBSITE`, so
         // its environment spellings expand like `OPEN FILE`'s.
@@ -835,8 +908,11 @@ mod expand_tests {
         // Regression: the literal-wins check ran only on the raw
         // spelling, so a quoted path naming a real file whose name
         // contains `$HOME` was expanded to a different path.
+        // Distinct from the `quoted-literal` fixture tag above:
+        // both are keyed only by pid, so sharing the name let the
+        // parallel tests delete each other's directory.
         let dir = std::env::temp_dir().join(format!(
-            "or-macro-path-quoted-literal-{}",
+            "or-macro-path-quoted-env-literal-{}",
             std::process::id()
         ));
         std::fs::create_dir_all(&dir).unwrap();
@@ -863,6 +939,65 @@ mod expand_tests {
         assert_eq!(env_lookup(lower, false), None);
         std::env::remove_var(name);
         assert_eq!(env_lookup(upper, true), None);
+    }
+
+    #[test]
+    fn empty_home_and_tmpdir_aliases_decline() {
+        // Regression: `HOME=""` / `TMPDIR=""` in the environment
+        // made the profile/temp aliases expand to nothing, so
+        // `%USERPROFILE%\notes.txt` resolved to `\notes.txt`
+        // (root-relative, a different file) instead of staying
+        // literal like the already-guarded `~/`. The temp alias
+        // falls back to `/tmp`, as when `TMPDIR` is unset; the
+        // direct `$HOME`/`%TMPDIR%` spellings decline too, while
+        // an ordinary defined-but-empty variable still expands
+        // to nothing.
+        let get = |key: &str| match key {
+            "HOME" | "TMPDIR" | "EMPTY" => Ok(String::new()),
+            _ => Err(std::env::VarError::NotPresent),
+        };
+        let vars = || {
+            vec![
+                ("HOME".to_string(), Some(String::new())),
+                ("TMPDIR".to_string(), Some(String::new())),
+                ("EMPTY".to_string(), Some(String::new())),
+            ]
+        };
+        let lookup = |name: &str, percent: bool| lookup_in(name, percent, &get, &vars);
+        assert_eq!(lookup("USERPROFILE", true), None);
+        assert_eq!(lookup("TEMP", true).as_deref(), Some("/tmp"));
+        assert_eq!(lookup("TMP", true).as_deref(), Some("/tmp"));
+        assert_eq!(lookup("HOME", false), None);
+        assert_eq!(lookup("home", true), None);
+        assert_eq!(lookup("TMPDIR", false), None);
+        assert_eq!(lookup("tmpdir", true), None);
+        assert_eq!(lookup("EMPTY", false).as_deref(), Some(""));
+        // End to end through the spelling expansion.
+        let expand =
+            |input: &str| expand_spellings(input, Tilde::LeadingOnly, &lookup).into_owned();
+        assert_eq!(
+            expand("%USERPROFILE%\\notes.txt"),
+            "%USERPROFILE%\\notes.txt"
+        );
+        assert_eq!(expand("%TMP%\\out.txt"), "/tmp\\out.txt");
+        assert_eq!(expand("$HOME/tool.sh"), "$HOME/tool.sh");
+        assert_eq!(expand("~/tool.sh"), "~/tool.sh");
+        assert_eq!(expand("$EMPTY/x"), "/x");
+        // Non-empty sources still alias as before.
+        let get = |key: &str| match key {
+            "HOME" => Ok("/home/u".to_string()),
+            "TMPDIR" => Ok("/var/tmp".to_string()),
+            _ => Err(std::env::VarError::NotPresent),
+        };
+        let vars = || Vec::new();
+        assert_eq!(
+            lookup_in("USERPROFILE", true, &get, &vars).as_deref(),
+            Some("/home/u")
+        );
+        assert_eq!(
+            lookup_in("TEMP", true, &get, &vars).as_deref(),
+            Some("/var/tmp")
+        );
     }
 
     #[test]
