@@ -2879,6 +2879,29 @@ evidence from the named platform before it is marked done.
   fallback portal connect/hello is not bounded by the 2s method
   timeout; real Windows/macOS/desktop behaviour remains DOC-20.
 
+- Audit slices merged 2026-12-21 (merged head 649c48f targeted
+  3/3 green Xvfb `-j1`; clipboard merged head 7b57f11 targeted
+  1/1, slice suite engine clipboard 82/0): tray icon-show failure
+  latch expires so minimise-to-tray recovers instead of staying
+  suppressed; the fallback portal probe bounds connect and Hello
+  by its deadline, not only the method call, so a hanging bus no
+  longer stalls the UI thread; the guarded save short staging
+  name is hashed per destination so orphan sweep recognises it;
+  IF CLIPBOARD GreaterThan with a non-numeric/NaN/infinite
+  compared text (false for every clipboard) and Contains with an
+  empty needle (non-empty test) are now decided without draining
+  up to the 32 MiB cap or warning spuriously. Popup/context
+  type-ahead audited clean (shared Unicode buffer, cycle, reset
+  on nav/identity/open-state, 256 cap, separator/disabled never
+  match; 25/0 lib tests) and edit_flow audited clean
+  (selection/undo/dirty/cancel/indent/single-shot guards;
+  171/0 tests), no commits. Residuals: Linux X11 clipboard
+  helper copies whole text with a 5s ready wait (very large text
+  can time out and a late helper may still take ownership after
+  fallback); snapshot read-failure restore is a no-op without a
+  dedicated lost-restore warning; real Windows/macOS/desktop
+  behaviour remains DOC-20.
+
 ## Hard platform limits (documented, not bugs)
 
 - Wayland: window operations, `block_input`, any-input and
