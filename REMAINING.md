@@ -7,6 +7,23 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-21 (targeted tests green on
+  merged head 0eb48a4: ui dialog_shell 69/0, bin bound 4/0 and
+  type_ahead 7/0 under Xvfb, `-j1`; the type_ahead run also closes
+  the owed bin rerun from the lost-libxkbcommon batch): IF-dialog
+  chrome (Test/Help) now shares the close-claimed guard, so a
+  queued Test/Help after Cancel/X/OK no longer re-commits a
+  cancelled edit or shows a zombie popup; and every "Cannot
+  load/import {path}" error box and log line in dialog_shell.rs
+  and main.rs (open/recent/import, file-watch reload, ShowMe,
+  file-drop) plus the unknown-argument diagnostic now render the
+  untrusted path/arg as a bounded escaped line instead of
+  verbatim. Residuals: the display-name sanitiser is still
+  duplicated; the PickSaveFile "cannot save {name}" log line and
+  the `{e}` error strings stay verbatim; TrialForm caption stays
+  stale after a refused register exit (deliberate); close+reopen
+  of a menu within one 50ms shell tick can keep a stale type-ahead
+  prefix; real Windows/macOS/desktop behaviour remains DOC-20.
+- Two more audit slices merged 2026-12-21 (targeted tests green on
   merged head 090d61d: ui dialogs_edit2 48/0, dialog_shell 67/0
   under Xvfb, `-j1`; the previous batch's owed merged-head
   re-verify also closed on 16aa2aa: dialogs_edit3/4/misc 130/0):
