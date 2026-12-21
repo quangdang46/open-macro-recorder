@@ -6,6 +6,29 @@ verified on the target platform.
 
 ## Snapshot (2026-12-17)
 
+- Three more audit slices merged 2026-12-22 (merged head 8455449
+  + stale-assert fix 15dcde9, targeted green `-j1`: ui
+  dialog_text/welcome 14/0 Xvfb, app scheduler 138/0, engine
+  macos bare-name 3/0; slice Windows/macOS cross-checks pass):
+  tag chars, Hangul fillers and braille blank (plus stray
+  variation selectors and other default-ignorables) are now
+  escaped in bounded labels / dropped in titles outside their
+  script context, while subdivision-flag tag sequences, braille
+  and Hangul spelling, emoji/CJK variation selectors and
+  joining ZWJ/ZWNJ stay intact; scheduled.applied.json marker
+  updates serialise across processes with a bounded advisory
+  lock (directory flock on Unix, never-deleted sibling lock
+  file on Windows, unlocked fallback on timeout) so a lost
+  tombstone can no longer re-arm an expired OneTime task or
+  strand a re-added entry unregistered; and macOS bare-name
+  OPEN FILE folds app-bundle case on case-sensitive volumes
+  (exact case wins, ambiguous variants decline with a warning).
+  Residuals: app/engine bounded-line twins and the licensing
+  display still use the older invisible set, operation-level
+  stale-snapshot and scheduled.json store RMW remain unlocked
+  cross-process, exotic case folds (ſ/ß/ligatures) do not
+  match, real Windows/macOS/desktop behaviour remains DOC-20,
+  maintainer decisions, glyph/halftone oracle.
 - Three more audit slices merged 2026-12-22 (merged head f4da080
   targeted green `-j1`: app scheduler 136/0, ui autostart/
   dialog_text/menu_nav/recent/launcher 171/0 Xvfb): invisible-
