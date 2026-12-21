@@ -2840,6 +2840,25 @@ evidence from the named platform before it is marked done.
   re-commit there unaudited); real Windows/macOS/desktop behaviour
   remains DOC-20.
 
+- Audit slices merged 2026-12-21 (verify 6e202bb targeted 24/0;
+  merged head 1dc1359 ui file_watch/file_drop/open_documents/
+  dock_reopen/context 119/0 Xvfb `-j1`): near-limit (250-byte)
+  macro file names now save via a short staging name when the
+  pid/counter/nanos tmp suffix would exceed the 255-byte component
+  limit, and watcher error/log lines render paths as bounded
+  escaped lines; open-documents state is bounded at classify time
+  (lazy URL iteration, retained paths/notices capped during
+  classify, skipped notices bounded/escaped from birth, decoded
+  paths over 4096 bytes skipped); context-menu keyboard nav no
+  longer pins stale highlights on separator/disabled rows, page
+  recovery stops at the edge, stale submenu state collapses
+  instead of trapping keys, and all-disabled submenus open from
+  the keyboard. Residuals: engine `write_file_atomic` still uses
+  the long tmp-name shape (delegated snapshot-less save of a
+  near-limit name in a read-only directory can still fail there);
+  macOS open-documents caller branch and real Finder/Dock,
+  Windows/macOS/desktop behaviour remain DOC-20.
+
 ## Hard platform limits (documented, not bugs)
 
 - Wayland: window operations, `block_input`, any-input and
