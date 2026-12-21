@@ -162,26 +162,46 @@ fn bypass_regex() -> &'static Regex {
     RE.get_or_init(|| Regex::new(BYPASS_PATTERN).expect("bypass regex is a valid constant"))
 }
 
-fn classify(serial: &str) -> SerialKind {
-    // `Regex.IsMatch` — unanchored, same as the specified.
-    if bypass_regex().is_match(serial) {
-        return SerialKind::Bypass;
-    }
-    // `Convert.FromBase64String` ignores every char <= 0x20 — that
-    // includes VT (0x0B), which Rust's `is_ascii_whitespace` misses.
-    // A serial pasted out of a PDF / web page / rich-text email can
-    // also carry non-ASCII whitespace (NBSP, ideographic space, ...)
-    // and invisible format chars (BOM, zero-width space/joiner);
-    // those are paste artifacts, never part of a serial, so they are
-    // dropped too instead of failing the decode as `Wrong`.
-    let compact: String = serial
+/// A serial with paste artifacts removed. `Convert.FromBase64String`
+/// ignores every char <= 0x20 — that includes VT (0x0B), which Rust's
+/// `is_ascii_whitespace` misses. A serial pasted out of a PDF / web
+/// page / rich-text email can also carry non-ASCII whitespace (NBSP,
+/// ideographic space, ...), control characters, and the full shared
+/// invisible set ([`crate::display_text`]): zero-width and bidi
+/// format chars, the soft hyphen, tag chars, Hangul fillers, the
+/// braille blank, variation selectors and the remaining
+/// default-ignorables. A serial's alphabet (base64, or the bypass
+/// pattern's `[A-Z0-9-]`) has no script spelling for any of those to
+/// belong to — no serial char takes a variation selector or joins
+/// with a ZWJ — so they are dropped unconditionally instead of
+/// failing the decode as `Wrong`. Every visible char is kept, so a
+/// lookalike from another script (a fullwidth letter, a Cyrillic
+/// homoglyph, a typographic hyphen) still fails exactly as before,
+/// and dropping artifacts cannot rescue an altered serial: the
+/// signature bytes the decode yields are unchanged by their removal.
+fn compact_serial(serial: &str) -> String {
+    serial
         .chars()
         .filter(|c| {
-            *c as u32 > 0x20
-                && !c.is_whitespace()
-                && !matches!(*c, '\u{200b}'..='\u{200d}' | '\u{feff}')
+            !c.is_whitespace()
+                && !c.is_control()
+                && !crate::display_text::is_invisible_or_contextual_blank(*c)
         })
-        .collect();
+        .collect()
+}
+
+fn classify(serial: &str) -> SerialKind {
+    // Artifacts come out before either branch reads the serial, so
+    // a bypass-pattern serial split by a line wrap or a zero-width
+    // char classifies like the clean one instead of falling into
+    // the base64 branch and failing on its dashes. This cannot
+    // manufacture a bypass match out of a base64 serial: standard
+    // base64 contains no `-`, and removal never inserts one.
+    let compact = compact_serial(serial);
+    // `Regex.IsMatch` — unanchored, same as the specified.
+    if bypass_regex().is_match(&compact) {
+        return SerialKind::Bypass;
+    }
     // `.NET Convert.FromBase64String` also tolerates non-zero pad bits
     // (crafted-serial edge, documented L20e/L44); `STANDARD` rejects
     // them — accepted divergence.
@@ -278,16 +298,48 @@ pub fn verify_key(username: &str, serial: &str) -> VerifyResult {
     )
 }
 
+/// Whether a username is empty once whitespace, controls and
+/// invisible/blank-placeholder chars outside their script context
+/// (the shared set in [`crate::display_text`]) are set aside — a
+/// field of nothing but tag chars, fillers, a braille blank, a
+/// stray variation selector or bidi controls is empty in every
+/// sense that matters, matching the register form's rule, even
+/// though `trim` leaves it non-empty. Script-context spelling (a
+/// flag tag sequence, braille spacing, a Hangul filler beside a
+/// Hangul letter, a variation selector after a base, a joining
+/// ZWNJ/ZWJ) counts as content, so a name spelled with those is
+/// never gated away.
+fn username_is_effectively_empty(email: &str) -> bool {
+    let chars: Vec<char> = email.chars().collect();
+    let keep_tag = crate::display_text::flag_tag_keep_mask(&chars);
+    chars.iter().enumerate().all(|(i, c)| {
+        c.is_whitespace()
+            || c.is_control()
+            || (!keep_tag[i]
+                && crate::display_text::escapes_in_context(
+                    *c,
+                    i.checked_sub(1).map(|j| chars[j]),
+                    chars.get(i + 1).copied(),
+                    true,
+                ))
+    })
+}
+
 /// `LicenseChecker.VerifySerialNumber`: empty credentials are `Wrong`
 /// before any crypto runs. Registration trims before persisting, but
 /// a stored/imported record can still carry surrounding whitespace
 /// (hand-edited license file, imported registry value) while the
 /// signature is over the bare username — so a trimmed retry keeps
 /// that user from being locked out. The exact form is tried first,
-/// making this a strict superset of the untrimmed check.
+/// making this a strict superset of the untrimmed check. The
+/// register form already retries a username with paste artifacts
+/// removed and persists the form that verifies, so the stored
+/// record this reads is artifact-free; what remains here is the
+/// empty gate, which counts an artifacts-only username or serial
+/// as empty instead of letting the bypass pattern answer for it.
 pub fn verify_credentials(email: &str, code: &str) -> VerifyResult {
     let trimmed = email.trim();
-    if trimmed.is_empty() || code.trim().is_empty() {
+    if username_is_effectively_empty(email) || compact_serial(code).is_empty() {
         return VerifyResult::Wrong;
     }
     match verify_key(email, code) {
@@ -302,8 +354,9 @@ pub fn verify_credentials(email: &str, code: &str) -> VerifyResult {
 /// `now + 1 month` (the "1 year of free upgrades" window is one month
 /// per call in the specified behaviour — implemented as-is).
 pub fn serial_expiration_date(email: &str, code: &str) -> Option<NaiveDateTime> {
-    // Whitespace-only counts as empty, matching `verify_credentials`.
-    if email.trim().is_empty() || code.trim().is_empty() {
+    // Whitespace- or artifacts-only counts as empty, matching
+    // `verify_credentials`.
+    if username_is_effectively_empty(email) || compact_serial(code).is_empty() {
         return None;
     }
     let info = verify_key_info(code);
@@ -1163,6 +1216,202 @@ mod tests {
             verify_key_info(&pasted).expiration,
             verify_key_info(&serial).expiration
         );
+    }
+
+    #[test]
+    fn full_invisible_set_in_serial_still_verifies() {
+        // The whole shared invisible set, not just BOM/zero-width:
+        // a serial pasted from a web page or rich-text email can
+        // carry tag chars, Hangul fillers, a braille blank, a
+        // variation selector after a base64 char (no serial char
+        // takes one, so every selector here is stray), bidi
+        // overrides, a soft hyphen from line-wrap hyphenation,
+        // space lookalikes and the remaining default-ignorables.
+        // Each one alone, and all of them together, must leave the
+        // verdict — and the decoded trailer — exactly the clean
+        // serial's.
+        let serial = mint_serial("artifacts@example.com", 2400, false);
+        let artifacts = [
+            '\u{00ad}',
+            '\u{034f}',
+            '\u{061c}',
+            '\u{17b4}',
+            '\u{17b5}',
+            '\u{180b}',
+            '\u{180e}',
+            '\u{200b}',
+            '\u{200c}',
+            '\u{200d}',
+            '\u{200e}',
+            '\u{200f}',
+            '\u{202a}',
+            '\u{202e}',
+            '\u{2060}',
+            '\u{2065}',
+            '\u{206f}',
+            '\u{feff}',
+            '\u{fff0}',
+            '\u{fff9}',
+            '\u{115f}',
+            '\u{1160}',
+            '\u{3164}',
+            '\u{ffa0}',
+            '\u{2800}',
+            '\u{fe00}',
+            '\u{fe0f}',
+            '\u{e0100}',
+            '\u{e0067}',
+            '\u{e007f}',
+            '\u{e0001}',
+            '\u{13430}',
+            '\u{1bca0}',
+            '\u{1d173}',
+            '\u{0080}',
+            '\u{007f}',
+            '\u{00a0}',
+            '\u{2007}',
+            '\u{202f}',
+            '\u{3000}',
+        ];
+        for artifact in artifacts {
+            let pasted = format!("{}{artifact}{}", &serial[..8], &serial[8..]);
+            assert_eq!(
+                verify_key_at(
+                    "artifacts@example.com",
+                    &pasted,
+                    dt(2020, 6, 1),
+                    dt(2020, 6, 1)
+                ),
+                VerifyResult::Ok,
+                "artifact U+{:04X}",
+                artifact as u32
+            );
+        }
+        let mut pasted = String::new();
+        for (i, chunk) in serial.as_bytes().chunks(4).enumerate() {
+            if i > 0 {
+                pasted.push(artifacts[i % artifacts.len()]);
+            }
+            pasted.push_str(std::str::from_utf8(chunk).unwrap());
+        }
+        assert_eq!(
+            verify_key_at(
+                "artifacts@example.com",
+                &pasted,
+                dt(2020, 6, 1),
+                dt(2020, 6, 1)
+            ),
+            VerifyResult::Ok
+        );
+        assert_eq!(
+            verify_key_info(&pasted).expiration,
+            verify_key_info(&serial).expiration
+        );
+        // A bypass-pattern serial split by the same artifacts
+        // classifies like the clean one (Expired, never Ok).
+        let split = "AAAA\u{200b}-BBBB\u{e0067}-CCCC\u{00ad}-DDDD";
+        assert!(verify_key_info(split).release_limited);
+        assert_eq!(
+            verify_key_at("u", split, dt(2020, 1, 1), dt(2020, 1, 1)),
+            VerifyResult::Expired
+        );
+    }
+
+    #[test]
+    fn visible_lookalikes_and_altered_serials_still_fail() {
+        // Cleanup drops only the invisible: a visible lookalike
+        // from another script is a different serial, not a paste
+        // artifact, and removing artifacts cannot rescue a serial
+        // whose visible chars were altered — two serials differing
+        // in a visible char never collide through the cleanup.
+        let serial = mint_serial("lookalike@example.com", 2400, false);
+        let fullwidth = format!("\u{ff21}{}", &serial[1..]);
+        assert_eq!(
+            verify_key_at(
+                "lookalike@example.com",
+                &fullwidth,
+                dt(2020, 6, 1),
+                dt(2020, 6, 1)
+            ),
+            VerifyResult::Wrong
+        );
+        // A typographic hyphen is not the bypass pattern's `-`.
+        let hyphen = "AAAA\u{2010}BBBB\u{2010}CCCC\u{2010}DDDD";
+        assert!(!verify_key_info(hyphen).release_limited);
+        assert_eq!(
+            verify_key_at("u", hyphen, dt(2020, 1, 1), dt(2020, 1, 1)),
+            VerifyResult::Wrong
+        );
+        // One visible base64 char changed, artifacts added: still
+        // Wrong — the signature the cleanup yields is the altered
+        // one, and it does not verify.
+        let flipped = if serial.starts_with('A') { 'B' } else { 'A' };
+        let altered = format!("{flipped}\u{e0067}\u{3164}{}", &serial[1..]);
+        assert_eq!(
+            verify_key_at(
+                "lookalike@example.com",
+                &altered,
+                dt(2020, 6, 1),
+                dt(2020, 6, 1)
+            ),
+            VerifyResult::Wrong
+        );
+        // The same serial under a homoglyph username fails too:
+        // the signature is over the exact username bytes.
+        assert_eq!(
+            verify_key_at(
+                "look\u{0430}like@example.com",
+                &serial,
+                dt(2020, 6, 1),
+                dt(2020, 6, 1)
+            ),
+            VerifyResult::Wrong
+        );
+    }
+
+    #[test]
+    fn artifacts_only_credentials_count_as_empty() {
+        // A username or serial of nothing but invisible/blank
+        // artifacts is empty, matching the register form: it must
+        // not let the bypass pattern answer Expired for an
+        // effectively blank field, and the expiration query
+        // answers None for it like a whitespace-only field.
+        for name in [
+            "\u{e0067}",
+            "\u{3164}\u{2800}",
+            "\u{fe0f}",
+            "\u{00ad}\u{202e}",
+            " \u{200b}\u{2065} ",
+        ] {
+            assert_eq!(
+                verify_credentials(name, "AAAA-BBBB-CCCC-DDDD"),
+                VerifyResult::Wrong,
+                "username {name:?}"
+            );
+            assert_eq!(serial_expiration_date(name, "AAAA-BBBB-CCCC-DDDD"), None);
+        }
+        for code in ["\u{e0067}\u{3164}", "\u{fe0f}\u{00ad}", " \u{2800} "] {
+            assert_eq!(verify_credentials("jane", code), VerifyResult::Wrong);
+            assert_eq!(serial_expiration_date("jane", code), None);
+        }
+        // Script-context spelling is content, not emptiness: a
+        // flag sequence, braille spacing, a Hangul filler beside
+        // a Hangul letter, a selector after a base and a joining
+        // ZWNJ name all pass the gate (the bypass verdict proves
+        // the gate let them through).
+        for name in [
+            "\u{1f3f4}\u{e0067}\u{e0062}\u{e0065}\u{e006e}\u{e0067}\u{e007f}",
+            "\u{2801}\u{2800}\u{2803}",
+            "\u{3131}\u{3164}",
+            "\u{2764}\u{fe0f}",
+            "\u{645}\u{6cc}\u{200c}\u{62e}",
+        ] {
+            assert_eq!(
+                verify_credentials(name, "AAAA-BBBB-CCCC-DDDD"),
+                VerifyResult::Expired,
+                "username {name:?}"
+            );
+        }
     }
 
     #[test]
