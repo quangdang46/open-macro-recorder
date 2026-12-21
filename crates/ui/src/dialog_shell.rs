@@ -1319,10 +1319,15 @@ fn edit_in_text_editor_reported(path: &Path) {
 /// paths use. The caller keeps its own state cleanup (modal count,
 /// open flags) — this only reports.
 pub(crate) fn report_dialog_failure(what: &str, e: &dyn std::fmt::Display) {
-    openrecorder_engine::err_line!("openrecorder: cannot {what}: {e}");
+    // Bounded escaped line: a backend error can embed an untrusted
+    // path/name, which verbatim could forge log/dialog lines or
+    // flood either surface. `what` is an internal literal at every
+    // call site.
+    let error = bounded_error_line(e);
+    openrecorder_engine::err_line!("openrecorder: cannot {what}: {error}");
     message_dialog()
         .set_title("Error")
-        .set_description(format!("Could not {what}: {e}"))
+        .set_description(format!("Could not {what}: {error}"))
         .set_level(rfd::MessageLevel::Warning)
         .show();
 }
@@ -1335,7 +1340,10 @@ pub(crate) fn report_dialog_failure(what: &str, e: &dyn std::fmt::Display) {
 /// exit; the panic boundary in `main` is that path here (same as a
 /// trial-marker IO failure in `GetTrialDaysLeft`).
 fn startup_gate_form_failed(what: &str, e: &dyn std::fmt::Display) -> ! {
-    panic!("cannot {what} startup trial dialog: {e}")
+    panic!(
+        "cannot {what} startup trial dialog: {}",
+        bounded_error_line(e)
+    )
 }
 
 fn rfd_message_dialog() -> rfd::MessageDialog {
@@ -3438,7 +3446,10 @@ fn open_schedule_dialog(ctx: &ShellCtx) {
                         }
                     }
                     Err(e) => {
-                        openrecorder_engine::err_line!("openrecorder: cannot schedule macro: {e:?}");
+                        openrecorder_engine::err_line!(
+                            "openrecorder: cannot schedule macro: {}",
+                            bounded_display_line(&format!("{e:?}"))
+                        );
                         // C#'s DateTimePicker can't emit an invalid date; our
                         // text field can — surface the failure instead of
                         // silently swallowing it (dialog stays open).
@@ -3525,13 +3536,23 @@ fn open_schedule_dialog(ctx: &ShellCtx) {
                     .arg("schedtasks")
                     .spawn()
                     .map(|_| ())
-                    .map_err(|e| format!("Could not open the task scheduler: {e}"));
+                    .map_err(|e| {
+                        format!(
+                            "Could not open the task scheduler: {}",
+                            bounded_error_line(&e)
+                        )
+                    });
                 #[cfg(target_os = "macos")]
                 let launched = std::process::Command::new("open")
                     .arg("x-apple.systempreferences:com.apple.loginitems")
                     .spawn()
                     .map(|_| ())
-                    .map_err(|e| format!("Could not open the task scheduler: {e}"));
+                    .map_err(|e| {
+                        format!(
+                            "Could not open the task scheduler: {}",
+                            bounded_error_line(&e)
+                        )
+                    });
                 #[cfg(not(any(windows, target_os = "macos")))]
                 let launched: Result<(), String> =
                     Err("There is no task scheduler to open on this platform.".into());
@@ -4023,7 +4044,8 @@ fn open_register_dialog(ctx: &ShellCtx) {
                     // ExceptionForm, same as a handler panic.
                     Ok(Err(e)) => {
                         show_exception_dialog_in_loop(&format!(
-                            "LicenseChecker.Register failed to persist credentials: {e}"
+                            "LicenseChecker.Register failed to persist credentials: {}",
+                            bounded_error_line(&e)
                         ));
                         return;
                     }
@@ -4179,7 +4201,8 @@ fn open_startup_trial_gate(ctx: &ShellCtx) {
                     // ExceptionForm, same as a handler panic.
                     Ok(Err(e)) => {
                         show_exception_dialog_in_loop(&format!(
-                            "LicenseChecker.Register failed to persist credentials: {e}"
+                            "LicenseChecker.Register failed to persist credentials: {}",
+                            bounded_error_line(&e)
                         ));
                         return;
                     }
@@ -4510,7 +4533,8 @@ fn open_update_fail_dialog(ctx: &ShellCtx) {
                                     // the specified `SetValue`/`WriteAllText` throw.
                                     Err(e) => {
                                         show_exception_dialog_in_loop(&format!(
-                                            "LicenseChecker.Register failed to persist credentials: {e}"
+                                            "LicenseChecker.Register failed to persist credentials: {}",
+                                            bounded_error_line(&e)
                                         ));
                                     }
                                 }
@@ -4738,12 +4762,17 @@ pub fn maybe_show_welcome(ctx: &ShellCtx) {
                     FileOutcome::Loaded { .. } => post_dialog_after_load(&ctx2),
                     FileOutcome::ReadError(e) | FileOutcome::ParseError(e) => {
                         // Same error surface as the recent-menu open.
+                        // The error text itself is bounded too: read
+                        // errors embed the path and parse errors can
+                        // embed file content, either of which could
+                        // forge lines verbatim.
+                        let error = bounded_display_line(&e);
                         openrecorder_engine::err_line!(
-                            "openrecorder: cannot load {shown_path}: {e}"
+                            "openrecorder: cannot load {shown_path}: {error}"
                         );
                         message_dialog()
                             .set_level(rfd::MessageLevel::Error)
-                            .set_description(format!("Cannot load {shown_path}:\n{e}"))
+                            .set_description(format!("Cannot load {shown_path}:\n{error}"))
                             .show();
                     }
                     // Deleted/moved since recorded: `open_recent_file`
@@ -5327,10 +5356,13 @@ fn build_exception_dialog(text: &str) -> Option<ExceptionForm> {
             // Last-resort surface: the ExceptionForm itself could not
             // be created (backend dead), so show the original text in
             // a native box instead of exiting silently.
-            openrecorder_engine::err_line!("openrecorder: cannot create exception dialog: {e}");
+            let error = bounded_error_line(&e);
+            openrecorder_engine::err_line!("openrecorder: cannot create exception dialog: {error}");
             message_dialog()
                 .set_title("Error")
-                .set_description(format!("{text}\n\n(Could not show the exception dialog: {e})"))
+                .set_description(format!(
+                    "{text}\n\n(Could not show the exception dialog: {error})"
+                ))
                 .set_level(rfd::MessageLevel::Warning)
                 .show();
             return None;
@@ -5374,10 +5406,13 @@ fn build_exception_dialog(text: &str) -> Option<ExceptionForm> {
         });
     }
     if let Err(e) = show_placed(&form, true, DialogChromePick::Taskbar) {
-        openrecorder_engine::err_line!("openrecorder: cannot show exception dialog: {e}");
+        let error = bounded_error_line(&e);
+        openrecorder_engine::err_line!("openrecorder: cannot show exception dialog: {error}");
         message_dialog()
             .set_title("Error")
-            .set_description(format!("{text}\n\n(Could not show the exception dialog: {e})"))
+            .set_description(format!(
+                "{text}\n\n(Could not show the exception dialog: {error})"
+            ))
             .set_level(rfd::MessageLevel::Warning)
             .show();
         return None;
@@ -5847,12 +5882,16 @@ fn handle_menu_outcome_inner(ctx: &ShellCtx, outcome: MenuOutcome, _action: &str
                         // throws out of `LoadFile` -> unhandled-exception
                         // dialog. This implementation can't reproduce the .NET crash
                         // box; an error dialog is the closest surface.
+                        // Bounded error text, as on the Welcome
+                        // recent pick: it can embed the picked path
+                        // or file content.
+                        let error = bounded_display_line(&e);
                         openrecorder_engine::err_line!(
-                            "openrecorder: cannot load {shown_name}: {e}"
+                            "openrecorder: cannot load {shown_name}: {error}"
                         );
                         message_dialog()
                             .set_level(rfd::MessageLevel::Error)
-                            .set_description(format!("Cannot load {shown_name}:\n{e}"))
+                            .set_description(format!("Cannot load {shown_name}:\n{error}"))
                             .show();
                         ctx.refresh.set(true);
                     }
@@ -5865,6 +5904,8 @@ fn handle_menu_outcome_inner(ctx: &ShellCtx, outcome: MenuOutcome, _action: &str
             // The recorded path is untrusted display text: bounded
             // escaped line, never verbatim (see Welcome above).
             let shown_path = crate::file_drop::path_notice_line(Path::new(&path));
+            // Bounded error text too (see PickOpenFile).
+            let error = bounded_display_line(&error);
             openrecorder_engine::err_line!("openrecorder: cannot load {shown_path}: {error}");
             message_dialog()
                 .set_level(rfd::MessageLevel::Error)
@@ -5932,12 +5973,14 @@ fn handle_menu_outcome_inner(ctx: &ShellCtx, outcome: MenuOutcome, _action: &str
                         ctx.refresh.set(true);
                     }
                     FileOutcome::ReadError(e) | FileOutcome::ParseError(e) => {
+                        // Bounded error text, as in PickOpenFile.
+                        let error = bounded_display_line(&e);
                         openrecorder_engine::err_line!(
-                            "openrecorder: cannot import {shown_name}: {e}"
+                            "openrecorder: cannot import {shown_name}: {error}"
                         );
                         message_dialog()
                             .set_level(rfd::MessageLevel::Error)
-                            .set_description(format!("Cannot import {shown_name}:\n{e}"))
+                            .set_description(format!("Cannot import {shown_name}:\n{error}"))
                             .show();
                         ctx.refresh.set(true);
                     }
@@ -6238,7 +6281,10 @@ pub fn save_window_geometry(ctx: &ShellCtx, window: &slint::Window, component_ma
     *state.settings_mut() = settings.clone();
     drop(state);
     if let Err(e) = eng::save_settings(&settings) {
-        openrecorder_engine::err_line!("openrecorder: cannot persist window geometry: {e}");
+        openrecorder_engine::err_line!(
+            "openrecorder: cannot persist window geometry: {}",
+            bounded_error_line(&e)
+        );
     }
 }
 
@@ -6479,7 +6525,10 @@ fn spawn_handoff(
         Ok(child) => child,
         Err(e) => {
             HANDOFF_IN_FLIGHT.store(false, Ordering::SeqCst);
-            openrecorder_engine::err_line!("openrecorder: cannot start {what}: {e}");
+            openrecorder_engine::err_line!(
+                "openrecorder: cannot start {what}: {}",
+                bounded_error_line(&e)
+            );
             return HandoffSpawn::Failed;
         }
     };
@@ -6584,7 +6633,10 @@ fn restart_elevated(ctx: &ShellCtx, file: Option<&Path>, sched: bool) {
     let exe = match std::env::current_exe() {
         Ok(p) => p,
         Err(e) => {
-            openrecorder_engine::err_line!("openrecorder: cannot relaunch as admin: {e}");
+            openrecorder_engine::err_line!(
+                "openrecorder: cannot relaunch as admin: {}",
+                bounded_error_line(&e)
+            );
             return;
         }
     };
@@ -6755,7 +6807,10 @@ fn create_scheduled_task(spec: &dialogs_misc::ScheduleSpec, macro_file_path: &st
         // rejection — returning `true` here closed the dialog
         // exactly like a successful schedule while registering
         // nothing.
-        openrecorder_engine::err_line!("openrecorder: cannot schedule macro: {e:?}");
+        openrecorder_engine::err_line!(
+            "openrecorder: cannot schedule macro: {}",
+            bounded_display_line(&format!("{e:?}"))
+        );
         message_dialog()
             .set_title("Schedule")
             .set_description(dialogs_misc::schedule_error_detail(e))
@@ -7582,6 +7637,102 @@ mod tests {
                 .matches(concat!("cannot save {}", ": {error}"))
                 .count(),
             2
+        );
+    }
+
+    /// Remaining error-text audit: the load/import paths bounded
+    /// the named path but still spliced the error string itself
+    /// verbatim (read errors embed the path, parse errors can
+    /// embed file content), and the same verbatim splice remained
+    /// on the dialog-failure, startup-gate, task-scheduler,
+    /// licence-persist, exception-dialog-fallback, geometry,
+    /// handoff and relaunch surfaces. The Save As picker error
+    /// (the recorded residual) was already bounded; pin it here
+    /// too so it cannot regress. Ordinary error text renders
+    /// exactly as before (helper pinned above). The exception
+    /// text and macro-authored message/prompt text stay verbatim
+    /// by design: they are the multi-line diagnostic / authored
+    /// content surface, not an error splice.
+    #[test]
+    fn remaining_error_surfaces_render_bounded_escaped_lines() {
+        let shell = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/dialog_shell.rs"),
+        )
+        .unwrap();
+        // Built with concat! so this test's own source does not
+        // contain (and trip on) the verbatim needles.
+        for verbatim in [
+            concat!("cannot {what}", ": {e}"),
+            concat!("Could not {what}", ": {e}"),
+            concat!("startup trial dialog", ": {e}"),
+            concat!("cannot schedule macro", ": {e:?}"),
+            concat!("Could not open the task scheduler", ": {e}"),
+            concat!("failed to persist credentials", ": {e}"),
+            concat!("cannot load {shown_path}", ": {e}"),
+            concat!("Cannot load {shown_path}:\\n", "{e}"),
+            concat!("cannot load {shown_name}", ": {e}"),
+            concat!("Cannot load {shown_name}:\\n", "{e}"),
+            concat!("cannot import {shown_name}", ": {e}"),
+            concat!("Cannot import {shown_name}:\\n", "{e}"),
+            concat!("cannot create exception dialog", ": {e}"),
+            concat!("cannot show exception dialog", ": {e}"),
+            concat!("(Could not show the exception dialog", ": {e})"),
+            concat!("cannot persist window geometry", ": {e}"),
+            concat!("cannot start {what}", ": {e}"),
+            concat!("cannot relaunch as admin", ": {e}"),
+        ] {
+            assert!(
+                !shell.contains(verbatim),
+                "verbatim untrusted error text in surface: {verbatim}"
+            );
+        }
+        // Welcome recent pick + Open picker + Import picker bound
+        // their read/parse error string; the recent-menu failure
+        // bounds its carried error string.
+        assert_eq!(
+            shell
+                .matches(concat!("let error = bounded_display", "_line(&e);"))
+                .count(),
+            3
+        );
+        assert_eq!(
+            shell
+                .matches(concat!("let error = bounded_display", "_line(&error);"))
+                .count(),
+            1
+        );
+        // Dialog-failure report bounds once for log + dialog; the
+        // exception-dialog create/show fallbacks, Save As picker,
+        // both close-time saves and the schedule-failure surface
+        // each bind their bounded error line.
+        assert_eq!(
+            shell
+                .matches(concat!("let error = bounded_error", "_line(e);"))
+                .count(),
+            1
+        );
+        assert_eq!(
+            shell
+                .matches(concat!("let error = bounded_error", "_line(&e);"))
+                .count(),
+            6
+        );
+        // Save As picker: bounded name + bounded error in the log,
+        // bounded error as the dialog body.
+        let pick_save = shell
+            .split("MenuOutcome::PickSaveFile =>")
+            .nth(1)
+            .expect("PickSaveFile arm")
+            .split("MenuOutcome::")
+            .next()
+            .unwrap();
+        assert!(
+            pick_save.contains(concat!("let error = bounded_error", "_line(&e);")),
+            "PickSaveFile error must be bounded"
+        );
+        assert!(
+            pick_save.contains(concat!("cannot save {shown_save", "_name}: {error}")),
+            "PickSaveFile log must name the bounded path and error"
         );
     }
 
@@ -9019,7 +9170,7 @@ mod tests {
         let launcher =
             std::fs::read_to_string(dir.join("src/bin/openrecorder-launcher.rs")).unwrap();
         assert!(
-            launcher.contains("\"openrecorder-launcher: cannot create launcher window: {e}\""),
+            launcher.contains("\"openrecorder-launcher: cannot create launcher window: {}\""),
             "launcher-window create failure must surface"
         );
         // Checkable accessible default actions, enabled-guarded, in
