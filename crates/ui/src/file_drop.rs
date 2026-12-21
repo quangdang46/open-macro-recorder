@@ -447,6 +447,20 @@ fn notice_item_count(notice: &str) -> usize {
 /// bidi/line-separator format chars are shown escaped, and an
 /// over-long line is elided in the middle — head and tail (where the
 /// file name sits) survive, marked with an ellipsis.
+///
+/// Zero-width format chars (U+200B..=U+200D, the U+2060 word
+/// joiner) and the U+00AD soft hyphen are escaped too, matching
+/// the other bounded-line surfaces, which drop or escape that set
+/// instead of leaving it in place: verbatim, a name carrying them
+/// is indistinguishable from the same name without them, so one
+/// file could impersonate another in the dialog or log (the soft
+/// hyphen additionally only shows at a line break, and is skipped
+/// by collation). Escaping rather than dropping keeps two such
+/// names visibly distinct (a joiner sequence in a name therefore
+/// shows its escape in the notice; the file itself is untouched).
+/// Ordinary Unicode is otherwise untouched — combining marks,
+/// RTL-script letters, emoji and variation selectors render
+/// exactly as in the name.
 fn notice_line(notice: &str) -> String {
     const MAX_NOTICE_CHARS: usize = 384;
     let mut escaped = String::with_capacity(notice.len());
@@ -462,8 +476,9 @@ fn notice_line(notice: &str) -> String {
                         | '\u{2029}'
                         | '\u{202a}'..='\u{202e}'
                         | '\u{2066}'..='\u{2069}'
-                        | '\u{200e}'
-                        | '\u{200f}'
+                        | '\u{200b}'..='\u{200f}'
+                        | '\u{2060}'
+                        | '\u{00ad}'
                         | '\u{061c}'
                         | '\u{feff}'
                 ) =>
@@ -1104,6 +1119,70 @@ mod tests {
         assert!(line.chars().count() <= 384, "{}", line.chars().count());
         assert!(line.contains('\u{2026}'), "{line}");
         assert!(line.ends_with("tail.mcr"), "{line}");
+    }
+
+    #[test]
+    fn path_notice_line_escapes_zero_width_and_soft_hyphen() {
+        // Zero-width format chars, the word joiner, the soft hyphen
+        // and a BOM used to survive verbatim, so a crafted name was
+        // indistinguishable from the same name without them in the
+        // dialog/log. Each now renders escaped (not dropped, so two
+        // such names stay visibly distinct), like the bidi controls.
+        let evil =
+            Path::new("/tmp/a\u{200b}b\u{200c}c\u{200d}d\u{2060}e\u{00ad}f\u{feff}g\u{202e}h.mcr");
+        let line = path_notice_line(evil);
+        assert_eq!(
+            line,
+            "/tmp/a\\u{200b}b\\u{200c}c\\u{200d}d\\u{2060}e\\u{ad}f\\u{feff}g\\u{202e}h.mcr"
+        );
+        assert!(
+            !line.contains([
+                '\u{200b}', '\u{200c}', '\u{200d}', '\u{2060}', '\u{00ad}', '\u{feff}', '\u{202e}'
+            ]),
+            "{line:?}"
+        );
+        // The plain twin renders differently, and re-rendering an
+        // already-escaped notice is idempotent (plan notices are
+        // escaped from birth, then `notices_text` re-applies it).
+        assert_ne!(line, path_notice_line(Path::new("/tmp/abcdefgh.mcr")));
+        assert_eq!(notices_text(std::slice::from_ref(&line)), line);
+        // Ordinary Unicode is untouched: precomposed and combining
+        // accents, CJK, RTL-script letters without bidi controls,
+        // and an emoji with its variation selector.
+        for name in [
+            "/tmp/caf\u{e9} ti\u{1ebf}ng.mcr",
+            "/tmp/cafe\u{301} a\u{302}\u{301}.mcr",
+            "/tmp/\u{5b8f}\u{91cf}.mcr",
+            "/tmp/\u{645}\u{631}\u{62d}\u{628}\u{627}.mcr",
+            "/tmp/\u{2764}\u{fe0f}.mcr",
+        ] {
+            assert_eq!(path_notice_line(Path::new(name)), name, "{name:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dropped_name_with_zero_width_cannot_impersonate_a_plain_name() {
+        // End to end through drop planning: the rejected file's
+        // notice names it escaped, before any rendering.
+        let dir = temp_dir("zero-width-name");
+        let evil = dir.join("safe\u{200b}\u{00ad}.mcr.txt");
+        fs::write(&evil, "hi").unwrap();
+        let plan = plan_main_drop(&[evil]);
+        assert_eq!(plan.open, None);
+        assert_eq!(plan.notices.len(), 1, "{:?}", plan.notices);
+        assert!(
+            plan.notices[0].contains("safe\\u{200b}\\u{ad}.mcr.txt"),
+            "{:?}",
+            plan.notices
+        );
+        assert!(
+            !plan.notices[0].contains(['\u{200b}', '\u{00ad}']),
+            "{:?}",
+            plan.notices
+        );
+        assert_eq!(notices_text(&plan.notices), plan.notices[0]);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]
