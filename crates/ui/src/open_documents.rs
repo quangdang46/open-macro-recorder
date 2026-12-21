@@ -55,6 +55,13 @@ impl OpenDocumentsBatch {
 const MAX_QUEUED_BATCHES: usize = 16;
 const MAX_QUEUED_PATHS: usize = 256;
 const MAX_QUEUED_SKIPPED: usize = 256;
+/// Longest decoded document path retained. A real local path is
+/// far shorter (macOS `PATH_MAX` is 1024 bytes), so this only
+/// refuses crafted deliveries whose path text would otherwise sit
+/// in the deferred queue unbounded (256 paths x arbitrary length);
+/// such an entry is skipped with a notice like any other
+/// unresolvable one instead of being queued verbatim.
+const MAX_DOCUMENT_PATH_BYTES: usize = 4096;
 
 /// The counted summary for documents that were not opened (and, past
 /// the notice cap, not named individually either).
@@ -191,22 +198,49 @@ pub fn should_drain_open_documents(
 /// (broken alias, non-file descriptor); a URL that is not a local
 /// file path is likewise skipped — both with a notice naming what
 /// was not opened, in event order.
-pub fn classify_open_document_urls(urls: &[Option<String>]) -> OpenDocumentsBatch {
+///
+/// Takes an iterator so a huge event is classified entry by entry
+/// instead of being materialised first: retained state is capped
+/// here, at the same limits [`push_batch`] enforces on the queue,
+/// and every entry past a cap is counted in one overflow summary
+/// (which `push_batch` folds further when the queue already holds
+/// earlier batches) instead of allocating a path or notice per
+/// excess entry. Skipped notices are bounded escaped lines from
+/// birth — the raw URL is untrusted text that may sit in the
+/// deferred queue, so it must not retain control/bidi characters
+/// or unbounded length until render time.
+pub fn classify_open_document_urls(
+    urls: impl IntoIterator<Item = Option<String>>,
+) -> OpenDocumentsBatch {
     let mut batch = OpenDocumentsBatch::default();
+    let mut overflow = 0usize;
     for url in urls {
-        match url {
-            Some(url) => match file_url_to_path(url) {
-                Some(path) => batch.paths.push(path),
-                None => batch
-                    .skipped
-                    .push(format!("{url} could not be opened as a local file.")),
+        let skipped = match url {
+            Some(url) => match file_url_to_path(&url) {
+                Some(path) => {
+                    if batch.paths.len() < MAX_QUEUED_PATHS {
+                        batch.paths.push(path);
+                    } else {
+                        overflow = overflow.saturating_add(1);
+                    }
+                    continue;
+                }
+                None => format!("{url} could not be opened as a local file."),
             },
-            None => batch.skipped.push(
-                "A document sent by the Finder could not be resolved to a local file \
-                 and was not opened."
-                    .to_string(),
-            ),
+            None => "A document sent by the Finder could not be resolved to a local file \
+                     and was not opened."
+                .to_string(),
+        };
+        if batch.skipped.len() < MAX_QUEUED_SKIPPED {
+            batch
+                .skipped
+                .push(crate::dialog_text::bounded_display_line(&skipped));
+        } else {
+            overflow = overflow.saturating_add(1);
         }
+    }
+    if overflow > 0 {
+        batch.skipped.push(overflow_notice(overflow));
     }
     batch
 }
@@ -246,7 +280,9 @@ pub fn file_url_to_path(url: &str) -> Option<PathBuf> {
         return None;
     }
     let bytes = path.as_bytes();
-    let mut decoded = Vec::with_capacity(bytes.len());
+    // Cap the allocation as well as the result: a crafted URL must
+    // not size the decode buffer before the length check below.
+    let mut decoded = Vec::with_capacity(bytes.len().min(MAX_DOCUMENT_PATH_BYTES + 1));
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' {
@@ -260,6 +296,9 @@ pub fn file_url_to_path(url: &str) -> Option<PathBuf> {
         } else {
             decoded.push(bytes[i]);
             i += 1;
+        }
+        if decoded.len() > MAX_DOCUMENT_PATH_BYTES {
+            return None;
         }
     }
     if decoded.is_empty() || decoded.contains(&0) {
@@ -339,23 +378,26 @@ mod macos {
         // than a one-item list. A list entry that cannot even be
         // read back counts as one unresolved document.
         let count = direct.numberOfItems();
-        let urls: Vec<Option<String>> = if count > 0 {
-            (1..=count)
-                .map(|index| {
-                    direct
-                        .descriptorAtIndex(index)
-                        .and_then(|item| item.fileURLValue())
-                        .and_then(|url| url.absoluteString())
-                        .map(|text| text.to_string())
-                })
-                .collect()
+        if count > 0 {
+            // Classify lazily entry by entry: collecting the URLs
+            // first would materialise the whole event before the
+            // retained-state caps in `classify_open_document_urls`
+            // get a chance to bound it.
+            super::classify_open_document_urls((1..=count).map(|index| {
+                direct
+                    .descriptorAtIndex(index)
+                    .and_then(|item| item.fileURLValue())
+                    .and_then(|url| url.absoluteString())
+                    .map(|text| text.to_string())
+            }))
         } else {
-            vec![direct
-                .fileURLValue()
-                .and_then(|url| url.absoluteString())
-                .map(|text| text.to_string())]
-        };
-        super::classify_open_document_urls(&urls)
+            super::classify_open_document_urls(std::iter::once(
+                direct
+                    .fileURLValue()
+                    .and_then(|url| url.absoluteString())
+                    .map(|text| text.to_string()),
+            ))
+        }
     }
 
     pub fn install() {
@@ -439,7 +481,7 @@ mod tests {
 
     #[test]
     fn classify_names_every_unresolved_entry() {
-        let batch = classify_open_document_urls(&[
+        let batch = classify_open_document_urls([
             Some("file:///tmp/a.mcr".to_string()),
             Some("file://otherhost/share/b.mcr".to_string()),
             None,
@@ -572,6 +614,75 @@ mod tests {
         assert_eq!(total_skipped(&queue), MAX_QUEUED_SKIPPED);
         let summary = queue.last().unwrap().skipped.last().unwrap();
         assert!(summary.contains("6 more"), "{summary}");
+    }
+
+
+    /// Retained state is capped at classify time, not only once
+    /// the batch reaches the queue: a huge event must not allocate
+    /// a path/notice per excess entry, and the excess is counted
+    /// exactly (paths and skipped alike) in one summary that
+    /// `push_batch` can fold further.
+    #[test]
+    fn classify_caps_retained_entries_and_counts_overflow() {
+        let urls = (0..MAX_QUEUED_PATHS + 10)
+            .map(|i| Some(format!("file:///tmp/{i}.mcr")))
+            .chain((0..MAX_QUEUED_SKIPPED + 7).map(|_| None));
+        let batch = classify_open_document_urls(urls);
+        assert_eq!(batch.paths.len(), MAX_QUEUED_PATHS);
+        assert_eq!(batch.paths[0], PathBuf::from("/tmp/0.mcr"));
+        // Named notices cap at the queue limit; the summary after
+        // them stands for every excess entry of both kinds.
+        assert_eq!(batch.skipped.len(), MAX_QUEUED_SKIPPED + 1);
+        let summary = batch.skipped.last().unwrap();
+        assert!(summary.contains("17 more"), "{summary}");
+        // Queueing the batch enforces the exact cap, count intact.
+        let mut queue = Vec::new();
+        push_batch(&mut queue, batch);
+        let total: usize = queue.iter().map(|b| b.skipped.len()).sum();
+        assert_eq!(total, MAX_QUEUED_SKIPPED);
+        let accounted: usize = queue
+            .iter()
+            .flat_map(|b| &b.skipped)
+            .map(|s| notice_document_count(s))
+            .sum();
+        assert_eq!(accounted, MAX_QUEUED_SKIPPED + 17);
+    }
+
+    /// A skipped notice is a bounded escaped line from birth: the
+    /// raw URL is untrusted text retained in the deferred queue,
+    /// so controls/bidi must not survive verbatim and an extreme
+    /// URL must not retain unbounded length.
+    #[test]
+    fn classify_bounds_and_escapes_skipped_notices() {
+        let evil = format!(
+            "file://otherhost/{}\nforged\u{202e}line.mcr",
+            "a".repeat(5000)
+        );
+        let batch = classify_open_document_urls([Some(evil)]);
+        assert_eq!(batch.skipped.len(), 1);
+        let notice = &batch.skipped[0];
+        assert!(notice.chars().count() <= 384, "{}", notice.chars().count());
+        assert!(!notice.contains('\n'), "{notice}");
+        assert!(!notice.contains('\u{202e}'), "{notice}");
+        assert!(
+            notice.ends_with("could not be opened as a local file."),
+            "{notice}"
+        );
+    }
+
+    /// A decoded path past the retained-length cap is skipped
+    /// (with the usual notice) instead of queued verbatim; a path
+    /// at the cap still converts.
+    #[test]
+    fn file_url_rejects_overlong_path() {
+        let at_cap = format!("file:///{}", "a".repeat(MAX_DOCUMENT_PATH_BYTES - 1));
+        assert!(file_url_to_path(&at_cap).is_some());
+        let over_cap = format!("file:///{}", "a".repeat(MAX_DOCUMENT_PATH_BYTES));
+        assert_eq!(file_url_to_path(&over_cap), None);
+        // Percent-escapes count decoded, not spelled: an encoded
+        // path at the cap converts even though its URL is longer.
+        let encoded = format!("file:///{}", "%61".repeat(MAX_DOCUMENT_PATH_BYTES - 1));
+        assert!(file_url_to_path(&encoded).is_some());
     }
 
     #[test]
