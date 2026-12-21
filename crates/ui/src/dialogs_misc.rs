@@ -1537,6 +1537,15 @@ pub fn apply_welcome_draft_to_form(draft: &WelcomeDraft, form: &WelcomeForm) {
             .map(|f| SharedString::from(f.as_str()))
             .collect::<Vec<_>>(),
     )));
+    // Bounded escaped display labels parallel to the verbatim
+    // paths (picking emits the path, never the label).
+    form.set_recent_file_labels(ModelRc::new(VecModel::from(
+        draft
+            .recent_files
+            .iter()
+            .map(|f| SharedString::from(crate::dialog_text::bounded_title_path_line(f).as_str()))
+            .collect::<Vec<_>>(),
+    )));
     form.set_disable_startup(draft.disable_startup);
 }
 

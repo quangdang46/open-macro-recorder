@@ -3066,7 +3066,24 @@ fn refresh_window(
                 .map(|s| s.as_str().into())
                 .collect::<Vec<slint::SharedString>>(),
         )));
-        window.set_recent_popup_width(ui::strips::recent_popup_width(&ms.recent_files));
+        // Display labels are one bounded escaped line per path, so
+        // a stored recent path with a newline/bidi/zero-width char
+        // or extreme length cannot forge, reorder or overflow its
+        // menu row; `recent-files` itself stays verbatim because
+        // the open-recent action payload is read back from it.
+        // The popup width is estimated from the labels it shows.
+        let recent_labels: Vec<String> = ms
+            .recent_files
+            .iter()
+            .map(|s| ui::bounded_title_path_line(s))
+            .collect();
+        window.set_recent_popup_width(ui::strips::recent_popup_width(&recent_labels));
+        window.set_recent_file_labels(slint::ModelRc::new(slint::VecModel::from(
+            recent_labels
+                .iter()
+                .map(|s| s.as_str().into())
+                .collect::<Vec<slint::SharedString>>(),
+        )));
         // `RecentFiles.LoadMenu` removes + re-inserts the RECENTFILE
         // `ToolStripMenuItem`s — when the recent submenu is open its
         // highlight dies with the old items. Mirror by clearing the

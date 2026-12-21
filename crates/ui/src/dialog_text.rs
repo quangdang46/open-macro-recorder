@@ -20,6 +20,43 @@
 /// [`bounded_display_line`]).
 const MAX_DISPLAY_LINE_CHARS: usize = 384;
 
+/// Invisible format chars with no legitimate standalone rendering:
+/// bidi controls/marks, zero-width space/joiners, the word joiner
+/// and invisible operators, deprecated format chars, interlinear
+/// annotation anchors, the combining grapheme joiner, the Mongolian
+/// vowel separator, the soft hyphen and a BOM. Verbatim in a shown
+/// name/title they can hide inside it or visually reorder it, so
+/// the bounded renderings below escape or drop every one. ZWNJ/ZWJ
+/// are in the set, but the title renderings keep them in joining
+/// context (see [`strip_zero_width`]) so emoji sequences and
+/// complex-script names still render as written.
+fn is_invisible_format(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00ad}'
+            | '\u{034f}'
+            | '\u{061c}'
+            | '\u{180e}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206f}'
+            | '\u{feff}'
+            | '\u{fff9}'..='\u{fffb}'
+    )
+}
+
+/// A ZWNJ/ZWJ between two graphic chars is doing real joining work
+/// (an emoji ZWJ sequence, an Indic conjunct, a Persian/Arabic-script
+/// word) and must survive a title rendering; isolated or
+/// space-flanked it only hides. `prev`/`next` are the neighbouring
+/// chars in the original text, when known.
+fn is_joining_context(prev: Option<char>, next: Option<char>) -> bool {
+    matches!((prev, next), (Some(a), Some(b))
+        if !a.is_whitespace() && !a.is_control()
+            && !b.is_whitespace() && !b.is_control())
+}
+
 /// Render untrusted display text (a stored macro path, a dropped
 /// file name, or an error string that embeds one) as one bounded
 /// escaped line for a dialog body or log line: verbatim, a
@@ -37,6 +74,18 @@ const MAX_DISPLAY_LINE_CHARS: usize = 384;
 /// Ordinary text (combining marks, RTL-script letters, emoji,
 /// variation selectors) renders exactly as before.
 pub fn bounded_display_line(text: &str) -> String {
+    bounded_display_line_inner(text, false)
+}
+
+/// [`bounded_display_line`] for title/label surfaces, where a
+/// ZWNJ/ZWJ in joining context renders as written (emoji sequence,
+/// complex-script word) instead of escaping; every other invisible
+/// format char still escapes, and an isolated joiner still does.
+pub(crate) fn bounded_joining_display_line(text: &str) -> String {
+    bounded_display_line_inner(text, true)
+}
+
+fn bounded_display_line_inner(text: &str, keep_joining: bool) -> String {
     // Retain only a bounded prefix plus a bounded tail ring, so
     // even rendering an extreme-length value allocates bounded
     // memory — escaping must not first materialize the unbounded
@@ -60,25 +109,18 @@ pub fn bounded_display_line(text: &str) -> String {
             }
         }
     };
-    for c in text.chars() {
+    let mut chars = text.chars().peekable();
+    let mut prev = None;
+    while let Some(c) = chars.next() {
+        let joining = keep_joining
+            && matches!(c, '\u{200c}' | '\u{200d}')
+            && is_joining_context(prev, chars.peek().copied());
+        prev = Some(c);
         match c {
             '\n' => push_rendered("\\n"),
             '\r' => push_rendered("\\r"),
             '\t' => push_rendered("\\t"),
-            c if c.is_control()
-                || matches!(
-                    c,
-                    '\u{2028}'
-                        | '\u{2029}'
-                        | '\u{202a}'..='\u{202e}'
-                        | '\u{2066}'..='\u{2069}'
-                        | '\u{200b}'..='\u{200f}'
-                        | '\u{2060}'
-                        | '\u{00ad}'
-                        | '\u{061c}'
-                        | '\u{feff}'
-                ) =>
-            {
+            c if !joining && (c.is_control() || is_invisible_format(c)) => {
                 push_rendered(&format!("\\u{{{:x}}}", c as u32));
             }
             c => {
@@ -139,33 +181,65 @@ pub(crate) fn bounded_message_body(text: &str) -> String {
 /// chars (head and tail kept, ellipsis marked) with control
 /// characters flattened to spaces — a title bar shows one line,
 /// so an embedded newline/control could only clip or garble it.
+/// Invisible format chars (zero-width, bidi controls, soft
+/// hyphen, BOM) drop, so a macro-authored caption cannot hide
+/// inside or visually reorder its own title; a ZWNJ/ZWJ in
+/// joining context stays, so emoji and complex-script captions
+/// render as written, and RTL-script letters are untouched.
 /// Head and tail scans are bounded; the middle is never walked.
 pub(crate) fn bounded_message_title(title: &str) -> String {
-    fn flatten(c: char) -> char {
-        if c.is_control() {
-            ' '
-        } else {
-            c
+    fn render(chars: &[char]) -> String {
+        let mut out = String::new();
+        for (i, &c) in chars.iter().enumerate() {
+            if c.is_control() {
+                out.push(' ');
+            } else if is_invisible_format(c)
+                && !(matches!(c, '\u{200c}' | '\u{200d}')
+                    && is_joining_context(
+                        i.checked_sub(1).map(|j| chars[j]),
+                        chars.get(i + 1).copied(),
+                    ))
+            {
+                // Dropped: invisible in the title bar either way,
+                // and keeping it could only reorder or hide.
+            } else {
+                out.push(c);
+            }
         }
+        out
     }
     if title.char_indices().nth(MAX_MESSAGE_TITLE_CHARS).is_none() {
-        return title.chars().map(flatten).collect();
+        return render(&title.chars().collect::<Vec<_>>());
     }
     const HEAD_CHARS: usize = 192;
     const TAIL_CHARS: usize = MAX_MESSAGE_TITLE_CHARS - HEAD_CHARS - 1;
-    let head: String = title.chars().take(HEAD_CHARS).map(flatten).collect();
-    let mut tail: Vec<char> = title.chars().rev().take(TAIL_CHARS).map(flatten).collect();
+    let head: Vec<char> = title.chars().take(HEAD_CHARS).collect();
+    let mut tail: Vec<char> = title.chars().rev().take(TAIL_CHARS).collect();
     tail.reverse();
-    let tail: String = tail.into_iter().collect();
-    format!("{head}\u{2026}{tail}")
+    format!("{}\u{2026}{}", render(&head), render(&tail))
 }
 
 /// Drop zero-width format chars instead of escaping them like
 /// [`bounded_display_line`] does, so they neither hide inside nor
-/// clutter shown text on the surfaces that use this.
+/// clutter shown text on the surfaces that use this. A ZWNJ/ZWJ in
+/// joining context stays: dropping it would break the emoji
+/// sequence / complex-script word it joins, and the notice
+/// renderings (which escape it) are where two names differing
+/// only by an invisible char must stay visibly distinct.
 fn strip_zero_width(text: &str) -> String {
-    text.chars()
-        .filter(|c| !matches!(c, '\u{200b}'..='\u{200d}' | '\u{2060}'))
+    let chars: Vec<char> = text.chars().collect();
+    chars
+        .iter()
+        .enumerate()
+        .filter(|(i, c)| {
+            !matches!(c, '\u{200b}' | '\u{2060}')
+                && !(matches!(c, '\u{200c}' | '\u{200d}')
+                    && !is_joining_context(
+                        i.checked_sub(1).map(|j| chars[j]),
+                        chars.get(i + 1).copied(),
+                    ))
+        })
+        .map(|(_, c)| *c)
         .collect()
 }
 
@@ -177,8 +251,8 @@ fn strip_zero_width(text: &str) -> String {
 /// inside it, and an extreme-length path could hand the titlebar
 /// and taskbar an unbounded string. An ordinary path renders
 /// exactly as before; the stored path itself is untouched.
-pub(crate) fn bounded_title_path_line(path: &str) -> String {
-    bounded_display_line(&strip_zero_width(path))
+pub fn bounded_title_path_line(path: &str) -> String {
+    bounded_joining_display_line(&strip_zero_width(path))
 }
 
 /// Dialog texts for one drain of backend warnings. A warning can
@@ -216,7 +290,7 @@ pub(crate) fn backend_warning_dialog_texts(
         if stripped.trim().is_empty() {
             continue;
         }
-        let line = bounded_display_line(&stripped);
+        let line = bounded_joining_display_line(&stripped);
         if !seen.insert(line.clone()) {
             continue;
         }
@@ -352,6 +426,71 @@ mod tests {
         let line = bounded_title_path_line(&long);
         assert!(line.chars().count() <= 384, "{}", line.len());
         assert!(line.ends_with("tail.mcr"), "{line:?}");
+    }
+
+    #[test]
+    fn invisible_format_set_covers_later_format_chars() {
+        // Format chars past the original set — invisible operators,
+        // deprecated format chars, annotation anchors, the
+        // combining grapheme joiner and the Mongolian vowel
+        // separator — escape like the zero-width/bidi set, so a
+        // name carrying them cannot impersonate the plain name.
+        assert_eq!(
+            bounded_display_line(
+                "a\u{2061}b\u{2064}c\u{206a}d\u{206f}e\u{fff9}f\u{fffb}g\u{034f}h\u{180e}i"
+            ),
+            "a\\u{2061}b\\u{2064}c\\u{206a}d\\u{206f}e\\u{fff9}f\\u{fffb}g\\u{34f}h\\u{180e}i"
+        );
+    }
+
+    #[test]
+    fn joining_zwj_zwnj_survive_title_renderings() {
+        // Emoji ZWJ sequence, Indic conjunct and Persian ZWNJ in a
+        // file name render as written in the window title instead
+        // of decomposing; isolated/space-flanked joiners and the
+        // zero-width space/word joiner still drop.
+        let family = "/tmp/\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}.mcr";
+        assert_eq!(bounded_title_path_line(family), family);
+        let indic = "/tmp/\u{915}\u{94d}\u{200d}\u{937}.mcr";
+        assert_eq!(bounded_title_path_line(indic), indic);
+        let persian = "/tmp/\u{645}\u{6cc}\u{200c}\u{62e}\u{648}\u{627}\u{647}\u{645}.mcr";
+        assert_eq!(bounded_title_path_line(persian), persian);
+        assert_eq!(
+            bounded_title_path_line("/tmp/a \u{200d} b\u{200b}c\u{2060}.mcr"),
+            "/tmp/a  bc.mcr"
+        );
+        // The notice rendering still escapes every joiner, so two
+        // names differing only by one stay visibly distinct there.
+        assert_eq!(
+            bounded_display_line("\u{1f468}\u{200d}\u{1f469}"),
+            "\u{1f468}\\u{200d}\u{1f469}"
+        );
+    }
+
+    #[test]
+    fn bounded_message_title_drops_invisible_format() {
+        // A macro-authored caption cannot hide zero-width chars in
+        // or bidi-reorder its own title bar; controls flatten as
+        // before and ordinary/RTL/emoji captions render as written.
+        assert_eq!(
+            bounded_message_title("Safe\u{200b}\u{202e}txt\u{00ad}\u{feff}\u{2066}x"),
+            "Safetxtx"
+        );
+        assert_eq!(bounded_message_title("a\nb\u{1b}c"), "a b c");
+        let family = "\u{1f468}\u{200d}\u{1f469} \u{645}\u{631}\u{62d}\u{628}\u{627}";
+        assert_eq!(bounded_message_title(family), family);
+        assert_eq!(bounded_message_title("a \u{200d} b"), "a  b");
+        // Long titles still middle-elide within the cap after the
+        // invisible chars drop.
+        let long = format!("head\u{202e}{}tail", "t".repeat(1000));
+        let title = bounded_message_title(&long);
+        assert!(
+            title.chars().count() <= MAX_MESSAGE_TITLE_CHARS,
+            "{title:?}"
+        );
+        assert!(title.starts_with("head"), "{title:?}");
+        assert!(title.ends_with("tail"), "{title:?}");
+        assert!(!title.contains('\u{202e}'), "{title:?}");
     }
 
     #[test]

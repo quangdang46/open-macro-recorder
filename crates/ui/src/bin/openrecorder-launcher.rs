@@ -285,7 +285,7 @@ impl LauncherState {
                 let e = row_entry(&entries, ghosts, id).cloned().unwrap_or_default();
                 LauncherRow {
                     hotkey: e.hotkey_display().into(),
-                    macro_path: e.path_display().into(),
+                    macro_path: e.path_label().into(),
                     enabled: e.enabled,
                     selected: self.selection.contains(&id),
                     playing: playing == Some(id),

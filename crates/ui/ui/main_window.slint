@@ -136,6 +136,9 @@ export component MainWindow inherits Window {
     in property <bool> is-licensed: false;   // hides "Register..."
     // Recent files submenu (max 5, registry RecentFile1..5 order).
     in property <[string]> recent-files;
+    // Bounded escaped display labels parallel to `recent-files`
+    // (see MenuRecentPanel); the paths themselves stay verbatim.
+    in property <[string]> recent-file-labels;
     // File > Recent popup width — C# auto-sizes to the longest path;
     // `strips::recent_popup_width` estimate fed by refresh_window.
     in property <length> recent-popup-width: 290px;
@@ -1936,6 +1939,7 @@ export component MainWindow inherits Window {
             is-admin: root.is-admin;
             is-licensed: root.is-licensed;
             recent-files: root.recent-files;
+            recent-file-labels: root.recent-file-labels;
             recent-width: root.recent-popup-width;
             items-file: root.menu-items-file;
             items-edit: root.menu-items-edit;

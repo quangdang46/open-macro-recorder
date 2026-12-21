@@ -639,6 +639,12 @@ export component MenuRecentPanel inherits Rectangle {
     in property <color> hc-gray-text: #808080;
     in property <color> hc-border: #ffffff;
     in property <[string]> files;
+    // Display labels parallel to `files`: one bounded escaped line
+    // per path (Rust `bounded_title_path_line`), so a newline/bidi/
+    // zero-width char or extreme length in a stored recent path
+    // cannot forge/reorder/overflow the row. `files` stays verbatim
+    // — it is the open-recent action payload.
+    in property <[string]> labels;
     // Keyboard highlight (MainWindow `menu-sel-mid` shared with the mid
     // level — only one sub1 popup exists at a time). Rows index as
     // files[0..n), separator at n, "Clear" at n+1. `in-out` so row hover
@@ -678,17 +684,17 @@ export component MenuRecentPanel inherits Rectangle {
                     x: 43px;
                     y: (parent.height - 12px) / 2;
                     width: parent.width - 43px - 14px;
-                    text: f;
+                    text: root.labels[i];
                     color: lit ? (root.high-contrast ? root.hc-highlight-text : #ffffff) : (root.high-contrast ? root.hc-window-text : #000000);
                     font-size: 11px;
                     overflow: elide;
                 }
-                // AutoToolTip — the recent path is the item text.
-                if f != "" : Tooltip {
-                    text: @markdown("\{f}");
+                // AutoToolTip — the recent path label is the item text.
+                if root.labels[i] != "" : Tooltip {
+                    text: @markdown("\{root.labels[i]}");
                 }
                                 accessible-role: button;
-                accessible-label: f;
+                accessible-label: root.labels[i];
                 accessible-action-default => {
                     root.item-activated("file.open-recent:" + f, 0);
                 }
@@ -788,6 +794,7 @@ export component MenuDropPanel inherits Rectangle {
     in property <[MenuNode1]> items;
     // Recent-file paths for the File > Recent popup (empty elsewhere).
     in property <[string]> recent-files;
+    in property <[string]> recent-file-labels;
     // File > Recent popup width — C# auto-sizes to the longest path;
     // Rust feeds `strips::recent_popup_width` (text metrics estimate).
     in property <length> recent-width: 290px;
@@ -1144,6 +1151,7 @@ export component MenuDropPanel inherits Rectangle {
         width: pop-w;
         height: root.recent-files.length * 30px + 38px;
         files: root.recent-files;
+        labels: root.recent-file-labels;
         key-sel <=> root.sel-mid;
         item-activated(a, k) => { root.item-activated(a, k); }
     }
@@ -1397,6 +1405,7 @@ export component MenuDropOverlay inherits Rectangle {
     in property <bool> is-admin;
     in property <bool> is-licensed;
     in property <[string]> recent-files;
+    in property <[string]> recent-file-labels;
     in property <length> recent-width: 290px;
 
     // The seven dropdown item trees — owned by `MainWindow` as
@@ -1467,6 +1476,7 @@ export component MenuDropOverlay inherits Rectangle {
         height: min(224px, root.height - 56px);
         content-h: 222px;   // 7 items * 30 + 2 separators * 6
         recent-files: root.recent-files;
+        recent-file-labels: root.recent-file-labels;
         recent-width: root.recent-width;
         items: root.items-file;
         open-sub <=> root.open-sub;
@@ -1499,6 +1509,7 @@ export component MenuDropOverlay inherits Rectangle {
         height: min(656px, root.height - 56px);   // DOC-14(b) clamp
         content-h: 654px;   // 20 items * 30 + 9 separators * 6
         recent-files: [];
+        recent-file-labels: [];
         items: root.items-edit;
         open-sub <=> root.open-sub;
         open-sub2 <=> root.open-sub2;
@@ -1530,6 +1541,7 @@ export component MenuDropOverlay inherits Rectangle {
         height: min(62px, root.height - 56px);   // DOC-14(b) clamp
         content-h: 60px;    // 2 items * 30
         recent-files: [];
+        recent-file-labels: [];
         items: root.items-view;
         open-sub <=> root.open-sub;
         open-sub2 <=> root.open-sub2;
@@ -1564,6 +1576,7 @@ export component MenuDropOverlay inherits Rectangle {
         height: min(692px, root.height - 56px);   // DOC-14(b) clamp
         content-h: 690px;   // 22 items * 30 + 5 separators * 6
         recent-files: [];
+        recent-file-labels: [];
         items: root.items-insert;
         open-sub <=> root.open-sub;
         open-sub2 <=> root.open-sub2;
@@ -1595,6 +1608,7 @@ export component MenuDropOverlay inherits Rectangle {
         height: min(128px, root.height - 56px);   // DOC-14(b) clamp
         content-h: 126px;   // 4 items * 30 + 1 separator * 6
         recent-files: [];
+        recent-file-labels: [];
         items: root.items-actions;
         open-sub <=> root.open-sub;
         open-sub2 <=> root.open-sub2;
@@ -1628,6 +1642,7 @@ export component MenuDropOverlay inherits Rectangle {
         height: min(110px + (root.is-admin ? 0px : 30px), root.height - 56px);   // DOC-14(b) clamp
         content-h: 108px + (root.is-admin ? 0px : 30px);
         recent-files: [];
+        recent-file-labels: [];
         items: root.items-tools;
         open-sub <=> root.open-sub;
         open-sub2 <=> root.open-sub2;
@@ -1661,6 +1676,7 @@ export component MenuDropOverlay inherits Rectangle {
         height: min(128px + (root.is-licensed ? 0px : 30px), root.height - 56px);   // DOC-14(b) clamp
         content-h: 126px + (root.is-licensed ? 0px : 30px);
         recent-files: [];
+        recent-file-labels: [];
         items: root.items-help;
         open-sub <=> root.open-sub;
         open-sub2 <=> root.open-sub2;

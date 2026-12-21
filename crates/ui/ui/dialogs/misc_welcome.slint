@@ -64,12 +64,18 @@ export component WelcomeForm inherits DialogWindow {
     // RecentFiles (max 5); empty -> single disabled "none found" row,
     // matching WelcomeForm_Load.
     in property <[string]> recent-files: [];
+    // Bounded escaped display labels parallel to `recent-files`
+    // (Rust `bounded_title_path_line`); picking still emits the
+    // verbatim path from `recent-files`.
+    in property <[string]> recent-file-labels: [];
     in-out property <bool> disable-startup: false;
     // True when the listbox is disabled (no recent files).
     out property <bool> has-recent: root.recent-files.length > 0;
 
     private property <[string]> shown-files:
         root.recent-files.length > 0 ? root.recent-files : ["none found"];
+    private property <[string]> shown-labels:
+        root.recent-files.length > 0 ? root.recent-file-labels : ["none found"];
 
     // Keyboard-highlighted list row — the ListBox SelectedIndex while it
     // has focus; -1 until the first arrow key (the desktop UI starts with no
@@ -288,7 +294,7 @@ export component WelcomeForm inherits DialogWindow {
 
         // the desktop UI ListBox item height at 8.25pt ≈ 14px (56px box shows
         // ~4 recent entries, not 3).
-        for item[i] in root.shown-files : Rectangle {
+        for item[i] in root.shown-labels : Rectangle {
             x: 0px;
             y: (i - root.eff-scroll-row) * 14px;
             // The scrollbar strip takes the rightmost 17px of the
@@ -328,7 +334,7 @@ export component WelcomeForm inherits DialogWindow {
                 accessible-item-selected: i == root.sel-index;
                 accessible-enabled: root.has-recent;
                 accessible-action-default => {
-                    if (root.has-recent) { root.recent-picked(item); }
+                    if (root.has-recent) { root.recent-picked(root.shown-files[i]); }
                 }
                 pointer-event(ev) => {
                     if (ev.kind == PointerEventKind.down) {
@@ -338,7 +344,7 @@ export component WelcomeForm inherits DialogWindow {
                 scroll-event(event) => {
                     root.wheel-scroll(event.delta-y) ? accept : reject
                 }
-                clicked => { root.recent-picked(item); }
+                clicked => { root.recent-picked(root.shown-files[i]); }
             }
         }
 

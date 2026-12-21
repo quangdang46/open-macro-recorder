@@ -998,7 +998,9 @@ pub fn recent_rows(files: &[String]) -> Vec<NavRow> {
             sub_first: -1,
             action: format!("file.open-recent:{f}"),
             kind: 0,
-            text: f.clone(),
+            // Display/type-ahead text is the bounded escaped label
+            // the panel shows; the action keeps the verbatim path.
+            text: crate::dialog_text::bounded_title_path_line(f),
         })
         .collect();
     rows.push(NavRow {
@@ -1737,6 +1739,16 @@ mod tests {
         assert!(rows[1].selectable);
         assert!(!rows[2].selectable); // separator
         assert!(rows[3].selectable && rows[3].action == "file.clear-recent");
+        // A stored path with a newline/bidi/zero-width char shows
+        // as one bounded escaped label, while the action payload
+        // keeps the verbatim path for opening.
+        let evil = vec!["/tmp/evil\n\u{202e}\u{200b}x.mcr".to_string()];
+        let rows = recent_rows(&evil);
+        assert_eq!(rows[0].text, "/tmp/evil\\n\\u{202e}x.mcr");
+        assert_eq!(
+            rows[0].action,
+            "file.open-recent:/tmp/evil\n\u{202e}\u{200b}x.mcr"
+        );
     }
 
     /// drop() with labels so type-ahead has something to match.

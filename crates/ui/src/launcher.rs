@@ -171,6 +171,15 @@ impl HotkeyEntry {
     pub fn path_display(&self) -> String {
         self.path.to_string_lossy().into_owned()
     }
+
+    /// List-row label: one bounded escaped line, so a stored entry
+    /// path with a newline/bidi/zero-width char or extreme length
+    /// cannot forge, reorder or overflow its row. Display only —
+    /// the edit field keeps [`Self::path_display`] verbatim and
+    /// replay/sort/search keep using the verbatim path.
+    pub fn path_label(&self) -> String {
+        crate::dialog_text::bounded_title_path_line(&self.path_display())
+    }
 }
 
 /// JSON spelling of one entry path. UTF-8 paths keep the historical
@@ -944,7 +953,7 @@ pub fn rows_from_entries(entries: &[HotkeyEntry], playing: Option<usize>) -> Vec
         .enumerate()
         .map(|(i, e)| LauncherRow {
             hotkey: e.hotkey_display().into(),
-            macro_path: e.path_display().into(),
+            macro_path: e.path_label().into(),
             enabled: e.enabled,
             selected: false,
             playing: Some(i) == playing,
@@ -1064,6 +1073,13 @@ mod tests {
         // range, so the name survives whole -> "None".
         assert_eq!(HotkeyEntry::default().hotkey_display(), "None");
         assert!(HotkeyEntry::default().is_empty());
+        // Row label is one bounded escaped line; the edit-field
+        // spelling stays verbatim.
+        let mut evil = entry();
+        evil.path = "/tmp/evil\n\u{202e}\u{200b}x.mcr".into();
+        assert_eq!(evil.path_label(), "/tmp/evil\\n\\u{202e}x.mcr");
+        assert_eq!(evil.path_display(), "/tmp/evil\n\u{202e}\u{200b}x.mcr");
+        assert_eq!(entry().path_label(), entry().path_display());
         assert!(HotkeyEntry::default().enabled);
     }
 
