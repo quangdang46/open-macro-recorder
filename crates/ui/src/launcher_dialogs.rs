@@ -1174,9 +1174,9 @@ fn desktop_string_value(value: &str) -> String {
 /// `OnlyShowIn`/`NotShowIn` desktop restriction of an existing
 /// XDG autostart entry, as the raw list values (last key wins),
 /// plus the desktop-specific autostart gating/scheduling keys
-/// (`AUTOSTART_PRESERVED_KEYS`) and every other non-conflicting
-/// user key/group the entry carries. A heal rewrite preserves
-/// all of it: the user scoped autostart to those desktops (or
+/// (`AUTOSTART_PRESERVED_KEYS`), every other non-conflicting
+/// user key/group the entry carries, and its `#` comment
+/// lines. A heal rewrite preserves all of it: the user scoped autostart to those desktops (or
 /// gated/delayed it, renamed it, gave it a custom icon,
 /// categories, localised strings, actions, …) on purpose, and
 /// rewriting an entry that includes the current desktop must
@@ -1202,12 +1202,21 @@ struct AutostartDesktopRestriction {
     /// healed `Exec` are never carried (see
     /// `autostart_desktop_restriction`).
     user_keys: Vec<(String, String)>,
+    /// `#` comment lines before the first group header (or
+    /// inside a group whose header cannot be carried), verbatim
+    /// and in order: the user's notes, and any configuration
+    /// they commented out, which a heal must neither lose nor
+    /// resurrect as an active key.
+    preamble_comment_lines: Vec<String>,
+    /// `#` comment lines inside `[Desktop Entry]`, verbatim
+    /// and in order (see `preamble_comment_lines`).
+    comment_lines: Vec<String>,
     /// Groups other than `[Desktop Entry]` (above all
     /// `[Desktop Action …]`, which an `Actions` key points at),
-    /// as `(group name, keys)` with the same verbatim /
-    /// last-key-wins rule, so a preserved `Actions` list never
-    /// dangles over dropped action definitions.
-    extra_groups: Vec<(String, Vec<(String, String)>)>,
+    /// as `(group name, keys, comment lines)` with the same
+    /// verbatim / last-key-wins rule, so a preserved `Actions`
+    /// list never dangles over dropped action definitions.
+    extra_groups: Vec<(String, Vec<(String, String)>, Vec<String>)>,
 }
 
 /// Desktop-specific autostart keys that gate, order or delay
@@ -1250,7 +1259,21 @@ fn autostart_desktop_entry_text_with_restriction(
     // to prevent.
     let user_has =
         |key: &str| restriction.is_some_and(|r| r.user_keys.iter().any(|(k, _)| k == key));
-    let mut text = String::from("[Desktop Entry]\nType=Application\n");
+    let mut text = String::new();
+    if let Some(restriction) = restriction {
+        for comment in &restriction.preamble_comment_lines {
+            text.push_str(comment);
+            text.push('\n');
+        }
+    }
+    text.push_str("[Desktop Entry]\n");
+    if let Some(restriction) = restriction {
+        for comment in &restriction.comment_lines {
+            text.push_str(comment);
+            text.push('\n');
+        }
+    }
+    text.push_str("Type=Application\n");
     if !user_has("Name") {
         text.push_str(&format!("Name={AUTOSTART_ENTRY_NAME}\n"));
     }
@@ -1263,8 +1286,11 @@ fn autostart_desktop_entry_text_with_restriction(
             text.push_str(&format!("Icon={}\n", desktop_string_value(icon)));
         }
     }
-    // Preserved verbatim from the healed entry: the values were
-    // validated when read back (see
+    // Preserved verbatim from the healed entry: comment lines
+    // above (validated when read back — a `#` line, no control
+    // characters, within the caps, so it stays a comment and
+    // cannot break out of its own line) and the values here,
+    // also validated when read back (see
     // `autostart_desktop_restriction` — plain desktop-name
     // lists for the restriction, a plausible key and valid
     // keyfile escapes for user keys), so they cannot break out
@@ -1290,8 +1316,12 @@ fn autostart_desktop_entry_text_with_restriction(
     // Extra groups last: everything above belongs to
     // `[Desktop Entry]`, and a group header would end it.
     if let Some(restriction) = restriction {
-        for (group, keys) in &restriction.extra_groups {
+        for (group, keys, comments) in &restriction.extra_groups {
             text.push_str(&format!("[{group}]\n"));
+            for comment in comments {
+                text.push_str(comment);
+                text.push('\n');
+            }
             for (key, value) in keys {
                 text.push_str(&format!("{key}={value}\n"));
             }
@@ -1554,8 +1584,10 @@ fn auto_start_probe() -> Option<bool> {
 //   ordering, start delay, LXQt wait-for-tray) and every other
 //   non-conflicting user key/group on the entry (custom
 //   name/comment/icon, localised strings, categories, actions,
-//   unknown `X-…` keys — see `autostart_desktop_restriction`
-//   for the exact carry/drop rules); one that cannot be
+//   unknown `X-…` keys, and `#` comment lines (the user's
+//   notes and commented-out configuration, kept commented
+//   out) — see `autostart_desktop_restriction` for the exact
+//   carry/drop rules); one that cannot be
 //   carried over faithfully (implausible length/characters)
 //   is never healed;
 // - the rewrite is the Settings OK registration
@@ -2065,6 +2097,20 @@ fn push_last_key(keys: &mut Vec<(String, String)>, key: String, value: String) {
 /// `false`. Malformed lines (no `=`, implausible key, invalid
 /// escape) are dropped rather than carried: the desktop
 /// rejects the entry over them, so they configure nothing.
+/// `#` comment lines are the opposite: they configure nothing
+/// either, but they are the user's own notes (and often
+/// commented-out configuration they may re-enable), so they
+/// are carried verbatim, in order, with the group they sat in
+/// (preamble comments before the first header; a comment in a
+/// group whose header cannot be carried moves to the
+/// preamble rather than being lost). A commented-out
+/// disabling/`Exec` key stays commented out. Blank lines and
+/// the original key order are not preserved: they carry no
+/// information, and distinct keys read the same in any order.
+/// A comment that cannot be carried verbatim within the caps
+/// below (too long, too many, control characters) declines
+/// the heal like any other uncarryable configuration, rather
+/// than being silently dropped.
 #[cfg(any(target_os = "linux", test))]
 fn autostart_desktop_restriction(text: &str) -> Option<Option<AutostartDesktopRestriction>> {
     let mut restriction = AutostartDesktopRestriction::default();
@@ -2110,6 +2156,7 @@ fn autostart_desktop_restriction(text: &str) -> Option<Option<AutostartDesktopRe
     // the same cannot-carry-faithfully `None` as an implausible
     // restriction, never a silent partial drop.
     const MAX_USER_KEYS: usize = 256;
+    const MAX_COMMENT_LINES: usize = 256;
     const MAX_EXTRA_GROUPS: usize = 64;
     const MAX_KEY_LEN: usize = 128;
     const MAX_VALUE_LEN: usize = 4096;
@@ -2125,14 +2172,43 @@ fn autostart_desktop_restriction(text: &str) -> Option<Option<AutostartDesktopRe
         "X-KDE-SubstituteUID",
     ];
     let mut carried_bytes = 0usize;
+    let mut comment_line_count = 0usize;
     // Current group: `None` before the first header / inside a
     // group whose header cannot be carried, `Some(None)` for
     // `[Desktop Entry]` (a repeated header merges, like the
     // keyfile parser), `Some(Some(index))` into `extra_groups`.
     let mut group: Option<Option<usize>> = None;
-    for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('#') {
+            // Verbatim, leading whitespace included, so the
+            // note (or commented-out key) reads exactly as the
+            // user left it; the caps and the control-character
+            // rule decline the heal instead of dropping it.
+            if raw_line.len() > MAX_VALUE_LEN
+                || raw_line.chars().any(|c| c.is_control() && c != '\t')
+                || comment_line_count >= MAX_COMMENT_LINES
+            {
+                return None;
+            }
+            comment_line_count += 1;
+            carried_bytes += raw_line.len() + 1;
+            if carried_bytes > MAX_CARRIED_BYTES {
+                return None;
+            }
+            match group {
+                Some(None) => restriction.comment_lines.push(raw_line.to_string()),
+                Some(Some(index)) => restriction.extra_groups[index].2.push(raw_line.to_string()),
+                // Before the first header, or inside a group
+                // whose header cannot be carried: the preamble
+                // keeps the note without inventing a group.
+                None => restriction
+                    .preamble_comment_lines
+                    .push(raw_line.to_string()),
+            }
             continue;
         }
         if line.starts_with('[') {
@@ -2161,7 +2237,7 @@ fn autostart_desktop_restriction(text: &str) -> Option<Option<AutostartDesktopRe
                 match restriction
                     .extra_groups
                     .iter()
-                    .position(|(existing, _)| existing == name)
+                    .position(|(existing, _, _)| existing == name)
                 {
                     Some(index) => index,
                     None => {
@@ -2171,7 +2247,7 @@ fn autostart_desktop_restriction(text: &str) -> Option<Option<AutostartDesktopRe
                         carried_bytes += name.len();
                         restriction
                             .extra_groups
-                            .push((name.to_string(), Vec::new()));
+                            .push((name.to_string(), Vec::new(), Vec::new()));
                         restriction.extra_groups.len() - 1
                     }
                 },
@@ -2263,6 +2339,8 @@ fn autostart_desktop_restriction(text: &str) -> Option<Option<AutostartDesktopRe
         && restriction.not_show_in.is_none()
         && restriction.extra_keys.is_empty()
         && restriction.user_keys.is_empty()
+        && restriction.preamble_comment_lines.is_empty()
+        && restriction.comment_lines.is_empty()
         && restriction.extra_groups.is_empty()
     {
         Some(None)
@@ -4357,6 +4435,8 @@ mod tests {
                 not_show_in: None,
                 extra_keys: Vec::new(),
                 user_keys: Vec::new(),
+                preamble_comment_lines: Vec::new(),
+                comment_lines: Vec::new(),
                 extra_groups: Vec::new(),
             })
         );
@@ -4371,6 +4451,8 @@ mod tests {
                 not_show_in: Some("XFCE;".to_string()),
                 extra_keys: Vec::new(),
                 user_keys: Vec::new(),
+                preamble_comment_lines: Vec::new(),
+                comment_lines: Vec::new(),
                 extra_groups: Vec::new(),
             })
         );
@@ -4421,6 +4503,8 @@ mod tests {
                     ("X-LXQt-Need-Tray", "true".to_string()),
                 ],
                 user_keys: Vec::new(),
+                preamble_comment_lines: Vec::new(),
+                comment_lines: Vec::new(),
                 extra_groups: Vec::new(),
             })
         );
@@ -5053,6 +5137,130 @@ mod tests {
         );
     }
 
+    /// Healing preserves `#` comment lines verbatim, in the
+    /// group they sat in: the user's notes and commented-out
+    /// configuration survive, commented-out disabling/`Exec`
+    /// keys stay commented out (never resurrected), and a
+    /// comment that cannot be carried within the caps declines
+    /// the heal instead of being silently dropped. Blank lines
+    /// are formatting only and are not preserved.
+    #[test]
+    fn linux_autostart_heal_preserves_comment_lines() {
+        let current = Path::new("/opt/new/openrecorder-launcher");
+        let entry = "# my autostart notes\n\
+                     # second preamble line\n\
+                     [Desktop Entry]\n\
+                     Type=Application\n\
+                     # delay below: the tray is slow\n\
+                     X-GNOME-Autostart-Delay=5\n\
+                     #Hidden=true\n\
+                     # Exec=/old/launcher --flag  (commented out)\n\
+                     #DBusActivatable=true\n\
+                     \x20 # indented note, trailing space \n\
+                     # delay below: the tray is slow\n\
+                     \n\
+                     Exec=/nonexistent-old/launcher\n\
+                     [Desktop Action quit]\n\
+                     # quit action note\n\
+                     Name=Quit\n\
+                     Exec=/nonexistent-old/launcher --quit\n";
+        let reg = linux_autostart_registration(entry, current, &["GNOME"]);
+        let restriction = reg.desktop_restriction.as_ref().expect("comments");
+        let text = autostart_desktop_entry_text_with_restriction(current, None, Some(restriction));
+        // Preamble comments stay before the header, entry
+        // comments inside the entry, action comments inside
+        // the action group; duplicates are kept, in order.
+        assert!(
+            text.starts_with("# my autostart notes\n# second preamble line\n[Desktop Entry]\n"),
+            "{text}"
+        );
+        for preserved in [
+            "#Hidden=true\n",
+            "# Exec=/old/launcher --flag  (commented out)\n",
+            "#DBusActivatable=true\n",
+            "  # indented note, trailing space \n",
+            "[Desktop Action quit]\n# quit action note\nName=Quit\n",
+            "Exec=/opt/new/openrecorder-launcher\n",
+        ] {
+            assert!(text.contains(preserved), "{preserved:?} in {text}");
+        }
+        assert_eq!(
+            text.matches("# delay below: the tray is slow\n").count(),
+            2,
+            "{text}"
+        );
+        // Commented-out keys are not resurrected as active
+        // ones, blank lines are gone, and the healed entry
+        // reads back enabled and healthy carrying exactly the
+        // same restriction (a second heal rewrites it
+        // identically).
+        assert!(
+            !text
+                .lines()
+                .any(|line| line.starts_with("Hidden=") || line.starts_with("DBusActivatable=")),
+            "{text}"
+        );
+        assert!(!text.contains("\n\n"), "{text}");
+        assert!(autostart_entry_enabled(&text), "{text}");
+        let reg = linux_autostart_registration(&text, current, &["GNOME"]);
+        assert!(!reg.exec_broken, "{text}");
+        assert_eq!(reg.desktop_restriction.as_ref(), Some(restriction));
+
+        // Comments alone (no user keys at all) are still
+        // carried, and a comment inside a group whose header
+        // cannot be carried moves to the preamble instead of
+        // being lost.
+        let reg = linux_autostart_registration(
+            "[Bad [Group]]\n# note in a bad group\n\
+             [Desktop Entry]\nType=Application\n# only a note\nExec=\n",
+            current,
+            &["GNOME"],
+        );
+        assert!(reg.exec_broken);
+        let restriction = reg.desktop_restriction.as_ref().expect("comments only");
+        let text = autostart_desktop_entry_text_with_restriction(current, None, Some(restriction));
+        assert!(
+            text.starts_with("# note in a bad group\n[Desktop Entry]\n# only a note\n"),
+            "{text}"
+        );
+
+        // A comment at the length cap is carried; one past
+        // it, too many comments, or a control character in a
+        // comment declines the heal rather than dropping the
+        // note (the entry is left exactly as found).
+        let at_cap = format!(
+            "[Desktop Entry]\nType=Application\n#{}\nExec=\n",
+            "x".repeat(4095)
+        );
+        let reg = linux_autostart_registration(&at_cap, current, &["GNOME"]);
+        assert!(reg.exec_broken);
+        assert!(reg.desktop_restriction.is_some());
+        let over_cap = format!(
+            "[Desktop Entry]\nType=Application\n#{}\nExec=\n",
+            "x".repeat(4096)
+        );
+        assert_eq!(
+            linux_autostart_registration(&over_cap, current, &["GNOME"]),
+            AutostartRegistration::default()
+        );
+        let many = format!(
+            "[Desktop Entry]\nType=Application\n{}Exec=\n",
+            "# note\n".repeat(257)
+        );
+        assert_eq!(
+            linux_autostart_registration(&many, current, &["GNOME"]),
+            AutostartRegistration::default()
+        );
+        assert_eq!(
+            linux_autostart_registration(
+                "[Desktop Entry]\nType=Application\n# bad\u{7}note\nExec=\n",
+                current,
+                &["GNOME"]
+            ),
+            AutostartRegistration::default()
+        );
+    }
+
     /// End-to-end: the heal rewrite on disk keeps the user's
     /// keys; the plain Settings-OK rewrite still drops them
     /// (the explicit re-register action).
@@ -5062,7 +5270,8 @@ mod tests {
         let dir = temp_dir("autostart-heal-user-keys");
         let current = Path::new("/opt/new/openrecorder-launcher");
         let path = dir.join(AUTOSTART_DESKTOP_FILE);
-        let entry = "[Desktop Entry]\nType=Application\n\
+        let entry = "# my notes\n[Desktop Entry]\nType=Application\n\
+                     # keep the custom icon\n\
                      Name[vi]=Trình chạy\nCategories=Utility;\n\
                      X-Custom-Thing=keep-me\nIcon=my-custom-icon\n\
                      Exec=/nonexistent-old/launcher\n";
@@ -5078,6 +5287,8 @@ mod tests {
         .unwrap();
         let text = fs::read_to_string(&path).unwrap();
         for preserved in [
+            "# my notes",
+            "# keep the custom icon",
             "Name[vi]=Trình chạy",
             "Categories=Utility;",
             "X-Custom-Thing=keep-me",
@@ -5089,6 +5300,7 @@ mod tests {
         apply_auto_start_linux_in(&dir, None, current, true).unwrap();
         let text = fs::read_to_string(&path).unwrap();
         assert!(!text.contains("X-Custom-Thing"), "{text}");
+        assert!(!text.contains("# my notes"), "{text}");
         assert!(!text.contains("Name[vi]"), "{text}");
         assert!(!text.contains("my-custom-icon"), "{text}");
         let _ = fs::remove_dir_all(&dir);
