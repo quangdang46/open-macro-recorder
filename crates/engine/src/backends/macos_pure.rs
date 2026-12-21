@@ -1042,6 +1042,13 @@ mod tests {
                 &bare_name_app_dirs(Some(home)),
                 &|p| existing.contains(p),
                 &|p| existing.contains(p),
+                &|dir| {
+                    existing
+                        .iter()
+                        .filter(|p| p.parent() == Some(dir))
+                        .filter_map(|p| p.file_name().map(std::ffi::OsStr::to_os_string))
+                        .collect()
+                },
             )
         };
         // A bundled utility resolves from its Utilities folder,

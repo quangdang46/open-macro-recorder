@@ -302,8 +302,14 @@ pub(crate) fn launcher_file_target(path: &str, cwd: &std::path::Path) -> String 
 /// unless a literal file of that spelling sits in the working
 /// directory. Relative (and empty) `PATH` entries are pinned
 /// against `cwd`, and a non-executable `PATH` match does not stop
-/// the search. Pure with injected filesystem probes so the order
-/// is unit-testable off-macOS.
+/// the search. The bundle lookup is case-insensitive on a
+/// case-sensitive volume too (`safari` finds `Safari.app`): an
+/// exact-case bundle anywhere in `app_dirs` wins first, then the
+/// first folder holding exactly one case variant supplies it;
+/// several variants in that folder are ambiguous and decline
+/// with a warning rather than guessing. The cwd/`PATH`/bin
+/// lookups stay exact-case, like the shell. Pure with injected
+/// filesystem probes so the order is unit-testable off-macOS.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn macos_resolve_bare_name(
     path: &str,
@@ -313,6 +319,7 @@ pub(crate) fn macos_resolve_bare_name(
     app_dirs: &[std::path::PathBuf],
     exists: &dyn Fn(&std::path::Path) -> bool,
     is_executable_file: &dyn Fn(&std::path::Path) -> bool,
+    list_app_dir: &dyn Fn(&std::path::Path) -> Vec<std::ffi::OsString>,
 ) -> Option<String> {
     if path.is_empty() || path.contains('/') || path == "." || path == ".." {
         return None;
@@ -343,14 +350,60 @@ pub(crate) fn macos_resolve_bare_name(
             return Some(candidate.to_string_lossy().into_owned());
         }
     }
+    let wanted = if path.to_ascii_lowercase().ends_with(".app") {
+        path.to_string()
+    } else {
+        format!("{path}.app")
+    };
+    // Exact case first, across every folder: on the usual
+    // case-insensitive volume this already resolves any spelling
+    // (`exists` folds), and on a case-sensitive volume an
+    // exact-case bundle still beats a case variant sitting in an
+    // earlier folder.
     for dir in app_dirs {
-        let candidate = if path.to_ascii_lowercase().ends_with(".app") {
-            dir.join(path)
-        } else {
-            dir.join(format!("{path}.app"))
-        };
+        let candidate = dir.join(&wanted);
         if exists(&candidate) {
             return Some(candidate.to_string_lossy().into_owned());
+        }
+    }
+    // Case-sensitive volume, differently-cased bundle (`safari`
+    // vs `Safari.app`): scan each folder in order and take its
+    // sole case variant. Several variants in one folder
+    // (`Foo.app` beside `FOO.app`) cannot be told apart by the
+    // typed name, so decline with a warning instead of opening
+    // an arbitrary one — typing the exact case still resolves
+    // through the pass above. Non-UTF-8 entry names cannot be
+    // case-folded against the typed name and are skipped.
+    let wanted_folded = wanted.to_lowercase();
+    for dir in app_dirs {
+        let mut matches: Vec<std::path::PathBuf> = Vec::new();
+        for name in list_app_dir(dir) {
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if name_str != wanted && name_str.to_lowercase() == wanted_folded {
+                let candidate = dir.join(&name);
+                if exists(&candidate) && !matches.contains(&candidate) {
+                    matches.push(candidate);
+                }
+            }
+        }
+        match matches.len() {
+            0 => continue,
+            1 => return Some(matches[0].to_string_lossy().into_owned()),
+            _ => {
+                let names: Vec<String> = matches
+                    .iter()
+                    .map(|m| m.to_string_lossy().into_owned())
+                    .collect();
+                crate::err_line!(
+                    "openrecorder: warning: OPEN FILE {path:?} matches several \
+                     application bundles differing only by case ({}); \
+                     type the exact case to pick one",
+                    names.join(", ")
+                );
+                return None;
+            }
         }
     }
     None
@@ -624,6 +677,14 @@ mod tests {
                     &apps,
                     &|p| existing.contains(p) || executable.contains(p),
                     &|p| executable.contains(p),
+                    &|dir| {
+                        existing
+                            .iter()
+                            .chain(executable.iter())
+                            .filter(|p| p.parent() == Some(dir))
+                            .filter_map(|p| p.file_name().map(std::ffi::OsStr::to_os_string))
+                            .collect()
+                    },
                 )
             };
         // GUI-minimal PATH: the Homebrew tool is still found.
@@ -720,6 +781,122 @@ mod tests {
             Some("/work/-notes.txt")
         );
         assert_eq!(resolve("-missing.txt", Some("/usr/bin"), &[], &[]), None);
+    }
+
+    /// Regression: on a case-sensitive volume the bundle lookup
+    /// built only the typed spelling (`safari.app`), so
+    /// `OPEN FILE safari` / `terminal` resolved nowhere even
+    /// though `Safari.app` / `Terminal.app` were installed; the
+    /// usual case-insensitive volume masked it because `exists`
+    /// folds there. The scan must stay bundle-only: cwd documents
+    /// and `PATH` tools keep exact-case shell semantics.
+    #[test]
+    fn macos_resolve_bare_name_folds_bundle_case_on_case_sensitive_volume() {
+        use std::collections::HashSet;
+        use std::path::{Path, PathBuf};
+        let apps = vec![
+            PathBuf::from("/home/u/Applications"),
+            PathBuf::from("/Applications"),
+            PathBuf::from("/System/Applications/Utilities"),
+        ];
+        // `listed` is what a folder scan sees; `existing` is what
+        // `exists` confirms (they differ only for a dangling
+        // bundle symlink).
+        let resolve = |path: &str, existing: &[&str], listed: &[&str]| {
+            let existing: HashSet<PathBuf> = existing.iter().map(PathBuf::from).collect();
+            let listed: Vec<PathBuf> = listed.iter().map(PathBuf::from).collect();
+            macos_resolve_bare_name(
+                path,
+                Path::new("/work"),
+                Some(std::ffi::OsStr::new("/usr/bin")),
+                &[],
+                &apps,
+                &|p| existing.contains(p),
+                &|p| existing.contains(p),
+                &|dir| {
+                    listed
+                        .iter()
+                        .filter(|p| p.parent() == Some(dir))
+                        .filter_map(|p| p.file_name().map(std::ffi::OsStr::to_os_string))
+                        .collect()
+                },
+            )
+        };
+        let both = |path: &str, present: &[&str]| resolve(path, present, present);
+        // Lowercase and shouting spellings find the bundle, with
+        // or without a differently-cased suffix.
+        for typed in ["safari", "SAFARI", "safari.APP", "Safari.App"] {
+            assert_eq!(
+                both(typed, &["/Applications/Safari.app"]).as_deref(),
+                Some("/Applications/Safari.app"),
+                "{typed}"
+            );
+        }
+        assert_eq!(
+            both("terminal", &["/System/Applications/Utilities/Terminal.app"]).as_deref(),
+            Some("/System/Applications/Utilities/Terminal.app")
+        );
+        // Exact case anywhere beats a variant in an earlier
+        // folder, and the exact spelling is returned untouched.
+        assert_eq!(
+            both(
+                "Safari",
+                &[
+                    "/home/u/Applications/safari.app",
+                    "/Applications/Safari.app"
+                ]
+            )
+            .as_deref(),
+            Some("/Applications/Safari.app")
+        );
+        // No exact match: the first folder with a sole variant
+        // wins, so the per-user copy still shadows the system one.
+        assert_eq!(
+            both(
+                "SAFARI",
+                &[
+                    "/home/u/Applications/safari.app",
+                    "/Applications/Safari.app"
+                ]
+            )
+            .as_deref(),
+            Some("/home/u/Applications/safari.app")
+        );
+        // Two variants in one folder are ambiguous: decline
+        // rather than guess, even if a later folder is unambiguous;
+        // typing either exact case still resolves.
+        let ambiguous = [
+            "/home/u/Applications/Foo.app",
+            "/home/u/Applications/FOO.app",
+        ];
+        assert_eq!(both("foo", &ambiguous), None);
+        assert_eq!(
+            both(
+                "foo",
+                &[
+                    "/home/u/Applications/Foo.app",
+                    "/home/u/Applications/FOO.app",
+                    "/Applications/Foo.app",
+                ]
+            ),
+            None
+        );
+        assert_eq!(
+            both("Foo", &ambiguous).as_deref(),
+            Some("/home/u/Applications/Foo.app")
+        );
+        assert_eq!(
+            both("FOO", &ambiguous).as_deref(),
+            Some("/home/u/Applications/FOO.app")
+        );
+        // A dangling bundle symlink the scan can see but `exists`
+        // rejects does not resolve.
+        assert_eq!(resolve("safari", &[], &["/Applications/Safari.app"]), None);
+        // A suffix-less entry is not a bundle match.
+        assert_eq!(both("safari", &["/Applications/Safari"]), None);
+        // Documents and PATH tools stay exact-case.
+        assert_eq!(both("Notes.txt", &["/work/notes.txt"]), None);
+        assert_eq!(both("python3", &["/usr/bin/Python3"]), None);
     }
 
     /// Regression: macOS `run_as_admin` was ignored, so an OPEN

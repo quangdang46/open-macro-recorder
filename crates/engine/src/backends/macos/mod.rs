@@ -1480,6 +1480,18 @@ impl PlatformHost for MacosHost {
                     .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
                     .unwrap_or(false)
             },
+            // Entry names for the case-insensitive bundle scan a
+            // case-sensitive volume needs (`safari` ->
+            // `Safari.app`); an unreadable folder scans empty.
+            &|dir| {
+                std::fs::read_dir(dir)
+                    .map(|entries| {
+                        entries
+                            .filter_map(|entry| entry.ok().map(|entry| entry.file_name()))
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            },
         )
         .unwrap_or_else(|| crate::backends::launcher_file_target(&resolved, &cwd));
         if run_as_admin {
