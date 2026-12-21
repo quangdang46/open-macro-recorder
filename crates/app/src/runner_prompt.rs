@@ -497,26 +497,19 @@ fn bounded_message_text(text: &str) -> String {
 /// otherwise middle-elided to [`MAX_PROMPT_TITLE_CHARS`] chars
 /// (head and tail kept, ellipsis marked) with control characters
 /// flattened to spaces — a title bar shows one line, so an
-/// embedded newline/control could only clip or garble it. Head
-/// and tail scans are bounded; the middle is never walked.
+/// embedded newline/control could only clip or garble it. The
+/// rendering is the shared one ([`eng::display_text`]):
+/// invisible format chars and blank placeholders outside their
+/// script (bidi/zero-width, the soft hyphen, tag chars outside
+/// a flag sequence, Hangul fillers, the braille blank, stray
+/// variation selectors) drop, so a macro-authored caption
+/// cannot hide inside, visually reorder, or impersonate a
+/// space in its own title; a joining ZWNJ/ZWJ and
+/// script-context spelling render as written. Head and tail
+/// scans are bounded; the middle is never walked. The prompt
+/// body/label and the editable answer fields are untouched.
 fn bounded_prompt_title(title: &str) -> String {
-    fn flatten(c: char) -> char {
-        if c.is_control() {
-            ' '
-        } else {
-            c
-        }
-    }
-    if title.char_indices().nth(MAX_PROMPT_TITLE_CHARS).is_none() {
-        return title.chars().map(flatten).collect();
-    }
-    const HEAD_CHARS: usize = 64;
-    const TAIL_CHARS: usize = MAX_PROMPT_TITLE_CHARS - HEAD_CHARS - 1;
-    let head: String = title.chars().take(HEAD_CHARS).map(flatten).collect();
-    let mut tail: Vec<char> = title.chars().rev().take(TAIL_CHARS).map(flatten).collect();
-    tail.reverse();
-    let tail: String = tail.into_iter().collect();
-    format!("{head}\u{2026}{tail}")
+    eng::display_text::bounded_title_line(title, MAX_PROMPT_TITLE_CHARS, 64)
 }
 
 /// Height in px of the prompt-label area showing `display_label`
@@ -1386,6 +1379,23 @@ mod tests {
         assert_eq!(shown.chars().count(), MAX_PROMPT_TITLE_CHARS);
         let shown = bounded_prompt_title(&"t".repeat(1_000_000));
         assert_eq!(shown.chars().count(), MAX_PROMPT_TITLE_CHARS);
+        // The shared invisible set drops from the title (it used
+        // to reach the title bar verbatim apart from controls):
+        // tag chars, blank placeholders outside their script,
+        // stray variation selectors, the soft hyphen and the
+        // remaining default-ignorables, plus an isolated joiner;
+        // script-context spelling and a joining ZWNJ stay.
+        assert_eq!(
+            bounded_prompt_title(
+                "Safe\u{e0067}\u{3164}\u{2800}\u{fe0f} \u{2065}\u{00ad}txt \u{200d} x"
+            ),
+            "Safe txt  x"
+        );
+        let england = "\u{1f3f4}\u{e0067}\u{e0062}\u{e0065}\u{e006e}\u{e0067}\u{e007f}";
+        let context = format!(
+            "{england} \u{2801}\u{2800}\u{2803} \u{3131}\u{3164} \u{2764}\u{fe0f} \u{645}\u{6cc}\u{200c}\u{62e}"
+        );
+        assert_eq!(bounded_prompt_title(&context), context);
     }
 
     /// Regression: if the prompt UI received a MESSAGE BOX but died

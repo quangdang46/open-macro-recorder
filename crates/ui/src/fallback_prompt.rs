@@ -224,85 +224,26 @@ fn unescape(value: &str) -> String {
 /// original text before handing it to the form, so a raw control
 /// or bidi override embedded in macro/error text would otherwise
 /// land in the window title / body `Text`, where it can forge or
-/// visually reorder the prompt's own wording. Controls and
-/// bidi/line-separator format chars render escaped, like the
-/// shared dialog-line rendering; a body keeps its real newlines,
-/// tabs and CRLF pairs, while a title is one line, so its
-/// newline/tab render escaped too. Zero-width joiner/non-joiner
-/// stay: scripts and emoji sequences need them, and they neither
-/// reorder nor break lines. Escaping and capping share one pass
-/// so the cap bounds the escaped form the form actually lays out
-/// (escape-then-cap), not just the raw input.
+/// visually reorder the prompt's own wording. The rendering is
+/// the shared one ([`openrecorder_engine::display_text`]):
+/// controls, bidi/zero-width format chars, the soft hyphen, tag
+/// chars outside a flag sequence and blank placeholders outside
+/// their script (Hangul fillers, the braille blank, stray
+/// variation selectors) render escaped, so a caption or body
+/// cannot look empty or impersonate the plain wording; a body
+/// keeps its real newlines, tabs and CRLF pairs, while a title
+/// is one line, so its newline/tab render escaped too. A joining
+/// ZWNJ/ZWJ and script-context spelling render as written; an
+/// isolated joiner escapes like the rest. Escaping and capping
+/// share one pass so the cap bounds the escaped form the form
+/// actually lays out (escape-then-cap), not just the raw input.
+/// The initial path stays verbatim: it is editable text to
+/// return, not display text.
 const MAX_TITLE_CHARS: usize = 256;
 const MAX_BODY_CHARS: usize = 4096;
 
 fn bound_display_text(value: &str, max_chars: usize, multiline: bool) -> String {
-    debug_assert!(max_chars > 0);
-    let mut out = String::new();
-    let mut out_chars = 0usize;
-    let mut chars = value.chars().peekable();
-    while let Some(c) = chars.next() {
-        // The rendered piece for `c`, and its char count.
-        let piece: std::borrow::Cow<'_, str> = match c {
-            '\n' if multiline => "\n".into(),
-            '\n' => "\\n".into(),
-            '\r' if multiline && chars.peek() == Some(&'\n') => {
-                chars.next();
-                "\r\n".into()
-            }
-            '\r' => "\\r".into(),
-            '\t' if multiline => "\t".into(),
-            '\t' => "\\t".into(),
-            c if c.is_control()
-                || matches!(
-                    c,
-                    '\u{200b}'
-                        | '\u{200e}'
-                        | '\u{200f}'
-                        | '\u{2028}'
-                        | '\u{2029}'
-                        | '\u{202a}'..='\u{202e}'
-                        | '\u{2060}'
-                        | '\u{2066}'..='\u{2069}'
-                        | '\u{061c}'
-                        | '\u{feff}'
-                ) =>
-            {
-                format!("\\u{{{:x}}}", c as u32).into()
-            }
-            c => {
-                // Ordinary char: append in place, no allocation.
-                if out_chars + 1 > max_chars {
-                    return truncate_display(out, max_chars);
-                }
-                out.push(c);
-                out_chars += 1;
-                continue;
-            }
-        };
-        let piece_chars = piece.chars().count();
-        if out_chars + piece_chars > max_chars {
-            return truncate_display(out, max_chars);
-        }
-        out.push_str(&piece);
-        out_chars += piece_chars;
-    }
-    out
-}
-
-/// Cut an over-cap display string to `max_chars` with a trailing
-/// ellipsis marking the truncation.
-fn truncate_display(mut out: String, max_chars: usize) -> String {
-    if out.chars().count() >= max_chars {
-        let end = out
-            .char_indices()
-            .nth(max_chars - 1)
-            .map(|(idx, _)| idx)
-            .unwrap_or(out.len());
-        out.truncate(end);
-    }
-    out.push('…');
-    out
+    openrecorder_engine::display_text::bounded_display_text(value, max_chars, multiline)
 }
 
 fn message_request(
@@ -1281,6 +1222,35 @@ mod tests {
         );
         assert_eq!(req.title, "Title");
         assert_eq!(req.text, "plain \u{1f468}\u{200d}\u{1f469} text");
+        // The shared invisible set beyond the older bidi/zero-
+        // width subset escapes too — tag chars, blank
+        // placeholders outside their script, stray variation
+        // selectors, the soft hyphen and the remaining default-
+        // ignorables — in title and body alike, and an isolated
+        // joiner escapes; script-context spelling (flag
+        // sequence, braille spacing, Hangul filler, selector
+        // after a base, joining ZWNJ) renders as written.
+        let req = message_request(
+            "Safe\u{e0067}\u{3164}\u{2800}\u{fe0f} \u{2065}\u{00ad}txt \u{200d} x",
+            "body\u{e0067}\u{3164}\u{2800}\u{fe0f} \u{2065}\u{00ad}text",
+            FallbackButtons::Ok,
+            false,
+        );
+        assert_eq!(
+            req.title,
+            "Safe\\u{e0067}\\u{3164}\\u{2800}\\u{fe0f} \\u{2065}\\u{ad}txt \\u{200d} x"
+        );
+        assert_eq!(
+            req.text,
+            "body\\u{e0067}\\u{3164}\\u{2800}\\u{fe0f} \\u{2065}\\u{ad}text"
+        );
+        let england = "\u{1f3f4}\u{e0067}\u{e0062}\u{e0065}\u{e006e}\u{e0067}\u{e007f}";
+        let context = format!(
+            "{england} \u{2801}\u{2800}\u{2803} \u{3131}\u{3164} \u{2764}\u{fe0f} \u{645}\u{6cc}\u{200c}\u{62e}"
+        );
+        let req = message_request(&context, &context, FallbackButtons::Ok, false);
+        assert_eq!(req.title, context);
+        assert_eq!(req.text, context);
         // The cap bounds the escaped form the form lays out, not
         // just the raw input: control-heavy text cannot expand
         // past the cap through escaping.

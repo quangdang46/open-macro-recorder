@@ -286,16 +286,26 @@ pub(crate) fn launcher_file_target(path: &str, cwd: &std::path::Path) -> String 
 /// Full case folding for the bundle-name comparison in
 /// [`macos_resolve_bare_name`]: the shared simple fold
 /// ([`crate::command::simple_fold_char`], which already maps
-/// `ſ` -> `s`, `ı` -> `i`, final sigma and friends) plus the
-/// multi-char expansions plain lowercasing misses — `ß`/`ẞ`
-/// -> `ss`, the Latin ligatures U+FB00..=U+FB06 -> their
-/// letter sequences (`ﬀ` -> `ff`, `ﬁ` -> `fi`, `ﬅ`/`ﬆ` ->
-/// `st`, ...), and `İ` -> `i` + combining dot above (the one
-/// expansion `to_lowercase` already performed, kept so that
-/// spelling keeps matching). Distinct letters that are not
-/// case variants of an expansion stay distinct: `æ` does not
-/// fold to `ae`, nor `œ` to `oe`, so genuinely different
-/// bundle names never collide here.
+/// `ſ` -> `s`, `ı` -> `i`, final sigma, the prosgegrammeni
+/// U+1FBE and the combining ypogegrammeni U+0345 to `ι`, and
+/// friends) plus every multi-char expansion (status `F` in
+/// Unicode's CaseFolding.txt) plain lowercasing misses:
+/// `ß`/`ẞ` -> `ss` and `İ` -> `i` + combining dot above; the
+/// Latin ligatures U+FB00..=U+FB06 -> their letter sequences
+/// (`ﬀ` -> `ff`, `ﬁ` -> `fi`, `ﬅ`/`ﬆ` -> `st`, ...) and the
+/// remaining Latin expansions (`ŉ` -> `ʼn`, `ǰ` -> `j` +
+/// combining caron, U+1E96..=U+1E9A -> letter + combining
+/// mark); the Armenian ligatures (`ﬓ` -> `մն`, `ﬔ` -> `մե`,
+/// `ﬕ` -> `մի`, `ﬖ` -> `վն`, `ﬗ` -> `մխ`, `և` -> `եւ`); and
+/// the Greek expansions — ypogegrammeni/prosgegrammeni
+/// letters fold to their base letter plus `ι` (`ᾀ`/`ᾈ` ->
+/// `ἀι`, `ᾳ`/`ᾼ` -> `αι`, ...), and the dialytika,
+/// perispomeni and psili letters fold to letter + combining
+/// marks (`ΐ` -> `ι` + dialytika + tonos, `ᾶ` -> `α` +
+/// perispomeni, ...). Distinct letters that are not case
+/// variants of an expansion stay distinct: `æ` does not fold
+/// to `ae`, nor `œ` to `oe`, so genuinely different bundle
+/// names never collide here.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn fold_bundle_name(name: &str) -> String {
     let mut folded = String::with_capacity(name.len());
@@ -303,12 +313,86 @@ fn fold_bundle_name(name: &str) -> String {
         match c {
             'ß' | 'ẞ' => folded.push_str("ss"),
             '\u{0130}' => folded.push_str("i\u{0307}"),
+            // Remaining Latin expansions.
+            '\u{0149}' => folded.push_str("\u{02BC}n"),
+            '\u{01F0}' => folded.push_str("j\u{030C}"),
+            '\u{1E96}' => folded.push_str("h\u{0331}"),
+            '\u{1E97}' => folded.push_str("t\u{0308}"),
+            '\u{1E98}' => folded.push_str("w\u{030A}"),
+            '\u{1E99}' => folded.push_str("y\u{030A}"),
+            '\u{1E9A}' => folded.push_str("a\u{02BE}"),
+            // Armenian ligatures.
+            '\u{0587}' => folded.push_str("\u{0565}\u{0582}"),
+            '\u{FB13}' => folded.push_str("\u{0574}\u{0576}"),
+            '\u{FB14}' => folded.push_str("\u{0574}\u{0565}"),
+            '\u{FB15}' => folded.push_str("\u{0574}\u{056B}"),
+            '\u{FB16}' => folded.push_str("\u{057E}\u{0576}"),
+            '\u{FB17}' => folded.push_str("\u{0574}\u{056D}"),
+            // Latin ligatures.
             '\u{FB00}' => folded.push_str("ff"),
             '\u{FB01}' => folded.push_str("fi"),
             '\u{FB02}' => folded.push_str("fl"),
             '\u{FB03}' => folded.push_str("ffi"),
             '\u{FB04}' => folded.push_str("ffl"),
             '\u{FB05}' | '\u{FB06}' => folded.push_str("st"),
+            // Greek dialytika/perispomeni/psili expansions.
+            // U+1FD3/U+1FE3 are the polytonic spellings of
+            // U+0390/U+03B0 and share their expansion.
+            '\u{0390}' | '\u{1FD3}' => folded.push_str("\u{03B9}\u{0308}\u{0301}"),
+            '\u{03B0}' | '\u{1FE3}' => folded.push_str("\u{03C5}\u{0308}\u{0301}"),
+            '\u{1F50}' => folded.push_str("\u{03C5}\u{0313}"),
+            '\u{1F52}' => folded.push_str("\u{03C5}\u{0313}\u{0300}"),
+            '\u{1F54}' => folded.push_str("\u{03C5}\u{0313}\u{0301}"),
+            '\u{1F56}' => folded.push_str("\u{03C5}\u{0313}\u{0342}"),
+            '\u{1FB6}' => folded.push_str("\u{03B1}\u{0342}"),
+            '\u{1FC6}' => folded.push_str("\u{03B7}\u{0342}"),
+            '\u{1FD6}' => folded.push_str("\u{03B9}\u{0342}"),
+            '\u{1FE6}' => folded.push_str("\u{03C5}\u{0342}"),
+            '\u{1FF6}' => folded.push_str("\u{03C9}\u{0342}"),
+            '\u{1FD2}' => folded.push_str("\u{03B9}\u{0308}\u{0300}"),
+            '\u{1FD7}' => folded.push_str("\u{03B9}\u{0308}\u{0342}"),
+            '\u{1FE2}' => folded.push_str("\u{03C5}\u{0308}\u{0300}"),
+            '\u{1FE7}' => folded.push_str("\u{03C5}\u{0308}\u{0342}"),
+            '\u{1FE4}' => folded.push_str("\u{03C1}\u{0313}"),
+            // Greek ypogegrammeni/prosgegrammeni singles:
+            // base letter (with its accent) plus iota. The
+            // capital prosgegrammeni forms share the small
+            // letter's expansion.
+            '\u{1FB2}' => folded.push_str("\u{1F70}\u{03B9}"),
+            '\u{1FB3}' | '\u{1FBC}' => folded.push_str("\u{03B1}\u{03B9}"),
+            '\u{1FB4}' => folded.push_str("\u{03AC}\u{03B9}"),
+            '\u{1FB7}' => folded.push_str("\u{03B1}\u{0342}\u{03B9}"),
+            '\u{1FC2}' => folded.push_str("\u{1F74}\u{03B9}"),
+            '\u{1FC3}' | '\u{1FCC}' => folded.push_str("\u{03B7}\u{03B9}"),
+            '\u{1FC4}' => folded.push_str("\u{03AE}\u{03B9}"),
+            '\u{1FC7}' => folded.push_str("\u{03B7}\u{0342}\u{03B9}"),
+            '\u{1FF2}' => folded.push_str("\u{1F7C}\u{03B9}"),
+            '\u{1FF3}' | '\u{1FFC}' => folded.push_str("\u{03C9}\u{03B9}"),
+            '\u{1FF4}' => folded.push_str("\u{03CE}\u{03B9}"),
+            '\u{1FF7}' => folded.push_str("\u{03C9}\u{0342}\u{03B9}"),
+            // The breathing/accent ypogegrammeni blocks
+            // U+1F80..=U+1FAF fold to the matching
+            // U+1F00/U+1F20/U+1F60-block letter plus iota;
+            // the capital (prosgegrammeni) half of each block
+            // folds to the same expansion as the small half.
+            c @ ('\u{1F80}'..='\u{1F87}' | '\u{1F90}'..='\u{1F97}' | '\u{1FA0}'..='\u{1FA7}') => {
+                let offset = match c {
+                    '\u{1F80}'..='\u{1F87}' => 0x80,
+                    '\u{1F90}'..='\u{1F97}' => 0x70,
+                    _ => 0x40,
+                };
+                folded.push(char::from_u32(c as u32 - offset).unwrap_or(c));
+                folded.push('\u{03B9}');
+            }
+            c @ ('\u{1F88}'..='\u{1F8F}' | '\u{1F98}'..='\u{1F9F}' | '\u{1FA8}'..='\u{1FAF}') => {
+                let offset = match c {
+                    '\u{1F88}'..='\u{1F8F}' => 0x88,
+                    '\u{1F98}'..='\u{1F9F}' => 0x78,
+                    _ => 0x48,
+                };
+                folded.push(char::from_u32(c as u32 - offset).unwrap_or(c));
+                folded.push('\u{03B9}');
+            }
             _ => folded.push(crate::command::simple_fold_char(c)),
         }
     }
@@ -342,7 +426,7 @@ fn fold_bundle_name(name: &str) -> String {
 /// with a warning rather than guessing. The fold is full case
 /// folding ([`fold_bundle_name`]), so exotic spellings match
 /// their expansion too (`ſafari`/`Safari`, `Straße`/`Strasse`,
-/// `ﬁle`/`File`). The cwd/`PATH`/bin
+/// `ﬁle`/`File`, `ﬓաց`/`մնաց`, `ᾳ`/`αι`). The cwd/`PATH`/bin
 /// lookups stay exact-case, like the shell. Pure with injected
 /// filesystem probes so the order is unit-testable off-macOS.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -1020,11 +1104,126 @@ mod tests {
             ),
             None
         );
+        // Non-Latin expansions match in either direction too:
+        // Armenian ligatures, Greek ypogegrammeni/
+        // prosgegrammeni and dialytika/perispomeni/psili
+        // letters, and the remaining Latin expansions. Each
+        // pair is (expansion spelling, single-char spelling);
+        // both typed directions must find the other bundle.
+        for (expanded, single) in [
+            // Armenian: մն մե մի վն մխ եւ.
+            ("\u{0574}\u{0576}աց", "\u{FB13}աց"),
+            ("\u{0574}\u{0565}ծ", "\u{FB14}ծ"),
+            ("\u{0574}\u{056B}շտ", "\u{FB15}շտ"),
+            ("\u{057E}\u{0576}աս", "\u{FB16}աս"),
+            ("\u{0574}\u{056D}իթար", "\u{FB17}իթար"),
+            ("\u{0565}\u{0582}րոպա", "\u{0587}րոպա"),
+            // Greek ypogegrammeni/prosgegrammeni: ἀι (small
+            // and capital), ἠι, ὠι, αι, ηι, ωι, ᾷ spelled out.
+            ("\u{1F00}\u{03B9}δης", "\u{1F80}δης"),
+            ("\u{1F00}\u{03B9}δης", "\u{1F88}δης"),
+            ("\u{1F20}\u{03B9}δης", "\u{1F90}δης"),
+            ("\u{1F20}\u{03B9}δης", "\u{1F98}δης"),
+            ("\u{1F60}\u{03B9}δης", "\u{1FA0}δης"),
+            ("\u{1F60}\u{03B9}δης", "\u{1FA8}δης"),
+            ("\u{03B1}\u{03B9}δης", "\u{1FB3}δης"),
+            ("\u{03B1}\u{03B9}δης", "\u{1FBC}δης"),
+            ("\u{03B7}\u{03B9}δης", "\u{1FC3}δης"),
+            ("\u{03B7}\u{03B9}δης", "\u{1FCC}δης"),
+            ("\u{03C9}\u{03B9}δης", "\u{1FF3}δης"),
+            ("\u{03C9}\u{03B9}δης", "\u{1FFC}δης"),
+            ("\u{03B1}\u{0342}\u{03B9}δης", "\u{1FB7}δης"),
+            // The combining ypogegrammeni spelling folds to
+            // the same iota.
+            ("\u{03B1}\u{0345}δης", "\u{1FB3}δης"),
+            // Greek dialytika/perispomeni/psili letters.
+            ("\u{03B9}\u{0308}\u{0301}δης", "\u{0390}δης"),
+            ("\u{03B9}\u{0308}\u{0301}δης", "\u{1FD3}δης"),
+            ("\u{03C5}\u{0308}\u{0301}δης", "\u{03B0}δης"),
+            ("\u{03C5}\u{0308}\u{0301}δης", "\u{1FE3}δης"),
+            ("\u{03B1}\u{0342}δης", "\u{1FB6}δης"),
+            ("\u{03C5}\u{0313}δης", "\u{1F50}δης"),
+            ("\u{03C1}\u{0313}δης", "\u{1FE4}δης"),
+            // Remaining Latin expansions: ʼn, j + caron,
+            // h/t/w/y + combining mark, a + half ring.
+            ("\u{02BC}nasa", "\u{0149}asa"),
+            ("j\u{030C}asa", "\u{01F0}asa"),
+            ("h\u{0331}asa", "\u{1E96}asa"),
+            ("t\u{0308}asa", "\u{1E97}asa"),
+            ("w\u{030A}asa", "\u{1E98}asa"),
+            ("y\u{030A}asa", "\u{1E99}asa"),
+            ("a\u{02BE}asa", "\u{1E9A}asa"),
+        ] {
+            let expanded_bundle = format!("/Applications/{expanded}.app");
+            let single_bundle = format!("/Applications/{single}.app");
+            assert_eq!(
+                both(single, &[&expanded_bundle]).as_deref(),
+                Some(expanded_bundle.as_str()),
+                "{single:?} -> {expanded:?}"
+            );
+            assert_eq!(
+                both(expanded, &[&single_bundle]).as_deref(),
+                Some(single_bundle.as_str()),
+                "{expanded:?} -> {single:?}"
+            );
+        }
+        // Cherokee already matched through plain lowercasing
+        // (capital folds to the small letter), the opposite
+        // normal form from CaseFolding.txt but the same
+        // equivalence; pin both directions.
+        assert_eq!(
+            both("\u{AB70}test", &["/Applications/\u{13A0}test.app"]).as_deref(),
+            Some("/Applications/\u{13A0}test.app")
+        );
+        assert_eq!(
+            both("\u{13A0}test", &["/Applications/\u{AB70}test.app"]).as_deref(),
+            Some("/Applications/\u{AB70}test.app")
+        );
+        // Exact name still beats a non-Latin variant in an
+        // earlier folder.
+        assert_eq!(
+            both(
+                "\u{03B1}\u{03B9}",
+                &[
+                    "/home/u/Applications/\u{1FB3}.app",
+                    "/Applications/\u{03B1}\u{03B9}.app",
+                ]
+            )
+            .as_deref(),
+            Some("/Applications/\u{03B1}\u{03B9}.app")
+        );
+        // Two non-Latin variants in one folder are ambiguous
+        // for a third spelling: decline; typing either exact
+        // name still resolves.
+        let armenian = [
+            "/home/u/Applications/\u{FB13}աց.app",
+            "/home/u/Applications/\u{0574}\u{0576}աց.app",
+        ];
+        assert_eq!(both("\u{0544}\u{0546}ԱՑ", &armenian), None);
+        assert_eq!(
+            both("\u{FB13}աց", &armenian).as_deref(),
+            Some("/home/u/Applications/\u{FB13}աց.app")
+        );
+        assert_eq!(
+            both("\u{0574}\u{0576}աց", &armenian).as_deref(),
+            Some("/home/u/Applications/\u{0574}\u{0576}աց.app")
+        );
+        let greek = [
+            "/home/u/Applications/\u{1FB3}.app",
+            "/home/u/Applications/\u{03B1}\u{03B9}.app",
+        ];
+        assert_eq!(both("\u{0391}\u{0399}", &greek), None);
+        assert_eq!(
+            both("\u{1FB3}", &greek).as_deref(),
+            Some("/home/u/Applications/\u{1FB3}.app")
+        );
         // Genuinely different names do not collide: a single `s`
         // is not `ß`, a ligature is not one of its letters, and
         // `æ`/`œ` are distinct letters, not `ae`/`oe` spellings.
         assert_eq!(both("strase", &["/Applications/Straße.app"]), None);
         assert_eq!(both("fie", &["/Applications/ﬁle.app"]), None);
+        assert_eq!(both("\u{0574}աց", &["/Applications/\u{FB13}աց.app"]), None);
+        assert_eq!(both("\u{03B1}", &["/Applications/\u{1FB3}.app"]), None);
         assert_eq!(both("aether", &["/Applications/Æther.app"]), None);
         assert_eq!(both("oeuvre", &["/Applications/Œuvre.app"]), None);
         // A dangling bundle symlink the scan can see but `exists`
@@ -1035,6 +1234,125 @@ mod tests {
         // Documents and PATH tools stay exact-case.
         assert_eq!(both("Notes.txt", &["/work/notes.txt"]), None);
         assert_eq!(both("python3", &["/usr/bin/Python3"]), None);
+    }
+
+    /// Every multi-char (status `F`) mapping in Unicode's
+    /// CaseFolding.txt, pinned exhaustively so a future edit
+    /// cannot silently drop an expansion family (the Latin
+    /// ligatures landed first; Armenian and Greek followed).
+    /// The expansion itself must fold to itself, or the two
+    /// spellings would not meet.
+    #[test]
+    fn fold_bundle_name_expands_every_full_fold() {
+        for (single, expanded) in [
+            ("\u{00DF}", "\u{0073}\u{0073}"),
+            ("\u{0130}", "\u{0069}\u{0307}"),
+            ("\u{0149}", "\u{02BC}\u{006E}"),
+            ("\u{01F0}", "\u{006A}\u{030C}"),
+            ("\u{0390}", "\u{03B9}\u{0308}\u{0301}"),
+            ("\u{03B0}", "\u{03C5}\u{0308}\u{0301}"),
+            ("\u{0587}", "\u{0565}\u{0582}"),
+            ("\u{1E96}", "\u{0068}\u{0331}"),
+            ("\u{1E97}", "\u{0074}\u{0308}"),
+            ("\u{1E98}", "\u{0077}\u{030A}"),
+            ("\u{1E99}", "\u{0079}\u{030A}"),
+            ("\u{1E9A}", "\u{0061}\u{02BE}"),
+            ("\u{1E9E}", "\u{0073}\u{0073}"),
+            ("\u{1F50}", "\u{03C5}\u{0313}"),
+            ("\u{1F52}", "\u{03C5}\u{0313}\u{0300}"),
+            ("\u{1F54}", "\u{03C5}\u{0313}\u{0301}"),
+            ("\u{1F56}", "\u{03C5}\u{0313}\u{0342}"),
+            ("\u{1F80}", "\u{1F00}\u{03B9}"),
+            ("\u{1F81}", "\u{1F01}\u{03B9}"),
+            ("\u{1F82}", "\u{1F02}\u{03B9}"),
+            ("\u{1F83}", "\u{1F03}\u{03B9}"),
+            ("\u{1F84}", "\u{1F04}\u{03B9}"),
+            ("\u{1F85}", "\u{1F05}\u{03B9}"),
+            ("\u{1F86}", "\u{1F06}\u{03B9}"),
+            ("\u{1F87}", "\u{1F07}\u{03B9}"),
+            ("\u{1F88}", "\u{1F00}\u{03B9}"),
+            ("\u{1F89}", "\u{1F01}\u{03B9}"),
+            ("\u{1F8A}", "\u{1F02}\u{03B9}"),
+            ("\u{1F8B}", "\u{1F03}\u{03B9}"),
+            ("\u{1F8C}", "\u{1F04}\u{03B9}"),
+            ("\u{1F8D}", "\u{1F05}\u{03B9}"),
+            ("\u{1F8E}", "\u{1F06}\u{03B9}"),
+            ("\u{1F8F}", "\u{1F07}\u{03B9}"),
+            ("\u{1F90}", "\u{1F20}\u{03B9}"),
+            ("\u{1F91}", "\u{1F21}\u{03B9}"),
+            ("\u{1F92}", "\u{1F22}\u{03B9}"),
+            ("\u{1F93}", "\u{1F23}\u{03B9}"),
+            ("\u{1F94}", "\u{1F24}\u{03B9}"),
+            ("\u{1F95}", "\u{1F25}\u{03B9}"),
+            ("\u{1F96}", "\u{1F26}\u{03B9}"),
+            ("\u{1F97}", "\u{1F27}\u{03B9}"),
+            ("\u{1F98}", "\u{1F20}\u{03B9}"),
+            ("\u{1F99}", "\u{1F21}\u{03B9}"),
+            ("\u{1F9A}", "\u{1F22}\u{03B9}"),
+            ("\u{1F9B}", "\u{1F23}\u{03B9}"),
+            ("\u{1F9C}", "\u{1F24}\u{03B9}"),
+            ("\u{1F9D}", "\u{1F25}\u{03B9}"),
+            ("\u{1F9E}", "\u{1F26}\u{03B9}"),
+            ("\u{1F9F}", "\u{1F27}\u{03B9}"),
+            ("\u{1FA0}", "\u{1F60}\u{03B9}"),
+            ("\u{1FA1}", "\u{1F61}\u{03B9}"),
+            ("\u{1FA2}", "\u{1F62}\u{03B9}"),
+            ("\u{1FA3}", "\u{1F63}\u{03B9}"),
+            ("\u{1FA4}", "\u{1F64}\u{03B9}"),
+            ("\u{1FA5}", "\u{1F65}\u{03B9}"),
+            ("\u{1FA6}", "\u{1F66}\u{03B9}"),
+            ("\u{1FA7}", "\u{1F67}\u{03B9}"),
+            ("\u{1FA8}", "\u{1F60}\u{03B9}"),
+            ("\u{1FA9}", "\u{1F61}\u{03B9}"),
+            ("\u{1FAA}", "\u{1F62}\u{03B9}"),
+            ("\u{1FAB}", "\u{1F63}\u{03B9}"),
+            ("\u{1FAC}", "\u{1F64}\u{03B9}"),
+            ("\u{1FAD}", "\u{1F65}\u{03B9}"),
+            ("\u{1FAE}", "\u{1F66}\u{03B9}"),
+            ("\u{1FAF}", "\u{1F67}\u{03B9}"),
+            ("\u{1FB2}", "\u{1F70}\u{03B9}"),
+            ("\u{1FB3}", "\u{03B1}\u{03B9}"),
+            ("\u{1FB4}", "\u{03AC}\u{03B9}"),
+            ("\u{1FB6}", "\u{03B1}\u{0342}"),
+            ("\u{1FB7}", "\u{03B1}\u{0342}\u{03B9}"),
+            ("\u{1FBC}", "\u{03B1}\u{03B9}"),
+            ("\u{1FC2}", "\u{1F74}\u{03B9}"),
+            ("\u{1FC3}", "\u{03B7}\u{03B9}"),
+            ("\u{1FC4}", "\u{03AE}\u{03B9}"),
+            ("\u{1FC6}", "\u{03B7}\u{0342}"),
+            ("\u{1FC7}", "\u{03B7}\u{0342}\u{03B9}"),
+            ("\u{1FCC}", "\u{03B7}\u{03B9}"),
+            ("\u{1FD2}", "\u{03B9}\u{0308}\u{0300}"),
+            ("\u{1FD3}", "\u{03B9}\u{0308}\u{0301}"),
+            ("\u{1FD6}", "\u{03B9}\u{0342}"),
+            ("\u{1FD7}", "\u{03B9}\u{0308}\u{0342}"),
+            ("\u{1FE2}", "\u{03C5}\u{0308}\u{0300}"),
+            ("\u{1FE3}", "\u{03C5}\u{0308}\u{0301}"),
+            ("\u{1FE4}", "\u{03C1}\u{0313}"),
+            ("\u{1FE6}", "\u{03C5}\u{0342}"),
+            ("\u{1FE7}", "\u{03C5}\u{0308}\u{0342}"),
+            ("\u{1FF2}", "\u{1F7C}\u{03B9}"),
+            ("\u{1FF3}", "\u{03C9}\u{03B9}"),
+            ("\u{1FF4}", "\u{03CE}\u{03B9}"),
+            ("\u{1FF6}", "\u{03C9}\u{0342}"),
+            ("\u{1FF7}", "\u{03C9}\u{0342}\u{03B9}"),
+            ("\u{1FFC}", "\u{03C9}\u{03B9}"),
+            ("\u{FB00}", "\u{0066}\u{0066}"),
+            ("\u{FB01}", "\u{0066}\u{0069}"),
+            ("\u{FB02}", "\u{0066}\u{006C}"),
+            ("\u{FB03}", "\u{0066}\u{0066}\u{0069}"),
+            ("\u{FB04}", "\u{0066}\u{0066}\u{006C}"),
+            ("\u{FB05}", "\u{0073}\u{0074}"),
+            ("\u{FB06}", "\u{0073}\u{0074}"),
+            ("\u{FB13}", "\u{0574}\u{0576}"),
+            ("\u{FB14}", "\u{0574}\u{0565}"),
+            ("\u{FB15}", "\u{0574}\u{056B}"),
+            ("\u{FB16}", "\u{057E}\u{0576}"),
+            ("\u{FB17}", "\u{0574}\u{056D}"),
+        ] {
+            assert_eq!(fold_bundle_name(single), expanded, "{single:?}");
+            assert_eq!(fold_bundle_name(expanded), expanded, "{expanded:?}");
+        }
     }
 
     /// Regression: macOS `run_as_admin` was ignored, so an OPEN
