@@ -500,6 +500,66 @@ fn write_if_changed(path: &Path, bytes: &[u8]) -> io::Result<()> {
     openrecorder_engine::write_file_atomic(path, bytes)
 }
 
+/// Read `mimeapps.list` for merging: a missing file is an empty
+/// body, every other failure is an error — merging from empty and
+/// replacing the shared file would wipe every other app's
+/// defaults.
+#[cfg(target_os = "linux")]
+fn read_mimeapps(path: &Path) -> io::Result<String> {
+    match openrecorder_engine::read_store_text(path) {
+        Ok(text) => Ok(text),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Merge our default into `mimeapps.list` without clobbering a
+/// concurrent edit. The file is shared (every app's defaults, plus
+/// settings tools and sync clients writing it at any time), and
+/// registration reads it before writing the mime package / icon /
+/// desktop entry, so merging that early snapshot at the end used
+/// to silently drop whatever another process had written in
+/// between. Instead, re-read immediately before committing: if
+/// the content changed since the snapshot the merge is based on,
+/// re-merge from the fresh content and check again, a bounded
+/// number of times. A file that keeps changing under us is left
+/// exactly as its last writer wrote it and reported as an error
+/// (the caller logs it; the next launch retries) rather than
+/// overwritten from a stale snapshot. The remaining window is
+/// the re-read-to-rename gap itself, which no lock other writers
+/// honour could close. Unchanged content still goes through
+/// [`write_if_changed`], so an already-correct file keeps its
+/// inode/mtime and a read-only-but-correct file still succeeds.
+#[cfg(target_os = "linux")]
+fn write_mimeapps_merged(path: &Path, existing: String) -> io::Result<()> {
+    write_mimeapps_merged_with(path, existing, &mut || {})
+}
+
+/// [`write_mimeapps_merged`] with a seam invoked between computing
+/// each merged body and the re-read that guards its commit, so
+/// tests can land a concurrent edit at exactly that point.
+#[cfg(target_os = "linux")]
+fn write_mimeapps_merged_with(
+    path: &Path,
+    mut existing: String,
+    before_commit: &mut dyn FnMut(),
+) -> io::Result<()> {
+    for _ in 0..4 {
+        let merged = merge_mimeapps(&existing);
+        before_commit();
+        let fresh = read_mimeapps(path)?;
+        if fresh != existing {
+            existing = fresh;
+            continue;
+        }
+        return write_if_changed(path, merged.as_bytes());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::WouldBlock,
+        "mimeapps.list kept changing during registration; not overwriting it",
+    ))
+}
+
 /// Linux registration with explicit base dirs (the testable core;
 /// [`register_mcr_association`] resolves the real XDG dirs).
 /// Writes, creating parent dirs as needed:
@@ -547,11 +607,7 @@ pub fn register_linux_association(
     // atomically replace the file — that wiped every other app's
     // default associations.
     let mimeapps = config_home.join("mimeapps.list");
-    let existing = match openrecorder_engine::read_store_text(&mimeapps) {
-        Ok(text) => text,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
-        Err(e) => return Err(e),
-    };
+    let existing = read_mimeapps(&mimeapps)?;
 
     let mime_dir = data_home.join("mime").join("packages");
     std::fs::create_dir_all(&mime_dir)?;
@@ -582,8 +638,10 @@ pub fn register_linux_association(
         std::fs::create_dir_all(parent)?;
     }
     // mimeapps.list is a SHARED user file (every app's defaults) —
-    // atomic replace so a crash mid-write can't truncate it.
-    write_if_changed(&mimeapps, merge_mimeapps(&existing).as_bytes())?;
+    // merge against a fresh re-read so a concurrent edit made
+    // while the files above were written is preserved, and commit
+    // by atomic replace so a crash mid-write can't truncate it.
+    write_mimeapps_merged(&mimeapps, existing)?;
 
     refresh_linux_mime_database(&data_home.join("mime"));
     refresh_linux_desktop_database(&apps_dir);
@@ -1145,6 +1203,91 @@ mod tests {
                 assert_eq!(md.modified().unwrap(), *mtime, "mtime changed for {f:?}");
                 std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o644)).unwrap();
             }
+        }
+
+        #[test]
+        fn mimeapps_write_preserves_concurrent_edit() {
+            // Another process rewrites the shared file between our
+            // snapshot and our commit (here: at the seam right
+            // before the guarding re-read). Merging the stale
+            // snapshot used to silently drop their new default;
+            // the write must re-merge from the fresh content.
+            let (dir, _guard) = tmp_dir("mimeapps-concurrent");
+            let mimeapps = dir.join("mimeapps.list");
+            std::fs::write(
+                &mimeapps,
+                "[Default Applications]\ntext/plain=gedit.desktop\n",
+            )
+            .unwrap();
+            let existing = read_mimeapps(&mimeapps).unwrap();
+            let mut edited = false;
+            write_mimeapps_merged_with(&mimeapps, existing, &mut || {
+                if !edited {
+                    edited = true;
+                    std::fs::write(
+                        &mimeapps,
+                        "[Default Applications]\ntext/plain=gedit.desktop\n\
+                         image/png=eog.desktop\n",
+                    )
+                    .unwrap();
+                }
+            })
+            .unwrap();
+            let text = std::fs::read_to_string(&mimeapps).unwrap();
+            assert!(text.contains("image/png=eog.desktop\n"), "{text}");
+            assert!(text.contains("text/plain=gedit.desktop\n"), "{text}");
+            assert!(
+                text.contains(&format!("{MCR_MIME_TYPE}={MCR_DESKTOP_FILE}\n")),
+                "{text}"
+            );
+
+            // Same race from "file did not exist yet": a file
+            // created concurrently must be merged into, not
+            // replaced by a merge from empty.
+            let mimeapps = dir.join("mimeapps-created.list");
+            let mut edited = false;
+            write_mimeapps_merged_with(&mimeapps, String::new(), &mut || {
+                if !edited {
+                    edited = true;
+                    std::fs::write(
+                        &mimeapps,
+                        "[Default Applications]\ntext/plain=gedit.desktop\n",
+                    )
+                    .unwrap();
+                }
+            })
+            .unwrap();
+            let text = std::fs::read_to_string(&mimeapps).unwrap();
+            assert!(text.contains("text/plain=gedit.desktop\n"), "{text}");
+            assert!(
+                text.contains(&format!("{MCR_MIME_TYPE}={MCR_DESKTOP_FILE}\n")),
+                "{text}"
+            );
+        }
+
+        #[test]
+        fn mimeapps_write_gives_up_instead_of_clobbering_changing_file() {
+            // A file that changes on every attempt is left exactly
+            // as its last writer wrote it, with an error for the
+            // caller to log — never overwritten from a stale merge.
+            let (dir, _guard) = tmp_dir("mimeapps-changing");
+            let mimeapps = dir.join("mimeapps.list");
+            std::fs::write(&mimeapps, "[Default Applications]\n").unwrap();
+            let existing = read_mimeapps(&mimeapps).unwrap();
+            let mut edits = 0;
+            let result = write_mimeapps_merged_with(&mimeapps, existing, &mut || {
+                edits += 1;
+                std::fs::write(
+                    &mimeapps,
+                    format!("[Default Applications]\n# concurrent {edits}\n"),
+                )
+                .unwrap();
+            });
+            assert!(result.is_err(), "changing file must not be clobbered");
+            assert_eq!(
+                std::fs::read_to_string(&mimeapps).unwrap(),
+                format!("[Default Applications]\n# concurrent {edits}\n")
+            );
         }
 
         #[test]

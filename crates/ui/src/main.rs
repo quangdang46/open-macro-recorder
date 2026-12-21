@@ -460,6 +460,24 @@ fn gui_instance_should_prompt(outcome: GuiInstanceOutcome) -> bool {
     )
 }
 
+/// Run `.mcr` association registration for this exe, returning the
+/// bounded one-line error to log, if any. A `current_exe()` failure
+/// is an error like any registration failure: silently skipping
+/// registration left double-click broken with no diagnostic at
+/// all, while a failed registry/freedesktop write at least logged.
+fn file_association_error(
+    exe: std::io::Result<std::path::PathBuf>,
+    register: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> Option<String> {
+    match exe {
+        Ok(exe) => register(&exe).err().map(|e| bounded_error_line(&e)),
+        Err(e) => Some(format!(
+            "cannot locate own executable: {}",
+            bounded_error_line(&e)
+        )),
+    }
+}
+
 fn main_inner() -> ExitCode {
     // `Environment.GetCommandLineArgs` minus argv[0] — `CmdArgsList[1]`
     // is `raw[0]` here (see `app::cli` docs for the exact semantics).
@@ -690,13 +708,11 @@ fn main_inner() -> ExitCode {
     // every first-instance start. Windows writes the HKCU keys, Linux
     // writes the freedesktop files; macOS is a documented no-op
     // (internal design notes E2).
-    if let Ok(exe) = std::env::current_exe() {
-        if let Err(e) = app::file_assoc::register_mcr_association(&exe) {
-            openrecorder_engine::err_line!(
-                "openrecorder: .mcr association failed: {}",
-                bounded_error_line(&e)
-            );
-        }
+    if let Some(e) = file_association_error(
+        std::env::current_exe(),
+        app::file_assoc::register_mcr_association,
+    ) {
+        openrecorder_engine::err_line!("openrecorder: .mcr association failed: {}", e);
     }
 
     // `InstanceServer` — the `WM_SHOWME` receiver. Callbacks fire on the
@@ -4358,6 +4374,42 @@ mod tests {
         let line = bounded_error_line(&long);
         assert!(line.chars().count() <= 384, "{}", line.len());
         assert!(line.ends_with("tail"), "{line}");
+    }
+
+    #[test]
+    fn file_association_current_exe_failure_is_surfaced() {
+        // `current_exe()` failing used to skip registration
+        // silently (`if let Ok(exe)`), so double-click stayed
+        // broken with no log line. It must surface like a
+        // registration failure, bounded/escaped, and registration
+        // must not run without an exe path.
+        let err =
+            std::io::Error::new(std::io::ErrorKind::NotFound, "gone\nopenrecorder: forged");
+        let line = file_association_error(Err(err), |_| {
+            panic!("registration must not run without an exe path")
+        })
+        .expect("current_exe failure must surface");
+        assert!(line.starts_with("cannot locate own executable: "), "{line}");
+        assert!(!line.contains('\n'), "{line:?}");
+        assert!(line.contains("\\n"), "{line:?}");
+        // Registration failure and success keep their behaviour.
+        let line = file_association_error(
+            Ok(std::path::PathBuf::from("/opt/openrecorder")),
+            |_| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "denied",
+                ))
+            },
+        );
+        assert_eq!(line.as_deref(), Some("denied"));
+        assert_eq!(
+            file_association_error(
+                Ok(std::path::PathBuf::from("/opt/openrecorder")),
+                |_| Ok(())
+            ),
+            None
+        );
     }
 
     #[test]
