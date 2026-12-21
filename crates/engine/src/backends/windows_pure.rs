@@ -191,6 +191,21 @@ pub fn clipboard_format_is_snapshotable(format: u32) -> bool {
     !CLIPBOARD_SKIPPED_FORMATS.contains(&format)
 }
 
+/// Whether an all-formats snapshot that copied `retained`
+/// formats is only partial: an enumeration/copy failure always
+/// is, and so is a clipboard whose every format was skipped
+/// (`saw_skipped` with nothing retained) — restoring that
+/// empty list would clear real contents (a lone GDI-handle
+/// format with no synthesized HGLOBAL counterpart) while
+/// passing as a clean empty-clipboard restore. Skipped formats
+/// beside retained ones stay quiet: the synthesized
+/// counterparts (CF_DIB for CF_BITMAP, CF_METAFILEPICT for
+/// CF_ENHMETAFILE) are enumerated and copied, so the contents
+/// do come back.
+pub fn clipboard_snapshot_is_partial(partial: bool, saw_skipped: bool, retained: usize) -> bool {
+    partial || (saw_skipped && retained == 0)
+}
+
 /// Running total for the capped all-formats snapshot: adding a
 /// format payload of `size` bytes to the `used` bytes already
 /// copied stays within `max_bytes`, or `None` when it would pass
@@ -903,6 +918,22 @@ mod tests {
         for f in [0u32, 1, 3, 8, 13, 17, 0xC000_0001] {
             assert!(clipboard_format_is_snapshotable(f), "format {f}");
         }
+    }
+
+    #[test]
+    fn clipboard_snapshot_partial_splits_skipped_only_from_empty() {
+        // Truly empty clipboard: nothing skipped, nothing
+        // retained — a clean snapshot restoring the empty state.
+        assert!(!clipboard_snapshot_is_partial(false, false, 0));
+        // Only skipped GDI-handle formats: nothing retained to
+        // restore, so the snapshot is partial and must warn
+        // instead of clearing the contents quietly.
+        assert!(clipboard_snapshot_is_partial(false, true, 0));
+        // Skipped beside retained (the synthesized HGLOBAL
+        // counterpart was copied): quiet.
+        assert!(!clipboard_snapshot_is_partial(false, true, 1));
+        // An enumeration/copy failure is partial regardless.
+        assert!(clipboard_snapshot_is_partial(true, false, 3));
     }
 
     #[test]
