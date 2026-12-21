@@ -84,14 +84,13 @@ fn string_value(dict: &CFDictionary, key: &str) -> String {
     }
     // SAFETY: name/owner values are CFString (or absent).
     let s = unsafe { CFString::wrap_under_get_rule(ptr as _) }.to_string();
-    // C# reads titles through `CFStringGetCString(..., bufferSize=1024,
-    // kCFStringEncodingUTF8)` into a `StringBuilder(1024)` — the budget
-    // is UTF-8 BYTES (not UTF-16 units): ~350 CJK chars (~1050 UTF-8
-    // bytes) already fail and yield "".
-    if s.len() > 1023 {
-        return String::new();
-    }
-    s
+    // Apply the title bound every backend shares, in characters.
+    // A long title is truncated at that bound, never dropped
+    // whole: dropping it made the window invisible to title
+    // matching (and to the front-window check) once its UTF-8
+    // form passed ~1 KiB, while other platforms still matched
+    // the same title.
+    crate::backends::window_title::bound_window_title(s)
 }
 
 fn parse_entry(dict: &CFDictionary) -> WindowEntry {
