@@ -2212,11 +2212,135 @@ fn pid_is_alive(pid: u32) -> bool {
     }
 }
 
+/// Base of the short staging name an atomic writer falls back to
+/// when the destination name itself leaves no room for the usual
+/// `<name>.tmp.<pid>.<counter>.<nanos>` sibling under the
+/// filesystem's component-length limit (a near-255-byte macro
+/// name): `.omr-save.<hash>.tmp.<pid>.<counter>.<nanos>`, where
+/// `<hash>` is a stable hash of the destination file name. The
+/// hash keeps the orphan sweep's per-destination match working
+/// for this shape — the sweep recomputes it from the destination
+/// being written again — without embedding the long name itself.
+/// It is an identifier for sweep matching only, not a proof of
+/// ownership: the sweep's age/mtime/dead-pid conditions still
+/// decide, exactly as for the long shape.
+const SHORT_STAGING_PREFIX: &str = ".omr-save.";
+
+/// FNV-1a 64-bit: tiny, stable across processes and releases
+/// (unlike the std hasher, whose output is not), which the sweep
+/// needs to recognise a short staging orphan a previous process
+/// left behind.
+fn staging_name_hash(name: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in name {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// The short staging base for a destination file NAME (see
+/// [`SHORT_STAGING_PREFIX`]).
+fn short_staging_base(dest_name: &str) -> String {
+    format!(
+        "{SHORT_STAGING_PREFIX}{:016x}",
+        staging_name_hash(dest_name.as_bytes())
+    )
+}
+
+/// Bytes identifying `path`'s file name for [`short_staging_base`]:
+/// the UTF-8 bytes when the name is UTF-8 (so the sweep, which
+/// only ever sees `&str` names, recomputes the same hash), else
+/// the platform encoding.
+fn dest_name_bytes(path: &Path) -> Vec<u8> {
+    let Some(name) = path.file_name() else {
+        return Vec::new();
+    };
+    if let Some(name) = name.to_str() {
+        return name.as_bytes().to_vec();
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        name.as_bytes().to_vec()
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        name.encode_wide().flat_map(u16::to_le_bytes).collect()
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        name.to_string_lossy().into_owned().into_bytes()
+    }
+}
+
+/// One counter for every atomic tmp/snap sibling this process
+/// creates, so two writers in the same process (including the
+/// short staging shape, where different destinations share the
+/// fixed prefix) can never mint the same sibling name; the pid
+/// separates processes and the nanos stamp dates the orphan for
+/// the sweep.
+static ATOMIC_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Create the tmp/snap sibling for an atomic write to `dest`
+/// (`kind` is `"tmp"` for new content awaiting rename, `"snap"`
+/// for the old-content rollback snapshot) through `open`, which
+/// must create exclusively (`create_new`) so a name collision
+/// errors instead of clobbering another writer's sibling.
+///
+/// The sibling normally extends the destination name
+/// (`<name>.tmp.<pid>.<counter>.<nanos>`). When that creation is
+/// refused as an invalid file name — the destination name is
+/// legal but leaves no room for the suffix under the component
+/// limit, so staging beside it under its own name can never
+/// succeed and the file could not be saved at all — retry once
+/// under the short staging name (see [`SHORT_STAGING_PREFIX`])
+/// in the same directory: same exclusive creation, same rename
+/// commit, only the sibling's name differs. If the short name is
+/// then refused for permission (a read-only directory, which the
+/// name-length error masked), that error is what the caller
+/// sees, so its read-only-directory in-place fallback still
+/// applies. Every other failure is returned as-is, without a
+/// retry that could mask it.
+fn create_atomic_tmp(
+    dest: &Path,
+    kind: &str,
+    open: &mut dyn FnMut(&Path) -> io::Result<fs::File>,
+) -> io::Result<(PathBuf, fs::File)> {
+    let suffix = format!(
+        ".{kind}.{}.{:x}.{}",
+        std::process::id(),
+        ATOMIC_TMP_COUNTER.fetch_add(1, Ordering::Relaxed),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    );
+    let mut tmp = dest.as_os_str().to_os_string();
+    tmp.push(&suffix);
+    let tmp = PathBuf::from(tmp);
+    match open(&tmp) {
+        Ok(file) => Ok((tmp, file)),
+        Err(e) if e.kind() == io::ErrorKind::InvalidFilename => {
+            let short = dest.parent().unwrap_or_else(|| Path::new("")).join(format!(
+                "{SHORT_STAGING_PREFIX}{:016x}{suffix}",
+                staging_name_hash(&dest_name_bytes(dest))
+            ));
+            let file = open(&short)?;
+            Ok((short, file))
+        }
+        Err(e) => Err(e),
+    }
+}
+
 /// Remove orphaned atomic-write tmp files from `dir`: names matching
 /// the exact `<name>.tmp.<pid>.<counter-hex>.<nanos>` scheme the
 /// atomic writers create (and the `<name>.snap.…` scheme the
 /// streamed in-place rollback snapshot uses — see
-/// [`stream_in_place_backup`]), stamped more than
+/// [`stream_in_place_backup`] — including the short staging
+/// variant of both for near-limit destination names, see
+/// [`SHORT_STAGING_PREFIX`]), stamped more than
 /// [`ORPHAN_TMP_MIN_AGE_NANOS`] before `now_nanos`, not created by
 /// this process, whose writer pid no longer exists, and not
 /// modified within the same window. The mtime condition matters
@@ -2259,8 +2383,12 @@ pub fn sweep_orphan_tmp_files(dir: &Path, now_nanos: u128) -> usize {
 
 /// [`sweep_orphan_tmp_files`] narrowed to orphans of one destination
 /// file: only `<file-name>.tmp.<pid>.<counter-hex>.<nanos>` (and
-/// `.snap.…`) siblings of `path` are candidates. This is the form
-/// safe to run in arbitrary user directories (macro save, COPY FILE
+/// `.snap.…`) siblings of `path` are candidates, plus the short
+/// staging variant carrying this destination's name hash (see
+/// [`SHORT_STAGING_PREFIX`]) — a near-limit destination's orphans
+/// are still recognisably its own, and another destination's
+/// short staging orphan (different hash) is left alone. This is
+/// the form safe to run in arbitrary user directories (macro save, COPY FILE
 /// destination, compile output), where sweeping every stale
 /// tmp-shaped name would reach files this save has no business
 /// touching; orphans of the very file being written again are
@@ -2290,6 +2418,9 @@ fn sweep_orphan_tmp_files_filtered(
         return 0;
     };
     let own_pid = std::process::id();
+    // The short staging base this destination's orphans carry
+    // when its name left no room for the long sibling shape.
+    let only_short = only_base.map(short_staging_base);
     let mut removed = 0;
     for entry in entries.flatten() {
         let name = entry.file_name();
@@ -2312,7 +2443,7 @@ fn sweep_orphan_tmp_files_filtered(
             continue;
         };
         if let Some(only) = only_base {
-            if dest != only {
+            if dest != only && Some(dest) != only_short.as_deref() {
                 continue;
             }
         }
@@ -2587,29 +2718,23 @@ fn stream_in_place_backup(path: &Path, old_len: u64, growth: u64) -> Option<InPl
             return None;
         }
     }
-    static SNAP_COUNTER: AtomicU64 = AtomicU64::new(0);
-    let mut tmp = path.as_os_str().to_os_string();
-    tmp.push(format!(
-        ".snap.{}.{:x}.{}",
-        std::process::id(),
-        SNAP_COUNTER.fetch_add(1, Ordering::Relaxed),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    ));
-    let tmp = PathBuf::from(tmp);
-    let mut opts = fs::OpenOptions::new();
-    opts.write(true).read(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        let mode = fs::metadata(path)
-            .map(|md| md.permissions().mode() & 0o7777)
-            .unwrap_or(0o600);
-        opts.mode(mode);
-    }
-    let mut file = opts.open(&tmp).ok()?;
+    // A near-limit destination name stages the snapshot under the
+    // short name instead of losing the rollback copy entirely
+    // (see [`create_atomic_tmp`]).
+    let (tmp, mut file) = create_atomic_tmp(path, "snap", &mut |tmp| {
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).read(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            let mode = fs::metadata(path)
+                .map(|md| md.permissions().mode() & 0o7777)
+                .unwrap_or(0o600);
+            opts.mode(mode);
+        }
+        opts.open(tmp)
+    })
+    .ok()?;
     let copied = io::copy(&mut Read::by_ref(&mut source).take(old_len), &mut file).ok();
     let faithful =
         copied == Some(old_len) && source.metadata().map(|md| md.len()).ok() == Some(old_len);
@@ -3092,28 +3217,20 @@ fn atomic_replace_with_rename(
         }
     }
     sweep_orphan_tmp_for_once(path);
-    static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-    let mut tmp = path.as_os_str().to_os_string();
-    tmp.push(format!(
-        ".tmp.{}.{:x}.{}",
-        std::process::id(),
-        TMP_COUNTER.fetch_add(1, Ordering::Relaxed),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    ));
-    let tmp = PathBuf::from(tmp);
-    let mut opts = fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(mode);
-    }
-    #[cfg(not(unix))]
-    let _ = mode;
-    let mut file = opts.open(&tmp)?;
+    // A near-limit destination name stages under the short name
+    // instead of failing the save (see [`create_atomic_tmp`]).
+    let (tmp, mut file) = create_atomic_tmp(path, "tmp", &mut |tmp| {
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(mode);
+        }
+        #[cfg(not(unix))]
+        let _ = mode;
+        opts.open(tmp)
+    })?;
     if preserve_attrs {
         // Carry xattrs/ACL/ownership of the file being replaced
         // onto the tmp before content lands and before the rename,
@@ -4201,7 +4318,14 @@ fn sync_parent_dir(path: &Path) {
 /// - an existing non-regular file (FIFO/device/directory) is
 ///   refused instead of renamed over: the rename would silently
 ///   destroy the node, where a truncating writer would have
-///   written through it (or blocked) and left it in place.
+///   written through it (or blocked) and left it in place;
+/// - a destination name near the filesystem's component-length
+///   limit, which leaves no room for the tmp suffix beside it,
+///   stages under a short name in the same directory instead of
+///   failing the save (see [`create_atomic_tmp`]) — including
+///   the read-only-directory case above, where the name-length
+///   error would otherwise mask the permission refusal the
+///   in-place fallback keys on.
 pub fn write_file_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     write_file_atomic_with(path, bytes, &mut create_tmp_exclusive)
 }
@@ -4465,18 +4589,6 @@ fn write_file_atomic_core(
             }
         }
     }
-    static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-    let mut tmp = effective.as_os_str().to_os_string();
-    tmp.push(format!(
-        ".tmp.{}.{:x}.{}",
-        std::process::id(),
-        TMP_COUNTER.fetch_add(1, Ordering::Relaxed),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    ));
-    let tmp = PathBuf::from(tmp);
     // Create the tmp with the existing file's mode from the start
     // (umask can only narrow it further; the set_permissions below
     // restores any bits umask stripped, before content lands).
@@ -4495,22 +4607,28 @@ fn write_file_atomic_core(
     };
     #[cfg(not(unix))]
     let tmp_mode = new_file_mode;
-    let mut file = match create_tmp(&tmp, tmp_mode) {
-        Ok(file) => file,
-        Err(e)
-            if e.kind() == io::ErrorKind::PermissionDenied
-                && existing.as_ref().is_some_and(|md| md.is_file()) =>
-        {
-            // Read-only directory, writable existing file (the
-            // read-only-file case returned above): write in place.
-            // Permissions/inode/xattrs are preserved by construction.
-            if stopped() {
-                return Err(abort_err());
+    // A near-limit destination name stages under the short name
+    // instead of failing the save; a permission refusal from
+    // that retry (read-only directory, masked by the name-length
+    // error on the long name) still reaches the in-place
+    // fallback below (see [`create_atomic_tmp`]).
+    let (tmp, mut file) =
+        match create_atomic_tmp(&effective, "tmp", &mut |tmp| create_tmp(tmp, tmp_mode)) {
+            Ok(created) => created,
+            Err(e)
+                if e.kind() == io::ErrorKind::PermissionDenied
+                    && existing.as_ref().is_some_and(|md| md.is_file()) =>
+            {
+                // Read-only directory, writable existing file (the
+                // read-only-file case returned above): write in place.
+                // Permissions/inode/xattrs are preserved by construction.
+                if stopped() {
+                    return Err(abort_err());
+                }
+                return write_in_place(&effective);
             }
-            return write_in_place(&effective);
-        }
-        Err(e) => return Err(e),
-    };
+            Err(e) => return Err(e),
+        };
     if let Some(md) = &existing {
         // Restore any permission bits umask stripped at creation
         // BEFORE any content lands in the tmp (creation already used
@@ -8844,6 +8962,183 @@ mod tests {
         assert!(litter.is_empty(), "tmp litter left behind: {litter:?}");
     }
 
+    /// A destination name near the 255-byte component limit is
+    /// legal itself but leaves no room for the
+    /// `.tmp.<pid>.<counter>.<nanos>` suffix beside it, so staging
+    /// under its own name fails with a name-too-long error and
+    /// the file could not be saved at all. The writer must stage
+    /// under the short name in the same directory instead — for
+    /// an existing file and a first save alike — land exactly
+    /// the new bytes, and leave no staging litter. The same
+    /// applies to the JSON-store writer and to the streamed
+    /// in-place rollback snapshot (whose absence would silently
+    /// lose rollback for a near-limit name). Lengths the test
+    /// filesystem itself refuses are skipped.
+    #[test]
+    fn write_file_atomic_near_limit_name_saves_via_short_staging() {
+        let dir = temp_file("atomic-near-limit")
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let litter = |dir: &Path| -> Vec<String> {
+            fs::read_dir(dir)
+                .unwrap()
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|name| {
+                    name.contains(".tmp.") || name.contains(".snap.") || name.starts_with(".omr-")
+                })
+                .collect()
+        };
+        for len in [250usize, 255] {
+            let name = format!("{}.mcr", "a".repeat(len - 4));
+            assert_eq!(name.len(), len);
+            let path = dir.join(&name);
+            if fs::write(&path, "old").is_err() {
+                continue; // this filesystem's component limit is lower
+            }
+            write_file_atomic(&path, b"new").unwrap();
+            assert_eq!(fs::read_to_string(&path).unwrap(), "new", "{len}-byte name");
+            assert!(
+                litter(&dir).is_empty(),
+                "{len}-byte litter: {:?}",
+                litter(&dir)
+            );
+            fs::remove_file(&path).unwrap();
+
+            // First save of a near-limit name (no existing file).
+            write_file_atomic(&path, b"fresh").unwrap();
+            assert_eq!(
+                fs::read_to_string(&path).unwrap(),
+                "fresh",
+                "{len}-byte fresh"
+            );
+            assert!(
+                litter(&dir).is_empty(),
+                "{len}-byte litter: {:?}",
+                litter(&dir)
+            );
+            fs::remove_file(&path).unwrap();
+        }
+
+        // JSON-store writer and streamed snapshot at 250 bytes.
+        let name = format!("{}.mcr", "b".repeat(246));
+        let path = dir.join(&name);
+        if fs::write(&path, "old").is_ok() {
+            atomic_replace(&path, b"store", 0o600, false).unwrap();
+            assert_eq!(fs::read_to_string(&path).unwrap(), "store");
+            assert!(litter(&dir).is_empty(), "store litter: {:?}", litter(&dir));
+
+            // Force the streamed snapshot (cap below the old
+            // length) and fail mid-overwrite: rollback to the old
+            // bytes proves the short-named snapshot was taken.
+            let old: Vec<u8> = (0..64u8).collect();
+            let new: Vec<u8> = (0..96u8).map(|b| b ^ 0xFF).collect();
+            fs::write(&path, &old).unwrap();
+            let mut calls = 0;
+            let fail_prefix = &mut |file: &mut fs::File, chunk: &[u8]| {
+                calls += 1;
+                if calls == 1 {
+                    return file.write_all(chunk);
+                }
+                file.write_all(&chunk[..chunk.len() / 2])?;
+                Err(io::Error::new(io::ErrorKind::StorageFull, "enospc"))
+            };
+            let err = write_bytes_in_place_with_cap(&path, &new, fail_prefix, 8).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::StorageFull);
+            assert_eq!(fs::read(&path).unwrap(), old, "short snapshot rolls back");
+            assert!(litter(&dir).is_empty(), "snap litter: {:?}", litter(&dir));
+        }
+    }
+
+    /// Deterministic half of the near-limit staging, via the
+    /// injected opener: a name-too-long refusal on the long
+    /// sibling retries exactly once under the short staging name
+    /// (carrying this destination's hash, created exclusively);
+    /// a permission refusal from that retry — a read-only
+    /// directory the name-length error masked — still reaches
+    /// the in-place fallback for an existing file and still
+    /// errors for a missing one; any other tmp failure is not
+    /// retried at all.
+    #[test]
+    fn write_file_atomic_short_staging_retry_and_ro_dir_fallback() {
+        let dir = temp_file("atomic-short-staging")
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let path = dir.join("macro.mcr");
+        fs::write(&path, "old").unwrap();
+
+        // Long name refused, short name created for real.
+        let mut seen: Vec<String> = Vec::new();
+        let opener = &mut |tmp: &Path, _mode: u32| {
+            let name = tmp.file_name().unwrap().to_string_lossy().into_owned();
+            seen.push(name.clone());
+            if name.starts_with(".omr-save.") {
+                create_tmp_exclusive(tmp, 0o666)
+            } else {
+                Err(io::Error::new(
+                    io::ErrorKind::InvalidFilename,
+                    "file name too long",
+                ))
+            }
+        };
+        write_file_atomic_with(&path, b"new", opener).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "new");
+        assert_eq!(seen.len(), 2, "one long attempt, one short retry: {seen:?}");
+        assert!(
+            seen[1].starts_with(&format!("{}.tmp.", short_staging_base("macro.mcr"))),
+            "short staging carries the destination hash: {}",
+            seen[1]
+        );
+
+        // Read-only directory masked by the name-length error:
+        // the short retry's permission refusal falls back in
+        // place for the existing file...
+        let masked_ro = &mut |tmp: &Path, _mode: u32| {
+            if tmp
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with(".omr-save.")
+            {
+                Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "read-only directory",
+                ))
+            } else {
+                Err(io::Error::new(
+                    io::ErrorKind::InvalidFilename,
+                    "file name too long",
+                ))
+            }
+        };
+        write_file_atomic_with(&path, b"in-place", masked_ro).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "in-place");
+
+        // ...and still errors, creating nothing, when there is
+        // no existing file to write in place.
+        let missing = dir.join("missing.mcr");
+        let err = write_file_atomic_with(&missing, b"new", masked_ro).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert!(!missing.exists());
+
+        // A non-name tmp failure must not retry under the short
+        // name (it would mask the real error) nor fall back.
+        let mut calls = 0;
+        let full = &mut |_: &Path, _: u32| {
+            calls += 1;
+            Err(io::Error::new(
+                io::ErrorKind::StorageFull,
+                "no space left on device",
+            ))
+        };
+        let err = write_file_atomic_with(&path, b"clobber", full).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::StorageFull);
+        assert_eq!(calls, 1, "no short retry on a non-name failure");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "in-place");
+    }
+
     #[cfg(unix)]
     #[test]
     fn write_file_atomic_preserves_permissions_and_symlink() {
@@ -9475,6 +9770,65 @@ mod tests {
             "write must sweep its own orphan (unless its pid is live)"
         );
         assert!(other.exists(), "other file's tmp is not ours to sweep");
+    }
+
+    /// Short staging orphans (near-limit destination names) carry
+    /// the destination's name hash, so the per-destination sweep
+    /// still recognises its own `.tmp`/`.snap` orphans — and
+    /// only its own: another destination's short orphan (a
+    /// different hash) survives the narrowed sweep and is
+    /// reclaimed by the unfiltered one.
+    #[test]
+    fn sweep_orphan_tmp_files_for_recognises_short_staging() {
+        let dir = temp_file("orphan-sweep-short")
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let now_nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let hour: u128 = 3_600_000_000_000;
+        let age_mtime = |path: &Path| {
+            fs::OpenOptions::new()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(
+                    std::time::UNIX_EPOCH
+                        + std::time::Duration::from_nanos((now_nanos - 2 * hour) as u64),
+                )
+                .unwrap();
+        };
+        let name = format!("{}.mcr", "a".repeat(246));
+        assert_eq!(name.len(), 250);
+        let base = short_staging_base(&name);
+        let orphan_tmp = dir.join(format!("{base}.tmp.4242.1a.{}", now_nanos - 2 * hour));
+        let orphan_snap = dir.join(format!("{base}.snap.4242.1b.{}", now_nanos - 2 * hour));
+        let other = dir.join(format!(
+            "{}.tmp.4242.1c.{}",
+            short_staging_base("other.mcr"),
+            now_nanos - 2 * hour
+        ));
+        for p in [&orphan_tmp, &orphan_snap, &other] {
+            fs::write(p, "x").unwrap();
+            age_mtime(p);
+        }
+        assert_eq!(
+            sweep_orphan_tmp_files_filtered(&dir, Some(&name), now_nanos, &|_| false),
+            2,
+            "both short orphans of this destination swept"
+        );
+        assert!(!orphan_tmp.exists());
+        assert!(!orphan_snap.exists());
+        assert!(other.exists(), "another destination's short orphan stays");
+
+        assert_eq!(
+            sweep_orphan_tmp_files_filtered(&dir, None, now_nanos, &|_| false),
+            1,
+            "unfiltered sweep recognises the short shape too"
+        );
+        assert!(!other.exists());
     }
 
     /// The in-place fallback must refuse BEFORE touching the file
