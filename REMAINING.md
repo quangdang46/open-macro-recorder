@@ -6,6 +6,23 @@ verified on the target platform.
 
 ## Snapshot (2026-12-17)
 
+- Three more audit slices merged 2026-12-21 (merged head 6d92320
+  targeted green `-j1`: engine split/title/like 15/0, launcher
+  bin 41/0 Xvfb): OPEN FILE argument splitting on Linux/macOS
+  now treats only space/tab as separators (NBSP and other
+  Unicode whitespace inside an argument, e.g. screenshot file
+  names, no longer split it in two; tilde word-boundary aligned);
+  window-title wildcard and regex-evaluator case folding now
+  covers variant lowercase letters (final sigma and kin) so a
+  Greek title matches the same in wildcard and regex arms; and
+  a tray Show/double-click while the launcher's save-confirm
+  modal is open defers until the modal closes instead of
+  stranding the launcher with neither window nor tray icon.
+  Residuals: desktop-entry Path=/TryExec ignored on associated
+  launch, macOS bare-name PATH resolution unverified, silent
+  xdg-open fallback drops arguments, title truncation differs
+  per backend, HWND/X11-id reuse race; real Windows/macOS/
+  desktop behaviour remains DOC-20.
 - Three more audit slices merged 2026-12-21 (merged head bf87d55
   targeted green `-j1`: ui open_documents 14/0 Xvfb, app
   file_assoc 25/0, engine linux_wayland_clipboard 6/0; slice
