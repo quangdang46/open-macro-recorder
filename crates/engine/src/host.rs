@@ -797,6 +797,17 @@ pub trait PlatformHost: Send + Sync {
     /// callers must not mint keys unboundedly, and must not echo
     /// sensitive content (e.g. clipboard text) into `key` or
     /// `msg` — both reach the dialog and the log.
+    ///
+    /// `msg` may embed untrusted text (a path, a window title,
+    /// an OS error string), so every surface renders it through
+    /// [`bounded_warning_line`] — verbatim, a newline/control/
+    /// bidi/zero-width char in the subject could forge extra
+    /// log/dialog lines or visually reorder its own message,
+    /// and an extreme-length subject would hand the log or
+    /// dialog an unbounded body. Deduplication still keys on
+    /// the raw `key` + `msg` (see [`WarningGate`]), so two
+    /// subjects that merely render alike past the elision
+    /// still warn separately.
     fn queue_backend_warning(&self, key: &str, msg: String) {
         static GATE: std::sync::LazyLock<std::sync::Mutex<WarningGate>> =
             std::sync::LazyLock::new(|| std::sync::Mutex::new(WarningGate::default()));
@@ -804,15 +815,16 @@ pub trait PlatformHost: Send + Sync {
         // with no per-host state to key on, claim per process.
         // Capped warnings still log (the terminal is the only
         // surface here); exact repeats stay silent.
+        let line = bounded_warning_line(&msg);
         match GATE
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .claim(key, &msg)
         {
-            WarningClaim::Show => crate::err_line!("openrecorder: warning: {msg}"),
+            WarningClaim::Show => crate::err_line!("openrecorder: warning: {line}"),
             WarningClaim::Duplicate => {}
             WarningClaim::Capped { summary } => {
-                crate::err_line!("openrecorder: warning: {msg}");
+                crate::err_line!("openrecorder: warning: {line}");
                 if let Some(summary) = summary {
                     crate::err_line!("openrecorder: warning: {summary}");
                 }
@@ -840,6 +852,88 @@ const MAX_TRACKED_WARNINGS: usize = 512;
 pub(crate) const WARNING_DIALOG_LIMIT_SUMMARY: &str = "More warnings like the previous \
     ones occurred; further warnings will be written to the log only instead of \
     shown as dialogs.";
+/// Most chars one rendered warning line may carry (see
+/// [`bounded_warning_line`]). Matches the UI notice-line cap.
+pub(crate) const MAX_WARNING_LINE_CHARS: usize = 384;
+
+/// Render a warning message as one bounded escaped line for the
+/// stderr log and the GUI queue — the engine-side counterpart
+/// of the UI's bounded notice line. A warning can embed
+/// untrusted text (a path, a window title, an OS error
+/// string): verbatim, a newline could forge extra log/dialog
+/// lines, a control/escape sequence could drive the terminal,
+/// a bidi override could visually reorder the message, a
+/// zero-width format char could hide inside it, and an
+/// extreme-length subject would hand either surface an
+/// unbounded body. Newline/CR/tab render as `\n`/`\r`/`\t`;
+/// other controls, line/paragraph separators, bidi controls
+/// and zero-width format chars render as `\u{...}`. An
+/// over-long line is elided in the middle — head and tail
+/// (where the subject's end sits) survive, marked with an
+/// ellipsis — so the result is at most
+/// [`MAX_WARNING_LINE_CHARS`] chars however long the input.
+/// Ordinary short text renders exactly as before. Display
+/// only: deduplication keys on the raw message, not this line.
+pub(crate) fn bounded_warning_line(msg: &str) -> String {
+    // Retain only a bounded prefix (the whole line when it
+    // fits, else its head) plus a bounded tail ring, so even
+    // rendering an extreme-length warning allocates bounded
+    // memory — escaping must not first materialize the
+    // unbounded escaped string it exists to bound.
+    const HEAD_CHARS: usize = 255;
+    const TAIL_CHARS: usize = MAX_WARNING_LINE_CHARS - HEAD_CHARS - 1;
+    let mut prefix = String::new();
+    let mut prefix_chars = 0_usize;
+    let mut tail: std::collections::VecDeque<char> = std::collections::VecDeque::new();
+    let mut total_chars = 0_usize;
+    let mut push_rendered = |rendered: &str| {
+        for c in rendered.chars() {
+            total_chars += 1;
+            if prefix_chars < MAX_WARNING_LINE_CHARS {
+                prefix.push(c);
+                prefix_chars += 1;
+            }
+            tail.push_back(c);
+            if tail.len() > TAIL_CHARS {
+                tail.pop_front();
+            }
+        }
+    };
+    for c in msg.chars() {
+        match c {
+            '\n' => push_rendered("\\n"),
+            '\r' => push_rendered("\\r"),
+            '\t' => push_rendered("\\t"),
+            c if c.is_control()
+                || matches!(
+                    c,
+                    '\u{2028}'
+                        | '\u{2029}'
+                        | '\u{202a}'..='\u{202e}'
+                        | '\u{2066}'..='\u{2069}'
+                        | '\u{200b}'..='\u{200d}'
+                        | '\u{200e}'
+                        | '\u{200f}'
+                        | '\u{2060}'
+                        | '\u{061c}'
+                        | '\u{feff}'
+                ) =>
+            {
+                push_rendered(&format!("\\u{{{:x}}}", c as u32));
+            }
+            c => {
+                let mut buf = [0_u8; 4];
+                push_rendered(c.encode_utf8(&mut buf));
+            }
+        }
+    }
+    if total_chars <= MAX_WARNING_LINE_CHARS {
+        return prefix;
+    }
+    let head: String = prefix.chars().take(HEAD_CHARS).collect();
+    let tail: String = tail.into_iter().collect();
+    format!("{head}\u{2026}{tail}")
+}
 
 /// Outcome of claiming one warning in a [`WarningGate`].
 #[derive(Debug, PartialEq, Eq)]
@@ -875,9 +969,14 @@ pub(crate) enum WarningClaim {
 #[derive(Default)]
 pub(crate) struct WarningGate {
     seen: std::collections::HashSet<(u64, u64)>,
-    shown_per_kind: std::collections::HashMap<String, usize>,
+    /// Per-kind dialog counts, keyed by the kind's hash pair
+    /// like `seen` — a key with no `:` makes the whole
+    /// (potentially extreme-length) key the kind, and retaining
+    /// it verbatim would keep unbounded caller text in the gate
+    /// for its lifetime.
+    shown_per_kind: std::collections::HashMap<(u64, u64), usize>,
     shown_total: usize,
-    summarized_kinds: std::collections::HashSet<String>,
+    summarized_kinds: std::collections::HashSet<(u64, u64)>,
 }
 
 impl WarningGate {
@@ -894,24 +993,24 @@ impl WarningGate {
             Some(kind) if !kind.is_empty() => kind,
             _ => key,
         };
-        let shown_for_kind = self.shown_per_kind.get(kind).copied().unwrap_or(0);
+        let kind = warning_identity(kind, "");
+        let shown_for_kind = self.shown_per_kind.get(&kind).copied().unwrap_or(0);
         // Reserve the final total slot for a summary.
         if tracked
             && shown_for_kind < MAX_WARNING_DIALOGS_PER_KIND
             && self.shown_total + 1 < MAX_WARNING_DIALOGS_TOTAL
         {
-            *self.shown_per_kind.entry(kind.to_string()).or_insert(0) += 1;
+            *self.shown_per_kind.entry(kind).or_insert(0) += 1;
             self.shown_total += 1;
             return WarningClaim::Show;
         }
-        let summary = if self.shown_total < MAX_WARNING_DIALOGS_TOTAL
-            && self.summarized_kinds.insert(kind.to_string())
-        {
-            self.shown_total += 1;
-            Some(WARNING_DIALOG_LIMIT_SUMMARY)
-        } else {
-            None
-        };
+        let summary =
+            if self.shown_total < MAX_WARNING_DIALOGS_TOTAL && self.summarized_kinds.insert(kind) {
+                self.shown_total += 1;
+                Some(WARNING_DIALOG_LIMIT_SUMMARY)
+            } else {
+                None
+            };
         WarningClaim::Capped { summary }
     }
 
@@ -1062,8 +1161,8 @@ pub trait PlaybackHost: Send {
 #[cfg(test)]
 mod tests {
     use super::{
-        WarningClaim, WarningGate, MAX_WARNING_DIALOGS_PER_KIND, MAX_WARNING_DIALOGS_TOTAL,
-        WARNING_DIALOG_LIMIT_SUMMARY,
+        bounded_warning_line, WarningClaim, WarningGate, MAX_WARNING_DIALOGS_PER_KIND,
+        MAX_WARNING_DIALOGS_TOTAL, MAX_WARNING_LINE_CHARS, WARNING_DIALOG_LIMIT_SUMMARY,
     };
 
     #[test]
@@ -1208,5 +1307,99 @@ mod tests {
             gate.claim("one-more-kind", "degraded"),
             WarningClaim::Capped { summary: None }
         );
+    }
+
+    #[test]
+    fn bounded_warning_line_keeps_ordinary_text_verbatim() {
+        // Short legitimate warnings — including non-ASCII text
+        // and punctuation — render exactly as before, so
+        // existing log/dialog wording is unchanged.
+        assert_eq!(
+            bounded_warning_line("could not open /tmp/café (2).txt: missing"),
+            "could not open /tmp/café (2).txt: missing"
+        );
+        assert_eq!(bounded_warning_line(""), "");
+        let exact = "x".repeat(MAX_WARNING_LINE_CHARS);
+        assert_eq!(bounded_warning_line(&exact), exact);
+    }
+
+    #[test]
+    fn bounded_warning_line_escapes_forging_chars() {
+        // An untrusted subject (path/title/error) must not forge
+        // extra log/dialog lines, drive the terminal, reorder
+        // its own message, or hide zero-width chars inside it:
+        // every such char renders escaped on the one line.
+        let forged = "could not open /tmp/a\nopenrecorder: warning: fake\r\t\
+                      \u{1b}[31m\u{202e}b\u{200b}\u{2060}\u{2028}c.mcr: missing";
+        let line = bounded_warning_line(forged);
+        assert_eq!(
+            line,
+            "could not open /tmp/a\\nopenrecorder: warning: fake\\r\\t\
+             \\u{1b}[31m\\u{202e}b\\u{200b}\\u{2060}\\u{2028}c.mcr: missing"
+        );
+        assert!(!line.chars().any(|c| c.is_control()));
+    }
+
+    #[test]
+    fn bounded_warning_line_elides_extreme_length() {
+        // However long the subject, the rendered line is capped
+        // with head and tail surviving around an ellipsis.
+        let long = format!("start{}end", "x".repeat(100_000));
+        let line = bounded_warning_line(&long);
+        assert_eq!(line.chars().count(), MAX_WARNING_LINE_CHARS);
+        assert!(line.starts_with("start"), "{line}");
+        assert!(line.ends_with("end"), "{line}");
+        assert!(line.contains('\u{2026}'), "{line}");
+        // Escape expansion counts toward the cap too: a subject
+        // of nothing but newlines cannot expand past it.
+        let escapes = bounded_warning_line(&"\n".repeat(100_000));
+        assert_eq!(escapes.chars().count(), MAX_WARNING_LINE_CHARS);
+        assert!(!escapes.contains('\n'));
+    }
+
+    #[test]
+    fn warning_gate_dedup_keys_on_raw_text_not_rendered_line() {
+        // Two subjects differing only past the rendered line's
+        // elision render identically but are distinct warnings:
+        // bounding the display must not merge their identities.
+        let mut gate = WarningGate::default();
+        let a = format!(
+            "could not open /tmp/{}a{}.txt",
+            "x".repeat(500),
+            "y".repeat(500)
+        );
+        let b = format!(
+            "could not open /tmp/{}b{}.txt",
+            "x".repeat(500),
+            "y".repeat(500)
+        );
+        assert_eq!(bounded_warning_line(&a), bounded_warning_line(&b));
+        assert_eq!(gate.claim("open-file-failed", &a), WarningClaim::Show);
+        assert_eq!(gate.claim("open-file-failed", &b), WarningClaim::Show);
+        assert_eq!(gate.claim("open-file-failed", &a), WarningClaim::Duplicate);
+    }
+
+    #[test]
+    fn warning_gate_retains_no_raw_kind_text() {
+        // A key with no ':' makes the whole key the kind; even
+        // an extreme-length kind is retained only as a hash
+        // pair, and the per-kind cap still applies to it.
+        let mut gate = WarningGate::default();
+        let kind = "k".repeat(100_000);
+        for i in 0..MAX_WARNING_DIALOGS_PER_KIND {
+            assert_eq!(
+                gate.claim(&kind, &format!("degraded {i}")),
+                WarningClaim::Show,
+                "subject {i}"
+            );
+        }
+        assert_eq!(gate.shown_per_kind.len(), 1);
+        assert_eq!(
+            gate.claim(&kind, "degraded more"),
+            WarningClaim::Capped {
+                summary: Some(WARNING_DIALOG_LIMIT_SUMMARY)
+            }
+        );
+        assert_eq!(gate.summarized_kinds.len(), 1);
     }
 }
