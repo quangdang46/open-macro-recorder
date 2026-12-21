@@ -79,11 +79,34 @@ pub fn register_mcr_association(exe: &Path) -> io::Result<()> {
     register_impl(exe)
 }
 
+/// Make a registration path absolute before it is persisted. A
+/// relative exe path stored in the registry / `Exec` line resolves
+/// against whatever cwd the file manager happens to use on
+/// double-click, not the cwd at registration time, so the
+/// association silently launches nothing (or the wrong program).
+/// An empty path is an error rather than absolutising to the cwd
+/// directory itself. Already-absolute paths pass through untouched
+/// (verbatim Windows paths included).
+#[cfg(any(windows, target_os = "linux"))]
+fn absolutize_nonempty(path: &Path) -> io::Result<std::path::PathBuf> {
+    if path.as_os_str().is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "registration path is empty",
+        ));
+    }
+    if path.is_absolute() {
+        return Ok(path.to_path_buf());
+    }
+    std::path::absolute(path)
+}
+
 #[cfg(windows)]
 fn register_impl(exe: &Path) -> io::Result<()> {
     use winreg::enums::HKEY_CURRENT_USER;
     use winreg::RegKey;
 
+    let exe = &absolutize_nonempty(exe)?;
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     let (classes, _) = hkcu.create_subkey("Software\\Classes")?;
     let (ext, _) = classes.create_subkey(MCR_EXTENSION)?;
@@ -138,7 +161,12 @@ pub fn desktop_exec_quote(arg: &str) -> String {
         ' ', '\t', '\n', '\r', '"', '\'', '\\', '>', '<', '~', '|', '&', ';', '$', '*', '?', '#',
         '(', ')', '`',
     ];
-    if !s.contains(RESERVED) {
+    // Other C0/DEL control characters (vertical tab, form feed,
+    // escape, ...) are not in the spec's reserved list, but some
+    // Exec parsers treat them as argument whitespace; quoting keeps
+    // the path one argument everywhere. Inside the quotes they stay
+    // literal, which GLib's keyfile + shell-arg parsers preserve.
+    if !s.contains(RESERVED) && !s.chars().any(|c| c.is_control()) {
         return s;
     }
     let mut out = String::from("\"");
@@ -246,13 +274,35 @@ pub fn mime_package_text() -> String {
     )
 }
 
+/// Whether a `mimeapps.list` key is one GKeyFile accepts. A key
+/// containing `[`/`]` is rejected ("Invalid key name") unless it is
+/// a localised key (`name[locale]`), and an empty key is rejected;
+/// either makes GKeyFile refuse the WHOLE file (see
+/// [`merge_mimeapps`]).
+#[cfg(target_os = "linux")]
+fn mimeapps_key_valid(key: &str) -> bool {
+    if key.is_empty() {
+        return false;
+    }
+    match key.find('[') {
+        None => !key.contains(']'),
+        Some(i) => {
+            i > 0
+                && !key[..i].contains(']')
+                && key.ends_with(']')
+                && !key[i + 1..key.len() - 1].is_empty()
+                && !key[i + 1..key.len() - 1].contains(['[', ']'])
+        }
+    }
+}
+
 /// Merge the default-handler line for our MIME type into a `mimeapps.list`
 /// body: replace a stale value for the type, insert it into an existing
 /// `[Default Applications]` section, or append a new section. Every other
-/// line is preserved byte-for-byte (other apps' defaults are untouched),
-/// and running this twice is a no-op.
+/// VALID line is preserved byte-for-byte (other apps' defaults are
+/// untouched), and running this twice is a no-op.
 ///
-/// Two consistency fixes beyond the plain replace:
+/// Consistency fixes beyond the plain replace:
 /// - EVERY occurrence of our key in EVERY `[Default Applications]`
 ///   section is replaced. GKeyFile (what GIO parses mimeapps.list with)
 ///   merges duplicate groups/keys last-wins, so replacing only the
@@ -264,54 +314,102 @@ pub fn mime_package_text() -> String {
 ///   else (or nothing) despite the fresh `[Default Applications]` line.
 ///   Registration already re-asserts the default on every launch, so
 ///   keeping the removal would only leave the file self-contradictory.
+/// - Lines GKeyFile rejects are dropped instead of preserved. One
+///   garbage line, a key before the first group, an empty/invalid
+///   key, a malformed group header, a BOM or CR-only line endings
+///   make GKeyFile refuse the WHOLE file, so GIO ignored every
+///   default in it — including the fresh line written here, on
+///   every launch, while registration reported success. Those
+///   lines were already having no effect; dropping them lets the
+///   remaining valid defaults (ours and other apps') take effect
+///   again. Keys under a malformed group header are dropped too:
+///   their intended section is unknown, and keeping them would
+///   silently reinterpret them under the previous section.
 #[cfg(target_os = "linux")]
 pub fn merge_mimeapps(existing: &str) -> String {
     let line = format!("{MCR_MIME_TYPE}={MCR_DESKTOP_FILE}");
+    // Normalise the encodings GKeyFile refuses wholesale: a BOM
+    // (even mid-file, before a group) and CR / CRLF line endings.
+    let normalized = existing.replace("\r\n", "\n").replace('\r', "\n");
     let mut out: Vec<String> = Vec::new();
     let mut section = "";
     let mut inserted = false;
     let mut section_found = false;
-    for raw in existing.lines() {
+    let mut seen_group = false;
+    let mut in_invalid_group = false;
+    for raw0 in normalized.lines() {
+        let raw = raw0.trim_start_matches('\u{feff}');
         let trimmed = raw.trim();
-        if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            section = match trimmed {
-                "[Default Applications]" => {
-                    section_found = true;
-                    "default"
-                }
-                "[Removed Associations]" => "removed",
-                _ => "",
-            };
+        if trimmed.is_empty() || trimmed.starts_with('#') {
             out.push(raw.to_string());
             continue;
         }
-        if let Some((key, value)) = trimmed.split_once('=') {
-            if key.trim() == MCR_MIME_TYPE {
-                if section == "default" {
-                    // Replace the first occurrence, drop later
-                    // duplicates so exactly one entry remains.
-                    if !inserted {
-                        out.push(line.clone());
-                        inserted = true;
+        if trimmed.starts_with('[') {
+            let inner = trimmed
+                .strip_prefix('[')
+                .and_then(|t| t.strip_suffix(']'))
+                .filter(|inner| !inner.is_empty() && !inner.contains(['[', ']']));
+            if inner.is_some() {
+                seen_group = true;
+                in_invalid_group = false;
+                section = match trimmed {
+                    "[Default Applications]" => {
+                        section_found = true;
+                        "default"
                     }
-                    continue;
+                    "[Removed Associations]" => "removed",
+                    _ => "",
+                };
+                out.push(raw.to_string());
+                continue;
+            }
+            // `[foo]=bar` is an invalid KEY line (the `=` follows a
+            // `]`): drop just it. Anything else starting with `[`
+            // is a malformed group header: drop it and the keys
+            // under it, whose section is unknowable.
+            let eq_after_bracket = match (trimmed.find(']'), trimmed.find('=')) {
+                (Some(bracket), Some(eq)) => eq > bracket,
+                _ => false,
+            };
+            if !eq_after_bracket {
+                in_invalid_group = true;
+                section = "";
+            }
+            continue;
+        }
+        let Some((key, value)) = trimmed.split_once('=') else {
+            // Not a key-value pair, group or comment: GKeyFile
+            // rejects the whole file over this line.
+            continue;
+        };
+        let key = key.trim();
+        if !seen_group || in_invalid_group || !mimeapps_key_valid(key) {
+            continue;
+        }
+        if key == MCR_MIME_TYPE {
+            if section == "default" {
+                // Replace the first occurrence, drop later
+                // duplicates so exactly one entry remains.
+                if !inserted {
+                    out.push(line.clone());
+                    inserted = true;
                 }
-                if section == "removed" && value.split(';').any(|id| id.trim() == MCR_DESKTOP_FILE)
-                {
-                    // Drop only our id from the `;`-separated list;
-                    // other apps' removals stay. An emptied list drops
-                    // the whole line. Lines without our id pass through
-                    // byte-for-byte below.
-                    let kept: Vec<&str> = value
-                        .split(';')
-                        .map(str::trim)
-                        .filter(|id| !id.is_empty() && *id != MCR_DESKTOP_FILE)
-                        .collect();
-                    if !kept.is_empty() {
-                        out.push(format!("{MCR_MIME_TYPE}={};", kept.join(";")));
-                    }
-                    continue;
+                continue;
+            }
+            if section == "removed" && value.split(';').any(|id| id.trim() == MCR_DESKTOP_FILE) {
+                // Drop only our id from the `;`-separated list;
+                // other apps' removals stay. An emptied list drops
+                // the whole line. Lines without our id pass through
+                // byte-for-byte below.
+                let kept: Vec<&str> = value
+                    .split(';')
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty() && *id != MCR_DESKTOP_FILE)
+                    .collect();
+                if !kept.is_empty() {
+                    out.push(format!("{MCR_MIME_TYPE}={};", kept.join(";")));
                 }
+                continue;
             }
         }
         out.push(raw.to_string());
@@ -351,10 +449,11 @@ fn xdg_home(env_var: &str, default_suffix: &str) -> io::Result<std::path::PathBu
     )
 }
 
-/// Pure core of [`xdg_home`]. An empty `HOME` counts as unset: joining
-/// the suffix onto `""` yields a RELATIVE path, so registration used
-/// to write `.local/share/...` + `.config/mimeapps.list` under
-/// whatever cwd the app was launched from.
+/// Pure core of [`xdg_home`]. An empty or RELATIVE `HOME` counts as
+/// unset: joining the suffix onto `""` or `home/u` yields a relative
+/// path, so registration used to write `.local/share/...` +
+/// `.config/mimeapps.list` under whatever cwd the app was launched
+/// from instead of the user's real XDG dirs.
 #[cfg(target_os = "linux")]
 fn xdg_home_from(
     xdg: Option<&std::ffi::OsStr>,
@@ -367,13 +466,38 @@ fn xdg_home_from(
             return Ok(p);
         }
     }
-    let home = home.filter(|h| !h.is_empty()).ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::NotFound,
-            "HOME is not set; cannot locate XDG dirs",
-        )
-    })?;
+    let home = home
+        .filter(|h| !h.is_empty() && Path::new(h).is_absolute())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "HOME is not set to an absolute path; cannot locate XDG dirs",
+            )
+        })?;
     Ok(std::path::PathBuf::from(home).join(default_suffix))
+}
+
+/// Atomic replace, skipped when the file already holds exactly
+/// these bytes. Registration runs on every launch: rewriting
+/// identical files churned inode/mtime (waking every watcher and
+/// sync tool on the shared `mimeapps.list`) and, worse, FAILED on
+/// a read-only-but-already-correct file — an association that was
+/// working logged an error on every start. A same-size regular
+/// file is read back for the comparison; anything else (missing,
+/// different size, non-regular, unreadable) falls through to the
+/// atomic write, which reports the real error.
+#[cfg(target_os = "linux")]
+fn write_if_changed(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    if let Ok(md) = std::fs::metadata(path) {
+        if md.is_file() && md.len() == bytes.len() as u64 {
+            if let Ok(existing) = std::fs::read(path) {
+                if existing == bytes {
+                    return Ok(());
+                }
+            }
+        }
+    }
+    openrecorder_engine::write_file_atomic(path, bytes)
 }
 
 /// Linux registration with explicit base dirs (the testable core;
@@ -396,6 +520,14 @@ pub fn register_linux_association(
     data_home: &Path,
     config_home: &Path,
 ) -> io::Result<()> {
+    // Persisted paths must be absolute: a relative `Exec` resolves
+    // against the file manager's cwd on double-click, a relative
+    // `Icon` is looked up in the icon theme, and relative base dirs
+    // would write the registration under the launch cwd. Resolve
+    // them against THIS cwd now, while it is still the caller's.
+    let exe = &absolutize_nonempty(exe)?;
+    let data_home = &absolutize_nonempty(data_home)?;
+    let config_home = &absolutize_nonempty(config_home)?;
     // The desktop entry is UTF-8, so a non-UTF-8 exe path cannot be
     // represented in `Exec`. Fail before writing anything (the
     // caller logs it) instead of registering a lossy U+FFFD path
@@ -425,7 +557,7 @@ pub fn register_linux_association(
     std::fs::create_dir_all(&mime_dir)?;
     // Atomic replaces (like mimeapps.list below): a torn package or
     // desktop entry breaks the association until the next register.
-    openrecorder_engine::write_file_atomic(
+    write_if_changed(
         &mime_dir.join(MCR_MIME_PACKAGE_FILE),
         mime_package_text().as_bytes(),
     )?;
@@ -435,13 +567,13 @@ pub fn register_linux_association(
         .parent()
         .map(std::fs::create_dir_all)
         .transpose()
-        .and_then(|_| openrecorder_engine::write_file_atomic(&icon_path, EMBEDDED_APP_ICON_PNG))
+        .and_then(|_| write_if_changed(&icon_path, EMBEDDED_APP_ICON_PNG))
         .ok()
         .map(|_| icon_path.as_path());
 
     let apps_dir = data_home.join("applications");
     std::fs::create_dir_all(&apps_dir)?;
-    openrecorder_engine::write_file_atomic(
+    write_if_changed(
         &apps_dir.join(MCR_DESKTOP_FILE),
         desktop_entry_text(exe, icon).as_bytes(),
     )?;
@@ -451,7 +583,7 @@ pub fn register_linux_association(
     }
     // mimeapps.list is a SHARED user file (every app's defaults) —
     // atomic replace so a crash mid-write can't truncate it.
-    openrecorder_engine::write_file_atomic(&mimeapps, merge_mimeapps(&existing).as_bytes())?;
+    write_if_changed(&mimeapps, merge_mimeapps(&existing).as_bytes())?;
 
     refresh_linux_mime_database(&data_home.join("mime"));
     refresh_linux_desktop_database(&apps_dir);
@@ -605,6 +737,18 @@ mod tests {
             assert_eq!(
                 desktop_exec_value(Path::new("/opt/a;b&c/openrecorder")),
                 "\"/opt/a;b&c/openrecorder\" %f"
+            );
+            // Newline/tab take the keyfile escapes; other control
+            // characters force quoting (some Exec parsers split
+            // arguments on vertical tab / form feed) and stay
+            // literal inside the quotes.
+            assert_eq!(
+                desktop_exec_value(Path::new("/opt/a\nb\tc/openrecorder")),
+                "\"/opt/a\\nb\\tc/openrecorder\" %f"
+            );
+            assert_eq!(
+                desktop_exec_value(Path::new("/opt/a\u{b}b\u{1b}c/openrecorder")),
+                "\"/opt/a\u{b}b\u{1b}c/openrecorder\" %f"
             );
         }
 
@@ -796,6 +940,9 @@ mod tests {
             // Empty HOME used to join into a relative `.local/share`
             // under the launch cwd.
             assert!(xdg_home_from(None, Some(OsStr::new("")), ".local/share").is_err());
+            // A relative HOME is the same cwd-relative trap.
+            assert!(xdg_home_from(None, Some(OsStr::new("home/u")), ".local/share").is_err());
+            assert!(xdg_home_from(None, Some(OsStr::new(".")), ".local/share").is_err());
             assert!(xdg_home_from(None, None, ".local/share").is_err());
             // Relative XDG override is ignored per the basedir spec;
             // absolute wins; HOME fallback joins the suffix.
@@ -864,6 +1011,140 @@ mod tests {
                 "{mimeapps}"
             );
             assert!(mimeapps.contains(&format!("{MCR_MIME_TYPE}={MCR_DESKTOP_FILE}\n")));
+        }
+
+        #[test]
+        fn mimeapps_merge_heals_lines_gkeyfile_rejects_wholesale() {
+            // One garbage line / key-before-group / malformed group /
+            // BOM / CR-only endings make GKeyFile refuse the WHOLE
+            // file, so GIO ignored every default in it — including
+            // the line registration just wrote, while reporting
+            // success. Valid lines (other apps' defaults, comments,
+            // unknown sections) must survive; only the lines that
+            // poison the file, and keys under a malformed group
+            // (unknown section), are dropped.
+            let existing = "\u{feff}text/plain=before-group.desktop\n\
+                            garbage line here\n\
+                            # a comment\n\
+                            [Default Applications]\n\
+                            text/plain=gedit.desktop\n\
+                            =empty-key.desktop\n\
+                            [foo]=invalid-key.desktop\n\
+                            foo]=invalid-key2.desktop\n\
+                            [Added Associations]\n\
+                            image/png=eog.desktop;\n\
+                            [Broken Group\n\
+                            application/pdf=evince.desktop\n\
+                            [Default Applications]\n";
+            let merged = merge_mimeapps(existing);
+            assert!(merged.contains("# a comment\n"), "{merged}");
+            assert!(merged.contains("text/plain=gedit.desktop\n"), "{merged}");
+            assert!(
+                merged.contains("[Added Associations]\nimage/png=eog.desktop;\n"),
+                "{merged}"
+            );
+            assert!(
+                merged.contains(&format!("{MCR_MIME_TYPE}={MCR_DESKTOP_FILE}\n")),
+                "{merged}"
+            );
+            for dropped in [
+                "before-group",
+                "garbage",
+                "empty-key",
+                "invalid-key",
+                "Broken Group",
+                "evince",
+                "\u{feff}",
+            ] {
+                assert!(!merged.contains(dropped), "{dropped} survived: {merged}");
+            }
+            assert_eq!(merge_mimeapps(&merged), merged);
+
+            // CR-only and CRLF endings normalise instead of leaving
+            // a first line GKeyFile cannot parse.
+            let merged = merge_mimeapps("[Default Applications]\rtext/plain=gedit.desktop\r");
+            assert!(merged.contains("text/plain=gedit.desktop\n"), "{merged}");
+            assert!(!merged.contains('\r'), "{merged}");
+            assert_eq!(merge_mimeapps(&merged), merged);
+            let merged = merge_mimeapps("[Default Applications]\r\ntext/plain=gedit.desktop\r\n");
+            assert!(merged.contains("text/plain=gedit.desktop\n"), "{merged}");
+            assert!(!merged.contains('\r'), "{merged}");
+        }
+
+        #[test]
+        fn linux_register_absolutizes_relative_exe_and_rejects_empty() {
+            // A relative Exec resolves against the file manager's
+            // cwd on double-click, not the registration cwd.
+            let (dir, _guard) = tmp_dir("register-relative");
+            let data_home = dir.join("data");
+            let config_home = dir.join("config");
+            register_linux_association(
+                Path::new("openrecorder-relative"),
+                &data_home,
+                &config_home,
+            )
+            .unwrap();
+            let desktop =
+                std::fs::read_to_string(data_home.join("applications").join(MCR_DESKTOP_FILE))
+                    .unwrap();
+            let expected = std::path::absolute("openrecorder-relative").unwrap();
+            assert!(
+                desktop.contains(&format!("Exec={} %f\n", expected.display())),
+                "{desktop}"
+            );
+            // Empty paths must not absolutise to the cwd directory.
+            assert!(register_linux_association(Path::new(""), &data_home, &config_home).is_err());
+            assert!(register_linux_association(
+                Path::new("/usr/bin/openrecorder"),
+                Path::new(""),
+                &config_home
+            )
+            .is_err());
+            assert!(register_linux_association(
+                Path::new("/usr/bin/openrecorder"),
+                &data_home,
+                Path::new("")
+            )
+            .is_err());
+        }
+
+        #[test]
+        fn linux_register_unchanged_files_are_not_rewritten() {
+            // Registration runs every launch. Rewriting identical
+            // files churned inode/mtime on the shared mimeapps.list
+            // and failed outright when a correct file was read-only.
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            let (dir, _guard) = tmp_dir("register-unchanged");
+            let data_home = dir.join("data");
+            let config_home = dir.join("config");
+            let exe = dir.join("openrecorder");
+            std::fs::write(&exe, b"fake exe").unwrap();
+            register_linux_association(&exe, &data_home, &config_home).unwrap();
+            let watched = [
+                config_home.join("mimeapps.list"),
+                data_home.join("applications").join(MCR_DESKTOP_FILE),
+                data_home.join("mime/packages").join(MCR_MIME_PACKAGE_FILE),
+                data_home.join(MCR_ICON_REL_PATH),
+            ];
+            let before: Vec<(u64, std::time::SystemTime)> = watched
+                .iter()
+                .map(|f| {
+                    let md = std::fs::metadata(f).unwrap();
+                    (md.ino(), md.modified().unwrap())
+                })
+                .collect();
+            // Correct but read-only: re-registering must succeed
+            // without touching the files.
+            for f in &watched {
+                std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o444)).unwrap();
+            }
+            register_linux_association(&exe, &data_home, &config_home).unwrap();
+            for (f, (ino, mtime)) in watched.iter().zip(&before) {
+                let md = std::fs::metadata(f).unwrap();
+                assert_eq!(md.ino(), *ino, "inode changed for {f:?}");
+                assert_eq!(md.modified().unwrap(), *mtime, "mtime changed for {f:?}");
+                std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o644)).unwrap();
+            }
         }
 
         #[test]
