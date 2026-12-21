@@ -127,15 +127,34 @@ impl ClassNode {
     fn matches(&self, c: char) -> bool {
         let mut variants = [c, c, c];
         if self.case_i {
-            variants[1] = c.to_lowercase().next().unwrap_or(c);
-            variants[2] = c.to_uppercase().next().unwrap_or(c);
+            // Simple fold, not the first char of the full lowercase
+            // mapping: U+0130 lowercases to 'i' + combining dot, but
+            // has no simple fold and must not match `[i]`. Likewise
+            // only a single-char uppercase is a variant — the first
+            // char of ß -> "SS" must not make `[s]` match ß.
+            variants[1] = fold(c);
+            let mut upper = c.to_uppercase();
+            if let (Some(u), None) = (upper.next(), upper.next()) {
+                variants[2] = u;
+            }
         }
         let hit = self.items.iter().any(|item| {
             variants.iter().any(|&v| match item {
                 ClassItem::Char(x) => v == *x,
                 ClassItem::Range(lo, hi) => *lo <= v && v <= *hi,
                 ClassItem::Pred(p) => p(v),
-            })
+            }) || (self.case_i
+                && match item {
+                    // Fold both sides: `[ς]` must match Σ and `[σ]`
+                    // must match ς — the lower/upper variants of
+                    // the input alone never produce the other form.
+                    ClassItem::Char(x) => fold(c) == fold(*x),
+                    ClassItem::Range(lo, hi) => {
+                        let (lo, hi) = (fold(*lo), fold(*hi));
+                        lo <= hi && lo <= fold(c) && fold(c) <= hi
+                    }
+                    ClassItem::Pred(_) => false,
+                })
         });
         // The base group may itself be negated (`[^0-9-[a]]` is
         // "not a digit, and not a"): subtraction removes the excluded
@@ -234,7 +253,12 @@ impl Node {
 }
 
 fn fold(c: char) -> char {
-    c.to_lowercase().next().unwrap_or(c)
+    // The shared simple case folding, not plain lowercasing: the
+    // plain form folded U+0130 to 'i' (no simple fold exists) and
+    // left final sigma / long s / micro sign unmatched, so a
+    // pattern routed to this evaluator disagreed with the plain
+    // regex arm on the same title.
+    crate::command::simple_fold_char(c)
 }
 
 fn char_eq(a: char, b: char, case_i: bool) -> bool {

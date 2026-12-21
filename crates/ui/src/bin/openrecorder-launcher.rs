@@ -165,6 +165,16 @@ struct LauncherState {
     /// exit's own prompt (the tick can fire inside the prompt's nested
     /// modal loop) must not stack a second save/confirm.
     exit_prompt_open: bool,
+    /// Deferred tray/ShowMe restore (`Some(pulse_topmost)`): a show
+    /// that landed while a modal was up AND the window was hidden
+    /// to the tray. Applying it then would clear `hidden` and hide
+    /// the tray icon without showing the window (the activating
+    /// parts are gated on the modal), stranding the launcher with
+    /// neither window nor tray icon once the modal closes — e.g.
+    /// tray Show during the exit save/confirm prompt, then "No".
+    /// The tick applies it on the first modal-free tick; a direct
+    /// show or a minimise supersedes it.
+    pending_show: Option<bool>,
     /// ListView incremental-search buffer + last keystroke time.
     /// Cleared by the 1s timeout in `type_ahead` and by any
     /// intervening user action (click, arrow/Space keys, sort,
@@ -190,6 +200,7 @@ impl LauncherState {
             sort_asc: true,
             dialog_open: false,
             exit_prompt_open: false,
+            pending_show: None,
             selection: BTreeSet::new(),
             anchor: None,
             marquee_snapshot: None,
@@ -215,6 +226,30 @@ impl LauncherState {
     /// search itself, not an intervention.
     fn reset_type_ahead(&mut self) {
         self.type_buf.clear();
+    }
+
+    /// Latch a tray/ShowMe restore that cannot run yet (see
+    /// `pending_show`): only a modal over a tray-hidden window
+    /// defers — a modal over a shown window keeps the immediate
+    /// property-set behaviour, and with no modal the show runs
+    /// now. Returns whether the show was deferred.
+    fn defer_show_if_modal(&mut self, dialog_open: bool, hidden: bool, pulse: bool) -> bool {
+        if dialog_open && hidden {
+            self.pending_show = Some(pulse);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Take the deferred restore once no modal is up; while one is,
+    /// it stays latched (not consumed) for a later tick.
+    fn take_pending_show(&mut self, dialog_open: bool) -> Option<bool> {
+        if dialog_open {
+            None
+        } else {
+            self.pending_show.take()
+        }
     }
 
     /// Recompute `view_order` from the current sort state and rebuild
@@ -857,7 +892,22 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
         tray: &TraySlot,
         pulse_topmost: bool,
         dialog_open: bool,
+        state: &Rc<RefCell<LauncherState>>,
     ) {
+        // Modal over a tray-hidden window (exit prompt serviced by
+        // a tick inside its nested modal loop, tray Show clicked
+        // meanwhile): defer the whole restore — clearing `hidden`
+        // and hiding the tray icon below without the gated `show()`
+        // would strand the launcher once the modal closes. The
+        // tick applies the latched restore when the modal is gone.
+        if state
+            .borrow_mut()
+            .defer_show_if_modal(dialog_open, window.get_hidden(), pulse_topmost)
+        {
+            return;
+        }
+        // A direct show supersedes any latched one.
+        state.borrow_mut().pending_show = None;
         // `ShowMe`/`showHotkey..._Click`/`notifyIcon1_DoubleClick`:
         // Show() + WindowState.Normal + NotifyIcon.Visible=false.
         let _ = tray; // unused where no tray backend exists
@@ -988,6 +1038,8 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
                         win.set_hidden(false);
                     }
                     MinimizeToTrayAction::Minimize => {
+                        // Explicit minimise supersedes a deferred show.
+                        state_mt.borrow_mut().pending_show = None;
                         // No tray icon to restore from (creation
                         // failed or no tray backend) — hiding would
                         // strand the window, so minimize normally
@@ -999,6 +1051,7 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
                         win.window().set_minimized(true);
                     }
                     MinimizeToTrayAction::HideToTray => {
+                        state_mt.borrow_mut().pending_show = None;
                         // Show the icon BEFORE hiding, and hide only
                         // if it actually appeared: the Linux watcher
                         // can die between the `have_tray` guard above
@@ -1038,7 +1091,7 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
                     // Tray-layer restore — C# tray paths do a plain
                     // Show(), no TopMost pulse. This callback already
                     // returned early on `dialog_open`, so pass `false`.
-                    show_window(&win, &tray, false, false);
+                    show_window(&win, &tray, false, false, &state_show);
                 }
             });
         });
@@ -1376,7 +1429,7 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
     let have_tray = tray.borrow().as_ref().is_some();
     if !minimized || !have_tray {
         // Initial show — a normal Show(), not a ShowMe pulse.
-        show_window(&window, &tray, false, false);
+        show_window(&window, &tray, false, false, &state);
     } else {
         window.set_hidden(true);
         let _ = window.hide();
@@ -1444,7 +1497,7 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
                     let _ = openrecorder_ui::dock_reopen::install_dock_reopen_handler();
                     if openrecorder_ui::dock_reopen::take_pending_dock_reopen() {
                         let dialog_open = state.borrow().dialog_open;
-                        show_window(&win, &tray, false, dialog_open);
+                        show_window(&win, &tray, false, dialog_open, &state);
                     }
                 }
 
@@ -1472,7 +1525,7 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
                                 // icon cannot be shown — restore
                                 // rather than strand it.
                                 let dialog_open = state.borrow().dialog_open;
-                                show_window(&win, &tray, false, dialog_open);
+                                show_window(&win, &tray, false, dialog_open, &state);
                             }
                         }
                     }
@@ -1491,7 +1544,7 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
                                 // `show_window`.
                                 TrayEvent::ShowWindow => {
                                     let dialog_open = state.borrow().dialog_open;
-                                    show_window(&win, &tray, false, dialog_open);
+                                    show_window(&win, &tray, false, dialog_open, &state);
                                 }
                                 // `Application.Exit` is NOT blocked by
                                 // a modal dialog — the tray Exit path
@@ -1530,6 +1583,7 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
                     // taskbar/Dock restore instead of hiding it.
                     let icon_shown = tray.borrow().as_ref().is_some_and(|t| t.set_visible(true));
                     if icon_shown {
+                        state.borrow_mut().pending_show = None;
                         win.window().set_minimized(false);
                         win.set_hidden(true);
                         let _ = win.hide();
@@ -1546,9 +1600,21 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
                         // only the activating parts on `dialog_open`.
                         LauncherCmd::ShowWindow => {
                             let dialog_open = state.borrow().dialog_open;
-                            show_window(&win, &tray, true, dialog_open);
+                            show_window(&win, &tray, true, dialog_open, &state);
                         }
                         LauncherCmd::Exit => exit_app(&state),
+                    }
+                }
+
+                // Deferred tray/ShowMe restore (see `pending_show`):
+                // apply on the first tick with no modal up, so a
+                // Show clicked during the exit prompt still restores
+                // after a "No" instead of stranding the launcher.
+                {
+                    let dialog_open = state.borrow().dialog_open;
+                    let pending = state.borrow_mut().take_pending_show(dialog_open);
+                    if let Some(pulse) = pending {
+                        show_window(&win, &tray, pulse, false, &state);
                     }
                 }
 
@@ -4744,6 +4810,38 @@ mod tests {
         assert!(panicked.is_err());
         assert!(state.borrow().dialog_open);
         assert!(!state.borrow().exit_prompt_open);
+    }
+
+    /// Tray "Show" (or double-click / ShowMe) landing while a modal
+    /// is up — reachable via the exit save/confirm prompt, whose
+    /// nested modal loop lets the tick poll the tray while the
+    /// launcher is still hidden to it — must not clear `hidden` and
+    /// hide the tray icon without showing the window: answering
+    /// "No" to the exit prompt would then strand the launcher with
+    /// neither window nor tray icon. The restore is deferred until
+    /// the modal closes instead; a show for an already-presented
+    /// owner (dialog over a shown window) keeps the immediate
+    /// property-set behaviour and latches nothing.
+    #[test]
+    fn tray_show_while_modal_and_tray_hidden_is_deferred_not_stranded() {
+        let state = state_for_exit_latch_test();
+        {
+            let mut st = state.borrow_mut();
+            // Modal up, window hidden to the tray: defer, keep pulse.
+            assert!(st.defer_show_if_modal(true, true, true));
+            // Still modal: not yet applicable, and not consumed.
+            assert_eq!(st.take_pending_show(true), None);
+            assert_eq!(st.take_pending_show(true), None);
+            // Modal closed: the deferred restore applies once.
+            assert_eq!(st.take_pending_show(false), Some(true));
+            assert_eq!(st.take_pending_show(false), None);
+            // Dialog over a shown window: no deferral.
+            assert!(!st.defer_show_if_modal(true, false, false));
+            assert_eq!(st.take_pending_show(false), None);
+            // No modal: show immediately, latch nothing.
+            assert!(!st.defer_show_if_modal(false, true, false));
+            assert_eq!(st.take_pending_show(false), None);
+        }
     }
 
     /// "Minimize to tray" with no tray to restore from (Linux has no
