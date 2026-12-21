@@ -6,6 +6,31 @@ verified on the target platform.
 
 ## Snapshot (2026-12-17)
 
+- Three more audit slices merged 2026-12-22 (merged head 66c560c
+  targeted green `-j1`: engine display_text/fold/macos bare-name
+  8/0, app runner title 1/0, ui fallback_prompt/licensing/
+  dialog_text/autostart 70/0 Xvfb): the ui fallback-prompt bound
+  text, app runner-prompt title and register-username cleanup
+  now use the shared invisible set (tag chars, Hangul fillers,
+  braille blank, stray variation selectors escaped or dropped,
+  joining ZWJ/ZWNJ, flag sequences and script-context marks
+  intact, editable initial text verbatim) instead of the older
+  subsets; macOS bare-name bundle lookup folds all 104 Unicode
+  full case-fold expansions (Armenian ligatures, Greek
+  prosgegrammeni/ypogegrammeni and dialytika forms, remaining
+  Latin) with exact case winning and ambiguous variants
+  declining; and autostart %c expands for script locales
+  (zh_Hans_CN, zh_Hant_TW, sr_Latn_RS) only where the desktop
+  spec chain and the GLib chain (probed live: full form then
+  bare lang, modifier before country, trailing C) select the
+  same Name, declining on any disagreement instead of probing
+  or healing with a guessed name. Residuals: intermediate
+  Name[zh_Hans]/Name[zh_CN] and Name[C]-beside-plain decline by
+  design, KDE chain unverified offline, menu type-ahead and
+  engine serial cleanup invisible sets unaudited, same-slot
+  OS-side scheduler races self-heal at the next apply_all,
+  real Windows/macOS/desktop behaviour remains DOC-20,
+  maintainer decisions, glyph/halftone oracle.
 - Three more audit slices merged 2026-12-22 (merged head 662a3b4
   targeted green `-j1`: engine display_text/bounded_warning/
   macos bare-name 8/0, app scheduler/bounded 145/0 on rerun
