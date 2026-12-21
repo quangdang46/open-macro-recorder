@@ -684,7 +684,9 @@ fn sync_parent_dir(path: &Path) {
 /// `<name>.tmp.<pid>.<counter>.<nanos>` shape the sweep
 /// recognises — or, for a near-limit destination name, the
 /// engine's short `.omr-save.<name-hash>.tmp.…` staging base —
-/// so orphans from either writer are reclaimed.
+/// so orphans from either writer are reclaimed, as is a legacy
+/// plain `.omr-save.tmp.…` orphan from before the short base
+/// carried the destination hash.
 fn sweep_orphan_tmp_for_once(path: &Path) {
     static SWEPT: Mutex<Option<HashSet<PathBuf>>> = Mutex::new(None);
     {
