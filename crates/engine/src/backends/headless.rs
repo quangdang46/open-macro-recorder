@@ -2457,6 +2457,29 @@ mod tests {
             scheme_target(std::path::Path::new("mailto:someone@example.com")),
             Some("mailto".to_string())
         );
+        // Regression: an opaque URL with a slash but no query (or
+        // only a fragment) took the separator branch and
+        // absolutised against the cwd instead of dispatching to
+        // its scheme handler. It stays verbatim, and the scheme
+        // resolves for associated-app argument forwarding. A real
+        // colon-named file in the cwd still wins over dispatch.
+        for url in ["custom:open/item", "custom:open/item#section"] {
+            assert_eq!(
+                open_file_plan(url, &dir, Some(&path_var)),
+                OpenFilePlan::XdgOpen(std::path::PathBuf::from(url)),
+                "{url}"
+            );
+        }
+        assert_eq!(
+            scheme_target(std::path::Path::new("custom:open/item")),
+            Some("custom".to_string())
+        );
+        std::fs::create_dir_all(dir.join("custom:open")).unwrap();
+        std::fs::write(dir.join("custom:open").join("item"), "x").unwrap();
+        assert_eq!(
+            open_file_plan("custom:open/item", &dir, Some(&path_var)),
+            OpenFilePlan::XdgOpen(dir.join("custom:open/item"))
+        );
         // A drive-letter spelling is a path, not a scheme: it
         // absolutises (and reports missing) instead of dispatching
         // to a `c` scheme handler.

@@ -217,20 +217,21 @@ pub(crate) fn expand_open_file_path(path: &str) -> Cow<'_, str> {
 
 /// The scheme of a URL-shaped launch target, or `None` for a path.
 /// Two shapes count: hierarchical (`https://…`, `file:///…`) and
-/// opaque (`mailto:…`, `tel:…` — no path separator before any
-/// query/fragment, so a slash inside `?subject=a/b` is data while
-/// a Windows drive spelling `C:\tools\app.exe`, a drive-relative
-/// `C:notes.txt` (a one-letter "scheme" is a drive) and a relative
-/// path with a colon in a later component (`docs/a:b`) stay
-/// paths). An opaque target may still carry slashes before its
-/// query (`data:text/plain,…?x=…`, `custom:open/item?id=…`): a
-/// `?` cannot appear in a Windows file name, so a slash before
-/// one is URL structure, not a path separator — without this the
-/// query's `$VAR`/`%VAR%` expanded and the target absolutised
-/// against the cwd. A slash with no query after it stays a path:
-/// `ab:cd/ef.txt` is just as plausibly a Unix relative path whose
-/// first component contains a colon, and a literal entry of that
-/// spelling wins in the callers either way.
+/// opaque (`mailto:…`, `tel:…`, `data:text/plain,…`,
+/// `custom:open/item` — a valid scheme of at least two characters
+/// with the colon before any path separator, slashes after it
+/// included, with or without a query/fragment). A Windows drive
+/// spelling `C:\tools\app.exe`, a drive-relative `C:notes.txt`
+/// (a one-letter "scheme" is a drive) and a relative path with a
+/// colon in a later component (`docs/a:b`, `docs/a:b/c`) stay
+/// paths: their colon is not scheme-shaped. A colon cannot appear
+/// in a Windows file name at all, so `ab:cd/ef.txt` handed to the
+/// shell is protocol dispatch, not a file; on Unix a literal entry
+/// of that spelling still wins in the callers (the expansion and
+/// launch-plan literal checks run first), so a real colon-named
+/// file keeps opening. Without the slash forms the query's or
+/// fragment's `$VAR`/`%VAR%` expanded and the target absolutised
+/// against the cwd instead of reaching the scheme handler.
 /// Compiled everywhere so it is unit-testable off Unix; the
 /// Linux/macOS launchers use it to hand the target to the scheme
 /// handler verbatim instead of absolutising it against the cwd.
@@ -248,18 +249,20 @@ pub(crate) fn url_scheme(target: &str) -> Option<&str> {
     let url_shaped = match rest.strip_prefix("//") {
         Some(after) => !after.is_empty(),
         None => {
-            // Opaque form: a `/` before any `?`/`#` reads as a path
-            // separator; inside the query/fragment it is data. The
-            // exception is a slash before a `?` query (see the doc
-            // above): the pre-query part must still look like URL
-            // structure, so a space or backslash in it — ordinary
-            // in a hand-typed path, never in a URL — keeps the
-            // target a path.
+            // Opaque form: slashes in the pre-query/fragment head
+            // are URL structure (`custom:open/item`,
+            // `data:text/plain,…`), but the head must still look
+            // like one — a backslash in it, or whitespace alongside
+            // a slash, is ordinary in a hand-typed path and never
+            // in a URL, so that spelling stays a path. The guards
+            // scope to the head: a backslash or space inside the
+            // query/fragment (`?subject=a\b $HOME`) is handler
+            // data and must not demote the target to a path whose
+            // `$VAR`/`%VAR%` then expands.
             let head = rest.split(['?', '#']).next().unwrap_or(rest);
-            let slash_before_query = rest.split_once('?').is_some_and(|(before, _)| {
-                !before.is_empty() && !before.chars().any(char::is_whitespace)
-            });
-            !rest.is_empty() && !rest.contains('\\') && (!head.contains('/') || slash_before_query)
+            !rest.is_empty()
+                && !head.contains('\\')
+                && (!head.contains('/') || !head.chars().any(char::is_whitespace))
         }
     };
     (valid_scheme && url_shaped).then_some(scheme)
@@ -903,19 +906,38 @@ mod expand_tests {
             assert_eq!(expand_open_url(url), url, "{url}");
         }
         assert_eq!(url_scheme("custom:open/item?id=1"), Some("custom"));
-        // The guards around that exception: a drive-relative
+        // Regression: the slash forms without a query — or with
+        // only a fragment — still read as local paths, so a
+        // deep-link / `data:` target absolutised against the cwd
+        // and a fragment's `$VAR` expanded. A backslash inside the
+        // query likewise demoted the whole target to a path. All
+        // of these are opaque URLs: a valid scheme with the colon
+        // before any separator.
+        for url in [
+            "custom:open/item",
+            "custom:open/item#section/$HOME",
+            "data:text/plain,hello",
+            "custom:open/item?next=a\\b&x=$HOME",
+            "mailto:someone@example.com?subject=a\\b $HOME",
+        ] {
+            assert_eq!(expand_open_file_path(url), url, "{url}");
+            assert_eq!(expand_open_url(url), url, "{url}");
+        }
+        assert_eq!(url_scheme("custom:open/item"), Some("custom"));
+        assert_eq!(url_scheme("data:text/plain,hello"), Some("data"));
+        // The guards around the opaque form: a drive-relative
         // spelling stays a path even with a query (a one-letter
         // "scheme" is a drive), a colon in a later component is
-        // not a scheme, and a space/backslash before the `?` is
-        // hand-typed path spelling, not URL structure. A slash
-        // with no query after it also stays a path — it is just
-        // as plausibly a Unix relative path whose first component
-        // contains a colon.
+        // not a scheme, and a space/backslash in the pre-query
+        // head is hand-typed path spelling, not URL structure.
         assert_eq!(url_scheme("C:notes/page.txt?x=$HOME"), None);
+        assert_eq!(url_scheme("C:notes/page.txt"), None);
         assert_eq!(url_scheme("docs/a:b/c?x=$HOME"), None);
+        assert_eq!(url_scheme("docs/a:b/c"), None);
         assert_eq!(url_scheme("custom:my file/item?x=$HOME"), None);
+        assert_eq!(url_scheme("custom:my file/item"), None);
         assert_eq!(url_scheme("custom:dir\\item/page?x=$HOME"), None);
-        assert_eq!(url_scheme("custom:open/item"), None);
+        assert_eq!(url_scheme("custom:dir\\item/page"), None);
         // A local path that merely contains `://` in a later
         // component is still a local path for `OPEN WEBSITE`, so
         // its environment spellings expand like `OPEN FILE`'s.
