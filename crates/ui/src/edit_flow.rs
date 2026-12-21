@@ -1899,10 +1899,17 @@ impl AppState {
             is_admin: self.is_admin,
             is_licensed: self.is_licensed,
             recent_files: self.recent_files.clone(),
+            // Display only: the title (OS title + custom caption)
+            // gets one bounded escaped line, so a newline/control/
+            // bidi/zero-width char in the name cannot forge or
+            // reorder it and an extreme-length path cannot hand
+            // the titlebar an unbounded string. The stored path
+            // stays verbatim for open/save/scheduler use, and an
+            // ordinary path renders exactly as before.
             file_path: self
                 .file_path
                 .as_ref()
-                .map(|p| p.to_string_lossy().into_owned())
+                .map(|p| crate::dialog_text::bounded_title_path_line(&p.to_string_lossy()))
                 .unwrap_or_default(),
             title_set: self.title_set,
             title_license_suffix: self.title_license_suffix,
@@ -5535,6 +5542,9 @@ pub struct MenuState {
     pub is_licensed: bool,
     pub recent_files: Vec<String>,
     /// `file-path` property — "" renders as "Untitled" in the title.
+    /// Display form of the open path: one bounded escaped line
+    /// (see `dialog_text::bounded_title_path_line`), never the
+    /// verbatim stored path.
     pub file_path: String,
     /// Specified title was explicitly rewritten (`"OpenMacroRecorder - …"`);
     /// `false` keeps the designer text `"Macro Recorder"`.
@@ -10045,6 +10055,40 @@ mod tests {
         state.new_macro();
         assert!(state.menu_state().title_set);
         assert_eq!(state.menu_state().file_path, "");
+    }
+
+    #[test]
+    fn menu_state_file_path_is_bounded_escaped_title_line() {
+        // The `file-path` property feeds the OS window title and
+        // the custom caption verbatim in the shell, so the display
+        // form must be one bounded escaped line: a hostile name
+        // cannot forge/reorder/hide inside the title, and an
+        // extreme-length path cannot overflow it. The stored path
+        // and the license suffix stay untouched.
+        let mut state = AppState::new();
+        state.file_path = Some(PathBuf::from("/home/user/macros/daily.mcr"));
+        assert_eq!(state.menu_state().file_path, "/home/user/macros/daily.mcr");
+
+        let evil = PathBuf::from(
+            "/tmp/evil\nOpenMacroRecorder - fake\r\t\u{1b}[31m\u{202e}\u{200b}x\u{2060}.mcr",
+        );
+        state.file_path = Some(evil.clone());
+        let ms = state.menu_state();
+        assert_eq!(ms.file_path.lines().count(), 1, "{:?}", ms.file_path);
+        assert!(
+            ms.file_path
+                .contains("evil\\nOpenMacroRecorder - fake\\r\\t\\u{1b}[31m\\u{202e}x.mcr"),
+            "{:?}",
+            ms.file_path
+        );
+        assert!(!ms.file_path.contains(['\u{200b}', '\u{2060}']));
+        assert_eq!(state.file_path(), Some(evil.as_path()));
+        assert_eq!(ms.title_suffix, " (UNLICENSED)");
+
+        state.file_path = Some(PathBuf::from(format!("/{}/tail.mcr", "a".repeat(5000))));
+        let shown = state.menu_state().file_path;
+        assert!(shown.chars().count() <= 384, "{}", shown.len());
+        assert!(shown.ends_with("tail.mcr"), "{shown:?}");
     }
 
     #[test]

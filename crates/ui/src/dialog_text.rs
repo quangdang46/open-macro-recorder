@@ -29,6 +29,26 @@ pub fn bounded_error_line(error: &dyn std::fmt::Display) -> String {
     bounded_display_line(&error.to_string())
 }
 
+/// Drop zero-width format chars, which the shared line helper
+/// leaves in place, so they cannot hide inside shown text.
+fn strip_zero_width(text: &str) -> String {
+    text.chars()
+        .filter(|c| !matches!(c, '\u{200b}'..='\u{200d}' | '\u{2060}'))
+        .collect()
+}
+
+/// Render the open macro's path for the main window title (the OS
+/// title and the custom caption share it): the same bounded
+/// escaped line as dialog bodies, plus zero-width chars dropped.
+/// Verbatim, a newline/control/bidi char in the name could forge
+/// or visually reorder the title, a zero-width char could hide
+/// inside it, and an extreme-length path could hand the titlebar
+/// and taskbar an unbounded string. An ordinary path renders
+/// exactly as before; the stored path itself is untouched.
+pub(crate) fn bounded_title_path_line(path: &str) -> String {
+    bounded_display_line(&strip_zero_width(path))
+}
+
 /// Dialog texts for one drain of backend warnings. A warning can
 /// embed untrusted text (a window title, a stored path, an OS error
 /// string), so each renders as one bounded escaped line via
@@ -60,10 +80,7 @@ pub(crate) fn backend_warning_dialog_texts(
     let mut texts = Vec::new();
     let mut omitted = 0usize;
     for warning in warnings {
-        let stripped: String = warning
-            .chars()
-            .filter(|c| !matches!(c, '\u{200b}'..='\u{200d}' | '\u{2060}'))
-            .collect();
+        let stripped = strip_zero_width(&warning);
         if stripped.trim().is_empty() {
             continue;
         }
@@ -108,6 +125,33 @@ mod tests {
         // bound instead of handing the dialog an unbounded body.
         let line = bounded_error_line(&"e".repeat(5000));
         assert!(line.chars().count() <= 384, "{}", line.len());
+    }
+
+    #[test]
+    fn bounded_title_path_line_escapes_bounds_and_drops_zero_width() {
+        // Ordinary path renders exactly as before.
+        assert_eq!(
+            bounded_title_path_line("/home/user/macros/daily.mcr"),
+            "/home/user/macros/daily.mcr"
+        );
+        // Newline/CR/tab/ESC/bidi render escaped onto one line and
+        // zero-width chars drop, so the name cannot forge, reorder
+        // or hide inside the window title.
+        let line = bounded_title_path_line(
+            "/tmp/evil\nOpenMacroRecorder - fake\r\t\u{1b}[31m\u{202e}\u{200b}x\u{2060}.mcr",
+        );
+        assert_eq!(line.lines().count(), 1, "{line:?}");
+        assert!(
+            line.contains("evil\\nOpenMacroRecorder - fake\\r\\t\\u{1b}[31m\\u{202e}x.mcr"),
+            "{line:?}"
+        );
+        assert!(!line.contains(['\u{200b}', '\u{2060}']), "{line:?}");
+        // An extreme-length path is elided to the shared line
+        // bound, keeping the head and the file-name tail.
+        let long = format!("/{}/tail.mcr", "a".repeat(5000));
+        let line = bounded_title_path_line(&long);
+        assert!(line.chars().count() <= 384, "{}", line.len());
+        assert!(line.ends_with("tail.mcr"), "{line:?}");
     }
 
     #[test]
