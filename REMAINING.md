@@ -7,6 +7,25 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Three more audit slices merged 2026-12-21 (targeted tests green
+  on the merged head 54efae0: engine backend_warnings 6/0, ui
+  dialog_text/backend_warning/bounded 21/0, app
+  bounded/malformed/scheduler_warning 7/0, Xvfb `-j1`): backend
+  overrides (Linux/macOS/Windows/mock/headless/Wayland-hotkeys/
+  process-match) now log and queue bounded escaped warning lines
+  with dedup still on the raw key+message; the recorder/launcher
+  dialog-text twins are one shared `dialog_text` module
+  (semantics unchanged, macro-authored length-only cap kept
+  separate by design); and app CLI/compile/runner/scheduler
+  error and log text bounds untrusted argv/path/store/parser
+  text at the splice point, with malformed/unparseable reports
+  capped at 8 lines plus a true total. Residuals:
+  bounded_display_line copies remain in dialog_shell.rs, main.rs
+  and the launcher bin (source pins to update when sharing);
+  macOS/Windows backend code verified by rustfmt/mirror only;
+  OS io::Error chain text and per-entry apply-all warning count
+  stay as-is; real Windows/macOS/desktop behaviour remains
+  DOC-20.
+- Three more audit slices merged 2026-12-21 (targeted tests green
   on the merged head e82b31c: ui record_play 66/0, ui bin bounded
   4/0, engine host 20/0 with 4 pre-existing X11 ignores, Xvfb
   `-j1`): recorder-side backend warnings drained in
