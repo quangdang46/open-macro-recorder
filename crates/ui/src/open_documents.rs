@@ -193,11 +193,36 @@ pub fn should_drain_open_documents(
     !modal_dialog_blocks && !welcome_open && !transport_live
 }
 
+/// Apple Event descriptor types (AEDataModel.h) that carry no
+/// document when they hold no items: an empty list is an event
+/// naming zero documents, and a null descriptor is no value at
+/// all. Both must stay a no-op — `numberOfItems` is also 0 for a
+/// bare single-document descriptor, so without the type check an
+/// empty event fell into the bare-descriptor path, resolved to
+/// nothing, and queued a spurious "could not be resolved" notice
+/// for a document nobody tried to open.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const TYPE_AE_LIST: u32 = 0x6c69_7374; // 'list'
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const TYPE_NULL: u32 = 0x6e75_6c6c; // 'null'
+
+/// Whether a direct object with `item_count` items is an empty
+/// event rather than one bare document descriptor. A bare
+/// descriptor (file URL, alias, …) also reports 0 items and must
+/// still be classified, so an unresolvable one keeps its notice.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn is_empty_direct_object(descriptor_type: u32, item_count: isize) -> bool {
+    item_count <= 0 && matches!(descriptor_type, TYPE_AE_LIST | TYPE_NULL)
+}
+
 /// Classify the URL strings extracted from one open-documents
 /// event. `None` is an entry that did not resolve to a URL at all
 /// (broken alias, non-file descriptor); a URL that is not a local
 /// file path is likewise skipped — both with a notice naming what
-/// was not opened, in event order.
+/// was not opened, in event order. An empty or whitespace-only
+/// string names no document at all, so it is ignored rather than
+/// noticed: an event carrying only such entries is empty and
+/// queues nothing.
 ///
 /// Takes an iterator so a huge event is classified entry by entry
 /// instead of being materialised first: retained state is capped
@@ -215,6 +240,10 @@ pub fn classify_open_document_urls(
     let mut batch = OpenDocumentsBatch::default();
     let mut overflow = 0usize;
     for url in urls {
+        // No document was named; not a skipped document either.
+        if matches!(&url, Some(url) if url.trim().is_empty()) {
+            continue;
+        }
         let skipped = match url {
             Some(url) => match file_url_to_path(&url) {
                 Some(path) => {
@@ -383,9 +412,14 @@ mod macos {
         };
         // A single document may arrive as a bare descriptor rather
         // than a one-item list. A list entry that cannot even be
-        // read back counts as one unresolved document.
+        // read back counts as one unresolved document. An empty
+        // list (or a null direct object) names no document at
+        // all: it must not fall through to the bare-descriptor
+        // path and queue a notice for nothing.
         let count = direct.numberOfItems();
-        if count > 0 {
+        if super::is_empty_direct_object(direct.descriptorType(), count) {
+            super::OpenDocumentsBatch::default()
+        } else if count > 0 {
             // Classify lazily entry by entry: collecting the URLs
             // first would materialise the whole event before the
             // retained-state caps in `classify_open_document_urls`
@@ -503,6 +537,57 @@ mod tests {
         );
         assert!(batch.skipped[1].contains("could not be resolved"));
         assert!(batch.skipped[2].contains("bad%zz"), "{:?}", batch.skipped);
+    }
+
+    /// An event naming no document is a no-op, never a notice:
+    /// no entries at all, and entries that are empty or
+    /// whitespace-only, classify to an empty batch that the queue
+    /// drops. Blank entries beside a real document add nothing,
+    /// while a genuinely unresolved entry (`None`, a non-local
+    /// URL) keeps its notice.
+    #[test]
+    fn classify_empty_event_is_noop() {
+        assert_eq!(
+            classify_open_document_urls([]),
+            OpenDocumentsBatch::default()
+        );
+        assert_eq!(
+            classify_open_document_urls([
+                Some(String::new()),
+                Some("   ".to_string()),
+                Some("\t\n".to_string()),
+            ]),
+            OpenDocumentsBatch::default()
+        );
+        let batch = classify_open_document_urls([
+            Some("  ".to_string()),
+            Some("file:///tmp/a.mcr".to_string()),
+            Some(String::new()),
+            None,
+        ]);
+        assert_eq!(batch.paths, vec![PathBuf::from("/tmp/a.mcr")]);
+        assert_eq!(batch.skipped.len(), 1, "{:?}", batch.skipped);
+        assert!(batch.skipped[0].contains("could not be resolved"));
+        // And the empty batch queues nothing.
+        let mut queue = Vec::new();
+        push_batch(&mut queue, classify_open_document_urls([Some(" ".into())]));
+        assert!(queue.is_empty());
+    }
+
+    /// `numberOfItems` is 0 both for an empty list and for a bare
+    /// single-document descriptor; only the former (and a null
+    /// direct object) is an empty event. A bare descriptor must
+    /// still be classified so a broken alias keeps its notice,
+    /// and a non-empty list is never empty whatever its type.
+    #[test]
+    fn empty_direct_object_is_list_or_null_with_no_items() {
+        assert!(is_empty_direct_object(TYPE_AE_LIST, 0));
+        assert!(is_empty_direct_object(TYPE_NULL, 0));
+        // 'furl' / 'alis': bare documents, 0 items by definition.
+        assert!(!is_empty_direct_object(0x6675_726c, 0));
+        assert!(!is_empty_direct_object(0x616c_6973, 0));
+        assert!(!is_empty_direct_object(TYPE_AE_LIST, 1));
+        assert!(!is_empty_direct_object(TYPE_NULL, 2));
     }
 
     /// Percent-escapes that decode to non-UTF-8 bytes stay verbatim
