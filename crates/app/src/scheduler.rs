@@ -95,7 +95,11 @@
 //!   backend, `apply_all` dedups through the `scheduled.applied.json`
 //!   sidecar fingerprint — a user-deleted block is not resurrected
 //!   (the recorded spec no longer matches once the entry is edited,
-//!   so the heal path still works). `crontab` missing (no cron
+//!   so the heal path still works). The scripts run under
+//!   `/bin/sh` and append the system directories to the inherited
+//!   `PATH` (see [`CRON_PATH_SETUP`]), so a GUI/cron environment
+//!   with a minimal `PATH` still finds
+//!   `mktemp`/`grep`/`awk`/`date`/`crontab`. `crontab` missing (no cron
 //!   installed) surfaces as `Failed`, not a silent no-op.
 //! - **other platforms**: [`ApplyOutcome::UnsupportedPlatform`]; the specified
 //!   `OperatingSystem.IsMacOS()/IsWindows()` chain silently no-ops there,
@@ -1365,7 +1369,7 @@ impl ScheduledMacros {
             }
         } else if cfg!(target_os = "linux") {
             env.runner
-                .try_run_argv("sh", &["-c".to_string(), cron_remove_script(m)])
+                .try_run_argv("/bin/sh", &["-c".to_string(), cron_remove_script(m)])
                 == Some(true)
         } else {
             false
@@ -1955,7 +1959,9 @@ impl ScheduledMacros {
         onetime: Option<NaiveDateTime>,
     ) -> Result<Option<bool>, String> {
         let script = cron_upsert_script_at(m, &env.exe, hh, mm, onetime)?;
-        Ok(env.runner.try_run_argv("sh", &["-c".to_string(), script]))
+        Ok(env
+            .runner
+            .try_run_argv("/bin/sh", &["-c".to_string(), script]))
     }
 
     // ---------------- Windows: applied-spec marker ----------------
@@ -2120,7 +2126,7 @@ impl ScheduledMacros {
 
     /// Linux analogue of [`record_schtasks_marker`]: persist the cron
     /// spec fingerprint after a crontab install that did not report
-    /// failure. The fingerprint is prefixed `cron5:` so a home
+    /// failure. The fingerprint is prefixed `cron6:` so a home
     /// directory shared across a dual-boot (same `scheduled.json` +
     /// sidecar, different OS) cannot mistake a schtasks fingerprint
     /// for a cron one.
@@ -2235,18 +2241,19 @@ fn schtasks_spec_key(m: &ScheduledMacro, exe: &str) -> String {
 /// Stable fingerprint of everything the cron block derives from the
 /// entry + exe — same shape as [`schtasks_spec_key`] (the raw entry
 /// fields, so the fingerprint stays stable across launches), prefixed
-/// `cron5:` so the shared sidecar map cannot confuse it with a
+/// `cron6:` so the shared sidecar map cannot confuse it with a
 /// schtasks fingerprint on a dual-booted home directory.
 fn cron_spec_key(m: &ScheduledMacro, exe: &str) -> String {
-    // `cron5:` — the advisory-lock prefix in the OneTime
-    // self-deletion changed the emitted block without changing
-    // any entry field (as the checked read/filter/install shape
-    // did at `cron4:`, the OneTime run-window bound at `cron3:`
-    // and the recurring start-date guard at `cron2:`), so the
+    // `cron6:` — the `PATH` augmentation prefix
+    // ([`CRON_PATH_SETUP`]) changed the emitted block without
+    // changing any entry field (as the advisory-lock prefix did
+    // at `cron5:`, the checked read/filter/install shape at
+    // `cron4:`, the OneTime run-window bound at `cron3:` and the
+    // recurring start-date guard at `cron2:`), so the
     // fingerprint version bumps or `apply_all` would dedup-skip
-    // existing unlocked-self-delete blocks forever.
+    // existing minimal-`PATH`-fragile blocks forever.
     format!(
-        "cron5:{}",
+        "cron6:{}",
         serde_json::to_string(&(exe, m)).unwrap_or_default()
     )
 }
@@ -2599,6 +2606,39 @@ fn cron_schedule_exprs_at(
     }
 }
 
+/// `PATH` prefix shared by every crontab script and by the
+/// date-guarded cron lines: append the system directories to the
+/// inherited `PATH` before any external tool runs (`id`/`flock`
+/// in [`CRON_LOCK_SETUP`], `mktemp`/`rm` in [`CRON_TMP_SETUP`],
+/// `crontab`/`grep`/`awk` in the read/filter/install steps,
+/// `date` in the OneTime/recurring guards). The scripts are
+/// spawned as `/bin/sh` (see `write_crontab`), so the shell
+/// itself is found even when the GUI was launched with a
+/// minimal `PATH` (desktop session, systemd unit, `env -i`) or
+/// the block fires under a crontab whose own `PATH=` line omits
+/// the system directories — but without this prefix every tool
+/// lookup then failed: upsert/remove aborted (safely, before
+/// installing anything, yet scheduling simply never worked),
+/// and a OneTime line's `date` failure left `now` empty so
+/// neither guard branch ran — the macro never fired and the
+/// block never self-deleted. Appending, not replacing or
+/// prepending, keeps the inherited entries first: a `crontab`
+/// (or tool) that only exists on the inherited `PATH` — Nix/Guix
+/// profiles have no `/usr/bin` at all — still resolves, and no
+/// new hijack surface opens (the inherited entries were already
+/// trusted by the launching process; the appended ones are the
+/// root-owned system directories). `${PATH:+$PATH:}` keeps an
+/// unset/empty `PATH` from producing a leading empty entry,
+/// which the shell would read as the current directory.
+/// `export` so child processes (the `crontab` binary's own
+/// helpers) inherit the augmented value even when `PATH` was
+/// not exported to begin with. No double quotes and no `%`,
+/// like [`CRON_TMP_SETUP`], so the upsert script still
+/// round-trips naive quoting and the cron line needs no `\%`.
+const CRON_PATH_SETUP: &str =
+    "PATH=${PATH:+$PATH:}/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin; \
+    export PATH; ";
+
 /// Advisory-lock prefix shared by every crontab
 /// read/filter/install script (upsert, remove, OneTime
 /// self-deletion): take an exclusive `flock` on
@@ -2752,7 +2792,7 @@ fn cron_command_at(m: &ScheduledMacro, exe: &str, marker: &str, start: NaiveDate
         // startup heal to retry. No crontab at all means the
         // block is already gone.
         let delete = format!(
-            "({CRON_LOCK_SETUP}{CRON_TMP_SETUP}if LC_ALL=C crontab -l >$t 2>$e; then \
+            "({CRON_PATH_SETUP}{CRON_LOCK_SETUP}{CRON_TMP_SETUP}if LC_ALL=C crontab -l >$t 2>$e; then \
              grep -vE ': {}$' <$t >$u; s=$?; \
              [ $s -le 1 ] && crontab - <$u; \
              elif grep -qiE 'no crontab|no such file' <$e; then :; \
@@ -2760,7 +2800,7 @@ fn cron_command_at(m: &ScheduledMacro, exe: &str, marker: &str, start: NaiveDate
             cron_marker_pattern(marker)
         );
         format!(
-            "now=$(date +\\%Y\\%m\\%d\\%H\\%M); \
+            "{CRON_PATH_SETUP}now=$(date +\\%Y\\%m\\%d\\%H\\%M); \
              if [ \"$now\" -ge {} ] && [ \"$now\" -le {} ]; then \
              {base}; {delete}; \
              elif [ \"$now\" -gt {} ]; then {delete}; fi \
@@ -2777,7 +2817,7 @@ fn cron_command_at(m: &ScheduledMacro, exe: &str, marker: &str, start: NaiveDate
         // passes the guard is permanently true. The `date` output
         // is unquoted so the upsert script stays double-quote-free.
         format!(
-            "[ $(date +\\%Y\\%m\\%d\\%H\\%M) -ge {} ] && {base}",
+            "{CRON_PATH_SETUP}[ $(date +\\%Y\\%m\\%d\\%H\\%M) -ge {} ] && {base}",
             start_stamp(boundary)
         )
     } else {
@@ -2851,7 +2891,7 @@ fn cron_upsert_script_at(
     lines.push(format!("# openrecorder-end: {marker}"));
     let quoted: Vec<String> = lines.iter().map(|l| sh_single_quote(l)).collect();
     Ok(format!(
-        "{CRON_LOCK_SETUP}{CRON_TMP_SETUP}{}{} <$t >$u || exit 1; \
+        "{CRON_PATH_SETUP}{CRON_LOCK_SETUP}{CRON_TMP_SETUP}{}{} <$t >$u || exit 1; \
          printf '%s\\n' {} >>$u || exit 1; crontab - <$u",
         cron_read_current(": >$t"),
         cron_block_delete_filter(m),
@@ -2871,7 +2911,7 @@ fn cron_upsert_script_at(
 /// "no crontab").
 pub fn cron_remove_script(m: &ScheduledMacro) -> String {
     format!(
-        "{CRON_LOCK_SETUP}{CRON_TMP_SETUP}{}{} <$t >$u || exit 1; crontab - <$u",
+        "{CRON_PATH_SETUP}{CRON_LOCK_SETUP}{CRON_TMP_SETUP}{}{} <$t >$u || exit 1; crontab - <$u",
         cron_read_current("exit 0"),
         cron_block_delete_filter(m)
     )
@@ -8401,7 +8441,7 @@ mod tests {
         // subshell, not a pipeline whose last command masks a
         // failed read/filter (see `CRON_TMP_SETUP`).
         let delete = format!(
-            "({CRON_LOCK_SETUP}{CRON_TMP_SETUP}if LC_ALL=C crontab -l >$t 2>$e; then \
+            "({CRON_PATH_SETUP}{CRON_LOCK_SETUP}{CRON_TMP_SETUP}if LC_ALL=C crontab -l >$t 2>$e; then \
              grep -vE ': test\\.mcr_u20_-_u20_Macro$' <$t >$u; s=$?; \
              [ $s -le 1 ] && crontab - <$u; \
              elif grep -qiE 'no crontab|no such file' <$e; then :; \
@@ -8414,7 +8454,7 @@ mod tests {
                 "test.mcr_u20_-_u20_Macro"
             ),
             format!(
-                "now=$(date +\\%Y\\%m\\%d\\%H\\%M); \
+                "{CRON_PATH_SETUP}now=$(date +\\%Y\\%m\\%d\\%H\\%M); \
                  if [ \"$now\" -ge 209906101430 ] && [ \"$now\" -le 209906111430 ]; then \
                  '/usr/local/bin/openrecorder' '/tmp/macros/test.mcr' /a /c; \
                  {delete}; \
@@ -8429,8 +8469,10 @@ mod tests {
         let m = entry(Frequency::Daily);
         assert_eq!(
             cron_command(&m, "/usr/local/bin/openrecorder", "x"),
-            "[ $(date +\\%Y\\%m\\%d\\%H\\%M) -ge 209906101430 ] && \
-             '/usr/local/bin/openrecorder' '/tmp/macros/test.mcr' /a /c"
+            format!(
+                "{CRON_PATH_SETUP}[ $(date +\\%Y\\%m\\%d\\%H\\%M) -ge 209906101430 ] && \
+                 '/usr/local/bin/openrecorder' '/tmp/macros/test.mcr' /a /c"
+            )
         );
     }
 
@@ -8545,8 +8587,10 @@ mod tests {
         let m = file_entry("/tmp/100% done/test.mcr", Frequency::Daily);
         assert_eq!(
             cron_command(&m, "/opt/50%/openrecorder", "x"),
-            "[ $(date +\\%Y\\%m\\%d\\%H\\%M) -ge 209906101430 ] && \
-             '/opt/50\\%/openrecorder' '/tmp/100\\% done/test.mcr' /a /c"
+            format!(
+                "{CRON_PATH_SETUP}[ $(date +\\%Y\\%m\\%d\\%H\\%M) -ge 209906101430 ] && \
+                 '/opt/50\\%/openrecorder' '/tmp/100\\% done/test.mcr' /a /c"
+            )
         );
         // A newline in the path would split the crontab entry and
         // inject the remainder as extra lines — refuse instead.
@@ -8818,8 +8862,9 @@ mod tests {
         assert!(script.contains("/usr/local/bin/openrecorder"), "{script}");
         assert!(script.contains("/tmp/macros/test.mcr"), "{script}");
         assert!(script.contains("/a /c"), "{script}");
+        assert!(script.starts_with(CRON_PATH_SETUP), "{script}");
         assert!(
-            script.starts_with("lk=/tmp/openrecorder-crontab-"),
+            script[CRON_PATH_SETUP.len()..].starts_with("lk=/tmp/openrecorder-crontab-"),
             "{script}"
         );
         assert!(script.ends_with("crontab - <$u"), "{script}");
@@ -9228,6 +9273,145 @@ mod tests {
         let _ = fs::remove_file(&grep_stub);
         let (ok, text) = run(&cmd, "ok");
         assert!(ok, "self-delete must succeed: {cmd}");
+        assert_eq!(text, seed, "block gone, user job kept: {text}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cron_scripts_work_with_minimal_path() {
+        // The scripts shell out to `id`/`flock`/`mktemp`/`rm`/
+        // `crontab`/`grep`/`awk` (and the guarded cron lines to
+        // `date`), all resolved through the inherited `PATH`. A
+        // GUI launched with a minimal `PATH` (desktop session,
+        // systemd unit) or a crontab whose own `PATH=` line omits
+        // the system directories made every lookup fail: upsert/
+        // remove aborted before installing (safe, but scheduling
+        // never worked), and a OneTime line's failed `date` left
+        // `now` empty so neither guard branch ran — no fire, no
+        // self-deletion, block leaked. `CRON_PATH_SETUP` appends
+        // the system directories (inherited entries stay first,
+        // so a profile-only `crontab` still resolves) and the
+        // scripts are spawned as `/bin/sh`.
+        let m = entry(Frequency::Daily);
+        let upsert = cron_upsert_script(&m, "/usr/local/bin/openrecorder", 14, 30).unwrap();
+        let remove = cron_remove_script(&m);
+        for script in [&upsert, &remove] {
+            assert!(script.starts_with(CRON_PATH_SETUP), "{script}");
+            assert!(!script.contains('"'), "naive quoting: {script}");
+        }
+        // An unset/empty PATH must not yield a leading empty
+        // entry (the shell reads it as the current directory).
+        assert!(
+            CRON_PATH_SETUP.contains("${PATH:+$PATH:}"),
+            "{CRON_PATH_SETUP}"
+        );
+        assert!(!CRON_PATH_SETUP.contains("PATH=:"), "{CRON_PATH_SETUP}");
+        let once_cmd = cron_command(&entry(Frequency::OneTime), "/bin/true", "x");
+        assert!(once_cmd.starts_with(CRON_PATH_SETUP), "{once_cmd}");
+        let daily_cmd = cron_command(&m, "/bin/true", "x");
+        assert!(daily_cmd.starts_with(CRON_PATH_SETUP), "{daily_cmd}");
+
+        // Behaviour: PATH contains ONLY the stub directory — no
+        // system directories at all. The stub `crontab` itself
+        // needs `cat`/`mv`, so this also pins the `export`.
+        let in_system_dirs = |tool: &str| {
+            ["/usr/local/bin", "/usr/bin", "/bin"]
+                .iter()
+                .any(|d| Path::new(d).join(tool).exists())
+        };
+        if !["mktemp", "grep", "awk", "date"]
+            .iter()
+            .all(|t| in_system_dirs(t))
+        {
+            return; // tools live outside the system dirs on this host
+        }
+        let dir = tmpdir("cron_minpath");
+        let _ = fs::remove_dir_all(&dir);
+        let bin = dir.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let cron_file = dir.join("crontab.txt");
+        let ran_file = dir.join("ran.txt");
+        let stub = bin.join("crontab");
+        fs::write(
+            &stub,
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"-l\" ]; then\n\
+             case \"$CRON_MODE\" in\n\
+             none) echo \"no crontab for tester\" >&2; exit 1 ;;\n\
+             *) cat \"$CRON_FILE\" ;;\n\
+             esac\n\
+             else cat > \"$CRON_FILE.tmp\" && mv \"$CRON_FILE.tmp\" \"$CRON_FILE\"; fi\n",
+        )
+        .unwrap();
+        let exe = bin.join("openrecorder-stub");
+        fs::write(&exe, "#!/bin/sh\ntouch \"$RAN_FILE\"\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+            fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let run = |script: &str, mode: &str| {
+            let status = std::process::Command::new("/bin/sh")
+                .args(["-c", script])
+                .env("PATH", &bin)
+                .env("CRON_FILE", &cron_file)
+                .env("CRON_MODE", mode)
+                .env("RAN_FILE", &ran_file)
+                .status()
+                .unwrap();
+            (
+                status.success(),
+                fs::read_to_string(&cron_file).unwrap_or_default(),
+            )
+        };
+        let seed = "0 0 * * * /usr/bin/user-backup\n";
+
+        // Upsert then remove, existing user job preserved both ways.
+        fs::write(&cron_file, seed).unwrap();
+        let (ok, text) = run(&upsert, "ok");
+        assert!(ok, "upsert with minimal PATH must succeed: {text}");
+        assert!(text.contains(seed), "user job kept: {text}");
+        assert!(text.contains("openrecorder-begin"), "{text}");
+        let (ok, text) = run(&remove, "ok");
+        assert!(ok, "remove with minimal PATH must succeed: {text}");
+        assert_eq!(text, seed, "block gone, user job kept: {text}");
+
+        // First install (the `grep` "no crontab" check included)
+        // and already-removed, still with minimal PATH.
+        fs::write(&cron_file, seed).unwrap();
+        let (ok, text) = run(&upsert, "none");
+        assert!(ok, "first install with minimal PATH: {text}");
+        assert!(text.contains("openrecorder-begin"), "{text}");
+        fs::write(&cron_file, seed).unwrap();
+        let (ok, text) = run(&remove, "none");
+        assert!(ok, "remove with no crontab, minimal PATH");
+        assert_eq!(text, seed, "nothing may be installed: {text}");
+
+        // OneTime fire under cron's sparse PATH: `date` guard
+        // runs the macro, then the self-deletion removes only
+        // the block.
+        let once = entry(Frequency::OneTime);
+        let marker = cron_marker(&once);
+        fs::write(
+            &cron_file,
+            format!(
+                "{seed}# openrecorder-begin: {marker}\n\
+                 30 14 10 6 * placeholder # openrecorder-onetime: {marker}\n\
+                 # openrecorder-end: {marker}\n"
+            ),
+        )
+        .unwrap();
+        let cmd = cron_command_at(
+            &once,
+            &exe.to_string_lossy(),
+            &marker,
+            Local::now().naive_local() - Duration::hours(1),
+        );
+        let (ok, text) = run(&cmd, "ok");
+        assert!(ok, "OneTime fire with minimal PATH: {cmd}");
+        assert!(ran_file.exists(), "macro must run: {text}");
         assert_eq!(text, seed, "block gone, user job kept: {text}");
         let _ = fs::remove_dir_all(&dir);
     }
@@ -10079,13 +10263,13 @@ mod tests {
         assert_eq!(store.apply(&m, &env), ApplyOutcome::Applied);
         let calls = rec.calls();
         assert_eq!(calls.len(), 1, "{calls:?}");
-        assert_eq!(calls[0].0, "sh");
+        assert_eq!(calls[0].0, "/bin/sh");
         assert!(calls[0].1.contains("crontab"), "{}", calls[0].1);
         assert!(calls[0].1.contains("30 14 * * *"), "{}", calls[0].1);
-        // Marker sidecar recorded with the cron5: prefix (v5 =
-        // flock-guarded self-deletion in the block).
+        // Marker sidecar recorded with the cron6: prefix (v6 =
+        // PATH augmentation in the block, see `CRON_PATH_SETUP`).
         let markers = fs::read_to_string(dir.join("scheduled.applied.json")).unwrap();
-        assert!(markers.contains("cron5:"), "{markers}");
+        assert!(markers.contains("cron6:"), "{markers}");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -10156,7 +10340,7 @@ mod tests {
         store.apply_all(&env);
         let calls = rec.calls();
         assert_eq!(calls.len(), 1, "missed block must be removed: {calls:?}");
-        assert_eq!(calls[0].0, "sh");
+        assert_eq!(calls[0].0, "/bin/sh");
         assert_eq!(calls[0].1, cron_remove_script(&m));
         assert!(
             !calls[0].1.contains("/a /c"),
@@ -10910,9 +11094,10 @@ mod tests {
             .contains("test.mcr"));
         let calls = rec.calls();
         assert_eq!(calls.len(), 2, "{calls:?}");
-        assert_eq!(calls[1].0, "sh");
+        assert_eq!(calls[1].0, "/bin/sh");
         assert!(
-            calls[1].1.starts_with("lk=/tmp/openrecorder-crontab-")
+            calls[1].1.starts_with(CRON_PATH_SETUP)
+                && calls[1].1[CRON_PATH_SETUP.len()..].starts_with("lk=/tmp/openrecorder-crontab-")
                 && calls[1].1.contains("test.mcr_u20_-_u20_Macro")
                 && calls[1].1.ends_with("crontab - <$u"),
             "{}",
@@ -14252,7 +14437,9 @@ mod tests {
             let m = entry(freq);
             let cmd = cron_command(&m, "/usr/local/bin/openrecorder", "x");
             assert!(
-                cmd.starts_with("[ $(date +\\%Y\\%m\\%d\\%H\\%M) -ge 209906101430 ] && "),
+                cmd.starts_with(&format!(
+                    "{CRON_PATH_SETUP}[ $(date +\\%Y\\%m\\%d\\%H\\%M) -ge 209906101430 ] && "
+                )),
                 "{freq:?} cron command lacks start guard: {cmd}"
             );
             let plist = launchd_plist(&m, "/usr/local/bin/openrecorder", 14, 30);
