@@ -9164,7 +9164,7 @@ mod tests {
         // failure falls back to a native error box).
         let main = std::fs::read_to_string(dir.join("src/main.rs")).unwrap();
         assert!(
-            main.contains("\"openrecorder: cannot create main window: {e}\""),
+            main.contains("\"openrecorder: cannot create main window: {}\""),
             "main-window create failure must surface"
         );
         let launcher =
