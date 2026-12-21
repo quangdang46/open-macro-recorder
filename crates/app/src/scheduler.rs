@@ -2126,7 +2126,7 @@ impl ScheduledMacros {
 
     /// Linux analogue of [`record_schtasks_marker`]: persist the cron
     /// spec fingerprint after a crontab install that did not report
-    /// failure. The fingerprint is prefixed `cron6:` so a home
+    /// failure. The fingerprint is prefixed `cron7:` so a home
     /// directory shared across a dual-boot (same `scheduled.json` +
     /// sidecar, different OS) cannot mistake a schtasks fingerprint
     /// for a cron one.
@@ -2241,19 +2241,20 @@ fn schtasks_spec_key(m: &ScheduledMacro, exe: &str) -> String {
 /// Stable fingerprint of everything the cron block derives from the
 /// entry + exe — same shape as [`schtasks_spec_key`] (the raw entry
 /// fields, so the fingerprint stays stable across launches), prefixed
-/// `cron6:` so the shared sidecar map cannot confuse it with a
+/// `cron7:` so the shared sidecar map cannot confuse it with a
 /// schtasks fingerprint on a dual-booted home directory.
 fn cron_spec_key(m: &ScheduledMacro, exe: &str) -> String {
-    // `cron6:` — the `PATH` augmentation prefix
-    // ([`CRON_PATH_SETUP`]) changed the emitted block without
-    // changing any entry field (as the advisory-lock prefix did
-    // at `cron5:`, the checked read/filter/install shape at
-    // `cron4:`, the OneTime run-window bound at `cron3:` and the
-    // recurring start-date guard at `cron2:`), so the
-    // fingerprint version bumps or `apply_all` would dedup-skip
-    // existing minimal-`PATH`-fragile blocks forever.
+    // `cron7:` — the anchored "no crontab yet" recognition
+    // ([`CRON_NO_CRONTAB_PATTERN`]) changed the OneTime block's
+    // self-deletion script without changing any entry field (as
+    // the `PATH` augmentation prefix did at `cron6:`, the
+    // advisory-lock prefix at `cron5:`, the checked
+    // read/filter/install shape at `cron4:`, the OneTime
+    // run-window bound at `cron3:` and the recurring start-date
+    // guard at `cron2:`), so the fingerprint version bumps or
+    // `apply_all` would dedup-skip existing blocks forever.
     format!(
-        "cron6:{}",
+        "cron7:{}",
         serde_json::to_string(&(exe, m)).unwrap_or_default()
     )
 }
@@ -2698,19 +2699,48 @@ const CRON_TMP_SETUP: &str = "set -f; t=$(mktemp) || exit 1; \
     trap 'IFS=; rm -f $t $u $e' EXIT; \
     u=$(mktemp) || exit 1; e=$(mktemp) || exit 1; ";
 
+/// The stderr wordings that mean "`crontab -l` failed because
+/// there is no crontab yet", as opposed to a real failure (spool
+/// unreadable, user not allowed, binary broken). The exit status
+/// cannot tell the two apart — every implementation exits 1 for
+/// both — so the message is the only signal, and it is matched
+/// anchored, never as a bare substring: the previous
+/// `no crontab|no such file` also matched a *real* error whose
+/// spool path merely contained those words (a user named
+/// `no such file`, say, whose crontab exists but is unreadable:
+/// `can't open '.../no such file': Permission denied`), and
+/// treating that read as empty installed only the new block over
+/// every existing job. The two anchored forms are the ones the
+/// implementations in the field actually print under `LC_ALL=C`:
+/// `no crontab for <user>` (Vixie/Debian cron, cronie, dcron;
+/// some prefix it with `crontab: `) and BusyBox's
+/// `crontab: can't open '<spool>/<user>': No such file or
+/// directory`. A wording outside these forms aborts safely
+/// (scheduling reports `Failed` and retries) rather than being
+/// guessed at. No single quote (the `can.t` dot stands in for
+/// the apostrophe) and no `%`, so the pattern survives both the
+/// shell single-quoting and a cron line.
+const CRON_NO_CRONTAB_PATTERN: &str =
+    "(^|: )no crontab for |can.t open .*: no such file or directory$";
+
 /// Read the current crontab into `$t`, running `no_crontab` when
 /// there is none yet. `crontab -l` exits nonzero both for "no
 /// crontab for this user" (the normal first-install state) and
-/// for real failures (spool unreadable, user not allowed, binary
-/// broken) — only the former may be treated as empty; the latter
-/// must abort before anything is installed over the existing
-/// jobs. `LC_ALL=C` keeps the message in the untranslated form
-/// the pattern matches (`no crontab for ...` from Vixie/cronie,
-/// `can't open ...: No such file or directory` from BusyBox).
+/// for real failures — only the former may be treated as empty;
+/// the latter must abort before anything is installed over the
+/// existing jobs (see [`CRON_NO_CRONTAB_PATTERN`]). `LC_ALL=C`
+/// on both commands keeps the message — and `grep`'s matching of
+/// it, whatever bytes a username carries — in the untranslated
+/// form the pattern expects. The empty-stdout guard is the
+/// second half of the check: a genuine "none yet" prints
+/// nothing to stdout, so a failure that still produced output
+/// (a partial listing, then an error) aborts instead of having
+/// that output discarded as if the crontab were empty.
 fn cron_read_current(no_crontab: &str) -> String {
     format!(
         "if LC_ALL=C crontab -l >$t 2>$e; then :; \
-         elif grep -qiE 'no crontab|no such file' <$e; then {no_crontab}; \
+         elif [ ! -s $t ] && LC_ALL=C grep -qiE '{CRON_NO_CRONTAB_PATTERN}' <$e; \
+         then {no_crontab}; \
          else exit 1; fi; "
     )
 }
@@ -2795,7 +2825,7 @@ fn cron_command_at(m: &ScheduledMacro, exe: &str, marker: &str, start: NaiveDate
             "({CRON_PATH_SETUP}{CRON_LOCK_SETUP}{CRON_TMP_SETUP}if LC_ALL=C crontab -l >$t 2>$e; then \
              grep -vE ': {}$' <$t >$u; s=$?; \
              [ $s -le 1 ] && crontab - <$u; \
-             elif grep -qiE 'no crontab|no such file' <$e; then :; \
+             elif [ ! -s $t ] && LC_ALL=C grep -qiE '{CRON_NO_CRONTAB_PATTERN}' <$e; then :; \
              else exit 1; fi)",
             cron_marker_pattern(marker)
         );
@@ -8444,7 +8474,7 @@ mod tests {
             "({CRON_PATH_SETUP}{CRON_LOCK_SETUP}{CRON_TMP_SETUP}if LC_ALL=C crontab -l >$t 2>$e; then \
              grep -vE ': test\\.mcr_u20_-_u20_Macro$' <$t >$u; s=$?; \
              [ $s -le 1 ] && crontab - <$u; \
-             elif grep -qiE 'no crontab|no such file' <$e; then :; \
+             elif [ ! -s $t ] && LC_ALL=C grep -qiE '{CRON_NO_CRONTAB_PATTERN}' <$e; then :; \
              else exit 1; fi)"
         );
         assert_eq!(
@@ -9172,7 +9202,14 @@ mod tests {
              if [ \"$1\" = \"-l\" ]; then\n\
              case \"$CRON_MODE\" in\n\
              none) echo \"no crontab for tester\" >&2; exit 1 ;;\n\
-             denied) echo \"crontab: can't open spool: Permission denied\" >&2; exit 1 ;;\n\
+             prefixed) echo \"crontab: no crontab for tester\" >&2; exit 1 ;;\n\
+             busybox) echo \"crontab: can't open '/var/spool/cron/crontabs/tester': No such file or directory\" >&2; exit 1 ;;\n\
+             denied) echo \"crontab: can't open '/var/spool/cron/crontabs/tester': Permission denied\" >&2; exit 1 ;;\n\
+             perror) echo \"/var/spool/cron/crontabs/tester: Permission denied\" >&2; exit 1 ;;\n\
+             notallowed) echo \"You (tester) are not allowed to use this program (crontab)\" >&2; exit 1 ;;\n\
+             trickypath) echo \"crontab: can't open '/var/spool/cron/crontabs/no such file': Permission denied\" >&2; exit 1 ;;\n\
+             trickyuser) echo \"/var/spool/cron/no crontab for tester: Permission denied\" >&2; exit 1 ;;\n\
+             partial) cat \"$CRON_FILE\"; echo \"no crontab for tester\" >&2; exit 1 ;;\n\
              *) cat \"$CRON_FILE\" ;;\n\
              esac\n\
              else cat > \"$CRON_FILE.tmp\" && mv \"$CRON_FILE.tmp\" \"$CRON_FILE\"; fi\n",
@@ -9208,11 +9245,26 @@ mod tests {
 
         // Unreadable existing crontab: upsert and remove both
         // fail and leave the user's jobs exactly as they were.
-        for script in [&upsert, &remove] {
-            fs::write(&cron_file, seed).unwrap();
-            let (ok, text) = run(script, "denied");
-            assert!(!ok, "denied read must fail: {script}");
-            assert_eq!(text, seed, "user jobs must survive: {script}");
+        // Every real-failure wording aborts, including the ones
+        // whose spool path merely contains the "none yet" words
+        // (`trickypath`/`trickyuser` — the old unanchored
+        // substring match treated those as empty and clobbered)
+        // and a failure that still printed a partial listing
+        // (`partial` — the empty-stdout guard).
+        for mode in [
+            "denied",
+            "perror",
+            "notallowed",
+            "trickypath",
+            "trickyuser",
+            "partial",
+        ] {
+            for script in [&upsert, &remove] {
+                fs::write(&cron_file, seed).unwrap();
+                let (ok, text) = run(script, mode);
+                assert!(!ok, "{mode} read must fail: {script}");
+                assert_eq!(text, seed, "user jobs must survive {mode}: {script}");
+            }
         }
 
         // Filter failure: same, for both scripts.
@@ -9231,17 +9283,21 @@ mod tests {
         }
         let _ = fs::remove_file(&awk_stub);
 
-        // No crontab yet is the one empty-read case: upsert
-        // installs the block, remove succeeds without installing
-        // an empty crontab over anything.
-        fs::write(&cron_file, seed).unwrap();
-        let (ok, text) = run(&upsert, "none");
-        assert!(ok, "first install must succeed");
-        assert!(text.contains("openrecorder-begin"), "{text}");
-        fs::write(&cron_file, seed).unwrap();
-        let (ok, text) = run(&remove, "none");
-        assert!(ok, "removing with no crontab is already-removed");
-        assert_eq!(text, seed, "nothing may be installed: {text}");
+        // No crontab yet is the one empty-read case, in each
+        // wording the field prints (bare, `crontab: `-prefixed,
+        // BusyBox can't-open): upsert installs the block, remove
+        // succeeds without installing an empty crontab over
+        // anything.
+        for mode in ["none", "prefixed", "busybox"] {
+            fs::write(&cron_file, seed).unwrap();
+            let (ok, text) = run(&upsert, mode);
+            assert!(ok, "first install ({mode}) must succeed");
+            assert!(text.contains("openrecorder-begin"), "{text}");
+            fs::write(&cron_file, seed).unwrap();
+            let (ok, text) = run(&remove, mode);
+            assert!(ok, "removing with no crontab ({mode}) is already-removed");
+            assert_eq!(text, seed, "nothing may be installed ({mode}): {text}");
+        }
 
         // OneTime self-deletion: a `grep` error (exit 2, not the
         // exit-1 "no lines survive") leaves the whole crontab —
@@ -9274,6 +9330,21 @@ mod tests {
         let (ok, text) = run(&cmd, "ok");
         assert!(ok, "self-delete must succeed: {cmd}");
         assert_eq!(text, seed, "block gone, user job kept: {text}");
+
+        // The self-deletion's own "none yet" recognition: the
+        // BusyBox wording means the block is already gone
+        // (success, nothing installed), while a real read
+        // failure leaves the crontab untouched and reports
+        // failure instead of installing the filtered remainder
+        // over the user's jobs.
+        fs::write(&cron_file, &block_seed).unwrap();
+        let (ok, text) = run(&cmd, "busybox");
+        assert!(ok, "self-delete with no crontab is already-gone: {cmd}");
+        assert_eq!(text, block_seed, "nothing may be installed: {text}");
+        fs::write(&cron_file, &block_seed).unwrap();
+        let (ok, text) = run(&cmd, "denied");
+        assert!(!ok, "self-delete denied read must fail: {cmd}");
+        assert_eq!(text, block_seed, "user jobs must survive: {text}");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -10266,10 +10337,11 @@ mod tests {
         assert_eq!(calls[0].0, "/bin/sh");
         assert!(calls[0].1.contains("crontab"), "{}", calls[0].1);
         assert!(calls[0].1.contains("30 14 * * *"), "{}", calls[0].1);
-        // Marker sidecar recorded with the cron6: prefix (v6 =
-        // PATH augmentation in the block, see `CRON_PATH_SETUP`).
+        // Marker sidecar recorded with the cron7: prefix (v7 =
+        // anchored "no crontab yet" recognition in the OneTime
+        // self-deletion, see `CRON_NO_CRONTAB_PATTERN`).
         let markers = fs::read_to_string(dir.join("scheduled.applied.json")).unwrap();
-        assert!(markers.contains("cron6:"), "{markers}");
+        assert!(markers.contains("cron7:"), "{markers}");
         let _ = fs::remove_dir_all(&dir);
     }
 
