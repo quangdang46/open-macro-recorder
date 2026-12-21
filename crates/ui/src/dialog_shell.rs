@@ -1139,6 +1139,26 @@ pub fn message_dialog() -> NativeMessageDialog {
     }
 }
 
+/// Render untrusted display text (a picked/recorded/stored path, or
+/// an error string that embeds one) as one bounded escaped line for
+/// a log line or dialog body: verbatim, a newline/control/bidi char
+/// in the name could forge extra log/dialog lines or visually
+/// reorder its own message, and an extreme-length path could hand
+/// either surface an unbounded body. Same rendering as the
+/// load/import error paths; ordinary text renders exactly as
+/// before. Display only — callers keep using the verbatim value.
+fn bounded_display_line(text: &str) -> String {
+    crate::file_drop::path_notice_line(Path::new(text))
+}
+
+/// [`bounded_display_line`] for an error value. Several save /
+/// schedule / compile errors embed the target path verbatim in
+/// their message, so bounding only the separately-named path would
+/// still let the error half forge lines.
+fn bounded_error_line(error: &dyn std::fmt::Display) -> String {
+    bounded_display_line(&error.to_string())
+}
+
 /// Open an external link (Help contents / Online support / purchase /
 /// upgrade / pricing) and report failure instead of swallowing it.
 /// `Process.Start(url)` throws when no handler/browser exists; the
@@ -1155,7 +1175,11 @@ fn open_url_or_report(
     match host.open_url_checked(url) {
         Ok(()) => true,
         Err(e) => {
-            report(format!("Could not open {url}: {e}"));
+            report(format!(
+                "Could not open {}: {}",
+                bounded_display_line(url),
+                bounded_error_line(&e)
+            ));
             false
         }
     }
@@ -1261,8 +1285,11 @@ fn edit_in_text_editor_or_report(
     }
     report(format!(
         "Could not open {} in a text editor: {}",
-        path.display(),
-        last_err.map_or_else(|| "no editor found".to_string(), |e| e.to_string())
+        crate::file_drop::path_notice_line(path),
+        last_err.map_or_else(
+            || "no editor found".to_string(),
+            |e| bounded_error_line(&e)
+        )
     ));
     false
 }
@@ -1962,7 +1989,7 @@ fn confirm_save_overwrite(path: &Path) -> OverwriteAnswer {
             "Confirm Save As",
             &format!(
                 "\"{}\" already exists.\nDo you want to replace it?",
-                path.display()
+                crate::file_drop::path_notice_line(path)
             ),
             FallbackButtons::YesNo,
             false,
@@ -1981,7 +2008,7 @@ fn confirm_save_overwrite(path: &Path) -> OverwriteAnswer {
     if confirm_yes_no_titled_icon(
         &format!(
             "\"{}\" already exists.\nDo you want to replace it?",
-            path.display()
+            crate::file_drop::path_notice_line(path)
         ),
         "Confirm Save As",
         NativeMessageIcon::Warning,
@@ -2092,8 +2119,12 @@ fn pick_utf8_path(
 /// sites (edit-dialog browse, PLAY MACRO browse, and the launcher's
 /// browse button, which keeps its field unchanged).
 pub fn report_non_utf8_picked_path(path: &Path) {
+    // `{:?}` escapes controls/non-UTF-8 bytes but is unbounded; run
+    // it through the bounded line so an extreme-length pick cannot
+    // flood the log (the escaped byte spelling survives).
     openrecorder_engine::err_line!(
-        "openrecorder: picked path {path:?} is not valid UTF-8; cannot use it"
+        "openrecorder: picked path {} is not valid UTF-8; cannot use it",
+        bounded_display_line(&format!("{path:?}"))
     );
     message_dialog()
         .set_level(rfd::MessageLevel::Error)
@@ -3214,8 +3245,9 @@ fn open_settings_dialog(ctx: &ShellCtx) {
                             // conflict arm) so OK can retry.
                             notify_user_titled(
                                 &format!(
-                                    "Could not save settings: {e}\n\n\
-                                     Fix the problem and press OK to try again."
+                                    "Could not save settings: {}\n\n\
+                                     Fix the problem and press OK to try again.",
+                                    bounded_error_line(&e)
                                 ),
                                 "Error",
                             );
@@ -3571,7 +3603,7 @@ fn compile_output_rejection(output: &Path, source: Option<&Path>) -> Option<Stri
     let source = source?;
     app::ensure_output_differs(source, output)
         .err()
-        .map(|e| format!("{e:#}"))
+        .map(|e| bounded_display_line(&format!("{e:#}")))
 }
 
 /// Pick the compile output together with the overwrite snapshot
@@ -3709,7 +3741,7 @@ fn compile_to_exe(ctx: &ShellCtx) {
         Err(e) => {
             message_dialog()
                 .set_title("Error")
-                .set_description(format!("{e:#}"))
+                .set_description(bounded_display_line(&format!("{e:#}")))
                 .set_level(rfd::MessageLevel::Error)
                 .show();
         }
@@ -4592,7 +4624,10 @@ fn finish_welcome(ctx: &ShellCtx, form: &WelcomeForm) {
     let _ = form.hide();
     sync_settings(ctx);
     if let Err(e) = ctx.recorder.save_settings() {
-        notify_user_titled(&format!("Could not save settings: {e}"), "Error");
+        notify_user_titled(
+            &format!("Could not save settings: {}", bounded_error_line(&e)),
+            "Error",
+        );
     }
     ctx.refresh.set(true);
 }
@@ -4640,7 +4675,10 @@ pub fn maybe_show_welcome(ctx: &ShellCtx) {
         ctx.state.borrow_mut().settings_mut().disable_startup_screen = disable;
         sync_settings(ctx);
         if let Err(e) = ctx.recorder.save_settings() {
-            notify_user_titled(&format!("Could not save settings: {e}"), "Error");
+            notify_user_titled(
+                &format!("Could not save settings: {}", bounded_error_line(&e)),
+                "Error",
+            );
         }
     };
     {
@@ -5839,7 +5877,11 @@ fn handle_menu_outcome_inner(ctx: &ShellCtx, outcome: MenuOutcome, _action: &str
             // under exactly the chosen name, never a U+FFFD-mangled
             // namesake.
             if let Some(path) = pick_save_file() {
-                let name = path.display();
+                // Bounded escaped line for the log only (see the
+                // load/import errors); saving uses verbatim `path`,
+                // and the error text is bounded too because save
+                // errors embed the target path in their message.
+                let shown_save_name = crate::file_drop::path_notice_line(&path);
                 // `SaveAS` tail — rewrites `Text` (drops the license
                 // suffix) before `SaveFile` writes the bytes.
                 match ctx.state.borrow_mut().save_as_file(&path) {
@@ -5848,11 +5890,14 @@ fn handle_menu_outcome_inner(ctx: &ShellCtx, outcome: MenuOutcome, _action: &str
                     // "Error")`; the specified behaviour crashes (no try/catch). Surface
                     // the io error instead of only logging it.
                     Err(e) => {
-                        openrecorder_engine::err_line!("openrecorder: cannot save {name}: {e}");
+                        let error = bounded_error_line(&e);
+                        openrecorder_engine::err_line!(
+                            "openrecorder: cannot save {shown_save_name}: {error}"
+                        );
                         message_dialog()
                             .set_level(rfd::MessageLevel::Error)
                             .set_title("Error")
-                            .set_description(e.to_string())
+                            .set_description(error)
                             .show();
                     }
                 }
@@ -6058,11 +6103,17 @@ fn save_for_close(ctx: &ShellCtx) -> SaveForClose {
         // same "Error" dialog the manual save path uses instead of
         // silently losing the write.
         if let Err(e) = ctx.state.borrow_mut().save_file(&path) {
-            openrecorder_engine::err_line!("openrecorder: cannot save {}: {e}", path.display());
+            // Bounded escaped path + error (see PickSaveFile): the
+            // recorded path is untrusted display text.
+            let error = bounded_error_line(&e);
+            openrecorder_engine::err_line!(
+                "openrecorder: cannot save {}: {error}",
+                crate::file_drop::path_notice_line(&path)
+            );
             message_dialog()
                 .set_level(rfd::MessageLevel::Error)
                 .set_title("Error")
-                .set_description(e.to_string())
+                .set_description(error)
                 .show();
             return SaveForClose::Failed;
         }
@@ -6077,14 +6128,15 @@ fn save_for_close(ctx: &ShellCtx) -> SaveForClose {
             None => SaveForClose::PickerCancelled,
             Some(path) => {
                 if let Err(e) = ctx.state.borrow_mut().save_as_file(&path) {
+                    let error = bounded_error_line(&e);
                     openrecorder_engine::err_line!(
-                        "openrecorder: cannot save {}: {e}",
-                        path.display()
+                        "openrecorder: cannot save {}: {error}",
+                        crate::file_drop::path_notice_line(&path)
                     );
                     message_dialog()
                         .set_level(rfd::MessageLevel::Error)
                         .set_title("Error")
-                        .set_description(e.to_string())
+                        .set_description(error)
                         .show();
                     return SaveForClose::Failed;
                 }
@@ -6751,7 +6803,8 @@ fn create_scheduled_task(spec: &dialogs_misc::ScheduleSpec, macro_file_path: &st
                  (ignoring letter case):\n\n{}\n\n\
                  Only one schedule can exist per file name, so scheduling\n{}\n\
                  will replace that schedule.\n\nReplace it?",
-                other.file, entry.file
+                bounded_display_line(&other.file),
+                bounded_display_line(&entry.file)
             ),
             "Schedule",
         );
@@ -6759,7 +6812,7 @@ fn create_scheduled_task(spec: &dialogs_misc::ScheduleSpec, macro_file_path: &st
             return false;
         }
     }
-    let store_path = store.store_path().display().to_string();
+    let store_path = crate::file_drop::path_notice_line(store.store_path());
     let outcome = store.register(&entry, &SchedulerEnv::platform_default());
     // `save_error` is orthogonal to the apply outcome: the OS task may
     // exist while scheduled.json could not be written. Never claim
@@ -6767,7 +6820,12 @@ fn create_scheduled_task(spec: &dialogs_misc::ScheduleSpec, macro_file_path: &st
     let save_note = outcome
         .save_error
         .as_ref()
-        .map(|e| format!("\n\nThe entry could NOT be saved to {store_path}:\n{e}"));
+        .map(|e| {
+            format!(
+                "\n\nThe entry could NOT be saved to {store_path}:\n{}",
+                bounded_error_line(e)
+            )
+        });
     match outcome.apply {
         ApplyOutcome::Applied => {
             if let Some(note) = save_note {
@@ -6798,14 +6856,14 @@ fn create_scheduled_task(spec: &dialogs_misc::ScheduleSpec, macro_file_path: &st
             // the schedule had succeeded.
             openrecorder_engine::err_line!(
                 "openrecorder: cannot schedule {}: file not found",
-                entry.file
+                bounded_display_line(&entry.file)
             );
             message_dialog()
                 .set_level(rfd::MessageLevel::Warning)
                 .set_title("Cannot schedule macro")
                 .set_description(format!(
                     "The macro file was not found:\n{}\n\n{}",
-                    entry.file,
+                    bounded_display_line(&entry.file),
                     match &save_note {
                         Some(note) => format!("No scheduled task was created.{note}"),
                         None => "The entry was saved to scheduled.json, but no \
@@ -6840,12 +6898,16 @@ fn create_scheduled_task(spec: &dialogs_misc::ScheduleSpec, macro_file_path: &st
         // WITHOUT upserting/saving scheduled.json — matching the reference's
         // throw-before-save, so nothing was persisted.
         ApplyOutcome::Failed(e) => {
-            openrecorder_engine::err_line!("openrecorder: cannot schedule {}: {e}", entry.file);
+            let error = bounded_error_line(&e);
+            openrecorder_engine::err_line!(
+                "openrecorder: cannot schedule {}: {error}",
+                bounded_display_line(&entry.file)
+            );
             message_dialog()
                 .set_level(rfd::MessageLevel::Error)
                 .set_title("Cannot schedule macro")
                 .set_description(format!(
-                    "The scheduled task could not be registered:\n{e}\n\n\
+                    "The scheduled task could not be registered:\n{error}\n\n\
                      The entry was NOT saved to scheduled.json."
                 ))
                 .show();
@@ -7450,6 +7512,76 @@ mod tests {
                 .count(),
             2,
             "Open and Import picker errors must render via path_notice_line"
+        );
+    }
+
+    /// Save/schedule error audit: the save paths (Save As picker,
+    /// close-time named save, close-time Save As picker) and the
+    /// scheduler surfaces used to splice the picked/recorded/stored
+    /// path — and error strings embedding it — verbatim into the
+    /// log and dialog, unlike the load/import errors above. A
+    /// newline/control/bidi char could forge extra lines and an
+    /// extreme-length path could flood either surface. Ordinary
+    /// text must render exactly as before.
+    #[test]
+    fn save_schedule_errors_render_bounded_escaped_lines() {
+        // Helper: ordinary text untouched, controls/bidi escaped
+        // onto one line, over-long text elided with head+tail kept.
+        assert_eq!(
+            bounded_display_line("/tmp/macro.mcr is read-only"),
+            "/tmp/macro.mcr is read-only"
+        );
+        let forged = bounded_display_line("/tmp/a\nopenrecorder: fake\u{202e}b.mcr");
+        assert!(!forged.contains('\n'), "{forged:?}");
+        assert!(forged.contains("\\n"), "{forged:?}");
+        assert!(!forged.contains('\u{202e}'), "{forged:?}");
+        let long = format!("/tmp/{}/macro.mcr", "x".repeat(2000));
+        let bounded = bounded_display_line(&long);
+        assert!(bounded.chars().count() <= 384, "{}", bounded.len());
+        assert!(bounded.starts_with("/tmp/"), "{bounded:?}");
+        assert!(bounded.ends_with("/macro.mcr"), "{bounded:?}");
+        let err = std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "/tmp/a\nb.mcr is read-only",
+        );
+        assert_eq!(
+            bounded_error_line(&err),
+            "/tmp/a\\nb.mcr is read-only"
+        );
+
+        // Source pin: no verbatim save/schedule splice remains.
+        // Built with concat! so this test's own source does not
+        // contain (and trip on) the verbatim needles.
+        let shell = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/dialog_shell.rs"),
+        )
+        .unwrap();
+        for verbatim in [
+            concat!("cannot save {", "name}:"),
+            concat!("cannot save {}", ": {e}"),
+            concat!("cannot schedule {}", ": {e}"),
+            concat!("cannot schedule {}", ": file not found\",\n                entry", ".file"),
+            concat!("store_path().", "display()"),
+            concat!("picked path {", "path:?}"),
+        ] {
+            assert!(
+                !shell.contains(verbatim),
+                "verbatim untrusted text in error surface: {verbatim}"
+            );
+        }
+        // Save As picker + both close-time saves name the path
+        // through the bounded helper.
+        assert_eq!(
+            shell
+                .matches(concat!("cannot save {shown_save", "_name}: {error}"))
+                .count(),
+            1
+        );
+        assert_eq!(
+            shell
+                .matches(concat!("cannot save {}", ": {error}"))
+                .count(),
+            2
         );
     }
 
