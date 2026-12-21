@@ -1456,11 +1456,32 @@ impl PlatformHost for MacosHost {
         // file first (see `macro_path`); `open` would otherwise look
         // for a literal backslash-named file.
         let resolved = crate::macro_path::resolve_existing(&expanded_path);
-        // A dash-leading relative path (`-notes.txt`, even
-        // `--args` itself) absolutises against the cwd so `open`
-        // never parses it as an option; see `launcher_file_target`.
         let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-        let target = crate::backends::launcher_file_target(&resolved, &cwd);
+        // A bare name (`python3`, `Safari`) resolves against the
+        // cwd, `PATH`, the standard tool locations a GUI launch's
+        // minimal `PATH` omits, and the application folders —
+        // `open` itself does no `PATH` lookup, so the bare name
+        // used to fail unless the file sat in the cwd (see
+        // `macos_resolve_bare_name`). Unresolved targets fall
+        // through verbatim, except a dash-leading relative path
+        // (`-notes.txt`, even `--args` itself), which absolutises
+        // against the cwd so `open` never parses it as an option
+        // (see `launcher_file_target`).
+        let target = crate::backends::macos_resolve_bare_name(
+            &resolved,
+            &cwd,
+            std::env::var_os("PATH").as_deref(),
+            &macos_standard_bin_dirs(),
+            &macos_app_dirs(),
+            &|p| p.exists(),
+            &|p| {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::metadata(p)
+                    .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+                    .unwrap_or(false)
+            },
+        )
+        .unwrap_or_else(|| crate::backends::launcher_file_target(&resolved, &cwd));
         if run_as_admin {
             use std::os::unix::fs::PermissionsExt;
             // `do shell script` does not inherit this process's
@@ -2084,6 +2105,35 @@ fn window_state_script(owner: &str, name: &str, state: i32) -> String {
     format!(
         "tell application \"System Events\" to tell {process} to tell {target}\n{body}\nend tell"
     )
+}
+
+/// Standard tool locations a GUI launch's minimal inherited
+/// `PATH` omits, searched after `PATH` itself when resolving a
+/// bare-name `OPEN FILE` target (see `macos_resolve_bare_name`):
+/// Homebrew on Apple silicon and Intel, MacPorts, and the
+/// per-user local bin.
+fn macos_standard_bin_dirs() -> Vec<std::path::PathBuf> {
+    let mut dirs = vec![
+        std::path::PathBuf::from("/opt/homebrew/bin"),
+        std::path::PathBuf::from("/usr/local/bin"),
+        std::path::PathBuf::from("/opt/local/bin"),
+    ];
+    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        dirs.push(std::path::PathBuf::from(home).join(".local/bin"));
+    }
+    dirs
+}
+
+/// Application folders searched last for a bare-name `OPEN FILE`
+/// target (`Safari` -> `Safari.app`); user-installed locations
+/// win over the system one.
+fn macos_app_dirs() -> Vec<std::path::PathBuf> {
+    let mut dirs = vec![std::path::PathBuf::from("/Applications")];
+    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        dirs.push(std::path::PathBuf::from(home).join("Applications"));
+    }
+    dirs.push(std::path::PathBuf::from("/System/Applications"));
+    dirs
 }
 
 /// `Run` waits `WaitForExit(5000)` — same bounded-wait contract.

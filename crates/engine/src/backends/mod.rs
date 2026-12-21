@@ -283,6 +283,79 @@ pub(crate) fn launcher_file_target(path: &str, cwd: &std::path::Path) -> String 
     }
 }
 
+/// Resolve a bare-name macOS `OPEN FILE` target (no `/`, e.g.
+/// `python3` or `Safari`) to an absolute path, or `None` to hand
+/// the name to `/usr/bin/open` verbatim as before. `open` does no
+/// `PATH` lookup at all — it treats a bare name as a file relative
+/// to the working directory — so `OPEN FILE python3` failed even
+/// with `python3` in `/usr/bin`, and a GUI launch's minimal
+/// inherited `PATH` (`/usr/bin:/bin:/usr/sbin:/sbin`) additionally
+/// hides the standard tool locations a shell profile would add
+/// (`/opt/homebrew/bin`, `/usr/local/bin`), the same trap the
+/// `RUN CSHARP` runtime lookup already works around. Resolution
+/// mirrors the Linux arm's order: a file in the working directory
+/// first (a document sitting next to the macro), then an
+/// executable in `PATH`, then an executable in `extra_bin_dirs`
+/// (the standard locations), then an application bundle in
+/// `app_dirs` (`Safari` -> `/Applications/Safari.app`). A scheme
+/// target (`mailto:…`) is never resolved — `open` dispatches it —
+/// unless a literal file of that spelling sits in the working
+/// directory. Relative (and empty) `PATH` entries are pinned
+/// against `cwd`, and a non-executable `PATH` match does not stop
+/// the search. Pure with injected filesystem probes so the order
+/// is unit-testable off-macOS.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn macos_resolve_bare_name(
+    path: &str,
+    cwd: &std::path::Path,
+    path_var: Option<&std::ffi::OsStr>,
+    extra_bin_dirs: &[std::path::PathBuf],
+    app_dirs: &[std::path::PathBuf],
+    exists: &dyn Fn(&std::path::Path) -> bool,
+    is_executable_file: &dyn Fn(&std::path::Path) -> bool,
+) -> Option<String> {
+    if path.is_empty() || path.contains('/') || path == "." || path == ".." {
+        return None;
+    }
+    let in_cwd = cwd.join(path);
+    if exists(&in_cwd) {
+        return Some(in_cwd.to_string_lossy().into_owned());
+    }
+    if crate::macro_path::url_scheme(path).is_some() {
+        return None;
+    }
+    let search_dirs = path_var
+        .into_iter()
+        .flat_map(std::env::split_paths)
+        .map(|dir| {
+            if dir.as_os_str().is_empty() {
+                cwd.to_path_buf()
+            } else if dir.is_absolute() {
+                dir
+            } else {
+                cwd.join(dir)
+            }
+        })
+        .chain(extra_bin_dirs.iter().cloned());
+    for dir in search_dirs {
+        let candidate = dir.join(path);
+        if is_executable_file(&candidate) {
+            return Some(candidate.to_string_lossy().into_owned());
+        }
+    }
+    for dir in app_dirs {
+        let candidate = if path.to_ascii_lowercase().ends_with(".app") {
+            dir.join(path)
+        } else {
+            dir.join(format!("{path}.app"))
+        };
+        if exists(&candidate) {
+            return Some(candidate.to_string_lossy().into_owned());
+        }
+    }
+    None
+}
+
 /// Argv for macOS `OPEN FILE` (`/usr/bin/open`): the macro's
 /// arguments must follow `--args`, which passes them to the opened
 /// application's `argv`. Without it `open` treats each argument as
@@ -517,6 +590,136 @@ mod tests {
             macos_open_file_argv("/tmp/notes.txt", "   "),
             vec!["/tmp/notes.txt"]
         );
+    }
+
+    /// Regression: a bare-name macOS `OPEN FILE` target went to
+    /// `/usr/bin/open` verbatim, and `open` does no `PATH` lookup,
+    /// so `OPEN FILE python3` / `OPEN FILE Safari` failed unless
+    /// the file sat in the working directory — and a GUI launch's
+    /// minimal `PATH` hides Homebrew/MacPorts tools even where a
+    /// lookup happens. Resolution order: cwd file, `PATH`
+    /// executable, standard bin locations, application bundle.
+    #[test]
+    fn macos_resolve_bare_name_searches_cwd_path_standard_dirs_then_apps() {
+        use std::collections::HashSet;
+        use std::path::{Path, PathBuf};
+        let cwd = Path::new("/work");
+        let extra = vec![
+            PathBuf::from("/opt/homebrew/bin"),
+            PathBuf::from("/usr/local/bin"),
+        ];
+        let apps = vec![
+            PathBuf::from("/Applications"),
+            PathBuf::from("/home/u/Applications"),
+        ];
+        let resolve =
+            |path: &str, path_var: Option<&str>, existing: &[&str], executable: &[&str]| {
+                let existing: HashSet<PathBuf> = existing.iter().map(PathBuf::from).collect();
+                let executable: HashSet<PathBuf> = executable.iter().map(PathBuf::from).collect();
+                macos_resolve_bare_name(
+                    path,
+                    cwd,
+                    path_var.map(std::ffi::OsStr::new),
+                    &extra,
+                    &apps,
+                    &|p| existing.contains(p) || executable.contains(p),
+                    &|p| executable.contains(p),
+                )
+            };
+        // GUI-minimal PATH: the Homebrew tool is still found.
+        assert_eq!(
+            resolve(
+                "python3",
+                Some("/usr/bin:/bin:/usr/sbin:/sbin"),
+                &[],
+                &["/opt/homebrew/bin/python3"]
+            )
+            .as_deref(),
+            Some("/opt/homebrew/bin/python3")
+        );
+        // PATH wins over the standard locations.
+        assert_eq!(
+            resolve(
+                "python3",
+                Some("/usr/bin:/bin"),
+                &[],
+                &["/usr/bin/python3", "/opt/homebrew/bin/python3"]
+            )
+            .as_deref(),
+            Some("/usr/bin/python3")
+        );
+        // A cwd file (even a non-executable document) wins over PATH.
+        assert_eq!(
+            resolve(
+                "notes.txt",
+                Some("/usr/bin"),
+                &["/work/notes.txt"],
+                &["/usr/bin/notes.txt"]
+            )
+            .as_deref(),
+            Some("/work/notes.txt")
+        );
+        // A non-executable PATH match does not stop the search; a
+        // relative PATH entry is pinned against the cwd.
+        assert_eq!(
+            resolve(
+                "tool",
+                Some("/usr/bin:bin"),
+                &["/usr/bin/tool"],
+                &["/work/bin/tool"]
+            )
+            .as_deref(),
+            Some("/work/bin/tool")
+        );
+        // Application bundles, with and without the suffix.
+        assert_eq!(
+            resolve(
+                "Safari",
+                Some("/usr/bin"),
+                &["/Applications/Safari.app"],
+                &[]
+            )
+            .as_deref(),
+            Some("/Applications/Safari.app")
+        );
+        assert_eq!(
+            resolve(
+                "Foo.app",
+                Some("/usr/bin"),
+                &["/home/u/Applications/Foo.app"],
+                &[]
+            )
+            .as_deref(),
+            Some("/home/u/Applications/Foo.app")
+        );
+        // Scheme targets dispatch through `open`, never resolve —
+        // unless a literal file of that spelling sits in the cwd.
+        assert_eq!(resolve("mailto:a@b.c", Some("/usr/bin"), &[], &[]), None);
+        assert_eq!(
+            resolve(
+                "mailto:a@b.c",
+                Some("/usr/bin"),
+                &["/work/mailto:a@b.c"],
+                &[]
+            )
+            .as_deref(),
+            Some("/work/mailto:a@b.c")
+        );
+        // Paths, empty and missing names pass through unresolved.
+        assert_eq!(
+            resolve("sub/tool", Some("/usr/bin"), &[], &["/usr/bin/sub/tool"]),
+            None
+        );
+        assert_eq!(resolve("", Some("/usr/bin"), &[], &[]), None);
+        assert_eq!(resolve("missing", Some("/usr/bin"), &[], &[]), None);
+        assert_eq!(resolve("missing", None, &[], &[]), None);
+        // Dash-leading: an existing cwd file absolutises, a missing
+        // one stays unresolved for `launcher_file_target`.
+        assert_eq!(
+            resolve("-notes.txt", Some("/usr/bin"), &["/work/-notes.txt"], &[]).as_deref(),
+            Some("/work/-notes.txt")
+        );
+        assert_eq!(resolve("-missing.txt", Some("/usr/bin"), &[], &[]), None);
     }
 
     /// Regression: macOS `run_as_admin` was ignored, so an OPEN
