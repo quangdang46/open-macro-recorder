@@ -72,7 +72,10 @@ fn parse_key(value: &str) -> Result<i32> {
         if vk != 0 {
             vk
         } else {
-            bail!("unrecognised key `{value}` — pass a VK code or a key name")
+            bail!(
+                "unrecognised key `{}` — pass a VK code or a key name",
+                app::bounded_display_line(value)
+            )
         }
     };
     // A VK code is a byte: the runner's trailer parser sanitizes
@@ -91,10 +94,12 @@ fn parse_key(value: &str) -> Result<i32> {
 fn parse_mod(value: &str) -> Result<i32> {
     // Trim like `parse_key`: `.NET int.TryParse` accepts surrounding
     // whitespace, so `--abortkeymod " 2"` works like `--abortkey " 81 "`.
-    let v: i32 = value
-        .trim()
-        .parse()
-        .with_context(|| format!("--*mod expects a HotkeyModifiers bitmask 0-15, got `{value}`"))?;
+    let v: i32 = value.trim().parse().with_context(|| {
+        format!(
+            "--*mod expects a HotkeyModifiers bitmask 0-15, got `{}`",
+            app::bounded_display_line(value)
+        )
+    })?;
     if !(0..=15).contains(&v) {
         bail!("--*mod expects a HotkeyModifiers bitmask 0-15, got {v}");
     }
@@ -111,7 +116,10 @@ fn parse_bool_flag(value: &str, flag: &str) -> Result<bool> {
     match value.trim().to_ascii_lowercase().as_str() {
         "true" => Ok(true),
         "false" => Ok(false),
-        _ => bail!("{flag} expects true or false, got `{value}`\n{USAGE}"),
+        _ => bail!(
+            "{flag} expects true or false, got `{}`\n{USAGE}",
+            app::bounded_display_line(value)
+        ),
     }
 }
 
@@ -139,7 +147,7 @@ fn confirm_overwrite<R: BufRead, W: Write>(
     if writeln!(
         stderr,
         "output {} already exists — overwrite? [y/N] ",
-        output.display()
+        app::bounded_display_line(&output.display().to_string())
     )
     .and_then(|()| stderr.flush())
     .is_err()
@@ -272,15 +280,16 @@ fn parse_args_from(argv: &[OsString], mut args: Args) -> Result<Parsed> {
                                 v.to_string()
                             }
                             Some(v) => bail!(
-                                "{} requires a value; `{v}` looks like an option \
+                                "{} requires a value; `{}` looks like an option \
                                  (use {}=<value> for a dash-leading value)\n{USAGE}",
                                 $flag,
+                                app::bounded_display_line(v),
                                 $flag
                             ),
                             None => bail!(
                                 "{} requires a value; `{}` is not valid UTF-8\n{USAGE}",
                                 $flag,
-                                v.to_string_lossy()
+                                app::bounded_display_line(&v.to_string_lossy())
                             ),
                         },
                     }
@@ -309,9 +318,9 @@ fn parse_args_from(argv: &[OsString], mut args: Args) -> Result<Parsed> {
                     "{} requires a value; `{}` looks like an option \
                      (use {}={} for a dash-leading path)\n{USAGE}",
                     $flag,
-                    v.to_string_lossy(),
+                    app::bounded_display_line(&v.to_string_lossy()),
                     $inline,
-                    v.to_string_lossy()
+                    app::bounded_display_line(&v.to_string_lossy())
                 ),
                 Some(v) => v.clone(),
             };
@@ -410,15 +419,24 @@ fn parse_args_from(argv: &[OsString], mut args: Args) -> Result<Parsed> {
                 });
             }
             "--force" if inline_val.is_some() => {
-                bail!("unknown option `{arg}`\n{USAGE}");
+                bail!(
+                    "unknown option `{}`\n{USAGE}",
+                    app::bounded_display_line(arg)
+                );
             }
             "--force" => args.force = true,
             "-h" | "--help" if inline_val.is_some() => {
-                bail!("unknown option `{arg}`\n{USAGE}");
+                bail!(
+                    "unknown option `{}`\n{USAGE}",
+                    app::bounded_display_line(arg)
+                );
             }
             "-h" | "--help" => return Ok(Parsed::Help),
             "-V" | "--version" if inline_val.is_some() => {
-                bail!("unknown option `{arg}`\n{USAGE}");
+                bail!(
+                    "unknown option `{}`\n{USAGE}",
+                    app::bounded_display_line(arg)
+                );
             }
             "-V" | "--version" => return Ok(Parsed::Version),
             _ if name.starts_with('-') => {
@@ -427,11 +445,15 @@ fn parse_args_from(argv: &[OsString], mut args: Args) -> Result<Parsed> {
                 // flag: point at the `--` spelling (options first).
                 if arg == "-" || arg.to_ascii_lowercase().ends_with(".mcr") {
                     bail!(
-                        "unknown option `{arg}` (for a dash-leading input path \
-                         use `-- {arg}`, with options before the `--`)\n{USAGE}"
+                        "unknown option `{0}` (for a dash-leading input path \
+                         use `-- {0}`, with options before the `--`)\n{USAGE}",
+                        app::bounded_display_line(arg)
                     );
                 }
-                bail!("unknown option `{arg}`\n{USAGE}")
+                bail!(
+                    "unknown option `{}`\n{USAGE}",
+                    app::bounded_display_line(arg)
+                )
             }
             _ => positional.push(OsString::from(arg)),
         }
@@ -458,7 +480,10 @@ fn parse_args_from(argv: &[OsString], mut args: Args) -> Result<Parsed> {
             } else {
                 ""
             };
-            bail!("unexpected extra argument `{extra}`{bool_hint}\n{USAGE}");
+            bail!(
+                "unexpected extra argument `{}`{bool_hint}\n{USAGE}",
+                app::bounded_display_line(&extra)
+            );
         }
     }
     args.input = PathBuf::from(positional[0].clone());
@@ -494,7 +519,10 @@ fn resolve_output_path(requested: &Path) -> Result<PathBuf> {
         || (cfg!(windows)
             && (raw.ends_with(b"\\") || raw.ends_with(b"\\.") || raw.ends_with(b"\\..")));
     let Some(file_name) = requested.file_name().filter(|_| !dir_like) else {
-        bail!("output path has no file name: {}", requested.display());
+        bail!(
+            "output path has no file name: {}",
+            app::bounded_display_line(&requested.display().to_string())
+        );
     };
     let bytes = file_name.as_encoded_bytes();
     let has_extension = bytes
@@ -550,7 +578,10 @@ fn run() -> Result<()> {
     // prompt below asks to "overwrite" a directory it can never
     // replace (`compile_commands` guards this too for API callers).
     if output.is_dir() {
-        bail!("output path is a directory: {}", output.display());
+        bail!(
+            "output path is a directory: {}",
+            app::bounded_display_line(&output.display().to_string())
+        );
     }
     // `-o` naming this compiler binary (or a shipped sibling: GUI,
     // launcher, runner) must never be rename-replaced by the
@@ -576,12 +607,21 @@ fn run() -> Result<()> {
     // An executable image is not a `.mcr` document: reject it
     // instead of lossy-decoding the image and reporting success
     // for whatever command-looking strings are inside it.
-    let bytes = app::read_macro_file_bytes(&input)
-        .with_context(|| format!("cannot read {}", input.display()))?;
+    let bytes = app::read_macro_file_bytes(&input).with_context(|| {
+        format!(
+            "cannot read {}",
+            app::bounded_display_line(&input.display().to_string())
+        )
+    })?;
     app::ensure_compile_input_not_executable(&bytes, &input)?;
     let text = eng::mcr::decode_csharp_bytes(&bytes);
-    let commands = eng::mcr::parse_commands(&text)
-        .with_context(|| format!("cannot parse {}", input.display()))?;
+    let commands = eng::mcr::parse_commands(&text).map_err(|e| {
+        anyhow::anyhow!(
+            "cannot parse {}: {}",
+            app::bounded_display_line(&input.display().to_string()),
+            app::bounded_display_line(&e.to_string())
+        )
+    })?;
     // `verifyResult != VerifyResult.OK` gates the 30-command cap — the
     // CLI reads the same persisted licence (`license.json` / HKCU
     // import) the UI uses, unless `--licensed[=true|false]` overrides
@@ -608,12 +648,11 @@ fn run() -> Result<()> {
             // assembly the same way), but only the `openrecorder-run`
             // binary knows how to play the appended payload — warn on
             // explicit overrides that aren't the resolved default.
-            let is_default = app::default_runner_template()
-                .is_some_and(|d| app::paths_same(p, &d));
+            let is_default = app::default_runner_template().is_some_and(|d| app::paths_same(p, &d));
             if !is_default {
                 openrecorder_engine::err_line!(
                     "warning: --runner {} — the template must be the `openrecorder-run` binary",
-                    p.display()
+                    app::bounded_display_line(&p.display().to_string())
                 );
             }
             p.clone()
@@ -629,7 +668,10 @@ fn run() -> Result<()> {
     // normalizes `.`/`..` spellings so `subdir/../openrecorder-run`
     // can't bypass the check for a not-yet-existing output.
     if app::paths_same(&output, &runner) {
-        bail!("output path is the runner template: {}", output.display());
+        bail!(
+            "output path is the runner template: {}",
+            app::bounded_display_line(&output.display().to_string())
+        );
     }
     // Abort == pause chord can never compile (`compile_commands`
     // guards this too for API callers) — reject before the
@@ -657,7 +699,7 @@ fn run() -> Result<()> {
     ) {
         bail!(
             "aborted: {} already exists (pass --force to overwrite)",
-            output.display()
+            app::bounded_display_line(&output.display().to_string())
         );
     }
 
@@ -672,7 +714,7 @@ fn run() -> Result<()> {
     openrecorder_engine::out_line!(
         "Build successful: {} command(s) compiled to {}",
         report.compiled_commands,
-        output.display()
+        app::bounded_display_line(&output.display().to_string())
     );
     Ok(())
 }
@@ -681,6 +723,10 @@ fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
+            // Printed verbatim: every untrusted splice in the
+            // chain (argv values, paths, the parser's raw line)
+            // is bounded where it is spliced in, and the usage
+            // text in parse errors is deliberately multi-line.
             openrecorder_engine::err_line!("openrecorder-compile: {e:#}");
             ExitCode::FAILURE
         }
@@ -1229,6 +1275,19 @@ mod tests {
         // A typo'd long flag gets no dash-path hint.
         let err = parse(&["in.mcr", "-o", "out.exe", "--bogus"]).unwrap_err();
         assert!(!format!("{err:#}").contains("-- --bogus"), "{err:#}");
+    }
+
+    #[test]
+    fn unknown_option_escapes_argv_but_keeps_usage_verbatim() {
+        // The argv splice is one escaped line; the usage text
+        // that follows it is deliberately multi-line.
+        let evil = "--bogus\nforged\u{1b}[31m\u{202e}";
+        let err = parse(&["in.mcr", "-o", "out.exe", evil]).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(!msg.contains("forged\u{1b}"), "{msg}");
+        assert!(!msg.contains('\u{202e}'), "{msg}");
+        assert!(msg.contains("unknown option `--bogus\\nforged"), "{msg}");
+        assert!(msg.contains(USAGE), "{msg}");
     }
 
     #[test]

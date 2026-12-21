@@ -586,23 +586,40 @@ impl ScheduledMacros {
                 openrecorder_engine::err_line!(
                     "openrecorder: {} is not a JSON array of scheduled macros; \
                      leaving it untouched",
-                    self.store_path.display()
+                    crate::bounded_path_line(&self.store_path)
                 );
                 return;
             }
         };
+        let mut unparseable = 0_usize;
         for entry in entries {
             match serde_json::from_value::<ScheduledMacro>(entry.clone()) {
                 Ok(m) => self.all.push(m),
                 Err(e) => {
-                    openrecorder_engine::err_line!(
-                        "openrecorder: keeping unparseable scheduled-macro entry \
-                         in {} ({e}); it will not run until fixed",
-                        self.store_path.display()
-                    );
+                    unparseable += 1;
+                    // Cap the per-entry reports: a corrupt store
+                    // can carry arbitrarily many bad entries, and
+                    // echoing each one floods the log at every
+                    // startup; the summary below states the total.
+                    if unparseable <= 8 {
+                        openrecorder_engine::err_line!(
+                            "openrecorder: keeping unparseable scheduled-macro entry \
+                             in {} ({}); it will not run until fixed",
+                            crate::bounded_path_line(&self.store_path),
+                            crate::bounded_error_line(&e)
+                        );
+                    }
                     self.unparsed.push(entry);
                 }
             }
+        }
+        if unparseable > 8 {
+            openrecorder_engine::err_line!(
+                "openrecorder: keeping {} unparseable scheduled-macro entries \
+                 in {} in total; they will not run until fixed",
+                unparseable,
+                crate::bounded_path_line(&self.store_path)
+            );
         }
     }
 
@@ -776,7 +793,7 @@ impl ScheduledMacros {
                     "openrecorder: could not remove the previous scheduled \
                      task for {}; the macro may run at both schedules until \
                      the removal succeeds at a later startup",
-                    old.file
+                    crate::bounded_display_line(&old.file)
                 );
                 unremoved.push(old);
             }
@@ -806,7 +823,7 @@ impl ScheduledMacros {
                 "openrecorder: could not remove the replaced scheduled \
                  task for {}; the previous schedule may keep running \
                  until the removal succeeds at a later startup",
-                entry.file
+                crate::bounded_display_line(&entry.file)
             );
         }
         // A save failure here must NOT collapse into plain success:
@@ -818,8 +835,11 @@ impl ScheduledMacros {
         let save_error = match self.save() {
             Ok(()) => None,
             Err(e) => {
-                openrecorder_engine::err_line!("openrecorder: cannot save scheduled macros: {e}");
-                Some(e.to_string())
+                openrecorder_engine::err_line!(
+                    "openrecorder: cannot save scheduled macros: {}",
+                    crate::bounded_error_line(&e)
+                );
+                Some(crate::bounded_error_line(&e))
             }
         };
         RegisterOutcome {
@@ -910,8 +930,9 @@ impl ScheduledMacros {
         if let Err(e) = spawned {
             STARTED.store(false, Ordering::SeqCst);
             openrecorder_engine::err_line!(
-                "openrecorder: could not start the scheduled-macro heal retry thread: {e}; \
-                 expired one-time tasks will be retried at the next startup"
+                "openrecorder: could not start the scheduled-macro heal retry thread: {}; \
+                 expired one-time tasks will be retried at the next startup",
+                crate::bounded_error_line(&e)
             );
         }
     }
@@ -967,7 +988,11 @@ impl ScheduledMacros {
     /// (or, for a missing file, when the stale OS task fired at a
     /// path that no longer exists).
     fn apply_all_outcome_warning(m: &ScheduledMacro, outcome: &ApplyOutcome) -> Option<String> {
-        match outcome {
+        // `m.file` comes from the store and `Failed` can embed an
+        // OS error: render the whole warning as one bounded
+        // escaped line so neither can forge log lines or flood
+        // the log. Ordinary warnings render exactly as before.
+        let warning = match outcome {
             ApplyOutcome::Applied => None,
             ApplyOutcome::SkippedMissingFile => Some(format!(
                 "openrecorder: scheduled macro {} was not re-registered at startup: \
@@ -984,7 +1009,8 @@ impl ScheduledMacros {
                  at startup: {e}; it may not run until it is scheduled again",
                 m.file
             )),
-        }
+        };
+        warning.map(|w| crate::bounded_display_line(&w))
     }
 
     /// apply_all gate: should `apply` run for this entry at startup?
@@ -1214,7 +1240,7 @@ impl ScheduledMacros {
                     "openrecorder: scheduled macro {} is superseded by a later \
                      entry for the same scheduled task; removing the duplicate \
                      entry so only the later schedule remains",
-                    m.file
+                    crate::bounded_display_line(&m.file)
                 );
                 prune[i] = true;
                 settled[i] = true;
@@ -1224,14 +1250,14 @@ impl ScheduledMacros {
                      entry for the same scheduled task, but that entry could \
                      not be registered yet; keeping the duplicate entry so \
                      its scheduled task is not orphaned",
-                    m.file
+                    crate::bounded_display_line(&m.file)
                 );
             } else if same_file {
                 openrecorder_engine::err_line!(
                     "openrecorder: scheduled macro {} is superseded by a later \
                      entry for the same file; removing its scheduled task so \
                      the macro does not run at both schedules",
-                    m.file
+                    crate::bounded_display_line(&m.file)
                 );
                 prune[i] = self.remove_superseded_registration(m, env);
                 settled[i] = prune[i];
@@ -1247,8 +1273,9 @@ impl ScheduledMacros {
             if let Err(e) = self.save() {
                 openrecorder_engine::err_line!(
                     "openrecorder: removed duplicate scheduled entries but \
-                     could not save scheduled macros: {e}; the duplicates \
-                     will be cleaned up again at the next startup"
+                     could not save scheduled macros: {}; the duplicates \
+                     will be cleaned up again at the next startup",
+                    crate::bounded_error_line(&e)
                 );
             }
         }
@@ -1360,7 +1387,7 @@ impl ScheduledMacros {
                 "openrecorder: could not remove the superseded scheduled \
                  task for {}; keeping the duplicate entry and will retry \
                  at the next startup",
-                m.file
+                crate::bounded_display_line(&m.file)
             );
         }
         confirmed
@@ -1487,7 +1514,7 @@ impl ScheduledMacros {
         openrecorder_engine::err_line!(
             "openrecorder: scheduled macro {} was set to run once at {} and that \
              time has passed; {}",
-            m.file,
+            crate::bounded_display_line(&m.file),
             boundary.format("%Y-%m-%d %H:%M"),
             if removed {
                 "removed its scheduled task without running it".to_string()
@@ -1538,7 +1565,7 @@ impl ScheduledMacros {
                     "openrecorder: could not verify scheduled macro {} within the \
                      probe budget (unresponsive filesystem?); leaving any existing \
                      scheduled task unchanged",
-                    m.file
+                    crate::bounded_display_line(&m.file)
                 );
                 return ApplyOutcome::SkippedMissingFile;
             }
@@ -1556,7 +1583,10 @@ impl ScheduledMacros {
                     self.record_launchd_marker(m, env, onetime);
                     ApplyOutcome::Applied
                 }
-                Err(e) => ApplyOutcome::Failed(format!("cannot write launchd plist: {e}")),
+                Err(e) => ApplyOutcome::Failed(format!(
+                    "cannot write launchd plist: {}",
+                    crate::bounded_error_line(&e)
+                )),
             }
         } else if cfg!(windows) {
             match self.write_schtasks(m, hh, mm, env, onetime) {
@@ -1700,7 +1730,7 @@ impl ScheduledMacros {
             Err(io::Error::other(format!(
                 "could not confirm removal of the scheduled task for {}; \
                  entry kept so removal can be retried",
-                m.file
+                crate::bounded_display_line(&m.file)
             )))
         }
     }
@@ -5555,14 +5585,15 @@ fn save_probe_rotation(store_path: &Path, rotation: &[String]) {
                 eng::preserve_corrupt_store(&path, eng::StoreShape::Array);
                 if let Err(e) = fs::remove_file(&path) {
                     openrecorder_engine::err_line!(
-                        "openrecorder: could not remove stale probe-rotation sidecar {}: {e}",
-                        path.display()
+                        "openrecorder: could not remove stale probe-rotation sidecar {}: {}",
+                        crate::bounded_path_line(&path),
+                        crate::bounded_error_line(&e)
                     );
                 }
             }
             Ok(_) => openrecorder_engine::err_line!(
                 "openrecorder: probe-rotation sidecar {} is not a regular file; leaving it in place",
-                path.display()
+                crate::bounded_path_line(&path)
             ),
             Err(_) => {}
         }
@@ -5575,9 +5606,10 @@ fn save_probe_rotation(store_path: &Path, rotation: &[String]) {
         eng::preserve_corrupt_store(&path, eng::StoreShape::Array);
         if let Err(e) = eng::write_json_atomic(&path, &json) {
             openrecorder_engine::err_line!(
-                "openrecorder: could not persist probe rotation to {}: {e}; \
+                "openrecorder: could not persist probe rotation to {}: {}; \
                  starved spellings may probe last again next launch",
-                path.display()
+                crate::bounded_path_line(&path),
+                crate::bounded_error_line(&e)
             );
         }
     }
@@ -6414,7 +6446,9 @@ pub fn describe(m: &ScheduledMacro) -> String {
         Frequency::Daily => format!("Daily at {}", m.time),
     };
     let file_name = platform_file_name(m.file.as_str());
-    format!("{when}  →  {file_name}")
+    // `m.time`/`m.file` come from the store: one bounded escaped
+    // line for the UI/log summary, ordinary entries unchanged.
+    crate::bounded_display_line(&format!("{when}  →  {file_name}"))
 }
 
 // ---------------- launchd plist ----------------
@@ -13538,6 +13572,26 @@ mod tests {
         .unwrap();
         assert!(failed.contains("/tmp/gone.mcr"), "{failed}");
         assert!(failed.contains("crontab failed"), "{failed}");
+    }
+
+    #[test]
+    fn scheduler_warning_and_describe_bound_store_text() {
+        // `file`/`time` come from the store: a crafted entry must
+        // not forge log lines or reorder its own warning.
+        let mut m = file_entry("/tmp/a\nb\u{1b}[31m\u{202e}c.mcr", Frequency::Daily);
+        m.time = "12:00\nforged".into();
+        let warning = ScheduledMacros::apply_all_outcome_warning(
+            &m,
+            &ApplyOutcome::Failed(format!("boom\n{}", "x".repeat(100_000))),
+        )
+        .unwrap();
+        assert!(!warning.contains('\n'), "{warning}");
+        assert!(!warning.contains('\u{1b}'), "{warning}");
+        assert!(!warning.contains('\u{202e}'), "{warning}");
+        assert!(warning.chars().count() <= crate::MAX_DISPLAY_LINE_CHARS, "{warning}");
+        let described = describe(&m);
+        assert!(!described.contains('\n'), "{described}");
+        assert!(!described.contains('\u{1b}'), "{described}");
     }
 
     /// Garbage-store matrix: invalid time/date, zero/huge interval,

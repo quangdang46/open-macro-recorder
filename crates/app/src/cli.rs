@@ -425,7 +425,10 @@ pub fn run_headless_playback(
         // looks like a silent hang in the terminal/scheduler log. The
         // status text itself names the resume/abort hotkeys.
         eng::PlaybackEvent::StatusChanged(status) if headless_status_is_notice(&status) => {
-            openrecorder_engine::err_line!("openrecorder: {status}");
+            openrecorder_engine::err_line!(
+                "openrecorder: {}",
+                crate::bounded_display_line(&status)
+            );
         }
         _ => {}
     });
@@ -506,7 +509,7 @@ fn play_text_headless_platform(
     let commands = match eng::mcr::parse_commands(text) {
         Ok(cmds) => cmds,
         Err(e) => {
-            openrecorder_engine::err_line!("openrecorder: {e}");
+            openrecorder_engine::err_line!("openrecorder: {}", crate::bounded_error_line(&e));
             return 1;
         }
     };
@@ -535,7 +538,8 @@ fn play_text_headless_platform(
             // (main.rs): a broken config dir must not wedge scheduled
             // playback — warn and continue unguarded.
             openrecorder_engine::err_line!(
-                "openrecorder: playback lock unavailable ({e}); continuing unguarded"
+                "openrecorder: playback lock unavailable ({}); continuing unguarded",
+                crate::bounded_error_line(&e)
             );
             None
         }
@@ -626,7 +630,11 @@ fn play_file_headless_platform(
     let bytes = match crate::read_payload_file_bytes(path) {
         Ok(bytes) => bytes,
         Err(e) => {
-            openrecorder_engine::err_line!("openrecorder: cannot read {}: {e}", path.display());
+            openrecorder_engine::err_line!(
+                "openrecorder: cannot read {}: {}",
+                crate::bounded_path_line(path),
+                crate::bounded_error_line(&e)
+            );
             return 1;
         }
     };
@@ -665,7 +673,11 @@ fn play_file_headless_platform(
             before_playback,
         ),
         Err(e) => {
-            openrecorder_engine::err_line!("openrecorder: {}: {e:#}", path.display());
+            openrecorder_engine::err_line!(
+                "openrecorder: {}: {}",
+                crate::bounded_path_line(path),
+                crate::bounded_display_line(&format!("{e:#}"))
+            );
             1
         }
     }

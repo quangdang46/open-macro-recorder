@@ -32,6 +32,105 @@ pub(crate) mod runner_prompt;
 pub mod scheduler;
 pub mod ui_scale;
 
+/// Most chars one rendered display line may carry (see
+/// [`bounded_display_line`]). Matches the UI notice-line and
+/// engine warning-line caps.
+pub(crate) const MAX_DISPLAY_LINE_CHARS: usize = 384;
+
+/// Render untrusted display text (an argv value, a path from the
+/// command line or a store, a scheduled macro's file name, or an
+/// error string embedding one of those) as one bounded escaped
+/// line for stderr, a prompt, or a dialog body: verbatim, a
+/// newline could forge extra log/dialog lines, a control/escape
+/// sequence could drive the terminal, a bidi override could
+/// visually reorder its own message, a zero-width format char
+/// could hide inside it, and an extreme-length value would hand
+/// either surface an unbounded body. Newline/CR/tab render as
+/// `\n`/`\r`/`\t`; other controls, line/paragraph separators
+/// and bidi controls render as `\u{...}`; zero-width format
+/// chars are dropped. An over-long line is elided in the middle
+/// — head and tail (where a path's file name sits) survive,
+/// marked with an ellipsis — so the result is at most
+/// [`MAX_DISPLAY_LINE_CHARS`] chars however long the input.
+/// Ordinary short text renders exactly as before. Display only:
+/// callers keep using the verbatim value, and text that is
+/// deliberately multi-line or macro-authored (usage/help, prompt
+/// and message-box bodies) is NOT routed through here.
+pub fn bounded_display_line(text: &str) -> String {
+    // Retain only a bounded prefix plus a bounded tail ring, so
+    // even rendering an extreme-length value allocates bounded
+    // memory — escaping must not first materialize the unbounded
+    // escaped string it exists to bound.
+    const HEAD_CHARS: usize = 255;
+    const TAIL_CHARS: usize = MAX_DISPLAY_LINE_CHARS - HEAD_CHARS - 1;
+    let mut prefix = String::new();
+    let mut prefix_chars = 0_usize;
+    let mut tail: std::collections::VecDeque<char> = std::collections::VecDeque::new();
+    let mut total_chars = 0_usize;
+    let mut push_rendered = |rendered: &str| {
+        for c in rendered.chars() {
+            total_chars += 1;
+            if prefix_chars < MAX_DISPLAY_LINE_CHARS {
+                prefix.push(c);
+                prefix_chars += 1;
+            }
+            tail.push_back(c);
+            if tail.len() > TAIL_CHARS {
+                tail.pop_front();
+            }
+        }
+    };
+    for c in text.chars() {
+        match c {
+            '\n' => push_rendered("\\n"),
+            '\r' => push_rendered("\\r"),
+            '\t' => push_rendered("\\t"),
+            // Zero-width format chars carry no visible meaning in
+            // an error/log line; drop them rather than let them
+            // hide inside (or split) the visible text.
+            '\u{200b}'..='\u{200d}' | '\u{2060}' => {}
+            c if c.is_control()
+                || matches!(
+                    c,
+                    '\u{2028}'
+                        | '\u{2029}'
+                        | '\u{202a}'..='\u{202e}'
+                        | '\u{2066}'..='\u{2069}'
+                        | '\u{200e}'
+                        | '\u{200f}'
+                        | '\u{061c}'
+                        | '\u{feff}'
+                ) =>
+            {
+                push_rendered(&format!("\\u{{{:x}}}", c as u32));
+            }
+            c => {
+                let mut buf = [0_u8; 4];
+                push_rendered(c.encode_utf8(&mut buf));
+            }
+        }
+    }
+    if total_chars <= MAX_DISPLAY_LINE_CHARS {
+        return prefix;
+    }
+    let head: String = prefix.chars().take(HEAD_CHARS).collect();
+    let tail: String = tail.into_iter().collect();
+    format!("{head}\u{2026}{tail}")
+}
+
+/// [`bounded_display_line`] for a path: an ordinary path renders
+/// exactly as `path.display()`.
+pub(crate) fn bounded_path_line(path: &Path) -> String {
+    bounded_display_line(&path.display().to_string())
+}
+
+/// [`bounded_display_line`] for an error value: OS/parser errors
+/// can embed the untrusted path or source line verbatim, so the
+/// error half needs the same bounding as a separately-named path.
+pub(crate) fn bounded_error_line(error: &dyn std::fmt::Display) -> String {
+    bounded_display_line(&error.to_string())
+}
+
 /// Separator between the runner template bytes and the appended payload.
 /// Chosen to be vanishingly unlikely inside a binary or `.mcr` text; the
 /// extractor validates the length trailer and requires the payload to end
@@ -76,7 +175,7 @@ fn file_too_large(path: &Path, what: &str, cap: u64, known_len: Option<u64>) -> 
         std::io::ErrorKind::InvalidData,
         format!(
             "{what} is too large: {} ({size}, limit {cap} bytes)",
-            path.display()
+            bounded_path_line(path)
         ),
     )
 }
@@ -112,7 +211,7 @@ fn reject_non_regular_except_fifo(path: &Path, what: &str) -> std::io::Result<()
         }
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
-            format!("{what} is not a regular file: {}", path.display()),
+            format!("{what} is not a regular file: {}", bounded_path_line(path)),
         ));
     }
     Ok(())
@@ -510,12 +609,12 @@ pub fn parse_commands_tolerant(text: &str) -> TolerantParseOutcome {
             // Truncated like `ParseError`'s Display: a corrupt payload
             // line can be arbitrarily long and this string lands on
             // stderr / in a dialog verbatim.
-            Err(e) => malformed.push(format!(
+            Err(e) => malformed.push(bounded_display_line(&format!(
                 "line {}: {} (`{}`)",
                 i + 1,
                 eng::mcr::truncate_error_text(&e.message),
                 eng::mcr::truncate_error_text(&e.line_text)
-            )),
+            ))),
         }
     }
     TolerantParseOutcome {
@@ -634,7 +733,7 @@ impl CompileOutputExpectation {
     /// name the user-facing output path.
     fn verify(&self, output: &Path) -> Result<(std::path::PathBuf, bool)> {
         let effective = eng::resolve_symlink_target(output)
-            .with_context(|| format!("cannot write {}", output.display()))?;
+            .with_context(|| format!("cannot write {}", bounded_path_line(output)))?;
         let (captured_effective, captured) = match &self.state {
             CompileOutputState::Any | CompileOutputState::Unknown => {
                 return Ok((effective, false));
@@ -657,7 +756,7 @@ impl CompileOutputExpectation {
             bail!(
                 "output changed since the overwrite check: {} — \
                  re-run to confirm overwriting the current file",
-                output.display()
+                bounded_path_line(output)
             );
         }
         match std::fs::metadata(&effective) {
@@ -666,7 +765,7 @@ impl CompileOutputExpectation {
                     "output already exists: {} — it appeared after \
                      the overwrite check; re-run to confirm \
                      overwriting it",
-                    output.display()
+                    bounded_path_line(output)
                 ),
                 Some((identity, len, modified)) => {
                     let identity_changed = matches!(
@@ -682,7 +781,7 @@ impl CompileOutputExpectation {
                             "output changed since the overwrite \
                              check: {} — re-run to confirm \
                              overwriting the current file",
-                            output.display()
+                            bounded_path_line(output)
                         );
                     }
                     Ok((effective, false))
@@ -756,15 +855,20 @@ pub fn compile_macro(
     // lossy hop — and bounds the input at the engine macro cap, so a
     // huge file or endless stream fails clearly instead of OOMing
     // before the parse cap can apply.
-    let bytes =
-        read_macro_file_bytes(input).with_context(|| format!("cannot read {}", input.display()))?;
+    let bytes = read_macro_file_bytes(input)
+        .with_context(|| format!("cannot read {}", bounded_path_line(input)))?;
     ensure_compile_input_not_executable(&bytes, input)?;
     let text = eng::mcr::decode_csharp_bytes(&bytes);
     // `ReadCommandsFromFile` semantics (delay prefix honoured, first bad
     // line aborts) — the compile input is a `.mcr` document, not a
     // runner payload.
-    let commands = eng::mcr::parse_commands(&text)
-        .with_context(|| format!("cannot parse {}", input.display()))?;
+    let commands = eng::mcr::parse_commands(&text).map_err(|e| {
+        anyhow::anyhow!(
+            "cannot parse {}: {}",
+            bounded_path_line(input),
+            bounded_error_line(&e)
+        )
+    })?;
     // `-o` naming the input `.mcr` would overwrite the source with exe
     // bytes — the CLI applies this guard too, but this file API is
     // reachable without it.
@@ -797,7 +901,7 @@ pub fn ensure_compile_input_not_executable(bytes: &[u8], input: &Path) -> Result
         bail!(
             "input is an executable image, not a .mcr macro: {} — \
              compile the source .mcr instead",
-            input.display()
+            bounded_path_line(input)
         );
     }
     Ok(())
@@ -923,7 +1027,10 @@ fn compile_commands_inner(
     // BEFORE reading the template so a same-path call reports the
     // overwrite error even when the template is unreadable.
     if paths_same(output, runner_template) {
-        bail!("output path is the runner template: {}", output.display());
+        bail!(
+            "output path is the runner template: {}",
+            bounded_path_line(output)
+        );
     }
     // `-o` naming an existing directory can never succeed — without
     // this guard the compile wrote the whole template+payload tmp
@@ -931,7 +1038,7 @@ fn compile_commands_inner(
     // directory, with a generic "cannot write" error. Reject before
     // reading the template so the message names the real problem.
     if output.is_dir() {
-        bail!("output path is a directory: {}", output.display());
+        bail!("output path is a directory: {}", bounded_path_line(output));
     }
     // `-o` naming the running executable (the compiler CLI, or the
     // GUI on the `file.compile-exe` path) or a shipped sibling
@@ -967,7 +1074,7 @@ fn compile_commands_inner(
         format!(
             "cannot read runner template {} — build the `openrecorder-run` binary first \
              or pass --runner",
-            runner_template.display()
+            bounded_path_line(runner_template)
         )
     })?;
 
@@ -981,7 +1088,7 @@ fn compile_commands_inner(
     if !is_executable_image(&template) {
         bail!(
             "runner template {} is not a runnable executable",
-            runner_template.display()
+            bounded_path_line(runner_template)
         );
     }
     // Same BUILD-2b note as `find_magic`: `memmem::find` instead of a
@@ -991,7 +1098,7 @@ fn compile_commands_inner(
             "runner template {} is not the `openrecorder-run` binary \
              (missing runner marker) — pass the `openrecorder-run` \
              executable built from this workspace",
-            runner_template.display()
+            bounded_path_line(runner_template)
         );
     }
     // A previously compiled exe also carries the marker — using it as
@@ -1006,7 +1113,7 @@ fn compile_commands_inner(
             "runner template {} is already a compiled macro (it carries \
              an embedded payload) — pass the bare `openrecorder-run` \
              executable instead",
-            runner_template.display()
+            bounded_path_line(runner_template)
         );
     }
 
@@ -1046,7 +1153,7 @@ fn compile_commands_inner(
         }
     }
     let (tmp, mut tmp_file) = create_compile_tmp(&effective_output)
-        .with_context(|| format!("cannot write {}", output.display()))?;
+        .with_context(|| format!("cannot write {}", bounded_path_line(output)))?;
     // Permissions of a previous output, captured before the rename
     // replaces it: recompiling must not widen them (see the mode
     // computation in the write closure below).
@@ -1098,7 +1205,7 @@ fn compile_commands_inner(
     drop(tmp_file);
     if let Err(e) = write_result {
         let _ = std::fs::remove_file(&tmp);
-        return Err(e).with_context(|| format!("cannot write {}", output.display()));
+        return Err(e).with_context(|| format!("cannot write {}", bounded_path_line(output)));
     }
     // Re-check immediately before the rename: the guards above
     // ran before the (potentially large) tmp write, so a hard
@@ -1142,10 +1249,10 @@ fn compile_commands_inner(
                 "output already exists: {} — it appeared after \
                  the overwrite check; re-run to confirm \
                  overwriting it",
-                output.display()
+                bounded_path_line(output)
             );
         }
-        return Err(e).with_context(|| format!("cannot write {}", output.display()));
+        return Err(e).with_context(|| format!("cannot write {}", bounded_path_line(output)));
     }
     sync_parent_dir(&effective_output);
 
@@ -1215,13 +1322,16 @@ fn compile_output_mode(previous: Option<u32>, acl_mask: Option<u32>) -> u32 {
 fn ensure_compile_output_replaceable(output: &Path, effective_output: &Path) -> Result<()> {
     if let Ok(md) = std::fs::metadata(effective_output) {
         if !md.is_file() {
-            bail!("output path is not a regular file: {}", output.display());
+            bail!(
+                "output path is not a regular file: {}",
+                bounded_path_line(output)
+            );
         }
         if output_is_hard_linked(effective_output, &md) {
             bail!(
                 "output path is hard-linked to another file: {} — \
                  remove the other link or choose a different output path",
-                output.display()
+                bounded_path_line(output)
             );
         }
     }
@@ -1610,18 +1720,25 @@ pub fn payload_parses(payload: &str, source: PayloadSource) -> Result<(), String
             let parsed = parse_commands_tolerant(&macro_text);
             if parsed.malformed.is_empty() {
                 Ok(())
+            } else if parsed.malformed.len() == 1 {
+                Err(format!("corrupt compiled payload: {}", parsed.malformed[0]))
             } else {
+                // Each entry is already one bounded line; joining
+                // all of them would still hand the caller an
+                // unbounded body for a payload with many bad lines.
                 Err(format!(
-                    "corrupt compiled payload: {}",
-                    parsed.malformed.join("; ")
+                    "corrupt compiled payload: {}; \u{2026}and {} more malformed line(s)",
+                    parsed.malformed[0],
+                    parsed.malformed.len() - 1
                 ))
             }
         }
         PayloadSource::RawMcrPack => eng::mcr::parse_commands(&macro_text)
             .map(|_| ())
-            .map_err(|e| e.to_string()),
+            .map_err(|e| bounded_error_line(&e)),
         PayloadSource::RawMcr => {
-            let commands = eng::mcr::parse_commands(&macro_text).map_err(|e| e.to_string())?;
+            let commands =
+                eng::mcr::parse_commands(&macro_text).map_err(|e| bounded_error_line(&e))?;
             if commands.is_empty() {
                 Err("Empty macro.".to_string())
             } else {
@@ -1752,7 +1869,11 @@ fn play_payload_impl(
         PayloadSource::CompiledExe => {
             let parsed = parse_commands_tolerant(&macro_text);
             if !parsed.malformed.is_empty() {
-                for m in &parsed.malformed {
+                // Cap the per-line reports: a corrupt payload can
+                // carry arbitrarily many malformed lines, and
+                // echoing each one floods the log; the refusing
+                // line below still states the true total.
+                for m in parsed.malformed.iter().take(8) {
                     openrecorder_engine::err_line!(
                         "openrecorder-run: corrupt compiled payload — {m}"
                     );
@@ -1772,7 +1893,7 @@ fn play_payload_impl(
             match eng::mcr::parse_commands(&macro_text) {
                 Ok(cmds) => cmds,
                 Err(e) => {
-                    openrecorder_engine::err_line!("openrecorder-run: {e}");
+                    openrecorder_engine::err_line!("openrecorder-run: {}", bounded_error_line(&e));
                     return 1;
                 }
             }
@@ -1827,7 +1948,8 @@ fn play_payload_impl(
             // path's Io fallback): a broken config dir must not wedge
             // scheduled playback — warn and continue unguarded.
             openrecorder_engine::err_line!(
-                "openrecorder-run: playback lock unavailable ({e}); continuing unguarded"
+                "openrecorder-run: playback lock unavailable ({}); continuing unguarded",
+                bounded_error_line(&e)
             );
             None
         }
@@ -2034,15 +2156,17 @@ fn play_payload_impl(
 /// extension selects [`PayloadSource::RawMcr`] (no trailer extraction);
 /// other textual payloads keep [`PayloadSource::RawMcrPack`].
 pub fn read_payload_file(path: &Path) -> Result<(String, PayloadSource)> {
-    let bytes =
-        read_payload_file_bytes(path).with_context(|| format!("cannot read {}", path.display()))?;
+    let bytes = read_payload_file_bytes(path)
+        .with_context(|| format!("cannot read {}", bounded_path_line(path)))?;
     let (text, source) =
-        payload_from_bytes(&bytes).with_context(|| format!("{}", path.display()))?;
+        payload_from_bytes(&bytes).with_context(|| format!("{}", bounded_path_line(path)))?;
     // A leading-dot `.mcr` file name has NO `Path::extension()` in
     // Rust, but it is still a plain macro file — check the whole file
     // name as well so it doesn't fall into the `.mcrpack` semantics
     // (trailer extraction, extp settings isolation, exit-0-on-empty).
-    let is_mcr_name = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("mcr"))
+    let is_mcr_name = path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("mcr"))
         || path
             .file_name()
             .is_some_and(|n| n.eq_ignore_ascii_case(".mcr"));
@@ -2370,7 +2494,10 @@ pub(crate) fn file_hard_identity(path: &Path) -> Option<(u64, u64)> {
 /// overwritten with exe bytes.
 pub fn ensure_output_differs(input: &Path, output: &Path) -> Result<()> {
     if paths_same(input, output) {
-        bail!("input and output paths are identical: {}", input.display());
+        bail!(
+            "input and output paths are identical: {}",
+            bounded_path_line(input)
+        );
     }
     Ok(())
 }
@@ -2472,7 +2599,7 @@ fn ensure_output_not_app_binary(output: &Path, exe: &Path) -> Result<()> {
                 bail!(
                     "output path would overwrite an application binary: {} \
                      — choose a different output path",
-                    output.display()
+                    bounded_path_line(output)
                 );
             }
         }
@@ -2620,6 +2747,46 @@ mod tests {
             parsed.malformed[0].len()
         );
         assert!(parsed.malformed[0].starts_with("line 1:"));
+    }
+
+    #[test]
+    fn bounded_display_line_escapes_drops_and_elides() {
+        // Ordinary text is verbatim.
+        assert_eq!(bounded_display_line("/tmp/a b.mcr"), "/tmp/a b.mcr");
+        // Forging chars: newline/CR/tab escaped, controls and
+        // bidi shown as \u{...}, zero-width dropped.
+        let evil = "a\nb\rc\td\u{1b}[31me\u{202e}f\u{200b}g\u{2060}h";
+        let line = bounded_display_line(evil);
+        assert_eq!(line, "a\\nb\\rc\\td\\u{1b}[31me\\u{202e}fgh");
+        assert!(!line.contains('\n') && !line.contains('\u{1b}'));
+        // Extreme length: capped, head and tail survive.
+        let long = format!("{}TAIL", "x".repeat(100_000));
+        let line = bounded_display_line(&long);
+        assert_eq!(line.chars().count(), MAX_DISPLAY_LINE_CHARS);
+        assert!(line.starts_with("xxx") && line.ends_with("TAIL"), "{line}");
+        assert!(line.contains('\u{2026}'));
+    }
+
+    #[test]
+    fn malformed_and_payload_errors_render_bounded_lines() {
+        // A malformed line carrying terminal/bidi controls is
+        // reported escaped, on one line.
+        let parsed = parse_commands_tolerant("DELAY : \u{1b}[31m\u{202e}nope\n");
+        assert_eq!(parsed.malformed.len(), 1);
+        assert!(!parsed.malformed[0].contains('\u{1b}'), "{}", parsed.malformed[0]);
+        assert!(!parsed.malformed[0].contains('\u{202e}'), "{}", parsed.malformed[0]);
+        // Many malformed lines: the summary names the first and
+        // counts the rest instead of joining every entry.
+        let payload = "DELAY : nope\n".repeat(500);
+        let err = payload_parses(&payload, PayloadSource::CompiledExe).unwrap_err();
+        assert!(err.contains("and 499 more malformed line(s)"), "{err}");
+        assert!(err.chars().count() <= MAX_DISPLAY_LINE_CHARS + 64, "{err}");
+        // An evil path in a compile guard error is one line.
+        let evil = Path::new("/tmp/a\nb\u{1b}[31m.mcr");
+        let err = ensure_output_differs(evil, evil).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(!msg.contains('\n') && !msg.contains('\u{1b}'), "{msg}");
+        assert!(msg.contains("identical"), "{msg}");
     }
 
     #[test]

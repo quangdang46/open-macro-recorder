@@ -403,7 +403,10 @@ pub fn register_linux_association(
     if exe.to_str().is_none() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("executable path is not valid UTF-8: {}", exe.display()),
+            format!(
+                "executable path is not valid UTF-8: {}",
+                crate::bounded_path_line(exe)
+            ),
         ));
     }
     // Read the shared mimeapps.list BEFORE writing anything: a read
