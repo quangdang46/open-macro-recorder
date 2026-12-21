@@ -287,6 +287,13 @@ pub fn file_url_to_path(url: &str) -> Option<PathBuf> {
     while i < bytes.len() {
         if bytes[i] == b'%' {
             let hex = path.get(i + 1..i + 3)?;
+            // `u8::from_str_radix` accepts a leading `+`, so `%+f`
+            // would decode to a control byte and open a mangled
+            // path instead of being skipped as malformed; a percent
+            // escape is exactly two hex digits.
+            if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return None;
+            }
             let byte = u8::from_str_radix(hex, 16).ok()?;
             if byte == 0 {
                 return None;
@@ -695,6 +702,10 @@ mod tests {
             "file:///tmp/macro.mcr#frag",
             "file:///tmp/bad%zz.mcr",
             "file:///tmp/bad%2.mcr",
+            // A leading `+` is not a hex digit: `%+f` must be
+            // skipped as malformed, not decoded to a control byte.
+            "file:///tmp/bad%+f.mcr",
+            "file:///tmp/bad%f+.mcr",
             "file:///tmp/nul%00.mcr",
             "",
         ] {
