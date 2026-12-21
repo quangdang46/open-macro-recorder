@@ -6,6 +6,24 @@ verified on the target platform.
 
 ## Snapshot (2026-12-17)
 
+- Three more audit slices merged 2026-12-21 (merged head d49d494
+  targeted green `-j1`: app scheduler 133/0 on rerun — one
+  timing-ceiling probe-rotation test flaked once under load and
+  passes isolated, ui autostart 15/0 Xvfb, engine csharp_runner
+  58/0): crontab upsert/remove/OneTime self-delete now serialise
+  their read-modify-write across processes with a per-uid flock
+  inside the scripts (fingerprint cron5 reinstalls old blocks;
+  no-flock/symlink lockfile falls back unlocked, manual
+  `crontab -e` still races); autostart heal preserves desktop
+  gating/scheduling keys (KDE condition/after, GNOME phase/delay,
+  MATE delay, LXQt need-tray) verbatim or declines to heal; RUN
+  CSHARP temp cleanup retries with bounded backoff plus a
+  detached background retry, and the throwaway build is NuGet-
+  isolated (project-local config clearing sources, cache env
+  inside the temp project) so a parent nuget.config cannot
+  redirect or break restore. Residuals: other user desktop keys
+  still dropped on heal, real dotnet SDK run and real
+  cron/desktop behaviour remain DOC-20.
 - Two more audit slices merged 2026-12-21 (merged head a1f766b
   targeted green `-j1`: engine clipboard 62/0 +1 ignored, app
   file_assoc 21/0; slice Windows/macOS cross-checks pass):
