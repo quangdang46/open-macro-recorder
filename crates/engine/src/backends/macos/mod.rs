@@ -835,10 +835,7 @@ impl PlatformHost for MacosHost {
                     // advertised the string type (promised data
                     // that never materialized); a non-text item
                     // simply has nothing to read.
-                    if item
-                        .types()
-                        .is_some_and(|types| types.iter().any(|t| t.isEqualToString(string_type)))
-                    {
+                    if item.types().iter().any(|t| t.isEqualToString(string_type)) {
                         unreadable = true;
                     }
                     continue;
