@@ -103,6 +103,63 @@ pub fn bounded_error_line(error: &dyn std::fmt::Display) -> String {
     bounded_display_line(&error.to_string())
 }
 
+/// Most chars handed to a native message box body. The playback
+/// host already bounds its MESSAGE BOX / IF MESSAGE / error text
+/// to 4096 chars plus a short truncation marker, and the Linux
+/// fallback prompt caps at 4096; the extra allowance here lets
+/// that pre-bounded text through unchanged while still bounding
+/// the surfaces that reach a native box unbounded (an edit-dialog
+/// IF/MESSAGE test of macro text, a launcher playback message, a
+/// notice embedding user text). A native box wraps but does not
+/// scroll, so megabytes would stall layout and grow the box past
+/// the screen with its buttons unreachable.
+const MAX_MESSAGE_BODY_CHARS: usize = 4096 + 128;
+/// Most chars in a native message box title bar, which shows one
+/// short line however long the caption handed to it is.
+const MAX_MESSAGE_TITLE_CHARS: usize = 256;
+
+/// Display text for a native message box body: verbatim up to
+/// [`MAX_MESSAGE_BODY_CHARS`], then cut with an explicit
+/// truncation marker — never a silent clip. The scan stops at
+/// the bound, so a huge macro-controlled payload is not walked
+/// whole on the UI thread. Real newlines stay: a message body is
+/// multiline, unlike the one-line renderings above.
+pub(crate) fn bounded_message_body(text: &str) -> String {
+    match text.char_indices().nth(MAX_MESSAGE_BODY_CHARS) {
+        None => text.to_string(),
+        Some((idx, _)) => format!(
+            "{}\n\u{2026} (truncated)",
+            text[..idx].trim_end_matches(['\r', '\n'])
+        ),
+    }
+}
+
+/// Display text for a native message box title: verbatim when
+/// short, otherwise middle-elided to [`MAX_MESSAGE_TITLE_CHARS`]
+/// chars (head and tail kept, ellipsis marked) with control
+/// characters flattened to spaces — a title bar shows one line,
+/// so an embedded newline/control could only clip or garble it.
+/// Head and tail scans are bounded; the middle is never walked.
+pub(crate) fn bounded_message_title(title: &str) -> String {
+    fn flatten(c: char) -> char {
+        if c.is_control() {
+            ' '
+        } else {
+            c
+        }
+    }
+    if title.char_indices().nth(MAX_MESSAGE_TITLE_CHARS).is_none() {
+        return title.chars().map(flatten).collect();
+    }
+    const HEAD_CHARS: usize = 192;
+    const TAIL_CHARS: usize = MAX_MESSAGE_TITLE_CHARS - HEAD_CHARS - 1;
+    let head: String = title.chars().take(HEAD_CHARS).map(flatten).collect();
+    let mut tail: Vec<char> = title.chars().rev().take(TAIL_CHARS).map(flatten).collect();
+    tail.reverse();
+    let tail: String = tail.into_iter().collect();
+    format!("{head}\u{2026}{tail}")
+}
+
 /// Drop zero-width format chars instead of escaping them like
 /// [`bounded_display_line`] does, so they neither hide inside nor
 /// clutter shown text on the surfaces that use this.
@@ -240,6 +297,34 @@ mod tests {
         // file-drop notices rely on when re-rendered for display.
         let once = bounded_display_line("evil\n\u{202e}name.mcr");
         assert_eq!(bounded_display_line(&once), once);
+    }
+
+    #[test]
+    fn bounded_message_body_and_title_bound_with_marker() {
+        // Ordinary multiline message text passes verbatim.
+        assert_eq!(bounded_message_body("line1\nline2"), "line1\nline2");
+        assert_eq!(bounded_message_title("Question"), "Question");
+        // Text already bounded by the playback host (4096 chars
+        // plus its marker) passes unchanged, marker included.
+        let prebounded = format!("{}\u{2026} (100000 chars total)", "x".repeat(4096));
+        assert_eq!(bounded_message_body(&prebounded), prebounded);
+        // A huge body is cut at the bound with an explicit marker
+        // instead of growing a native box past the screen.
+        let body = bounded_message_body(&"y".repeat(100_000));
+        assert!(
+            body.chars().count() <= MAX_MESSAGE_BODY_CHARS + 16,
+            "{}",
+            body.len()
+        );
+        assert!(body.ends_with("\u{2026} (truncated)"), "{body:.40}");
+        // A long title middle-elides to the cap, keeping head and
+        // tail; controls flatten so the one-line bar cannot garble.
+        let title = bounded_message_title(&format!("head\n{}\u{1b}tail", "t".repeat(1000)));
+        assert_eq!(title.chars().count(), MAX_MESSAGE_TITLE_CHARS, "{title:?}");
+        assert!(title.starts_with("head "), "{title:?}");
+        assert!(title.ends_with(" tail"), "{title:?}");
+        assert!(title.contains('\u{2026}'), "{title:?}");
+        assert!(!title.chars().any(|c| c.is_control()), "{title:?}");
     }
 
     #[test]
