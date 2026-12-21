@@ -2925,6 +2925,25 @@ evidence from the named platform before it is marked done.
   relative HOME/TMPDIR unguarded; real Windows/macOS/desktop
   behaviour remains DOC-20.
 
+- Two more audit slices merged 2026-12-21 (merged head 80c53dc
+  targeted green `-j1` Xvfb: ui autostart 12/0, engine macro_path
+  19/0; slice cross-checks windows/macos pass): autostart heal
+  now also covers field-code-only Exec and stale/non-executable
+  TryExec (and Exec targets that lost +x), while entries the user
+  scoped elsewhere are never rewritten - Type other than
+  Application, OnlyShowIn/NotShowIn excluding this desktop (or
+  desktop unknown), and unreadable entries stay untouched, as do
+  user-disabled ones; and relative HOME/TMPDIR (and directly
+  defined relative/empty USERPROFILE/TEMP/TMP) decline instead of
+  expanding CWD-relative, so a macro resolves the same file from
+  UI, scheduler and launcher. File-drop load-error path rendering
+  audited clean (already bounded/escaped, 4/0 pin tests).
+  Residuals: relative TryExec guards unhealed, restricted-entry
+  probe stays checked by design, heal of an included-here
+  OnlyShowIn entry drops the restriction, notice_line keeps
+  zero-width/soft-hyphen chars, window title shows file path
+  verbatim; real Windows/macOS/desktop behaviour remains DOC-20.
+
 ## Hard platform limits (documented, not bugs)
 
 - Wayland: window operations, `block_input`, any-input and
