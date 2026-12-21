@@ -1131,8 +1131,17 @@ const EMBEDDED_LAUNCHER_ICON_PNG: &[u8] =
 
 /// Installed-icon path relative to the XDG data home (hicolor theme
 /// layout, matching the embedded PNG's 128x128 size).
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 const AUTOSTART_ICON_REL_PATH: &str = "icons/hicolor/128x128/apps/open-macro-recorder-launcher.png";
+
+/// Canonical `Name`/`Comment` of the autostart entry. A heal
+/// rewrite keeps a user-customised value instead (see
+/// [`AutostartDesktopRestriction::user_keys`]); a value identical
+/// to the canonical one is not carried, the rewrite re-emits it.
+#[cfg(any(target_os = "linux", test))]
+const AUTOSTART_ENTRY_NAME: &str = "OpenMacroRecorder Hotkey Launcher";
+#[cfg(any(target_os = "linux", test))]
+const AUTOSTART_ENTRY_COMMENT: &str = "Start the OpenMacroRecorder hotkey launcher at login";
 
 /// Desktop-entry *string* value escaping (keyfile layer): a data
 /// home containing a newline/backslash (legal in a Unix path, and
@@ -1165,20 +1174,40 @@ fn desktop_string_value(value: &str) -> String {
 /// `OnlyShowIn`/`NotShowIn` desktop restriction of an existing
 /// XDG autostart entry, as the raw list values (last key wins),
 /// plus the desktop-specific autostart gating/scheduling keys
-/// (`AUTOSTART_PRESERVED_KEYS`) the entry carries. A heal
-/// rewrite preserves all of it: the user scoped autostart to
-/// those desktops (or gated/delayed it) on purpose, and
+/// (`AUTOSTART_PRESERVED_KEYS`) and every other non-conflicting
+/// user key/group the entry carries. A heal rewrite preserves
+/// all of it: the user scoped autostart to those desktops (or
+/// gated/delayed it, renamed it, gave it a custom icon,
+/// categories, localised strings, actions, …) on purpose, and
 /// rewriting an entry that includes the current desktop must
 /// not silently widen it to every desktop, ungated and
-/// undelayed. Only the heal path preserves it — pressing OK
-/// in Settings is the explicit re-register action and writes the
-/// plain every-desktop entry.
+/// undelayed, or strip the rest of their configuration. Only
+/// the heal path preserves it — pressing OK in Settings is the
+/// explicit re-register action and writes the plain
+/// every-desktop entry.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[allow(dead_code)] // fields are read on Linux (and in tests) only
 struct AutostartDesktopRestriction {
     only_show_in: Option<String>,
     not_show_in: Option<String>,
     extra_keys: Vec<(&'static str, String)>,
+    /// Other `[Desktop Entry]` keys to carry over verbatim
+    /// (raw value, last key wins, in last-occurrence order):
+    /// unknown `X-…` keys, localised `Name[xx]`/`Comment[xx]`,
+    /// `Categories`, `Keywords`, `StartupWMClass`, `Actions`,
+    /// a still-parseable `TryExec` guard, and user-customised
+    /// `Name`/`Comment`/`Icon`/`Terminal` (which then win over
+    /// the canonical values the rewrite would otherwise emit).
+    /// Keys that would disable the healed entry or bypass its
+    /// healed `Exec` are never carried (see
+    /// `autostart_desktop_restriction`).
+    user_keys: Vec<(String, String)>,
+    /// Groups other than `[Desktop Entry]` (above all
+    /// `[Desktop Action …]`, which an `Actions` key points at),
+    /// as `(group name, keys)` with the same verbatim /
+    /// last-key-wins rule, so a preserved `Actions` list never
+    /// dangles over dropped action definitions.
+    extra_groups: Vec<(String, Vec<(String, String)>)>,
 }
 
 /// Desktop-specific autostart keys that gate, order or delay
@@ -1214,20 +1243,31 @@ fn autostart_desktop_entry_text_with_restriction(
     icon: Option<&Path>,
     restriction: Option<&AutostartDesktopRestriction>,
 ) -> String {
-    let mut text = format!(
-        "[Desktop Entry]\n\
-         Type=Application\n\
-         Name=OpenMacroRecorder Hotkey Launcher\n\
-         Comment=Start the OpenMacroRecorder hotkey launcher at login\n\
-         Exec={}\n",
-        autostart_exec_value(exe)
-    );
-    if let Some(icon) = icon.and_then(|p| p.to_str()) {
-        text.push_str(&format!("Icon={}\n", desktop_string_value(icon)));
+    // A preserved user key wins over the canonical value for
+    // the same key (custom `Name`/`Comment`/`Icon`/`Terminal`):
+    // emitting both would duplicate the key, and emitting only
+    // the canonical one is the loss this preservation exists
+    // to prevent.
+    let user_has =
+        |key: &str| restriction.is_some_and(|r| r.user_keys.iter().any(|(k, _)| k == key));
+    let mut text = String::from("[Desktop Entry]\nType=Application\n");
+    if !user_has("Name") {
+        text.push_str(&format!("Name={AUTOSTART_ENTRY_NAME}\n"));
+    }
+    if !user_has("Comment") {
+        text.push_str(&format!("Comment={AUTOSTART_ENTRY_COMMENT}\n"));
+    }
+    text.push_str(&format!("Exec={}\n", autostart_exec_value(exe)));
+    if !user_has("Icon") {
+        if let Some(icon) = icon.and_then(|p| p.to_str()) {
+            text.push_str(&format!("Icon={}\n", desktop_string_value(icon)));
+        }
     }
     // Preserved verbatim from the healed entry: the values were
-    // validated as plain desktop-name lists when read back (see
-    // `autostart_desktop_restriction`), so they cannot break out
+    // validated when read back (see
+    // `autostart_desktop_restriction` — plain desktop-name
+    // lists for the restriction, a plausible key and valid
+    // keyfile escapes for user keys), so they cannot break out
     // of their own line.
     if let Some(restriction) = restriction {
         if let Some(only) = &restriction.only_show_in {
@@ -1239,8 +1279,24 @@ fn autostart_desktop_entry_text_with_restriction(
         for (key, value) in &restriction.extra_keys {
             text.push_str(&format!("{key}={value}\n"));
         }
+        for (key, value) in &restriction.user_keys {
+            text.push_str(&format!("{key}={value}\n"));
+        }
     }
-    text.push_str("Terminal=false\nX-GNOME-Autostart-enabled=true\n");
+    if !user_has("Terminal") {
+        text.push_str("Terminal=false\n");
+    }
+    text.push_str("X-GNOME-Autostart-enabled=true\n");
+    // Extra groups last: everything above belongs to
+    // `[Desktop Entry]`, and a group header would end it.
+    if let Some(restriction) = restriction {
+        for (group, keys) in &restriction.extra_groups {
+            text.push_str(&format!("[{group}]\n"));
+            for (key, value) in keys {
+                text.push_str(&format!("{key}={value}\n"));
+            }
+        }
+    }
     text
 }
 
@@ -1327,8 +1383,9 @@ fn apply_auto_start_platform(_enabled: bool) -> io::Result<()> {
 
 /// Heal rewrite of the autostart entry: like
 /// `apply_auto_start_platform(true)`, except a Linux entry's
-/// included-here `OnlyShowIn`/`NotShowIn` restriction is carried
-/// over instead of widened away (see
+/// included-here `OnlyShowIn`/`NotShowIn` restriction and other
+/// user configuration are carried over instead of widened or
+/// stripped away (see
 /// [`AutostartDesktopRestriction`]).
 #[cfg(target_os = "linux")]
 fn apply_auto_start_heal(restriction: Option<&AutostartDesktopRestriction>) -> io::Result<()> {
@@ -1494,13 +1551,17 @@ fn auto_start_probe() -> Option<bool> {
 //   current desktop is preserved by the heal rewrite instead of
 //   widened to every desktop, as are the desktop-specific
 //   gating/scheduling keys (`X-KDE-autostart-condition`, phase
-//   ordering, start delay, LXQt wait-for-tray); one that cannot
-//   be carried over faithfully (implausible length/characters)
+//   ordering, start delay, LXQt wait-for-tray) and every other
+//   non-conflicting user key/group on the entry (custom
+//   name/comment/icon, localised strings, categories, actions,
+//   unknown `X-…` keys — see `autostart_desktop_restriction`
+//   for the exact carry/drop rules); one that cannot be
+//   carried over faithfully (implausible length/characters)
 //   is never healed;
 // - the rewrite is the Settings OK registration
 //   (`apply_auto_start_platform(true)`), plus that preserved
-//   restriction, and it happens only on that stale
-//   transition — a healthy entry is not rewritten on every launch
+//   restriction and user configuration, and it happens only
+//   on that stale transition — a healthy entry is not rewritten on every launch
 //   (no registry/plist/desktop-file churn, no prompts).
 
 /// Pure heal decision (see the section comment): heal only an
@@ -1809,7 +1870,8 @@ struct AutostartRegistration {
     try_exec: Option<PathBuf>,
     /// Linux `OnlyShowIn`/`NotShowIn` restriction that includes
     /// the current desktop (plus preserved gating/scheduling
-    /// keys), for the heal rewrite to preserve.
+    /// keys and other user configuration), for the heal
+    /// rewrite to preserve.
     desktop_restriction: Option<AutostartDesktopRestriction>,
 }
 
@@ -1900,20 +1962,109 @@ fn autostart_entry_desktop_excluded(text: &str, current_desktops: &[&str]) -> bo
     false
 }
 
+/// Whether `key` is a plausible desktop-entry key: a base name
+/// of ASCII alphanumerics and `-`, optionally with a localised
+/// suffix (`Name[pt_BR]`, `Comment[sr@latin]` — locale
+/// characters are alphanumerics plus `_`/`.`/`@`/`-`). Anything
+/// else cannot be spliced into the healed entry as a key line
+/// of its own, so it is not a user key worth carrying (the
+/// desktop's own parser rejects such a line anyway).
+#[cfg(any(target_os = "linux", test))]
+fn desktop_key_plausible(key: &str) -> bool {
+    let (base, locale) = match key.split_once('[') {
+        Some((base, rest)) => match rest.strip_suffix(']') {
+            Some(locale) => (base, Some(locale)),
+            None => return false,
+        },
+        None => (key, None),
+    };
+    !base.is_empty()
+        && base.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        && locale.is_none_or(|locale| {
+            !locale.is_empty()
+                && locale
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '@' | '-'))
+        })
+}
+
+/// Whether a raw desktop-entry value can be carried verbatim
+/// into the healed entry: no control characters (a raw one
+/// would corrupt the line structure) and only valid keyfile
+/// escapes (`\\`, `\n`, `\t`, `\r`, `\s`, `\;` for a literal
+/// list separator). An invalid escape makes the desktop reject
+/// the whole entry, so carrying such a value would keep the
+/// healed entry rejected — and, its `Exec` now current, never
+/// revisited; the key is dropped instead, which loses nothing
+/// the desktop could ever have read.
+#[cfg(any(target_os = "linux", test))]
+fn desktop_value_carryable(value: &str) -> bool {
+    let mut chars = value.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => match chars.next() {
+                Some('\\' | 'n' | 't' | 'r' | 's' | ';') => {}
+                _ => return false,
+            },
+            c if c.is_control() && c != '\t' => return false,
+            _ => {}
+        }
+    }
+    true
+}
+
+/// Insert `(key, value)` keeping last-key-wins semantics: an
+/// earlier occurrence of the same key is removed, so the
+/// healed entry never carries a duplicate key and the value
+/// kept is the one the desktop would have used.
+#[cfg(any(target_os = "linux", test))]
+fn push_last_key(keys: &mut Vec<(String, String)>, key: String, value: String) {
+    keys.retain(|(k, _)| *k != key);
+    keys.push((key, value));
+}
+
 /// The `OnlyShowIn`/`NotShowIn` restriction (and the
-/// `AUTOSTART_PRESERVED_KEYS` gating/scheduling keys) to
-/// preserve across a heal rewrite, read from the entry's raw
-/// values (last key wins). Outer `None` means a restriction is
-/// present but cannot be carried over faithfully — implausibly
-/// long, or characters outside a plain desktop-name list
+/// `AUTOSTART_PRESERVED_KEYS` gating/scheduling keys, plus
+/// every other non-conflicting user key/group) to preserve
+/// across a heal rewrite, read from the entry's raw values
+/// (last key wins). Outer `None` means something present
+/// cannot be carried over faithfully — implausibly long, or
+/// characters outside a plain desktop-name list
 /// (`GNOME;KDE;`, names may carry `-`/`_`/`.`/`+`/spaces) or a
 /// plain gating value (a KDE condition's
 /// `file:group:key:default`, a phase name, a delay in seconds,
-/// `true`/`false`) — so the entry must not be healed at all
-/// rather than rewritten without it. An absent or empty value
-/// restricts nothing and preserves as `Some(None)`; the raw
-/// spelling (spacing, trailing `;`) is kept verbatim so the
-/// healed entry scopes exactly the desktops the old one did.
+/// `true`/`false`), or more user configuration than the caps
+/// below — so the entry must not be healed at all rather than
+/// rewritten without it. An absent or empty restriction value
+/// restricts nothing; with nothing else to carry either, the
+/// result is `Some(None)`. The raw spelling (spacing,
+/// trailing `;`, escapes) is kept verbatim so the healed
+/// entry scopes and reads exactly as the old one did.
+///
+/// User keys carried verbatim are everything else in
+/// `[Desktop Entry]` — unknown `X-…` keys, localised strings,
+/// `Categories`/`Keywords`/`StartupWMClass`/`Actions`/… and
+/// user-customised `Name`/`Comment`/`Icon`/`Terminal` — plus
+/// the entry's other groups (`[Desktop Action …]` above all).
+/// Never carried, because the heal rewrite owns them or they
+/// would defeat it: `Type`/`Exec` (rewritten), `Hidden` /
+/// `X-GNOME-Autostart-enabled` / `X-systemd-skip` (the healed
+/// entry is enabled; a disabled entry is never healed in the
+/// first place, so only the enabled spelling could be
+/// present), `DBusActivatable` (activation would bypass the
+/// healed `Exec` entirely), the restriction/gating keys
+/// handled above, a `TryExec` guard that does not parse to a
+/// program (it is part of what makes the entry broken; a
+/// parseable guard is carried and dropped at heal time only
+/// if it proves stale), canonical-identical
+/// `Name`/`Comment`/`Terminal=false` and our own installed
+/// `Icon` path (the rewrite re-emits them, refreshed), empty
+/// `Name`/`Comment`/`GenericName`/`Icon` (the canonical /
+/// fallback value applies instead of an invalid empty one),
+/// and known-boolean keys whose value is neither `true` nor
+/// `false`. Malformed lines (no `=`, implausible key, invalid
+/// escape) are dropped rather than carried: the desktop
+/// rejects the entry over them, so they configure nothing.
 #[cfg(any(target_os = "linux", test))]
 fn autostart_desktop_restriction(text: &str) -> Option<Option<AutostartDesktopRestriction>> {
     let mut restriction = AutostartDesktopRestriction::default();
@@ -1953,9 +2104,166 @@ fn autostart_desktop_restriction(text: &str) -> Option<Option<AutostartDesktopRe
         }
         restriction.extra_keys.push((key, raw));
     }
+    // Every other user key/group (see the doc comment for what
+    // is and is not carried). Caps bound what a heal splices
+    // into the rewritten entry at startup; exceeding one is
+    // the same cannot-carry-faithfully `None` as an implausible
+    // restriction, never a silent partial drop.
+    const MAX_USER_KEYS: usize = 256;
+    const MAX_EXTRA_GROUPS: usize = 64;
+    const MAX_KEY_LEN: usize = 128;
+    const MAX_VALUE_LEN: usize = 4096;
+    const MAX_CARRIED_BYTES: usize = 64 * 1024;
+    /// Known boolean keys: a value that is neither `true` nor
+    /// `false` is not a setting the desktop can read.
+    const BOOLEAN_KEYS: &[&str] = &[
+        "Terminal",
+        "StartupNotify",
+        "NoDisplay",
+        "PrefersNonDefaultGPU",
+        "SingleMainWindow",
+        "X-KDE-SubstituteUID",
+    ];
+    let mut carried_bytes = 0usize;
+    // Current group: `None` before the first header / inside a
+    // group whose header cannot be carried, `Some(None)` for
+    // `[Desktop Entry]` (a repeated header merges, like the
+    // keyfile parser), `Some(Some(index))` into `extra_groups`.
+    let mut group: Option<Option<usize>> = None;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') {
+            let Some(name) = line
+                .strip_prefix('[')
+                .and_then(|rest| rest.strip_suffix(']'))
+                .map(str::trim)
+            else {
+                group = None;
+                continue;
+            };
+            if name == "Desktop Entry" {
+                group = Some(None);
+                continue;
+            }
+            if name.is_empty()
+                || name.len() > MAX_KEY_LEN
+                || name
+                    .chars()
+                    .any(|c| c.is_control() || matches!(c, '[' | ']'))
+            {
+                group = None;
+                continue;
+            }
+            group = Some(Some(
+                match restriction
+                    .extra_groups
+                    .iter()
+                    .position(|(existing, _)| existing == name)
+                {
+                    Some(index) => index,
+                    None => {
+                        if restriction.extra_groups.len() >= MAX_EXTRA_GROUPS {
+                            return None;
+                        }
+                        carried_bytes += name.len();
+                        restriction
+                            .extra_groups
+                            .push((name.to_string(), Vec::new()));
+                        restriction.extra_groups.len() - 1
+                    }
+                },
+            ));
+            continue;
+        }
+        let Some(group) = group else { continue };
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let (key, value) = (key.trim(), value.trim());
+        if key.len() > MAX_KEY_LEN || value.len() > MAX_VALUE_LEN {
+            return None;
+        }
+        if !desktop_key_plausible(key) || !desktop_value_carryable(value) {
+            continue;
+        }
+        if group.is_none() {
+            // Last key wins even when the last occurrence is a
+            // form that is not carried (canonical name, empty
+            // localised string, unparseable guard, …): drop any
+            // earlier carried occurrence first, or the healed
+            // entry would resurrect a superseded value.
+            restriction.user_keys.retain(|(k, _)| k != key);
+            // `[Desktop Entry]`: skip what the rewrite owns or
+            // what would disable/bypass the healed entry.
+            let base = key.split('[').next().unwrap_or(key);
+            match key {
+                "Type"
+                | "Exec"
+                | "Hidden"
+                | "X-GNOME-Autostart-enabled"
+                | "X-systemd-skip"
+                | "DBusActivatable"
+                | "OnlyShowIn"
+                | "NotShowIn" => continue,
+                _ if AUTOSTART_PRESERVED_KEYS.contains(&key) => continue,
+                "TryExec" => {
+                    // Only a guard naming a program is carried;
+                    // an empty/unparseable one is part of the
+                    // breakage being healed.
+                    match desktop_string_unescape(value) {
+                        Some(path) if !path.is_empty() => {}
+                        _ => continue,
+                    }
+                }
+                "Name" if value == AUTOSTART_ENTRY_NAME => continue,
+                "Comment" if value == AUTOSTART_ENTRY_COMMENT => continue,
+                "Terminal" if value.eq_ignore_ascii_case("false") => continue,
+                "Icon" if value.ends_with(AUTOSTART_ICON_REL_PATH) => continue,
+                _ => {}
+            }
+            if value.is_empty() && matches!(base, "Name" | "Comment" | "GenericName" | "Icon") {
+                continue;
+            }
+            if BOOLEAN_KEYS.contains(&base)
+                && !value.eq_ignore_ascii_case("true")
+                && !value.eq_ignore_ascii_case("false")
+            {
+                continue;
+            }
+            if restriction.user_keys.len() >= MAX_USER_KEYS
+                && !restriction.user_keys.iter().any(|(k, _)| k == key)
+            {
+                return None;
+            }
+            carried_bytes += key.len() + value.len();
+            if carried_bytes > MAX_CARRIED_BYTES {
+                return None;
+            }
+            push_last_key(
+                &mut restriction.user_keys,
+                key.to_string(),
+                value.to_string(),
+            );
+        } else if let Some(index) = group {
+            let keys = &mut restriction.extra_groups[index].1;
+            if keys.len() >= MAX_USER_KEYS && !keys.iter().any(|(k, _)| k == key) {
+                return None;
+            }
+            carried_bytes += key.len() + value.len();
+            if carried_bytes > MAX_CARRIED_BYTES {
+                return None;
+            }
+            push_last_key(keys, key.to_string(), value.to_string());
+        }
+    }
     if restriction.only_show_in.is_none()
         && restriction.not_show_in.is_none()
         && restriction.extra_keys.is_empty()
+        && restriction.user_keys.is_empty()
+        && restriction.extra_groups.is_empty()
     {
         Some(None)
     } else {
@@ -2307,17 +2615,33 @@ pub fn heal_stale_auto_start_registration() {
         &current_exe,
         |t| probe_paths_bounded(&[t.to_path_buf()], |p| autostart_target_executable(p))[0],
     );
+    // A carried `TryExec` guard is preserved across the heal
+    // rewrite unless it proves stale: dropping a live guard
+    // would widen the entry exactly like dropping a desktop
+    // restriction, while keeping a stale one would leave the
+    // healed entry skipped (and, its `Exec` now current, the
+    // guard check below is what would heal it next launch).
+    // Unknown keeps the guard, the recoverable side. Probed
+    // once, bounded, and only when a guard is registered.
+    let try_exec_found = registration
+        .try_exec
+        .as_deref()
+        .map(autostart_try_exec_found);
     if !heal {
         // Healthy `Exec`, stale `TryExec` guard: the desktop
         // skips the entry, so it still launches nothing.
-        heal = autostart_try_exec_heal_needed(
-            true,
-            registration.try_exec.as_deref(),
-            autostart_try_exec_found,
-        );
+        heal = autostart_try_exec_heal_needed(true, registration.try_exec.as_deref(), |_| {
+            try_exec_found.flatten()
+        });
     }
     if heal {
-        if let Err(e) = apply_auto_start_heal(registration.desktop_restriction.as_ref()) {
+        let mut restriction = registration.desktop_restriction.clone();
+        if try_exec_found == Some(Some(false)) {
+            if let Some(restriction) = &mut restriction {
+                restriction.user_keys.retain(|(key, _)| key != "TryExec");
+            }
+        }
+        if let Err(e) = apply_auto_start_heal(restriction.as_ref()) {
             // The error can embed the executable path verbatim; one
             // bounded escaped line, so a newline/control/bidi char
             // in it cannot forge extra log lines and an
@@ -4032,6 +4356,8 @@ mod tests {
                 only_show_in: Some("GNOME; KDE;".to_string()),
                 not_show_in: None,
                 extra_keys: Vec::new(),
+                user_keys: Vec::new(),
+                extra_groups: Vec::new(),
             })
         );
         let r = reg(
@@ -4044,6 +4370,8 @@ mod tests {
                 only_show_in: Some("GNOME;".to_string()),
                 not_show_in: Some("XFCE;".to_string()),
                 extra_keys: Vec::new(),
+                user_keys: Vec::new(),
+                extra_groups: Vec::new(),
             })
         );
         let r = reg("Type=Application\nNotShowIn=\nExec=\n", gnome);
@@ -4092,6 +4420,8 @@ mod tests {
                     ("X-GNOME-Autostart-Delay", "10".to_string()),
                     ("X-LXQt-Need-Tray", "true".to_string()),
                 ],
+                user_keys: Vec::new(),
+                extra_groups: Vec::new(),
             })
         );
         let r = reg("Type=Application\nX-GNOME-Autostart-Delay=\nExec=\n", gnome);
@@ -4560,6 +4890,207 @@ mod tests {
         assert!(!text.contains("X-KDE-autostart-condition"), "{text}");
         assert!(!text.contains("X-GNOME-Autostart-Delay"), "{text}");
         assert!(!text.contains("X-LXQt-Need-Tray"), "{text}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Healing preserves the user's other desktop keys, not
+    /// just the restriction/gating set: unknown `X-…` keys,
+    /// localised strings, categories/keywords, a custom
+    /// name/comment/icon/terminal (winning over the canonical
+    /// values, never duplicating them), a parseable `TryExec`
+    /// guard and `Actions` with their `[Desktop Action …]`
+    /// groups. Keys that would disable the healed entry or
+    /// bypass its `Exec`, an unparseable guard, and malformed
+    /// lines are not resurrected; duplicates keep the last
+    /// value, once.
+    #[test]
+    fn linux_autostart_heal_preserves_user_keys() {
+        let current = Path::new("/opt/new/openrecorder-launcher");
+        let entry = "[Desktop Entry]\n\
+                     Type=Application\n\
+                     Name=My Launcher\n\
+                     Name[vi]=Trình chạy của tôi\n\
+                     Comment[vi]=Chạy khi đăng nhập\n\
+                     Icon=my-custom-icon\n\
+                     Categories=Utility;Accessibility;\n\
+                     Keywords=hotkey;macro\\;recorder;\n\
+                     StartupWMClass=my-launcher\n\
+                     Terminal=true\n\
+                     X-Custom-Thing=first\n\
+                     X-Custom-Thing=second\n\
+                     X-Empty=\n\
+                     TryExec=/usr/bin/my-guard\n\
+                     Actions=quit;\n\
+                     Hidden=false\n\
+                     DBusActivatable=true\n\
+                     X-systemd-skip=true\n\
+                     X-Bad-Escape=bad\\qvalue\n\
+                     not a key line\n\
+                     Exec=/nonexistent-old/launcher\n\
+                     [Desktop Action quit]\n\
+                     Name=Quit\n\
+                     Name[vi]=Thoát\n\
+                     Exec=/nonexistent-old/launcher --quit\n";
+        let reg = linux_autostart_registration(entry, current, &["GNOME"]);
+        assert_eq!(
+            reg.target.as_deref(),
+            Some(Path::new("/nonexistent-old/launcher"))
+        );
+        assert_eq!(
+            reg.try_exec.as_deref(),
+            Some(Path::new("/usr/bin/my-guard"))
+        );
+        let restriction = reg.desktop_restriction.as_ref().expect("user keys");
+        let text = autostart_desktop_entry_text_with_restriction(
+            current,
+            Some(Path::new("/data/icons/managed.png")),
+            Some(restriction),
+        );
+        for preserved in [
+            "Name=My Launcher\n",
+            "Name[vi]=Trình chạy của tôi\n",
+            "Comment[vi]=Chạy khi đăng nhập\n",
+            // No user `Comment`: the canonical one is emitted.
+            "Comment=Start the OpenMacroRecorder hotkey launcher at login\n",
+            "Icon=my-custom-icon\n",
+            "Categories=Utility;Accessibility;\n",
+            "Keywords=hotkey;macro\\;recorder;\n",
+            "StartupWMClass=my-launcher\n",
+            "Terminal=true\n",
+            "X-Custom-Thing=second\n",
+            "X-Empty=\n",
+            "TryExec=/usr/bin/my-guard\n",
+            "Actions=quit;\n",
+            "[Desktop Action quit]\n",
+            "Exec=/nonexistent-old/launcher --quit\n",
+            "Exec=/opt/new/openrecorder-launcher\n",
+            "X-GNOME-Autostart-enabled=true\n",
+        ] {
+            assert!(text.contains(preserved), "{preserved:?} in {text}");
+        }
+        for dropped in [
+            "Name=OpenMacroRecorder Hotkey Launcher",
+            "Icon=/data/icons/managed.png",
+            "Terminal=false",
+            "X-Custom-Thing=first",
+            "Hidden=",
+            "DBusActivatable",
+            "X-systemd-skip",
+            "X-Bad-Escape",
+            "not a key line",
+        ] {
+            assert!(!text.contains(dropped), "{dropped:?} in {text}");
+        }
+        // No duplicate key within a group (the action group's
+        // `Name`/`Exec` are its own).
+        let entry_group = text.split("[Desktop Action").next().unwrap();
+        for key in [
+            "Name",
+            "Comment",
+            "Icon",
+            "Terminal",
+            "Exec",
+            "X-Custom-Thing",
+        ] {
+            let count = entry_group
+                .lines()
+                .filter(|line| line.split('=').next() == Some(key))
+                .count();
+            assert_eq!(count, 1, "{key} in {text}");
+        }
+        // The healed entry reads back healthy, enabled, and
+        // carrying the same user configuration (a second heal
+        // would rewrite it identically).
+        assert!(autostart_entry_enabled(&text), "{text}");
+        let reg = linux_autostart_registration(&text, current, &["GNOME"]);
+        assert!(!reg.exec_broken, "{text}");
+        assert_eq!(reg.target.as_deref(), Some(current));
+        assert_eq!(reg.desktop_restriction.as_ref(), Some(restriction));
+
+        // An unparseable/empty guard is part of the breakage,
+        // never carried; a plain entry of our own writing
+        // (canonical name/comment/terminal, managed icon path)
+        // carries nothing at all.
+        for guard in ["TryExec=\n", "TryExec=/opt/a\\$b/guard\n"] {
+            let reg = linux_autostart_registration(
+                &format!("[Desktop Entry]\nType=Application\nExec=\n{guard}"),
+                current,
+                &["GNOME"],
+            );
+            assert!(reg.exec_broken, "{guard:?}");
+            assert_eq!(reg.desktop_restriction, None, "{guard:?}");
+        }
+        let own = autostart_desktop_entry_text(
+            current,
+            Some(Path::new(
+                "/home/u/.local/share/icons/hicolor/128x128/apps/open-macro-recorder-launcher.png",
+            )),
+        );
+        let reg = linux_autostart_registration(&own, current, &["GNOME"]);
+        assert_eq!(reg.desktop_restriction, None, "{own}");
+
+        // A later canonical/empty occurrence supersedes an
+        // earlier custom one (last key wins): the healed entry
+        // must not resurrect the superseded custom value.
+        let reg = linux_autostart_registration(
+            "[Desktop Entry]\nType=Application\nName=Custom Name\n\
+             Name=OpenMacroRecorder Hotkey Launcher\nTerminal=true\n\
+             Terminal=false\nName[vi]=Tuỳ chỉnh\nName[vi]=\nExec=\n",
+            current,
+            &["GNOME"],
+        );
+        assert_eq!(reg.desktop_restriction, None);
+
+        // User configuration too large to carry faithfully is
+        // never healed (and so never silently stripped).
+        let huge = format!(
+            "[Desktop Entry]\nType=Application\nX-Custom={}\nExec=\n",
+            "x".repeat(5000)
+        );
+        assert_eq!(
+            linux_autostart_registration(&huge, current, &["GNOME"]),
+            AutostartRegistration::default()
+        );
+    }
+
+    /// End-to-end: the heal rewrite on disk keeps the user's
+    /// keys; the plain Settings-OK rewrite still drops them
+    /// (the explicit re-register action).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_autostart_heal_rewrite_keeps_user_keys_on_disk() {
+        let dir = temp_dir("autostart-heal-user-keys");
+        let current = Path::new("/opt/new/openrecorder-launcher");
+        let path = dir.join(AUTOSTART_DESKTOP_FILE);
+        let entry = "[Desktop Entry]\nType=Application\n\
+                     Name[vi]=Trình chạy\nCategories=Utility;\n\
+                     X-Custom-Thing=keep-me\nIcon=my-custom-icon\n\
+                     Exec=/nonexistent-old/launcher\n";
+        fs::write(&path, entry).unwrap();
+        let reg = linux_autostart_registration(entry, current, &["GNOME"]);
+        apply_auto_start_linux_in_with_restriction(
+            &dir,
+            None,
+            current,
+            true,
+            reg.desktop_restriction.as_ref(),
+        )
+        .unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        for preserved in [
+            "Name[vi]=Trình chạy",
+            "Categories=Utility;",
+            "X-Custom-Thing=keep-me",
+            "Icon=my-custom-icon",
+            "Exec=/opt/new/openrecorder-launcher",
+        ] {
+            assert!(text.contains(preserved), "{preserved:?} in {text}");
+        }
+        apply_auto_start_linux_in(&dir, None, current, true).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("X-Custom-Thing"), "{text}");
+        assert!(!text.contains("Name[vi]"), "{text}");
+        assert!(!text.contains("my-custom-icon"), "{text}");
         let _ = fs::remove_dir_all(&dir);
     }
 
