@@ -343,7 +343,7 @@ pub(crate) fn indent_note_remove_range(
     }
     let sum = member_sum(removed);
     with_book(collection, |book| {
-        let end = (start + removed.len()).min(book.indents.len());
+        let end = start.saturating_add(removed.len()).min(book.indents.len());
         if start < end {
             book.indents.drain(start..end);
         }
@@ -573,6 +573,37 @@ pub(crate) fn indent_apply_insert_rule(
     }
 }
 
+/// Detail-column text as a single line. Several commands carry
+/// genuinely multi-line payloads in `describe()` (a MESSAGE BOX /
+/// TYPE TEXT body stored with CRLF, a file path or window title
+/// containing a tab), but a list row is one fixed-height line: the
+/// Slint `Text` has no vertical clip, so a raw newline paints its
+/// second line over the row below, and other control characters
+/// render as boxes (or truncate the accessible description at a
+/// NUL). Flatten each control character to a space — a CRLF pair
+/// counts as one line break, hence one space — so word separation
+/// survives. Everything else (long text, wide/combining unicode)
+/// passes through untouched; horizontal clipping is the list's
+/// `overflow: clip`, exactly like a single-line list item.
+fn single_line_detail(text: String) -> SharedString {
+    if !text.chars().any(char::is_control) {
+        return text.into();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\r' && chars.peek() == Some(&'\n') {
+            chars.next();
+            out.push(' ');
+        } else if c.is_control() {
+            out.push(' ');
+        } else {
+            out.push(c);
+        }
+    }
+    out.into()
+}
+
 /// Port of `MainForm.RefreshGrid`: one [`CommandRow`] per command with the
 /// stored IF/REPEAT indent level (`ListViewItem.IndentCount` — stale
 /// values included), describe split and colors resolved. `selected`
@@ -618,9 +649,9 @@ pub fn rows_from_collection(collection: &MacroCommandsCollection) -> Vec<Command
 
         rows.push(CommandRow {
             name: SharedString::from(command.command_name()),
-            col2: describe.get(1).cloned().unwrap_or_default().into(),
-            col3: describe.get(2).cloned().unwrap_or_default().into(),
-            col4: describe.get(3).cloned().unwrap_or_default().into(),
+            col2: single_line_detail(describe.get(1).cloned().unwrap_or_default()),
+            col3: single_line_detail(describe.get(2).cloned().unwrap_or_default()),
+            col4: single_line_detail(describe.get(3).cloned().unwrap_or_default()),
             icon: icon_for(command.command_name()),
             color: name_color,
             detail_color,
@@ -671,7 +702,18 @@ pub fn click_selection(
     count: usize,
 ) -> (Vec<usize>, usize) {
     if index >= count {
-        return (current.to_vec(), anchor);
+        // The clicked row no longer exists (the list shrank under a
+        // queued click, or is empty): the click itself is ignored,
+        // but the selection must still be sanitised like every
+        // other branch — returning `current` verbatim let stale
+        // rows past `count` (and duplicates) ride along as phantom
+        // selected indices no row displays, inflating the selected
+        // count Edit/Delete/Play-from-cursor then act on.
+        let mut selection: Vec<usize> =
+            current.iter().copied().filter(|&i| i < count).collect();
+        selection.sort_unstable();
+        selection.dedup();
+        return (selection, anchor);
     }
     if shift && anchor < count {
         let (lo, hi) = if anchor <= index {
@@ -888,6 +930,12 @@ pub fn removal_reveal_target(
     }
     if !removed_positions.is_empty() {
         let hid = |row: usize| {
+            // A stale candidate past the shrunken list is not a
+            // row that can be revealed; returning it would also
+            // suppress the stranded-viewport clamp below.
+            if row >= row_count {
+                return false;
+            }
             // The candidate's pre-removal index: each removed row
             // at/above it pushed it one row up.
             let mut before = row;
@@ -958,6 +1006,11 @@ pub fn reorder_reveal_target(
     if row_count == 0 || !(viewport_h > 0.5) {
         return None;
     }
+    // A stale priority/candidate past the current list cannot be
+    // revealed; letting it win (or count as visible) would
+    // suppress the reveal of a real row the reorder hid, and the
+    // recorded candidates are consumed either way.
+    let priority = priority.filter(|&row| row < row_count);
     let top = |row: usize| row as f32 * COMMAND_ROW_H;
     let visible_at = |row: usize| {
         top(row) + COMMAND_ROW_H > scroll_y + 0.5 && top(row) < scroll_y + viewport_h - 0.5
@@ -965,7 +1018,10 @@ pub fn reorder_reveal_target(
     let clipped_above = |after: usize| top(after) < scroll_y - 0.5;
     let clipped_below = |after: usize| top(after) + COMMAND_ROW_H > scroll_y + viewport_h + 0.5;
     let hid = |&(before, after): &(usize, usize)| {
-        before != after && visible_at(before) && (clipped_above(after) || clipped_below(after))
+        after < row_count
+            && before != after
+            && visible_at(before)
+            && (clipped_above(after) || clipped_below(after))
     };
     // The priority row the reorder hid: reveal it outright.
     if let Some(priority) = priority {
@@ -2055,6 +2111,81 @@ mod tests {
             main.contains(concat!("reorder_reveal_", "target(")),
             "shell tick must reveal a selection a reorder hid outside the viewport"
         );
+    }
+
+    #[test]
+    fn detail_columns_flatten_control_chars_to_one_line() {
+        // Multi-line payloads (MESSAGE BOX body with CRLF, tabs,
+        // NUL/bell from a pasted title or path) must not paint a
+        // second line over the row below or truncate at a NUL:
+        // each control char becomes a space, CRLF counts once.
+        let mut coll = MacroCommandsCollection::new();
+        add(
+            &mut coll,
+            MessageBoxCommand {
+                message_text: "line1\r\nline2\tcol\0end\u{7}".into(),
+            },
+        );
+        add(
+            &mut coll,
+            CommentCommand {
+                text: "a\n\nb\rc".into(),
+            },
+        );
+        // Wide/combining unicode and long text pass through
+        // untouched (horizontal clipping is the list's job).
+        let wide = "日本語🎉 e\u{301} ".repeat(50);
+        add(&mut coll, CommentCommand { text: wide.clone() });
+
+        let rows = rows_from_collection(&coll);
+        assert_eq!(rows[0].col2, "line1 line2 col end ");
+        assert_eq!(rows[1].col2, "a  b c");
+        assert_eq!(rows[2].col2, wide.as_str());
+        for row in &rows {
+            assert!(!row.col2.chars().any(char::is_control));
+        }
+    }
+
+    #[test]
+    fn click_selection_out_of_range_drops_phantom_rows() {
+        // A click for a row that no longer exists is ignored, but
+        // stale/duplicate selection entries must not survive it
+        // (every other branch already drops rows past `count`).
+        let (sel, anchor) = click_selection(&[9, 0, 0, 3], 9, false, false, 0, 5);
+        assert_eq!(sel, vec![0, 3]);
+        assert_eq!(anchor, 0);
+        // Empty list: no phantom selection at all.
+        let (sel, _) = click_selection(&[0], 0, true, true, 0, 0);
+        assert!(sel.is_empty());
+    }
+
+    #[test]
+    fn reveal_targets_never_return_phantom_rows() {
+        // Removal: the only candidate is stale (row 5 of 5), so
+        // the stranded-viewport clamp must still run instead of
+        // a phantom reveal the list would discard.
+        assert_eq!(
+            removal_reveal_target(&[5], Some(5), &[0], 5, 100.0, 170.0),
+            Some(0)
+        );
+        // Reorder: a stale priority row must not win over (or
+        // mask) a real row the reorder hid above the viewport.
+        assert_eq!(
+            reorder_reveal_target(&[(12, 2), (6, 20)], Some(20), 10, 85.0, 170.0),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn indent_remove_range_extreme_start_does_not_panic() {
+        let mut coll = MacroCommandsCollection::new();
+        add(&mut coll, delay(1));
+        add(&mut coll, CommentCommand { text: "x".into() });
+        let removed = vec![coll.get(0).cloned().unwrap()];
+        // `start + removed.len()` overflowed here in debug builds.
+        indent_note_remove_range(&coll, usize::MAX, &removed);
+        // The book self-heals on next access; rows stay aligned.
+        assert_eq!(indents_of(&coll), vec![0, 0]);
     }
 
     /// Minimising/hiding inside the tick window used to consume
