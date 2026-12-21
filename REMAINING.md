@@ -6,6 +6,27 @@ verified on the target platform.
 
 ## Snapshot (2026-12-17)
 
+- Three more audit slices merged 2026-12-21 (targeted tests green
+  on the merged head c7360b6: ui dialog_shell/launcher_runtime/
+  record_play 179/0, Xvfb `-j1`): the remaining verbatim `{e}`
+  error strings in dialog_shell (load/import read+parse errors,
+  dialog-failure, startup-gate, task-scheduler, licence-persist,
+  exception-dialog fallback, geometry, handoff, relaunch) now
+  render as one bounded escaped line like the save/schedule
+  surfaces (the PickSaveFile arm was already bounded and is now
+  pinned); backend warnings drained in the launcher are bounded
+  escaped lines (zero-width dropped), deduped on the rendered
+  line, capped at 8 dialogs per drain plus an omitted-count
+  summary, and the seen set is capped/reset instead of retaining
+  raw strings for the process lifetime; duplicate-LABEL warnings
+  during playback coalesce into one counted dialog per play,
+  playback dialog text/titles are capped (4096/256 chars), and
+  merge-index/scroll-delta arithmetic saturates. Residuals:
+  recorder-side `take_ui_requests` still drains backend warnings
+  verbatim; main.rs "cannot create main window: {e}" stays
+  verbatim; engine-side warning queue/stderr stays verbatim;
+  exception/panic and macro-authored text stay verbatim by
+  design; real Windows/macOS/desktop behaviour remains DOC-20.
 - Three more audit slices merged 2026-12-21 (merged head fadffe3;
   verify of previous head fa17ca1: ui command_list/dialog_shell/
   menu_nav/dropdown 134/0; merged-head targeted ui licensing/
