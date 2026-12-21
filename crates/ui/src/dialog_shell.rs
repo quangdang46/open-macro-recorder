@@ -9474,7 +9474,7 @@ mod tests {
                 && welcome.contains("accessible-role: list-item;")
                 && welcome.contains("accessible-item-selected: i == root.sel-index;")
                 && welcome.contains("accessible-enabled: root.has-recent;")
-                && welcome.contains("if (root.has-recent) { root.recent-picked(item); }"),
+                && welcome.contains("if (root.has-recent) { root.recent-picked(root.shown-files[i]); }"),
             "Welcome recent list needs list/list-item semantics guarded by has-recent"
         );
 
