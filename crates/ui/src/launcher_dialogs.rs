@@ -1918,14 +1918,20 @@ impl AutostartExecTarget {
     }
 }
 
-/// One locale name in `lang[_COUNTRY][.ENCODING][@MODIFIER]`
-/// form, split for matching: the encoding is validated then
-/// dropped, as the desktop-entry matching rules strip it.
-/// `None` for anything outside that form (extra fields, empty
-/// parts, stray characters) — such a name cannot be matched
-/// faithfully, so the caller declines rather than guesses.
+/// One locale name in
+/// `lang[_FIELD][_FIELD][.ENCODING][@MODIFIER]` form, split for
+/// matching: the encoding is validated then dropped, as the
+/// desktop-entry matching rules strip it. The fields are the
+/// country (`vi_VN`) or a script and country (`zh_Hans_CN`,
+/// `sr_Latn_RS`) or a country and variant (`de_DE_1996`); a
+/// lone four-letter field is a script (`zh_Hans`). `None` for
+/// anything outside that form (more fields, empty parts, stray
+/// characters) — such a name cannot be matched faithfully, so
+/// the caller declines rather than guesses.
 #[cfg(any(target_os = "linux", test))]
-fn autostart_locale_parts(locale: &str) -> Option<(&str, Option<&str>, Option<&str>)> {
+fn autostart_locale_parts(
+    locale: &str,
+) -> Option<(&str, Option<&str>, Option<&str>, Option<&str>)> {
     let (base, modifier) = match locale.split_once('@') {
         Some((base, modifier)) => {
             if modifier.is_empty()
@@ -1952,55 +1958,109 @@ fn autostart_locale_parts(locale: &str) -> Option<(&str, Option<&str>, Option<&s
         }
         None => base,
     };
-    let (lang, country) = match base.split_once('_') {
-        Some((lang, country)) => {
-            if country.is_empty() || !country.chars().all(|c| c.is_ascii_alphanumeric()) {
-                return None;
-            }
-            (lang, Some(country))
+    let mut fields = base.split('_');
+    let lang = fields.next()?;
+    let field1 = fields.next();
+    let field2 = fields.next();
+    if fields.next().is_some() {
+        return None;
+    }
+    for field in [field1, field2].into_iter().flatten() {
+        if field.is_empty() || !field.chars().all(|c| c.is_ascii_alphanumeric()) {
+            return None;
         }
-        None => (base, None),
-    };
+    }
     if lang.is_empty() || !lang.chars().all(|c| c.is_ascii_alphabetic()) {
         return None;
     }
-    Some((lang, country, modifier))
+    Some((lang, field1, field2, modifier))
 }
 
-/// `Name[LOCALE]` postfixes to try for one locale, most
-/// specific first: `lang_COUNTRY@MODIFIER`, `lang_COUNTRY`,
-/// `lang@MODIFIER`, `lang` (the parts the locale does not
-/// carry are simply not tried — a locale without a modifier
-/// never matches a key with one, and likewise for country).
+/// The two `Name[LOCALE]` fallback chains desktops are known to
+/// select from, most specific first. They disagree in places —
+/// the desktop-entry specification tries the country before
+/// the modifier and has no script field, while GLib's language
+/// list (what GNOME/Xfce sessions select from) tries the
+/// modifier before the country, goes straight from a script
+/// locale's full form to the bare language, and always ends in
+/// `C` — so `%c` only expands when both chains select the
+/// same value; a disagreement is undecidable, never guessed,
+/// because probing a name the launching desktop would not use
+/// could heal a working entry away.
 #[cfg(any(target_os = "linux", test))]
-fn autostart_locale_candidates_for(locale: &str) -> Option<Vec<String>> {
-    let (lang, country, modifier) = autostart_locale_parts(locale)?;
-    let mut candidates = Vec::new();
-    if let (Some(country), Some(modifier)) = (country, modifier) {
-        candidates.push(format!("{lang}_{country}@{modifier}"));
+#[derive(Debug, Default, PartialEq, Eq)]
+struct AutostartLocaleCandidates {
+    spec: Vec<String>,
+    glib: Vec<String>,
+}
+
+/// `Name[LOCALE]` postfixes to try for one locale under each
+/// chain (see [`AutostartLocaleCandidates`]). The parts the
+/// locale does not carry are simply not tried — a locale
+/// without a modifier never matches a key with one, and
+/// likewise for the fields. The spec chain extends to script
+/// locales as full form, script, country, language
+/// (`zh_Hans_CN` → `zh_Hans`, `zh_CN`, `zh`); the GLib chain
+/// for the same locale is the full form then the language
+/// only, with the modifier tried right after the full form.
+#[cfg(any(target_os = "linux", test))]
+fn autostart_locale_candidates_for(locale: &str) -> Option<AutostartLocaleCandidates> {
+    let (lang, field1, field2, modifier) = autostart_locale_parts(locale)?;
+    let mut full = lang.to_string();
+    for field in [field1, field2].into_iter().flatten() {
+        full.push('_');
+        full.push_str(field);
     }
-    if let Some(country) = country {
-        candidates.push(format!("{lang}_{country}"));
+    let has_fields = field1.is_some();
+    let mut spec = Vec::new();
+    if has_fields {
+        if let Some(modifier) = modifier {
+            spec.push(format!("{full}@{modifier}"));
+        }
+        spec.push(full.clone());
+        if let (Some(field1), Some(field2)) = (field1, field2) {
+            // Script then country; a country/variant pair only
+            // falls back through the country.
+            spec.push(format!("{lang}_{field1}"));
+            if field1.len() == 4 && field1.chars().all(|c| c.is_ascii_alphabetic()) {
+                spec.push(format!("{lang}_{field2}"));
+            }
+        }
     }
     if let Some(modifier) = modifier {
-        candidates.push(format!("{lang}@{modifier}"));
+        spec.push(format!("{lang}@{modifier}"));
     }
-    candidates.push(lang.to_string());
-    Some(candidates)
+    spec.push(lang.to_string());
+    let mut glib = Vec::new();
+    if let Some(modifier) = modifier {
+        glib.push(format!("{full}@{modifier}"));
+        if has_fields {
+            glib.push(format!("{lang}@{modifier}"));
+        }
+    }
+    if has_fields {
+        glib.push(full);
+    }
+    glib.push(lang.to_string());
+    glib.dedup();
+    Some(AutostartLocaleCandidates { spec, glib })
 }
 
 /// Ordered `Name[LOCALE]` postfixes the session locale selects
-/// from, from the locale environment values (injected so tests
-/// never read the real environment). `LANGUAGE` is a
-/// colon-separated priority list and wins outright: each entry
-/// is tried with its full fallback chain before the next, and
-/// when none of them matches the unlocalised `Name` is used —
-/// the `LC_*`/`LANG` language is not consulted as a further
-/// fallback. Without `LANGUAGE`, the first non-empty of
-/// `LC_ALL`, `LC_MESSAGES`, `LANG` is the locale (empty values
-/// count as unset). No locale at all yields no candidates, so
-/// only the unlocalised `Name` can be selected. `None` when a
-/// value that decides the selection is not a locale name this
+/// from under each chain, from the locale environment values
+/// (injected so tests never read the real environment).
+/// `LANGUAGE` is a colon-separated priority list and wins
+/// outright: each entry is tried with its full fallback chain
+/// before the next, and when none of them matches the
+/// unlocalised `Name` is used — the `LC_*`/`LANG` language is
+/// not consulted as a further fallback. Without `LANGUAGE`,
+/// the first non-empty of `LC_ALL`, `LC_MESSAGES`, `LANG` is
+/// the locale (empty values count as unset). The GLib chain
+/// always ends in `C`, even with no locale at all, so a
+/// `Name[C]` beside a different unlocalised `Name` is a chain
+/// disagreement (see [`AutostartLocaleCandidates`]) rather
+/// than silently the unlocalised value. `None` when a value
+/// that decides the selection is not a locale name this
 /// reader can match faithfully.
 #[cfg(any(target_os = "linux", test))]
 fn autostart_locale_candidates(
@@ -2008,32 +2068,40 @@ fn autostart_locale_candidates(
     lc_all: Option<&str>,
     lc_messages: Option<&str>,
     lang: Option<&str>,
-) -> Option<Vec<String>> {
-    let mut candidates: Vec<String> = Vec::new();
+) -> Option<AutostartLocaleCandidates> {
+    let mut candidates = AutostartLocaleCandidates::default();
     let mut push = |locale: &str| -> Option<()> {
-        for candidate in autostart_locale_candidates_for(locale)? {
-            if !candidates.contains(&candidate) {
-                candidates.push(candidate);
+        let chains = autostart_locale_candidates_for(locale)?;
+        for candidate in chains.spec {
+            if !candidates.spec.contains(&candidate) {
+                candidates.spec.push(candidate);
+            }
+        }
+        for candidate in chains.glib {
+            if !candidates.glib.contains(&candidate) {
+                candidates.glib.push(candidate);
             }
         }
         Some(())
     };
+    let mut listed = false;
     if let Some(language) = language {
-        let mut listed = false;
         for locale in language.split(':').filter(|locale| !locale.is_empty()) {
             listed = true;
             push(locale)?;
         }
-        if listed {
-            return Some(candidates);
+    }
+    if !listed {
+        if let Some(locale) = [lc_all, lc_messages, lang]
+            .into_iter()
+            .flatten()
+            .find(|locale| !locale.is_empty())
+        {
+            push(locale)?;
         }
     }
-    if let Some(locale) = [lc_all, lc_messages, lang]
-        .into_iter()
-        .flatten()
-        .find(|locale| !locale.is_empty())
-    {
-        push(locale)?;
+    if !candidates.glib.iter().any(|candidate| candidate == "C") {
+        candidates.glib.push("C".to_string());
     }
     Some(candidates)
 }
@@ -2048,8 +2116,11 @@ fn autostart_locale_candidates(
 /// does. `None` when the selected name is
 /// missing/empty/unparseable, when the locale selection itself
 /// is undecidable (`candidates` is `None`) while localised
-/// keys are present, or when a `Name[…]` key is not in
-/// `Name[lang[_COUNTRY][.ENCODING][@MODIFIER]]` form (which
+/// keys are present, when the spec and GLib fallback chains
+/// select different values (see
+/// [`AutostartLocaleCandidates`]), or when a `Name[…]` key is
+/// not in `Name[lang[_FIELD][_FIELD][.ENCODING][@MODIFIER]]`
+/// form (which
 /// localisation the desktop would pick for it cannot be
 /// reproduced, so a token embedding `%c` declines instead of
 /// probing a guessed program path). Last key wins per name,
@@ -2057,7 +2128,10 @@ fn autostart_locale_candidates(
 /// part is stripped before matching, so `Name[vi.UTF-8]`
 /// counts as `Name[vi]`.
 #[cfg(any(target_os = "linux", test))]
-fn autostart_entry_name(text: &str, candidates: Option<&[String]>) -> Option<String> {
+fn autostart_entry_name(
+    text: &str,
+    candidates: Option<&AutostartLocaleCandidates>,
+) -> Option<String> {
     let mut in_entry = false;
     let mut name = None;
     let mut localised: Vec<(String, String)> = Vec::new();
@@ -2076,11 +2150,11 @@ fn autostart_entry_name(text: &str, candidates: Option<&[String]>) -> Option<Str
                 name = Some(value.trim().to_string());
             } else if let Some(locale) = k.strip_prefix("Name[") {
                 let locale = locale.strip_suffix(']')?;
-                let (lang, country, modifier) = autostart_locale_parts(locale)?;
+                let (lang, field1, field2, modifier) = autostart_locale_parts(locale)?;
                 let mut key = lang.to_string();
-                if let Some(country) = country {
+                for field in [field1, field2].into_iter().flatten() {
                     key.push('_');
-                    key.push_str(country);
+                    key.push_str(field);
                 }
                 if let Some(modifier) = modifier {
                     key.push('@');
@@ -2094,14 +2168,30 @@ fn autostart_entry_name(text: &str, candidates: Option<&[String]>) -> Option<Str
             }
         }
     }
-    if !localised.is_empty() {
-        for candidate in candidates? {
-            if let Some((_, value)) = localised.iter().find(|(locale, _)| locale == candidate) {
-                return desktop_string_unescape(value).filter(|name| !name.is_empty());
-            }
-        }
+    if localised.is_empty() {
+        return desktop_string_unescape(&name?).filter(|name| !name.is_empty());
     }
-    desktop_string_unescape(&name?).filter(|name| !name.is_empty())
+    let candidates = candidates?;
+    // The raw value each chain selects: its first matching
+    // localisation, else the unlocalised `Name`. Both chains
+    // must land on the same value for the expansion to be the
+    // one the launching desktop performs.
+    let select = |chain: &[String]| -> Option<&str> {
+        chain
+            .iter()
+            .find_map(|candidate| {
+                localised
+                    .iter()
+                    .find(|(locale, _)| locale == candidate)
+                    .map(|(_, value)| value.as_str())
+            })
+            .or(name.as_deref())
+    };
+    let selected = select(&candidates.spec);
+    if selected != select(&candidates.glib) {
+        return None;
+    }
+    desktop_string_unescape(selected?).filter(|name| !name.is_empty())
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -2700,7 +2790,7 @@ fn linux_autostart_registration_at(
     current_exe: &Path,
     current_desktops: &[&str],
     entry_path: Option<&Path>,
-    name_locales: Option<&[String]>,
+    name_locales: Option<&AutostartLocaleCandidates>,
 ) -> AutostartRegistration {
     if !autostart_entry_enabled(text) {
         return AutostartRegistration::default();
@@ -2811,14 +2901,21 @@ fn linux_autostart_registration_at(
 /// [`linux_autostart_registration_at`] without a known entry
 /// location (`%k` embedded in the program token then declines)
 /// and without a session locale (only the unlocalised `Name`
-/// can expand `%c`).
+/// can expand `%c`, beside the `Name[C]` chain disagreement).
 #[cfg(test)]
 fn linux_autostart_registration(
     text: &str,
     current_exe: &Path,
     current_desktops: &[&str],
 ) -> AutostartRegistration {
-    linux_autostart_registration_at(text, current_exe, current_desktops, None, Some(&[]))
+    let name_locales = autostart_locale_candidates(None, None, None, None);
+    linux_autostart_registration_at(
+        text,
+        current_exe,
+        current_desktops,
+        None,
+        name_locales.as_ref(),
+    )
 }
 
 /// Registration of the entry inside `dir` (split out for tests).
@@ -2846,7 +2943,7 @@ fn linux_autostart_registration_in(dir: &Path, current_exe: &Path) -> AutostartR
                 current_exe,
                 &desktops,
                 Some(&entry_path),
-                name_locales.as_deref(),
+                name_locales.as_ref(),
             )
         }
         Err(_) => AutostartRegistration::default(),
@@ -5171,13 +5268,14 @@ mod tests {
     fn autostart_exec_name_location_icon_codes() {
         let current = Path::new("/opt/new/openrecorder-launcher");
         let location = Path::new("/home/u/.config/autostart/launcher.desktop");
+        let no_locale = autostart_locale_candidates(None, None, None, None);
         let reg = |body: &str| {
             linux_autostart_registration_at(
                 &format!("[Desktop Entry]\nType=Application\n{body}"),
                 current,
                 &["GNOME"],
                 Some(location),
-                Some(&[]),
+                no_locale.as_ref(),
             )
         };
         // Embedded %c expands from Name (last Name wins, keyfile
@@ -5303,15 +5401,21 @@ mod tests {
     /// `LANGUAGE` (a colon-separated priority list, each entry
     /// with its full fallback chain, winning outright over the
     /// `LC_*`/`LANG` language), else the first non-empty of
-    /// `LC_ALL`, `LC_MESSAGES`, `LANG`; each locale tries
-    /// `lang_COUNTRY@MODIFIER`, `lang_COUNTRY`, `lang@MODIFIER`,
-    /// `lang`, then the unlocalised `Name`. The locale values
-    /// are injected, never read from the real environment. No
-    /// matching localisation and no unlocalised `Name`, a
-    /// selected name that is empty/unparseable, a malformed
-    /// `Name[…]` key, or a deciding locale value that cannot
-    /// be matched faithfully still declines: not broken, no
-    /// target, never healed over.
+    /// `LC_ALL`, `LC_MESSAGES`, `LANG`. Two fallback chains
+    /// are modelled — the desktop-entry specification's
+    /// (`lang_COUNTRY@MODIFIER`, `lang_COUNTRY`,
+    /// `lang@MODIFIER`, `lang`, extended to script locales as
+    /// full form, script, country, language) and GLib's
+    /// language list (modifier before country, a script
+    /// locale's full form straight to the language, always
+    /// ending in `C`) — and `%c` expands only when both
+    /// select the same value. The locale values are injected,
+    /// never read from the real environment. No matching
+    /// localisation and no unlocalised `Name`, a selected
+    /// name that is empty/unparseable, a malformed `Name[…]`
+    /// key, a chain disagreement, or a deciding locale value
+    /// that cannot be matched faithfully still declines: not
+    /// broken, no target, never healed over.
     #[test]
     fn autostart_exec_localised_name_codes() {
         let current = Path::new("/opt/new/openrecorder-launcher");
@@ -5326,18 +5430,52 @@ mod tests {
                 current,
                 &["GNOME"],
                 None,
-                candidates.as_deref(),
+                candidates.as_ref(),
             )
         };
-        // Candidate order for one locale, encoding stripped.
+        // Candidate order for one locale under each chain,
+        // encoding stripped: the specification tries the
+        // country before the modifier, GLib the modifier
+        // before the country and always ends in `C`; a script
+        // locale's GLib chain skips the script and country
+        // intermediates the spec extension tries.
+        let chains = |spec: &[&str], glib: &[&str]| {
+            Some(AutostartLocaleCandidates {
+                spec: spec.iter().map(|c| c.to_string()).collect(),
+                glib: glib.iter().map(|c| c.to_string()).collect(),
+            })
+        };
         assert_eq!(
             autostart_locale_candidates(None, None, None, Some("sr_RS.UTF-8@latin")),
-            Some(vec![
-                "sr_RS@latin".to_string(),
-                "sr_RS".to_string(),
-                "sr@latin".to_string(),
-                "sr".to_string(),
-            ])
+            chains(
+                &["sr_RS@latin", "sr_RS", "sr@latin", "sr"],
+                &["sr_RS@latin", "sr@latin", "sr_RS", "sr", "C"],
+            )
+        );
+        assert_eq!(
+            autostart_locale_candidates(None, None, None, Some("zh_Hans_CN.UTF-8")),
+            chains(
+                &["zh_Hans_CN", "zh_Hans", "zh_CN", "zh"],
+                &["zh_Hans_CN", "zh", "C"],
+            )
+        );
+        assert_eq!(
+            autostart_locale_candidates(None, None, None, Some("zh_Hans_CN@foo")),
+            chains(
+                &[
+                    "zh_Hans_CN@foo",
+                    "zh_Hans_CN",
+                    "zh_Hans",
+                    "zh_CN",
+                    "zh@foo",
+                    "zh"
+                ],
+                &["zh_Hans_CN@foo", "zh@foo", "zh_Hans_CN", "zh", "C"],
+            )
+        );
+        assert_eq!(
+            autostart_locale_candidates(None, None, None, None),
+            chains(&[], &["C"])
         );
         // (body, LANGUAGE, LC_ALL, LC_MESSAGES, LANG, target)
         for (body, language, lc_all, lc_messages, lang, target) in [
@@ -5360,8 +5498,8 @@ mod tests {
                 Some("vi"),
                 "/opt/Trinh Chay/run",
             ),
-            // Fallback chain, most specific first: country before
-            // modifier when both could match.
+            // Fallback chain, most specific first: the full
+            // country+modifier form wins under both chains.
             (
                 "Name=Plain\nName[sr]=Lang\nName[sr@latin]=Modifier\n\
                  Name[sr_RS]=Country\nName[sr_RS@latin]=Full\nExec=/opt/%c/run\n",
@@ -5371,14 +5509,24 @@ mod tests {
                 Some("sr_RS.UTF-8@latin"),
                 "/opt/Full/run",
             ),
+            // Only one of country/modifier present: both chains
+            // land on it. Both present with different values
+            // declines below — the chains order them oppositely.
             (
-                "Name=Plain\nName[sr]=Lang\nName[sr@latin]=Modifier\n\
-                 Name[sr_RS]=Country\nExec=/opt/%c/run\n",
+                "Name=Plain\nName[sr]=Lang\nName[sr_RS]=Country\nExec=/opt/%c/run\n",
                 None,
                 None,
                 None,
                 Some("sr_RS@latin"),
                 "/opt/Country/run",
+            ),
+            (
+                "Name=Plain\nName[sr_RS]=Same\nName[sr@latin]=Same\nExec=/opt/%c/run\n",
+                None,
+                None,
+                None,
+                Some("sr_RS@latin"),
+                "/opt/Same/run",
             ),
             (
                 "Name=Plain\nName[sr]=Lang\nName[sr@latin]=Modifier\nExec=/opt/%c/run\n",
@@ -5486,6 +5634,90 @@ mod tests {
                 Some(""),
                 Some("de_DE"),
                 "/opt/De/run",
+            ),
+            // Script locales: the full form and the bare
+            // language are where both chains agree, so those
+            // expand instead of declining outright.
+            (
+                "Name=Plain\nName[zh]=Lang\nName[zh_CN]=Country\n\
+                 Name[zh_Hans]=Script\nName[zh_Hans_CN]=Full\nExec=/opt/%c/run\n",
+                None,
+                None,
+                None,
+                Some("zh_Hans_CN.UTF-8"),
+                "/opt/Full/run",
+            ),
+            (
+                "Name=Plain\nName[zh]=Lang\nExec=/opt/%c/run\n",
+                None,
+                None,
+                None,
+                Some("zh_Hans_CN"),
+                "/opt/Lang/run",
+            ),
+            (
+                "Name=Plain\nName[zh_Hant_TW]=Full\nExec=/opt/%c/run\n",
+                None,
+                None,
+                None,
+                Some("zh_Hant_TW"),
+                "/opt/Full/run",
+            ),
+            (
+                "Name=Plain\nName[sr]=Lang\nExec=/opt/%c/run\n",
+                None,
+                None,
+                None,
+                Some("sr_Latn_RS"),
+                "/opt/Lang/run",
+            ),
+            // A script-only locale and a script locale's
+            // modifier are likewise agreed by both chains.
+            (
+                "Name=Plain\nName[zh_Hans]=Script\nExec=/opt/%c/run\n",
+                None,
+                None,
+                None,
+                Some("zh_Hans"),
+                "/opt/Script/run",
+            ),
+            (
+                "Name=Plain\nName[zh@foo]=Modifier\nExec=/opt/%c/run\n",
+                None,
+                None,
+                None,
+                Some("zh_Hans_CN@foo"),
+                "/opt/Modifier/run",
+            ),
+            // A script key the session does not select does not
+            // block the unlocalised Name.
+            (
+                "Name=Plain\nName[zh_Hans_CN]=Full\nExec=/opt/%c/run\n",
+                None,
+                None,
+                None,
+                Some("fr_FR"),
+                "/opt/Plain/run",
+            ),
+            // LANGUAGE entries with script locales chain per
+            // entry before the next list entry.
+            (
+                "Name=Plain\nName[zh]=Zh\nName[vi]=Vi\nExec=/opt/%c/run\n",
+                Some("zh_Hans_CN:vi_VN"),
+                None,
+                None,
+                None,
+                "/opt/Zh/run",
+            ),
+            // Name[C] does not shadow a localisation both
+            // chains select first.
+            (
+                "Name=Plain\nName[C]=CName\nName[vi]=Vi\nExec=/opt/%c/run\n",
+                None,
+                None,
+                None,
+                Some("vi_VN"),
+                "/opt/Vi/run",
             ),
             // The C locale selects Name[C], else the unlocalised.
             (
@@ -5635,6 +5867,89 @@ mod tests {
                 Some("vi_VN.UTF-8@latin@x"),
                 None,
                 Some("vi_VN"),
+            ),
+            // Chain disagreements: the specification and GLib
+            // select different values, so which name the
+            // launching desktop expands is undecidable here.
+            // Country vs modifier, both present:
+            (
+                "Name=Plain\nName[sr]=Lang\nName[sr@latin]=Modifier\n\
+                 Name[sr_RS]=Country\nExec=/opt/%c/run\n",
+                None,
+                None,
+                None,
+                Some("sr_RS@latin"),
+            ),
+            // Script intermediate vs bare language / plain:
+            (
+                "Name=Plain\nName[zh]=Lang\nName[zh_Hans]=Script\nExec=/opt/%c/run\n",
+                None,
+                None,
+                None,
+                Some("zh_Hans_CN"),
+            ),
+            (
+                "Name=Plain\nName[zh_Hans]=Script\nExec=/opt/%c/run\n",
+                None,
+                None,
+                None,
+                Some("zh_Hans_CN"),
+            ),
+            // Country intermediate vs bare language / plain:
+            (
+                "Name=Plain\nName[zh]=Lang\nName[zh_CN]=Country\nExec=/opt/%c/run\n",
+                None,
+                None,
+                None,
+                Some("zh_Hans_CN"),
+            ),
+            (
+                "Name=Plain\nName[zh_TW]=Country\nExec=/opt/%c/run\n",
+                None,
+                None,
+                None,
+                Some("zh_Hant_TW"),
+            ),
+            (
+                "Name=Plain\nName[sr_Latn]=Script\nName[sr_RS]=Country\n\
+                 Exec=/opt/%c/run\n",
+                None,
+                None,
+                None,
+                Some("sr_Latn_RS"),
+            ),
+            // Name[C] vs the unlocalised Name under a non-C
+            // locale, and with no locale at all: GLib's chain
+            // ends in C, the specification's in the plain Name.
+            (
+                "Name=Plain\nName[C]=CName\nName[fr]=Fr\nExec=/opt/%c/run\n",
+                None,
+                None,
+                None,
+                Some("vi_VN"),
+            ),
+            (
+                "Name=Plain\nName[C]=CName\nExec=/opt/%c/run\n",
+                None,
+                None,
+                None,
+                None,
+            ),
+            // More than two locale fields is outside the form
+            // this reader matches, in a key or in the session.
+            (
+                "Name=Plain\nName[vi]=Vi\nName[a_b_c_d]=Deep\nExec=/opt/%c/run\n",
+                None,
+                None,
+                None,
+                Some("vi"),
+            ),
+            (
+                "Name=Plain\nName[vi]=Vi\nExec=/opt/%c/run\n",
+                None,
+                None,
+                None,
+                Some("a_b_c_d"),
             ),
         ] {
             let r = reg(body, language, lc_all, lc_messages, lang);
