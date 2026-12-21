@@ -848,13 +848,14 @@ pub fn type_ahead(st: &MenuNavState, needle: &str, ctx: &NavCtx) -> MenuNavState
 
 // ---- Type-ahead buffer (shared by menu / context / popup) ------------
 
-/// Whether one char of `*-nav-char` text feeds a type-ahead
-/// buffer. Printable text in any script does (accented/Vietnamese
-/// letters, IME-committed syllables, combining marks); named keys
-/// arrive as PUA/control text and must fall through, Space is the
-/// activation key, and invisible format chars would only poison
-/// the prefix. Joiners (ZWNJ/ZWJ) stay — some scripts need them
-/// inside a word.
+/// Whether one char of `*-nav-char` text can feed a type-ahead
+/// buffer at all. Printable text in any script does
+/// (accented/Vietnamese letters, IME-committed syllables,
+/// combining marks); named keys arrive as PUA/control text and
+/// must fall through, and Space is the activation key. The
+/// invisible set is filtered separately in
+/// [`TypeAheadBuffer::push`], where the neighbouring chars are
+/// known.
 fn is_type_ahead_char(c: char) -> bool {
     !c.is_control()
         && !c.is_whitespace()
@@ -863,9 +864,6 @@ fn is_type_ahead_char(c: char) -> bool {
             '\u{e000}'..='\u{f8ff}'
                 | '\u{f0000}'..='\u{ffffd}'
                 | '\u{100000}'..='\u{10fffd}'
-                | '\u{200b}'
-                | '\u{2060}'
-                | '\u{feff}'
         )
 }
 
@@ -916,19 +914,62 @@ impl<I: PartialEq> TypeAheadBuffer<I> {
     /// carried type-ahead text (the key is consumed), `None` when it
     /// must fall through to other handlers.
     pub fn push(&mut self, text: &str, identity: I, now: std::time::Instant) -> Option<String> {
-        let chars: Vec<char> = text.chars().filter(|c| is_type_ahead_char(*c)).collect();
-        if chars.is_empty() {
-            return None;
-        }
         // The buffer belongs to one dropdown: switching menus or
         // entering/leaving a submenu starts a fresh search at once,
         // not on the next shell tick. Within one dropdown the
         // prefix expires after a 1s pause.
-        if self.identity.as_ref() != Some(&identity) {
+        let fresh = self.identity.as_ref() != Some(&identity)
+            || now.duration_since(self.last) > std::time::Duration::from_millis(1000);
+        // Drop the shared invisible set (soft hyphen, bidi marks,
+        // zero-width format chars, tag chars, Hangul fillers, the
+        // braille blank, stray variation selectors, ...) the same
+        // way the row labels render it — escaped or dropped there,
+        // so a typed one could only poison the prefix: no label
+        // contains it verbatim, and every later visible char would
+        // extend a needle that can never match until the timeout.
+        // Script-context spelling the labels keep verbatim stays
+        // typeable: a variation selector after its base, a filler
+        // or braille blank beside its script, a well-formed flag
+        // tag sequence, and ZWNJ/ZWJ unconditionally (typed
+        // between two letters, the following letter has not
+        // arrived yet, so joining context cannot be judged here).
+        // Neighbours are the live prefix plus this event's own
+        // chars, mirroring the label rendering's original-text
+        // neighbours.
+        let prefix: Vec<char> = if fresh {
+            Vec::new()
+        } else {
+            self.text.chars().collect()
+        };
+        let combined: Vec<char> = prefix.iter().copied().chain(text.chars()).collect();
+        let keep_tag = openrecorder_engine::display_text::flag_tag_keep_mask(&combined);
+        let chars: Vec<char> = combined[prefix.len()..]
+            .iter()
+            .enumerate()
+            .filter(|(off, c)| {
+                let i = prefix.len() + off;
+                is_type_ahead_char(**c)
+                    && (matches!(c, '\u{200c}' | '\u{200d}')
+                        || keep_tag[i]
+                        || !openrecorder_engine::display_text::escapes_in_context(
+                            **c,
+                            i.checked_sub(1).map(|j| combined[j]),
+                            combined.get(i + 1).copied(),
+                            true,
+                        ))
+            })
+            .map(|(_, c)| *c)
+            .collect();
+        if chars.is_empty() {
+            // Nothing typeable arrived: fall through without
+            // touching the buffer, its identity or its timer, so
+            // an invisible-only key neither consumes the event nor
+            // extends a live search.
+            return None;
+        }
+        if fresh {
             self.text.clear();
             self.identity = Some(identity);
-        } else if now.duration_since(self.last) > std::time::Duration::from_millis(1000) {
-            self.text.clear();
         }
         self.last = now;
         for c in chars {
@@ -2266,5 +2307,165 @@ mod tests {
             Some("e"),
             "reopened popup must not extend the pre-close prefix"
         );
+    }
+
+    #[test]
+    fn type_ahead_buffer_drops_invisible_set_and_keeps_script_context() {
+        // Row labels escape or drop the shared invisible set, so
+        // no label contains those chars verbatim: a typed one
+        // (soft hyphen, bidi mark, tag char, Hangul filler,
+        // braille blank, stray variation selector, ...) must not
+        // enter the buffer, where it would poison the prefix
+        // until the timeout, and an invisible-only event must
+        // fall through unconsumed instead of flipping the menu
+        // into keyboard mode. Script-context spelling the labels
+        // keep verbatim stays typeable.
+        use std::time::Duration;
+        let t0 = std::time::Instant::now();
+        let mut buf = TypeAheadBuffer::new();
+        for invisible in [
+            "\u{00ad}",
+            "\u{034f}",
+            "\u{061c}",
+            "\u{17b4}",
+            "\u{180e}",
+            "\u{200b}",
+            "\u{200e}",
+            "\u{200f}",
+            "\u{202e}",
+            "\u{2061}",
+            "\u{2060}",
+            "\u{feff}",
+            "\u{fff9}",
+            "\u{e0067}",
+            "\u{3164}",
+            "\u{115f}",
+            "\u{2800}",
+            "\u{fe0f}",
+            "\u{e0100}",
+            " \u{fe0f}",
+        ] {
+            assert_eq!(
+                buf.push(invisible, 0, t0),
+                None,
+                "{invisible:?} must fall through"
+            );
+        }
+        // The invisible keys left no residue: the next visible
+        // char starts the search, an invisible key mid-search
+        // neither extends nor resets it, and one inside a
+        // multi-char event drops out of the middle.
+        assert_eq!(buf.push("s", 0, t0).as_deref(), Some("s"));
+        assert_eq!(
+            buf.push("\u{00ad}", 0, t0 + Duration::from_millis(50)),
+            None
+        );
+        assert_eq!(
+            buf.push("a\u{202e}v", 0, t0 + Duration::from_millis(100))
+                .as_deref(),
+            Some("sav")
+        );
+
+        // Kept as written, matching the labels: a variation
+        // selector after its base, a flag tag sequence, braille
+        // spacing, a Hangul filler beside a Hangul letter, and
+        // joiners typed between letters as separate keystrokes.
+        let mut buf = TypeAheadBuffer::new();
+        assert_eq!(
+            buf.push("\u{2764}\u{fe0f}", 0, t0).as_deref(),
+            Some("\u{2764}\u{fe0f}")
+        );
+        buf.reset();
+        let england = "\u{1f3f4}\u{e0067}\u{e0062}\u{e0065}\u{e006e}\u{e0067}\u{e007f}";
+        assert_eq!(buf.push(england, 0, t0).as_deref(), Some(england));
+        buf.reset();
+        assert_eq!(
+            buf.push("\u{2801}\u{2800}\u{2803}", 0, t0).as_deref(),
+            Some("\u{2801}\u{2800}\u{2803}")
+        );
+        buf.reset();
+        assert_eq!(
+            buf.push("\u{3131}\u{3164}", 0, t0).as_deref(),
+            Some("\u{3131}\u{3164}")
+        );
+        buf.reset();
+        assert_eq!(buf.push("\u{645}", 0, t0).as_deref(), Some("\u{645}"));
+        assert_eq!(
+            buf.push("\u{200c}", 0, t0 + Duration::from_millis(50))
+                .as_deref(),
+            Some("\u{645}\u{200c}")
+        );
+        assert_eq!(
+            buf.push("\u{62e}", 0, t0 + Duration::from_millis(100))
+                .as_deref(),
+            Some("\u{645}\u{200c}\u{62e}")
+        );
+        buf.reset();
+        assert_eq!(buf.push("\u{1f468}", 0, t0).as_deref(), Some("\u{1f468}"));
+        assert_eq!(
+            buf.push("\u{200d}", 0, t0 + Duration::from_millis(50))
+                .as_deref(),
+            Some("\u{1f468}\u{200d}")
+        );
+        assert_eq!(
+            buf.push("\u{1f469}", 0, t0 + Duration::from_millis(100))
+                .as_deref(),
+            Some("\u{1f468}\u{200d}\u{1f469}")
+        );
+        // A selector after a dropped zero-width char is stray in
+        // the label rendering too, so it drops here as well.
+        buf.reset();
+        assert_eq!(buf.push("a\u{200b}\u{fe0f}", 0, t0).as_deref(), Some("a"));
+    }
+
+    #[test]
+    fn type_ahead_recent_rows_match_on_displayed_label() {
+        // The one dynamic menu label set (File > Recent) matches
+        // on the displayed escaped label, not the verbatim path:
+        // a dropped zero-width char is simply absent, so the
+        // visible spelling matches, and an escaped tag char
+        // matches by its visible `\u{...}` spelling. An invisible
+        // key typed mid-search does not break the match.
+        use std::time::Duration;
+        let t0 = std::time::Instant::now();
+        let files = vec![
+            "/tmp/sa\u{200b}ve.mcr".to_string(),
+            "/tmp/sa\u{e0067}ve.mcr".to_string(),
+        ];
+        let mid = recent_rows(&files);
+        assert_eq!(mid[0].text, "/tmp/save.mcr");
+        assert_eq!(mid[1].text, "/tmp/sa\\u{e0067}ve.mcr");
+        let menus = seven_menus();
+        let l = vec![];
+        let c = ctx(&menus, &mid, &l);
+        // `drop()` row 3 is the popup row, so sub1 names it and
+        // the mid level is the recent panel.
+        let st = MenuNavState {
+            open_index: 0,
+            sel_drop: 3,
+            sub1: 3,
+            sel_mid: -1,
+            ..Default::default()
+        };
+
+        let mut buf = TypeAheadBuffer::new();
+        let needle = buf.push("/tmp/sa", (0, 0, -1), t0).unwrap();
+        let ns = type_ahead(&st, &needle, &c);
+        assert_eq!(ns.sel_mid, 0);
+        // Invisible key: falls through, buffer untouched.
+        assert_eq!(
+            buf.push("\u{00ad}", (0, 0, -1), t0 + Duration::from_millis(50)),
+            None
+        );
+        let needle = buf
+            .push("ve", (0, 0, -1), t0 + Duration::from_millis(100))
+            .unwrap();
+        assert_eq!(needle, "/tmp/save");
+        assert_eq!(type_ahead(&ns, &needle, &c).sel_mid, 0);
+
+        // The escaped spelling reaches the second row.
+        buf.reset();
+        let needle = buf.push("/tmp/sa\\u{e0067}v", (0, 0, -1), t0).unwrap();
+        assert_eq!(type_ahead(&st, &needle, &c).sel_mid, 1);
     }
 }
