@@ -59,9 +59,17 @@
 //!   instead of deduping a task that may never have registered
 //!   (APP-3 unknown-status masking).
 //! - **Linux**: a marker-delimited block in the user's crontab
-//!   (`# openrecorder-begin/end: <task>`), installed via
-//!   `(crontab -l | awk <block filter>; printf ... ) | crontab -` — the cron
-//!   analogue of the launchd plist / schtasks task. Daily/Weekly/
+//!   (`# openrecorder-begin/end: <task>`), installed by reading the
+//!   current crontab into a temp file, filtering it with `awk`, and
+//!   installing the result with `crontab -` — the cron analogue of
+//!   the launchd plist / schtasks task. The read/filter/install
+//!   steps are checked individually, never piped: a pipeline's exit
+//!   status is its last command's, so a failed `crontab -l` (spool
+//!   unreadable) or `awk` would otherwise install only the new
+//!   block (or nothing, on remove) over every unrelated user job
+//!   and still report success. Only a `crontab -l` failure that
+//!   says there is no crontab yet is treated as empty; any other
+//!   failure aborts before `crontab -` runs. Daily/Weekly/
 //!   Monthly/OneTime map to one cron line; Hourly maps to an anchored
 //!   daily line-set when the interval divides the 24-hour day (the
 //!   only cadence a daily cron pattern can reproduce exactly —
@@ -73,11 +81,12 @@
 //!   (cron fields have no start date, so a future-picked first run
 //!   would otherwise fire at the next matching slot). OneTime lines carry a full-date guard
 //!   (cron has no year field, so an unguarded 2099 pick would fire
-//!   next year) and self-delete after firing
-//!   (`; crontab -l | grep -vE ': <marker>$' | crontab -` — an
-//!   end-anchored filter, not the block filter, so the embedded marker
-//!   text cannot cut the range short), since a date-specific
-//!   cron line would otherwise re-fire every year. Like the Windows
+//!   next year) and self-delete after firing (the same checked
+//!   read/filter/install shape, with an end-anchored
+//!   `grep -vE ': <marker>$'` filter — not the block filter, so the
+//!   embedded marker text cannot cut the range short), since a
+//!   date-specific cron line would otherwise re-fire every year.
+//!   Like the Windows
 //!   backend, `apply_all` dedups through the `scheduled.applied.json`
 //!   sidecar fingerprint — a user-deleted block is not resurrected
 //!   (the recorded spec no longer matches once the entry is edited,
@@ -2104,7 +2113,7 @@ impl ScheduledMacros {
 
     /// Linux analogue of [`record_schtasks_marker`]: persist the cron
     /// spec fingerprint after a crontab install that did not report
-    /// failure. The fingerprint is prefixed `cron3:` so a home
+    /// failure. The fingerprint is prefixed `cron4:` so a home
     /// directory shared across a dual-boot (same `scheduled.json` +
     /// sidecar, different OS) cannot mistake a schtasks fingerprint
     /// for a cron one.
@@ -2219,16 +2228,17 @@ fn schtasks_spec_key(m: &ScheduledMacro, exe: &str) -> String {
 /// Stable fingerprint of everything the cron block derives from the
 /// entry + exe — same shape as [`schtasks_spec_key`] (the raw entry
 /// fields, so the fingerprint stays stable across launches), prefixed
-/// `cron3:` so the shared sidecar map cannot confuse it with a
+/// `cron4:` so the shared sidecar map cannot confuse it with a
 /// schtasks fingerprint on a dual-booted home directory.
 fn cron_spec_key(m: &ScheduledMacro, exe: &str) -> String {
-    // `cron3:` — the OneTime run-window bound changed the emitted
-    // block without changing any entry field (as the recurring
-    // start-date guard did at `cron2:`), so the fingerprint
-    // version bumps or `apply_all` would dedup-skip existing
-    // unbounded-guard blocks forever.
+    // `cron4:` — the checked read/filter/install shape of the
+    // OneTime self-deletion changed the emitted block without
+    // changing any entry field (as the OneTime run-window bound
+    // did at `cron3:` and the recurring start-date guard at
+    // `cron2:`), so the fingerprint version bumps or `apply_all`
+    // would dedup-skip existing pipeline-shaped blocks forever.
     format!(
-        "cron3:{}",
+        "cron4:{}",
         serde_json::to_string(&(exe, m)).unwrap_or_default()
     )
 }
@@ -2581,6 +2591,42 @@ fn cron_schedule_exprs_at(
     }
 }
 
+/// Temp-file setup shared by every crontab read/filter/install
+/// script: `$t` = current crontab, `$u` = filtered result, `$e` =
+/// `crontab -l` stderr. The steps are sequenced through files
+/// instead of a pipeline because a pipeline reports only its last
+/// command's status — `crontab -l 2>/dev/null | awk ... | crontab -`
+/// installed the filtered remainder (or an empty crontab, on
+/// remove) over every unrelated user job and exited 0 when the
+/// read or the filter failed, and the caller then recorded the
+/// dedup marker over the wreckage. `set -f` plus the `IFS=` in the
+/// trap keep the unquoted `$t`/`$u`/`$e` expansions safe when
+/// `TMPDIR` contains spaces or glob characters (redirection words
+/// are not split, but the trap's `rm` arguments would be); the
+/// scripts contain no intended glob. No double quotes anywhere,
+/// so the default [`CommandRunner::run_argv`] naive quoting still
+/// round-trips them.
+const CRON_TMP_SETUP: &str = "set -f; t=$(mktemp) || exit 1; \
+    trap 'IFS=; rm -f $t $u $e' EXIT; \
+    u=$(mktemp) || exit 1; e=$(mktemp) || exit 1; ";
+
+/// Read the current crontab into `$t`, running `no_crontab` when
+/// there is none yet. `crontab -l` exits nonzero both for "no
+/// crontab for this user" (the normal first-install state) and
+/// for real failures (spool unreadable, user not allowed, binary
+/// broken) — only the former may be treated as empty; the latter
+/// must abort before anything is installed over the existing
+/// jobs. `LC_ALL=C` keeps the message in the untranslated form
+/// the pattern matches (`no crontab for ...` from Vixie/cronie,
+/// `can't open ...: No such file or directory` from BusyBox).
+fn cron_read_current(no_crontab: &str) -> String {
+    format!(
+        "if LC_ALL=C crontab -l >$t 2>$e; then :; \
+         elif grep -qiE 'no crontab|no such file' <$e; then {no_crontab}; \
+         else exit 1; fi; "
+    )
+}
+
 /// The command a cron line runs: `<exe> '<file>' /a /c` — the same
 /// shell-open autoplay+autoclose path the launchd plist and schtasks
 /// `/tr` use. Both paths are single-quote escaped ([`sh_single_quote`])
@@ -2648,8 +2694,21 @@ fn cron_command_at(m: &ScheduledMacro, exe: &str, marker: &str, start: NaiveDate
         // the next annual occurrence (see the doc above); past it
         // the block deletes itself without running.
         let latest = start + Duration::days(1);
+        // Checked read/filter/install in a subshell (see
+        // [`CRON_TMP_SETUP`]): the old pipeline installed whatever
+        // `grep` emitted — an empty crontab when `crontab -l` or
+        // `grep` failed — wiping every unrelated user job after
+        // the macro fired. `grep` exit 1 (no lines survive, e.g.
+        // the block was the only entry) still installs; exit 2+
+        // (real error) leaves the crontab untouched for the
+        // startup heal to retry. No crontab at all means the
+        // block is already gone.
         let delete = format!(
-            "crontab -l 2>/dev/null | grep -vE ': {}$' | crontab -",
+            "({CRON_TMP_SETUP}if LC_ALL=C crontab -l >$t 2>$e; then \
+             grep -vE ': {}$' <$t >$u; s=$?; \
+             [ $s -le 1 ] && crontab - <$u; \
+             elif grep -qiE 'no crontab|no such file' <$e; then :; \
+             else exit 1; fi)",
             cron_marker_pattern(marker)
         );
         format!(
@@ -2678,12 +2737,16 @@ fn cron_command_at(m: &ScheduledMacro, exe: &str, marker: &str, start: NaiveDate
     }
 }
 
-/// The `sh -c` script installing `m`'s crontab block: read the current
-/// crontab (empty when none exists — `crontab -l` fails, stderr
-/// swallowed), delete any previous block for this task (the block
-/// filter makes the upsert idempotent and lets a re-registered
-/// entry replace the old cadence), append the new block, pipe the
-/// result back into `crontab -`.
+/// The `sh -c` script installing `m`'s crontab block: read the
+/// current crontab into a temp file (empty only when none exists
+/// yet — any other `crontab -l` failure aborts, see
+/// [`cron_read_current`]), delete any previous block for this task
+/// (the block filter makes the upsert idempotent and lets a
+/// re-registered entry replace the old cadence), append the new
+/// block, and install the result with `crontab -`. Every step is
+/// status-checked before the install, so a failed read or filter
+/// leaves the existing crontab untouched and reports failure
+/// instead of installing only the new block over the user's jobs.
 ///
 /// The block lines go through `printf '%s\n'` as individually
 /// single-quoted arguments (via [`sh_single_quote`]) rather than a
@@ -2692,15 +2755,15 @@ fn cron_command_at(m: &ScheduledMacro, exe: &str, marker: &str, start: NaiveDate
 /// quotes, so the default [`CommandRunner::run_argv`] naive quoting
 /// round-trips it unchanged for runners without a status channel.
 ///
-/// The surviving crontab is piped through `awk '{print}'` before the
-/// block is appended: a crontab whose last line has no trailing
-/// newline (hand-installed via `printf ... | crontab -`, an editor
-/// with no-eol set) would otherwise glue the `# openrecorder-begin`
-/// line onto the user's last job — corrupting that job's command,
-/// and the next upsert/remove range-delete would then delete the
-/// user's line along with the block. `awk` re-emits every record
-/// newline-terminated and adds nothing to an already-terminated
-/// file, so no blank lines accumulate across upserts.
+/// The block filter re-emits every surviving record
+/// newline-terminated before the block is appended: a crontab
+/// whose last line has no trailing newline (hand-installed via
+/// `printf ... | crontab -`, an editor with no-eol set) would
+/// otherwise glue the `# openrecorder-begin` line onto the user's
+/// last job — corrupting that job's command, and the next
+/// upsert/remove would then delete the user's line along with the
+/// block. `awk` adds nothing to an already-terminated file, so no
+/// blank lines accumulate across upserts.
 pub fn cron_upsert_script(
     m: &ScheduledMacro,
     exe: &str,
@@ -2740,19 +2803,28 @@ fn cron_upsert_script_at(
     lines.push(format!("# openrecorder-end: {marker}"));
     let quoted: Vec<String> = lines.iter().map(|l| sh_single_quote(l)).collect();
     Ok(format!(
-        "(crontab -l 2>/dev/null | {} | awk '{{print}}'; printf '%s\\n' {}) | crontab -",
+        "{CRON_TMP_SETUP}{}{} <$t >$u || exit 1; \
+         printf '%s\\n' {} >>$u || exit 1; crontab - <$u",
+        cron_read_current(": >$t"),
         cron_block_delete_filter(m),
         quoted.join(" ")
     ))
 }
 
 /// The `sh -c` script removing `m`'s crontab block (used by
-/// [`ScheduledMacros::remove`]): same block filter, piped back
-/// into `crontab -`. Installing an empty crontab when the block was
-/// the only entry is harmless (Vixie cron treats it as "no crontab").
+/// [`ScheduledMacros::remove`]): same checked read/filter/install
+/// shape as the upsert. No crontab at all is already-removed
+/// success (nothing is installed); a read failure for any other
+/// reason, or a filter failure, exits nonzero with the existing
+/// crontab untouched, so the caller keeps the entry and marker
+/// for a retry instead of confirming a removal that actually
+/// wiped every user job. Installing an empty crontab when the
+/// block was the only entry is harmless (Vixie cron treats it as
+/// "no crontab").
 pub fn cron_remove_script(m: &ScheduledMacro) -> String {
     format!(
-        "crontab -l 2>/dev/null | {} | crontab -",
+        "{CRON_TMP_SETUP}{}{} <$t >$u || exit 1; crontab - <$u",
+        cron_read_current("exit 0"),
         cron_block_delete_filter(m)
     )
 }
@@ -8277,19 +8349,31 @@ mod tests {
         // so the command must guard on the full local date or it
         // would fire (and self-delete) next June, decades early.
         let m = entry(Frequency::OneTime);
+        // The self-deletion is the checked read/filter/install
+        // subshell, not a pipeline whose last command masks a
+        // failed read/filter (see `CRON_TMP_SETUP`).
+        let delete = format!(
+            "({CRON_TMP_SETUP}if LC_ALL=C crontab -l >$t 2>$e; then \
+             grep -vE ': test\\.mcr_u20_-_u20_Macro$' <$t >$u; s=$?; \
+             [ $s -le 1 ] && crontab - <$u; \
+             elif grep -qiE 'no crontab|no such file' <$e; then :; \
+             else exit 1; fi)"
+        );
         assert_eq!(
             cron_command(
                 &m,
                 "/usr/local/bin/openrecorder",
                 "test.mcr_u20_-_u20_Macro"
             ),
-            "now=$(date +\\%Y\\%m\\%d\\%H\\%M); \
-             if [ \"$now\" -ge 209906101430 ] && [ \"$now\" -le 209906111430 ]; then \
-             '/usr/local/bin/openrecorder' '/tmp/macros/test.mcr' /a /c; \
-             crontab -l 2>/dev/null | grep -vE ': test\\.mcr_u20_-_u20_Macro$' | crontab -; \
-             elif [ \"$now\" -gt 209906111430 ]; then \
-             crontab -l 2>/dev/null | grep -vE ': test\\.mcr_u20_-_u20_Macro$' | crontab -; fi \
-             # openrecorder-onetime: test.mcr_u20_-_u20_Macro"
+            format!(
+                "now=$(date +\\%Y\\%m\\%d\\%H\\%M); \
+                 if [ \"$now\" -ge 209906101430 ] && [ \"$now\" -le 209906111430 ]; then \
+                 '/usr/local/bin/openrecorder' '/tmp/macros/test.mcr' /a /c; \
+                 {delete}; \
+                 elif [ \"$now\" -gt 209906111430 ]; then \
+                 {delete}; fi \
+                 # openrecorder-onetime: test.mcr_u20_-_u20_Macro"
+            )
         );
         // Recurring entries carry the start-date guard (entry()
         // picks 2099-06-10 14:30) — cron fields alone would fire
@@ -8440,17 +8524,14 @@ mod tests {
         assert!(script.contains("/usr/local/bin/openrecorder"), "{script}");
         assert!(script.contains("/tmp/macros/test.mcr"), "{script}");
         assert!(script.contains("/a /c"), "{script}");
-        assert!(
-            script.starts_with("(crontab -l 2>/dev/null | awk "),
-            "{script}"
-        );
-        assert!(script.ends_with(" | crontab -"), "{script}");
+        assert!(script.starts_with("set -f; t=$(mktemp)"), "{script}");
+        assert!(script.ends_with("crontab - <$u"), "{script}");
         // No double quotes anywhere in the script — the default
         // `run_argv` naive quoting round-trips it unchanged.
         assert!(!script.contains('"'), "{script}");
 
         // OneTime installs the self-removal too (three `crontab -l`s:
-        // the outer upsert pipeline + the firing line's run-window
+        // the outer upsert read + the firing line's run-window
         // and missed-window cleanups).
         let m = entry(Frequency::OneTime);
         let script = cron_upsert_script(&m, "/usr/local/bin/openrecorder", 14, 30).unwrap();
@@ -8723,6 +8804,134 @@ mod tests {
         assert!(text.contains("15 3 * * * /usr/bin/user-job2\n"), "{text}");
         assert!(!text.contains("'/bin/old'"), "stale block replaced: {text}");
         assert!(text.contains("'/tmp/macros/test.mcr'"), "{text}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cron_scripts_abort_instead_of_clobbering_on_read_or_filter_failure() {
+        // The read/filter/install steps used to be one pipeline
+        // (`crontab -l 2>/dev/null | awk ... | crontab -`), whose
+        // exit status is the install's alone: a `crontab -l`
+        // failure other than "no crontab yet" (spool unreadable)
+        // or an `awk`/`grep` failure installed only the new block
+        // — or an empty crontab, on remove/self-delete — over
+        // every unrelated user job, and still reported success.
+        // Each step is now checked before anything is installed.
+        let dir = tmpdir("cron_clobber");
+        let _ = fs::remove_dir_all(&dir);
+        let bin = dir.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let cron_file = dir.join("crontab.txt");
+        let stub = bin.join("crontab");
+        fs::write(
+            &stub,
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"-l\" ]; then\n\
+             case \"$CRON_MODE\" in\n\
+             none) echo \"no crontab for tester\" >&2; exit 1 ;;\n\
+             denied) echo \"crontab: can't open spool: Permission denied\" >&2; exit 1 ;;\n\
+             *) cat \"$CRON_FILE\" ;;\n\
+             esac\n\
+             else cat > \"$CRON_FILE.tmp\" && mv \"$CRON_FILE.tmp\" \"$CRON_FILE\"; fi\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let run = |script: &str, mode: &str| {
+            let path = format!(
+                "{}:{}",
+                bin.display(),
+                std::env::var("PATH").unwrap_or_default()
+            );
+            let status = std::process::Command::new("sh")
+                .args(["-c", script])
+                .env("PATH", path)
+                .env("CRON_FILE", &cron_file)
+                .env("CRON_MODE", mode)
+                .status()
+                .unwrap();
+            (
+                status.success(),
+                fs::read_to_string(&cron_file).unwrap_or_default(),
+            )
+        };
+        let m = entry(Frequency::Daily);
+        let upsert = cron_upsert_script(&m, "/usr/local/bin/openrecorder", 14, 30).unwrap();
+        let remove = cron_remove_script(&m);
+        let seed = "0 0 * * * /usr/bin/user-backup\n";
+
+        // Unreadable existing crontab: upsert and remove both
+        // fail and leave the user's jobs exactly as they were.
+        for script in [&upsert, &remove] {
+            fs::write(&cron_file, seed).unwrap();
+            let (ok, text) = run(script, "denied");
+            assert!(!ok, "denied read must fail: {script}");
+            assert_eq!(text, seed, "user jobs must survive: {script}");
+        }
+
+        // Filter failure: same, for both scripts.
+        let awk_stub = bin.join("awk");
+        fs::write(&awk_stub, "#!/bin/sh\nexit 2\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&awk_stub, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        for script in [&upsert, &remove] {
+            fs::write(&cron_file, seed).unwrap();
+            let (ok, text) = run(script, "ok");
+            assert!(!ok, "failed filter must fail: {script}");
+            assert_eq!(text, seed, "user jobs must survive: {script}");
+        }
+        let _ = fs::remove_file(&awk_stub);
+
+        // No crontab yet is the one empty-read case: upsert
+        // installs the block, remove succeeds without installing
+        // an empty crontab over anything.
+        fs::write(&cron_file, seed).unwrap();
+        let (ok, text) = run(&upsert, "none");
+        assert!(ok, "first install must succeed");
+        assert!(text.contains("openrecorder-begin"), "{text}");
+        fs::write(&cron_file, seed).unwrap();
+        let (ok, text) = run(&remove, "none");
+        assert!(ok, "removing with no crontab is already-removed");
+        assert_eq!(text, seed, "nothing may be installed: {text}");
+
+        // OneTime self-deletion: a `grep` error (exit 2, not the
+        // exit-1 "no lines survive") leaves the whole crontab —
+        // block and user job — untouched for the heal to retry;
+        // with a working grep the block goes and the job stays.
+        let once = entry(Frequency::OneTime);
+        let marker = cron_marker(&once);
+        let block_seed = format!(
+            "{seed}# openrecorder-begin: {marker}\n\
+             30 14 10 6 * placeholder # openrecorder-onetime: {marker}\n\
+             # openrecorder-end: {marker}\n"
+        );
+        let cmd = cron_command_at(
+            &once,
+            "/bin/true",
+            &marker,
+            Local::now().naive_local() - Duration::days(2),
+        );
+        let grep_stub = bin.join("grep");
+        fs::write(&grep_stub, "#!/bin/sh\nexit 2\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&grep_stub, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        fs::write(&cron_file, &block_seed).unwrap();
+        let (_, text) = run(&cmd, "ok");
+        assert_eq!(text, block_seed, "grep failure must not clobber");
+        let _ = fs::remove_file(&grep_stub);
+        let (ok, text) = run(&cmd, "ok");
+        assert!(ok, "self-delete must succeed: {cmd}");
+        assert_eq!(text, seed, "block gone, user job kept: {text}");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -9576,10 +9785,10 @@ mod tests {
         assert_eq!(calls[0].0, "sh");
         assert!(calls[0].1.contains("crontab"), "{}", calls[0].1);
         assert!(calls[0].1.contains("30 14 * * *"), "{}", calls[0].1);
-        // Marker sidecar recorded with the cron3: prefix (v3 =
-        // OneTime run-window bound in the emitted block).
+        // Marker sidecar recorded with the cron4: prefix (v4 =
+        // checked read/filter/install self-deletion in the block).
         let markers = fs::read_to_string(dir.join("scheduled.applied.json")).unwrap();
-        assert!(markers.contains("cron3:"), "{markers}");
+        assert!(markers.contains("cron4:"), "{markers}");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -10406,9 +10615,9 @@ mod tests {
         assert_eq!(calls.len(), 2, "{calls:?}");
         assert_eq!(calls[1].0, "sh");
         assert!(
-            calls[1].1.starts_with("crontab -l 2>/dev/null | awk ")
+            calls[1].1.starts_with("set -f; t=$(mktemp)")
                 && calls[1].1.contains("test.mcr_u20_-_u20_Macro")
-                && calls[1].1.ends_with(" | crontab -"),
+                && calls[1].1.ends_with("crontab - <$u"),
             "{}",
             calls[1].1
         );
