@@ -6,6 +6,26 @@ verified on the target platform.
 
 ## Snapshot (2026-12-17)
 
+- Three more audit slices merged 2026-12-22 (merged head 3f6c34e
+  targeted green `-j1`: engine linux_open_file/desktop_entry/
+  window_title/decode_title 21/0; slice Windows/macOS
+  cross-checks pass): OPEN FILE spawn failures with arguments
+  no longer fall back to xdg-open and silently drop them (the
+  failure is reported; the no-arguments fallback and the
+  unresolved-association document fallback now warn through
+  the pending-warning GUI queue instead of stderr alone);
+  associated desktop-entry launches honour Path= as the
+  working directory (spawn, /bin/sh retry and pkexec) and
+  TryExec= as a launch guard, declining with a logged reason
+  instead of launching in the wrong directory or past a
+  missing guard; and window titles share one 4096-character
+  bound on every backend instead of 255 UTF-16 units
+  (Windows), 255 chars (Linux X11) or vanishing past 1023
+  UTF-8 bytes (macOS). Residuals: unresolved-association
+  documents still drop arguments with a warning, pkexec cwd
+  inheritance and real Windows/macOS/desktop behaviour remain
+  DOC-20, macOS bare-name PATH resolution unverified,
+  HWND/X11-id reuse race.
 - Three more audit slices merged 2026-12-21 (merged head 6d92320
   targeted green `-j1`: engine split/title/like 15/0, launcher
   bin 41/0 Xvfb): OPEN FILE argument splitting on Linux/macOS
