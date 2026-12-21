@@ -877,85 +877,33 @@ pub(crate) const WARNING_DIALOG_LIMIT_SUMMARY: &str = "More warnings like the pr
     shown as dialogs.";
 /// Most chars one rendered warning line may carry (see
 /// [`bounded_warning_line`]). Matches the UI notice-line cap.
-pub(crate) const MAX_WARNING_LINE_CHARS: usize = 384;
+pub(crate) const MAX_WARNING_LINE_CHARS: usize = crate::display_text::MAX_DISPLAY_LINE_CHARS;
 
 /// Render a warning message as one bounded escaped line for the
 /// stderr log and the GUI queue — the engine-side counterpart
-/// of the UI's bounded notice line. A warning can embed
+/// of the UI's bounded notice line, sharing its rendering
+/// ([`crate::display_text`]) so the invisible-character set
+/// cannot drift between surfaces. A warning can embed
 /// untrusted text (a path, a window title, an OS error
 /// string): verbatim, a newline could forge extra log/dialog
 /// lines, a control/escape sequence could drive the terminal,
-/// a bidi override could visually reorder the message, a
-/// zero-width format char could hide inside it, and an
-/// extreme-length subject would hand either surface an
-/// unbounded body. Newline/CR/tab render as `\n`/`\r`/`\t`;
-/// other controls, line/paragraph separators, bidi controls
-/// and zero-width format chars render as `\u{...}`. An
-/// over-long line is elided in the middle — head and tail
-/// (where the subject's end sits) survive, marked with an
-/// ellipsis — so the result is at most
-/// [`MAX_WARNING_LINE_CHARS`] chars however long the input.
-/// Ordinary short text renders exactly as before. Display
-/// only: deduplication keys on the raw message, not this line.
+/// a bidi override could visually reorder the message, an
+/// invisible or blank-placeholder char could hide inside it or
+/// impersonate a space, and an extreme-length subject would
+/// hand either surface an unbounded body. Every such char
+/// renders escaped (joiners included, so subjects differing
+/// only by one stay distinct), script-context spelling (a flag
+/// tag sequence, braille/Hangul blanks beside their script, a
+/// variation selector after a base) renders as written, and an
+/// over-long line is elided in the middle to at most
+/// [`MAX_WARNING_LINE_CHARS`] chars. Ordinary short text renders
+/// exactly as before. Display only: deduplication keys on the
+/// raw message, not this line.
 pub(crate) fn bounded_warning_line(msg: &str) -> String {
-    // Retain only a bounded prefix (the whole line when it
-    // fits, else its head) plus a bounded tail ring, so even
-    // rendering an extreme-length warning allocates bounded
-    // memory — escaping must not first materialize the
-    // unbounded escaped string it exists to bound.
-    const HEAD_CHARS: usize = 255;
-    const TAIL_CHARS: usize = MAX_WARNING_LINE_CHARS - HEAD_CHARS - 1;
-    let mut prefix = String::new();
-    let mut prefix_chars = 0_usize;
-    let mut tail: std::collections::VecDeque<char> = std::collections::VecDeque::new();
-    let mut total_chars = 0_usize;
-    let mut push_rendered = |rendered: &str| {
-        for c in rendered.chars() {
-            total_chars += 1;
-            if prefix_chars < MAX_WARNING_LINE_CHARS {
-                prefix.push(c);
-                prefix_chars += 1;
-            }
-            tail.push_back(c);
-            if tail.len() > TAIL_CHARS {
-                tail.pop_front();
-            }
-        }
-    };
-    for c in msg.chars() {
-        match c {
-            '\n' => push_rendered("\\n"),
-            '\r' => push_rendered("\\r"),
-            '\t' => push_rendered("\\t"),
-            c if c.is_control()
-                || matches!(
-                    c,
-                    '\u{2028}'
-                        | '\u{2029}'
-                        | '\u{202a}'..='\u{202e}'
-                        | '\u{2066}'..='\u{2069}'
-                        | '\u{200b}'..='\u{200d}'
-                        | '\u{200e}'
-                        | '\u{200f}'
-                        | '\u{2060}'
-                        | '\u{061c}'
-                        | '\u{feff}'
-                ) =>
-            {
-                push_rendered(&format!("\\u{{{:x}}}", c as u32));
-            }
-            c => {
-                let mut buf = [0_u8; 4];
-                push_rendered(c.encode_utf8(&mut buf));
-            }
-        }
-    }
-    if total_chars <= MAX_WARNING_LINE_CHARS {
-        return prefix;
-    }
-    let head: String = prefix.chars().take(HEAD_CHARS).collect();
-    let tail: String = tail.into_iter().collect();
-    format!("{head}\u{2026}{tail}")
+    crate::display_text::bounded_display_line(
+        msg,
+        crate::display_text::BoundedLineMode::EscapeInvisible,
+    )
 }
 
 /// Outcome of claiming one warning in a [`WarningGate`].
@@ -1361,6 +1309,23 @@ mod tests {
              \\u{1b}[31m\\u{202e}b\\u{200b}\\u{2060}\\u{2028}c.mcr: missing"
         );
         assert!(!line.chars().any(|c| c.is_control()));
+        // Tag chars, blank placeholders outside their script,
+        // stray variation selectors and the remaining
+        // default-ignorables escape like the UI notice line, so
+        // a warning subject carrying them cannot look empty or
+        // impersonate the space-separated plain name in the log
+        // or the GUI queue; script-context spelling renders as
+        // written.
+        assert_eq!(
+            bounded_warning_line("safe\u{e0067}\u{3164}\u{2800}\u{fe0f} \u{2065}\u{00ad}x"),
+            "safe\\u{e0067}\\u{3164}\\u{2800}\\u{fe0f} \\u{2065}\\u{ad}x"
+        );
+        let england = "\u{1f3f4}\u{e0067}\u{e0062}\u{e0065}\u{e006e}\u{e0067}\u{e007f}";
+        assert_eq!(bounded_warning_line(england), england);
+        assert_eq!(
+            bounded_warning_line("\u{2801}\u{2800}\u{2803} \u{3131}\u{3164} \u{2764}\u{fe0f}"),
+            "\u{2801}\u{2800}\u{2803} \u{3131}\u{3164} \u{2764}\u{fe0f}"
+        );
     }
 
     #[test]

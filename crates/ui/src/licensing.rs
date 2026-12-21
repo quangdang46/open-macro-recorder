@@ -340,26 +340,39 @@ fn cleaned_register_username(username: &str) -> String {
 
 /// Registered-user name as it may appear in the window title and the
 /// About line: one line (whitespace/control runs collapse to a single
-/// space, so a stored newline cannot forge an extra line), no bidi
-/// or zero-width format characters, and length-bounded so an extreme
-/// stored name cannot blow up the title or the fixed-size About
-/// dialog. Shared by both display paths so they cannot drift apart.
+/// space, so a stored newline cannot forge an extra line), no
+/// invisible or blank-placeholder characters outside their script
+/// context (the shared set in [`openrecorder_engine::display_text`]:
+/// bidi/zero-width format chars, the soft hyphen, tag chars outside
+/// a flag sequence, Hangul fillers, the braille blank and stray
+/// variation selectors all drop, so a stored name cannot look empty
+/// or impersonate the space-separated plain name), and
+/// length-bounded so an extreme stored name cannot blow up the
+/// title or the fixed-size About dialog. Script-context spelling
+/// renders as written: a subdivision-flag tag sequence, braille
+/// word spacing, a Hangul filler beside a Hangul letter, a
+/// variation selector after a base, and a ZWNJ/ZWJ in joining
+/// context. Shared by both display paths so they cannot drift
+/// apart. Display only: the stored name itself is untouched.
 pub(crate) fn display_registered_user(user: &str) -> String {
     const MAX_DISPLAY_CHARS: usize = 256;
+    let chars: Vec<char> = user.chars().collect();
+    let keep_tag = openrecorder_engine::display_text::flag_tag_keep_mask(&chars);
     let mut out = String::new();
     let mut pending_space = false;
-    for c in user.chars() {
+    for (i, &c) in chars.iter().enumerate() {
         if c.is_whitespace() || c.is_control() {
             pending_space = !out.is_empty();
             continue;
         }
-        if matches!(
-            c,
-            '\u{200b}'..='\u{200f}'
-                | '\u{202a}'..='\u{202e}'
-                | '\u{2066}'..='\u{2069}'
-                | '\u{feff}'
-        ) {
+        if !keep_tag[i]
+            && openrecorder_engine::display_text::escapes_in_context(
+                c,
+                i.checked_sub(1).map(|j| chars[j]),
+                chars.get(i + 1).copied(),
+                true,
+            )
+        {
             continue;
         }
         if pending_space {
@@ -722,6 +735,35 @@ mod tests {
             "Jane Smith"
         );
         assert_eq!(display_registered_user(" \t\u{200b}\u{202e} "), "");
+        // Tag chars, blank placeholders outside their script,
+        // stray variation selectors, the soft hyphen and the
+        // remaining default-ignorables drop like the message
+        // title set, so a stored name carrying them cannot look
+        // empty-but-licensed or impersonate the space-separated
+        // plain name in the title/About line; a name of nothing
+        // but blank placeholders displays as empty.
+        assert_eq!(
+            display_registered_user("Jane\u{e0067}\u{3164}\u{2800}\u{fe0f} \u{2065}\u{00ad}Smith"),
+            "Jane Smith"
+        );
+        assert_eq!(display_registered_user("\u{3164}\u{2800}\u{e0067}"), "");
+        // Script-context spelling renders as written: a flag tag
+        // sequence, braille word spacing, a Hangul filler beside
+        // a Hangul letter, a variation selector after a base, and
+        // a joining ZWNJ; an isolated joiner still drops.
+        let england = "\u{1f3f4}\u{e0067}\u{e0062}\u{e0065}\u{e006e}\u{e0067}\u{e007f}";
+        assert_eq!(display_registered_user(england), england);
+        assert_eq!(
+            display_registered_user("\u{2801}\u{2800}\u{2803}"),
+            "\u{2801}\u{2800}\u{2803}"
+        );
+        assert_eq!(
+            display_registered_user("\u{3131}\u{3164} \u{2764}\u{fe0f}"),
+            "\u{3131}\u{3164} \u{2764}\u{fe0f}"
+        );
+        let persian = "\u{645}\u{6cc}\u{200c}\u{62e}";
+        assert_eq!(display_registered_user(persian), persian);
+        assert_eq!(display_registered_user("Jane \u{200d} Smith"), "Jane Smith");
         assert_eq!(
             display_registered_user(&"b".repeat(256)).chars().count(),
             256

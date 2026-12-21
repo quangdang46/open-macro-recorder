@@ -8,6 +8,7 @@ pub mod commands;
 pub mod commands_if;
 pub mod commands_wait;
 pub mod csharp_runner;
+pub mod display_text;
 pub mod dotnet_regex;
 pub mod host;
 pub mod interrupt;

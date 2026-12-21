@@ -35,87 +35,40 @@ pub mod ui_scale;
 /// Most chars one rendered display line may carry (see
 /// [`bounded_display_line`]). Matches the UI notice-line and
 /// engine warning-line caps.
-pub(crate) const MAX_DISPLAY_LINE_CHARS: usize = 384;
+pub(crate) const MAX_DISPLAY_LINE_CHARS: usize = eng::display_text::MAX_DISPLAY_LINE_CHARS;
 
 /// Render untrusted display text (an argv value, a path from the
 /// command line or a store, a scheduled macro's file name, or an
-/// error string embedding one of those) as one bounded escaped
-/// line for stderr, a prompt, or a dialog body: verbatim, a
-/// newline could forge extra log/dialog lines, a control/escape
-/// sequence could drive the terminal, a bidi override could
-/// visually reorder its own message, a zero-width format char
-/// could hide inside it, and an extreme-length value would hand
-/// either surface an unbounded body. Newline/CR/tab render as
-/// `\n`/`\r`/`\t`; other controls, line/paragraph separators
-/// and bidi controls render as `\u{...}`; zero-width format
-/// chars are dropped. An over-long line is elided in the middle
-/// — head and tail (where a path's file name sits) survive,
-/// marked with an ellipsis — so the result is at most
+/// error string embedding one) as one bounded escaped line for
+/// stderr, a prompt, or a dialog body, sharing the engine/UI
+/// rendering ([`eng::display_text`]) so the invisible-character
+/// set cannot drift between surfaces: verbatim, a newline could
+/// forge extra log/dialog lines, a control/escape sequence
+/// could drive the terminal, a bidi override could visually
+/// reorder its own message, an invisible or blank-placeholder
+/// char could hide inside it or impersonate a space, and an
+/// extreme-length value would hand either surface an unbounded
+/// body. Newline/CR/tab render as `\n`/`\r`/`\t`; other
+/// controls, line/paragraph separators, bidi controls, the soft
+/// hyphen, tag chars outside a flag sequence and blank
+/// placeholders outside their script (Hangul fillers, the
+/// braille blank, stray variation selectors) render as
+/// `\u{...}`; the zero-width space and word joiner drop, a
+/// ZWNJ/ZWJ in joining context renders as written (an emoji
+/// sequence or complex-script word in a path must not
+/// decompose) and an isolated one drops. Script-context
+/// spelling (a subdivision-flag tag sequence, braille/Hangul
+/// blanks beside their script, a variation selector after a
+/// base) renders as written. An over-long line is elided in the
+/// middle — head and tail (where a path's file name sits)
+/// survive, marked with an ellipsis — so the result is at most
 /// [`MAX_DISPLAY_LINE_CHARS`] chars however long the input.
 /// Ordinary short text renders exactly as before. Display only:
 /// callers keep using the verbatim value, and text that is
 /// deliberately multi-line or macro-authored (usage/help, prompt
 /// and message-box bodies) is NOT routed through here.
 pub fn bounded_display_line(text: &str) -> String {
-    // Retain only a bounded prefix plus a bounded tail ring, so
-    // even rendering an extreme-length value allocates bounded
-    // memory — escaping must not first materialize the unbounded
-    // escaped string it exists to bound.
-    const HEAD_CHARS: usize = 255;
-    const TAIL_CHARS: usize = MAX_DISPLAY_LINE_CHARS - HEAD_CHARS - 1;
-    let mut prefix = String::new();
-    let mut prefix_chars = 0_usize;
-    let mut tail: std::collections::VecDeque<char> = std::collections::VecDeque::new();
-    let mut total_chars = 0_usize;
-    let mut push_rendered = |rendered: &str| {
-        for c in rendered.chars() {
-            total_chars += 1;
-            if prefix_chars < MAX_DISPLAY_LINE_CHARS {
-                prefix.push(c);
-                prefix_chars += 1;
-            }
-            tail.push_back(c);
-            if tail.len() > TAIL_CHARS {
-                tail.pop_front();
-            }
-        }
-    };
-    for c in text.chars() {
-        match c {
-            '\n' => push_rendered("\\n"),
-            '\r' => push_rendered("\\r"),
-            '\t' => push_rendered("\\t"),
-            // Zero-width format chars carry no visible meaning in
-            // an error/log line; drop them rather than let them
-            // hide inside (or split) the visible text.
-            '\u{200b}'..='\u{200d}' | '\u{2060}' => {}
-            c if c.is_control()
-                || matches!(
-                    c,
-                    '\u{2028}'
-                        | '\u{2029}'
-                        | '\u{202a}'..='\u{202e}'
-                        | '\u{2066}'..='\u{2069}'
-                        | '\u{200e}'
-                        | '\u{200f}'
-                        | '\u{061c}'
-                        | '\u{feff}'
-                ) =>
-            {
-                push_rendered(&format!("\\u{{{:x}}}", c as u32));
-            }
-            c => {
-                let mut buf = [0_u8; 4];
-                push_rendered(c.encode_utf8(&mut buf));
-            }
-        }
-    }
-    if total_chars <= MAX_DISPLAY_LINE_CHARS {
-        return prefix;
-    }
-    let head: String = prefix.chars().take(HEAD_CHARS).collect();
-    let tail: String = tail.into_iter().collect();
-    format!("{head}\u{2026}{tail}")
+    eng::display_text::bounded_display_line(text, eng::display_text::BoundedLineMode::DropZeroWidth)
 }
 
 /// [`bounded_display_line`] for a path: an ordinary path renders
@@ -2759,6 +2712,28 @@ mod tests {
         let line = bounded_display_line(evil);
         assert_eq!(line, "a\\nb\\rc\\td\\u{1b}[31me\\u{202e}fgh");
         assert!(!line.contains('\n') && !line.contains('\u{1b}'));
+        // Tag chars, blank placeholders outside their script,
+        // stray variation selectors and the remaining
+        // default-ignorables escape like the UI/engine lines, so
+        // a path carrying them cannot look empty or impersonate
+        // the space-separated plain name on stderr or in a
+        // prompt; script-context spelling (flag tag sequence,
+        // braille spacing, Hangul filler, selector after a base)
+        // and a joining ZWJ/ZWNJ render as written, while an
+        // isolated joiner drops with the other zero-width chars.
+        assert_eq!(
+            bounded_display_line("safe\u{e0067}\u{3164}\u{2800}\u{fe0f} \u{2065}\u{00ad}x"),
+            "safe\\u{e0067}\\u{3164}\\u{2800}\\u{fe0f} \\u{2065}\\u{ad}x"
+        );
+        let england = "\u{1f3f4}\u{e0067}\u{e0062}\u{e0065}\u{e006e}\u{e0067}\u{e007f}";
+        assert_eq!(bounded_display_line(england), england);
+        assert_eq!(
+            bounded_display_line("\u{2801}\u{2800}\u{2803} \u{3131}\u{3164} \u{2764}\u{fe0f}"),
+            "\u{2801}\u{2800}\u{2803} \u{3131}\u{3164} \u{2764}\u{fe0f}"
+        );
+        let family = "\u{1f468}\u{200d}\u{1f469}";
+        assert_eq!(bounded_display_line(family), family);
+        assert_eq!(bounded_display_line("a \u{200d} b"), "a  b");
         // Extreme length: capped, head and tail survive.
         let long = format!("{}TAIL", "x".repeat(100_000));
         let line = bounded_display_line(&long);
