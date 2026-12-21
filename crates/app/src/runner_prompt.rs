@@ -737,12 +737,18 @@ pub(crate) fn show_loop_anchor() -> Option<Box<dyn std::any::Any>> {
     let anchor = match PromptLoopAnchor::new() {
         Ok(anchor) => anchor,
         Err(e) => {
-            openrecorder_engine::err_line!("openrecorder-run: loop anchor unavailable: {e}");
+            openrecorder_engine::err_line!(
+                "openrecorder-run: loop anchor unavailable: {}",
+                crate::bounded_error_line(&e)
+            );
             return None;
         }
     };
     if let Err(e) = anchor.show() {
-        openrecorder_engine::err_line!("openrecorder-run: loop anchor show failed: {e}");
+        openrecorder_engine::err_line!(
+            "openrecorder-run: loop anchor show failed: {}",
+            crate::bounded_error_line(&e)
+        );
         return None;
     }
     Some(Box::new(anchor))

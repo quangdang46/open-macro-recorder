@@ -81,7 +81,10 @@ fn unknown_flag_hint(flag: &OsStr) -> Option<String> {
         || lower.ends_with(".mcrpack")
         || lower.ends_with(".exe")
     {
-        Some(format!("for a dash-leading file path use `-- {text}`"))
+        Some(format!(
+            "for a dash-leading file path use `-- {}`",
+            app::bounded_display_line(text)
+        ))
     } else {
         None
     }
@@ -103,7 +106,7 @@ fn payload_arg(argv: &[OsString]) -> Result<Option<(String, app::PayloadSource)>
     if positional.len() > 1 {
         anyhow::bail!(
             "unexpected extra argument `{}`\n{USAGE}",
-            positional[1].to_string_lossy()
+            app::bounded_display_line(&positional[1].to_string_lossy())
         );
     }
     app::read_payload_file(&PathBuf::from(path)).map(Some)
@@ -119,8 +122,12 @@ fn read_self_bytes() -> Result<Vec<u8>> {
     // a crafted multi-GB "compiled macro" must fail with a clear
     // error instead of being pulled into RAM whole just to scan for
     // the embedded payload.
-    app::read_payload_file_bytes(&exe)
-        .with_context(|| format!("cannot read own executable {}", exe.display()))
+    app::read_payload_file_bytes(&exe).with_context(|| {
+        format!(
+            "cannot read own executable {}",
+            app::bounded_display_line(&exe.display().to_string())
+        )
+    })
 }
 
 /// Whether the own-exe image provably carries no embedded payload
@@ -283,7 +290,7 @@ fn main() -> ExitCode {
         if let Some(flag) = unknown.first() {
             openrecorder_engine::err_line!(
                 "openrecorder-run: unknown option {}",
-                flag.to_string_lossy()
+                app::bounded_display_line(&flag.to_string_lossy())
             );
             if let Some(hint) = unknown_flag_hint(flag) {
                 openrecorder_engine::err_line!("openrecorder-run: {hint}");
@@ -297,6 +304,9 @@ fn main() -> ExitCode {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(self_bytes, &args))) {
         Ok(Ok(code)) => ExitCode::from(code as u8),
         Ok(Err(e)) => {
+            // Printed verbatim: untrusted splices in the chain
+            // (argv values, paths) are bounded where they are
+            // spliced in, and the usage text is deliberate.
             openrecorder_engine::err_line!("openrecorder-run: {e:#}");
             ExitCode::FAILURE
         }
@@ -306,7 +316,10 @@ fn main() -> ExitCode {
                 .map(|s| s.to_string())
                 .or_else(|| payload.downcast_ref::<String>().cloned())
                 .unwrap_or_else(|| "unknown panic".to_string());
-            openrecorder_engine::err_line!("openrecorder-run: panic: {text}");
+            openrecorder_engine::err_line!(
+                "openrecorder-run: panic: {}",
+                app::bounded_display_line(&text)
+            );
             ExitCode::FAILURE
         }
     }
@@ -448,5 +461,14 @@ mod tests {
         assert!(unknown_flag_hint(OsStr::new("-macro.exe")).is_some());
         // A typo'd flag gets no dash-path hint.
         assert_eq!(unknown_flag_hint(OsStr::new("--bogus")), None);
+    }
+
+    #[test]
+    fn unknown_flag_hint_escapes_argv() {
+        let hint = unknown_flag_hint(OsStr::new("-a\nb\u{1b}[31m.mcr"))
+            .expect("dash file hint");
+        assert!(!hint.contains('\n'), "{hint}");
+        assert!(!hint.contains('\u{1b}'), "{hint}");
+        assert!(hint.contains("-- -a\\nb"), "{hint}");
     }
 }
