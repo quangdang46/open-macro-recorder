@@ -6,6 +6,24 @@ verified on the target platform.
 
 ## Snapshot (2026-12-17)
 
+- Three more audit slices merged 2026-12-22 (merged head 8f7c469
+  targeted green `-j1`: ui autostart/prompt_label/bounded_message
+  pass Xvfb, engine linux_open_file/desktop_entry/
+  unresolved_association 15/0): autostart target probing expands
+  embedded unquoted Exec field codes in the program token
+  (`"/opt/a b"%f` probes `/opt/a b`) instead of treating a working
+  entry as stale and healing over it, with mixed quoted/unquoted
+  tokens pinned; Linux OPEN FILE keeps arguments for documents
+  whose handler only resolves via [Added Associations], a
+  subdirectory desktop entry, or legacy applnk/, instead of
+  falling back to xdg-open and dropping them; and main-UI prompt
+  labels wrap/grow/elide instead of clipping, fallback message
+  bodies scroll, and native message boxes bound body/title at the
+  choke point. Residuals: %c/%k/%i embedded in the program token
+  stay literal, truly unassociated documents still drop arguments
+  with a warning, message-dialog visual/native checks and real
+  desktop behaviour remain DOC-20, maintainer decisions,
+  glyph/halftone oracle.
 - Three more audit slices merged 2026-12-22 (merged head 93c606c
   targeted green `-j1`: engine url 2/0, app runner_prompt 12/0,
   ui autostart 18/0): opaque URLs with slashes but no query
