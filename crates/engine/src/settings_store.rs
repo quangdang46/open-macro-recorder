@@ -42,6 +42,7 @@
 //!   See [`merge_settings_document`].
 
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -2250,15 +2251,6 @@ fn staging_name_hash(name: &[u8]) -> u64 {
     hash
 }
 
-/// The short staging base for a destination file NAME (see
-/// [`SHORT_STAGING_PREFIX`]).
-fn short_staging_base(dest_name: &str) -> String {
-    format!(
-        "{SHORT_STAGING_PREFIX}{:016x}",
-        staging_name_hash(dest_name.as_bytes())
-    )
-}
-
 /// The short staging base for a destination PATH: the same
 /// `.omr-save.<hash>` base [`create_atomic_tmp`] mints, exposed
 /// so a writer outside this crate staging beside a near-limit
@@ -2266,20 +2258,22 @@ fn short_staging_base(dest_name: &str) -> String {
 /// per-destination orphan sweep recomputes, instead of a
 /// look-alike the sweep cannot attribute to that destination.
 pub fn short_staging_base_for(path: &Path) -> String {
-    format!(
-        "{SHORT_STAGING_PREFIX}{:016x}",
-        staging_name_hash(&dest_name_bytes(path))
-    )
+    match path.file_name() {
+        Some(name) => short_staging_base_for_name(name),
+        None => format!(
+            "{SHORT_STAGING_PREFIX}{:016x}",
+            staging_name_hash(&[])
+        ),
+    }
 }
 
-/// Bytes identifying `path`'s file name for [`short_staging_base`]:
-/// the UTF-8 bytes when the name is UTF-8 (so the sweep, which
-/// only ever sees `&str` names, recomputes the same hash), else
-/// the platform encoding.
-fn dest_name_bytes(path: &Path) -> Vec<u8> {
-    let Some(name) = path.file_name() else {
-        return Vec::new();
-    };
+/// Bytes identifying a destination file name for the short
+/// staging hash: the UTF-8 bytes when the name is UTF-8 (so a
+/// name minted before this hash covered non-UTF-8 names keeps
+/// the same base), else the platform encoding — raw bytes on
+/// Unix, UTF-16LE on Windows — so two distinct non-UTF-8 names
+/// never share a base through a lossy conversion.
+fn os_str_hash_bytes(name: &OsStr) -> Vec<u8> {
     if let Some(name) = name.to_str() {
         return name.as_bytes().to_vec();
     }
@@ -2297,6 +2291,73 @@ fn dest_name_bytes(path: &Path) -> Vec<u8> {
     {
         name.to_string_lossy().into_owned().into_bytes()
     }
+}
+
+/// The short staging base for a destination file name in its
+/// native encoding, UTF-8 or not.
+fn short_staging_base_for_name(name: &OsStr) -> String {
+    format!(
+        "{SHORT_STAGING_PREFIX}{:016x}",
+        staging_name_hash(&os_str_hash_bytes(name))
+    )
+}
+
+/// A file name as comparable units for the orphan sweep: raw
+/// bytes on Unix, UTF-16 code units on Windows, Unicode scalar
+/// values elsewhere. The staging suffix the sweep parses
+/// (`.tmp.`/`.snap.` plus ASCII pid/counter/nanos) is plain
+/// ASCII in every encoding, and the destination part is only
+/// ever compared for equality, so units let a non-UTF-8
+/// destination name match its own orphans exactly — never
+/// through a lossy conversion, which could attribute another
+/// file's orphan to it. `None` only where the platform encoding
+/// is neither bytes nor wide units and the name is not UTF-8;
+/// such a name matches nothing (the ASCII legacy/short staging
+/// shapes still parse and can be reclaimed).
+fn name_units(name: &OsStr) -> Option<Vec<u32>> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        Some(name.as_bytes().iter().map(|b| u32::from(*b)).collect())
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        Some(name.encode_wide().map(u32::from).collect())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        name.to_str()
+            .map(|name| name.chars().map(u32::from).collect())
+    }
+}
+
+/// Parse an ASCII decimal stamp from sweep name units, with the
+/// same acceptance as `str::parse` for the integer types the
+/// sweep used before (optional leading `+`, leading zeros,
+/// overflow rejected).
+fn parse_stamp_units<T>(units: &[u32]) -> Option<T>
+where
+    T: TryFrom<u128>,
+{
+    let digits = match units.split_first() {
+        Some((&first, rest)) if first == u32::from(b'+') => rest,
+        _ => units,
+    };
+    if digits.is_empty() {
+        return None;
+    }
+    let mut value: u128 = 0;
+    for &unit in digits {
+        let digit = u8::try_from(unit).ok()?;
+        if !digit.is_ascii_digit() {
+            return None;
+        }
+        value = value
+            .checked_mul(10)?
+            .checked_add(u128::from(digit - b'0'))?;
+    }
+    T::try_from(value).ok()
 }
 
 /// One counter for every atomic tmp/snap sibling this process
@@ -2422,7 +2483,11 @@ pub fn sweep_orphan_tmp_files(dir: &Path, now_nanos: u128) -> usize {
 /// touching; orphans of the very file being written again are
 /// unambiguously this app's.
 pub fn sweep_orphan_tmp_files_for(path: &Path, now_nanos: u128) -> usize {
-    let (Some(dir), Some(base)) = (path.parent(), path.file_name().and_then(|n| n.to_str())) else {
+    // The base stays an `OsStr`: a destination whose name is not
+    // UTF-8 still has orphans to reclaim (its own long/short
+    // staging shapes and the legacy plain shape), and gating on
+    // `to_str()` here leaked every one of them forever.
+    let (Some(dir), Some(base)) = (path.parent(), path.file_name()) else {
         return 0;
     };
     let dir = if dir.as_os_str().is_empty() {
@@ -2438,7 +2503,7 @@ pub fn sweep_orphan_tmp_files_for(path: &Path, now_nanos: u128) -> usize {
 /// exist on the test machine.
 fn sweep_orphan_tmp_files_filtered(
     dir: &Path,
-    only_base: Option<&str>,
+    only_base: Option<&OsStr>,
     now_nanos: u128,
     pid_alive: &dyn Fn(u32) -> bool,
 ) -> usize {
@@ -2447,25 +2512,54 @@ fn sweep_orphan_tmp_files_filtered(
     };
     let own_pid = std::process::id();
     // The short staging base this destination's orphans carry
-    // when its name left no room for the long sibling shape.
-    let only_short = only_base.map(short_staging_base);
+    // when its name left no room for the long sibling shape,
+    // and the destination name itself in sweep units (see
+    // [`name_units`]) so a non-UTF-8 destination matches its
+    // own long-shape orphans exactly. `only_units` is
+    // `Some(None)` for a name the platform encoding cannot
+    // represent as units: it then matches no long shape, while
+    // the ASCII short/legacy shapes below still can.
+    let only_short = only_base.map(short_staging_base_for_name);
+    let only_units = only_base.map(name_units);
+    let ascii_units = |text: &str| -> Vec<u32> { text.bytes().map(u32::from).collect() };
+    let legacy_units = ascii_units(LEGACY_SHORT_STAGING_BASE);
+    let only_short_units = only_short.as_deref().map(ascii_units);
+    let dot = u32::from(b'.');
     let mut removed = 0;
     for entry in entries.flatten() {
         let name = entry.file_name();
-        let Some(name) = name.to_str() else { continue };
+        let Some(name) = name_units(&name) else {
+            continue;
+        };
         // Split from the right:
         // <base>.tmp.<pid>.<counter>.<nanos> (new content awaiting
         // rename) or <base>.snap.<pid>.<counter>.<nanos> (old
         // content snapshotted before an in-place overwrite).
-        let mut parts = name.rsplitn(4, '.');
-        let (Some(nanos), Some(counter), Some(pid), Some(base)) =
-            (parts.next(), parts.next(), parts.next(), parts.next())
+        // The last three dots separate the stamps; everything
+        // before them is the base, dots and non-UTF-8 units in
+        // the destination name included.
+        let mut dots = name
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(|(_, unit)| **unit == dot)
+            .map(|(index, _)| index);
+        let (Some(nanos_dot), Some(counter_dot), Some(pid_dot)) =
+            (dots.next(), dots.next(), dots.next())
         else {
             continue;
         };
-        let (dest, is_tmp) = match base.strip_suffix(".tmp") {
+        let base = &name[..pid_dot];
+        let pid = &name[pid_dot + 1..counter_dot];
+        let counter = &name[counter_dot + 1..nanos_dot];
+        let nanos = &name[nanos_dot + 1..];
+        let strip_ascii_suffix = |suffix: &str| -> Option<&[u32]> {
+            let suffix = ascii_units(suffix);
+            base.strip_suffix(suffix.as_slice())
+        };
+        let (dest, is_tmp) = match strip_ascii_suffix(".tmp") {
             Some(dest) => (dest, true),
-            None => match base.strip_suffix(".snap") {
+            None => match strip_ascii_suffix(".snap") {
                 Some(dest) => (dest, false),
                 None => continue,
             },
@@ -2473,20 +2567,31 @@ fn sweep_orphan_tmp_files_filtered(
         if dest.is_empty() {
             continue;
         }
-        if let Some(only) = only_base {
+        if only_base.is_some() {
             // The legacy plain short staging base names no
             // destination (see [`LEGACY_SHORT_STAGING_BASE`]);
             // only its `.tmp` shape was ever minted, and the
             // dead-pid/age/mtime guards below still decide.
-            let legacy = is_tmp && dest == LEGACY_SHORT_STAGING_BASE;
-            if dest != only && Some(dest) != only_short.as_deref() && !legacy {
+            let legacy = is_tmp && dest == legacy_units.as_slice();
+            let own_long = only_units
+                .as_ref()
+                .is_some_and(|units| units.as_deref() == Some(dest));
+            let own_short = only_short_units.as_deref() == Some(dest);
+            if !own_long && !own_short && !legacy {
                 continue;
             }
         }
-        let (Ok(pid), Ok(nanos)) = (pid.parse::<u32>(), nanos.parse::<u128>()) else {
+        let (Some(pid), Some(nanos)) = (
+            parse_stamp_units::<u32>(pid),
+            parse_stamp_units::<u128>(nanos),
+        ) else {
             continue;
         };
-        if counter.is_empty() || !counter.bytes().all(|b| b.is_ascii_hexdigit()) {
+        if counter.is_empty()
+            || !counter
+                .iter()
+                .all(|unit| u8::try_from(*unit).is_ok_and(|b| b.is_ascii_hexdigit()))
+        {
             continue;
         }
         // pid 0 is never a writer; a live pid may still be writing
@@ -9123,7 +9228,7 @@ mod tests {
         assert_eq!(fs::read_to_string(&path).unwrap(), "new");
         assert_eq!(seen.len(), 2, "one long attempt, one short retry: {seen:?}");
         assert!(
-            seen[1].starts_with(&format!("{}.tmp.", short_staging_base("macro.mcr"))),
+            seen[1].starts_with(&format!("{}.tmp.", short_staging_base_for_name(std::ffi::OsStr::new("macro.mcr")))),
             "short staging carries the destination hash: {}",
             seen[1]
         );
@@ -9732,8 +9837,12 @@ mod tests {
 
         // The stale sweep reclaims the orphan but still does not
         // roll the destination back.
-        let removed =
-            sweep_orphan_tmp_files_filtered(&dir, Some("macro.mcr"), now_nanos, &|_| false);
+        let removed = sweep_orphan_tmp_files_filtered(
+            &dir,
+            Some(std::ffi::OsStr::new("macro.mcr")),
+            now_nanos,
+            &|_| false,
+        );
         assert_eq!(removed, 1);
         assert!(!snap.exists());
         assert_eq!(fs::read_to_string(&dest).unwrap(), "newer-content");
@@ -9783,7 +9892,12 @@ mod tests {
         // Injected dead-pid predicate: pid 4242 may exist on the
         // test machine, and a live writer's orphan must survive.
         assert_eq!(
-            sweep_orphan_tmp_files_filtered(&dir, Some("macro.mcr"), now_nanos, &|_| false),
+            sweep_orphan_tmp_files_filtered(
+                &dir,
+                Some(std::ffi::OsStr::new("macro.mcr")),
+                now_nanos,
+                &|_| false
+            ),
             1
         );
         assert!(!orphan.exists());
@@ -9838,12 +9952,12 @@ mod tests {
         };
         let name = format!("{}.mcr", "a".repeat(246));
         assert_eq!(name.len(), 250);
-        let base = short_staging_base(&name);
+        let base = short_staging_base_for_name(std::ffi::OsStr::new(&name));
         let orphan_tmp = dir.join(format!("{base}.tmp.4242.1a.{}", now_nanos - 2 * hour));
         let orphan_snap = dir.join(format!("{base}.snap.4242.1b.{}", now_nanos - 2 * hour));
         let other = dir.join(format!(
             "{}.tmp.4242.1c.{}",
-            short_staging_base("other.mcr"),
+            short_staging_base_for_name(std::ffi::OsStr::new("other.mcr")),
             now_nanos - 2 * hour
         ));
         for p in [&orphan_tmp, &orphan_snap, &other] {
@@ -9851,7 +9965,12 @@ mod tests {
             age_mtime(p);
         }
         assert_eq!(
-            sweep_orphan_tmp_files_filtered(&dir, Some(&name), now_nanos, &|_| false),
+            sweep_orphan_tmp_files_filtered(
+                &dir,
+                Some(std::ffi::OsStr::new(&name)),
+                now_nanos,
+                &|_| false
+            ),
             2,
             "both short orphans of this destination swept"
         );
@@ -9908,7 +10027,12 @@ mod tests {
         age_mtime(&legacy_snap);
         // `legacy_fresh` keeps its fresh mtime despite the old stamp.
         assert_eq!(
-            sweep_orphan_tmp_files_filtered(&dir, Some("macro.mcr"), now_nanos, &|_| false),
+            sweep_orphan_tmp_files_filtered(
+                &dir,
+                Some(std::ffi::OsStr::new("macro.mcr")),
+                now_nanos,
+                &|_| false
+            ),
             1,
             "the legacy short-staging orphan is reclaimed"
         );
@@ -9921,6 +10045,151 @@ mod tests {
             legacy_fresh.exists(),
             "fresh mtime is not proof of orphanhood"
         );
+    }
+
+    /// A destination whose file name is not UTF-8 must not
+    /// disable the per-destination sweep: its own long-shape
+    /// and short-hash orphans and the legacy plain
+    /// `.omr-save.tmp.…` orphan are reclaimed under the same
+    /// dead-pid/age/mtime guards, while another non-UTF-8
+    /// destination's orphan, a name that only matches through
+    /// lossy conversion, a legacy `.snap` (never minted), a
+    /// fresh-mtime legacy tmp and a live writer's legacy tmp
+    /// all stay. The unfiltered sweep likewise recognises the
+    /// exact shape under a non-UTF-8 name.
+    #[cfg(unix)]
+    #[test]
+    fn sweep_orphan_tmp_files_for_non_utf8_destination() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = temp_file("orphan-sweep-non-utf8")
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let now_nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let hour: u128 = 3_600_000_000_000;
+        let stamp = now_nanos - 2 * hour;
+        let age_mtime = |path: &Path| {
+            fs::OpenOptions::new()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_nanos(stamp as u64))
+                .unwrap();
+        };
+        let dest_name = std::ffi::OsStr::from_bytes(b"macro-\xff.mcr");
+        let dest = dir.join(dest_name);
+        fs::write(&dest, "old").unwrap();
+        // Sibling name = raw destination bytes plus an ASCII
+        // staging suffix, exactly as the atomic writer mints it.
+        let sibling = |base: &[u8], suffix: String| -> PathBuf {
+            let mut name = base.to_vec();
+            name.extend_from_slice(suffix.as_bytes());
+            dir.join(std::ffi::OsStr::from_bytes(&name))
+        };
+        let own_long = sibling(b"macro-\xff.mcr", format!(".tmp.4242.1a.{stamp}"));
+        let own_snap = sibling(b"macro-\xff.mcr", format!(".snap.4242.1b.{stamp}"));
+        let own_short = dir.join(format!(
+            "{}.tmp.4242.1c.{stamp}",
+            short_staging_base_for(&dest)
+        ));
+        let legacy = dir.join(format!(".omr-save.tmp.4242.1d.{stamp}"));
+        let other = sibling(b"macro-\xfe.mcr", format!(".tmp.4242.1e.{stamp}"));
+        // The UTF-8 replacement character: what a lossy
+        // conversion of the destination name would produce.
+        // Its orphan is a different file's and must stay.
+        let lossy_lookalike = dir.join(format!("macro-\u{fffd}.mcr.tmp.4242.1f.{stamp}"));
+        let legacy_snap = dir.join(format!(".omr-save.snap.4242.20.{stamp}"));
+        let legacy_fresh = dir.join(format!(".omr-save.tmp.4242.21.{stamp}"));
+        let legacy_live = dir.join(format!(".omr-save.tmp.4243.22.{stamp}"));
+        let user = sibling(b"macro-\xff.mcr", ".tmp.notes".to_string());
+        for path in [
+            &own_long,
+            &own_snap,
+            &own_short,
+            &legacy,
+            &other,
+            &lossy_lookalike,
+            &legacy_snap,
+            &legacy_fresh,
+            &legacy_live,
+            &user,
+        ] {
+            fs::write(path, "x").unwrap();
+        }
+        for path in [
+            &own_long,
+            &own_snap,
+            &own_short,
+            &legacy,
+            &other,
+            &lossy_lookalike,
+            &legacy_snap,
+            &legacy_live,
+            &user,
+        ] {
+            age_mtime(path);
+        }
+        // `legacy_fresh` keeps its fresh mtime; pid 4243 is the
+        // injected live writer.
+        assert_eq!(
+            sweep_orphan_tmp_files_filtered(&dir, Some(dest_name), now_nanos, &|pid| pid == 4243),
+            4,
+            "own long/snap/short orphans and the legacy orphan are reclaimed"
+        );
+        for path in [&own_long, &own_snap, &own_short, &legacy] {
+            assert!(!path.exists(), "{} must be swept", path.display());
+        }
+        for path in [
+            &other,
+            &lossy_lookalike,
+            &legacy_snap,
+            &legacy_fresh,
+            &legacy_live,
+            &user,
+            &dest,
+        ] {
+            assert!(path.exists(), "{} must survive the sweep", path.display());
+        }
+
+        // The public per-destination entry point reaches the
+        // sweep for this destination too (it used to return
+        // early on the non-UTF-8 name). Whether the planted
+        // legacy orphan goes depends on pid 4242 being dead on
+        // this machine, exactly as for a UTF-8 destination.
+        let legacy2 = dir.join(format!(".omr-save.tmp.4242.23.{stamp}"));
+        fs::write(&legacy2, "x").unwrap();
+        age_mtime(&legacy2);
+        let removed = sweep_orphan_tmp_files_for(&dest, now_nanos);
+        // The still-planted legacy tmp stamped with the
+        // injected-live pid goes too when that pid is really
+        // dead on this machine.
+        assert_eq!(
+            removed,
+            usize::from(!pid_is_alive(4242)) + usize::from(!pid_is_alive(4243))
+        );
+        assert_eq!(legacy2.exists(), pid_is_alive(4242));
+        assert_eq!(legacy_live.exists(), pid_is_alive(4243));
+
+        // The unfiltered sweep recognises the exact shape under
+        // the remaining non-UTF-8 names as well (and the
+        // `.omr-save.snap` shape, which only the narrowed sweep
+        // refuses because no legacy snap was ever minted for a
+        // destination).
+        assert_eq!(
+            sweep_orphan_tmp_files_filtered(&dir, None, now_nanos, &|pid| pid == 4243),
+            3,
+            "other, lossy-lookalike and legacy-snap orphans swept unfiltered"
+        );
+        assert!(!other.exists());
+        assert!(!lossy_lookalike.exists());
+        assert!(!legacy_snap.exists());
+        for path in [&legacy_fresh, &user, &dest] {
+            assert!(path.exists(), "{} must survive the sweep", path.display());
+        }
+        assert_eq!(legacy_live.exists(), pid_is_alive(4243));
     }
 
     /// The in-place fallback must refuse BEFORE touching the file

@@ -1874,12 +1874,12 @@ fn autostart_token_field_codes_only(token: &[(char, bool)]) -> bool {
 }
 
 /// Values the `%c`/`%k` field codes expand from when they are
-/// embedded in the program token: the entry's (unlocalised)
-/// `Name` and the desktop file's own location. Either may be
-/// unknown — a localised `Name[xx]` may be the one the desktop
-/// picks for the session locale, and a caller may not know
-/// where the entry lives — in which case a token embedding the
-/// code is undecidable rather than guessed.
+/// embedded in the program token: the entry's `Name` as the
+/// session locale selects it (see [`autostart_entry_name`]) and
+/// the desktop file's own location. Either may be unknown — no
+/// `Name` the locale selects, or a caller may not know where
+/// the entry lives — in which case a token embedding the code
+/// is undecidable rather than guessed.
 #[cfg(any(target_os = "linux", test))]
 #[derive(Default)]
 struct AutostartExecExpansion<'a> {
@@ -1918,18 +1918,149 @@ impl AutostartExecTarget {
     }
 }
 
-/// The entry's `Name` for `%c` expansion, keyfile-unescaped.
-/// `None` when the name is missing/empty/unparseable, or any
-/// localised `Name[xx]` is present: `%c` is the *translated*
-/// name, and which localisation the session locale picks is
-/// not something this reader can reproduce faithfully, so a
-/// token embedding `%c` then declines instead of probing a
-/// guessed program path. Last `Name` wins, like the probe's
-/// duplicate-key handling.
+/// One locale name in `lang[_COUNTRY][.ENCODING][@MODIFIER]`
+/// form, split for matching: the encoding is validated then
+/// dropped, as the desktop-entry matching rules strip it.
+/// `None` for anything outside that form (extra fields, empty
+/// parts, stray characters) — such a name cannot be matched
+/// faithfully, so the caller declines rather than guesses.
 #[cfg(any(target_os = "linux", test))]
-fn autostart_entry_name(text: &str) -> Option<String> {
+fn autostart_locale_parts(locale: &str) -> Option<(&str, Option<&str>, Option<&str>)> {
+    let (base, modifier) = match locale.split_once('@') {
+        Some((base, modifier)) => {
+            if modifier.is_empty()
+                || !modifier
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            {
+                return None;
+            }
+            (base, Some(modifier))
+        }
+        None => (locale, None),
+    };
+    let base = match base.split_once('.') {
+        Some((base, encoding)) => {
+            if encoding.is_empty()
+                || !encoding
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            {
+                return None;
+            }
+            base
+        }
+        None => base,
+    };
+    let (lang, country) = match base.split_once('_') {
+        Some((lang, country)) => {
+            if country.is_empty() || !country.chars().all(|c| c.is_ascii_alphanumeric()) {
+                return None;
+            }
+            (lang, Some(country))
+        }
+        None => (base, None),
+    };
+    if lang.is_empty() || !lang.chars().all(|c| c.is_ascii_alphabetic()) {
+        return None;
+    }
+    Some((lang, country, modifier))
+}
+
+/// `Name[LOCALE]` postfixes to try for one locale, most
+/// specific first: `lang_COUNTRY@MODIFIER`, `lang_COUNTRY`,
+/// `lang@MODIFIER`, `lang` (the parts the locale does not
+/// carry are simply not tried — a locale without a modifier
+/// never matches a key with one, and likewise for country).
+#[cfg(any(target_os = "linux", test))]
+fn autostart_locale_candidates_for(locale: &str) -> Option<Vec<String>> {
+    let (lang, country, modifier) = autostart_locale_parts(locale)?;
+    let mut candidates = Vec::new();
+    if let (Some(country), Some(modifier)) = (country, modifier) {
+        candidates.push(format!("{lang}_{country}@{modifier}"));
+    }
+    if let Some(country) = country {
+        candidates.push(format!("{lang}_{country}"));
+    }
+    if let Some(modifier) = modifier {
+        candidates.push(format!("{lang}@{modifier}"));
+    }
+    candidates.push(lang.to_string());
+    Some(candidates)
+}
+
+/// Ordered `Name[LOCALE]` postfixes the session locale selects
+/// from, from the locale environment values (injected so tests
+/// never read the real environment). `LANGUAGE` is a
+/// colon-separated priority list and wins outright: each entry
+/// is tried with its full fallback chain before the next, and
+/// when none of them matches the unlocalised `Name` is used —
+/// the `LC_*`/`LANG` language is not consulted as a further
+/// fallback. Without `LANGUAGE`, the first non-empty of
+/// `LC_ALL`, `LC_MESSAGES`, `LANG` is the locale (empty values
+/// count as unset). No locale at all yields no candidates, so
+/// only the unlocalised `Name` can be selected. `None` when a
+/// value that decides the selection is not a locale name this
+/// reader can match faithfully.
+#[cfg(any(target_os = "linux", test))]
+fn autostart_locale_candidates(
+    language: Option<&str>,
+    lc_all: Option<&str>,
+    lc_messages: Option<&str>,
+    lang: Option<&str>,
+) -> Option<Vec<String>> {
+    let mut candidates: Vec<String> = Vec::new();
+    let mut push = |locale: &str| -> Option<()> {
+        for candidate in autostart_locale_candidates_for(locale)? {
+            if !candidates.contains(&candidate) {
+                candidates.push(candidate);
+            }
+        }
+        Some(())
+    };
+    if let Some(language) = language {
+        let mut listed = false;
+        for locale in language.split(':').filter(|locale| !locale.is_empty()) {
+            listed = true;
+            push(locale)?;
+        }
+        if listed {
+            return Some(candidates);
+        }
+    }
+    if let Some(locale) = [lc_all, lc_messages, lang]
+        .into_iter()
+        .flatten()
+        .find(|locale| !locale.is_empty())
+    {
+        push(locale)?;
+    }
+    Some(candidates)
+}
+
+/// The entry's `Name` for `%c` expansion, keyfile-unescaped:
+/// `%c` is the *translated* name, so a localised
+/// `Name[LOCALE]` matching `candidates` (see
+/// [`autostart_locale_candidates`]) wins over the unlocalised
+/// `Name`, which is the fallback when no localisation matches
+/// — including an entry carrying only `Name[LOCALE]` keys,
+/// which expands when one matches and declines when none
+/// does. `None` when the selected name is
+/// missing/empty/unparseable, when the locale selection itself
+/// is undecidable (`candidates` is `None`) while localised
+/// keys are present, or when a `Name[…]` key is not in
+/// `Name[lang[_COUNTRY][.ENCODING][@MODIFIER]]` form (which
+/// localisation the desktop would pick for it cannot be
+/// reproduced, so a token embedding `%c` declines instead of
+/// probing a guessed program path). Last key wins per name,
+/// like the probe's duplicate-key handling; a key's encoding
+/// part is stripped before matching, so `Name[vi.UTF-8]`
+/// counts as `Name[vi]`.
+#[cfg(any(target_os = "linux", test))]
+fn autostart_entry_name(text: &str, candidates: Option<&[String]>) -> Option<String> {
     let mut in_entry = false;
     let mut name = None;
+    let mut localised: Vec<(String, String)> = Vec::new();
     for line in text.lines() {
         let line = line.trim();
         if line.starts_with('[') {
@@ -1941,11 +2072,32 @@ fn autostart_entry_name(text: &str) -> Option<String> {
         }
         if let Some((k, value)) = line.split_once('=') {
             let k = k.trim();
-            if k.starts_with("Name[") {
-                return None;
-            }
             if k == "Name" {
                 name = Some(value.trim().to_string());
+            } else if let Some(locale) = k.strip_prefix("Name[") {
+                let locale = locale.strip_suffix(']')?;
+                let (lang, country, modifier) = autostart_locale_parts(locale)?;
+                let mut key = lang.to_string();
+                if let Some(country) = country {
+                    key.push('_');
+                    key.push_str(country);
+                }
+                if let Some(modifier) = modifier {
+                    key.push('@');
+                    key.push_str(modifier);
+                }
+                let value = value.trim().to_string();
+                match localised.iter_mut().find(|(known, _)| *known == key) {
+                    Some((_, known)) => *known = value,
+                    None => localised.push((key, value)),
+                }
+            }
+        }
+    }
+    if !localised.is_empty() {
+        for candidate in candidates? {
+            if let Some((_, value)) = localised.iter().find(|(locale, _)| locale == candidate) {
+                return desktop_string_unescape(value).filter(|name| !name.is_empty());
             }
         }
     }
@@ -2548,6 +2700,7 @@ fn linux_autostart_registration_at(
     current_exe: &Path,
     current_desktops: &[&str],
     entry_path: Option<&Path>,
+    name_locales: Option<&[String]>,
 ) -> AutostartRegistration {
     if !autostart_entry_enabled(text) {
         return AutostartRegistration::default();
@@ -2618,7 +2771,7 @@ fn linux_autostart_registration_at(
             // is not healed away. A stale `TryExec` guard can
             // still heal it: the desktop skips the entry
             // whatever `Exec` expands to.
-            let name = autostart_entry_name(text);
+            let name = autostart_entry_name(text, name_locales);
             let expansion = AutostartExecExpansion {
                 name: name.as_deref(),
                 location: entry_path,
@@ -2656,14 +2809,16 @@ fn linux_autostart_registration_at(
 }
 
 /// [`linux_autostart_registration_at`] without a known entry
-/// location (`%k` embedded in the program token then declines).
+/// location (`%k` embedded in the program token then declines)
+/// and without a session locale (only the unlocalised `Name`
+/// can expand `%c`).
 #[cfg(test)]
 fn linux_autostart_registration(
     text: &str,
     current_exe: &Path,
     current_desktops: &[&str],
 ) -> AutostartRegistration {
-    linux_autostart_registration_at(text, current_exe, current_desktops, None)
+    linux_autostart_registration_at(text, current_exe, current_desktops, None, Some(&[]))
 }
 
 /// Registration of the entry inside `dir` (split out for tests).
@@ -2680,7 +2835,19 @@ fn linux_autostart_registration_in(dir: &Path, current_exe: &Path) -> AutostartR
                 .map(str::trim)
                 .filter(|name| !name.is_empty())
                 .collect();
-            linux_autostart_registration_at(&text, current_exe, &desktops, Some(&entry_path))
+            let name_locales = autostart_locale_candidates(
+                std::env::var("LANGUAGE").ok().as_deref(),
+                std::env::var("LC_ALL").ok().as_deref(),
+                std::env::var("LC_MESSAGES").ok().as_deref(),
+                std::env::var("LANG").ok().as_deref(),
+            );
+            linux_autostart_registration_at(
+                &text,
+                current_exe,
+                &desktops,
+                Some(&entry_path),
+                name_locales.as_deref(),
+            )
         }
         Err(_) => AutostartRegistration::default(),
     }
@@ -4976,8 +5143,7 @@ mod tests {
     /// launches instead of a literal `%c`/`%k` path that never
     /// exists and would heal a working entry away. When the
     /// expansion cannot be known faithfully — no/empty/invalid
-    /// `Name`, a localised `Name[xx]` the session locale might
-    /// pick instead, no known entry location, or an embedded
+    /// selected `Name`, no known entry location, or an embedded
     /// `%i` (two arguments, only meaningful standing alone) —
     /// the entry declines: not broken, no target, never healed
     /// over. Quoted or split codes and `%%` stay literal, as
@@ -4992,6 +5158,7 @@ mod tests {
                 current,
                 &["GNOME"],
                 Some(location),
+                Some(&[]),
             )
         };
         // Embedded %c expands from Name (last Name wins, keyfile
@@ -5004,6 +5171,12 @@ mod tests {
                 "/opt/My Launcher/run",
             ),
             ("Name=launcher\nExec=%c-helper\n", "launcher-helper"),
+            // No session locale: a localised Name the locale does
+            // not select does not shadow the unlocalised one.
+            (
+                "Name=MyLauncher\nName[vi]=TrinhChay\nExec=/opt/%c/run\n",
+                "/opt/MyLauncher/run",
+            ),
             // Embedded %k expands from the entry file location.
             (
                 "Exec=%k-helper\n",
@@ -5047,11 +5220,12 @@ mod tests {
         // Undecidable expansions decline: not broken, no target,
         // and the heal decision never probes or rewrites them.
         for body in [
-            // %c without a usable unlocalised Name.
+            // %c without a usable selected Name.
             "Exec=/opt/%c/run\n",
             "Name=\nExec=/opt/%c/run\n",
             "Name=Bad\\qName\nExec=/opt/%c/run\n",
-            "Name=MyLauncher\nName[vi]=TrinhChay\nExec=/opt/%c/run\n",
+            // Only a localised Name, and no locale selects it.
+            "Name[vi]=TrinhChay\nExec=/opt/%c/run\n",
             // Embedded %i, Icon present or not.
             "Exec=/opt/%i/run\n",
             "Icon=/opt/icon.png\nExec=/opt/%i/run\n",
@@ -5099,6 +5273,364 @@ mod tests {
                 Some(Path::new(&format!("{}-helper", path.display())))
             );
             let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// `%c` is the translated name: a localised `Name[LOCALE]`
+    /// the session locale selects expands embedded in the
+    /// program token — preferred over the unlocalised `Name`,
+    /// and on its own when the entry carries no unlocalised
+    /// `Name` at all — instead of declining. Selection follows
+    /// `LANGUAGE` (a colon-separated priority list, each entry
+    /// with its full fallback chain, winning outright over the
+    /// `LC_*`/`LANG` language), else the first non-empty of
+    /// `LC_ALL`, `LC_MESSAGES`, `LANG`; each locale tries
+    /// `lang_COUNTRY@MODIFIER`, `lang_COUNTRY`, `lang@MODIFIER`,
+    /// `lang`, then the unlocalised `Name`. The locale values
+    /// are injected, never read from the real environment. No
+    /// matching localisation and no unlocalised `Name`, a
+    /// selected name that is empty/unparseable, a malformed
+    /// `Name[…]` key, or a deciding locale value that cannot
+    /// be matched faithfully still declines: not broken, no
+    /// target, never healed over.
+    #[test]
+    fn autostart_exec_localised_name_codes() {
+        let current = Path::new("/opt/new/openrecorder-launcher");
+        let reg = |body: &str,
+                   language: Option<&str>,
+                   lc_all: Option<&str>,
+                   lc_messages: Option<&str>,
+                   lang: Option<&str>| {
+            let candidates = autostart_locale_candidates(language, lc_all, lc_messages, lang);
+            linux_autostart_registration_at(
+                &format!("[Desktop Entry]\nType=Application\n{body}"),
+                current,
+                &["GNOME"],
+                None,
+                candidates.as_deref(),
+            )
+        };
+        // Candidate order for one locale, encoding stripped.
+        assert_eq!(
+            autostart_locale_candidates(None, None, None, Some("sr_RS.UTF-8@latin")),
+            Some(vec![
+                "sr_RS@latin".to_string(),
+                "sr_RS".to_string(),
+                "sr@latin".to_string(),
+                "sr".to_string(),
+            ])
+        );
+        // (body, LANGUAGE, LC_ALL, LC_MESSAGES, LANG, target)
+        for (body, language, lc_all, lc_messages, lang, target) in [
+            // Localised only, selected by the locale.
+            (
+                "Name[vi]=TrinhChay\nExec=/opt/%c/run\n",
+                None,
+                None,
+                None,
+                Some("vi_VN.UTF-8"),
+                "/opt/TrinhChay/run",
+            ),
+            // A matching localisation beats the unlocalised Name;
+            // keyfile escapes in it are undone, last duplicate wins.
+            (
+                "Name=MyLauncher\nName[vi]=Old\nName[vi]=Trinh\\sChay\nExec=/opt/%c/run\n",
+                None,
+                None,
+                None,
+                Some("vi"),
+                "/opt/Trinh Chay/run",
+            ),
+            // Fallback chain, most specific first: country before
+            // modifier when both could match.
+            (
+                "Name=Plain\nName[sr]=Lang\nName[sr@latin]=Modifier\n\
+                 Name[sr_RS]=Country\nName[sr_RS@latin]=Full\nExec=/opt/%c/run\n",
+                None,
+                None,
+                None,
+                Some("sr_RS.UTF-8@latin"),
+                "/opt/Full/run",
+            ),
+            (
+                "Name=Plain\nName[sr]=Lang\nName[sr@latin]=Modifier\n\
+                 Name[sr_RS]=Country\nExec=/opt/%c/run\n",
+                None,
+                None,
+                None,
+                Some("sr_RS@latin"),
+                "/opt/Country/run",
+            ),
+            (
+                "Name=Plain\nName[sr]=Lang\nName[sr@latin]=Modifier\nExec=/opt/%c/run\n",
+                None,
+                None,
+                None,
+                Some("sr_RS@latin"),
+                "/opt/Modifier/run",
+            ),
+            (
+                "Name=Plain\nName[sr]=Lang\nExec=/opt/%c/run\n",
+                None,
+                None,
+                None,
+                Some("sr_RS@latin"),
+                "/opt/Lang/run",
+            ),
+            // A locale without a modifier/country never matches a
+            // key carrying one; the unlocalised Name is used.
+            (
+                "Name=Plain\nName[sr@latin]=Modifier\nExec=/opt/%c/run\n",
+                None,
+                None,
+                None,
+                Some("sr_RS"),
+                "/opt/Plain/run",
+            ),
+            (
+                "Name=Plain\nName[sr_RS]=Country\nName[sr]=Lang\nExec=/opt/%c/run\n",
+                None,
+                None,
+                None,
+                Some("sr@latin"),
+                "/opt/Lang/run",
+            ),
+            // The encoding part of a key is stripped before
+            // matching, so it duplicates the bare locale key.
+            (
+                "Name[vi]=Old\nName[vi.UTF-8]=New\nExec=/opt/%c/run\n",
+                None,
+                None,
+                None,
+                Some("vi_VN"),
+                "/opt/New/run",
+            ),
+            // LANGUAGE: each list entry's whole chain is tried
+            // before the next entry, and it wins over LANG.
+            (
+                "Name=Plain\nName[vi]=Vi\nName[fr]=Fr\nExec=/opt/%c/run\n",
+                Some("fr_CA:vi_VN"),
+                None,
+                None,
+                Some("vi_VN"),
+                "/opt/Fr/run",
+            ),
+            (
+                "Name[vi]=Vi\nExec=/opt/%c/run\n",
+                Some("fr_CA:vi"),
+                None,
+                None,
+                None,
+                "/opt/Vi/run",
+            ),
+            // LANGUAGE matching nothing falls back to the
+            // unlocalised Name, not to the LANG language.
+            (
+                "Name=Plain\nName[vi]=Vi\nExec=/opt/%c/run\n",
+                Some("fr"),
+                None,
+                None,
+                Some("vi_VN"),
+                "/opt/Plain/run",
+            ),
+            // An empty LANGUAGE list does not decide anything.
+            (
+                "Name[vi]=Vi\nExec=/opt/%c/run\n",
+                Some("::"),
+                Some("vi_VN"),
+                None,
+                None,
+                "/opt/Vi/run",
+            ),
+            // LC_ALL beats LC_MESSAGES beats LANG; empty values
+            // count as unset.
+            (
+                "Name=Plain\nName[fr]=Fr\nName[vi]=Vi\nName[de]=De\nExec=/opt/%c/run\n",
+                None,
+                Some("fr_FR"),
+                Some("vi_VN"),
+                Some("de_DE"),
+                "/opt/Fr/run",
+            ),
+            (
+                "Name=Plain\nName[fr]=Fr\nName[vi]=Vi\nName[de]=De\nExec=/opt/%c/run\n",
+                None,
+                Some(""),
+                Some("vi_VN"),
+                Some("de_DE"),
+                "/opt/Vi/run",
+            ),
+            (
+                "Name=Plain\nName[fr]=Fr\nName[vi]=Vi\nName[de]=De\nExec=/opt/%c/run\n",
+                None,
+                None,
+                Some(""),
+                Some("de_DE"),
+                "/opt/De/run",
+            ),
+            // The C locale selects Name[C], else the unlocalised.
+            (
+                "Name=Plain\nName[C]=CName\nName[vi]=Vi\nExec=/opt/%c/run\n",
+                None,
+                Some("C"),
+                None,
+                Some("vi_VN"),
+                "/opt/CName/run",
+            ),
+            (
+                "Name=Plain\nName[vi]=Vi\nExec=/opt/%c/run\n",
+                None,
+                Some("C.UTF-8"),
+                None,
+                Some("vi_VN"),
+                "/opt/Plain/run",
+            ),
+            // A Name parked in a [Desktop Action] section is not
+            // the entry's name.
+            (
+                "Name[vi]=Vi\nExec=/opt/%c/run\n[Desktop Action x]\n\
+                 Name[vi]=Action\nName=ActionPlain\n",
+                None,
+                None,
+                None,
+                Some("vi"),
+                "/opt/Vi/run",
+            ),
+            // An undecidable locale value does not block the
+            // unlocalised Name when no localisation exists.
+            (
+                "Name=Plain\nExec=/opt/%c/run\n",
+                None,
+                None,
+                None,
+                Some("not a locale"),
+                "/opt/Plain/run",
+            ),
+        ] {
+            let r = reg(body, language, lc_all, lc_messages, lang);
+            assert!(!r.exec_broken, "{body:?}");
+            assert_eq!(r.target.as_deref(), Some(Path::new(target)), "{body:?}");
+        }
+        // The localised expanded target is what the heal
+        // decision probes, like any other expanded program.
+        let r = reg(
+            "Name[vi]=TrinhChay\nExec=/opt/%c/run\n",
+            None,
+            None,
+            None,
+            Some("vi_VN.UTF-8"),
+        );
+        assert!(!autostart_heal_needed(
+            true,
+            r.target.as_deref(),
+            current,
+            true
+        ));
+        assert!(autostart_heal_needed(
+            true,
+            r.target.as_deref(),
+            current,
+            false
+        ));
+        // Undecidable selections decline: not broken, no target,
+        // and the heal decision never probes or rewrites them.
+        for (body, language, lc_all, lc_messages, lang) in [
+            // Localised only and no locale selects it.
+            (
+                "Name[vi]=Vi\nExec=/opt/%c/run\n",
+                None,
+                None,
+                None,
+                Some("fr_FR"),
+            ),
+            ("Name[vi]=Vi\nExec=/opt/%c/run\n", None, None, None, None),
+            // LANGUAGE matching nothing does not fall through to
+            // the LANG language for a localised-only entry.
+            (
+                "Name[vi]=Vi\nExec=/opt/%c/run\n",
+                Some("fr"),
+                None,
+                None,
+                Some("vi_VN"),
+            ),
+            // The selected localisation is empty/unparseable: no
+            // fallback to the unlocalised Name the desktop would
+            // not have used either.
+            (
+                "Name=Plain\nName[vi]=\nExec=/opt/%c/run\n",
+                None,
+                None,
+                None,
+                Some("vi"),
+            ),
+            (
+                "Name=Plain\nName[vi]=Bad\\qName\nExec=/opt/%c/run\n",
+                None,
+                None,
+                None,
+                Some("vi"),
+            ),
+            // A malformed Name[…] key might be the one the
+            // desktop picks, so it declines even beside a match.
+            (
+                "Name=Plain\nName[vi]=Vi\nName[fr=Fr\nExec=/opt/%c/run\n",
+                None,
+                None,
+                None,
+                Some("vi"),
+            ),
+            (
+                "Name=Plain\nName[]=Empty\nExec=/opt/%c/run\n",
+                None,
+                None,
+                None,
+                Some("vi"),
+            ),
+            (
+                "Name=Plain\nName[_VN]=NoLang\nExec=/opt/%c/run\n",
+                None,
+                None,
+                None,
+                Some("vi_VN"),
+            ),
+            // A deciding locale value that is not a locale name
+            // cannot be matched faithfully while localised keys
+            // are present.
+            (
+                "Name=Plain\nName[vi]=Vi\nExec=/opt/%c/run\n",
+                None,
+                None,
+                None,
+                Some("vi VN"),
+            ),
+            (
+                "Name=Plain\nName[vi]=Vi\nExec=/opt/%c/run\n",
+                Some("vi:bad locale"),
+                None,
+                None,
+                None,
+            ),
+            (
+                "Name=Plain\nName[vi]=Vi\nExec=/opt/%c/run\n",
+                None,
+                Some("vi_VN.UTF-8@latin@x"),
+                None,
+                Some("vi_VN"),
+            ),
+        ] {
+            let r = reg(body, language, lc_all, lc_messages, lang);
+            assert!(!r.exec_broken, "{body:?}");
+            assert_eq!(r.target, None, "{body:?}");
+            assert!(
+                !autostart_heal_needed_probed(
+                    true,
+                    r.target.as_deref(),
+                    r.exec_broken,
+                    current,
+                    |_| panic!("probe must not run for an undecidable entry")
+                ),
+                "{body:?}"
+            );
         }
     }
 

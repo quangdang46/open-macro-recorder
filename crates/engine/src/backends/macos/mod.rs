@@ -2107,33 +2107,26 @@ fn window_state_script(owner: &str, name: &str, state: i32) -> String {
     )
 }
 
-/// Standard tool locations a GUI launch's minimal inherited
-/// `PATH` omits, searched after `PATH` itself when resolving a
-/// bare-name `OPEN FILE` target (see `macos_resolve_bare_name`):
-/// Homebrew on Apple silicon and Intel, MacPorts, and the
-/// per-user local bin.
+/// The user's home directory for the bare-name search folders,
+/// or `None` when `HOME` is unset or empty.
+fn macos_home_dir() -> Option<std::path::PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+}
+
+/// Standard tool locations searched after `PATH` itself when
+/// resolving a bare-name `OPEN FILE` target (see
+/// `macos_resolve_bare_name` and `macos_pure::bare_name_bin_dirs`).
 fn macos_standard_bin_dirs() -> Vec<std::path::PathBuf> {
-    let mut dirs = vec![
-        std::path::PathBuf::from("/opt/homebrew/bin"),
-        std::path::PathBuf::from("/usr/local/bin"),
-        std::path::PathBuf::from("/opt/local/bin"),
-    ];
-    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
-        dirs.push(std::path::PathBuf::from(home).join(".local/bin"));
-    }
-    dirs
+    crate::backends::macos_pure::bare_name_bin_dirs(macos_home_dir().as_deref())
 }
 
 /// Application folders searched last for a bare-name `OPEN FILE`
-/// target (`Safari` -> `Safari.app`); user-installed locations
-/// win over the system one.
+/// target (`Safari` -> `Safari.app`; see
+/// `macos_pure::bare_name_app_dirs`).
 fn macos_app_dirs() -> Vec<std::path::PathBuf> {
-    let mut dirs = vec![std::path::PathBuf::from("/Applications")];
-    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
-        dirs.push(std::path::PathBuf::from(home).join("Applications"));
-    }
-    dirs.push(std::path::PathBuf::from("/System/Applications"));
-    dirs
+    crate::backends::macos_pure::bare_name_app_dirs(macos_home_dir().as_deref())
 }
 
 /// `Run` waits `WaitForExit(5000)` — same bounded-wait contract.

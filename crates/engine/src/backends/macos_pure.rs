@@ -500,6 +500,62 @@ pub fn pasteboard_utf8_text_capped(
     }
 }
 
+/// Standard tool locations searched after `PATH` itself when
+/// resolving a bare-name `OPEN FILE` target (see
+/// `macos_resolve_bare_name`): Homebrew on Apple silicon and
+/// Intel, MacPorts and the per-user local bin — the locations a
+/// GUI launch's minimal inherited `PATH` omits — then the system
+/// directories last, so a `PATH` that is empty or stripped of
+/// them (a launchd environment nobody curated) still resolves
+/// system tools without shadowing the preferred locations above.
+/// Pure with the home directory injected so the order is
+/// unit-testable off macOS.
+pub fn bare_name_bin_dirs(home: Option<&std::path::Path>) -> Vec<std::path::PathBuf> {
+    let mut dirs = vec![
+        std::path::PathBuf::from("/opt/homebrew/bin"),
+        std::path::PathBuf::from("/usr/local/bin"),
+        std::path::PathBuf::from("/opt/local/bin"),
+    ];
+    if let Some(home) = home {
+        dirs.push(home.join(".local/bin"));
+    }
+    dirs.extend(
+        ["/usr/bin", "/bin", "/usr/sbin", "/sbin"]
+            .into_iter()
+            .map(std::path::PathBuf::from),
+    );
+    dirs
+}
+
+/// Application folders searched last for a bare-name `OPEN FILE`
+/// target (`Safari` -> `Safari.app`): the per-user folder first,
+/// so a user-installed copy wins over the machine-wide one, then
+/// `/Applications`, then the system folder. Each machine-wide
+/// folder's `Utilities` subfolder is searched too — that is
+/// where the bundled utilities live (`Terminal`,
+/// `Activity Monitor`, `Disk Utility` under
+/// `/System/Applications/Utilities`), so a bare `Terminal`
+/// otherwise resolved nowhere even though the app is installed.
+/// Pure with the home directory injected, like
+/// [`bare_name_bin_dirs`].
+pub fn bare_name_app_dirs(home: Option<&std::path::Path>) -> Vec<std::path::PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(home) = home {
+        dirs.push(home.join("Applications"));
+    }
+    dirs.extend(
+        [
+            "/Applications",
+            "/Applications/Utilities",
+            "/System/Applications",
+            "/System/Applications/Utilities",
+        ]
+        .into_iter()
+        .map(std::path::PathBuf::from),
+    );
+    dirs
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -933,6 +989,105 @@ mod tests {
         assert_eq!(
             pasteboard_utf8_text_capped(b"", 0),
             ClipboardTextRead::Text(Some(String::new()))
+        );
+    }
+
+    /// Regression: the bare-name `OPEN FILE` search folders
+    /// missed the `Utilities` subfolders where the bundled
+    /// utilities live, so `OPEN FILE Terminal` resolved nowhere;
+    /// the per-user `~/Applications` also lost to `/Applications`
+    /// despite the stated user-copy-wins order, and an empty or
+    /// stripped `PATH` hid even system tools. Pin the folder
+    /// order and resolve through it end to end.
+    #[test]
+    fn bare_name_search_dirs_cover_utilities_user_apps_and_system_bin() {
+        use std::collections::HashSet;
+        use std::path::{Path, PathBuf};
+        let home = Path::new("/home/u");
+        assert_eq!(
+            bare_name_app_dirs(Some(home)),
+            vec![
+                PathBuf::from("/home/u/Applications"),
+                PathBuf::from("/Applications"),
+                PathBuf::from("/Applications/Utilities"),
+                PathBuf::from("/System/Applications"),
+                PathBuf::from("/System/Applications/Utilities"),
+            ]
+        );
+        assert_eq!(
+            bare_name_app_dirs(None).first().map(PathBuf::as_path),
+            Some(Path::new("/Applications"))
+        );
+        assert_eq!(
+            bare_name_bin_dirs(Some(home)),
+            vec![
+                PathBuf::from("/opt/homebrew/bin"),
+                PathBuf::from("/usr/local/bin"),
+                PathBuf::from("/opt/local/bin"),
+                PathBuf::from("/home/u/.local/bin"),
+                PathBuf::from("/usr/bin"),
+                PathBuf::from("/bin"),
+                PathBuf::from("/usr/sbin"),
+                PathBuf::from("/sbin"),
+            ]
+        );
+
+        let resolve = |path: &str, path_var: Option<&str>, existing: &[&str]| {
+            let existing: HashSet<PathBuf> = existing.iter().map(PathBuf::from).collect();
+            crate::backends::macos_resolve_bare_name(
+                path,
+                Path::new("/work"),
+                path_var.map(std::ffi::OsStr::new),
+                &bare_name_bin_dirs(Some(home)),
+                &bare_name_app_dirs(Some(home)),
+                &|p| existing.contains(p),
+                &|p| existing.contains(p),
+            )
+        };
+        // A bundled utility resolves from its Utilities folder,
+        // with a space in the name and with the suffix spelled.
+        assert_eq!(
+            resolve(
+                "Terminal",
+                Some("/usr/bin"),
+                &["/System/Applications/Utilities/Terminal.app"]
+            )
+            .as_deref(),
+            Some("/System/Applications/Utilities/Terminal.app")
+        );
+        assert_eq!(
+            resolve(
+                "Activity Monitor.app",
+                Some("/usr/bin"),
+                &["/System/Applications/Utilities/Activity Monitor.app"]
+            )
+            .as_deref(),
+            Some("/System/Applications/Utilities/Activity Monitor.app")
+        );
+        // The per-user copy wins over the machine-wide one.
+        assert_eq!(
+            resolve(
+                "Foo",
+                Some("/usr/bin"),
+                &["/home/u/Applications/Foo.app", "/Applications/Foo.app"]
+            )
+            .as_deref(),
+            Some("/home/u/Applications/Foo.app")
+        );
+        // An empty PATH still resolves a system tool, and the
+        // preferred locations still win over the system ones.
+        assert_eq!(
+            resolve("python3", Some(""), &["/usr/bin/python3"]).as_deref(),
+            Some("/usr/bin/python3")
+        );
+        assert_eq!(
+            resolve(
+                "python3",
+                None,
+                &["/usr/bin/python3", "/opt/homebrew/bin/python3"]
+            )
+            .as_deref(),
+            Some("/opt/homebrew/bin/python3")
         );
     }
 }
