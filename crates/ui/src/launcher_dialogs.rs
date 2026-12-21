@@ -3057,6 +3057,27 @@ fn autostart_try_exec_heal_needed(
     enabled && try_exec.is_some_and(|guard| probe_found(guard) == Some(false))
 }
 
+/// Restriction/user configuration the heal rewrite carries: the
+/// entry's preserved scope (`OnlyShowIn`/`NotShowIn`, gating keys
+/// and other user keys) verbatim, except a `TryExec` guard that
+/// proved stale (`Some(Some(false))` — present, and definitely
+/// resolved nowhere the desktop looks, relative guards included)
+/// is dropped, or the healed entry would stay skipped. A live
+/// or unknown guard is kept: dropping it would widen the entry
+/// exactly like dropping the desktop restriction.
+fn autostart_restriction_for_heal(
+    restriction: Option<&AutostartDesktopRestriction>,
+    try_exec_found: Option<Option<bool>>,
+) -> Option<AutostartDesktopRestriction> {
+    let mut restriction = restriction.cloned();
+    if try_exec_found == Some(Some(false)) {
+        if let Some(restriction) = &mut restriction {
+            restriction.user_keys.retain(|(key, _)| key != "TryExec");
+        }
+    }
+    restriction
+}
+
 /// Heal a stale or broken autostart entry at launcher startup
 /// (see the section comment for the exact, narrow conditions).
 /// Launcher only: the entry launches the launcher exe, so the
@@ -3102,12 +3123,10 @@ pub fn heal_stale_auto_start_registration() {
         });
     }
     if heal {
-        let mut restriction = registration.desktop_restriction.clone();
-        if try_exec_found == Some(Some(false)) {
-            if let Some(restriction) = &mut restriction {
-                restriction.user_keys.retain(|(key, _)| key != "TryExec");
-            }
-        }
+        let restriction = autostart_restriction_for_heal(
+            registration.desktop_restriction.as_ref(),
+            try_exec_found,
+        );
         if let Err(e) = apply_auto_start_heal(restriction.as_ref()) {
             // The error can embed the executable path verbatim; one
             // bounded escaped line, so a newline/control/bidi char
@@ -5940,6 +5959,136 @@ mod tests {
             let text = fs::read_to_string(&path).unwrap();
             assert!(!text.contains("OnlyShowIn"), "{text}");
             assert!(!text.contains("NotShowIn"), "{text}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The two heal triggers compose: a healthy `Exec` behind a
+    /// relative `TryExec` guard that resolves nowhere the
+    /// desktop looks heals (the desktop skips the entry), the
+    /// rewrite drops only the stale guard, and the included-here
+    /// `OnlyShowIn`/`NotShowIn` scope and other user keys survive
+    /// it — the entry must not come back widened to desktops the
+    /// user excluded. The same guard resolving in `PATH` heals
+    /// nothing, and a live/unknown guard is kept across a heal
+    /// triggered for another reason.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_autostart_stale_relative_try_exec_heal_preserves_restriction() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("autostart-heal-tryexec-restriction");
+        let home = dir.join("home");
+        let pathbin = dir.join("pathbin");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&pathbin).unwrap();
+        let current = Path::new("/opt/new/openrecorder-launcher");
+        let path = dir.join(AUTOSTART_DESKTOP_FILE);
+        let entry = "[Desktop Entry]\nType=Application\n\
+                     OnlyShowIn=GNOME;KDE;\nNotShowIn=XFCE;\n\
+                     X-Custom-Thing=keep-me\n\
+                     TryExec=omr-guard-absent-xyz\n\
+                     Exec=/opt/new/openrecorder-launcher\n";
+        fs::write(&path, entry).unwrap();
+        let reg = linux_autostart_registration(entry, current, &["GNOME"]);
+        // Healthy Exec, relative guard: only the guard can heal.
+        assert!(!reg.exec_broken, "{entry}");
+        assert_eq!(reg.target.as_deref(), Some(current));
+        assert_eq!(
+            reg.try_exec.as_deref(),
+            Some(Path::new("omr-guard-absent-xyz"))
+        );
+        let restriction = reg.desktop_restriction.as_ref().expect("restriction");
+        assert_eq!(restriction.only_show_in.as_deref(), Some("GNOME;KDE;"));
+        assert_eq!(restriction.not_show_in.as_deref(), Some("XFCE;"));
+
+        let guard_found = |path_var: &std::ffi::OsStr| {
+            let candidates = autostart_try_exec_candidates(
+                reg.try_exec.as_deref().unwrap(),
+                Some(path_var),
+                Some(&dir),
+                Some(&home),
+            )
+            .expect("probeable PATH");
+            let answers: Vec<Option<bool>> = candidates
+                .iter()
+                .map(|c| Some(autostart_target_executable(c)))
+                .collect();
+            autostart_try_exec_probe_combine(&answers)
+        };
+        let path_var = std::env::join_paths([&pathbin]).unwrap();
+
+        // Guard absent from PATH (and everywhere else the
+        // desktop looks): heal, dropping only the guard.
+        let found = guard_found(&path_var);
+        assert_eq!(found, Some(false));
+        assert!(autostart_try_exec_heal_needed(
+            true,
+            reg.try_exec.as_deref(),
+            |_| found
+        ));
+        let heal_restriction =
+            autostart_restriction_for_heal(reg.desktop_restriction.as_ref(), Some(found));
+        apply_auto_start_linux_in_with_restriction(
+            &dir,
+            None,
+            current,
+            true,
+            heal_restriction.as_ref(),
+        )
+        .unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        for preserved in [
+            "OnlyShowIn=GNOME;KDE;\n",
+            "NotShowIn=XFCE;\n",
+            "X-Custom-Thing=keep-me\n",
+            "Exec=/opt/new/openrecorder-launcher\n",
+        ] {
+            assert!(text.contains(preserved), "{preserved:?} in {text}");
+        }
+        assert!(!text.contains("TryExec"), "{text}");
+        // Healed entry is healthy here, still scoped away from
+        // the excluded desktop, still included on the other
+        // listed one.
+        let healed = linux_autostart_registration(&text, current, &["GNOME"]);
+        assert!(!healed.exec_broken, "{text}");
+        assert_eq!(healed.target.as_deref(), Some(current));
+        assert_eq!(healed.try_exec, None);
+        assert!(healed.desktop_restriction.is_some(), "{text}");
+        assert_eq!(
+            linux_autostart_registration(&text, current, &["XFCE"]),
+            AutostartRegistration::default(),
+            "{text}"
+        );
+        assert!(
+            linux_autostart_registration(&text, current, &["KDE"])
+                .desktop_restriction
+                .is_some(),
+            "{text}"
+        );
+
+        // The same relative guard resolving executable in PATH
+        // heals nothing; and across a heal for another reason a
+        // live or unknown guard is kept, scope included.
+        let guard = pathbin.join("omr-guard-absent-xyz");
+        fs::write(&guard, b"#!/bin/sh\n").unwrap();
+        fs::set_permissions(&guard, fs::Permissions::from_mode(0o755)).unwrap();
+        let found = guard_found(&path_var);
+        assert_eq!(found, Some(true));
+        assert!(!autostart_try_exec_heal_needed(
+            true,
+            reg.try_exec.as_deref(),
+            |_| found
+        ));
+        for found in [Some(Some(true)), Some(None), None] {
+            let kept = autostart_restriction_for_heal(reg.desktop_restriction.as_ref(), found)
+                .expect("restriction kept");
+            assert_eq!(kept.only_show_in.as_deref(), Some("GNOME;KDE;"));
+            assert!(
+                kept.user_keys
+                    .iter()
+                    .any(|(k, v)| k == "TryExec" && v == "omr-guard-absent-xyz"),
+                "{found:?} {kept:?}"
+            );
         }
         let _ = fs::remove_dir_all(&dir);
     }

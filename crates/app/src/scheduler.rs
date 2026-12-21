@@ -2126,7 +2126,7 @@ impl ScheduledMacros {
 
     /// Linux analogue of [`record_schtasks_marker`]: persist the cron
     /// spec fingerprint after a crontab install that did not report
-    /// failure. The fingerprint is prefixed `cron7:` so a home
+    /// failure. The fingerprint is prefixed `cron8:` so a home
     /// directory shared across a dual-boot (same `scheduled.json` +
     /// sidecar, different OS) cannot mistake a schtasks fingerprint
     /// for a cron one.
@@ -2241,20 +2241,21 @@ fn schtasks_spec_key(m: &ScheduledMacro, exe: &str) -> String {
 /// Stable fingerprint of everything the cron block derives from the
 /// entry + exe — same shape as [`schtasks_spec_key`] (the raw entry
 /// fields, so the fingerprint stays stable across launches), prefixed
-/// `cron7:` so the shared sidecar map cannot confuse it with a
+/// `cron8:` so the shared sidecar map cannot confuse it with a
 /// schtasks fingerprint on a dual-booted home directory.
 fn cron_spec_key(m: &ScheduledMacro, exe: &str) -> String {
-    // `cron7:` — the anchored "no crontab yet" recognition
-    // ([`CRON_NO_CRONTAB_PATTERN`]) changed the OneTime block's
+    // `cron8:` — the read-write lockfile open plus mtime refresh
+    // in [`CRON_LOCK_SETUP`] changed the OneTime block's
     // self-deletion script without changing any entry field (as
-    // the `PATH` augmentation prefix did at `cron6:`, the
+    // the anchored "no crontab yet" recognition did at `cron7:`,
+    // the `PATH` augmentation prefix at `cron6:`, the
     // advisory-lock prefix at `cron5:`, the checked
     // read/filter/install shape at `cron4:`, the OneTime
     // run-window bound at `cron3:` and the recurring start-date
     // guard at `cron2:`), so the fingerprint version bumps or
     // `apply_all` would dedup-skip existing blocks forever.
     format!(
-        "cron7:{}",
+        "cron8:{}",
         serde_json::to_string(&(exe, m)).unwrap_or_default()
     )
 }
@@ -2664,21 +2665,37 @@ const CRON_PATH_SETUP: &str =
 /// Fallbacks keep scheduling working where the lock cannot be
 /// taken, at the pre-lock race exposure: no `flock` binary
 /// (minimal/BusyBox-without-flock systems), or a lock path that
-/// is a symlink, a non-regular file (a planted FIFO would block
-/// the open forever), or unwritable (planted by another user)
-/// all proceed unlocked. The openability checks run BEFORE
-/// `exec 9>>...` because a failed redirection on the special
-/// builtin `exec` kills a non-interactive `sh` outright — there
-/// is no `||` recovery. When `flock` IS available but the lock
-/// stays held past the wait (8s, inside the runner's 10s kill
-/// so the caller gets a definitive failure and retries instead
-/// of an unknown status), the script aborts before touching
-/// the crontab rather than clobbering the holder's update.
+/// is a symlink, a non-regular file, or not readable+writable
+/// (planted by another user) all proceed unlocked. The
+/// openability checks run BEFORE `exec 9<>...` because a failed
+/// redirection on the special builtin `exec` kills a
+/// non-interactive `sh` outright — there is no `||` recovery.
+/// The open is `<>` (read-write, no truncation), not `>>`: the
+/// checks and the open are not atomic, and if the path is
+/// swapped for a FIFO in between (the name is predictable —
+/// that is what makes it shared), an append open blocks forever
+/// waiting for a reader, which for the OneTime self-deletion
+/// (no runner timeout under cron) hangs the deletion for good;
+/// a read-write open of a FIFO succeeds immediately and
+/// `flock` still works on it. A swap for a directory or an
+/// unopenable file instead kills the script before it touches
+/// the crontab — an abort the caller retries, never a clobber.
+/// When `flock` IS available but the lock stays held past the
+/// wait (8s, inside the runner's 10s kill so the caller gets a
+/// definitive failure and retries instead of an unknown
+/// status), the script likewise aborts before touching the
+/// crontab rather than clobbering the holder's update. After
+/// acquiring, `touch` refreshes the lockfile's mtime: nothing
+/// ever writes to it, so without this its timestamps age until
+/// a tmpfiles-style age cleanup of `/tmp` can unlink it while a
+/// script holds the lock, and the next script then creates and
+/// locks a fresh inode — both believing they hold the lock.
+/// Best-effort: no `touch` binary just keeps the old exposure.
 /// No double quotes, like [`CRON_TMP_SETUP`].
 const CRON_LOCK_SETUP: &str = "lk=/tmp/openrecorder-crontab-$(id -u 2>/dev/null).lock; \
     if command -v flock >/dev/null 2>&1 && [ ! -L $lk ] && \
-    { { [ -f $lk ] && [ -w $lk ]; } || { [ ! -e $lk ] && [ -w /tmp ]; }; }; \
-    then exec 9>>$lk; flock -w 8 9 || exit 1; fi; ";
+    { { [ -f $lk ] && [ -r $lk ] && [ -w $lk ]; } || { [ ! -e $lk ] && [ -w /tmp ]; }; }; \
+    then exec 9<>$lk; flock -w 8 9 || exit 1; touch $lk 2>/dev/null; fi; ";
 
 /// Temp-file setup shared by every crontab read/filter/install
 /// script: `$t` = current crontab, `$u` = filtered result, `$e` =
@@ -8653,6 +8670,14 @@ mod tests {
                 "{script}"
             );
             assert!(script.contains("flock -w 8 9 || exit 1"), "{script}");
+            // Read-write open, never append: a FIFO swapped in
+            // between the checks and the open must not block the
+            // script forever (see `CRON_LOCK_SETUP`), and the
+            // mtime refresh keeps age-based /tmp cleanup from
+            // unlinking the lockfile under its holder.
+            assert!(script.contains("exec 9<>$lk"), "{script}");
+            assert!(!script.contains("9>>"), "{script}");
+            assert!(script.contains("touch $lk"), "{script}");
             // OneTime embeds the deletion twice (run window and
             // missed window); upsert/remove lock once.
             let want = if script.contains("openrecorder-onetime") {
@@ -8873,6 +8898,178 @@ mod tests {
             let text = fs::read_to_string(&cron_file).unwrap();
             assert_eq!(text, "0 0 * * * /usr/bin/user-backup\n", "{text}");
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cron_concurrent_remove_and_upsert_do_not_resurrect_or_lose() {
+        // A remove racing an upsert of a different schedule: the
+        // stub's slow `crontab -l` widens the read-modify-write
+        // window so, unlocked, whichever installs second would
+        // resurrect the removed block or discard the new one.
+        // With the shared flock the remove stays removed, the
+        // upsert lands, and the unrelated jobs survive.
+        if !std::process::Command::new("sh")
+            .args(["-c", "command -v flock && command -v id"])
+            .stdout(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+        {
+            return; // no flock on this host: fallback path, nothing to pin
+        }
+        let dir = tmpdir("cron_concurrent_remove");
+        let _ = fs::remove_dir_all(&dir);
+        let bin = dir.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let cron_file = dir.join("crontab.txt");
+        let stub = bin.join("crontab");
+        fs::write(
+            &stub,
+            "#!/bin/sh\nif [ \"$1\" = \"-l\" ]; then cat \"$CRON_FILE\" 2>/dev/null; sleep 0.3; else cat > \"$CRON_FILE.tmp.$$\" && mv \"$CRON_FILE.tmp.$$\" \"$CRON_FILE\"; fi\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        fs::write(&cron_file, "0 0 * * * /usr/bin/user-backup\n").unwrap();
+        let path = format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let run = |script: String| {
+            let path = path.clone();
+            let cron_file = cron_file.clone();
+            std::thread::spawn(move || {
+                std::process::Command::new("sh")
+                    .args(["-c", &script])
+                    .env("PATH", path)
+                    .env("CRON_FILE", &cron_file)
+                    .status()
+                    .unwrap()
+            })
+        };
+        let a = file_entry("/tmp/concurrent-remove-a.mcr", Frequency::Daily);
+        let b = file_entry("/tmp/concurrent-remove-b.mcr", Frequency::Daily);
+        assert!(
+            run(cron_upsert_script(&a, "/usr/local/bin/openrecorder", 14, 30).unwrap())
+                .join()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            run(cron_upsert_script(&b, "/usr/local/bin/openrecorder", 14, 30).unwrap())
+                .join()
+                .unwrap()
+                .success()
+        );
+        let mut c = file_entry("/tmp/concurrent-remove-c.mcr", Frequency::Daily);
+        c.time = "16:20".into();
+        let h_remove = run(cron_remove_script(&a));
+        let h_upsert = run(cron_upsert_script(&c, "/usr/local/bin/openrecorder", 16, 20).unwrap());
+        assert!(h_remove.join().unwrap().success());
+        assert!(h_upsert.join().unwrap().success());
+        let text = fs::read_to_string(&cron_file).unwrap();
+        assert!(text.contains("/usr/bin/user-backup"), "{text}");
+        assert!(!text.contains("concurrent-remove-a.mcr"), "{text}");
+        assert!(text.contains("'/tmp/concurrent-remove-b.mcr'"), "{text}");
+        assert!(text.contains("'/tmp/concurrent-remove-c.mcr'"), "{text}");
+        assert_eq!(text.matches("openrecorder-begin").count(), 2, "{text}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cron_lock_timeout_aborts_without_touching_crontab() {
+        // A lock held past the wait must abort the script BEFORE
+        // it reads/installs — proceeding unlocked would clobber
+        // the holder's update, and hanging would stall the GUI
+        // past the runner's kill. The wait is shortened to 1s in
+        // the script copy under test (the real 8s is pinned by
+        // `cron_scripts_share_one_advisory_lock`) so this test
+        // neither takes 8s nor starves parallel cron tests that
+        // share the real lockfile past their own wait.
+        let uid = std::process::Command::new("id")
+            .arg("-u")
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
+        let Some(uid) = uid.filter(|u| !u.is_empty()) else {
+            return;
+        };
+        if !std::process::Command::new("sh")
+            .args(["-c", "command -v flock"])
+            .stdout(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+        {
+            return;
+        }
+        let dir = tmpdir("cron_locktimeout");
+        let _ = fs::remove_dir_all(&dir);
+        let bin = dir.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let cron_file = dir.join("crontab.txt");
+        let stub = bin.join("crontab");
+        fs::write(
+            &stub,
+            "#!/bin/sh\nif [ \"$1\" = \"-l\" ]; then cat \"$CRON_FILE\" 2>/dev/null || { echo \"no crontab for user\" >&2; exit 1; }; else cat > \"$CRON_FILE.tmp.$$\" && mv \"$CRON_FILE.tmp.$$\" \"$CRON_FILE\"; fi\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        fs::write(&cron_file, "0 0 * * * /usr/bin/user-backup\n").unwrap();
+        let path = format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let m = entry(Frequency::Daily);
+        let script = cron_remove_script(&m).replace("flock -w 8", "flock -w 1");
+        assert!(script.contains("flock -w 1 9 || exit 1"), "{script}");
+
+        let lock_path = format!("/tmp/openrecorder-crontab-{uid}.lock");
+        let mut holder = std::process::Command::new("sh")
+            .args(["-c", "exec 9<>$1; flock 9; exec sleep 30", "sh", &lock_path])
+            .spawn()
+            .unwrap();
+        std::thread::sleep(StdDuration::from_millis(300));
+        let started = std::time::Instant::now();
+        let status = std::process::Command::new("sh")
+            .args(["-c", &script])
+            .env("PATH", &path)
+            .env("CRON_FILE", &cron_file)
+            .status()
+            .unwrap();
+        assert!(!status.success(), "timed-out lock wait must abort");
+        assert!(
+            started.elapsed() >= StdDuration::from_millis(900),
+            "script must actually wait for the holder, not fail fast"
+        );
+        assert_eq!(
+            fs::read_to_string(&cron_file).unwrap(),
+            "0 0 * * * /usr/bin/user-backup\n",
+            "aborted script must not touch the crontab"
+        );
+        holder.kill().unwrap();
+        let _ = holder.wait();
+        // Once released, the same remove succeeds.
+        let status = std::process::Command::new("sh")
+            .args(["-c", &cron_remove_script(&m)])
+            .env("PATH", &path)
+            .env("CRON_FILE", &cron_file)
+            .status()
+            .unwrap();
+        assert!(status.success());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -10337,11 +10534,11 @@ mod tests {
         assert_eq!(calls[0].0, "/bin/sh");
         assert!(calls[0].1.contains("crontab"), "{}", calls[0].1);
         assert!(calls[0].1.contains("30 14 * * *"), "{}", calls[0].1);
-        // Marker sidecar recorded with the cron7: prefix (v7 =
-        // anchored "no crontab yet" recognition in the OneTime
-        // self-deletion, see `CRON_NO_CRONTAB_PATTERN`).
+        // Marker sidecar recorded with the cron8: prefix (v8 =
+        // read-write lockfile open in the OneTime self-deletion,
+        // see `CRON_LOCK_SETUP`).
         let markers = fs::read_to_string(dir.join("scheduled.applied.json")).unwrap();
-        assert!(markers.contains("cron7:"), "{markers}");
+        assert!(markers.contains("cron8:"), "{markers}");
         let _ = fs::remove_dir_all(&dir);
     }
 
