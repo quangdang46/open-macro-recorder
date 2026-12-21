@@ -7,11 +7,12 @@
 
 use std::time::Duration;
 
-use windows::Win32::Foundation::GlobalFree;
-use windows::Win32::Foundation::{HANDLE, HGLOBAL};
+use windows::Win32::Foundation::{
+    GetLastError, GlobalFree, SetLastError, HANDLE, HGLOBAL, WIN32_ERROR,
+};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData, GetOpenClipboardWindow,
-    OpenClipboard, SetClipboardData,
+    IsClipboardFormatAvailable, OpenClipboard, SetClipboardData,
 };
 use windows::Win32::System::Memory::{
     GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GLOBAL_ALLOC_FLAGS,
@@ -51,16 +52,19 @@ fn close_clipboard() {
     }
 }
 
-/// `ClipboardGet` — CF_UNICODETEXT as a Rust String. The C# returns
-/// `""` on EVERY failure path (format absent, open fail, lock fail),
-/// so this never returns `None`: an unreadable clipboard reads as
-/// empty text (`Some("")`), matching `ClipboardHelper.GetText`'s
-/// null→empty mapping for all engine consumers.
+/// `ClipboardGet` — CF_UNICODETEXT as a Rust String. An empty or
+/// non-text clipboard (CF_UNICODETEXT absent) reads as empty
+/// text (`Some("")`), so a snapshot restores the empty state;
+/// a clipboard that would not open, or whose advertised text
+/// could not be fetched/locked, is a failed read (`None`) —
+/// folding those into `Some("")` made a TYPE TEXT snapshot
+/// silently restore "" over contents it never retained,
+/// instead of warning about the loss.
 pub fn clipboard_get_text() -> Option<String> {
     match clipboard_get_text_capped(usize::MAX) {
         ClipboardTextRead::Text(text) => text,
         // Unreachable: no finite text passes a usize::MAX cap.
-        ClipboardTextRead::TooLarge => Some(String::new()),
+        ClipboardTextRead::TooLarge => None,
     }
 }
 
@@ -72,17 +76,27 @@ pub fn clipboard_get_text() -> Option<String> {
 /// or stall a caller that would refuse it anyway (editor paste).
 pub fn clipboard_get_text_capped(max_bytes: usize) -> ClipboardTextRead {
     if !open_clipboard() {
-        return ClipboardTextRead::Text(Some(String::new()));
+        // Failed read, not an empty clipboard.
+        return ClipboardTextRead::Text(None);
     }
     let result = (|| {
         // SAFETY: clipboard is open; handle is valid until CloseClipboard.
         let Some(handle) = unsafe { GetClipboardData(CF_UNICODETEXT) }.ok() else {
-            return ClipboardTextRead::Text(Some(String::new()));
+            // Format absent = empty/non-text clipboard
+            // (empty-but-readable). Format advertised but the
+            // fetch failed (delayed rendering whose owner is
+            // gone, ...) = failed read.
+            // SAFETY: plain user32 query while clipboard is open.
+            return if unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT) }.is_ok() {
+                ClipboardTextRead::Text(None)
+            } else {
+                ClipboardTextRead::Text(Some(String::new()))
+            };
         };
         let hglobal = HGLOBAL(handle.0);
         let ptr = unsafe { GlobalLock(hglobal) };
         if ptr.is_null() {
-            return ClipboardTextRead::Text(Some(String::new()));
+            return ClipboardTextRead::Text(None);
         }
         // Read UTF-16 code units up to the NUL terminator, bounded by the
         // HGLOBAL size so a non-NUL-terminated CF_UNICODETEXT can't read
@@ -146,18 +160,22 @@ pub fn wait_for_clipboard_free() -> bool {
 /// `SetClipboardData` with a freshly allocated HGLOBAL payload — the
 /// `GlobalAlloc`/`GlobalLock`/copy/`SetClipboardData`/free-on-failure
 /// dance shared by every format `clipboard_set_text` publishes and by
-/// `clipboard_restore_formats`.
+/// `clipboard_restore_formats`. Returns whether the format was
+/// actually published, so a snapshot restore can surface a
+/// partial restore instead of passing it as a clean one (the
+/// plain set path keeps ignoring per-format results, like the
+/// specified behaviour).
 ///
 /// # Safety
 /// The caller must hold the clipboard open (`OpenClipboard`).
-unsafe fn set_clipboard_hglobal(format: u32, data: &[u8]) {
+unsafe fn set_clipboard_hglobal(format: u32, data: &[u8]) -> bool {
     // `data` is always non-empty for the text formats (NUL terminator or
     // the CF_LOCALE DWORD); `max(1)` keeps GlobalAlloc(0) from failing on
     // an empty snapshot payload.
     let bytes = data.len().max(1);
     // SAFETY: plain kernel32 alloc.
     let Ok(hmem) = GlobalAlloc(GLOBAL_ALLOC_FLAGS(GMEM_FLAGS), bytes) else {
-        return;
+        return false;
     };
     // SAFETY: hmem is a valid HGLOBAL.
     let ptr = GlobalLock(hmem);
@@ -168,7 +186,7 @@ unsafe fn set_clipboard_hglobal(format: u32, data: &[u8]) {
             let _ = GlobalUnlock(hmem);
             let _ = GlobalFree(Some(hmem));
         }
-        return;
+        return false;
     }
     // SAFETY: `bytes >= data.len()` and the HGLOBAL is `bytes` big.
     unsafe {
@@ -178,8 +196,10 @@ unsafe fn set_clipboard_hglobal(format: u32, data: &[u8]) {
         // free it ourselves on failure or it leaks.
         if SetClipboardData(format, Some(HANDLE(hmem.0))).is_err() {
             let _ = GlobalFree(Some(hmem));
+            return false;
         }
     }
+    true
 }
 
 /// CF_LOCALE value — the low word of the current thread's
@@ -206,17 +226,20 @@ fn keyboard_layout_lcid() -> u32 {
 /// that ask for them explicitly (legacy ANSI apps) see the format
 /// missing — audit `audit/w6-windows-backend-deep.md` item 4.2 / AC29.
 ///
-/// Returns the `EmptyClipboard` result: `ClipboardHelper.SetClipboard`
-/// ignores it (fire-and-forget), but the `SetDataObject` path treats a
-/// failed empty as a failed `OleSetClipboard` (retryable).
+/// Returns `(empty_ok, all_published)`: `ClipboardHelper.SetClipboard`
+/// ignores both (fire-and-forget); the `SetDataObject` path treats a
+/// failed empty as a failed `OleSetClipboard` (retryable) and keeps
+/// ignoring per-format results, while the snapshot-restore path
+/// requires both, so a partial text restore warns instead of
+/// passing as a clean one.
 ///
 /// # Safety
 /// The caller must hold the clipboard open (`OpenClipboard`).
-unsafe fn publish_text_formats(text: &str) -> bool {
+unsafe fn publish_text_formats(text: &str) -> (bool, bool) {
     // SAFETY: clipboard is open for the whole block.
     unsafe {
         if EmptyClipboard().is_err() {
-            return false;
+            return (false, false);
         }
 
         // Build every payload first, then emit in the canonical
@@ -233,6 +256,7 @@ unsafe fn publish_text_formats(text: &str) -> bool {
         let oem = super::oem_c_string(text);
         let locale = clipboard_locale_payload(keyboard_layout_lcid());
 
+        let mut all_published = true;
         for format in CLIPBOARD_TEXT_FORMATS {
             let payload: Option<&[u8]> = match format {
                 CF_UNICODETEXT => Some(wide_bytes),
@@ -241,12 +265,15 @@ unsafe fn publish_text_formats(text: &str) -> bool {
                 CF_LOCALE => Some(locale.as_slice()),
                 _ => None,
             };
+            // A `None` payload is a codepage conversion gap, not
+            // a publish failure; only an attempted publish that
+            // did not land counts against `all_published`.
             if let Some(payload) = payload {
-                set_clipboard_hglobal(format, payload);
+                all_published &= set_clipboard_hglobal(format, payload);
             }
         }
+        (true, all_published)
     }
-    true
 }
 
 /// `ClipboardSet` — the plain single-shot write used by the snapshot
@@ -262,18 +289,19 @@ pub fn clipboard_set_text(text: &str) {
 
 /// Restore attempt for `PlatformHost::clipboard_try_restore_text` —
 /// the plain set above with its result surfaced: `false` when the
-/// clipboard would not open or the empty failed, so the snapshot
-/// text did not land and the caller can warn instead of losing
-/// the user's previous contents silently. Keeps the plain set's
-/// brief open-retry (no caller retry loop on this path).
+/// clipboard would not open, the empty failed, or any text
+/// format could not be re-published (a partial restore), so the
+/// caller can warn instead of losing the user's previous
+/// contents silently. Keeps the plain set's brief open-retry
+/// (no caller retry loop on this path).
 pub fn clipboard_try_restore_text(text: &str) -> bool {
     if !open_clipboard() {
         return false;
     }
     // SAFETY: clipboard is open for the whole block.
-    let ok = unsafe { publish_text_formats(text) };
+    let (empty_ok, all_published) = unsafe { publish_text_formats(text) };
     close_clipboard();
-    ok
+    empty_ok && all_published
 }
 
 /// ONE `Clipboard.SetDataObject` attempt for `SetClipboardValue`
@@ -291,9 +319,9 @@ pub fn clipboard_try_set_text(text: &str) -> bool {
         return false;
     }
     // SAFETY: clipboard is open for the whole block.
-    let ok = unsafe { publish_text_formats(text) };
+    let (empty_ok, _all_published) = unsafe { publish_text_formats(text) };
     close_clipboard();
-    ok
+    empty_ok
 }
 
 /// Clear attempt for `PlatformHost::clipboard_try_clear` — open
@@ -336,9 +364,9 @@ pub fn clipboard_snapshot_formats() -> ClipboardSnapshot {
         // uses, and it reports the failure instead of letting an
         // empty snapshot masquerade as an empty clipboard whose
         // "restore" would clear the real contents.
-        ClipboardFormatsSnapshot::Unsupported | ClipboardFormatsSnapshot::TooLarge => {
-            ClipboardSnapshot::new()
-        }
+        ClipboardFormatsSnapshot::Unsupported
+        | ClipboardFormatsSnapshot::Partial
+        | ClipboardFormatsSnapshot::TooLarge => ClipboardSnapshot::new(),
     }
 }
 
@@ -353,35 +381,55 @@ pub fn clipboard_snapshot_formats() -> ClipboardSnapshot {
 /// snapshot silently skipped before its restore then cleared
 /// that format away — makes the whole snapshot
 /// [`ClipboardFormatsSnapshot::TooLarge`]; the partial copy is
-/// dropped. A clipboard that cannot be opened is
-/// [`ClipboardFormatsSnapshot::Unsupported`], so the caller
-/// falls back to the text channel rather than restoring an
-/// empty format list over the real contents.
+/// dropped. A clipboard that cannot be opened, an enumeration
+/// that fails part-way, or any enumerated format that cannot
+/// be fetched/locked is [`ClipboardFormatsSnapshot::Partial`]:
+/// no partial list is retained (restoring one would silently
+/// drop the missing formats), so the caller falls back to the
+/// text channel and warns instead of restoring a subset — or
+/// an empty list — over the real contents as if it were whole.
 pub fn clipboard_snapshot_formats_capped(max_bytes: usize) -> ClipboardFormatsSnapshot {
     if !open_clipboard() {
-        return ClipboardFormatsSnapshot::Unsupported;
+        return ClipboardFormatsSnapshot::Partial;
     }
     let mut list = ClipboardSnapshot::new();
     let mut used = 0usize;
     let mut too_large = false;
+    let mut partial = false;
     // SAFETY: clipboard is open for the duration of the enumeration.
     unsafe {
         let mut format = 0u32;
         loop {
+            // EnumClipboardFormats returns 0 both at the end of
+            // the list and on error; a cleared last-error tells
+            // a clean end (ERROR_SUCCESS) from a failed
+            // enumeration that would silently truncate the
+            // snapshot.
+            SetLastError(WIN32_ERROR(0));
             format = EnumClipboardFormats(format);
             if format == 0 {
+                if GetLastError().0 != 0 {
+                    partial = true;
+                }
                 break;
             }
             if !crate::backends::windows_pure::clipboard_format_is_snapshotable(format) {
                 continue;
             }
             let Ok(handle) = GetClipboardData(format) else {
+                // Advertised but unfetchable (delayed rendering
+                // whose owner is gone, ...): the snapshot would
+                // be missing this format.
+                partial = true;
                 continue;
             };
             let hglobal = HGLOBAL(handle.0);
             let ptr = GlobalLock(hglobal);
             if ptr.is_null() {
-                // Not an HGLOBAL-backed format (e.g. owner-drawn).
+                // Not HGLOBAL-backed (e.g. owner-drawn) or the
+                // lock failed: either way this format cannot be
+                // copied, so the snapshot is not faithful.
+                partial = true;
                 continue;
             }
             let size = GlobalSize(hglobal);
@@ -404,6 +452,10 @@ pub fn clipboard_snapshot_formats_capped(max_bytes: usize) -> ClipboardFormatsSn
     close_clipboard();
     if too_large {
         ClipboardFormatsSnapshot::TooLarge
+    } else if partial {
+        // Drop the partial copy: only the degraded text
+        // fallback (plus the warning) may restore anything.
+        ClipboardFormatsSnapshot::Partial
     } else {
         ClipboardFormatsSnapshot::Snapshot(Box::new(list))
     }
@@ -411,23 +463,23 @@ pub fn clipboard_snapshot_formats_capped(max_bytes: usize) -> ClipboardFormatsSn
 
 /// `ClipboardRestoreAll` — EmptyClipboard then re-set every snapshotted
 /// format from freshly allocated HGLOBALs. `false` when the
-/// clipboard would not open or the empty failed (the formats are
-/// still re-set best-effort in the latter case), so the TYPE TEXT
-/// dance can warn that the snapshot may not have landed instead
-/// of losing it silently; per-format results stay unobservable,
-/// like the set path.
+/// clipboard would not open, the empty failed (the formats are
+/// still re-set best-effort in the latter case), or any format
+/// could not be re-published, so the TYPE TEXT dance warns
+/// about a partial restore instead of losing the missing
+/// formats silently.
 pub fn clipboard_restore_formats(snapshot: ClipboardSnapshot) -> bool {
     if !open_clipboard() {
         return false;
     }
     // SAFETY: clipboard is open.
     let ok = unsafe {
-        let ok = EmptyClipboard().is_ok();
+        let mut ok = EmptyClipboard().is_ok();
         for (format, data) in snapshot {
             // `set_clipboard_hglobal` allocates `max(1)` bytes and skips
             // the copy for empty payloads — identical to the previous
             // inline alloc/lock/copy/set/free block.
-            set_clipboard_hglobal(format, &data);
+            ok &= set_clipboard_hglobal(format, &data);
         }
         ok
     };

@@ -790,12 +790,18 @@ impl PlatformHost for MacosHost {
     // ---- clipboard (text) ----
 
     fn clipboard_get_text(&self) -> Option<String> {
-        // `ClipboardGet` shells out to `pbpaste` and returns "" on
-        // ANY failure — an unreadable pasteboard snapshots as empty
-        // text (so `Restore` then CLEARS the clipboard), never null.
-        // `None` is reserved for hosts that genuinely can't read back.
-        let text = Clipboard::new().ok().and_then(|mut cb| cb.get_text().ok());
-        Some(text.unwrap_or_default())
+        // Empty/non-text pasteboard (`ContentNotAvailable`) reads
+        // as `Some("")`, so a snapshot restores the empty state.
+        // Any other failure (no pasteboard backend, occupied,
+        // undecodable text) is a failed read (`None`), not empty
+        // text: folding it into `Some("")` made a snapshot
+        // silently restore "" over contents it never retained.
+        let mut cb = Clipboard::new().ok()?;
+        match cb.get_text() {
+            Ok(text) => Some(text),
+            Err(arboard::Error::ContentNotAvailable) => Some(String::new()),
+            Err(_) => None,
+        }
     }
 
     fn clipboard_get_text_capped(&self, max_bytes: usize) -> ClipboardTextRead {
@@ -808,8 +814,11 @@ impl PlatformHost for MacosHost {
         // refuses an oversize pasteboard without the second full
         // copy (NSString + String) the uncapped read makes. The
         // first item carrying string data wins, like the uncapped
-        // reader; no such item (or an unreadable pasteboard) is
-        // empty-but-readable `Some("")`, never `None`.
+        // reader; no item advertising the string type is
+        // empty-but-readable `Some("")`, while an item that
+        // advertises it but yields no/invalid data is a failed
+        // read (`Text(None)`) — contents exist that a snapshot
+        // could not retain, and must not pass as empty.
         use objc2_app_kit::{NSPasteboard, NSPasteboardTypeString};
         objc2::rc::autoreleasepool(|_| {
             let pasteboard = NSPasteboard::generalPasteboard();
@@ -819,8 +828,19 @@ impl PlatformHost for MacosHost {
             // SAFETY: framework constant, valid for the process
             // lifetime.
             let string_type = unsafe { NSPasteboardTypeString };
+            let mut unreadable = false;
             for item in items.iter() {
                 let Some(data) = item.dataForType(string_type) else {
+                    // No data: only a failure when the item
+                    // advertised the string type (promised data
+                    // that never materialized); a non-text item
+                    // simply has nothing to read.
+                    if item
+                        .types()
+                        .is_some_and(|types| types.iter().any(|t| t.isEqualToString(string_type)))
+                    {
+                        unreadable = true;
+                    }
                     continue;
                 };
                 if data.len() > max_bytes {
@@ -830,13 +850,18 @@ impl PlatformHost for MacosHost {
                 // is alive; it is only read for the decode below.
                 let bytes = unsafe { data.as_bytes_unchecked() };
                 match crate::backends::macos_pure::pasteboard_utf8_text_capped(bytes, max_bytes) {
-                    // Invalid UTF-8: no string on this item, try
-                    // the next like the uncapped reader.
-                    ClipboardTextRead::Text(None) => continue,
+                    // Invalid UTF-8: try the next item like the
+                    // uncapped reader, but remember text existed
+                    // that could not be retained.
+                    ClipboardTextRead::Text(None) => unreadable = true,
                     read => return read,
                 }
             }
-            ClipboardTextRead::Text(Some(String::new()))
+            if unreadable {
+                ClipboardTextRead::Text(None)
+            } else {
+                ClipboardTextRead::Text(Some(String::new()))
+            }
         })
     }
 

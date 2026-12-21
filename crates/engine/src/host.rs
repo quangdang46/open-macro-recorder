@@ -73,8 +73,15 @@ impl<T: Send> InputWatch for T {}
 /// ([`PlatformHost::clipboard_get_text_capped`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClipboardTextRead {
-    /// The clipboard text (`None` = no clipboard backend, exactly
-    /// as [`PlatformHost::clipboard_get_text`]), within the cap.
+    /// The clipboard text, within the cap. `Some("")` is an
+    /// empty or non-text clipboard that was read successfully;
+    /// `None` is a failed read (no clipboard backend, the
+    /// clipboard would not open, an advertised text format could
+    /// not be fetched/decoded) — exactly as
+    /// [`PlatformHost::clipboard_get_text`]. The two must not
+    /// collapse: a snapshot of `Some("")` restores the empty
+    /// state quietly, while `None` retained nothing to restore
+    /// and the TYPE TEXT dance warns about the loss.
     Text(Option<String>),
     /// The clipboard holds text past the cap; it was not returned
     /// (and, on backends that can tell up front, never allocated).
@@ -84,12 +91,21 @@ pub enum ClipboardTextRead {
 /// Outcome of a size-bounded all-formats clipboard snapshot
 /// ([`PlatformHost::clipboard_snapshot_formats_capped`]).
 pub enum ClipboardFormatsSnapshot {
-    /// All-formats snapshots are unsupported (or the clipboard
-    /// could not be opened to take one); the caller falls back to
-    /// a text-only snapshot.
+    /// All-formats snapshots are unsupported on this backend;
+    /// the caller falls back to a text-only snapshot quietly
+    /// (that is the backend's normal, documented fidelity).
     Unsupported,
     /// Opaque all-formats snapshot payload, within the cap.
     Snapshot(Box<dyn Any + Send>),
+    /// All-formats snapshots are supported, but this one could
+    /// not be taken faithfully: the clipboard would not open,
+    /// enumeration failed part-way, or at least one enumerated
+    /// format could not be copied. No partial payload is
+    /// retained — restoring one would silently drop the missing
+    /// formats — so the caller falls back to the text channel
+    /// and warns that the previous contents may not come back
+    /// in full, instead of the loss passing as a clean restore.
+    Partial,
     /// The formats' total payload passes the cap; no snapshot was
     /// retained (on backends that know each format's size before
     /// copying it, the oversize payload was never copied either).
@@ -219,6 +235,12 @@ pub trait PlatformHost: Send + Sync {
     }
 
     // ---- clipboard (text) ----
+    /// Current clipboard text. `Some("")` = read successfully,
+    /// clipboard empty or holding no text; `None` = the read
+    /// failed (no backend, would not open, advertised text
+    /// unfetchable/undecodable). Backends must not fold a failed
+    /// read into `Some("")`: snapshot/restore treats the two
+    /// differently (quiet empty restore vs. warned loss).
     fn clipboard_get_text(&self) -> Option<String> {
         None
     }
@@ -342,10 +364,11 @@ pub trait PlatformHost: Send + Sync {
     }
     /// ONE snapshot-restore attempt of an all-formats snapshot, the
     /// [`clipboard_try_restore_text`](Self::clipboard_try_restore_text)
-    /// counterpart. `false` = the backend knows the restore could
-    /// not be issued (the clipboard would not open, the empty
-    /// failed); per-format results are unobservable, like the set
-    /// path. The default delegates to
+    /// counterpart. `false` = the backend knows the restore did
+    /// not land in full (the clipboard would not open, the empty
+    /// failed, or at least one snapshotted format could not be
+    /// re-published), so a partial restore warns instead of
+    /// passing as a clean one. The default delegates to
     /// [`clipboard_restore_formats`](Self::clipboard_restore_formats)
     /// and reports success.
     fn clipboard_try_restore_formats(&self, snapshot: Box<dyn Any + Send>) -> bool {

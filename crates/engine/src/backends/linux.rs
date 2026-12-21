@@ -5566,14 +5566,23 @@ impl PlatformHost for LinuxHost {
         }
         // Empty-but-readable, like the Windows/macOS backends (and
         // the mock): no selection owner, a cleared clipboard, or a
-        // non-text selection reads as `Some("")`, never `None` —
-        // `None` is reserved for "no clipboard backend at all"
-        // (`with_clipboard` failing to create one). Returning `None`
-        // for an empty clipboard made the TYPE TEXT snapshot
-        // `Text(None)`, whose restore is a no-op, so the typed text
-        // stayed in the clipboard after the dance instead of the
-        // prior empty state being restored.
-        self.with_clipboard(|c| c.get_text().unwrap_or_default())
+        // non-text selection (`ContentNotAvailable`) reads as
+        // `Some("")` — returning `None` for an empty clipboard
+        // made the TYPE TEXT snapshot `Text(None)`, whose restore
+        // is a no-op, so the typed text stayed in the clipboard
+        // after the dance instead of the prior empty state being
+        // restored. Any other arboard failure (occupied,
+        // unsupported, undecodable text, unknown) is a failed
+        // read (`None`), not empty text, so it cannot masquerade
+        // as an empty clipboard a snapshot would quietly
+        // restore over real contents; `None` from
+        // `with_clipboard` itself is "no backend at all".
+        self.with_clipboard(|c| match c.get_text() {
+            Ok(text) => Some(text),
+            Err(arboard::Error::ContentNotAvailable) => Some(String::new()),
+            Err(_) => None,
+        })
+        .flatten()
     }
     fn clipboard_get_text_capped(&self, max_bytes: usize) -> ClipboardTextRead {
         if portal_enabled() {
