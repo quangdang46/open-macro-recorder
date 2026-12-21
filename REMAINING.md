@@ -6,6 +6,26 @@ verified on the target platform.
 
 ## Snapshot (2026-12-17)
 
+- Three more audit slices merged 2026-12-21 (merged head 75f8320
+  targeted green `-j1`: ui autostart/heal/dialog_text/file_drop/
+  bounded 59/0 Xvfb, app scheduler 134/0): autostart heal now
+  preserves other user desktop keys and action groups verbatim
+  (custom/localized Name/Comment/Icon/Terminal, Categories,
+  X-Custom, live TryExec guard) without resurrecting disabling
+  or Exec-bypass keys, and declines to heal instead of dropping
+  data when preserved content exceeds caps; the bounded display
+  line implementation moved into the shared dialog_text module
+  with bounded prefix+tail retention (byte-identical output,
+  exact elision boundary pinned; app/engine copies stay separate
+  by design, semantics differ); and crontab scripts work under a
+  minimal PATH (/bin/sh absolute, system dirs appended so
+  profile-only tools still resolve, fingerprint cron6) instead
+  of scheduling silently never firing or OneTime blocks leaking.
+  Residuals: desktop comment lines not preserved, oversize user
+  keys leave entry unhealed (Settings OK is the manual path),
+  unknown "no crontab" wordings still abort safely, inherited
+  writable PATH entries still win by design; real
+  Windows/macOS/desktop behaviour remains DOC-20.
 - Three more audit slices merged 2026-12-21 (merged head d49d494
   targeted green `-j1`: app scheduler 133/0 on rerun — one
   timing-ceiling probe-rotation test flaked once under load and
