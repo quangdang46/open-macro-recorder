@@ -5627,12 +5627,12 @@ mod tests {
     fn edit_toggle_drop_mutators_keep_view_position() {
         let src = include_str!("openrecorder-launcher.rs");
         // Re-sort call sites: the definition, the column-click
-        // handler and the two sorted-order unit tests. Edit/toggle
+        // handler and six sorted-order unit-test calls. Edit/toggle
         // adding one would move the edited row under a fixed
         // viewport. (Needle assembled so this test does not count.)
         assert_eq!(
             src.matches(concat!("sorted_row", "_order(")).count(),
-            4,
+            8,
             "only the column-click handler may re-sort the view"
         );
         // Edit dialog: exactly one scroll reveal, on the New path
