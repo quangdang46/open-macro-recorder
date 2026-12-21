@@ -6,6 +6,27 @@ verified on the target platform.
 
 ## Snapshot (2026-12-17)
 
+- Three more audit slices merged 2026-12-22 (merged head 36f0a1d
+  targeted green `-j1`: engine sweep/orphan/staging/bare_name
+  12/0, ui autostart 21/0 Xvfb, engine windows-gnu and slice
+  aarch64-apple-darwin cross-checks pass): autostart %c expands
+  from the localised Name selected by the session locale
+  (LANGUAGE list, then LC_ALL/LC_MESSAGES/LANG, spec fallback
+  chain, localised match wins over the plain Name) instead of
+  declining whenever any Name[locale] is present; staging-orphan
+  sweeps reclaim orphans for non-UTF-8 destination names by
+  matching native name units (Unix bytes, Windows UTF-16)
+  instead of skipping them forever, lossy lookalikes never
+  attributed; and macOS bare-name OPEN FILE also searches
+  ~/Applications first, both Utilities folders and the system
+  bin dirs, so Terminal/Activity Monitor and system tools
+  resolve from a stripped PATH. Residuals: spec-vs-GLib
+  modifier/country chain order, script locales (zh_Hans_CN)
+  decline, bare document names outside cwd still unresolved on
+  macOS (needs a maintainer decision to search home folders),
+  lowercase app names on case-sensitive APFS, real
+  Windows/macOS/desktop behaviour remains DOC-20, maintainer
+  decisions, glyph/halftone oracle.
 - Three more audit slices merged 2026-12-22 (merged head bafff14
   targeted green `-j1`: engine macos_/launcher_/sweep_orphan
   41/0, ui autostart/guarded_write 26/0 Xvfb; slice
