@@ -237,10 +237,14 @@ impl PortalClipboard {
             &(self.session.clone(), mime),
         ) {
             Ok(reply) => reply,
-            // The call itself was refused: no owner, an owner
-            // offering no such type, or a session without
-            // clipboard access — indistinguishable here.
-            Err(e) => return SelectionReadOutcome::Refused(err("portal SelectionRead call", e)),
+            // The call itself was refused. Only the generic
+            // `org.freedesktop.DBus.Error.Failed` reply may mean
+            // "no owner / no such type" (see
+            // `refusal_may_mean_no_text`); every other error kind
+            // is a real read failure even before any owner
+            // signal, so it must not fold into the empty case a
+            // snapshot restores over.
+            Err(e) => return selection_read_call_outcome(e),
         };
         // Past the call an owner answered, so every failure from
         // here is a real read failure, never an empty clipboard:
@@ -329,24 +333,75 @@ impl PortalClipboard {
 enum SelectionReadOutcome {
     /// Text (or the too-large verdict) was read.
     Read(ClipboardTextRead),
-    /// The `SelectionRead` call itself was refused. With no
-    /// owner signal seen yet this is the ordinary empty/non-text
-    /// clipboard; for a known text owner it is a failed read.
+    /// The `SelectionRead` call was refused with the generic
+    /// failure reply that may simply mean no owner / no text
+    /// type on offer. With no owner signal seen yet this is the
+    /// ordinary empty/non-text clipboard; for a known text
+    /// owner it is a failed read.
     Refused(String),
-    /// An owner answered but the transfer or decode failed —
-    /// contents exist that were not retained, so this is a
-    /// failed read even when no owner signal was seen yet.
+    /// The read really failed: an owner answered but the
+    /// transfer or decode failed, or the call was refused with
+    /// a specific error kind (invalid session, access denied,
+    /// service gone, transport error, …) that cannot be an
+    /// empty clipboard. Contents may exist that were not
+    /// retained, so this is a failed read even when no owner
+    /// signal was seen yet.
     Failed(String),
+}
+
+/// Whether a refused `SelectionRead` call may mean the ordinary
+/// empty/non-text clipboard. The Clipboard portal spec assigns
+/// no error name to "no selection owner" or "type not on
+/// offer", and the implementations behind it report those
+/// states — like a session without clipboard access — as the
+/// generic `org.freedesktop.DBus.Error.Failed`, so that one
+/// reply is genuinely ambiguous and keeps the quiet fold.
+/// Every other kind carries specific semantics that an empty
+/// clipboard cannot produce: `InvalidArgs` indicts the session
+/// handle (the MIME types asked for are canonical constants),
+/// `AccessDenied`/`NotSupported` the session's access,
+/// `UnknownMethod`/`UnknownInterface`/`ServiceUnknown`/
+/// `NameHasNoOwner` a vanished portal, and the timeout/
+/// disconnected/IO kinds plus zbus's own transport and protocol
+/// errors a broken bus connection. Folding those into "no
+/// text" made a TYPE TEXT snapshot restore "" over contents it
+/// never retained, with no loss warning, whenever the session
+/// or portal died before the first owner signal. Error
+/// messages are deliberately not matched: they are backend-,
+/// version- and locale-dependent, so a generic `Failed` stays
+/// ambiguous whatever its text says.
+fn refusal_may_mean_no_text(error: &zbus::Error) -> bool {
+    match error {
+        zbus::Error::FDO(fdo) => match &**fdo {
+            zbus::fdo::Error::Failed(_) => true,
+            // The fall-through wrapper: judge the error inside.
+            zbus::fdo::Error::ZBus(inner) => refusal_may_mean_no_text(inner),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// Classify a refused `SelectionRead` call by error kind.
+fn selection_read_call_outcome(error: zbus::Error) -> SelectionReadOutcome {
+    let message = err("portal SelectionRead call", &error);
+    if refusal_may_mean_no_text(&error) {
+        SelectionReadOutcome::Refused(message)
+    } else {
+        SelectionReadOutcome::Failed(message)
+    }
 }
 
 /// Fold per-MIME outcomes into the read result, pulling lazily
 /// so a decisive outcome (text, too-large) stops asking for
-/// further spellings. A failed transfer/decode always reports
-/// its error; refused calls report theirs only for a known
-/// text owner — with no owner signal yet, refusal is how an
-/// empty or non-text clipboard presents, and reporting "no
-/// text" lets the caller read `Some("")` like the other
-/// backends instead of warning on first use. Pure, for tests.
+/// further spellings. A real failure (answered-but-failed
+/// transfer/decode, or a specifically-kinded call refusal)
+/// always reports its error; generic refusals report theirs
+/// only for a known text owner — with no owner signal yet,
+/// that refusal is how an empty or non-text clipboard
+/// presents, and reporting "no text" lets the caller read
+/// `Some("")` like the other backends instead of warning on
+/// first use. Pure, for tests.
 fn resolve_selection_reads(
     outcomes: impl Iterator<Item = SelectionReadOutcome>,
     owner_known: bool,
@@ -722,6 +777,85 @@ mod tests {
             )
             .unwrap(),
             ClipboardTextRead::Text(Some("hi".to_owned()))
+        );
+    }
+
+    #[test]
+    fn selection_read_call_outcome_splits_generic_refusal_from_specific_errors() {
+        let refused = |error: zbus::Error| {
+            matches!(
+                selection_read_call_outcome(error),
+                SelectionReadOutcome::Refused(_)
+            )
+        };
+        // The generic failure reply is how an empty/non-text
+        // clipboard (and a session without access) presents:
+        // ambiguous, so it keeps the quiet pre-owner fold
+        // whatever its message says.
+        assert!(refused(
+            zbus::fdo::Error::Failed("no selection".to_owned()).into()
+        ));
+        assert!(refused(
+            zbus::fdo::Error::Failed("Clipboard not enabled".to_owned()).into()
+        ));
+        // Specific kinds cannot be an empty clipboard: an
+        // invalid session, denied/unsupported access, a vanished
+        // portal/interface, a dead bus, or a transport error is
+        // a real read failure even before any owner signal, so
+        // the caller warns and a snapshot retains nothing
+        // instead of restoring "" over unretained contents.
+        for error in [
+            zbus::fdo::Error::InvalidArgs("Invalid session".to_owned()).into(),
+            zbus::fdo::Error::AccessDenied("denied".to_owned()).into(),
+            zbus::fdo::Error::NotSupported("unsupported".to_owned()).into(),
+            zbus::fdo::Error::UnknownMethod("no method".to_owned()).into(),
+            zbus::fdo::Error::UnknownInterface("no interface".to_owned()).into(),
+            zbus::fdo::Error::ServiceUnknown("no service".to_owned()).into(),
+            zbus::fdo::Error::NameHasNoOwner("no owner".to_owned()).into(),
+            zbus::fdo::Error::Disconnected("disconnected".to_owned()).into(),
+            zbus::fdo::Error::NoReply("no reply".to_owned()).into(),
+            zbus::fdo::Error::IOError("io".to_owned()).into(),
+            zbus::Error::InterfaceNotFound,
+            zbus::Error::InvalidReply,
+            zbus::Error::Failure("generic".to_owned()),
+        ] {
+            assert!(!refused(error));
+        }
+        // End to end through the fold: a specifically-kinded
+        // refusal before any owner signal reports its error,
+        // while generic refusals still read as no text.
+        assert_eq!(
+            resolve_selection_reads(
+                [
+                    selection_read_call_outcome(
+                        zbus::fdo::Error::Failed("no selection".to_owned()).into()
+                    ),
+                    selection_read_call_outcome(
+                        zbus::fdo::Error::InvalidArgs("Invalid session".to_owned()).into()
+                    ),
+                ]
+                .into_iter(),
+                false
+            )
+            .unwrap_err(),
+            "portal SelectionRead call: \
+             org.freedesktop.DBus.Error.InvalidArgs: Invalid session"
+        );
+        assert_eq!(
+            resolve_selection_reads(
+                [
+                    selection_read_call_outcome(
+                        zbus::fdo::Error::Failed("no selection".to_owned()).into()
+                    ),
+                    selection_read_call_outcome(
+                        zbus::fdo::Error::Failed("no selection".to_owned()).into()
+                    ),
+                ]
+                .into_iter(),
+                false
+            )
+            .unwrap(),
+            ClipboardTextRead::Text(None)
         );
     }
 

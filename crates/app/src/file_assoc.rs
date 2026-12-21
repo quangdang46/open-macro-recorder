@@ -513,23 +513,109 @@ fn read_mimeapps(path: &Path) -> io::Result<String> {
     }
 }
 
+/// How long registration waits for another of this app's
+/// processes to finish its `mimeapps.list` commit before
+/// proceeding without the lock (see [`acquire_mimeapps_lock`]).
+/// The commit itself is a re-read, a merge and one atomic
+/// replace, so a healthy holder releases in well under this;
+/// the bound only caps the startup delay when a holder is
+/// stopped or wedged on a hung filesystem.
+#[cfg(target_os = "linux")]
+const MIMEAPPS_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Advisory lock serialising this app's own `mimeapps.list`
+/// read-modify-write, held for the commit in
+/// [`write_mimeapps_merged`]. The lock is an exclusive `flock`
+/// on the directory containing the file, not on the file or a
+/// sibling lockfile: the atomic replace swaps the file's inode
+/// on every commit (a flock on the old inode excludes nobody
+/// who opens the new one), a lockfile would sit in the user's
+/// config directory forever for sync tools and dotfiles repos
+/// to trip over, and the directory is already there, keeps its
+/// inode across commits, and can be flocked through a read-only
+/// fd when the directory or the file itself is read-only. A
+/// symlinked config directory still contends correctly (the
+/// flock is on the resolved directory inode). Closing the fd
+/// releases the lock, so a crash mid-commit cannot leave a
+/// stale lock behind.
+///
+/// Only this app's processes take the lock — desktop settings
+/// tools, GIO and sync clients do not, so their edits are still
+/// guarded only by the re-read check in the commit loop, and
+/// the re-read-to-rename gap remains open to them. What the
+/// lock closes is the same gap between two of this app's own
+/// processes (recorder and launcher registering at once), where
+/// the later rename could otherwise land a merge computed from
+/// a snapshot taken before the earlier commit.
+///
+/// Never fails: if the lock cannot be taken — parent missing
+/// or not a directory, a filesystem without `flock`, or the
+/// holder outlasting `timeout` — registration proceeds
+/// unlocked at the pre-lock race exposure rather than not
+/// registering at all. The wait is bounded polling, so a
+/// wedged holder delays startup by at most `timeout`.
+#[cfg(target_os = "linux")]
+fn acquire_mimeapps_lock(path: &Path, timeout: std::time::Duration) -> Option<std::fs::File> {
+    use std::os::unix::fs::MetadataExt;
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let deadline = std::time::Instant::now() + timeout;
+    // Bounded retries for the directory being replaced under
+    // us (below); contention waits on the deadline instead.
+    for _ in 0..4 {
+        let dir = std::fs::File::open(parent).ok()?;
+        if !dir.metadata().ok()?.is_dir() {
+            return None;
+        }
+        loop {
+            match dir.try_lock() {
+                Ok(()) => break,
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    if std::time::Instant::now() >= deadline {
+                        return None;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(std::fs::TryLockError::Error(_)) => return None,
+            }
+        }
+        // The flock must sit on the directory `parent` still
+        // names: if it was unlinked and recreated between open
+        // and flock (config cleaner, sync tool), this lock is
+        // on an orphaned inode the next process will not
+        // contend on. Drop it and retry on the current one.
+        let current = std::fs::metadata(parent).ok()?;
+        let locked = dir.metadata().ok()?;
+        if locked.dev() == current.dev() && locked.ino() == current.ino() {
+            return Some(dir);
+        }
+    }
+    None
+}
+
 /// Merge our default into `mimeapps.list` without clobbering a
 /// concurrent edit. The file is shared (every app's defaults, plus
 /// settings tools and sync clients writing it at any time), and
 /// registration reads it before writing the mime package / icon /
 /// desktop entry, so merging that early snapshot at the end used
 /// to silently drop whatever another process had written in
-/// between. Instead, re-read immediately before committing: if
-/// the content changed since the snapshot the merge is based on,
-/// re-merge from the fresh content and check again, a bounded
-/// number of times. A file that keeps changing under us is left
-/// exactly as its last writer wrote it and reported as an error
-/// (the caller logs it; the next launch retries) rather than
-/// overwritten from a stale snapshot. The remaining window is
-/// the re-read-to-rename gap itself, which no lock other writers
-/// honour could close. Unchanged content still goes through
-/// [`write_if_changed`], so an already-correct file keeps its
-/// inode/mtime and a read-only-but-correct file still succeeds.
+/// between. The commit therefore runs under the advisory lock
+/// in [`acquire_mimeapps_lock`], which serialises this app's
+/// own processes, and re-reads immediately before committing:
+/// if the content changed since the snapshot the merge is based
+/// on, re-merge from the fresh content and check again, a
+/// bounded number of times. A file that keeps changing under us
+/// is left exactly as its last writer wrote it and reported as
+/// an error (the caller logs it; the next launch retries)
+/// rather than overwritten from a stale snapshot. Writers that
+/// do not take the lock (desktop/GIO/sync) can still land an
+/// edit in the re-read-to-rename gap; the re-read check only
+/// narrows that window for them. Unchanged content still goes
+/// through [`write_if_changed`], so an already-correct file
+/// keeps its inode/mtime and a read-only-but-correct file still
+/// succeeds.
 #[cfg(target_os = "linux")]
 fn write_mimeapps_merged(path: &Path, existing: String) -> io::Result<()> {
     write_mimeapps_merged_with(path, existing, &mut || {})
@@ -541,9 +627,27 @@ fn write_mimeapps_merged(path: &Path, existing: String) -> io::Result<()> {
 #[cfg(target_os = "linux")]
 fn write_mimeapps_merged_with(
     path: &Path,
-    mut existing: String,
+    existing: String,
     before_commit: &mut dyn FnMut(),
 ) -> io::Result<()> {
+    write_mimeapps_merged_with_timeout(path, existing, before_commit, MIMEAPPS_LOCK_TIMEOUT)
+}
+
+/// [`write_mimeapps_merged_with`] with an explicit lock wait, so
+/// tests can exercise the timeout fallback without waiting out
+/// the production bound.
+#[cfg(target_os = "linux")]
+fn write_mimeapps_merged_with_timeout(
+    path: &Path,
+    mut existing: String,
+    before_commit: &mut dyn FnMut(),
+    lock_timeout: std::time::Duration,
+) -> io::Result<()> {
+    // Held until the commit (or the give-up error) returns;
+    // `None` is the unlocked fallback, not a failure. Nothing
+    // under the lock registers again or spawns a helper, so
+    // there is no nesting to deadlock.
+    let _lock = acquire_mimeapps_lock(path, lock_timeout);
     for _ in 0..4 {
         let merged = merge_mimeapps(&existing);
         before_commit();
@@ -1287,6 +1391,125 @@ mod tests {
             assert_eq!(
                 std::fs::read_to_string(&mimeapps).unwrap(),
                 format!("[Default Applications]\n# concurrent {edits}\n")
+            );
+        }
+
+        #[test]
+        fn mimeapps_lock_excludes_second_writer_and_times_out_to_fallback() {
+            // The advisory lock is what serialises two of this
+            // app's processes committing mimeapps.list at once.
+            // A second acquirer must wait, then fall back to
+            // unlocked (registration proceeds at the pre-lock
+            // race exposure) instead of blocking startup
+            // forever behind a wedged holder.
+            let (dir, _guard) = tmp_dir("mimeapps-lock");
+            let mimeapps = dir.join("mimeapps.list");
+            let short = std::time::Duration::from_millis(150);
+            let held = acquire_mimeapps_lock(&mimeapps, short).expect("first lock");
+            let started = std::time::Instant::now();
+            assert!(
+                acquire_mimeapps_lock(&mimeapps, short).is_none(),
+                "second acquirer must not share the lock"
+            );
+            assert!(
+                started.elapsed() >= short,
+                "second acquirer gave up before its timeout"
+            );
+            // A symlinked spelling of the same config directory
+            // contends on the same lock, not a parallel one.
+            let link = dir.join("config-link");
+            std::os::unix::fs::symlink(&dir, &link).unwrap();
+            assert!(
+                acquire_mimeapps_lock(&link.join("mimeapps.list"), short).is_none(),
+                "symlinked config dir must contend on the same lock"
+            );
+            // While the lock is held past its wait, a commit
+            // still lands unlocked rather than failing.
+            std::fs::write(&mimeapps, "[Default Applications]\n").unwrap();
+            let existing = read_mimeapps(&mimeapps).unwrap();
+            write_mimeapps_merged_with_timeout(&mimeapps, existing, &mut || {}, short).unwrap();
+            assert!(std::fs::read_to_string(&mimeapps)
+                .unwrap()
+                .contains(&format!("{MCR_MIME_TYPE}={MCR_DESKTOP_FILE}\n")));
+            // Releasing (closing the fd) frees the lock; no
+            // lockfile is left in the config directory.
+            drop(held);
+            assert!(acquire_mimeapps_lock(&mimeapps, short).is_some());
+            let mut names: Vec<_> = std::fs::read_dir(&dir)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            assert_eq!(names, ["config-link", "mimeapps.list"], "{names:?}");
+        }
+
+        #[test]
+        fn mimeapps_concurrent_writers_serialise_their_commits() {
+            // Two writers committing at once (recorder +
+            // launcher): the second must not enter its commit
+            // until the first has finished, and must then
+            // re-merge from the first's result instead of
+            // renaming over it from its stale snapshot.
+            use std::sync::mpsc;
+            let (dir, _guard) = tmp_dir("mimeapps-serialise");
+            let mimeapps = dir.join("mimeapps.list");
+            std::fs::write(
+                &mimeapps,
+                "[Default Applications]\ntext/plain=gedit.desktop\n",
+            )
+            .unwrap();
+            let stale = read_mimeapps(&mimeapps).unwrap();
+            let (entered_tx, entered_rx) = mpsc::channel::<&'static str>();
+            let (release_tx, release_rx) = mpsc::channel::<()>();
+            std::thread::scope(|scope| {
+                let first_path = mimeapps.clone();
+                let first_entered = entered_tx.clone();
+                let first = scope.spawn(move || {
+                    let existing = read_mimeapps(&first_path).unwrap();
+                    let mut seam = move || {
+                        first_entered.send("first").unwrap();
+                        // Hold the commit (and the lock) open
+                        // until the test releases it; later
+                        // attempts pass straight through.
+                        let _ = release_rx.recv_timeout(std::time::Duration::from_secs(10));
+                    };
+                    write_mimeapps_merged_with(&first_path, existing, &mut seam)
+                });
+                assert_eq!(
+                    entered_rx.recv_timeout(std::time::Duration::from_secs(10)),
+                    Ok("first")
+                );
+                let second_path = mimeapps.clone();
+                let second = scope.spawn(move || {
+                    let mut seam = move || {
+                        entered_tx.send("second").unwrap();
+                    };
+                    write_mimeapps_merged_with(&second_path, stale, &mut seam)
+                });
+                // The second writer is queued on the lock: its
+                // commit seam must not run while the first
+                // commit is still open.
+                assert_eq!(
+                    entered_rx.recv_timeout(std::time::Duration::from_millis(300)),
+                    Err(mpsc::RecvTimeoutError::Timeout),
+                    "second writer entered its commit concurrently"
+                );
+                release_tx.send(()).unwrap();
+                first.join().unwrap().unwrap();
+                second.join().unwrap().unwrap();
+                assert_eq!(
+                    entered_rx.recv_timeout(std::time::Duration::from_secs(10)),
+                    Ok("second")
+                );
+            });
+            let text = std::fs::read_to_string(&mimeapps).unwrap();
+            assert!(text.contains("text/plain=gedit.desktop\n"), "{text}");
+            assert_eq!(
+                text.matches(&format!("{MCR_MIME_TYPE}={MCR_DESKTOP_FILE}"))
+                    .count(),
+                1,
+                "{text}"
             );
         }
 
