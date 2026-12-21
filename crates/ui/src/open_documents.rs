@@ -194,25 +194,29 @@ pub fn should_drain_open_documents(
 }
 
 /// Apple Event descriptor types (AEDataModel.h) that carry no
-/// document when they hold no items: an empty list is an event
-/// naming zero documents, and a null descriptor is no value at
-/// all. Both must stay a no-op — `numberOfItems` is also 0 for a
-/// bare single-document descriptor, so without the type check an
-/// empty event fell into the bare-descriptor path, resolved to
-/// nothing, and queued a spurious "could not be resolved" notice
-/// for a document nobody tried to open.
+/// document when they hold no items: an empty list or record is
+/// an event naming zero documents, and a null descriptor is no
+/// value at all. All must stay a no-op — `numberOfItems` is also
+/// 0 for a bare single-document descriptor, so without the type
+/// check an empty event fell into the bare-descriptor path,
+/// resolved to nothing, and queued a spurious "could not be
+/// resolved" notice for a document nobody tried to open.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 const TYPE_AE_LIST: u32 = 0x6c69_7374; // 'list'
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const TYPE_AE_RECORD: u32 = 0x7265_636f; // 'reco'
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 const TYPE_NULL: u32 = 0x6e75_6c6c; // 'null'
 
-/// Whether a direct object with `item_count` items is an empty
-/// event rather than one bare document descriptor. A bare
-/// descriptor (file URL, alias, …) also reports 0 items and must
-/// still be classified, so an unresolvable one keeps its notice.
+/// Whether a descriptor with `item_count` items names no document
+/// at all rather than one bare document. A bare descriptor (file
+/// URL, alias, …) also reports 0 items and must still be
+/// classified, so an unresolvable one keeps its notice; likewise
+/// a list/record holding items is content, however malformed for
+/// an open-documents event, and keeps its notice(s).
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-fn is_empty_direct_object(descriptor_type: u32, item_count: isize) -> bool {
-    item_count <= 0 && matches!(descriptor_type, TYPE_AE_LIST | TYPE_NULL)
+fn is_empty_descriptor(descriptor_type: u32, item_count: isize) -> bool {
+    item_count <= 0 && matches!(descriptor_type, TYPE_AE_LIST | TYPE_AE_RECORD | TYPE_NULL)
 }
 
 /// Classify the URL strings extracted from one open-documents
@@ -413,21 +417,27 @@ mod macos {
         // A single document may arrive as a bare descriptor rather
         // than a one-item list. A list entry that cannot even be
         // read back counts as one unresolved document. An empty
-        // list (or a null direct object) names no document at
-        // all: it must not fall through to the bare-descriptor
+        // list/record (or a null direct object) names no document
+        // at all: it must not fall through to the bare-descriptor
         // path and queue a notice for nothing.
         let count = direct.numberOfItems();
-        if super::is_empty_direct_object(direct.descriptorType(), count) {
+        if super::is_empty_descriptor(direct.descriptorType(), count) {
             super::OpenDocumentsBatch::default()
         } else if count > 0 {
             // Classify lazily entry by entry: collecting the URLs
             // first would materialise the whole event before the
             // retained-state caps in `classify_open_document_urls`
-            // get a chance to bound it.
+            // get a chance to bound it. An entry that is itself an
+            // empty list/record (or null) names no document, so it
+            // maps to the blank entry the classifier ignores; a
+            // non-empty record entry is malformed content and
+            // still resolves to nothing, keeping its notice.
             super::classify_open_document_urls((1..=count).map(|index| {
-                direct
-                    .descriptorAtIndex(index)
-                    .and_then(|item| item.fileURLValue())
+                let item = direct.descriptorAtIndex(index)?;
+                if super::is_empty_descriptor(item.descriptorType(), item.numberOfItems()) {
+                    return Some(String::new());
+                }
+                item.fileURLValue()
                     .and_then(|url| url.absoluteString())
                     .map(|text| text.to_string())
             }))
@@ -574,20 +584,25 @@ mod tests {
         assert!(queue.is_empty());
     }
 
-    /// `numberOfItems` is 0 both for an empty list and for a bare
-    /// single-document descriptor; only the former (and a null
-    /// direct object) is an empty event. A bare descriptor must
+    /// `numberOfItems` is 0 both for an empty list/record and for
+    /// a bare single-document descriptor; only the former (and a
+    /// null descriptor) names no document. A bare descriptor must
     /// still be classified so a broken alias keeps its notice,
-    /// and a non-empty list is never empty whatever its type.
+    /// and a list/record holding items is content — however
+    /// malformed for this event — so it is never empty and its
+    /// entries keep their notices.
     #[test]
-    fn empty_direct_object_is_list_or_null_with_no_items() {
-        assert!(is_empty_direct_object(TYPE_AE_LIST, 0));
-        assert!(is_empty_direct_object(TYPE_NULL, 0));
+    fn empty_descriptor_is_list_record_or_null_with_no_items() {
+        assert!(is_empty_descriptor(TYPE_AE_LIST, 0));
+        assert!(is_empty_descriptor(TYPE_AE_RECORD, 0));
+        assert!(is_empty_descriptor(TYPE_NULL, 0));
         // 'furl' / 'alis': bare documents, 0 items by definition.
-        assert!(!is_empty_direct_object(0x6675_726c, 0));
-        assert!(!is_empty_direct_object(0x616c_6973, 0));
-        assert!(!is_empty_direct_object(TYPE_AE_LIST, 1));
-        assert!(!is_empty_direct_object(TYPE_NULL, 2));
+        assert!(!is_empty_descriptor(0x6675_726c, 0));
+        assert!(!is_empty_descriptor(0x616c_6973, 0));
+        assert!(!is_empty_descriptor(TYPE_AE_LIST, 1));
+        assert!(!is_empty_descriptor(TYPE_AE_RECORD, 1));
+        assert!(!is_empty_descriptor(TYPE_AE_RECORD, 2));
+        assert!(!is_empty_descriptor(TYPE_NULL, 2));
     }
 
     /// Percent-escapes that decode to non-UTF-8 bytes stay verbatim
