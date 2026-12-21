@@ -2571,18 +2571,19 @@ fn attach_ok_cancel<C>(
     notify: Option<Rc<dyn Fn(NotifyRequest)>>,
     mark_dirty: Option<Rc<dyn Fn()>>,
     prevent_close: Option<Rc<Cell<bool>>>,
+    close_claimed: Rc<Cell<bool>>,
     closed: &Rc<dyn Fn(DialogOutcome)>,
     commit: impl Fn(&C) -> Result<(), DialogReject> + 'static,
 ) where
     C: Edit2Chrome + FocusField + ComponentHandle + 'static,
 {
-    // Once-guard shared by OK/Cancel/native-X: a queued second
-    // event after the first close must not re-run `commit` (the
-    // stale-`dialog_id` check in `finish_edit` only drops the
-    // bookkeeping, after the draft already mutated the command).
-    // Claimed only at the actual close, so a rejected OK or an
-    // armed prevent-close latch leaves the dialog fully live.
-    let close_claimed = Rc::new(Cell::new(false));
+    // Once-guard shared by OK/Cancel/native-X (and, on the IF
+    // dialogs, the Test/Help chrome in [`attach_if_chrome`]): a
+    // queued second event after the first close must not re-run
+    // `commit` (the stale-`dialog_id` check in `finish_edit` only
+    // drops the bookkeeping, after the draft already mutated the
+    // command). Claimed only at the actual close, so a rejected OK
+    // or an armed prevent-close latch leaves the dialog fully live.
     let weak = form.as_weak();
     let closed_ok = closed.clone();
     let hooks = EditDialogHooks {
@@ -2686,14 +2687,24 @@ fn attach_ok_cancel<C>(
 fn attach_if_chrome<C>(
     form: &C,
     hooks: &Edit2DialogHooks,
+    close_claimed: &Rc<Cell<bool>>,
     test: impl Fn(&C) -> Option<bool> + 'static,
 ) where
     C: Edit2IfChrome + FocusField + ComponentHandle + 'static,
 {
+    // Same shared close once-guard as [`attach_ok_cancel`]: a queued
+    // Test/Help after Cancel/X (or a confirmed OK) must not commit
+    // the draft again or surface a zombie error/help popup for a
+    // dialog that is already gone. The aux callbacks only CHECK the
+    // cell, never claim it — Test/Help leave the dialog live.
     let weak = form.as_weak();
     let hooks2 = hooks.clone();
+    let claimed_test = close_claimed.clone();
     form.on_test_cb(move || {
         crate::dialog_shell::guard_dialog_action(|| {
+            if claimed_test.get() {
+                return;
+            }
             let Some(f) = weak.upgrade() else {
                 return;
             };
@@ -2702,13 +2713,22 @@ fn attach_if_chrome<C>(
             // Could not test the IF command." A panic here would otherwise
             // unwind through the Slint callback and kill the app.
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| test(&f)));
+            // Re-check before the popup: a close claimed while the
+            // test ran must not be followed by its error popup.
+            if claimed_test.get() {
+                return;
+            }
             dialogs_edit2::notify_if_test(&hooks2, result.unwrap_or(None));
         })
     });
     let weak = form.as_weak();
     let notify = hooks.notify.clone();
+    let claimed_help = close_claimed.clone();
     form.on_help_cb(move || {
         crate::dialog_shell::guard_dialog_action(|| {
+            if claimed_help.get() {
+                return;
+            }
             if weak.upgrade().is_some() {
                 if let Some(n) = &notify {
                     n(NotifyRequest::titled(
@@ -2793,6 +2813,7 @@ fn open_edit_dialog(ctx: &ShellCtx, index: usize, kind: DialogKind, dialog_id: u
                         notify.clone(),
                         Some(dirty_mark(ctx)),
                         hooks2.prevent_form_close.clone(),
+                        Rc::new(Cell::new(false)),
                         &closed,
                         move |f| commit(f, &cmd2),
                     );
@@ -2863,17 +2884,19 @@ fn open_edit_dialog(ctx: &ShellCtx, index: usize, kind: DialogKind, dialog_id: u
                     let cmd2 = cmd.clone();
                     let host2 = host.clone();
                     let hooks3 = hooks2.clone();
+                    let close_claimed = Rc::new(Cell::new(false));
                     attach_ok_cancel(
                         &form,
                         notify.clone(),
                         Some(dirty_mark(ctx)),
                         hooks2.prevent_form_close.clone(),
+                        close_claimed.clone(),
                         &closed,
                         move |f| IfFileExistsDraft::from_form(f).commit(&cmd2),
                     );
                     let cmd3 = cmd.clone();
                     let hooks4 = hooks2.clone();
-                    attach_if_chrome(&form, &hooks4, move |f| {
+                    attach_if_chrome(&form, &hooks4, &close_claimed, move |f| {
                         IfFileExistsDraft::from_form(f).test(&cmd3, &*host2, &hooks3, f)
                     });
                 }
@@ -2906,11 +2929,13 @@ fn open_edit_dialog(ctx: &ShellCtx, index: usize, kind: DialogKind, dialog_id: u
             match dialogs_edit2::open_edit_if_window_exists(&cmd, &host, hooks2.clone()) {
                 Ok(Some(form)) => {
                     let cmd2 = cmd.clone();
+                    let close_claimed = Rc::new(Cell::new(false));
                     attach_ok_cancel(
                         &form,
                         notify.clone(),
                         Some(dirty_mark(ctx)),
                         hooks2.prevent_form_close.clone(),
+                        close_claimed.clone(),
                         &closed,
                         move |f| WindowTitleDraft::from_if_window_exists_form(f).commit(&cmd2),
                     );
@@ -2918,7 +2943,7 @@ fn open_edit_dialog(ctx: &ShellCtx, index: usize, kind: DialogKind, dialog_id: u
                     let host2 = host.clone();
                     let hooks3 = hooks2.clone();
                     let hooks4 = hooks2.clone();
-                    attach_if_chrome(&form, &hooks4, move |f| {
+                    attach_if_chrome(&form, &hooks4, &close_claimed, move |f| {
                         WindowTitleDraft::from_if_window_exists_form(f)
                             .test_if_window_exists(&cmd3, &*host2, &hooks3, f)
                     });
@@ -2934,11 +2959,13 @@ fn open_edit_dialog(ctx: &ShellCtx, index: usize, kind: DialogKind, dialog_id: u
             match dialogs_edit2::open_edit_if_wnd_in_focus(&cmd, &host, hooks2.clone()) {
                 Ok(Some(form)) => {
                     let cmd2 = cmd.clone();
+                    let close_claimed = Rc::new(Cell::new(false));
                     attach_ok_cancel(
                         &form,
                         notify.clone(),
                         Some(dirty_mark(ctx)),
                         hooks2.prevent_form_close.clone(),
+                        close_claimed.clone(),
                         &closed,
                         move |f| WindowTitleDraft::from_if_wnd_in_focus_form(f).commit(&cmd2),
                     );
@@ -2946,7 +2973,7 @@ fn open_edit_dialog(ctx: &ShellCtx, index: usize, kind: DialogKind, dialog_id: u
                     let host2 = host.clone();
                     let hooks3 = hooks2.clone();
                     let hooks4 = hooks2.clone();
-                    attach_if_chrome(&form, &hooks4, move |f| {
+                    attach_if_chrome(&form, &hooks4, &close_claimed, move |f| {
                         WindowTitleDraft::from_if_wnd_in_focus_form(f)
                             .test_if_wnd_in_focus(&cmd3, &*host2, &hooks3, f)
                     });
@@ -2962,11 +2989,13 @@ fn open_edit_dialog(ctx: &ShellCtx, index: usize, kind: DialogKind, dialog_id: u
             match dialogs_edit2::open_edit_if_process(&cmd, &host, hooks2.clone()) {
                 Ok(Some(form)) => {
                     let cmd2 = cmd.clone();
+                    let close_claimed = Rc::new(Cell::new(false));
                     attach_ok_cancel(
                         &form,
                         notify.clone(),
                         Some(dirty_mark(ctx)),
                         hooks2.prevent_form_close.clone(),
+                        close_claimed.clone(),
                         &closed,
                         move |f| IfProcessDraft::from_form(f).commit(&cmd2),
                     );
@@ -2974,7 +3003,7 @@ fn open_edit_dialog(ctx: &ShellCtx, index: usize, kind: DialogKind, dialog_id: u
                     let host2 = host.clone();
                     let hooks3 = hooks2.clone();
                     let hooks4 = hooks2.clone();
-                    attach_if_chrome(&form, &hooks4, move |f| {
+                    attach_if_chrome(&form, &hooks4, &close_claimed, move |f| {
                         IfProcessDraft::from_form(f).test(&cmd3, &*host2, &hooks3, f)
                     });
                 }
@@ -4661,25 +4690,35 @@ pub fn maybe_show_welcome(ctx: &ShellCtx) {
                 if ctx2.state.borrow().dirty() && !confirm_discard_open() {
                     return;
                 }
+                // Display only: a recorded path may contain a
+                // newline/bidi/escape that would forge extra lines
+                // in the error box (and the log) verbatim — render
+                // the bounded escaped line, as the file-drop
+                // load-error path does. Opening used `path` itself.
+                let shown_path = crate::file_drop::path_notice_line(Path::new(&path));
                 match ctx2.state.borrow_mut().open_recent_file(Path::new(&path)) {
                     FileOutcome::Loaded { .. } => post_dialog_after_load(&ctx2),
                     FileOutcome::ReadError(e) | FileOutcome::ParseError(e) => {
                         // Same error surface as the recent-menu open.
-                        openrecorder_engine::err_line!("openrecorder: cannot load {path}: {e}");
+                        openrecorder_engine::err_line!(
+                            "openrecorder: cannot load {shown_path}: {e}"
+                        );
                         message_dialog()
                             .set_level(rfd::MessageLevel::Error)
-                            .set_description(format!("Cannot load {path}:\n{e}"))
+                            .set_description(format!("Cannot load {shown_path}:\n{e}"))
                             .show();
                     }
                     // Deleted/moved since recorded: `open_recent_file`
                     // pruned the stale entry; tell the user instead of
                     // the Welcome dialog just vanishing.
                     FileOutcome::NotFound => {
-                        openrecorder_engine::err_line!("openrecorder: cannot load {path}: not found");
+                        openrecorder_engine::err_line!(
+                            "openrecorder: cannot load {shown_path}: not found"
+                        );
                         message_dialog()
                             .set_level(rfd::MessageLevel::Error)
                             .set_description(format!(
-                                "Cannot load {path}:\nFile not found. It may have been moved or deleted."
+                                "Cannot load {shown_path}:\nFile not found. It may have been moved or deleted."
                             ))
                             .show();
                     }
@@ -5741,7 +5780,10 @@ fn handle_menu_outcome_inner(ctx: &ShellCtx, outcome: MenuOutcome, _action: &str
             // Unix) opens verbatim, like the argv path. Only the
             // error text below renders it lossily, for display.
             if let Some(path) = pick_open_file() {
-                let name = path.display();
+                // Bounded escaped line for the error text/log only
+                // (see the Welcome recent pick); `open_file` still
+                // receives the verbatim `path`.
+                let shown_name = crate::file_drop::path_notice_line(&path);
                 let outcome = ctx.state.borrow_mut().open_file(&path);
                 match outcome {
                     FileOutcome::Loaded { .. } => post_dialog_after_load(ctx),
@@ -5752,12 +5794,12 @@ fn handle_menu_outcome_inner(ctx: &ShellCtx, outcome: MenuOutcome, _action: &str
                     // document is untouched either way.
                     FileOutcome::NotFound => {
                         openrecorder_engine::err_line!(
-                            "openrecorder: cannot load {name}: not found"
+                            "openrecorder: cannot load {shown_name}: not found"
                         );
                         message_dialog()
                             .set_level(rfd::MessageLevel::Error)
                             .set_description(format!(
-                                "Cannot load {name}:\nFile not found. It may have been moved or deleted."
+                                "Cannot load {shown_name}:\nFile not found. It may have been moved or deleted."
                             ))
                             .show();
                         ctx.refresh.set(true);
@@ -5767,10 +5809,12 @@ fn handle_menu_outcome_inner(ctx: &ShellCtx, outcome: MenuOutcome, _action: &str
                         // throws out of `LoadFile` -> unhandled-exception
                         // dialog. This implementation can't reproduce the .NET crash
                         // box; an error dialog is the closest surface.
-                        openrecorder_engine::err_line!("openrecorder: cannot load {name}: {e}");
+                        openrecorder_engine::err_line!(
+                            "openrecorder: cannot load {shown_name}: {e}"
+                        );
                         message_dialog()
                             .set_level(rfd::MessageLevel::Error)
-                            .set_description(format!("Cannot load {name}:\n{e}"))
+                            .set_description(format!("Cannot load {shown_name}:\n{e}"))
                             .show();
                         ctx.refresh.set(true);
                     }
@@ -5780,10 +5824,13 @@ fn handle_menu_outcome_inner(ctx: &ShellCtx, outcome: MenuOutcome, _action: &str
         MenuOutcome::FileOpenFailed { path, error } => {
             // Same surface as the PickOpenFile read/parse failure —
             // `LoadFile` would crash with an unhandled exception.
-            openrecorder_engine::err_line!("openrecorder: cannot load {path}: {error}");
+            // The recorded path is untrusted display text: bounded
+            // escaped line, never verbatim (see Welcome above).
+            let shown_path = crate::file_drop::path_notice_line(Path::new(&path));
+            openrecorder_engine::err_line!("openrecorder: cannot load {shown_path}: {error}");
             message_dialog()
                 .set_level(rfd::MessageLevel::Error)
-                .set_description(format!("Cannot load {path}:\n{error}"))
+                .set_description(format!("Cannot load {shown_path}:\n{error}"))
                 .show();
             ctx.refresh.set(true);
         }
@@ -5814,7 +5861,9 @@ fn handle_menu_outcome_inner(ctx: &ShellCtx, outcome: MenuOutcome, _action: &str
         MenuOutcome::PickImportFile => {
             // Verbatim `&Path` pick, like PickOpenFile.
             if let Some(path) = pick_open_file() {
-                let name = path.display();
+                // Bounded escaped line for the error text/log only,
+                // as in PickOpenFile; import uses verbatim `path`.
+                let shown_name = crate::file_drop::path_notice_line(&path);
                 // Snapshot row identities first: if a Replace
                 // recording started while the picker was up, only
                 // the imported rows may join its merge base.
@@ -5827,21 +5876,23 @@ fn handle_menu_outcome_inner(ctx: &ShellCtx, outcome: MenuOutcome, _action: &str
                     // not-found error instead of closing quietly.
                     FileOutcome::NotFound => {
                         openrecorder_engine::err_line!(
-                            "openrecorder: cannot import {name}: not found"
+                            "openrecorder: cannot import {shown_name}: not found"
                         );
                         message_dialog()
                             .set_level(rfd::MessageLevel::Error)
                             .set_description(format!(
-                                "Cannot import {name}:\nFile not found. It may have been moved or deleted."
+                                "Cannot import {shown_name}:\nFile not found. It may have been moved or deleted."
                             ))
                             .show();
                         ctx.refresh.set(true);
                     }
                     FileOutcome::ReadError(e) | FileOutcome::ParseError(e) => {
-                        openrecorder_engine::err_line!("openrecorder: cannot import {name}: {e}");
+                        openrecorder_engine::err_line!(
+                            "openrecorder: cannot import {shown_name}: {e}"
+                        );
                         message_dialog()
                             .set_level(rfd::MessageLevel::Error)
-                            .set_description(format!("Cannot import {name}:\n{e}"))
+                            .set_description(format!("Cannot import {shown_name}:\n{e}"))
                             .show();
                         ctx.refresh.set(true);
                     }
@@ -7291,6 +7342,117 @@ mod tests {
         );
     }
 
+    /// IF-dialog chrome audit: `attach_if_chrome` (Test/Help on the
+    /// four IF edit dialogs) must share the SAME close once-guard
+    /// cell as `attach_ok_cancel`, or a queued Help after Cancel/X
+    /// shows a zombie popup and a queued Test re-commits the draft
+    /// and surfaces a zombie error popup. Source pin (the callbacks
+    /// need a live window): every IF site passes one shared cell to
+    /// both attach helpers, Test checks it before running AND again
+    /// before its popup, Help checks it before notifying, and
+    /// neither aux callback claims it (Test/Help leave the dialog
+    /// live for OK/Cancel).
+    #[test]
+    fn if_chrome_aux_callbacks_share_close_guard() {
+        let shell = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/dialog_shell.rs"),
+        )
+        .unwrap();
+        assert_eq!(
+            shell
+                .matches(concat!(
+                    "attach_if_chrome(&form, &hooks4, &close",
+                    "_claimed,"
+                ))
+                .count(),
+            4,
+            "all four IF dialogs must pass the shared cell to attach_if_chrome"
+        );
+        assert_eq!(
+            shell
+                .matches(concat!(
+                    "close_claimed.clone(),\n",
+                    "                        &closed,"
+                ))
+                .count(),
+            4,
+            "the same cell must go to attach_ok_cancel at those sites"
+        );
+        let chrome = shell
+            .split("fn attach_if_chrome")
+            .nth(1)
+            .unwrap()
+            .split("\nfn open_edit_dialog")
+            .next()
+            .unwrap();
+        assert_eq!(
+            chrome.matches("if claimed_test.get() {").count(),
+            2,
+            "Test must check the guard before running and before its popup"
+        );
+        assert_eq!(
+            chrome.matches("if claimed_help.get() {").count(),
+            1,
+            "Help must check the guard before its popup"
+        );
+        assert!(
+            !chrome.contains(".set(true)") && !chrome.contains("claim_once"),
+            "aux callbacks check the guard, never claim it"
+        );
+    }
+
+    /// Load/import error audit: every "Cannot load/import {path}"
+    /// surface in this file (Welcome recent pick, Open picker,
+    /// recent-menu failure, Import picker) renders the untrusted
+    /// path through the bounded escaped-line helper — verbatim, a
+    /// newline/bidi/escape in a recorded or picked name could forge
+    /// extra lines in the error box and the log. Ordinary paths
+    /// render exactly as before (pinned in file_drop's tests).
+    #[test]
+    fn load_import_errors_render_bounded_escaped_path() {
+        let shell = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/dialog_shell.rs"),
+        )
+        .unwrap();
+        // Built with concat! so this test's own source does not
+        // contain (and trip on) the verbatim needles.
+        for verbatim in [
+            concat!("Cannot load {", "path}:"),
+            concat!("Cannot load {", "name}:"),
+            concat!("Cannot import {", "name}:"),
+            concat!("cannot load {", "path}:"),
+            concat!("cannot load {", "name}:"),
+            concat!("cannot import {", "name}:"),
+        ] {
+            assert!(
+                !shell.contains(verbatim),
+                "verbatim untrusted path in error text: {verbatim}"
+            );
+        }
+        // Welcome + recent-menu (shown_path), Open + Import pickers
+        // (shown_name): four helper renders feeding the surfaces.
+        assert_eq!(
+            shell
+                .matches(concat!(
+                    "let shown_path = crate::file_drop::",
+                    "path_notice_line("
+                ))
+                .count(),
+            2,
+            "Welcome and recent-menu errors must render via path_notice_line"
+        );
+        assert_eq!(
+            shell
+                .matches(concat!(
+                    "let shown_name = crate::file_drop::",
+                    "path_notice_line("
+                ))
+                .count(),
+            2,
+            "Open and Import picker errors must render via path_notice_line"
+        );
+    }
+
     /// Handoff audit: Tools > Restart as administrator and Tools >
     /// Bind macros to hotkeys used to exit this instance as soon as
     /// the helper SPAWNED — cancelling the UAC/pkexec/osascript auth
@@ -8629,8 +8791,11 @@ mod tests {
         )
         .unwrap();
         for (arm, verb) in [
-            ("MenuOutcome::PickOpenFile =>", "Cannot load {name}:"),
-            ("MenuOutcome::PickImportFile =>", "Cannot import {name}:"),
+            ("MenuOutcome::PickOpenFile =>", "Cannot load {shown_name}:"),
+            (
+                "MenuOutcome::PickImportFile =>",
+                "Cannot import {shown_name}:",
+            ),
         ] {
             let section = src
                 .split(arm)
