@@ -526,6 +526,18 @@ pub struct ScheduledMacros {
     /// re-emits them instead of silently deleting the user's
     /// schedules. They never reach `apply`/`apply_all`.
     unparsed: Vec<serde_json::Value>,
+    /// Snapshot of the store as last read from (or written to)
+    /// disk by this object — the merge base for
+    /// [`save`](Self::save). `all`/`unparsed` may be a stale
+    /// snapshot by save time (the dialog loads, the user thinks,
+    /// OK registers; meanwhile the launcher or a second copy
+    /// registers/removes its own entry), so `save` diffs
+    /// base -> current and replays only that delta onto the
+    /// fresh on-disk entries under the cross-process lock,
+    /// instead of overwriting the other process's update with
+    /// the stale snapshot.
+    base_all: Vec<ScheduledMacro>,
+    base_unparsed: Vec<serde_json::Value>,
     store_path: PathBuf,
 }
 
@@ -575,6 +587,8 @@ impl ScheduledMacros {
         Self {
             all: Vec::new(),
             unparsed: Vec::new(),
+            base_all: Vec::new(),
+            base_unparsed: Vec::new(),
             store_path,
         }
     }
@@ -597,8 +611,18 @@ impl ScheduledMacros {
     /// Note the Avalonia `Load` does NOT `Clear()` first (the the desktop UI
     /// variant did); calling `load` twice duplicates entries, verbatim.
     pub fn load(&mut self) {
-        let Ok(text) = eng::read_store_text(&self.store_path) else {
-            return;
+        let text = match eng::read_store_text(&self.store_path) {
+            Ok(text) => text,
+            Err(e) => {
+                if e.kind() == io::ErrorKind::NotFound {
+                    // No store on disk: the merge base is empty,
+                    // so a later save replays everything this
+                    // object holds as additions.
+                    self.base_all.clear();
+                    self.base_unparsed.clear();
+                }
+                return;
+            }
         };
         let entries = match eng::parse_store_value(&text) {
             Some(serde_json::Value::Array(entries)) => entries,
@@ -612,9 +636,14 @@ impl ScheduledMacros {
             }
         };
         let mut unparseable = 0_usize;
+        let mut disk_all = Vec::new();
+        let mut disk_unparsed = Vec::new();
         for entry in entries {
             match serde_json::from_value::<ScheduledMacro>(entry.clone()) {
-                Ok(m) => self.all.push(m),
+                Ok(m) => {
+                    disk_all.push(m.clone());
+                    self.all.push(m);
+                }
                 Err(e) => {
                     unparseable += 1;
                     // Cap the per-entry reports: a corrupt store
@@ -629,10 +658,18 @@ impl ScheduledMacros {
                             crate::bounded_error_line(&e)
                         );
                     }
+                    disk_unparsed.push(entry.clone());
                     self.unparsed.push(entry);
                 }
             }
         }
+        // The merge base is what disk held, not what this object
+        // accumulated (`load` appends without clearing): entries
+        // pushed by hand before the load stay additions, and a
+        // second load does not turn the duplicated entries into
+        // base state a save would then preserve as duplicates.
+        self.base_all = disk_all;
+        self.base_unparsed = disk_unparsed;
         if unparseable > 8 {
             openrecorder_engine::err_line!(
                 "openrecorder: keeping {} unparseable scheduled-macro entries \
@@ -649,10 +686,62 @@ impl ScheduledMacros {
     /// verbatim from [`load`](Self::load) so a save never silently
     /// deletes a schedule this build could not parse. Errors are
     /// returned for the caller to log.
-    pub fn save(&self) -> io::Result<()> {
+    ///
+    /// The write is a locked three-way merge, not a blind
+    /// snapshot overwrite: `all` is typically a snapshot loaded
+    /// before a dialog sat open or an OS registration ran, and
+    /// another of this app's processes (GUI vs launcher heal
+    /// sweep vs a second copy) may have registered or removed
+    /// an entry in between. Overwriting with the stale snapshot
+    /// lost that update — an orphaned OS task nothing lists,
+    /// heals or removes, or a removed schedule resurrected.
+    /// Under [`acquire_scheduler_lock`] (the same bounded
+    /// advisory lock the applied-marker sidecar uses; on Unix
+    /// both flock the config directory, so they also exclude
+    /// each other) the store is re-read and only this object's
+    /// delta against its load/save base is replayed onto the
+    /// fresh entries: additions upsert by task slot (or exact
+    /// file spelling), removals drop exact matches. When disk
+    /// still matches the base the snapshot is written verbatim,
+    /// so single-process behaviour — duplicate entries
+    /// included — is unchanged. A store that cannot be re-read
+    /// as a JSON array (corrupt, unreadable) falls back to the
+    /// snapshot write, with the `.bak` preserve below still
+    /// guarding its bytes; a lock that times out or cannot be
+    /// taken falls back to the same merge unlocked, warned,
+    /// rather than dropping the save. Nothing under the lock
+    /// records/removes an applied marker or saves again, so
+    /// there is no nesting to deadlock: every caller
+    /// (`register`, `remove`, the `apply_all` prune) reaches
+    /// `save` only after its marker updates have released the
+    /// lock. On success `all`/`unparsed` and the merge base
+    /// become the merged state actually written.
+    pub fn save(&mut self) -> io::Result<()> {
+        self.save_with_lock_timeout(SCHEDULER_LOCK_TIMEOUT)
+    }
+
+    /// [`save`](Self::save) with an explicit lock wait, so
+    /// tests can exercise the timeout fallback without waiting
+    /// out the production bound.
+    fn save_with_lock_timeout(&mut self, lock_timeout: StdDuration) -> io::Result<()> {
         if let Some(dir) = self.store_path.parent() {
-            fs::create_dir_all(dir)?;
+            if !dir.as_os_str().is_empty() {
+                fs::create_dir_all(dir)?;
+            }
         }
+        // Held across the re-read/merge/write below; `None` is
+        // the unlocked fallback, not a failure.
+        let _lock = acquire_scheduler_lock(&self.store_path, lock_timeout);
+        #[cfg(any(unix, windows))]
+        if _lock.is_none() {
+            openrecorder_engine::err_line!(
+                "openrecorder: could not lock {} for the scheduled-macro \
+                 save; saving without the cross-process lock, so a \
+                 concurrent schedule change may be overwritten",
+                crate::bounded_path_line(&self.store_path)
+            );
+        }
+        let (all, unparsed) = self.merged_with_disk();
         // A non-array store loads as empty (see `load`), and a
         // valid-shaped but lossy one (unknown keys, an unknown
         // `Frequency`, wrong-typed fields) would lose content
@@ -666,18 +755,140 @@ impl ScheduledMacros {
             eng::StoreShape::Array,
             eng::settings_store::scheduled_document_is_lossy,
         );
-        let mut parts: Vec<String> = Vec::with_capacity(self.all.len() + self.unparsed.len());
-        for m in &self.all {
+        let mut parts: Vec<String> = Vec::with_capacity(all.len() + unparsed.len());
+        for m in &all {
             parts.push(
                 serde_json::to_string(m)
                     .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?,
             );
         }
-        for entry in &self.unparsed {
+        for entry in &unparsed {
             parts.push(entry.to_string());
         }
         let json = format!("[{}]", parts.join(","));
-        eng::write_json_atomic(&self.store_path, &json)
+        eng::write_json_atomic(&self.store_path, &json)?;
+        self.base_all = all.clone();
+        self.base_unparsed = unparsed.clone();
+        self.all = all;
+        self.unparsed = unparsed;
+        Ok(())
+    }
+
+    /// The entries [`save`](Self::save) should write: this
+    /// object's delta against its merge base replayed onto the
+    /// entries currently on disk (see `save`). Falls back to
+    /// the in-memory snapshot when the on-disk store cannot be
+    /// re-read as a JSON array — the preserve step in `save`
+    /// still `.bak`-guards those bytes, exactly as the
+    /// pre-merge snapshot write did.
+    fn merged_with_disk(&self) -> (Vec<ScheduledMacro>, Vec<serde_json::Value>) {
+        let Some((disk_all, disk_unparsed)) = self.read_disk_entries() else {
+            return (self.all.clone(), self.unparsed.clone());
+        };
+        if disk_all == self.base_all && disk_unparsed == self.base_unparsed {
+            // Nobody else wrote since the base: write the
+            // snapshot verbatim (duplicates and order included).
+            return (self.all.clone(), self.unparsed.clone());
+        }
+        let (added, removed) = entry_delta(&self.base_all, &self.all);
+        let mut merged = disk_all;
+        // Additions upsert first, in place of the first entry
+        // they replace, so a re-registration keeps its slot
+        // position and a concurrent same-slot registration is
+        // replaced (its OS task was overwritten by this
+        // process's apply) rather than kept as a duplicate.
+        // Identity here is task slot or exact file spelling:
+        // probing fresh spellings for same-file identity under
+        // the lock could stall on a dead share, and a
+        // differently-spelled same-file entry that survives is
+        // pruned (with its OS task) by the next `apply_all`
+        // superseded sweep, as before.
+        for entry in &added {
+            let slot = task_name(entry);
+            let replaces = |e: &ScheduledMacro| {
+                task_names_same_slot(&task_name(e), &slot) || e.file == entry.file
+            };
+            match merged.iter().position(|e| replaces(e)) {
+                Some(i) => {
+                    merged[i] = entry.clone();
+                    let mut seen = false;
+                    merged.retain(|e| {
+                        if !replaces(e) {
+                            return true;
+                        }
+                        if seen {
+                            return false;
+                        }
+                        seen = true;
+                        true
+                    });
+                }
+                None => merged.push(entry.clone()),
+            }
+        }
+        // Removals drop exact matches only: a concurrent
+        // re-registration of the same slot with a different
+        // schedule is not the entry this object removed, and
+        // dropping it would orphan its OS task.
+        if !removed.is_empty() {
+            let mut drop_counts: HashMap<String, usize> = HashMap::new();
+            for entry in &removed {
+                *drop_counts.entry(entry_key(entry)).or_default() += 1;
+            }
+            merged.retain(|e| match drop_counts.get_mut(&entry_key(e)) {
+                Some(count) if *count > 0 => {
+                    *count -= 1;
+                    false
+                }
+                _ => true,
+            });
+        }
+        let (added_unparsed, removed_unparsed) = value_delta(&self.base_unparsed, &self.unparsed);
+        let mut merged_unparsed = disk_unparsed;
+        if !removed_unparsed.is_empty() {
+            let mut drop_counts: HashMap<String, usize> = HashMap::new();
+            for entry in &removed_unparsed {
+                *drop_counts.entry(entry.to_string()).or_default() += 1;
+            }
+            merged_unparsed.retain(|e| match drop_counts.get_mut(&e.to_string()) {
+                Some(count) if *count > 0 => {
+                    *count -= 1;
+                    false
+                }
+                _ => true,
+            });
+        }
+        merged_unparsed.extend(added_unparsed);
+        (merged, merged_unparsed)
+    }
+
+    /// Entries currently on disk, split parsed/unparsed exactly
+    /// as [`load`](Self::load) splits them but without its
+    /// warnings (the merge re-read must not re-report entries
+    /// the load already reported). `None` when the store exists
+    /// but cannot be read as a JSON array; a missing store is
+    /// an empty one.
+    fn read_disk_entries(&self) -> Option<(Vec<ScheduledMacro>, Vec<serde_json::Value>)> {
+        let text = match eng::read_store_text(&self.store_path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Some((Vec::new(), Vec::new()));
+            }
+            Err(_) => return None,
+        };
+        let entries = match eng::parse_store_value(&text) {
+            Some(serde_json::Value::Array(entries)) => entries,
+            _ => return None,
+        };
+        let mut all = Vec::new();
+        let mut unparsed = Vec::new();
+        for entry in entries {
+            match serde_json::from_value::<ScheduledMacro>(entry.clone()) {
+                Ok(m) => all.push(m),
+                Err(_) => unparsed.push(entry),
+            }
+        }
+        Some((all, unparsed))
     }
 
     /// `SchedulerDialog` OK click: apply the OS task, then upsert the
@@ -2024,7 +2235,7 @@ impl ScheduledMacros {
     /// stale fingerprint could later look "already applied" for a
     /// re-added entry whose OS task was overwritten in between.
     /// The load-modify-write runs under
-    /// [`acquire_applied_marker_lock`]: the in-process mutation
+    /// [`acquire_scheduler_lock`]: the in-process mutation
     /// lock cannot serialise the GUI's `apply_all` against the
     /// launcher's heal sweep or a second copy's register/remove,
     /// and a lost update here is not merely a redundant re-apply
@@ -2034,7 +2245,7 @@ impl ScheduledMacros {
     /// plain marker resurrects a user-deleted OS task and resets
     /// its repetition anchor at the next `apply_all`.
     fn record_applied_marker(&self, task: &str, spec: &str) {
-        self.record_applied_marker_with_timeout(task, spec, APPLIED_MARKER_LOCK_TIMEOUT);
+        self.record_applied_marker_with_timeout(task, spec, SCHEDULER_LOCK_TIMEOUT);
     }
 
     /// [`record_applied_marker`](Self::record_applied_marker) with
@@ -2057,7 +2268,7 @@ impl ScheduledMacros {
         // lock records/removes a marker again, so there is no
         // nesting to deadlock (callers already serialise within
         // the process via `scheduler_mutation_lock`).
-        let _lock = acquire_applied_marker_lock(&path, lock_timeout);
+        let _lock = acquire_scheduler_lock(&path, lock_timeout);
         let mut map = self.load_applied_markers_raw();
         map.retain(|k, _| !task_names_same_slot(k, task));
         map.insert(
@@ -2091,7 +2302,7 @@ impl ScheduledMacros {
             // run second under the lock.
             return;
         }
-        let _lock = acquire_applied_marker_lock(&path, APPLIED_MARKER_LOCK_TIMEOUT);
+        let _lock = acquire_scheduler_lock(&path, SCHEDULER_LOCK_TIMEOUT);
         let mut map = self.load_applied_markers_raw();
         let before = map.len();
         map.retain(|k, _| !task_names_same_slot(k, task));
@@ -2224,9 +2435,82 @@ impl ScheduledMacros {
     }
 }
 
-/// How long a marker update waits for another of this app's
-/// processes to finish its own marker commit before proceeding
-/// without the lock (see [`acquire_applied_marker_lock`]). The
+/// Stable identity key for exact-entry multiset comparisons in
+/// the [`ScheduledMacros::save`] merge. Serialising a
+/// `ScheduledMacro` cannot fail in practice (plain strings and
+/// integers); the empty fallback only ever compares equal to
+/// another such failure.
+fn entry_key(entry: &ScheduledMacro) -> String {
+    serde_json::to_string(entry).unwrap_or_default()
+}
+
+/// Multiset delta `base -> current`: entries added and entries
+/// removed, each in the order they appear in `current`/`base`.
+/// Exact-entry identity — a changed schedule is one removal
+/// plus one addition, which the save merge replays as an
+/// upsert over the fresh disk state.
+fn entry_delta(
+    base: &[ScheduledMacro],
+    current: &[ScheduledMacro],
+) -> (Vec<ScheduledMacro>, Vec<ScheduledMacro>) {
+    let mut base_counts: HashMap<String, usize> = HashMap::new();
+    for entry in base {
+        *base_counts.entry(entry_key(entry)).or_default() += 1;
+    }
+    let mut added = Vec::new();
+    for entry in current {
+        match base_counts.get_mut(&entry_key(entry)) {
+            Some(count) if *count > 0 => *count -= 1,
+            _ => added.push(entry.clone()),
+        }
+    }
+    let mut current_counts: HashMap<String, usize> = HashMap::new();
+    for entry in current {
+        *current_counts.entry(entry_key(entry)).or_default() += 1;
+    }
+    let mut removed = Vec::new();
+    for entry in base {
+        match current_counts.get_mut(&entry_key(entry)) {
+            Some(count) if *count > 0 => *count -= 1,
+            _ => removed.push(entry.clone()),
+        }
+    }
+    (added, removed)
+}
+
+/// [`entry_delta`] for the verbatim unparsed entries.
+fn value_delta(
+    base: &[serde_json::Value],
+    current: &[serde_json::Value],
+) -> (Vec<serde_json::Value>, Vec<serde_json::Value>) {
+    let mut base_counts: HashMap<String, usize> = HashMap::new();
+    for entry in base {
+        *base_counts.entry(entry.to_string()).or_default() += 1;
+    }
+    let mut added = Vec::new();
+    for entry in current {
+        match base_counts.get_mut(&entry.to_string()) {
+            Some(count) if *count > 0 => *count -= 1,
+            _ => added.push(entry.clone()),
+        }
+    }
+    let mut current_counts: HashMap<String, usize> = HashMap::new();
+    for entry in current {
+        *current_counts.entry(entry.to_string()).or_default() += 1;
+    }
+    let mut removed = Vec::new();
+    for entry in base {
+        match current_counts.get_mut(&entry.to_string()) {
+            Some(count) if *count > 0 => *count -= 1,
+            _ => removed.push(entry.clone()),
+        }
+    }
+    (added, removed)
+}
+
+/// How long a scheduler store/marker commit waits for another
+/// of this app's processes to finish its own commit before proceeding
+/// without the lock (see [`acquire_scheduler_lock`]). The
 /// commit is a re-read, a merge and one atomic replace of a
 /// small file, so a healthy holder releases in well under this;
 /// the bound only caps the delay when a holder is stopped or
@@ -2234,16 +2518,21 @@ impl ScheduledMacros {
 /// `mimeapps.list` bound because `apply_all` records one marker
 /// per entry: a wedged holder must not multiply a long wait by
 /// the entry count at startup.
-const APPLIED_MARKER_LOCK_TIMEOUT: StdDuration = StdDuration::from_secs(2);
+const SCHEDULER_LOCK_TIMEOUT: StdDuration = StdDuration::from_secs(2);
 
-/// Advisory lock serialising this app's own
-/// `scheduled.applied.json` read-modify-write across processes
-/// (GUI `apply_all`, launcher heal sweep, a second copy's
-/// register/remove), held for the commit in
-/// `record_applied_marker` / `remove_applied_marker`. Same
-/// shape as the `mimeapps.list` lock in `file_assoc`: on Unix
-/// an exclusive `flock` on the directory containing the
-/// sidecar, not on the sidecar (the atomic replace swaps its
+/// Advisory lock serialising this app's own scheduler
+/// read-modify-writes across processes (GUI `apply_all`,
+/// launcher heal sweep, a second copy's register/remove):
+/// the `scheduled.json` merge in
+/// [`ScheduledMacros::save`] and the
+/// `scheduled.applied.json` commits in
+/// `record_applied_marker` / `remove_applied_marker`, each
+/// held only for its re-read/merge/replace. Same shape as
+/// the `mimeapps.list` lock in `file_assoc`: on Unix an
+/// exclusive `flock` on the directory containing the file
+/// (so store and marker commits also exclude each other
+/// there; no path nests one inside the other), not on the
+/// file itself (the atomic replace swaps its
 /// inode on every commit, so a flock on the old inode excludes
 /// nobody who opens the new one) and not on a sibling lockfile
 /// (nothing is left behind in the config directory, and there
@@ -2255,7 +2544,10 @@ const APPLIED_MARKER_LOCK_TIMEOUT: StdDuration = StdDuration::from_secs(2);
 /// the lock, so a crash mid-commit cannot leave a stale lock.
 ///
 /// Windows cannot open a directory through `std`, so there the
-/// lock sits on a sibling `scheduled.applied.json.lock` file
+/// lock sits on a sibling `<file>.lock` file
+/// (`scheduled.json.lock` / `scheduled.applied.json.lock` —
+/// store and marker commits do not exclude each other there,
+/// which is fine: they touch different files)
 /// (created empty, never deleted — unlinking it under a holder
 /// would let a third process create and lock a fresh inode
 /// while a waiter still holds the unlinked one). A pre-existing
@@ -2272,10 +2564,11 @@ const APPLIED_MARKER_LOCK_TIMEOUT: StdDuration = StdDuration::from_secs(2);
 /// taken — parent missing or not a directory, a filesystem
 /// without `flock`, or the holder outlasting `timeout` — the
 /// update proceeds unlocked at the pre-lock race exposure
-/// rather than not recording the marker at all (a missing
-/// marker resurrects/re-registers; a lost update is the rarer
-/// harm). The wait is bounded polling.
-fn acquire_applied_marker_lock(path: &Path, timeout: StdDuration) -> Option<fs::File> {
+/// rather than not committing at all (a missing marker
+/// resurrects/re-registers and a dropped store save orphans
+/// the OS task; a lost update is the rarer harm). The wait
+/// is bounded polling.
+fn acquire_scheduler_lock(path: &Path, timeout: StdDuration) -> Option<fs::File> {
     let deadline = Instant::now() + timeout;
     #[cfg(unix)]
     {
@@ -11296,7 +11589,7 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let store = ScheduledMacros::at_path(dir.join("scheduled.json"));
         let marker_path = dir.join("scheduled.applied.json");
-        let holder = acquire_applied_marker_lock(&marker_path, StdDuration::from_secs(1))
+        let holder = acquire_scheduler_lock(&marker_path, StdDuration::from_secs(1))
             .expect("lock must be takeable on this platform");
         let started = Instant::now();
         store.record_applied_marker_with_timeout(
@@ -11324,6 +11617,158 @@ mod tests {
                 .collect();
             names.sort();
             assert_eq!(names, ["scheduled.applied.json"], "no lockfile litter");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A store object saves from the snapshot it loaded, which
+    /// may be stale by save time: the dialog loads, the user
+    /// thinks, and meanwhile another process registers or
+    /// removes an entry. The save must replay only its own
+    /// delta onto the fresh disk state — overwriting with the
+    /// stale snapshot lost the other process's entry (orphaned
+    /// OS task) or resurrected its removal.
+    #[test]
+    fn stale_snapshot_save_merges_concurrent_store_updates() {
+        let dir = tmpdir("store_stale_merge");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("scheduled.json");
+        let env = test_env(Rec::default(), dir.join("LaunchAgents"));
+        let a = file_entry("/tmp/a.mcr", Frequency::Daily);
+        let b = file_entry("/tmp/b.mcr", Frequency::Daily);
+        let c = file_entry("/tmp/c.mcr", Frequency::Daily);
+        let mut seed = ScheduledMacros::at_path(path.clone());
+        seed.all.push(a.clone());
+        seed.save().unwrap();
+
+        // Both processes load [a]; the second registers b, then
+        // the first — still holding [a] — registers c. Both
+        // registrations must survive.
+        let mut first = ScheduledMacros::at_path(path.clone());
+        first.load();
+        let mut second = ScheduledMacros::at_path(path.clone());
+        second.load();
+        second.register(&b, &env);
+        first.register(&c, &env);
+        let mut reloaded = ScheduledMacros::at_path(path.clone());
+        reloaded.load();
+        let files: Vec<&str> = reloaded.all.iter().map(|e| e.file.as_str()).collect();
+        assert_eq!(
+            files,
+            ["/tmp/a.mcr", "/tmp/b.mcr", "/tmp/c.mcr"],
+            "{files:?}"
+        );
+        assert_eq!(first.all.len(), 3, "merged state adopted: {:?}", first.all);
+
+        // Removal from a stale snapshot drops only the removed
+        // entry: a concurrent registration survives, and a
+        // concurrent re-registration of the removed slot (a
+        // different schedule, not the entry removed) survives
+        // too instead of being orphaned.
+        let mut remover = ScheduledMacros::at_path(path.clone());
+        remover.load();
+        let mut other = ScheduledMacros::at_path(path.clone());
+        other.load();
+        let mut a_new = a.clone();
+        a_new.time = "18:45".into();
+        other.register(&a_new, &env);
+        let d = file_entry("/tmp/d.mcr", Frequency::Daily);
+        other.register(&d, &env);
+        remover.all.retain(|e| e.file != "/tmp/a.mcr");
+        remover.save().unwrap();
+        let mut reloaded = ScheduledMacros::at_path(path.clone());
+        reloaded.load();
+        let files: Vec<&str> = reloaded.all.iter().map(|e| e.file.as_str()).collect();
+        assert_eq!(
+            files,
+            ["/tmp/a.mcr", "/tmp/b.mcr", "/tmp/c.mcr", "/tmp/d.mcr"],
+            "{files:?}"
+        );
+        assert_eq!(reloaded.all[0].time, "18:45", "re-registration kept");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Concurrent store saves (separate processes in
+    /// production; threads here, each opening its own lock
+    /// handle so the advisory lock conflicts exactly as it
+    /// does across processes) must not lose each other's
+    /// entries through the shared read-modify-write.
+    #[test]
+    fn concurrent_store_saves_do_not_lose_entries() {
+        let dir = tmpdir("store_concurrent");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("scheduled.json");
+        let barrier = Arc::new(std::sync::Barrier::new(16));
+        let mut handles = Vec::new();
+        for t in 0..16 {
+            let barrier = Arc::clone(&barrier);
+            let path = path.clone();
+            handles.push(std::thread::spawn(move || {
+                let mut store = ScheduledMacros::at_path(path);
+                store.load();
+                store
+                    .all
+                    .push(file_entry(&format!("/tmp/keep{t}.mcr"), Frequency::Daily));
+                barrier.wait();
+                store.save().unwrap();
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let mut reloaded = ScheduledMacros::at_path(path);
+        reloaded.load();
+        assert_eq!(reloaded.all.len(), 16, "{:?}", reloaded.all);
+        for t in 0..16 {
+            assert!(
+                reloaded
+                    .all
+                    .iter()
+                    .any(|e| e.file == format!("/tmp/keep{t}.mcr")),
+                "lost keep{t}"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A holder that outlasts the lock wait (stopped/wedged
+    /// process) must not block the store save: it proceeds
+    /// unlocked after the bound and still lands. On Unix the
+    /// lock also leaves nothing behind in the config
+    /// directory — no lockfile next to the store.
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn store_lock_timeout_falls_back_unlocked() {
+        let dir = tmpdir("store_lock_timeout");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("scheduled.json");
+        let holder =
+            acquire_scheduler_lock(&path, StdDuration::from_secs(1)).expect("lock takeable");
+        let mut store = ScheduledMacros::at_path(path.clone());
+        store.all.push(file_entry("/tmp/a.mcr", Frequency::Daily));
+        let started = Instant::now();
+        store
+            .save_with_lock_timeout(StdDuration::from_millis(50))
+            .unwrap();
+        assert!(
+            started.elapsed() < StdDuration::from_secs(2),
+            "timeout fallback must be bounded"
+        );
+        let mut reloaded = ScheduledMacros::at_path(path);
+        reloaded.load();
+        assert_eq!(reloaded.all.len(), 1, "unlocked fallback still saves");
+        drop(holder);
+        #[cfg(unix)]
+        {
+            let mut names: Vec<String> = fs::read_dir(&dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            assert_eq!(names, ["scheduled.json"], "no lockfile litter");
         }
         let _ = fs::remove_dir_all(&dir);
     }

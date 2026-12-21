@@ -283,6 +283,38 @@ pub(crate) fn launcher_file_target(path: &str, cwd: &std::path::Path) -> String 
     }
 }
 
+/// Full case folding for the bundle-name comparison in
+/// [`macos_resolve_bare_name`]: the shared simple fold
+/// ([`crate::command::simple_fold_char`], which already maps
+/// `ſ` -> `s`, `ı` -> `i`, final sigma and friends) plus the
+/// multi-char expansions plain lowercasing misses — `ß`/`ẞ`
+/// -> `ss`, the Latin ligatures U+FB00..=U+FB06 -> their
+/// letter sequences (`ﬀ` -> `ff`, `ﬁ` -> `fi`, `ﬅ`/`ﬆ` ->
+/// `st`, ...), and `İ` -> `i` + combining dot above (the one
+/// expansion `to_lowercase` already performed, kept so that
+/// spelling keeps matching). Distinct letters that are not
+/// case variants of an expansion stay distinct: `æ` does not
+/// fold to `ae`, nor `œ` to `oe`, so genuinely different
+/// bundle names never collide here.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn fold_bundle_name(name: &str) -> String {
+    let mut folded = String::with_capacity(name.len());
+    for c in name.chars() {
+        match c {
+            'ß' | 'ẞ' => folded.push_str("ss"),
+            '\u{0130}' => folded.push_str("i\u{0307}"),
+            '\u{FB00}' => folded.push_str("ff"),
+            '\u{FB01}' => folded.push_str("fi"),
+            '\u{FB02}' => folded.push_str("fl"),
+            '\u{FB03}' => folded.push_str("ffi"),
+            '\u{FB04}' => folded.push_str("ffl"),
+            '\u{FB05}' | '\u{FB06}' => folded.push_str("st"),
+            _ => folded.push(crate::command::simple_fold_char(c)),
+        }
+    }
+    folded
+}
+
 /// Resolve a bare-name macOS `OPEN FILE` target (no `/`, e.g.
 /// `python3` or `Safari`) to an absolute path, or `None` to hand
 /// the name to `/usr/bin/open` verbatim as before. `open` does no
@@ -307,7 +339,10 @@ pub(crate) fn launcher_file_target(path: &str, cwd: &std::path::Path) -> String 
 /// exact-case bundle anywhere in `app_dirs` wins first, then the
 /// first folder holding exactly one case variant supplies it;
 /// several variants in that folder are ambiguous and decline
-/// with a warning rather than guessing. The cwd/`PATH`/bin
+/// with a warning rather than guessing. The fold is full case
+/// folding ([`fold_bundle_name`]), so exotic spellings match
+/// their expansion too (`ſafari`/`Safari`, `Straße`/`Strasse`,
+/// `ﬁle`/`File`). The cwd/`PATH`/bin
 /// lookups stay exact-case, like the shell. Pure with injected
 /// filesystem probes so the order is unit-testable off-macOS.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -369,19 +404,20 @@ pub(crate) fn macos_resolve_bare_name(
     // Case-sensitive volume, differently-cased bundle (`safari`
     // vs `Safari.app`): scan each folder in order and take its
     // sole case variant. Several variants in one folder
-    // (`Foo.app` beside `FOO.app`) cannot be told apart by the
-    // typed name, so decline with a warning instead of opening
-    // an arbitrary one — typing the exact case still resolves
-    // through the pass above. Non-UTF-8 entry names cannot be
-    // case-folded against the typed name and are skipped.
-    let wanted_folded = wanted.to_lowercase();
+    // (`Foo.app` beside `FOO.app`, or `Straße.app` beside
+    // `Strasse.app`) cannot be told apart by the typed name, so
+    // decline with a warning instead of opening an arbitrary
+    // one — typing the exact name still resolves through the
+    // pass above. Non-UTF-8 entry names cannot be case-folded
+    // against the typed name and are skipped.
+    let wanted_folded = fold_bundle_name(&wanted);
     for dir in app_dirs {
         let mut matches: Vec<std::path::PathBuf> = Vec::new();
         for name in list_app_dir(dir) {
             let Some(name_str) = name.to_str() else {
                 continue;
             };
-            if name_str != wanted && name_str.to_lowercase() == wanted_folded {
+            if name_str != wanted && fold_bundle_name(name_str) == wanted_folded {
                 let candidate = dir.join(&name);
                 if exists(&candidate) && !matches.contains(&candidate) {
                     matches.push(candidate);
@@ -398,8 +434,8 @@ pub(crate) fn macos_resolve_bare_name(
                     .collect();
                 crate::err_line!(
                     "openrecorder: warning: OPEN FILE {path:?} matches several \
-                     application bundles differing only by case ({}); \
-                     type the exact case to pick one",
+                     application bundles under case folding ({}); \
+                     type the exact name to pick one",
                     names.join(", ")
                 );
                 return None;
@@ -889,6 +925,108 @@ mod tests {
             both("FOO", &ambiguous).as_deref(),
             Some("/home/u/Applications/FOO.app")
         );
+        // Exotic folds: long s, sharp s and the Latin ligatures
+        // match their expansion in either direction — plain
+        // lowercasing left all of them untouched, so these
+        // spellings resolved nowhere on a case-sensitive volume.
+        assert_eq!(
+            both("ſafari", &["/Applications/Safari.app"]).as_deref(),
+            Some("/Applications/Safari.app")
+        );
+        assert_eq!(
+            both("safari", &["/Applications/ſafari.app"]).as_deref(),
+            Some("/Applications/ſafari.app")
+        );
+        for typed in ["strasse", "STRASSE", "straße", "STRAẞE"] {
+            assert_eq!(
+                both(typed, &["/Applications/Straße.app"]).as_deref(),
+                Some("/Applications/Straße.app"),
+                "{typed}"
+            );
+            assert_eq!(
+                both(typed, &["/Applications/Strasse.app"]).as_deref(),
+                Some("/Applications/Strasse.app"),
+                "{typed}"
+            );
+        }
+        assert_eq!(
+            both("strasse", &["/Applications/STRAẞE.app"]).as_deref(),
+            Some("/Applications/STRAẞE.app")
+        );
+        for (typed, bundle) in [
+            ("effect", "/Applications/Eﬀect.app"),
+            ("eﬀect", "/Applications/Effect.app"),
+            ("file", "/Applications/ﬁle.app"),
+            ("ﬁle", "/Applications/File.app"),
+            ("flag", "/Applications/ﬂag.app"),
+            ("ﬂag", "/Applications/Flag.app"),
+            ("office", "/Applications/Oﬃce.app"),
+            ("oﬃce", "/Applications/Office.app"),
+            ("waffle", "/Applications/Waﬄe.app"),
+            ("waﬄe", "/Applications/Waffle.app"),
+            ("stop", "/Applications/ﬅop.app"),
+            ("stop", "/Applications/ﬆop.app"),
+            ("ﬅop", "/Applications/Stop.app"),
+            ("ﬆop", "/Applications/Stop.app"),
+        ] {
+            assert_eq!(both(typed, &[bundle]).as_deref(), Some(bundle), "{typed}");
+        }
+        // The dotted capital I keeps the expansion lowercasing
+        // already gave it, in either direction.
+        assert_eq!(
+            both("i\u{0307}stanbul", &["/Applications/İstanbul.app"]).as_deref(),
+            Some("/Applications/İstanbul.app")
+        );
+        assert_eq!(
+            both("İstanbul", &["/Applications/i\u{0307}stanbul.app"]).as_deref(),
+            Some("/Applications/i\u{0307}stanbul.app")
+        );
+        // Exact name still beats an exotic variant in an earlier
+        // folder.
+        assert_eq!(
+            both(
+                "Strasse",
+                &[
+                    "/home/u/Applications/Straße.app",
+                    "/Applications/Strasse.app"
+                ]
+            )
+            .as_deref(),
+            Some("/Applications/Strasse.app")
+        );
+        // Two exotic variants in one folder are ambiguous for a
+        // third spelling: decline; typing either exact name
+        // still resolves.
+        let sharp = [
+            "/home/u/Applications/Straße.app",
+            "/home/u/Applications/Strasse.app",
+        ];
+        assert_eq!(both("STRASSE", &sharp), None);
+        assert_eq!(
+            both("Straße", &sharp).as_deref(),
+            Some("/home/u/Applications/Straße.app")
+        );
+        assert_eq!(
+            both("Strasse", &sharp).as_deref(),
+            Some("/home/u/Applications/Strasse.app")
+        );
+        assert_eq!(
+            both(
+                "SAFARI",
+                &[
+                    "/home/u/Applications/Safari.app",
+                    "/home/u/Applications/ſafari.app",
+                ]
+            ),
+            None
+        );
+        // Genuinely different names do not collide: a single `s`
+        // is not `ß`, a ligature is not one of its letters, and
+        // `æ`/`œ` are distinct letters, not `ae`/`oe` spellings.
+        assert_eq!(both("strase", &["/Applications/Straße.app"]), None);
+        assert_eq!(both("fie", &["/Applications/ﬁle.app"]), None);
+        assert_eq!(both("aether", &["/Applications/Æther.app"]), None);
+        assert_eq!(both("oeuvre", &["/Applications/Œuvre.app"]), None);
         // A dangling bundle symlink the scan can see but `exists`
         // rejects does not resolve.
         assert_eq!(resolve("safari", &[], &["/Applications/Safari.app"]), None);
