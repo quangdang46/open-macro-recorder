@@ -609,10 +609,13 @@ fn main_inner() -> ExitCode {
         if arg.is_empty() {
             openrecorder_engine::err_line!("openrecorder: empty argument");
         } else {
-            // Diagnostic only: lossy rendering is fine here.
+            // Diagnostic only, but still one bounded escaped line:
+            // a crafted argument must not forge extra log lines or
+            // smuggle terminal escapes/bidi controls into stderr.
+            // An ordinary argument renders exactly as before.
             openrecorder_engine::err_line!(
                 "openrecorder: unknown argument `{}`",
-                arg.to_string_lossy()
+                ui::file_drop::path_notice_line(Path::new(arg))
             );
         }
         openrecorder_engine::err_line!(
@@ -2299,11 +2302,11 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                                 FileOutcome::ReadError(e) | FileOutcome::ParseError(e) => {
                                     openrecorder_engine::err_line!(
                                         "openrecorder: cannot reload {}: {e}",
-                                        path.display()
+                                        ui::file_drop::path_notice_line(&path)
                                     );
                                     dialog_shell::message_dialog()
                                         .set_level(rfd::MessageLevel::Error)
-                                        .set_description(format!("Cannot load {}:\n{e}", path.display()))
+                                        .set_description(cannot_load_description(&path, &e))
                                         .show();
                                 }
                                 FileOutcome::NotFound => {}
@@ -3273,6 +3276,22 @@ fn patch_row_selection(
 // Menu / ShowMe / playback-finished dispatch
 // ---------------------------------------------------------------------------
 
+/// The `Cannot load <path>:` dialog body shared by the reload,
+/// `ShowMe` and file-drop open paths. The path is untrusted (a
+/// forwarded second-instance argument, the currently open file, a
+/// dropped name) and may legally contain a newline, other controls
+/// or bidi overrides, or be extreme-length: verbatim, it could
+/// forge extra dialog lines or visually reorder its own message.
+/// Render it as the same single bounded escaped line the drop
+/// notices use; an ordinary path renders exactly as before, and
+/// opening still uses the verbatim `PathBuf`.
+fn cannot_load_description(path: &Path, error: &str) -> String {
+    format!(
+        "Cannot load {}:\n{error}",
+        ui::file_drop::path_notice_line(path)
+    )
+}
+
 /// Second-instance `ShowMe`:
 /// restore a minimised window (`WindowState = Normal`), pulse
 /// TopMost/foreground, then `OpenFile(LastOpenFile)`. It does NOT call
@@ -3317,11 +3336,11 @@ fn handle_show_me(req: eng::ShowMeRequest, ctx: &ShellCtx, window: &ui::MainWind
                 FileOutcome::ReadError(e) | FileOutcome::ParseError(e) => {
                     openrecorder_engine::err_line!(
                         "openrecorder: cannot load {}: {e}",
-                        path.display()
+                        ui::file_drop::path_notice_line(&path)
                     );
                     dialog_shell::message_dialog()
                         .set_level(rfd::MessageLevel::Error)
-                        .set_description(format!("Cannot load {}:\n{e}", path.display()))
+                        .set_description(cannot_load_description(&path, &e))
                         .show();
                 }
                 FileOutcome::NotFound => {}
@@ -3395,7 +3414,7 @@ fn handle_file_drop(
         }
         FileOutcome::ReadError(e) | FileOutcome::ParseError(e) => {
             openrecorder_engine::err_line!("openrecorder: cannot load {path_display}: {e}");
-            let mut text = format!("Cannot load {path_display}:\n{e}");
+            let mut text = cannot_load_description(&path, &e);
             if !plan.notices.is_empty() {
                 text.push('\n');
                 text.push_str(&ui::file_drop::notices_text(&plan.notices));
@@ -4211,5 +4230,51 @@ mod tests {
             .push(&long, (-1, -1, true), t0 + Duration::from_millis(300))
             .unwrap();
         assert_eq!(needle.chars().count(), 256);
+    }
+
+    #[test]
+    fn cannot_load_description_escapes_and_bounds_the_path() {
+        // Ordinary paths keep the exact historical wording.
+        assert_eq!(
+            cannot_load_description(Path::new("/tmp/demo.mcr"), "bad line"),
+            "Cannot load /tmp/demo.mcr:\nbad line"
+        );
+        // A crafted name cannot forge a second dialog line, reorder
+        // its own line with a bidi override, or smuggle a terminal
+        // escape: the only raw newline is the wording's separator.
+        let evil = Path::new("/tmp/a\nForged\u{202e}b\u{1b}[31m.mcr");
+        let text = cannot_load_description(evil, "bad line");
+        assert_eq!(text.matches('\n').count(), 1, "{text:?}");
+        assert!(!text.contains('\u{202e}'), "{text:?}");
+        assert!(!text.contains('\u{1b}'), "{text:?}");
+        assert!(text.contains("a\\nForged"), "{text:?}");
+        // An extreme-length path is elided to the notice bound,
+        // keeping the file-name tail.
+        let long = std::path::PathBuf::from(format!("/tmp/{}.mcr", "a".repeat(5000)));
+        let text = cannot_load_description(&long, "bad line");
+        let first = text.lines().next().unwrap();
+        assert!(
+            first.chars().count() <= 384 + "Cannot load :".len(),
+            "{first}"
+        );
+        assert!(first.ends_with(".mcr:"), "{first}");
+    }
+
+    #[test]
+    fn main_path_sinks_render_bounded_lines() {
+        // Every path/name this file splices into a dialog, notice
+        // or log line goes through the bounded escaped-line helper:
+        // the reload/ShowMe/drop load errors (via
+        // `cannot_load_description` and the matching log lines) and
+        // the unknown-argument diagnostic. No verbatim path
+        // rendering may creep back in. Needles are assembled so
+        // this test's own source does not match.
+        let src = include_str!("main.rs");
+        let verbatim = concat!("path.", "display()");
+        assert_eq!(src.matches(verbatim).count(), 0);
+        let unknown_arg = concat!("path_notice_line(Path::new(", "arg))");
+        assert_eq!(src.matches(unknown_arg).count(), 1);
+        let description = concat!("cannot_load_description(&path, ", "&e)");
+        assert_eq!(src.matches(description).count(), 3);
     }
 }
