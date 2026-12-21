@@ -6,6 +6,27 @@ verified on the target platform.
 
 ## Snapshot (2026-12-17)
 
+- Three more audit slices merged 2026-12-22 (merged head bafff14
+  targeted green `-j1`: engine macos_/launcher_/sweep_orphan
+  41/0, ui autostart/guarded_write 26/0 Xvfb; slice
+  aarch64-apple-darwin engine cross-check pass): autostart
+  probing expands embedded unquoted %c (entry Name) and %k
+  (desktop file location) in the Exec program token instead of
+  healing over a working entry, and declines (no probe, no
+  heal) on embedded %i, missing/localized Name or unknown
+  location; macOS OPEN FILE resolves bare names (cwd file,
+  PATH executable, standard bin dirs incl. Homebrew, then app
+  bundles) instead of handing them verbatim to `open`, which
+  never searches PATH, so `OPEN FILE python3`/`Safari` work
+  from the GUI's minimal PATH; and legacy plain
+  `.omr-save.tmp.*` staging orphans are reclaimed by the
+  per-destination sweep instead of leaking forever in macro
+  folders. Residuals: localized-Name %c entries decline rather
+  than expand per locale, unknown Exec codes stay literal,
+  bare document names outside cwd still unresolved on macOS,
+  non-UTF8 destination names skip per-destination sweep,
+  real Windows/macOS/desktop behaviour remains DOC-20,
+  maintainer decisions, glyph/halftone oracle.
 - Three more audit slices merged 2026-12-22 (merged head 8f7c469
   targeted green `-j1`: ui autostart/prompt_label/bounded_message
   pass Xvfb, engine linux_open_file/desktop_entry/
