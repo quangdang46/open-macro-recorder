@@ -351,6 +351,31 @@ macro_rules! apply_strip_hc {
     }};
 }
 
+/// Render untrusted display text (a command-line argument, or an
+/// error string that embeds a stored/config path or file content)
+/// as one bounded escaped line for a log line or dialog body:
+/// verbatim, a newline/control/bidi char in the name could forge
+/// extra log/dialog lines or visually reorder its own message, and
+/// an extreme-length value could hand either surface an unbounded
+/// body. Ordinary text renders exactly as before. Display only —
+/// callers keep using the verbatim value. (Same rendering the
+/// launcher and dialog-shell error surfaces use; the panic text
+/// and macro-authored message text stay verbatim by
+/// design — they are the multi-line diagnostic / authored content
+/// surface, not an error splice.)
+fn bounded_display_line(text: &str) -> String {
+    ui::file_drop::path_notice_line(Path::new(text))
+}
+
+/// [`bounded_display_line`] for an error value: instance,
+/// association, strip/window-creation and event-loop errors can
+/// embed an untrusted path or backend-supplied text verbatim in
+/// their message, so the error half needs the same bounding as a
+/// separately-named path would.
+fn bounded_error_line(error: &dyn std::fmt::Display) -> String {
+    bounded_display_line(&error.to_string())
+}
+
 fn main() -> ExitCode {
     // Linux clipboard-serve helper subprocess: own the X11
     // selection so SET CLIPBOARD survives this process exiting.
@@ -629,7 +654,8 @@ fn main_inner() -> ExitCode {
         Err(eng::AcquireError::AlreadyRunning) => {
             if let Err(e) = eng::forward_to_instance(eng::InstanceKind::Recorder, &request) {
                 openrecorder_engine::err_line!(
-                    "openrecorder: cannot reach the running instance: {e}"
+                    "openrecorder: cannot reach the running instance: {}",
+                    bounded_error_line(&e)
                 );
             }
             break (None, GuiInstanceOutcome::Forwarded);
@@ -640,7 +666,8 @@ fn main_inner() -> ExitCode {
             // Try forwarding like a second instance; only when no
             // server answers do we run unguarded (degraded mode).
             openrecorder_engine::err_line!(
-                "openrecorder: instance lock unavailable ({e}); trying forward"
+                "openrecorder: instance lock unavailable ({}); trying forward",
+                bounded_error_line(&e)
             );
             if eng::forward_to_instance(eng::InstanceKind::Recorder, &request).is_ok() {
                 break (None, GuiInstanceOutcome::Forwarded);
@@ -689,7 +716,10 @@ fn main_inner() -> ExitCode {
     // (internal design notes E2).
     if let Ok(exe) = std::env::current_exe() {
         if let Err(e) = app::file_assoc::register_mcr_association(&exe) {
-            openrecorder_engine::err_line!("openrecorder: .mcr association failed: {e}");
+            openrecorder_engine::err_line!(
+                "openrecorder: .mcr association failed: {}",
+                bounded_error_line(&e)
+            );
         }
     }
 
@@ -704,7 +734,12 @@ fn main_inner() -> ExitCode {
             .unwrap_or_else(|e| e.into_inner())
             .push(req);
     })
-    .map_err(|e| openrecorder_engine::err_line!("openrecorder: instance server unavailable: {e}"))
+    .map_err(|e| {
+        openrecorder_engine::err_line!(
+            "openrecorder: instance server unavailable: {}",
+            bounded_error_line(&e)
+        )
+    })
     .ok();
 
     // Bare binaries get the generic executable icon in the Dock /
@@ -781,7 +816,10 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                 // after the trial gate; this implementation parses early because
                 // the autoplay decision needs the collection, so the
                 // exception dialog precedes TrialForm here.)
-                dialog_shell::show_exception_dialog(&format!("System.Exception: {e}"));
+                dialog_shell::show_exception_dialog(&format!(
+                    "System.Exception: {}",
+                    bounded_display_line(&e)
+                ));
                 // `LoadFile` throws into `Program.Main`'s catch ->
                 // `ExceptionForm.ShowDialog` -> `return` -> exit 0.
                 return ExitCode::SUCCESS;
@@ -854,7 +892,10 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
             Some(strip)
         }
         Err(e) => {
-            openrecorder_engine::err_line!("openrecorder: cannot create record strip: {e}");
+            openrecorder_engine::err_line!(
+                "openrecorder: cannot create record strip: {}",
+                bounded_error_line(&e)
+            );
             None
         }
     };
@@ -905,7 +946,10 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
             Some(strip)
         }
         Err(e) => {
-            openrecorder_engine::err_line!("openrecorder: cannot create playback strip: {e}");
+            openrecorder_engine::err_line!(
+                "openrecorder: cannot create playback strip: {}",
+                bounded_error_line(&e)
+            );
             None
         }
     };
@@ -919,12 +963,16 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
     let window = match ui::MainWindow::new() {
         Ok(w) => w,
         Err(e) => {
-            openrecorder_engine::err_line!("openrecorder: cannot create main window: {e}");
+            openrecorder_engine::err_line!(
+                "openrecorder: cannot create main window: {}",
+                bounded_error_line(&e)
+            );
             // WinExe has no console: a silent exit reads as "the app
             // does nothing". ExceptionForm (native-box fallback if
             // even that cannot be created) surfaces the failure.
             ui::dialog_shell::show_exception_dialog(&format!(
-                "openrecorder: cannot create main window: {e}"
+                "openrecorder: cannot create main window: {}",
+                bounded_error_line(&e)
             ));
             return ExitCode::FAILURE;
         }
@@ -2229,8 +2277,9 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                                 }
                                 FileOutcome::ReadError(e) | FileOutcome::ParseError(e) => {
                                     openrecorder_engine::err_line!(
-                                        "openrecorder: cannot reload {}: {e}",
-                                        ui::file_drop::path_notice_line(&path)
+                                        "openrecorder: cannot reload {}: {}",
+                                        ui::file_drop::path_notice_line(&path),
+                                        bounded_display_line(&e)
                                     );
                                     dialog_shell::message_dialog()
                                         .set_level(rfd::MessageLevel::Error)
@@ -2938,7 +2987,7 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
     let code = match window.run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            openrecorder_engine::err_line!("openrecorder: {e}");
+            openrecorder_engine::err_line!("openrecorder: {}", bounded_error_line(&e));
             ExitCode::FAILURE
         }
     };
@@ -3210,13 +3259,18 @@ fn patch_row_selection(
 /// dropped name) and may legally contain a newline, other controls
 /// or bidi overrides, or be extreme-length: verbatim, it could
 /// forge extra dialog lines or visually reorder its own message.
-/// Render it as the same single bounded escaped line the drop
-/// notices use; an ordinary path renders exactly as before, and
-/// opening still uses the verbatim `PathBuf`.
+/// The error string needs the same treatment — a read error embeds
+/// the path verbatim and a parse error can embed file content, so
+/// bounding only the named path would still let the error half
+/// forge lines. Render both as the same single bounded escaped
+/// line the drop notices use; an ordinary path/error renders
+/// exactly as before, and opening still uses the verbatim
+/// `PathBuf`.
 fn cannot_load_description(path: &Path, error: &str) -> String {
     format!(
-        "Cannot load {}:\n{error}",
-        ui::file_drop::path_notice_line(path)
+        "Cannot load {}:\n{}",
+        ui::file_drop::path_notice_line(path),
+        bounded_display_line(error)
     )
 }
 
@@ -3263,8 +3317,9 @@ fn handle_show_me(req: eng::ShowMeRequest, ctx: &ShellCtx, window: &ui::MainWind
                 // dropping it silently.
                 FileOutcome::ReadError(e) | FileOutcome::ParseError(e) => {
                     openrecorder_engine::err_line!(
-                        "openrecorder: cannot load {}: {e}",
-                        ui::file_drop::path_notice_line(&path)
+                        "openrecorder: cannot load {}: {}",
+                        ui::file_drop::path_notice_line(&path),
+                        bounded_display_line(&e)
                     );
                     dialog_shell::message_dialog()
                         .set_level(rfd::MessageLevel::Error)
@@ -3341,7 +3396,10 @@ fn handle_file_drop(
             }
         }
         FileOutcome::ReadError(e) | FileOutcome::ParseError(e) => {
-            openrecorder_engine::err_line!("openrecorder: cannot load {path_display}: {e}");
+            openrecorder_engine::err_line!(
+                "openrecorder: cannot load {path_display}: {}",
+                bounded_display_line(&e)
+            );
             let mut text = cannot_load_description(&path, &e);
             if !plan.notices.is_empty() {
                 text.push('\n');
@@ -4282,6 +4340,48 @@ mod tests {
             "{first}"
         );
         assert!(first.ends_with(".mcr:"), "{first}");
+        // The error half is bounded too: a read error embeds the
+        // path and a parse error can embed file content, so a
+        // crafted error must not forge extra dialog lines either.
+        let text = cannot_load_description(
+            Path::new("/tmp/demo.mcr"),
+            "not a regular file: /tmp/a\nForged\u{202e}b\u{1b}[31m.mcr",
+        );
+        assert_eq!(text.matches('\n').count(), 1, "{text:?}");
+        assert!(!text.contains('\u{202e}'), "{text:?}");
+        assert!(!text.contains('\u{1b}'), "{text:?}");
+        assert!(text.contains("a\\nForged"), "{text:?}");
+        // An extreme-length error is elided, keeping its tail.
+        let long_err = format!("{}tail", "x".repeat(5000));
+        let text = cannot_load_description(Path::new("/tmp/demo.mcr"), &long_err);
+        let second = text.lines().nth(1).unwrap();
+        assert!(second.chars().count() <= 384, "{}", second.len());
+        assert!(second.ends_with("tail"), "{second}");
+    }
+
+    #[test]
+    fn bounded_error_line_escapes_and_bounds() {
+        // Ordinary errors render exactly as before.
+        let err = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied");
+        assert_eq!(bounded_error_line(&err), "denied");
+        // Controls/bidi in an embedded path are escaped onto one
+        // line, and an extreme-length error is elided with its
+        // tail kept.
+        let evil = std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "/tmp/a\nopenrecorder: fake\u{202e}b.mcr",
+        );
+        let line = bounded_error_line(&evil);
+        assert!(!line.contains('\n'), "{line:?}");
+        assert!(line.contains("\\n"), "{line:?}");
+        assert!(!line.contains('\u{202e}'), "{line:?}");
+        let long = std::io::Error::new(
+            std::io::ErrorKind::Other,
+            format!("/tmp/{}tail", "a".repeat(2000)),
+        );
+        let line = bounded_error_line(&long);
+        assert!(line.chars().count() <= 384, "{}", line.len());
+        assert!(line.ends_with("tail"), "{line}");
     }
 
     #[test]
@@ -4300,5 +4400,36 @@ mod tests {
         assert_eq!(src.matches(unknown_arg).count(), 1);
         let description = concat!("cannot_load_description(&path, ", "&e)");
         assert_eq!(src.matches(description).count(), 3);
+    }
+
+    #[test]
+    fn main_error_sinks_render_bounded_lines() {
+        // Every error/argument this file splices into a dialog or
+        // log line goes through the bounded escaped-line helpers:
+        // the single-instance forward/lock, association, instance
+        // server, startup load, record/playback strip and main
+        // window creation, reload/ShowMe/drop load, and event-loop
+        // errors. No verbatim error interpolation may creep back
+        // in; the panic text stays verbatim by design (it is the
+        // multi-line diagnostic surface, not an error splice).
+        // Needles are assembled so this test's own source does not
+        // match.
+        let src = include_str!("main.rs");
+        for verbatim in [
+            concat!(": {", "e}"),
+            concat!("({", "e})"),
+            concat!("\\n{", "error}"),
+            concat!("`{", "arg}`"),
+        ] {
+            assert_eq!(src.matches(verbatim).count(), 0, "{verbatim}");
+        }
+        assert!(
+            src.matches("bounded_error_line(").count() >= 10,
+            "error sinks must render via bounded_error_line"
+        );
+        assert!(
+            src.matches("bounded_display_line(").count() >= 6,
+            "load/argument sinks must render via bounded_display_line"
+        );
     }
 }
