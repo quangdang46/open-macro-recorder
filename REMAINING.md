@@ -2902,6 +2902,29 @@ evidence from the named platform before it is marked done.
   dedicated lost-restore warning; real Windows/macOS/desktop
   behaviour remains DOC-20.
 
+- Three more audit slices merged 2026-12-21 (merged head a18da48
+  targeted green `-j1`: engine clipboard_helper 3/0+1 ignored,
+  macro_path 18/0, ui autostart 11/0 Xvfb; slice Xvfb clipboard
+  round-trip 1/1 and Windows/macOS cross-checks pass): the Linux
+  X11 clipboard helper asserts ownership once instead of re-owning
+  after ready (a late re-own could overwrite a newer copy), its
+  watchdog polls selection owner instead of re-reading the whole
+  clipboard unbounded, and the ready wait scales with text size
+  (5s + 1s/16MiB, cap 60s); an enabled autostart entry whose
+  program is missing/invalid (Linux Exec, Windows Run value, macOS
+  plist) now heals by rewrite at launcher startup instead of
+  counting as registered while launching nothing, with
+  user-disabled entries never healed over; and opaque URLs with a
+  slash before the query are no longer treated as local paths
+  (no variable expansion/absolutising), while empty HOME/TMPDIR
+  aliases decline instead of expanding to root-relative paths.
+  Residuals: feeder/helper still hold whole clipboard text (inherent
+  to serving), autostart Exec field-code-only/Type/TryExec/
+  OnlyShowIn and unreadable entries stay as-is, opaque URLs with a
+  slash but no query stay paths (ambiguous with colon paths),
+  relative HOME/TMPDIR unguarded; real Windows/macOS/desktop
+  behaviour remains DOC-20.
+
 ## Hard platform limits (documented, not bugs)
 
 - Wayland: window operations, `block_input`, any-input and
