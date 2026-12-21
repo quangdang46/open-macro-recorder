@@ -217,20 +217,92 @@ fn unescape(value: &str) -> String {
 /// keep the prefix (the question/error head). The initial path is
 /// deliberately NOT capped: a silently shortened path could open
 /// or save the wrong file.
+///
+/// The same pass escapes what must not reach the helper's caption
+/// or body verbatim: the wire escaping below only protects the
+/// pipe and the failure log — the helper unescapes back to the
+/// original text before handing it to the form, so a raw control
+/// or bidi override embedded in macro/error text would otherwise
+/// land in the window title / body `Text`, where it can forge or
+/// visually reorder the prompt's own wording. Controls and
+/// bidi/line-separator format chars render escaped, like the
+/// shared dialog-line rendering; a body keeps its real newlines,
+/// tabs and CRLF pairs, while a title is one line, so its
+/// newline/tab render escaped too. Zero-width joiner/non-joiner
+/// stay: scripts and emoji sequences need them, and they neither
+/// reorder nor break lines. Escaping and capping share one pass
+/// so the cap bounds the escaped form the form actually lays out
+/// (escape-then-cap), not just the raw input.
 const MAX_TITLE_CHARS: usize = 256;
 const MAX_BODY_CHARS: usize = 4096;
 
-fn bound_display_text(value: &str, max_chars: usize) -> String {
+fn bound_display_text(value: &str, max_chars: usize, multiline: bool) -> String {
     debug_assert!(max_chars > 0);
-    if value.char_indices().nth(max_chars).is_none() {
-        return value.to_string();
+    let mut out = String::new();
+    let mut out_chars = 0usize;
+    let mut chars = value.chars().peekable();
+    while let Some(c) = chars.next() {
+        // The rendered piece for `c`, and its char count.
+        let piece: std::borrow::Cow<'_, str> = match c {
+            '\n' if multiline => "\n".into(),
+            '\n' => "\\n".into(),
+            '\r' if multiline && chars.peek() == Some(&'\n') => {
+                chars.next();
+                "\r\n".into()
+            }
+            '\r' => "\\r".into(),
+            '\t' if multiline => "\t".into(),
+            '\t' => "\\t".into(),
+            c if c.is_control()
+                || matches!(
+                    c,
+                    '\u{200b}'
+                        | '\u{200e}'
+                        | '\u{200f}'
+                        | '\u{2028}'
+                        | '\u{2029}'
+                        | '\u{202a}'..='\u{202e}'
+                        | '\u{2060}'
+                        | '\u{2066}'..='\u{2069}'
+                        | '\u{061c}'
+                        | '\u{feff}'
+                ) =>
+            {
+                format!("\\u{{{:x}}}", c as u32).into()
+            }
+            c => {
+                // Ordinary char: append in place, no allocation.
+                if out_chars + 1 > max_chars {
+                    return truncate_display(out, max_chars);
+                }
+                out.push(c);
+                out_chars += 1;
+                continue;
+            }
+        };
+        let piece_chars = piece.chars().count();
+        if out_chars + piece_chars > max_chars {
+            return truncate_display(out, max_chars);
+        }
+        out.push_str(&piece);
+        out_chars += piece_chars;
     }
-    let end = value
-        .char_indices()
-        .nth(max_chars - 1)
-        .map(|(idx, _)| idx)
-        .unwrap_or(value.len());
-    format!("{}…", &value[..end])
+    out
+}
+
+/// Cut an over-cap display string to `max_chars` with a trailing
+/// ellipsis marking the truncation.
+fn truncate_display(mut out: String, max_chars: usize) -> String {
+    if out.chars().count() >= max_chars {
+        let end = out
+            .char_indices()
+            .nth(max_chars - 1)
+            .map(|(idx, _)| idx)
+            .unwrap_or(out.len());
+        out.truncate(end);
+    }
+    out.push('…');
+    out
 }
 
 fn message_request(
@@ -245,8 +317,8 @@ fn message_request(
             FallbackButtons::YesNo => 1,
             FallbackButtons::YesNoCancel => 2,
         },
-        title: bound_display_text(title, MAX_TITLE_CHARS),
-        text: bound_display_text(text, MAX_BODY_CHARS),
+        title: bound_display_text(title, MAX_TITLE_CHARS, false),
+        text: bound_display_text(text, MAX_BODY_CHARS, true),
         initial_path: String::new(),
         default_no,
     }
@@ -255,8 +327,8 @@ fn message_request(
 fn file_request(title: &str, hint: &str, initial_path: &str) -> HelperRequest {
     HelperRequest {
         mode: 3,
-        title: bound_display_text(title, MAX_TITLE_CHARS),
-        text: bound_display_text(hint, MAX_BODY_CHARS),
+        title: bound_display_text(title, MAX_TITLE_CHARS, false),
+        text: bound_display_text(hint, MAX_BODY_CHARS, true),
         initial_path: initial_path.to_string(),
         default_no: false,
     }
@@ -522,7 +594,8 @@ fn format_failure_log(ts: u64, req: &HelperRequest, reason: &str) -> String {
 fn log_helper_failure(req: &HelperRequest, reason: &str) {
     openrecorder_engine::err_line!(
         "openrecorder: fallback prompt helper failed (mode={}, title={:?}): {reason}",
-        req.mode, req.title
+        req.mode,
+        req.title
     );
     let ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1035,6 +1108,67 @@ mod tests {
         assert_eq!(req.title.chars().count(), MAX_TITLE_CHARS);
         assert_eq!(req.text.chars().count(), MAX_BODY_CHARS);
         assert_eq!(req.initial_path, initial);
+    }
+
+    #[test]
+    fn request_escapes_controls_and_bidi_for_display() {
+        // The wire escaping only protects the pipe/log: the helper
+        // unescapes back to the original before setting the caption
+        // and body, so display-bound text must itself carry no raw
+        // control or bidi override that could forge/reorder the
+        // prompt's wording. A title is one line; a body keeps its
+        // real newlines, tabs and CRLF pairs.
+        let req = message_request(
+            "Confirm\nSave\t\u{1b}[31m\u{202e}x",
+            "line1\nline2\r\n\ttab\rlone\u{0}\u{1b}[31m\u{202e}\u{2066}\u{2028}\u{200b}\u{feff}end",
+            FallbackButtons::YesNo,
+            false,
+        );
+        assert_eq!(req.title, "Confirm\\nSave\\t\\u{1b}[31m\\u{202e}x");
+        assert_eq!(
+            req.text,
+            "line1\nline2\r\n\ttab\\rlone\\u{0}\\u{1b}[31m\\u{202e}\\u{2066}\\u{2028}\\u{200b}\\u{feff}end"
+        );
+        // Ordinary text (incl. joiner sequences) renders unchanged.
+        let req = message_request(
+            "Title",
+            "plain \u{1f468}\u{200d}\u{1f469} text",
+            FallbackButtons::Ok,
+            false,
+        );
+        assert_eq!(req.title, "Title");
+        assert_eq!(req.text, "plain \u{1f468}\u{200d}\u{1f469} text");
+        // The cap bounds the escaped form the form lays out, not
+        // just the raw input: control-heavy text cannot expand
+        // past the cap through escaping.
+        let req = message_request(
+            &"\u{1b}".repeat(10_000),
+            &"\u{202e}".repeat(100_000),
+            FallbackButtons::Ok,
+            false,
+        );
+        assert!(
+            req.title.chars().count() <= MAX_TITLE_CHARS,
+            "{}",
+            req.title.len()
+        );
+        assert!(
+            req.text.chars().count() <= MAX_BODY_CHARS,
+            "{}",
+            req.text.len()
+        );
+        assert!(req.title.ends_with('…'));
+        assert!(req.text.ends_with('…'));
+        assert!(!req.title.contains('\u{1b}'));
+        assert!(!req.text.contains('\u{202e}'));
+        // The file hint gets the same display treatment, while the
+        // initial path stays verbatim — it is a value to edit and
+        // return, not display text, and altering it could open or
+        // save the wrong file.
+        let req = file_request("Open\u{202e}", "hint\u{1b}", "/tmp/a\nb\u{202e}.mcr");
+        assert_eq!(req.title, "Open\\u{202e}");
+        assert_eq!(req.text, "hint\\u{1b}");
+        assert_eq!(req.initial_path, "/tmp/a\nb\u{202e}.mcr");
     }
 
     #[test]
