@@ -337,15 +337,23 @@ enum Tilde {
 /// defined as `MixedCase`, and the profile/temp aliases apply only
 /// when no same-named (in any case) variable is defined. `$VAR` is
 /// the Unix spelling and stays case-sensitive, like the shell. A
-/// defined-but-empty variable expands to nothing — except `HOME`
-/// and `TMPDIR`, whose empty value is never a usable base
-/// directory: expanding it turned `~/x`'s cousins `$HOME/x`,
-/// `%USERPROFILE%\x` and `%TMP%\x` into `/x`, a root-relative path
-/// naming a different file, so those spellings stay literal (the
-/// temp alias falls back to `/tmp`, exactly as when `TMPDIR` is
-/// unset). A non-UTF-8 value does not expand (the literal spelling
-/// is kept rather than lossy-mangled, and no alias is substituted
-/// for it).
+/// defined-but-empty variable expands to nothing — except the
+/// base-directory spellings (`HOME`/`TMPDIR` in either form, and
+/// the Windows `%USERPROFILE%`/`%TEMP%`/`%TMP%`), whose value is
+/// only usable as an absolute directory: an empty value turned
+/// `~/x`'s cousins `$HOME/x`, `%USERPROFILE%\x` and `%TMP%\x`
+/// into `/x`, a root-relative path naming a different file, and a
+/// relative value (`HOME=relative/path`, `TMPDIR=tmp`) made the
+/// expansion resolve against whatever working directory the
+/// surface that launched the macro happened to have, silently
+/// naming a different file per surface. Those spellings stay
+/// literal instead (the temp alias falls back to `/tmp`, exactly
+/// as when `TMPDIR` is unset), so the caller reports the missing
+/// literal target rather than opening the wrong file. An ordinary
+/// variable keeps the shell's verbatim expansion, relative value
+/// included. A non-UTF-8 value does not expand (the literal
+/// spelling is kept rather than lossy-mangled, and no alias is
+/// substituted for it).
 fn env_lookup(name: &str, percent: bool) -> Option<String> {
     lookup_in(name, percent, &|key| std::env::var(key), &|| {
         std::env::vars_os()
@@ -355,7 +363,7 @@ fn env_lookup(name: &str, percent: bool) -> Option<String> {
 }
 
 /// [`env_lookup`] against an injected environment, so the
-/// empty-`HOME`/`TMPDIR` rules are testable without mutating the
+/// unusable-`HOME`/`TMPDIR` rules are testable without mutating the
 /// process environment (which parallel tests read, `TMPDIR`
 /// included via `temp_dir`).
 fn lookup_in(
@@ -364,11 +372,20 @@ fn lookup_in(
     get: &dyn Fn(&str) -> Result<String, std::env::VarError>,
     vars: &dyn Fn() -> Vec<(String, Option<String>)>,
 ) -> Option<String> {
-    // An empty `HOME`/`TMPDIR` declines (see `env_lookup`); every
-    // other defined-but-empty variable expands to nothing.
+    // A base-directory spelling declines unless its value is an
+    // absolute directory (see `env_lookup`); every other variable
+    // expands verbatim, empty and relative values included. The
+    // Windows profile/temp names are base directories only in the
+    // `%VAR%` spelling: `$TEMP` is an ordinary Unix variable.
+    // Absolute means a leading `/`: only the Linux/macOS backends
+    // call this, and a Windows drive spelling names nothing there.
     let usable = |name: &str, value: String| {
-        (!value.is_empty() || !matches!(name.to_ascii_uppercase().as_str(), "HOME" | "TMPDIR"))
-            .then_some(value)
+        let base_directory = match name.to_ascii_uppercase().as_str() {
+            "HOME" | "TMPDIR" => true,
+            "USERPROFILE" | "TEMP" | "TMP" => percent,
+            _ => false,
+        };
+        (!base_directory || value.starts_with('/')).then_some(value)
     };
     match get(name) {
         Ok(value) => return usable(name, value),
@@ -402,9 +419,10 @@ fn lookup_in(
     match name.to_ascii_uppercase().as_str() {
         "USERPROFILE" => get("HOME").ok().and_then(|home| usable("HOME", home)),
         "TEMP" | "TMP" => match get("TMPDIR") {
-            Ok(value) if !value.is_empty() => Some(value),
-            // Empty is as unusable as unset: the same `/tmp`
-            // fallback, never the root-relative `\x`.
+            Ok(value) if value.starts_with('/') => Some(value),
+            // Empty or relative is as unusable as unset: the same
+            // `/tmp` fallback, never the root-relative `\x` or a
+            // working-directory-relative temp folder.
             Ok(_) | Err(std::env::VarError::NotPresent) => Some("/tmp".to_string()),
             Err(std::env::VarError::NotUnicode(_)) => None,
         },
@@ -998,6 +1016,77 @@ mod expand_tests {
             lookup_in("TEMP", true, &get, &vars).as_deref(),
             Some("/var/tmp")
         );
+    }
+
+    #[test]
+    fn relative_home_and_tmpdir_aliases_decline() {
+        // Regression: a relative `HOME`/`TMPDIR` expanded verbatim,
+        // so `~/tool.sh` / `%TMP%\out.txt` resolved against the
+        // working directory of whichever surface launched the
+        // macro (UI, scheduler, launcher) and silently named a
+        // different file on each. Like the empty value above, a
+        // relative base directory is unusable: the spelling stays
+        // literal (the temp alias falls back to `/tmp`), while an
+        // ordinary variable keeps its relative value.
+        let get = |key: &str| match key {
+            "HOME" => Ok("relative/path".to_string()),
+            "TMPDIR" => Ok("tmp".to_string()),
+            "MYDIR" => Ok("rel/dir".to_string()),
+            _ => Err(std::env::VarError::NotPresent),
+        };
+        let vars = || {
+            vec![
+                ("HOME".to_string(), Some("relative/path".to_string())),
+                ("TMPDIR".to_string(), Some("tmp".to_string())),
+                ("MYDIR".to_string(), Some("rel/dir".to_string())),
+            ]
+        };
+        let lookup = |name: &str, percent: bool| lookup_in(name, percent, &get, &vars);
+        assert_eq!(lookup("HOME", false), None);
+        assert_eq!(lookup("home", true), None);
+        assert_eq!(lookup("USERPROFILE", true), None);
+        assert_eq!(lookup("TMPDIR", false), None);
+        assert_eq!(lookup("tmpdir", true), None);
+        assert_eq!(lookup("TEMP", true).as_deref(), Some("/tmp"));
+        assert_eq!(lookup("TMP", true).as_deref(), Some("/tmp"));
+        assert_eq!(lookup("MYDIR", false).as_deref(), Some("rel/dir"));
+        assert_eq!(lookup("MYDIR", true).as_deref(), Some("rel/dir"));
+        // End to end through the spelling expansion.
+        let expand =
+            |input: &str| expand_spellings(input, Tilde::LeadingOnly, &lookup).into_owned();
+        assert_eq!(expand("~/tool.sh"), "~/tool.sh");
+        assert_eq!(expand("$HOME/tool.sh"), "$HOME/tool.sh");
+        assert_eq!(
+            expand("%USERPROFILE%\\notes.txt"),
+            "%USERPROFILE%\\notes.txt"
+        );
+        assert_eq!(expand("$TMPDIR/out.txt"), "$TMPDIR/out.txt");
+        assert_eq!(expand("%TMP%\\out.txt"), "/tmp\\out.txt");
+        assert_eq!(expand("$MYDIR/tool.sh"), "rel/dir/tool.sh");
+        // A directly defined Windows profile/temp name is the same
+        // base-directory spelling and declines the same way, empty
+        // value included; the `$VAR` form stays an ordinary
+        // variable and expands verbatim.
+        let get = |key: &str| match key {
+            "USERPROFILE" => Ok("profile".to_string()),
+            "TEMP" => Ok("tmp".to_string()),
+            "TMP" => Ok(String::new()),
+            _ => Err(std::env::VarError::NotPresent),
+        };
+        let vars = || Vec::new();
+        assert_eq!(lookup_in("USERPROFILE", true, &get, &vars), None);
+        assert_eq!(lookup_in("TEMP", true, &get, &vars), None);
+        assert_eq!(lookup_in("TMP", true, &get, &vars), None);
+        assert_eq!(
+            lookup_in("TEMP", false, &get, &vars).as_deref(),
+            Some("tmp")
+        );
+        // An absolute base directory still expands, root included.
+        let get = |key: &str| match key {
+            "HOME" => Ok("/".to_string()),
+            _ => Err(std::env::VarError::NotPresent),
+        };
+        assert_eq!(lookup_in("HOME", false, &get, &vars).as_deref(), Some("/"));
     }
 
     #[test]
