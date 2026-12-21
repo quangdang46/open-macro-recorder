@@ -1013,6 +1013,18 @@ mod tests {
     }
 
     #[test]
+    fn title_matcher_greek_final_sigma_both_arms() {
+        // The wildcard arm and the regex arm must agree on case
+        // equivalence: final sigma folds with sigma/capital sigma,
+        // so CLOSE/SWITCH/MOVE find a Greek-titled window with the
+        // TreatAsRegex box either way.
+        let lit = build_matcher("οδος", false);
+        assert!(lit.is_match("ΟΔΟΣ"));
+        let re = build_matcher("οδος", true);
+        assert!(re.is_match("ΟΔΟΣ"));
+    }
+
+    #[test]
     fn title_matcher_literal_like_wildcards() {
         // Non-regex falls through to Ext.Like when the literal
         // OrdinalIgnoreCase compare fails — `*`/`?` are wildcards and the

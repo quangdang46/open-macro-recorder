@@ -938,9 +938,18 @@ pub fn hotkey_string(vk: i32, mods: HotkeyModifiers) -> String {
 /// One char of .NET `RegexOptions.IgnoreCase` / `OrdinalIgnoreCase`
 /// simple case folding (Unicode CaseFolding.txt, status C/S only): the
 /// 1:1 simple lowercase mapping where one exists, else the char itself
-/// — plus the three fold-only mappings where simple folding differs
-/// from simple lowercasing: U+0131 DOTLESS I -> 'i', U+017F LONG S ->
-/// 's', U+00B5 MICRO SIGN -> U+03BC GREEK MU. Notably U+0130 (İ) has
+/// — plus the fold-only mappings where simple folding differs from
+/// simple lowercasing: U+0131 DOTLESS I -> 'i', U+017F LONG S -> 's',
+/// U+00B5 MICRO SIGN -> U+03BC GREEK MU, and the variant lowercase
+/// letters (final sigma, Greek symbol forms, Cyrillic small variants,
+/// and friends) that fold to their regular forms while lowercasing
+/// leaves them untouched. Without those, a Greek title ending in
+/// final sigma matched its uppercase spelling with TreatAsRegex on
+/// (the regex engines fold it) but not in the wildcard arm. The
+/// Cherokee small letters are deliberately absent: their fold target
+/// is the capital, which lowercases back to the small form, so the
+/// pair already agrees through the lowercase mapping. Notably
+/// U+0130 (İ) has
 /// NO simple fold — Rust `to_lowercase` expands it to 'i' + U+0307
 /// (full folding), which both changes the UTF-16 length (`?` could no
 /// longer span it) and disagrees with .NET's per-unit simple fold, so
@@ -952,6 +961,29 @@ pub fn simple_fold_char(c: char) -> char {
         '\u{0131}' => 'i',
         '\u{017F}' => 's',
         '\u{00B5}' => '\u{03BC}',
+        // Variant lowercase letters: CaseFolding status C/S maps
+        // each to its regular form; simple lowercasing is identity.
+        '\u{0345}' | '\u{1FBE}' => '\u{03B9}',
+        '\u{03C2}' => '\u{03C3}',
+        '\u{03D0}' => '\u{03B2}',
+        '\u{03D1}' => '\u{03B8}',
+        '\u{03D5}' => '\u{03C6}',
+        '\u{03D6}' => '\u{03C0}',
+        '\u{03F0}' => '\u{03BA}',
+        '\u{03F1}' => '\u{03C1}',
+        '\u{03F5}' => '\u{03B5}',
+        '\u{1C80}' => '\u{0432}',
+        '\u{1C81}' => '\u{0434}',
+        '\u{1C82}' => '\u{043E}',
+        '\u{1C83}' => '\u{0441}',
+        '\u{1C84}' | '\u{1C85}' => '\u{0442}',
+        '\u{1C86}' => '\u{044A}',
+        '\u{1C87}' => '\u{0463}',
+        '\u{1C88}' => '\u{A64B}',
+        '\u{1E9B}' => '\u{1E61}',
+        '\u{1FD3}' => '\u{0390}',
+        '\u{1FE3}' => '\u{03B0}',
+        '\u{FB05}' => '\u{FB06}',
         _ => {
             let mut it = c.to_lowercase();
             match (it.next(), it.next()) {
@@ -1771,6 +1803,67 @@ mod tests {
         // it distinct from 'ss' too — agreement, pinned anyway.
         assert!(!like("ß", "ss"));
         assert!(like("ß", "ẞ")); // U+1E9E capital sharp-s folds to ß
+    }
+
+    #[test]
+    fn like_case_fold_variant_letters() {
+        // Simple case folding (CaseFolding.txt status C/S) maps the
+        // variant lowercase letters to their regular forms, which
+        // plain `to_lowercase` leaves untouched: a Greek title
+        // ending in final sigma must match its uppercase spelling
+        // (and the regex arm, which already folds this way) in the
+        // wildcard arm too — IF WINDOW EXISTS / IN FOCUS and
+        // CLOSE/SWITCH/MOVE all share this matcher.
+        assert!(like("ΟΔΟΣ", "οδος"));
+        assert!(like("οδος", "ΟΔΟΣ"));
+        assert!(like("Σ", "ς"));
+        assert!(like("ς", "σ"));
+        // Greek symbol variants fold to the regular letters.
+        assert!(like("\u{03D0}", "β")); // ϐ beta symbol
+        assert!(like("Β", "\u{03D0}"));
+        assert!(like("\u{03D1}", "θ")); // ϑ theta symbol
+        assert!(like("\u{03D5}", "φ")); // ϕ phi symbol
+        assert!(like("\u{03D6}", "π")); // ϖ pi symbol
+        assert!(like("\u{03F0}", "κ")); // ϰ kappa symbol
+        assert!(like("\u{03F1}", "ρ")); // ϱ rho symbol
+        assert!(like("\u{03F5}", "ε")); // ϵ lunate epsilon
+        // Combining ypogegrammeni / prosgegrammeni fold to iota.
+        assert!(like("\u{0345}", "ι"));
+        assert!(like("Ι", "\u{1FBE}"));
+        // Cyrillic small variant letters fold to the regular forms.
+        assert!(like("\u{1C80}", "в"));
+        assert!(like("В", "\u{1C80}"));
+        assert!(like("\u{1C88}", "\u{A64B}"));
+        // Long-s-with-dot, dialytika/oxia composites, st ligature.
+        assert!(like("\u{1E9B}", "\u{1E61}"));
+        assert!(like("\u{1FD3}", "\u{0390}"));
+        assert!(like("\u{1FE3}", "\u{03B0}"));
+        assert!(like("\u{FB05}", "\u{FB06}"));
+        // Cherokee already agreed through the lowercase mapping
+        // (capital lowercases to the small form); pin it so the
+        // variant table does not break the pair by folding the
+        // small form up to the capital.
+        assert!(like("\u{AB70}", "\u{13A0}"));
+        assert!(like("\u{13A0}", "\u{AB70}"));
+        assert!(like("\u{13F8}", "\u{13F0}"));
+        // The evaluator-routed regex arm folds the same way, in
+        // literals and in character classes.
+        let re = build_window_exists_regex("(?n)οδος").unwrap();
+        assert!(window_exists_item_match("ΟΔΟΣ", "(?n)οδος", Some(&re)));
+        let re = build_window_exists_regex("(?n)[ς]").unwrap();
+        assert!(window_exists_item_match("Σ", "(?n)[ς]", Some(&re)));
+        let re = build_window_exists_regex("(?n)[σ]").unwrap();
+        assert!(window_exists_item_match("ς", "(?n)[σ]", Some(&re)));
+        let re = build_window_exists_regex("(?n)ſ").unwrap();
+        assert!(window_exists_item_match("S", "(?n)ſ", Some(&re)));
+        // No simple fold exists for U+0130, and ß is not 's': the
+        // evaluator arm must not invent either equivalence.
+        let re = build_window_exists_regex("(?n)i").unwrap();
+        assert!(!window_exists_item_match("İ", "(?n)i", Some(&re)));
+        let re = build_window_exists_regex("(?n)[i]").unwrap();
+        assert!(!window_exists_item_match("İ", "(?n)[i]", Some(&re)));
+        let re = build_window_exists_regex("(?n)[s]").unwrap();
+        assert!(!window_exists_item_match("ß", "(?n)[s]", Some(&re)));
     }
 
     #[test]
