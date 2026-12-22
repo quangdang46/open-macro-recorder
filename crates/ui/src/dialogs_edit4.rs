@@ -3567,14 +3567,17 @@ mod tests {
     fn escaped_fields_reject_unrepresentable_spellings() {
         // MESSAGE BOX / IF MESSAGE (escaped last fields, loader
         // re-joins the tail) and IF CLIPBOARD (escaped middle
-        // field) share most unrepresentable shapes: trailing " :"
-        // (stripped in a last field, field-shifting in a middle
-        // one) and literal " :: " / "{#crlf#}" (unescaped to
-        // " : " / a line break). The overlapping " : : " differs:
-        // representable in a re-joined last field, but in
-        // IF CLIPBOARD's middle field its escape leaves a residual
-        // separator that re-splits and shifts the flag fields.
-        for bad in ["foo :", ":", "a :: b", "x{#crlf#}y"] {
+        // field) share the literal-spelling rejects: " :: " /
+        // "{#crlf#}" unescape to " : " / a line break. A trailing
+        // " :" and a lone ":" are representable in the last fields
+        // (the writer appends a sacrificial " :" for the loader
+        // strip); in IF CLIPBOARD's middle field a trailing " :"
+        // still shifts the flag fields and stays refused, while a
+        // lone ":" re-splits to itself. The overlapping " : : "
+        // likewise differs: representable in a re-joined last
+        // field, but in the middle field its escape leaves a
+        // residual separator that re-splits and shifts the flags.
+        for bad in ["a :: b", "x{#crlf#}y"] {
             let mb = shared(MessageBoxCommand {
                 message_text: "orig".into(),
             });
@@ -3631,11 +3634,11 @@ mod tests {
                 EditDialogFields::IfClip(ref f) if f.compared_text == "orig"
             ));
         }
-        // Representable neighbours stay accepted. MESSAGE BOX /
-        // IF MESSAGE trim (so "foo : " stores the rejected
-        // "foo :"); IF CLIPBOARD stores verbatim, trailing space
-        // included.
-        for ok in ["a : b", "a : : b", "a : :: b", "a ::", ":: b"] {
+        // Representable neighbours stay accepted, trailing " :"
+        // and lone ":" included. MESSAGE BOX / IF MESSAGE trim
+        // (so "foo : " stores "foo :"); IF CLIPBOARD stores
+        // verbatim, trailing space included.
+        for ok in ["a : b", "a : : b", "a : :: b", "a ::", ":: b", "foo :", ":"] {
             let mb = shared(MessageBoxCommand {
                 message_text: String::new(),
             });
@@ -3667,7 +3670,7 @@ mod tests {
             not_equals: false,
             compare_type: ClipboardCompareType::Equals,
         });
-        for ok in ["a : b", "a : :: b", "foo : ", "a ::", ":: b"] {
+        for ok in ["a : b", "a : :: b", "foo : ", "a ::", ":: b", ":"] {
             IfClipDraft {
                 clipboard_text: ok.into(),
                 ..Default::default()
@@ -3679,16 +3682,21 @@ mod tests {
                 EditDialogFields::IfClip(ref f) if f.compared_text == ok
             ));
         }
-        // ...but the overlapping separator stays unrepresentable
-        // in this middle field.
-        assert!(matches!(
-            IfClipDraft {
-                clipboard_text: "a : : b".into(),
-                ..Default::default()
-            }
-            .commit(&ic),
-            Err(DialogReject::Message(_))
-        ));
+        // ...but the overlapping separator and a trailing " :"
+        // stay unrepresentable in this middle field.
+        for bad in ["a : : b", "foo :"] {
+            assert!(
+                matches!(
+                    IfClipDraft {
+                        clipboard_text: bad.into(),
+                        ..Default::default()
+                    }
+                    .commit(&ic),
+                    Err(DialogReject::Message(_))
+                ),
+                "IF CLIPBOARD {bad:?} must be rejected"
+            );
+        }
     }
 
     #[test]

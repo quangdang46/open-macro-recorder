@@ -1376,9 +1376,10 @@ impl TypeTextDraft {
                 focus: "text",
             });
         }
-        // The escape chain stores " : " and line breaks, but a
-        // trailing " :", a literal " :: " or a literal "{#crlf#}"
-        // would silently change (or drop the row) on save/reload.
+        // The escape chain stores " : " and line breaks, and the
+        // last-field writer keeps a trailing " :" / lone ":" exact,
+        // but a literal " :: " or "{#crlf#}" would silently change
+        // on save/reload.
         let stored = multiline_text(&self.text_value);
         reject_escaped_last_field_unrepresentable(&stored)?;
         cmd.apply_edit_dialog_fields(&EditDialogFields::PlainText(
@@ -3487,9 +3488,11 @@ mod tests {
     fn set_clip_rejects_unrepresentable_spellings() {
         // SET CLIPBOARD text is an escaped MIDDLE field: a trailing
         // " :" merges with the flag separator (shifting flag/prompt),
-        // and literal " :: " / "{#crlf#}" unescape to other text.
+        // the overlapping " : : " re-splits the same way, and
+        // literal " :: " / "{#crlf#}" unescape to other text. A lone
+        // ":" re-splits to itself and is representable.
         let cmd = shared(SetClipboardCommand::new("orig"));
-        for bad in ["foo :", ":", "a :: b", "x{#crlf#}y"] {
+        for bad in ["foo :", "a : : b", "a :: b", "x{#crlf#}y"] {
             assert!(
                 matches!(
                     SetClipDraft {
@@ -3508,7 +3511,7 @@ mod tests {
             EditDialogFields::SetClipboard(ref f) if f.text == "orig"
         ));
         // Representable neighbours stay accepted (trimmed store).
-        for ok in ["a : b", "a ::", ":: b"] {
+        for ok in ["a : b", "a ::", ":: b", ":"] {
             SetClipDraft {
                 clip_text: ok.into(),
                 prompt_for_value: false,
@@ -3601,17 +3604,17 @@ mod tests {
     #[test]
     fn type_text_rejects_unrepresentable_spellings() {
         // TYPE TEXT is an escaped last field whose loader re-joins
-        // the tail: " : ", the overlapping " : : " and line breaks
-        // round-trip, but a trailing " :" is stripped by the loader
-        // ("foo :" -> "foo", ":" drops the row) and literal
-        // " :: " / "{#crlf#}" are read back as " : " / a line break.
-        // The dialog must refuse those instead of letting save
-        // silently corrupt the typed text; the command stays
-        // untouched on every reject.
+        // the tail: " : ", the overlapping " : : ", line breaks, a
+        // trailing " :" and a lone ":" all round-trip (the writer
+        // appends a sacrificial " :" for the loader strip), but
+        // literal " :: " / "{#crlf#}" are read back as " : " / a
+        // line break. The dialog must refuse those instead of
+        // letting save silently corrupt the typed text; the command
+        // stays untouched on every reject.
         let cmd = shared(TypeTextCommand {
             text: "orig".into(),
         });
-        for bad in ["foo :", ":", "a :: b", "line1{#crlf#}line2", "{#crlf#}"] {
+        for bad in ["a :: b", "line1{#crlf#}line2", "{#crlf#}"] {
             assert!(
                 matches!(
                     TypeTextDraft {
@@ -3636,6 +3639,8 @@ mod tests {
             "a : b",
             "a : : b",
             "a : :: b",
+            "foo :",
+            ":",
             "foo : ",
             "a ::",
             ":: b",

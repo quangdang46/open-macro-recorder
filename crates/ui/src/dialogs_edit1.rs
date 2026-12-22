@@ -344,12 +344,11 @@ pub(crate) fn reject_rejoined_last_field_separator(stored: &str) -> Result<(), D
 /// `"{#crlf#}"`).
 ///
 /// Some stored shapes still corrupt silently on save/reload:
-/// a trailing `" :"` (in a last field the loader strips one
-/// trailing `" :"` before splitting, so `"foo :"` reloads as
-/// `"foo"` and a lone `":"` drops the whole row; in a middle
-/// field it merges with the following separator into an extra
-/// empty field, shifting every field after it — `escape_text`
-/// needs a trailing space to write `" :: "`), a literal `" :: "`
+/// a trailing `" :"` (in a middle field it merges with the
+/// following separator into an extra empty field, shifting every
+/// field after it — `escape_text` needs a trailing space to write
+/// `" :: "`; a lone `":"`, by contrast, re-splits to itself in a
+/// middle field and is representable exactly), a literal `" :: "`
 /// (the loader's unescape reads it back as `" : "`), a literal
 /// `"{#crlf#}"` (read back as a line break), and the overlapping
 /// `" : : "`: the escape replaces only the first, non-overlapping
@@ -370,10 +369,11 @@ pub(crate) fn reject_rejoined_last_field_separator(stored: &str) -> Result<(), D
 /// containing no `" :: "` at all. A value loaded from disk
 /// always passes (it is the unescape of a split field), so this
 /// never traps an unchanged command. The sentinel makes the
-/// field a middle one; the only last-field-only shape, a lone
-/// `":"`, is refused above for every caller.
+/// field a middle one, so the simulation itself accepts the
+/// lone `":"` that a last field could not carry before the
+/// sacrificial-suffix writer.
 pub(crate) fn reject_escaped_field_unrepresentable(stored: &str) -> Result<(), DialogReject> {
-    if stored == ":" || stored.ends_with(" :") {
+    if stored.ends_with(" :") {
         return Err(DialogReject::Message(
             "This text cannot end with \" :\" — the macro file format would cut it off when the macro is saved and reloaded. Please change it (for example, add a trailing space).",
         ));
@@ -383,10 +383,7 @@ pub(crate) fn reject_escaped_field_unrepresentable(stored: &str) -> Result<(), D
             "This text cannot contain \"{#crlf#}\" — the macro file format uses that spelling to store a line break, so it would change when the macro is saved and reloaded. Please change it.",
         ));
     }
-    let escaped = stored
-        .replace('\n', "{#crlf#}")
-        .replace('\r', "")
-        .replace(" : ", " :: ");
+    let escaped = openrecorder_engine::escape_text(stored);
     let line = format!("TEXT : {escaped} : 1");
     let mut fields = line.split(" : ");
     let round_trips = matches!(
@@ -410,24 +407,19 @@ pub(crate) fn reject_escaped_field_unrepresentable(stored: &str) -> Result<(), D
 /// to ["a ::", "b"], and re-joins + unescapes back to "a : : b" —
 /// so the round trip is simulated exactly as the loader performs
 /// it (trailing-" :" strip, split, tail re-join, unescape) instead
-/// of against a sentinel tail. A literal " :: " or "{#crlf#}" and
-/// a trailing " :" still corrupt and are refused; a value loaded
-/// from disk always passes.
+/// of against a sentinel tail. A trailing " :" and a lone ":"
+/// are representable now: the writer
+/// (`escape_text_last_field`) appends a sacrificial " :" for the
+/// loader's strip to consume, and the simulation below runs that
+/// exact writer. A literal " :: " or "{#crlf#}" still corrupts
+/// and is refused; a value loaded from disk always passes.
 pub(crate) fn reject_escaped_last_field_unrepresentable(stored: &str) -> Result<(), DialogReject> {
-    if stored == ":" || stored.ends_with(" :") {
-        return Err(DialogReject::Message(
-            "This text cannot end with \" :\" — the macro file format would cut it off when the macro is saved and reloaded. Please change it (for example, add a trailing space).",
-        ));
-    }
     if stored.contains("{#crlf#}") {
         return Err(DialogReject::Message(
             "This text cannot contain \"{#crlf#}\" — the macro file format uses that spelling to store a line break, so it would change when the macro is saved and reloaded. Please change it.",
         ));
     }
-    let escaped = stored
-        .replace('\n', "{#crlf#}")
-        .replace('\r', "")
-        .replace(" : ", " :: ");
+    let escaped = openrecorder_engine::escape_text_last_field(stored);
     let line = format!("TEXT : {escaped}");
     let stripped = line.strip_suffix(" :").unwrap_or(&line);
     let fields: Vec<&str> = stripped.split(" : ").collect();

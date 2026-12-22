@@ -1454,6 +1454,28 @@ pub fn escape_text(s: &str) -> String {
         .replace(" : ", " :: ")
 }
 
+/// [`escape_text`] for a text payload that is the LAST field of its
+/// command line (TYPE TEXT, MESSAGE BOX, IF MESSAGE).
+///
+/// The line parser strips one trailing `" :"` before splitting
+/// fields, so text ending in `" :"` lost that tail on reload and a
+/// lone `":"` made the whole command vanish (the strip ate the
+/// separator's colon too). Append a sacrificial `" :"` for the
+/// strip to consume: the reloaded tail is then exactly the escaped
+/// text, older parsers strip the same suffix and also recover the
+/// text, and every other line is byte-identical to before. Only
+/// safe for a last field — a middle-field text (IF CLIPBOARD,
+/// SET CLIPBOARD) must use plain [`escape_text`], where a trailing
+/// `" :"` instead merges with the following separator.
+pub fn escape_text_last_field(s: &str) -> String {
+    let escaped = escape_text(s);
+    if escaped == ":" || escaped.ends_with(" :") {
+        format!("{escaped} :")
+    } else {
+        escaped
+    }
+}
+
 /// Port of `MacroCommand.Unescape` — inverse used by the parser:
 /// `{#crlf#}` -> CRLF first, then ` :: ` -> ` : `.
 pub fn unescape_text(s: &str) -> String {
