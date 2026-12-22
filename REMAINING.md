@@ -6,6 +6,34 @@ verified on the target platform.
 
 ## Snapshot (2026-12-17)
 
+- Three more audit slices merged 2026-12-22 (merged head 7375ea8
+  targeted green `-j1`: ui find_/type_ahead 49/0 Xvfb, app
+  scheduler/schtasks_ 146/0; slice Windows cross-check pass):
+  Find now folds every Unicode space separator (NBSP, Ogham,
+  U+2000-200A, narrow NBSP, medium math, ideographic) to a
+  plain space on both query and row text, and blank
+  placeholders (Hangul fillers, braille blank) outside their
+  script context map to a space instead of dropping, so a
+  row that reads "alpha beta" no longer matches only
+  "alphabeta" (in-script spelling stays significant, tab and
+  line/paragraph separators stay verbatim); menu/context/
+  popup and command-list type-ahead fold space separators on
+  both needle and label sides (mid-search only, a lone blank
+  still falls through as activation), while launcher
+  type-ahead keeps dropping them (its Hotkey column has no
+  blanks to cross) and edit-dialog combos have no prefix
+  type-ahead; and the Windows scheduler drift probe stays one
+  scoped schtasks query per marker-current entry by design —
+  schtasks has no folder-scoped query, an unscoped dump would
+  blow the capture bound and cost more than it saves, and
+  PowerShell/COM batching needs real-machine evidence first —
+  now pinned by host and cfg(windows) tests. Residuals:
+  plain Space alone still cannot cross a blank in menu
+  type-ahead (activation key), Alt/Option+Space is stopped
+  by modifier routing, Windows probe cost remains until
+  real-machine evidence, KDE locale chain unverified
+  offline, real Windows/macOS/desktop behaviour remains
+  DOC-20, maintainer decisions, glyph/halftone oracle.
 - Three more audit slices merged 2026-12-22 (merged head b092410
   targeted green `-j1`: ui find_/type_ahead 44/0 Xvfb, app
   scheduler 145/0; slice Windows/macOS cross-checks pass):
