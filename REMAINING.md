@@ -6,6 +6,31 @@ verified on the target platform.
 
 ## Snapshot (2026-12-17)
 
+- Three more audit slices merged 2026-12-22 (merged head 3955af9
+  targeted green `-j1`: ui find/type_ahead/space 62/0 Xvfb, app
+  schtasks 16/0; slice Windows cross-check pass, ui bin check
+  pass): plain Space now extends a live menu/context/popup
+  type-ahead search across label blanks ("play" + Space + "f"
+  reaches "Play from cursor") instead of activating the
+  highlighted row mid-search, while Space with no live search
+  still activates and Alt+Space/Alt+letter stay with modifier
+  routing by design (pinned); Find folds tab/U+2028/U+2029 to
+  a plain space on both sides and canonically decomposes
+  (NFD, via icu_normalizer already in the tree, no new crate)
+  query and row text, so decomposed and precomposed spellings
+  match both ways (Vietnamese mark orders, Hangul jamo;
+  U+0130 and compatibility forms stay verbatim, newline stays
+  a row boundary); and the Windows schtasks XML drift probe
+  no longer ignores Enabled (a disabled task is never healed
+  back on), parses namespace prefixes/attributes/self-closing
+  tags/comments/CDATA/UTF-16/32, and catches MonthDOW, wrong
+  trigger kind, Repetition drift, WeeksInterval>1 and empty
+  schedule sets, while unparseable shapes still trust the
+  marker. Residuals: type-ahead/launcher/menu labels still
+  match decomposed text verbatim (Find-only fix), KDE locale
+  chain unverified offline, schtasks shape/encoding on real
+  Windows and other real Windows/macOS/desktop behaviour
+  remain DOC-20, maintainer decisions, glyph/halftone oracle.
 - Three more audit slices merged 2026-12-22 (merged head 7375ea8
   targeted green `-j1`: ui find_/type_ahead 49/0 Xvfb, app
   scheduler/schtasks_ 146/0; slice Windows cross-check pass):
