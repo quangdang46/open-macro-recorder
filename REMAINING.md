@@ -7,6 +7,22 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Three more audit slices merged 2026-12-22 (merged head
+  82ac8cc + stdio-guard fix 3cd7958, targeted green `-j1`:
+  engine type_text_ 29/0, app option_suggestion/stdio
+  guard 2/0, ui failed_save/save_pick 5/0 Xvfb; slice ui
+  lib 1014/0): a failed plain Save or Save-As onto the
+  open file now keeps the document dirty instead of
+  reading clean and closing without a prompt; near-miss
+  CLI options in compile/runner usage errors suggest the
+  intended option and known flags given a value say so
+  instead of "unknown option"; and TYPE TEXT ending in
+  " :" (or exactly ":") survives save/reload instead of
+  losing its tail or vanishing. Residuals: MESSAGE BOX /
+  IF MESSAGE share the trailing-strip loss, GUI binary
+  unknown-arg has no suggestion yet, native picker
+  overwrite/case behaviour is DOC-20, maintainer
+  decisions, glyph/halftone oracle.
+- Three more audit slices merged 2026-12-22 (merged head
   0979652, targeted green `-j1`: engine rearm 10/0 +
   display_text 5/0, ui spin_step/bounded_ 20/0 Xvfb, app
   runner_prompt 12/0): non-clipboard warn-once latches
