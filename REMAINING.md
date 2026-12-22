@@ -7,6 +7,29 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Three more audit slices merged 2026-12-23 (merged head
+  73b3e58, targeted green `-j1`: engine lib 4/0 blank
+  caption, app lib 2/0 truncated-exe gate, ui lib 1/0
+  Xvfb detail flatten): CLOSE/SWITCH/MOVE/WAIT FOR WINDOW
+  with a blank or whitespace-only caption (hand-edited
+  .mcr) now fail clearly instead of matching any window —
+  an empty pattern previously closed/switched/moved an
+  arbitrary window, WAIT appear returned instantly and
+  disappear could hang; explicit match-any (`*`, `.*`)
+  still works. A compiled exe truncated to the 2-byte
+  `MZ` signature is rejected as an executable image by
+  compile input and the runner instead of decoding as an
+  empty text macro with a silent success. TYPE TEXT
+  payloads containing U+2028/U+2029 no longer paint over
+  the next command-list row; the separators flatten to a
+  space in the detail column like other line breaks.
+  Residuals: IF WINDOW IN FOCUS blank caption still
+  matches any foreground window (own matcher, next IF
+  slice), bidi controls in row detail stay verbatim
+  (legitimate for RTL text), macOS matcher guard needs
+  real-machine verify, real Windows/macOS/desktop
+  behaviour remains DOC-20, maintainer decisions,
+  glyph/halftone oracle.
+- Three more audit slices merged 2026-12-23 (merged head
   66e780f, targeted green `-j1`: app lib 1/0 alert sound,
   engine lib 3/0 VPN/RAS, ui lib 4/0 Xvfb shutdown clamp +
   RAS listing): a stored SHUTDOWN type of i32::MIN clamps
