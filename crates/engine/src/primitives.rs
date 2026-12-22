@@ -301,12 +301,21 @@ impl KeyboardEventType {
         }
     }
 
-    /// Port of `KeyboardCommand.GetKeybCodeByEventName`.
+    /// Port of `KeyboardCommand.GetKeybCodeByEventName`, plus
+    /// surrounding-whitespace / ASCII-case tolerance for
+    /// hand-authored lines: `Keyboard : A : keydown` (or a padded
+    /// field from extra spaces around the separator) used to fall
+    /// into the catch arm and silently become a KeyUp — the chord
+    /// was released instead of pressed. Unknown names still map to
+    /// KeyUp, as before.
     pub fn from_event_name(name: &str) -> Self {
-        match name {
-            "KeyDown" | "SystemKeyDown" => Self::KeyDown,
-            "KeyPress" => Self::KeyPress,
-            _ => Self::KeyUp,
+        let name = name.trim();
+        if name.eq_ignore_ascii_case("KeyDown") || name.eq_ignore_ascii_case("SystemKeyDown") {
+            Self::KeyDown
+        } else if name.eq_ignore_ascii_case("KeyPress") {
+            Self::KeyPress
+        } else {
+            Self::KeyUp
         }
     }
 }
@@ -1038,8 +1047,13 @@ pub(crate) fn keycode_tail(key: &str) -> String {
 /// Prior/PageUP / Next/PageDOWN and Snapshot/PrintScreen aliases
 /// (`PrintScreen` is the name the hotkey surfaces show for VK 44, so a
 /// hand-authored `Keyboard : PrintScreen : …` line or `--abortkey
-/// PrintScreen` must not silently degrade to key 0 / "none").
-/// Unknown names return 0.
+/// PrintScreen` must not silently degrade to key 0 / "none"). The
+/// same applies to every other name those surfaces display
+/// ([`keys_enum_name`]: `PageUp`, `LWin`, `LShiftKey`, `ShiftKey`,
+/// `Oem1`, `VolumeUp`, …) and to padded / differently-cased
+/// spellings of a known name (`" enter "`, `"f5"`): all resolve to
+/// the same VK instead of 0. The `KeyCode<n>` escape keeps its
+/// exact, case-sensitive semantics. Unknown names return 0.
 pub fn vk_by_key_name(key: &str) -> i32 {
     // `GetCodeByKey`: `key.IndexOf("KeyCode") > -1` (ANY position, not
     // a prefix; culture-sensitive — `Key\u{AD}Code` and `\u{212A}eyCode`
@@ -1054,7 +1068,8 @@ pub fn vk_by_key_name(key: &str) -> i32 {
             return parsed;
         }
     }
-    match key {
+    let key = key.trim();
+    let exact = match key {
         "Back" => 8,
         "Tab" => 9,
         "Clear" => 12,
@@ -1167,7 +1182,34 @@ pub fn vk_by_key_name(key: &str) -> i32 {
         "NumLock" => 144,
         "Scroll" => 145,
         _ => 0,
+    };
+    if exact != 0 {
+        return exact;
     }
+    // Displayed-name aliases and case variants: scan both name
+    // tables (the serializer's and the hotkey surfaces') for an
+    // ASCII-case-insensitive match. `KeyCode<n>` renderings are
+    // excluded so the escape above stays case-sensitive
+    // (`keycode5` is still unknown), and the two aliases neither
+    // table carries (`Enter`, `Prior`) are checked explicitly.
+    if key.eq_ignore_ascii_case("Enter") {
+        return 13;
+    }
+    if key.eq_ignore_ascii_case("Prior") {
+        return 33;
+    }
+    for vk in 0..=255 {
+        let canonical = key_name_by_vk(vk);
+        if !canonical.starts_with("KeyCode") && canonical.eq_ignore_ascii_case(key) {
+            return vk;
+        }
+        if let Some(displayed) = keys_enum_name(vk) {
+            if displayed.eq_ignore_ascii_case(key) {
+                return vk;
+            }
+        }
+    }
+    0
 }
 
 #[cfg(test)]
@@ -1483,6 +1525,79 @@ mod tests {
         assert_eq!(
             keys_representation(81, HotkeyModifiers(271)),
             "Shift+Ctrl+Alt+Windows+Q"
+        );
+    }
+
+    #[test]
+    fn vk_by_key_name_accepts_displayed_aliases_case_and_padding() {
+        // Every name the hotkey surfaces display must parse back to
+        // its VK: copying `PageUp`/`LWin`/`LShiftKey` (etc.) into a
+        // hand-authored Keyboard line, the edit dialog or
+        // `--abortkey` used to degrade silently to key 0 ("none")
+        // and re-save with the intent destroyed.
+        for vk in 0..=255 {
+            if let Some(name) = keys_enum_name(vk) {
+                assert_eq!(vk_by_key_name(name), vk, "displayed name {name}");
+            }
+            let canonical = key_name_by_vk(vk);
+            if !canonical.starts_with("KeyCode") {
+                assert_eq!(vk_by_key_name(&canonical), vk, "canonical {canonical}");
+            }
+        }
+        // Spot-check the spellings that differ between the tables.
+        assert_eq!(vk_by_key_name("PageUp"), 33);
+        assert_eq!(vk_by_key_name("PageDown"), 34);
+        assert_eq!(vk_by_key_name("LWin"), 91);
+        assert_eq!(vk_by_key_name("RWin"), 92);
+        assert_eq!(vk_by_key_name("LShiftKey"), 160);
+        assert_eq!(vk_by_key_name("RControlKey"), 163);
+        assert_eq!(vk_by_key_name("LMenu"), 164);
+        assert_eq!(vk_by_key_name("ShiftKey"), 16);
+        assert_eq!(vk_by_key_name("ControlKey"), 17);
+        assert_eq!(vk_by_key_name("Oem1"), 186);
+        assert_eq!(vk_by_key_name("VolumeUp"), 175);
+        // Canonical spellings keep their exact VKs (Print !=
+        // PrintScreen, Menu is the generic Alt).
+        assert_eq!(vk_by_key_name("Print"), 42);
+        assert_eq!(vk_by_key_name("PrintScreen"), 44);
+        assert_eq!(vk_by_key_name("Menu"), 18);
+        // Padding and ASCII case variants of known names resolve;
+        // unknown names and the case-sensitive KeyCode escape do
+        // not.
+        assert_eq!(vk_by_key_name(" enter "), 13);
+        assert_eq!(vk_by_key_name("f5"), 116);
+        assert_eq!(vk_by_key_name("a"), 65);
+        assert_eq!(vk_by_key_name("prior"), 33);
+        assert_eq!(vk_by_key_name("Bogus"), 0);
+        assert_eq!(vk_by_key_name(""), 0);
+        assert_eq!(vk_by_key_name("keycode5"), 0);
+        assert_eq!(vk_by_key_name("KeyCode5"), 5);
+    }
+
+    #[test]
+    fn keyboard_event_name_tolerates_case_and_padding() {
+        // A padded/lowercase event field must not silently become
+        // KeyUp (a press turning into a release); unknown names
+        // keep the historical KeyUp catch arm.
+        assert_eq!(
+            KeyboardEventType::from_event_name(" keydown "),
+            KeyboardEventType::KeyDown
+        );
+        assert_eq!(
+            KeyboardEventType::from_event_name("KEYPRESS"),
+            KeyboardEventType::KeyPress
+        );
+        assert_eq!(
+            KeyboardEventType::from_event_name("systemkeydown"),
+            KeyboardEventType::KeyDown
+        );
+        assert_eq!(
+            KeyboardEventType::from_event_name("KeyUp"),
+            KeyboardEventType::KeyUp
+        );
+        assert_eq!(
+            KeyboardEventType::from_event_name("Bogus"),
+            KeyboardEventType::KeyUp
         );
     }
 
