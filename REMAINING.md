@@ -6,6 +6,24 @@ verified on the target platform.
 
 ## Snapshot (2026-12-17)
 
+- Two more audit slices merged 2026-12-22 (merged head dd15b9e
+  targeted green `-j1` Xvfb: ui launcher type_ahead 8/0, ui
+  autostart 22/0; edit-dialog combo type-ahead audited CLEAN,
+  no commit): launcher type-ahead now drops the full shared
+  invisible set from the typed prefix instead of poisoning it
+  (previously only control chars and BMP private-use were
+  blocked), with script-context marks kept; and autostart %c
+  declines when an encoding-bearing Name key (Name[lang.encoding]
+  and kin) may be the one the desktop selects, instead of
+  probing/healing with a guessed name, while intermediate
+  Name[zh_Hans]/Name[zh_CN] and Name[C]-beside-plain remain
+  decline-by-design. Residuals: KDE locale chain unverified
+  offline, stored username with invisible chars the signature
+  does not cover stays Wrong by design, Windows schtasks XML
+  shape needs a real-machine smoke, scheduler drift-probe cost
+  is one crontab -l / schtasks /query per marker-current entry
+  at startup, real Windows/macOS/desktop behaviour remains
+  DOC-20, maintainer decisions, glyph/halftone oracle.
 - Three more audit slices merged 2026-12-22 (merged head c048f5c
   targeted green `-j1`: engine license/display_text 30/0, app
   scheduler 144/0, ui type_ahead 27+7+7/0 Xvfb; slice Windows/
