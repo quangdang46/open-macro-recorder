@@ -476,8 +476,34 @@ impl LauncherStore {
     }
 
     pub fn save_to(&self, path: &Path) -> io::Result<()> {
+        self.save_to_with_lock_timeout(path, LAUNCHER_STORE_LOCK_TIMEOUT)
+    }
+
+    /// [`Self::save_to`] with an explicit store-lock wait, so
+    /// tests can exercise contention and the fail-open bound
+    /// without waiting out the production timeout.
+    fn save_to_with_lock_timeout(&self, path: &Path, lock_timeout: Duration) -> io::Result<()> {
         if let Some(dir) = path.parent() {
-            fs::create_dir_all(dir)?;
+            if !dir.as_os_str().is_empty() {
+                fs::create_dir_all(dir)?;
+            }
+        }
+        // The merge below is a read-modify-write: two copies
+        // saving together could each merge from the document
+        // before the other's commit, and the later rename would
+        // lose the earlier copy's changes even though both
+        // merged correctly against what they read. Hold the
+        // cross-process store lock across preserve + merge +
+        // write + snapshot so this app's own saves serialise.
+        // Fail-open (see `acquire_launcher_store_lock`): past
+        // the bound the save proceeds unlocked with a warning
+        // rather than hanging the UI or dropping the write.
+        let _lock = acquire_launcher_store_lock(path, lock_timeout);
+        if _lock.is_none() {
+            openrecorder_engine::err_line!(
+                "warning: launcher store lock unavailable for {}; saving unlocked",
+                path.display()
+            );
         }
         // A syntactically valid store can still load LOSSY (dropped
         // non-object elements, defaulted garbage fields,
@@ -525,6 +551,142 @@ impl LauncherStore {
         // the reverted value (same rule as the settings merge).
         record_launcher_snapshot(path, &sanitized);
         Ok(())
+    }
+}
+
+/// How long a launcher store save waits for another copy's
+/// commit before proceeding without the lock (see
+/// [`acquire_launcher_store_lock`]). A commit is a re-read, a
+/// merge and one atomic replace of a small file, so a healthy
+/// holder releases in well under this; the bound only caps the
+/// delay when a holder is stopped or wedged on a hung
+/// filesystem. Same bound as the scheduler store lock.
+pub(crate) const LAUNCHER_STORE_LOCK_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Advisory lock serialising this app's own launcher store
+/// read-modify-writes across processes (`launcher.json` in
+/// [`LauncherStore::save_to`], `launcher_settings.json` in
+/// `launcher_dialogs::save_launcher_settings_to`), held only
+/// for the preserve/merge/replace. Same shape as the scheduler
+/// store lock: on Unix an exclusive `flock` on the directory
+/// containing the store (so both launcher stores also exclude
+/// each other there; no path nests one save inside the other —
+/// the Settings commit runs its steps sequentially), not on
+/// the file itself (the atomic replace swaps its inode on
+/// every commit, so a flock on the old inode excludes nobody
+/// who opens the new one) and not on a sibling lockfile
+/// (nothing is left behind in the config directory, and there
+/// is no lock path to swap for a FIFO or symlink). A symlinked
+/// config directory still contends correctly — the flock is on
+/// the resolved directory inode, re-checked after locking so a
+/// directory replaced between open and flock is retried rather
+/// than locking an orphaned inode. Closing the fd releases the
+/// lock, so a crash mid-commit cannot leave a stale lock.
+///
+/// Windows cannot open a directory through `std`, so there the
+/// lock sits on a sibling `<file>.lock` file
+/// (`launcher.json.lock` / `launcher_settings.json.lock` — the
+/// two stores do not exclude each other there, which is fine:
+/// they touch different files), created empty and never
+/// deleted (unlinking it under a holder would let a third
+/// process create and lock a fresh inode while a waiter still
+/// holds the unlinked one). A pre-existing symlink or non-file
+/// at that path is refused rather than followed, and the
+/// opened handle must still be a regular file.
+///
+/// Only this app's processes take the lock — sync tools and
+/// hand edits do not, so their writes are still guarded only
+/// by the three-way merge and the atomic replace; the
+/// read-to-rename gap remains open to them. The registry
+/// exports that follow a save on Windows likewise run after
+/// the lock is released, so a second copy's export can still
+/// land after this one's. Never fails: if the lock cannot be
+/// taken — parent missing or not a directory, a filesystem
+/// without `flock`, or the holder outlasting `timeout` — the
+/// caller logs and proceeds unlocked at the pre-lock race
+/// exposure rather than not saving at all. The wait is bounded
+/// polling, so a wedged holder delays a save by at most
+/// `timeout`.
+pub(crate) fn acquire_launcher_store_lock(path: &Path, timeout: Duration) -> Option<fs::File> {
+    let deadline = Instant::now() + timeout;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let parent = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        // Bounded retries for the directory being replaced under
+        // us (below); contention waits on the deadline instead.
+        for _ in 0..4 {
+            let dir = fs::File::open(parent).ok()?;
+            if !dir.metadata().ok()?.is_dir() {
+                return None;
+            }
+            if !try_lock_bounded(&dir, deadline) {
+                return None;
+            }
+            // The flock must sit on the directory `parent` still
+            // names: if it was unlinked and recreated between
+            // open and flock (config cleaner, sync tool), this
+            // lock is on an orphaned inode the next process will
+            // not contend on. Drop it and retry on the current
+            // one.
+            let current = fs::metadata(parent).ok()?;
+            let locked = dir.metadata().ok()?;
+            if locked.dev() == current.dev() && locked.ino() == current.ino() {
+                return Some(dir);
+            }
+        }
+        None
+    }
+    #[cfg(windows)]
+    {
+        let mut lock_name = path.as_os_str().to_os_string();
+        lock_name.push(".lock");
+        let lock_path = PathBuf::from(lock_name);
+        match fs::symlink_metadata(&lock_path) {
+            Ok(md) if md.file_type().is_symlink() || !md.is_file() => return None,
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => return None,
+        }
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .ok()?;
+        if !file.metadata().ok()?.is_file() {
+            return None;
+        }
+        try_lock_bounded(&file, deadline).then_some(file)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (path, deadline);
+        None
+    }
+}
+
+/// Poll `file`'s exclusive advisory lock until it is taken or
+/// `deadline` passes. `false` means proceed unlocked: either
+/// the holder outlasted the bound or the filesystem refused
+/// the lock outright.
+#[cfg(any(unix, windows))]
+fn try_lock_bounded(file: &fs::File, deadline: Instant) -> bool {
+    loop {
+        match file.try_lock() {
+            Ok(()) => return true,
+            Err(fs::TryLockError::WouldBlock) => {
+                if Instant::now() >= deadline {
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(fs::TryLockError::Error(_)) => return false,
+        }
     }
 }
 
@@ -2255,6 +2417,76 @@ mod tests {
         assert!(fs::read_to_string(&path)
             .unwrap()
             .contains("\"ForeignTop\""));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The three-way merge is a read-modify-write: without a
+    /// cross-process lock two copies saving together can each
+    /// merge from the pre-save document and the later rename
+    /// loses the earlier copy's changes. The save must wait for
+    /// the store lock (bounded), and if the holder outlasts the
+    /// bound it must fail open — write unlocked, never hang the
+    /// UI or drop the save.
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn launcher_store_save_waits_for_store_lock_and_fails_open() {
+        let dir = std::env::temp_dir().join(format!("launcher-storelock-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("launcher.json");
+        fs::write(&path, r#"{"Hotkeys":[],"StartLauncherMinimized":true}"#).unwrap();
+        let mut store = LauncherStore::load_from(&path);
+        store.start_minimized = false;
+
+        // Another process mid-commit holds the lock: a contended
+        // acquire gives up at its bound instead of blocking.
+        let holder = acquire_launcher_store_lock(&path, Duration::from_secs(1))
+            .expect("store lock takeable");
+        assert!(
+            acquire_launcher_store_lock(&path, Duration::from_millis(50)).is_none(),
+            "contended lock must time out, not block or double-take"
+        );
+
+        // The save waits for the holder rather than merging from
+        // the stale document and renaming over its commit.
+        let (tx, rx) = mpsc::channel();
+        let save_path = path.clone();
+        let saver = std::thread::spawn(move || {
+            let result = store.save_to_with_lock_timeout(&save_path, Duration::from_secs(10));
+            let _ = tx.send(result);
+        });
+        assert!(
+            rx.recv_timeout(Duration::from_millis(300)).is_err(),
+            "save must wait while another holder owns the store lock"
+        );
+        assert!(
+            fs::read_to_string(&path).unwrap().contains("true"),
+            "no write may land while the lock is held elsewhere"
+        );
+        drop(holder);
+        rx.recv_timeout(Duration::from_secs(10))
+            .expect("save completes once the lock is released")
+            .unwrap();
+        saver.join().unwrap();
+        assert!(!LauncherStore::load_from(&path).start_minimized);
+
+        // Fail-open: a holder that outlasts the save's bound does
+        // not block or fail the save — it proceeds unlocked at
+        // the pre-lock race exposure.
+        let holder = acquire_launcher_store_lock(&path, Duration::from_secs(1))
+            .expect("store lock retakeable");
+        let mut store = LauncherStore::load_from(&path);
+        store.start_minimized = true;
+        let started = Instant::now();
+        store
+            .save_to_with_lock_timeout(&path, Duration::from_millis(50))
+            .unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "fail-open save must not wait out the holder"
+        );
+        assert!(LauncherStore::load_from(&path).start_minimized);
+        drop(holder);
         let _ = fs::remove_dir_all(&dir);
     }
 
