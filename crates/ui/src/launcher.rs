@@ -75,7 +75,7 @@ pub fn launcher_path() -> Option<PathBuf> {
 /// One `Hotkey{n}` registry value set — implementation of `MacroHotkey` minus the
 /// the desktop UI `Control`/`Hotkey` plumbing (that lives in
 /// `launcher_runtime.rs`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "PascalCase")]
 pub struct HotkeyEntry {
     /// Windows VK code (`Hotkey{n}key`; `Keys` enum value). 0 = empty,
@@ -108,6 +108,15 @@ pub struct HotkeyEntry {
     /// at startup).
     #[serde(skip)]
     pub registered: bool,
+    /// Unknown/future per-entry keys, carried verbatim with the
+    /// entry (a newer version's field must survive this version's
+    /// load + save-on-close, like foreign keys in settings.json;
+    /// deleting the entry deletes them with it). Case-variant
+    /// spellings of the known fields never land here — load
+    /// recognizes them as the field and the save heals them to
+    /// the canonical spelling.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 impl Default for HotkeyEntry {
@@ -120,6 +129,7 @@ impl Default for HotkeyEntry {
             path: PathBuf::new(),
             enabled: true,
             registered: false,
+            extra: serde_json::Map::new(),
         }
     }
 }
@@ -289,7 +299,7 @@ fn entry_path_from_json(value: &serde_json::Value) -> Option<PathBuf> {
 
 /// Persisted launcher state — the `Hotkey{n}*` registry values plus
 /// `StartLauncherMinimized`, as one JSON document.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LauncherStore {
     /// Ordered assignment list (registry `Hotkey1..n`, list order).
@@ -459,8 +469,9 @@ impl LauncherStore {
             fs::create_dir_all(dir)?;
         }
         // A syntactically valid store can still load LOSSY (dropped
-        // non-object elements, defaulted garbage fields, unknown
-        // keys, entries past the load cap): the save-on-close then
+        // non-object elements, defaulted garbage fields,
+        // case-variant spellings the save heals, entries past the
+        // load cap): the save-on-close then
         // used to destroy that content with no trace, since the
         // corrupt-store guard saw a valid document. Preserve the
         // original as `.bak` whenever the file on disk would not
@@ -486,6 +497,10 @@ impl LauncherStore {
         }
         let json = serde_json::to_string_pretty(&sanitized)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        // Foreign/future top-level keys stay verbatim (per-entry
+        // ones already ride along in `HotkeyEntry::extra`); a
+        // case-variant spelling is healed away, not merged.
+        let json = merge_foreign_top_keys(path, &["Hotkeys", "StartLauncherMinimized"], json);
         openrecorder_engine::write_json_atomic(path, &json)
     }
 }
@@ -748,59 +763,77 @@ fn migrate_entry_paths_with<F>(
 ///     binding (path included) on the next save-on-close;
 ///   * `StartLauncherMinimized` survives a damaged `Hotkeys` array and
 ///     vice versa;
-///   * unknown keys are ignored, exactly as serde did.
+///   * a case-variant spelling of a known key (`hotkeys`) loads as
+///     that key, like settings.json — the exact canonical spelling
+///     is authoritative over a variant shadow, and among variants
+///     the last spelling wins, like duplicate keys;
+///   * unknown top-level keys are not carried in memory: the save
+///     merges them verbatim from the document currently on disk
+///     ([`merge_foreign_top_keys`]), so a foreign writer's key
+///     added after load survives and one it deleted stays deleted.
 fn parse_store_lenient(text: &str) -> LauncherStore {
     let Some(serde_json::Value::Object(map)) = openrecorder_engine::parse_store_value(text) else {
         return LauncherStore::default();
     };
-    let mut store = LauncherStore::default();
+    // Resolve exact-vs-variant per known key before applying
+    // either, so a variant never overwrites the exact value
+    // regardless of document order.
+    let mut hotkeys: Option<serde_json::Value> = None;
+    let mut hotkeys_variant: Option<serde_json::Value> = None;
+    let mut minimized: Option<serde_json::Value> = None;
+    let mut minimized_variant: Option<serde_json::Value> = None;
     for (key, value) in map {
         match key.as_str() {
-            "Hotkeys" => {
-                if let serde_json::Value::Array(arr) = value {
-                    // Stop once the cap is full (one extra probe tells
-                    // truncation from an exactly-at-cap list): parsing
-                    // every element of a pathological file — and then
-                    // registering/cloning all of them — is the startup
-                    // hang MAX_LAUNCHER_ENTRIES exists to prevent.
-                    let mut entries: Vec<HotkeyEntry> = arr
-                        .into_iter()
-                        .filter_map(parse_entry_lenient)
-                        // Mask garbage modifier bits (only Alt|Control|
-                        // Shift|Win exist) and drop garbage VKs to
-                        // unbound, so chord equality/display match
-                        // what registration actually arms.
-                        .map(|mut e| {
-                            e.vk = sanitize_hotkey_vk(e.vk);
-                            e.modifier &= 0xF;
-                            e
-                        })
-                        .take(MAX_LAUNCHER_ENTRIES + 1)
-                        .collect();
-                    if entries.len() > MAX_LAUNCHER_ENTRIES {
-                        entries.truncate(MAX_LAUNCHER_ENTRIES);
-                        openrecorder_engine::err_line!(
-                            "warning: launcher.json hotkeys truncated to \
-                             {MAX_LAUNCHER_ENTRIES} entries"
-                        );
-                    }
-                    // One bounded batch for every retained relative
-                    // spelling (never the truncated overflow): a
-                    // dead-share entry cannot hang startup, and an
-                    // unknown answer keeps the spelling verbatim.
-                    migrate_entry_paths(&mut entries);
-                    store.entries = entries;
-                }
-                // Non-array `Hotkeys` -> field default (empty list),
-                // same as serde's per-field `#[serde(default)]`.
-            }
-            "StartLauncherMinimized" => {
-                if let Some(b) = coerce_bool(&value) {
-                    store.start_minimized = b;
-                }
+            "Hotkeys" => hotkeys = Some(value),
+            "StartLauncherMinimized" => minimized = Some(value),
+            _ if key.eq_ignore_ascii_case("Hotkeys") => hotkeys_variant = Some(value),
+            _ if key.eq_ignore_ascii_case("StartLauncherMinimized") => {
+                minimized_variant = Some(value)
             }
             _ => {}
         }
+    }
+    let mut store = LauncherStore::default();
+    if let Some(value) = minimized.or(minimized_variant) {
+        if let Some(b) = coerce_bool(&value) {
+            store.start_minimized = b;
+        }
+    }
+    if let Some(serde_json::Value::Array(arr)) = hotkeys.or(hotkeys_variant) {
+        // Stop once the cap is full (one extra probe tells
+        // truncation from an exactly-at-cap list): parsing
+        // every element of a pathological file — and then
+        // registering/cloning all of them — is the startup
+        // hang MAX_LAUNCHER_ENTRIES exists to prevent.
+        // A non-array `Hotkeys` keeps the field default (empty
+        // list), same as serde's per-field `#[serde(default)]`.
+        let mut entries: Vec<HotkeyEntry> = arr
+            .into_iter()
+            .filter_map(parse_entry_lenient)
+            // Mask garbage modifier bits (only Alt|Control|
+            // Shift|Win exist) and drop garbage VKs to
+            // unbound, so chord equality/display match
+            // what registration actually arms.
+            .map(|mut e| {
+                e.vk = sanitize_hotkey_vk(e.vk);
+                e.modifier &= 0xF;
+                e
+            })
+            .take(MAX_LAUNCHER_ENTRIES + 1)
+            .collect();
+        if entries.len() > MAX_LAUNCHER_ENTRIES {
+            entries.truncate(MAX_LAUNCHER_ENTRIES);
+            openrecorder_engine::err_line!(
+                "warning: launcher.json hotkeys truncated to \
+                 {MAX_LAUNCHER_ENTRIES} entries"
+            );
+        }
+        // One bounded batch for every retained relative
+        // spelling (never the truncated overflow): a
+        // dead-share entry cannot hang startup, and an
+        // unknown answer keeps the spelling verbatim.
+        migrate_entry_paths(&mut entries);
+        store.entries = entries;
     }
     store
 }
@@ -851,38 +884,114 @@ fn coerce_bool(value: &serde_json::Value) -> Option<bool> {
 /// registry reads `Hotkey{n}key/modifier/path/enabled` as four
 /// independent values, so one bad value never took the other three
 /// with it. Only a non-object element (no fields to salvage) is
-/// dropped. Unknown keys are ignored, exactly as serde did.
+/// dropped. A case-variant spelling of a known field (`enabled`)
+/// loads as that field — ignoring it would silently ARM a hotkey
+/// the user disabled — with the exact spelling authoritative over
+/// a variant shadow and the last variant winning among variants,
+/// like settings.json. Genuinely unknown fields ride along
+/// verbatim in [`HotkeyEntry::extra`].
 fn parse_entry_lenient(value: serde_json::Value) -> Option<HotkeyEntry> {
     let serde_json::Value::Object(map) = value else {
         return None;
     };
+    const FIELDS: [&str; 4] = ["Key", "Modifier", "Path", "Enabled"];
     let mut entry = HotkeyEntry::default();
+    // Variant spellings are applied only where the exact field is
+    // absent, so collect them first (last variant wins).
+    let mut variants: Vec<(&str, &serde_json::Value)> = Vec::new();
     for (key, value) in &map {
-        match key.as_str() {
-            "Key" => {
-                if let Some(vk) = coerce_i32(value) {
-                    entry.vk = vk;
-                }
+        match FIELDS.iter().find(|known| key.eq_ignore_ascii_case(known)) {
+            Some(known) if *known == key.as_str() => apply_entry_field(&mut entry, known, value),
+            Some(known) => variants.push((known, value)),
+            None => {
+                entry.extra.insert(key.clone(), value.clone());
             }
-            "Modifier" => {
-                if let Some(mods) = coerce_i32(value) {
-                    entry.modifier = mods;
-                }
-            }
-            "Path" => {
-                if let Some(path) = entry_path_from_json(value) {
-                    entry.path = path;
-                }
-            }
-            "Enabled" => {
-                if let Some(enabled) = coerce_bool(value) {
-                    entry.enabled = enabled;
-                }
-            }
-            _ => {}
+        }
+    }
+    for (known, value) in variants {
+        if !map.contains_key(known) {
+            apply_entry_field(&mut entry, known, value);
         }
     }
     Some(entry)
+}
+
+/// Apply one known entry field's stored value, coercing the
+/// unambiguous spellings and leaving the field default on garbage.
+fn apply_entry_field(entry: &mut HotkeyEntry, field: &str, value: &serde_json::Value) {
+    match field {
+        "Key" => {
+            if let Some(vk) = coerce_i32(value) {
+                entry.vk = vk;
+            }
+        }
+        "Modifier" => {
+            if let Some(mods) = coerce_i32(value) {
+                entry.modifier = mods;
+            }
+        }
+        "Path" => {
+            if let Some(path) = entry_path_from_json(value) {
+                entry.path = path;
+            }
+        }
+        "Enabled" => {
+            if let Some(enabled) = coerce_bool(value) {
+                entry.enabled = enabled;
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Merge the genuinely foreign top-level keys of the document
+/// currently at `path` into the pretty-printed save payload
+/// `json`, verbatim — the launcher stores' analogue of the
+/// settings per-key merge's foreign-key preservation. Keys that
+/// are a known key or a case-variant spelling of one are NOT
+/// merged: the payload already carries the canonical key, and a
+/// variant left behind would be a stale shadow (the original is
+/// `.bak`-preserved by the lossy check). Reading the current
+/// document at save time means a foreign key added after load
+/// survives and one deleted after load stays deleted. A missing
+/// or unparseable document merges nothing (the preserve step has
+/// already dealt with a corrupt original). The payload's own key
+/// order is kept; foreign keys are spliced in before the closing
+/// brace.
+pub(crate) fn merge_foreign_top_keys(path: &Path, known: &[&str], json: String) -> String {
+    let Ok(text) = openrecorder_engine::read_store_text(path) else {
+        return json;
+    };
+    let Some(serde_json::Value::Object(map)) = openrecorder_engine::parse_store_value(&text) else {
+        return json;
+    };
+    let foreign: serde_json::Map<String, serde_json::Value> = map
+        .into_iter()
+        .filter(|(key, _)| {
+            !known
+                .iter()
+                .any(|known_key| key.eq_ignore_ascii_case(known_key))
+        })
+        .collect();
+    if foreign.is_empty() {
+        return json;
+    }
+    let Ok(pretty) = serde_json::to_string_pretty(&serde_json::Value::Object(foreign)) else {
+        return json;
+    };
+    // `pretty` is `{\n  "K": v, ...\n}`; splice its members into
+    // the payload object, which always carries at least one known
+    // key, so a separating comma is always correct.
+    let Some(members) = pretty
+        .strip_prefix("{\n")
+        .and_then(|rest| rest.strip_suffix("\n}"))
+    else {
+        return json;
+    };
+    let Some(body) = json.strip_suffix('}') else {
+        return json;
+    };
+    format!("{},\n{members}\n}}", body.trim_end())
 }
 
 /// `MainForm_Load`/`MainForm_Shown`: `Settings.StartMinimized &&
@@ -1058,6 +1167,7 @@ mod tests {
             path: "C:\\macros\\test.mcr".into(),
             enabled: true,
             registered: false,
+            extra: Default::default(),
         }
     }
 
@@ -1137,6 +1247,7 @@ mod tests {
             path: "rel/path.mcr".into(),
             enabled: false,
             registered: false,
+            extra: Default::default(),
         });
         store.save_to(&path).unwrap();
 
@@ -1260,6 +1371,7 @@ mod tests {
             path: "a.mcr".into(),
             enabled: true,
             registered: false,
+            extra: Default::default(),
         });
         store.entries.push(HotkeyEntry {
             vk: 226,
@@ -1267,6 +1379,7 @@ mod tests {
             path: "b.mcr".into(),
             enabled: true,
             registered: false,
+            extra: Default::default(),
         });
         store.save_to(&path).unwrap();
         assert_eq!(store.entries[0].vk, 999_999, "caller store untouched");
@@ -1508,8 +1621,8 @@ mod tests {
 
     #[test]
     fn lossy_valid_store_is_bak_preserved_on_save() {
-        // Valid JSON whose load drops/defaults content (unknown keys,
-        // a non-object element, a garbage field) used to be silently
+        // Valid JSON whose load drops/defaults content (a
+        // non-object element, a garbage field) used to be silently
         // overwritten by the save-on-close — the corrupt-store guard
         // saw a valid document. The original must land in `.bak`;
         // a clean store (including one just rewritten) preserves
@@ -1557,6 +1670,98 @@ mod tests {
             .save_to(&coerced)
             .unwrap();
         assert!(!dir.join("coerced.json.bak").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unknown_and_case_variant_keys_survive_load_save() {
+        // Same standard as settings.json: a hand-edited case-variant
+        // spelling of a known key (`hotkeys`, entry `enabled`) is
+        // that key — not a foreign key to ignore forever (an
+        // ignored `enabled:false` would ARM the hotkey) — and
+        // genuinely unknown/future keys, top-level and per-entry,
+        // stay verbatim across a save instead of surviving only in
+        // a `.bak`. The variant heal `.bak`-preserves the original
+        // spelling; an unknown-only document needs no `.bak`.
+        let dir = std::env::temp_dir().join(format!("launcher-variant-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("launcher.json");
+        let original = r#"{"hotkeys":[{"key":88,"modifier":2,"path":"a.mcr","enabled":false,"FutureField":{"x":1}}],"startlauncherminimized":false,"FutureTop":[1,2]}"#;
+        fs::write(&path, original).unwrap();
+        let store = LauncherStore::load_from(&path);
+        assert_eq!(store.entries.len(), 1);
+        assert_eq!(
+            (
+                store.entries[0].vk,
+                store.entries[0].modifier,
+                store.entries[0].enabled
+            ),
+            (88, 2, false)
+        );
+        assert_eq!(store.entries[0].path, Path::new("a.mcr"));
+        assert!(!store.start_minimized);
+        store.save_to(&path).unwrap();
+        let json = fs::read_to_string(&path).unwrap();
+        for kept in [
+            "\"Hotkeys\"",
+            "\"Key\": 88",
+            "\"Enabled\": false",
+            "\"StartLauncherMinimized\": false",
+            "\"FutureField\"",
+            "\"FutureTop\"",
+        ] {
+            assert!(json.contains(kept), "{kept} missing from {json}");
+        }
+        for healed in ["\"hotkeys\"", "\"enabled\"", "\"startlauncherminimized\""] {
+            assert!(!json.contains(healed), "{healed} shadow left in {json}");
+        }
+        assert_eq!(
+            fs::read_to_string(dir.join("launcher.json.bak")).unwrap(),
+            original
+        );
+        // Reload + save is stable and does not replace the `.bak`.
+        LauncherStore::load_from(&path).save_to(&path).unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.join("launcher.json.bak")).unwrap(),
+            original
+        );
+
+        // Exact canonical spelling is authoritative over a variant
+        // shadow, top-level and per-entry.
+        fs::write(
+            &path,
+            r#"{"Hotkeys":[{"Key":65,"key":89,"Path":"a.mcr","Enabled":true,"enabled":false}],"hotkeys":[],"StartLauncherMinimized":true,"startlauncherminimized":false}"#,
+        )
+        .unwrap();
+        let store = LauncherStore::load_from(&path);
+        assert_eq!(store.entries.len(), 1);
+        assert_eq!(store.entries[0].vk, 65);
+        assert!(store.entries[0].enabled);
+        assert!(store.start_minimized);
+
+        // Unknown keys alone: preserved verbatim, no `.bak` — and
+        // an unknown key a foreign writer adds after our load is
+        // still there after our save (top-level merge reads the
+        // current document, like settings).
+        let plain = dir.join("plain.json");
+        fs::write(
+            &plain,
+            r#"{"Hotkeys":[{"Key":88,"Path":"a.mcr","FutureField":1}],"FutureTop":true}"#,
+        )
+        .unwrap();
+        let store = LauncherStore::load_from(&plain);
+        fs::write(
+            &plain,
+            r#"{"Hotkeys":[{"Key":88,"Path":"a.mcr","FutureField":1}],"FutureTop":true,"ForeignAdded":2}"#,
+        )
+        .unwrap();
+        store.save_to(&plain).unwrap();
+        let json = fs::read_to_string(&plain).unwrap();
+        for kept in ["\"FutureField\"", "\"FutureTop\"", "\"ForeignAdded\""] {
+            assert!(json.contains(kept), "{kept} missing from {json}");
+        }
+        assert!(!dir.join("plain.json.bak").exists());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1619,6 +1824,7 @@ mod tests {
                 path: "b.mcr".into(),
                 enabled: true,
                 registered: false,
+                extra: Default::default(),
             },
             HotkeyEntry {
                 vk: 0x59,
@@ -1626,6 +1832,7 @@ mod tests {
                 path: "A.mcr".into(),
                 enabled: true,
                 registered: false,
+                extra: Default::default(),
             },
             HotkeyEntry {
                 vk: 0x5A,
@@ -1633,6 +1840,7 @@ mod tests {
                 path: "c.mcr".into(),
                 enabled: true,
                 registered: false,
+                extra: Default::default(),
             },
         ];
         // display: "X", "Y", "Ctrl+Z" -> ascending hotkey sort: Ctrl+Z, X, Y
@@ -1747,6 +1955,7 @@ mod tests {
                 path,
                 enabled: true,
                 registered: false,
+                extra: Default::default(),
             });
         }
         store.save_to(&store_path).unwrap();
@@ -1835,6 +2044,7 @@ mod tests {
                 path: PathBuf::from(path),
                 enabled: true,
                 registered: false,
+                extra: Default::default(),
             }
         }
         let timed_out: Mutex<Option<HashMap<PathBuf, Instant>>> = Mutex::new(None);

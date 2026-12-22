@@ -2599,6 +2599,7 @@ mod tests {
             path: path.into(),
             enabled,
             registered: false,
+            extra: Default::default(),
         }
     }
 

@@ -3356,13 +3356,34 @@ pub fn load_launcher_settings() -> LauncherSettingsStore {
 }
 
 pub fn load_launcher_settings_from(path: &Path) -> LauncherSettingsStore {
-    match settings_store::read_store_text(path) {
-        // Per-field tolerant parse (w10-settings-lenient-siblings-ftx):
-        // a wrong-typed field falls back to its `serde(default)` while
-        // siblings still load — same blast-radius fix as
-        // `settings_store::parse_settings_lenient`.
-        Ok(text) => settings_store::parse_record_lenient(&text),
-        Err(_) => LauncherSettingsStore::default(),
+    // Per-field tolerant parse (w10-settings-lenient-siblings-ftx):
+    // a wrong-typed `AutoStart` falls back to the `false` default
+    // instead of resetting the document. A case-variant spelling
+    // (`autostart`) loads as the key, like settings.json — the
+    // exact spelling is authoritative over a variant shadow and
+    // the last variant wins among variants. Unknown keys are not
+    // carried in memory: the save merges them verbatim from the
+    // document currently on disk.
+    let Ok(text) = settings_store::read_store_text(path) else {
+        return LauncherSettingsStore::default();
+    };
+    let Some(serde_json::Value::Object(map)) = settings_store::parse_store_value(&text) else {
+        return LauncherSettingsStore::default();
+    };
+    let mut exact: Option<&serde_json::Value> = None;
+    let mut variant: Option<&serde_json::Value> = None;
+    for (key, value) in &map {
+        if key == "AutoStart" {
+            exact = Some(value);
+        } else if key.eq_ignore_ascii_case("AutoStart") {
+            variant = Some(value);
+        }
+    }
+    LauncherSettingsStore {
+        auto_start: exact
+            .or(variant)
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or_default(),
     }
 }
 
@@ -3386,7 +3407,8 @@ pub fn save_launcher_settings_to(path: &Path, store: &LauncherSettingsStore) -> 
     // step and a direct writer call now judge the file by the
     // same rule, so skipping this step (another process, a
     // direct call) no longer loses a wrong-typed `AutoStart`
-    // or an unknown key when every backup slot is blocked.
+    // or a case-variant spelling when every backup slot is
+    // blocked.
     settings_store::preserve_store_before_save(
         path,
         settings_store::StoreShape::Object,
@@ -3394,6 +3416,9 @@ pub fn save_launcher_settings_to(path: &Path, store: &LauncherSettingsStore) -> 
     );
     let json = serde_json::to_string_pretty(store)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    // Foreign/future keys stay verbatim; a case-variant spelling
+    // is healed away, not merged.
+    let json = crate::launcher::merge_foreign_top_keys(path, &["AutoStart"], json);
     settings_store::write_json_atomic(path, &json)
 }
 
@@ -3419,6 +3444,7 @@ mod tests {
             path: PathBuf::new(),
             enabled: true,
             registered: false,
+            extra: Default::default(),
         }
     }
 
@@ -3819,6 +3845,7 @@ mod tests {
             path: PathBuf::from(&path),
             enabled: true,
             registered: false,
+            extra: Default::default(),
         };
 
         // Enabled entry moved onto the held chord: reject, untouched.
@@ -4100,6 +4127,7 @@ mod tests {
             path: "a.mcr".into(),
             enabled: true,
             registered: false,
+            extra: Default::default(),
         };
         let holder = HotkeyEntry {
             vk: 0x11, // generic Control
@@ -6209,8 +6237,9 @@ mod tests {
 
     #[test]
     fn launcher_settings_lossy_preserved_as_bak_on_save() {
-        // A valid-shaped but lossy document (wrong-typed or unknown
-        // keys load as dropped/defaulted) must be `.bak`-preserved
+        // A valid-shaped but lossy document (a wrong-typed
+        // `AutoStart` loads as dropped/defaulted) must be
+        // `.bak`-preserved
         // before the first save rewrites it, like the other stores;
         // the corrupt guard alone saw a valid object and let the
         // original spelling be destroyed silently.
@@ -6220,7 +6249,9 @@ mod tests {
         for original in [
             r#"{"AutoStart":"yes-please"}"#,
             r#"{"AutoStart":1}"#,
-            r#"{"AutoStart":true,"FutureKey":1}"#,
+            // Case-variant spelling: recognized on load, healed
+            // to canonical on save, original preserved.
+            r#"{"autostart":true}"#,
             // Shadowed duplicate: the winning value is valid, the
             // shadowed one would still be lost on save.
             r#"{"AutoStart":false,"AutoStart":true}"#,
@@ -6236,6 +6267,50 @@ mod tests {
         let _ = fs::remove_file(&bak);
         fs::write(&path, r#"{"AutoStart":true}"#).unwrap();
         save_launcher_settings_to(&path, &load_launcher_settings_from(&path)).unwrap();
+        assert!(!bak.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn launcher_settings_unknown_and_case_variant_keys() {
+        // Same standard as settings.json: a hand-edited `autostart`
+        // is the `AutoStart` key (exact spelling authoritative),
+        // healed to canonical on save with the original
+        // `.bak`-preserved; genuinely unknown/future keys stay
+        // verbatim across a save, including one a foreign writer
+        // adds after our load, and need no `.bak`.
+        let dir = temp_dir("variant");
+        let path = dir.join("launcher_settings.json");
+        let bak = dir.join("launcher_settings.json.bak");
+        let original = r#"{"autostart":true,"FutureKey":1}"#;
+        fs::write(&path, original).unwrap();
+        let store = load_launcher_settings_from(&path);
+        assert!(store.auto_start);
+        save_launcher_settings_to(&path, &store).unwrap();
+        let json = fs::read_to_string(&path).unwrap();
+        assert!(json.contains("\"AutoStart\": true"), "{json}");
+        assert!(json.contains("\"FutureKey\""), "{json}");
+        assert!(!json.contains("\"autostart\""), "{json}");
+        assert_eq!(fs::read_to_string(&bak).unwrap(), original);
+
+        // Exact canonical wins over the variant shadow.
+        fs::write(&path, r#"{"AutoStart":false,"autostart":true}"#).unwrap();
+        assert!(!load_launcher_settings_from(&path).auto_start);
+
+        // Unknown-only: verbatim, no `.bak`; foreign-added unknown
+        // key after load survives our save.
+        let _ = fs::remove_file(&bak);
+        fs::write(&path, r#"{"AutoStart":true,"FutureKey":1}"#).unwrap();
+        let store = load_launcher_settings_from(&path);
+        fs::write(
+            &path,
+            r#"{"AutoStart":true,"FutureKey":1,"ForeignAdded":2}"#,
+        )
+        .unwrap();
+        save_launcher_settings_to(&path, &store).unwrap();
+        let json = fs::read_to_string(&path).unwrap();
+        assert!(json.contains("\"FutureKey\""), "{json}");
+        assert!(json.contains("\"ForeignAdded\""), "{json}");
         assert!(!bak.exists());
         let _ = fs::remove_dir_all(&dir);
     }

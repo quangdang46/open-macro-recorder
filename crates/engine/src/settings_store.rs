@@ -1805,22 +1805,27 @@ fn recent_document_is_lossy_within(
 }
 
 /// Whether a STRICT-parsed launcher-settings document would
-/// lose content on save: the ui save writes only `AutoStart`,
-/// so a wrong-typed `AutoStart` (dropped to the `false` default
-/// by the lenient load — including a numeric `0`/`1` spelling)
-/// or any foreign/future key would be destroyed silently. A
-/// non-object document is [`preserve_corrupt_store`]'s case,
-/// and a shadowed duplicate key is caught there too. `pub` so
-/// the ui caller's preserve step and this module's writer share
-/// the one predicate: the writer applying it itself is what
-/// covers a direct write (or another process) that never ran
-/// the caller's preserve step.
+/// lose content on save: a wrong-typed `AutoStart` (dropped to
+/// the `false` default by the lenient load — including a
+/// numeric `0`/`1` spelling) is healed away, and a case-variant
+/// spelling (`autostart`) load recognized is removed by the
+/// heal to the canonical key, like settings. Genuinely
+/// foreign/future keys are NOT lossy: the ui save merges them
+/// verbatim from the current document, like the settings
+/// per-key merge. A non-object document is
+/// [`preserve_corrupt_store`]'s case, and a shadowed duplicate
+/// key is caught there too. `pub` so the ui caller's preserve
+/// step and this module's writer share the one predicate: the
+/// writer applying it itself is what covers a direct write (or
+/// another process) that never ran the caller's preserve step.
 pub fn launcher_settings_document_is_lossy(text: &str) -> bool {
     let Ok(serde_json::Value::Object(raw)) = serde_json::from_str::<serde_json::Value>(text) else {
         return false;
     };
-    raw.iter()
-        .any(|(key, value)| key != "AutoStart" || !value.is_boolean())
+    raw.iter().any(|(key, value)| {
+        (key == "AutoStart" && !value.is_boolean())
+            || (key != "AutoStart" && key.eq_ignore_ascii_case("AutoStart"))
+    })
 }
 
 /// Unambiguous integer coercion the launcher load applies to a
@@ -1906,17 +1911,22 @@ fn launcher_entry_path_decodable(value: &serde_json::Value) -> bool {
 
 /// Whether a STRICT-parsed launcher document (`launcher.json`)
 /// would lose content going through the ui lenient load + save:
-/// unknown keys (top-level or per-entry), a non-array `Hotkeys`,
+/// a case-variant spelling of a known key (top-level or
+/// per-entry — load recognized it, the save heals it to the
+/// canonical spelling, like settings), a non-array `Hotkeys`,
 /// non-object elements, entries past [`MAX_LAUNCHER_ENTRIES`],
 /// fields that fall back to their default instead of coercing,
 /// modifier bits the load masks away, out-of-byte VKs the load
 /// drops to unbound, and entry paths that do not decode on this
-/// platform. Value-preserving coercions (`"88"`, `88.0`,
-/// `Enabled: 0`) are NOT lossy — the loaded value is the stored
-/// value. A non-object document is [`preserve_corrupt_store`]'s
-/// case, and a shadowed duplicate key is caught there too.
-/// `pub` so the ui caller's preserve step and this module's
-/// writer share the one predicate, like
+/// platform. Genuinely unknown/future keys are NOT lossy: the
+/// ui save keeps top-level ones verbatim from the current
+/// document and per-entry ones ride along with their entry.
+/// Value-preserving coercions (`"88"`, `88.0`, `Enabled: 0`)
+/// are NOT lossy — the loaded value is the stored value. A
+/// non-object document is [`preserve_corrupt_store`]'s case,
+/// and a shadowed duplicate key is caught there too. `pub` so
+/// the ui caller's preserve step and this module's writer share
+/// the one predicate, like
 /// [`launcher_settings_document_is_lossy`].
 pub fn launcher_document_is_lossy(text: &str) -> bool {
     let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(text) else {
@@ -1944,7 +1954,13 @@ pub fn launcher_document_is_lossy(text: &str) -> bool {
                             }
                             "Path" => !launcher_entry_path_decodable(field_value),
                             "Enabled" => launcher_coerce_bool(field_value).is_none(),
-                            _ => true,
+                            // Case-variant of a known field: load
+                            // recognized it, the heal removes the
+                            // spelling. Genuinely unknown fields
+                            // ride along with the entry verbatim.
+                            _ => ["Key", "Modifier", "Path", "Enabled"]
+                                .iter()
+                                .any(|known| field.eq_ignore_ascii_case(known)),
                         };
                         if lossy {
                             return true;
@@ -1957,7 +1973,16 @@ pub fn launcher_document_is_lossy(text: &str) -> bool {
                     return true;
                 }
             }
-            _ => return true,
+            // Case-variant of a known key: load recognized it,
+            // the heal removes the spelling. Genuinely unknown
+            // keys are merged verbatim by the save.
+            _ => {
+                if key.eq_ignore_ascii_case("Hotkeys")
+                    || key.eq_ignore_ascii_case("StartLauncherMinimized")
+                {
+                    return true;
+                }
+            }
         }
     }
     false
@@ -3690,11 +3715,12 @@ struct RecentLossyContext<'a> {
 /// defeats the name, so when no canonical name matches, the
 /// PAYLOAD being written may still identify the save — but
 /// only where its signature belongs to exactly one store
-/// among this writer's callers: the exact `{AutoStart: bool}`
-/// document the launcher-settings save writes, the exact
-/// `{Email, Code}` document the license save writes, the exact
-/// `{Hotkeys, StartLauncherMinimized}` document the launcher
-/// save writes, an array carrying a scheduled-macro entry (the
+/// among this writer's callers: an `AutoStart: bool` document
+/// (the launcher-settings save, foreign keys preserved
+/// alongside), the exact `{Email, Code}` document the license
+/// save writes, a `{Hotkeys, StartLauncherMinimized}` document
+/// (the launcher save, foreign keys preserved alongside), an
+/// array carrying a scheduled-macro entry (the
 /// string-array stores never carry objects), and a settings
 /// document carrying several known settings keys
 /// (the real save writes the whole merged document; no other
@@ -3792,28 +3818,23 @@ fn payload_signature_document_is_lossy(payload: &str, text: &str) -> bool {
     else {
         return false;
     };
-    // The launcher save always writes exactly these two keys,
-    // with entry objects carrying only the four entry fields;
+    // The launcher save always writes these two keys (plus any
+    // foreign keys preserved verbatim, top-level and per-entry);
     // no other caller's payload carries either key.
-    if map.len() == 2
-        && map
-            .get("StartLauncherMinimized")
-            .is_some_and(|v| v.is_boolean())
+    if map
+        .get("StartLauncherMinimized")
+        .is_some_and(|v| v.is_boolean())
         && map.get("Hotkeys").is_some_and(|v| {
-            v.as_array().is_some_and(|entries| {
-                entries.iter().all(|entry| {
-                    entry.as_object().is_some_and(|fields| {
-                        fields.keys().all(|key| {
-                            matches!(key.as_str(), "Key" | "Modifier" | "Path" | "Enabled")
-                        })
-                    })
-                })
-            })
+            v.as_array()
+                .is_some_and(|entries| entries.iter().all(|entry| entry.is_object()))
         })
     {
         return launcher_document_is_lossy(text);
     }
-    if map.len() == 1 && map.get("AutoStart").is_some_and(|v| v.is_boolean()) {
+    // Likewise the launcher-settings save always writes
+    // `AutoStart` (plus preserved foreign keys); no other
+    // caller's payload carries it.
+    if map.get("AutoStart").is_some_and(|v| v.is_boolean()) {
         return launcher_settings_document_is_lossy(text);
     }
     if map.len() == 2
@@ -12138,7 +12159,7 @@ mod tests {
     /// lossy predicate used to live only with its ui caller: a
     /// direct writer call (or another process) that never ran
     /// the caller's preserve step overwrote a wrong-typed
-    /// `AutoStart` / unknown-key original with no backup, even
+    /// `AutoStart` / case-variant original with no backup, even
     /// with every slot blocked. The writer must judge
     /// `launcher_settings.json` itself, like the canonical
     /// engine stores: refuse with the original intact while no
@@ -12152,8 +12173,8 @@ mod tests {
                 br#"{"AutoStart":"yes-please"}"#.as_slice(),
             ),
             (
-                "xproc-lossy-launcher-settings-unknown",
-                br#"{"AutoStart":true,"FutureKey":1}"#.as_slice(),
+                "xproc-lossy-launcher-settings-variant",
+                br#"{"autostart":true}"#.as_slice(),
             ),
             (
                 "xproc-lossy-launcher-settings-numeric",
@@ -12185,8 +12206,8 @@ mod tests {
 
         // Valid launcher settings need no preserve: they save
         // even with every slot blocked, as do an empty object
-        // (load defaults) and a case-variant canonical name's
-        // valid document.
+        // (load defaults) and a document carrying a foreign key
+        // (the real save merges it verbatim, like settings).
         for (tag, name, original) in [
             (
                 "xproc-valid-launcher-settings",
@@ -12197,6 +12218,11 @@ mod tests {
                 "xproc-empty-launcher-settings",
                 "launcher_settings.json",
                 "{}",
+            ),
+            (
+                "xproc-foreign-launcher-settings",
+                "launcher_settings.json",
+                "{\"AutoStart\":true,\"FutureKey\":1}",
             ),
         ] {
             let dir = temp_file(tag).parent().unwrap().to_path_buf();
@@ -12227,20 +12253,20 @@ mod tests {
             \"Frequency\":\"Daily\",\"DayOfWeek\":0,\"DayOfMonth\":1,\
             \"IntervalHours\":1,\"IntervalMinutes\":0,\"FirstRun\":\"\"}]";
         for (tag, name, original, payload) in [
-            // Launcher: unknown top-level / per-entry keys,
+            // Launcher: case-variant top-level / per-entry keys,
             // non-array Hotkeys, non-object element, garbage
             // field, masked modifier bits, out-of-byte VK,
             // undecodable path, garbage minimized flag.
             (
-                "xproc-lossy-launcher-unknown",
+                "xproc-lossy-launcher-variant",
                 "launcher.json",
-                br#"{"Hotkeys":[],"FutureKey":1}"#.as_slice(),
+                br#"{"hotkeys":[]}"#.as_slice(),
                 LAUNCHER_PAYLOAD,
             ),
             (
-                "xproc-lossy-launcher-entry-unknown",
+                "xproc-lossy-launcher-entry-variant",
                 "launcher.json",
-                br#"{"Hotkeys":[{"Key":65,"FutureKey":1}]}"#.as_slice(),
+                br#"{"Hotkeys":[{"key":65}]}"#.as_slice(),
                 LAUNCHER_PAYLOAD,
             ),
             (
@@ -12372,7 +12398,8 @@ mod tests {
 
         // Valid documents need no preserve: they save even with
         // every slot blocked — including launcher coercions the
-        // load preserves (`"88"`, `Enabled: 0`), a scheduler
+        // load preserves (`"88"`, `Enabled: 0`), launcher foreign
+        // keys (the real save keeps them verbatim), a scheduler
         // entry relying on absent-field defaults, and empty
         // stores.
         for (tag, name, original, payload) in [
@@ -12387,6 +12414,12 @@ mod tests {
                 "xproc-empty-launcher",
                 "launcher.json",
                 "{}",
+                LAUNCHER_PAYLOAD,
+            ),
+            (
+                "xproc-foreign-launcher",
+                "launcher.json",
+                "{\"Hotkeys\":[{\"Key\":65,\"FutureKey\":1}],\"FutureTop\":true}",
                 LAUNCHER_PAYLOAD,
             ),
             (
