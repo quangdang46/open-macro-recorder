@@ -1535,8 +1535,16 @@ impl PlatformHost for MacosHost {
             let direct_executable = std::fs::metadata(&target)
                 .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
                 .unwrap_or(false);
-            let shell_command =
-                crate::backends::macos_admin_shell_command(&target, arguments, direct_executable);
+            // The shell command enters the recorder's cwd first:
+            // `do shell script` does not inherit it, so the
+            // target's relative argument paths resolved against
+            // the shell's cwd (see `macos_admin_shell_command`).
+            let shell_command = crate::backends::macos_admin_shell_command(
+                &target,
+                arguments,
+                direct_executable,
+                cwd.to_str(),
+            );
             // The shell command travels as an `osascript` argv
             // item, never interpolated into the AppleScript source,
             // so no AppleScript-level quoting can break out of it.
@@ -1554,8 +1562,13 @@ impl PlatformHost for MacosHost {
             // The password prompt waits for the user, like the
             // Windows UAC prompt blocks `ShellExecuteW`: the 5 s
             // launcher bound would kill it mid-typing. Ten minutes
-            // still bounds a prompt nobody answers.
-            return match output_with_timeout(cmd, Duration::from_secs(600)) {
+            // still bounds a prompt nobody answers. The wait is
+            // stoppable like the plain `open` arm below, though: a
+            // playback stop during the prompt abandons the wait
+            // (the prompt itself is left to the user, as at the
+            // deadline) instead of holding playback finish for up
+            // to ten minutes.
+            return match output_with_timeout_stoppable(cmd, Duration::from_secs(600), is_stopped) {
                 Some(out) if out.status.success() => Ok(()),
                 Some(out) => {
                     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -1565,6 +1578,7 @@ impl PlatformHost for MacosHost {
                         None => Err(format!("elevated launch failed ({})", out.status)),
                     }
                 }
+                None if is_stopped() => Ok(()),
                 None => Err("elevated launch did not finish".to_string()),
             };
         }

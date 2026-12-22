@@ -563,19 +563,31 @@ pub(crate) fn macos_open_file_argv(path: &str, arguments: &str) -> Vec<String> {
 /// otherwise waits for it to exit, hanging playback on a
 /// long-running program; a document/app goes through
 /// `/usr/bin/open` in the foreground so a missing target or a
-/// declined password prompt still surfaces as an error. Pure and
-/// compiled everywhere so it is unit-testable off-macOS.
+/// declined password prompt still surfaces as an error.
+/// `working_dir` (the recorder's cwd) is entered first when
+/// given: `do shell script` does not inherit it, so a direct
+/// executable's relative argument paths — and any relative path
+/// it opens itself — resolved against the shell's cwd instead of
+/// the directory the macro's other relative paths use (the
+/// Windows arm passes the cwd to the shell explicitly and the
+/// Linux `pkexec` child inherits it). Pure and compiled
+/// everywhere so it is unit-testable off-macOS.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn macos_admin_shell_command(
     path: &str,
     arguments: &str,
     direct_executable: bool,
+    working_dir: Option<&str>,
 ) -> String {
     fn quote(token: &str) -> String {
         format!("'{}'", token.replace('\'', "'\\''"))
     }
+    let prefix = match working_dir {
+        Some(dir) if !dir.is_empty() => format!("cd {} && ", quote(dir)),
+        _ => String::new(),
+    };
     if direct_executable {
-        let mut cmd = quote(path);
+        let mut cmd = format!("{prefix}{}", quote(path));
         for arg in split_arguments(arguments) {
             cmd.push(' ');
             cmd.push_str(&quote(&arg));
@@ -583,7 +595,7 @@ pub(crate) fn macos_admin_shell_command(
         cmd.push_str(" >/dev/null 2>&1 &");
         cmd
     } else {
-        let mut cmd = quote("/usr/bin/open");
+        let mut cmd = format!("{prefix}{}", quote("/usr/bin/open"));
         for token in macos_open_file_argv(path, arguments) {
             cmd.push(' ');
             cmd.push_str(&quote(&token));
@@ -1365,16 +1377,43 @@ mod tests {
     #[test]
     fn macos_admin_shell_command_quotes_and_backgrounds() {
         assert_eq!(
-            macos_admin_shell_command("/opt/my app/tool", "--flag \"a b\" $HOME \"it's\"", true),
+            macos_admin_shell_command(
+                "/opt/my app/tool",
+                "--flag \"a b\" $HOME \"it's\"",
+                true,
+                None
+            ),
             "'/opt/my app/tool' '--flag' 'a b' '$HOME' 'it'\\''s' >/dev/null 2>&1 &"
         );
         assert_eq!(
-            macos_admin_shell_command("/tmp/it's notes.txt", "--flag", false),
+            macos_admin_shell_command("/tmp/it's notes.txt", "--flag", false, None),
             "'/usr/bin/open' '/tmp/it'\\''s notes.txt' '--args' '--flag'"
         );
         assert_eq!(
-            macos_admin_shell_command("/Applications/Foo.app", "", false),
+            macos_admin_shell_command("/Applications/Foo.app", "", false, None),
             "'/usr/bin/open' '/Applications/Foo.app'"
+        );
+        // The recorder's working directory is entered first (and
+        // quoted like every other token): `do shell script` does
+        // not inherit it, so relative argument paths resolved
+        // against the shell's cwd. An empty directory adds no
+        // prefix.
+        assert_eq!(
+            macos_admin_shell_command(
+                "/opt/tool",
+                "--config rel.ini",
+                true,
+                Some("/home/u/my macros")
+            ),
+            "cd '/home/u/my macros' && '/opt/tool' '--config' 'rel.ini' >/dev/null 2>&1 &"
+        );
+        assert_eq!(
+            macos_admin_shell_command("/tmp/notes.txt", "", false, Some("/home/u/it's")),
+            "cd '/home/u/it'\\''s' && '/usr/bin/open' '/tmp/notes.txt'"
+        );
+        assert_eq!(
+            macos_admin_shell_command("/opt/tool", "", true, Some("")),
+            "'/opt/tool' >/dev/null 2>&1 &"
         );
     }
 

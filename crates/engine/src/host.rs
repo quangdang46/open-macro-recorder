@@ -651,7 +651,13 @@ pub trait PlatformHost: Send + Sync {
         url: &str,
         is_stopped: &dyn Fn() -> bool,
     ) -> Result<(), String> {
-        let _ = is_stopped;
+        // The launch itself cannot be polled on these hosts, but
+        // the entry gate still applies, like the shutdown/lock
+        // defaults below: a stop that landed after the command's
+        // boundary check must not launch anything.
+        if is_stopped() {
+            return Ok(());
+        }
         self.open_url_checked(url)
     }
     /// `run_as_admin` is ignored on platforms without an equivalent.
@@ -684,8 +690,12 @@ pub trait PlatformHost: Send + Sync {
         run_as_admin: bool,
         is_stopped: &dyn Fn() -> bool,
     ) {
-        let _ = is_stopped;
-        self.open_file(path, arguments, run_as_admin);
+        // Entry gate, like `open_url_checked_stoppable`: a stop
+        // already set launches nothing even on hosts whose launch
+        // cannot be polled.
+        if !is_stopped() {
+            self.open_file(path, arguments, run_as_admin);
+        }
     }
     /// Checked form of [`open_file_stoppable`](Self::open_file_stoppable)
     /// for backends that implement the unchecked form on top of the
@@ -697,7 +707,10 @@ pub trait PlatformHost: Send + Sync {
         run_as_admin: bool,
         is_stopped: &dyn Fn() -> bool,
     ) -> Result<(), String> {
-        let _ = is_stopped;
+        // Entry gate, like `open_url_checked_stoppable`.
+        if is_stopped() {
+            return Ok(());
+        }
         self.open_file_checked(path, arguments, run_as_admin)
     }
     /// 1=shutdown 2=reboot 0=logout (specified ShutdownSystem codes).
@@ -1230,7 +1243,7 @@ pub trait PlaybackHost: Send {
 #[cfg(test)]
 mod tests {
     use super::{
-        bounded_warning_line, warning_line, WarningClaim, WarningGate,
+        bounded_warning_line, warning_line, PlatformHost, WarningClaim, WarningGate,
         MAX_WARNING_DIALOGS_PER_KIND, MAX_WARNING_DIALOGS_TOTAL, MAX_WARNING_LINE_CHARS,
         WARNING_DIALOG_LIMIT_SUMMARY,
     };
@@ -1551,5 +1564,61 @@ mod tests {
             }
         );
         assert_eq!(gate.summarized_kinds.len(), 1);
+    }
+
+    #[test]
+    fn stoppable_launch_defaults_launch_nothing_when_already_stopped() {
+        // Regression: the trait defaults for the stoppable launch
+        // forms ignored the stop flag entirely, so a backend that
+        // relies on them (its launch cannot be polled) still
+        // launched when a stop landed after the command's boundary
+        // check — contradicting the documented entry gate the
+        // shutdown/lock defaults already honour. A stopped entry
+        // launches nothing and reports `Ok`; an unstopped entry
+        // launches exactly once per call.
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Default)]
+        struct RecordingHost {
+            urls: AtomicUsize,
+            files: AtomicUsize,
+        }
+        impl PlatformHost for RecordingHost {
+            fn open_url(&self, _url: &str) {
+                self.urls.fetch_add(1, Ordering::Relaxed);
+            }
+            fn open_file(&self, _path: &str, _arguments: &str, _run_as_admin: bool) {
+                self.files.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let host = RecordingHost::default();
+        // Already stopped: nothing launches, no error surfaces.
+        assert_eq!(
+            host.open_url_checked_stoppable("https://example.com", &|| true),
+            Ok(())
+        );
+        host.open_file_stoppable("/tmp/tool", "--flag", false, &|| true);
+        assert_eq!(
+            host.open_file_checked_stoppable("/tmp/tool", "--flag", true, &|| true),
+            Ok(())
+        );
+        assert_eq!(host.urls.load(Ordering::Relaxed), 0);
+        assert_eq!(host.files.load(Ordering::Relaxed), 0);
+
+        // Not stopped: each form reaches the plain launch once
+        // (the checked defaults route through the unchecked
+        // forms recorded here).
+        assert_eq!(
+            host.open_url_checked_stoppable("https://example.com", &|| false),
+            Ok(())
+        );
+        host.open_file_stoppable("/tmp/tool", "--flag", false, &|| false);
+        assert_eq!(
+            host.open_file_checked_stoppable("/tmp/tool", "--flag", true, &|| false),
+            Ok(())
+        );
+        assert_eq!(host.urls.load(Ordering::Relaxed), 1);
+        assert_eq!(host.files.load(Ordering::Relaxed), 2);
     }
 }
