@@ -1548,7 +1548,12 @@ impl ShutdownDraft {
             return None;
         };
         Some(Self {
-            shut_index: (f.shut_type - 1).clamp(-1, SHUTDOWN_INDEX_MAX),
+            // Saturating: a stored i32::MIN (parseable from file)
+            // must clamp to the empty selection like other
+            // out-of-range values, not underflow — a wrap would
+            // land on Lock and an OK would rewrite the inert line
+            // into a real lock command.
+            shut_index: f.shut_type.saturating_sub(1).clamp(-1, SHUTDOWN_INDEX_MAX),
         })
     }
 
@@ -4531,6 +4536,18 @@ mod tests {
         assert!(matches!(
             fields(&cmd),
             EditDialogFields::Shutdown(ref f) if f.shut_type == 4
+        ));
+        // Stored i32::MIN -> index -1 (empty selection), never a
+        // wrapped Lock index; OK stores the inert 0 back.
+        let cmd = shared(ShutdownCommand {
+            shut_type: i32::MIN,
+        });
+        let d = ShutdownDraft::load(&*lock_command(&cmd).unwrap()).unwrap();
+        assert_eq!(d.shut_index, -1);
+        d.commit(&cmd).unwrap();
+        assert!(matches!(
+            fields(&cmd),
+            EditDialogFields::Shutdown(ref f) if f.shut_type == 0
         ));
         // Stored 0 -> index -1 (empty selection) -> OK stores 0 back.
         let cmd = shared(ShutdownCommand { shut_type: 0 });
