@@ -385,6 +385,11 @@ impl LauncherStore {
                             ..LauncherStore::default()
                         };
                         migrate_entry_paths(&mut store.entries);
+                        // Imported values were never loaded from
+                        // this file: drop any stale merge base so
+                        // the save writes the import whole, like
+                        // the settings registry import.
+                        clear_launcher_snapshot(&path);
                         let _ = store.save_to(&path);
                         return store;
                     }
@@ -402,10 +407,16 @@ impl LauncherStore {
     }
 
     pub fn load_from(path: &Path) -> Self {
-        match openrecorder_engine::read_store_text(path) {
+        let store = match openrecorder_engine::read_store_text(path) {
             Ok(text) => parse_store_lenient(&text),
             Err(_) => LauncherStore::default(),
-        }
+        };
+        // Record the merge base for the next save (see
+        // `merge_launcher_store`): known-key/entry edits another
+        // writer makes after this load must not lose to a
+        // whole-store save of parts this session never touched.
+        record_launcher_snapshot(path, &store);
+        store
     }
 
     /// Write to the platform path, creating the config dir. Returns the
@@ -495,13 +506,25 @@ impl LauncherStore {
             entry.vk = sanitize_hotkey_vk(entry.vk);
             entry.modifier &= 0xF;
         }
-        let json = serde_json::to_string_pretty(&sanitized)
+        // Three-way merge against the current disk document, so
+        // known-key/entry edits another writer made after our
+        // load survive the parts this session did not change
+        // (see `merge_launcher_store`).
+        let merged = merge_launcher_store(path, &sanitized);
+        let json = serde_json::to_string_pretty(&merged)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         // Foreign/future top-level keys stay verbatim (per-entry
         // ones already ride along in `HotkeyEntry::extra`); a
         // case-variant spelling is healed away, not merged.
         let json = merge_foreign_top_keys(path, &["Hotkeys", "StartLauncherMinimized"], json);
-        openrecorder_engine::write_json_atomic(path, &json)
+        openrecorder_engine::write_json_atomic(path, &json)?;
+        // The file now holds `merged`; the merge base is OUR
+        // store, not `merged` — unchanged parts may carry foreign
+        // values this session must keep deferring to on the next
+        // save, and a save -> revert -> save sequence must write
+        // the reverted value (same rule as the settings merge).
+        record_launcher_snapshot(path, &sanitized);
+        Ok(())
     }
 }
 
@@ -992,6 +1015,433 @@ pub(crate) fn merge_foreign_top_keys(path: &Path, known: &[&str], json: String) 
         return json;
     };
     format!("{},\n{members}\n}}", body.trim_end())
+}
+
+// ---------------- foreign-edit merge (known keys / entries) ----------------
+//
+// The launcher stores were the siblings still saving whole-store:
+// unknown top-level keys already merged from disk, but a known-key
+// or entry edit another writer made after our load (hand edit, a
+// second copy, a sync tool) lost to the next save-on-close even
+// when this session never touched that part. The settings store
+// solved this with a per-path load snapshot and a per-key merge;
+// here the same snapshot idea drives a three-way merge: parts this
+// session changed since the snapshot win, parts it did not take
+// the document currently on disk. An entry this session deleted
+// stays deleted even if a foreign writer edited it after load,
+// and an entry both sides edited merges field by field. With no
+// snapshot (this process never loaded the file — first-run save,
+// registry import) the store writes whole, preserving foreign
+// top-level keys, exactly as before.
+
+static LAUNCHER_SNAPSHOTS: Mutex<Option<HashMap<PathBuf, LauncherStore>>> = Mutex::new(None);
+static LAUNCHER_SETTINGS_SNAPSHOTS: Mutex<Option<HashMap<PathBuf, bool>>> = Mutex::new(None);
+
+fn launcher_snapshots() -> std::sync::MutexGuard<'static, Option<HashMap<PathBuf, LauncherStore>>> {
+    LAUNCHER_SNAPSHOTS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn launcher_settings_snapshots() -> std::sync::MutexGuard<'static, Option<HashMap<PathBuf, bool>>> {
+    LAUNCHER_SETTINGS_SNAPSHOTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+/// Stable snapshot identity for a store path, independent of
+/// whether the file exists yet: canonicalize only the parent
+/// chain (nearest existing ancestor, missing tail appended
+/// lexically) and append the file name verbatim, so a first-run
+/// load (file absent) and the later save share one key even
+/// through a symlinked config dir. Same rule as the settings
+/// store's snapshot key.
+fn launcher_snapshot_key(path: &Path) -> PathBuf {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        match std::env::current_dir() {
+            Ok(cwd) => cwd.join(path),
+            Err(_) => return path.to_path_buf(),
+        }
+    };
+    let Some(file_name) = absolute.file_name().map(|n| n.to_os_string()) else {
+        return absolute;
+    };
+    let parent = absolute.parent().unwrap_or_else(|| Path::new(""));
+    let mut ancestor = parent;
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut key = loop {
+        match fs::canonicalize(ancestor) {
+            Ok(canon) => break canon,
+            Err(_) => match (ancestor.parent(), ancestor.file_name()) {
+                (Some(up), Some(name)) => {
+                    tail.push(name.to_os_string());
+                    ancestor = up;
+                }
+                _ => break parent.to_path_buf(),
+            },
+        }
+    };
+    for component in tail.iter().rev() {
+        if component == ".." {
+            key.pop();
+        } else if component != "." {
+            key.push(component);
+        }
+    }
+    key.push(file_name);
+    key
+}
+
+fn record_launcher_snapshot(path: &Path, store: &LauncherStore) {
+    launcher_snapshots()
+        .get_or_insert_with(HashMap::new)
+        .insert(launcher_snapshot_key(path), store.clone());
+}
+
+fn clear_launcher_snapshot(path: &Path) {
+    if let Some(map) = launcher_snapshots().as_mut() {
+        map.remove(&launcher_snapshot_key(path));
+    }
+}
+
+/// Merge base for `launcher_settings.json` (`AutoStart`), recorded
+/// by `launcher_dialogs` on load and after each save.
+pub(crate) fn launcher_settings_snapshot(path: &Path) -> Option<bool> {
+    launcher_settings_snapshots()
+        .as_ref()
+        .and_then(|map| map.get(&launcher_snapshot_key(path)).copied())
+}
+
+pub(crate) fn record_launcher_settings_snapshot(path: &Path, auto_start: bool) {
+    launcher_settings_snapshots()
+        .get_or_insert_with(HashMap::new)
+        .insert(launcher_snapshot_key(path), auto_start);
+}
+
+/// Persisted-entry equality: `registered` is runtime state, never
+/// persisted, so it must not count as a session change.
+fn entry_eq(a: &HotkeyEntry, b: &HotkeyEntry) -> bool {
+    a.vk == b.vk
+        && a.modifier == b.modifier
+        && a.path == b.path
+        && a.enabled == b.enabled
+        && a.extra == b.extra
+}
+
+fn store_eq(a: &LauncherStore, b: &LauncherStore) -> bool {
+    a.start_minimized == b.start_minimized
+        && a.entries.len() == b.entries.len()
+        && a.entries
+            .iter()
+            .zip(&b.entries)
+            .all(|(x, y)| entry_eq(x, y))
+}
+
+/// The store to write for `ours` at `path`: `ours` merged three
+/// ways against the load snapshot and the document currently on
+/// disk (see the section comment). A disk document that is
+/// missing counts as the empty default store (a foreign deletion
+/// is a reset this session must not resurrect from its stale
+/// copy); a corrupt/non-object document falls back to `ours`
+/// whole — the preserve step has already `.bak`-guarded its
+/// bytes, exactly as the pre-merge save did.
+fn merge_launcher_store(path: &Path, ours: &LauncherStore) -> LauncherStore {
+    let base = launcher_snapshots()
+        .as_ref()
+        .and_then(|map| map.get(&launcher_snapshot_key(path)).cloned());
+    let Some(base) = base else {
+        return ours.clone();
+    };
+    let disk = match openrecorder_engine::read_store_text(path) {
+        Ok(text) => match openrecorder_engine::parse_store_value(&text) {
+            Some(serde_json::Value::Object(_)) => parse_store_lenient(&text),
+            _ => return ours.clone(),
+        },
+        Err(e) if e.kind() == io::ErrorKind::NotFound => LauncherStore::default(),
+        Err(_) => return ours.clone(),
+    };
+    if store_eq(&disk, &base) {
+        // Nobody else wrote since the base: write our store
+        // verbatim (order and duplicates included), which also
+        // heals case-variant/coerced/garbage spellings and the
+        // relative-path migration exactly as the old save did.
+        return ours.clone();
+    }
+    LauncherStore {
+        entries: merge_entries(&base.entries, &ours.entries, &disk.entries),
+        start_minimized: if ours.start_minimized == base.start_minimized {
+            disk.start_minimized
+        } else {
+            ours.start_minimized
+        },
+    }
+}
+
+/// What one side did to a base entry.
+enum EntryDisposition {
+    Unchanged,
+    Deleted,
+    Edited(HotkeyEntry),
+}
+
+/// One side's delta against the base list: a disposition per base
+/// entry plus insertions anchored after each base entry
+/// (`insertions[0]` leads the list, `insertions[i + 1]` follows
+/// base entry `i`).
+struct EntryDelta {
+    dispositions: Vec<EntryDisposition>,
+    insertions: Vec<Vec<HotkeyEntry>>,
+}
+
+/// Align `other` against `base` by exact-entry LCS: matched
+/// entries are unchanged, and each gap between matches pairs its
+/// base/other entries as edits — by field similarity, not raw
+/// position, so a deletion next to an edit still pairs the edit
+/// with the entry it came from — with excess base entries as
+/// deletions and excess other entries as insertions. Entries
+/// carry no stable id, so exact content is the identity — a
+/// moved entry reads as delete+insert, which still merges
+/// correctly unless the other side edited that same entry (the
+/// moved copy then wins; a deliberate reorder is a session
+/// change). Pathological lists fall back to index pairing so the
+/// quadratic table stays bounded.
+fn entry_delta(base: &[HotkeyEntry], other: &[HotkeyEntry]) -> EntryDelta {
+    let mut dispositions: Vec<EntryDisposition> =
+        (0..base.len()).map(|_| EntryDisposition::Deleted).collect();
+    let mut insertions: Vec<Vec<HotkeyEntry>> = vec![Vec::new(); base.len() + 1];
+    let matches = entry_matches(base, other);
+    let mut prev_base: Option<usize> = None;
+    let mut prev_other: Option<usize> = None;
+    for pair in matches.into_iter().map(Some).chain(std::iter::once(None)) {
+        let (base_idx, other_idx) = match pair {
+            Some((b, o)) => (Some(b), Some(o)),
+            None => (None, None),
+        };
+        let base_gap_start = prev_base.map_or(0, |i| i + 1);
+        let other_gap_start = prev_other.map_or(0, |i| i + 1);
+        let base_gap_end = base_idx.unwrap_or(base.len());
+        let other_gap_end = other_idx.unwrap_or(other.len());
+        let pairs = pair_gap(
+            &base[base_gap_start..base_gap_end],
+            &other[other_gap_start..other_gap_end],
+        );
+        let mut paired_other = vec![false; other_gap_end - other_gap_start];
+        for (base_rel, other_rel) in pairs {
+            dispositions[base_gap_start + base_rel] =
+                EntryDisposition::Edited(other[other_gap_start + other_rel].clone());
+            paired_other[other_rel] = true;
+        }
+        // Unpaired base entries stay Deleted; unpaired other
+        // entries are insertions anchored after the previous
+        // match.
+        let anchor = prev_base.map_or(0, |i| i + 1);
+        for (rel, entry) in other[other_gap_start..other_gap_end].iter().enumerate() {
+            if !paired_other[rel] {
+                insertions[anchor].push(entry.clone());
+            }
+        }
+        if let (Some(b), Some(o)) = (base_idx, other_idx) {
+            dispositions[b] = EntryDisposition::Unchanged;
+            prev_base = Some(b);
+            prev_other = Some(o);
+        }
+    }
+    EntryDelta {
+        dispositions,
+        insertions,
+    }
+}
+
+/// How alike two entries are, for pairing edits inside a gap:
+/// the chord and path identify an entry most, so they weigh
+/// double. An edit that changed every field scores 0 and still
+/// pairs when nothing better competes (see [`pair_gap`]).
+fn entry_similarity(a: &HotkeyEntry, b: &HotkeyEntry) -> u32 {
+    (a.vk == b.vk) as u32 * 2
+        + (a.path == b.path) as u32 * 2
+        + (a.modifier == b.modifier) as u32
+        + (a.enabled == b.enabled) as u32
+        + (a.extra == b.extra) as u32
+}
+
+/// Pair a gap's base/other entries as edits: as many pairs as
+/// possible, choosing the assignment with the highest total
+/// field similarity (order-preserving). Unpaired base entries
+/// are deletions, unpaired other entries insertions. Gaps are
+/// the changed runs between exact matches, so they stay small;
+/// a pathological gap pairs in order instead of building a
+/// quadratic table.
+fn pair_gap(base_gap: &[HotkeyEntry], other_gap: &[HotkeyEntry]) -> Vec<(usize, usize)> {
+    const MAX_GAP_CELLS: usize = 1 << 20;
+    if base_gap.len().saturating_mul(other_gap.len()) > MAX_GAP_CELLS {
+        return (0..base_gap.len().min(other_gap.len()))
+            .map(|i| (i, i))
+            .collect();
+    }
+    // score[i][j] = best (pairs, similarity) for the suffixes
+    // base_gap[i..] / other_gap[j..], packed pairs-major.
+    let mut score = vec![vec![0u32; other_gap.len() + 1]; base_gap.len() + 1];
+    for i in (0..base_gap.len()).rev() {
+        for j in (0..other_gap.len()).rev() {
+            let pair = score[i + 1][j + 1] + 100 + entry_similarity(&base_gap[i], &other_gap[j]);
+            score[i][j] = pair.max(score[i + 1][j]).max(score[i][j + 1]);
+        }
+    }
+    let mut pairs = Vec::new();
+    let (mut i, mut j) = (0, 0);
+    while i < base_gap.len() && j < other_gap.len() {
+        let pair = score[i + 1][j + 1] + 100 + entry_similarity(&base_gap[i], &other_gap[j]);
+        if score[i][j] == pair {
+            pairs.push((i, j));
+            i += 1;
+            j += 1;
+        } else if score[i][j] == score[i + 1][j] {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    pairs
+}
+
+/// Matched `(base, other)` index pairs: exact-entry LCS, or index
+/// pairing when the table would be pathological.
+fn entry_matches(base: &[HotkeyEntry], other: &[HotkeyEntry]) -> Vec<(usize, usize)> {
+    const MAX_LCS_CELLS: usize = 1 << 20;
+    if base.len().saturating_mul(other.len()) > MAX_LCS_CELLS {
+        return (0..base.len().min(other.len()))
+            .filter(|&i| entry_eq(&base[i], &other[i]))
+            .map(|i| (i, i))
+            .collect();
+    }
+    // lengths[i][j] = LCS length of base[i..] and other[j..].
+    let mut lengths = vec![vec![0u32; other.len() + 1]; base.len() + 1];
+    for i in (0..base.len()).rev() {
+        for j in (0..other.len()).rev() {
+            lengths[i][j] = if entry_eq(&base[i], &other[j]) {
+                lengths[i + 1][j + 1] + 1
+            } else {
+                lengths[i + 1][j].max(lengths[i][j + 1])
+            };
+        }
+    }
+    let mut matches = Vec::new();
+    let (mut i, mut j) = (0, 0);
+    while i < base.len() && j < other.len() {
+        if entry_eq(&base[i], &other[j]) {
+            matches.push((i, j));
+            i += 1;
+            j += 1;
+        } else if lengths[i + 1][j] >= lengths[i][j + 1] {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    matches
+}
+
+/// Field-by-field merge of an entry both sides edited: a field
+/// this session left at its base value takes the foreign value,
+/// a field it changed keeps ours. Unknown per-entry keys merge
+/// the same way per key, so a foreign future field survives a
+/// session toggle of the same entry.
+fn merge_entry_fields(
+    base: &HotkeyEntry,
+    ours: &HotkeyEntry,
+    foreign: &HotkeyEntry,
+) -> HotkeyEntry {
+    let mut extra = serde_json::Map::new();
+    let keys: std::collections::BTreeSet<&String> = base
+        .extra
+        .keys()
+        .chain(ours.extra.keys())
+        .chain(foreign.extra.keys())
+        .collect();
+    for key in keys {
+        let value = if ours.extra.get(key) == base.extra.get(key) {
+            foreign.extra.get(key)
+        } else {
+            ours.extra.get(key)
+        };
+        if let Some(value) = value {
+            extra.insert(key.clone(), value.clone());
+        }
+    }
+    HotkeyEntry {
+        vk: if ours.vk == base.vk {
+            foreign.vk
+        } else {
+            ours.vk
+        },
+        modifier: if ours.modifier == base.modifier {
+            foreign.modifier
+        } else {
+            ours.modifier
+        },
+        path: if ours.path == base.path {
+            foreign.path.clone()
+        } else {
+            ours.path.clone()
+        },
+        enabled: if ours.enabled == base.enabled {
+            foreign.enabled
+        } else {
+            ours.enabled
+        },
+        registered: ours.registered,
+        extra,
+    }
+}
+
+/// Three-way entry-list merge (see the section comment).
+fn merge_entries(
+    base: &[HotkeyEntry],
+    ours: &[HotkeyEntry],
+    disk: &[HotkeyEntry],
+) -> Vec<HotkeyEntry> {
+    let app = entry_delta(base, ours);
+    let foreign = entry_delta(base, disk);
+    let mut merged = Vec::new();
+    // Insertions from both sides are kept, foreign first (disk
+    // order), then this session's.
+    let emit_insertions = |merged: &mut Vec<HotkeyEntry>, anchor: usize| {
+        merged.extend(foreign.insertions[anchor].iter().cloned());
+        merged.extend(app.insertions[anchor].iter().cloned());
+    };
+    emit_insertions(&mut merged, 0);
+    for (i, base_entry) in base.iter().enumerate() {
+        match (&app.dispositions[i], &foreign.dispositions[i]) {
+            // A deliberate session deletion wins even over a
+            // foreign edit of the same entry: the entry must not
+            // be resurrected by the merge.
+            (EntryDisposition::Deleted, _) => {}
+            // A foreign deletion wins over an untouched entry; a
+            // session edit of it is a deliberate change and wins.
+            (EntryDisposition::Unchanged, EntryDisposition::Deleted) => {}
+            (EntryDisposition::Edited(entry), EntryDisposition::Deleted) => {
+                merged.push(entry.clone())
+            }
+            (EntryDisposition::Unchanged, EntryDisposition::Unchanged) => {
+                merged.push(base_entry.clone())
+            }
+            (EntryDisposition::Edited(entry), EntryDisposition::Unchanged) => {
+                merged.push(entry.clone())
+            }
+            (EntryDisposition::Unchanged, EntryDisposition::Edited(entry)) => {
+                merged.push(entry.clone())
+            }
+            (EntryDisposition::Edited(ours_entry), EntryDisposition::Edited(foreign_entry)) => {
+                merged.push(merge_entry_fields(base_entry, ours_entry, foreign_entry))
+            }
+        }
+        emit_insertions(&mut merged, i + 1);
+    }
+    for entry in &mut merged {
+        entry.vk = sanitize_hotkey_vk(entry.vk);
+        entry.modifier &= 0xF;
+    }
+    merged
 }
 
 /// `MainForm_Load`/`MainForm_Shown`: `Settings.StartMinimized &&
@@ -1762,6 +2212,129 @@ mod tests {
             assert!(json.contains(kept), "{kept} missing from {json}");
         }
         assert!(!dir.join("plain.json.bak").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn foreign_known_edits_after_load_survive_save() {
+        // Same standard as the settings per-key merge: a known-key
+        // or entry edit another writer makes after our load must
+        // not lose to our whole-store save-on-close when this
+        // session did not touch that part. Foreign entry edits,
+        // additions and removals, a `StartLauncherMinimized` flip
+        // and a foreign top-level key all survive an unchanged
+        // save.
+        let dir = std::env::temp_dir().join(format!("launcher-foreignedit-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("launcher.json");
+        fs::write(
+            &path,
+            r#"{"Hotkeys":[{"Key":65,"Modifier":2,"Path":"a.mcr","Enabled":true},{"Key":66,"Modifier":2,"Path":"b.mcr","Enabled":true}],"StartLauncherMinimized":true}"#,
+        )
+        .unwrap();
+        let store = LauncherStore::load_from(&path);
+        // Foreign writer: disable A (case-variant spelling), drop
+        // B, add C, flip minimized, add an unknown top-level key.
+        fs::write(
+            &path,
+            r#"{"Hotkeys":[{"Key":65,"Modifier":2,"Path":"a.mcr","enabled":false},{"Key":67,"Modifier":1,"Path":"c.mcr","Enabled":true,"FutureField":7}],"StartLauncherMinimized":false,"ForeignTop":1}"#,
+        )
+        .unwrap();
+        store.save_to(&path).unwrap();
+        let reloaded = LauncherStore::load_from(&path);
+        assert_eq!(reloaded.entries.len(), 2, "{reloaded:?}");
+        assert_eq!(reloaded.entries[0].path, Path::new("a.mcr"));
+        assert!(!reloaded.entries[0].enabled);
+        assert_eq!(reloaded.entries[1].path, Path::new("c.mcr"));
+        assert_eq!(
+            reloaded.entries[1].extra.get("FutureField"),
+            Some(&serde_json::json!(7))
+        );
+        assert!(!reloaded.start_minimized);
+        assert!(fs::read_to_string(&path)
+            .unwrap()
+            .contains("\"ForeignTop\""));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn app_changes_win_only_where_the_session_changed_them() {
+        // The merge is three-way: parts this session changed win,
+        // parts it did not take the current disk state. An entry
+        // this session deleted stays deleted even when a foreign
+        // writer edited it after load; an entry both sides edited
+        // merges field by field; additions from both sides are
+        // kept.
+        let dir =
+            std::env::temp_dir().join(format!("launcher-foreignmerge-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("launcher.json");
+        fs::write(
+            &path,
+            r#"{"Hotkeys":[{"Key":65,"Modifier":2,"Path":"a.mcr","Enabled":true},{"Key":66,"Modifier":2,"Path":"b.mcr","Enabled":true},{"Key":68,"Modifier":2,"Path":"d.mcr","Enabled":true}],"StartLauncherMinimized":true}"#,
+        )
+        .unwrap();
+        let mut store = LauncherStore::load_from(&path);
+        // Session: delete A, retarget B, add E. Minimized untouched.
+        store.entries.remove(0);
+        store.entries[0].path = PathBuf::from("b2.mcr");
+        store.entries.push(HotkeyEntry {
+            vk: 69,
+            modifier: 2,
+            path: PathBuf::from("e.mcr"),
+            enabled: true,
+            registered: false,
+            extra: Default::default(),
+        });
+        // Foreign writer: edit A, disable B, add C, flip minimized.
+        fs::write(
+            &path,
+            r#"{"Hotkeys":[{"Key":65,"Modifier":2,"Path":"a-foreign.mcr","Enabled":true},{"Key":66,"Modifier":2,"Path":"b.mcr","Enabled":false},{"Key":68,"Modifier":2,"Path":"d.mcr","Enabled":true},{"Key":67,"Modifier":1,"Path":"c.mcr","Enabled":true}],"StartLauncherMinimized":false}"#,
+        )
+        .unwrap();
+        store.save_to(&path).unwrap();
+        let reloaded = LauncherStore::load_from(&path);
+        let paths: Vec<&Path> = reloaded.entries.iter().map(|e| e.path.as_path()).collect();
+        assert_eq!(
+            paths,
+            vec![
+                Path::new("b2.mcr"),
+                Path::new("d.mcr"),
+                Path::new("c.mcr"),
+                Path::new("e.mcr")
+            ],
+            "{reloaded:?}"
+        );
+        // B: session path + foreign enabled, merged per field.
+        assert!(!reloaded.entries[0].enabled);
+        assert!(!reloaded.start_minimized);
+
+        // A deliberate session change to a known key wins over a
+        // foreign edit of the same key.
+        let mut store = LauncherStore::load_from(&path);
+        store.start_minimized = true;
+        fs::write(&path, r#"{"Hotkeys":[],"StartLauncherMinimized":false}"#).unwrap();
+        store.save_to(&path).unwrap();
+        assert!(LauncherStore::load_from(&path).start_minimized);
+
+        // No load snapshot in this process (constructed store,
+        // first-run/import save): the store writes whole, as
+        // before — only foreign top-level keys are preserved.
+        let fresh = dir.join("fresh.json");
+        fs::write(
+            &fresh,
+            r#"{"Hotkeys":[{"Key":65,"Path":"foreign.mcr"}],"StartLauncherMinimized":false,"ForeignTop":1}"#,
+        )
+        .unwrap();
+        LauncherStore::default().save_to(&fresh).unwrap();
+        let reloaded = LauncherStore::load_from(&fresh);
+        assert!(reloaded.entries.is_empty());
+        assert!(reloaded.start_minimized);
+        assert!(fs::read_to_string(&fresh)
+            .unwrap()
+            .contains("\"ForeignTop\""));
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -148,7 +148,15 @@
 //!   a no-op and an unknown frequency falls through to Daily, but
 //!   entries now parse one by one: an unparseable entry is warned
 //!   about and preserved verbatim across `Save` instead of silently
-//!   discarding every schedule (see `ScheduledMacros::load`).
+//!   discarding every schedule (see `ScheduledMacros::load`). A
+//!   hand-wrapped array (`{"entries":[...]}`) or lone entry object
+//!   loads and heals to the bare array on save (original kept as
+//!   `.bak`); any other strictly parseable top-level shape is refused at
+//!   save time with a surfaced error instead of `.bak`-overwritten,
+//!   while corrupt/empty documents keep the `.bak` recovery. The
+//!   applied-spec fingerprint covers the known entry fields only,
+//!   so editing an unknown/future entry key never re-registers
+//!   the OS task.
 //! - `Save` swallows I/O errors; `save()` here returns `io::Result` so
 //!   callers can log, matching `settings_store::save_settings`.
 //! - The plist `<string>` values ARE XML-escaped ([`xml_escape`]): the
@@ -290,6 +298,84 @@ fn parse_scheduled_entry(entry: &serde_json::Value) -> Result<ScheduledMacro, se
         }
     }
     serde_json::from_value(serde_json::Value::Object(normalized))
+}
+
+/// Wrapper keys a hand edit may put around the entry array
+/// (`{"entries":[...]}`), matched case-insensitively like the
+/// entry fields themselves.
+const SCHEDULED_WRAPPER_KEYS: [&str; 6] = [
+    "entries",
+    "scheduledmacros",
+    "scheduled",
+    "macros",
+    "schedules",
+    "items",
+];
+
+/// Top-level shape of a parsed `scheduled.json` document.
+enum ScheduledStoreShape {
+    /// The entry array itself, or an unambiguous rescue of one:
+    /// a lone wrapper key holding the array, or a lone entry
+    /// object (known entry fields, brackets dropped by a hand
+    /// edit). The next save heals either rescue to the bare
+    /// array, with the original document `.bak`-preserved by
+    /// the corrupt-shape guard (wrapper sibling keys have no
+    /// home in the bare-array schema and survive there).
+    Entries(Vec<serde_json::Value>),
+    /// `null` / `{}` / `""`: no content to lose, so the save
+    /// keeps the corrupt-file recovery (`.bak` + overwrite).
+    Empty,
+    /// Strictly parseable content this build does not understand: an
+    /// object with neither a wrapper array nor known entry
+    /// fields, a wrapper key holding a non-array, several
+    /// wrapper keys, a wrapper array beside entry fields, or a
+    /// non-empty string/number/boolean. Guessing would risk
+    /// running the wrong schedules, and `.bak`+overwrite
+    /// silently dropped the content from the live store, so
+    /// [`ScheduledMacros::save`] refuses and surfaces the error
+    /// instead, leaving the file for the user to fix. A
+    /// corrupt (not strictly parseable) document is not this
+    /// case: it keeps the
+    /// settings/license corrupt recovery (`.bak` + overwrite),
+    /// since a torn write must not brick scheduling.
+    Unrecognized,
+}
+
+fn scheduled_store_shape(value: serde_json::Value) -> ScheduledStoreShape {
+    match value {
+        serde_json::Value::Array(entries) => ScheduledStoreShape::Entries(entries),
+        serde_json::Value::Object(fields) => {
+            if fields.is_empty() {
+                return ScheduledStoreShape::Empty;
+            }
+            let wrappers: Vec<&serde_json::Value> = fields
+                .iter()
+                .filter(|(key, _)| {
+                    SCHEDULED_WRAPPER_KEYS
+                        .iter()
+                        .any(|known| known.eq_ignore_ascii_case(key))
+                })
+                .map(|(_, value)| value)
+                .collect();
+            let has_entry_field = fields.keys().any(|key| {
+                SCHEDULED_ENTRY_KEYS
+                    .iter()
+                    .any(|known| known.eq_ignore_ascii_case(key))
+            });
+            match wrappers.as_slice() {
+                [] if has_entry_field => {
+                    ScheduledStoreShape::Entries(vec![serde_json::Value::Object(fields)])
+                }
+                [serde_json::Value::Array(entries)] if !has_entry_field => {
+                    ScheduledStoreShape::Entries(entries.clone())
+                }
+                _ => ScheduledStoreShape::Unrecognized,
+            }
+        }
+        serde_json::Value::Null => ScheduledStoreShape::Empty,
+        serde_json::Value::String(s) if s.is_empty() => ScheduledStoreShape::Empty,
+        _ => ScheduledStoreShape::Unrecognized,
+    }
 }
 
 /// STJ accepts `null` for reference-type fields — map it to the same
@@ -766,8 +852,12 @@ impl ScheduledMacros {
     /// log (same blast-radius class settings/recent/license already
     /// fixed per-field/per-entry in `settings_store`). An entry that
     /// fails to parse is kept verbatim in `unparsed`, warned about,
-    /// and re-emitted by [`save`](Self::save); a store that is not a
-    /// JSON array at all is warned about and left untouched.
+    /// and re-emitted by [`save`](Self::save). A wrapped array
+    /// (`{"entries":[...]}`) or a lone entry object loads its
+    /// entries and heals to the bare array on save; any other
+    /// non-array shape is warned about and left untouched (and
+    /// [`save`](Self::save) refuses to overwrite it — see
+    /// [`ScheduledStoreShape::Unrecognized`]).
     /// Note the Avalonia `Load` does NOT `Clear()` first (the the desktop UI
     /// variant did); calling `load` twice duplicates entries, verbatim.
     pub fn load(&mut self) {
@@ -784,8 +874,8 @@ impl ScheduledMacros {
                 return;
             }
         };
-        let entries = match eng::parse_store_value(&text) {
-            Some(serde_json::Value::Array(entries)) => entries,
+        let entries = match eng::parse_store_value(&text).map(scheduled_store_shape) {
+            Some(ScheduledStoreShape::Entries(entries)) => entries,
             _ => {
                 openrecorder_engine::err_line!(
                     "openrecorder: {} is not a JSON array of scheduled macros; \
@@ -865,9 +955,11 @@ impl ScheduledMacros {
     /// still matches the base the snapshot is written verbatim,
     /// so single-process behaviour — duplicate entries
     /// included — is unchanged. A store that cannot be re-read
-    /// as a JSON array (corrupt, unreadable) falls back to the
+    /// as entries (corrupt, unreadable) falls back to the
     /// snapshot write, with the `.bak` preserve below still
-    /// guarding its bytes; a lock that times out or cannot be
+    /// guarding its bytes — except an unrecognized top-level
+    /// shape, which is refused outright (see the guard in
+    /// `save_with_lock_timeout`); a lock that times out or cannot be
     /// taken falls back to the same merge unlocked, warned,
     /// rather than dropping the save. Nothing under the lock
     /// records/removes an applied marker or saves again, so
@@ -901,8 +993,41 @@ impl ScheduledMacros {
                 crate::bounded_path_line(&self.store_path)
             );
         }
+        // A strictly parseable document in a shape this build
+        // does not understand is refused, not
+        // `.bak`-overwritten (see
+        // [`ScheduledStoreShape::Unrecognized`]): the error
+        // surfaces through the caller (`register`'s save_error,
+        // `remove`'s result, the prune log) and the file stays
+        // exactly as the user left it. Judged on the current
+        // disk bytes under the lock, so a foreign edit into
+        // such a shape after load is refused too. Strict parse
+        // only: a document the salvage repair had to fix up
+        // (`{not json`) is corrupt, not intentional, and keeps
+        // the `.bak` recovery below with the empty shapes; an
+        // unreadable file is left to the preserve /
+        // atomic-write guards, which already refuse to destroy
+        // bytes nobody read.
+        if let Ok(text) = eng::read_store_text(&self.store_path) {
+            let strict = serde_json::from_str::<serde_json::Value>(
+                text.strip_prefix('\u{feff}').unwrap_or(&text),
+            )
+            .ok();
+            if let Some(ScheduledStoreShape::Unrecognized) = strict.map(scheduled_store_shape) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "{} is not a JSON array of scheduled macros \
+                         (unrecognized top-level shape); refusing to \
+                         overwrite it — fix or move the file, then \
+                         schedule again",
+                        crate::bounded_path_line(&self.store_path)
+                    ),
+                ));
+            }
+        }
         let (all, unparsed) = self.merged_with_disk();
-        // A non-array store loads as empty (see `load`), and a
+        // A rescued wrapper/single-entry store (see `load`) and a
         // valid-shaped but lossy one (a case-variant field
         // spelling, an unknown `Frequency`, wrong-typed fields)
         // would lose content
@@ -1044,7 +1169,7 @@ impl ScheduledMacros {
     /// as [`load`](Self::load) splits them but without its
     /// warnings (the merge re-read must not re-report entries
     /// the load already reported). `None` when the store exists
-    /// but cannot be read as a JSON array; a missing store is
+    /// but cannot be read as entries; a missing store is
     /// an empty one.
     fn read_disk_entries(&self) -> Option<(Vec<ScheduledMacro>, Vec<serde_json::Value>)> {
         let text = match eng::read_store_text(&self.store_path) {
@@ -1054,8 +1179,15 @@ impl ScheduledMacros {
             }
             Err(_) => return None,
         };
-        let entries = match eng::parse_store_value(&text) {
-            Some(serde_json::Value::Array(entries)) => entries,
+        // Same shape rescue as `load`, so a foreign edit into a
+        // wrapped/single-entry document merges instead of
+        // falling back to the snapshot; an empty shape is an
+        // empty store. Unrecognized/corrupt stays `None` (the
+        // save guard refuses the former, the `.bak` preserve
+        // covers the latter).
+        let entries = match eng::parse_store_value(&text).map(scheduled_store_shape) {
+            Some(ScheduledStoreShape::Entries(entries)) => entries,
+            Some(ScheduledStoreShape::Empty) => Vec::new(),
             _ => return None,
         };
         let mut all = Vec::new();
@@ -2004,13 +2136,13 @@ impl ScheduledMacros {
         };
         let marker = self.applied_marker(&task_name(m));
         if let Some(marker) = &marker {
-            if trusted_marker_only && marker_spec_part(marker) != spec {
+            if trusted_marker_only && !spec_keys_equivalent(marker_spec_part(marker), &spec) {
                 return HealOutcome::NotExpired;
             }
             // Already healed on an earlier start: stay handled (and
             // silent) until the entry/exe changes, which changes the
             // spec and re-opens the decision below.
-            if marker_spec_part(marker) == spec
+            if spec_keys_equivalent(marker_spec_part(marker), &spec)
                 && marker_onetime_stamp(marker, ONETIME_EXPIRED_SEP).is_some()
             {
                 return HealOutcome::Healed;
@@ -2018,7 +2150,7 @@ impl ScheduledMacros {
         }
         let (hh, mm) = parse_time(&m.time);
         let recorded = marker.as_ref().and_then(|marker| {
-            (marker_spec_part(marker) == spec)
+            spec_keys_equivalent(marker_spec_part(marker), &spec)
                 .then(|| marker_onetime_stamp(marker, ONETIME_BOUNDARY_SEP))
                 .flatten()
         });
@@ -2682,9 +2814,12 @@ impl ScheduledMacros {
     /// ([`marker_spec_part`]): a boundary suffix is bookkeeping about
     /// the SAME spec, and an expired tombstone must keep the gate
     /// closed so the healed entry is not re-applied (and re-fired).
+    /// A legacy fingerprint that still embeds unknown entry keys
+    /// covers the spec when its known fields match
+    /// ([`spec_keys_equivalent`]).
     fn applied_spec_is_current(&self, task: &str, spec: &str) -> bool {
         self.applied_marker(task)
-            .is_some_and(|k| marker_spec_part(&k) == spec)
+            .is_some_and(|k| spec_keys_equivalent(marker_spec_part(&k), spec))
     }
 
     /// The recorded marker for `task`'s schedule slot, matching a
@@ -3153,6 +3288,73 @@ fn heal_retry_exe_for(current: &Path, exists: impl Fn(&Path) -> bool) -> Option<
     exists(&sibling).then(|| sibling.to_string_lossy().into_owned())
 }
 
+/// The `(exe, entry)` fingerprint payload shared by every
+/// backend's spec key: the KNOWN entry fields only. Unknown/
+/// future keys ([`ScheduledMacro::extra`]) derive nothing on
+/// the OS side, so including them made an unknown-key-only
+/// edit look like a schedule change and the next `apply_all`
+/// re-registered the OS task once for nothing. Clearing them
+/// keeps the payload byte-identical to the legacy fingerprint
+/// of an entry without unknown keys.
+fn spec_key_json(m: &ScheduledMacro, exe: &str) -> String {
+    // `ScheduledMacro` is `Serialize` with the specified PascalCase names;
+    // serializing the (exe, entry) tuple yields a deterministic,
+    // collision-free fingerprint for the marker map.
+    if m.extra.is_empty() {
+        return serde_json::to_string(&(exe, m)).unwrap_or_default();
+    }
+    let mut known = m.clone();
+    known.extra.clear();
+    serde_json::to_string(&(exe, &known)).unwrap_or_default()
+}
+
+/// Whether a recorded spec fingerprint covers the current one.
+/// Exact equality, or — for a marker recorded before
+/// [`spec_key_json`] dropped unknown keys — the same backend
+/// prefix and exe with equal KNOWN entry fields, so upgrading
+/// does not churn every registration that carries an unknown
+/// key once. Anything unparseable (including a superseded
+/// tombstone suffix, which [`marker_spec_part`] deliberately
+/// leaves on) is not equivalent: the gate re-registers, as
+/// before.
+fn spec_keys_equivalent(recorded: &str, current: &str) -> bool {
+    if recorded == current {
+        return true;
+    }
+    fn split_prefix<'a>(spec: &'a str) -> (&'static str, &'a str) {
+        for prefix in ["cron8:", "launchd:"] {
+            if let Some(rest) = spec.strip_prefix(prefix) {
+                return (prefix, rest);
+            }
+        }
+        ("", spec)
+    }
+    let (recorded_prefix, recorded_json) = split_prefix(recorded);
+    let (current_prefix, current_json) = split_prefix(current);
+    if recorded_prefix != current_prefix {
+        return false;
+    }
+    let parse = |json: &str| serde_json::from_str::<serde_json::Value>(json).ok();
+    let (Some(recorded), Some(current)) = (parse(recorded_json), parse(current_json)) else {
+        return false;
+    };
+    let (Some(recorded), Some(current)) = (recorded.as_array(), current.as_array()) else {
+        return false;
+    };
+    if recorded.len() != 2 || current.len() != 2 || recorded[0] != current[0] {
+        return false;
+    }
+    let (Some(recorded_entry), Some(current_entry)) =
+        (recorded[1].as_object(), current[1].as_object())
+    else {
+        return false;
+    };
+    SCHEDULED_ENTRY_KEYS.iter().all(|key| {
+        recorded_entry.get(*key) == current_entry.get(*key)
+            && recorded_entry.contains_key(*key) == current_entry.contains_key(*key)
+    })
+}
+
 /// Stable fingerprint of everything `schtasks_create_argv` derives from
 /// the entry + exe — deliberately NOT the argv itself: the `/sd` date is
 /// clamped to "today" for recurring entries whose `FirstRun` is past,
@@ -3161,10 +3363,7 @@ fn heal_retry_exe_for(current: &Path, exists: impl Fn(&Path) -> bool) -> Option<
 /// change (schedule edits, moved exe) while staying stable across
 /// launches.
 fn schtasks_spec_key(m: &ScheduledMacro, exe: &str) -> String {
-    // `ScheduledMacro` is `Serialize` with the specified PascalCase names;
-    // serializing the (exe, entry) tuple yields a deterministic,
-    // collision-free fingerprint for the marker map.
-    serde_json::to_string(&(exe, m)).unwrap_or_default()
+    spec_key_json(m, exe)
 }
 
 /// Stable fingerprint of everything the cron block derives from the
@@ -3183,10 +3382,7 @@ fn cron_spec_key(m: &ScheduledMacro, exe: &str) -> String {
     // run-window bound at `cron3:` and the recurring start-date
     // guard at `cron2:`), so the fingerprint version bumps or
     // `apply_all` would dedup-skip existing blocks forever.
-    format!(
-        "cron8:{}",
-        serde_json::to_string(&(exe, m)).unwrap_or_default()
-    )
+    format!("cron8:{}", spec_key_json(m, exe))
 }
 
 /// macOS analogue of [`cron_spec_key`] — prefixed `launchd:` for the
@@ -3194,10 +3390,7 @@ fn cron_spec_key(m: &ScheduledMacro, exe: &str) -> String {
 /// as the trust anchor when the on-disk plist matches semantically
 /// or cannot be parsed (see [`launchd_plist_drift`]).
 fn launchd_spec_key(m: &ScheduledMacro, exe: &str) -> String {
-    format!(
-        "launchd:{}",
-        serde_json::to_string(&(exe, m)).unwrap_or_default()
-    )
+    format!("launchd:{}", spec_key_json(m, exe))
 }
 
 // ---------------- OS-side drift probe (pure verdicts) ----------------
@@ -10303,6 +10496,182 @@ mod tests {
     }
 
     #[test]
+    fn wrapped_and_single_entry_store_shapes_load_and_heal_on_save() {
+        // A hand edit that wraps the array (`{"entries":[...]}`) or
+        // drops the brackets around a lone entry used to load as
+        // empty, and the next save `.bak`-overwrote the schedules
+        // out of the live store. Both shapes are unambiguous:
+        // load the entries, heal to the bare array on save, and
+        // keep the original document as `.bak` (wrapper sibling
+        // keys have no home in the bare-array schema).
+        let dir = tmpdir("wrappedshape");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("scheduled.json");
+        let wrapped = r#"{"entries":[{"File":"/tmp/a.mcr","Frequency":"Weekly","DayOfWeek":2},{"File":"/tmp/b.mcr","Frequency":"Daily"}],"Note":"keep in bak"}"#;
+        fs::write(&path, wrapped).unwrap();
+        let mut store = ScheduledMacros::at_path(path.clone());
+        store.load();
+        assert_eq!(store.all.len(), 2, "wrapped entries load");
+        assert_eq!(store.all[0].file, "/tmp/a.mcr");
+        assert_eq!(store.all[1].file, "/tmp/b.mcr");
+        store.save().unwrap();
+        let disk = fs::read_to_string(&path).unwrap();
+        assert!(disk.starts_with('['), "healed to bare array: {disk}");
+        assert!(
+            disk.contains("/tmp/a.mcr") && disk.contains("/tmp/b.mcr"),
+            "{disk}"
+        );
+        assert_eq!(
+            fs::read(dir.join("scheduled.json.bak")).unwrap(),
+            wrapped.as_bytes(),
+            "original wrapper preserved as .bak"
+        );
+
+        let single = r#"{"File":"/tmp/only.mcr","Time":"07:30","Frequency":"Weekly","DayOfWeek":3,"Note":"mine"}"#;
+        fs::write(&path, single).unwrap();
+        let mut store = ScheduledMacros::at_path(path.clone());
+        store.load();
+        assert_eq!(store.all.len(), 1, "lone entry object loads");
+        assert_eq!(store.all[0].file, "/tmp/only.mcr");
+        assert_eq!(store.all[0].time, "07:30");
+        store.save().unwrap();
+        let disk = fs::read_to_string(&path).unwrap();
+        assert!(disk.starts_with('['), "healed to bare array: {disk}");
+        assert!(
+            disk.contains(r#""Note":"mine""#),
+            "unknown key kept: {disk}"
+        );
+        assert_eq!(
+            fs::read(dir.join("scheduled.json.bak")).unwrap(),
+            single.as_bytes(),
+            "original single-entry document preserved as .bak"
+        );
+
+        // Case-variant wrapper key and entry fields rescue the
+        // same way; a wrong-typed lone entry is kept verbatim
+        // as unparsed instead of vanishing.
+        fs::write(&path, r#"{"Entries":[{"file":"/tmp/c.mcr"}]}"#).unwrap();
+        let mut store = ScheduledMacros::at_path(path.clone());
+        store.load();
+        assert_eq!(store.all.len(), 1);
+        assert_eq!(store.all[0].file, "/tmp/c.mcr");
+
+        fs::write(&path, r#"{"File":"/tmp/d.mcr","DayOfWeek":"Mon"}"#).unwrap();
+        let mut store = ScheduledMacros::at_path(path.clone());
+        store.load();
+        assert!(store.all.is_empty());
+        assert_eq!(store.unparsed.len(), 1, "wrong-typed lone entry kept");
+        store.save().unwrap();
+        let disk = fs::read_to_string(&path).unwrap();
+        assert!(
+            disk.contains("/tmp/d.mcr") && disk.contains(r#""Mon""#),
+            "{disk}"
+        );
+
+        // A foreign edit into a wrapped document after load
+        // merges at save time instead of being snapshot-clobbered.
+        fs::write(&path, r#"[{"File":"/tmp/a.mcr","Frequency":"Daily"}]"#).unwrap();
+        let mut store = ScheduledMacros::at_path(path.clone());
+        store.load();
+        fs::write(
+            &path,
+            r#"{"entries":[{"File":"/tmp/a.mcr","Frequency":"Daily"},{"File":"/tmp/b.mcr","Frequency":"Weekly"}]}"#,
+        )
+        .unwrap();
+        store.save().unwrap();
+        let disk = fs::read_to_string(&path).unwrap();
+        assert!(
+            disk.contains("/tmp/a.mcr") && disk.contains("/tmp/b.mcr"),
+            "{disk}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unrecognized_store_shape_refuses_save_instead_of_overwriting() {
+        // A parseable document that is neither the entry array nor
+        // an unambiguous wrapper/single entry carries content this
+        // build does not understand. `.bak`+overwrite dropped it
+        // from the live store on the next save; refuse the save
+        // (surfaced via `RegisterOutcome::save_error`) and leave
+        // the file exactly as it was until the user fixes it.
+        // Empty shapes (`null`, `{}`, `""`) carry nothing and keep
+        // the old `.bak`+overwrite recovery, like a corrupt file.
+        let dir = tmpdir("strangeshape");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("scheduled.json");
+        for text in [
+            r#"{"FutureOption":{"nested":true}}"#,
+            r#""just a note""#,
+            "42",
+            "true",
+            r#"{"entries":"not an array"}"#,
+            r#"{"entries":[{"File":"/tmp/a.mcr"}],"File":"/tmp/b.mcr"}"#,
+            r#"{"entries":[],"macros":[]}"#,
+        ] {
+            fs::write(&path, text).unwrap();
+            let mut store = ScheduledMacros::at_path(path.clone());
+            store.load();
+            assert!(store.all.is_empty(), "nothing guessed from {text}");
+            store.all.push(entry(Frequency::Daily));
+            let err = store.save().expect_err("save must refuse");
+            assert!(
+                err.to_string().contains("not a JSON array"),
+                "error names the shape problem for {text}: {err}"
+            );
+            assert_eq!(
+                fs::read_to_string(&path).unwrap(),
+                text,
+                "file left untouched for {text}"
+            );
+        }
+        // A foreign edit into an unrecognized shape after a
+        // clean load is refused too: the guard judges the disk
+        // bytes at save time, not the load-time state.
+        fs::write(&path, r#"[{"File":"/tmp/a.mcr","Frequency":"Daily"}]"#).unwrap();
+        let mut store = ScheduledMacros::at_path(path.clone());
+        store.load();
+        assert_eq!(store.all.len(), 1);
+        fs::write(&path, r#"{"FutureOption":1}"#).unwrap();
+        assert!(store.save().is_err(), "foreign strange shape refused");
+        assert_eq!(fs::read_to_string(&path).unwrap(), r#"{"FutureOption":1}"#);
+
+        // Fixing the file unblocks the very next save.
+        fs::write(&path, "[]").unwrap();
+        let mut store = ScheduledMacros::at_path(path.clone());
+        store.all.push(entry(Frequency::Daily));
+        store.save().unwrap();
+        assert!(fs::read_to_string(&path).unwrap().contains("test.mcr"));
+
+        // Corrupt documents the salvage repair can only guess at
+        // are not intentional shapes: `.bak` + overwrite, as
+        // before, so a torn write never bricks scheduling.
+        fs::write(&path, "{not json").unwrap();
+        let mut store = ScheduledMacros::at_path(path.clone());
+        store.load();
+        store.all.push(entry(Frequency::Daily));
+        store.save().unwrap();
+        assert_eq!(
+            fs::read(dir.join("scheduled.json.bak")).unwrap(),
+            b"{not json"
+        );
+
+        for text in ["null", "{}", r#""""#] {
+            fs::write(&path, text).unwrap();
+            let mut store = ScheduledMacros::at_path(path.clone());
+            store.load();
+            store.all.push(entry(Frequency::Daily));
+            store
+                .save()
+                .unwrap_or_else(|e| panic!("empty shape {text} saves: {e}"));
+            assert!(fs::read_to_string(&path).unwrap().contains("test.mcr"));
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn register_upserts_by_file_and_saves() {
         let dir = tmpdir("reg");
         let path = dir.join("scheduled.json");
@@ -13524,6 +13893,51 @@ mod tests {
         // see `CRON_LOCK_SETUP`).
         let markers = fs::read_to_string(dir.join("scheduled.applied.json")).unwrap();
         assert!(markers.contains("cron8:"), "{markers}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn apply_all_linux_unknown_key_edit_does_not_reinstall() {
+        // End-to-end form of the fingerprint pin: an entry whose
+        // only change is an unknown/future key must not churn
+        // the crontab at startup, while a known-field edit
+        // still heals.
+        let dir = tmpdir("apply_all_extrakey");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mcr = dir.join("test.mcr");
+        fs::write(&mcr, "DELAY : 1\n").unwrap();
+
+        let rec = Rec::default();
+        let env = test_env(rec.clone(), dir.join("LaunchAgents"));
+        let mut m = entry(Frequency::Daily);
+        m.file = mcr.to_string_lossy().into_owned();
+        m.extra.insert("Note".into(), serde_json::json!("first"));
+
+        let store = ScheduledMacros::at_path(dir.join("scheduled.json"));
+        assert_eq!(store.apply(&m, &env), ApplyOutcome::Applied);
+        assert_eq!(rec.calls().len(), 1);
+
+        let mut renoted = m.clone();
+        renoted
+            .extra
+            .insert("Note".into(), serde_json::json!("edited"));
+        let mut loaded = ScheduledMacros::at_path(dir.join("scheduled.json"));
+        loaded.all.push(renoted.clone());
+        loaded.apply_all(&env);
+        assert_eq!(
+            rec.calls().len(),
+            1,
+            "unknown-key-only edit must not re-install: {:?}",
+            rec.calls()
+        );
+
+        let mut edited = renoted;
+        edited.time = "15:30".into();
+        loaded.all[0] = edited;
+        loaded.apply_all(&env);
+        assert_eq!(rec.calls().len(), 2, "known-field edit must re-install");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -19434,6 +19848,85 @@ mod tests {
             schtasks_spec_key(&past, "exe"),
             schtasks_spec_key(&past, "exe")
         );
+    }
+
+    #[test]
+    fn unknown_entry_keys_do_not_move_the_spec_fingerprint() {
+        // Unknown/future entry keys ride along verbatim in the
+        // store, but they derive nothing on the OS side: editing
+        // only such a key used to move every backend's spec
+        // fingerprint, so the next `apply_all` re-registered the
+        // OS task once for no schedule change (resetting the
+        // schtasks repetition anchor / rewriting the crontab).
+        // The fingerprint covers the known fields only; a known
+        // change still moves it. A marker recorded by an older
+        // build (fingerprint including the unknown keys) is
+        // judged on its known fields too, so upgrading does not
+        // churn every registration once either.
+        let dir = tmpdir("extrakeyfp");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let store = ScheduledMacros::at_path(dir.join("scheduled.json"));
+        let env = test_env(Rec::default(), dir.join("LaunchAgents"));
+        let plain = file_entry("/tmp/x.mcr", Frequency::Daily);
+        let mut noted = plain.clone();
+        noted
+            .extra
+            .insert("Note".into(), serde_json::json!("first"));
+        let mut renoted = plain.clone();
+        renoted
+            .extra
+            .insert("Note".into(), serde_json::json!("edited"));
+        renoted
+            .extra
+            .insert("FutureOption".into(), serde_json::json!({"nested": [1]}));
+
+        for (name, key) in [
+            (
+                "schtasks",
+                schtasks_spec_key as fn(&ScheduledMacro, &str) -> String,
+            ),
+            ("cron", cron_spec_key),
+            ("launchd", launchd_spec_key),
+        ] {
+            assert_eq!(key(&plain, "exe"), key(&noted, "exe"), "{name}");
+            assert_eq!(key(&noted, "exe"), key(&renoted, "exe"), "{name}");
+            let mut changed = renoted.clone();
+            changed.time = "10:00".into();
+            assert_ne!(key(&renoted, "exe"), key(&changed, "exe"), "{name}");
+        }
+
+        // Legacy marker: fingerprint serialized with the unknown
+        // keys included, as older builds recorded it.
+        let legacy = serde_json::to_string(&(&env.exe, &noted)).unwrap();
+        store.record_applied_marker(&task_name(&noted), &legacy);
+        assert!(
+            store.schtasks_spec_is_current(&renoted, &env),
+            "unknown-key edit against a legacy marker stays current"
+        );
+        let mut changed = renoted.clone();
+        changed.time = "10:00".into();
+        assert!(
+            !store.schtasks_spec_is_current(&changed, &env),
+            "known change against a legacy marker is stale"
+        );
+
+        // Same for the prefixed backends.
+        let legacy_cron = format!(
+            "cron8:{}",
+            serde_json::to_string(&(&env.exe, &noted)).unwrap()
+        );
+        store.record_applied_marker(&task_name(&noted), &legacy_cron);
+        assert!(store.cron_spec_is_current(&renoted, &env));
+        assert!(!store.cron_spec_is_current(&changed, &env));
+        let legacy_launchd = format!(
+            "launchd:{}",
+            serde_json::to_string(&(&env.exe, &noted)).unwrap()
+        );
+        store.record_applied_marker(&task_name(&noted), &legacy_launchd);
+        assert!(store.launchd_spec_is_current(&renoted, &env));
+        assert!(!store.launchd_spec_is_current(&changed, &env));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
