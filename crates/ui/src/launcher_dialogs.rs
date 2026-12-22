@@ -1687,7 +1687,9 @@ fn auto_start_probe() -> Option<bool> {
 //   Relative/PATH-lookup
 //   targets are left alone too, as is an entry that cannot be read
 //   back (it may be a disabled entry in a form we cannot parse, and
-//   rewriting it would re-enable what the user turned off). A
+//   rewriting it would re-enable what the user turned off) —
+//   including one with no recognisable `[Desktop Entry]` group
+//   header, whose restriction keys no reader here can see. A
 //   Linux entry that is not `Type=Application`, or whose
 //   `OnlyShowIn`/`NotShowIn` excludes the current desktop (or
 //   restricts desktops while the current one is unknown), is a
@@ -3262,6 +3264,18 @@ fn linux_autostart_registration_at(
     entry_path: Option<&Path>,
     name_locales: Option<&AutostartLocaleCandidates>,
 ) -> AutostartRegistration {
+    // No recognisable `[Desktop Entry]` group (a header with
+    // spaces inside the brackets, a trailing comment, a BOM, or
+    // no group at all): the desktop does not autostart this
+    // file, and its keys — an `OnlyShowIn` restriction above
+    // all — sit outside any group the readers below can see, so
+    // classifying it broken would heal-rewrite it as a plain
+    // every-desktop entry, dropping that restriction and
+    // enabling an autostart that never ran. Like an unreadable
+    // entry, leave it exactly as found.
+    if !text.lines().any(|line| line.trim() == "[Desktop Entry]") {
+        return AutostartRegistration::default();
+    }
     if !autostart_entry_enabled(text) {
         return AutostartRegistration::default();
     }
@@ -7099,6 +7113,13 @@ mod tests {
         );
         write_exec(&pathbin.join("omr-guard-noexec"), 0o644);
         assert_eq!(found("omr-guard-noexec", path_of(&[&pathbin])), Some(false));
+        // A trailing slash (or `/.`) makes the guard a path the
+        // desktop resolves nowhere — GLib's program lookup
+        // rejects `guard/` even with an executable `guard` in
+        // PATH — so it heals like any other stale relative
+        // guard, never probes as found via the bare name.
+        assert_eq!(found("omr-guard-a/", path_of(&[&pathbin])), Some(false));
+        assert_eq!(found("omr-guard-a/.", path_of(&[&pathbin])), Some(false));
         // No slash, not in this process's PATH but in the home
         // bin a session PATH normally carries -> no heal.
         write_exec(&home.join(".local/bin/omr-guard-home"), 0o755);
@@ -7222,6 +7243,35 @@ mod tests {
             assert!(!text.contains("NotShowIn"), "{text}");
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// An entry whose `[Desktop Entry]` group header is not in
+    /// the exact form the desktop recognises (spaces inside the
+    /// brackets, a trailing comment, a BOM, or no group at all)
+    /// is not an entry the desktop autostarts, and its keys —
+    /// above all an `OnlyShowIn` restriction — sit outside any
+    /// group this reader can carry over faithfully. Classifying
+    /// it broken would heal-rewrite it as a plain every-desktop
+    /// entry, dropping the restriction and enabling an
+    /// autostart the desktop never ran; like an unreadable
+    /// entry, it must be left exactly as found.
+    #[test]
+    fn linux_autostart_unrecognised_group_header_never_heals() {
+        let current = Path::new("/opt/new/openrecorder-launcher");
+        for entry in [
+            "[ Desktop Entry ]\nType=Application\nOnlyShowIn=GNOME;\nExec=/nonexistent-old/launcher\n",
+            "[Desktop Entry] # note\nType=Application\nOnlyShowIn=GNOME;\nExec=/nonexistent-old/launcher\n",
+            "\u{feff}[Desktop Entry]\nType=Application\nOnlyShowIn=GNOME;\nExec=/nonexistent-old/launcher\n",
+            "Type=Application\nOnlyShowIn=GNOME;\nExec=/nonexistent-old/launcher\n",
+            "[Desktop Action quit]\nName=Quit\nExec=/nonexistent-old/launcher\n",
+            "",
+        ] {
+            assert_eq!(
+                linux_autostart_registration(entry, current, &["GNOME"]),
+                AutostartRegistration::default(),
+                "{entry:?}"
+            );
+        }
     }
 
     /// The two heal triggers compose: a healthy `Exec` behind a
