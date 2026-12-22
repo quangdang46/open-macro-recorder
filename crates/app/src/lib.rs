@@ -443,17 +443,24 @@ fn find_magic(haystack: &[u8]) -> Option<usize> {
 /// template before embedding (the specified
 /// `AssemblyDefinition.ReadAssembly` threw on non-assemblies).
 fn is_executable_image(bytes: &[u8]) -> bool {
-    bytes.len() >= 4
-        && (bytes.starts_with(b"MZ")
-            || bytes.starts_with(b"\x7fELF")
-            || bytes.starts_with(&[0xfe, 0xed, 0xfa, 0xce])
-            || bytes.starts_with(&[0xfe, 0xed, 0xfa, 0xcf])
-            || bytes.starts_with(&[0xce, 0xfa, 0xed, 0xfe])
-            || bytes.starts_with(&[0xcf, 0xfa, 0xed, 0xfe])
-            || bytes.starts_with(&[0xca, 0xfe, 0xba, 0xbe])
-            || bytes.starts_with(&[0xbe, 0xba, 0xfe, 0xca])
-            || bytes.starts_with(&[0xca, 0xfe, 0xba, 0xbf])
-            || bytes.starts_with(&[0xbf, 0xba, 0xfe, 0xca]))
+    // The PE signature is only two bytes: a compiled exe truncated
+    // to `MZ` / `MZ\x90` is still an executable image, not macro
+    // text. The old blanket `len >= 4` gate let those through —
+    // compile reported success with zero commands for the binary
+    // input, and the runner decoded it as text and exited 0
+    // silently. The other magics are four bytes and keep the
+    // length requirement via `starts_with` itself.
+    bytes.starts_with(b"MZ")
+        || (bytes.len() >= 4
+            && (bytes.starts_with(b"\x7fELF")
+                || bytes.starts_with(&[0xfe, 0xed, 0xfa, 0xce])
+                || bytes.starts_with(&[0xfe, 0xed, 0xfa, 0xcf])
+                || bytes.starts_with(&[0xce, 0xfa, 0xed, 0xfe])
+                || bytes.starts_with(&[0xcf, 0xfa, 0xed, 0xfe])
+                || bytes.starts_with(&[0xca, 0xfe, 0xba, 0xbe])
+                || bytes.starts_with(&[0xbe, 0xba, 0xfe, 0xca])
+                || bytes.starts_with(&[0xca, 0xfe, 0xba, 0xbf])
+                || bytes.starts_with(&[0xbf, 0xba, 0xfe, 0xca])))
 }
 
 /// Where a runnable payload's text came from — decides the parse mode.
@@ -2645,6 +2652,13 @@ mod tests {
         // string inside the binary would have been played.
         for bytes in [
             &b"MZ\x90\x00\x03\x00\x00\x00FAKE-PE"[..],
+            // The PE signature is two bytes: an exe truncated to
+            // just the signature (or signature + one byte) is
+            // still an executable image, not macro text — the old
+            // blanket 4-byte minimum decoded it as text and the
+            // runner exited 0 silently.
+            &b"MZ"[..],
+            &b"MZ\x90"[..],
             &b"\x7fELF\x02\x01\x01\x00FAKE-ELF"[..],
             &b"\xcf\xfa\xed\xfeFAKE-MACHO"[..],
         ] {
@@ -2660,9 +2674,14 @@ mod tests {
         trunc.extend_from_slice(&100u64.to_le_bytes());
         trunc.extend_from_slice(b"DELAY : 5");
         assert!(payload_from_bytes(&trunc).is_err());
-        // Plain text still falls back to the raw-text path.
+        // Plain text still falls back to the raw-text path —
+        // including a lone `M`, which is not yet the signature.
         assert_eq!(
             payload_from_bytes(b"DELAY : 5\n").unwrap().1,
+            PayloadSource::RawMcrPack
+        );
+        assert_eq!(
+            payload_from_bytes(b"M").unwrap().1,
             PayloadSource::RawMcrPack
         );
     }
@@ -4401,7 +4420,13 @@ mod tests {
         // A foreign executable with no payload at all.
         let foreign = tmp.join("foreign.exe");
         std::fs::write(&foreign, b"MZforeign-image-bytes").unwrap();
-        for input in [&compiled, &foreign] {
+        // An exe truncated to its two-byte signature: still an
+        // executable image, not an empty macro — the old 4-byte
+        // magic minimum compiled it "successfully" with zero
+        // commands.
+        let truncated = tmp.join("truncated.exe");
+        std::fs::write(&truncated, b"MZ\x90").unwrap();
+        for input in [&compiled, &foreign, &truncated] {
             let out = tmp.join("out.exe");
             let err = compile_macro(
                 input,
