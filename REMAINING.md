@@ -7,6 +7,33 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Three more audit slices merged 2026-12-22 (merged head
+  e744698 targeted green `-j1`: engine clipboard
+  unreadable-snapshot 3/0, ui autostart/title/notice 32/0
+  Xvfb): an autostart entry with no recognisable
+  `[Desktop Entry]` group header (spaced header, trailing
+  note, BOM, action-only, empty file) is now declined like
+  an unreadable entry instead of healing into an
+  every-desktop entry that drops an `OnlyShowIn` the
+  reader never saw, while relative `TryExec` resolution
+  (incl. trailing-slash guards resolving nowhere) audited
+  clean and pinned; the composed licensing window title
+  now renders the file path through the same bounded
+  one-line escaping as the main title (no forged second
+  line, bidi/control/zero-width no longer verbatim, an
+  all-invisible name no longer reads as Untitled), with
+  notice lines audited clean; and the clipboard
+  lost-restore residual proved stale — unreadable/partial/
+  too-large snapshots and failed restores already warn
+  with dedicated keys on every exit path, now pinned for
+  stop-after-clear. Residuals: warn-once latch suppresses
+  repeat lost-clipboard warnings within one app session,
+  Settings OK re-register still rewrites plain (explicit
+  action, by design), title drops isolated zero-width
+  instead of escaping it, capture control still cannot
+  display or assign a Win modifier, real
+  Windows/macOS/desktop behaviour remains DOC-20,
+  maintainer decisions, glyph/halftone oracle.
+- Three more audit slices merged 2026-12-22 (merged head
   570ad4f targeted green `-j1`: engine recording 59/0,
   ui autostart/settings/hotkey 62/0 Xvfb): the autostart
   `%c` heal probe now also models KDE's single normalised
