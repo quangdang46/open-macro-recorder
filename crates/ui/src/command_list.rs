@@ -585,7 +585,7 @@ pub(crate) fn indent_apply_insert_rule(
 /// survives. Everything else (long text, wide/combining unicode)
 /// passes through untouched; horizontal clipping is the list's
 /// `overflow: clip`, exactly like a single-line list item.
-fn single_line_detail(text: String) -> SharedString {
+pub(crate) fn single_line_detail(text: String) -> SharedString {
     if !text.chars().any(char::is_control) {
         return text.into();
     }
