@@ -101,11 +101,15 @@ pub(crate) fn bounded_message_title(title: &str) -> String {
 
 /// Drop zero-width format chars instead of escaping them like
 /// [`bounded_display_line`] does, so they neither hide inside nor
-/// clutter shown text on the surfaces that use this. A ZWNJ/ZWJ in
+/// clutter shown text. Backend-warning dialogs only: their dedup
+/// keys on the rendered line, so a warning differing only by a
+/// zero-width char is the same warning shown once. A ZWNJ/ZWJ in
 /// joining context stays: dropping it would break the emoji
-/// sequence / complex-script word it joins, and the notice
-/// renderings (which escape it) are where two names differing
-/// only by an invisible char must stay visibly distinct.
+/// sequence / complex-script word it joins. Identity surfaces
+/// (the window title and the path labels sharing
+/// [`bounded_title_path_line`]) escape instead, so a name
+/// differing only by an isolated zero-width char cannot
+/// impersonate the plain name there.
 fn strip_zero_width(text: &str) -> String {
     let chars: Vec<char> = text.chars().collect();
     chars
@@ -124,22 +128,23 @@ fn strip_zero_width(text: &str) -> String {
 }
 
 /// Render the open macro's path for the main window title (the OS
-/// title and the custom caption share it): the same bounded
-/// escaped line as dialog bodies, plus zero-width chars dropped.
-/// Verbatim, a newline/control/bidi char in the name could forge
-/// or visually reorder the title, a zero-width char could hide
-/// inside it, and an extreme-length path could hand the titlebar
-/// and taskbar an unbounded string. An ordinary path renders
-/// exactly as before; the stored path itself is untouched.
+/// title and the custom caption share it, as do the launcher row
+/// and Recent labels): the same bounded escaped line as dialog
+/// bodies, with a ZWNJ/ZWJ in joining context kept as written so
+/// an emoji sequence or complex-script name does not decompose.
+/// Every other invisible format char escapes — the zero-width
+/// space/word joiner and an isolated joiner included, like the
+/// bidi controls, BOM, soft hyphen and tag chars already did —
+/// so a name differing only by one cannot impersonate the plain
+/// name in the title, and a name of nothing but zero-width chars
+/// stays visibly a name instead of reading as Untitled. Verbatim,
+/// a newline/control/bidi char in the name could forge or
+/// visually reorder the title, and an extreme-length path could
+/// hand the titlebar and taskbar an unbounded string. An ordinary
+/// path renders exactly as before; the stored path itself is
+/// untouched.
 pub fn bounded_title_path_line(path: &str) -> String {
-    let line = bounded_joining_display_line(&strip_zero_width(path));
-    if line.is_empty() && !path.is_empty() {
-        // A name of nothing but dropped zero-width chars would
-        // render empty and read as no file at all; escape it like
-        // a notice line so it stays visibly a name.
-        return bounded_display_line(path);
-    }
-    line
+    bounded_joining_display_line(path)
 }
 
 /// Dialog texts for one drain of backend warnings. A warning can
@@ -289,21 +294,27 @@ mod tests {
     }
 
     #[test]
-    fn bounded_title_path_line_escapes_bounds_and_drops_zero_width() {
+    fn bounded_title_path_line_escapes_bounds_and_zero_width() {
         // Ordinary path renders exactly as before.
         assert_eq!(
             bounded_title_path_line("/home/user/macros/daily.mcr"),
             "/home/user/macros/daily.mcr"
         );
-        // Newline/CR/tab/ESC/bidi render escaped onto one line and
-        // zero-width chars drop, so the name cannot forge, reorder
-        // or hide inside the window title.
+        // Newline/CR/tab/ESC/bidi and zero-width chars render
+        // escaped onto one line, so the name cannot forge, reorder
+        // or hide inside the window title — and cannot impersonate
+        // the plain name either: dropping an isolated zero-width
+        // char would show `safe\u{200b}.mcr` exactly as `safe.mcr`,
+        // while every other invisible format char on this surface
+        // (bidi, BOM, soft hyphen, tag chars) already escapes.
         let line = bounded_title_path_line(
             "/tmp/evil\nOpenMacroRecorder - fake\r\t\u{1b}[31m\u{202e}\u{200b}x\u{2060}.mcr",
         );
         assert_eq!(line.lines().count(), 1, "{line:?}");
         assert!(
-            line.contains("evil\\nOpenMacroRecorder - fake\\r\\t\\u{1b}[31m\\u{202e}x.mcr"),
+            line.contains(
+                "evil\\nOpenMacroRecorder - fake\\r\\t\\u{1b}[31m\\u{202e}\\u{200b}x\\u{2060}.mcr"
+            ),
             "{line:?}"
         );
         assert!(!line.contains(['\u{200b}', '\u{2060}']), "{line:?}");
@@ -313,8 +324,23 @@ mod tests {
         let line = bounded_title_path_line(&long);
         assert!(line.chars().count() <= 384, "{}", line.len());
         assert!(line.ends_with("tail.mcr"), "{line:?}");
+        // A name differing from a plain one only by an isolated
+        // zero-width char stays visibly distinct from it, like a
+        // name differing by a BOM or a soft hyphen already did.
+        assert_eq!(
+            bounded_title_path_line("/tmp/safe\u{200b}.mcr"),
+            "/tmp/safe\\u{200b}.mcr"
+        );
+        assert_ne!(
+            bounded_title_path_line("/tmp/safe\u{200b}.mcr"),
+            bounded_title_path_line("/tmp/safe.mcr")
+        );
+        assert_eq!(
+            bounded_title_path_line("a\u{feff}b\u{180e}c\u{00ad}d"),
+            "a\\u{feff}b\\u{180e}c\\u{ad}d"
+        );
         // Empty stays empty (the Untitled title), but a name of
-        // nothing but dropped zero-width chars escapes instead of
+        // nothing but zero-width chars escapes instead of
         // rendering as no name at all.
         assert_eq!(bounded_title_path_line(""), "");
         assert_eq!(
@@ -423,7 +449,13 @@ mod tests {
         // Emoji ZWJ sequence, Indic conjunct and Persian ZWNJ in a
         // file name render as written in the window title instead
         // of decomposing; isolated/space-flanked joiners and the
-        // zero-width space/word joiner still drop.
+        // zero-width space/word joiner escape. Tradeoff: a joiner
+        // in joining context is spelling, not hiding, so it is not
+        // escaped even though in some fonts a Latin `a\u{200d}b`
+        // may look like `ab` — escaping it would decompose every
+        // emoji sequence and complex-script name in the title;
+        // the notice rendering below escapes every joiner where
+        // exact distinction matters.
         let family = "/tmp/\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}.mcr";
         assert_eq!(bounded_title_path_line(family), family);
         let indic = "/tmp/\u{915}\u{94d}\u{200d}\u{937}.mcr";
@@ -432,7 +464,7 @@ mod tests {
         assert_eq!(bounded_title_path_line(persian), persian);
         assert_eq!(
             bounded_title_path_line("/tmp/a \u{200d} b\u{200b}c\u{2060}.mcr"),
-            "/tmp/a  bc.mcr"
+            "/tmp/a \\u{200d} b\\u{200b}c\\u{2060}.mcr"
         );
         // The notice rendering still escapes every joiner, so two
         // names differing only by one stay visibly distinct there.
