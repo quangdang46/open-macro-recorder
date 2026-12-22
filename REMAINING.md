@@ -6,6 +6,30 @@ verified on the target platform.
 
 ## Snapshot (2026-12-17)
 
+- Two more audit slices merged 2026-12-22 (merged head 764c3e9
+  targeted green `-j1`: engine settings 131/0 + settings_edges
+  9/0, ui clean_save 2/0 + edit_flow 182/0 Xvfb): a known
+  settings.json key written in the wrong case by hand
+  (playbackspeed, uiscalpercent) is now recognised on load
+  and healed to the canonical spelling on save instead of
+  being ignored forever and left as a stale shadow — exact
+  canonical wins over a variant, a foreign variant edit after
+  load wins over the heal, the original is .bak-preserved,
+  and genuinely foreign/future keys still stay verbatim; and
+  editor Save on an unchanged document is now a no-op, so
+  opening a hand-edited .mcr and pressing Save no longer
+  strips blank/unknown/hand-comment lines, BOM and CRLF,
+  churns mtime or clobbers an external edit, while a real
+  edit still writes canonical form, a deleted file is
+  recreated and Save-As to another path always writes.
+  Residuals: sibling stores (launcher_settings.json,
+  launcher.json, license.json, scheduled.json) still only
+  .bak-preserve unknown keys instead of keeping them
+  verbatim, non-case aliases (typos, snake_case) stay
+  foreign, a dirty .mcr save still drops blank/unknown lines
+  by canonical contract, KDE locale chain unverified offline,
+  real Windows/macOS/desktop behaviour remains DOC-20,
+  maintainer decisions, glyph/halftone oracle.
 - Three more audit slices merged 2026-12-22 (merged head 4152dda
   targeted green `-j1`: app scheduler 150/0, ui combo 12/0 and
   autostart 23/0 Xvfb): a commented-out Linux crontab job line
