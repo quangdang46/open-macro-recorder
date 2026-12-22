@@ -7,6 +7,29 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Three more audit slices merged 2026-12-22 (merged head
+  570ad4f targeted green `-j1`: engine recording 59/0,
+  ui autostart/settings/hotkey 62/0 Xvfb): the autostart
+  `%c` heal probe now also models KDE's single normalised
+  locale (first `LANGUAGE` entry only, bare entry refining
+  the base country, `C`/`POSIX` base ignoring `LANGUAGE`,
+  `@modifier`/script-only names never selected) and
+  declines unless spec, GLib and KDE chains agree, so a
+  KDE session can no longer heal-check a path it would
+  never launch; a stored Win-modifier hotkey chord
+  survives an unrelated Settings OK instead of silently
+  rebinding to the visible Alt/Ctrl/Shift subset (and no
+  longer false-conflicts with the plain chord); recording
+  capture fidelity (fast double-click, key repeat,
+  overlapping modifiers, negative coordinates, drag
+  endpoint with moves off, wheel notches, stop while
+  held) audited clean and pinned. Residuals: capture
+  control still cannot display or assign a Win modifier
+  (stored chord only preserved), press-before-pause
+  released-in-pause leaves a dangling Down by design,
+  KDE/Plasma and real Windows/macOS/desktop behaviour
+  remains DOC-20, maintainer decisions, glyph/halftone
+  oracle.
+- Three more audit slices merged 2026-12-22 (merged head
   662bcaf targeted green `-j1`: engine clipboard 95/0,
   app scheduler 158/0, ui launcher 130/0 Xvfb, launcher
   bin check pass): the Windows registry exports now mirror
