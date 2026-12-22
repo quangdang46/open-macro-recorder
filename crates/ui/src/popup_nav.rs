@@ -272,6 +272,9 @@ pub fn nav_key(nav: &PopupNav, key: NavKey) -> PopupResult {
         NavKey::Enter | NavKey::Space => {
             // Enter on a highlighted row does exactly what its click
             // does; no highlight -> nothing (dropdown stays open).
+            // A Space during a live type-ahead search never reaches
+            // here — the shell routes it into the buffer
+            // (`extend_with_space`) so it crosses a label blank.
             if let Some(row) = get(rows, nav.highlight) {
                 // the desktop UI: a disabled ToolStripMenuItem never expands
                 // its dropdown — `submenu` rows still require selectable.

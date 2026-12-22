@@ -53,7 +53,11 @@ pub enum NavKey {
     PageUp,
     /// PageDown — highlight down one page of selectable rows.
     PageDown,
-    /// Space — activates the highlighted row like Enter (the desktop UI menus).
+    /// Space — activates the highlighted row like Enter (the desktop UI menus),
+    /// unless a type-ahead search is live: the shell then feeds it to
+    /// [`TypeAheadBuffer::extend_with_space`] first so it crosses the
+    /// blank inside a label ("Play from cursor") instead of firing
+    /// the highlighted row mid-search.
     Space,
 }
 
@@ -682,6 +686,10 @@ pub fn nav_key(st: &MenuNavState, key: NavKey, ctx: &NavCtx) -> NavResult {
         }
         NavKey::Enter | NavKey::Space => {
             // the desktop UI menus treat Space like Enter on the selected item.
+            // A Space pressed during a live type-ahead search never
+            // reaches here — the shell routes it into the buffer
+            // (`extend_with_space`) — so this arm is exactly the
+            // no-search activation.
             if s.open_index >= 0 || s.menu_kb {
                 activate = enter_row(&mut s, ctx, lvl);
             }
@@ -891,10 +899,11 @@ pub fn type_ahead(st: &MenuNavState, needle: &str, ctx: &NavCtx) -> MenuNavState
 /// and friends, see [`is_space_separator`]) can feed it too —
 /// labels contain blanks ("Save as...", a Recent path) and a
 /// typed separator is the user spelling that blank — but only
-/// mid-search, which [`TypeAheadBuffer::push`] enforces: the
-/// standalone Space key is routed to activation before it ever
-/// reaches the buffer, and a separator with no live search must
-/// fall through the same way instead of starting a blank prefix.
+/// mid-search, which [`TypeAheadBuffer::push`] enforces: a blank
+/// with no live search falls through instead of starting a blank
+/// prefix, so the standalone Space key keeps activating (the
+/// shell offers it to [`TypeAheadBuffer::extend_with_space`]
+/// first and only activates on `None`).
 /// Other whitespace (tab, line/paragraph separators) still falls
 /// through. The invisible set is filtered separately in
 /// [`TypeAheadBuffer::push`], where the neighbouring chars are
@@ -951,6 +960,28 @@ impl<I: PartialEq> TypeAheadBuffer<I> {
     pub fn reset(&mut self) {
         self.text.clear();
         self.identity = None;
+    }
+
+    /// Offer the standalone Space key to the buffer before the
+    /// shell treats it as activation. `Some(needle)` when a
+    /// search is live (same dropdown identity, inside the 1s
+    /// window, non-empty prefix): the blank extends the prefix
+    /// so labels containing one ("Play from cursor", "Save
+    /// as...") stay reachable by typing through them, and the
+    /// caller must run type-ahead instead of activating — the
+    /// same rule Shift+Space already followed by arriving as
+    /// `*-nav-char` text. `None` when no search is live (empty,
+    /// expired, or a different dropdown): the buffer is left
+    /// untouched and the caller activates the highlighted row
+    /// exactly as before. Alt/Option+Space never reaches here:
+    /// the shell's modifier routing rejects Alt-held keys while
+    /// a dropdown owns the keyboard (bare Alt already toggled
+    /// menu mode, and Alt+Space is the window/system-menu chord
+    /// on desktop platforms), and configured hotkey chords are
+    /// matched before that gate — stealing it for type-ahead
+    /// would break both.
+    pub fn extend_with_space(&mut self, identity: I, now: std::time::Instant) -> Option<String> {
+        self.push(" ", identity, now)
     }
 
     /// Feed one `*-nav-char` event; `Some(needle)` when the event
@@ -2599,5 +2630,90 @@ mod tests {
         assert_eq!(type_ahead(&st, "/tmp/my\u{202f}o", &c).sel_mid, 1);
         // A different blank position still does not match.
         assert_eq!(type_ahead(&st, "/tmp/my  m", &c).sel_mid, -1);
+    }
+
+    #[test]
+    fn space_extends_live_type_ahead_but_activates_without_one() {
+        // The standalone Space key is activation, so without the
+        // shell offering it to the buffer first, typing a prefix
+        // and pressing Space to cross the blank in "Play from
+        // cursor" fired the highlighted row instead of extending
+        // the search (Shift+Space, arriving as nav-char text,
+        // already crossed it). Pin both sides: live search ->
+        // blank extends and matching continues past it; no live
+        // search (empty / expired / other dropdown) -> `None`,
+        // buffer untouched, so the shell activates as before.
+        use std::time::Duration;
+        let t0 = std::time::Instant::now();
+        let mut rows = drop();
+        rows[0].text = "Play".to_string();
+        rows[1].text = "Play from cursor".to_string();
+        rows[4].text = "Pause".to_string();
+        let mut menus = seven_menus();
+        menus[0] = rows;
+        let m = vec![];
+        let l = vec![];
+        let c = ctx(&menus, &m, &l);
+        let st = MenuNavState {
+            menu_kb: true,
+            open_index: 0,
+            sel_drop: 0,
+            ..Default::default()
+        };
+
+        // No search yet: Space is not consumed by the buffer...
+        let mut buf = TypeAheadBuffer::new();
+        assert_eq!(buf.extend_with_space((0, -1, -1), t0), None);
+        // ...and the activation it falls through to is unchanged.
+        let res = nav_key(&st, NavKey::Space, &c);
+        assert_eq!(res.activate, Some(("a".to_string(), 0)));
+
+        // Live search: "play" lands on "Play"; Space extends to
+        // "play " (only "Play from cursor" still matches) instead
+        // of activating, and typing continues past the blank.
+        assert_eq!(buf.push("play", (0, -1, -1), t0).as_deref(), Some("play"));
+        let needle = buf
+            .extend_with_space((0, -1, -1), t0 + Duration::from_millis(50))
+            .unwrap();
+        assert_eq!(needle, "play ");
+        let ns = type_ahead(&st, &needle, &c);
+        assert_eq!(ns.sel_drop, 1, "blank must cross to the longer label");
+        let needle = buf
+            .push("f", (0, -1, -1), t0 + Duration::from_millis(100))
+            .unwrap();
+        assert_eq!(needle, "play f");
+        assert_eq!(type_ahead(&ns, &needle, &c).sel_drop, 1);
+        // A second blank mid-search extends too (dead prefix, but
+        // still consumed — same as a dead letter).
+        assert_eq!(
+            buf.extend_with_space((0, -1, -1), t0 + Duration::from_millis(150))
+                .as_deref(),
+            Some("play f ")
+        );
+
+        // Expired search: Space activates again, and the stale
+        // prefix does not resurrect for the next letter.
+        assert_eq!(
+            buf.extend_with_space((0, -1, -1), t0 + Duration::from_millis(2000)),
+            None
+        );
+        assert_eq!(
+            buf.push("p", (0, -1, -1), t0 + Duration::from_millis(2050))
+                .as_deref(),
+            Some("p")
+        );
+
+        // A different dropdown's identity: the previous search is
+        // not live here, so Space activates there too.
+        assert_eq!(
+            buf.extend_with_space((1, -1, -1), t0 + Duration::from_millis(2100)),
+            None
+        );
+        // After a nav-key reset the same holds even in-window.
+        buf.reset();
+        assert_eq!(
+            buf.extend_with_space((0, -1, -1), t0 + Duration::from_millis(2150)),
+            None
+        );
     }
 }
