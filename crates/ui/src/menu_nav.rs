@@ -755,27 +755,148 @@ pub(crate) fn is_space_separator(c: char) -> bool {
     )
 }
 
-/// Lowercase `text` and fold every space separator to a plain
-/// Space — the comparison form for type-ahead needles and labels
-/// (see [`is_space_separator`]).
-pub(crate) fn fold_type_ahead_text(text: &str) -> String {
-    text.chars()
-        .flat_map(|c| {
-            if is_space_separator(c) {
-                ' '.to_lowercase()
-            } else {
-                c.to_lowercase()
+/// Push `c` onto `out` in canonical decomposition (NFD): a
+/// precomposed char expands to its base and combining marks, each
+/// piece lowercased and decomposed again (a singleton decomposition
+/// can land on an uppercase letter), so both sides of a type-ahead
+/// comparison land on the same sequence however they were spelled.
+/// Decomposition chains in the Unicode data are a few steps at
+/// most; the depth bound only guards against a data cycle turning
+/// into unbounded recursion.
+fn push_decomposed(
+    decomp: &icu_normalizer::properties::CanonicalDecompositionBorrowed<'_>,
+    c: char,
+    out: &mut Vec<char>,
+    depth: u32,
+) {
+    use icu_normalizer::properties::Decomposed;
+    if depth > 16 {
+        out.push(c);
+        return;
+    }
+    match decomp.decompose(c) {
+        Decomposed::Default => out.push(c),
+        Decomposed::Singleton(single) => {
+            for lc in single.to_lowercase() {
+                push_decomposed(decomp, lc, out, depth + 1);
             }
-        })
-        .collect()
+        }
+        Decomposed::Expansion(first, second) => {
+            for piece in [first, second] {
+                for lc in piece.to_lowercase() {
+                    push_decomposed(decomp, lc, out, depth + 1);
+                }
+            }
+        }
+    }
+}
+
+/// Lowercase `text`, fold every space separator to a plain Space
+/// (see [`is_space_separator`]) and canonically decompose it
+/// (NFD, with canonical mark ordering) — the comparison form for
+/// type-ahead needles and labels on the menu, context-menu and
+/// popup surfaces. Labels can carry user text (a Recent file name
+/// above all), and the same visible name arrives decomposed from
+/// one platform/IME and precomposed from another — macOS file
+/// names and Vietnamese text with stacked marks are the everyday
+/// cases — so matching verbatim made a row unreachable by the
+/// spelling the user typed, and the reverse. Decomposition is
+/// canonical only, mirroring Find: compatibility spellings stay
+/// distinct (a ligature stays itself). Case folding keeps the
+/// established full lowercase, so `İ` still expands to `i` plus
+/// combining dot on both sides before decomposition ever sees it
+/// and a plain `i` still prefixes it, unlike Find's simple fold.
+pub(crate) fn fold_type_ahead_text(text: &str) -> String {
+    let decomp = icu_normalizer::properties::CanonicalDecompositionBorrowed::new();
+    let mut out: Vec<char> = Vec::with_capacity(text.len());
+    for c in text.chars() {
+        if is_space_separator(c) {
+            out.push(' ');
+        } else {
+            for lc in c.to_lowercase() {
+                push_decomposed(&decomp, lc, &mut out, 0);
+            }
+        }
+    }
+    // Canonical ordering: stable-sort each maximal run of
+    // combining marks (non-zero combining class) by class, so
+    // marks typed in a non-canonical order (dot below after the
+    // circumflex it canonically precedes) are the same word. A
+    // starter (class 0) blocks reordering across it, exactly as
+    // in NFD. `sort_by_key` is the stable sort.
+    let ccc = icu_normalizer::properties::CanonicalCombiningClassMapBorrowed::new();
+    let mut i = 0;
+    while i < out.len() {
+        if ccc.get_u8(out[i]) == 0 {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < out.len() && ccc.get_u8(out[i]) != 0 {
+            i += 1;
+        }
+        out[start..i].sort_by_key(|&c| ccc.get_u8(c));
+    }
+    out.into_iter().collect()
+}
+
+/// Whether `needle` (as typed, before folding) is an extended
+/// prefix — more than one typed unit — rather than a single
+/// character that cycles. Judged on the typed spelling, since
+/// lowering can expand a single char (`İ` -> `i` + combining dot)
+/// without making it extended; a decomposed spelling of one
+/// letter (base + combining marks, or a Hangul syllable spelled
+/// as jamo) is likewise one unit, so it cycles exactly like its
+/// precomposed spelling instead of staying on the current match.
+/// A needle of combining marks alone keeps the plain char count:
+/// there is no base for the marks to belong to.
+pub(crate) fn type_ahead_is_extended(needle: &str) -> bool {
+    fn is_lead(c: char) -> bool {
+        matches!(c, '\u{1100}'..='\u{115e}' | '\u{a960}'..='\u{a97c}')
+    }
+    fn is_vowel(c: char) -> bool {
+        matches!(c, '\u{1160}'..='\u{11a7}' | '\u{d7b0}'..='\u{d7c6}')
+    }
+    fn is_trail(c: char) -> bool {
+        matches!(c, '\u{11a8}'..='\u{11ff}' | '\u{d7cb}'..='\u{d7fb}')
+    }
+    fn is_lv_syllable(c: char) -> bool {
+        ('\u{ac00}'..='\u{d7a3}').contains(&c) && (c as u32 - 0xac00) % 28 == 0
+    }
+    let ccc = icu_normalizer::properties::CanonicalCombiningClassMapBorrowed::new();
+    let mut units = 0usize;
+    let mut chars = 0usize;
+    let mut prev: Option<char> = None;
+    for c in needle.chars() {
+        chars += 1;
+        if ccc.get_u8(c) != 0 {
+            prev = Some(c);
+            continue;
+        }
+        // A vowel jamo joins its lead and a trail jamo joins the
+        // vowel (or a precomposed LV syllable): one syllable.
+        let joins = prev.is_some_and(|p| {
+            (is_lead(p) && is_vowel(c))
+                || (is_vowel(p) && is_trail(c))
+                || (is_lv_syllable(p) && is_trail(c))
+        });
+        if !joins {
+            units += 1;
+        }
+        prev = Some(c);
+    }
+    if units == 0 {
+        chars > 1
+    } else {
+        units > 1
+    }
 }
 
 /// Index of the next selectable row whose `text` starts with `needle`
-/// (already lowercase and space-folded), searching AFTER `from` and wrapping. When
-/// `extend` is set (the caller typed more than one character) the
-/// search stays on `from` while it still matches; a single typed
-/// character cycles — even one whose lowercase form expands to two
-/// code points, which is why `extend` is decided before lowering.
+/// (already in [`fold_type_ahead_text`] form), searching AFTER `from`
+/// and wrapping. When `extend` is set (the caller typed more than
+/// one unit, see [`type_ahead_is_extended`]) the search stays on
+/// `from` while it still matches; a single typed unit cycles.
 /// -1 when none.
 fn type_match(rows: &[NavRow], needle: &str, from: i32, extend: bool) -> i32 {
     let n = rows.len() as i32;
@@ -820,7 +941,7 @@ pub fn type_ahead(st: &MenuNavState, needle: &str, ctx: &NavCtx) -> MenuNavState
         return s;
     }
     sanitize(&mut s, ctx);
-    let extend = needle.chars().count() > 1;
+    let extend = type_ahead_is_extended(needle);
     let needle = &fold_type_ahead_text(needle);
     match level(&s) {
         Level::Title => {
@@ -2338,6 +2459,84 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(type_ahead(&st_top, "H", &c).open_index, 6);
+    }
+
+    #[test]
+    fn type_ahead_matches_decomposed_and_precomposed_on_both_sides() {
+        // The same visible label arrives decomposed from one
+        // platform/IME and precomposed from another (a Recent file
+        // name saved on macOS, Vietnamese stacked marks): both
+        // sides decompose canonically, so either spelling typed
+        // reaches either row — verbatim matching left the row
+        // unreachable by the other spelling until the timeout.
+        let mut menus = seven_menus();
+        menus[0] = vec![
+            NavRow {
+                // Precomposed: "tiếng.mcr" with U+1EBF.
+                text: "ti\u{1ebf}ng.mcr".into(),
+                ..row(true, false, -1, "a")
+            },
+            NavRow {
+                // Decomposed: "tiếng2.mcr" as e + circumflex + acute.
+                text: "tie\u{302}\u{301}ng2.mcr".into(),
+                ..row(true, false, -1, "b")
+            },
+            NavRow {
+                // Hangul syllable U+AC01, precomposed.
+                text: "\u{ac01} file".into(),
+                ..row(true, false, -1, "c")
+            },
+            NavRow {
+                text: "\u{fb01}le".into(),
+                ..row(true, false, -1, "d")
+            },
+        ];
+        let m = vec![];
+        let l = vec![];
+        let c = ctx(&menus, &m, &l);
+        let st = MenuNavState {
+            open_index: 0,
+            sel_drop: -1,
+            ..Default::default()
+        };
+        // Decomposed needle (also in non-canonical mark order for
+        // the second word below) finds the precomposed row, and a
+        // precomposed needle finds the decomposed row.
+        assert_eq!(type_ahead(&st, "tie\u{302}\u{301}", &c).sel_drop, 0);
+        assert_eq!(type_ahead(&st, "ti\u{1ebf}ng2", &c).sel_drop, 1);
+        // Case folds across the decomposition, half-precomposed
+        // spellings included.
+        assert_eq!(type_ahead(&st, "TIE\u{302}\u{301}", &c).sel_drop, 0);
+        assert_eq!(type_ahead(&st, "ti\u{ea}\u{301}ng2", &c).sel_drop, 1);
+        // A single decomposed letter is one typed unit: it cycles
+        // between the two rows like its precomposed spelling,
+        // instead of counting as an extended prefix that stays.
+        let ns = type_ahead(&st, "e\u{302}\u{301}", &c);
+        assert_eq!(ns.sel_drop, -1, "no row starts with the letter alone");
+        let ns = type_ahead(&st, "ti\u{1ebf}", &c);
+        assert_eq!(ns.sel_drop, 0);
+        // Hangul: jamo needle finds the syllable row and the
+        // syllable needle is a single unit.
+        assert_eq!(type_ahead(&st, "\u{1100}\u{1161}\u{11a8}", &c).sel_drop, 2);
+        assert!(!type_ahead_is_extended("\u{1100}\u{1161}\u{11a8}"));
+        assert!(!type_ahead_is_extended("e\u{302}\u{301}"));
+        assert!(!type_ahead_is_extended("\u{130}"));
+        assert!(type_ahead_is_extended("ti\u{1ebf}"));
+        assert!(type_ahead_is_extended("sa"));
+        // Compatibility spellings stay distinct: decomposition is
+        // canonical only, so "file" does not match the ﬁ row and
+        // the exact spelling does.
+        assert_eq!(type_ahead(&st, "file", &c).sel_drop, -1);
+        assert_eq!(type_ahead(&st, "\u{fb01}le", &c).sel_drop, 3);
+        // The fold itself: both spellings land on one form, space
+        // separators still fold, and İ keeps its full-lowercase
+        // expansion (plain "i" prefixes it, as pinned above).
+        assert_eq!(
+            fold_type_ahead_text("Ti\u{1ebf}ng"),
+            fold_type_ahead_text("tie\u{302}\u{301}ng")
+        );
+        assert_eq!(fold_type_ahead_text("Save\u{00a0}as"), "save as");
+        assert_eq!(fold_type_ahead_text("\u{130}"), "i\u{307}");
     }
 
     #[test]

@@ -34,7 +34,7 @@
 //!   selectable row whose label starts with the needle, wrapping —
 //!   same incremental-search rule as `menu_nav`/`context_nav`.
 
-use crate::menu_nav::{fold_type_ahead_text, NavKey};
+use crate::menu_nav::{fold_type_ahead_text, type_ahead_is_extended, NavKey};
 use crate::{MenuRow, PaletteChild, PaletteEntry};
 use slint::{Model, ModelRc};
 
@@ -210,13 +210,12 @@ fn page(rows: &[PopupRow], from: i32, dir: i32) -> i32 {
 }
 
 /// Index of the next selectable row whose `text` starts with `needle`
-/// (already lowercase and space-folded), searching AFTER `from` and wrapping (an extended
-/// multi-char needle stays on `from` while it still matches) — the desktop UI
-/// dropdown incremental search cycles. `from` may be -1 (searches from
-/// the top). -1 when none. `extend` is whether the needle as typed had
-/// more than one char — judged before lowercasing, since lowering can
-/// expand a single char (İ -> i + combining dot) without making it an
-/// extended prefix.
+/// (already in `fold_type_ahead_text` form), searching AFTER `from`
+/// and wrapping (an extended needle stays on `from` while it still
+/// matches) — the desktop UI dropdown incremental search cycles.
+/// `from` may be -1 (searches from the top). -1 when none. `extend`
+/// is whether the needle as typed had more than one unit (see
+/// `type_ahead_is_extended`).
 fn type_match(rows: &[PopupRow], needle: &str, from: i32, extend: bool) -> i32 {
     let n = rows.len() as i32;
     if n == 0 {
@@ -343,7 +342,7 @@ pub fn type_ahead(nav: &PopupNav, needle: &str) -> i32 {
     if needle.is_empty() {
         return nav.highlight;
     }
-    let extend = needle.chars().count() > 1;
+    let extend = type_ahead_is_extended(needle);
     let hit = type_match(
         nav.rows,
         &fold_type_ahead_text(needle),
@@ -623,6 +622,21 @@ mod tests {
         let hl = type_ahead(&nav(Surface::Caret, &rows, hl, false), "I");
         assert_eq!(hl, 3);
         assert_eq!(type_ahead(&nav(Surface::Caret, &rows, hl, false), "I"), 4);
+    }
+
+    #[test]
+    fn type_ahead_matches_decomposed_and_precomposed_on_both_sides() {
+        // Same shared fold as `menu_nav`/`context_nav`: a
+        // decomposed needle reaches a precomposed label and the
+        // reverse, including Vietnamese stacked marks.
+        let rows = vec![
+            row(true, false, -1, "a", "ti\u{1ebf}ng"),
+            row(true, false, -1, "b", "tie\u{302}\u{301}ng2"),
+            row(true, false, -1, "c", "Save"),
+        ];
+        let n = nav(Surface::Caret, &rows, -1, false);
+        assert_eq!(type_ahead(&n, "tie\u{302}\u{301}"), 0);
+        assert_eq!(type_ahead(&n, "ti\u{1ebf}ng2"), 1);
     }
 
     #[test]
