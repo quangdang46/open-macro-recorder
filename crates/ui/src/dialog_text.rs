@@ -89,27 +89,28 @@ pub(crate) fn bounded_message_body(text: &str) -> String {
 /// Invisible format chars (zero-width, bidi controls, soft
 /// hyphen, BOM, tag chars outside a flag sequence) and blank
 /// placeholders outside their script (Hangul fillers, the
-/// braille blank, stray variation selectors) drop, so a
-/// macro-authored caption cannot hide inside, visually reorder,
-/// or impersonate a space in its own title; a ZWNJ/ZWJ in
-/// joining context stays, so emoji and complex-script captions
-/// render as written, and RTL-script letters are untouched.
-/// Head and tail scans are bounded; the middle is never walked.
+/// braille blank, stray variation selectors) escape, like the
+/// window-title path and the fallback prompt title render them,
+/// so a macro-authored caption differing from a plain one only
+/// by an isolated zero-width char cannot impersonate it in its
+/// own title bar; a ZWNJ/ZWJ in joining context stays, so emoji
+/// and complex-script captions render as written, and
+/// RTL-script letters are untouched. The cap bounds the
+/// escaped form. Head and tail scans are bounded; the middle is
+/// never walked.
 pub(crate) fn bounded_message_title(title: &str) -> String {
     openrecorder_engine::display_text::bounded_title_line(title, MAX_MESSAGE_TITLE_CHARS, 192)
 }
 
-/// Drop zero-width format chars instead of escaping them like
-/// [`bounded_display_line`] does, so they neither hide inside nor
-/// clutter shown text. Backend-warning dialogs only: their dedup
-/// keys on the rendered line, so a warning differing only by a
-/// zero-width char is the same warning shown once. A ZWNJ/ZWJ in
-/// joining context stays: dropping it would break the emoji
-/// sequence / complex-script word it joins. Identity surfaces
-/// (the window title and the path labels sharing
-/// [`bounded_title_path_line`]) escape instead, so a name
-/// differing only by an isolated zero-width char cannot
-/// impersonate the plain name there.
+/// Drop zero-width format chars for the backend-warning dedup
+/// key only, never for the shown text: a warning differing from
+/// an earlier one only by a zero-width char is the same warning
+/// shown once, but the dialog that does show escapes the char
+/// like every other display surface, so a name inside the
+/// warning cannot impersonate the plain name. A ZWNJ/ZWJ in
+/// joining context stays in the key too: dropping it would
+/// merge warnings whose emoji sequence / complex-script word
+/// genuinely differs.
 fn strip_zero_width(text: &str) -> String {
     let chars: Vec<char> = text.chars().collect();
     chars
@@ -150,16 +151,19 @@ pub fn bounded_title_path_line(path: &str) -> String {
 /// Dialog texts for one drain of backend warnings. A warning can
 /// embed untrusted text (a window title, a stored path, an OS error
 /// string), so each renders as one bounded escaped line via
-/// [`bounded_display_line`] — verbatim, a newline/control/bidi char
-/// could forge extra dialog lines or reorder its own message, and
-/// an extreme-length warning would hand the dialog (and, in the
-/// recorder, the status line) an unbounded body. Zero-width format
-/// chars are dropped first (rather than escaped) so they cannot
-/// hide inside the shown text. Ordinary
-/// warnings render exactly as before.
+/// [`bounded_joining_display_line`] — verbatim, a newline/control/
+/// bidi char could forge extra dialog lines or reorder its own
+/// message, and an extreme-length warning would hand the dialog
+/// (and, in the recorder, the status line) an unbounded body.
+/// Isolated zero-width chars escape like the other invisible
+/// format chars (a joining ZWNJ/ZWJ stays as written), so a name
+/// inside the warning cannot impersonate the plain name.
+/// Ordinary warnings render exactly as before.
 ///
-/// Dedup keys on the rendered line: two warnings that would show
-/// identically are one dialog. The number of dialogs per drain is
+/// Dedup keys on the line rendered with zero-width chars
+/// stripped: two warnings differing only by such a char are one
+/// dialog, shown with the first one's escaping. The key is
+/// internal only and never shown. The number of dialogs per drain is
 /// capped (with the omitted count stated in one summary dialog) so
 /// a warning flood cannot stack unbounded modal dialogs; omitted
 /// warnings are still marked seen, since the summary accounted for
@@ -182,10 +186,11 @@ pub(crate) fn backend_warning_dialog_texts(
         if stripped.trim().is_empty() {
             continue;
         }
-        let line = bounded_joining_display_line(&stripped);
-        if !seen.insert(line.clone()) {
+        let key = bounded_joining_display_line(&stripped);
+        if !seen.insert(key) {
             continue;
         }
+        let line = bounded_joining_display_line(&warning);
         if texts.len() < MAX_DIALOGS_PER_DRAIN {
             texts.push(line);
         } else {
@@ -369,8 +374,8 @@ mod tests {
         // Tag chars, Hangul fillers and the braille blank render
         // blank outside their script context, so a stored name
         // carrying them could look empty or impersonate the
-        // space-separated plain name. Labels/notices escape them;
-        // message titles drop them like the other invisible set.
+        // space-separated plain name. Labels, notices and
+        // message titles all escape them.
         let label = bounded_title_path_line(
             "/tmp/safe\u{e0067}\u{3164}\u{ffa0}\u{115f}\u{1160}\u{2800}txt.mcr",
         );
@@ -384,7 +389,7 @@ mod tests {
         );
         assert_eq!(
             bounded_message_title("Safe\u{e0067}\u{3164}\u{2800}txt"),
-            "Safetxt"
+            "Safe\\u{e0067}\\u{3164}\\u{2800}txt"
         );
         // A name of nothing but blank placeholders is visibly
         // non-empty as a row label.
@@ -419,7 +424,7 @@ mod tests {
     fn stray_variation_selectors_and_default_ignorables_escape() {
         // A variation selector after a graphic base selects a
         // glyph form and stays; stray, space-flanked or doubled
-        // selectors only hide, so they escape/drop. The unassigned
+        // selectors only hide, so they escape. The unassigned
         // default-ignorable gaps (U+2065, specials, tag/VS plane)
         // and the Khmer inherent vowels escape likewise.
         assert_eq!(
@@ -434,7 +439,10 @@ mod tests {
             bounded_display_line("a\u{2065}b\u{fff0}c\u{fff8}d\u{e0000}e\u{17b4}f"),
             "a\\u{2065}b\\u{fff0}c\\u{fff8}d\\u{e0000}e\\u{17b4}f"
         );
-        assert_eq!(bounded_message_title("\u{fe0f}Safe \u{e0100}"), "Safe ");
+        assert_eq!(
+            bounded_message_title("\u{fe0f}Safe \u{e0100}"),
+            "\\u{fe0f}Safe \\u{e0100}"
+        );
         // Mongolian free variation selectors stay after a Mongolian
         // letter and escape elsewhere.
         assert_eq!(
@@ -475,20 +483,29 @@ mod tests {
     }
 
     #[test]
-    fn bounded_message_title_drops_invisible_format() {
+    fn bounded_message_title_escapes_invisible_format() {
         // A macro-authored caption cannot hide zero-width chars in
-        // or bidi-reorder its own title bar; controls flatten as
-        // before and ordinary/RTL/emoji captions render as written.
+        // or bidi-reorder its own title bar, and a caption
+        // differing from a plain one only by an isolated
+        // zero-width char stays visibly distinct from it, like
+        // the window-title path; controls flatten as before and
+        // ordinary/RTL/emoji captions render as written.
         assert_eq!(
             bounded_message_title("Safe\u{200b}\u{202e}txt\u{00ad}\u{feff}\u{2066}x"),
-            "Safetxtx"
+            "Safe\\u{200b}\\u{202e}txt\\u{ad}\\u{feff}\\u{2066}x"
+        );
+        assert_ne!(
+            bounded_message_title("safe\u{200b}"),
+            bounded_message_title("safe")
         );
         assert_eq!(bounded_message_title("a\nb\u{1b}c"), "a b c");
         let family = "\u{1f468}\u{200d}\u{1f469} \u{645}\u{631}\u{62d}\u{628}\u{627}";
         assert_eq!(bounded_message_title(family), family);
-        assert_eq!(bounded_message_title("a \u{200d} b"), "a  b");
-        // Long titles still middle-elide within the cap after the
-        // invisible chars drop.
+        assert_eq!(bounded_message_title("a \u{200d} b"), "a \\u{200d} b");
+        // Long titles still middle-elide within the cap, and the
+        // cap bounds the escaped form of an invisible-only title.
+        let shown = bounded_message_title(&"\u{200b}".repeat(256));
+        assert_eq!(shown.chars().count(), MAX_MESSAGE_TITLE_CHARS, "{shown:?}");
         let long = format!("head\u{202e}{}tail", "t".repeat(1000));
         let title = bounded_message_title(&long);
         assert!(
@@ -516,10 +533,12 @@ mod tests {
         assert_eq!(texts, vec!["portal session lost", "hotkey bind failed"]);
         // A warning embedding untrusted text cannot forge a dialog
         // line or reorder/hide inside its own: newline, CR, tab,
-        // ESC and bidi render escaped, zero-width chars drop. A
-        // second warning differing only by a dropped zero-width
-        // char renders identically, so it dedups instead of
-        // stacking a second dialog.
+        // ESC, bidi and isolated zero-width chars all render
+        // escaped in the shown text, so a name inside the warning
+        // cannot impersonate the plain name. A second warning
+        // differing only by a zero-width char still dedups on the
+        // internal stripped key instead of stacking a second
+        // dialog.
         let texts = backend_warning_dialog_texts(
             vec![
                 "bind failed for \u{200b}evil\nWarning: fake\r\t\u{1b}[31m\u{202e}\u{2060}x"
@@ -531,7 +550,7 @@ mod tests {
         assert_eq!(texts.len(), 1, "{texts:?}");
         assert_eq!(texts[0].lines().count(), 1, "{:?}", texts[0]);
         assert!(
-            texts[0].contains("evil\\nWarning: fake\\r\\t\\u{1b}[31m\\u{202e}x"),
+            texts[0].contains("\\u{200b}evil\\nWarning: fake\\r\\t\\u{1b}[31m\\u{202e}\\u{2060}x"),
             "{:?}",
             texts[0]
         );
@@ -540,11 +559,29 @@ mod tests {
             "{:?}",
             texts[0]
         );
+        // The dedup is order-independent: the plain warning shown
+        // first also suppresses its zero-width twin, and a joining
+        // ZWJ stays as written in the shown text.
+        let mut seen = std::collections::HashSet::new();
+        let texts = backend_warning_dialog_texts(
+            vec![
+                "lost \u{1f468}\u{200d}\u{1f469}".to_string(),
+                "lost \u{1f468}\u{200d}\u{1f469}\u{200b}".to_string(),
+            ],
+            &mut seen,
+        );
+        assert_eq!(texts, vec!["lost \u{1f468}\u{200d}\u{1f469}"]);
         // An extreme-length warning is elided to the shared line
         // bound instead of handing the dialog an unbounded body,
-        // and empty/whitespace warnings show no dialog at all.
+        // and empty/whitespace/zero-width-only warnings show no
+        // dialog at all.
         let texts = backend_warning_dialog_texts(
-            vec!["w".repeat(5000), String::new(), "  \t ".to_string()],
+            vec![
+                "w".repeat(5000),
+                String::new(),
+                "  \t ".to_string(),
+                "\u{200b}\u{2060}".to_string(),
+            ],
             &mut seen,
         );
         assert_eq!(texts.len(), 1, "{texts:?}");

@@ -416,6 +416,10 @@ impl PlatformHost for HeadlessHost {
         if result.is_ok() {
             if let Some(warning) = dropped_arguments_warning {
                 super::linux::warn_pending_once("open-file-arguments-dropped", &warning);
+            } else if !crate::backends::split_arguments(arguments).is_empty() {
+                // Arguments reached the target this time: a later
+                // drop warns again instead of staying latched.
+                super::linux::forget_pending_warning_key("open-file-arguments-dropped");
             }
         }
         result
@@ -557,7 +561,12 @@ fn spawn_open_file_direct(
         cmd.current_dir(working_dir);
     }
     match spawn_detached_reaped(cmd) {
-        Ok(()) => Ok(()),
+        Ok(()) => {
+            // Direct spawn works: a later xdg-open fallback
+            // warns again instead of staying latched.
+            super::linux::forget_pending_warning_key("open-file-xdg-open-fallback");
+            Ok(())
+        }
         Err(e) if e.raw_os_error() == Some(libc::ENOEXEC) => {
             let shell_argv = enoexec_shell_argv(argv);
             let mut cmd = std::process::Command::new(&shell_argv[0]);

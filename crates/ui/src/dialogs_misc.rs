@@ -2255,6 +2255,118 @@ mod tests {
         form.hide().unwrap();
     }
 
+    /// Stepping a spin field whose typed buffer is out of range
+    /// must step from the number the user sees (clamped into
+    /// range first), not rewrite the buffer from the stale
+    /// in-range `value`: with the interface scale at 100
+    /// (range 50..300), typing 999999 and pressing the down
+    /// spinner used to show 99, and typing -5 and pressing up
+    /// showed 101. Clamp-then-step also means the pressed
+    /// direction always moves (or pins at the bound with the
+    /// buffer canonicalised). Text that is not a finite number
+    /// keeps the previous behaviour: step from the last valid
+    /// value and rewrite the buffer.
+    #[test]
+    fn spin_step_clamps_typed_text_before_stepping() {
+        crate::ui_test_harness::run_on_ui_thread(spin_step_clamps_typed_text_before_stepping_body);
+    }
+
+    fn spin_step_clamps_typed_text_before_stepping_body() {
+        use slint::platform::{Key, PointerEventButton, WindowEvent};
+        use slint::ComponentHandle as _;
+        fn pump() {
+            for _ in 0..5 {
+                slint::platform::update_timers_and_animations();
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            slint::platform::update_timers_and_animations();
+        }
+        let form = SettingsForm::new().unwrap();
+        apply_settings_draft_to_form(&SettingsDraft::from_settings(&Settings::default()), &form);
+        form.show().unwrap();
+        pump();
+        // Interface-scale spin field: page (16,34) + field
+        // (180,267,60x20) + 32px caption; spinner halves are
+        // the rightmost 18px, split at the vertical middle.
+        let click = |x: f32, y: f32| {
+            let pos = slint::LogicalPosition::new(x, y);
+            form.window().dispatch_event(WindowEvent::PointerPressed {
+                position: pos,
+                button: PointerEventButton::Left,
+            });
+            form.window().dispatch_event(WindowEvent::PointerReleased {
+                position: pos,
+                button: PointerEventButton::Left,
+            });
+            pump();
+        };
+        // Reset the stale value, type `typed` verbatim, press a
+        // spinner half, and check the rewritten buffer/value.
+        let step_click = |old: i32, typed: &str, up: bool, want: &str| {
+            form.set_ui_scale_percent(old);
+            pump();
+            form.set_ui_scale_percent_text(typed.into());
+            pump();
+            assert_eq!(
+                form.get_ui_scale_percent_text().as_str(),
+                typed,
+                "typed buffer must stay verbatim until the step"
+            );
+            click(246.0, if up { 338.0 } else { 348.0 });
+            assert_eq!(
+                form.get_ui_scale_percent_text().as_str(),
+                want,
+                "old={old} typed={typed:?} up={up}"
+            );
+            assert_eq!(form.get_ui_scale_percent(), want.parse::<i32>().unwrap());
+        };
+        // Out of range above: clamp to 300, then step.
+        step_click(100, "999999", false, "299");
+        step_click(100, "999999", true, "300");
+        // Already at the bound: still canonicalise the buffer.
+        step_click(300, "999999", true, "300");
+        // Out of range below (negative text, minimum 50).
+        step_click(100, "-5", true, "51");
+        step_click(100, "-5", false, "50");
+        step_click(50, "-5", false, "50");
+        // Decimal text truncates toward zero like the OK
+        // parser, after clamping into range.
+        step_click(100, "300.9", false, "299");
+        step_click(100, "49.9", true, "51");
+        step_click(100, "150.9", true, "151");
+        step_click(100, "150.9", false, "149");
+        // Not a finite number: step from the last valid value.
+        step_click(100, "abc", true, "101");
+        step_click(100, "", false, "99");
+        step_click(100, "NaN", true, "101");
+        step_click(100, "inf", true, "101");
+        step_click(100, "-inf", false, "99");
+        // Arrow keys share the same stepping path.
+        click(210.0, 343.0);
+        for (typed, key, want) in [
+            ("999999", Key::UpArrow, "300"),
+            ("999999", Key::DownArrow, "299"),
+            ("-5", Key::UpArrow, "51"),
+            ("-5", Key::DownArrow, "50"),
+        ] {
+            form.set_ui_scale_percent(100);
+            pump();
+            form.set_ui_scale_percent_text(typed.into());
+            pump();
+            form.window()
+                .dispatch_event(WindowEvent::KeyPressed { text: key.into() });
+            form.window()
+                .dispatch_event(WindowEvent::KeyReleased { text: key.into() });
+            pump();
+            assert_eq!(
+                form.get_ui_scale_percent_text().as_str(),
+                want,
+                "arrow typed={typed:?} key={key:?}"
+            );
+        }
+        form.hide().unwrap();
+    }
+
     #[test]
     fn speed_position_mapping_matches_csharp() {
         // trackBar = 10 - PlaybackSpeed.
@@ -3183,7 +3295,7 @@ mod tests {
             "Registered to: \nJane"
         );
         // A stored newline/control run cannot forge an extra line
-        // under "Registered to:"; bidi/zero-width chars drop, and
+        // under "Registered to:"; bidi/zero-width chars escape, and
         // surrounding whitespace is trimmed. (The shell passes the
         // stored name straight to `load_about_form`, so this
         // boundary must sanitise even when the caller did not.)
@@ -3193,7 +3305,7 @@ mod tests {
         );
         assert_eq!(
             about_description_text(Some("Jane\u{202e} \u{200b}Smith\u{feff}")),
-            "Registered to: \nJane Smith"
+            "Registered to: \nJane\\u{202e} \\u{200b}Smith\\u{feff}"
         );
         // An extreme stored name is bounded (255 chars + ellipsis)
         // instead of blowing up the fixed-size dialog.

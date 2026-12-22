@@ -751,9 +751,15 @@ impl MacroCommand for MouseCommand {
                 }
                 CoordinatesMode::RelativeToCurrentMousePosition => {
                     match ctx.host.get_cursor_pos() {
-                        Some(cur) => ctx
-                            .host
-                            .set_cursor_pos(cur.0.wrapping_add(x), cur.1.wrapping_add(y)),
+                        Some(cur) => {
+                            // The cursor query works: a later loss
+                            // of it warns again instead of staying
+                            // latched for the host's lifetime.
+                            ctx.host
+                                .forget_backend_warning_key("relative-mouse-cursor-unknown");
+                            ctx.host
+                                .set_cursor_pos(cur.0.wrapping_add(x), cur.1.wrapping_add(y))
+                        }
                         None => {
                             // The host cannot query the cursor (Wayland
                             // portal before the first injected move,
@@ -2418,6 +2424,32 @@ mod tests {
         let warnings = host.warnings.lock().unwrap();
         assert_eq!(warnings.len(), 1, "warnings: {warnings:?}");
         assert_eq!(warnings[0].0, "relative-mouse-cursor-unknown");
+    }
+
+    #[test]
+    fn mouse_relative_unknown_cursor_warning_rearms_after_known() {
+        // Unknown -> known -> unknown: the second loss warns
+        // again; consecutive unknowns warn once.
+        let commands = Vec::new();
+        let settings = Settings::default();
+        let host = mock_host();
+        let mut playback = mock_playback();
+        let mut m = MouseCommand {
+            mouse_x: 10,
+            mouse_y: 20,
+            mouse_event_code: MouseEventCodes::Click,
+            coordinates_mode: CoordinatesMode::RelativeToCurrentMousePosition,
+            ..Default::default()
+        };
+        run(&mut m, 0, &commands, &host, &mut playback, &settings);
+        run(&mut m, 0, &commands, &host, &mut playback, &settings);
+        assert_eq!(host.warnings.lock().unwrap().len(), 1);
+        *host.cursor.lock().unwrap() = Some((100, 100));
+        run(&mut m, 0, &commands, &host, &mut playback, &settings);
+        assert_eq!(*host.cursor.lock().unwrap(), Some((110, 120)));
+        *host.cursor.lock().unwrap() = None;
+        run(&mut m, 0, &commands, &host, &mut playback, &settings);
+        assert_eq!(host.warnings.lock().unwrap().len(), 2);
     }
 
     #[test]

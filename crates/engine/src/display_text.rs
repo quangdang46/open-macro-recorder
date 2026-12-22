@@ -23,8 +23,8 @@ pub const MAX_DISPLAY_LINE_CHARS: usize = 384;
 /// vowels, the language tag and the unassigned tag/variation-
 /// selector plane around the assigned chars, the soft hyphen and
 /// a BOM. Verbatim in a shown name/title they can hide inside it
-/// or visually reorder it, so the bounded renderings escape or
-/// drop every one. ZWNJ/ZWJ are in the set, but the title/label
+/// or visually reorder it, so the bounded renderings escape
+/// every one. ZWNJ/ZWJ are in the set, but the title/label
 /// renderings keep them in joining context (see
 /// [`escapes_in_context`]) so emoji sequences and complex-script
 /// names still render as written. Chars that are blank only
@@ -147,8 +147,8 @@ pub(crate) fn is_invisible_or_contextual_blank(c: char) -> bool {
     is_invisible_format(c) || is_contextual_blank(c)
 }
 
-/// Whether `c` must escape (bounded lines) or drop (message
-/// titles, the registered-user display) given its neighbours in
+/// Whether `c` must escape on a display rendering given its
+/// neighbours in
 /// the original text. Tag chars always escape here; the
 /// renderings exempt a well-formed flag tag sequence before
 /// consulting this (see [`flag_tag_keep_mask`]). `keep_joining`
@@ -209,7 +209,7 @@ pub fn escapes_in_context(
 /// Which chars of `chars` belong to a well-formed subdivision-
 /// flag tag sequence (flag base, tag letters/digits, cancel
 /// tag) and so render as written; any other tag run is hidden
-/// text and escapes/drops like the rest of the invisible set.
+/// text and escapes like the rest of the invisible set.
 /// For renderings that walk a collected char slice (message
 /// titles, the registered-user display); [`bounded_display_line`]
 /// applies the same rule streaming.
@@ -510,23 +510,28 @@ pub fn bounded_display_text(text: &str, max_chars: usize, multiline: bool) -> St
     out
 }
 
-/// Render a title-bar caption bounded to `max_chars` input chars:
-/// verbatim when short, otherwise middle-elided (`head_chars`
-/// head, ellipsis, tail) so both ends survive. Control
-/// characters flatten to spaces — a title bar shows one line —
-/// and invisible format chars and blank placeholders outside
-/// their script (the shared set: bidi/zero-width, the soft
-/// hyphen, tag chars outside a flag sequence, Hangul fillers,
-/// the braille blank, stray variation selectors) drop, so a
-/// caption cannot hide inside, visually reorder, or impersonate
-/// a space in its own title; a joining ZWNJ/ZWJ and
-/// script-context spelling render as written. Head and tail
-/// scans are bounded; the middle is never walked. Display only.
+/// Render a title-bar caption bounded to `max_chars` rendered
+/// chars: verbatim when short, otherwise middle-elided
+/// (`head_chars` head, ellipsis, tail) so both ends survive.
+/// Control characters flatten to spaces — a title bar shows one
+/// line — and invisible format chars and blank placeholders
+/// outside their script (the shared set: bidi/zero-width, the
+/// soft hyphen, a BOM, tag chars outside a flag sequence, Hangul
+/// fillers, the braille blank, stray variation selectors) escape
+/// as `\u{...}`, like the window-title path and the fallback
+/// prompt title already render them, so a caption differing from
+/// a plain one only by an isolated zero-width char cannot
+/// impersonate it in its own title bar; a joining ZWNJ/ZWJ and
+/// script-context spelling render as written. The cap bounds
+/// the escaped form the title bar actually lays out, so a
+/// caption of nothing but invisible chars elides instead of
+/// handing the bar an unbounded escape run. Head and tail scans
+/// are bounded; the middle is never walked. Display only.
 pub fn bounded_title_line(title: &str, max_chars: usize, head_chars: usize) -> String {
     fn render(chars: &[char]) -> String {
         // Tag chars survive only as a well-formed flag sequence
         // (flag base, tag letters/digits, cancel tag); any other
-        // tag run is hidden text and drops like the rest.
+        // tag run is hidden text and escapes like the rest.
         let keep_tag = flag_tag_keep_mask(chars);
         let mut out = String::new();
         for (i, &c) in chars.iter().enumerate() {
@@ -540,9 +545,7 @@ pub fn bounded_title_line(title: &str, max_chars: usize, head_chars: usize) -> S
                     true,
                 )
             {
-                // Dropped: invisible or blank in the title bar
-                // either way, and keeping it could only reorder,
-                // hide, or impersonate a space.
+                out.push_str(&format!("\\u{{{:x}}}", c as u32));
             } else {
                 out.push(c);
             }
@@ -553,14 +556,26 @@ pub fn bounded_title_line(title: &str, max_chars: usize, head_chars: usize) -> S
         return String::new();
     }
     let head_chars = head_chars.min(max_chars - 1);
-    if title.char_indices().nth(max_chars).is_none() {
-        return render(&title.chars().collect::<Vec<_>>());
+    let rendered = if title.char_indices().nth(max_chars).is_none() {
+        render(&title.chars().collect::<Vec<_>>())
+    } else {
+        let tail_chars = max_chars - head_chars - 1;
+        let head: Vec<char> = title.chars().take(head_chars).collect();
+        let mut tail: Vec<char> = title.chars().rev().take(tail_chars).collect();
+        tail.reverse();
+        format!("{}\u{2026}{}", render(&head), render(&tail))
+    };
+    if rendered.chars().count() <= max_chars {
+        return rendered;
     }
+    // Escaping expanded the caption past the cap: elide the
+    // rendered form in the middle, keeping the same head/tail
+    // split, so the bound holds for the text actually shown.
     let tail_chars = max_chars - head_chars - 1;
-    let head: Vec<char> = title.chars().take(head_chars).collect();
-    let mut tail: Vec<char> = title.chars().rev().take(tail_chars).collect();
+    let head: String = rendered.chars().take(head_chars).collect();
+    let mut tail: Vec<char> = rendered.chars().rev().take(tail_chars).collect();
     tail.reverse();
-    format!("{}\u{2026}{}", render(&head), render(&tail))
+    format!("{head}\u{2026}{}", tail.into_iter().collect::<String>())
 }
 
 #[cfg(test)]
@@ -691,10 +706,13 @@ mod tests {
     }
 
     #[test]
-    fn bounded_title_drops_invisible_and_elides() {
+    fn bounded_title_escapes_invisible_and_elides() {
         // Controls flatten to spaces; the shared invisible set
-        // drops; script-context spelling and a joining joiner
-        // stay; an isolated joiner drops.
+        // escapes, so a caption differing from a plain one only
+        // by an isolated zero-width char (or a BOM/soft hyphen)
+        // stays visibly distinct in the title bar instead of
+        // impersonating it; script-context spelling and a
+        // joining joiner stay as written.
         assert_eq!(bounded_title_line("a\nb\tc", 96, 64), "a b c");
         assert_eq!(
             bounded_title_line(
@@ -702,8 +720,22 @@ mod tests {
                 96,
                 64
             ),
-            "Safe txt  x"
+            "Safe\\u{e0067}\\u{3164}\\u{2800}\\u{fe0f} \\u{2065}\\u{ad}txt \\u{200d} x"
         );
+        assert_eq!(
+            bounded_title_line("safe\u{200b}\u{2060}\u{feff}", 96, 64),
+            "safe\\u{200b}\\u{2060}\\u{feff}"
+        );
+        assert_ne!(
+            bounded_title_line("safe\u{200b}", 96, 64),
+            bounded_title_line("safe", 96, 64)
+        );
+        // The cap bounds the escaped form: a caption of nothing
+        // but invisible chars elides to the cap instead of
+        // expanding past it, and stays visibly non-empty.
+        let shown = bounded_title_line(&"\u{200b}".repeat(96), 96, 64);
+        assert_eq!(shown.chars().count(), 96, "{shown:?}");
+        assert!(shown.contains('\\'), "{shown:?}");
         let england = "\u{1f3f4}\u{e0067}\u{e0062}\u{e0065}\u{e006e}\u{e0067}\u{e007f}";
         let context = format!("{england} \u{2801}\u{2800}\u{2803} \u{2764}\u{fe0f}");
         assert_eq!(bounded_title_line(&context, 96, 64), context);

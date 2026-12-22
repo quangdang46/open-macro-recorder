@@ -517,6 +517,19 @@ impl LinuxHost {
         }
     }
 
+    /// Re-arm warning kinds whose degradation just recovered:
+    /// the next failure warns again instead of staying latched
+    /// for the host's lifetime. Consecutive failures still warn
+    /// once (no success intervenes) and dialog caps are not
+    /// refunded — the clipboard re-arm pattern, for the
+    /// non-clipboard families.
+    fn forget_warning_keys(&self, keys: &[&str]) {
+        let mut gate = self.warning_gate.lock().unwrap_or_else(|e| e.into_inner());
+        for key in keys {
+            gate.forget_key(key);
+        }
+    }
+
     fn claim_warning(&self, key: &str, msg: &str) -> WarningClaim {
         self.warning_gate
             .lock()
@@ -596,6 +609,12 @@ impl LinuxHost {
     fn note_block_input_success(&self) {
         self.block_succeeded_since_failure
             .store(true, Ordering::SeqCst);
+        // Blocking works again: the initial-grab and grab-lost
+        // latches re-arm too (the re-grab/hotplug kinds re-arm
+        // at their own success sites in the grab thread).
+        forget_block_warning("block-input-grab-lost");
+        forget_block_warning("block-input-no-devices");
+        forget_block_warning("block-input-grab-failed");
         self.warning_gate
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -715,13 +734,17 @@ impl LinuxHost {
         run: impl Fn(&[&str], std::time::Duration, &dyn Fn() -> bool) -> SystemCommandOutcome,
     ) {
         if let Some(argv) = shutdown_argv(code) {
-            if let SystemCommandOutcome::Done(Err(e)) =
-                run(argv, std::time::Duration::from_secs(30), is_stopped)
-            {
-                self.log_and_queue_first_warning(
-                    "shutdown-failed",
-                    shutdown_failure_warning(code, &e),
-                );
+            match run(argv, std::time::Duration::from_secs(30), is_stopped) {
+                SystemCommandOutcome::Done(Ok(())) => {
+                    self.forget_warning_keys(&["shutdown-failed"]);
+                }
+                SystemCommandOutcome::Done(Err(e)) => {
+                    self.log_and_queue_first_warning(
+                        "shutdown-failed",
+                        shutdown_failure_warning(code, &e),
+                    );
+                }
+                SystemCommandOutcome::Stopped => {}
             }
         }
     }
@@ -734,12 +757,18 @@ impl LinuxHost {
         is_stopped: &dyn Fn() -> bool,
         run: impl Fn(&[&str], std::time::Duration, &dyn Fn() -> bool) -> SystemCommandOutcome,
     ) {
-        if let SystemCommandOutcome::Done(Err(e)) = run(
+        match run(
             &["loginctl", "lock-session"],
             std::time::Duration::from_secs(10),
             is_stopped,
         ) {
-            self.log_and_queue_first_warning("lock-failed", lock_failure_warning(&e));
+            SystemCommandOutcome::Done(Ok(())) => {
+                self.forget_warning_keys(&["lock-failed"]);
+            }
+            SystemCommandOutcome::Done(Err(e)) => {
+                self.log_and_queue_first_warning("lock-failed", lock_failure_warning(&e));
+            }
+            SystemCommandOutcome::Stopped => {}
         }
     }
 
@@ -777,7 +806,10 @@ impl LinuxHost {
             // failed first suppressed the other two for the whole
             // process and a GUI user saw none of them.
             match connect_enigo() {
-                Ok(enigo) => *slot = Some(Some(enigo)),
+                Ok(enigo) => {
+                    *slot = Some(Some(enigo));
+                    self.forget_warning_keys(&["x11-input-unavailable"]);
+                }
                 Err(warning) => {
                     if let Some(msg) = warning {
                         self.warn_backend("x11-input-unavailable", msg);
@@ -955,7 +987,17 @@ impl LinuxHost {
             // `with_enigo`/`with_clipboard`. The connect warning
             // queues for the GUI under its own key, like theirs.
             match connect_x11() {
-                Ok(capture) => *slot = Some(Some(capture)),
+                Ok(capture) => {
+                    *slot = Some(Some(capture));
+                    // X11 enumeration/capture works again: the
+                    // availability warnings re-arm.
+                    self.forget_warning_keys(&[
+                        "x11-capture-unavailable",
+                        "window-lookup-unavailable",
+                        "window-list-unavailable",
+                        "window-ops-unavailable",
+                    ]);
+                }
                 Err(warning) => {
                     if let Some(msg) = warning {
                         self.warn_backend("x11-capture-unavailable", msg);
@@ -982,7 +1024,10 @@ impl LinuxHost {
             let token_path =
                 crate::settings_store::config_dir().map(|d| d.join("wayland-portal-restore-token"));
             *slot = Some(match PortalInjector::connect(token_path) {
-                Ok(injector) => Some(injector),
+                Ok(injector) => {
+                    self.forget_warning_keys(&["portal-injection"]);
+                    Some(injector)
+                }
                 Err(e) => {
                     self.warn_backend(
                         "portal-injection",
@@ -998,7 +1043,10 @@ impl LinuxHost {
         }
         let injector = slot.as_mut().and_then(|o| o.as_mut())?;
         match f(injector) {
-            Ok(value) => Some(value),
+            Ok(value) => {
+                self.forget_warning_keys(&["portal-session-lost"]);
+                Some(value)
+            }
             Err(e) => {
                 self.warn_backend(
                     "portal-session-lost",
@@ -1065,6 +1113,9 @@ impl LinuxHost {
             .unwrap_or_else(|e| e.into_inner());
         if slot.as_ref().is_none_or(|s| s.session != session) {
             let capture = stream.and_then(|stream| self.start_portal_capture(stream));
+            if capture.is_some() {
+                self.forget_warning_keys(&["portal-capture", "portal-capture-dead"]);
+            }
             if capture.is_none() {
                 self.warn_backend(
                     "portal-capture",
@@ -1080,7 +1131,11 @@ impl LinuxHost {
         let capture = slot.as_ref().and_then(|s| s.capture.as_ref())?;
         // First frame may need format negotiation; later captures
         // crop the cached frame immediately.
-        capture.capture(rect, std::time::Duration::from_secs(3))
+        let frame = capture.capture(rect, std::time::Duration::from_secs(3));
+        if frame.is_some() {
+            self.forget_warning_keys(&["portal-capture-dead"]);
+        }
+        frame
     }
 
     fn start_portal_capture(&self, stream: PortalStream) -> Option<PortalScreenCapture> {
@@ -2593,6 +2648,36 @@ fn raise_session_diagnostic(
 /// must not log again.
 static PENDING_BACKEND_WARNINGS: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
 
+/// Pending re-arms for warnings raised where no host is
+/// reachable: the degradation recovered, so the host gate must
+/// forget the kind on the next drain (and any not-yet-drained
+/// pending copy is dropped, so a recurrence after the recovery
+/// stashes afresh instead of deduping against the pre-recovery
+/// copy). Dialog caps are not refunded, like the gate's own
+/// forget.
+static PENDING_WARNING_FORGETS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Re-arm a pending-warning kind after its degradation
+/// recovered (see [`PENDING_WARNING_FORGETS`]).
+pub(super) fn forget_pending_warning_key(key: &str) {
+    forget_pending_warning_key_into(&PENDING_BACKEND_WARNINGS, &PENDING_WARNING_FORGETS, key);
+}
+
+fn forget_pending_warning_key_into(
+    pending: &Mutex<Vec<(String, String)>>,
+    forgets: &Mutex<Vec<String>>,
+    key: &str,
+) {
+    pending
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|(k, _)| k != key);
+    let mut forgets = forgets.lock().unwrap_or_else(|e| e.into_inner());
+    if !forgets.iter().any(|k| k == key) {
+        forgets.push(key.to_string());
+    }
+}
+
 fn stash_pending_into(slot: &Mutex<Vec<(String, String)>>, key: &str, msg: &str) -> bool {
     // Queued dialogs carry the bare message; the raise-time
     // stderr line keeps its prefix.
@@ -4041,6 +4126,7 @@ impl LinuxInputRecorder {
                 .map(|d| d.join("wayland-inputcapture-restore-token"));
             return match PortalInputCapture::start(handler, token_path) {
                 Ok(portal) => {
+                    forget_pending_warning_key("portal-input-capture-start");
                     self.portal = Some(portal);
                     true
                 }
@@ -4709,9 +4795,29 @@ const BLOCK_INPUT_GRAB_LOST_WARNING: &str = "openrecorder: warning: Linux block_
 /// the generic block-input-unavailable GUI warning for them, and
 /// `note_block_input_failure` covers the re-grab-after-success
 /// case where that generic warning was already spent.
+static WARNED_BLOCK_WARNINGS: Mutex<Option<std::collections::HashSet<String>>> = Mutex::new(None);
+
 fn warn_block_once(kind: &str, msg: &str) {
-    static WARNED: Mutex<Option<std::collections::HashSet<String>>> = Mutex::new(None);
-    warn_block_once_into(&WARNED, &PENDING_BACKEND_WARNINGS, kind, msg);
+    warn_block_once_into(&WARNED_BLOCK_WARNINGS, &PENDING_BACKEND_WARNINGS, kind, msg);
+}
+
+/// Re-arm a block-input warning kind after the grab recovered:
+/// clear the process latch and queue the host-gate re-arm, so a
+/// later failure warns again instead of staying silent for the
+/// process's lifetime. Consecutive failures still warn once.
+fn forget_block_warning(kind: &str) {
+    forget_block_warning_into(&WARNED_BLOCK_WARNINGS, kind);
+    forget_pending_warning_key(kind);
+}
+
+fn forget_block_warning_into(
+    warned: &Mutex<Option<std::collections::HashSet<String>>>,
+    kind: &str,
+) {
+    if let Some(set) = warned.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        let prefix = format!("{kind}\0");
+        set.retain(|entry| !entry.starts_with(&prefix));
+    }
 }
 
 /// [`warn_block_once`] over explicit slots so the warn-once +
@@ -4816,6 +4922,7 @@ fn grab_blockable_devices(
     }
     let mask = [block_grab_mask()];
     let mut newly: Vec<u16> = Vec::new();
+    let mut regrab_failed = false;
     for id in targets {
         let status = conn
             .xinput_xi_grab_device(
@@ -4846,10 +4953,16 @@ fn grab_blockable_devices(
             );
             return false;
         } else {
+            regrab_failed = true;
             warn_block_once("block-input-regrab", BLOCK_INPUT_REGRAB_WARNING);
         }
     }
     grabbed.extend(newly);
+    if !initial && !regrab_failed {
+        // Every present device is grabbed again: a later
+        // re-grab failure warns afresh.
+        forget_block_warning("block-input-regrab");
+    }
     true
 }
 
@@ -5032,7 +5145,9 @@ fn block_loop(
         if !grab_blockable_devices(&conn, root, &mut grabbed, true) {
             return None;
         }
-        if !hotplug_watched {
+        if hotplug_watched {
+            forget_block_warning("block-input-hotplug-watch");
+        } else {
             warn_block_once(
                 "block-input-hotplug-watch",
                 "openrecorder: warning: Linux block_input could not watch \
@@ -5237,6 +5352,9 @@ impl PlatformHost for LinuxHost {
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
             .and_then(|c| c.status().last_error);
+        if hotkey_error.is_none() {
+            self.forget_warning_keys(&["portal-hotkeys"]);
+        }
         if let Some(e) = hotkey_error {
             self.warn_backend(
                 "portal-hotkeys",
@@ -5248,6 +5366,9 @@ impl PlatformHost for LinuxHost {
             );
         }
         if let Some(status) = self.portal_screen_capture_status() {
+            if status.state != PortalScreenCaptureState::Dead {
+                self.forget_warning_keys(&["portal-capture-dead"]);
+            }
             if status.state == PortalScreenCaptureState::Dead {
                 let detail = status
                     .last_error
@@ -5260,6 +5381,17 @@ impl PlatformHost for LinuxHost {
                     ),
                 );
             }
+        }
+        // Re-arms first: a warning stashed after its kind
+        // recovered must claim afresh, not dedup against the
+        // pre-recovery claim.
+        let forgets = std::mem::take(
+            &mut *PENDING_WARNING_FORGETS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        );
+        for key in &forgets {
+            self.forget_warning_keys(&[key]);
         }
         let pending = std::mem::take(
             &mut *PENDING_BACKEND_WARNINGS
@@ -5579,6 +5711,7 @@ impl PlatformHost for LinuxHost {
         // InputCapture portal's barrier-triggered, input-diverting
         // capture must not hijack a wait-for-user.
         if recorder.start_x11() {
+            self.forget_warning_keys(&["wait-for-user-watch"]);
             Some(Box::new(LinuxInputWatch { recorder }))
         } else {
             // The only production caller is WAIT FOR USER any-input:
@@ -6104,11 +6237,12 @@ impl PlatformHost for LinuxHost {
         // stderr — invisible in the GUI app — so report here
         // instead: log every failure, queue the first for the
         // GUI, like the Windows/macOS arms.
-        if let Err(e) = self.inner.open_file_checked(path, arguments, run_as_admin) {
-            self.log_and_queue_first_warning(
+        match self.inner.open_file_checked(path, arguments, run_as_admin) {
+            Ok(()) => self.forget_warning_keys(&["open-file-failed"]),
+            Err(e) => self.log_and_queue_first_warning(
                 "open-file-failed",
                 format!("could not open {path}: {e}"),
-            );
+            ),
         }
     }
     fn open_file_checked(
@@ -6127,14 +6261,15 @@ impl PlatformHost for LinuxHost {
         is_stopped: &dyn Fn() -> bool,
     ) {
         // Same reporting as `open_file`, over the stoppable launch.
-        if let Err(e) =
-            self.inner
-                .open_file_checked_stoppable(path, arguments, run_as_admin, is_stopped)
+        match self
+            .inner
+            .open_file_checked_stoppable(path, arguments, run_as_admin, is_stopped)
         {
-            self.log_and_queue_first_warning(
+            Ok(()) => self.forget_warning_keys(&["open-file-failed"]),
+            Err(e) => self.log_and_queue_first_warning(
                 "open-file-failed",
                 format!("could not open {path}: {e}"),
-            );
+            ),
         }
     }
     fn open_file_checked_stoppable(
@@ -6191,7 +6326,10 @@ impl PlatformHost for LinuxHost {
     fn set_keep_awake(&self, awake: bool) {
         let mut state = self.keep_awake.lock().unwrap_or_else(|e| e.into_inner());
         if awake {
-            if !state.acquire() {
+            if state.acquire() {
+                drop(state);
+                self.forget_warning_keys(&["keep-awake"]);
+            } else {
                 drop(state);
                 self.warn_backend(
                     "keep-awake",
@@ -7692,6 +7830,84 @@ mod tests {
             "warnings: {warnings:?}"
         );
         assert!(drain_warnings(&host).is_empty());
+    }
+
+    #[test]
+    fn shutdown_and_lock_warnings_rearm_after_success() {
+        // Refused -> succeeded -> refused again: the second
+        // refusal warns again instead of staying latched.
+        let host = LinuxHost::new();
+        let refuse = |_: &[&str], _: std::time::Duration, _: &dyn Fn() -> bool| {
+            SystemCommandOutcome::Done(Err("denied".to_string()))
+        };
+        let succeed = |_: &[&str], _: std::time::Duration, _: &dyn Fn() -> bool| {
+            SystemCommandOutcome::Done(Ok(()))
+        };
+        host.lock_workstation_with(&|| false, refuse);
+        host.lock_workstation_with(&|| false, refuse);
+        assert_eq!(drain_warnings(&host).len(), 1);
+        host.lock_workstation_with(&|| false, succeed);
+        host.lock_workstation_with(&|| false, refuse);
+        assert_eq!(drain_warnings(&host).len(), 1);
+        host.shutdown_system_with(1, &|| false, refuse);
+        assert_eq!(drain_warnings(&host).len(), 1);
+        host.shutdown_system_with(1, &|| false, succeed);
+        host.shutdown_system_with(1, &|| false, refuse);
+        assert_eq!(drain_warnings(&host).len(), 1);
+    }
+
+    #[test]
+    fn pending_warning_forget_rearms_kind_and_subject() {
+        // A pending warning drained into the host gate, then
+        // recovered, then recurring must claim afresh; a
+        // not-yet-drained copy is dropped by the re-arm so the
+        // recurrence stashes instead of deduping against it.
+        let slot: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+        let forgets: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        assert!(warn_pending_once_into(
+            &slot,
+            "portal-hotkey-not-bound",
+            "openrecorder: warning: not bound",
+        ));
+        assert!(!warn_pending_once_into(
+            &slot,
+            "portal-hotkey-not-bound",
+            "openrecorder: warning: not bound",
+        ));
+        forget_pending_warning_key_into(&slot, &forgets, "portal-hotkey-not-bound");
+        assert!(slot.lock().unwrap().is_empty());
+        assert_eq!(
+            forgets.lock().unwrap().as_slice(),
+            ["portal-hotkey-not-bound"]
+        );
+        assert!(warn_pending_once_into(
+            &slot,
+            "portal-hotkey-not-bound",
+            "openrecorder: warning: not bound",
+        ));
+
+        // Block-input latch: forget clears only its own kind.
+        let warned: Mutex<Option<std::collections::HashSet<String>>> = Mutex::new(None);
+        let pending: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+        assert!(warn_block_once_into(
+            &warned,
+            &pending,
+            "block-input-regrab",
+            BLOCK_INPUT_REGRAB_WARNING,
+        ));
+        assert!(!warn_block_once_into(
+            &warned,
+            &pending,
+            "block-input-regrab",
+            BLOCK_INPUT_REGRAB_WARNING,
+        ));
+        forget_block_warning_into(&warned, "block-input-regrab");
+        assert!(warn_block_once_into(
+            &warned,
+            &pending,
+            "block-input-regrab",
+            BLOCK_INPUT_REGRAB_WARNING,
+        ));
     }
 
     #[test]

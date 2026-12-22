@@ -79,6 +79,34 @@ export component WinSpinInt inherits Rectangle {
         }
     }
 
+    // Every stepping path (spinner halves, hold-to-repeat,
+    // Up/Down arrows, wheel bands, accessible increment/
+    // decrement) goes through here so they cannot diverge.
+    // The step base is the number the user sees: typed text
+    // that parses as a finite float is clamped into
+    // [min-value, max-value] first and truncated toward zero
+    // (like the OK parser), then stepped and clamped again —
+    // typing 999999 at Maximum=10000 and pressing down shows
+    // 9999, not the stale value minus one, and pressing up
+    // pins at 10000. Clamping before the float->int conversion
+    // also keeps a huge typed number from overflowing it.
+    // Text that is not a finite number ("", "abc", "NaN",
+    // "inf" — `v * 0 == 0` is false for NaN and ±inf) keeps
+    // the previous behaviour: step from the last valid
+    // `value`. The buffer is rewritten explicitly because a
+    // step that lands on the current `value` (already at the
+    // bound) fires no `changed value` to mirror it.
+    function step-by(delta: int) {
+        let v = root.text.to-float();
+        let clamped = min(max(v, root.min-value), root.max-value);
+        let base = root.text.is-float() && v * 0 == 0
+            ? (clamped >= 0 ? Math.floor(clamped) : Math.ceil(clamped))
+            : root.value;
+        root.value = min(max(base + delta, root.min-value),
+            root.max-value);
+        root.text = root.value.to-string-unlocalized();
+    }
+
     // `UpDownBase.OnMouseWheel` (referencesource): while the
     // NumericUpDown has focus, wheel deltas accumulate and every whole
     // `MouseWheelScrollLines`(=3)-scaled band calls UpButton/DownButton
@@ -108,7 +136,7 @@ export component WinSpinInt inherits Rectangle {
         running: (root.spin-state == 1 || root.spin-state == -1)
             && root.enabled;
         triggered => {
-            root.value += root.spin-state;
+            root.step-by(root.spin-state);
             root.spin-interval-ms =
                 max(root.spin-interval-ms * 7 / 10, 1);
         }
@@ -151,8 +179,9 @@ export component WinSpinInt inherits Rectangle {
             let scroll-bands = bands >= 0 ? Math.floor(bands) : Math.ceil(bands);
             if (scroll-bands != 0) {
                 // Each band is one UpButton/DownButton = ±Increment(1);
-                // `changed value` clamps to [min-value, max-value].
-                root.value = root.value + scroll-bands;
+                // `step-by` clamps the typed text, steps, and
+                // clamps to [min-value, max-value].
+                root.step-by(scroll-bands);
                 // `_wheelDelta -= (int)(scrollBands * 120/lines)` =
                 // scrollBands * 20px for lines=3.
                 root.wheel-delta -= scroll-bands * 20px;
@@ -173,11 +202,11 @@ export component WinSpinInt inherits Rectangle {
         capture-key-pressed(event) => {
             if (!root.enabled) { return reject; }
             if (event.text == Key.UpArrow) {
-                root.value += 1;
+                root.step-by(1);
                 return accept;
             }
             if (event.text == Key.DownArrow) {
-                root.value -= 1;
+                root.step-by(-1);
                 return accept;
             }
             reject
@@ -199,8 +228,8 @@ export component WinSpinInt inherits Rectangle {
             accessible-value-maximum: root.max-value;
             accessible-value-step: 1;
             accessible-enabled: root.enabled;
-            accessible-action-increment => { if (root.enabled) { root.value += 1; } }
-            accessible-action-decrement => { if (root.enabled) { root.value -= 1; } }
+            accessible-action-increment => { if (root.enabled) { root.step-by(1); } }
+            accessible-action-decrement => { if (root.enabled) { root.step-by(-1); } }
             // UIA RangeValue.SetValue / AccessKit SetValue, like
             // WinTrackBar below: clamp BEFORE rounding/assigning
             // to the int `value` so a huge AT-supplied number
@@ -315,7 +344,7 @@ export component WinSpinInt inherits Rectangle {
                 pointer-event(ev) => {
                     if (ev.kind == PointerEventKind.down
                             && ev.button == PointerEventButton.left) {
-                        root.value += 1;
+                        root.step-by(1);
                         root.spin-state = 1;
                         root.spin-interval-ms = 500;
                         field.focus();
@@ -360,7 +389,7 @@ export component WinSpinInt inherits Rectangle {
                 pointer-event(ev) => {
                     if (ev.kind == PointerEventKind.down
                             && ev.button == PointerEventButton.left) {
-                        root.value -= 1;
+                        root.step-by(-1);
                         root.spin-state = -1;
                         root.spin-interval-ms = 500;
                         field.focus();
