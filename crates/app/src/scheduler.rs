@@ -19,8 +19,16 @@
 //!   — but ONLY when the on-disk plist actually changed: an identical
 //!   registration is left untouched so `unload;load` cannot restart the
 //!   `StartInterval` clock on every app start / scheduled firing
-//!   (W3-M8/F4). [`ScheduledMacros::apply_all`] additionally skips
-//!   entries whose plist is absent, so a user-deleted LaunchAgent is
+//!   (W3-M8/F4). "Identical" is semantic, not byte-wise
+//!   ([`launchd_plist_drift`]): a plist rewritten by `plutil` or edited
+//!   by hand — key order, indentation, entity/CDATA spellings, extra
+//!   user keys such as `WorkingDirectory`/`RunAtLoad` — is left exactly
+//!   as it stands while the fields this app owns still match, and a
+//!   user-added `Disabled` is never healed back on. Only a proven
+//!   difference in an app-owned field rewrites the plist, preserving
+//!   the user's extra top-level keys. [`ScheduledMacros::apply_all`]
+//!   additionally skips entries whose plist is absent, so a
+//!   user-deleted LaunchAgent is
 //!   not resurrected every launch — matching the reference behaviour,
 //!   which never re-registers at startup (Task Scheduler owns
 //!   persistence). Recurring specs have no start-date field, so the
@@ -1315,10 +1323,19 @@ impl ScheduledMacros {
 
     /// apply_all gate: should `apply` run for this entry at startup?
     ///
-    /// - **macOS**: the LaunchAgent plist IS the registration, so the
-    ///   gate is "plist exists" — a user-deleted agent is NOT
-    ///   resurrected; an existing-but-changed plist is healed
-    ///   ([`write_launchd`] itself skips byte-identical rewrites).
+    /// - **macOS**: the LaunchAgent plist IS the registration, so an
+    ///   absent plist is a user-deleted agent and is NOT resurrected.
+    ///   A present plist is probed semantically
+    ///   ([`launchd_plist_drift`]): a proven difference in an
+    ///   app-owned field heals, a `Disabled` agent is user intent and
+    ///   never heals back on, and a serialisation variant (reordered
+    ///   keys, `plutil` formatting, extra user keys) or an
+    ///   unparseable/binary plist trusts the recorded marker — the
+    ///   same conservative verdict as the Windows/Linux probes. A
+    ///   stale marker (edited entry, moved exe, legacy install with
+    ///   no marker) still applies; [`write_launchd`] then skips the
+    ///   rewrite when the plist already matches semantically, so
+    ///   that path only records the marker.
     /// - **Windows**: the gate is a spec-marker check —
     ///   [`schtasks_spec_is_current`] compares the entry+exe
     ///   fingerprint recorded at the last successful `/create`
@@ -1380,7 +1397,33 @@ impl ScheduledMacros {
         cron_snapshot: &mut Option<Option<String>>,
     ) -> bool {
         if cfg!(target_os = "macos") {
-            Self::plist_path(m, &env.launchd_dir).exists()
+            let path = Self::plist_path(m, &env.launchd_dir);
+            match fs::read(&path) {
+                Ok(bytes) => match launchd_plist_drift(
+                    &bytes,
+                    m,
+                    &env.exe,
+                    self.recorded_onetime_boundary(m),
+                ) {
+                    // Disabled is user intent, like a deleted agent:
+                    // startup heal must not re-enable it, whatever
+                    // else drifted or changed in the store. Explicit
+                    // re-scheduling (`register`/`apply`) still does.
+                    LaunchdPlistDrift::Disabled => false,
+                    LaunchdPlistDrift::Mismatch => true,
+                    // Matching or unknown shape: only a stale marker
+                    // needs the apply (to record it / migrate a
+                    // legacy plist); a current marker trusts the
+                    // plist exactly as the user left it.
+                    LaunchdPlistDrift::Match | LaunchdPlistDrift::Unknown => {
+                        !self.launchd_spec_is_current(m, env)
+                    }
+                },
+                // Absent: user-deleted, stays deleted. Present but
+                // unreadable: trust a current marker; a stale one
+                // applies and the atomic replace may still land.
+                Err(_) => path.exists() && !self.launchd_spec_is_current(m, env),
+            }
         } else if cfg!(windows) {
             !self.schtasks_spec_is_current(m, env) || self.schtasks_os_task_mismatch(m, env)
         } else if cfg!(target_os = "linux") {
@@ -1856,8 +1899,9 @@ impl ScheduledMacros {
             .or_else(|| {
                 // Legacy macOS: the plist is the boundary record.
                 if cfg!(target_os = "macos") {
-                    fs::read_to_string(Self::plist_path(m, &env.launchd_dir))
+                    fs::read(Self::plist_path(m, &env.launchd_dir))
                         .ok()
+                        .and_then(|bytes| decode_schtasks_xml(&bytes))
                         .and_then(|plist| plist_onetime_boundary(&plist))
                 } else {
                     None
@@ -2181,6 +2225,18 @@ impl ScheduledMacros {
         // unconditional reload reset the Hourly cadence each time
         // (W3-M8/F4). The `TimeTrigger.Repetition` is anchored to
         // `StartBoundary` and unaffected by app restarts.
+        // "Identical" is semantic ([`plist_owned_matches`]), not
+        // byte-wise: a plist `plutil` reformatted or the user edited
+        // (key order, indentation, entity/CDATA spellings, extra
+        // keys such as `WorkingDirectory`/`RunAtLoad`/
+        // `EnvironmentVariables`) whose app-owned fields still match
+        // is left byte-for-byte as it stands — rewriting it would
+        // silently delete the user's keys and reset the interval
+        // clock for no schedule change. A `Disabled` plist is the
+        // one exception: reaching `write_launchd` means an explicit
+        // (re)schedule or a proven-drift heal the gate let through,
+        // and the rewrite drops `Disabled` (re-enabling the agent);
+        // the startup gate itself never lets a disabled agent here.
         let existing = fs::read(&path).ok();
         if existing
             .as_deref()
@@ -2188,6 +2244,30 @@ impl ScheduledMacros {
         {
             return Ok(());
         }
+        let existing_text = existing
+            .as_deref()
+            .filter(|bytes| bytes.len() <= LAUNCHD_PLIST_PROBE_MAX_BYTES)
+            .and_then(decode_schtasks_xml);
+        let existing_entries = existing_text.as_deref().and_then(parse_launchd_plist);
+        let canonical_entries = parse_launchd_plist(&plist);
+        if let (Some(entries), Some(canonical)) = (&existing_entries, &canonical_entries) {
+            if !plist_is_disabled(entries) && plist_owned_matches(entries, canonical) {
+                return Ok(());
+            }
+        }
+        // A rewrite (proven drift, explicit re-schedule, disabled
+        // agent being re-enabled) still preserves the user's extra
+        // top-level keys verbatim: they are outside this app's
+        // scope, and healing the schedule must not delete a
+        // `WorkingDirectory`/`EnvironmentVariables`/`KeepAlive` the
+        // user added on purpose. App-owned keys and `Disabled` are
+        // replaced by the canonical registration. An unparseable
+        // existing plist preserves nothing — there is no shape we
+        // can splice into safely.
+        let plist = match (&existing_text, &existing_entries) {
+            (Some(text), Some(entries)) => plist_with_preserved_user_keys(&plist, text, entries),
+            _ => plist,
+        };
         let p = sh_single_quote(&path.to_string_lossy());
         // launchd identity is the plist `Label`, and `unload`
         // resolves it from the file at unload time. When the
@@ -2199,11 +2279,21 @@ impl ScheduledMacros {
         // one until logout. Unload the old plist first in that
         // case (an unparseable label counts as changed), and
         // reload it if the write then fails so a failed edit does
-        // not leave the previous agent unloaded.
-        let label_changed = existing.as_deref().is_some_and(|bytes| {
-            launchd_plist_label(&String::from_utf8_lossy(bytes))
-                != Some(xml_escape(&task_name(m)).as_str())
-        });
+        // not leave the previous agent unloaded. The label is read
+        // semantically, so an entity/CDATA spelling or `plutil`
+        // layout of the SAME label does not read as a change.
+        let label_changed = existing.is_some()
+            && !existing_entries.as_deref().is_some_and(|entries| {
+                let labels: Vec<&PlistValue> = entries
+                    .iter()
+                    .filter(|e| e.key == "Label")
+                    .map(|e| &e.value)
+                    .collect();
+                !labels.is_empty()
+                    && labels
+                        .iter()
+                        .all(|v| matches!(v, PlistValue::Str(label) if *label == task_name(m)))
+            });
         if label_changed {
             env.runner
                 .run("launchctl", &format!("unload {p} 2>/dev/null"));
@@ -2611,9 +2701,15 @@ impl ScheduledMacros {
         cron_block_mismatch(text, m, &env.exe, self.recorded_onetime_boundary(m))
     }
 
+    /// macOS analogue of [`schtasks_spec_is_current`].
+    fn launchd_spec_is_current(&self, m: &ScheduledMacro, env: &SchedulerEnv) -> bool {
+        self.applied_spec_is_current(&task_name(m), &launchd_spec_key(m, &env.exe))
+    }
+
     /// macOS analogue of [`record_schtasks_marker`]. The launchd
-    /// `apply_all` gate is plist existence, not this marker — the
-    /// marker exists so the OneTime expiry heal
+    /// `apply_all` gate probes the plist itself and consults this
+    /// marker only for matching/unknown shapes; the
+    /// marker also exists so the OneTime expiry heal
     /// ([`ScheduledMacros::heal_expired_onetime`]) knows the effective
     /// boundary the plist was registered with, exactly like the
     /// other backends. (A legacy plist without a marker is parsed
@@ -2941,8 +3037,9 @@ fn cron_spec_key(m: &ScheduledMacro, exe: &str) -> String {
 }
 
 /// macOS analogue of [`cron_spec_key`] — prefixed `launchd:` for the
-/// same dual-boot reason. Only used for OneTime boundary bookkeeping;
-/// the launchd `apply_all` gate remains plist existence.
+/// same dual-boot reason. Used for OneTime boundary bookkeeping and
+/// as the trust anchor when the on-disk plist matches semantically
+/// or cannot be parsed (see [`launchd_plist_drift`]).
 fn launchd_spec_key(m: &ScheduledMacro, exe: &str) -> String {
     format!(
         "launchd:{}",
@@ -2960,9 +3057,9 @@ fn launchd_spec_key(m: &ScheduledMacro, exe: &str) -> String {
 // store+marker on the winner while the OS task still holds the
 // loser's schedule (or an external edit changes the OS side
 // afterwards). The marker then matches forever and the wrong
-// schedule fires forever. macOS never had this hole (the plist
-// byte-compare sees the OS side); these verdicts give Windows and
-// Linux the same present-but-drifted heal. Both are deliberately
+// schedule fires forever. macOS sees the OS side directly (the
+// plist probe, [`launchd_plist_drift`]); these verdicts give Windows
+// and Linux the same present-but-drifted heal. All are deliberately
 // conservative — only a PROVEN difference reports mismatch:
 // absent (user-deleted stays deleted), unreadable, unparseable and
 // hand-broken shapes all trust the marker, because a false
@@ -3128,6 +3225,8 @@ fn decode_schtasks_xml(bytes: &[u8]) -> Option<String> {
 /// close tag with its full (possibly prefixed) name.
 struct XmlTag<'a> {
     name: &'a str,
+    /// Byte index of the tag's `<`.
+    start: usize,
     /// Byte index just past the closing `>`.
     after: usize,
     kind: XmlTagKind,
@@ -3208,6 +3307,7 @@ fn xml_next_tag(xml: &str, from: usize) -> Option<XmlTag<'_>> {
             }
             return Some(XmlTag {
                 name,
+                start: lt,
                 after: j + 1,
                 kind: XmlTagKind::Close,
             });
@@ -3222,6 +3322,7 @@ fn xml_next_tag(xml: &str, from: usize) -> Option<XmlTag<'_>> {
                 Some(b'>') => {
                     return Some(XmlTag {
                         name,
+                        start: lt,
                         after: j + 1,
                         kind: XmlTagKind::Open,
                     })
@@ -3229,6 +3330,7 @@ fn xml_next_tag(xml: &str, from: usize) -> Option<XmlTag<'_>> {
                 Some(b'/') if bytes.get(j + 1) == Some(&b'>') => {
                     return Some(XmlTag {
                         name,
+                        start: lt,
                         after: j + 2,
                         kind: XmlTagKind::SelfClosing,
                     })
@@ -3964,33 +4066,503 @@ fn marker_onetime_stamp(marker: &str, sep: &str) -> Option<NaiveDateTime> {
 /// integer pairs. Legacy macOS registrations recorded no marker, so
 /// the plist itself is the boundary record. `None` when any key is
 /// missing/unparseable (a recurring plist, or a hand-edited one) —
-/// the caller then falls back to the picked candidate.
-/// The `Label` string of a launchd plist as written (XML-escaped
-/// form), or `None` when absent/unparseable. Compared against
-/// the escaped task name by [`ScheduledMacros::write_launchd`]
-/// to tell a label change from a same-label rewrite.
-fn launchd_plist_label(plist: &str) -> Option<&str> {
-    let needle = "<key>Label</key><string>";
-    let start = plist.find(needle)? + needle.len();
-    let rest = &plist[start..];
-    let end = rest.find("</string>")?;
-    Some(&rest[..end])
-}
-
+/// the caller then falls back to the picked candidate. Parsed
+/// semantically ([`parse_launchd_plist`]), so a `plutil`-reformatted
+/// legacy plist (whitespace between key and value, reordered keys,
+/// the array-of-one-dict calendar spelling) still yields its
+/// boundary instead of falling back to a picked candidate that may
+/// already be past — which would let the expiry heal remove a
+/// registration that was rolled forward and has not fired yet.
 fn plist_onetime_boundary(plist: &str) -> Option<NaiveDateTime> {
-    let value = |key: &str| -> Option<u32> {
-        let needle = format!("<key>{key}</key><integer>");
-        let start = plist.find(&needle)? + needle.len();
-        let rest = &plist[start..];
-        let end = rest.find("</integer>")?;
-        rest[..end].trim().parse().ok()
+    let entries = parse_launchd_plist(plist)?;
+    let calendar = plist_last_value(&entries, "StartCalendarInterval")?;
+    let dict = match calendar {
+        PlistValue::Dict(dict) => dict,
+        PlistValue::Array(items) if items.len() == 1 => match &items[0] {
+            PlistValue::Dict(dict) => dict,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let value = |key: &str| -> Option<i64> {
+        dict.iter()
+            .rev()
+            .find(|(k, _)| k == key)
+            .and_then(|(_, v)| match v {
+                PlistValue::Int(n) => Some(*n),
+                _ => None,
+            })
     };
     NaiveDate::from_ymd_opt(
         i32::try_from(value("Year")?).ok()?,
-        value("Month")?,
-        value("Day")?,
+        u32::try_from(value("Month")?).ok()?,
+        u32::try_from(value("Day")?).ok()?,
     )?
-    .and_hms_opt(value("Hour")?, value("Minute")?, 0)
+    .and_hms_opt(
+        u32::try_from(value("Hour")?).ok()?,
+        u32::try_from(value("Minute")?).ok()?,
+        0,
+    )
+}
+
+// ---------------- macOS plist semantic probe ----------------
+//
+// The launchd plist is a user-visible file other tools rewrite:
+// `plutil -convert xml1` reindents and may reorder keys, editors
+// respell entities, and users add keys this app does not own
+// (`WorkingDirectory`, `EnvironmentVariables`, `RunAtLoad`,
+// `KeepAlive`, `Disabled`, ...). A byte-compare against the
+// canonical registration reads every one of those as drift and
+// "heals" by rewriting the file — deleting the user's keys,
+// re-enabling a disabled agent, and resetting the `StartInterval`
+// clock. So the macOS verdict is semantic, with the same
+// conservative shape as the Windows/Linux probes: only a PROVEN
+// difference in a field this app owns (`Label`,
+// `ProgramArguments`, `StartCalendarInterval`/`StartInterval`, and
+// the absence of a competing `Program`) is drift; a disabled agent
+// is user intent; anything unparseable (garbage, a binary plist,
+// an oversized file) is unknown and trusts the recorded marker.
+
+/// Largest on-disk plist the semantic probe will parse. The
+/// canonical registration is ~1 KB; user extras can grow it, but a
+/// multi-megabyte file is not a shape to judge at startup.
+const LAUNCHD_PLIST_PROBE_MAX_BYTES: usize = 4 * 1024 * 1024;
+
+/// Top-level keys this app owns in the LaunchAgent plist. A rewrite
+/// replaces these (plus `Disabled`, whose removal is what
+/// re-enabling means) and preserves every other top-level key.
+const LAUNCHD_OWNED_KEYS: [&str; 6] = [
+    "Label",
+    "Program",
+    "ProgramArguments",
+    "StartCalendarInterval",
+    "StartInterval",
+    "Disabled",
+];
+
+/// A parsed plist value. `Other` covers `<real>`/`<date>`/`<data>`
+/// and malformed integers: preserved verbatim in user keys, never
+/// equal to an app-owned expectation.
+#[derive(Debug, Clone, PartialEq)]
+enum PlistValue {
+    Str(String),
+    Int(i64),
+    Bool(bool),
+    Array(Vec<PlistValue>),
+    Dict(Vec<(String, PlistValue)>),
+    Other,
+}
+
+/// One top-level `<key>`/value pair of a LaunchAgent plist, with
+/// the raw source span so a rewrite can preserve user keys
+/// verbatim.
+#[derive(Debug)]
+struct PlistEntry {
+    key: String,
+    value: PlistValue,
+    start: usize,
+    end: usize,
+}
+
+/// The semantic verdict on an on-disk LaunchAgent plist.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LaunchdPlistDrift {
+    /// App-owned fields match the current spec (serialisation
+    /// variants and extra user keys included).
+    Match,
+    /// An app-owned field provably differs.
+    Mismatch,
+    /// The user disabled the agent (`Disabled`): never heal it
+    /// back on, whatever else differs.
+    Disabled,
+    /// Unparseable/oversized/binary: trust the recorded marker.
+    Unknown,
+}
+
+/// Judge the on-disk plist bytes against `m`'s current spec.
+/// `onetime` is the recorded effective OneTime boundary when there
+/// is one (a rolled-forward registration must compare against the
+/// boundary it was installed with, not a fresh roll).
+fn launchd_plist_drift(
+    bytes: &[u8],
+    m: &ScheduledMacro,
+    exe: &str,
+    onetime: Option<NaiveDateTime>,
+) -> LaunchdPlistDrift {
+    if bytes.len() > LAUNCHD_PLIST_PROBE_MAX_BYTES {
+        return LaunchdPlistDrift::Unknown;
+    }
+    // The XML decoder is shared with the schtasks probe: UTF-8,
+    // UTF-16/32 with or without BOM. A binary plist decodes as
+    // none of those (or fails the parse) and stays unknown.
+    let Some(text) = decode_schtasks_xml(bytes) else {
+        return LaunchdPlistDrift::Unknown;
+    };
+    let Some(entries) = parse_launchd_plist(&text) else {
+        return LaunchdPlistDrift::Unknown;
+    };
+    if plist_is_disabled(&entries) {
+        return LaunchdPlistDrift::Disabled;
+    }
+    let (hh, mm) = parse_time(&m.time);
+    let canonical = launchd_plist_at(m, exe, hh, mm, onetime);
+    let Some(canonical_entries) = parse_launchd_plist(&canonical) else {
+        return LaunchdPlistDrift::Unknown;
+    };
+    if plist_owned_matches(&entries, &canonical_entries) {
+        LaunchdPlistDrift::Match
+    } else {
+        LaunchdPlistDrift::Mismatch
+    }
+}
+
+/// Whether the user disabled the agent. `Disabled` is a boolean in
+/// the launchd schema; integer/string spellings a hand edit might
+/// use are treated as the same intent — erring toward not
+/// re-enabling. Any `Disabled` entry counts (duplicate keys are
+/// not a shape to gamble a re-enable on).
+fn plist_is_disabled(entries: &[PlistEntry]) -> bool {
+    entries.iter().filter(|e| e.key == "Disabled").any(|e| {
+        matches!(&e.value, PlistValue::Bool(true))
+            || matches!(&e.value, PlistValue::Int(n) if *n != 0)
+            || matches!(&e.value, PlistValue::Str(v)
+            if matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "yes" | "1"))
+    })
+}
+
+/// The last value for `key` (plist dict semantics for duplicates),
+/// or `None` when absent.
+fn plist_last_value<'a>(entries: &'a [PlistEntry], key: &str) -> Option<&'a PlistValue> {
+    entries
+        .iter()
+        .rev()
+        .find(|e| e.key == key)
+        .map(|e| &e.value)
+}
+
+/// Whether the app-owned fields of `entries` match the canonical
+/// registration. Extra user keys are ignored; a duplicated
+/// app-owned key never matches (which copy launchd honours is not
+/// worth guessing — the heal normalises it, preserving user keys).
+fn plist_owned_matches(entries: &[PlistEntry], canonical: &[PlistEntry]) -> bool {
+    for key in LAUNCHD_OWNED_KEYS {
+        if key != "Disabled" && entries.iter().filter(|e| e.key == key).count() > 1 {
+            return false;
+        }
+    }
+    // A competing `Program` is drift even beside matching
+    // `ProgramArguments`: which one launchd runs is its choice,
+    // not a serialisation variant.
+    if plist_last_value(entries, "Program").is_some() {
+        return false;
+    }
+    if plist_last_value(entries, "Label") != plist_last_value(canonical, "Label") {
+        return false;
+    }
+    fn arguments<'a>(entries: &'a [PlistEntry]) -> Option<Vec<&'a str>> {
+        match plist_last_value(entries, "ProgramArguments") {
+            Some(PlistValue::Array(items)) => items
+                .iter()
+                .map(|item| match item {
+                    PlistValue::Str(s) => Some(s.as_str()),
+                    _ => None,
+                })
+                .collect(),
+            _ => None,
+        }
+    }
+    if arguments(entries) != arguments(canonical) || arguments(canonical).is_none() {
+        return false;
+    }
+    // Exactly the canonical trigger: a calendar registration with
+    // an added `StartInterval` (or vice versa) fires extra times.
+    match (
+        plist_last_value(canonical, "StartCalendarInterval"),
+        plist_last_value(canonical, "StartInterval"),
+    ) {
+        (Some(want), None) => {
+            plist_last_value(entries, "StartInterval").is_none()
+                && plist_last_value(entries, "StartCalendarInterval")
+                    .is_some_and(|got| plist_calendar_matches(got, want))
+        }
+        (None, Some(want)) => {
+            plist_last_value(entries, "StartCalendarInterval").is_none()
+                && plist_last_value(entries, "StartInterval") == Some(want)
+        }
+        _ => false,
+    }
+}
+
+/// Calendar-interval equivalence: a single dict and an array of
+/// dicts are the same launchd trigger, dict key order and array
+/// order do not matter, duplicate dicts are harmless, and
+/// `Weekday` 7 is Sunday just like 0. Values must be integers —
+/// a `<string>14</string>` Hour is a shape launchd does not
+/// honour, so it is drift to heal, not a variant to trust. Extra
+/// keys inside a calendar dict (a `Month` narrowing a Daily
+/// schedule) change when it fires and likewise never match.
+fn plist_calendar_matches(got: &PlistValue, want: &PlistValue) -> bool {
+    fn normalise(value: &PlistValue) -> Option<Vec<Vec<(String, i64)>>> {
+        let dicts: Vec<&Vec<(String, PlistValue)>> = match value {
+            PlistValue::Dict(dict) => vec![dict],
+            PlistValue::Array(items) => items
+                .iter()
+                .map(|item| match item {
+                    PlistValue::Dict(dict) => Some(dict),
+                    _ => None,
+                })
+                .collect::<Option<Vec<_>>>()?,
+            _ => return None,
+        };
+        let mut out: Vec<Vec<(String, i64)>> = Vec::new();
+        for dict in dicts {
+            let mut pairs: Vec<(String, i64)> = Vec::new();
+            for (key, value) in dict {
+                let PlistValue::Int(n) = value else {
+                    return None;
+                };
+                let n = if key == "Weekday" && *n == 7 { 0 } else { *n };
+                // Duplicate key inside one dict: last wins.
+                pairs.retain(|(k, _)| k != key);
+                pairs.push((key.clone(), n));
+            }
+            pairs.sort();
+            out.push(pairs);
+        }
+        out.sort();
+        out.dedup();
+        Some(out)
+    }
+    match (normalise(got), normalise(want)) {
+        (Some(got), Some(want)) => got == want,
+        _ => false,
+    }
+}
+
+/// The canonical plist with the user's extra top-level keys from
+/// the existing plist spliced in verbatim (raw source spans, so
+/// nested dicts/arrays, comments inside an entry and the user's
+/// own formatting survive). App-owned keys and `Disabled` are not
+/// preserved — the canonical registration replaces them.
+fn plist_with_preserved_user_keys(
+    canonical: &str,
+    existing_text: &str,
+    entries: &[PlistEntry],
+) -> String {
+    let preserved: Vec<&str> = entries
+        .iter()
+        .filter(|e| !LAUNCHD_OWNED_KEYS.contains(&e.key.as_str()))
+        .map(|e| &existing_text[e.start..e.end])
+        .collect();
+    if preserved.is_empty() {
+        return canonical.to_string();
+    }
+    let Some(head) = canonical.strip_suffix("</dict></plist>") else {
+        return canonical.to_string();
+    };
+    format!("{head}  {}\n</dict></plist>", preserved.join("\n  "))
+}
+
+/// Parse an XML plist's top-level dict entries. Deliberately a
+/// small scanner over [`xml_next_tag`] (comments, CDATA, processing
+/// instructions and the DOCTYPE are skipped by it), not a general
+/// XML parser: anything it cannot shape confidently is `None`
+/// (unknown — trust the marker), never a guessed entry. Requires
+/// the `<plist><dict>...</dict></plist>` root launchd requires; a
+/// bare dict fragment is unknown, not a match. String text is NOT
+/// trimmed (a path's leading/trailing spaces are significant) and
+/// entities/CDATA decode to the value launchd would see.
+fn parse_launchd_plist(xml: &str) -> Option<Vec<PlistEntry>> {
+    let mut pos = 0usize;
+    let root = plist_expect_tag(xml, &mut pos)?;
+    if root.name != "plist" || root.kind != XmlTagKind::Open {
+        return None;
+    }
+    let dict = plist_expect_tag(xml, &mut pos)?;
+    if dict.name != "dict" {
+        return None;
+    }
+    let entries = if dict.kind == XmlTagKind::SelfClosing {
+        Vec::new()
+    } else if dict.kind == XmlTagKind::Open {
+        plist_parse_dict_entries(xml, &mut pos, 0)?
+    } else {
+        return None;
+    };
+    let close = plist_expect_tag(xml, &mut pos)?;
+    if close.name != "plist" || close.kind != XmlTagKind::Close {
+        return None;
+    }
+    // Only whitespace (and skipped comments/PIs) may follow.
+    if xml_next_tag(xml, pos).is_some() || !plist_gap_is_blank(&xml[pos..]) {
+        return None;
+    }
+    Some(entries)
+}
+
+/// The next tag, requiring only whitespace (and skipped
+/// comments/PIs/DOCTYPE) before it: character data between plist
+/// elements is malformed. Advances `pos` past the tag.
+fn plist_expect_tag<'a>(xml: &'a str, pos: &mut usize) -> Option<XmlTag<'a>> {
+    let tag = xml_next_tag(xml, *pos)?;
+    if !plist_gap_is_blank(&xml[*pos..tag.start]) {
+        return None;
+    }
+    *pos = tag.after;
+    Some(tag)
+}
+
+/// Whether the text between plist elements is only whitespace and
+/// the constructs `xml_next_tag` skips (comments, PIs, the
+/// DOCTYPE); any other character data is malformed.
+fn plist_gap_is_blank(gap: &str) -> bool {
+    let mut gap = gap;
+    loop {
+        gap = gap.trim_start();
+        let skipped = if let Some(rest) = gap.strip_prefix("<!--") {
+            rest.find("-->").map(|e| &rest[e + 3..])
+        } else if let Some(rest) = gap.strip_prefix("<?") {
+            rest.find("?>").map(|e| &rest[e + 2..])
+        } else if let Some(rest) = gap.strip_prefix("<!") {
+            rest.find('>').map(|e| &rest[e + 1..])
+        } else {
+            None
+        };
+        match skipped {
+            Some(rest) => gap = rest,
+            None => return gap.trim().is_empty(),
+        }
+    }
+}
+
+/// Parse `<key>`/value pairs up to the matching `</dict>`
+/// (`pos` is just past the opening `<dict>`).
+fn plist_parse_dict_entries(xml: &str, pos: &mut usize, depth: usize) -> Option<Vec<PlistEntry>> {
+    if depth > 64 {
+        return None;
+    }
+    let mut entries = Vec::new();
+    loop {
+        let tag = plist_expect_tag(xml, pos)?;
+        match (tag.name, tag.kind) {
+            ("dict", XmlTagKind::Close) => return Some(entries),
+            ("key", XmlTagKind::Open) => {
+                let start = tag.start;
+                let key = plist_leaf_text(xml, pos, "key")?;
+                let value = plist_parse_value(xml, pos, depth + 1)?;
+                entries.push(PlistEntry {
+                    key,
+                    value,
+                    start,
+                    end: *pos,
+                });
+            }
+            ("key", XmlTagKind::SelfClosing) => {
+                let start = tag.start;
+                let value = plist_parse_value(xml, pos, depth + 1)?;
+                entries.push(PlistEntry {
+                    key: String::new(),
+                    value,
+                    start,
+                    end: *pos,
+                });
+            }
+            _ => return None,
+        }
+    }
+}
+
+/// Parse one plist value element at `pos`.
+fn plist_parse_value(xml: &str, pos: &mut usize, depth: usize) -> Option<PlistValue> {
+    if depth > 64 {
+        return None;
+    }
+    let tag = plist_expect_tag(xml, pos)?;
+    match (tag.name, tag.kind) {
+        ("string", XmlTagKind::Open) => Some(PlistValue::Str(plist_leaf_text(xml, pos, "string")?)),
+        ("string", XmlTagKind::SelfClosing) => Some(PlistValue::Str(String::new())),
+        ("integer", XmlTagKind::Open) => {
+            let text = plist_leaf_text(xml, pos, "integer")?;
+            Some(match text.trim().parse::<i64>() {
+                Ok(n) => PlistValue::Int(n),
+                Err(_) => PlistValue::Other,
+            })
+        }
+        ("true", XmlTagKind::SelfClosing) => Some(PlistValue::Bool(true)),
+        ("false", XmlTagKind::SelfClosing) => Some(PlistValue::Bool(false)),
+        ("true", XmlTagKind::Open) => {
+            plist_leaf_text(xml, pos, "true")?;
+            Some(PlistValue::Bool(true))
+        }
+        ("false", XmlTagKind::Open) => {
+            plist_leaf_text(xml, pos, "false")?;
+            Some(PlistValue::Bool(false))
+        }
+        ("array", XmlTagKind::SelfClosing) => Some(PlistValue::Array(Vec::new())),
+        ("array", XmlTagKind::Open) => {
+            let mut items = Vec::new();
+            loop {
+                // Peek: `</array>` ends it, anything else is a value.
+                let save = *pos;
+                let next = plist_expect_tag(xml, pos)?;
+                if next.name == "array" && next.kind == XmlTagKind::Close {
+                    return Some(PlistValue::Array(items));
+                }
+                *pos = save;
+                items.push(plist_parse_value(xml, pos, depth + 1)?);
+            }
+        }
+        ("dict", XmlTagKind::SelfClosing) => Some(PlistValue::Dict(Vec::new())),
+        ("dict", XmlTagKind::Open) => {
+            let entries = plist_parse_dict_entries(xml, pos, depth + 1)?;
+            Some(PlistValue::Dict(
+                entries.into_iter().map(|e| (e.key, e.value)).collect(),
+            ))
+        }
+        // `<real>`/`<date>`/`<data>` and anything else leaf-shaped:
+        // a value we preserve but never compare equal. A nested
+        // element inside makes the whole shape unknown.
+        (_, XmlTagKind::SelfClosing) => Some(PlistValue::Other),
+        (name, XmlTagKind::Open) => {
+            plist_leaf_text(xml, pos, name)?;
+            Some(PlistValue::Other)
+        }
+        _ => None,
+    }
+}
+
+/// Character data of a leaf element whose opening tag was just
+/// consumed, up to its close tag: entities decoded, CDATA literal,
+/// comments/PIs skipped, nested markup unknown. NOT trimmed —
+/// unlike the schtasks probe's [`xml_inner_text`], plist string
+/// whitespace is significant. Raw CR/CRLF normalise to LF as XML
+/// requires (an entity `&#13;` still decodes to a real CR).
+fn plist_leaf_text(xml: &str, pos: &mut usize, name: &str) -> Option<String> {
+    let mut out = String::new();
+    loop {
+        let lt = xml[*pos..].find('<')? + *pos;
+        let raw = &xml[*pos..lt];
+        out.push_str(&xml_unescape(
+            &raw.replace("\r\n", "\n").replace('\r', "\n"),
+        )?);
+        let tail = &xml[lt..];
+        if let Some(cdata) = tail.strip_prefix("<![CDATA[") {
+            let end = cdata.find("]]>")?;
+            out.push_str(&cdata[..end].replace("\r\n", "\n").replace('\r', "\n"));
+            *pos = lt + "<![CDATA[".len() + end + "]]>".len();
+        } else if tail.starts_with("<!--") {
+            *pos = lt + tail.find("-->")? + 3;
+        } else if tail.starts_with("<?") {
+            *pos = lt + tail.find("?>")? + 2;
+        } else {
+            let tag = xml_next_tag(xml, lt)?;
+            if tag.name != name || tag.kind != XmlTagKind::Close {
+                return None;
+            }
+            *pos = tag.after;
+            return Some(out);
+        }
+    }
 }
 
 // ---------------- Linux: crontab ----------------
@@ -12965,6 +13537,373 @@ mod tests {
         let daily = launchd_plist(&entry(Frequency::Daily), "exe", 14, 30);
         assert_eq!(plist_onetime_boundary(&daily), None);
         assert_eq!(plist_onetime_boundary("not a plist"), None);
+        // A plutil-reformatted legacy plist (whitespace between key
+        // and value, array-of-one-dict calendar) still yields its
+        // boundary instead of falling back to the picked candidate.
+        let variant = plist
+            .replace(
+                "<key>StartCalendarInterval</key><dict>",
+                "<key>StartCalendarInterval</key>\n<array>\n<dict>",
+            )
+            .replace(
+                "          </dict>\n</dict></plist>",
+                "</dict>\n</array>\n</dict></plist>",
+            )
+            .replace(
+                "<key>Year</key><integer>2099</integer>",
+                "<key>Year</key>\n\t<integer>2099</integer>",
+            );
+        assert_eq!(
+            plist_onetime_boundary(&variant),
+            NaiveDate::from_ymd_opt(2099, 6, 10)
+                .unwrap()
+                .and_hms_opt(14, 30, 0)
+        );
+        // A string-typed Year is not a boundary launchd honours.
+        let string_year = plist.replace(
+            "<key>Year</key><integer>2099</integer>",
+            "<key>Year</key><string>2099</string>",
+        );
+        assert_eq!(plist_onetime_boundary(&string_year), None);
+    }
+
+    /// Semantic plist drift verdicts: serialisation variants and
+    /// extra user keys are not drift, a disabled agent is never
+    /// drift, a proven app-owned difference is, and unparseable
+    /// shapes trust the marker. (The byte-compare this replaces
+    /// read every variant below as drift and rewrote the file,
+    /// deleting user keys and re-enabling disabled agents.)
+    #[test]
+    fn launchd_plist_drift_verdicts() {
+        let exe = "/usr/local/bin/openrecorder";
+        let mut m = entry(Frequency::Daily);
+        m.file = "/tmp/macros/a & <b>.mcr".into();
+        m.first_run = "2020-01-01T00:00:00".into(); // guard stamp 202001011430
+        let canonical = launchd_plist(&m, exe, 14, 30);
+        let verdict = |plist: &str| launchd_plist_drift(plist.as_bytes(), &m, exe, None);
+        assert_eq!(verdict(&canonical), LaunchdPlistDrift::Match);
+
+        // plutil-style reformat: reordered keys, indentation,
+        // comments, CDATA and numeric-entity spellings, the
+        // array-of-one-dict calendar form, and extra user keys.
+        let variant = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- hand-edited -->
+	<key>WorkingDirectory</key>
+	<string>/tmp</string>
+	<key>StartCalendarInterval</key>
+	<array>
+		<dict>
+			<key>Minute</key>
+			<integer>30</integer>
+			<key>Hour</key>
+			<integer>14</integer>
+		</dict>
+	</array>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/bin/sh</string>
+		<string>-c</string>
+		<string><![CDATA[[ "$(date +%Y%m%d%H%M)" -ge 202001011430 ] && exec "$0" "$@"]]></string>
+		<string>/usr/local/bin/openrecorder</string>
+		<string><![CDATA[/tmp/macros/a & <b>.mcr]]></string>
+		<string>/a</string>
+		<string>/c</string>
+	</array>
+	<key>Label</key>
+	<string>a &#38; &lt;b&gt;.mcr - Macro</string>
+	<key>RunAtLoad</key>
+	<false/>
+	<key>KeepAlive</key>
+	<dict><key>SuccessfulExit</key><false/></dict>
+	<key>EnvironmentVariables</key>
+	<dict><key>PATH</key><string>/usr/bin</string></dict>
+</dict>
+</plist>
+"#;
+        assert_eq!(verdict(variant), LaunchdPlistDrift::Match, "variant+extras");
+
+        // UTF-16 serialisation of the same registration.
+        let mut utf16 = vec![0xFF, 0xFE];
+        for unit in canonical.encode_utf16() {
+            utf16.extend_from_slice(&unit.to_le_bytes());
+        }
+        assert_eq!(
+            launchd_plist_drift(&utf16, &m, exe, None),
+            LaunchdPlistDrift::Match,
+            "utf16"
+        );
+
+        // Disabled is user intent — even beside real drift, and in
+        // the integer/string spellings a hand edit might use.
+        for disabled in [
+            "<key>Disabled</key><true/>",
+            "<key>Disabled</key><integer>1</integer>",
+            "<key>Disabled</key><string>true</string>",
+        ] {
+            let plist = canonical
+                .replace("<integer>14</integer>", "<integer>9</integer>")
+                .replace("</dict></plist>", &format!("{disabled}</dict></plist>"));
+            assert_eq!(verdict(&plist), LaunchdPlistDrift::Disabled, "{disabled}");
+        }
+        let enabled = canonical.replace(
+            "</dict></plist>",
+            "<key>Disabled</key><false/></dict></plist>",
+        );
+        assert_eq!(
+            verdict(&enabled),
+            LaunchdPlistDrift::Match,
+            "Disabled=false"
+        );
+
+        // Proven app-owned drift heals.
+        for (name, plist) in [
+            (
+                "hour",
+                canonical.replace("<integer>14</integer>", "<integer>9</integer>"),
+            ),
+            (
+                "minute as string",
+                canonical.replace(
+                    "<key>Minute</key><integer>30</integer>",
+                    "<key>Minute</key><string>30</string>",
+                ),
+            ),
+            (
+                "calendar narrowed by Month",
+                canonical.replace(
+                    "<key>Minute</key><integer>30</integer>",
+                    "<key>Minute</key><integer>30</integer>\
+                     <key>Month</key><integer>6</integer>",
+                ),
+            ),
+            (
+                "extra StartInterval",
+                canonical.replace(
+                    "</dict></plist>",
+                    "<key>StartInterval</key><integer>60</integer></dict></plist>",
+                ),
+            ),
+            (
+                "competing Program",
+                canonical.replace(
+                    "</dict></plist>",
+                    "<key>Program</key><string>/bin/true</string></dict></plist>",
+                ),
+            ),
+            (
+                "label",
+                canonical.replace("a &amp; &lt;b&gt;.mcr - Macro", "other - Macro"),
+            ),
+            (
+                "extra argument",
+                canonical.replace(
+                    "<string>/c</string>",
+                    "<string>/c</string><string>/x</string>",
+                ),
+            ),
+            (
+                "duplicate Label",
+                canonical.replace(
+                    "</dict></plist>",
+                    "<key>Label</key><string>a &amp; &lt;b&gt;.mcr - Macro</string>\
+                     </dict></plist>",
+                ),
+            ),
+        ] {
+            assert_eq!(verdict(&plist), LaunchdPlistDrift::Mismatch, "{name}");
+        }
+
+        // Weekday 7 is Sunday, like 0; Weekday 1 is drift.
+        let mut sunday = entry(Frequency::Weekly);
+        sunday.day_of_week = 0;
+        sunday.first_run = "2020-01-01T00:00:00".into();
+        let weekly = launchd_plist(&sunday, exe, 14, 30);
+        let weekday = |n: i32| {
+            weekly.replace(
+                "<key>Weekday</key><integer>0</integer>",
+                &format!("<key>Weekday</key><integer>{n}</integer>"),
+            )
+        };
+        assert_eq!(
+            launchd_plist_drift(weekday(7).as_bytes(), &sunday, exe, None),
+            LaunchdPlistDrift::Match,
+            "Weekday 7 == Sunday"
+        );
+        assert_eq!(
+            launchd_plist_drift(weekday(1).as_bytes(), &sunday, exe, None),
+            LaunchdPlistDrift::Mismatch,
+            "Weekday 1"
+        );
+
+        // Hourly StartInterval: exact seconds match, a calendar
+        // trigger in its place is drift.
+        let mut hourly = entry(Frequency::Hourly); // 2h30m -> StartInterval
+        hourly.first_run = "2020-01-01T00:00:00".into();
+        let hourly_plist = launchd_plist(&hourly, exe, 14, 30);
+        assert!(hourly_plist.contains("<key>StartInterval</key><integer>9000</integer>"));
+        assert_eq!(
+            launchd_plist_drift(hourly_plist.as_bytes(), &hourly, exe, None),
+            LaunchdPlistDrift::Match
+        );
+        let swapped = hourly_plist.replace(
+            "<key>StartInterval</key><integer>9000</integer>",
+            "<key>StartCalendarInterval</key><dict>\
+             <key>Hour</key><integer>14</integer></dict>",
+        );
+        assert_eq!(
+            launchd_plist_drift(swapped.as_bytes(), &hourly, exe, None),
+            LaunchdPlistDrift::Mismatch,
+            "calendar instead of interval"
+        );
+
+        // Unknown shapes trust the marker: garbage, a binary
+        // plist, a bare dict fragment, a truncated file.
+        for (name, bytes) in [
+            ("garbage", b"not a plist".to_vec()),
+            ("binary", b"bplist00\xd0\x01\x02".to_vec()),
+            (
+                "bare dict",
+                b"<dict><key>Label</key><string>x</string></dict>".to_vec(),
+            ),
+            (
+                "truncated",
+                canonical.as_bytes()[..canonical.len() / 2].to_vec(),
+            ),
+        ] {
+            assert_eq!(
+                launchd_plist_drift(&bytes, &m, exe, None),
+                LaunchdPlistDrift::Unknown,
+                "{name}"
+            );
+        }
+    }
+
+    /// `write_launchd` semantic skip + preservation: a variant
+    /// plist with user keys is left byte-for-byte (no unload;load
+    /// clock reset), while a rewrite for proven drift — or an
+    /// explicit re-schedule of a disabled agent — preserves the
+    /// user keys and drops `Disabled`.
+    #[test]
+    fn write_launchd_preserves_user_keys_and_skips_semantic_match() {
+        let dir = tmpdir("launchd_preserve");
+        let _ = fs::remove_dir_all(&dir);
+        let launchd = dir.join("LaunchAgents");
+        fs::create_dir_all(&launchd).unwrap();
+        let rec = Rec::default();
+        let env = test_env(rec.clone(), launchd.clone());
+        let mut m = entry(Frequency::Daily);
+        m.file = "/tmp/macros/a & b.mcr".into();
+        m.first_run = "2020-01-01T00:00:00".into();
+        let plist_path = launchd.join("a & b.mcr - Macro.plist");
+        let store = ScheduledMacros::at_path(dir.join("scheduled.json"));
+
+        // Variant spelling of the same registration + user keys.
+        let variant = launchd_plist(&m, &env.exe, 14, 30)
+            .replace("a &amp; b.mcr - Macro", "a &#38; b.mcr - Macro")
+            .replace(
+                "</dict></plist>",
+                "<key>WorkingDirectory</key><string>/tmp</string>\
+                 <key>RunAtLoad</key><true/></dict></plist>",
+            );
+        fs::write(&plist_path, &variant).unwrap();
+        store.write_launchd(&m, 14, 30, &env, None).unwrap();
+        assert!(
+            rec.calls().is_empty(),
+            "semantic match churned: {:?}",
+            rec.calls()
+        );
+        assert_eq!(fs::read_to_string(&plist_path).unwrap(), variant);
+
+        // Drifted hour + Disabled + user keys, explicit write:
+        // heals the hour, re-enables, preserves the user keys.
+        let drifted = variant
+            .replace("<integer>14</integer>", "<integer>9</integer>")
+            .replace(
+                "</dict></plist>",
+                "<key>Disabled</key><true/></dict></plist>",
+            );
+        fs::write(&plist_path, &drifted).unwrap();
+        store.write_launchd(&m, 14, 30, &env, None).unwrap();
+        let calls = rec.calls();
+        assert_eq!(calls.len(), 1, "same label, compound reload: {calls:?}");
+        assert!(calls[0].1.contains("unload") && calls[0].1.contains("launchctl load"));
+        let healed = fs::read_to_string(&plist_path).unwrap();
+        assert!(healed.contains("<integer>14</integer>"), "{healed}");
+        assert!(
+            healed.contains("<key>WorkingDirectory</key><string>/tmp</string>"),
+            "{healed}"
+        );
+        assert!(healed.contains("<key>RunAtLoad</key><true/>"), "{healed}");
+        assert!(!healed.contains("Disabled"), "{healed}");
+        assert_eq!(
+            launchd_plist_drift(healed.as_bytes(), &m, &env.exe, None),
+            LaunchdPlistDrift::Match
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Startup heal on macOS respects a disabled agent and user
+    /// keys, but still heals proven drift (preserving the keys).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn apply_all_macos_respects_disabled_and_user_keys_but_heals_drift() {
+        let dir = tmpdir("apply_macos_plistdrift");
+        let _ = fs::remove_dir_all(&dir);
+        let launchd = dir.join("LaunchAgents");
+        fs::create_dir_all(&dir).unwrap();
+        let mcr = dir.join("test.mcr");
+        fs::write(&mcr, "DELAY : 1\n").unwrap();
+        let m = file_entry(&mcr.to_string_lossy(), Frequency::Daily); // 14:30
+        let plist_path = launchd.join("test.mcr - Macro.plist");
+
+        let rec = Rec::default();
+        let env = test_env(rec.clone(), launchd.clone());
+        let mut store = ScheduledMacros::at_path(dir.join("scheduled.json"));
+        store.all.push(m.clone());
+        assert_eq!(store.apply(&m, &env), ApplyOutcome::Applied);
+        assert_eq!(rec.calls().len(), 1);
+
+        // User disables the agent, adds a key, and the hour drifts:
+        // startup must not re-enable or rewrite anything.
+        let disabled = fs::read_to_string(&plist_path)
+            .unwrap()
+            .replace("<integer>14</integer>", "<integer>9</integer>")
+            .replace(
+                "</dict></plist>",
+                "<key>Disabled</key><true/>\
+                 <key>WorkingDirectory</key><string>/tmp</string></dict></plist>",
+            );
+        fs::write(&plist_path, &disabled).unwrap();
+        store.apply_all(&env);
+        assert_eq!(rec.calls().len(), 1, "disabled agent healed back on");
+        assert_eq!(fs::read_to_string(&plist_path).unwrap(), disabled);
+
+        // Re-enabled by hand, still drifted: heal the hour,
+        // preserve the user key.
+        let drifted = disabled.replace("<key>Disabled</key><true/>", "");
+        fs::write(&plist_path, &drifted).unwrap();
+        store.apply_all(&env);
+        assert_eq!(rec.calls().len(), 2, "drifted plist must heal");
+        let healed = fs::read_to_string(&plist_path).unwrap();
+        assert!(healed.contains("<integer>14</integer>"), "{healed}");
+        assert!(
+            healed.contains("<key>WorkingDirectory</key><string>/tmp</string>"),
+            "{healed}"
+        );
+
+        // A matching plist with another user key: no churn.
+        let variant = healed.replace(
+            "</dict></plist>",
+            "<key>RunAtLoad</key><true/></dict></plist>",
+        );
+        fs::write(&plist_path, &variant).unwrap();
+        store.apply_all(&env);
+        assert_eq!(rec.calls().len(), 2, "user key churned the plist");
+        assert_eq!(fs::read_to_string(&plist_path).unwrap(), variant);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// Already-missed OneTime heal (macOS, legacy plist): a plist

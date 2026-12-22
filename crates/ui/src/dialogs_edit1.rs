@@ -2616,6 +2616,18 @@ mod tests {
         assert_eq!(combo_index_for_text(&items, "beta"), 1);
         assert_eq!(combo_index_for_text(&items, "Gamma"), -1);
         assert_eq!(combo_index_for_text(&[], "Alpha"), -1);
+        // Deliberately NOT folded like Find/type-ahead: the combo
+        // text is stored data (a window/process pattern), and a
+        // preselected index syncs the field text from the list
+        // item, so matching a space-separator / decomposed /
+        // invisible spelling would silently rewrite the stored
+        // pattern on refresh or a no-op OK (the GOTO preselect
+        // rule). Those spellings stay unselected, text verbatim.
+        let items = vec!["Log Off".to_string(), "Caf\u{e9}".to_string()];
+        assert_eq!(combo_index_for_text(&items, "Log\u{a0}Off"), -1);
+        assert_eq!(combo_index_for_text(&items, "Cafe\u{301}"), -1);
+        assert_eq!(combo_index_for_text(&items, "Log\u{200b} Off"), -1);
+        assert_eq!(combo_index_for_text(&items, "log off"), 0);
     }
 
     // ----- Delay -----

@@ -8799,6 +8799,39 @@ mod tests {
         }
     }
 
+    /// Read-only combo type-ahead folds typed space separators
+    /// (NBSP and friends) to the plain Space, like the menu /
+    /// command-list type-ahead: two read-only lists contain a
+    /// blank ("Log Off", "key by keycode...") and a separator
+    /// delivered for Space must type through it instead of
+    /// sticking the prefix. Both gates (dropdown open and
+    /// closed) must admit the separator set, and the fold must
+    /// cover the whole Zs set menu_nav folds. Other non-ASCII
+    /// (invisible format chars, decomposed marks) stays rejected
+    /// by the ASCII gate, so it cannot poison the buffer.
+    #[test]
+    fn combo_type_ahead_folds_space_separators() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("ui");
+        let base = std::fs::read_to_string(root.join("edit_dialog_base.slint")).unwrap();
+        for esc in [
+            "\\u{00a0}", "\\u{1680}", "\\u{2000}", "\\u{2001}",
+            "\\u{2002}", "\\u{2003}", "\\u{2004}", "\\u{2005}",
+            "\\u{2006}", "\\u{2007}", "\\u{2008}", "\\u{2009}",
+            "\\u{200a}", "\\u{202f}", "\\u{205f}", "\\u{3000}",
+        ] {
+            assert!(base.contains(esc), "combo separator set missing {esc}");
+        }
+        assert_eq!(
+            base.matches("root.is-space-separator(event.text)").count(),
+            2,
+            "both combo type-ahead gates must admit space separators"
+        );
+        assert!(
+            base.contains("root.is-space-separator(ch) ? \" \""),
+            "combo type-ahead must fold separators to a plain Space"
+        );
+    }
+
     /// Schedule Enter path: `DialogKeyScope` captures Enter before the
     /// picker's `accepted` can fire, and the OK handler validates the
     /// PENDING edit buffer verbatim (`resolve_first_run_text`) — a
