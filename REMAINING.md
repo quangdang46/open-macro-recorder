@@ -6,6 +6,31 @@ verified on the target platform.
 
 ## Snapshot (2026-12-17)
 
+- Three more audit slices merged 2026-12-22 (merged head
+  9769e59 targeted green `-j1`: engine settings_store 127/0,
+  app scheduler 152/0, ui launcher/launcher_settings 29/0
+  Xvfb; one stale direct-write pin aligned on the merged
+  head): the sibling stores now match settings.json — a
+  known key written in the wrong case by hand loads and
+  heals to the canonical spelling instead of being ignored
+  (launcher_settings/launcher at every level, where a
+  variant `enabled:false` could re-arm a disabled hotkey;
+  license Email/Code, exact canonical authoritative and
+  wrong-typed never coerced into a credential; scheduled
+  entry fields and Frequency values), and unknown/future
+  keys survive verbatim instead of living only in `.bak`
+  (launcher top-level merged from disk + per-entry, license
+  foreign keys across save/register/clear with the pair
+  written as a unit, scheduled per-entry incl. re-register
+  and cross-process merge inheritance). Residuals: launcher
+  foreign known-key/entry edits after load still lose to a
+  whole-store save, license foreign keys spelling several
+  settings keys can misjudge the writer race check,
+  scheduled top-level non-array shape still
+  `.bak`+overwrites and an unknown-key change re-applies
+  the OS task once, KDE locale chain unverified offline,
+  real Windows/macOS/desktop behaviour remains DOC-20,
+  maintainer decisions, glyph/halftone oracle.
 - Two more audit slices merged 2026-12-22 (merged head 764c3e9
   targeted green `-j1`: engine settings 131/0 + settings_edges
   9/0, ui clean_save 2/0 + edit_flow 182/0 Xvfb): a known
