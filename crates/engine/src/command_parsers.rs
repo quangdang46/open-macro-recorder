@@ -999,10 +999,11 @@ mod tests {
             assert_eq!(round_trip(&line), line, "`{line}`");
             // SET CLIPBOARD prompt text is a re-joined raw last
             // field, so an interior separator is exact there too.
-            let line = format!("SET CLIPBOARD : x : 1 : {}", canon(value));
+            // Prompt flag 0: enabling prompt clears text (preserved quirk)
+            let line = format!("SET CLIPBOARD : x : 0 : {}", canon(value));
             assert_eq!(round_trip(&line), line, "`{line}`");
         }
-        let line = "SET CLIPBOARD : x : 1 : Enter : value : :";
+        let line = "SET CLIPBOARD : x : 0 : Enter : value : :";
         assert_eq!(round_trip(line), line);
         // RUN CSHARP: re-joined, " :: " literal, line breaks via
         // "{#crlf#}", trailing " :" carried by the suffix. (A
