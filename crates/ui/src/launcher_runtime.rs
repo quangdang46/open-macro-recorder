@@ -936,7 +936,7 @@ impl LauncherRuntime {
     /// the hotkey export is deferred to [`Self::save`] on the close
     /// path — see `LauncherStore::save_store`.
     pub fn save_store(&self) -> io::Result<()> {
-        self.inner.store_lock().save_store()
+        self.inner.store_lock().save_store().map(|_| ())
     }
 
     /// `Settings.StartMinimized && !_noMinimize` — see
