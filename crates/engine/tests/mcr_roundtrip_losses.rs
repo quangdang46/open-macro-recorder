@@ -4,7 +4,10 @@
 //! supported the escaped/flag form but `to_line()` dropped it, so
 //! save→load silently rewrote the command. Those are now FIXED and
 //! pinned as round-trip regressions below. F4 (trailing `" :"` strip)
-//! and the DELAY dormant tail remain documented format losses.
+//! is fixed by the sacrificial-suffix writer for last fields. The
+//! DELAY dormant tail and an interior `" : "` in a raw last field
+//! whose loader does not re-join the tail remain documented format
+//! losses (the edit dialogs refuse creating the latter).
 
 use openrecorder_engine::command::{EditDialogFields, SharedCommand};
 use openrecorder_engine::commands::input::TypeTextCommand;
@@ -118,25 +121,29 @@ fn if_window_exists_caption_separator_survives_reload() {
     assert_eq!(window_fields(&reloaded), ("a : b".to_string(), true));
 }
 
-/// w2 F4: the parser strips one trailing `" :"` before splitting, so any
-/// serialized line whose last field ends in literal `" :"` loses those
-/// two chars on reparse (`escape_text` cannot repair it — it needs a
-/// trailing space for `" : "`).
+/// w2 F4: the parser strips one trailing `" :"` before splitting, so a
+/// last field ending in literal `" :"` (or a lone `":"`) used to lose
+/// that tail on reparse. The writer now appends a sacrificial `" :"`
+/// for the strip to consume, so the value reloads exactly — including
+/// under an older parser, which strips the same suffix.
 #[test]
-fn trailing_separator_stripped_on_reload_like_csharp() {
-    // A trailing `" :"` can only be built in-memory (e.g. typed in the
-    // edit dialog): no parsed line can hold it, because `"foo : "` would
-    // re-split and a bare `"foo :"` at end-of-line is stripped on parse.
+fn trailing_separator_survives_reload_via_sacrificial_suffix() {
     let cmd = mcr::shared_command(TypeTextCommand {
         text: "foo :".to_string(),
     });
     assert_eq!(plain_text(&cmd), "foo :");
-    // `to_line` emits the trailing `" :"` with no trailing space — and
-    // the re-parse strips it.
-    assert_eq!(cmd.lock().unwrap().to_line(), "TYPE TEXT : foo :");
+    assert_eq!(cmd.lock().unwrap().to_line(), "TYPE TEXT : foo : :");
     let serialized = serialize_commands(std::slice::from_ref(&cmd));
     let reloaded = parse_one(serialized.trim_end());
-    assert_eq!(plain_text(&reloaded), "foo");
+    assert_eq!(plain_text(&reloaded), "foo :");
+    // A lone ":" gets the same suffix and no longer vanishes.
+    let cmd = mcr::shared_command(TypeTextCommand {
+        text: ":".to_string(),
+    });
+    assert_eq!(cmd.lock().unwrap().to_line(), "TYPE TEXT : : :");
+    let serialized = serialize_commands(std::slice::from_ref(&cmd));
+    let reloaded = parse_one(serialized.trim_end());
+    assert_eq!(plain_text(&reloaded), ":");
 }
 
 /// ENG-11: `DELAY` with `Randomize=false` parses `RandomizeMilliseconds`
@@ -169,61 +176,102 @@ fn delay_dormant_randomize_tail_dropped_on_save_like_csharp() {
     assert_eq!(delay_fields(&reloaded), (5, true, 999));
 }
 
-/// Raw-field separator loss is format-inherent and deliberately NOT
-/// escaped: raw fields store `" :: "` literally (fixtures
-/// 35-escapes-raw-fields / 57-raw-fields-more), so adding
-/// escape/unescape would change the meaning of existing files (a
-/// file named `a :: b.txt` would load as `a : b.txt`), and joining
-/// trailing fields on parse would break extra-fields-ignored
-/// (fixtures 27/36). The edit dialogs reject `" : "` in these
-/// fields instead; hand-edited lines keep the documented
-/// truncation/shift below.
+/// Interior `" : "` in a raw last field whose loader does not
+/// re-join the tail (`DELETE FILE`, `COPY FILE` destination,
+/// `OPEN WEBSITE`, `RASCONNECT`) is format-inherent and deliberately
+/// NOT encoded. Every candidate encoding breaks a compatibility
+/// side: escaping to `" :: "` (or any novel marker spelling) would
+/// change the meaning of existing files that store that spelling
+/// literally (fixture 35-escapes-raw-fields: a file named
+/// `a :: b.txt` would load as `a : b.txt`), and re-joining the tail
+/// on load would change existing extra-fields-ignored lines
+/// (fixtures 36/42) while a file written that way would truncate to
+/// the prefix under an older parser — deleting, overwriting, opening
+/// or dialling the prefix target instead of the named one. There is
+/// no version header in the format to gate a new spelling on. The
+/// edit dialogs therefore refuse an interior `" : "` in exactly
+/// these four fields (pinned in the UI draft tests); a hand-edited
+/// or pasted line truncates at parse time, visibly and stably, as
+/// pinned below. Re-joined last fields (GOTO, PLAY MACRO,
+/// IF FILE EXISTS, TYPE DATE/ENVIRONMENT, SET CLIPBOARD prompt,
+/// RUN CSHARP, the escaped TYPE TEXT/MESSAGE BOX/IF MESSAGE) and
+/// the LABEL/COMMENT prefix fields carry the interior separator
+/// exactly and are not refused.
 #[test]
 fn raw_field_separator_loss_is_format_inherent() {
-    // Literal " :: " survives verbatim in raw fields.
-    let cmd = parse_one("DELETE FILE : a :: b.txt");
-    assert_eq!(cmd.lock().unwrap().to_line(), "DELETE FILE : a :: b.txt");
-    let cmd = parse_one("TYPE DATE : a :: b");
-    assert_eq!(plain_text(&cmd), "a :: b");
-    // TYPE DATE re-joins its tail (a format may contain " : ");
-    // other commands ignore extra trailing fields.
-    let cmd = parse_one("TYPE DATE : MM/dd/yyyy : extra-field-ignored");
-    assert_eq!(plain_text(&cmd), "MM/dd/yyyy : extra-field-ignored");
-    let cmd = parse_one("GOTO : target : extra1 : extra2");
-    assert_eq!(cmd.lock().unwrap().to_line(), "GOTO : target");
-    // A raw trailing value containing " : " truncates at the
-    // separator — the loss the dialogs now prevent creating.
-    let cmd = parse_one("OPEN WEBSITE : https://example.com/?q=a : b");
-    assert_eq!(
-        cmd.lock().unwrap().to_line(),
-        "OPEN WEBSITE : https://example.com/?q=a"
-    );
-    // A raw middle value containing " : " shifts the tail fields:
-    // REPEAT prompt text eats the random flag/upper limit slots.
-    let cmd = parse_one("REPEAT : 5 : 1 : 0 : How many : times? : 1 : 9");
-    assert_eq!(
-        cmd.lock().unwrap().to_line(),
-        "REPEAT : 0 : 1 : 0 : How many : 0 : 1"
-    );
+    // Literal " :: " survives verbatim in every raw field — the
+    // spelling an escape would have to steal.
+    for line in [
+        "DELETE FILE : a :: b.txt",
+        "COPY FILE : a :: b.txt : c :: d.txt",
+        "OPEN WEBSITE : https://example.com/p?a=b&c=d :: literal",
+        "RASCONNECT : VPN :: Connection",
+        "TYPE DATE : a :: b",
+    ] {
+        let cmd = parse_one(line);
+        assert_eq!(cmd.lock().unwrap().to_line(), line, "{line:?}");
+    }
+    // Re-joined tails keep an interior separator (and what used to
+    // read as ignored extra fields) verbatim; the anchored REPEAT
+    // prompt re-joins between its fixed tail fields.
+    for line in [
+        "TYPE DATE : MM/dd/yyyy : HH:mm",
+        "GOTO : target : extra1 : extra2",
+        "REPEAT : 4 : 0 : 0 : a : b : c : 0 : 0",
+    ] {
+        let cmd = parse_one(line);
+        assert_eq!(cmd.lock().unwrap().to_line(), line, "{line:?}");
+    }
+    // The four non-re-joined last fields truncate at the interior
+    // separator on load, and the truncated value is then stable
+    // across save/reload (no second, silent loss).
+    for (line, truncated) in [
+        ("DELETE FILE : a : b.txt", "DELETE FILE : a"),
+        (
+            "COPY FILE : src.txt : dst : extra.txt",
+            "COPY FILE : src.txt : dst",
+        ),
+        (
+            "OPEN WEBSITE : https://example.com/?q=a : b",
+            "OPEN WEBSITE : https://example.com/?q=a",
+        ),
+        ("RASCONNECT : VPN : Office", "RASCONNECT : VPN"),
+    ] {
+        let cmd = parse_one(line);
+        assert_eq!(cmd.lock().unwrap().to_line(), truncated, "{line:?}");
+        let reloaded = roundtrip(line);
+        assert_eq!(reloaded.lock().unwrap().to_line(), truncated, "{line:?}");
+    }
 }
 
 /// Lone-":" raw values and the paste/import paths.
 ///
-/// Paste (`OnPaste`) and ImportMacro/open both feed text through the
-/// same parser as file load, so no in-memory command can carry a raw
-/// " : " the dialogs would reject: the separator truncates/shifts at
-/// parse time (visible in the row immediately), and serialize ->
-/// re-parse is then stable. The one value parse can never produce
-/// but a dialog could store is a raw LAST field of exactly ":" —
-/// its line ends in " : :", the trailing-" :" strip leaves a bare
-/// keyword with a dangling colon, and the row vanishes. The dialogs
-/// reject that; a lone ":" in a MIDDLE field re-splits to itself.
+/// Paste and import/open both feed text through the same parser as
+/// file load, so no in-memory command can carry a raw interior
+/// " : " the dialogs would reject: the separator truncates at parse
+/// time (visible in the row immediately), and serialize -> re-parse
+/// is then stable. A raw LAST field of exactly ":" (or ending in
+/// " :") is stored with the writer's sacrificial " :" suffix and
+/// reloads exactly; only a hand-written line without the suffix
+/// still vanishes, as pinned below. A lone ":" in a MIDDLE field
+/// re-splits to itself.
 #[test]
 fn lone_colon_raw_field_and_paste_import_parse_stability() {
     // Trailing lone ":" vanishes at parse (unknown line, skipped).
     for line in ["DELETE FILE : :", "GOTO : :", "TYPE DATE : :"] {
         let cmds = mcr::parse_commands(line).unwrap();
         assert_eq!(cmds.len(), 0, "{line:?} must parse to no command");
+    }
+    // The canonical sacrificial-suffix spelling of a lone ":" /
+    // trailing " :" in each non-re-joined last field round-trips.
+    for line in [
+        "DELETE FILE : : :",
+        "COPY FILE : a.txt : : :",
+        "OPEN WEBSITE : https://example.com/?q=x : :",
+        "RASCONNECT : : :",
+    ] {
+        let reloaded = roundtrip(line);
+        assert_eq!(reloaded.lock().unwrap().to_line(), line, "{line:?}");
     }
     // Middle lone ":" round-trips verbatim.
     let reloaded = roundtrip("COPY FILE : : : c.txt");
