@@ -1347,20 +1347,55 @@ fn clipboard_read_back_landed(host: &dyn PlatformHost, want: &str) -> bool {
     false
 }
 
+/// Unicode space separators other than the plain space: NBSP,
+/// the Ogham space mark, the en/em/thin/... spaces, narrow NBSP,
+/// the medium mathematical space and the ideographic space. Each
+/// reads as a space in the command list, and a query pasted from
+/// a web page or PDF routinely carries one where the row has a
+/// plain space (or the row carries one where the query, typed on
+/// the keyboard, has a plain space), so Find matches them all as
+/// the plain space on both sides. Tab and the line/paragraph
+/// separators are NOT in this set: their width/break is visible
+/// and distinct, so they keep matching verbatim.
+fn is_space_separator(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00a0}' | '\u{1680}' | '\u{2000}'..='\u{200a}' | '\u{202f}' | '\u{205f}' | '\u{3000}'
+    )
+}
+
+/// Blank placeholders with real advance width: the Hangul fillers
+/// and the braille blank. Outside their script context (where
+/// [`openrecorder_engine::display_text::escapes_in_context`]
+/// reports them) each renders as a blank gap the width of a
+/// character, so it reads as a space, not as nothing: Find maps
+/// it to the plain space on both sides instead of dropping it —
+/// dropping made a row reading "alpha beta" unreachable by that
+/// spelling, and let a query reading "alpha beta" match a row
+/// reading "alphabeta".
+fn is_blank_placeholder(c: char) -> bool {
+    matches!(
+        c,
+        '\u{115f}' | '\u{1160}' | '\u{3164}' | '\u{ffa0}' | '\u{2800}'
+    )
+}
+
 /// Chars of `text` that take part in a Find match, simple-folded,
 /// each with its byte offset in `text`. The shared invisible set
 /// (soft hyphen, bidi marks/controls, zero-width format chars, tag
-/// chars, Hangul fillers, the braille blank, stray variation
-/// selectors, ...) drops out on BOTH sides of the search: a query
-/// pasted from a web page or email carrying one looks exactly like
-/// the visible text, so keeping it verbatim poisoned the needle —
-/// it could never match, with no visible reason — and a row whose
-/// own text carries one was likewise unreachable by its visible
-/// spelling. Script-context spelling stays significant, mirroring
-/// the display renderings: a joining ZWNJ/ZWJ, a variation
-/// selector after its base, a filler/braille blank beside its
-/// script and a well-formed flag tag sequence all keep matching
-/// verbatim, so rows differing only by those stay distinct.
+/// chars, stray variation selectors, ...) drops out on BOTH sides
+/// of the search: a query pasted from a web page or email
+/// carrying one looks exactly like the visible text, so keeping
+/// it verbatim poisoned the needle — it could never match, with
+/// no visible reason — and a row whose own text carries one was
+/// likewise unreachable by its visible spelling. Chars that read
+/// as a space instead match as one (see [`is_space_separator`]
+/// and [`is_blank_placeholder`]). Script-context spelling stays
+/// significant, mirroring the display renderings: a joining
+/// ZWNJ/ZWJ, a variation selector after its base, a filler/braille
+/// blank beside its script and a well-formed flag tag sequence
+/// all keep matching verbatim, so rows differing only by those
+/// stay distinct.
 fn find_search_chars(text: &str) -> Vec<(char, usize)> {
     let chars: Vec<(char, usize)> = text.char_indices().map(|(i, c)| (c, i)).collect();
     let plain: Vec<char> = chars.iter().map(|&(c, _)| c).collect();
@@ -1368,16 +1403,26 @@ fn find_search_chars(text: &str) -> Vec<(char, usize)> {
     chars
         .iter()
         .enumerate()
-        .filter(|(i, &(c, _))| {
-            keep_tag[*i]
-                || !openrecorder_engine::display_text::escapes_in_context(
-                    c,
-                    i.checked_sub(1).map(|j| plain[j]),
-                    plain.get(i + 1).copied(),
-                    true,
-                )
+        .filter_map(|(i, &(c, off))| {
+            if keep_tag[i] {
+                return Some((simple_fold_char(c), off));
+            }
+            if is_space_separator(c) {
+                return Some((' ', off));
+            }
+            if openrecorder_engine::display_text::escapes_in_context(
+                c,
+                i.checked_sub(1).map(|j| plain[j]),
+                plain.get(i + 1).copied(),
+                true,
+            ) {
+                // Truly invisible: drop. A width-bearing blank
+                // placeholder outside its script reads as a
+                // space, so it matches as one.
+                return is_blank_placeholder(c).then_some((' ', off));
+            }
+            Some((simple_fold_char(c), off))
         })
-        .map(|(_, &(c, i))| (simple_fold_char(c), i))
         .collect()
 }
 
@@ -1733,19 +1778,34 @@ impl AppState {
         }
         // Space joins the buffer only mid-search (multi-word command
         // names); a leading/standalone space is the selection key
-        // and must fall through unconsumed. Command names are plain
-        // ASCII, so the ASCII-graphic filter also drops the whole
-        // shared invisible set (soft hyphen, bidi marks, zero-width
-        // format chars, tag chars, Hangul fillers, the braille
-        // blank, variation selectors, space lookalikes, private-use
-        // named-key text) instead of letting a typed one poison the
-        // prefix until the timeout — script-context spellings drop
-        // too, since no command name contains them. An event with
-        // nothing typeable falls through below without touching the
-        // buffer or its timer.
+        // and must fall through unconsumed. A space separator (NBSP
+        // and the other Unicode spaces) folds to that same Space:
+        // command names spell their blanks with a plain Space, and
+        // a typed separator (Shift+Space on typographic layouts, an
+        // IME commit) is the user spelling the blank — dropping it
+        // left a needle with the blank missing ("ifc" for
+        // "IF CLIPBOARD...") that could never match until the
+        // timeout. It obeys the same mid-search-only rule below.
+        // Command names are plain ASCII, so the ASCII-graphic
+        // filter also drops the whole shared invisible set (soft
+        // hyphen, bidi marks, zero-width format chars, tag chars,
+        // Hangul fillers, the braille blank, variation selectors,
+        // private-use named-key text) instead of letting a typed
+        // one poison the prefix until the timeout — script-context
+        // spellings drop too, since no command name contains them.
+        // An event with nothing typeable falls through below
+        // without touching the buffer or its timer.
         let chars: Vec<char> = text
             .chars()
-            .filter(|c| c.is_ascii_graphic() || *c == ' ')
+            .filter_map(|c| {
+                if c.is_ascii_graphic() || c == ' ' {
+                    Some(c)
+                } else if crate::menu_nav::is_space_separator(c) {
+                    Some(' ')
+                } else {
+                    None
+                }
+            })
             .collect();
         if chars.is_empty() || (chars.iter().all(|c| *c == ' ') && !self.type_ahead_active()) {
             return false;
@@ -4026,8 +4086,9 @@ impl AppState {
         // 'i' + combining dot, so a plain "i" query matched it, and
         // it leaves 'ſ'/'µ' unfolded, so "secret"/"μ" missed rows
         // containing them. The shared invisible set drops out of
-        // needle and haystack alike (see `find_search_chars`), so
-        // a pasted query matches the text as it reads.
+        // needle and haystack alike and space lookalikes match as
+        // the plain space (see `find_search_chars`), so a pasted
+        // query matches the text as it reads.
         let needle: Vec<char> = find_search_chars(text)
             .into_iter()
             .map(|(c, _)| c)
@@ -4067,10 +4128,12 @@ impl AppState {
         // the recorded row, otherwise restart from the top.
         let start = match &self.last_find {
             Some((query, pos, row))
-                // The search is case-insensitive and ignores the
-                // invisible set, so a repeat differing only in
-                // query case or pasted format chars is the same
-                // search and advances instead of restarting.
+                // The search is case-insensitive, ignores the
+                // invisible set and reads space lookalikes as the
+                // plain space, so a repeat differing only in
+                // query case, pasted format chars or which space
+                // it carries is the same search and advances
+                // instead of restarting.
                 if find_search_chars(query)
                     .into_iter()
                     .map(|(c, _)| c)
@@ -8005,13 +8068,15 @@ mod tests {
     #[test]
     fn find_ignores_invisible_format_chars_on_both_sides() {
         // A query pasted from a web page/email can carry invisible
-        // format chars (tag chars, Hangul fillers, the braille
-        // blank, bidi marks, soft hyphen, stray variation
-        // selectors, zero-width chars, BOM) that read exactly like
-        // the visible text: kept verbatim they poisoned the needle
-        // so it could never match. They drop out of needle and
-        // haystack alike, so a row whose own text carries one is
-        // reachable by its visible spelling too.
+        // format chars (tag chars, bidi marks, soft hyphen, stray
+        // variation selectors, zero-width chars, BOM) that read
+        // exactly like the visible text: kept verbatim they
+        // poisoned the needle so it could never match. They drop
+        // out of needle and haystack alike, so a row whose own
+        // text carries one is reachable by its visible spelling
+        // too. (Hangul fillers and the braille blank are not in
+        // this set: they have width and read as a space — see
+        // `find_treats_space_lookalikes_as_space_on_both_sides`.)
         let mut state = state_with_commands(&[
             "COMMENT : needle here",
             "COMMENT : nee\u{200b}dle two",
@@ -8022,8 +8087,6 @@ mod tests {
             "\u{feff}needle",
             "nee\u{00ad}dle",
             "needle\u{e0067}",
-            "nee\u{3164}dle",
-            "nee\u{2800}dle",
             "\u{202e}needle",
             "\u{fe0f}needle",
             "needle\u{2060}",
@@ -8053,9 +8116,99 @@ mod tests {
         // nothing, leaves the selection and does not replace the
         // prefill with a blank-looking query.
         state.set_selection(&[0]);
-        assert_eq!(state.find("\u{200b}\u{fe0f}\u{3164}"), None);
+        assert_eq!(state.find("\u{200b}\u{fe0f}\u{e0067}"), None);
         assert_eq!(state.selection(), &[0]);
         assert_eq!(state.find_query(), "\u{1f468}\u{200d}\u{1f469}");
+    }
+
+    #[test]
+    fn find_treats_space_lookalikes_as_space_on_both_sides() {
+        // Chars that read as a space match as the plain space, on
+        // both sides: a query pasted from a web page/PDF carrying
+        // NBSP or an en/em/thin/... space finds the row spelled
+        // with a plain space, and a row carrying one (likewise a
+        // Hangul filler or the braille blank, which render as a
+        // character-wide blank gap outside their script) is found
+        // by the plain-space spelling a keyboard produces. Kept
+        // verbatim the first could never match; dropped, the
+        // placeholder rows read "alpha beta" yet only matched
+        // "alphabeta".
+        const SPACE_SEPARATORS: [char; 16] = [
+            '\u{00a0}', '\u{1680}', '\u{2000}', '\u{2001}', '\u{2002}', '\u{2003}', '\u{2004}',
+            '\u{2005}', '\u{2006}', '\u{2007}', '\u{2008}', '\u{2009}', '\u{200a}', '\u{202f}',
+            '\u{205f}', '\u{3000}',
+        ];
+        const BLANK_PLACEHOLDERS: [char; 5] =
+            ['\u{115f}', '\u{1160}', '\u{3164}', '\u{ffa0}', '\u{2800}'];
+        let mut state = state_with_commands(&[
+            "COMMENT : needle here",
+            "COMMENT : needle\u{00a0}there",
+            "COMMENT : alpha\u{2800}beta",
+            "COMMENT : alpha\u{3164}beta",
+            "DELAY : 5",
+        ]);
+        // Query side: every space separator and blank placeholder
+        // in the query matches the plain space in the row.
+        for c in SPACE_SEPARATORS {
+            assert_eq!(state.find(&format!("needle{c}here")), Some(0), "{c:?}");
+            state.set_selection(&[4]);
+        }
+        for c in BLANK_PLACEHOLDERS {
+            assert_eq!(state.find(&format!("alpha{c}beta")), Some(2), "{c:?}");
+            state.set_selection(&[4]);
+        }
+        // Row side: the plain-space query reaches rows carrying
+        // NBSP / braille blank / Hangul filler.
+        assert_eq!(state.find("needle there"), Some(1));
+        state.set_selection(&[4]);
+        assert_eq!(state.find("alpha beta"), Some(2));
+        // A repeat differing only in which space it carries is
+        // the same search and advances, then wraps.
+        assert_eq!(state.find("alpha\u{00a0}beta"), Some(3));
+        assert_eq!(state.find("alpha\u{2800}beta"), Some(2));
+        // The gap is real: the joined spelling must not match a
+        // row whose text has a blank gap, and a blank-gap query
+        // must not match a joined row.
+        assert_eq!(state.find("alphabeta"), None);
+        let mut joined = state_with_commands(&["COMMENT : needlehere", "COMMENT : a\tb"]);
+        assert_eq!(joined.find("needle\u{00a0}here"), None);
+        assert_eq!(joined.find("needle\u{2800}here"), None);
+        // Tab keeps its distinct width: a space query does not
+        // match it, the tab spelling does.
+        assert_eq!(joined.find("a b"), None);
+        assert_eq!(joined.find("a\tb"), Some(1));
+        // Row side for every variant: a plain-space query walks
+        // rows carrying each separator / placeholder in turn.
+        let rows: Vec<String> = SPACE_SEPARATORS
+            .iter()
+            .chain(&BLANK_PLACEHOLDERS)
+            .map(|c| format!("COMMENT : needle{c}here"))
+            .collect();
+        let row_refs: Vec<&str> = rows.iter().map(String::as_str).collect();
+        let mut state = state_with_commands(&row_refs);
+        for want in 0..rows.len() {
+            assert_eq!(state.find("needle here"), Some(want), "row {want}");
+        }
+        assert_eq!(state.find("needle here"), Some(0));
+        // A lookalike-only query is the space query, not the
+        // empty query: it matches the first plain space.
+        let mut state = state_with_commands(&["DELAY : 5", "COMMENT : x"]);
+        state.set_selection(&[1]);
+        assert_eq!(state.find("\u{00a0}"), Some(0));
+        state.set_selection(&[1]);
+        assert_eq!(state.find("\u{2800}"), Some(0));
+        // Script-context spelling stays significant: a braille
+        // blank between braille cells and a filler beside a
+        // Hangul letter are part of the text, so the plain-space
+        // spelling must not match them and the exact one must.
+        let mut state = state_with_commands(&[
+            "COMMENT : \u{2801}\u{2800}\u{2803}",
+            "COMMENT : \u{3131}\u{3164}",
+        ]);
+        assert_eq!(state.find("\u{2801} \u{2803}"), None);
+        assert_eq!(state.find("\u{2801}\u{2800}\u{2803}"), Some(0));
+        assert_eq!(state.find("\u{3131} "), None);
+        assert_eq!(state.find("\u{3131}\u{3164}"), Some(1));
     }
 
     #[test]
@@ -8549,6 +8702,47 @@ mod tests {
     }
 
     #[test]
+    fn type_ahead_space_separator_extends_multiword_name() {
+        // Command names spell blanks with a plain Space; a typed
+        // space separator (NBSP, ideographic space, ...) is the
+        // user spelling that blank and must extend the search as
+        // a Space — dropping it left "ifc", which matches nothing
+        // until the timeout. A separator with no live search
+        // falls through like a leading Space, leaving the next
+        // Space as the selection key.
+        for sep in [
+            "\u{00a0}", "\u{1680}", "\u{2003}", "\u{202f}", "\u{205f}", "\u{3000}",
+        ] {
+            let mut s = state_with_commands(&[
+                "IF FILE EXISTS : plain.txt",
+                "IF CLIPBOARD EQUALS : x",
+                "DELAY : 1",
+            ]);
+            s.set_current_index(Some(2));
+            s.set_selection(&[2]);
+            assert!(s.type_ahead("if"), "{sep:?}");
+            assert!(s.type_ahead(sep), "{sep:?} must extend mid-search");
+            assert_eq!(s.type_buf, "if ", "{sep:?}");
+            assert!(s.type_ahead("c"));
+            assert_eq!(s.current_index(), Some(1), "{sep:?}");
+        }
+        // Inside one multi-char event too.
+        let mut s = state_with_commands(&["IF FILE EXISTS : a", "IF CLIPBOARD EQUALS : x"]);
+        s.set_current_index(Some(0));
+        s.set_selection(&[0]);
+        assert!(s.type_ahead("if\u{00a0}c"));
+        assert_eq!(s.current_index(), Some(1));
+        // No live search: falls through, no buffer left behind.
+        let mut s = state_with_commands(&["DELAY : 1", "COMMENT : x"]);
+        s.set_current_index(Some(1));
+        s.set_selection(&[0, 1]);
+        assert!(!s.type_ahead("\u{00a0}"));
+        assert!(s.type_buf.is_empty());
+        s.space_key(0);
+        assert_eq!(s.selection(), &[1]);
+    }
+
+    #[test]
     fn type_ahead_buffer_resets_on_user_intervention() {
         // The incremental-search buffer must not survive an
         // intervening user action: typing "de", clicking another
@@ -8655,8 +8849,9 @@ mod tests {
         // spellings (a variation selector after its base, ZWNJ/ZWJ
         // between letters, a well-formed flag tag sequence) drop
         // as well — unlike menu/launcher labels, command names
-        // never carry them. Space lookalikes and private-use
-        // named-key text drop the same way.
+        // never carry them. Private-use named-key text drops the
+        // same way. (Space separators are NOT here: they fold to
+        // the blank in multi-word names — pinned separately.)
         let mut s = state_with_commands(&["DELAY : 1", "COMMENT : x"]);
         assert!(s.type_ahead("d"));
         assert!(s.type_ahead("e"));
@@ -8674,8 +8869,6 @@ mod tests {
             "\u{fe0f}",
             "\u{feff}",
             "\u{e0041}",
-            "\u{00a0}",
-            "\u{2003}",
             "\u{e000}",
             "\u{f0000}",
         ] {

@@ -34,7 +34,7 @@
 //!   selectable row whose label starts with the needle, wrapping —
 //!   same incremental-search rule as `menu_nav`/`context_nav`.
 
-use crate::menu_nav::NavKey;
+use crate::menu_nav::{fold_type_ahead_text, NavKey};
 use crate::{MenuRow, PaletteChild, PaletteEntry};
 use slint::{Model, ModelRc};
 
@@ -210,7 +210,7 @@ fn page(rows: &[PopupRow], from: i32, dir: i32) -> i32 {
 }
 
 /// Index of the next selectable row whose `text` starts with `needle`
-/// (already lowercase), searching AFTER `from` and wrapping (an extended
+/// (already lowercase and space-folded), searching AFTER `from` and wrapping (an extended
 /// multi-char needle stays on `from` while it still matches) — the desktop UI
 /// dropdown incremental search cycles. `from` may be -1 (searches from
 /// the top). -1 when none. `extend` is whether the needle as typed had
@@ -234,14 +234,14 @@ fn type_match(rows: &[PopupRow], needle: &str, from: i32, extend: bool) -> i32 {
     // to the next match. Same rule as the command list type-ahead.
     if extend && from >= 0 {
         let r = &rows[from as usize];
-        if r.selectable && r.text.to_lowercase().starts_with(needle) {
+        if r.selectable && fold_type_ahead_text(&r.text).starts_with(needle) {
             return from;
         }
     }
     for off in 1..=n {
         let i = (from + off).rem_euclid(n);
         let r = &rows[i as usize];
-        if r.selectable && r.text.to_lowercase().starts_with(needle) {
+        if r.selectable && fold_type_ahead_text(&r.text).starts_with(needle) {
             return i;
         }
     }
@@ -341,7 +341,12 @@ pub fn type_ahead(nav: &PopupNav, needle: &str) -> i32 {
         return nav.highlight;
     }
     let extend = needle.chars().count() > 1;
-    let hit = type_match(nav.rows, &needle.to_lowercase(), nav.highlight, extend);
+    let hit = type_match(
+        nav.rows,
+        &fold_type_ahead_text(needle),
+        nav.highlight,
+        extend,
+    );
     if hit >= 0 {
         hit
     } else if sel_valid(nav.rows, nav.highlight) {
@@ -566,6 +571,22 @@ mod tests {
         assert_eq!(hl, 0);
         assert_eq!(type_ahead(&nav(Surface::Caret, &rows, hl, false), "sa"), 0);
         assert_eq!(type_ahead(&nav(Surface::Caret, &rows, hl, false), "s"), 1);
+    }
+
+    #[test]
+    fn type_ahead_space_separators_fold_on_both_sides() {
+        // Same shared fold as `menu_nav`/`context_nav`: a typed
+        // separator crosses the plain-Space blank in a static
+        // label, and a label carrying a separator matches a
+        // plain-Space needle.
+        let rows = vec![
+            row(true, false, -1, "a", "Save"),
+            row(true, false, -1, "b", "Save as..."),
+            row(true, false, -1, "c", "Select\u{00a0}all"),
+        ];
+        let n = nav(Surface::Caret, &rows, -1, false);
+        assert_eq!(type_ahead(&n, "save\u{202f}as"), 1);
+        assert_eq!(type_ahead(&n, "select all"), 2);
     }
 
     #[test]

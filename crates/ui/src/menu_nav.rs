@@ -726,8 +726,44 @@ pub fn nav_key(st: &MenuNavState, key: NavKey, ctx: &NavCtx) -> NavResult {
     NavResult { state: s, activate }
 }
 
+/// A Unicode space separator (category Zs) other than the plain
+/// Space: NBSP, ogham space mark, the U+2000..=U+200A spaces,
+/// narrow NBSP, medium mathematical space and the ideographic
+/// space. Labels can carry one verbatim (a Recent path whose file
+/// name was saved with an NBSP renders as an ordinary blank), and
+/// a keyboard/IME can deliver one where the user meant Space
+/// (Shift+Space on typographic layouts, an IME commit) — visually
+/// the same blank either way, so type-ahead folds every one to a
+/// plain Space on BOTH sides (needle and label) instead of
+/// letting it poison the prefix or hide the row. The zero-width
+/// space and the line/paragraph separators are NOT in this set:
+/// they are invisible/format chars and keep dropping with the
+/// shared invisible set, and script-context blanks (braille
+/// blank, Hangul fillers) keep their own spelling.
+pub(crate) fn is_space_separator(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00a0}' | '\u{1680}' | '\u{2000}'..='\u{200a}' | '\u{202f}' | '\u{205f}' | '\u{3000}'
+    )
+}
+
+/// Lowercase `text` and fold every space separator to a plain
+/// Space — the comparison form for type-ahead needles and labels
+/// (see [`is_space_separator`]).
+pub(crate) fn fold_type_ahead_text(text: &str) -> String {
+    text.chars()
+        .flat_map(|c| {
+            if is_space_separator(c) {
+                ' '.to_lowercase()
+            } else {
+                c.to_lowercase()
+            }
+        })
+        .collect()
+}
+
 /// Index of the next selectable row whose `text` starts with `needle`
-/// (already lowercase), searching AFTER `from` and wrapping. When
+/// (already lowercase and space-folded), searching AFTER `from` and wrapping. When
 /// `extend` is set (the caller typed more than one character) the
 /// search stays on `from` while it still matches; a single typed
 /// character cycles — even one whose lowercase form expands to two
@@ -750,14 +786,14 @@ fn type_match(rows: &[NavRow], needle: &str, from: i32, extend: bool) -> i32 {
     // to the next match. Same rule as the command list type-ahead.
     if extend && from >= 0 {
         let r = &rows[from as usize];
-        if r.selectable && r.text.to_lowercase().starts_with(needle) {
+        if r.selectable && fold_type_ahead_text(&r.text).starts_with(needle) {
             return from;
         }
     }
     for off in 1..=n {
         let i = (from + off).rem_euclid(n);
         let r = &rows[i as usize];
-        if r.selectable && r.text.to_lowercase().starts_with(needle) {
+        if r.selectable && fold_type_ahead_text(&r.text).starts_with(needle) {
             return i;
         }
     }
@@ -777,7 +813,7 @@ pub fn type_ahead(st: &MenuNavState, needle: &str, ctx: &NavCtx) -> MenuNavState
     }
     sanitize(&mut s, ctx);
     let extend = needle.chars().count() > 1;
-    let needle = &needle.to_lowercase();
+    let needle = &fold_type_ahead_text(needle);
     match level(&s) {
         Level::Title => {
             // Menu bar: pick the next title whose label starts with the
@@ -787,9 +823,8 @@ pub fn type_ahead(st: &MenuNavState, needle: &str, ctx: &NavCtx) -> MenuNavState
             if extend
                 && s.sel_top >= 0
                 && s.sel_top < n
-                && TITLES_TEXT[s.sel_top as usize]
-                    .to_lowercase()
-                    .starts_with(needle)
+                && fold_type_ahead_text(TITLES_TEXT[s.sel_top as usize])
+                    .starts_with(needle.as_str())
             {
                 let top = s.sel_top;
                 open_dropdown(&mut s, ctx, top);
@@ -797,7 +832,7 @@ pub fn type_ahead(st: &MenuNavState, needle: &str, ctx: &NavCtx) -> MenuNavState
             }
             for off in 1..=n {
                 let i = (s.sel_top + off).rem_euclid(n);
-                if TITLES_TEXT[i as usize].to_lowercase().starts_with(needle) {
+                if fold_type_ahead_text(TITLES_TEXT[i as usize]).starts_with(needle.as_str()) {
                     open_dropdown(&mut s, ctx, i);
                     return s;
                 }
@@ -852,13 +887,21 @@ pub fn type_ahead(st: &MenuNavState, needle: &str, ctx: &NavCtx) -> MenuNavState
 /// buffer at all. Printable text in any script does
 /// (accented/Vietnamese letters, IME-committed syllables,
 /// combining marks); named keys arrive as PUA/control text and
-/// must fall through, and Space is the activation key. The
-/// invisible set is filtered separately in
+/// must fall through. A plain Space or a space separator (NBSP
+/// and friends, see [`is_space_separator`]) can feed it too —
+/// labels contain blanks ("Save as...", a Recent path) and a
+/// typed separator is the user spelling that blank — but only
+/// mid-search, which [`TypeAheadBuffer::push`] enforces: the
+/// standalone Space key is routed to activation before it ever
+/// reaches the buffer, and a separator with no live search must
+/// fall through the same way instead of starting a blank prefix.
+/// Other whitespace (tab, line/paragraph separators) still falls
+/// through. The invisible set is filtered separately in
 /// [`TypeAheadBuffer::push`], where the neighbouring chars are
 /// known.
 fn is_type_ahead_char(c: char) -> bool {
     !c.is_control()
-        && !c.is_whitespace()
+        && (c == ' ' || is_space_separator(c) || !c.is_whitespace())
         && !matches!(
             c,
             '\u{e000}'..='\u{f8ff}'
@@ -958,44 +1001,54 @@ impl<I: PartialEq> TypeAheadBuffer<I> {
                             true,
                         ))
             })
-            .map(|(_, c)| *c)
+            // A space separator folds to a plain Space, matching
+            // the label-side fold: the needle only ever carries
+            // the one blank spelling.
+            .map(|(_, c)| if is_space_separator(*c) { ' ' } else { *c })
             .collect();
-        if chars.is_empty() {
-            // Nothing typeable arrived: fall through without
-            // touching the buffer, its identity or its timer, so
-            // an invisible-only key neither consumes the event nor
-            // extends a live search.
-            return None;
-        }
-        if fresh {
-            self.text.clear();
-            self.identity = Some(identity);
-        }
-        self.last = now;
+        // Simulate on a copy first: a blank only extends a live
+        // search (the command-list rule), so an event carrying
+        // nothing but blanks with no live prefix — a lone NBSP, a
+        // stray Space inside an IME commit — must fall through
+        // without touching the buffer, its identity or its timer,
+        // exactly like an invisible-only key. Blanks before the
+        // first visible char of a multi-char event drop the same
+        // way; blanks after it extend.
+        let mut next = if fresh {
+            String::new()
+        } else {
+            self.text.clone()
+        };
+        let mut accepted = false;
         for c in chars {
+            if c == ' ' && next.is_empty() {
+                continue;
+            }
+            accepted = true;
             // A repeated final char restarts the buffer so "sss"
             // cycles S-items. The comparison folds case per char
             // (é/É, s/S) but the needle keeps the typed case —
             // matching lowercases downstream, and pre-lowering a
             // char like İ would expand it to two code points and
             // break the single-char cycling rule there.
-            if !self.text.is_empty()
-                && self
-                    .text
-                    .chars()
-                    .all(|b| b.to_lowercase().eq(c.to_lowercase()))
-            {
-                self.text.clear();
+            if !next.is_empty() && next.chars().all(|b| b.to_lowercase().eq(c.to_lowercase())) {
+                next.clear();
             }
             // Bound the prefix: past the longest plausible label
             // extra chars cannot narrow the match, and an
             // ever-growing needle would stay dead until the
             // timeout. Keeping the capped prefix preserves a
             // match already found.
-            if self.text.chars().count() < 256 {
-                self.text.push(c);
+            if next.chars().count() < 256 {
+                next.push(c);
             }
         }
+        if !accepted {
+            return None;
+        }
+        self.text = next;
+        self.identity = Some(identity);
+        self.last = now;
         Some(self.text.clone())
     }
 }
@@ -2467,5 +2520,84 @@ mod tests {
         buf.reset();
         let needle = buf.push("/tmp/sa\\u{e0067}v", (0, 0, -1), t0).unwrap();
         assert_eq!(type_ahead(&st, &needle, &c).sel_mid, 1);
+    }
+
+    #[test]
+    fn type_ahead_space_separators_fold_on_both_sides() {
+        // Labels spell blanks three ways: static menu labels use a
+        // plain Space ("Save as..."), a Recent path can carry an
+        // NBSP/ideographic space verbatim from the file name, and
+        // the typed side can deliver a separator where the user
+        // meant Space. All fold to one blank, so each spelling
+        // reaches the others; a blank still only extends a live
+        // search (the standalone Space key activates, and a lone
+        // separator must fall through the same way).
+        use std::time::Duration;
+        let t0 = std::time::Instant::now();
+        let mut buf = TypeAheadBuffer::new();
+        for sep in [
+            "\u{00a0}", "\u{1680}", "\u{2003}", "\u{202f}", "\u{205f}", "\u{3000}", " ",
+        ] {
+            assert_eq!(
+                buf.push(sep, 0, t0),
+                None,
+                "{sep:?} must not start a search"
+            );
+        }
+        // Mid-search a separator extends as a plain Space, and a
+        // plain Space inside a multi-char event does too.
+        assert_eq!(buf.push("save", 0, t0).as_deref(), Some("save"));
+        assert_eq!(
+            buf.push("\u{00a0}", 0, t0 + Duration::from_millis(50))
+                .as_deref(),
+            Some("save ")
+        );
+        assert_eq!(
+            buf.push("as", 0, t0 + Duration::from_millis(100))
+                .as_deref(),
+            Some("save as")
+        );
+        buf.reset();
+        assert_eq!(buf.push("save as", 0, t0).as_deref(), Some("save as"));
+        buf.reset();
+        assert_eq!(
+            buf.push("\u{3000}save\u{2003}as", 0, t0).as_deref(),
+            Some("save as")
+        );
+
+        // Recent rows: NBSP label, plain-Space label and
+        // ideographic-space label are told apart only past the
+        // blank, and every typed spelling crosses it.
+        let files = vec![
+            "/tmp/my\u{00a0}macro.mcr".to_string(),
+            "/tmp/my other.mcr".to_string(),
+            "/tmp/my\u{3000}third.mcr".to_string(),
+        ];
+        let mid = recent_rows(&files);
+        let menus = seven_menus();
+        let l = vec![];
+        let c = ctx(&menus, &mid, &l);
+        let st = MenuNavState {
+            open_index: 0,
+            sel_drop: 3,
+            sub1: 3,
+            sel_mid: -1,
+            ..Default::default()
+        };
+        // Typed NBSP reaches the NBSP label...
+        let mut buf = TypeAheadBuffer::new();
+        let needle = buf.push("/tmp/my\u{00a0}m", (0, 0, -1), t0).unwrap();
+        assert_eq!(needle, "/tmp/my m");
+        assert_eq!(type_ahead(&st, &needle, &c).sel_mid, 0);
+        // ...a typed plain Space (multi-char event) reaches it too,
+        // and the ideographic-space label...
+        buf.reset();
+        let needle = buf.push("/tmp/my t", (0, 0, -1), t0).unwrap();
+        assert_eq!(type_ahead(&st, &needle, &c).sel_mid, 2);
+        // ...and a separator needle handed straight to matching
+        // reaches the plain-Space label.
+        assert_eq!(type_ahead(&st, "/tmp/my\u{202f}o", &c).sel_mid, 1);
+        // A different blank position still does not match.
+        assert_eq!(type_ahead(&st, "/tmp/my  m", &c).sel_mid, -1);
     }
 }
