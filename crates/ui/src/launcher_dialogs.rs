@@ -3410,8 +3410,39 @@ pub fn save_launcher_settings(store: &LauncherSettingsStore) -> io::Result<()> {
 }
 
 pub fn save_launcher_settings_to(path: &Path, store: &LauncherSettingsStore) -> io::Result<()> {
+    save_launcher_settings_to_with_lock_timeout(
+        path,
+        store,
+        crate::launcher::LAUNCHER_STORE_LOCK_TIMEOUT,
+    )
+}
+
+/// [`save_launcher_settings_to`] with an explicit store-lock
+/// wait, so tests can exercise contention and the fail-open
+/// bound without waiting out the production timeout.
+fn save_launcher_settings_to_with_lock_timeout(
+    path: &Path,
+    store: &LauncherSettingsStore,
+    lock_timeout: std::time::Duration,
+) -> io::Result<()> {
     if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir)?;
+        if !dir.as_os_str().is_empty() {
+            fs::create_dir_all(dir)?;
+        }
+    }
+    // Same cross-process discipline as `launcher.json`: the
+    // merge below is a read-modify-write, so hold the store
+    // lock across preserve + merge + write + snapshot or two
+    // copies saving together can rename over each other's
+    // commit. Fail-open past the bound, with a warning, rather
+    // than hanging the dialog or dropping the write (see
+    // `crate::launcher::acquire_launcher_store_lock`).
+    let _lock = crate::launcher::acquire_launcher_store_lock(path, lock_timeout);
+    if _lock.is_none() {
+        openrecorder_engine::err_line!(
+            "warning: launcher store lock unavailable for {}; saving unlocked",
+            path.display()
+        );
     }
     // The lossy predicate lives in the engine settings store,
     // shared with the writer's own on-disk check: this preserve
@@ -6378,6 +6409,58 @@ mod tests {
         fs::write(&path, r#"{"autostart":true}"#).unwrap();
         save_launcher_settings_to(&path, &store).unwrap();
         assert!(!load_launcher_settings_from(&path).auto_start);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Same lock discipline as `launcher.json`: the
+    /// `launcher_settings.json` merge is a read-modify-write, so
+    /// its save waits (bounded) for the cross-process store lock
+    /// and fails open past the bound instead of hanging or
+    /// dropping the write.
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn launcher_settings_save_waits_for_store_lock_and_fails_open() {
+        use std::time::Duration;
+        let dir = temp_dir("storelock");
+        let path = dir.join("launcher_settings.json");
+        fs::write(&path, r#"{"AutoStart":false}"#).unwrap();
+        let _ = load_launcher_settings_from(&path);
+
+        let holder = crate::launcher::acquire_launcher_store_lock(&path, Duration::from_secs(1))
+            .expect("store lock takeable");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let save_path = path.clone();
+        let saver = std::thread::spawn(move || {
+            let result = save_launcher_settings_to_with_lock_timeout(
+                &save_path,
+                &LauncherSettingsStore { auto_start: true },
+                Duration::from_secs(10),
+            );
+            let _ = tx.send(result);
+        });
+        assert!(
+            rx.recv_timeout(Duration::from_millis(300)).is_err(),
+            "save must wait while another holder owns the store lock"
+        );
+        assert!(!load_launcher_settings_from(&path).auto_start);
+        drop(holder);
+        rx.recv_timeout(Duration::from_secs(10))
+            .expect("save completes once the lock is released")
+            .unwrap();
+        saver.join().unwrap();
+        assert!(load_launcher_settings_from(&path).auto_start);
+
+        // Fail-open past a short bound: the write still lands.
+        let holder = crate::launcher::acquire_launcher_store_lock(&path, Duration::from_secs(1))
+            .expect("store lock retakeable");
+        save_launcher_settings_to_with_lock_timeout(
+            &path,
+            &LauncherSettingsStore { auto_start: false },
+            Duration::from_millis(50),
+        )
+        .unwrap();
+        assert!(!load_launcher_settings_from(&path).auto_start);
+        drop(holder);
         let _ = fs::remove_dir_all(&dir);
     }
 
