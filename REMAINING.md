@@ -7,6 +7,25 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Three more audit slices merged 2026-12-23 (merged head
+  ffa4628, targeted green `-j1`: engine mapper_ 7/0, ui
+  find_ 21/0 + launcher sorted_row_order/type_ahead 11/0
+  Xvfb): Find now folds control characters to the plain
+  space the command row shows, on both query and row
+  sides, so rows containing VT/FF/NEL or other controls
+  are reachable by a plain-space query and a pasted
+  multi-line query no longer matches across rows;
+  Wayland portal recording coalesces motion reports that
+  round to the last emitted point instead of recording
+  duplicate moves with fragmented delays (fractional
+  cursor still accumulates, total timing preserved); and
+  launcher sort/type-ahead fold case-variant letters
+  (long s, dotless i, micro sign, final sigma) with their
+  twins instead of sorting/searching them apart.
+  Residuals: Find still searches the serialized spelling
+  rather than the display name, real Wayland compositor
+  and Windows/macOS/desktop behaviour remain DOC-20,
+  maintainer decisions, glyph/halftone oracle.
+- Three more audit slices merged 2026-12-23 (merged head
   658e560 + test-pin fix 3f4b65f, targeted green `-j1`:
   engine raw_text_fields/add_recent/same_recent 5/0, ui
   raw_trailing/validate_hotkeys/settings_respelling/
