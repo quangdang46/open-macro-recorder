@@ -1347,6 +1347,40 @@ fn clipboard_read_back_landed(host: &dyn PlatformHost, want: &str) -> bool {
     false
 }
 
+/// Chars of `text` that take part in a Find match, simple-folded,
+/// each with its byte offset in `text`. The shared invisible set
+/// (soft hyphen, bidi marks/controls, zero-width format chars, tag
+/// chars, Hangul fillers, the braille blank, stray variation
+/// selectors, ...) drops out on BOTH sides of the search: a query
+/// pasted from a web page or email carrying one looks exactly like
+/// the visible text, so keeping it verbatim poisoned the needle —
+/// it could never match, with no visible reason — and a row whose
+/// own text carries one was likewise unreachable by its visible
+/// spelling. Script-context spelling stays significant, mirroring
+/// the display renderings: a joining ZWNJ/ZWJ, a variation
+/// selector after its base, a filler/braille blank beside its
+/// script and a well-formed flag tag sequence all keep matching
+/// verbatim, so rows differing only by those stay distinct.
+fn find_search_chars(text: &str) -> Vec<(char, usize)> {
+    let chars: Vec<(char, usize)> = text.char_indices().map(|(i, c)| (c, i)).collect();
+    let plain: Vec<char> = chars.iter().map(|&(c, _)| c).collect();
+    let keep_tag = openrecorder_engine::display_text::flag_tag_keep_mask(&plain);
+    chars
+        .iter()
+        .enumerate()
+        .filter(|(i, &(c, _))| {
+            keep_tag[*i]
+                || !openrecorder_engine::display_text::escapes_in_context(
+                    c,
+                    i.checked_sub(1).map(|j| plain[j]),
+                    plain.get(i + 1).copied(),
+                    true,
+                )
+        })
+        .map(|(_, &(c, i))| (simple_fold_char(c), i))
+        .collect()
+}
+
 impl AppState {
     /// Fresh state: default settings, empty recent list, no persistence —
     /// the test-friendly constructor. Use [`AppState::load`] in the app.
@@ -3976,27 +4010,43 @@ impl AppState {
         if self.pending_dialog_blocks() || self.transport_live {
             return None;
         }
-        if text.is_empty() {
+        // Case-insensitive search over the serialization. Folding
+        // is per-char simple case folding (the same basis as the
+        // engine's case-insensitive comparisons), NOT full
+        // `to_lowercase()`: full folding expands 'İ' to
+        // 'i' + combining dot, so a plain "i" query matched it, and
+        // it leaves 'ſ'/'µ' unfolded, so "secret"/"μ" missed rows
+        // containing them. The shared invisible set drops out of
+        // needle and haystack alike (see `find_search_chars`), so
+        // a pasted query matches the text as it reads.
+        let needle: Vec<char> = find_search_chars(text)
+            .into_iter()
+            .map(|(c, _)| c)
+            .collect();
+        if needle.is_empty() {
+            // Empty, or nothing but invisible format chars: like
+            // the empty query it matches nothing and leaves the
+            // prefill query untouched — remembering a blank-looking
+            // query would prefill a prompt that can only no-op.
             self.last_find = None;
             return None;
         }
         // Remember for prefill even if nothing matches below.
         self.find_query = text.to_string();
         let all = self.collection.to_lines();
-        // Case-insensitive search that returns a byte offset into `all`
-        // itself. Folding is per-char simple case folding (the same
-        // basis as the engine's case-insensitive comparisons), NOT
-        // full `to_lowercase()`: full folding expands 'İ' to
-        // 'i' + combining dot, so a plain "i" query matched it, and
-        // it leaves 'ſ'/'µ' unfolded, so "secret"/"μ" missed rows
-        // containing them. Simple folding is 1:1 per char, so match
-        // offsets slice `all` directly.
-        let needle: Vec<char> = text.chars().map(simple_fold_char).collect();
+        let haystack = find_search_chars(&all);
+        if needle.len() > haystack.len() {
+            // Longer than the whole document: cannot match, and
+            // the scan below stays linear in document + query
+            // however much was pasted into the prompt.
+            self.last_find = None;
+            return None;
+        }
         let matches_at = |i: usize| {
-            all[i..]
-                .chars()
+            haystack[i..]
+                .iter()
                 .take(needle.len())
-                .map(simple_fold_char)
+                .map(|&(c, _)| c)
                 .eq(needle.iter().copied())
         };
         // Continue past the previous match only for an unchanged
@@ -4008,35 +4058,65 @@ impl AppState {
         // the recorded row, otherwise restart from the top.
         let start = match &self.last_find {
             Some((query, pos, row))
-                // The search is case-insensitive, so a repeat that
-                // differs only in query case is the same search and
-                // advances instead of restarting at the first match.
-                if query.chars().map(simple_fold_char).eq(needle.iter().copied())
+                // The search is case-insensitive and ignores the
+                // invisible set, so a repeat differing only in
+                // query case or pasted format chars is the same
+                // search and advances instead of restarting.
+                if find_search_chars(query)
+                    .into_iter()
+                    .map(|(c, _)| c)
+                    .eq(needle.iter().copied())
                     && self.selection == [*row]
                     && *pos < all.len()
-                    && all.is_char_boundary(*pos)
-                    && matches_at(*pos)
                     && all[..*pos].bytes().filter(|&b| b == b'\n').count() == *row =>
             {
-                // Next char boundary after the previous match start,
-                // so overlapping matches are still reachable.
-                pos + all[*pos..].chars().next().map_or(1, char::len_utf8)
+                // The previous match start in haystack chars;
+                // resume one char past it so overlapping matches
+                // are still reachable.
+                match haystack.binary_search_by_key(pos, |&(_, off)| off) {
+                    Ok(i) if matches_at(i) => i + 1,
+                    _ => 0,
+                }
             }
             _ => 0,
         };
-        let pos = all
-            .char_indices()
-            .map(|(i, _)| i)
-            .filter(|&i| i >= start)
-            .find(|&i| matches_at(i))
-            .or_else(|| {
-                // Wrap: matches starting before `start` (their text may
-                // still extend past it).
-                all.char_indices()
-                    .map(|(i, _)| i)
-                    .filter(|&i| i < start)
-                    .find(|&i| matches_at(i))
-            });
+        // Knuth-Morris-Pratt over the folded chars: a pasted
+        // over-long query against a large document must not turn
+        // into a quadratic rescan at every position. One pass
+        // records the first match overall (the wrap target) and
+        // returns the first match at or after `start`.
+        let mut fallback = vec![0_usize; needle.len()];
+        let mut len = 0_usize;
+        for i in 1..needle.len() {
+            while len > 0 && needle[i] != needle[len] {
+                len = fallback[len - 1];
+            }
+            if needle[i] == needle[len] {
+                len += 1;
+            }
+            fallback[i] = len;
+        }
+        let mut first: Option<usize> = None;
+        let mut matched = 0_usize;
+        let mut pos = None;
+        for (i, &(c, _)) in haystack.iter().enumerate() {
+            while matched > 0 && c != needle[matched] {
+                matched = fallback[matched - 1];
+            }
+            if c == needle[matched] {
+                matched += 1;
+            }
+            if matched == needle.len() {
+                let at = i + 1 - needle.len();
+                if at >= start {
+                    pos = Some(haystack[at].1);
+                    break;
+                }
+                first.get_or_insert(haystack[at].1);
+                matched = fallback[matched - 1];
+            }
+        }
+        let pos = pos.or(first);
         let Some(pos) = pos else {
             self.last_find = None;
             return None;
@@ -7911,6 +7991,80 @@ mod tests {
         assert_eq!(state.find("needle"), Some(0));
         assert_eq!(state.find("NEEDLE"), Some(1));
         assert_eq!(state.find("Needle"), Some(0));
+    }
+
+    #[test]
+    fn find_ignores_invisible_format_chars_on_both_sides() {
+        // A query pasted from a web page/email can carry invisible
+        // format chars (tag chars, Hangul fillers, the braille
+        // blank, bidi marks, soft hyphen, stray variation
+        // selectors, zero-width chars, BOM) that read exactly like
+        // the visible text: kept verbatim they poisoned the needle
+        // so it could never match. They drop out of needle and
+        // haystack alike, so a row whose own text carries one is
+        // reachable by its visible spelling too.
+        let mut state = state_with_commands(&[
+            "COMMENT : needle here",
+            "COMMENT : nee\u{200b}dle two",
+            "DELAY : 5",
+        ]);
+        for query in [
+            "nee\u{200b}dle",
+            "\u{feff}needle",
+            "nee\u{00ad}dle",
+            "needle\u{e0067}",
+            "nee\u{3164}dle",
+            "nee\u{2800}dle",
+            "\u{202e}needle",
+            "\u{fe0f}needle",
+            "needle\u{2060}",
+        ] {
+            assert_eq!(state.find(query), Some(0), "{query:?}");
+            state.set_selection(&[2]);
+        }
+        // The visible spelling reaches the row carrying the
+        // zero-width char, and a repeat differing only by an
+        // invisible char advances like a case-only repeat.
+        assert_eq!(state.find("needle"), Some(0));
+        assert_eq!(state.find("nee\u{200b}dle"), Some(1));
+        assert_eq!(state.find("needle"), Some(0));
+        // Script-context spelling stays significant: a variation
+        // selector after its base and a joining ZWJ are part of
+        // the text, so the plain spelling must not match them and
+        // the exact spelling must.
+        let mut state = state_with_commands(&[
+            "COMMENT : \u{2764}\u{fe0f} heart",
+            "COMMENT : \u{1f468}\u{200d}\u{1f469} pair",
+        ]);
+        assert_eq!(state.find("\u{2764} heart"), None);
+        assert_eq!(state.find("\u{2764}\u{fe0f} heart"), Some(0));
+        assert_eq!(state.find("\u{1f468}\u{1f469}"), None);
+        assert_eq!(state.find("\u{1f468}\u{200d}\u{1f469}"), Some(1));
+        // An invisible-only query is the empty query: it matches
+        // nothing, leaves the selection and does not replace the
+        // prefill with a blank-looking query.
+        state.set_selection(&[0]);
+        assert_eq!(state.find("\u{200b}\u{fe0f}\u{3164}"), None);
+        assert_eq!(state.selection(), &[0]);
+        assert_eq!(state.find_query(), "\u{1f468}\u{200d}\u{1f469}");
+    }
+
+    #[test]
+    fn find_overlong_query_matches_nothing_and_stays_bounded() {
+        // A pasted query longer than the whole document cannot
+        // match; it still becomes the prefill (not-found queries
+        // do), and the search must not rescan quadratically.
+        let mut state = state_with_commands(&["COMMENT : needle", "DELAY : 5"]);
+        let huge = "needle".repeat(50_000);
+        assert_eq!(state.find(&huge), None);
+        assert_eq!(state.find_query(), huge);
+        // A long near-match inside a long row still resolves to
+        // the real match past it (linear scan, overlapping
+        // fallback), not a prefix false positive.
+        let row = format!("COMMENT : {}needle", "n".repeat(20_000));
+        let mut state = state_with_commands(&[&row, "DELAY : 5"]);
+        assert_eq!(state.find(&"n".repeat(10_000)), Some(0));
+        assert_eq!(state.find("needle"), Some(0));
     }
 
     #[test]
