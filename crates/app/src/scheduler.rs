@@ -101,7 +101,13 @@
 //!   (the recorded spec no longer matches once the entry is edited,
 //!   so the heal path still works), while a present block provably
 //!   differing from the entry (same-slot race loser, hand edit)
-//!   heals through the idempotent upsert. The scripts run under
+//!   heals through the idempotent upsert. That drift probe reads
+//!   the crontab once per `apply_all` pass (one shared `crontab
+//!   -l` snapshot for every marker-current entry, refreshed
+//!   after the pass itself rewrites the crontab), not once per
+//!   entry; the Windows probe stays per-task because an unscoped
+//!   `schtasks /query /xml` dumps every task on the machine. The
+//!   scripts run under
 //!   `/bin/sh` and append the system directories to the inherited
 //!   `PATH` (see [`CRON_PATH_SETUP`]), so a GUI/cron environment
 //!   with a minimal `PATH` still finds
@@ -1335,16 +1341,31 @@ impl ScheduledMacros {
     ///   ([`cron_os_block_mismatch`](Self::cron_os_block_mismatch)):
     ///   an unchanged spec with a matching (or absent/unreadable)
     ///   block is skipped and a user-deleted block stays deleted; a
-    ///   present block that provably differs heals.
+    ///   present block that provably differs heals. Unlike Windows
+    ///   the probe is batched: every block lives in the one user
+    ///   crontab, so `cron_snapshot` carries a single `crontab -l`
+    ///   capture shared by every gate in this `apply_all` pass
+    ///   (filled lazily on the first probe, invalidated by
+    ///   `apply_all` whenever it mutates the crontab itself).
+    ///   Windows has no scoped batch form to share: `schtasks
+    ///   /query /xml` without `/tn` dumps every task definition on
+    ///   the machine as concatenated XML, which would blow the
+    ///   capture bound and degrade every verdict to "unknown", so
+    ///   the per-task query stays.
     /// - **other platforms**: always `true`; `apply` reports
     ///   [`ApplyOutcome::UnsupportedPlatform` anyway.
-    fn apply_all_gate(&self, m: &ScheduledMacro, env: &SchedulerEnv) -> bool {
+    fn apply_all_gate(
+        &self,
+        m: &ScheduledMacro,
+        env: &SchedulerEnv,
+        cron_snapshot: &mut Option<Option<String>>,
+    ) -> bool {
         if cfg!(target_os = "macos") {
             Self::plist_path(m, &env.launchd_dir).exists()
         } else if cfg!(windows) {
             !self.schtasks_spec_is_current(m, env) || self.schtasks_os_task_mismatch(m, env)
         } else if cfg!(target_os = "linux") {
-            !self.cron_spec_is_current(m, env) || self.cron_os_block_mismatch(m, env)
+            !self.cron_spec_is_current(m, env) || self.cron_os_block_mismatch(m, env, cron_snapshot)
         } else {
             true
         }
@@ -1417,6 +1438,26 @@ impl ScheduledMacros {
         // registration, and pruning it orphaned that registration
         // firing a schedule nothing lists.
         let mut settled = vec![false; self.all.len()];
+        // Shared Linux drift-probe snapshot (see `apply_all_gate`):
+        // `None` = not read yet / invalidated, `Some(None)` = the
+        // one `crontab -l` failed or was unreadable (every gate
+        // trusts its marker, exactly the per-entry failure
+        // verdict), `Some(Some(text))` = the captured crontab.
+        // Lazily filled on the first marker-current entry, so a
+        // pass with nothing to probe spawns nothing, and reset
+        // after any step below that may have rewritten the
+        // crontab (expired-OneTime removal, an `apply`), so a
+        // later gate never judges against state this pass itself
+        // superseded. Between fills the only intervening work is
+        // in-process gate evaluation, so the snapshot is at most
+        // that old: drift appearing after the capture is healed
+        // at the next startup (the marker is untouched, so it
+        // cannot become permanent), and drift fixed or deleted
+        // externally after the capture heals through the same
+        // idempotent upsert the probe-then-apply race already
+        // allowed — the upsert re-reads the crontab under its
+        // lock and preserves every other block.
+        let mut cron_snapshot: Option<Option<String>> = None;
         for (i, m) in self.all.iter().enumerate() {
             // Duplicate entries already on disk (hand-edited store,
             // one predating the task-name upsert key, or the same
@@ -1440,10 +1481,12 @@ impl ScheduledMacros {
             if m.frequency == Frequency::OneTime
                 && self.heal_expired_onetime(m, env, false) != HealOutcome::NotExpired
             {
+                // The heal may have removed a crontab block.
+                cron_snapshot = None;
                 settled[i] = true;
                 continue;
             }
-            if !self.apply_all_gate(m, env) {
+            if !self.apply_all_gate(m, env, &mut cron_snapshot) {
                 // The gate skips an unchanged spec before `apply`
                 // can report a missing macro file, so a renamed /
                 // deleted file left its recorded registration
@@ -1468,6 +1511,11 @@ impl ScheduledMacros {
             // silently never runs" (see `apply_all_outcome_warning`).
             let presence = sched_presence(&keys, &m.file);
             let outcome = self.apply_with_presence(m, env, presence);
+            // The apply may have rewritten the crontab (even a
+            // failed install can have landed before reporting);
+            // the next gate re-probes instead of trusting the
+            // pre-apply snapshot.
+            cron_snapshot = None;
             // Unknown presence already logged its own distinct
             // line in `apply_with_presence`; the generic
             // "macro file not found" warning would be a guess.
@@ -2520,16 +2568,33 @@ impl ScheduledMacros {
     /// marker rather than rewrite the user's crontab on a guess
     /// (the upsert itself preserves unterminated blocks verbatim,
     /// so probing them as mismatch would rewrite every launch).
-    fn cron_os_block_mismatch(&self, m: &ScheduledMacro, env: &SchedulerEnv) -> bool {
-        let Some((true, bytes)) = env.runner.capture_argv("crontab", &["-l".to_string()]) else {
+    ///
+    /// `snapshot` is the `apply_all`-shared capture (see
+    /// [`apply_all_gate`](Self::apply_all_gate)): the first probe
+    /// of a pass runs the one `crontab -l` and every later gate
+    /// judges its block in that same text, instead of spawning
+    /// `crontab -l` once per marker-current entry at startup. A
+    /// failed/unreadable capture is cached as `Some(None)` too —
+    /// the verdict is the same trust-the-marker `false` each
+    /// entry would have reached on its own failed probe, and a
+    /// transient failure defers any heal to the next startup
+    /// rather than risking a false one.
+    fn cron_os_block_mismatch(
+        &self,
+        m: &ScheduledMacro,
+        env: &SchedulerEnv,
+        snapshot: &mut Option<Option<String>>,
+    ) -> bool {
+        let text = snapshot.get_or_insert_with(|| {
+            match env.runner.capture_argv("crontab", &["-l".to_string()]) {
+                Some((true, bytes)) => Some(String::from_utf8_lossy(&bytes).into_owned()),
+                _ => None,
+            }
+        });
+        let Some(text) = text else {
             return false;
         };
-        cron_block_mismatch(
-            &String::from_utf8_lossy(&bytes),
-            m,
-            &env.exe,
-            self.recorded_onetime_boundary(m),
-        )
+        cron_block_mismatch(text, m, &env.exe, self.recorded_onetime_boundary(m))
     }
 
     /// macOS analogue of [`record_schtasks_marker`]. The launchd
@@ -13371,6 +13436,7 @@ mod tests {
     struct ProbeRec {
         rec: Rec,
         capture: Rc<RefCell<Option<(bool, String)>>>,
+        captures: Rc<RefCell<usize>>,
     }
 
     #[cfg(target_os = "linux")]
@@ -13388,6 +13454,7 @@ mod tests {
         fn capture_argv(&self, program: &str, args: &[String]) -> Option<(bool, Vec<u8>)> {
             assert_eq!(program, "crontab");
             assert_eq!(args, ["-l".to_string()]);
+            *self.captures.borrow_mut() += 1;
             self.capture
                 .borrow()
                 .clone()
@@ -13474,6 +13541,86 @@ mod tests {
             Some((true, format!("{}\n{}\n", block(&winner), block(&loser))));
         store.apply_all(&env);
         assert_eq!(probe.rec.calls().len(), 3, "duplicate block not healed");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Drift-probe cost, Linux arm: one `apply_all` pass judges
+    /// every marker-current entry from ONE shared `crontab -l`
+    /// snapshot, not one spawn per entry. The snapshot is
+    /// refreshed after the pass itself rewrites the crontab (a
+    /// heal), so a later gate never judges pre-heal state, and a
+    /// failed capture is shared too — every entry trusts its
+    /// marker off the single failed probe.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn apply_all_linux_drift_probe_reads_crontab_once_per_pass() {
+        let dir = tmpdir("apply_linux_probe_batch");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut entries = Vec::new();
+        for name in ["a.mcr", "b.mcr", "c.mcr"] {
+            let mcr = dir.join(name);
+            fs::write(&mcr, "DELAY : 1\n").unwrap();
+            entries.push(file_entry(
+                &mcr.to_string_lossy().into_owned(),
+                Frequency::Daily,
+            ));
+        }
+        let block = |m: &ScheduledMacro| {
+            let (hh, mm) = parse_time(&m.time);
+            cron_block_lines_at(m, "/usr/local/bin/openrecorder", hh, mm, None)
+                .unwrap()
+                .join("\n")
+        };
+        let all_blocks = entries.iter().map(&block).collect::<Vec<_>>().join("\n");
+
+        let probe = ProbeRec::default();
+        let env = test_env(probe.clone(), dir.join("LaunchAgents"));
+        let mut store = ScheduledMacros::at_path(dir.join("scheduled.json"));
+        store.all.extend(entries.iter().cloned());
+        for m in &entries {
+            assert_eq!(store.apply(m, &env), ApplyOutcome::Applied);
+        }
+        assert_eq!(probe.rec.calls().len(), 3);
+        assert_eq!(*probe.captures.borrow(), 0, "apply must not probe");
+
+        // All three marker-current, all blocks matching: one
+        // capture for the whole pass, no rewrites.
+        *probe.capture.borrow_mut() = Some((true, format!("{all_blocks}\n")));
+        store.apply_all(&env);
+        assert_eq!(*probe.captures.borrow(), 1, "probe not batched");
+        assert_eq!(probe.rec.calls().len(), 3, "matching blocks rewritten");
+
+        // Middle block drifted: it heals, and the entry after it
+        // re-probes (the heal rewrote the crontab, so the shared
+        // snapshot was invalidated) — two captures, one install.
+        let mut loser = entries[1].clone();
+        loser.time = "09:00".into();
+        *probe.capture.borrow_mut() = Some((
+            true,
+            format!(
+                "{}\n{}\n{}\n",
+                block(&entries[0]),
+                block(&loser),
+                block(&entries[2])
+            ),
+        ));
+        *probe.captures.borrow_mut() = 0;
+        store.apply_all(&env);
+        assert_eq!(
+            *probe.captures.borrow(),
+            2,
+            "gate after a heal judged the pre-heal snapshot"
+        );
+        assert_eq!(probe.rec.calls().len(), 4, "drifted block not healed");
+
+        // Unreadable crontab: one failed capture shared by all
+        // three entries, every marker trusted, no rewrites.
+        *probe.capture.borrow_mut() = Some((false, String::new()));
+        *probe.captures.borrow_mut() = 0;
+        store.apply_all(&env);
+        assert_eq!(*probe.captures.borrow(), 1, "failed probe not shared");
+        assert_eq!(probe.rec.calls().len(), 4, "unknown probe rewrote");
         let _ = fs::remove_dir_all(&dir);
     }
 
