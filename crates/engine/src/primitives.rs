@@ -1034,8 +1034,12 @@ pub(crate) fn keycode_tail(key: &str) -> String {
 }
 
 /// Port of `KeyboardCommand.GetCodeByKey` — inverse of `key_name_by_vk`,
-/// including the `"KeyCode<n>"` escape and the Return/Enter and
-/// Prior/PageUP / Next/PageDOWN aliases. Unknown names return 0.
+/// including the `"KeyCode<n>"` escape and the Return/Enter,
+/// Prior/PageUP / Next/PageDOWN and Snapshot/PrintScreen aliases
+/// (`PrintScreen` is the name the hotkey surfaces show for VK 44, so a
+/// hand-authored `Keyboard : PrintScreen : …` line or `--abortkey
+/// PrintScreen` must not silently degrade to key 0 / "none").
+/// Unknown names return 0.
 pub fn vk_by_key_name(key: &str) -> i32 {
     // `GetCodeByKey`: `key.IndexOf("KeyCode") > -1` (ANY position, not
     // a prefix; culture-sensitive — `Key\u{AD}Code` and `\u{212A}eyCode`
@@ -1077,7 +1081,7 @@ pub fn vk_by_key_name(key: &str) -> i32 {
         "Select" => 41,
         "Print" => 42,
         "Execute" => 43,
-        "Snapshot" => 44,
+        "Snapshot" | "PrintScreen" => 44,
         "Insert" => 45,
         "Delete" => 46,
         "Help" => 47,

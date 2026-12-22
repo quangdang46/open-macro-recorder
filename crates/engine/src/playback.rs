@@ -1312,17 +1312,28 @@ impl Shared {
             // would inject modifier KeyUps and emit a spurious
             // `Finished { last_cmd_played: 0 }`. A block taken by a
             // start that faulted before `has_started` is still
-            // released, though.
+            // released, though, as is any held-input entry such a
+            // start retained (the drain injects nothing when the
+            // registry is empty, the normal never-played case).
             self.retry_input_block_release();
+            self.release_held_input();
             self.is_stopped.store(true, Ordering::SeqCst);
             return;
         }
         if self.is_stopped.swap(true, Ordering::SeqCst) {
             // Repeated stop: the cleanup already ran, but if its
-            // unblock failed the abort press is the user's manual
-            // retry lever — re-attempt the retained release
-            // instead of dropping the press entirely.
+            // unblock or a held key/button release failed, the
+            // abort press is the user's manual retry lever —
+            // re-attempt the retained releases instead of dropping
+            // the press entirely. This also covers input the
+            // in-flight command injected after the first cleanup
+            // pass: without it a modifier pressed past that pass
+            // stayed down until the worker's finish, however many
+            // times the user pressed abort. Block first, like the
+            // cleanup pass, so the releases are not swallowed by
+            // it; an empty registry injects nothing.
             self.retry_input_block_release();
+            self.release_held_input();
             return;
         }
         self.is_paused.store(false, Ordering::SeqCst);
@@ -1942,12 +1953,15 @@ impl Shared {
     /// Port of `PlaybackEngine.Finish` — idempotent.
     fn finish(&self) {
         if self.finished.swap(true, Ordering::SeqCst) {
-            // Already finished: the tail ran, but a retained
-            // input-block release still gets its retry here —
-            // `stop()` funnels into `finish()` when the worker is
-            // done, and that press must not be dropped while
-            // input may still be blocked.
+            // Already finished: the tail ran, but retained
+            // input-block / held-input releases still get their
+            // retry here — `stop()` funnels into `finish()` when
+            // the worker is done, and that press must not be
+            // dropped while input may still be blocked or a
+            // key/button still held. Block first, like the
+            // cleanup pass; an empty registry injects nothing.
             self.retry_input_block_release();
+            self.release_held_input();
             return;
         }
         // `StopPlayback` sets `IsStopped = true` BEFORE the cleanup
@@ -5027,6 +5041,63 @@ mod tests {
                 .count(),
             2
         );
+    }
+
+    #[test]
+    fn repeated_stop_retries_retained_held_release() {
+        // A held key/button whose finish-cleanup release failed
+        // stays registered for a later retry — but the only
+        // retries were restart, engine drop and interrupt. The
+        // abort press itself (strip stop button / abort hotkey,
+        // both funnel into `stop()`) dropped on the repeated-stop
+        // early return, which retried only the input block, so a
+        // stuck modifier stayed down however often the user
+        // pressed abort. A repeated stop must drain the retained
+        // registry too, without re-running the single-shot
+        // cleanup (no second fixed-modifier KeyUps, no second
+        // Finished).
+        use crate::primitives::MouseEventCodes;
+        let f = fixture(
+            settings(),
+            vec![kb(65), mouse(MouseEventCodes::LeftButtonDown)],
+        );
+        *f.host.fail_next_key_up_checked.lock().unwrap() = vec![65];
+        f.host
+            .fail_next_button_up_checked
+            .store(true, Ordering::SeqCst);
+        f.engine.start();
+        assert!(wait_for(
+            || f.engine.is_stopped() && !f.engine.worker_alive(),
+            3000
+        ));
+        // Both finish-cleanup releases failed and landed nothing.
+        assert!(!f.host.has_call("send_key:65:KeyUp"));
+        assert!(!f.host.has_call("send_mouse_button:LeftButtonUp:0"));
+        // The repeated abort press retries the retained releases.
+        f.engine.stop();
+        assert!(
+            f.host.has_call("send_key:65:KeyUp"),
+            "repeated stop did not retry the retained key release: {:?}",
+            send_keys(&f.host)
+        );
+        assert!(f.host.has_call("send_mouse_button:LeftButtonUp:0"));
+        // Single-shot cleanup did not re-run: each fixed modifier
+        // released exactly once, Finished emitted exactly once.
+        for vk in [162, 161, 164] {
+            assert_eq!(
+                send_keys(&f.host)
+                    .iter()
+                    .filter(|e| *e == &format!("send_key:{vk}:KeyUp"))
+                    .count(),
+                1,
+                "fixed modifier {vk} re-released on repeated stop"
+            );
+        }
+        assert_eq!(finished_events(&f.events).len(), 1);
+        // A further stop with an empty registry injects nothing.
+        let before = f.host.calls("").len();
+        f.engine.stop();
+        assert_eq!(f.host.calls("").len(), before);
     }
 
     #[test]
