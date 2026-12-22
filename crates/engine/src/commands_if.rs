@@ -55,7 +55,22 @@ pub struct IfMessageCommand {
 
 impl MacroCommand for IfMessageCommand {
     fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
+        // Entry stop check like MESSAGE BOX / SET CLIPBOARD: a stop
+        // landing after the worker's boundary check must not pop a
+        // blocking Yes/No dialog the user then has to dismiss before
+        // the abort takes effect.
+        if ctx.playback.is_stopped() {
+            return None;
+        }
         let ok = ctx.playback.confirm_yes_no(&self.message_text);
+        if ctx.playback.is_stopped() {
+            // Stopped while the dialog was open: no branch jump, the
+            // playback boundary finishes the run (the same rule the
+            // screen IF commands apply after a blocking evaluation).
+            // Applying the jump would also move the reported
+            // last-played position into a branch that never ran.
+            return None;
+        }
         if_process(ok, ctx)
     }
     fn command_name(&self) -> &'static str {
@@ -1638,6 +1653,78 @@ mod tests {
     }
 
     #[test]
+    fn if_message_stopped_never_prompts_or_branches() {
+        // A stop landing after the worker's boundary check must not
+        // pop the blocking Yes/No dialog (entry check, like MESSAGE
+        // BOX / SET CLIPBOARD), and a stop landing while the dialog
+        // is open must not apply the branch jump afterwards (the
+        // screen-IF rule) — the boundary finishes the run either way.
+        struct StopHost {
+            stopped: AtomicBool,
+            stop_on_confirm: bool,
+            confirm_calls: std::sync::atomic::AtomicUsize,
+        }
+        impl PlaybackHost for StopHost {
+            fn is_stopped(&self) -> bool {
+                self.stopped.load(Ordering::Relaxed)
+            }
+            fn pause_playback(&mut self) {}
+            fn resume_playback(&mut self) {}
+            fn stop_playback(&mut self) {}
+            fn pause_play_wait_for_user(&mut self) {}
+            fn resume_play_wait_for_user(&mut self) {}
+            fn confirm_yes_no(&self, _text: &str) -> bool {
+                self.confirm_calls.fetch_add(1, Ordering::Relaxed);
+                if self.stop_on_confirm {
+                    self.stopped.store(true, Ordering::Relaxed);
+                }
+                false
+            }
+        }
+        let commands = if_layout();
+        let labels = HashMap::new();
+        let host = MockHost::default();
+        let settings = Settings::default();
+        for (stopped_at_entry, stop_on_confirm, expect_calls) in
+            [(true, false, 0), (false, true, 1)]
+        {
+            let mut repeaters = Vec::new();
+            let mut playback = StopHost {
+                stopped: AtomicBool::new(stopped_at_entry),
+                stop_on_confirm,
+                confirm_calls: std::sync::atomic::AtomicUsize::new(0),
+            };
+            let (own_kind, own_mouse_event_code) = crate::command::probe(&commands, 0);
+            let mut cx = CommandContext {
+                index: 0,
+                commands: &commands,
+                label_commands: &labels,
+                repeaters: &mut repeaters,
+                host: &host,
+                playback: &mut playback,
+                settings: &settings,
+                own_kind,
+                own_mouse_event_code,
+                compiled_runner: false,
+                structure: None,
+            };
+            let mut c = IfMessageCommand {
+                message_text: "continue?".into(),
+            };
+            assert_eq!(
+                c.process(&mut cx),
+                None,
+                "stopped_at_entry={stopped_at_entry} stop_on_confirm={stop_on_confirm}"
+            );
+            assert_eq!(
+                playback.confirm_calls.load(Ordering::Relaxed),
+                expect_calls,
+                "stopped_at_entry={stopped_at_entry} stop_on_confirm={stop_on_confirm}"
+            );
+        }
+    }
+
+    #[test]
     fn if_clipboard_equals_variants() {
         let commands = if_layout();
         let labels = HashMap::new();
@@ -2778,6 +2865,8 @@ mod tests {
         // The overlapping " : : " spelling already round-trips in
         // this re-joined last field and must keep doing so.
         for text in [
+            "",
+            "   ",
             ":",
             " :",
             "abc :",
@@ -2787,6 +2876,7 @@ mod tests {
             "a : b",
             "a : : b",
             " : : ",
+            "d\u{00f2}ng m\u{1ed9}t : ti\u{1ebf}p\r\nd\u{00f2}ng hai \u{1f600}",
         ] {
             let c = IfMessageCommand {
                 message_text: text.to_string(),
