@@ -64,6 +64,9 @@ winreg = "0.52"
 # WS_EX_NOACTIVATE/WS_EX_TOOLWINDOW exstyle (strips.rs port).
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",
+    # `MessageBeep` (runner prompt alert sound) is declared under
+    # this feature in windows-sys, not WindowsAndMessaging.
+    "Win32_System_Diagnostics_Debug",
     "Win32_UI_WindowsAndMessaging",
     # Hard-link identity in `paths_same` (CreateFileW +
     # GetFileInformationByHandle; the latter is gated on
