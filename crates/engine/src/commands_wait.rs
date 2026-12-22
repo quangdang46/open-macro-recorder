@@ -765,6 +765,19 @@ impl WaitForWindowCommand {
 
 impl MacroCommand for WaitForWindowCommand {
     fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
+        // Blank caption: invalid in the edit dialog, reachable
+        // from a hand-edited file. The blank pattern matches an
+        // arbitrary titled window, so appear mode would return
+        // at once and disappear mode would wait for every window
+        // to close (forever at timeout 0). Fail clearly before
+        // polling; a stop already set stays silent, like the
+        // warning gate below.
+        if self.window_caption.trim().is_empty() {
+            if ctx.playback.is_stopped() {
+                return None;
+            }
+            panic!("WAIT FOR WINDOW: window caption is empty");
+        }
         // An invalid / .NET-only regex makes every backend poll
         // silent-false: appear mode then waits out the full timeout
         // (forever at timeout 0) and disappear mode returns
@@ -2011,6 +2024,36 @@ mod tests {
             "stopped WAIT FOR USER (abort-chord conflict) warned"
         );
         let _ = crate::command::take_wait_user_pending_unregisters();
+    }
+
+    #[test]
+    fn wait_for_window_blank_caption_errors_without_polling() {
+        // Hand-edited blank caption (the dialog rejects it): the
+        // blank pattern matches an arbitrary titled window, so
+        // appear returned at once and disappear waited for every
+        // window to close. Fail clearly before polling, in both
+        // modes; a stop already set stays silent.
+        for caption in ["", "   "] {
+            for exists in [true, false] {
+                for regex in [false, true] {
+                    let mut f = Fixture::new();
+                    f.host.window_exists_result = true;
+                    let mut cmd = WaitForWindowCommand::new();
+                    cmd.window_caption = caption.to_string();
+                    cmd.exists = exists;
+                    cmd.treat_as_regex = regex;
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        cmd.process(&mut f.ctx());
+                    }));
+                    assert!(result.is_err(), "caption {caption:?} exists={exists}");
+                    assert_eq!(f.host.window_exists_calls.load(Ordering::SeqCst), 0);
+                }
+            }
+        }
+        let mut f = Fixture::new();
+        f.playback.stopped.set(true);
+        WaitForWindowCommand::new().process(&mut f.ctx());
+        assert_eq!(f.host.window_exists_calls.load(Ordering::SeqCst), 0);
     }
 
     #[test]

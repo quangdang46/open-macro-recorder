@@ -605,6 +605,15 @@ impl TitleMatcher {
         title: &str,
         warn: crate::dotnet_regex::RegexWarningSink<'_>,
     ) -> bool {
+        // Blank caption (invalid in every edit dialog, reachable
+        // from a hand-edited file): match nothing. The empty
+        // pattern `Like`/regex-matches every titled window and a
+        // spaces-only one matches any title containing spaces, so
+        // CLOSE/SWITCH/MOVE WINDOW — and the MOVE dialog's
+        // get-size probe — would act on an arbitrary window.
+        if self.pattern.trim().is_empty() {
+            return false;
+        }
         if self.unsupported_dotnet {
             return false;
         }
@@ -1010,6 +1019,25 @@ mod tests {
         assert!(m.is_match("Untitled - Notepad"));
         assert!(!m.is_match("Note pad"));
         assert!(!m.is_match("wordpad"));
+    }
+
+    #[test]
+    fn title_matcher_blank_caption_matches_nothing() {
+        // Hand-edited blank caption (the dialogs reject it): the
+        // empty pattern would `Like`/regex-match every titled
+        // window and a spaces-only one any title containing
+        // spaces, so CLOSE/SWITCH/MOVE (and the get-size probe)
+        // acted on an arbitrary window. Explicit match-any
+        // spellings keep working.
+        for blank in ["", "   ", "\t"] {
+            for regex in [false, true] {
+                let m = build_matcher(blank, regex);
+                assert!(!m.invalid_regex);
+                assert!(!m.is_match("Untitled - Notepad"), "{blank:?} regex={regex}");
+            }
+        }
+        assert!(build_matcher("*", false).is_match("Untitled - Notepad"));
+        assert!(build_matcher(".*", true).is_match("Untitled - Notepad"));
     }
 
     #[test]
