@@ -7,6 +7,29 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Three more audit slices merged 2026-12-22 (merged head
+  47fd0c0 + pin fix 19e393a, targeted green `-j1`: engine
+  clipboard/warning-gate 103/0, ui dialog_text/hotkey 50/0
+  and launcher_dialogs/dialogs_misc/dialogs_edit1 138/0
+  Xvfb): a lost-clipboard warning now re-arms after a clean
+  restore, so a second loss in the same session warns again
+  (rendered as a distinct occurrence line past the UI
+  seen-set; repeats with no successful restore between stay
+  silent, dialog caps are not refunded); isolated zero-width
+  characters in the window-title path are escaped like other
+  invisible/format chars instead of dropped (a zero-width
+  name no longer displays identical to the plain name, while
+  joining ZWJ/ZWNJ spelling is kept); and the hotkey capture
+  control now displays and assigns the Win modifier on every
+  surface (Settings, launcher Settings/EditHotkey, WAIT FOR
+  USER, menu labels), with conflict/duplicate checks treating
+  Win+Ctrl and Ctrl as distinct chords instead of masking Win
+  away on dialog OK. Residuals: clipboard warnings outside
+  snapshot/restore still warn once per host lifetime, backend
+  -warning/CLI lines still drop isolated zero-width, OS
+  interception of Win chords and other real
+  Windows/macOS/desktop behaviour remain DOC-20, maintainer
+  decisions, glyph/halftone oracle.
+- Three more audit slices merged 2026-12-22 (merged head
   e744698 targeted green `-j1`: engine clipboard
   unreadable-snapshot 3/0, ui autostart/title/notice 32/0
   Xvfb): an autostart entry with no recognisable
