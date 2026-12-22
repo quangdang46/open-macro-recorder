@@ -53,10 +53,14 @@ pub(crate) const MAX_DISPLAY_LINE_CHARS: usize = eng::display_text::MAX_DISPLAY_
 /// hyphen, tag chars outside a flag sequence and blank
 /// placeholders outside their script (Hangul fillers, the
 /// braille blank, stray variation selectors) render as
-/// `\u{...}`; the zero-width space and word joiner drop, a
-/// ZWNJ/ZWJ in joining context renders as written (an emoji
-/// sequence or complex-script word in a path must not
-/// decompose) and an isolated one drops. Script-context
+/// `\u{...}`; an isolated zero-width char (the zero-width
+/// space, the word joiner, a mid-string BOM, a joiner outside
+/// joining context) escapes the same way instead of dropping,
+/// so a name differing from a plain one only by such a char
+/// cannot impersonate it in a log line, while a ZWNJ/ZWJ in
+/// joining context renders as written (an emoji sequence or
+/// complex-script word in a path must not decompose).
+/// Script-context
 /// spelling (a subdivision-flag tag sequence, braille/Hangul
 /// blanks beside their script, a variation selector after a
 /// base) renders as written. An over-long line is elided in the
@@ -68,7 +72,7 @@ pub(crate) const MAX_DISPLAY_LINE_CHARS: usize = eng::display_text::MAX_DISPLAY_
 /// deliberately multi-line or macro-authored (usage/help, prompt
 /// and message-box bodies) is NOT routed through here.
 pub fn bounded_display_line(text: &str) -> String {
-    eng::display_text::bounded_display_line(text, eng::display_text::BoundedLineMode::DropZeroWidth)
+    eng::display_text::bounded_display_line(text, eng::display_text::BoundedLineMode::KeepJoining)
 }
 
 /// [`bounded_display_line`] for a path: an ordinary path renders
@@ -2703,14 +2707,32 @@ mod tests {
     }
 
     #[test]
-    fn bounded_display_line_escapes_drops_and_elides() {
+    fn bounded_display_line_escapes_and_elides() {
         // Ordinary text is verbatim.
         assert_eq!(bounded_display_line("/tmp/a b.mcr"), "/tmp/a b.mcr");
-        // Forging chars: newline/CR/tab escaped, controls and
-        // bidi shown as \u{...}, zero-width dropped.
+        // Forging chars: newline/CR/tab escaped, controls, bidi
+        // and isolated zero-width chars shown as \u{...} — an
+        // isolated zero-width char escapes instead of dropping,
+        // so a name differing from a plain one only by such a
+        // char cannot impersonate it on stderr or in a prompt.
         let evil = "a\nb\rc\td\u{1b}[31me\u{202e}f\u{200b}g\u{2060}h";
         let line = bounded_display_line(evil);
-        assert_eq!(line, "a\\nb\\rc\\td\\u{1b}[31me\\u{202e}fgh");
+        assert_eq!(
+            line,
+            "a\\nb\\rc\\td\\u{1b}[31me\\u{202e}f\\u{200b}g\\u{2060}h"
+        );
+        assert_eq!(
+            bounded_display_line("/tmp/safe\u{200b}.mcr"),
+            "/tmp/safe\\u{200b}.mcr"
+        );
+        assert_ne!(
+            bounded_display_line("/tmp/safe\u{200b}.mcr"),
+            bounded_display_line("/tmp/safe.mcr")
+        );
+        assert_eq!(
+            bounded_display_line("a\u{feff}b \u{200c}c"),
+            "a\\u{feff}b \\u{200c}c"
+        );
         assert!(!line.contains('\n') && !line.contains('\u{1b}'));
         // Tag chars, blank placeholders outside their script,
         // stray variation selectors and the remaining
@@ -2720,7 +2742,8 @@ mod tests {
         // prompt; script-context spelling (flag tag sequence,
         // braille spacing, Hangul filler, selector after a base)
         // and a joining ZWJ/ZWNJ render as written, while an
-        // isolated joiner drops with the other zero-width chars.
+        // isolated joiner escapes with the other zero-width
+        // chars.
         assert_eq!(
             bounded_display_line("safe\u{e0067}\u{3164}\u{2800}\u{fe0f} \u{2065}\u{00ad}x"),
             "safe\\u{e0067}\\u{3164}\\u{2800}\\u{fe0f} \\u{2065}\\u{ad}x"
@@ -2733,7 +2756,9 @@ mod tests {
         );
         let family = "\u{1f468}\u{200d}\u{1f469}";
         assert_eq!(bounded_display_line(family), family);
-        assert_eq!(bounded_display_line("a \u{200d} b"), "a  b");
+        let persian = "\u{645}\u{6cc}\u{200c}\u{62e}";
+        assert_eq!(bounded_display_line(persian), persian);
+        assert_eq!(bounded_display_line("a \u{200d} b"), "a \\u{200d} b");
         // Extreme length: capped, head and tail survive.
         let long = format!("{}TAIL", "x".repeat(100_000));
         let line = bounded_display_line(&long);

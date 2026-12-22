@@ -200,9 +200,11 @@ export component EditMouseForm inherits EditDialogBase {
             y: 19px;
             width: 80px;
             text <=> root.x-text;
-            // textX Maximum = 10000, Minimum = -10000.
-            min-value: -10000;
-            max-value: 10000;
+            // Designer bound was ±10000; widened to ±100000 like the
+            // other coordinate fields so far-monitor points survive
+            // an edit instead of clamping to a different display.
+            min-value: -100000;
+            max-value: 100000;
             enabled: !root.use-current-coords;
         }
         y-edit := WinSpinInt {
@@ -220,8 +222,8 @@ export component EditMouseForm inherits EditDialogBase {
             y: 19px;
             width: 80px;
             text <=> root.y-text;
-            min-value: -10000;
-            max-value: 10000;
+            min-value: -100000;
+            max-value: 100000;
             enabled: !root.use-current-coords;
         }
 
