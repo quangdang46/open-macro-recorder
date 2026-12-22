@@ -429,24 +429,37 @@ impl LauncherStore {
     /// only writer of those values and runs only on close, so
     /// `commit_settings` uses [`Self::save_store`] instead.
     pub fn save(&self) -> io::Result<()> {
-        self.save_store()?;
-        // `SaveHotkeysToRegistry` runs on every exit — keep the HKCU
-        // `Hotkey{n}*` values in sync so the specified behaviour launcher sees the
-        // same bindings (no-op off Windows).
-        openrecorder_engine::settings_store::export_windows_launcher_hotkeys(
-            &self
-                .entries
-                .iter()
-                .map(|e| {
-                    (
-                        sanitize_hotkey_vk(e.vk),
-                        e.modifier & 0xF,
-                        e.path.clone(),
-                        e.enabled,
-                    )
-                })
-                .collect::<Vec<_>>(),
-        );
+        let Some(path) = launcher_path() else {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "no platform config directory",
+            ));
+        };
+        // Both registry exports describe the merged document just
+        // written — foreign edits the merge kept included — and
+        // run while the store lock is still held, so a second
+        // copy cannot write and export a newer state that this
+        // copy's export then overwrites with its older merge
+        // (no-op off Windows).
+        self.save_to_with_export(&path, LAUNCHER_STORE_LOCK_TIMEOUT, |merged| {
+            openrecorder_engine::settings_store::export_windows_launcher_minimized(
+                merged.start_minimized,
+            );
+            openrecorder_engine::settings_store::export_windows_launcher_hotkeys(
+                &merged
+                    .entries
+                    .iter()
+                    .map(|e| {
+                        (
+                            sanitize_hotkey_vk(e.vk),
+                            e.modifier & 0xF,
+                            e.path.clone(),
+                            e.enabled,
+                        )
+                    })
+                    .collect::<Vec<_>>(),
+            );
+        })?;
         Ok(())
     }
 
@@ -456,18 +469,20 @@ impl LauncherStore {
     /// `Hotkey{n}*` values are only written by `SaveHotkeysToRegistry`
     /// on `FormClosing`, so the hotkey export is deferred to
     /// [`Self::save`] (no-op off Windows either way).
-    pub fn save_store(&self) -> io::Result<()> {
+    /// Returns the merged store that was written, so callers can
+    /// adopt values a foreign edit contributed instead of keeping
+    /// their stale in-memory copy.
+    pub fn save_store(&self) -> io::Result<LauncherStore> {
         match launcher_path() {
-            Some(path) => {
-                self.save_to(&path)?;
+            Some(path) => self.save_to_with_export(&path, LAUNCHER_STORE_LOCK_TIMEOUT, |merged| {
                 // Same HKCU key also carries `StartLauncherMinimized` —
-                // the specified behaviour writes it on settings confirm; we persist
-                // on every save like the hotkeys (no-op off Windows).
+                // exported from the merged document, under the store
+                // lock, like the hotkey export in [`Self::save`]
+                // (no-op off Windows).
                 openrecorder_engine::settings_store::export_windows_launcher_minimized(
-                    self.start_minimized,
+                    merged.start_minimized,
                 );
-                Ok(())
-            }
+            }),
             None => Err(io::Error::new(
                 io::ErrorKind::NotFound,
                 "no platform config directory",
@@ -477,12 +492,36 @@ impl LauncherStore {
 
     pub fn save_to(&self, path: &Path) -> io::Result<()> {
         self.save_to_with_lock_timeout(path, LAUNCHER_STORE_LOCK_TIMEOUT)
+            .map(|_| ())
     }
 
     /// [`Self::save_to`] with an explicit store-lock wait, so
     /// tests can exercise contention and the fail-open bound
-    /// without waiting out the production timeout.
-    fn save_to_with_lock_timeout(&self, path: &Path, lock_timeout: Duration) -> io::Result<()> {
+    /// without waiting out the production timeout. Returns the
+    /// merged store that was written.
+    fn save_to_with_lock_timeout(
+        &self,
+        path: &Path,
+        lock_timeout: Duration,
+    ) -> io::Result<LauncherStore> {
+        self.save_to_with_export(path, lock_timeout, |_| {})
+    }
+
+    /// Save, then run `export` on the merged store while the
+    /// store lock is still held. The registry exports that mirror
+    /// this document must see the merged state (foreign edits the
+    /// merge kept included), and running them after the lock was
+    /// released let a second copy's newer write+export land in
+    /// between, only for this copy's older export to overwrite
+    /// it. The exports are bounded best-effort writes, and a
+    /// waiter past its bound fails open, so holding the lock
+    /// across them cannot hang another copy indefinitely.
+    fn save_to_with_export(
+        &self,
+        path: &Path,
+        lock_timeout: Duration,
+        export: impl FnOnce(&LauncherStore),
+    ) -> io::Result<LauncherStore> {
         if let Some(dir) = path.parent() {
             if !dir.as_os_str().is_empty() {
                 fs::create_dir_all(dir)?;
@@ -550,7 +589,8 @@ impl LauncherStore {
         // save, and a save -> revert -> save sequence must write
         // the reverted value (same rule as the settings merge).
         record_launcher_snapshot(path, &sanitized);
-        Ok(())
+        export(&merged);
+        Ok(merged)
     }
 }
 
@@ -598,9 +638,10 @@ pub(crate) const LAUNCHER_STORE_LOCK_TIMEOUT: Duration = Duration::from_secs(2);
 /// hand edits do not, so their writes are still guarded only
 /// by the three-way merge and the atomic replace; the
 /// read-to-rename gap remains open to them. The registry
-/// exports that follow a save on Windows likewise run after
-/// the lock is released, so a second copy's export can still
-/// land after this one's. Never fails: if the lock cannot be
+/// exports that mirror a save run inside the lock on the
+/// merged document (see `save_to_with_export`), so this app's
+/// own copies cannot interleave a newer write+export with an
+/// older export. Never fails: if the lock cannot be
 /// taken — parent missing or not a directory, a filesystem
 /// without `flock`, or the holder outlasting `timeout` — the
 /// caller logs and proceeds unlocked at the pre-lock race
@@ -2487,6 +2528,55 @@ mod tests {
         );
         assert!(LauncherStore::load_from(&path).start_minimized);
         drop(holder);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The registry export that follows a save must describe the
+    /// merged document that was just written — not this session's
+    /// in-memory store, which lacks foreign edits the merge kept —
+    /// and it must run while the store lock is still held, or a
+    /// second copy can write and export a newer state that this
+    /// copy's stale export then overwrites.
+    #[test]
+    fn launcher_store_export_sees_merged_state_under_lock() {
+        let dir =
+            std::env::temp_dir().join(format!("launcher-exportmerged-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("launcher.json");
+        fs::write(
+            &path,
+            r#"{"Hotkeys":[{"Key":65,"Modifier":2,"Path":"a.mcr","Enabled":true}],"StartLauncherMinimized":true}"#,
+        )
+        .unwrap();
+        let store = LauncherStore::load_from(&path);
+        // Foreign writer adds an entry and flips the flag after
+        // our load; this session changed nothing.
+        fs::write(
+            &path,
+            r#"{"Hotkeys":[{"Key":65,"Modifier":2,"Path":"a.mcr","Enabled":true},{"Key":66,"Modifier":2,"Path":"b.mcr","Enabled":true}],"StartLauncherMinimized":false}"#,
+        )
+        .unwrap();
+
+        let exported = std::cell::RefCell::new(None);
+        let merged = store
+            .save_to_with_export(&path, LAUNCHER_STORE_LOCK_TIMEOUT, |merged| {
+                #[cfg(any(unix, windows))]
+                assert!(
+                    acquire_launcher_store_lock(&path, Duration::from_millis(50)).is_none(),
+                    "export must run while the store lock is held"
+                );
+                *exported.borrow_mut() = Some(merged.clone());
+            })
+            .unwrap();
+        let exported = exported.into_inner().expect("export ran");
+        assert_eq!(exported.entries.len(), 2, "foreign entry must be exported");
+        assert!(!exported.start_minimized, "foreign flag must be exported");
+        assert_eq!(merged.entries.len(), 2);
+        assert!(!merged.start_minimized);
+        let on_disk = LauncherStore::load_from(&path);
+        assert_eq!(on_disk.entries.len(), exported.entries.len());
+        assert_eq!(on_disk.start_minimized, exported.start_minimized);
         let _ = fs::remove_dir_all(&dir);
     }
 

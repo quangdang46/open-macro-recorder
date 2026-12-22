@@ -3682,6 +3682,11 @@ fn settings_dialog_modal(state: &Rc<RefCell<LauncherState>>) {
     {
         let weak = form.as_weak();
         let state = Rc::clone(state);
+        // Seed values at dialog open: the commit compares the
+        // submitted draft against these so fields the user left
+        // untouched defer to the current state instead of
+        // overwriting a foreign edit with the stale seed.
+        let seed = draft.clone();
         form.on_ok(move || {
             guard_ui_action(|| {
                 let Some(form) = weak.upgrade() else { return };
@@ -3690,7 +3695,7 @@ fn settings_dialog_modal(state: &Rc<RefCell<LauncherState>>) {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let draft = settings_draft_from_form(&form);
                     let runtime = state.borrow().runtime.clone();
-                    match commit_settings(&runtime, &draft) {
+                    match commit_settings(&runtime, &seed, &draft) {
                         Ok(()) => {
                             launcher_dialog_closed(&state);
                             let _ = form.hide();

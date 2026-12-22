@@ -389,13 +389,19 @@ pub fn settings_draft(
 /// store + the on-disk engine settings (see module docs for why the live
 /// engine settings aren't reachable through `LauncherRuntime`).
 pub fn settings_draft_for_runtime(runtime: &LauncherRuntime) -> LauncherSettingsDraft {
+    // Load the JSON store even when the probe wins for display:
+    // the load records the merge base the commit's save defers
+    // to, and it must be the seed-time file value — recording it
+    // at commit time would make a stale draft look like a
+    // deliberate change over a foreign edit.
+    let file_auto_start = load_launcher_settings().auto_start;
     settings_draft(
         &runtime.store(),
         &settings_store::load_settings(),
         // `Settings` static ctor probes the Run key once at startup
         // (`GetValue(...) != ""`); the JSON store is only a fallback for
         // platforms with no login-item mechanism.
-        auto_start_probe().unwrap_or_else(|| load_launcher_settings().auto_start),
+        auto_start_probe().unwrap_or(file_auto_start),
     )
 }
 
@@ -499,6 +505,48 @@ pub enum LauncherSettingsCommitError {
     Persist(io::Error),
 }
 
+/// Resolve a Settings draft against the state current at commit
+/// time. A field the user changed since the dialog seeded
+/// (`seed`) commits the draft; a field left untouched commits
+/// the current state instead of the stale seed, so a foreign
+/// edit made while the dialog was open is not overwritten by an
+/// unrelated OK. `StartMinimized` is the exception: the
+/// `launcher.json` three-way merge owns it, so the draft passes
+/// through (untouched, it equals the seed and the merge defers
+/// to disk) and the merged value is adopted after the save.
+fn resolve_settings_commit(
+    seed: &LauncherSettingsDraft,
+    draft: &LauncherSettingsDraft,
+    current: &Settings,
+    current_auto_start: bool,
+) -> LauncherSettingsDraft {
+    let abort_changed = sanitize_hotkey_vk(draft.abort_play_key) != seed.abort_play_key
+        || draft.abort_play_key_mod & LAUNCHER_MOD_MASK != seed.abort_play_key_mod;
+    LauncherSettingsDraft {
+        auto_start: if draft.auto_start != seed.auto_start {
+            draft.auto_start
+        } else {
+            current_auto_start
+        },
+        start_minimized: draft.start_minimized,
+        hide_play_wnd: if draft.hide_play_wnd != seed.hide_play_wnd {
+            draft.hide_play_wnd
+        } else {
+            current.hide_play_wnd
+        },
+        abort_play_key: if abort_changed {
+            sanitize_hotkey_vk(draft.abort_play_key)
+        } else {
+            sanitize_hotkey_vk(current.abort_play_key)
+        },
+        abort_play_key_mod: if abort_changed {
+            draft.abort_play_key_mod & LAUNCHER_MOD_MASK
+        } else {
+            current.abort_play_key_mod.0 & LAUNCHER_MOD_MASK
+        },
+    }
+}
+
 /// `btnOk_Click` end-to-end: validate the abort chord against the
 /// stored Play/Pause chord ([`validate_settings_draft`] — on
 /// conflict nothing persists and the caller keeps the dialog open,
@@ -572,6 +620,7 @@ fn run_commit_steps(steps: Vec<CommitStep>) -> io::Result<()> {
 
 pub fn commit_settings(
     runtime: &LauncherRuntime,
+    seed: &LauncherSettingsDraft,
     draft: &LauncherSettingsDraft,
 ) -> Result<(), LauncherSettingsCommitError> {
     // U6: persist the JSON stores FIRST and apply the OS autostart
@@ -588,27 +637,52 @@ pub fn commit_settings(
     // which seeds from it — showed the old one, until save-on-exit
     // silently reverted the file.
     let old_settings = settings_store::load_settings();
+    // Read without recording a merge base: the base is the
+    // seed-time load (see `settings_draft_for_runtime`), and
+    // refreshing it here would make the stale draft look like a
+    // deliberate change over a foreign edit.
+    let old_launcher_settings = read_launcher_settings();
+    // Fields the user left untouched resolve to the current
+    // state, not the seed (see `resolve_settings_commit`).
+    let resolved = resolve_settings_commit(
+        seed,
+        draft,
+        &old_settings,
+        auto_start_probe().unwrap_or(old_launcher_settings.auto_start),
+    );
     // Validate BEFORE the first write: a conflict must leave every
-    // store (and the live engine) untouched, not half-saved.
-    validate_settings_draft(draft, &old_settings).map_err(LauncherSettingsCommitError::Conflict)?;
+    // store (and the live engine) untouched, not half-saved. The
+    // resolved draft is validated — an untouched abort chord
+    // commits the current stored chord, not the stale seed.
+    validate_settings_draft(&resolved, &old_settings)
+        .map_err(LauncherSettingsCommitError::Conflict)?;
     let mut settings = old_settings.clone();
-    settings.abort_play_key = sanitize_hotkey_vk(draft.abort_play_key);
-    settings.abort_play_key_mod = HotkeyModifiers(draft.abort_play_key_mod & LAUNCHER_MOD_MASK);
-    settings.hide_play_wnd = draft.hide_play_wnd;
-    let old_launcher_settings = load_launcher_settings();
+    settings.abort_play_key = sanitize_hotkey_vk(resolved.abort_play_key);
+    settings.abort_play_key_mod = HotkeyModifiers(resolved.abort_play_key_mod & LAUNCHER_MOD_MASK);
+    settings.hide_play_wnd = resolved.hide_play_wnd;
     let new_launcher_settings = LauncherSettingsStore {
-        auto_start: draft.auto_start,
+        auto_start: resolved.auto_start,
     };
     // Persist `StartLauncherMinimized` through a store CLONE: mutating
     // the runtime first meant a failed save + Cancel still left the
     // new value in memory, and the save-on-exit then persisted the
     // cancelled change. The runtime only adopts it once every step
-    // succeeded.
+    // succeeded — and adopts the merged value the save wrote,
+    // which may carry a foreign edit the draft never saw.
     let old_store = runtime.store();
     let mut new_store = old_store.clone();
-    new_store.start_minimized = draft.start_minimized;
-    let auto_start = draft.auto_start;
+    new_store.start_minimized = resolved.start_minimized;
     let settings_to_save = settings.clone();
+    // The merged values the store steps actually wrote, captured
+    // for the steps that must mirror them: the OS registration
+    // applies the merged AutoStart, and the runtime adopts the
+    // merged StartMinimized — never the raw draft.
+    let effective_auto_start = std::rc::Rc::new(std::cell::Cell::new(None));
+    let merged_minimized = std::rc::Rc::new(std::cell::Cell::new(None));
+    let capture_auto_start = std::rc::Rc::clone(&effective_auto_start);
+    let capture_minimized = std::rc::Rc::clone(&merged_minimized);
+    let apply_auto_start = std::rc::Rc::clone(&effective_auto_start);
+    let resolved_auto_start = resolved.auto_start;
     run_commit_steps(vec![
         (
             "settings.json",
@@ -617,13 +691,21 @@ pub fn commit_settings(
         ),
         (
             "launcher_settings.json",
-            Box::new(move || save_launcher_settings(&new_launcher_settings)),
-            Box::new(move || save_launcher_settings(&old_launcher_settings)),
+            Box::new(move || {
+                save_launcher_settings(&new_launcher_settings).map(|effective| {
+                    capture_auto_start.set(Some(effective));
+                })
+            }),
+            Box::new(move || save_launcher_settings(&old_launcher_settings).map(|_| ())),
         ),
         (
             "launcher.json",
-            Box::new(move || new_store.save_store()),
-            Box::new(move || old_store.save_store()),
+            Box::new(move || {
+                new_store.save_store().map(|merged| {
+                    capture_minimized.set(Some(merged.start_minimized));
+                })
+            }),
+            Box::new(move || old_store.save_store().map(|_| ())),
         ),
         // `Settings.AutoStart` setter — writes/deletes the OS
         // login-item registration, only once every store above
@@ -633,12 +715,14 @@ pub fn commit_settings(
         // a retry idempotently completes it.
         (
             "autostart registration",
-            Box::new(move || apply_auto_start_platform(auto_start)),
+            Box::new(move || {
+                apply_auto_start_platform(apply_auto_start.get().unwrap_or(resolved_auto_start))
+            }),
             Box::new(|| Ok(())),
         ),
     ])
     .map_err(LauncherSettingsCommitError::Persist)?;
-    runtime.set_start_minimized(draft.start_minimized);
+    runtime.set_start_minimized(merged_minimized.get().unwrap_or(resolved.start_minimized));
     // Live engine settings likewise apply only after every persist
     // step succeeded — a failed OK + Cancel must not leave the new
     // abort chord/hide-play-wnd active for the rest of the session.
@@ -3356,16 +3440,30 @@ pub fn load_launcher_settings() -> LauncherSettingsStore {
 }
 
 pub fn load_launcher_settings_from(path: &Path) -> LauncherSettingsStore {
-    let store = match settings_store::read_store_text(path) {
-        Ok(text) => parse_launcher_settings(&text).unwrap_or_default(),
-        Err(_) => LauncherSettingsStore::default(),
-    };
+    let store = read_launcher_settings_from(path);
     // Record the merge base for the next save: an `AutoStart`
     // edit another writer makes after this load must not lose to
     // a save that did not change it in this session (the launcher
     // stores' analogue of the settings per-key merge).
     crate::launcher::record_launcher_settings_snapshot(path, store.auto_start);
     store
+}
+
+/// Read the platform store without recording a merge base — for
+/// readers (the Settings commit's pre-commit snapshot) that must
+/// not move the base the next save defers to.
+fn read_launcher_settings() -> LauncherSettingsStore {
+    match launcher_settings_path() {
+        Some(path) => read_launcher_settings_from(&path),
+        None => LauncherSettingsStore::default(),
+    }
+}
+
+fn read_launcher_settings_from(path: &Path) -> LauncherSettingsStore {
+    match settings_store::read_store_text(path) {
+        Ok(text) => parse_launcher_settings(&text).unwrap_or_default(),
+        Err(_) => LauncherSettingsStore::default(),
+    }
 }
 
 /// Parse one `launcher_settings.json` document; `None` when it is
@@ -3398,8 +3496,11 @@ fn parse_launcher_settings(text: &str) -> Option<LauncherSettingsStore> {
     })
 }
 
-/// Write to the platform path, creating the config dir.
-pub fn save_launcher_settings(store: &LauncherSettingsStore) -> io::Result<()> {
+/// Write to the platform path, creating the config dir. Returns
+/// the merged `AutoStart` value that was written, so the caller
+/// mirrors that — not its in-memory copy — into the OS
+/// login-item registration.
+pub fn save_launcher_settings(store: &LauncherSettingsStore) -> io::Result<bool> {
     match launcher_settings_path() {
         Some(path) => save_launcher_settings_to(&path, store),
         None => Err(io::Error::new(
@@ -3409,7 +3510,7 @@ pub fn save_launcher_settings(store: &LauncherSettingsStore) -> io::Result<()> {
     }
 }
 
-pub fn save_launcher_settings_to(path: &Path, store: &LauncherSettingsStore) -> io::Result<()> {
+pub fn save_launcher_settings_to(path: &Path, store: &LauncherSettingsStore) -> io::Result<bool> {
     save_launcher_settings_to_with_lock_timeout(
         path,
         store,
@@ -3424,7 +3525,7 @@ fn save_launcher_settings_to_with_lock_timeout(
     path: &Path,
     store: &LauncherSettingsStore,
     lock_timeout: std::time::Duration,
-) -> io::Result<()> {
+) -> io::Result<bool> {
     if let Some(dir) = path.parent() {
         if !dir.as_os_str().is_empty() {
             fs::create_dir_all(dir)?;
@@ -3485,7 +3586,7 @@ fn save_launcher_settings_to_with_lock_timeout(
     // key carrying a foreign value must keep deferring to disk
     // on the next save (same rule as the settings merge).
     crate::launcher::record_launcher_settings_snapshot(path, store.auto_start);
-    Ok(())
+    Ok(effective)
 }
 
 #[cfg(test)]
@@ -4038,6 +4139,49 @@ mod tests {
         );
         assert_eq!(store.entries.len(), 0);
         assert!(store.entries.len() <= MAX_HOTKEYS);
+    }
+
+    #[test]
+    fn settings_commit_resolves_unchanged_fields_from_current_state() {
+        // A foreign writer edits every value while the dialog is
+        // open. Fields the user did not touch must commit the
+        // current state, not the stale seed the draft still
+        // carries; fields the user changed commit the draft.
+        let seed = LauncherSettingsDraft {
+            auto_start: false,
+            start_minimized: true,
+            hide_play_wnd: false,
+            abort_play_key: 0x51,
+            abort_play_key_mod: MOD_CTRL,
+        };
+        let current = Settings {
+            hide_play_wnd: true,
+            abort_play_key: 0x70,
+            abort_play_key_mod: HotkeyModifiers::ALT,
+            ..Default::default()
+        };
+        // Untouched draft: everything resolves to current state.
+        let resolved = resolve_settings_commit(&seed, &seed, &current, true);
+        assert!(resolved.auto_start);
+        assert!(resolved.hide_play_wnd);
+        assert_eq!(resolved.abort_play_key, 0x70);
+        assert_eq!(resolved.abort_play_key_mod, MOD_ALT);
+        // StartMinimized has no current-state input here: the
+        // launcher.json merge owns it, so an untouched field
+        // passes the seed through for the merge to defer to disk.
+        assert!(resolved.start_minimized);
+
+        // Changed fields win over the foreign state; untouched
+        // ones still defer.
+        let draft = LauncherSettingsDraft {
+            auto_start: true,
+            hide_play_wnd: true,
+            ..seed.clone()
+        };
+        let resolved = resolve_settings_commit(&seed, &draft, &current, false);
+        assert!(resolved.auto_start, "changed AutoStart commits the draft");
+        assert!(resolved.hide_play_wnd);
+        assert_eq!(resolved.abort_play_key, 0x70, "untouched abort defers");
     }
 
     #[test]
@@ -6397,7 +6541,11 @@ mod tests {
         fs::write(&path, r#"{"AutoStart":false}"#).unwrap();
         let store = load_launcher_settings_from(&path);
         fs::write(&path, r#"{"AutoStart":true,"ForeignKey":1}"#).unwrap();
-        save_launcher_settings_to(&path, &store).unwrap();
+        // The save reports the merged value it wrote, so the
+        // caller can apply that — not its stale in-memory
+        // `false` — to the OS login-item registration.
+        let effective = save_launcher_settings_to(&path, &store).unwrap();
+        assert!(effective, "merged AutoStart must be reported to the caller");
         assert!(load_launcher_settings_from(&path).auto_start);
         assert!(fs::read_to_string(&path)
             .unwrap()
