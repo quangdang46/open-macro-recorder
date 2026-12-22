@@ -3989,12 +3989,13 @@ mod tests {
     }
 
     #[test]
-    fn draft_roundtrip_masks_win_bit() {
-        // HotkeyModifiersNative setter/getter drop Win (bit 8).
+    fn draft_roundtrip_preserves_win_bit() {
+        // The capture control assigns and displays Win (bit 8), so the
+        // draft round-trip keeps it instead of masking it away.
         let mut e = entry();
         e.modifier = MOD_CTRL | MOD_WIN;
         let draft = HotkeyDraft::from_entry(&e);
-        assert_eq!(draft.modifier, MOD_CTRL);
+        assert_eq!(draft.modifier, MOD_CTRL | MOD_WIN);
         assert_eq!(draft.vk, 0x58);
 
         // commit writes the masked modifier back.
