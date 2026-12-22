@@ -1227,10 +1227,14 @@ pub struct AppState {
     /// dispatch guard alongside `pending_dialog`.
     modal_dialogs_open: u32,
     /// Last successful Find: (query, match byte offset in the `.mcr`
-    /// serialization, selected row). Repeating the same query while
-    /// that row is still the sole selection advances to the next
-    /// match (wrapping); any other state searches from the start.
-    last_find: Option<(String, usize, usize)>,
+    /// serialization, selected row, match index in the search-char
+    /// sequence). The index matters when a match starts inside one
+    /// precomposed char's decomposition, whose pieces all carry that
+    /// char's byte offset, so the offset alone cannot say which
+    /// piece matched. Repeating the same query while that row is
+    /// still the sole selection advances to the next match
+    /// (wrapping); any other state searches from the start.
+    last_find: Option<(String, usize, usize, usize)>,
     /// Last non-empty Find query, kept even when it matched nothing,
     /// so reopening the Find prompt prefills it (Enter then repeats
     /// the search / advances to the next match instead of forcing a
@@ -1347,20 +1351,30 @@ fn clipboard_read_back_landed(host: &dyn PlatformHost, want: &str) -> bool {
     false
 }
 
-/// Unicode space separators other than the plain space: NBSP,
-/// the Ogham space mark, the en/em/thin/... spaces, narrow NBSP,
-/// the medium mathematical space and the ideographic space. Each
-/// reads as a space in the command list, and a query pasted from
-/// a web page or PDF routinely carries one where the row has a
-/// plain space (or the row carries one where the query, typed on
-/// the keyboard, has a plain space), so Find matches them all as
-/// the plain space on both sides. Tab and the line/paragraph
-/// separators are NOT in this set: their width/break is visible
-/// and distinct, so they keep matching verbatim.
-fn is_space_separator(c: char) -> bool {
+/// Chars that read as a plain space in the command list, other
+/// than the plain space itself: the Unicode space separators
+/// (NBSP, the Ogham space mark, the en/em/thin/... spaces, narrow
+/// NBSP, the medium mathematical space, the ideographic space),
+/// tab, and the line/paragraph separators. A query pasted from a
+/// web page, PDF or another app routinely carries one where the
+/// row has a plain space (or the row carries one where the query,
+/// typed on the keyboard, has a plain space), so Find matches
+/// them all as the plain space on both sides. Tab belongs here
+/// even though its advance differs from a space: the list row is
+/// one fixed-height line and its detail text flattens control
+/// chars, tab included, to a space, and the Find prompt is a
+/// single line where tab cannot even be typed (it moves focus),
+/// so a tab on either side can only have arrived by paste and
+/// reads as the gap the row shows. The line/paragraph separators
+/// are likewise breaks that a single-line row and prompt can only
+/// show as a gap. The serialization's own newline is NOT folded:
+/// it is the row boundary, and folding it would let a query match
+/// across rows.
+fn is_space_lookalike(c: char) -> bool {
     matches!(
         c,
-        '\u{00a0}' | '\u{1680}' | '\u{2000}'..='\u{200a}' | '\u{202f}' | '\u{205f}' | '\u{3000}'
+        '\t' | '\u{2028}' | '\u{2029}' | '\u{00a0}' | '\u{1680}' | '\u{2000}'
+            ..='\u{200a}' | '\u{202f}' | '\u{205f}' | '\u{3000}'
     )
 }
 
@@ -1380,50 +1394,132 @@ fn is_blank_placeholder(c: char) -> bool {
     )
 }
 
-/// Chars of `text` that take part in a Find match, simple-folded,
-/// each with its byte offset in `text`. The shared invisible set
-/// (soft hyphen, bidi marks/controls, zero-width format chars, tag
-/// chars, stray variation selectors, ...) drops out on BOTH sides
-/// of the search: a query pasted from a web page or email
-/// carrying one looks exactly like the visible text, so keeping
-/// it verbatim poisoned the needle — it could never match, with
-/// no visible reason — and a row whose own text carries one was
-/// likewise unreachable by its visible spelling. Chars that read
-/// as a space instead match as one (see [`is_space_separator`]
-/// and [`is_blank_placeholder`]). Script-context spelling stays
+/// Push `c` (at byte offset `off` in the original text) onto
+/// `out` in canonical decomposition (NFD), simple-folded: a
+/// precomposed char expands to its base and combining marks, each
+/// piece carrying the original char's offset, and a piece that
+/// simple-folds to a different char (a singleton decomposition
+/// landing on an uppercase letter, say) is decomposed again after
+/// folding so both sides land on the same sequence however they
+/// were spelled. Decomposition chains in the Unicode data are a
+/// few steps at most; the depth bound only guards against a data
+/// cycle turning into unbounded recursion.
+fn push_canonical(
+    decomp: &icu_normalizer::properties::CanonicalDecompositionBorrowed<'_>,
+    c: char,
+    off: usize,
+    out: &mut Vec<(char, usize)>,
+    depth: u32,
+) {
+    use icu_normalizer::properties::Decomposed;
+    if c == '\u{130}' {
+        // The one decomposition that crosses the case-fold
+        // boundary: U+0130 canonically decomposes to 'i' plus a
+        // combining dot, so decomposing it would let a plain "i"
+        // query match it — the full-folding behaviour the simple
+        // fold deliberately rejects (see
+        // `find_case_fold_is_simple_and_repeat_ignores_query_case`).
+        // It stays verbatim, and a decomposed i-plus-dot query
+        // likewise does not match it, as before.
+        out.push((c, off));
+        return;
+    }
+    if depth > 16 {
+        out.push((simple_fold_char(c), off));
+        return;
+    }
+    match decomp.decompose(c) {
+        Decomposed::Default => {
+            let folded = simple_fold_char(c);
+            if folded == c {
+                out.push((c, off));
+            } else {
+                push_canonical(decomp, folded, off, out, depth + 1);
+            }
+        }
+        Decomposed::Singleton(single) => push_canonical(decomp, single, off, out, depth + 1),
+        Decomposed::Expansion(first, second) => {
+            push_canonical(decomp, first, off, out, depth + 1);
+            push_canonical(decomp, second, off, out, depth + 1);
+        }
+    }
+}
+
+/// Chars of `text` that take part in a Find match, simple-folded
+/// and canonically decomposed, each with its byte offset in
+/// `text`. The shared invisible set (soft hyphen, bidi
+/// marks/controls, zero-width format chars, tag chars, stray
+/// variation selectors, ...) drops out on BOTH sides of the
+/// search: a query pasted from a web page or email carrying one
+/// looks exactly like the visible text, so keeping it verbatim
+/// poisoned the needle — it could never match, with no visible
+/// reason — and a row whose own text carries one was likewise
+/// unreachable by its visible spelling. Chars that read as a
+/// space instead match as one (see [`is_space_lookalike`] and
+/// [`is_blank_placeholder`]). Script-context spelling stays
 /// significant, mirroring the display renderings: a joining
 /// ZWNJ/ZWJ, a variation selector after its base, a filler/braille
 /// blank beside its script and a well-formed flag tag sequence
 /// all keep matching verbatim, so rows differing only by those
 /// stay distinct.
+///
+/// Decomposition runs on the filtered sequence, so a dropped
+/// invisible char between a base letter and its combining mark
+/// does not block the match, and it finishes with canonical
+/// ordering (each run of combining marks stable-sorted by
+/// combining class): text pasted from another platform routinely
+/// spells the same visible word decomposed where the row is
+/// precomposed or the reverse — macOS paste and Vietnamese text
+/// with stacked marks are the everyday cases — and marks typed
+/// in a non-canonical order (dot below after the circumflex it
+/// canonically precedes) are the same word too. Compatibility
+/// spellings are NOT folded: a ligature stays itself, so "file"
+/// does not match a row spelled with the ﬁ ligature.
 fn find_search_chars(text: &str) -> Vec<(char, usize)> {
     let chars: Vec<(char, usize)> = text.char_indices().map(|(i, c)| (c, i)).collect();
     let plain: Vec<char> = chars.iter().map(|&(c, _)| c).collect();
     let keep_tag = openrecorder_engine::display_text::flag_tag_keep_mask(&plain);
-    chars
-        .iter()
-        .enumerate()
-        .filter_map(|(i, &(c, off))| {
-            if keep_tag[i] {
-                return Some((simple_fold_char(c), off));
+    let decomp = icu_normalizer::properties::CanonicalDecompositionBorrowed::new();
+    let mut out: Vec<(char, usize)> = Vec::with_capacity(chars.len());
+    for (i, &(c, off)) in chars.iter().enumerate() {
+        if keep_tag[i] {
+            push_canonical(&decomp, c, off, &mut out, 0);
+        } else if is_space_lookalike(c) {
+            out.push((' ', off));
+        } else if openrecorder_engine::display_text::escapes_in_context(
+            c,
+            i.checked_sub(1).map(|j| plain[j]),
+            plain.get(i + 1).copied(),
+            true,
+        ) {
+            // Truly invisible: drop. A width-bearing blank
+            // placeholder outside its script reads as a
+            // space, so it matches as one.
+            if is_blank_placeholder(c) {
+                out.push((' ', off));
             }
-            if is_space_separator(c) {
-                return Some((' ', off));
-            }
-            if openrecorder_engine::display_text::escapes_in_context(
-                c,
-                i.checked_sub(1).map(|j| plain[j]),
-                plain.get(i + 1).copied(),
-                true,
-            ) {
-                // Truly invisible: drop. A width-bearing blank
-                // placeholder outside its script reads as a
-                // space, so it matches as one.
-                return is_blank_placeholder(c).then_some((' ', off));
-            }
-            Some((simple_fold_char(c), off))
-        })
-        .collect()
+        } else {
+            push_canonical(&decomp, c, off, &mut out, 0);
+        }
+    }
+    // Canonical ordering: stable-sort each maximal run of
+    // combining marks (non-zero combining class) by class. A
+    // starter (class 0) blocks reordering across it, exactly as
+    // in NFD. `sort_by_key` is the stable sort.
+    let ccc = icu_normalizer::properties::CanonicalCombiningClassMapBorrowed::new();
+    let mut i = 0;
+    while i < out.len() {
+        if ccc.get_u8(out[i].0) == 0 {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < out.len() && ccc.get_u8(out[i].0) != 0 {
+            i += 1;
+        }
+        out[start..i].sort_by_key(|&(c, _)| ccc.get_u8(c));
+    }
+    out
 }
 
 impl AppState {
@@ -4087,8 +4183,9 @@ impl AppState {
         // it leaves 'ſ'/'µ' unfolded, so "secret"/"μ" missed rows
         // containing them. The shared invisible set drops out of
         // needle and haystack alike and space lookalikes match as
-        // the plain space (see `find_search_chars`), so a pasted
-        // query matches the text as it reads.
+        // the plain space and both sides are canonically
+        // decomposed (see `find_search_chars`), so a pasted query
+        // matches the text as it reads, decomposed or precomposed.
         let needle: Vec<char> = find_search_chars(text)
             .into_iter()
             .map(|(c, _)| c)
@@ -4127,12 +4224,13 @@ impl AppState {
         // only resume while the offset still holds this match on
         // the recorded row, otherwise restart from the top.
         let start = match &self.last_find {
-            Some((query, pos, row))
+            Some((query, pos, row, at))
                 // The search is case-insensitive, ignores the
-                // invisible set and reads space lookalikes as the
-                // plain space, so a repeat differing only in
-                // query case, pasted format chars or which space
-                // it carries is the same search and advances
+                // invisible set, reads space lookalikes as the
+                // plain space and decomposes both sides, so a
+                // repeat differing only in query case, pasted
+                // format chars, which space it carries or whether
+                // it is decomposed is the same search and advances
                 // instead of restarting.
                 if find_search_chars(query)
                     .into_iter()
@@ -4142,12 +4240,18 @@ impl AppState {
                     && *pos < all.len()
                     && all[..*pos].bytes().filter(|&b| b == b'\n').count() == *row =>
             {
-                // The previous match start in haystack chars;
-                // resume one char past it so overlapping matches
-                // are still reachable.
-                match haystack.binary_search_by_key(pos, |&(_, off)| off) {
-                    Ok(i) if matches_at(i) => i + 1,
-                    _ => 0,
+                // Resume one search char past the previous match
+                // start so overlapping matches are still
+                // reachable. The recorded index is checked
+                // against the current haystack (same byte offset,
+                // still a match) rather than searched for by
+                // offset: decomposition pieces share their source
+                // char's offset, so an offset search could land
+                // on the wrong piece and restart forever.
+                if haystack.get(*at).is_some_and(|&(_, off)| off == *pos) && matches_at(*at) {
+                    at + 1
+                } else {
+                    0
                 }
             }
             _ => 0,
@@ -4168,7 +4272,8 @@ impl AppState {
             }
             fallback[i] = len;
         }
-        let mut first: Option<usize> = None;
+        // (byte offset, haystack index) of the match.
+        let mut first: Option<(usize, usize)> = None;
         let mut matched = 0_usize;
         let mut pos = None;
         for (i, &(c, _)) in haystack.iter().enumerate() {
@@ -4181,15 +4286,15 @@ impl AppState {
             if matched == needle.len() {
                 let at = i + 1 - needle.len();
                 if at >= start {
-                    pos = Some(haystack[at].1);
+                    pos = Some((haystack[at].1, at));
                     break;
                 }
-                first.get_or_insert(haystack[at].1);
+                first.get_or_insert((haystack[at].1, at));
                 matched = fallback[matched - 1];
             }
         }
         let pos = pos.or(first);
-        let Some(pos) = pos else {
+        let Some((pos, match_at)) = pos else {
             self.last_find = None;
             return None;
         };
@@ -4207,7 +4312,7 @@ impl AppState {
         // A no-match Find above leaves selection and buffer as-is.)
         self.reset_type_ahead();
         self.selection = vec![idx];
-        self.last_find = Some((text.to_string(), pos, idx));
+        self.last_find = Some((text.to_string(), pos, idx, match_at));
         Some(idx)
     }
 
@@ -8173,9 +8278,9 @@ mod tests {
         let mut joined = state_with_commands(&["COMMENT : needlehere", "COMMENT : a\tb"]);
         assert_eq!(joined.find("needle\u{00a0}here"), None);
         assert_eq!(joined.find("needle\u{2800}here"), None);
-        // Tab keeps its distinct width: a space query does not
-        // match it, the tab spelling does.
-        assert_eq!(joined.find("a b"), None);
+        // Tab reads as the space the row shows (see
+        // `find_treats_tab_and_line_separators_as_space_on_both_sides`).
+        assert_eq!(joined.find("a b"), Some(1));
         assert_eq!(joined.find("a\tb"), Some(1));
         // Row side for every variant: a plain-space query walks
         // rows carrying each separator / placeholder in turn.
@@ -8209,6 +8314,163 @@ mod tests {
         assert_eq!(state.find("\u{2801}\u{2800}\u{2803}"), Some(0));
         assert_eq!(state.find("\u{3131} "), None);
         assert_eq!(state.find("\u{3131}\u{3164}"), Some(1));
+    }
+
+    #[test]
+    fn find_treats_tab_and_line_separators_as_space_on_both_sides() {
+        // Tab and the line/paragraph separators join the space
+        // lookalikes: the command-list row is one fixed-height
+        // line whose detail text flattens tab to a space, and the
+        // single-line Find prompt cannot even type a tab (it moves
+        // focus), so a tab or U+2028/U+2029 on either side arrived
+        // by paste and reads as the gap the row shows. Kept
+        // verbatim, a pasted query carrying one could never match
+        // the plain-space row, and a row carrying one was
+        // unreachable by the spelling a keyboard produces.
+        let mut state = state_with_commands(&[
+            "COMMENT : needle here",
+            "COMMENT : needle\tthere",
+            "COMMENT : alpha\u{2028}beta",
+            "COMMENT : alpha\u{2029}beta",
+            "DELAY : 5",
+        ]);
+        // Query side: each separator in the query matches the
+        // plain space in the row.
+        for c in ['\t', '\u{2028}', '\u{2029}'] {
+            assert_eq!(state.find(&format!("needle{c}here")), Some(0), "{c:?}");
+            state.set_selection(&[4]);
+        }
+        // Row side: the plain-space query reaches rows carrying
+        // tab / line separator / paragraph separator.
+        assert_eq!(state.find("needle there"), Some(1));
+        state.set_selection(&[4]);
+        assert_eq!(state.find("alpha beta"), Some(2));
+        // A repeat differing only in which separator it carries
+        // is the same search and advances, then wraps.
+        assert_eq!(state.find("alpha\tbeta"), Some(3));
+        assert_eq!(state.find("alpha\u{2028}beta"), Some(2));
+        // The gap is real: the joined spelling must not match,
+        // and a separator query must not match a joined row.
+        assert_eq!(state.find("alphabeta"), None);
+        let mut joined = state_with_commands(&["COMMENT : needlehere"]);
+        assert_eq!(joined.find("needle\there"), None);
+        assert_eq!(joined.find("needle\u{2028}here"), None);
+        assert_eq!(joined.find("needle\u{2029}here"), None);
+        // A separator-only query is the space query, not the
+        // empty query: it matches the first plain space.
+        let mut state = state_with_commands(&["DELAY : 5", "COMMENT : x"]);
+        state.set_selection(&[1]);
+        assert_eq!(state.find("\t"), Some(0));
+        state.set_selection(&[1]);
+        assert_eq!(state.find("\u{2028}"), Some(0));
+        // The serialization newline stays the row boundary: a
+        // space query must not match across rows.
+        let mut rows = state_with_commands(&["COMMENT : alpha", "COMMENT : beta"]);
+        assert_eq!(rows.find("alpha COMMENT"), None);
+    }
+
+    #[test]
+    fn find_matches_decomposed_and_precomposed_on_both_sides() {
+        // The same visible word arrives decomposed from one
+        // platform and precomposed from another (macOS paste is
+        // the everyday case, and Vietnamese text stacks two marks
+        // on one letter): both sides decompose canonically, so
+        // either spelling finds either row.
+        let mut state = state_with_commands(&[
+            "COMMENT : caf\u{e9} one",
+            "COMMENT : cafe\u{301} two",
+            "DELAY : 5",
+        ]);
+        // Decomposed query, precomposed row; then the precomposed
+        // spelling is the same search and advances to the
+        // decomposed row, and the decomposed spelling wraps.
+        assert_eq!(state.find("cafe\u{301}"), Some(0));
+        assert_eq!(state.find("caf\u{e9}"), Some(1));
+        assert_eq!(state.find("cafe\u{301}"), Some(0));
+        // Case still folds across the decomposition.
+        state.set_selection(&[2]);
+        assert_eq!(state.find("CAFE\u{301}"), Some(0));
+        state.set_selection(&[2]);
+        assert_eq!(state.find("CAF\u{c9}"), Some(0));
+        // Vietnamese stacked marks: precomposed row, decomposed
+        // query in canonical mark order (dot below before the
+        // circumflex) and in the order a keyboard produces them
+        // (circumflex first) — canonical ordering makes both the
+        // same word.
+        let mut state = state_with_commands(&[
+            "COMMENT : ti\u{1ebf}ng Vi\u{1ec7}t",
+            "DELAY : 5",
+        ]);
+        assert_eq!(state.find("tie\u{302}\u{301}ng Vie\u{323}\u{302}t"), Some(0));
+        state.set_selection(&[1]);
+        assert_eq!(state.find("tie\u{302}\u{301}ng Vie\u{302}\u{323}t"), Some(0));
+        state.set_selection(&[1]);
+        // Half-precomposed spellings (circumflex composed, tone
+        // separate) are the same word too.
+        assert_eq!(state.find("ti\u{ea}\u{301}ng Vi\u{ea}\u{323}t"), Some(0));
+        // And the reverse: decomposed row, precomposed query.
+        let mut state = state_with_commands(&[
+            "COMMENT : tie\u{302}\u{301}ng Vie\u{302}\u{323}t",
+            "DELAY : 5",
+        ]);
+        assert_eq!(state.find("ti\u{1ebf}ng Vi\u{1ec7}t"), Some(0));
+        // A combining-mark-only query matches inside a
+        // precomposed char, and repeating it advances instead of
+        // restarting on the same row (the match starts at a
+        // decomposition piece sharing the char's byte offset).
+        let mut state = state_with_commands(&[
+            "COMMENT : caf\u{e9} one",
+            "COMMENT : caf\u{e9} two",
+        ]);
+        assert_eq!(state.find("\u{301}"), Some(0));
+        assert_eq!(state.find("\u{301}"), Some(1));
+        assert_eq!(state.find("\u{301}"), Some(0));
+        // Canonical equivalence beyond accents: Hangul syllable
+        // vs its jamo spelling.
+        let mut state = state_with_commands(&["COMMENT : \u{ac01}", "DELAY : 5"]);
+        assert_eq!(state.find("\u{1100}\u{1161}\u{11a8}"), Some(0));
+        // U+0130 stays verbatim (see `push_canonical`): neither
+        // the plain "i" its decomposition starts with nor the
+        // decomposed i-plus-dot spelling matches it.
+        let mut state = state_with_commands(&["COMMENT : \u{130}stanbul", "DELAY : 5"]);
+        assert_eq!(state.find("i"), None);
+        assert_eq!(state.find("i\u{307}"), None);
+        assert_eq!(state.find("\u{130}stanbul"), Some(0));
+        // Compatibility spellings stay distinct: decomposition
+        // is canonical only, so "file" does not match the ﬁ
+        // ligature row and the exact spelling does.
+        let mut state = state_with_commands(&["COMMENT : \u{fb01}le", "DELAY : 5"]);
+        assert_eq!(state.find("file"), None);
+        assert_eq!(state.find("\u{fb01}le"), Some(0));
+    }
+
+    #[test]
+    fn find_search_chars_is_canonical_decomposition_with_source_offsets() {
+        // The hand-rolled decomposition + canonical ordering in
+        // `find_search_chars` must agree with the normalizer's
+        // NFD on lowercase text (no case folding in play), and
+        // every piece of a precomposed char carries that char's
+        // byte offset.
+        let nfd = icu_normalizer::DecomposingNormalizerBorrowed::new_nfd();
+        for text in [
+            "caf\u{e9}",
+            "ti\u{1ebf}ng vi\u{1ec7}t",
+            "a\u{302}\u{323}",
+            "a\u{323}\u{302}",
+            "\u{ac01}\u{ac00}",
+            "\u{1f71}\u{340}\u{344}",
+            "x\u{1ead}y",
+        ] {
+            let got: Vec<char> = find_search_chars(text).into_iter().map(|(c, _)| c).collect();
+            let want: Vec<char> = nfd.normalize(text).chars().collect();
+            assert_eq!(got, want, "{text:?}");
+        }
+        // 'x' at 0, U+1EAD (3 bytes) at 1 expanding to
+        // a + dot below + circumflex in canonical order, 'y' at 4.
+        assert_eq!(
+            find_search_chars("x\u{1ead}y"),
+            vec![('x', 0), ('a', 1), ('\u{323}', 1), ('\u{302}', 1), ('y', 4)]
+        );
     }
 
     #[test]

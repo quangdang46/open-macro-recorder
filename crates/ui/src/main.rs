@@ -1319,6 +1319,28 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                 let Some(key) = ui::menu_nav::NavKey::from_code(code) else {
                     return;
                 };
+                let (st, menus, mid, leaf) = gather_menu_nav_ctx(&win);
+                let ctx = ui::menu_nav::NavCtx {
+                    menus: &menus,
+                    mid: &mid,
+                    leaf: &leaf,
+                };
+                // Space during a live type-ahead search crosses
+                // the blank inside a label ("Play from cursor")
+                // instead of activating the highlighted row
+                // mid-search; with no live search it falls
+                // through to the activation below unchanged.
+                if key == ui::menu_nav::NavKey::Space {
+                    let identity = (st.open_index, st.sub1, st.sub2);
+                    if let Some(needle) = type_buf
+                        .borrow_mut()
+                        .extend_with_space(identity, std::time::Instant::now())
+                    {
+                        let ns = ui::menu_nav::type_ahead(&st, &needle, &ctx);
+                        push_menu_nav_state(&win, &ns);
+                        return;
+                    }
+                }
                 // Any navigation key (arrows/Home/End/Page keys,
                 // Esc, Enter/Space, Alt/F10) ends the current
                 // incremental search: the next typed letter starts
@@ -1327,12 +1349,6 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                 // and jumping back. Synchronous — the open-state
                 // reset never fires for Up/Down within one dropdown.
                 type_buf.borrow_mut().reset();
-                let (st, menus, mid, leaf) = gather_menu_nav_ctx(&win);
-                let ctx = ui::menu_nav::NavCtx {
-                    menus: &menus,
-                    mid: &mid,
-                    leaf: &leaf,
-                };
                 let res = ui::menu_nav::nav_key(&st, key, &ctx);
                 push_menu_nav_state(&win, &res.state);
                 // Enter on a leaf fires the same callback a click would —
@@ -1402,17 +1418,31 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                 let Some(key) = ui::menu_nav::NavKey::from_code(code) else {
                     return;
                 };
-                // Any navigation key ends the current incremental
-                // search, like the main menu: the next typed letter
-                // starts a fresh prefix from wherever the highlight
-                // now sits instead of extending the pre-move prefix.
-                type_buf.borrow_mut().reset();
                 let (st, top, sub, leaf) = gather_context_nav_ctx(&win);
                 let ctx = ui::context_nav::ContextNavCtx {
                     top: &top,
                     sub: &sub,
                     leaf: &leaf,
                 };
+                // Space during a live type-ahead search crosses
+                // the blank inside a label instead of activating
+                // mid-search, like the main menu; with no live
+                // search it activates below unchanged.
+                if key == ui::menu_nav::NavKey::Space {
+                    if let Some(needle) = type_buf
+                        .borrow_mut()
+                        .extend_with_space((st.sub1, st.sub2), std::time::Instant::now())
+                    {
+                        let ns = ui::context_nav::type_ahead(&st, &needle, &ctx);
+                        push_context_nav_state(&win, &ns);
+                        return;
+                    }
+                }
+                // Any navigation key ends the current incremental
+                // search, like the main menu: the next typed letter
+                // starts a fresh prefix from wherever the highlight
+                // now sits instead of extending the pre-move prefix.
+                type_buf.borrow_mut().reset();
                 let res = ui::context_nav::nav_key(&st, key, &ctx);
                 push_context_nav_state(&win, &res.state);
                 if res.dismiss {
@@ -1499,14 +1529,40 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                 let Some(key) = ui::menu_nav::NavKey::from_code(code) else {
                     return;
                 };
+                let Some((surface, rows, hl, from_overflow)) = gather_popup_nav(&win) else {
+                    type_buf.borrow_mut().reset();
+                    return;
+                };
+                // Space during a live type-ahead search crosses
+                // the blank inside a label instead of activating
+                // mid-search, like the main menu; with no live
+                // search it activates below unchanged.
+                if key == ui::menu_nav::NavKey::Space {
+                    let identity = (
+                        win.get_open_menu(),
+                        win.get_palette_open_index(),
+                        win.get_palette_overflow_open(),
+                    );
+                    if let Some(needle) = type_buf
+                        .borrow_mut()
+                        .extend_with_space(identity, std::time::Instant::now())
+                    {
+                        let nav = ui::popup_nav::PopupNav {
+                            surface,
+                            rows: &rows,
+                            highlight: hl,
+                            from_overflow,
+                        };
+                        let hl = ui::popup_nav::type_ahead(&nav, &needle);
+                        push_popup_hl(&win, surface, hl);
+                        return;
+                    }
+                }
                 // Any navigation key ends the current incremental
                 // search, like the main menu: the next typed letter
                 // starts a fresh prefix from wherever the highlight
                 // now sits instead of extending the pre-move prefix.
                 type_buf.borrow_mut().reset();
-                let Some((surface, rows, hl, from_overflow)) = gather_popup_nav(&win) else {
-                    return;
-                };
                 // The palette-open index is needed again for Left's
                 // overflow-restore (find the row owning the submenu).
                 let pal_idx = win.get_palette_open_index();

@@ -415,6 +415,9 @@ pub fn nav_key(st: &ContextNavState, key: NavKey, ctx: &ContextNavCtx) -> Contex
         NavKey::Enter | NavKey::Space => {
             // Enter/Space on a leaf fires its action and closes the menu;
             // on a popup row it opens the submenu (same as Right).
+            // A Space during a live type-ahead search never reaches
+            // here — the shell routes it into the buffer
+            // (`extend_with_space`) so it crosses a label blank.
             if let Some(action) = enter_row(&mut s, ctx, lvl) {
                 activate = Some(action);
                 reset(&mut s);
