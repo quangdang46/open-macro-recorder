@@ -3052,8 +3052,11 @@ fn schtasks_query_xml_args(m: &ScheduledMacro) -> Vec<String> {
 /// Decode `schtasks /query /xml` output: Task Scheduler XML is
 /// commonly UTF-16LE with a BOM (the exported-task encoding), but
 /// a UTF-8 capture is equally possible depending on the console
-/// code page — accept both, plus UTF-16BE. `None` when the bytes
-/// decode as neither (unknown probe, trust the marker).
+/// code page — accept both, plus UTF-16BE, UTF-32 BOMs, and
+/// BOM-less UTF-16 (a console capture can drop the BOM; the NUL
+/// bytes would otherwise decode as valid UTF-8 and the scanner
+/// would find nothing). `None` when the bytes decode as none of
+/// these (unknown probe, trust the marker).
 fn decode_schtasks_xml(bytes: &[u8]) -> Option<String> {
     let decode_utf16 = |units: &[u8], big_endian: bool| -> Option<String> {
         if units.len() % 2 != 0 {
@@ -3071,54 +3074,377 @@ fn decode_schtasks_xml(bytes: &[u8]) -> Option<String> {
             .collect();
         String::from_utf16(&units).ok()
     };
-    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+    let decode_utf32 = |units: &[u8], big_endian: bool| -> Option<String> {
+        if units.len() % 4 != 0 {
+            return None;
+        }
+        units
+            .chunks_exact(4)
+            .map(|c| {
+                let n = if big_endian {
+                    u32::from_be_bytes([c[0], c[1], c[2], c[3]])
+                } else {
+                    u32::from_le_bytes([c[0], c[1], c[2], c[3]])
+                };
+                char::from_u32(n)
+            })
+            .collect()
+    };
+    // UTF-32 BOMs first: the LE one starts with the UTF-16LE BOM.
+    let decoded = if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE, 0x00, 0x00]) {
+        decode_utf32(rest, false)
+    } else if let Some(rest) = bytes.strip_prefix(&[0x00, 0x00, 0xFE, 0xFF]) {
+        decode_utf32(rest, true)
+    } else if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
         decode_utf16(rest, false)
     } else if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
         decode_utf16(rest, true)
+    } else if bytes.len() >= 2 && bytes.len() % 2 == 0 && bytes.contains(&0) {
+        // BOM-less UTF-16: the markup is ASCII, so one byte of
+        // each early pair is NUL. Decide the endianness from
+        // where the first `<` sits; anything else is not UTF-16
+        // XML we recognise.
+        let pairs: Vec<[u8; 2]> = bytes
+            .chunks_exact(2)
+            .take(16)
+            .map(|c| [c[0], c[1]])
+            .collect();
+        if pairs.iter().any(|p| *p == [b'<', 0]) {
+            decode_utf16(bytes, false)
+        } else if pairs.iter().any(|p| *p == [0, b'<']) {
+            decode_utf16(bytes, true)
+        } else {
+            None
+        }
     } else {
         let rest = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
         String::from_utf8(rest.to_vec()).ok()
+    }?;
+    // A doubled BOM survives decoding as a leading U+FEFF.
+    Some(decoded.trim_start_matches('\u{feff}').to_string())
+}
+
+/// One tag found by [`xml_next_tag`]: an open, self-closing or
+/// close tag with its full (possibly prefixed) name.
+struct XmlTag<'a> {
+    name: &'a str,
+    /// Byte index just past the closing `>`.
+    after: usize,
+    kind: XmlTagKind,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum XmlTagKind {
+    Open,
+    SelfClosing,
+    Close,
+}
+
+impl<'a> XmlTag<'a> {
+    /// Local name with any namespace prefix stripped: the Task
+    /// Scheduler schema normally uses a default namespace (no
+    /// prefix), but a prefixed serialisation of the same schema
+    /// is equally valid XML and must not read as "unknown".
+    fn local(&self) -> &'a str {
+        self.name.rsplit(':').next().unwrap_or(self.name)
     }
 }
 
-/// Text of the first `<tag>...</tag>` element in `xml`, XML-
-/// unescaped and trimmed. Deliberately a small scanner, not a
-/// parser: the probe only reads flat leaf elements of the
-/// canonical Task Scheduler schema, and anything it cannot find
-/// is unknown (trust the marker), never a mismatch.
-fn xml_element_text(xml: &str, tag: &str) -> Option<String> {
-    let open = format!("<{tag}>");
-    let close = format!("</{tag}>");
-    let start = xml.find(&open)? + open.len();
-    let end = xml[start..].find(&close)? + start;
-    Some(xml_unescape(xml[start..end].trim()))
+/// Find the next real tag at or after `from`, skipping comments,
+/// CDATA sections, processing instructions and declarations — a
+/// `<Command>` inside any of those is text, not an element.
+/// Attributes are skipped quote-aware (a `>` inside an attribute
+/// value does not end the tag). `None` when no complete,
+/// well-formed tag remains: malformed input is unknown, and the
+/// caller trusts the marker.
+fn xml_next_tag(xml: &str, from: usize) -> Option<XmlTag<'_>> {
+    let bytes = xml.as_bytes();
+    let mut i = from;
+    loop {
+        let lt = xml[i..].find('<')? + i;
+        let rest = &xml[lt..];
+        // Constructs that are not elements: skip to their end.
+        let skip_to = if rest.starts_with("<!--") {
+            rest.find("-->").map(|e| lt + e + 3)
+        } else if rest.starts_with("<![CDATA[") {
+            rest.find("]]>").map(|e| lt + e + 3)
+        } else if rest.starts_with("<?") {
+            rest.find("?>").map(|e| lt + e + 2)
+        } else if rest.starts_with("<!") {
+            rest.find('>').map(|e| lt + e + 1)
+        } else {
+            None
+        };
+        if let Some(next) = skip_to {
+            i = next;
+            continue;
+        }
+        if rest.starts_with("<!") || rest.starts_with("<?") {
+            return None; // unterminated construct
+        }
+        let mut j = lt + 1;
+        let kind_close = bytes.get(j) == Some(&b'/');
+        if kind_close {
+            j += 1;
+        }
+        let name_start = j;
+        while j < bytes.len()
+            && (bytes[j].is_ascii_alphanumeric() || matches!(bytes[j], b'_' | b'-' | b'.' | b':'))
+        {
+            j += 1;
+        }
+        if j == name_start
+            || !(bytes[name_start].is_ascii_alphabetic() || bytes[name_start] == b'_')
+        {
+            return None; // `<` not starting a tag: malformed
+        }
+        let name = &xml[name_start..j];
+        if kind_close {
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if bytes.get(j) != Some(&b'>') {
+                return None;
+            }
+            return Some(XmlTag {
+                name,
+                after: j + 1,
+                kind: XmlTagKind::Close,
+            });
+        }
+        // Open tag: skip attributes (any order, single- or
+        // double-quoted values) up to `>` or `/>`.
+        loop {
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            match bytes.get(j) {
+                Some(b'>') => {
+                    return Some(XmlTag {
+                        name,
+                        after: j + 1,
+                        kind: XmlTagKind::Open,
+                    })
+                }
+                Some(b'/') if bytes.get(j + 1) == Some(&b'>') => {
+                    return Some(XmlTag {
+                        name,
+                        after: j + 2,
+                        kind: XmlTagKind::SelfClosing,
+                    })
+                }
+                Some(_) => {
+                    // Attribute name, `=`, quoted value.
+                    let attr_start = j;
+                    while j < bytes.len()
+                        && (bytes[j].is_ascii_alphanumeric()
+                            || matches!(bytes[j], b'_' | b'-' | b'.' | b':'))
+                    {
+                        j += 1;
+                    }
+                    if j == attr_start {
+                        return None;
+                    }
+                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if bytes.get(j) != Some(&b'=') {
+                        return None;
+                    }
+                    j += 1;
+                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    let quote = *bytes.get(j)?;
+                    if quote != b'"' && quote != b'\'' {
+                        return None;
+                    }
+                    j += 1;
+                    while j < bytes.len() && bytes[j] != quote {
+                        j += 1;
+                    }
+                    if j >= bytes.len() {
+                        return None;
+                    }
+                    j += 1;
+                }
+                None => return None,
+            }
+        }
+    }
 }
 
-/// Inner XML of the first `<tag>...</tag>` element, untrimmed.
+/// Inner XML of the first `<tag>...</tag>` element (any namespace
+/// prefix, any attributes; a self-closing element has empty
+/// inner XML), untrimmed. Nested elements of the same name are
+/// depth-counted. Deliberately a small scanner, not a parser:
+/// the probe only reads the canonical Task Scheduler schema,
+/// and anything it cannot find is unknown (trust the marker),
+/// never a mismatch.
 fn xml_element_inner<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
-    let open = format!("<{tag}>");
-    let close = format!("</{tag}>");
-    let start = xml.find(&open)? + open.len();
-    let end = xml[start..].find(&close)? + start;
-    Some(&xml[start..end])
+    let mut from = 0;
+    loop {
+        let open = xml_next_tag(xml, from)?;
+        if open.kind == XmlTagKind::Close || open.local() != tag {
+            from = open.after;
+            continue;
+        }
+        if open.kind == XmlTagKind::SelfClosing {
+            return Some(&xml[open.after..open.after]);
+        }
+        let inner_start = open.after;
+        let mut depth = 1usize;
+        let mut scan = inner_start;
+        loop {
+            let next = xml_next_tag(xml, scan)?;
+            match next.kind {
+                XmlTagKind::Open if next.local() == tag => depth += 1,
+                XmlTagKind::Close if next.local() == tag => {
+                    depth -= 1;
+                    if depth == 0 {
+                        // The close tag starts where its `<` is;
+                        // `after` is past `>`, so walk back over
+                        // `</name>` plus any whitespace before `>`.
+                        let close_start = xml[..next.after - 1].rfind('<')?;
+                        return Some(&xml[inner_start..close_start]);
+                    }
+                }
+                _ => {}
+            }
+            scan = next.after;
+        }
+    }
+}
+
+/// Whether an element with this local name occurs at all (open
+/// or self-closing), regardless of whether it is well-formed
+/// inside.
+fn xml_has_element(xml: &str, tag: &str) -> bool {
+    let mut from = 0;
+    while let Some(found) = xml_next_tag(xml, from) {
+        if found.kind != XmlTagKind::Close && found.local() == tag {
+            return true;
+        }
+        from = found.after;
+    }
+    false
+}
+
+/// Local names of the top-level child elements of `inner`, in
+/// document order (duplicates kept).
+fn xml_child_names<'a>(inner: &'a str) -> Vec<&'a str> {
+    let mut names = Vec::new();
+    let mut depth = 0usize;
+    let mut from = 0;
+    while let Some(found) = xml_next_tag(inner, from) {
+        match found.kind {
+            XmlTagKind::Open => {
+                if depth == 0 {
+                    names.push(found.local());
+                }
+                depth += 1;
+            }
+            XmlTagKind::SelfClosing => {
+                if depth == 0 {
+                    names.push(found.local());
+                }
+            }
+            XmlTagKind::Close => depth = depth.saturating_sub(1),
+        }
+        from = found.after;
+    }
+    names
+}
+
+/// Text of the first `<tag>...</tag>` element in `xml`, XML-
+/// unescaped and trimmed. CDATA sections contribute their literal
+/// content; nested markup or a malformed entity makes the value
+/// unknown (`None`), never a guessed string.
+fn xml_element_text(xml: &str, tag: &str) -> Option<String> {
+    xml_inner_text(xml_element_inner(xml, tag)?)
+}
+
+/// All `<tag>` element texts in `xml`, in document order; an
+/// entry is `None` when that element's text is unknown.
+fn xml_all_element_texts(xml: &str, tag: &str) -> Vec<Option<String>> {
+    let mut texts = Vec::new();
+    let mut rest = xml;
+    while let Some(inner) = xml_element_inner(rest, tag) {
+        texts.push(xml_inner_text(inner));
+        // Advance past this element: its inner XML ends where
+        // the close tag starts, so resume after that close tag.
+        // `inner` is a subslice of `rest`; locate its end.
+        let inner_end = inner.as_ptr() as usize - rest.as_ptr() as usize + inner.len();
+        match xml_next_tag(rest, inner_end) {
+            Some(close) if close.kind == XmlTagKind::Close && close.local() == tag => {
+                rest = &rest[close.after..];
+            }
+            // Self-closing element (empty inner at the tag): the
+            // next search must not find it again. Its `<` is the
+            // last one before `inner_end`... for an empty inner
+            // from `<tag/>`, inner points just past `/>` only in
+            // the sense of an empty slice there; resume from
+            // inner_end and rely on the scanner moving forward.
+            // To guarantee progress, step one byte if needed.
+            _ => {
+                if inner_end >= rest.len() {
+                    break;
+                }
+                rest = &rest[inner_end.max(1)..];
+            }
+        }
+        if rest.is_empty() {
+            break;
+        }
+    }
+    texts
+}
+
+/// The character-data content of a leaf element's inner XML:
+/// plain text (entity-unescaped) and CDATA sections (literal),
+/// comments and processing instructions skipped. Any nested
+/// element makes it unknown.
+fn xml_inner_text(inner: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut rest = inner;
+    loop {
+        let Some(lt) = rest.find('<') else {
+            out.push_str(&xml_unescape(rest)?);
+            break;
+        };
+        out.push_str(&xml_unescape(&rest[..lt])?);
+        let tail = &rest[lt..];
+        if let Some(cdata) = tail.strip_prefix("<![CDATA[") {
+            let end = cdata.find("]]>")?;
+            out.push_str(&cdata[..end]);
+            rest = &cdata[end + 3..];
+        } else if tail.starts_with("<!--") {
+            let end = tail.find("-->")?;
+            rest = &tail[end + 3..];
+        } else if tail.starts_with("<?") {
+            let end = tail.find("?>")?;
+            rest = &tail[end + 2..];
+        } else {
+            return None; // nested markup in a leaf element
+        }
+    }
+    Some(out.trim().to_string())
 }
 
 /// Undo the five predefined XML entities plus numeric character
-/// references; anything unrecognised stays verbatim (it then
-/// simply will not match the expected value — but only fields
-/// that parsed cleanly can prove a mismatch, and a path that
-/// legitimately contains `&amp;` unescapes correctly here).
-fn xml_unescape(text: &str) -> String {
+/// references. Anything else — an unknown entity, a bare `&`, a
+/// reference to a character XML cannot represent — is malformed
+/// XML and makes the value unknown (`None`): a path that
+/// legitimately contains `&foo;` is serialised `&amp;foo;` and
+/// unescapes correctly here, so guessing at the malformed form
+/// could only invent a mismatch.
+fn xml_unescape(text: &str) -> Option<String> {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(idx) = rest.find('&') {
         out.push_str(&rest[..idx]);
         let tail = &rest[idx..];
-        let Some(semi) = tail.find(';').filter(|&i| i <= 10) else {
-            out.push('&');
-            rest = &tail[1..];
-            continue;
-        };
+        let semi = tail.find(';').filter(|&i| i <= 10)?;
         let entity = &tail[1..semi];
         let decoded = match entity {
             "amp" => Some('&'),
@@ -3130,50 +3456,124 @@ fn xml_unescape(text: &str) -> String {
                 .strip_prefix("#x")
                 .and_then(|h| u32::from_str_radix(h, 16).ok())
                 .or_else(|| entity.strip_prefix('#').and_then(|d| d.parse().ok()))
-                .and_then(char::from_u32),
-        };
-        match decoded {
-            Some(c) => {
-                out.push(c);
-                rest = &tail[semi + 1..];
-            }
-            None => {
-                out.push('&');
-                rest = &tail[1..];
-            }
-        }
+                .and_then(|n| {
+                    // Only characters XML 1.0 can represent.
+                    matches!(n, 0x9 | 0xA | 0xD | 0x20..=0xD7FF | 0xE000..=0xFFFD | 0x10000..=0x10FFFF)
+                        .then(|| char::from_u32(n))
+                        .flatten()
+                }),
+        }?;
+        out.push(decoded);
+        rest = &tail[semi + 1..];
     }
     out.push_str(rest);
-    out
+    Some(out)
 }
 
-/// Parse a Task Scheduler repetition interval (`PT2H30M`, `PT45M`,
-/// `P1DT2H`) into whole minutes. `None` for shapes outside the
-/// day/hour/minute subset (seconds, fractional) — unknown, not a
+/// Parse a Task Scheduler repetition interval (`PT2H30M`,
+/// `PT45M`, `P1DT2H`, `PT90S`, `P1W`) into whole seconds. `None`
+/// for shapes outside the week/day/hour/minute/second subset
+/// (years, months, fractions, signs, empty) — unknown, not a
 /// mismatch.
-fn iso8601_interval_minutes(text: &str) -> Option<i64> {
+fn iso8601_interval_seconds(text: &str) -> Option<i64> {
     let rest = text.strip_prefix('P')?;
-    let (days, rest) = match rest.split_once('T') {
-        Some((d, t)) => (
-            if d.is_empty() {
-                0
-            } else {
-                d.strip_suffix('D')?.parse::<i64>().ok()?
-            },
-            t,
-        ),
-        None => (rest.strip_suffix('D')?.parse::<i64>().ok()?, ""),
+    if rest.is_empty() {
+        return None;
+    }
+    let (date, time) = match rest.split_once('T') {
+        Some((d, t)) => (d, Some(t)),
+        None => (rest, None),
     };
-    let mut minutes = days.checked_mul(1440)?;
-    let mut rest = rest;
-    for (suffix, scale) in [('H', 60i64), ('M', 1i64)] {
-        if let Some(idx) = rest.find(suffix) {
-            let (num, tail) = rest.split_at(idx);
-            minutes = minutes.checked_add(num.parse::<i64>().ok()?.checked_mul(scale)?)?;
-            rest = &tail[1..];
+    let mut seconds: i64 = 0;
+    let mut components = 0usize;
+    let mut date = date;
+    for (suffix, scale) in [('W', 7 * 86_400i64), ('D', 86_400)] {
+        if let Some(idx) = date.find(suffix) {
+            let (num, tail) = date.split_at(idx);
+            seconds = seconds.checked_add(num.parse::<i64>().ok()?.checked_mul(scale)?)?;
+            components += 1;
+            date = &tail[1..];
         }
     }
-    rest.is_empty().then_some(minutes)
+    if !date.is_empty() {
+        return None;
+    }
+    if let Some(mut time) = time {
+        if time.is_empty() && components == 0 {
+            return None; // bare `PT`
+        }
+        for (suffix, scale) in [('H', 3600i64), ('M', 60), ('S', 1)] {
+            if let Some(idx) = time.find(suffix) {
+                let (num, tail) = time.split_at(idx);
+                seconds = seconds.checked_add(num.parse::<i64>().ok()?.checked_mul(scale)?)?;
+                components += 1;
+                time = &tail[1..];
+            }
+        }
+        if !time.is_empty() {
+            return None;
+        }
+    }
+    (components > 0).then_some(seconds)
+}
+
+/// Split a Windows command-line argument string into tokens the
+/// way the receiving process would see them: whitespace
+/// separates, double quotes group (and are removed), and a
+/// backslash before a quote escapes it (other backslashes are
+/// literal path separators). Comparing token lists instead of
+/// raw strings keeps extra spaces/tabs or different quoting in
+/// the stored `Arguments` from reading as drift, while a
+/// different file or flag still proves a mismatch.
+fn windows_arg_tokens(args: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut in_quotes = false;
+    let mut has_token = false;
+    let mut chars = args.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => {
+                // Count the backslash run: pairs collapse, and
+                // an odd trailing backslash escapes a quote.
+                let mut run = 1usize;
+                while chars.peek() == Some(&'\\') {
+                    chars.next();
+                    run += 1;
+                }
+                if chars.peek() == Some(&'"') {
+                    current.extend(std::iter::repeat_n('\\', run / 2));
+                    if run % 2 == 1 {
+                        current.push('"');
+                        chars.next();
+                    }
+                    // Even run: the quote still toggles, handled
+                    // by leaving it for the next iteration.
+                } else {
+                    current.extend(std::iter::repeat_n('\\', run));
+                }
+                has_token = true;
+            }
+            '"' => {
+                in_quotes = !in_quotes;
+                has_token = true;
+            }
+            c if c.is_whitespace() && !in_quotes => {
+                if has_token {
+                    tokens.push(std::mem::take(&mut current));
+                    has_token = false;
+                }
+            }
+            c => {
+                current.push(c);
+                has_token = true;
+            }
+        }
+    }
+    if has_token {
+        tokens.push(current);
+    }
+    tokens
 }
 
 /// Whether the installed task's XML provably differs from `m`'s
@@ -3181,101 +3581,238 @@ fn iso8601_interval_minutes(text: &str) -> Option<i64> {
 /// cleanly can prove a difference: the action command/arguments,
 /// the trigger kind, the start-boundary wall time (full date for
 /// OneTime, against the recorded boundary when there is one), the
-/// weekly day set, the monthly day/month sets, and the hourly
-/// repetition interval. A disabled task is user intent, like a
-/// deleted one, and is never drift.
+/// weekly day set and week interval, the monthly day/month sets,
+/// and the hourly repetition interval. A disabled task is user
+/// intent, like a deleted one, and is never drift — healing it
+/// with `/create /f` would silently re-enable it.
 fn schtasks_xml_mismatch(
     xml: &str,
     m: &ScheduledMacro,
     exe: &str,
     onetime: Option<NaiveDateTime>,
 ) -> bool {
+    // Scope the searches to their schema sections when present,
+    // so e.g. a `<Command>` quoted inside the description cannot
+    // be mistaken for the action. Fragments without the section
+    // fall back to the whole document (the old behaviour).
+    let triggers = xml_element_inner(xml, "Triggers").unwrap_or(xml);
+    let actions = xml_element_inner(xml, "Actions");
+    let settings = xml_element_inner(xml, "Settings").unwrap_or(xml);
+
+    // Disabled (task-level or trigger-level, `false`/`0` in the
+    // schema's boolean spelling) is user intent: never drift,
+    // whatever else differs.
+    let disabled = |scope: &str| {
+        xml_all_element_texts(scope, "Enabled")
+            .into_iter()
+            .flatten()
+            .any(|v| v.eq_ignore_ascii_case("false") || v == "0")
+    };
+    if disabled(settings) || disabled(triggers) {
+        return false;
+    }
+
     // Action: `/tr "<exe>" "<file>" /a /c` lands as Command=<exe>,
     // Arguments="<file>" /a /c (quotes may or may not survive the
     // schtasks parse — compare quote-insensitively, and paths
     // case-insensitively like the Windows filesystem).
-    let strip_quotes = |s: &str| s.trim().trim_matches('"').to_string();
-    if let Some(command) = xml_element_text(xml, "Command") {
-        if strip_quotes(&command).to_lowercase() != strip_quotes(exe).to_lowercase() {
+    let exec = actions.and_then(|a| xml_element_inner(a, "Exec"));
+    if let Some(actions_inner) = actions {
+        if exec.is_none() && !xml_child_names(actions_inner).is_empty() {
+            // A present task whose action is not an Exec at all
+            // (COM handler, e-mail, message box) provably does
+            // not run the macro. An absent/empty Actions section
+            // stays unknown.
             return true;
         }
     }
-    if let Some(arguments) = xml_element_text(xml, "Arguments") {
-        let normalise = |s: &str| s.replace('"', "").to_lowercase();
-        if normalise(&arguments) != normalise(&format!("{} /a /c", m.file)) {
-            return true;
-        }
-    }
-    // Trigger kind + start boundary.
-    let (hh, mm) = parse_time(&m.time);
-    if let Some(boundary) = xml_element_text(xml, "StartBoundary") {
-        // `YYYY-MM-DDTHH:MM:SS` (offset suffix possible).
-        let date_time = boundary.get(..16);
-        let time_ok = date_time.is_some_and(|dt| dt.ends_with(&format!("T{hh:02}:{mm:02}")));
-        if date_time.is_some() && !time_ok {
-            return true;
-        }
-        if m.frequency == Frequency::OneTime {
-            let expected = onetime.unwrap_or_else(|| onetime_candidate(m, hh, mm));
-            let want = format!(
-                "{:04}-{:02}-{:02}T{:02}:{:02}",
-                expected.year(),
-                expected.month(),
-                expected.day(),
-                expected.hour(),
-                expected.minute()
-            );
-            if date_time.is_some_and(|dt| dt != want) {
+    let action_scope = exec.or(actions).unwrap_or(xml);
+    let normalise_path = |s: &str| s.trim().trim_matches('"').replace('/', "\\").to_lowercase();
+    match xml_element_text(action_scope, "Command") {
+        Some(command) => {
+            if command.is_empty() || normalise_path(&command) != normalise_path(exe) {
                 return true;
             }
         }
+        // An Exec without a Command cannot run anything; only
+        // proven when the Exec element itself was found.
+        None if exec.is_some() && !xml_has_element(action_scope, "Command") => return true,
+        None => {}
     }
-    let has = |tag: &str| xml.contains(&format!("<{tag}>")) || xml.contains(&format!("<{tag} "));
+    match xml_element_text(action_scope, "Arguments") {
+        Some(arguments) => {
+            let got: Vec<String> = windows_arg_tokens(&arguments)
+                .iter()
+                .map(|t| t.to_lowercase())
+                .collect();
+            let mut want = vec![m.file.to_lowercase(), "/a".to_string(), "/c".to_string()];
+            // Forward slashes in the stored file path name the
+            // same file on Windows.
+            if let Some(first) = got.first() {
+                want[0] = want[0].replace('/', "\\");
+                let got_first = first.replace('/', "\\");
+                if got_first != want[0] || got[1..] != want[1..] {
+                    return true;
+                }
+            } else {
+                return true; // empty Arguments: the macro never runs
+            }
+        }
+        None if exec.is_some() && !xml_has_element(action_scope, "Arguments") => return true,
+        None => {}
+    }
+
+    // Trigger kind: a kind this frequency never registers (an
+    // added logon/boot trigger, a TimeTrigger where a calendar
+    // schedule belongs, …) is proven drift. No recognisable
+    // trigger element at all stays unknown.
+    const TRIGGER_KINDS: [&str; 8] = [
+        "CalendarTrigger",
+        "TimeTrigger",
+        "BootTrigger",
+        "LogonTrigger",
+        "IdleTrigger",
+        "RegistrationTrigger",
+        "EventTrigger",
+        "SessionStateChangeTrigger",
+    ];
+    let present_kinds: Vec<&str> = TRIGGER_KINDS
+        .iter()
+        .copied()
+        .filter(|kind| xml_has_element(triggers, kind))
+        .collect();
+    let kind_ok = |kind: &str| match m.frequency {
+        Frequency::Daily | Frequency::Weekly | Frequency::Monthly => kind == "CalendarTrigger",
+        Frequency::OneTime => kind == "TimeTrigger",
+        // `/sc hourly|minute` may land as a TimeTrigger or a
+        // daily CalendarTrigger, both carrying the repetition.
+        Frequency::Hourly => kind == "TimeTrigger" || kind == "CalendarTrigger",
+    };
+    if present_kinds.iter().any(|kind| !kind_ok(kind)) {
+        return true;
+    }
+    // A repetition on a frequency that registers none fires the
+    // macro extra times a day.
+    if m.frequency != Frequency::Hourly && xml_has_element(triggers, "Repetition") {
+        return true;
+    }
+
+    // Start boundary.
+    let (hh, mm) = parse_time(&m.time);
+    if let Some(boundary) = xml_element_text(triggers, "StartBoundary") {
+        // `YYYY-MM-DDTHH:MM[:SS][.fff][Z|±HH:MM]`. Validate the
+        // shape before trusting any of it; a malformed boundary
+        // is unknown. A `Z` suffix makes the wall time UTC, not
+        // local, so it cannot be compared without a timezone —
+        // unknown too. A numeric offset keeps the local wall
+        // time in Task Scheduler serialisations, so it compares
+        // as before.
+        let b = boundary.as_bytes();
+        let shape_ok = b.len() >= 16
+            && b[..4].iter().all(u8::is_ascii_digit)
+            && b[4] == b'-'
+            && b[5..7].iter().all(u8::is_ascii_digit)
+            && b[7] == b'-'
+            && b[8..10].iter().all(u8::is_ascii_digit)
+            && b[10] == b'T'
+            && b[11..13].iter().all(u8::is_ascii_digit)
+            && b[13] == b':'
+            && b[14..16].iter().all(u8::is_ascii_digit);
+        let ranges_ok = shape_ok
+            && boundary[5..7]
+                .parse::<u32>()
+                .is_ok_and(|mo| (1..=12).contains(&mo))
+            && boundary[8..10]
+                .parse::<u32>()
+                .is_ok_and(|d| (1..=31).contains(&d))
+            && boundary[11..13].parse::<u32>().is_ok_and(|h| h <= 23)
+            && boundary[14..16].parse::<u32>().is_ok_and(|mi| mi <= 59);
+        if ranges_ok && !boundary.ends_with(['Z', 'z']) {
+            let date_time = &boundary[..16];
+            if !date_time.ends_with(&format!("T{hh:02}:{mm:02}")) {
+                return true;
+            }
+            // Nonzero seconds: registration only ever sets whole
+            // minutes, so `:45` fires late every time.
+            if b.get(16) == Some(&b':')
+                && b.get(17..19)
+                    .is_some_and(|s| s.iter().all(u8::is_ascii_digit))
+                && &boundary[17..19] != "00"
+            {
+                return true;
+            }
+            if m.frequency == Frequency::OneTime {
+                let expected = onetime.unwrap_or_else(|| onetime_candidate(m, hh, mm));
+                let want = format!(
+                    "{:04}-{:02}-{:02}T{:02}:{:02}",
+                    expected.year(),
+                    expected.month(),
+                    expected.day(),
+                    expected.hour(),
+                    expected.minute()
+                );
+                if date_time != want {
+                    return true;
+                }
+            }
+        }
+    }
+    let has = |tag: &str| xml_has_element(triggers, tag);
     match m.frequency {
         Frequency::Daily => {
-            if has("ScheduleByWeek") || has("ScheduleByMonth") {
+            if has("ScheduleByWeek") || has("ScheduleByMonth") || has("ScheduleByMonthDOW") {
                 return true;
             }
-            if let Some(days) = xml_element_text(xml, "DaysInterval") {
+            if let Some(days) = xml_element_text(triggers, "DaysInterval") {
                 if days.parse::<i64>().is_ok_and(|d| d != 1) {
                     return true;
                 }
             }
         }
         Frequency::Weekly => {
-            if has("ScheduleByDay") || has("ScheduleByMonth") {
+            if has("ScheduleByDay") || has("ScheduleByMonth") || has("ScheduleByMonthDOW") {
                 return true;
             }
-            if let Some(days) = xml_element_inner(xml, "DaysOfWeek") {
-                let present: Vec<&str> = (0..7)
-                    .map(day_name)
-                    .filter(|d| days.contains(&format!("<{d}")))
-                    .collect();
-                let expected: Vec<&str> = if (0..=6).contains(&m.day_of_week) {
+            if let Some(weeks) = xml_element_text(triggers, "WeeksInterval") {
+                if weeks.parse::<i64>().is_ok_and(|w| w != 1) {
+                    return true;
+                }
+            }
+            if let Some(days) = xml_element_inner(triggers, "DaysOfWeek") {
+                let mut present: Vec<&str> = xml_child_names(days);
+                present.sort_unstable();
+                present.dedup();
+                let mut expected: Vec<&str> = if (0..=6).contains(&m.day_of_week) {
                     vec![day_name(m.day_of_week)]
                 } else {
                     (0..7).map(day_name).collect()
                 };
+                expected.sort_unstable();
                 if present != expected {
                     return true;
                 }
             }
         }
         Frequency::Monthly => {
-            if has("ScheduleByDay") || has("ScheduleByWeek") {
+            if has("ScheduleByDay") || has("ScheduleByWeek") || has("ScheduleByMonthDOW") {
                 return true;
             }
-            if let Some(days) = xml_element_inner(xml, "DaysOfMonth") {
-                let present: Vec<i64> = days
-                    .split("<Day>")
-                    .skip(1)
-                    .filter_map(|t| t.split('<').next()?.trim().parse().ok())
-                    .collect();
-                if !present.is_empty() && present != [i64::from(m.day_of_month.clamp(1, 31))] {
+            if let Some(days) = xml_element_inner(triggers, "DaysOfMonth") {
+                // `<Day>Last</Day>` and friends parse as present
+                // but unequal; an empty DaysOfMonth never fires.
+                let present = xml_all_element_texts(days, "Day");
+                let want = i64::from(m.day_of_month.clamp(1, 31));
+                let matches = present.len() == 1
+                    && present[0]
+                        .as_deref()
+                        .is_some_and(|d| d.parse::<i64>().is_ok_and(|d| d == want));
+                // A Day whose text is unknown (malformed) stays
+                // unknown rather than proving drift.
+                if !matches && present.iter().all(|t| t.is_some()) {
                     return true;
                 }
             }
-            if let Some(months) = xml_element_inner(xml, "Months") {
+            if let Some(months) = xml_element_inner(triggers, "Months") {
                 const MONTHS: [&str; 12] = [
                     "January",
                     "February",
@@ -3290,33 +3827,52 @@ fn schtasks_xml_mismatch(
                     "November",
                     "December",
                 ];
-                if MONTHS.iter().any(|mo| !months.contains(&format!("<{mo}"))) {
+                let mut present: Vec<&str> = xml_child_names(months);
+                present.sort_unstable();
+                present.dedup();
+                let mut expected: Vec<&str> = MONTHS.to_vec();
+                expected.sort_unstable();
+                if present != expected {
                     return true;
                 }
             }
         }
         Frequency::Hourly => {
-            // `/sc hourly|minute` may land as a TimeTrigger or a
-            // daily CalendarTrigger, both carrying the repetition;
-            // only the interval itself is checked.
-            if let Some(interval) = xml_element_text(xml, "Interval") {
-                let interval_hours = m.interval_hours.max(0);
-                let interval_minutes = m.interval_minutes.max(0);
-                let expected = if interval_hours > 0 && interval_minutes == 0 {
-                    i64::from(interval_hours.min(23)) * 60
-                } else {
-                    (i64::from(interval_hours) * 60 + i64::from(interval_minutes)).clamp(1, 1439)
-                };
-                if iso8601_interval_minutes(&interval).is_some_and(|got| got != expected) {
+            // Only the interval itself is checked (either trigger
+            // kind above may carry it); a recognised trigger with
+            // no repetition interval at all fires once, not
+            // hourly.
+            match xml_element_text(triggers, "Interval") {
+                Some(interval) => {
+                    let interval_hours = m.interval_hours.max(0);
+                    let interval_minutes = m.interval_minutes.max(0);
+                    let expected_minutes = if interval_hours > 0 && interval_minutes == 0 {
+                        i64::from(interval_hours.min(23)) * 60
+                    } else {
+                        (i64::from(interval_hours) * 60 + i64::from(interval_minutes))
+                            .clamp(1, 1439)
+                    };
+                    if iso8601_interval_seconds(&interval)
+                        .is_some_and(|got| got != expected_minutes * 60)
+                    {
+                        return true;
+                    }
+                }
+                None if !present_kinds.is_empty() && !xml_has_element(triggers, "Interval") => {
                     return true;
                 }
+                None => {}
             }
         }
         Frequency::OneTime => {
-            if has("ScheduleByDay") || has("ScheduleByWeek") || has("ScheduleByMonth") {
+            if has("ScheduleByDay")
+                || has("ScheduleByWeek")
+                || has("ScheduleByMonth")
+                || has("ScheduleByMonthDOW")
+            {
                 return true;
             }
-            if xml_element_text(xml, "Interval").is_some() {
+            if xml_has_element(triggers, "Interval") {
                 return true; // a repeating "once" is not this spec
             }
         }
@@ -13862,6 +14418,384 @@ mod tests {
             Some(text.as_str())
         );
         assert_eq!(decode_schtasks_xml(&[0xFF, 0xFE, 0x41]), None);
+    }
+
+    /// Real-world Task Scheduler XML variants (the shapes a
+    /// `schtasks /query /xml` capture or a re-serialisation by
+    /// another tool can legitimately take): namespace prefixes,
+    /// attributes, CDATA, comments quoting fake elements,
+    /// entity spellings, loose argument spacing, disabled tasks,
+    /// MonthDOW / foreign trigger kinds, repetitions, and the
+    /// encodings a console capture can produce. Matching
+    /// variants must not read as drift (a false positive heals
+    /// on every launch); drifted variants must still prove it.
+    #[test]
+    fn schtasks_xml_mismatch_real_world_variants() {
+        let exe = r"C:\Program Files\OpenMacroRecorder\openrecorder.exe";
+        let mut m = entry(Frequency::Daily);
+        m.file = r"C:\macros\test.mcr".into();
+        let good_args = r#"&quot;C:\macros\test.mcr&quot; /a /c"#;
+        let daily = "<CalendarTrigger><StartBoundary>2099-06-10T14:30:00</StartBoundary>\
+                     <ScheduleByDay><DaysInterval>1</DaysInterval></ScheduleByDay></CalendarTrigger>";
+        let doc = |trigger: &str, command: &str, args: &str| {
+            format!(
+                "<Task><Triggers>{trigger}</Triggers><Actions><Exec>\
+                 <Command>{command}</Command><Arguments>{args}</Arguments>\
+                 </Exec></Actions></Task>"
+            )
+        };
+        let verdict = |xml: &str, m: &ScheduledMacro| schtasks_xml_mismatch(xml, m, exe, None);
+
+        // Full canonical shape: XML declaration, default
+        // namespace, version/Context attributes, CRLF indent,
+        // RegistrationInfo/Settings/Principals around the parts
+        // the probe reads.
+        let canonical = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n\
+             <Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n\
+             <RegistrationInfo><Description>Launch macro - C:\\macros\\test.mcr</Description></RegistrationInfo>\r\n\
+             <Triggers>\r\n  {daily}\r\n</Triggers>\r\n\
+             <Settings><Enabled>true</Enabled></Settings>\r\n\
+             <Actions Context=\"Author\"><Exec><Command>{exe}</Command>\
+             <Arguments>{good_args}</Arguments><WorkingDirectory>C:\\macros</WorkingDirectory>\
+             </Exec></Actions>\r\n</Task>"
+        );
+        assert!(!verdict(&canonical, &m), "canonical export");
+        // A description quoting a fake action (CDATA) is text,
+        // not the action; the real Exec still decides.
+        let quoted = canonical.replace(
+            "Launch macro - C:\\macros\\test.mcr",
+            "<![CDATA[<Command>C:\\evil.exe</Command>]]>",
+        );
+        assert!(!verdict(&quoted, &m), "CDATA description");
+        // A comment quoting a fake command likewise.
+        let commented = format!("<!-- <Command>C:\\evil.exe</Command> -->{canonical}");
+        assert!(!verdict(&commented, &m), "comment");
+
+        // Namespace-prefixed serialisation of the same schema,
+        // matching and drifted.
+        let prefixed = |time: &str| {
+            format!(
+                "<t:Task xmlns:t=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\
+                 <t:Triggers><t:CalendarTrigger>\
+                 <t:StartBoundary>2099-06-10T{time}:00</t:StartBoundary>\
+                 <t:ScheduleByDay><t:DaysInterval>1</t:DaysInterval></t:ScheduleByDay>\
+                 </t:CalendarTrigger></t:Triggers>\
+                 <t:Actions><t:Exec><t:Command>{exe}</t:Command>\
+                 <t:Arguments>{good_args}</t:Arguments></t:Exec></t:Actions></t:Task>"
+            )
+        };
+        assert!(!verdict(&prefixed("14:30"), &m), "prefixed matching");
+        assert!(verdict(&prefixed("09:00"), &m), "prefixed drifted");
+
+        // Attributes on leaf elements, single-quoted values, and
+        // a `>` inside an attribute value.
+        let attributed = doc(
+            &daily.replace("<StartBoundary>", "<StartBoundary data-x='a>b'>"),
+            exe,
+            good_args,
+        )
+        .replace("<Command>", "<Command data-y=\"1>2\">");
+        assert!(!verdict(&attributed, &m), "attributes");
+
+        // CDATA action fields and numeric character references
+        // for the argument quotes.
+        assert!(
+            !verdict(
+                &doc(
+                    daily,
+                    &format!("<![CDATA[{exe}]]>"),
+                    r#"<![CDATA["C:\macros\test.mcr" /a /c]]>"#
+                ),
+                &m
+            ),
+            "CDATA fields"
+        );
+        assert!(
+            !verdict(&doc(daily, exe, r"&#34;C:\macros\test.mcr&#x22; /a /c"), &m),
+            "numeric entities"
+        );
+        // An ampersand in the macro path, entity-escaped.
+        m.file = r"C:\macros\a&b.mcr".into();
+        assert!(
+            !verdict(
+                &doc(daily, exe, r"&quot;C:\macros\a&amp;b.mcr&quot; /a /c"),
+                &m
+            ),
+            "ampersand path"
+        );
+        m.file = r"C:\macros\test.mcr".into();
+        // A malformed entity is unknown, never a guessed mismatch.
+        assert!(
+            !verdict(&doc(daily, r"C:\a&foo;\openrecorder.exe", good_args), &m),
+            "malformed entity trusts the marker"
+        );
+
+        // Argument spacing/quoting variants of the same command
+        // line, and forward-slash spellings of the same paths.
+        for args in [
+            r#"&quot;C:\macros\test.mcr&quot;    /a   /c"#,
+            "\"C:\\macros\\test.mcr\"\t/a\t/c",
+            r"C:\macros\test.mcr /a /c",
+            r"&quot;C:/macros/test.mcr&quot; /A /C",
+        ] {
+            assert!(!verdict(&doc(daily, exe, args), &m), "args variant {args}");
+        }
+        assert!(
+            !verdict(
+                &doc(
+                    daily,
+                    "C:/Program Files/OpenMacroRecorder/openrecorder.exe",
+                    good_args
+                ),
+                &m
+            ),
+            "forward-slash command"
+        );
+        // …but a different flag set is still proven drift.
+        assert!(verdict(
+            &doc(daily, exe, r"&quot;C:\macros\test.mcr&quot; /a"),
+            &m
+        ));
+
+        // Disabled is user intent: task-level and trigger-level,
+        // `false` and `0`, even with a drifted start time.
+        let drifted = daily.replace("T14:30", "T09:00");
+        for xml in [
+            doc(&drifted, exe, good_args).replace(
+                "</Task>",
+                "<Settings><Enabled>false</Enabled></Settings></Task>",
+            ),
+            doc(&drifted, exe, good_args).replace(
+                "</Task>",
+                "<Settings><Enabled>0</Enabled></Settings></Task>",
+            ),
+            doc(
+                &drifted.replace(
+                    "<CalendarTrigger>",
+                    "<CalendarTrigger><Enabled>false</Enabled>",
+                ),
+                exe,
+                good_args,
+            ),
+        ] {
+            assert!(!verdict(&xml, &m), "disabled task is not drift: {xml}");
+        }
+        // Enabled `true`/`1` does not mask drift.
+        for enabled in ["true", "1"] {
+            let xml = doc(&drifted, exe, good_args).replace(
+                "</Task>",
+                &format!("<Settings><Enabled>{enabled}</Enabled></Settings></Task>"),
+            );
+            assert!(verdict(&xml, &m), "enabled={enabled} still heals");
+        }
+
+        // Present-but-broken actions prove drift; absent sections
+        // stay unknown.
+        assert!(verdict(
+            &format!(
+                "<Task><Triggers>{daily}</Triggers><Actions><Exec>\
+                 <Command>{exe}</Command></Exec></Actions></Task>"
+            ),
+            &m
+        ));
+        assert!(verdict(
+            &doc(daily, exe, "").replace("<Arguments></Arguments>", "<Arguments/>"),
+            &m
+        ));
+        assert!(verdict(
+            &format!(
+                "<Task><Triggers>{daily}</Triggers><Actions>\
+                 <ComHandler><ClassId>{{00000000-0000-0000-0000-000000000000}}</ClassId></ComHandler>\
+                 </Actions></Task>"
+            ),
+            &m
+        ));
+
+        // Trigger kinds this frequency never registers.
+        assert!(
+            verdict(
+                &doc(
+                    &format!("{daily}<LogonTrigger><Enabled>true</Enabled></LogonTrigger>"),
+                    exe,
+                    good_args
+                ),
+                &m
+            ),
+            "added logon trigger"
+        );
+        assert!(
+            verdict(
+                &doc(
+                    "<TimeTrigger><StartBoundary>2099-06-10T14:30:00</StartBoundary></TimeTrigger>",
+                    exe,
+                    good_args
+                ),
+                &m
+            ),
+            "one-shot trigger for a daily entry"
+        );
+        // A repetition on a daily task fires it extra times.
+        assert!(verdict(
+            &doc(
+                &daily.replace(
+                    "</CalendarTrigger>",
+                    "<Repetition><Interval>PT1H</Interval></Repetition></CalendarTrigger>"
+                ),
+                exe,
+                good_args
+            ),
+            &m
+        ));
+
+        // StartBoundary spellings: numeric offset keeps the
+        // local wall time; `Z` is UTC and cannot be compared;
+        // nonzero seconds fire late; garbage is unknown.
+        for (boundary, want) in [
+            ("2099-06-10T14:30:00+07:00", false),
+            ("2099-06-10T09:00:00+07:00", true),
+            ("2099-06-10T07:30:00Z", false),
+            ("2099-06-10T14:30:45", true),
+            ("2099-06-10T14:30", false),
+            ("not-a-dateT14:30:00", false),
+            ("2099-13-10T14:30:00", false),
+        ] {
+            let trigger = daily.replace("2099-06-10T14:30:00", boundary);
+            assert_eq!(
+                verdict(&doc(&trigger, exe, good_args), &m),
+                want,
+                "boundary {boundary}"
+            );
+        }
+
+        // MonthDOW drift hides behind matching DaysOfWeek /
+        // Months sets; it is not any frequency's schedule.
+        let month_dow = "<CalendarTrigger><StartBoundary>2099-06-10T14:30:00</StartBoundary>\
+                         <ScheduleByMonthDOW><Weeks><Week>1</Week></Weeks>\
+                         <DaysOfWeek><Wednesday/></DaysOfWeek>\
+                         <Months><January/><February/><March/><April/><May/><June/>\
+                         <July/><August/><September/><October/><November/><December/></Months>\
+                         </ScheduleByMonthDOW></CalendarTrigger>";
+        for frequency in [
+            Frequency::Daily,
+            Frequency::Weekly,
+            Frequency::Monthly,
+            Frequency::OneTime,
+        ] {
+            m.frequency = frequency;
+            assert!(
+                verdict(&doc(month_dow, exe, good_args), &m),
+                "MonthDOW for {frequency:?}"
+            );
+        }
+
+        // Weekly: week interval and empty day set.
+        m.frequency = Frequency::Weekly;
+        let weekly = |inner: &str| {
+            format!(
+                "<CalendarTrigger><StartBoundary>2099-06-10T14:30:00</StartBoundary>\
+                 <ScheduleByWeek>{inner}</ScheduleByWeek></CalendarTrigger>"
+            )
+        };
+        assert!(verdict(
+            &doc(
+                &weekly("<WeeksInterval>2</WeeksInterval><DaysOfWeek><Wednesday/></DaysOfWeek>"),
+                exe,
+                good_args
+            ),
+            &m
+        ));
+        assert!(verdict(&doc(&weekly("<DaysOfWeek/>"), exe, good_args), &m));
+        // Out-of-range stored day means every day, any order.
+        m.day_of_week = 9;
+        assert!(!verdict(
+            &doc(
+                &weekly(
+                    "<DaysOfWeek><Saturday/><Monday/><Wednesday/><Sunday/>\
+                     <Friday/><Tuesday/><Thursday/></DaysOfWeek>"
+                ),
+                exe,
+                good_args
+            ),
+            &m
+        ));
+        m.day_of_week = 3;
+
+        // Monthly: `Last`, empty day/month sets, zero-padded day.
+        m.frequency = Frequency::Monthly;
+        let monthly = |inner: &str| {
+            format!(
+                "<CalendarTrigger><StartBoundary>2099-06-10T14:30:00</StartBoundary>\
+                 <ScheduleByMonth>{inner}</ScheduleByMonth></CalendarTrigger>"
+            )
+        };
+        assert!(verdict(
+            &doc(
+                &monthly("<DaysOfMonth><Day>Last</Day></DaysOfMonth>"),
+                exe,
+                good_args
+            ),
+            &m
+        ));
+        assert!(verdict(
+            &doc(&monthly("<DaysOfMonth/>"), exe, good_args),
+            &m
+        ));
+        assert!(verdict(
+            &doc(
+                &monthly("<DaysOfMonth><Day>15</Day></DaysOfMonth><Months/>"),
+                exe,
+                good_args
+            ),
+            &m
+        ));
+        assert!(!verdict(
+            &doc(
+                &monthly("<DaysOfMonth><Day>015</Day></DaysOfMonth>"),
+                exe,
+                good_args
+            ),
+            &m
+        ));
+
+        // Hourly: seconds-bearing intervals compare exactly; a
+        // trigger with no repetition fires once, not hourly.
+        m.frequency = Frequency::Hourly; // every 2h30m
+        let hourly = |inner: &str| {
+            format!(
+                "<TimeTrigger><StartBoundary>2099-06-10T14:30:00</StartBoundary>\
+                 {inner}</TimeTrigger>"
+            )
+        };
+        for (interval, want) in [
+            ("PT2H30M0S", false),
+            ("PT150M", false),
+            ("PT9000S", false),
+            ("PT90S", true),
+            ("P1W", true),
+            ("PT2H30M30S", true),
+        ] {
+            let trigger = hourly(&format!(
+                "<Repetition><Interval>{interval}</Interval></Repetition>"
+            ));
+            assert_eq!(
+                verdict(&doc(&trigger, exe, good_args), &m),
+                want,
+                "interval {interval}"
+            );
+        }
+        assert!(verdict(&doc(&hourly(""), exe, good_args), &m));
+
+        // Encodings: BOM-less UTF-16 both endians and UTF-32LE
+        // decode to the same document.
+        let text = doc(daily, exe, good_args);
+        let le: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        assert_eq!(decode_schtasks_xml(&le).as_deref(), Some(text.as_str()));
+        let be: Vec<u8> = text.encode_utf16().flat_map(u16::to_be_bytes).collect();
+        assert_eq!(decode_schtasks_xml(&be).as_deref(), Some(text.as_str()));
+        let mut utf32 = vec![0xFF, 0xFE, 0x00, 0x00];
+        utf32.extend(text.chars().flat_map(|c| (c as u32).to_le_bytes()));
+        assert_eq!(decode_schtasks_xml(&utf32).as_deref(), Some(text.as_str()));
     }
 
     /// Windows drift-probe shape (pinned on any host): the probe
