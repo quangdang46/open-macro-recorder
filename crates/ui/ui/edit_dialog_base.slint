@@ -1495,9 +1495,25 @@ export component EditableCombo inherits Rectangle {
     // takes Home/End/PageUp/PageDown and type-ahead; the editable
     // style keeps those keys for caret movement / text entry.
     // Open: arrows/Home/End/Page move the highlight (clamped),
-    // Enter picks, Esc/Alt+Up/F4 close without picking.
+    // Enter/Alt+Up/Alt+Down/F4 pick the highlight and close, Tab /
+    // Shift+Tab pick it and move focus on, Esc alone closes
+    // without picking (the desktop UI contract).
     private property <int> page-size:
         max(1, Math.floor(root.dropdown-max-height / 22px));
+
+    // Commit the open dropdown's highlight like Enter / a mouse
+    // pick: text + index sync and `activated` fires even when the
+    // highlight is the already-selected row. A highlight of -1
+    // (custom typed text, nothing highlighted) commits nothing and
+    // leaves the typed text standing.
+    function commit-highlight() {
+        if (root.highlighted-index >= 0
+            && root.highlighted-index < root.values.length) {
+            root.text = root.values[root.highlighted-index];
+            root.current-index = root.highlighted-index;
+            root.activated(root.text);
+        }
+    }
 
     function select-index(idx: int) {
         if (idx >= 0 && idx < root.values.length
@@ -1738,21 +1754,40 @@ export component EditableCombo inherits Rectangle {
                     root.open = false;
                     return accept;
                 }
-                // Alt+Up / Alt+Down / F4 close without picking.
-                if (event.text == Key.F4
+                // Tab / Shift+Tab leave the control: the desktop UI
+                // keeps the highlighted item (only Esc cancels), so
+                // commit + close, then reject so focus traversal
+                // still moves to the next/previous tab stop instead
+                // of the focus-loss path discarding the highlight.
+                if ((event.text == Key.Tab
+                        || event.text == Key.Backtab)
+                    && !event.modifiers.control
+                    && !event.modifiers.alt
+                    && !event.modifiers.meta) {
+                    root.commit-highlight();
+                    root.open = false;
+                    return reject;
+                }
+                // Alt+Up / Alt+Down / F4 close keeping the
+                // highlight, like Enter — Esc is the only cancel.
+                // Exact chords only: Alt+F4 (close window),
+                // Ctrl+F4 and Ctrl/Shift+Alt+arrow are not the
+                // combo's keys and must fall through.
+                if ((event.text == Key.F4
+                        && !event.modifiers.control
+                        && !event.modifiers.alt
+                        && !event.modifiers.shift)
                     || (event.modifiers.alt
+                        && !event.modifiers.control
+                        && !event.modifiers.shift
                         && (event.text == Key.UpArrow
                             || event.text == Key.DownArrow))) {
+                    root.commit-highlight();
                     root.open = false;
                     return accept;
                 }
                 if (bare && event.text == Key.Return) {
-                    if (root.highlighted-index >= 0
-                        && root.highlighted-index < root.values.length) {
-                        root.text = root.values[root.highlighted-index];
-                        root.current-index = root.highlighted-index;
-                        root.activated(root.text);
-                    }
+                    root.commit-highlight();
                     root.open = false;
                     return accept;
                 }
@@ -1791,9 +1826,15 @@ export component EditableCombo inherits Rectangle {
                 }
                 return reject;
             }
-            // Closed: Alt+Down / F4 open the dropdown (the desktop UI).
-            if (event.text == Key.F4
+            // Closed: Alt+Down / F4 open the dropdown (the desktop
+            // UI), exact chords only (see the open branch).
+            if ((event.text == Key.F4
+                    && !event.modifiers.control
+                    && !event.modifiers.alt
+                    && !event.modifiers.shift)
                 || (event.modifiers.alt
+                    && !event.modifiers.control
+                    && !event.modifiers.shift
                     && event.text == Key.DownArrow)) {
                 if (root.values.length > 0) {
                     root.open = true;

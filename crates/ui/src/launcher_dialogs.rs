@@ -1217,6 +1217,13 @@ struct AutostartDesktopRestriction {
     /// verbatim / last-key-wins rule, so a preserved `Actions`
     /// list never dangles over dropped action definitions.
     extra_groups: Vec<(String, Vec<(String, String)>, Vec<String>)>,
+    /// The entry's `Exec` carried the launcher's one meaningful
+    /// argument, `nominimize`, as its first argument: the heal
+    /// rewrite re-emits it after the healed program instead of
+    /// silently reverting the user to a minimised start. (Any
+    /// other argument is a usage error at launch, so dropping
+    /// it on heal only repairs the entry.)
+    exec_nominimize: bool,
 }
 
 /// Desktop-specific autostart keys that gate, order or delay
@@ -1280,7 +1287,15 @@ fn autostart_desktop_entry_text_with_restriction(
     if !user_has("Comment") {
         text.push_str(&format!("Comment={AUTOSTART_ENTRY_COMMENT}\n"));
     }
-    text.push_str(&format!("Exec={}\n", autostart_exec_value(exe)));
+    text.push_str(&format!(
+        "Exec={}{}\n",
+        autostart_exec_value(exe),
+        if restriction.is_some_and(|r| r.exec_nominimize) {
+            " nominimize"
+        } else {
+            ""
+        }
+    ));
     if !user_has("Icon") {
         if let Some(icon) = icon.and_then(|p| p.to_str()) {
             text.push_str(&format!("Icon={}\n", desktop_string_value(icon)));
@@ -1478,7 +1493,9 @@ fn auto_start_probe() -> Option<bool> {
 /// Existence alone is not enough: disabling the entry in GNOME
 /// Tweaks / Startup Applications keeps the file and flips
 /// `X-GNOME-Autostart-enabled` to `false`, and the desktop-entry
-/// spec's `Hidden=true` masks the entry entirely. Probing mere
+/// spec's `Hidden=true` (or GLib's boolean spelling
+/// `Hidden=1`, likewise `X-GNOME-Autostart-enabled=0`) masks
+/// the entry entirely. Probing mere
 /// existence showed the checkbox checked for a disabled entry, and
 /// pressing OK for an unrelated change then rewrote the entry with
 /// `X-GNOME-Autostart-enabled=true` — silently re-enabling an
@@ -1506,8 +1523,15 @@ fn autostart_entry_enabled(text: &str) -> bool {
         };
         let value = value.trim();
         match key.trim() {
-            "Hidden" => hidden = value.eq_ignore_ascii_case("true"),
-            "X-GNOME-Autostart-enabled" => gnome_enabled = !value.eq_ignore_ascii_case("false"),
+            // GLib's keyfile boolean also accepts `1`/`0`
+            // (verified against the system GLib), so a
+            // hand-edited `Hidden=1` disables the entry on the
+            // desktop and must probe disabled here too, or the
+            // heal would rewrite it enabled.
+            "Hidden" => hidden = value.eq_ignore_ascii_case("true") || value == "1",
+            "X-GNOME-Autostart-enabled" => {
+                gnome_enabled = !(value.eq_ignore_ascii_case("false") || value == "0")
+            }
             _ => {}
         }
     }
@@ -2534,10 +2558,10 @@ fn push_last_key(keys: &mut Vec<(String, String)>, key: String, value: String) {
 /// the entry's other groups (`[Desktop Action …]` above all).
 /// Never carried, because the heal rewrite owns them or they
 /// would defeat it: `Type`/`Exec` (rewritten), `Hidden` /
-/// `X-GNOME-Autostart-enabled` / `X-systemd-skip` (the healed
-/// entry is enabled; a disabled entry is never healed in the
-/// first place, so only the enabled spelling could be
-/// present), `DBusActivatable` (activation would bypass the
+/// `X-GNOME-Autostart-enabled` (the healed entry is enabled;
+/// a disabled entry is never healed in the first place, so
+/// only the enabled spelling could be present),
+/// `DBusActivatable` (activation would bypass the
 /// healed `Exec` entirely), the restriction/gating keys
 /// handled above, a `TryExec` guard that does not parse to a
 /// program (it is part of what makes the entry broken; a
@@ -2547,8 +2571,15 @@ fn push_last_key(keys: &mut Vec<(String, String)>, key: String, value: String) {
 /// `Icon` path (the rewrite re-emits them, refreshed), empty
 /// `Name`/`Comment`/`GenericName`/`Icon` (the canonical /
 /// fallback value applies instead of an invalid empty one),
-/// and known-boolean keys whose value is neither `true` nor
-/// `false`. Malformed lines (no `=`, implausible key, invalid
+/// and known-boolean keys whose value is none of `true` /
+/// `false` / `1` / `0` (GLib's boolean spellings; a
+/// `Terminal=1` is a real setting, not garbage). A
+/// `X-systemd-skip` key is carried verbatim like any other
+/// user key: `true` keeps the systemd autostart generator
+/// from generating a unit for the entry (the user may launch
+/// it another way, or not at all on a systemd session), and
+/// dropping it on heal would silently re-enable that path.
+/// Malformed lines (no `=`, implausible key, invalid
 /// escape) are dropped rather than carried: the desktop
 /// rejects the entry over them, so they configure nothing.
 /// `#` comment lines are the opposite: they configure nothing
@@ -2716,7 +2747,19 @@ fn autostart_desktop_restriction(text: &str) -> Option<Option<AutostartDesktopRe
         if key.len() > MAX_KEY_LEN || value.len() > MAX_VALUE_LEN {
             return None;
         }
-        if !desktop_key_plausible(key) || !desktop_value_carryable(value) {
+        if !desktop_key_plausible(key) {
+            continue;
+        }
+        if !desktop_value_carryable(value) {
+            // Last key wins even when the last occurrence is
+            // malformed (an invalid escape the desktop cannot
+            // read): drop any earlier carried occurrence, or
+            // the healed entry would resurrect a value the
+            // user superseded.
+            match group {
+                None => restriction.user_keys.retain(|(k, _)| k != key),
+                Some(index) => restriction.extra_groups[index].1.retain(|(k, _)| k != key),
+            }
             continue;
         }
         if group.is_none() {
@@ -2734,7 +2777,6 @@ fn autostart_desktop_restriction(text: &str) -> Option<Option<AutostartDesktopRe
                 | "Exec"
                 | "Hidden"
                 | "X-GNOME-Autostart-enabled"
-                | "X-systemd-skip"
                 | "DBusActivatable"
                 | "OnlyShowIn"
                 | "NotShowIn" => continue,
@@ -2760,6 +2802,8 @@ fn autostart_desktop_restriction(text: &str) -> Option<Option<AutostartDesktopRe
             if BOOLEAN_KEYS.contains(&base)
                 && !value.eq_ignore_ascii_case("true")
                 && !value.eq_ignore_ascii_case("false")
+                && value != "1"
+                && value != "0"
             {
                 continue;
             }
@@ -2789,6 +2833,12 @@ fn autostart_desktop_restriction(text: &str) -> Option<Option<AutostartDesktopRe
             push_last_key(keys, key.to_string(), value.to_string());
         }
     }
+    // The launcher's one meaningful argument, as the healed
+    // entry's first argument (see `exec_nominimize`).
+    restriction.exec_nominimize = autostart_entry_value(text, "Exec")
+        .and_then(|value| autostart_exec_tokens(&value))
+        .and_then(|tokens| tokens.into_iter().nth(1))
+        .is_some_and(|token| token.iter().map(|(c, _)| *c).collect::<String>() == "nominimize");
     if restriction.only_show_in.is_none()
         && restriction.not_show_in.is_none()
         && restriction.extra_keys.is_empty()
@@ -2796,6 +2846,7 @@ fn autostart_desktop_restriction(text: &str) -> Option<Option<AutostartDesktopRe
         && restriction.preamble_comment_lines.is_empty()
         && restriction.comment_lines.is_empty()
         && restriction.extra_groups.is_empty()
+        && !restriction.exec_nominimize
     {
         Some(None)
     } else {
@@ -5030,6 +5081,7 @@ mod tests {
                 preamble_comment_lines: Vec::new(),
                 comment_lines: Vec::new(),
                 extra_groups: Vec::new(),
+                exec_nominimize: false,
             })
         );
         let r = reg(
@@ -5046,6 +5098,7 @@ mod tests {
                 preamble_comment_lines: Vec::new(),
                 comment_lines: Vec::new(),
                 extra_groups: Vec::new(),
+                exec_nominimize: false,
             })
         );
         let r = reg("Type=Application\nNotShowIn=\nExec=\n", gnome);
@@ -5098,6 +5151,7 @@ mod tests {
                 preamble_comment_lines: Vec::new(),
                 comment_lines: Vec::new(),
                 extra_groups: Vec::new(),
+                exec_nominimize: false,
             })
         );
         let r = reg("Type=Application\nX-GNOME-Autostart-Delay=\nExec=\n", gnome);
@@ -6612,6 +6666,10 @@ mod tests {
             "X-Empty=\n",
             "TryExec=/usr/bin/my-guard\n",
             "Actions=quit;\n",
+            // Carried verbatim: dropping it would let the
+            // systemd generator start an entry the user kept
+            // out of that path.
+            "X-systemd-skip=true\n",
             "[Desktop Action quit]\n",
             "Exec=/nonexistent-old/launcher --quit\n",
             "Exec=/opt/new/openrecorder-launcher\n",
@@ -6626,7 +6684,6 @@ mod tests {
             "X-Custom-Thing=first",
             "Hidden=",
             "DBusActivatable",
-            "X-systemd-skip",
             "X-Bad-Escape",
             "not a key line",
         ] {
@@ -6702,6 +6759,116 @@ mod tests {
             linux_autostart_registration(&huge, current, &["GNOME"]),
             AutostartRegistration::default()
         );
+    }
+
+    /// User configuration the heal must neither resurrect nor
+    /// strip, beyond the plain custom keys: GLib boolean
+    /// spellings of the disabling keys probe disabled (never
+    /// healed back on), a MATE-scoped disable and a
+    /// `Terminal=1` survive the rewrite verbatim, a malformed
+    /// last duplicate supersedes an earlier custom value
+    /// instead of resurrecting it, the launcher's
+    /// `nominimize` argument rides along with the healed
+    /// `Exec`, and mere serialisation variants (key order,
+    /// spacing around `=`, duplicate keys with the current
+    /// program last, an action group before the entry group)
+    /// never trigger a rewrite of a healthy entry.
+    #[test]
+    fn linux_autostart_heal_respects_user_disable_spellings_and_args() {
+        let current = Path::new("/opt/new/openrecorder-launcher");
+        // Disabled in GLib boolean spelling: probe off, and the
+        // registration never classifies broken, whatever Exec
+        // says — the heal cannot turn it back on.
+        for disabled in [
+            "[Desktop Entry]\nType=Application\nHidden=1\nExec=\n",
+            "[Desktop Entry]\nType=Application\nX-GNOME-Autostart-enabled=0\nExec=/gone/launcher\n",
+            "[Desktop Entry]\nType=Application\nHidden=true\nHidden=1\nExec=\n",
+        ] {
+            assert!(!autostart_entry_enabled(disabled), "{disabled:?}");
+            assert_eq!(
+                linux_autostart_registration(disabled, current, &["GNOME"]),
+                AutostartRegistration::default(),
+                "{disabled:?}"
+            );
+        }
+        // The enabled spellings still probe on.
+        for enabled in [
+            "[Desktop Entry]\nHidden=0\nExec=/gone/launcher\n",
+            "[Desktop Entry]\nX-GNOME-Autostart-enabled=1\nExec=/gone/launcher\n",
+        ] {
+            assert!(autostart_entry_enabled(enabled), "{enabled:?}");
+        }
+
+        // Scoped/gating user settings survive a stale-Exec heal
+        // verbatim; a malformed last duplicate drops the
+        // earlier custom value rather than resurrecting it.
+        let entry = "[Desktop Entry]\nType=Application\n\
+                     X-MATE-Autostart-enabled=false\n\
+                     X-MATE-Autostart-Phase=Applications\n\
+                     Terminal=1\n\
+                     Name=My Launcher\nName=Bad\\qName\n\
+                     Exec=/gone/launcher nominimize\n\
+                     [Desktop Action quit]\nName=Quit\nName=Bad\\q\n";
+        let reg = linux_autostart_registration(entry, current, &["GNOME"]);
+        assert_eq!(reg.target.as_deref(), Some(Path::new("/gone/launcher")));
+        let restriction = reg.desktop_restriction.as_ref().expect("user keys");
+        assert!(restriction.exec_nominimize);
+        let text = autostart_desktop_entry_text_with_restriction(current, None, Some(restriction));
+        for preserved in [
+            "X-MATE-Autostart-enabled=false\n",
+            "X-MATE-Autostart-Phase=Applications\n",
+            "Terminal=1\n",
+            "Exec=/opt/new/openrecorder-launcher nominimize\n",
+        ] {
+            assert!(text.contains(preserved), "{preserved:?} in {text}");
+        }
+        assert!(!text.contains("My Launcher"), "{text}");
+        assert!(!text.contains("Name=Quit"), "{text}");
+        assert!(
+            text.contains("Name=OpenMacroRecorder Hotkey Launcher\n"),
+            "{text}"
+        );
+        // Idempotent: the healed entry carries the same
+        // restriction, nominimize included.
+        let reg = linux_autostart_registration(&text, current, &["GNOME"]);
+        assert_eq!(reg.target.as_deref(), Some(current));
+        assert_eq!(reg.desktop_restriction.as_ref(), Some(restriction));
+
+        // `nominimize` alone (no other user configuration)
+        // still counts as something to carry, and only as the
+        // first argument: a later one is a usage error the
+        // heal repairs by dropping it.
+        let reg = linux_autostart_registration(
+            "[Desktop Entry]\nType=Application\nExec=/gone/launcher nominimize\n",
+            current,
+            &["GNOME"],
+        );
+        assert!(reg.desktop_restriction.is_some_and(|r| r.exec_nominimize));
+        let reg = linux_autostart_registration(
+            "[Desktop Entry]\nType=Application\nExec=/gone/launcher --bogus nominimize\n",
+            current,
+            &["GNOME"],
+        );
+        assert_eq!(reg.desktop_restriction, None);
+
+        // Serialisation variants of a healthy entry: no heal.
+        // Spacing around `=`, keys out of canonical order, a
+        // duplicate `Exec` whose last (winning) value names
+        // the current program, and an action group first.
+        let healthy = "[Desktop Action quit]\nName=Quit\nExec=/opt/new/openrecorder-launcher\n\
+                       [Desktop Entry]\nExec = /gone/launcher\n\
+                       X-GNOME-Autostart-enabled = true\nHidden = false\n\
+                       Type = Application\nExec=/opt/new/openrecorder-launcher\n";
+        assert!(autostart_entry_enabled(healthy));
+        let reg = linux_autostart_registration(healthy, current, &["GNOME"]);
+        assert!(!reg.exec_broken, "{healthy}");
+        assert_eq!(reg.target.as_deref(), Some(current));
+        assert!(!autostart_heal_needed(
+            true,
+            reg.target.as_deref(),
+            current,
+            false
+        ));
     }
 
     /// Healing preserves `#` comment lines verbatim, in the
