@@ -1268,6 +1268,50 @@ pub fn parse_integer(s: &str) -> Option<i64> {
     Some(v)
 }
 
+/// Same integer grammar as [`parse_integer`], for the fields the
+/// model stores as `i64` (REPEAT count / random upper limit, IF
+/// ITERATION number): a syntactically valid integer past the `i64`
+/// range saturates to the nearest bound instead of failing the
+/// whole file load, and values between the `i32` and `i64` ranges
+/// are kept exactly so they round-trip. Malformed input (junk,
+/// empty, a bare sign, non-IsWhite padding) still fails — only the
+/// magnitude is clamped, never the spelling.
+pub fn parse_integer_saturating(s: &str) -> Option<i64> {
+    let t = s.trim_end_matches('\0').trim_matches(is_dotnet_white);
+    let (neg, digits) = if let Some(rest) = t.strip_prefix('-') {
+        (true, rest)
+    } else if let Some(rest) = t.strip_prefix('+') {
+        (false, rest)
+    } else {
+        (false, t)
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    // Leading zeros are judged by value, however long the run.
+    let digits = digits.trim_start_matches('0');
+    if digits.is_empty() {
+        return Some(0);
+    }
+    // Compare on the digit string: a run longer than the bound, or
+    // the same length and lexicographically past it, saturates.
+    let bound = if neg {
+        "9223372036854775808"
+    } else {
+        "9223372036854775807"
+    };
+    if digits.len() > bound.len() || (digits.len() == bound.len() && digits > bound) {
+        return Some(if neg { i64::MIN } else { i64::MAX });
+    }
+    // In range by construction; the negative bound itself is
+    // `i64::MIN`, whose magnitude does not fit a positive `i64`.
+    if neg && digits == bound {
+        return Some(i64::MIN);
+    }
+    let v: i64 = digits.parse().ok()?;
+    Some(if neg { -v } else { v })
+}
+
 /// `uint.TryParse` returning the value — same `NumberStyles.Integer`
 /// grammar as [`parse_integer`] (IsWhite-only padding, trailing-NUL
 /// compat, leading zeros by value), with the `u32` range: a signed
@@ -2685,5 +2729,50 @@ mod tests {
             assert_eq!(parse_integer(bad), None, "input {bad:?}");
             assert!(!is_integer(bad), "input {bad:?}");
         }
+    }
+
+    #[test]
+    fn parse_integer_saturating_clamps_magnitude_only() {
+        // In-range values are exact, including past the i32 range,
+        // with the same sign / padding / leading-zero grammar.
+        assert_eq!(parse_integer_saturating("2147483648"), Some(2147483648));
+        assert_eq!(parse_integer_saturating("-2147483649"), Some(-2147483649));
+        assert_eq!(parse_integer_saturating(" +00042 "), Some(42));
+        assert_eq!(parse_integer_saturating("\t-0\r\n"), Some(0));
+        assert_eq!(
+            parse_integer_saturating(&format!("{}41", "0".repeat(60))),
+            Some(41)
+        );
+        assert_eq!(
+            parse_integer_saturating("9223372036854775807"),
+            Some(i64::MAX)
+        );
+        assert_eq!(
+            parse_integer_saturating("-9223372036854775808"),
+            Some(i64::MIN)
+        );
+        // Past either i64 bound the magnitude saturates; the value
+        // is never wrapped, truncated, or read as 0.
+        assert_eq!(
+            parse_integer_saturating("9223372036854775808"),
+            Some(i64::MAX)
+        );
+        assert_eq!(
+            parse_integer_saturating("-9223372036854775809"),
+            Some(i64::MIN)
+        );
+        assert_eq!(
+            parse_integer_saturating("99999999999999999999"),
+            Some(i64::MAX)
+        );
+        assert_eq!(
+            parse_integer_saturating(&format!("-{}", "9".repeat(60))),
+            Some(i64::MIN)
+        );
+        // Malformed spellings still fail, exactly like parse_integer.
+        for bad in ["", " ", "+", "-", "++5", "+ 5", "5.0", "1e3", "abc"] {
+            assert_eq!(parse_integer_saturating(bad), None, "input {bad:?}");
+        }
+        assert_eq!(parse_integer_saturating("\u{A0}5"), None);
     }
 }

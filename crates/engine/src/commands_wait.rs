@@ -361,6 +361,19 @@ impl MacroCommand for WaitForUserCommand {
             // part of the wait the user asked for — anchoring after
             // registration made a short timeout last setup + timeout.
             let start = ctx.host.tick_count();
+            if ctx.playback.is_stopped() {
+                // Stopped while (or before) the freeze ran: the
+                // claim below can never succeed while the pause
+                // flag is still set — the freeze loop above exits
+                // on stop, so retrying it would spin until some
+                // other path happened to clear the pause. Claim
+                // unconditionally instead, exactly like a stop
+                // that arrived while unpaused: the wait loop is
+                // skipped on the stop flag and the resume tail
+                // below still runs once.
+                ctx.playback.pause_play_wait_for_user();
+                break start;
+            }
             if ctx.playback.try_pause_play_wait_for_user() {
                 break start;
             }
@@ -386,7 +399,7 @@ impl MacroCommand for WaitForUserCommand {
                 // dialog caps are not refunded).
                 ctx.host.forget_backend_warning_key("wait-for-user-watch");
             }
-            if watch.is_none() {
+            if watch.is_none() && !ctx.playback.is_stopped() {
                 // The host can't watch for input (a macOS event tap
                 // that failed to spawn, the headless fallback): no
                 // user event can ever resume the wait, so
@@ -476,7 +489,7 @@ impl MacroCommand for WaitForUserCommand {
                 ctx.host
                     .forget_backend_warning_key("wait-for-user-abort-chord-unavailable");
             }
-            if abort_chord_conflict {
+            if abort_chord_conflict && !ctx.playback.is_stopped() {
                 ctx.host.queue_backend_warning(
                     "wait-for-user-abort-chord-conflict",
                     "WAIT FOR USER: the resume hotkey is the same chord as \
@@ -486,7 +499,10 @@ impl MacroCommand for WaitForUserCommand {
                         .to_string(),
                 );
             }
-            if is_armable_hotkey_vk(ctx.settings.abort_play_key) && !abort_registered {
+            if is_armable_hotkey_vk(ctx.settings.abort_play_key)
+                && !abort_registered
+                && !ctx.playback.is_stopped()
+            {
                 // The playback abort/pause chords are unarmed for
                 // the whole wait, so a failed registration here
                 // leaves no abort hotkey at all until the wait
@@ -747,7 +763,12 @@ impl MacroCommand for WaitForWindowCommand {
         // Warn once before the loop (never per poll), queued for
         // the GUI like IF WINDOW EXISTS; the wait behaviour itself
         // keeps the specified silent-false parity.
-        if self.treat_as_regex {
+        if self.treat_as_regex && !ctx.playback.is_stopped() {
+            // Not when already stopped: the wait never polls, so
+            // the warning would surface after the user aborted
+            // for a wait that never ran (WAIT FOR CURSOR guards
+            // its warning the same way). The gate is not claimed,
+            // so a later run that really waits still warns.
             crate::commands_if::warn_unmatchable_window_regex(Some(ctx.host), &self.window_caption);
         }
         let caption = self.window_caption.clone();
@@ -1294,6 +1315,19 @@ mod tests {
         }
         fn pause_play_wait_for_user(&mut self) {
             self.pause_wait_calls.set(self.pause_wait_calls.get() + 1);
+        }
+        fn try_pause_play_wait_for_user(&mut self) -> bool {
+            // Model the engine proxy's claim: it fails while a
+            // pause is already landed, so the command must freeze
+            // (or, once stopped, claim unconditionally) instead of
+            // arming underneath the pause. The trait default
+            // always succeeds, which hid that path from these
+            // tests.
+            if self.paused.load(Ordering::SeqCst) {
+                return false;
+            }
+            self.pause_wait_calls.set(self.pause_wait_calls.get() + 1);
+            true
         }
         fn resume_play_wait_for_user(&mut self) {
             self.resume_wait_calls.set(self.resume_wait_calls.get() + 1);
@@ -1869,6 +1903,86 @@ mod tests {
         assert!(elapsed < Duration::from_millis(1000), "elapsed {elapsed:?}");
         assert_eq!(f.playback.pause_wait_calls.get(), 1);
         assert_eq!(f.playback.resume_wait_calls.get(), 1);
+    }
+
+    #[test]
+    fn wait_for_user_paused_and_stopped_at_entry_does_not_spin() {
+        // Paused AND stopped at entry (stop does not promise to
+        // clear the pause flag first): the freeze loop exits on
+        // stop, but the claim keeps failing on the still-set
+        // pause, so retrying it spun forever at full CPU and the
+        // worker never finished. The command must claim
+        // unconditionally once stopped — the wait loop is then
+        // skipped and the resume tail runs once, exactly like a
+        // stop that arrived while unpaused. Run on a thread with
+        // a receive timeout so a regression fails instead of
+        // hanging the suite.
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut f = Fixture::new();
+            f.playback.paused.store(true, Ordering::SeqCst);
+            f.playback.stopped.set(true);
+            let mut cmd = WaitForUserCommand::new();
+            cmd.wait_for_anything = false; // hotkey path, unbounded
+            cmd.process(&mut f.ctx());
+            let pending = crate::command::take_wait_user_pending_unregisters().len();
+            let _ = tx.send((
+                f.playback.pause_wait_calls.get(),
+                f.playback.resume_wait_calls.get(),
+                pending,
+            ));
+        });
+        let (pause_calls, resume_calls, pending) = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("WAIT FOR USER spun on paused+stopped at entry");
+        assert_eq!(pause_calls, 1);
+        assert_eq!(resume_calls, 1);
+        assert_eq!(pending, 2, "both chords still unregistered");
+    }
+
+    #[test]
+    fn wait_warnings_do_not_fire_when_already_stopped() {
+        // A stop landing just before a WAIT command starts means
+        // the wait never polls/arms: its degradation warnings
+        // (unmatchable window regex, unavailable input watch,
+        // abort-chord conflict) must not surface after the abort
+        // for a wait that never ran — WAIT FOR CURSOR already
+        // guards its warning this way. The warning gates stay
+        // unclaimed, so a later run that really waits still warns
+        // (pinned by the non-stopped warning tests).
+        let mut f = Fixture::new();
+        f.playback.stopped.set(true);
+        let mut cmd = WaitForWindowCommand::new();
+        cmd.window_caption = "([".to_string();
+        cmd.treat_as_regex = true;
+        cmd.process(&mut f.ctx());
+        assert_eq!(f.host.window_exists_calls.load(Ordering::SeqCst), 0);
+        assert!(
+            f.host.backend_warnings.lock().unwrap().is_empty(),
+            "stopped WAIT FOR WINDOW warned"
+        );
+
+        let mut f = Fixture::new();
+        f.playback.stopped.set(true);
+        f.host.watch_unavailable.store(true, Ordering::SeqCst);
+        WaitForUserCommand::new().process(&mut f.ctx());
+        assert!(
+            f.host.backend_warnings.lock().unwrap().is_empty(),
+            "stopped WAIT FOR USER (any-input) warned"
+        );
+
+        let mut f = Fixture::new();
+        f.playback.stopped.set(true);
+        let mut cmd = WaitForUserCommand::new();
+        cmd.wait_for_anything = false;
+        cmd.key = f.settings.abort_play_key;
+        cmd.modifiers = f.settings.abort_play_key_mod;
+        cmd.process(&mut f.ctx());
+        assert!(
+            f.host.backend_warnings.lock().unwrap().is_empty(),
+            "stopped WAIT FOR USER (abort-chord conflict) warned"
+        );
+        let _ = crate::command::take_wait_user_pending_unregisters();
     }
 
     #[test]

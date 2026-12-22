@@ -47,9 +47,10 @@ pub use collection::{
 };
 pub use command::{
     escape_text, escape_text_last_field, hotkey_string, is_integer, is_numeric, like,
-    parse_integer, parse_numeric, parse_unsigned_integer, parse_updown_decimal, parse_updown_int,
-    pause_execution, raw_last_field, unescape_text, CommandContext, CommandKind, ItemColor,
-    MacroCommand, RepeatState, SharedCommand, StructureIndex,
+    parse_integer, parse_integer_saturating, parse_numeric, parse_unsigned_integer,
+    parse_updown_decimal, parse_updown_int, pause_execution, raw_last_field, unescape_text,
+    CommandContext, CommandKind, ItemColor, MacroCommand, RepeatState, SharedCommand,
+    StructureIndex,
 };
 pub use host::{
     ClipboardFormatsSnapshot, ClipboardTextRead, InputWatch, PlatformHost, PlaybackHost,

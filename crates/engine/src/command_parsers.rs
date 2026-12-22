@@ -17,7 +17,9 @@ use crate::commands::input::{
     ClearClipboardCommand, DelayCommand, IncrementClipboardCommand, KeyboardCommand, MouseCommand,
     PasteCommand, SetClipboardCommand, TypeDateCommand, TypeEnvironmentCommand, TypeTextCommand,
 };
-use crate::commands::misc::{self, field, flag_field, parse_int, parse_uint};
+use crate::commands::misc::{
+    self, field, flag_field, parse_int, parse_int64_saturating, parse_uint,
+};
 use crate::commands_if::{
     IfClipboardCommand, IfCurIterCommand, IfFileExistsCommand, IfImageCommand, IfMessageCommand,
     IfPixelColorCommand, IfPixelFoundCommand, IfProcessExistsCommand, IfWindowExistsCommand,
@@ -383,7 +385,7 @@ impl CommandParser for WaitParser {
                 // (each zeroes RepeatCount); prompt text is stored raw.
                 "REPEAT" => {
                     let mut c = RepeatCommand::new();
-                    c.repeat_count = parse_int(field(&fields, 1)?)? as i64;
+                    c.repeat_count = parse_int64_saturating(field(&fields, 1)?)?;
                     if let Some(f) = fields.get(2) {
                         c.set_prompt_number_repeats(*f == "1");
                     }
@@ -395,8 +397,25 @@ impl CommandParser for WaitParser {
                     // canonical 7, anchor the random flag/upper
                     // limit to the LAST two fields and re-join the
                     // prompt between them, instead of shifting
-                    // both into the wrong fields.
-                    if fields.len() > 7 {
+                    // both into the wrong fields. But extra
+                    // TRAILING fields after a complete canonical
+                    // tail are ignored like everywhere else in the
+                    // format (`... : 0 : 0 : extra1 : extra2`, or a
+                    // huge trailing number), so only anchor when
+                    // the last two fields actually look like the
+                    // flag/upper pair AND the positional tail does
+                    // not already form that pair on its own. The
+                    // remaining ambiguity (a prompt whose last
+                    // segment plus the real flag mimic a canonical
+                    // tail) resolves positionally, as it did
+                    // before prompt re-joining existed.
+                    let flag_like = |f: &str| matches!(f, "0" | "1");
+                    let anchored = fields.len() > 7
+                        && flag_like(fields[fields.len() - 2])
+                        && parse_int64_saturating(fields[fields.len() - 1]).is_ok()
+                        && !(flag_like(fields[5])
+                            && parse_int64_saturating(fields[6]).is_ok());
+                    if anchored {
                         c.prompt_text = fields[4..fields.len() - 2].join(" : ");
                     } else if let Some(t) = fields.get(4) {
                         c.prompt_text = t.to_string();
@@ -405,13 +424,14 @@ impl CommandParser for WaitParser {
                     // 6-field `REPEAT : 5 : 0 : 0 : p : 1` leaves
                     // RandomNumberRepeats=false.
                     if fields.len() > 6 {
-                        let (flag, upper) = if fields.len() > 7 {
+                        let (flag, upper) = if anchored {
                             (fields.len() - 2, fields.len() - 1)
                         } else {
                             (5, 6)
                         };
                         c.set_random_number_repeats(field(&fields, flag)? == "1");
-                        c.random_repeats_upper_limit = parse_int(field(&fields, upper)?)? as i64;
+                        c.random_repeats_upper_limit =
+                            parse_int64_saturating(field(&fields, upper)?)?;
                     }
                     mcr::shared_command(c)
                 }
@@ -601,7 +621,7 @@ impl CommandParser for IfParser {
                 treat_as_regex: flag_field(&fields, 2),
             }),
             "IF ITERATION EQUALS" => mcr::shared_command(IfCurIterCommand {
-                iteration_number: parse_int(field(&fields, 1)?)? as i64,
+                iteration_number: parse_int64_saturating(field(&fields, 1)?)?,
                 mod_flag: flag_field(&fields, 2),
             }),
             "IF PIXEL COLOR EQUALS" => {
@@ -1040,6 +1060,86 @@ mod tests {
             "IF PROCESS EXISTS : : : 0",
         ] {
             assert_eq!(round_trip(line), line, "`{line}`");
+        }
+    }
+
+    #[test]
+    fn i64_count_fields_saturate_instead_of_aborting_load() {
+        // REPEAT count / random upper limit and IF ITERATION are
+        // stored as i64: a syntactically valid integer past that
+        // range saturates (and then round-trips stably), instead
+        // of failing the whole file.
+        let round_trip = |line: &str| -> String {
+            let cmds =
+                crate::mcr::parse_commands(line).unwrap_or_else(|e| panic!("parse `{line}`: {e}"));
+            assert_eq!(cmds.len(), 1, "`{line}`");
+            let line = cmds[0].lock().unwrap().to_line();
+            line
+        };
+        // A huge upper limit in the canonical position saturates
+        // and then round-trips stably.
+        let saturated = round_trip("REPEAT : 3 : 0 : 0 :  : 0 : 99999999999999999999");
+        assert_eq!(
+            saturated,
+            format!("REPEAT : 3 : 0 : 0 :  : 0 : {}", i64::MAX)
+        );
+        assert_eq!(round_trip(&saturated), saturated);
+        // Extra trailing fields after a complete canonical tail
+        // are ignored, not reinterpreted as the flag/upper pair:
+        // neither a huge trailing number nor junk extras may
+        // abort the load or move the real upper limit.
+        assert_eq!(
+            round_trip("REPEAT : 3 : 0 : 0 :  : 0 : 0 : 99999999999999999999"),
+            "REPEAT : 3 : 0 : 0 :  : 0 : 0"
+        );
+        assert_eq!(
+            round_trip("REPEAT : 5 : 0 : 0 :  : 0 : 0 : extra1 : extra2"),
+            "REPEAT : 5 : 0 : 0 :  : 0 : 0"
+        );
+        // A separator inside the prompt still anchors the real
+        // flag/upper pair to the last two fields.
+        assert_eq!(
+            round_trip("REPEAT : 0 : 0 : 0 : How many : please : 1 : 9"),
+            "REPEAT : 0 : 0 : 0 : How many : please : 1 : 9"
+        );
+        // Count and iteration saturate the same way, both signs;
+        // values past i32 but inside i64 are kept exactly.
+        assert_eq!(
+            round_trip("REPEAT : 99999999999999999999 : 0 : 0 : p : 0 : 0"),
+            format!("REPEAT : {} : 0 : 0 : p : 0 : 0", i64::MAX)
+        );
+        assert_eq!(
+            round_trip("REPEAT : -99999999999999999999 : 0 : 0 : p : 0 : 0"),
+            format!("REPEAT : {} : 0 : 0 : p : 0 : 0", i64::MIN)
+        );
+        assert_eq!(
+            round_trip("REPEAT : 2147483648 : 0 : 0 : p : 0 : 0"),
+            "REPEAT : 2147483648 : 0 : 0 : p : 0 : 0"
+        );
+        assert_eq!(
+            round_trip("IF ITERATION EQUALS : 99999999999999999999 : 1"),
+            format!("IF ITERATION EQUALS : {} : 1", i64::MAX)
+        );
+        // Malformed counts are still load errors, not clamps.
+        assert!(crate::mcr::parse_commands("REPEAT : ++5 : 0 : 0 : p : 0 : 0").is_err());
+        // The i32/u32-stored fields keep the strict behaviour:
+        // overflow there is a load error naming the line, never a
+        // silent clamp, wrap, or dropped command.
+        for line in [
+            "DELAY : 2147483648",
+            "DELAY : -2147483649",
+            "Mouse : 2147483648 : 0 : Click",
+            "INCREMENT CLIPBOARD : 99999999999999999999",
+            "SHUTDOWN : 2147483648",
+            "FIND PIXEL : 4294967296 : 1 : 0",
+            "IF PIXEL COLOR EQUALS : 10 : 20 : -1 : 0",
+            "MOVE WINDOW : t : 0 : 0 : 2147483648 : 0 : 10 : 10",
+            "WAIT FOR USER : 88 : 3 : 0 : 2147483648",
+        ] {
+            assert!(
+                crate::mcr::parse_commands(line).is_err(),
+                "expected load error for `{line}`"
+            );
         }
     }
 }

@@ -11,8 +11,8 @@
 use std::path::Path;
 
 use crate::command::{
-    escape_text_last_field, parse_integer, parse_unsigned_integer, raw_last_field, CommandContext,
-    CommandKind, MacroCommand, SharedCommand,
+    escape_text_last_field, parse_integer, parse_integer_saturating, parse_unsigned_integer,
+    raw_last_field, CommandContext, CommandKind, MacroCommand, SharedCommand,
 };
 use crate::mcr::{self, CommandParser, MatchedLine};
 use crate::primitives::{Rect, ShutdownType};
@@ -1181,6 +1181,13 @@ pub(crate) fn parse_int(s: &str) -> Result<i32, String> {
     parse_integer(s)
         .map(|v| v as i32)
         .ok_or_else(|| format!("int.Parse(`{s}`)"))
+}
+
+/// [`parse_integer_saturating`] for the `i64`-stored count fields:
+/// same grammar as [`parse_int`], but an out-of-range magnitude
+/// saturates instead of aborting the load (see that function).
+pub(crate) fn parse_int64_saturating(s: &str) -> Result<i64, String> {
+    parse_integer_saturating(s).ok_or_else(|| format!("int.Parse(`{s}`)"))
 }
 
 pub(crate) fn parse_uint(s: &str) -> Result<u32, String> {
