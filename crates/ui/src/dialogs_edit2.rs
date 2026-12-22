@@ -2499,6 +2499,7 @@ mod tests {
             to_text: "c : d.txt".into(),
         };
         assert!(draft.commit(&cmd).is_err());
+        assert_eq!(lock_command(&cmd).unwrap().to_line(), "COPY FILE : a : b");
 
         let cmd = shared(DeleteFileCommand {
             filename: "orig".into(),

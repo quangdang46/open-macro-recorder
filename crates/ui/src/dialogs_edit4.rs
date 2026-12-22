@@ -3182,6 +3182,10 @@ mod tests {
             url: "https://example.com/?q=a : b".into(),
         };
         assert!(draft.commit(&cmd).is_err());
+        assert_eq!(
+            lock_command(&cmd).unwrap().to_line(),
+            "OPEN WEBSITE : https://example.com"
+        );
 
         // REPEAT prompt text is a raw middle field whose loader
         // anchors the random flag/upper limit to the last two

@@ -79,6 +79,7 @@ use crate::command_list::{
     indent_note_move, indent_note_move_many, indent_note_move_selected, indent_note_remove,
     indent_note_remove_indices, indent_note_remove_range, indent_note_replace,
     indent_note_set_many, indent_redraw_from, indent_snapshot, marquee_selection,
+    single_line_detail,
 };
 
 // ---------------------------------------------------------------------------
@@ -1226,15 +1227,18 @@ pub struct AppState {
     /// [`AppState::pending_dialog_blocks`] folds this into the single
     /// dispatch guard alongside `pending_dialog`.
     modal_dialogs_open: u32,
-    /// Last successful Find: (query, match byte offset in the `.mcr`
-    /// serialization, selected row, match index in the search-char
-    /// sequence). The index matters when a match starts inside one
-    /// precomposed char's decomposition, whose pieces all carry that
-    /// char's byte offset, so the offset alone cannot say which
-    /// piece matched. Repeating the same query while that row is
-    /// still the sole selection advances to the next match
-    /// (wrapping); any other state searches from the start.
-    last_find: Option<(String, usize, usize, usize)>,
+    /// Last successful Find: (query, match byte offset in its
+    /// search document, selected row, match index in the
+    /// search-char sequence, whether that document is the display
+    /// text rather than the `.mcr` serialization, and the match's
+    /// ordinal among the row's visits). The index matters when a
+    /// match starts inside one precomposed char's decomposition,
+    /// whose pieces all carry that char's byte offset, so the
+    /// offset alone cannot say which piece matched. Repeating the
+    /// same query while that row is still the sole selection
+    /// advances to the next match (wrapping); any other state
+    /// searches from the start.
+    last_find: Option<(String, usize, usize, usize, bool, usize)>,
     /// Last non-empty Find query, kept even when it matched nothing,
     /// so reopening the Find prompt prefills it (Enter then repeats
     /// the search / advances to the next match instead of forcing a
@@ -1544,6 +1548,180 @@ fn find_search_chars(text: &str, is_query: bool) -> Vec<(char, usize)> {
         out[start..i].sort_by_key(|&(c, _)| ccc.get_u8(c));
     }
     out
+}
+
+/// One Find match (or merged visit) in a search document: the row
+/// it selects, its ordinal among that row's matches/visits, the
+/// byte offset and search-char index of its start in the document,
+/// and whether the document is the rows' display text (`true`) or
+/// their `.mcr` serialization (`false`).
+#[derive(Clone, Copy)]
+struct FindMatch {
+    row: usize,
+    ordinal: usize,
+    pos: usize,
+    at: usize,
+    display: bool,
+}
+
+/// A Find search document: one segment per command row, joined by
+/// `'\n'` row boundaries, with each segment's byte range so a
+/// match maps back to its row even when a segment itself contains
+/// a newline (a raw multi-line comment in the serialization).
+struct FindDocument {
+    text: String,
+    haystack: Vec<(char, usize)>,
+    segment_ranges: Vec<(usize, usize)>,
+}
+
+impl FindDocument {
+    fn new(segments: &[String]) -> Self {
+        let mut text = String::new();
+        let mut segment_ranges = Vec::with_capacity(segments.len());
+        for segment in segments {
+            let start = text.len();
+            text.push_str(segment);
+            segment_ranges.push((start, text.len()));
+            text.push('\n');
+        }
+        let haystack = find_search_chars(&text, false);
+        Self {
+            text,
+            haystack,
+            segment_ranges,
+        }
+    }
+
+    /// Every (possibly overlapping) match of `needle`, in document
+    /// order, via Knuth-Morris-Pratt over the folded chars: a
+    /// pasted over-long query against a large document must not
+    /// turn into a quadratic rescan at every position. The needle
+    /// never contains `'\n'` (a query line break folds to the
+    /// space), so no match spans a row boundary.
+    fn matches(&self, needle: &[char], fallback: &[usize], display: bool) -> Vec<FindMatch> {
+        let mut out = Vec::new();
+        if needle.len() > self.haystack.len() {
+            return out;
+        }
+        let mut matched = 0_usize;
+        let mut row = 0_usize;
+        let mut ordinal = 0_usize;
+        for (i, &(c, _)) in self.haystack.iter().enumerate() {
+            while matched > 0 && c != needle[matched] {
+                matched = fallback[matched - 1];
+            }
+            if c == needle[matched] {
+                matched += 1;
+            }
+            if matched == needle.len() {
+                let at = i + 1 - needle.len();
+                let pos = self.haystack[at].1;
+                while row + 1 < self.segment_ranges.len() && pos >= self.segment_ranges[row + 1].0 {
+                    row += 1;
+                    ordinal = 0;
+                }
+                out.push(FindMatch {
+                    row,
+                    ordinal,
+                    pos,
+                    at,
+                    display,
+                });
+                ordinal += 1;
+                matched = fallback[matched - 1];
+            }
+        }
+        out
+    }
+
+    /// Does the recorded match still hold in this document — same
+    /// row segment, same byte offset at the recorded search-char
+    /// index, and the needle still there? Guards a repeat Find
+    /// against resuming from a stale offset after the document
+    /// was replaced/edited (see `AppState::find`).
+    fn still_matches(&self, needle: &[char], row: usize, pos: usize, at: usize) -> bool {
+        let Some(&(start, end)) = self.segment_ranges.get(row) else {
+            return false;
+        };
+        pos >= start
+            && pos < end.max(start + 1)
+            && pos < self.text.len()
+            && self.haystack.get(at).is_some_and(|&(_, off)| off == pos)
+            && self.haystack[at..]
+                .iter()
+                .take(needle.len())
+                .map(|&(c, _)| c)
+                .eq(needle.iter().copied())
+    }
+}
+
+/// The two Find search documents' per-row segments: what each row
+/// shows (command name plus the detail columns, flattened to one
+/// line exactly as the list renders them) and the row's `.mcr`
+/// serialization. The display text is what the user reads and
+/// types back — `END IF`, `DIAL-UP/VPN`, a hex colour, `Rel X =
+/// 10`, an unescaped caption — while the serialization keeps the
+/// spellings only the file knows (`ENDIF`, `RASCONNECT`, the
+/// decimal colour, flag fields, an escaped payload), so Find
+/// searches both.
+fn find_row_segments(collection: &MacroCommandsCollection) -> (Vec<String>, Vec<String>) {
+    let mut display = Vec::with_capacity(collection.len());
+    let mut serialized = Vec::with_capacity(collection.len());
+    for shared in collection.commands() {
+        // Recover a poisoned lock like the serialization does —
+        // skipping would silently drop the row from the search.
+        let command = shared.lock().unwrap_or_else(|e| e.into_inner());
+        let describe = command.describe();
+        let mut columns: Vec<String> = vec![command.command_name().to_string()];
+        for detail in describe.iter().skip(1).take(3) {
+            columns.push(single_line_detail(detail.clone()).to_string());
+        }
+        while columns.len() > 1 && columns.last().is_some_and(|c| c.is_empty()) {
+            columns.pop();
+        }
+        display.push(columns.join(" "));
+        serialized.push(command.to_line());
+    }
+    (display, serialized)
+}
+
+/// Merge the display and serialization matches into the visit
+/// sequence a repeated Find walks: rows in order, and within a
+/// row as many visits as the richer of the two spellings has
+/// matches. A word visible in the row and present in its
+/// serialization is one visit, not two — otherwise every repeat
+/// would appear to stick on the same row — while a match only
+/// one spelling carries (a display label, a serialized flag)
+/// still gets its own visit.
+fn find_visits(display: Vec<FindMatch>, serialized: Vec<FindMatch>) -> Vec<FindMatch> {
+    let mut visits = Vec::new();
+    let (mut d, mut s) = (0_usize, 0_usize);
+    while d < display.len() || s < serialized.len() {
+        let row = match (display.get(d), serialized.get(s)) {
+            (Some(a), Some(b)) => a.row.min(b.row),
+            (Some(a), None) => a.row,
+            (None, Some(b)) => b.row,
+            (None, None) => break,
+        };
+        let d_start = d;
+        while d < display.len() && display[d].row == row {
+            d += 1;
+        }
+        let s_start = s;
+        while s < serialized.len() && serialized[s].row == row {
+            s += 1;
+        }
+        let (d_group, s_group) = (&display[d_start..d], &serialized[s_start..s]);
+        for ordinal in 0..d_group.len().max(s_group.len()) {
+            visits.push(
+                d_group
+                    .get(ordinal)
+                    .copied()
+                    .unwrap_or_else(|| s_group[ordinal]),
+            );
+        }
+    }
+    visits
 }
 
 impl AppState {
@@ -4179,18 +4357,28 @@ impl AppState {
 
     // ---------- find / bulk ops / misc edit --------------------------------------
 
-    /// `FindCommand` — searches the `.mcr` serialization case-insensitively
-    /// and selects the first matching command's row. C# calls
-    /// `SelectNone()` + `Selected = true` + `EnsureVisible` only — it never
-    /// touches `FocusedItem`, so the focused row (`current`) and the
-    /// shift-select anchor survive unchanged. Returns the selected index
-    /// (app should EnsureVisible).
+    /// `FindCommand` — searches what each row shows (command name
+    /// and detail columns) and the `.mcr` serialization
+    /// case-insensitively, and selects the first matching
+    /// command's row. Searching only the serialization made the
+    /// visible spelling unreachable whenever the two differ
+    /// (`END IF` vs `ENDIF`, `DIAL-UP/VPN` vs `RASCONNECT`, a hex
+    /// colour vs its decimal value, `Rel X = 10`, an unescaped
+    /// caption or text body); searching only the display would
+    /// lose the file spellings and fields no column shows. The
+    /// two match sets merge per row (see `find_visits`) so a
+    /// repeat walks each occurrence once. C# calls `SelectNone()`
+    /// + `Selected = true` + `EnsureVisible` only — it never
+    /// touches `FocusedItem`, so the focused row (`current`) and
+    /// the shift-select anchor survive unchanged. Returns the
+    /// selected index (app should EnsureVisible).
     ///
-    /// Repeating the same query while the previous match row is still
-    /// the sole selection advances to the next match, wrapping to the
-    /// first after the last — otherwise every match past the first is
-    /// unreachable from Find. An empty query matches nothing (the C#
-    /// `IndexOf("") == 0` quirk jumped the selection to row 0).
+    /// Repeating the same query while the previous match row is
+    /// still the sole selection advances to the next match,
+    /// wrapping to the first after the last — otherwise every
+    /// match past the first is unreachable from Find. An empty
+    /// query matches nothing (the C# `IndexOf("") == 0` quirk
+    /// jumped the selection to row 0).
     pub fn find(&mut self, text: &str) -> Option<usize> {
         // The prompt's OK callback bypasses menu dispatch, so guard
         // here like `type_ahead`: a dialog pending, or transport
@@ -4199,17 +4387,17 @@ impl AppState {
         if self.pending_dialog_blocks() || self.transport_live {
             return None;
         }
-        // Case-insensitive search over the serialization. Folding
-        // is per-char simple case folding (the same basis as the
-        // engine's case-insensitive comparisons), NOT full
-        // `to_lowercase()`: full folding expands 'İ' to
-        // 'i' + combining dot, so a plain "i" query matched it, and
-        // it leaves 'ſ'/'µ' unfolded, so "secret"/"μ" missed rows
-        // containing them. The shared invisible set drops out of
-        // needle and haystack alike, space lookalikes and control
-        // chars match as the plain space, and both sides are canonically
-        // decomposed (see `find_search_chars`), so a pasted query
-        // matches the text as it reads, decomposed or precomposed.
+        // Case-insensitive search. Folding is per-char simple case
+        // folding (the same basis as the engine's case-insensitive
+        // comparisons), NOT full `to_lowercase()`: full folding
+        // expands 'İ' to 'i' + combining dot, so a plain "i" query
+        // matched it, and it leaves 'ſ'/'µ' unfolded, so
+        // "secret"/"μ" missed rows containing them. The shared
+        // invisible set drops out of needle and haystack alike,
+        // space lookalikes and control chars match as the plain
+        // space, and both sides are canonically decomposed (see
+        // `find_search_chars`), so a pasted query matches the text
+        // as it reads, decomposed or precomposed.
         let needle: Vec<char> = find_search_chars(text, true)
             .into_iter()
             .map(|(c, _)| c)
@@ -4224,31 +4412,51 @@ impl AppState {
         }
         // Remember for prefill even if nothing matches below.
         self.find_query = text.to_string();
-        let all = self.collection.to_lines();
-        let haystack = find_search_chars(&all, false);
-        if needle.len() > haystack.len() {
-            // Longer than the whole document: cannot match, and
-            // the scan below stays linear in document + query
-            // however much was pasted into the prompt.
+        let (display_segments, serialized_segments) = find_row_segments(&self.collection);
+        let display_doc = FindDocument::new(&display_segments);
+        let serialized_doc = FindDocument::new(&serialized_segments);
+        if needle.len() > display_doc.haystack.len() && needle.len() > serialized_doc.haystack.len()
+        {
+            // Longer than the whole document either way it is
+            // spelled: cannot match, and the scan below stays
+            // linear in document + query however much was pasted
+            // into the prompt.
             self.last_find = None;
             return None;
         }
-        let matches_at = |i: usize| {
-            haystack[i..]
-                .iter()
-                .take(needle.len())
-                .map(|&(c, _)| c)
-                .eq(needle.iter().copied())
-        };
+        let mut fallback = vec![0_usize; needle.len()];
+        let mut len = 0_usize;
+        for i in 1..needle.len() {
+            while len > 0 && needle[i] != needle[len] {
+                len = fallback[len - 1];
+            }
+            if needle[i] == needle[len] {
+                len += 1;
+            }
+            fallback[i] = len;
+        }
+        let visits = find_visits(
+            display_doc.matches(&needle, &fallback, true),
+            serialized_doc.matches(&needle, &fallback, false),
+        );
+        if visits.is_empty() {
+            self.last_find = None;
+            return None;
+        }
         // Continue past the previous match only for an unchanged
         // repeat. The recorded offset belongs to the document it
         // was found in: if the document was replaced/edited since
         // and the same row index happens to be selected, resuming
         // from the stale offset would skip matches before it — so
         // only resume while the offset still holds this match on
-        // the recorded row, otherwise restart from the top.
+        // the recorded row, otherwise restart from the top. The
+        // recorded search-char index is checked against the
+        // current haystack (same byte offset, still a match)
+        // rather than searched for by offset: decomposition pieces
+        // share their source char's offset, so an offset search
+        // could land on the wrong piece and restart forever.
         let start = match &self.last_find {
-            Some((query, pos, row, at))
+            Some((query, pos, row, at, display, ordinal))
                 // The search is case-insensitive, ignores the
                 // invisible set, reads space lookalikes as the
                 // plain space and decomposes both sides, so a
@@ -4261,70 +4469,21 @@ impl AppState {
                     .map(|(c, _)| c)
                     .eq(needle.iter().copied())
                     && self.selection == [*row]
-                    && *pos < all.len()
-                    && all[..*pos].bytes().filter(|&b| b == b'\n').count() == *row =>
+                    && if *display {
+                        display_doc.still_matches(&needle, *row, *pos, *at)
+                    } else {
+                        serialized_doc.still_matches(&needle, *row, *pos, *at)
+                    } =>
             {
-                // Resume one search char past the previous match
-                // start so overlapping matches are still
-                // reachable. The recorded index is checked
-                // against the current haystack (same byte offset,
-                // still a match) rather than searched for by
-                // offset: decomposition pieces share their source
-                // char's offset, so an offset search could land
-                // on the wrong piece and restart forever.
-                if haystack.get(*at).is_some_and(|&(_, off)| off == *pos) && matches_at(*at) {
-                    at + 1
-                } else {
-                    0
-                }
+                visits
+                    .iter()
+                    .position(|v| v.row == *row && v.ordinal == *ordinal)
+                    .map_or(0, |i| (i + 1) % visits.len())
             }
             _ => 0,
         };
-        // Knuth-Morris-Pratt over the folded chars: a pasted
-        // over-long query against a large document must not turn
-        // into a quadratic rescan at every position. One pass
-        // records the first match overall (the wrap target) and
-        // returns the first match at or after `start`.
-        let mut fallback = vec![0_usize; needle.len()];
-        let mut len = 0_usize;
-        for i in 1..needle.len() {
-            while len > 0 && needle[i] != needle[len] {
-                len = fallback[len - 1];
-            }
-            if needle[i] == needle[len] {
-                len += 1;
-            }
-            fallback[i] = len;
-        }
-        // (byte offset, haystack index) of the match.
-        let mut first: Option<(usize, usize)> = None;
-        let mut matched = 0_usize;
-        let mut pos = None;
-        for (i, &(c, _)) in haystack.iter().enumerate() {
-            while matched > 0 && c != needle[matched] {
-                matched = fallback[matched - 1];
-            }
-            if c == needle[matched] {
-                matched += 1;
-            }
-            if matched == needle.len() {
-                let at = i + 1 - needle.len();
-                if at >= start {
-                    pos = Some((haystack[at].1, at));
-                    break;
-                }
-                first.get_or_insert((haystack[at].1, at));
-                matched = fallback[matched - 1];
-            }
-        }
-        let pos = pos.or(first);
-        let Some((pos, match_at)) = pos else {
-            self.last_find = None;
-            return None;
-        };
-        // C#: Substring(0, pos+1).Split('\n').Length - 1 == newlines before
-        // the match.
-        let idx = all[..pos].bytes().filter(|&b| b == b'\n').count();
+        let visit = visits[start];
+        let idx = visit.row;
         if idx >= self.collection.len() {
             self.last_find = None;
             return None;
@@ -4336,7 +4495,14 @@ impl AppState {
         // A no-match Find above leaves selection and buffer as-is.)
         self.reset_type_ahead();
         self.selection = vec![idx];
-        self.last_find = Some((text.to_string(), pos, idx, match_at));
+        self.last_find = Some((
+            text.to_string(),
+            visit.pos,
+            idx,
+            visit.at,
+            visit.display,
+            visit.ordinal,
+        ));
         Some(idx)
     }
 
@@ -8696,6 +8862,107 @@ mod tests {
         assert_eq!(state.find("needle"), Some(0));
         // A genuine repeat (offset still holds the match) advances.
         assert_eq!(state.find("needle"), Some(1));
+    }
+
+    #[test]
+    fn find_matches_the_display_spelling_of_a_row() {
+        // The row shows the command name and formatted detail
+        // columns; the serialization spells several of them
+        // differently or not at all. Typing what the row reads
+        // must find it — searching only the serialization missed
+        // every one of these.
+        let mut state = state_with_commands(&[
+            "DELAY : 5",
+            "ENDIF",
+            "ENDREPEAT",
+            "RASCONNECT : office",
+            "WAIT FOR : Notepad : appear : 0 : 0",
+            "SHUTDOWN : 4",
+            "FIND PIXEL : 16711680 : 0 : 0 : 0 : 0 : 0 : 0",
+            "Keyboard : A : KeyPress",
+            "Mouse : R10 : R20 : Click : 0 : 0 : 0",
+            "IF WINDOW EXISTS : My :: App : 0",
+            "TYPE TEXT : hello{#crlf#}world",
+        ]);
+        for (query, row) in [
+            ("END IF", 1),
+            ("END REPEAT", 2),
+            ("DIAL-UP/VPN", 3),
+            ("DIAL-UP/VPN office", 3),
+            ("WAIT FOR WINDOW", 4),
+            ("WAIT FOR WINDOW Notepad appear", 4),
+            ("SHUTDOWN Lock", 5),
+            ("FF0000", 6),
+            ("FIND PIXEL FF0000", 6),
+            ("KeyPress \"A\"", 7),
+            ("Rel X = 10", 8),
+            ("Click Rel X = 10 Rel Y = 20", 8),
+            // The caption as shown, not its escaped serialization.
+            ("My : App", 9),
+            // The text body as shown: the line break reads as the
+            // one gap the single-line row flattens it to.
+            ("hello world", 10),
+            ("TYPE TEXT hello world", 10),
+        ] {
+            state.set_selection(&[0]);
+            assert_eq!(state.find(query), Some(row), "{query:?}");
+        }
+    }
+
+    #[test]
+    fn find_still_matches_the_serialized_spelling() {
+        // Display search is an addition, not a replacement: the
+        // file spelling and fields no column shows stay findable.
+        let mut state = state_with_commands(&[
+            "DELAY : 5",
+            "ENDIF",
+            "RASCONNECT : office",
+            "FIND PIXEL : 16711680 : 0 : 0 : 0 : 0 : 0 : 0",
+            "TYPE TEXT : hello{#crlf#}world",
+        ]);
+        for (query, row) in [
+            ("ENDIF", 1),
+            ("RASCONNECT", 2),
+            ("16711680", 3),
+            ("{#crlf#}", 4),
+        ] {
+            state.set_selection(&[0]);
+            assert_eq!(state.find(query), Some(row), "{query:?}");
+        }
+    }
+
+    #[test]
+    fn find_repeat_does_not_visit_a_row_twice_for_both_spellings() {
+        // A word present in both the display text and the
+        // serialization of one row is one occurrence: a repeat
+        // advances to the next row instead of appearing to stick.
+        // Two occurrences in the row still take two visits, and a
+        // match only one spelling carries (the second row's
+        // serialized keyword here) joins the same walk in row
+        // order.
+        let mut state = state_with_commands(&[
+            "COMMENT : needle needle",
+            "COMMENT : needle",
+            "ENDIF",
+            "ENDREPEAT",
+        ]);
+        assert_eq!(state.find("needle"), Some(0));
+        assert_eq!(state.find("needle"), Some(0));
+        assert_eq!(state.find("needle"), Some(1));
+        assert_eq!(state.find("needle"), Some(0));
+        // "END" is in both spellings of both rows: one visit each.
+        assert_eq!(state.find("END"), Some(2));
+        assert_eq!(state.find("END"), Some(3));
+        assert_eq!(state.find("END"), Some(2));
+
+        let mut state = state_with_commands(&[
+            "COMMENT : rasconnect notes",
+            "RASCONNECT : office",
+            "DELAY : 5",
+        ]);
+        assert_eq!(state.find("rasconnect"), Some(0));
+        assert_eq!(state.find("rasconnect"), Some(1));
+        assert_eq!(state.find("rasconnect"), Some(0));
     }
 
     #[test]

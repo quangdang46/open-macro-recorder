@@ -142,7 +142,15 @@ impl Settings {
         if self.playback_ignore_timeouts {
             0.0
         } else {
-            1.3f64.powf(self.playback_speed as f64 - 5.0)
+            // Clamp to the documented 0..=9 range here as well as on
+            // load (`sanitize_loaded_settings`), mirroring
+            // `ui_scale_factor`: a `Settings` built programmatically
+            // (or by a future ingress that forgets to sanitize) must
+            // not yield an astronomical/infinite coefficient that
+            // wedges every DELAY, nor a near-zero one that silently
+            // behaves like `playback_ignore_timeouts`. In-range
+            // values are untouched.
+            1.3f64.powf(self.playback_speed.clamp(0, 9) as f64 - 5.0)
         }
     }
 }
@@ -165,6 +173,48 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(ignored.speed_coefficient(), 0.0);
+    }
+
+    #[test]
+    fn speed_coefficient_clamps_out_of_range_speed() {
+        // Every load path sanitizes to 0..=9, but the accessor must
+        // not trust that: an extreme stored/programmatic value used
+        // to produce inf (every DELAY wedged ~24 days) or ~0 (delays
+        // silently ignored). Out-of-range speeds behave as the
+        // nearest in-range speed; the coefficient stays finite.
+        for (speed, clamped) in [
+            (i32::MAX, 9),
+            (1000, 9),
+            (10, 9),
+            (-1, 0),
+            (-1000, 0),
+            (i32::MIN, 0),
+        ] {
+            let s = Settings {
+                playback_speed: speed,
+                ..Default::default()
+            };
+            let expected = Settings {
+                playback_speed: clamped,
+                ..Default::default()
+            }
+            .speed_coefficient();
+            assert_eq!(s.speed_coefficient(), expected, "speed {speed}");
+            assert!(s.speed_coefficient().is_finite(), "speed {speed}");
+        }
+        // Bounds of the in-range coefficient: slowest 1.3^4, fastest
+        // 1.3^-5 — never 0 unless timeouts are ignored.
+        let slowest = Settings {
+            playback_speed: 9,
+            ..Default::default()
+        };
+        let fastest = Settings {
+            playback_speed: 0,
+            ..Default::default()
+        };
+        assert!((slowest.speed_coefficient() - 2.8561).abs() < 1e-9);
+        assert!((fastest.speed_coefficient() - 1.3f64.powi(-5)).abs() < 1e-12);
+        assert!(fastest.speed_coefficient() > 0.0);
     }
 
     #[test]
