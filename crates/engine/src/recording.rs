@@ -2582,4 +2582,264 @@ mod tests {
         assert_eq!(key(&out.commands[3]), (65, KeyboardEventType::KeyDown));
         assert_eq!(key(&out.commands[4]), (66, KeyboardEventType::KeyDown));
     }
+    // ---- capture-fidelity pins (synthetic event streams) ----
+
+    fn lines(rec: &Recorder) -> Vec<String> {
+        rec.commands()
+            .iter()
+            .map(|c| c.lock().unwrap().to_line())
+            .collect()
+    }
+
+    /// A double-click is two ordinary down/up pairs: even at 1 ms
+    /// spacing (no DELAY is inserted at that gap) neither pair is
+    /// merged or dropped, and each event keeps its own position —
+    /// a slight drift between the clicks survives verbatim.
+    #[test]
+    fn fast_double_click_keeps_both_pairs_and_positions() {
+        let (mut rec, host, settings) = started_recorder(0);
+        rec.on_mouse_button_at(
+            100,
+            200,
+            MouseEventCodes::LeftButtonDown,
+            100,
+            &host,
+            &settings,
+        );
+        rec.on_mouse_button_at(
+            100,
+            200,
+            MouseEventCodes::LeftButtonUp,
+            101,
+            &host,
+            &settings,
+        );
+        rec.on_mouse_button_at(
+            103,
+            198,
+            MouseEventCodes::LeftButtonDown,
+            102,
+            &host,
+            &settings,
+        );
+        rec.on_mouse_button_at(
+            103,
+            198,
+            MouseEventCodes::LeftButtonUp,
+            103,
+            &host,
+            &settings,
+        );
+        assert_eq!(
+            lines(&rec),
+            vec![
+                "DELAY : 100",
+                "Mouse : 100 : 200 : LeftButtonDown : 0 : 0 : 0",
+                "Mouse : 100 : 200 : LeftButtonUp : 0 : 0 : 0",
+                "Mouse : 103 : 198 : LeftButtonDown : 0 : 0 : 0",
+                "Mouse : 103 : 198 : LeftButtonUp : 0 : 0 : 0",
+            ]
+        );
+    }
+
+    /// Holding a key: the platform repeat stream is repeated
+    /// KeyDowns with no intervening KeyUp, and every repeat records
+    /// with its own inter-repeat DELAY, closed by the single KeyUp.
+    #[test]
+    fn held_key_auto_repeat_records_each_down() {
+        let (mut rec, host, settings) = started_recorder(0);
+        rec.on_key_event_at(0x41, KeyboardEventType::KeyDown, 10, &host, &settings);
+        rec.on_key_event_at(0x41, KeyboardEventType::KeyDown, 510, &host, &settings);
+        rec.on_key_event_at(0x41, KeyboardEventType::KeyDown, 540, &host, &settings);
+        rec.on_key_event_at(0x41, KeyboardEventType::KeyDown, 570, &host, &settings);
+        rec.on_key_event_at(0x41, KeyboardEventType::KeyUp, 600, &host, &settings);
+        let keys: Vec<(i32, KeyboardEventType)> = rec
+            .commands()
+            .iter()
+            .filter_map(|c| c.lock().unwrap().keyboard_key_info())
+            .collect();
+        assert_eq!(
+            keys,
+            vec![
+                (0x41, KeyboardEventType::KeyDown),
+                (0x41, KeyboardEventType::KeyDown),
+                (0x41, KeyboardEventType::KeyDown),
+                (0x41, KeyboardEventType::KeyDown),
+                (0x41, KeyboardEventType::KeyUp),
+            ]
+        );
+        assert_eq!(delay_values(&rec), vec![10, 500, 30, 30, 30]);
+    }
+
+    /// Modifier-only gestures record as plain down/up pairs, and
+    /// overlapping left/right variants keep their exact press and
+    /// release order (releasing one side does not close the other).
+    #[test]
+    fn modifier_only_overlapping_press_release_order() {
+        let (mut rec, mut host, settings) = started_recorder(0);
+        for (tick, vk, event) in [
+            (10, 0xA0, KeyboardEventType::KeyDown), // LSHIFT
+            (20, 0xA1, KeyboardEventType::KeyDown), // RSHIFT
+            (30, 0xA0, KeyboardEventType::KeyUp),
+            (40, 0xA1, KeyboardEventType::KeyUp),
+        ] {
+            host.tick_ms = tick;
+            rec.on_key_event(vk, event, &host, &settings);
+        }
+        let keys: Vec<(i32, KeyboardEventType)> = rec
+            .commands()
+            .iter()
+            .filter_map(|c| c.lock().unwrap().keyboard_key_info())
+            .collect();
+        assert_eq!(
+            keys,
+            vec![
+                (0xA0, KeyboardEventType::KeyDown),
+                (0xA1, KeyboardEventType::KeyDown),
+                (0xA0, KeyboardEventType::KeyUp),
+                (0xA1, KeyboardEventType::KeyUp),
+            ]
+        );
+    }
+
+    /// A monitor left of / above the primary has negative
+    /// coordinates: absolute recording keeps them verbatim, and
+    /// foreground-relative recording subtracts a negative rect
+    /// origin instead of clamping to zero.
+    #[test]
+    fn negative_monitor_coordinates_absolute_and_relative() {
+        let (mut rec, mut host, settings) = started_recorder(0);
+        host.tick_ms = 10;
+        rec.on_mouse_button(
+            -1920,
+            -1080,
+            MouseEventCodes::LeftButtonDown,
+            &host,
+            &settings,
+        );
+        host.tick_ms = 20;
+        rec.on_mouse_button(-1, -1, MouseEventCodes::LeftButtonUp, &host, &settings);
+        assert_eq!(
+            lines(&rec),
+            vec![
+                "DELAY : 10",
+                "Mouse : -1920 : -1080 : LeftButtonDown : 0 : 0 : 0",
+                "DELAY : 10",
+                "Mouse : -1 : -1 : LeftButtonUp : 0 : 0 : 0",
+            ]
+        );
+
+        let (mut rec, mut host, mut settings) = started_recorder(0);
+        settings.record_relative_mouse_coords = true;
+        host.foreground_rect = Some(Rect::new(-1920, -1080, -1, -1));
+        host.tick_ms = 10;
+        rec.on_mouse_button(
+            -1000,
+            -500,
+            MouseEventCodes::LeftButtonDown,
+            &host,
+            &settings,
+        );
+        assert_eq!(
+            lines(&rec),
+            vec![
+                "DELAY : 10",
+                "Mouse : R920 : R580 : LeftButtonDown : 0 : 0 : 0",
+            ]
+        );
+    }
+
+    /// With move recording off, a drag still ends at the real
+    /// endpoint: the button-up carries the final position, so
+    /// playback presses at the start point and releases at the
+    /// drop point with nothing in between.
+    #[test]
+    fn drag_endpoint_kept_when_moves_not_recorded() {
+        let (mut rec, mut host, mut settings) = started_recorder(0);
+        settings.record_mouse_moves = false;
+        host.tick_ms = 10;
+        rec.on_mouse_button(0, 0, MouseEventCodes::LeftButtonDown, &host, &settings);
+        host.tick_ms = 20;
+        rec.on_mouse_move(-150, -100, &host, &settings);
+        host.tick_ms = 30;
+        rec.on_mouse_move(-300, -200, &host, &settings);
+        host.tick_ms = 40;
+        rec.on_mouse_button(-300, -200, MouseEventCodes::LeftButtonUp, &host, &settings);
+        assert_eq!(
+            lines(&rec),
+            vec![
+                "DELAY : 10",
+                "Mouse : 0 : 0 : LeftButtonDown : 0 : 0 : 0",
+                "DELAY : 30",
+                "Mouse : -300 : -200 : LeftButtonUp : 0 : 0 : 0",
+            ]
+        );
+    }
+
+    /// Wheel direction and magnitude: multi-notch deltas keep
+    /// their sign and count on both axes (positive = up/right,
+    /// negative = down/left), at the cursor position.
+    #[test]
+    fn wheel_direction_multi_notch_and_horizontal_negative() {
+        let (mut rec, mut host, settings) = started_recorder(0);
+        let scroll = |code, raw_delta| WheelScroll {
+            code,
+            raw_delta,
+            units_per_notch: WINDOWS_WHEEL_DELTA,
+            use_current_position: false,
+        };
+        host.tick_ms = 10;
+        rec.on_mouse_wheel(7, 8, scroll(MouseEventCodes::Wheel, 240), &host, &settings);
+        host.tick_ms = 20;
+        rec.on_mouse_wheel(7, 8, scroll(MouseEventCodes::Wheel, -360), &host, &settings);
+        host.tick_ms = 30;
+        rec.on_mouse_wheel(
+            7,
+            8,
+            scroll(MouseEventCodes::HorizontalWheel, -120),
+            &host,
+            &settings,
+        );
+        assert_eq!(
+            lines(&rec),
+            vec![
+                "DELAY : 10",
+                "Mouse : 7 : 8 : Wheel : 2 : 0 : 0",
+                "DELAY : 10",
+                "Mouse : 7 : 8 : Wheel : -3 : 0 : 0",
+                "DELAY : 10",
+                "Mouse : 7 : 8 : HorizontalWheel : -1 : 0 : 0",
+            ]
+        );
+    }
+
+    /// Stopping while a button and a key are still held records
+    /// exactly what was captured — no synthetic release is
+    /// invented and none is duplicated by a second `stop()`.
+    /// Playback is responsible for releasing held input at
+    /// finish (pinned in the playback tests), so the recorded
+    /// list stays a faithful capture.
+    #[test]
+    fn stop_while_held_adds_no_synthetic_release() {
+        let (mut rec, mut host, settings) = started_recorder(0);
+        host.tick_ms = 10;
+        rec.on_key_event(0xA0, KeyboardEventType::KeyDown, &host, &settings);
+        host.tick_ms = 20;
+        rec.on_mouse_button(5, 5, MouseEventCodes::LeftButtonDown, &host, &settings);
+        host.tick_ms = 30;
+        rec.on_mouse_move(50, 50, &host, &settings);
+        let out = rec.stop();
+        let out_lines: Vec<String> = out.iter().map(|c| c.lock().unwrap().to_line()).collect();
+        assert_eq!(
+            out_lines.last().map(String::as_str),
+            Some("Mouse : 50 : 50 : Move : 0 : 0 : 0")
+        );
+        assert!(
+            !out_lines
+                .iter()
+                .any(|l| l.contains("ButtonUp") || l.contains("KeyUp")),
+            "{out_lines:?}"
+        );
+        assert_eq!(rec.stop().len(), out.len());
+    }
 }
