@@ -3296,6 +3296,17 @@ fn cron_block_mismatch(
     got != want
 }
 
+/// Take the next whitespace-delimited token off `rest`.
+fn cron_take_token<'a>(rest: &mut &'a str) -> Option<&'a str> {
+    let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+    if end == 0 {
+        return None;
+    }
+    let (token, tail) = rest.split_at(end);
+    *rest = tail.trim_start();
+    Some(token)
+}
+
 /// Normalised semantic key of one cron job line: the schedule
 /// fields as value sets plus the command with whitespace
 /// collapsed outside quotes. `None` when the line is not a
@@ -3305,17 +3316,8 @@ fn cron_job_key(line: &str, onetime: bool) -> Option<String> {
     // command may contain quoted blanks, so it is not tokenised
     // here.
     let mut rest = line.trim_start();
-    let mut take_token = |rest: &mut &str| -> Option<&str> {
-        let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
-        if end == 0 {
-            return None;
-        }
-        let (token, tail) = rest.split_at(end);
-        *rest = tail.trim_start();
-        Some(token)
-    };
     let fields: Vec<&str> = if rest.starts_with('@') {
-        let special = take_token(&mut rest)?;
+        let special = cron_take_token(&mut rest)?;
         // The @special spellings and their explicit fields.
         // `@reboot` has no field equivalent and never matches an
         // installed schedule.
@@ -3330,7 +3332,7 @@ fn cron_job_key(line: &str, onetime: bool) -> Option<String> {
     } else {
         let mut fields = Vec::new();
         for _ in 0..5 {
-            fields.push(take_token(&mut rest)?);
+            fields.push(cron_take_token(&mut rest)?);
         }
         fields
     };
@@ -15862,7 +15864,8 @@ mod tests {
         let hourly_lines = cron_block_lines_at(&hourly, exe, hh, mm, None).unwrap();
         assert!(hourly_lines.len() > 3, "{hourly_lines:?}");
         let mut reordered = hourly_lines.clone();
-        reordered[1..reordered.len() - 1].reverse();
+        let last = reordered.len() - 1;
+        reordered[1..last].reverse();
         assert!(!cron_block_mismatch(
             &reordered.join("\n"),
             &hourly,
