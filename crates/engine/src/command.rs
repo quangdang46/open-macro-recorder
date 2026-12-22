@@ -1178,6 +1178,17 @@ pub fn window_exists_item_match_warned(
     regex: Option<&WindowExistsRegex>,
     warn: crate::dotnet_regex::RegexWarningSink<'_>,
 ) -> bool {
+    // A blank caption is invalid in every edit dialog, but a
+    // hand-edited macro file can still carry one. It must match
+    // nothing: the empty pattern is an unanchored `Like`/regex
+    // match against EVERY titled window (and a spaces-only one
+    // matches any title containing spaces), so WAIT FOR WINDOW
+    // would return at once in appear mode — or wait for every
+    // window to close in disappear mode — instead of waiting
+    // for the named window.
+    if title.trim().is_empty() {
+        return false;
+    }
     match regex {
         Some(re) => re.is_match_warned(item, warn),
         None => item.trim() == title.trim() || like(item, title),
@@ -2077,6 +2088,17 @@ mod tests {
         // literally equals the pattern (no wildcard fallback).
         assert!(!window_exists_in_titles(["("], "(", true));
         assert!(!window_exists_in_titles([], "Notepad", false));
+        // Blank caption (hand-edited file; the dialogs reject it)
+        // matches nothing in either mode — the empty pattern is
+        // an unanchored match against every titled window and a
+        // spaces-only one matches any title containing spaces.
+        for blank in ["", "   ", "\t"] {
+            assert!(!window_exists_in_titles(titles, blank, false));
+            assert!(!window_exists_in_titles(titles, blank, true));
+        }
+        // Explicit match-any spellings still match.
+        assert!(window_exists_in_titles(titles, "*", false));
+        assert!(window_exists_in_titles(titles, ".*", true));
     }
 
     #[test]

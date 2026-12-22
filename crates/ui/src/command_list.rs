@@ -582,11 +582,18 @@ pub(crate) fn indent_apply_insert_rule(
 /// render as boxes (or truncate the accessible description at a
 /// NUL). Flatten each control character to a space — a CRLF pair
 /// counts as one line break, hence one space — so word separation
-/// survives. Everything else (long text, wide/combining unicode)
-/// passes through untouched; horizontal clipping is the list's
+/// survives. The Unicode line/paragraph separators (U+2028/U+2029)
+/// flatten the same way: they are not control characters, but they
+/// are mandatory line breaks, so a TYPE TEXT payload carrying one
+/// (pasted from a web page or PDF, or loaded from a macro file)
+/// painted its tail over the row below exactly like a raw newline
+/// — and Find already reads them as the space the row should show.
+/// Everything else (long text, wide/combining unicode) passes
+/// through untouched; horizontal clipping is the list's
 /// `overflow: clip`, exactly like a single-line list item.
 pub(crate) fn single_line_detail(text: String) -> SharedString {
-    if !text.chars().any(char::is_control) {
+    let flattens = |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}');
+    if !text.chars().any(flattens) {
         return text.into();
     }
     let mut out = String::with_capacity(text.len());
@@ -595,7 +602,7 @@ pub(crate) fn single_line_detail(text: String) -> SharedString {
         if c == '\r' && chars.peek() == Some(&'\n') {
             chars.next();
             out.push(' ');
-        } else if c.is_control() {
+        } else if flattens(c) {
             out.push(' ');
         } else {
             out.push(c);
@@ -1079,7 +1086,9 @@ mod tests {
     use openrecorder_engine::commands::flow::{
         CommentCommand, ElseCommand, EndIfCommand, EndRepeatCommand,
     };
-    use openrecorder_engine::commands::input::{DelayCommand, KeyboardCommand, MouseCommand};
+    use openrecorder_engine::commands::input::{
+        DelayCommand, KeyboardCommand, MouseCommand, TypeTextCommand,
+    };
     use openrecorder_engine::commands::misc::MessageBoxCommand;
     use openrecorder_engine::commands_if::IfMessageCommand;
     use openrecorder_engine::commands_wait::{RepeatCommand, WaitForCursorCommand};
@@ -2136,13 +2145,26 @@ mod tests {
         // untouched (horizontal clipping is the list's job).
         let wide = "日本語🎉 e\u{301} ".repeat(50);
         add(&mut coll, CommentCommand { text: wide.clone() });
+        // The Unicode line/paragraph separators are mandatory line
+        // breaks but not control characters: a TYPE TEXT payload
+        // carrying them (pasted from a web page/PDF or loaded from
+        // a macro file) must flatten to the same one-line gap Find
+        // already reads them as, not paint over the row below.
+        add(
+            &mut coll,
+            TypeTextCommand {
+                text: "alpha\u{2028}beta\u{2029}gamma".into(),
+            },
+        );
 
         let rows = rows_from_collection(&coll);
         assert_eq!(rows[0].col2, "line1 line2 col end ");
         assert_eq!(rows[1].col2, "a  b c");
         assert_eq!(rows[2].col2, wide.as_str());
+        assert_eq!(rows[3].col2, "alpha beta gamma");
         for row in &rows {
             assert!(!row.col2.chars().any(char::is_control));
+            assert!(!row.col2.contains(['\u{2028}', '\u{2029}']));
         }
     }
 

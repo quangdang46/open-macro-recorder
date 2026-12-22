@@ -1885,6 +1885,13 @@ fn window_title_matches_warned(
     treat_as_regex: bool,
     warn: crate::dotnet_regex::RegexWarningSink<'_>,
 ) -> bool {
+    // Blank caption (invalid in every edit dialog, reachable
+    // from a hand-edited file): match nothing — the empty
+    // pattern `Like`/regex-matches every titled window, so
+    // CLOSE/SWITCH/MOVE WINDOW would act on an arbitrary one.
+    if title.trim().is_empty() {
+        return false;
+    }
     if treat_as_regex {
         // .NET-only syntax (AC20) is valid C# but unevaluatable here:
         // no match (the specified `catch {}` equivalent), never a panic. Named
@@ -2724,6 +2731,12 @@ mod tests {
             false
         ));
         assert!(!window_title_matches("Other", "Notepad", false));
+        // Blank caption (hand-edited file) matches nothing in
+        // either mode instead of an arbitrary titled window.
+        for blank in ["", "   "] {
+            assert!(!window_title_matches(blank, "Untitled - Notepad", false));
+            assert!(!window_title_matches(blank, "Untitled - Notepad", true));
+        }
     }
 
     #[test]

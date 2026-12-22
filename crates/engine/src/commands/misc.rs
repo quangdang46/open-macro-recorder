@@ -29,6 +29,19 @@ fn escape_caption(s: &str) -> String {
     s.replace(" : ", " :: ")
 }
 
+/// Playback gate for the window commands: every edit dialog
+/// rejects a blank caption, but a hand-edited macro file can
+/// still carry one (`CLOSE WINDOW :  : 0`). Acting on it is
+/// never right — the blank pattern matches an arbitrary titled
+/// window (see the matcher guards), so CLOSE would close a
+/// window the macro never named. Fail clearly before any
+/// backend is touched, like the dial-up/VPN name gate.
+fn reject_blank_window_caption(command: &str, caption: &str) {
+    if caption.trim().is_empty() {
+        panic!("{command}: window caption is empty");
+    }
+}
+
 fn flag(b: bool) -> &'static str {
     if b {
         "1"
@@ -594,6 +607,7 @@ impl MacroCommand for CloseWindowCommand {
         if ctx.playback.is_stopped() {
             return None;
         }
+        reject_blank_window_caption("CLOSE WINDOW", &self.window_caption);
         if self.treat_as_regex {
             crate::commands_if::warn_unsupported_window_regex(ctx.host, &self.window_caption);
         }
@@ -647,6 +661,7 @@ impl MacroCommand for SwitchToWindowCommand {
         if ctx.playback.is_stopped() {
             return None;
         }
+        reject_blank_window_caption("SWITCH TO WINDOW", &self.window_caption);
         if self.treat_as_regex {
             crate::commands_if::warn_unsupported_window_regex(ctx.host, &self.window_caption);
         }
@@ -754,6 +769,7 @@ impl MacroCommand for MoveWindowCommand {
         if ctx.playback.is_stopped() {
             return None;
         }
+        reject_blank_window_caption("MOVE WINDOW", &self.window_caption);
         // Specified: ShowWindow(state) always; the rect is applied
         // (ResizeWindowByCaption) only when State == Normal (0).
         let rect = if self.state == 0 {
@@ -2142,6 +2158,70 @@ mod tests {
             *host.window_ops.lock().unwrap(),
             ["close:A : B".to_string(), "switch:N".to_string()]
         );
+    }
+
+    #[test]
+    fn window_ops_blank_caption_error_without_acting() {
+        // The edit dialogs reject a blank caption, but a
+        // hand-edited file can carry `CLOSE WINDOW :  : 0` (or a
+        // spaces-only caption). The blank pattern matches an
+        // arbitrary titled window, so playback must fail clearly
+        // and touch no window — in both regex modes, for all
+        // three commands. A stop already set stays silent.
+        let host = MockHost::new(10, 10);
+        let mut pb = playback();
+        for caption in ["", "   ", "\t"] {
+            for regex in [false, true] {
+                for result in [
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        run(
+                            &mut CloseWindowCommand {
+                                window_caption: caption.into(),
+                                treat_as_regex: regex,
+                            },
+                            &host,
+                            &mut pb,
+                        );
+                    })),
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        run(
+                            &mut SwitchToWindowCommand {
+                                window_caption: caption.into(),
+                                treat_as_regex: regex,
+                            },
+                            &host,
+                            &mut pb,
+                        );
+                    })),
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        run(
+                            &mut MoveWindowCommand {
+                                window_caption: caption.into(),
+                                treat_as_regex: regex,
+                                state: 0,
+                                rect: Rect::new(0, 0, 10, 10),
+                            },
+                            &host,
+                            &mut pb,
+                        );
+                    })),
+                ] {
+                    assert!(result.is_err(), "caption {caption:?} regex={regex}");
+                }
+            }
+        }
+        assert!(host.window_ops.lock().unwrap().is_empty());
+        assert!(host.backend_warnings.lock().unwrap().is_empty());
+        pb.stopped.store(true, Ordering::SeqCst);
+        run(
+            &mut CloseWindowCommand {
+                window_caption: String::new(),
+                treat_as_regex: false,
+            },
+            &host,
+            &mut pb,
+        );
+        assert!(host.window_ops.lock().unwrap().is_empty());
     }
 
     #[test]
