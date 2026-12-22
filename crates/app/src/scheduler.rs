@@ -149,9 +149,11 @@
 //!   entries now parse one by one: an unparseable entry is warned
 //!   about and preserved verbatim across `Save` instead of silently
 //!   discarding every schedule (see `ScheduledMacros::load`). A
-//!   hand-wrapped array (`{"entries":[...]}`) or lone entry object
-//!   loads and heals to the bare array on save (original kept as
-//!   `.bak`); any other strictly parseable top-level shape is refused at
+//!   hand-wrapped array (`{"entries":[...]}`) loads and keeps its
+//!   wrapper key spelling and sibling keys verbatim across save
+//!   (a bare array stays bare), while a lone entry object heals
+//!   to the bare array on save (original kept as `.bak`); any
+//!   other strictly parseable top-level shape is refused at
 //!   save time with a surfaced error instead of `.bak`-overwritten,
 //!   while corrupt/empty documents keep the `.bak` recovery. The
 //!   applied-spec fingerprint covers the known entry fields only,
@@ -312,23 +314,50 @@ const SCHEDULED_WRAPPER_KEYS: [&str; 6] = [
     "items",
 ];
 
+/// A wrapper object around the entry array
+/// (`{"entries":[...],"note":"x"}`): the exact wrapper key
+/// spelling plus every sibling key, preserved verbatim across
+/// load/save so unknown/future top-level content is not lost
+/// from the live store just because this build only edits the
+/// entries. A sibling that merely shares a wrapper name (a
+/// case-variant of `entries`, an alias) but holds a non-array
+/// is a sibling like any other; a second wrapper *array* is
+/// ambiguous and stays [`ScheduledStoreShape::Unrecognized`].
+#[derive(Debug, Clone, PartialEq)]
+struct ScheduledWrapper {
+    key: String,
+    siblings: serde_json::Map<String, serde_json::Value>,
+}
+
+/// What one [`ScheduledMacros::save`] should write: the merged
+/// entries, the wrapper to write them under (`None` for the
+/// bare array), and whether the document currently on disk is
+/// a wrapper (which decides how the `.bak` preserve step
+/// judges it).
+struct MergedScheduledStore {
+    all: Vec<ScheduledMacro>,
+    unparsed: Vec<serde_json::Value>,
+    wrapper: Option<ScheduledWrapper>,
+    disk_is_wrapper: bool,
+}
+
 /// Top-level shape of a parsed `scheduled.json` document.
 enum ScheduledStoreShape {
-    /// The entry array itself, or an unambiguous rescue of one:
-    /// a lone wrapper key holding the array, or a lone entry
-    /// object (known entry fields, brackets dropped by a hand
-    /// edit). The next save heals either rescue to the bare
-    /// array, with the original document `.bak`-preserved by
-    /// the corrupt-shape guard (wrapper sibling keys have no
-    /// home in the bare-array schema and survive there).
-    Entries(Vec<serde_json::Value>),
+    /// The entry array itself (no wrapper: a bare array stays
+    /// bare on save), an unambiguous wrapper around it (kept,
+    /// siblings included, on save), or a lone entry object
+    /// (known entry fields, brackets dropped by a hand edit;
+    /// the next save heals that rescue to the bare array, with
+    /// the original document `.bak`-preserved by the
+    /// corrupt-shape guard).
+    Entries(Vec<serde_json::Value>, Option<ScheduledWrapper>),
     /// `null` / `{}` / `""`: no content to lose, so the save
     /// keeps the corrupt-file recovery (`.bak` + overwrite).
     Empty,
     /// Strictly parseable content this build does not understand: an
     /// object with neither a wrapper array nor known entry
-    /// fields, a wrapper key holding a non-array, several
-    /// wrapper keys, a wrapper array beside entry fields, or a
+    /// fields, a lone wrapper key holding a non-array, several
+    /// wrapper arrays, a wrapper array beside entry fields, or a
     /// non-empty string/number/boolean. Guessing would risk
     /// running the wrong schedules, and `.bak`+overwrite
     /// silently dropped the content from the live store, so
@@ -343,31 +372,46 @@ enum ScheduledStoreShape {
 
 fn scheduled_store_shape(value: serde_json::Value) -> ScheduledStoreShape {
     match value {
-        serde_json::Value::Array(entries) => ScheduledStoreShape::Entries(entries),
-        serde_json::Value::Object(fields) => {
+        serde_json::Value::Array(entries) => ScheduledStoreShape::Entries(entries, None),
+        serde_json::Value::Object(mut fields) => {
             if fields.is_empty() {
                 return ScheduledStoreShape::Empty;
             }
-            let wrappers: Vec<&serde_json::Value> = fields
+            let is_wrapper_key = |key: &str| {
+                SCHEDULED_WRAPPER_KEYS
+                    .iter()
+                    .any(|known| known.eq_ignore_ascii_case(key))
+            };
+            // Wrapper-named keys holding an array are schedule
+            // list candidates; wrapper-named keys holding
+            // anything else beside the one candidate are
+            // siblings to preserve, not a second list.
+            let array_wrappers: Vec<String> = fields
                 .iter()
-                .filter(|(key, _)| {
-                    SCHEDULED_WRAPPER_KEYS
-                        .iter()
-                        .any(|known| known.eq_ignore_ascii_case(key))
-                })
-                .map(|(_, value)| value)
+                .filter(|(key, value)| is_wrapper_key(key) && value.is_array())
+                .map(|(key, _)| key.clone())
                 .collect();
+            let has_wrapper_key = fields.keys().any(|key| is_wrapper_key(key));
             let has_entry_field = fields.keys().any(|key| {
                 SCHEDULED_ENTRY_KEYS
                     .iter()
                     .any(|known| known.eq_ignore_ascii_case(key))
             });
-            match wrappers.as_slice() {
-                [] if has_entry_field => {
-                    ScheduledStoreShape::Entries(vec![serde_json::Value::Object(fields)])
+            match array_wrappers.as_slice() {
+                [] if !has_wrapper_key && has_entry_field => {
+                    ScheduledStoreShape::Entries(vec![serde_json::Value::Object(fields)], None)
                 }
-                [serde_json::Value::Array(entries)] if !has_entry_field => {
-                    ScheduledStoreShape::Entries(entries.clone())
+                [key] if !has_entry_field => {
+                    let Some(serde_json::Value::Array(entries)) = fields.remove(key) else {
+                        return ScheduledStoreShape::Unrecognized;
+                    };
+                    ScheduledStoreShape::Entries(
+                        entries,
+                        Some(ScheduledWrapper {
+                            key: key.clone(),
+                            siblings: fields,
+                        }),
+                    )
                 }
                 _ => ScheduledStoreShape::Unrecognized,
             }
@@ -376,6 +420,29 @@ fn scheduled_store_shape(value: serde_json::Value) -> ScheduledStoreShape {
         serde_json::Value::String(s) if s.is_empty() => ScheduledStoreShape::Empty,
         _ => ScheduledStoreShape::Unrecognized,
     }
+}
+
+/// Lossy predicate for a wrapper document, for the `.bak`
+/// preserve step in [`ScheduledMacros::save`]: the wrapper key
+/// spelling and siblings are preserved verbatim, so only the
+/// entry array inside can lose content (a case-variant field
+/// spelling healing to canonical, a wrong-typed field, ...),
+/// judged by the shared array predicate. Anything that is not
+/// a recognized wrapper falls back to that predicate as-is.
+fn scheduled_wrapper_document_is_lossy(text: &str) -> bool {
+    let stripped = text.strip_prefix('\u{feff}').unwrap_or(text);
+    if let Ok(serde_json::Value::Object(fields)) =
+        serde_json::from_str::<serde_json::Value>(stripped)
+    {
+        if let ScheduledStoreShape::Entries(entries, Some(_)) =
+            scheduled_store_shape(serde_json::Value::Object(fields))
+        {
+            return eng::settings_store::scheduled_document_is_lossy(
+                &serde_json::Value::Array(entries).to_string(),
+            );
+        }
+    }
+    eng::settings_store::scheduled_document_is_lossy(text)
 }
 
 /// STJ accepts `null` for reference-type fields — map it to the same
@@ -784,6 +851,16 @@ pub struct ScheduledMacros {
     /// the stale snapshot.
     base_all: Vec<ScheduledMacro>,
     base_unparsed: Vec<serde_json::Value>,
+    /// Wrapper (key spelling + sibling keys) as last read from
+    /// or written to disk by this object. There is no API to
+    /// edit siblings in-session, so [`save`](Self::save)
+    /// normally takes the wrapper from the fresh on-disk
+    /// document instead — a foreign sibling edit, wrap or
+    /// unwrap after load wins over this snapshot — and this
+    /// copy only covers the fallback where disk cannot be
+    /// re-read as entries (corrupt/unreadable), so the
+    /// siblings still survive that save.
+    wrapper: Option<ScheduledWrapper>,
     store_path: PathBuf,
 }
 
@@ -835,6 +912,7 @@ impl ScheduledMacros {
             unparsed: Vec::new(),
             base_all: Vec::new(),
             base_unparsed: Vec::new(),
+            wrapper: None,
             store_path,
         }
     }
@@ -853,8 +931,9 @@ impl ScheduledMacros {
     /// fixed per-field/per-entry in `settings_store`). An entry that
     /// fails to parse is kept verbatim in `unparsed`, warned about,
     /// and re-emitted by [`save`](Self::save). A wrapped array
-    /// (`{"entries":[...]}`) or a lone entry object loads its
-    /// entries and heals to the bare array on save; any other
+    /// (`{"entries":[...]}`) loads its entries and keeps the
+    /// wrapper key spelling and sibling keys verbatim across
+    /// save; a lone entry object heals to the bare array; any other
     /// non-array shape is warned about and left untouched (and
     /// [`save`](Self::save) refuses to overwrite it — see
     /// [`ScheduledStoreShape::Unrecognized`]).
@@ -870,12 +949,25 @@ impl ScheduledMacros {
                     // object holds as additions.
                     self.base_all.clear();
                     self.base_unparsed.clear();
+                    self.wrapper = None;
                 }
                 return;
             }
         };
         let entries = match eng::parse_store_value(&text).map(scheduled_store_shape) {
-            Some(ScheduledStoreShape::Entries(entries)) => entries,
+            Some(ScheduledStoreShape::Entries(entries, wrapper)) => {
+                self.wrapper = wrapper;
+                entries
+            }
+            Some(ScheduledStoreShape::Empty) => {
+                self.wrapper = None;
+                openrecorder_engine::err_line!(
+                    "openrecorder: {} is not a JSON array of scheduled macros; \
+                     leaving it untouched",
+                    crate::bounded_path_line(&self.store_path)
+                );
+                return;
+            }
             _ => {
                 openrecorder_engine::err_line!(
                     "openrecorder: {} is not a JSON array of scheduled macros; \
@@ -967,7 +1059,13 @@ impl ScheduledMacros {
     /// (`register`, `remove`, the `apply_all` prune) reaches
     /// `save` only after its marker updates have released the
     /// lock. On success `all`/`unparsed` and the merge base
-    /// become the merged state actually written.
+    /// become the merged state actually written. The wrapper
+    /// follows the same fresh-disk rule: when the on-disk
+    /// document is a wrapper its key spelling and sibling keys
+    /// are written back verbatim (a foreign sibling edit, wrap
+    /// or unwrap after load wins; deleting every entry keeps
+    /// them), a bare array stays bare, and only the
+    /// corrupt/unreadable fallback reuses the loaded wrapper.
     pub fn save(&mut self) -> io::Result<()> {
         self.save_with_lock_timeout(SCHEDULER_LOCK_TIMEOUT)
     }
@@ -1026,8 +1124,13 @@ impl ScheduledMacros {
                 ));
             }
         }
-        let (all, unparsed) = self.merged_with_disk();
-        // A rescued wrapper/single-entry store (see `load`) and a
+        let MergedScheduledStore {
+            all,
+            unparsed,
+            wrapper,
+            disk_is_wrapper,
+        } = self.merged_with_disk();
+        // A rescued single-entry store (see `load`) and a
         // valid-shaped but lossy one (a case-variant field
         // spelling, an unknown `Frequency`, wrong-typed fields)
         // would lose content
@@ -1035,46 +1138,81 @@ impl ScheduledMacros {
         // like the other stores. The predicate lives in the
         // engine, shared with the shared writer, so a direct
         // write that never ran this preserve step is judged
-        // the same way.
-        eng::settings_store::preserve_store_before_save(
-            &self.store_path,
-            eng::StoreShape::Array,
-            eng::settings_store::scheduled_document_is_lossy,
-        );
-        let mut parts: Vec<String> = Vec::with_capacity(all.len() + unparsed.len());
+        // the same way. A wrapper document is judged as the
+        // object it is, with only its entry array checked for
+        // lossiness: its key spelling and siblings are written
+        // back verbatim, so a clean wrapper needs no `.bak`
+        // (a duplicate key anywhere in it still gets one from
+        // the preserve step's duplicate scan).
+        if disk_is_wrapper {
+            eng::settings_store::preserve_store_before_save(
+                &self.store_path,
+                eng::StoreShape::Object,
+                scheduled_wrapper_document_is_lossy,
+            );
+        } else {
+            eng::settings_store::preserve_store_before_save(
+                &self.store_path,
+                eng::StoreShape::Array,
+                eng::settings_store::scheduled_document_is_lossy,
+            );
+        }
+        let mut values: Vec<serde_json::Value> = Vec::with_capacity(all.len() + unparsed.len());
         for m in &all {
-            parts.push(
-                serde_json::to_string(m)
+            values.push(
+                serde_json::to_value(m)
                     .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?,
             );
         }
-        for entry in &unparsed {
-            parts.push(entry.to_string());
-        }
-        let json = format!("[{}]", parts.join(","));
+        values.extend(unparsed.iter().cloned());
+        let json = match &wrapper {
+            Some(wrapper) => {
+                let mut document = wrapper.siblings.clone();
+                document.insert(wrapper.key.clone(), serde_json::Value::Array(values));
+                serde_json::Value::Object(document).to_string()
+            }
+            None => serde_json::Value::Array(values).to_string(),
+        };
         eng::write_json_atomic(&self.store_path, &json)?;
         self.base_all = all.clone();
         self.base_unparsed = unparsed.clone();
         self.all = all;
         self.unparsed = unparsed;
+        self.wrapper = wrapper;
         Ok(())
     }
 
-    /// The entries [`save`](Self::save) should write: this
+    /// The store [`save`](Self::save) should write: this
     /// object's delta against its merge base replayed onto the
-    /// entries currently on disk (see `save`). Falls back to
-    /// the in-memory snapshot when the on-disk store cannot be
-    /// re-read as a JSON array — the preserve step in `save`
-    /// still `.bak`-guards those bytes, exactly as the
-    /// pre-merge snapshot write did.
-    fn merged_with_disk(&self) -> (Vec<ScheduledMacro>, Vec<serde_json::Value>) {
-        let Some((disk_all, disk_unparsed)) = self.read_disk_entries() else {
-            return (self.all.clone(), self.unparsed.clone());
+    /// entries currently on disk, under the wrapper currently
+    /// on disk (see `save`). Falls back to the in-memory
+    /// snapshot under the loaded wrapper when the on-disk
+    /// store cannot be re-read as entries — the preserve step
+    /// in `save` still `.bak`-guards those bytes, exactly as
+    /// the pre-merge snapshot write did.
+    fn merged_with_disk(&self) -> MergedScheduledStore {
+        let Some((disk_all, disk_unparsed, disk_wrapper)) = self.read_disk_entries() else {
+            // Corrupt/unreadable disk: snapshot entries under
+            // the loaded wrapper, so its siblings survive too.
+            return MergedScheduledStore {
+                all: self.all.clone(),
+                unparsed: self.unparsed.clone(),
+                wrapper: self.wrapper.clone(),
+                disk_is_wrapper: false,
+            };
         };
+        let disk_is_wrapper = disk_wrapper.is_some();
         if disk_all == self.base_all && disk_unparsed == self.base_unparsed {
-            // Nobody else wrote since the base: write the
-            // snapshot verbatim (duplicates and order included).
-            return (self.all.clone(), self.unparsed.clone());
+            // Nobody else wrote entries since the base: write
+            // the snapshot verbatim (duplicates and order
+            // included), under the wrapper currently on disk —
+            // a foreign sibling-only edit still wins.
+            return MergedScheduledStore {
+                all: self.all.clone(),
+                unparsed: self.unparsed.clone(),
+                wrapper: disk_wrapper,
+                disk_is_wrapper,
+            };
         }
         let (added, removed) = entry_delta(&self.base_all, &self.all);
         let mut merged = disk_all;
@@ -1162,20 +1300,32 @@ impl ScheduledMacros {
             });
         }
         merged_unparsed.extend(added_unparsed);
-        (merged, merged_unparsed)
+        MergedScheduledStore {
+            all: merged,
+            unparsed: merged_unparsed,
+            wrapper: disk_wrapper,
+            disk_is_wrapper,
+        }
     }
 
     /// Entries currently on disk, split parsed/unparsed exactly
     /// as [`load`](Self::load) splits them but without its
     /// warnings (the merge re-read must not re-report entries
-    /// the load already reported). `None` when the store exists
-    /// but cannot be read as entries; a missing store is
-    /// an empty one.
-    fn read_disk_entries(&self) -> Option<(Vec<ScheduledMacro>, Vec<serde_json::Value>)> {
+    /// the load already reported), plus the wrapper around
+    /// them when the document has one. `None` when the store
+    /// exists but cannot be read as entries; a missing store
+    /// is an empty, unwrapped one.
+    fn read_disk_entries(
+        &self,
+    ) -> Option<(
+        Vec<ScheduledMacro>,
+        Vec<serde_json::Value>,
+        Option<ScheduledWrapper>,
+    )> {
         let text = match eng::read_store_text(&self.store_path) {
             Ok(text) => text,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                return Some((Vec::new(), Vec::new()));
+                return Some((Vec::new(), Vec::new(), None));
             }
             Err(_) => return None,
         };
@@ -1185,9 +1335,9 @@ impl ScheduledMacros {
         // empty store. Unrecognized/corrupt stays `None` (the
         // save guard refuses the former, the `.bak` preserve
         // covers the latter).
-        let entries = match eng::parse_store_value(&text).map(scheduled_store_shape) {
-            Some(ScheduledStoreShape::Entries(entries)) => entries,
-            Some(ScheduledStoreShape::Empty) => Vec::new(),
+        let (entries, wrapper) = match eng::parse_store_value(&text).map(scheduled_store_shape) {
+            Some(ScheduledStoreShape::Entries(entries, wrapper)) => (entries, wrapper),
+            Some(ScheduledStoreShape::Empty) => (Vec::new(), None),
             _ => return None,
         };
         let mut all = Vec::new();
@@ -1198,7 +1348,7 @@ impl ScheduledMacros {
                 Err(_) => unparsed.push(entry),
             }
         }
-        Some((all, unparsed))
+        Some((all, unparsed, wrapper))
     }
 
     /// `SchedulerDialog` OK click: apply the OS task, then upsert the
@@ -10496,20 +10646,24 @@ mod tests {
     }
 
     #[test]
-    fn wrapped_and_single_entry_store_shapes_load_and_heal_on_save() {
+    fn wrapped_and_single_entry_store_shapes_load_and_save() {
         // A hand edit that wraps the array (`{"entries":[...]}`) or
         // drops the brackets around a lone entry used to load as
         // empty, and the next save `.bak`-overwrote the schedules
         // out of the live store. Both shapes are unambiguous:
-        // load the entries, heal to the bare array on save, and
-        // keep the original document as `.bak` (wrapper sibling
-        // keys have no home in the bare-array schema).
+        // load the entries; the wrapper (key spelling and
+        // sibling keys) is kept verbatim on save, while the
+        // lone entry heals to the bare array with the original
+        // document kept as `.bak`.
         let dir = tmpdir("wrappedshape");
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("scheduled.json");
-        let wrapped = r#"{"entries":[{"File":"/tmp/a.mcr","Frequency":"Weekly","DayOfWeek":2},{"File":"/tmp/b.mcr","Frequency":"Daily"}],"Note":"keep in bak"}"#;
+        let wrapped = r#"{"entries":[{"File":"/tmp/a.mcr","Frequency":"Weekly","DayOfWeek":2},{"File":"/tmp/b.mcr","Frequency":"Daily"}],"Note":"keep me"}"#;
         fs::write(&path, wrapped).unwrap();
+        // A clean wrapper save loses nothing, so it must not
+        // churn the `.bak` slot either.
+        fs::write(dir.join("scheduled.json.bak"), "sentinel").unwrap();
         let mut store = ScheduledMacros::at_path(path.clone());
         store.load();
         assert_eq!(store.all.len(), 2, "wrapped entries load");
@@ -10517,15 +10671,30 @@ mod tests {
         assert_eq!(store.all[1].file, "/tmp/b.mcr");
         store.save().unwrap();
         let disk = fs::read_to_string(&path).unwrap();
-        assert!(disk.starts_with('['), "healed to bare array: {disk}");
-        assert!(
-            disk.contains("/tmp/a.mcr") && disk.contains("/tmp/b.mcr"),
-            "{disk}"
-        );
+        let doc: serde_json::Value = serde_json::from_str(&disk).unwrap();
+        assert_eq!(doc["entries"].as_array().unwrap().len(), 2, "{disk}");
+        assert_eq!(doc["Note"], "keep me", "sibling kept live: {disk}");
         assert_eq!(
             fs::read(dir.join("scheduled.json.bak")).unwrap(),
-            wrapped.as_bytes(),
-            "original wrapper preserved as .bak"
+            b"sentinel",
+            "clean wrapper save leaves .bak alone"
+        );
+
+        // A lossy entry inside a wrapper (case-variant field
+        // spelling healing to canonical) still `.bak`-preserves
+        // the original document, siblings and all.
+        let lossy_wrapped = r#"{"entries":[{"file":"/tmp/a.mcr"}],"Note":"keep me"}"#;
+        fs::write(&path, lossy_wrapped).unwrap();
+        let mut store = ScheduledMacros::at_path(path.clone());
+        store.load();
+        store.save().unwrap();
+        let disk = fs::read_to_string(&path).unwrap();
+        assert!(disk.contains(r#""File":"/tmp/a.mcr""#), "{disk}");
+        assert!(disk.contains(r#""Note":"keep me""#), "{disk}");
+        assert_eq!(
+            fs::read(dir.join("scheduled.json.bak")).unwrap(),
+            lossy_wrapped.as_bytes(),
+            "lossy wrapper preserved as .bak"
         );
 
         let single = r#"{"File":"/tmp/only.mcr","Time":"07:30","Frequency":"Weekly","DayOfWeek":3,"Note":"mine"}"#;
@@ -10556,6 +10725,10 @@ mod tests {
         store.load();
         assert_eq!(store.all.len(), 1);
         assert_eq!(store.all[0].file, "/tmp/c.mcr");
+        store.save().unwrap();
+        let disk = fs::read_to_string(&path).unwrap();
+        assert!(disk.contains(r#""Entries":["#), "key spelling kept: {disk}");
+        assert!(disk.contains(r#""File":"/tmp/c.mcr""#), "{disk}");
 
         fs::write(&path, r#"{"File":"/tmp/d.mcr","DayOfWeek":"Mon"}"#).unwrap();
         let mut store = ScheduledMacros::at_path(path.clone());
@@ -10585,6 +10758,163 @@ mod tests {
             disk.contains("/tmp/a.mcr") && disk.contains("/tmp/b.mcr"),
             "{disk}"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wrapped_store_siblings_survive_save_and_foreign_edits() {
+        // Wrapper sibling keys (unknown/future top-level content
+        // beside the entry array) must stay in the live store
+        // across load -> save, not only in the `.bak`: entries
+        // changing or being deleted entirely must not take the
+        // siblings with them, a bare array must stay bare, and
+        // a foreign sibling edit after load must win over the
+        // loaded snapshot.
+        let dir = tmpdir("wrapsiblings");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("scheduled.json");
+        let read_doc = |path: &Path| -> serde_json::Value {
+            serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap()
+        };
+
+        // Case-variant wrapper key spelling and every sibling
+        // survive, including nested/future values.
+        fs::write(
+            &path,
+            r#"{"Entries":[{"File":"/tmp/a.mcr","Frequency":"Weekly","DayOfWeek":2},{"File":"/tmp/b.mcr","Frequency":"Daily"}],"note":"x","future":123,"Nested":{"Flag":true,"None":null}}"#,
+        )
+        .unwrap();
+        let mut store = ScheduledMacros::at_path(path.clone());
+        store.load();
+        assert_eq!(store.all.len(), 2);
+        store.all.remove(0);
+        store.save().unwrap();
+        let doc = read_doc(&path);
+        assert_eq!(doc["note"], "x", "sibling kept in live store: {doc}");
+        assert_eq!(doc["future"], 123, "{doc}");
+        assert_eq!(doc["Nested"]["Flag"], true, "{doc}");
+        assert!(doc["Nested"]["None"].is_null(), "{doc}");
+        assert!(
+            doc.get("Entries").is_some_and(|v| v.is_array()),
+            "wrapper key spelling kept: {doc}"
+        );
+        assert_eq!(doc["Entries"].as_array().unwrap().len(), 1, "{doc}");
+        assert_eq!(doc["Entries"][0]["File"], "/tmp/b.mcr", "{doc}");
+
+        // Deleting every entry keeps the wrapper and siblings.
+        store.all.clear();
+        store.save().unwrap();
+        let doc = read_doc(&path);
+        assert_eq!(doc["Entries"].as_array().unwrap().len(), 0, "{doc}");
+        assert_eq!(doc["note"], "x", "{doc}");
+        assert_eq!(doc["future"], 123, "{doc}");
+
+        // A foreign sibling edit after load (change one, add
+        // one, delete one) is not overwritten by the session's
+        // own entry change at save time.
+        fs::write(
+            &path,
+            r#"{"entries":[{"File":"/tmp/a.mcr","Frequency":"Daily"}],"note":"loaded","gone":1}"#,
+        )
+        .unwrap();
+        let mut store = ScheduledMacros::at_path(path.clone());
+        store.load();
+        fs::write(
+            &path,
+            r#"{"entries":[{"File":"/tmp/a.mcr","Frequency":"Daily"}],"note":"foreign","added":[1,2]}"#,
+        )
+        .unwrap();
+        store.all.push(file_entry("/tmp/c.mcr", Frequency::Weekly));
+        store.save().unwrap();
+        let doc = read_doc(&path);
+        assert_eq!(doc["note"], "foreign", "foreign edit wins: {doc}");
+        assert_eq!(doc["added"], serde_json::json!([1, 2]), "{doc}");
+        assert!(doc.get("gone").is_none(), "foreign deletion kept: {doc}");
+        assert_eq!(doc["entries"].as_array().unwrap().len(), 2, "{doc}");
+
+        // A bare array stays bare: no wrapper is invented.
+        fs::write(&path, r#"[{"File":"/tmp/a.mcr","Frequency":"Daily"}]"#).unwrap();
+        let mut store = ScheduledMacros::at_path(path.clone());
+        store.load();
+        store.save().unwrap();
+        assert!(read_doc(&path).is_array(), "bare array stays bare");
+
+        // A foreign wrap of a loaded bare array keeps its
+        // siblings; a foreign unwrap of a loaded wrapper is
+        // respected instead of resurrecting the loaded siblings.
+        fs::write(&path, r#"[{"File":"/tmp/a.mcr","Frequency":"Daily"}]"#).unwrap();
+        let mut store = ScheduledMacros::at_path(path.clone());
+        store.load();
+        fs::write(
+            &path,
+            r#"{"entries":[{"File":"/tmp/a.mcr","Frequency":"Daily"}],"note":"wrapped later"}"#,
+        )
+        .unwrap();
+        store.save().unwrap();
+        assert_eq!(read_doc(&path)["note"], "wrapped later");
+
+        fs::write(
+            &path,
+            r#"{"entries":[{"File":"/tmp/a.mcr","Frequency":"Daily"}],"note":"loaded"}"#,
+        )
+        .unwrap();
+        let mut store = ScheduledMacros::at_path(path.clone());
+        store.load();
+        fs::write(&path, r#"[{"File":"/tmp/a.mcr","Frequency":"Daily"}]"#).unwrap();
+        store.save().unwrap();
+        assert!(read_doc(&path).is_array(), "foreign unwrap respected");
+
+        // A case-variant (or alias) wrapper name holding a
+        // non-array beside the one wrapper array is a sibling,
+        // not a second schedule list: it is preserved too.
+        // Two wrapper arrays stay ambiguous and refused (see
+        // the unrecognized-shape test).
+        fs::write(
+            &path,
+            r#"{"entries":[{"File":"/tmp/a.mcr","Frequency":"Daily"}],"Entries":123,"macros":"note"}"#,
+        )
+        .unwrap();
+        let mut store = ScheduledMacros::at_path(path.clone());
+        store.load();
+        assert_eq!(store.all.len(), 1);
+        store.save().unwrap();
+        let doc = read_doc(&path);
+        assert_eq!(doc["Entries"], 123, "{doc}");
+        assert_eq!(doc["macros"], "note", "{doc}");
+        assert_eq!(doc["entries"].as_array().unwrap().len(), 1, "{doc}");
+
+        // A corrupt document after load falls back to the
+        // loaded wrapper (the corrupt bytes are `.bak`-kept),
+        // so the siblings survive that save too.
+        fs::write(
+            &path,
+            r#"{"entries":[{"File":"/tmp/a.mcr","Frequency":"Daily"}],"note":"loaded"}"#,
+        )
+        .unwrap();
+        let mut store = ScheduledMacros::at_path(path.clone());
+        store.load();
+        fs::write(&path, "{not json").unwrap();
+        store.save().unwrap();
+        assert_eq!(read_doc(&path)["note"], "loaded");
+        assert_eq!(
+            fs::read(dir.join("scheduled.json.bak")).unwrap(),
+            b"{not json"
+        );
+
+        // Saving without a prior load over a wrapper on disk
+        // keeps its siblings too.
+        fs::write(
+            &path,
+            r#"{"entries":[{"File":"/tmp/a.mcr","Frequency":"Daily"}],"note":"unloaded"}"#,
+        )
+        .unwrap();
+        let mut store = ScheduledMacros::at_path(path.clone());
+        store.all.push(file_entry("/tmp/c.mcr", Frequency::Weekly));
+        store.save().unwrap();
+        let doc = read_doc(&path);
+        assert_eq!(doc["note"], "unloaded", "{doc}");
+        assert_eq!(doc["entries"].as_array().unwrap().len(), 2, "{doc}");
         let _ = fs::remove_dir_all(&dir);
     }
 
