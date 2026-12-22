@@ -499,10 +499,11 @@ pub fn parse_line(
     factories: &[Box<dyn CommandParser>],
 ) -> Result<Vec<ParsedCommand>, ParseError> {
     // Already-decoded text handed straight to the parser gets the
-    // same line-start U+FEFF rescue as the byte-decode path. This
-    // is one already-split line, so only a leading U+FEFF is a
-    // line start; one after an embedded `\r`/`\n` is payload.
-    let line = strip_leading_boms(line);
+    // same line-boundary U+FEFF/NUL rescue as the byte-decode
+    // path. This is one already-split line, so only its very
+    // start/end are boundaries; padding after an embedded
+    // `\r`/`\n` is payload.
+    let line = strip_single_line_boundary_padding(line);
     parse_raw_line(
         &line,
         factories,
@@ -531,12 +532,13 @@ pub fn parse_command_string(
     text: &str,
     factories: &[Box<dyn CommandParser>],
 ) -> Result<Option<ParsedCommand>, ParseError> {
-    // Same line-start U+FEFF rescue as the byte-decode path: this
-    // text is one already-split line, so a leading U+FEFF can
-    // never be payload. (The internal delay-prefix remainder is
-    // NOT a line start and is not stripped, and neither is a
-    // U+FEFF after an embedded `\r`/`\n` inside a payload.)
-    let text = strip_leading_boms(text);
+    // Same line-boundary U+FEFF/NUL rescue as the byte-decode
+    // path: this text is one already-split line, so leading/
+    // trailing padding can never be payload. (The internal
+    // delay-prefix remainder is NOT a line start and is not
+    // stripped, and neither is padding after an embedded
+    // `\r`/`\n` inside a payload.)
+    let text = strip_single_line_boundary_padding(text);
     command_from_string(
         &text,
         factories,
@@ -553,8 +555,8 @@ pub fn parse_command_string(
 pub fn parse_command_string_auto(text: &str) -> Result<Option<SharedCommand>, ParseError> {
     crate::command_parsers::register_all();
     let factories = parsers().lock().unwrap_or_else(|e| e.into_inner());
-    // Leading U+FEFF strip, as in [`parse_command_string`].
-    let text = strip_leading_boms(text);
+    // Line-boundary padding strip, as in [`parse_command_string`].
+    let text = strip_single_line_boundary_padding(text);
     Ok(command_from_string(
         &text,
         &factories,
@@ -597,6 +599,14 @@ pub fn parse_command_string_auto(text: &str) -> Result<Option<SharedCommand>, Pa
 ///   line-start U+FEFFs are stripped, while a U+FEFF inside a line
 ///   (e.g. in a `TYPE TEXT` payload) is left alone — the format is
 ///   line-based, so a line-start U+FEFF can never be payload.
+/// * NUL padding at a line boundary (a fixed-buffer writer or a
+///   clipboard manager appending terminators): a NUL run at a line
+///   start, at a line end, or at EOF is stripped — keeping it
+///   silently drops that line's command (a bare keyword no longer
+///   matches verbatim) or shifts a `LABEL` payload so its `GOTO`
+///   misses, and a later Save would bake that loss in. A NUL
+///   inside a line (e.g. in a `TYPE TEXT` payload) is left alone:
+///   only the boundary positions can never be payload.
 /// * A truncated UTF-16/UTF-32 tail (a lone trailing byte, or
 ///   1-3 trailing bytes) is dropped instead of decoded as U+FFFD:
 ///   those bytes carry no complete character, and a U+FFFD glued
@@ -605,7 +615,7 @@ pub fn parse_command_string_auto(text: &str) -> Result<Option<SharedCommand>, Pa
 ///   The no-BOM sniffs likewise judge the whole-unit prefix, so
 ///   a truncated no-BOM UTF-16/UTF-32 file still rescues instead
 ///   of opening EMPTY. The parse entry points apply the same
-///   line-start U+FEFF strip to already-decoded text.
+///   line-boundary U+FEFF/NUL strip to already-decoded text.
 /// * A byte that is not valid UTF-8 (a macro hand-edited and saved as
 ///   Windows-1252/ANSI, e.g. `é` = `0xE9` in `TYPE TEXT`) decodes as
 ///   Windows-1252 instead of U+FFFD. Valid UTF-8 spans are kept verbatim,
@@ -714,60 +724,89 @@ fn decode_stream_reader(bytes: &[u8]) -> String {
     } else {
         decode_utf8_legacy(bytes)
     };
-    // Repeated/line-start BOMs: each branch above strips at most
-    // one leading BOM, so a double-BOM file still starts with
-    // U+FEFF, and a concatenated file can carry one at the start
-    // of a later line. Either makes that line unknown (silently
-    // dropped, then baked in by Save) or shifts a
-    // `LABEL`/`COMMENT` payload. A macro line can never
-    // legitimately start with U+FEFF, so strip them all at line
-    // starts only; U+FEFF inside a line is payload and untouched.
-    strip_line_start_boms(&text).into_owned()
+    // Repeated/line-start BOMs and NUL padding: each branch above
+    // strips at most one leading BOM, so a double-BOM file still
+    // starts with U+FEFF, a concatenated file can carry one at
+    // the start of a later line, and a fixed-buffer writer can
+    // pad a line boundary with NULs. Any of those makes the line
+    // unknown (silently dropped, then baked in by Save) or
+    // shifts a `LABEL`/`COMMENT` payload. A macro line can never
+    // legitimately start with U+FEFF or NUL, nor end with NUL
+    // padding, so strip those at line boundaries only; U+FEFF/NUL
+    // inside a line is payload and untouched.
+    strip_line_boundary_padding(&text).into_owned()
 }
 
-/// Strip every U+FEFF at the start of a line (file start, or right
-/// after a `\r`/`\n` terminator) — the whole-text/file line
-/// definition ([`csharp_lines`]). U+FEFF anywhere else — inside a
-/// `TYPE TEXT`/`COMMENT` payload, after leading spaces, after a
-/// `<int> : ` delay prefix — is kept. Borrows when there is no
-/// U+FEFF at all, so the common parse path allocates nothing.
-fn strip_line_start_boms(text: &str) -> std::borrow::Cow<'_, str> {
-    strip_boms_at_starts(text, &['\r', '\n'])
+/// Strip line-boundary padding — every U+FEFF at the start of a
+/// line (file start, or right after a `\r`/`\n` terminator) and
+/// every NUL run at a line start, line end, or EOF — the
+/// whole-text/file line definition ([`csharp_lines`]). U+FEFF/NUL
+/// anywhere else — inside a `TYPE TEXT`/`COMMENT` payload, after
+/// leading spaces, after a `<int> : ` delay prefix — is kept.
+/// Borrows when there is no U+FEFF or NUL at all, so the common
+/// parse path allocates nothing.
+fn strip_line_boundary_padding(text: &str) -> std::borrow::Cow<'_, str> {
+    strip_boundary_padding(text, b"\r\n")
 }
 
-/// [`strip_line_start_boms`] for the multiline entry points, whose
-/// segments split on `\n` only: a U+FEFF after a lone `\r` is
-/// mid-segment payload (the raw segment keeps its `\r`), not a
-/// segment start, and is kept verbatim.
-fn strip_segment_start_boms(text: &str) -> std::borrow::Cow<'_, str> {
-    strip_boms_at_starts(text, &['\n'])
+/// [`strip_line_boundary_padding`] for the multiline entry points,
+/// whose segments split on `\n` only: a U+FEFF/NUL after a lone
+/// `\r` is mid-segment payload (the raw segment keeps its `\r`),
+/// not a segment boundary, and is kept verbatim.
+fn strip_segment_boundary_padding(text: &str) -> std::borrow::Cow<'_, str> {
+    strip_boundary_padding(text, b"\n")
 }
 
-/// [`strip_line_start_boms`] for the single-line entry points
-/// ([`parse_line`], [`parse_command_string`]): the text is one
-/// already-split line, so only leading U+FEFFs are stripped; one
-/// after an embedded `\r`/`\n` is payload and is kept verbatim.
-fn strip_leading_boms(text: &str) -> std::borrow::Cow<'_, str> {
-    strip_boms_at_starts(text, &[])
+/// [`strip_line_boundary_padding`] for the single-line entry
+/// points ([`parse_line`], [`parse_command_string`]): the text is
+/// one already-split line, so only its very start/end are
+/// boundaries; a U+FEFF/NUL after an embedded `\r`/`\n` is
+/// payload and is kept verbatim.
+fn strip_single_line_boundary_padding(text: &str) -> std::borrow::Cow<'_, str> {
+    strip_boundary_padding(text, b"")
 }
 
 /// Strip every run of U+FEFFs at the text start and right after
-/// any of `terminators`. Repeated U+FEFFs all go, matching the
-/// byte-decode path.
-fn strip_boms_at_starts<'a>(text: &'a str, terminators: &[char]) -> std::borrow::Cow<'a, str> {
-    if !text.contains('\u{FEFF}') {
+/// any of `terminators`, and every NUL run at those starts, right
+/// before a terminator, or at EOF. Byte-level: the terminators
+/// and NUL are ASCII and U+FEFF is the only char encoded as
+/// `EF BB BF`, none of which occur inside a multibyte UTF-8
+/// sequence, so removing them keeps the rest valid UTF-8.
+fn strip_boundary_padding<'a>(text: &'a str, terminators: &[u8]) -> std::borrow::Cow<'a, str> {
+    const BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
+    let bytes = text.as_bytes();
+    if !bytes.contains(&0) && !text.contains('\u{FEFF}') {
         return std::borrow::Cow::Borrowed(text);
     }
-    let mut out = String::with_capacity(text.len());
+    let mut out = Vec::with_capacity(bytes.len());
     let mut at_line_start = true;
-    for ch in text.chars() {
-        if at_line_start && ch == '\u{FEFF}' {
+    let mut i = 0;
+    while i < bytes.len() {
+        if at_line_start && bytes[i..].starts_with(BOM) {
+            i += BOM.len();
             continue;
         }
-        out.push(ch);
-        at_line_start = terminators.contains(&ch);
+        if bytes[i] == 0 {
+            let mut j = i;
+            while j < bytes.len() && bytes[j] == 0 {
+                j += 1;
+            }
+            // Boundary padding (line start, line end, EOF) goes;
+            // an interior run is payload and stays verbatim.
+            if at_line_start || j == bytes.len() || terminators.contains(&bytes[j]) {
+                i = j;
+                continue;
+            }
+            out.extend_from_slice(&bytes[i..j]);
+            i = j;
+            at_line_start = false;
+            continue;
+        }
+        out.push(bytes[i]);
+        at_line_start = terminators.contains(&bytes[i]);
+        i += 1;
     }
-    std::borrow::Cow::Owned(out)
+    std::borrow::Cow::Owned(String::from_utf8(out).unwrap_or_default())
 }
 
 /// UTF-8 decode where each byte that cannot start/continue a valid
@@ -1125,9 +1164,10 @@ fn parse_commands_detailed_capped(
     factories: &[Box<dyn CommandParser>],
     cap: usize,
 ) -> Result<Vec<ParsedCommand>, ParseError> {
-    // Already-decoded text gets the byte-decode path's line-start
-    // U+FEFF strip (concatenated files, clipboard/import text).
-    let text = strip_line_start_boms(text);
+    // Already-decoded text gets the byte-decode path's
+    // line-boundary U+FEFF/NUL strip (concatenated files,
+    // clipboard/import text).
+    let text = strip_line_boundary_padding(text);
     let mut out = Vec::new();
     for (i, line) in csharp_lines(&text).into_iter().enumerate() {
         let ctx = LineCtx {
@@ -1162,7 +1202,7 @@ fn parse_commands_detailed_capped(
 pub fn parse_commands_lossy(text: &str) -> Vec<SharedCommand> {
     crate::command_parsers::register_all();
     let factories = parsers().lock().unwrap_or_else(|e| e.into_inner());
-    let text = strip_line_start_boms(text);
+    let text = strip_line_boundary_padding(text);
     let mut out = Vec::new();
     for (i, line) in csharp_lines(&text).into_iter().enumerate() {
         if line.trim().is_empty() {
@@ -1226,11 +1266,11 @@ fn parse_multiline_capped(
     factories: &[Box<dyn CommandParser>],
     cap: usize,
 ) -> Result<Vec<ParsedCommand>, ParseError> {
-    // Segment-start U+FEFF strip, as at every parse entry point.
-    // Segments split on `\n` only, so a U+FEFF after a lone `\r`
-    // is mid-segment payload and is kept — the raw-segment `\r`
-    // behaviour below is unchanged.
-    let text = strip_segment_start_boms(text);
+    // Segment-boundary U+FEFF/NUL strip, as at every parse entry
+    // point. Segments split on `\n` only, so padding after a
+    // lone `\r` is mid-segment payload and is kept — the
+    // raw-segment `\r` behaviour below is unchanged.
+    let text = strip_segment_boundary_padding(text);
     let mut out = Vec::new();
     for (i, segment) in text.split('\n').enumerate() {
         // `ReadCommandsFromMultilineString`: `IsNullOrWhiteSpace`
