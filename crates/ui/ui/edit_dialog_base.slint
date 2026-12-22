@@ -1587,8 +1587,33 @@ export component EditableCombo inherits Rectangle {
         }
     }
 
+    // Unicode space separators (category Zs) other than the plain
+    // Space — the same set the menu/command-list type-ahead folds
+    // (see `is_space_separator` in menu_nav.rs). A typographic
+    // layout or IME can deliver one where the user meant Space
+    // (Shift+Space), and two read-only lists contain a plain blank
+    // ("Log Off", "key by keycode..."): rejecting the separator
+    // left the prefix stuck at "log", so the next letter extended
+    // a needle that could never match and fell back to a stray
+    // single-char jump. Fold it to the plain Space instead. The
+    // read-only lists are fixed plain-ASCII, so folding the typed
+    // side alone is enough; every other non-ASCII char (invisible
+    // format chars, tab, decomposed marks) is still rejected by
+    // the gates below without touching the buffer or its timer,
+    // so it can neither match nor poison the prefix.
+    function is-space-separator(ch: string) -> bool {
+        return ch == "\u{00a0}" || ch == "\u{1680}"
+            || ch == "\u{2000}" || ch == "\u{2001}"
+            || ch == "\u{2002}" || ch == "\u{2003}"
+            || ch == "\u{2004}" || ch == "\u{2005}"
+            || ch == "\u{2006}" || ch == "\u{2007}"
+            || ch == "\u{2008}" || ch == "\u{2009}"
+            || ch == "\u{200a}" || ch == "\u{202f}"
+            || ch == "\u{205f}" || ch == "\u{3000}";
+    }
+
     function type-ahead(ch: string) {
-        let lower = ch.to-lowercase();
+        let lower = root.is-space-separator(ch) ? " " : ch.to-lowercase();
         let cur = root.open ? root.highlighted-index : root.current-index;
         if (root.type-buffer != ""
             && root.type-buffer.replace-all(lower, "") == "") {
@@ -1759,7 +1784,8 @@ export component EditableCombo inherits Rectangle {
                 if (root.read-only && !event.modifiers.control
                     && !event.modifiers.alt && !event.modifiers.meta
                     && event.text.character-count == 1
-                    && event.text >= " " && event.text <= "~") {
+                    && ((event.text >= " " && event.text <= "~")
+                        || root.is-space-separator(event.text))) {
                     root.type-ahead(event.text);
                     return accept;
                 }
@@ -1802,7 +1828,8 @@ export component EditableCombo inherits Rectangle {
             if (root.read-only && !event.modifiers.control
                 && !event.modifiers.alt && !event.modifiers.meta
                 && event.text.character-count == 1
-                && event.text >= " " && event.text <= "~") {
+                && ((event.text >= " " && event.text <= "~")
+                    || root.is-space-separator(event.text))) {
                 root.type-ahead(event.text);
                 return accept;
             }

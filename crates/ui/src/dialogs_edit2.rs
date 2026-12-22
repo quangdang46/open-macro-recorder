@@ -2268,6 +2268,19 @@ mod tests {
         fn focus_field(&self, _key: &str) {}
     }
 
+    #[test]
+    fn combo_index_for_text_does_not_fold_lookalike_spellings() {
+        // Same rule as dialogs_edit1: preselect is case-insensitive
+        // only. Folding space separators / decomposed / invisible
+        // spellings would rewrite the stored window/process pattern
+        // from the list item on refresh (index syncs field text).
+        let items = vec!["Log Off".to_string(), "Caf\u{e9}".to_string()];
+        assert_eq!(combo_index_for_text(&items, "log off"), 0);
+        assert_eq!(combo_index_for_text(&items, "Log\u{a0}Off"), -1);
+        assert_eq!(combo_index_for_text(&items, "Cafe\u{301}"), -1);
+        assert_eq!(combo_index_for_text(&items, "Log\u{200b} Off"), -1);
+    }
+
     // -- OPEN FILE ---------------------------------------------------------
 
     #[test]
