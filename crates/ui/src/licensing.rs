@@ -362,20 +362,25 @@ fn cleaned_register_username(username: &str) -> String {
 
 /// Registered-user name as it may appear in the window title and the
 /// About line: one line (whitespace/control runs collapse to a single
-/// space, so a stored newline cannot forge an extra line), no
+/// space, so a stored newline cannot forge an extra line), with
 /// invisible or blank-placeholder characters outside their script
-/// context (the shared set in [`openrecorder_engine::display_text`]:
-/// bidi/zero-width format chars, the soft hyphen, tag chars outside
-/// a flag sequence, Hangul fillers, the braille blank and stray
-/// variation selectors all drop, so a stored name cannot look empty
-/// or impersonate the space-separated plain name), and
-/// length-bounded so an extreme stored name cannot blow up the
-/// title or the fixed-size About dialog. Script-context spelling
-/// renders as written: a subdivision-flag tag sequence, braille
-/// word spacing, a Hangul filler beside a Hangul letter, a
-/// variation selector after a base, and a ZWNJ/ZWJ in joining
-/// context. Shared by both display paths so they cannot drift
-/// apart. Display only: the stored name itself is untouched.
+/// context escaped (the shared set in
+/// [`openrecorder_engine::display_text`]: bidi/zero-width format
+/// chars, the soft hyphen, a BOM, tag chars outside a flag
+/// sequence, Hangul fillers, the braille blank and stray
+/// variation selectors), like the macro path in the same title,
+/// so a stored name differing from a plain one only by an
+/// isolated zero-width char cannot impersonate it and a name of
+/// nothing but such chars stays visibly a name; and
+/// length-bounded (the cap counts the escaped form) so an
+/// extreme stored name cannot blow up the title or the
+/// fixed-size About dialog. Script-context spelling renders as
+/// written: a subdivision-flag tag sequence, braille word
+/// spacing, a Hangul filler beside a Hangul letter, a variation
+/// selector after a base, and a ZWNJ/ZWJ in joining context.
+/// Shared by both display paths so they cannot drift apart, and
+/// idempotent, so the About path may re-apply it. Display only:
+/// the stored name itself is untouched.
 pub(crate) fn display_registered_user(user: &str) -> String {
     const MAX_DISPLAY_CHARS: usize = 256;
     let chars: Vec<char> = user.chars().collect();
@@ -387,6 +392,10 @@ pub(crate) fn display_registered_user(user: &str) -> String {
             pending_space = !out.is_empty();
             continue;
         }
+        if pending_space {
+            out.push(' ');
+            pending_space = false;
+        }
         if !keep_tag[i]
             && openrecorder_engine::display_text::escapes_in_context(
                 c,
@@ -395,11 +404,8 @@ pub(crate) fn display_registered_user(user: &str) -> String {
                 true,
             )
         {
+            out.push_str(&format!("\\u{{{:x}}}", c as u32));
             continue;
-        }
-        if pending_space {
-            out.push(' ');
-            pending_space = false;
         }
         out.push(c);
     }
@@ -770,43 +776,55 @@ mod tests {
     #[test]
     fn display_name_is_single_line_and_bounded() {
         // A stored newline/control run cannot forge an extra line
-        // in the title or About text; bidi/zero-width chars drop.
+        // in the title or About text; bidi/zero-width chars escape,
+        // so a name differing only by one cannot impersonate the
+        // plain name in the title suffix.
         assert_eq!(
             title_suffix_for(Some("  Jane\nSmith\r\t ")),
             " (licensed to Jane Smith)"
         );
         assert_eq!(
             display_registered_user("Jane\u{202e} \u{200b}Smith"),
-            "Jane Smith"
+            "Jane\\u{202e} \\u{200b}Smith"
         );
         let long = "a".repeat(300);
         let shown = display_registered_user(&long);
         assert_eq!(shown.chars().count(), 256);
         assert!(shown.ends_with('\u{2026}'));
-        // Every stripped format range, at both ends; a name made
-        // only of whitespace/format characters displays as empty,
-        // and exactly-at-bound names are not truncated.
+        // Every escaped format range, at both ends; a name made
+        // only of format characters stays visibly a name, and
+        // exactly-at-bound names are not truncated.
         assert_eq!(
             display_registered_user("Jane\u{200f}\u{202a}\u{2066} \u{2069}\u{feff}Smith"),
-            "Jane Smith"
+            "Jane\\u{200f}\\u{202a}\\u{2066} \\u{2069}\\u{feff}Smith"
         );
-        assert_eq!(display_registered_user(" \t\u{200b}\u{202e} "), "");
+        assert_eq!(
+            display_registered_user(" \t\u{200b}\u{202e} "),
+            "\\u{200b}\\u{202e}"
+        );
+        assert_ne!(
+            display_registered_user("Jane\u{200b}Smith"),
+            display_registered_user("JaneSmith")
+        );
         // Tag chars, blank placeholders outside their script,
         // stray variation selectors, the soft hyphen and the
-        // remaining default-ignorables drop like the message
+        // remaining default-ignorables escape like the message
         // title set, so a stored name carrying them cannot look
-        // empty-but-licensed or impersonate the space-separated
-        // plain name in the title/About line; a name of nothing
-        // but blank placeholders displays as empty.
+        // empty-but-licensed or impersonate the plain name in
+        // the title/About line; a name of nothing but blank
+        // placeholders stays visibly non-empty.
         assert_eq!(
             display_registered_user("Jane\u{e0067}\u{3164}\u{2800}\u{fe0f} \u{2065}\u{00ad}Smith"),
-            "Jane Smith"
+            "Jane\\u{e0067}\\u{3164}\\u{2800}\\u{fe0f} \\u{2065}\\u{ad}Smith"
         );
-        assert_eq!(display_registered_user("\u{3164}\u{2800}\u{e0067}"), "");
+        assert_eq!(
+            display_registered_user("\u{3164}\u{2800}\u{e0067}"),
+            "\\u{3164}\\u{2800}\\u{e0067}"
+        );
         // Script-context spelling renders as written: a flag tag
         // sequence, braille word spacing, a Hangul filler beside
         // a Hangul letter, a variation selector after a base, and
-        // a joining ZWNJ; an isolated joiner still drops.
+        // a joining ZWNJ; an isolated joiner still escapes.
         let england = "\u{1f3f4}\u{e0067}\u{e0062}\u{e0065}\u{e006e}\u{e0067}\u{e007f}";
         assert_eq!(display_registered_user(england), england);
         assert_eq!(
@@ -819,7 +837,10 @@ mod tests {
         );
         let persian = "\u{645}\u{6cc}\u{200c}\u{62e}";
         assert_eq!(display_registered_user(persian), persian);
-        assert_eq!(display_registered_user("Jane \u{200d} Smith"), "Jane Smith");
+        assert_eq!(
+            display_registered_user("Jane \u{200d} Smith"),
+            "Jane \\u{200d} Smith"
+        );
         assert_eq!(
             display_registered_user(&"b".repeat(256)).chars().count(),
             256

@@ -3183,7 +3183,7 @@ mod tests {
             "Registered to: \nJane"
         );
         // A stored newline/control run cannot forge an extra line
-        // under "Registered to:"; bidi/zero-width chars drop, and
+        // under "Registered to:"; bidi/zero-width chars escape, and
         // surrounding whitespace is trimmed. (The shell passes the
         // stored name straight to `load_about_form`, so this
         // boundary must sanitise even when the caller did not.)
@@ -3193,7 +3193,7 @@ mod tests {
         );
         assert_eq!(
             about_description_text(Some("Jane\u{202e} \u{200b}Smith\u{feff}")),
-            "Registered to: \nJane Smith"
+            "Registered to: \nJane\\u{202e} \\u{200b}Smith\\u{feff}"
         );
         // An extreme stored name is bounded (255 chars + ellipsis)
         // instead of blowing up the fixed-size dialog.

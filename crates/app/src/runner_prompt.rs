@@ -500,11 +500,12 @@ fn bounded_message_text(text: &str) -> String {
 /// embedded newline/control could only clip or garble it. The
 /// rendering is the shared one ([`eng::display_text`]):
 /// invisible format chars and blank placeholders outside their
-/// script (bidi/zero-width, the soft hyphen, tag chars outside
-/// a flag sequence, Hangul fillers, the braille blank, stray
-/// variation selectors) drop, so a macro-authored caption
-/// cannot hide inside, visually reorder, or impersonate a
-/// space in its own title; a joining ZWNJ/ZWJ and
+/// script (bidi/zero-width, the soft hyphen, a BOM, tag chars
+/// outside a flag sequence, Hangul fillers, the braille blank,
+/// stray variation selectors) escape, so a macro-authored
+/// caption differing from a plain one only by an isolated
+/// zero-width char cannot impersonate it in its own title; a
+/// joining ZWNJ/ZWJ and
 /// script-context spelling render as written. Head and tail
 /// scans are bounded; the middle is never walked. The prompt
 /// body/label and the editable answer fields are untouched.
@@ -1379,17 +1380,18 @@ mod tests {
         assert_eq!(shown.chars().count(), MAX_PROMPT_TITLE_CHARS);
         let shown = bounded_prompt_title(&"t".repeat(1_000_000));
         assert_eq!(shown.chars().count(), MAX_PROMPT_TITLE_CHARS);
-        // The shared invisible set drops from the title (it used
+        // The shared invisible set escapes in the title (it used
         // to reach the title bar verbatim apart from controls):
         // tag chars, blank placeholders outside their script,
         // stray variation selectors, the soft hyphen and the
-        // remaining default-ignorables, plus an isolated joiner;
+        // remaining default-ignorables, plus an isolated joiner,
+        // so a caption differing only by one stays distinct;
         // script-context spelling and a joining ZWNJ stay.
         assert_eq!(
             bounded_prompt_title(
                 "Safe\u{e0067}\u{3164}\u{2800}\u{fe0f} \u{2065}\u{00ad}txt \u{200d} x"
             ),
-            "Safe txt  x"
+            "Safe\\u{e0067}\\u{3164}\\u{2800}\\u{fe0f} \\u{2065}\\u{ad}txt \\u{200d} x"
         );
         let england = "\u{1f3f4}\u{e0067}\u{e0062}\u{e0065}\u{e006e}\u{e0067}\u{e007f}";
         let context = format!(
