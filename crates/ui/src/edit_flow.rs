@@ -4666,6 +4666,28 @@ impl AppState {
     /// survives). Only `SaveAS`/`NewFile`/`LoadFile` rewrite `Text`;
     /// see [`AppState::save_as_file`] for the SaveAs tail.
     pub fn save_file(&mut self, path: &Path) -> io::Result<()> {
+        // Clean save to the current file is a no-op: the document
+        // already matches the last loaded/saved snapshot, so
+        // rewriting would only canonicalise the file in place —
+        // dropping hand-added blank/unknown lines, a BOM, CRLF
+        // endings and non-canonical spellings the parser accepted,
+        // and churning mtime (or clobbering an external edit the
+        // reload prompt has not resolved yet). A missing file
+        // still falls through and is recreated, and a genuinely
+        // changed document still writes the canonical form.
+        // `save_as_file` invalidates the snapshot when the target
+        // is a different path, so Save-As always writes.
+        if self.pending_dialog.is_none()
+            && self.file_path.as_deref() == Some(path)
+            && self.saved_text.as_deref()
+                == Some(Self::serialize_commands(self.collection.commands()).as_str())
+            && std::fs::metadata(path).is_ok_and(|md| md.is_file())
+        {
+            self.sync_file_watch(path);
+            self.title_set = true;
+            self.dirty = false;
+            return Ok(());
+        }
         // `StreamWriter.WriteLine` emits `Environment.NewLine` — CRLF
         // on Windows, LF on macOS/Linux — as the per-command TERMINATOR
         // only: a `'\n'` embedded inside a `to_line()` payload (raw
@@ -4744,6 +4766,14 @@ impl AppState {
         // it) never carry a cwd-relative spelling.
         let path = absolutize_path(path);
         let previous_path = self.file_path.clone();
+        if previous_path.as_deref() != Some(path.as_path()) {
+            // The saved-content snapshot describes the previous
+            // file, not this target: invalidate it up front so
+            // `save_file`'s clean-save no-op can never skip the
+            // write to a different path (the failure branch below
+            // keeps it invalidated; success re-anchors it).
+            self.saved_text = None;
+        }
         self.file_path = Some(path.clone());
         self.title_set = true;
         self.title_license_suffix = false;
@@ -9993,6 +10023,82 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// A hand-edited `.mcr` (BOM, CRLF, blank and unknown lines,
+    /// non-canonical spellings the parser accepts) must survive
+    /// open -> Save untouched while the document is clean: the
+    /// canonical rewrite is only for a genuinely changed
+    /// document, where blank/unknown lines drop by design and
+    /// `COMMENT` rows are the preserved comment form.
+    #[test]
+    fn clean_save_preserves_hand_edited_file_bytes() {
+        let dir = std::env::temp_dir().join(format!("orr-ef-clean-save-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("macro.mcr");
+        let original: &[u8] = b"\xef\xbb\xbf# my note\r\n\r\nCOMMENT : keep\r\n\
+                                500 : DELAY\r\nUNKNOWN THING\r\nDELAY : 0005\r\n";
+        fs::write(&path, original).unwrap();
+
+        let mut state = AppState::new();
+        assert!(matches!(
+            state.open_file(&path),
+            FileOutcome::Loaded { count: 3 }
+        ));
+        assert!(!state.dirty());
+        assert!(matches!(state.save(), MenuOutcome::Handled));
+        assert_eq!(fs::read(&path).unwrap(), original);
+
+        // A dirty flag with unchanged content (e.g. a rejected
+        // edit-dialog validation) still must not rewrite.
+        state.touch();
+        assert!(matches!(state.save(), MenuOutcome::Handled));
+        assert!(!state.dirty());
+        assert_eq!(fs::read(&path).unwrap(), original);
+
+        // A real edit writes the canonical form.
+        state.set_clipboard_text("DELAY : 7\n");
+        let _ = state.paste();
+        assert!(state.dirty());
+        assert!(matches!(state.save(), MenuOutcome::Handled));
+        let nl = if cfg!(windows) { "\r\n" } else { "\n" };
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            format!("COMMENT : keep{nl}DELAY : 500{nl}DELAY : 5{nl}DELAY : 7{nl}")
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The clean-save no-op must not skip a write that is still
+    /// owed: a deleted current file is recreated, and Save-As to
+    /// a different existing file overwrites that file (its bytes
+    /// are not the document, however clean the document is).
+    #[test]
+    fn clean_save_recreates_missing_and_save_as_still_writes() {
+        let dir = std::env::temp_dir().join(format!("orr-ef-clean-save2-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.mcr");
+        let other = dir.join("b.mcr");
+        fs::write(&path, "DELAY : 5\n").unwrap();
+        fs::write(&other, "# someone else's notes\nDELAY : 9\n").unwrap();
+
+        let mut state = AppState::new();
+        assert!(matches!(state.open_file(&path), FileOutcome::Loaded { .. }));
+        fs::remove_file(&path).unwrap();
+        assert!(matches!(state.save(), MenuOutcome::Handled));
+        assert!(fs::read_to_string(&path).unwrap().contains("DELAY : 5"));
+
+        assert!(!state.dirty());
+        state.save_as_file(&other).unwrap();
+        let nl = if cfg!(windows) { "\r\n" } else { "\n" };
+        assert_eq!(
+            fs::read_to_string(&other).unwrap(),
+            format!("DELAY : 5{nl}")
+        );
+        assert!(!state.dirty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn import_file_inserts_after_selection_or_at_zero() {
         let dir = std::env::temp_dir().join(format!("orr-ef-imp-{}", std::process::id()));
@@ -10960,10 +11066,11 @@ mod tests {
 
     /// An external-change event queued while the shell tick is blocked
     /// (native file picker / reload prompt up) must not prompt after
-    /// the user has already saved over it or reloaded the file: the
-    /// queued prompt is stale, and answering Yes would reload the
-    /// just-saved content over any edits made since. A genuinely new
-    /// external change afterwards must still prompt.
+    /// the user has reloaded the file: the queued prompt is stale,
+    /// and answering Yes would reload the just-loaded content over
+    /// any edits made since. A clean Save, by contrast, no longer
+    /// writes over the external change, so its prompt stays live.
+    /// A genuinely new external change afterwards must still prompt.
     #[test]
     fn stale_file_watch_prompt_cleared_by_save_and_reload() {
         for reload in [false, true] {
@@ -11014,15 +11121,20 @@ mod tests {
                     state.open_file(Path::new(&path_str)),
                     FileOutcome::Loaded { .. }
                 ));
+                assert!(
+                    state.take_file_watch_events().is_empty(),
+                    "stale reload prompt survived reload"
+                );
             } else {
-                // User saves over the external change.
+                // Clean save must not clobber the external change;
+                // the reload prompt for it is still live.
                 state.save_file(Path::new(&path_str)).unwrap();
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), "DELAY : 2\n");
+                assert!(
+                    !state.take_file_watch_events().is_empty(),
+                    "reload prompt lost after clean save"
+                );
             }
-            assert!(
-                state.take_file_watch_events().is_empty(),
-                "stale reload prompt survived {}",
-                if reload { "reload" } else { "save" }
-            );
 
             // Sentinel: a new external change still queues a prompt.
             std::fs::write(&path, "DELAY : 3\n").unwrap();
