@@ -8832,6 +8832,70 @@ mod tests {
         );
     }
 
+    /// Combo keyboard contract: with the dropdown open, only Esc
+    /// cancels. Enter, Alt+Up/Alt+Down and F4 commit the highlight
+    /// and close; Tab/Shift+Tab commit it and still traverse (the
+    /// handler rejects after committing, so focus moves on instead
+    /// of the focus-loss path discarding the highlight). The F4 /
+    /// Alt+arrow chords are exact: Alt+F4 (close window), Ctrl+F4
+    /// and Ctrl/Shift+Alt+arrow must fall through, open or closed.
+    /// Closed-state selection keys (bare Up/Down for both styles,
+    /// Home/End/PageUp/PageDown + type-ahead for DropDownList) and
+    /// the dialog Enter/Esc gating are pinned by
+    /// `keyboard_parity_primitives_wired` and
+    /// `dialog_key_scope_gates_descendant_enter_esc_owners`.
+    #[test]
+    fn combo_keyboard_commit_and_modifier_guards() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("ui");
+        let base = std::fs::read_to_string(root.join("edit_dialog_base.slint")).unwrap();
+        let flat: String = base.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            flat.contains("function commit-highlight()"),
+            "combo must share one highlight-commit path"
+        );
+        // Enter + Alt/F4 accept after committing; Tab rejects so
+        // traversal proceeds.
+        assert_eq!(
+            flat.matches("root.commit-highlight(); root.open = false; return accept;")
+                .count(),
+            2,
+            "Enter and Alt/F4 must commit the highlight and close"
+        );
+        assert_eq!(
+            flat.matches("root.commit-highlight(); root.open = false; return reject;")
+                .count(),
+            1,
+            "Tab/Shift+Tab must commit the highlight, close, and traverse"
+        );
+        for needle in ["event.text == Key.Tab", "event.text == Key.Backtab"] {
+            assert!(flat.contains(needle), "combo Tab handling missing {needle}");
+        }
+        // Exact F4 chord in both the open and closed branches.
+        assert_eq!(
+            flat.matches(
+                "event.text == Key.F4 && !event.modifiers.control \
+                 && !event.modifiers.alt && !event.modifiers.shift"
+            )
+            .count(),
+            2,
+            "F4 must not swallow Alt+F4/Ctrl+F4/Shift+F4"
+        );
+        // Exact Alt+arrow chord in both branches.
+        assert_eq!(
+            flat.matches(
+                "event.modifiers.alt && !event.modifiers.control && !event.modifiers.shift"
+            )
+            .count(),
+            2,
+            "Alt+arrow must not swallow Ctrl/Shift+Alt+arrow"
+        );
+        // Esc stays the bare-key cancel.
+        assert!(
+            flat.contains("if (bare && event.text == Key.Escape) { root.open = false;"),
+            "bare Esc must close the dropdown without committing"
+        );
+    }
+
     /// Schedule Enter path: `DialogKeyScope` captures Enter before the
     /// picker's `accepted` can fire, and the OK handler validates the
     /// PENDING edit buffer verbatim (`resolve_first_run_text`) — a
