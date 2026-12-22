@@ -1483,6 +1483,30 @@ mod tests {
     }
 
     #[test]
+    fn repeat_clipboard_negative_count_resolves_verbatim() {
+        // A negative clipboard count is a valid integer, so it
+        // resolves as-is (no warning, no clamping): the loop body
+        // then runs once and finishes, like a fixed negative count.
+        // A decimal count is not an integer and keeps the previous
+        // count instead.
+        let mut f = Fixture::new();
+        *f.host.clipboard.lock().unwrap() = Some(" -5 ".to_string());
+        let mut cmd = RepeatCommand::new();
+        cmd.set_clipboard_number_repeats(true);
+        cmd.process(&mut f.ctx());
+        assert_eq!(f.repeaters[0].repeat_count, -5);
+        assert!(f.host.backend_warnings.lock().unwrap().is_empty());
+
+        let mut f2 = Fixture::new();
+        *f2.host.clipboard.lock().unwrap() = Some("2.5".to_string());
+        let mut cmd2 = RepeatCommand::new();
+        cmd2.set_clipboard_number_repeats(true);
+        cmd2.repeat_count = 4;
+        cmd2.process(&mut f2.ctx());
+        assert_eq!(f2.repeaters[0].repeat_count, 4);
+    }
+
+    #[test]
     fn repeat_clipboard_count_garbage_surfaces_warning() {
         // The keep-previous-count fallback above is deliberate, but
         // silent: a macro whose clipboard count source broke loops
