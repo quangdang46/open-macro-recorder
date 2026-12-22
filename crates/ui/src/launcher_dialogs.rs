@@ -2086,30 +2086,61 @@ fn autostart_locale_parts(
     Some((lang, field1, field2, modifier, encoding))
 }
 
-/// The two `Name[LOCALE]` fallback chains desktops are known to
+/// The `Name[LOCALE]` fallback chains desktops are known to
 /// select from, most specific first. They disagree in places —
 /// the desktop-entry specification tries the country before
-/// the modifier and has no script field, while GLib's language
-/// list (what GNOME/Xfce sessions select from) tries the
-/// modifier before the country, goes straight from a script
-/// locale's full form to the bare language, and always ends in
-/// `C` — so `%c` only expands when both chains select the
-/// same value; a disagreement is undecidable, never guessed,
-/// because probing a name the launching desktop would not use
-/// could heal a working entry away.
+/// the modifier and has no script field, GLib's language list
+/// (what GNOME/Xfce sessions select from) tries the modifier
+/// before the country, goes straight from a script locale's
+/// full form to the bare language, and always ends in `C`,
+/// while KDE selects from a single normalised locale (the
+/// exact `lang_COUNTRY` form, else the bare language; see
+/// [`autostart_kde_locale_candidates`]) — so `%c` only expands
+/// when every chain selects the same value; a disagreement is
+/// undecidable, never guessed, because probing a name the
+/// launching desktop would not use could heal a working entry
+/// away. `kde_maybe` and the `kde_maybe_*` fields cover the
+/// KDE forms this reader cannot pin exactly (a bare language's
+/// default country, a script-bearing normalised name, the
+/// `Name[C…]` keys an `en_US` KDE locale also keeps, a
+/// three-letter language's canonical form): a differing value
+/// on a key KDE might select instead likewise declines, which
+/// only ever costs a missed heal.
 #[cfg(any(target_os = "linux", test))]
 #[derive(Debug, Default, PartialEq, Eq)]
 struct AutostartLocaleCandidates {
     spec: Vec<String>,
     glib: Vec<String>,
+    kde: Vec<String>,
+    /// Extra exact-locale forms KDE's normalisation might
+    /// produce (script-bearing names, legacy language aliases).
+    kde_maybe: Vec<String>,
+    /// Languages whose `lang_COUNTRY` / `lang_Script_COUNTRY`
+    /// key might be KDE's exact locale (the source locale
+    /// carried no country, so the default country is KDE's
+    /// choice, not one this reader can reproduce).
+    kde_maybe_country_of: Vec<String>,
+    /// Languages whose `lang_Script_COUNTRY` key might be
+    /// KDE's exact locale (the source carried a script but no
+    /// country, so a plain `lang_COUNTRY` key is not it).
+    kde_maybe_script_country_of: Vec<String>,
+    /// KDE's locale is `en_US`, which also keeps `Name[C…]`
+    /// keys beside the `en` ones, in file order.
+    kde_maybe_c_prefix: bool,
+    /// KDE's selection cannot be modelled at all (an
+    /// unparseable base locale, a three-letter language whose
+    /// canonical form may differ): any differing localised
+    /// value, or a selection other than the unlocalised
+    /// `Name`, declines.
+    kde_uncertain: bool,
 }
 
-/// `Name[LOCALE]` postfixes to try for one locale under each
-/// chain (see [`AutostartLocaleCandidates`]). The parts the
-/// locale does not carry are simply not tried — a locale
-/// without a modifier never matches a key with one, and
-/// likewise for the fields. The spec chain extends to script
-/// locales as full form, script, country, language
+/// `Name[LOCALE]` postfixes to try for one locale under the
+/// spec and GLib chains (see [`AutostartLocaleCandidates`]).
+/// The parts the locale does not carry are simply not tried —
+/// a locale without a modifier never matches a key with one,
+/// and likewise for the fields. The spec chain extends to
+/// script locales as full form, script, country, language
 /// (`zh_Hans_CN` → `zh_Hans`, `zh_CN`, `zh`); the GLib chain
 /// for the same locale is the full form then the language
 /// only, with the modifier tried right after the full form.
@@ -2153,25 +2184,225 @@ fn autostart_locale_candidates_for(locale: &str) -> Option<AutostartLocaleCandid
     }
     glib.push(lang.to_string());
     glib.dedup();
-    Some(AutostartLocaleCandidates { spec, glib })
+    Some(AutostartLocaleCandidates {
+        spec,
+        glib,
+        ..Default::default()
+    })
+}
+
+/// Script a glibc `@modifier` names, in the title-case form a
+/// normalised locale name carries (`sr@latin` → `Latn`).
+/// Modifiers that name no script (`@euro`, `@valencia`, …)
+/// return `None`: normalisation drops them.
+#[cfg(any(target_os = "linux", test))]
+fn autostart_modifier_script(modifier: &str) -> Option<&'static str> {
+    match modifier.to_ascii_lowercase().as_str() {
+        "latin" => Some("Latn"),
+        "cyrillic" => Some("Cyrl"),
+        "devanagari" => Some("Deva"),
+        "arabic" => Some("Arab"),
+        "hans" => Some("Hans"),
+        "hant" => Some("Hant"),
+        _ => None,
+    }
+}
+
+/// One locale split for the KDE chain: canonical language
+/// (lowercase), script (title-case, from a script field or a
+/// script modifier) and country (uppercase), each when the
+/// locale carries it. A country/variant pair keeps the
+/// country; the variant is dropped, as normalisation drops it.
+#[cfg(any(target_os = "linux", test))]
+fn autostart_locale_canonical_parts(
+    locale: &str,
+) -> Option<(String, Option<String>, Option<String>)> {
+    let (lang, field1, field2, modifier, _encoding) = autostart_locale_parts(locale)?;
+    let is_script =
+        |field: &str| field.len() == 4 && field.chars().all(|c| c.is_ascii_alphabetic());
+    let (script, country) = match (field1, field2) {
+        (Some(field1), Some(field2)) if is_script(field1) => (Some(field1), Some(field2)),
+        (Some(field1), _) if is_script(field1) => (Some(field1), None),
+        (Some(field1), _) => (None, Some(field1)),
+        _ => (None, None),
+    };
+    let script = script
+        .map(|script| {
+            let mut script = script.to_ascii_lowercase();
+            script[..1].make_ascii_uppercase();
+            script
+        })
+        .or_else(|| {
+            modifier
+                .and_then(autostart_modifier_script)
+                .map(str::to_string)
+        });
+    Some((
+        lang.to_ascii_lowercase(),
+        script,
+        country.map(|country| country.to_ascii_uppercase()),
+    ))
+}
+
+/// The KDE chain for one source locale, in the
+/// [`AutostartLocaleCandidates`] `kde*` fields. KDE reads a
+/// localised key only for its single normalised locale name
+/// (`lang_COUNTRY`, case-canonicalised, encoding/modifier/
+/// variant dropped, a script kept only in the script-bearing
+/// form covered by `kde_maybe`) or the bare language — never
+/// a `@modifier` or script-only key, and never a later
+/// `LANGUAGE` entry. A source without a country normalises
+/// to a default country this reader does not reproduce, so
+/// the chain is the bare language and the country forms are
+/// `kde_maybe_*` instead.
+#[cfg(any(target_os = "linux", test))]
+fn autostart_kde_chain_for(source: &str) -> AutostartLocaleCandidates {
+    let mut out = AutostartLocaleCandidates::default();
+    let Some((lang, script, country)) = autostart_locale_canonical_parts(source) else {
+        out.kde.push("C".to_string());
+        out.kde_uncertain = true;
+        return out;
+    };
+    if lang == "c" || lang == "posix" {
+        out.kde.push("C".to_string());
+        return out;
+    }
+    // Legacy language codes normalise to their modern form.
+    let alias = match lang.as_str() {
+        "iw" => Some("he"),
+        "in" => Some("id"),
+        "ji" => Some("yi"),
+        _ => None,
+    };
+    if lang.len() == 3 {
+        // A three-letter language may canonicalise to a
+        // two-letter form this reader does not reproduce.
+        out.kde_uncertain = true;
+    }
+    match country {
+        Some(country) => {
+            let name = format!("{lang}_{country}");
+            out.kde_maybe_c_prefix = name == "en_US";
+            if let Some(script) = &script {
+                out.kde_maybe.push(format!("{lang}_{script}_{country}"));
+            }
+            if let Some(alias) = alias {
+                out.kde_maybe.push(format!("{alias}_{country}"));
+                out.kde_maybe.push(alias.to_string());
+            }
+            out.kde.push(name);
+            out.kde.push(lang);
+        }
+        None => {
+            out.kde_maybe_c_prefix = lang == "en";
+            if script.is_some() {
+                out.kde_maybe_script_country_of.push(lang.clone());
+            } else {
+                out.kde_maybe_country_of.push(lang.clone());
+            }
+            if let Some(alias) = alias {
+                out.kde_maybe_country_of.push(alias.to_string());
+                out.kde_maybe.push(alias.to_string());
+            }
+            out.kde.push(lang);
+        }
+    }
+    out
+}
+
+/// Whether a `LANGUAGE` first entry contradicts the base
+/// locale (a different language, script or country), in
+/// which case KDE's single locale comes from that entry;
+/// an entry that merely refines the base (`fr` beside
+/// `fr_FR`) leaves the base in charge, country included.
+#[cfg(any(target_os = "linux", test))]
+fn autostart_locale_contradicts(entry: &str, base: &str) -> bool {
+    let (Some(entry), Some(base)) = (
+        autostart_locale_canonical_parts(entry),
+        autostart_locale_canonical_parts(base),
+    ) else {
+        return false;
+    };
+    entry.0 != base.0
+        || (entry.1.is_some() && entry.1 != base.1)
+        || (entry.2.is_some() && entry.2 != base.2)
+}
+
+/// KDE's single-locale chain from the locale environment.
+/// The base locale is the first non-empty of `LC_ALL`,
+/// `LC_MESSAGES`, `LANG`; an absent, `C` or `POSIX` base
+/// selects the `C` locale and `LANGUAGE` is not consulted
+/// at all. Otherwise only the first `LANGUAGE` entry can
+/// take over, and only when it contradicts the base — an
+/// empty first entry (`LANGUAGE=:vi`) or a bare language
+/// refining the base (`LANGUAGE=fr`, `LANG=fr_FR`) leaves
+/// the base, country and all, as KDE's locale, however the
+/// spec/GLib chains read the same environment. (Plasma
+/// exports `LANG`/`LANGUAGE` from its locale settings at
+/// login, so the environment is the session's locale; the
+/// settings file itself is not read — it would override a
+/// deliberately different session environment and applies
+/// only from the next login anyway.)
+#[cfg(any(target_os = "linux", test))]
+fn autostart_kde_locale_candidates(
+    language: Option<&str>,
+    lc_all: Option<&str>,
+    lc_messages: Option<&str>,
+    lang: Option<&str>,
+) -> AutostartLocaleCandidates {
+    let base = [lc_all, lc_messages, lang]
+        .into_iter()
+        .flatten()
+        .find(|locale| !locale.is_empty());
+    let Some(base) = base.filter(|base| *base != "C" && *base != "POSIX") else {
+        return autostart_kde_chain_for("C");
+    };
+    let first = language.map(|language| language.split(':').next().unwrap_or(""));
+    // A base that is only `C`/`POSIX` once its encoding is
+    // stripped (`C.UTF-8`) is not the exact `C` above: KDE
+    // may take the first `LANGUAGE` entry instead, so both
+    // selections stay possible and a differing one declines.
+    if autostart_locale_canonical_parts(base)
+        .is_some_and(|(lang, _, _)| lang == "c" || lang == "posix")
+    {
+        let mut out = autostart_kde_chain_for("C");
+        if let Some(first) = first.filter(|first| !first.is_empty()) {
+            let entry = autostart_kde_chain_for(first);
+            out.kde_maybe.extend(entry.kde);
+            out.kde_maybe.extend(entry.kde_maybe);
+            out.kde_maybe_country_of = entry.kde_maybe_country_of;
+            out.kde_maybe_script_country_of = entry.kde_maybe_script_country_of;
+            out.kde_maybe_c_prefix = entry.kde_maybe_c_prefix;
+            out.kde_uncertain = entry.kde_uncertain;
+        }
+        return out;
+    }
+    match first {
+        Some(first) if !first.is_empty() && autostart_locale_contradicts(first, base) => {
+            autostart_kde_chain_for(first)
+        }
+        _ => autostart_kde_chain_for(base),
+    }
 }
 
 /// Ordered `Name[LOCALE]` postfixes the session locale selects
 /// from under each chain, from the locale environment values
 /// (injected so tests never read the real environment).
 /// `LANGUAGE` is a colon-separated priority list and wins
-/// outright: each entry is tried with its full fallback chain
-/// before the next, and when none of them matches the
-/// unlocalised `Name` is used — the `LC_*`/`LANG` language is
-/// not consulted as a further fallback. Without `LANGUAGE`,
-/// the first non-empty of `LC_ALL`, `LC_MESSAGES`, `LANG` is
-/// the locale (empty values count as unset). The GLib chain
-/// always ends in `C`, even with no locale at all, so a
-/// `Name[C]` beside a different unlocalised `Name` is a chain
-/// disagreement (see [`AutostartLocaleCandidates`]) rather
-/// than silently the unlocalised value. `None` when a value
-/// that decides the selection is not a locale name this
-/// reader can match faithfully.
+/// outright for the spec/GLib chains: each entry is tried
+/// with its full fallback chain before the next, and when
+/// none of them matches the unlocalised `Name` is used — the
+/// `LC_*`/`LANG` language is not consulted as a further
+/// fallback. Without `LANGUAGE`, the first non-empty of
+/// `LC_ALL`, `LC_MESSAGES`, `LANG` is the locale (empty
+/// values count as unset). The GLib chain always ends in
+/// `C`, even with no locale at all, so a `Name[C]` beside a
+/// different unlocalised `Name` is a chain disagreement (see
+/// [`AutostartLocaleCandidates`]) rather than silently the
+/// unlocalised value. The KDE chain is the single locale of
+/// [`autostart_kde_locale_candidates`]. `None` when a value
+/// that decides the spec/GLib selection is not a locale name
+/// this reader can match faithfully.
 #[cfg(any(target_os = "linux", test))]
 fn autostart_locale_candidates(
     language: Option<&str>,
@@ -2213,7 +2444,61 @@ fn autostart_locale_candidates(
     if !candidates.glib.iter().any(|candidate| candidate == "C") {
         candidates.glib.push("C".to_string());
     }
+    let kde = autostart_kde_locale_candidates(language, lc_all, lc_messages, lang);
+    candidates.kde = kde.kde;
+    candidates.kde_maybe = kde.kde_maybe;
+    candidates.kde_maybe_country_of = kde.kde_maybe_country_of;
+    candidates.kde_maybe_script_country_of = kde.kde_maybe_script_country_of;
+    candidates.kde_maybe_c_prefix = kde.kde_maybe_c_prefix;
+    candidates.kde_uncertain = kde.kde_uncertain;
     Some(candidates)
+}
+
+/// Whether a localised key's locale is one KDE might select
+/// instead of its modelled chain (see
+/// [`AutostartLocaleCandidates`]): an extra exact form, a
+/// country/script-country form of a language whose default
+/// country is KDE's choice, or a `C…` key under `en_US`.
+#[cfg(any(target_os = "linux", test))]
+fn autostart_kde_maybe_key(candidates: &AutostartLocaleCandidates, locale: &str) -> bool {
+    if candidates.kde_maybe.iter().any(|maybe| maybe == locale) {
+        return true;
+    }
+    if candidates.kde_maybe_c_prefix && locale.starts_with('C') {
+        return true;
+    }
+    let country_form = |langs: &[String], script_country_only: bool| {
+        langs.iter().any(|lang| {
+            let Some(rest) = locale
+                .strip_prefix(lang.as_str())
+                .and_then(|rest| rest.strip_prefix('_'))
+            else {
+                return false;
+            };
+            let fields: Vec<&str> = rest.split('_').collect();
+            match fields.as_slice() {
+                // `lang_COUNTRY`: a two-letter or three-digit
+                // country, not a script-only `lang_Script`.
+                [country] => {
+                    !script_country_only
+                        && ((country.len() == 2
+                            && country.chars().all(|c| c.is_ascii_alphabetic()))
+                            || (country.len() == 3 && country.chars().all(|c| c.is_ascii_digit())))
+                }
+                // `lang_Script_COUNTRY`.
+                [script, country] => {
+                    script.len() == 4
+                        && script.chars().all(|c| c.is_ascii_alphabetic())
+                        && ((country.len() == 2
+                            && country.chars().all(|c| c.is_ascii_alphabetic()))
+                            || (country.len() == 3 && country.chars().all(|c| c.is_ascii_digit())))
+                }
+                _ => false,
+            }
+        })
+    };
+    country_form(&candidates.kde_maybe_country_of, false)
+        || country_form(&candidates.kde_maybe_script_country_of, true)
 }
 
 /// The entry's `Name` for `%c` expansion, keyfile-unescaped:
@@ -2226,8 +2511,8 @@ fn autostart_locale_candidates(
 /// does. `None` when the selected name is
 /// missing/empty/unparseable, when the locale selection itself
 /// is undecidable (`candidates` is `None`) while localised
-/// keys are present, when the spec and GLib fallback chains
-/// select different values (see
+/// keys are present, when the spec, GLib and KDE fallback
+/// chains select different values (see
 /// [`AutostartLocaleCandidates`]), or when a `Name[…]` key is
 /// not in `Name[lang[_FIELD][_FIELD][.ENCODING][@MODIFIER]]`
 /// form (which
@@ -2241,8 +2526,8 @@ fn autostart_locale_candidates(
 /// `vi_VN.UTF-8` selects it, `vi_VN`, `vi_VN.utf8` and
 /// `vi_VN.ISO8859-1` fall back past it), while the
 /// specification's key form has no encoding at all — so when
-/// such a key's stripped form is one either chain would try
-/// and its value differs from the value both chains select
+/// such a key's stripped form is one any chain would try
+/// and its value differs from the value every chain selects
 /// without it, which name the launching desktop expands is
 /// undecidable and the entry declines. An encoding key no
 /// chain tries, or one carrying the selected value, changes
@@ -2299,7 +2584,7 @@ fn autostart_entry_name(
     }
     let candidates = candidates?;
     // The raw value each chain selects: its first matching
-    // localisation, else the unlocalised `Name`. Both chains
+    // localisation, else the unlocalised `Name`. Every chain
     // must land on the same value for the expansion to be the
     // one the launching desktop performs.
     let select = |chain: &[String]| -> Option<&str> {
@@ -2314,16 +2599,36 @@ fn autostart_entry_name(
             .or(name.as_deref())
     };
     let selected = select(&candidates.spec);
-    if selected != select(&candidates.glib) {
+    if selected != select(&candidates.glib) || selected != select(&candidates.kde) {
         return None;
     }
-    // An encoding-bearing key either chain would try in
+    // A key KDE might select instead of its modelled chain
+    // (see `autostart_kde_maybe_key`), or any localised key
+    // when KDE's selection cannot be modelled, likewise
+    // declines unless it carries the agreed value; an
+    // unmodelled KDE selection might also land on the
+    // unlocalised `Name` itself.
+    if candidates.kde_uncertain && selected != name.as_deref() {
+        return None;
+    }
+    let kde_maybe_disagrees = localised.iter().any(|(locale, encoding, value)| {
+        encoding.is_none()
+            && (candidates.kde_uncertain || autostart_kde_maybe_key(candidates, locale))
+            && Some(value.as_str()) != selected
+    });
+    if kde_maybe_disagrees {
+        return None;
+    }
+    // An encoding-bearing key any chain would try in
     // stripped form may be the one the launching desktop
     // selects instead (see above); only a value identical to
     // the agreed selection leaves the expansion decidable.
     let encoding_disagrees = localised.iter().any(|(locale, encoding, value)| {
         encoding.is_some()
-            && (candidates.spec.contains(locale) || candidates.glib.contains(locale))
+            && (candidates.spec.contains(locale)
+                || candidates.glib.contains(locale)
+                || candidates.kde.contains(locale)
+                || autostart_kde_maybe_key(candidates, locale))
             && Some(value.as_str()) != selected
     });
     if encoding_disagrees {
@@ -5723,15 +6028,20 @@ mod tests {
     /// `LANGUAGE` (a colon-separated priority list, each entry
     /// with its full fallback chain, winning outright over the
     /// `LC_*`/`LANG` language), else the first non-empty of
-    /// `LC_ALL`, `LC_MESSAGES`, `LANG`. Two fallback chains
+    /// `LC_ALL`, `LC_MESSAGES`, `LANG`. Three fallback chains
     /// are modelled — the desktop-entry specification's
     /// (`lang_COUNTRY@MODIFIER`, `lang_COUNTRY`,
     /// `lang@MODIFIER`, `lang`, extended to script locales as
-    /// full form, script, country, language) and GLib's
+    /// full form, script, country, language), GLib's
     /// language list (modifier before country, a script
     /// locale's full form straight to the language, always
-    /// ending in `C`) — and `%c` expands only when both
-    /// select the same value. The locale values are injected,
+    /// ending in `C`) and KDE's single normalised locale
+    /// (exact `lang_COUNTRY`, else the bare language; only
+    /// the first `LANGUAGE` entry can take over from the
+    /// `LC_*`/`LANG` base, and a `C`/`POSIX` base ignores
+    /// `LANGUAGE` entirely) — and `%c` expands only when
+    /// every chain selects the same value. The locale
+    /// values are injected,
     /// never read from the real environment. No matching
     /// localisation and no unlocalised `Name`, a selected
     /// name that is empty/unparseable, a malformed `Name[…]`
@@ -5760,11 +6070,16 @@ mod tests {
         // country before the modifier, GLib the modifier
         // before the country and always ends in `C`; a script
         // locale's GLib chain skips the script and country
-        // intermediates the spec extension tries.
-        let chains = |spec: &[&str], glib: &[&str]| {
+        // intermediates the spec extension tries. KDE tries
+        // only its normalised `lang_COUNTRY` (the script form
+        // is a maybe) and the bare language.
+        let chains = |spec: &[&str], glib: &[&str], kde: &[&str], kde_maybe: &[&str]| {
             Some(AutostartLocaleCandidates {
                 spec: spec.iter().map(|c| c.to_string()).collect(),
                 glib: glib.iter().map(|c| c.to_string()).collect(),
+                kde: kde.iter().map(|c| c.to_string()).collect(),
+                kde_maybe: kde_maybe.iter().map(|c| c.to_string()).collect(),
+                ..Default::default()
             })
         };
         assert_eq!(
@@ -5772,6 +6087,8 @@ mod tests {
             chains(
                 &["sr_RS@latin", "sr_RS", "sr@latin", "sr"],
                 &["sr_RS@latin", "sr@latin", "sr_RS", "sr", "C"],
+                &["sr_RS", "sr"],
+                &["sr_Latn_RS"],
             )
         );
         assert_eq!(
@@ -5779,6 +6096,8 @@ mod tests {
             chains(
                 &["zh_Hans_CN", "zh_Hans", "zh_CN", "zh"],
                 &["zh_Hans_CN", "zh", "C"],
+                &["zh_CN", "zh"],
+                &["zh_Hans_CN"],
             )
         );
         assert_eq!(
@@ -5793,11 +6112,13 @@ mod tests {
                     "zh"
                 ],
                 &["zh_Hans_CN@foo", "zh@foo", "zh_Hans_CN", "zh", "C"],
+                &["zh_CN", "zh"],
+                &["zh_Hans_CN"],
             )
         );
         assert_eq!(
             autostart_locale_candidates(None, None, None, None),
-            chains(&[], &["C"])
+            chains(&[], &["C"], &["C"], &[])
         );
         // (body, LANGUAGE, LC_ALL, LC_MESSAGES, LANG, target)
         for (body, language, lc_all, lc_messages, lang, target) in [
@@ -5820,20 +6141,9 @@ mod tests {
                 Some("vi"),
                 "/opt/Trinh Chay/run",
             ),
-            // Fallback chain, most specific first: the full
-            // country+modifier form wins under both chains.
-            (
-                "Name=Plain\nName[sr]=Lang\nName[sr@latin]=Modifier\n\
-                 Name[sr_RS]=Country\nName[sr_RS@latin]=Full\nExec=/opt/%c/run\n",
-                None,
-                None,
-                None,
-                Some("sr_RS.UTF-8@latin"),
-                "/opt/Full/run",
-            ),
-            // Only one of country/modifier present: both chains
-            // land on it. Both present with different values
-            // declines below — the chains order them oppositely.
+            // The country form is where every chain lands when
+            // no modifier key competes; a modifier key KDE
+            // never selects declines below.
             (
                 "Name=Plain\nName[sr]=Lang\nName[sr_RS]=Country\nExec=/opt/%c/run\n",
                 None,
@@ -5849,14 +6159,6 @@ mod tests {
                 None,
                 Some("sr_RS@latin"),
                 "/opt/Same/run",
-            ),
-            (
-                "Name=Plain\nName[sr]=Lang\nName[sr@latin]=Modifier\nExec=/opt/%c/run\n",
-                None,
-                None,
-                None,
-                Some("sr_RS@latin"),
-                "/opt/Modifier/run",
             ),
             (
                 "Name=Plain\nName[sr]=Lang\nExec=/opt/%c/run\n",
@@ -5884,8 +6186,8 @@ mod tests {
                 Some("sr@latin"),
                 "/opt/Lang/run",
             ),
-            // An encoding-bearing key carrying the value both
-            // chains already select, and one no chain tries,
+            // An encoding-bearing key carrying the value every
+            // chain already selects, and one no chain tries,
             // change nothing (differing ones decline below).
             (
                 "Name[vi]=Same\nName[vi.UTF-8]=Same\nExec=/opt/%c/run\n",
@@ -5912,14 +6214,6 @@ mod tests {
                 None,
                 Some("vi_VN"),
                 "/opt/Fr/run",
-            ),
-            (
-                "Name[vi]=Vi\nExec=/opt/%c/run\n",
-                Some("fr_CA:vi"),
-                None,
-                None,
-                None,
-                "/opt/Vi/run",
             ),
             // LANGUAGE matching nothing falls back to the
             // unlocalised Name, not to the LANG language.
@@ -5966,18 +6260,10 @@ mod tests {
                 Some("de_DE"),
                 "/opt/De/run",
             ),
-            // Script locales: the full form and the bare
-            // language are where both chains agree, so those
-            // expand instead of declining outright.
-            (
-                "Name=Plain\nName[zh]=Lang\nName[zh_CN]=Country\n\
-                 Name[zh_Hans]=Script\nName[zh_Hans_CN]=Full\nExec=/opt/%c/run\n",
-                None,
-                None,
-                None,
-                Some("zh_Hans_CN.UTF-8"),
-                "/opt/Full/run",
-            ),
+            // Script locales: the bare language is where every
+            // chain agrees, so that expands instead of
+            // declining outright; the full script form KDE
+            // normalises away declines below.
             (
                 "Name=Plain\nName[zh]=Lang\nExec=/opt/%c/run\n",
                 None,
@@ -5987,38 +6273,12 @@ mod tests {
                 "/opt/Lang/run",
             ),
             (
-                "Name=Plain\nName[zh_Hant_TW]=Full\nExec=/opt/%c/run\n",
-                None,
-                None,
-                None,
-                Some("zh_Hant_TW"),
-                "/opt/Full/run",
-            ),
-            (
                 "Name=Plain\nName[sr]=Lang\nExec=/opt/%c/run\n",
                 None,
                 None,
                 None,
                 Some("sr_Latn_RS"),
                 "/opt/Lang/run",
-            ),
-            // A script-only locale and a script locale's
-            // modifier are likewise agreed by both chains.
-            (
-                "Name=Plain\nName[zh_Hans]=Script\nExec=/opt/%c/run\n",
-                None,
-                None,
-                None,
-                Some("zh_Hans"),
-                "/opt/Script/run",
-            ),
-            (
-                "Name=Plain\nName[zh@foo]=Modifier\nExec=/opt/%c/run\n",
-                None,
-                None,
-                None,
-                Some("zh_Hans_CN@foo"),
-                "/opt/Modifier/run",
             ),
             // A script key the session does not select does not
             // block the unlocalised Name.
@@ -6031,17 +6291,19 @@ mod tests {
                 "/opt/Plain/run",
             ),
             // LANGUAGE entries with script locales chain per
-            // entry before the next list entry.
+            // entry before the next list entry; KDE's single
+            // locale is the first entry's language here.
             (
                 "Name=Plain\nName[zh]=Zh\nName[vi]=Vi\nExec=/opt/%c/run\n",
                 Some("zh_Hans_CN:vi_VN"),
                 None,
                 None,
-                None,
+                Some("zh_CN"),
                 "/opt/Zh/run",
             ),
-            // Name[C] does not shadow a localisation both
-            // chains select first.
+            // Name[C] does not shadow a localisation every
+            // chain selects first (outside an en_US KDE
+            // locale, which keeps it — see below).
             (
                 "Name=Plain\nName[C]=CName\nName[vi]=Vi\nExec=/opt/%c/run\n",
                 None,
@@ -6049,6 +6311,36 @@ mod tests {
                 None,
                 Some("vi_VN"),
                 "/opt/Vi/run",
+            ),
+            // KDE agreeing: the first LANGUAGE entry is its
+            // locale, a bare LANGUAGE language beside the same
+            // country LANG selects the country value every
+            // chain lands on, and an en_US Name[C] carrying
+            // the selected value changes nothing.
+            (
+                "Name=Plain\nName[vi]=Vi\nName[fr]=Fr\nExec=/opt/%c/run\n",
+                Some("vi:fr"),
+                None,
+                None,
+                Some("vi_VN"),
+                "/opt/Vi/run",
+            ),
+            (
+                "Name=Plain\nName[fr_FR]=Same\nName[fr]=Same\nExec=/opt/%c/run\n",
+                Some("fr"),
+                None,
+                None,
+                Some("fr_FR.UTF-8"),
+                "/opt/Same/run",
+            ),
+            (
+                "Name=Plain\nName[en_US]=Country\nName[en]=Lang\n\
+                 Name[C]=Country\nExec=/opt/%c/run\n",
+                None,
+                None,
+                None,
+                Some("en_US.UTF-8"),
+                "/opt/Country/run",
             ),
             // The C locale selects Name[C], else the unlocalised.
             (
@@ -6270,7 +6562,7 @@ mod tests {
             // Name[vi.UTF-8] only under an exactly matching
             // session encoding and the specification's key
             // form has no encoding, so a differing value on a
-            // key either chain tries in stripped form is
+            // key any chain tries in stripped form is
             // undecidable — beside the bare key, on its own
             // beside the plain Name (matching, non-matching
             // and absent session encoding alike), and on a
@@ -6325,6 +6617,151 @@ mod tests {
                 None,
                 None,
                 Some("a_b_c_d"),
+            ),
+            // KDE never selects a @modifier, script-only or
+            // script-country key, and never a later LANGUAGE
+            // entry with no base locale to refine: the spec
+            // and GLib chains agree on these, KDE lands on the
+            // country, language or plain value instead.
+            (
+                "Name=Plain\nName[sr]=Lang\nName[sr@latin]=Modifier\n\
+                 Name[sr_RS]=Country\nName[sr_RS@latin]=Full\nExec=/opt/%c/run\n",
+                None,
+                None,
+                None,
+                Some("sr_RS.UTF-8@latin"),
+            ),
+            (
+                "Name=Plain\nName[sr]=Lang\nName[sr@latin]=Modifier\nExec=/opt/%c/run\n",
+                None,
+                None,
+                None,
+                Some("sr_RS@latin"),
+            ),
+            (
+                "Name[vi]=Vi\nExec=/opt/%c/run\n",
+                Some("fr_CA:vi"),
+                None,
+                None,
+                None,
+            ),
+            (
+                "Name=Plain\nName[zh]=Lang\nName[zh_CN]=Country\n\
+                 Name[zh_Hans]=Script\nName[zh_Hans_CN]=Full\nExec=/opt/%c/run\n",
+                None,
+                None,
+                None,
+                Some("zh_Hans_CN.UTF-8"),
+            ),
+            (
+                "Name=Plain\nName[zh_Hant_TW]=Full\nExec=/opt/%c/run\n",
+                None,
+                None,
+                None,
+                Some("zh_Hant_TW"),
+            ),
+            (
+                "Name=Plain\nName[zh_Hans]=Script\nExec=/opt/%c/run\n",
+                None,
+                None,
+                None,
+                Some("zh_Hans"),
+            ),
+            (
+                "Name=Plain\nName[zh@foo]=Modifier\nExec=/opt/%c/run\n",
+                None,
+                None,
+                None,
+                Some("zh_Hans_CN@foo"),
+            ),
+            // KDE selects from a single locale, not the whole
+            // LANGUAGE list: a later list entry, a C/POSIX base
+            // or first entry, an empty first entry, and a bare
+            // LANGUAGE language beside a country LANG all select
+            // a different name there than the chains above.
+            (
+                "Name=Plain\nName[vi]=Vi\nExec=/opt/%c/run\n",
+                Some("fr:vi"),
+                None,
+                None,
+                Some("fr_FR"),
+            ),
+            (
+                "Name=Plain\nName[vi]=Vi\nExec=/opt/%c/run\n",
+                Some("vi"),
+                None,
+                None,
+                Some("C"),
+            ),
+            (
+                "Name=Plain\nName[vi]=Vi\nExec=/opt/%c/run\n",
+                Some("vi"),
+                Some("POSIX"),
+                None,
+                Some("vi_VN"),
+            ),
+            (
+                "Name=Plain\nName[vi]=Vi\nExec=/opt/%c/run\n",
+                Some("C:vi"),
+                None,
+                None,
+                Some("fr_FR"),
+            ),
+            (
+                "Name=Plain\nName[vi]=Vi\nExec=/opt/%c/run\n",
+                Some(":vi"),
+                None,
+                None,
+                Some("fr_FR"),
+            ),
+            (
+                "Name=Plain\nName[fr_FR]=Country\nName[fr]=Lang\nExec=/opt/%c/run\n",
+                Some("fr"),
+                None,
+                None,
+                Some("fr_FR.UTF-8"),
+            ),
+            // KDE's single locale is normalised (country case)
+            // and its en_US form also keeps a Name[C] key, so
+            // both can shadow what the other chains select.
+            (
+                "Name=Plain\nName[vi_VN]=Country\nName[vi]=Lang\nExec=/opt/%c/run\n",
+                None,
+                None,
+                None,
+                Some("vi_vn.UTF-8"),
+            ),
+            (
+                "Name=Plain\nName[en]=Lang\nName[C]=CName\nExec=/opt/%c/run\n",
+                None,
+                None,
+                None,
+                Some("en_US.UTF-8"),
+            ),
+            // A bare language's default country is KDE's
+            // choice, a C.UTF-8 base may or may not let
+            // LANGUAGE take over there, and a three-letter
+            // language may canonicalise to another form.
+            (
+                "Name=Plain\nName[vi_VN]=Country\nName[vi]=Lang\nExec=/opt/%c/run\n",
+                None,
+                None,
+                None,
+                Some("vi"),
+            ),
+            (
+                "Name=Plain\nName[vi]=Vi\nExec=/opt/%c/run\n",
+                Some("vi"),
+                Some("C.UTF-8"),
+                None,
+                Some("vi_VN"),
+            ),
+            (
+                "Name=Plain\nName[fil]=Lang\nExec=/opt/%c/run\n",
+                None,
+                None,
+                None,
+                Some("fil_PH"),
             ),
         ] {
             let r = reg(body, language, lc_all, lc_messages, lang);
