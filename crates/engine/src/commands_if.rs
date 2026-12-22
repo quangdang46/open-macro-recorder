@@ -12,7 +12,8 @@
 use std::path::Path;
 
 use crate::command::{
-    escape_text, escape_text_last_field, like, CommandContext, CommandKind, MacroCommand,
+    escape_text, escape_text_last_field, like, raw_last_field, CommandContext, CommandKind,
+    MacroCommand,
 };
 use crate::commands::flow::skip_to_else_or_endif;
 use crate::dotnet_regex::{compile_user_regex, fancy_is_match_warned, UserRegex};
@@ -273,7 +274,7 @@ impl MacroCommand for IfFileExistsCommand {
         vec!["IF FILE EXISTS".to_string(), self.filename.clone()]
     }
     fn to_line(&self) -> String {
-        format!("IF FILE EXISTS : {}", self.filename)
+        format!("IF FILE EXISTS : {}", raw_last_field(&self.filename))
     }
     fn kind(&self) -> CommandKind {
         CommandKind::If

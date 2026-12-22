@@ -63,27 +63,35 @@
 //!     `PLAY MACRO`/`DELETE FILE`/`IF FILE EXISTS`/`COPY FILE`/`OPEN FILE`
 //!     paths and arguments, `TYPE DATE`, `TYPE ENVIRONMENT`, `OPEN
 //!     WEBSITE`, `RASCONNECT`, `REPEAT`/`SET CLIPBOARD` prompt text. Their
-//!     `" :: "` is literal (raw-field fixtures). The raw TEXT fields
-//!     that are a command's last field (`TYPE DATE`, `TYPE
+//!     `" :: "` is literal (raw-field fixtures), and `{#crlf#}` is
+//!     literal too except in `RUN CSHARP`. The raw fields that are a
+//!     command's last field and re-join the split tail on load
+//!     (`GOTO`, `PLAY MACRO`, `IF FILE EXISTS`, `TYPE DATE`, `TYPE
 //!     ENVIRONMENT`, `SET CLIPBOARD` prompt text, `RUN CSHARP` code)
-//!     re-join the split tail on load, so an interior `" : "` there
-//!     round-trips verbatim; the remaining raw fields (paths, names,
-//!     URLs, the middle-field `REPEAT` prompt) cannot represent
-//!     `" : "`: it re-splits on save/reload, truncating the value
-//!     and shifting later fields. Escaping those fields would change
-//!     the meaning of existing files (a file named `a :: b.txt` would
+//!     carry an interior `" : "` verbatim, and every raw last field
+//!     (those plus `DELETE FILE`, `COPY FILE` destination, `OPEN
+//!     WEBSITE`, `RASCONNECT`) writes a trailing `" :"` / lone `":"`
+//!     with a sacrificial `" :"` suffix (`raw_last_field`) for the
+//!     trailing strip to consume, so those tail shapes reload
+//!     exactly too. `LABEL`/`COMMENT` are prefix fields — never
+//!     stripped or split — so every spelling is already exact. The
+//!     remaining raw shapes cannot be represented: an interior
+//!     `" : "` in a non-re-joined last field (`DELETE FILE`, `COPY
+//!     FILE` destination, `OPEN WEBSITE`, `RASCONNECT`) or in a
+//!     middle field (`OPEN FILE` filename/arguments, `COPY FILE`
+//!     source), and a trailing `" :"` in a middle field (those plus
+//!     the `REPEAT` prompt, whose loader anchors the last two fields
+//!     and re-joins the prompt, so its interior `" : "` and lone
+//!     `":"` do round-trip). Escaping those fields would change the
+//!     meaning of existing files (a file named `a :: b.txt` would
 //!     load as `a : b.txt`), and joining trailing fields on parse
 //!     would break the extra-fields-ignored behaviour of hand-edited
 //!     files — so the format keeps the loss there and the edit
-//!     dialogs reject `" : "` in those fields instead. A raw LAST field
-//!     of exactly `":"` is likewise unrepresentable (its line ends in
-//!     `" : :"`, the trailing strip leaves a dangling-colon keyword,
-//!     and the row vanishes); a lone `":"` in a middle field
-//!     re-splits to itself. Paste and ImportMacro feed text through
-//!     this same parser, so they cannot smuggle an unrepresentable
-//!     raw value into the collection either — truncation/shift
-//!     happens at parse time, and serialize -> re-parse is stable
-//!     from there.
+//!     dialogs reject those spellings instead. Paste and
+//!     ImportMacro feed text through this same parser, so they
+//!     cannot smuggle an unrepresentable raw value into the
+//!     collection either — truncation/shift happens at parse time,
+//!     and serialize -> re-parse is stable from there.
 //! * All `int`/`uint` parsing and array indexing — return `Err(message)` for
 //!   malformed fields, mirroring `int.Parse`/`array[n]` throws.
 //! * Coordinate prefixes `R`/`C`, rect field orders, base64 image payloads,

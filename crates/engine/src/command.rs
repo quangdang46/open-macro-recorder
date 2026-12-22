@@ -1468,11 +1468,30 @@ pub fn escape_text(s: &str) -> String {
 /// SET CLIPBOARD) must use plain [`escape_text`], where a trailing
 /// `" :"` instead merges with the following separator.
 pub fn escape_text_last_field(s: &str) -> String {
-    let escaped = escape_text(s);
-    if escaped == ":" || escaped.ends_with(" :") {
-        format!("{escaped} :")
+    raw_last_field(&escape_text(s))
+}
+
+/// Sacrificial-suffix writer for a RAW text payload that is the LAST
+/// field of its command line (GOTO / PLAY MACRO / TYPE DATE / TYPE
+/// ENVIRONMENT / SET CLIPBOARD prompt / IF FILE EXISTS / DELETE FILE
+/// / COPY FILE destination / OPEN WEBSITE / RASCONNECT / RUN CSHARP
+/// after its line-break escaping): same trailing-`" :"` strip hazard
+/// as [`escape_text_last_field`], so a lone `":"` or a trailing
+/// `" :"` gets one sacrificial `" :"` appended for the strip to
+/// consume and reloads exactly — including under older parsers,
+/// which strip the same suffix and recover the same value. Every
+/// other value is byte-identical to before. This only covers the
+/// tail shapes: an interior `" : "` in a last field whose loader
+/// does not re-join the tail (DELETE FILE, COPY FILE destination,
+/// OPEN WEBSITE, RASCONNECT) still re-splits, so those dialogs keep
+/// refusing it; the re-joined last fields carry it verbatim.
+/// LABEL / COMMENT must NOT use this — they are prefix fields the
+/// loader never strips or splits, so their payload is already exact.
+pub fn raw_last_field(s: &str) -> String {
+    if s == ":" || s.ends_with(" :") {
+        format!("{s} :")
     } else {
-        escaped
+        s.to_string()
     }
 }
 

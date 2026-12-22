@@ -476,7 +476,11 @@ pub fn validate_settings_draft(
 ) -> Result<(), &'static str> {
     let abort_vk = sanitize_hotkey_vk(draft.abort_play_key);
     let abort_mods = draft.abort_play_key_mod & LAUNCHER_MOD_MASK;
-    let unchanged_from_stored = abort_vk == sanitize_hotkey_vk(settings.abort_play_key)
+    // Effective-chord unchanged, like the main dialog: respelling
+    // a stored abort chord to its alias VK arms the same chord,
+    // so a pre-existing conflict stays exempt.
+    let unchanged_from_stored = canonical_hotkey_vk(abort_vk)
+        == canonical_hotkey_vk(sanitize_hotkey_vk(settings.abort_play_key))
         && abort_mods == settings.abort_play_key_mod.0 & LAUNCHER_MOD_MASK;
     if abort_vk != 0
         && !unchanged_from_stored
@@ -4650,6 +4654,13 @@ mod tests {
             ..settings.clone()
         };
         assert_eq!(validate_settings_draft(&draft, &preexisting), Ok(()));
+
+        // Respelling the stored abort chord to Play/Pause's own
+        // spelling arms the identical chord, so the pre-existing
+        // exemption still applies.
+        let mut respelled = draft.clone();
+        respelled.abort_play_key = 0x2C;
+        assert_eq!(validate_settings_draft(&respelled, &preexisting), Ok(()));
 
         // Editing an enabled entry onto another enabled entry's
         // alias chord rejects as a duplicate.

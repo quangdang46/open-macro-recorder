@@ -5958,12 +5958,12 @@ fn fold_recent_components(components: &[std::ffi::OsString]) -> Vec<std::ffi::Os
 /// `.bak` trace, so a false positive there costs one unneeded
 /// backup, while a true `..` alias pair behind a dead spelling
 /// is recognised with no filesystem probe at all.
-fn normalised_recent_components(p: &str) -> Vec<std::ffi::OsString> {
+fn normalised_recent_components(p: &Path) -> Vec<std::ffi::OsString> {
     use std::path::Component;
     // (component, is a normal name a `..` may collapse)
     let mut out: Vec<(std::ffi::OsString, bool)> = Vec::new();
     let mut rooted = false;
-    for component in Path::new(p).components() {
+    for component in p.components() {
         match component {
             Component::CurDir => {}
             Component::ParentDir => {
@@ -5982,6 +5982,22 @@ fn normalised_recent_components(p: &str) -> Vec<std::ffi::OsString> {
     }
     let components: Vec<std::ffi::OsString> = out.into_iter().map(|(c, _)| c).collect();
     fold_recent_components(&components)
+}
+
+/// Whether two Recent spellings denote the same path under lexical
+/// normalisation alone: `.`/`..` segments collapsed, doubled
+/// separators and a trailing separator ignored, case folded where
+/// the platform filesystem is conventionally case-insensitive.
+/// Deliberately probes nothing on the filesystem — the caller is
+/// pruning a just-confirmed-missing entry, and canonicalising the
+/// other stored spellings could park the UI on a dead share (see
+/// [`recent_path_keys_bounded`]). A symlinked-directory alias of a
+/// missing file therefore does not match and keeps its own slot
+/// until it is picked (and pruned) itself. Relative spellings are
+/// compared as given; callers that resolve against the working
+/// directory should resolve both sides first.
+pub fn same_recent_path(a: &Path, b: &Path) -> bool {
+    normalised_recent_components(a) == normalised_recent_components(b)
 }
 
 /// Which spellings could be an alias of another spelling in the
@@ -6360,7 +6376,7 @@ fn apply_recent_lossy_fallback(
             keys[idx] = RecentPathKey::Canonical(canonical);
             continue;
         }
-        let normalised = normalised_recent_components(spelling);
+        let normalised = normalised_recent_components(Path::new(spelling));
         let adopted = keys.iter().enumerate().find_map(|(other, key)| {
             if other == idx {
                 return None;
@@ -6419,7 +6435,37 @@ fn add_recent_file_within(
         false,
     );
     let (key, existing_keys) = keys.split_first().expect("new spelling keyed first");
-    match existing_keys.iter().position(|k| k == key) {
+    // The handed-in list is not guaranteed clean: entries that were
+    // missing at load keyed lexically, so two spellings of one file
+    // (`sub/../a.mcr` next to `a.mcr`, a symlinked alias) can both
+    // hold slots until the file exists and a record keys them
+    // canonically. Recording must not leave that duplicate (or a
+    // blank phantom row) behind for the menu and the next save —
+    // drop blanks and later duplicate keys first, keeping the
+    // first (most recent) spelling, exactly as load cleaning does.
+    // Keys that fell back to lexical past the canonicalisation
+    // budget only collide on spelling variants that are the same
+    // path by construction (`.`/doubled/trailing separators), so
+    // this never merges two distinct files.
+    let cleaned_keys: Vec<&RecentPathKey> = {
+        let mut seen: Vec<&RecentPathKey> = Vec::with_capacity(files.len());
+        let mut keep: Vec<bool> = Vec::with_capacity(files.len());
+        for (entry, entry_key) in files.iter().zip(existing_keys.iter()) {
+            let duplicate = entry.trim().is_empty() || seen.contains(&entry_key);
+            if !duplicate {
+                seen.push(entry_key);
+            }
+            keep.push(!duplicate);
+        }
+        let mut index = 0;
+        files.retain(|_| {
+            let kept = keep[index];
+            index += 1;
+            kept
+        });
+        seen
+    };
+    match cleaned_keys.iter().position(|k| *k == key) {
         Some(0) => {}
         Some(idx) => files.swap(0, idx),
         None => {
@@ -7880,6 +7926,73 @@ mod tests {
         add_recent_file(&mut files, "/new.mcr");
         assert_eq!(files.len(), MAX_RECENT_FILES);
         assert_eq!(files[0], "/new.mcr");
+    }
+
+    #[test]
+    fn add_recent_file_drops_existing_blank_and_duplicate_entries() {
+        // The in-memory list can carry a blank phantom row and two
+        // spellings of one file (both keyed lexically while the
+        // file was missing at load). Recording anything must clean
+        // them out instead of persisting them again — and the
+        // swap-to-front quirk then applies to the cleaned list.
+        let mut files = vec![
+            "/macros/a.mcr".to_string(),
+            "/macros/./a.mcr".to_string(),
+            "   ".to_string(),
+            "/macros/b.mcr".to_string(),
+        ];
+        add_recent_file(&mut files, "/macros/b.mcr");
+        assert_eq!(files, ["/macros/b.mcr", "/macros/a.mcr"]);
+
+        // A trailing separator is the same spelling, not a second
+        // entry; recording an unrelated file still cleans up.
+        let mut files = vec!["/macros/a.mcr/".to_string(), "/macros/a.mcr".to_string()];
+        add_recent_file(&mut files, "/macros/c.mcr");
+        assert_eq!(files, ["/macros/a.mcr/", "/macros/c.mcr"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn add_recent_file_drops_alias_duplicate_once_file_exists() {
+        // Both spellings survived load cleaning while the file was
+        // missing (lexical keys differ across `..`). Once the file
+        // exists, the next record keys them canonically and must
+        // drop the duplicate slot even when recording a third file.
+        let store = temp_file("recent-add-alias-dup");
+        let dir = store.parent().unwrap().to_path_buf();
+        let real_dir = dir.join("real");
+        fs::create_dir_all(real_dir.join("sub")).unwrap();
+        let real = real_dir.join("a.mcr");
+        fs::write(&real, "DELAY : 1\n").unwrap();
+        let via_dotdot = real_dir
+            .join("sub")
+            .join("..")
+            .join("a.mcr")
+            .to_string_lossy()
+            .into_owned();
+        let real_s = real.to_string_lossy().into_owned();
+        let mut files = vec![via_dotdot.clone(), real_s, "/macros/x.mcr".to_string()];
+        add_recent_file(&mut files, "/macros/x.mcr");
+        assert_eq!(files, ["/macros/x.mcr".to_string(), via_dotdot]);
+    }
+
+    #[test]
+    fn same_recent_path_normalises_spellings_without_probing() {
+        assert!(same_recent_path(
+            Path::new("/macros/sub/../a.mcr"),
+            Path::new("/macros/a.mcr")
+        ));
+        assert!(same_recent_path(
+            Path::new("/macros//./a.mcr/"),
+            Path::new("/macros/a.mcr")
+        ));
+        assert!(!same_recent_path(
+            Path::new("/macros/a.mcr"),
+            Path::new("/macros/b.mcr")
+        ));
+        // A `..` that escapes a relative path is kept, so it cannot
+        // collapse onto a sibling spelling.
+        assert!(!same_recent_path(Path::new("../a.mcr"), Path::new("a.mcr")));
     }
 
     #[test]

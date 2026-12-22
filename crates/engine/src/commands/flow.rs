@@ -4,7 +4,7 @@
 //! `PlayMacroCommand` from the specification, plus the `SkipToENDIF` /
 //! `SkipToELSEOrENDIF` depth-counted scans shared with the IF commands.
 
-use crate::command::{CommandContext, CommandKind, MacroCommand};
+use crate::command::{raw_last_field, CommandContext, CommandKind, MacroCommand};
 
 /// The matching ENDREPEAT of the REPEAT at `repeat_index`, depth-counted
 /// like the EXIT LOOP scan. `None` for an unterminated REPEAT, whose body
@@ -392,7 +392,7 @@ impl MacroCommand for GotoCommand {
         vec!["GOTO".to_string(), self.label_name.clone()]
     }
     fn to_line(&self) -> String {
-        format!("GOTO : {}", self.label_name)
+        format!("GOTO : {}", raw_last_field(&self.label_name))
     }
     fn apply_import_suffix(&mut self, suffix: &str) {
         self.label_name.push_str(suffix);
@@ -647,7 +647,7 @@ impl MacroCommand for PlayMacroCommand {
         vec!["PLAY MACRO".to_string(), self.filename.clone()]
     }
     fn to_line(&self) -> String {
-        format!("PLAY MACRO : {}", self.filename)
+        format!("PLAY MACRO : {}", raw_last_field(&self.filename))
     }
     fn play_macro_path(&self) -> Option<String> {
         Some(self.filename.clone())

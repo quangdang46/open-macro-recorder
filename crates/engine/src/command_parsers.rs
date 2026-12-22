@@ -933,4 +933,112 @@ mod tests {
             "REPEAT : 5 : 0 : 0 : p : 0 : 0"
         );
     }
+
+    #[test]
+    fn raw_text_fields_trailing_colon_and_padding_survive_save_reload() {
+        // Every free-text field outside the escaped TYPE TEXT /
+        // MESSAGE BOX / IF MESSAGE / clipboard-text family: a
+        // trailing " :" or lone ":" used to be eaten by the
+        // loader's trailing-strip (the row vanished for ":") and
+        // the dialogs refused those spellings. Raw last fields now
+        // write a sacrificial " :" the strip consumes; re-joined
+        // last fields also carry an interior " : " verbatim;
+        // LABEL/COMMENT prefix payloads were always exact. Each
+        // canonical line below must parse to exactly one command
+        // and re-serialize byte-identically (twice).
+        fn round_trip(line: &str) -> String {
+            let cmds = crate::mcr::parse_commands(&format!("{line}\n")).unwrap();
+            assert_eq!(cmds.len(), 1, "`{line}`");
+            let line = cmds[0].lock().unwrap().to_line();
+            line
+        }
+        // Canonical writer spelling of a raw last-field value.
+        fn canon(value: &str) -> String {
+            if value == ":" || value.ends_with(" :") {
+                format!("{value} :")
+            } else {
+                value.to_string()
+            }
+        }
+        // Re-joined raw last fields: every spelling is exact,
+        // including literal " :: " / "{#crlf#}" (raw, not escapes)
+        // and leading/trailing padding.
+        for kw in [
+            "GOTO",
+            "PLAY MACRO",
+            "IF FILE EXISTS",
+            "TYPE DATE",
+            "TYPE ENVIRONMENT",
+        ] {
+            for value in [
+                ":",
+                "a :",
+                "a : b",
+                "a : : b",
+                "a :: b",
+                "x{#crlf#}y",
+                " pad ",
+                "a : ",
+            ] {
+                let line = format!("{kw} : {}", canon(value));
+                assert_eq!(round_trip(&line), line, "`{line}`");
+                assert_eq!(round_trip(&round_trip(&line)), line, "`{line}`");
+            }
+        }
+        // Non-re-joined raw last fields: tail shapes exact via the
+        // sacrificial suffix; interior " : " stays unrepresentable
+        // (dialogs refuse it — pinned in the UI tests).
+        for kw in ["DELETE FILE", "OPEN WEBSITE", "RASCONNECT"] {
+            for value in [":", "a :", "a :: b", "x{#crlf#}y", " pad "] {
+                let line = format!("{kw} : {}", canon(value));
+                assert_eq!(round_trip(&line), line, "`{line}`");
+            }
+        }
+        for value in [":", "a :", "a :: b", " pad "] {
+            let line = format!("COPY FILE : from.txt : {}", canon(value));
+            assert_eq!(round_trip(&line), line, "`{line}`");
+            // SET CLIPBOARD prompt text is a re-joined raw last
+            // field, so an interior separator is exact there too.
+            let line = format!("SET CLIPBOARD : x : 1 : {}", canon(value));
+            assert_eq!(round_trip(&line), line, "`{line}`");
+        }
+        let line = "SET CLIPBOARD : x : 1 : Enter : value : :";
+        assert_eq!(round_trip(line), line);
+        // RUN CSHARP: re-joined, " :: " literal, line breaks via
+        // "{#crlf#}", trailing " :" carried by the suffix. (A
+        // literal "{#crlf#}" in code loads as a line break — the
+        // dialog refuses that spelling.)
+        for line in [
+            "RUN CSHARP : var x = a ? 1 : 2;",
+            "RUN CSHARP : a :: b",
+            "RUN CSHARP : code : :",
+            "RUN CSHARP : line1{#crlf#}line2 : :",
+        ] {
+            assert_eq!(round_trip(line), line, "`{line}`");
+        }
+        // LABEL / COMMENT prefix payloads: verbatim, no suffix.
+        for kw in ["LABEL", "COMMENT"] {
+            for value in [":", "a :", "a : b", "a :: b", "x{#crlf#}y", " pad "] {
+                let line = format!("{kw} : {value}");
+                assert_eq!(round_trip(&line), line, "`{line}`");
+            }
+        }
+        // Middle fields that already round-trip: REPEAT prompt
+        // (anchored re-join) interior/lone, OPEN FILE lone colons,
+        // caption lone ":" and literal "{#crlf#}" (not special in
+        // titles), caption interior " : " via the " :: " escape.
+        for line in [
+            "REPEAT : 0 : 1 : 0 : How many : times? : 0 : 0",
+            "REPEAT : 0 : 1 : 0 : : : 0 : 0",
+            "OPEN FILE : : : : : 0",
+            "COPY FILE : : : to.txt",
+            "WAIT FOR : : : appear : 0 : 0",
+            "WAIT FOR : a :: b : appear : 0 : 0",
+            "WAIT FOR : x{#crlf#}y : appear : 0 : 0",
+            "IF WINDOW EXISTS : a :: b : 0",
+            "IF PROCESS EXISTS : : : 0",
+        ] {
+            assert_eq!(round_trip(line), line, "`{line}`");
+        }
+    }
 }
