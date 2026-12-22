@@ -132,7 +132,14 @@ fn strip_zero_width(text: &str) -> String {
 /// and taskbar an unbounded string. An ordinary path renders
 /// exactly as before; the stored path itself is untouched.
 pub fn bounded_title_path_line(path: &str) -> String {
-    bounded_joining_display_line(&strip_zero_width(path))
+    let line = bounded_joining_display_line(&strip_zero_width(path));
+    if line.is_empty() && !path.is_empty() {
+        // A name of nothing but dropped zero-width chars would
+        // render empty and read as no file at all; escape it like
+        // a notice line so it stays visibly a name.
+        return bounded_display_line(path);
+    }
+    line
 }
 
 /// Dialog texts for one drain of backend warnings. A warning can
@@ -306,6 +313,14 @@ mod tests {
         let line = bounded_title_path_line(&long);
         assert!(line.chars().count() <= 384, "{}", line.len());
         assert!(line.ends_with("tail.mcr"), "{line:?}");
+        // Empty stays empty (the Untitled title), but a name of
+        // nothing but dropped zero-width chars escapes instead of
+        // rendering as no name at all.
+        assert_eq!(bounded_title_path_line(""), "");
+        assert_eq!(
+            bounded_title_path_line("\u{200b}\u{2060}"),
+            "\\u{200b}\\u{2060}"
+        );
     }
 
     #[test]

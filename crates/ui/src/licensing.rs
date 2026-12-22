@@ -117,7 +117,14 @@ impl LicenseState {
     /// `"OpenMacroRecorder - {path}"`.
     pub fn title_base(&self, file_path: Option<&str>, document_touched: bool) -> String {
         match file_path {
-            Some(path) if !path.is_empty() => format!("OpenMacroRecorder - {path}"),
+            // Display only, same rendering as the main window's
+            // title path: one bounded escaped line, so a crafted
+            // name cannot forge/reorder/hide inside the title or
+            // make it unbounded. Ordinary paths render verbatim.
+            Some(path) if !path.is_empty() => format!(
+                "OpenMacroRecorder - {}",
+                crate::dialog_text::bounded_title_path_line(path)
+            ),
             _ if document_touched => "OpenMacroRecorder - Untitled".to_string(),
             _ => "Macro Recorder".to_string(),
         }
@@ -861,6 +868,45 @@ mod tests {
             "OpenMacroRecorder - Untitled"
         );
         assert_eq!(lic.title_base(None, false), "Macro Recorder");
+    }
+
+    #[test]
+    fn window_title_path_is_one_bounded_escaped_line() {
+        // The composed title must render the path like the main
+        // window does (one bounded escaped line), never verbatim:
+        // a crafted name cannot forge a second title line, reorder
+        // or hide inside its own, or hand the titlebar an
+        // unbounded string. An ordinary path is unchanged.
+        let lic = LicenseState::new("", "");
+        let evil = "/tmp/evil\nOpenMacroRecorder - fake\r\t\u{1b}[31m\u{202e}\
+                    a\u{200b}b \u{200c} c \u{200d} d\u{2060}e\u{00ad}f\u{feff}g.mcr";
+        let title = lic.window_title(Some(evil), true);
+        assert_eq!(title.lines().count(), 1, "{title:?}");
+        assert!(
+            title.contains(
+                "evil\\nOpenMacroRecorder - fake\\r\\t\\u{1b}[31m\\u{202e}\
+                 ab  c  de\\u{ad}f\\u{feff}g.mcr (UNLICENSED)"
+            ),
+            "{title:?}"
+        );
+        assert!(
+            !title.contains([
+                '\u{200b}', '\u{200c}', '\u{200d}', '\u{2060}', '\u{00ad}', '\u{feff}', '\u{202e}'
+            ]),
+            "{title:?}"
+        );
+        // A name of nothing but dropped zero-width chars still
+        // shows as a name, not as an empty (Untitled) title.
+        assert_eq!(
+            lic.title_base(Some("\u{200b}\u{2060}"), true),
+            "OpenMacroRecorder - \\u{200b}\\u{2060}"
+        );
+        // Extreme length elides within the shared line bound,
+        // keeping the file-name tail.
+        let long = format!("/{}/tail.mcr", "a".repeat(5000));
+        let title = lic.title_base(Some(&long), true);
+        assert!(title.chars().count() <= 384 + 20, "{}", title.len());
+        assert!(title.ends_with("tail.mcr"), "{title:?}");
     }
 
     // ---------------- TrialForm -------------------------------------------
