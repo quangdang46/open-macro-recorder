@@ -6784,7 +6784,8 @@ fn scheduler_frequency(f: dialogs_misc::ScheduleFrequency) -> app::scheduler::Fr
 /// OK-click mapping), then `register` it — upsert into `scheduled.json`
 /// by task name (the file's basename) and apply the OS backend.
 /// Returns `false` when the user declines replacing a
-/// same-basename macro's schedule or the final validation gate
+/// same-basename macro's schedule, declines running a past
+/// one-time pick right away, or the final validation gate
 /// rejects the spec, so the caller keeps the dialog open; every
 /// other outcome closes it as before.
 fn create_scheduled_task(spec: &dialogs_misc::ScheduleSpec, macro_file_path: &str) -> bool {
@@ -6811,6 +6812,27 @@ fn create_scheduled_task(spec: &dialogs_misc::ScheduleSpec, macro_file_path: &st
             .set_description(dialogs_misc::schedule_error_detail(e))
             .set_level(rfd::MessageLevel::Warning)
             .show();
+        return false;
+    }
+    // A one-time pick in an already-passed minute does not run
+    // at the picked time: every backend rolls the boundary
+    // forward to about a minute from registration. Confirm
+    // before registering, so a wrong day/month — or reopening
+    // an entry that already fired and clicking OK unchanged —
+    // cannot run the macro almost immediately behind a dialog
+    // that closed exactly like a future schedule. Declining
+    // keeps the dialog open to fix the pick.
+    if spec.onetime_pick_is_past(dialogs_misc::FirstRunDateTime::now())
+        && !confirm_yes_no_titled(
+            &format!(
+                "The picked time ({}) is in the past.\n\n\
+                 A one-time schedule in the past runs in about a minute \
+                 instead of at the picked time.\n\nContinue?",
+                spec.first_run.format()
+            ),
+            "Schedule",
+        )
+    {
         return false;
     }
     let fr = spec.first_run;
