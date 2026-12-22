@@ -1190,7 +1190,22 @@ impl MacroCommand for TypeTextCommand {
     }
 
     fn to_line(&self) -> String {
-        format!("TYPE TEXT : {}", escape_text(&self.text))
+        let escaped = escape_text(&self.text);
+        // The line parser strips one trailing " :" before splitting
+        // fields, so text ending in " :" lost that tail on reload
+        // and a lone ":" made the whole command vanish (the strip
+        // ate the separator's colon too). Append a sacrificial
+        // " :" for the strip to consume: the reloaded tail is then
+        // exactly `escaped`, older parsers strip the same suffix
+        // and also recover the text, and every other line is
+        // byte-identical to before. Only safe here because TYPE
+        // TEXT is the line's last field — the middle-field text
+        // commands must not do this.
+        if escaped == ":" || escaped.ends_with(" :") {
+            format!("TYPE TEXT : {escaped} :")
+        } else {
+            format!("TYPE TEXT : {escaped}")
+        }
     }
 
     // ---- EditTypeTextForm dialog accessors (batch 2) ----
@@ -2768,6 +2783,72 @@ mod tests {
         };
         run(&mut t, 0, &commands, &host, &mut playback, &settings);
         assert!(host.events.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn type_text_trailing_colon_and_padding_survive_save_reload() {
+        // The line parser strips one trailing " :" before splitting
+        // fields, so a text ending in " :" (or consisting of just
+        // ":") used to lose its tail on save/reload — ":" vanished
+        // as a command entirely. Leading/trailing padding and a
+        // whitespace-only text are real payload, not empty text.
+        for text in [
+            ":",
+            " :",
+            "abc :",
+            "a : :",
+            "time is 12 :",
+            " ",
+            "  padded  ",
+            "\t",
+            "family \u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467} :",
+        ] {
+            let t = TypeTextCommand {
+                text: text.to_string(),
+            };
+            let line = t.to_line();
+            let cmds =
+                crate::mcr::parse_commands(&line).unwrap_or_else(|e| panic!("parse `{line}`: {e}"));
+            assert_eq!(cmds.len(), 1, "text {text:?} line `{line}`");
+            assert_eq!(
+                cmds[0].lock().unwrap().describe(),
+                vec!["TYPE TEXT".to_string(), text.to_string()],
+                "text {text:?} line `{line}`"
+            );
+            // Re-saving the reloaded command is a fixed point.
+            assert_eq!(cmds[0].lock().unwrap().to_line(), line, "text {text:?}");
+        }
+    }
+
+    #[test]
+    fn type_text_whitespace_control_and_percent_spelling_paste_verbatim() {
+        // Whitespace-only is not empty, control characters and
+        // ZWJ/combining sequences paste byte-for-byte, and no
+        // `%VAR%` layer expands undefined, nested or `%%`-escaped
+        // spellings.
+        let commands = Vec::new();
+        let settings = Settings::default();
+        for text in [
+            " \t ",
+            "\u{1}\u{1B}\u{7F}",
+            "e\u{301} \u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467} \u{1F1FB}\u{1F1F3}",
+            "%OPENREC_DEFINITELY_MISSING% %%OPENREC_TEST_LITERAL%% %%",
+        ] {
+            let host = mock_host();
+            let mut playback = mock_playback();
+            let mut t = TypeTextCommand {
+                text: text.to_string(),
+            };
+            run(&mut t, 0, &commands, &host, &mut playback, &settings);
+            assert!(
+                host.events
+                    .lock()
+                    .unwrap()
+                    .contains(&format!("clip:set:{text}")),
+                "text {text:?} events {:?}",
+                host.events.lock().unwrap()
+            );
+        }
     }
 
     #[test]
