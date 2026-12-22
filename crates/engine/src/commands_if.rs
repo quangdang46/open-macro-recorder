@@ -11,7 +11,9 @@
 
 use std::path::Path;
 
-use crate::command::{escape_text, like, CommandContext, CommandKind, MacroCommand};
+use crate::command::{
+    escape_text, escape_text_last_field, like, CommandContext, CommandKind, MacroCommand,
+};
 use crate::commands::flow::skip_to_else_or_endif;
 use crate::dotnet_regex::{compile_user_regex, fancy_is_match_warned, UserRegex};
 use crate::primitives::{ClipboardCompareType, Rect};
@@ -62,7 +64,10 @@ impl MacroCommand for IfMessageCommand {
         vec!["IF MESSAGE".to_string(), self.message_text.clone()]
     }
     fn to_line(&self) -> String {
-        format!("IF MESSAGE : {}", escape_text(&self.message_text))
+        format!(
+            "IF MESSAGE : {}",
+            escape_text_last_field(&self.message_text)
+        )
     }
     fn kind(&self) -> CommandKind {
         CommandKind::If
@@ -2728,6 +2733,74 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(cmd.eval_condition_checked(&host), None);
+    }
+
+    #[test]
+    fn if_message_trailing_colon_survives_save_reload() {
+        // Same trailing-" :" strip as MESSAGE BOX: a prompt ending
+        // in " :" (or consisting of just ":") used to lose its tail
+        // on save/reload, and ":" vanished as a command entirely.
+        // The overlapping " : : " spelling already round-trips in
+        // this re-joined last field and must keep doing so.
+        for text in [
+            ":",
+            " :",
+            "abc :",
+            "a : :",
+            " : :",
+            "hello",
+            "a : b",
+            "a : : b",
+            " : : ",
+        ] {
+            let c = IfMessageCommand {
+                message_text: text.to_string(),
+            };
+            let line = c.to_line();
+            let cmds =
+                crate::mcr::parse_commands(&line).unwrap_or_else(|e| panic!("parse `{line}`: {e}"));
+            assert_eq!(cmds.len(), 1, "text {text:?} line `{line}`");
+            assert_eq!(
+                cmds[0].lock().unwrap().describe(),
+                vec!["IF MESSAGE".to_string(), text.to_string()],
+                "text {text:?} line `{line}`"
+            );
+            assert_eq!(cmds[0].lock().unwrap().to_line(), line, "text {text:?}");
+        }
+        // Pre-existing lines load exactly as before.
+        let cmds = crate::mcr::parse_commands("IF MESSAGE : abc :").unwrap();
+        assert_eq!(
+            cmds[0].lock().unwrap().describe(),
+            vec!["IF MESSAGE".to_string(), "abc".to_string()]
+        );
+        assert!(crate::mcr::parse_commands("IF MESSAGE : :")
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn if_clipboard_lone_colon_middle_field_round_trips() {
+        // Unlike a last field, a lone ":" in this escaped MIDDLE
+        // field re-splits to itself and the flag fields after it
+        // stay put, so it is representable exactly. (A trailing
+        // " :" or the overlapping " : : " still merges/re-splits
+        // and shifts those fields — the edit dialog refuses those;
+        // see the UI validation tests.)
+        let c = IfClipboardCommand {
+            compared_text: ":".into(),
+            contains: true,
+            not_equals: true,
+            compare_type: ClipboardCompareType::Contains,
+        };
+        let line = c.to_line();
+        assert_eq!(line, "IF CLIPBOARD EQUALS : : : 1 : 1");
+        let cmds = crate::mcr::parse_commands(&line).unwrap();
+        assert_eq!(cmds.len(), 1);
+        assert_eq!(
+            cmds[0].lock().unwrap().describe(),
+            vec!["IF CLIPBOARD".to_string(), ":".to_string()]
+        );
+        assert_eq!(cmds[0].lock().unwrap().to_line(), line);
     }
 
     #[test]

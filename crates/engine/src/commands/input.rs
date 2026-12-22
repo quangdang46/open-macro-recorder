@@ -12,7 +12,8 @@ use crate::clipboard::{
     type_text_via_clipboard,
 };
 use crate::command::{
-    escape_text, pause_execution, CommandContext, CommandKind, ItemColor, MacroCommand,
+    escape_text, escape_text_last_field, pause_execution, CommandContext, CommandKind, ItemColor,
+    MacroCommand,
 };
 use crate::primitives::{key_name_by_vk, CoordinatesMode, KeyboardEventType, MouseEventCodes};
 
@@ -1190,22 +1191,7 @@ impl MacroCommand for TypeTextCommand {
     }
 
     fn to_line(&self) -> String {
-        let escaped = escape_text(&self.text);
-        // The line parser strips one trailing " :" before splitting
-        // fields, so text ending in " :" lost that tail on reload
-        // and a lone ":" made the whole command vanish (the strip
-        // ate the separator's colon too). Append a sacrificial
-        // " :" for the strip to consume: the reloaded tail is then
-        // exactly `escaped`, older parsers strip the same suffix
-        // and also recover the text, and every other line is
-        // byte-identical to before. Only safe here because TYPE
-        // TEXT is the line's last field — the middle-field text
-        // commands must not do this.
-        if escaped == ":" || escaped.ends_with(" :") {
-            format!("TYPE TEXT : {escaped} :")
-        } else {
-            format!("TYPE TEXT : {escaped}")
-        }
+        format!("TYPE TEXT : {}", escape_text_last_field(&self.text))
     }
 
     // ---- EditTypeTextForm dialog accessors (batch 2) ----
@@ -2783,6 +2769,23 @@ mod tests {
         };
         run(&mut t, 0, &commands, &host, &mut playback, &settings);
         assert!(host.events.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn set_clipboard_lone_colon_middle_field_round_trips() {
+        // Same middle-field shape as IF CLIPBOARD: a lone ":"
+        // re-splits to itself and the flag/prompt fields after it
+        // stay put. A trailing " :" or overlapping " : : " would
+        // shift those fields, so the edit dialog refuses those.
+        let c = SetClipboardCommand::new(":");
+        let line = c.to_line();
+        let cmds = crate::mcr::parse_commands(&line).unwrap();
+        assert_eq!(cmds.len(), 1, "line `{line}`");
+        assert_eq!(
+            cmds[0].lock().unwrap().describe(),
+            vec!["SET CLIPBOARD".to_string(), ":".to_string()]
+        );
+        assert_eq!(cmds[0].lock().unwrap().to_line(), line);
     }
 
     #[test]

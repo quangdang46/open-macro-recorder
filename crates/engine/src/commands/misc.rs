@@ -11,8 +11,8 @@
 use std::path::Path;
 
 use crate::command::{
-    escape_text, parse_integer, parse_unsigned_integer, CommandContext, CommandKind, MacroCommand,
-    SharedCommand,
+    escape_text_last_field, parse_integer, parse_unsigned_integer, CommandContext, CommandKind,
+    MacroCommand, SharedCommand,
 };
 use crate::mcr::{self, CommandParser, MatchedLine};
 use crate::primitives::{Rect, ShutdownType};
@@ -74,7 +74,10 @@ impl MacroCommand for MessageBoxCommand {
         vec!["MESSAGE BOX".to_string(), self.message_text.clone()]
     }
     fn to_line(&self) -> String {
-        format!("MESSAGE BOX : {}", escape_text(&self.message_text))
+        format!(
+            "MESSAGE BOX : {}",
+            escape_text_last_field(&self.message_text)
+        )
     }
 
     // ---- EditMessageBoxForm dialog accessors (batch 4) ----
@@ -1588,6 +1591,53 @@ mod tests {
     }
 
     // ---------- to_line golden strings (fixture-verbatim) ----------
+
+    #[test]
+    fn message_box_trailing_colon_survives_save_reload() {
+        // The line parser strips one trailing " :" before splitting
+        // fields, so a message ending in " :" (or consisting of just
+        // ":") used to lose its tail on save/reload — ":" vanished
+        // as a command entirely. The overlapping " : : " spelling
+        // already round-trips in this re-joined last field and must
+        // keep doing so.
+        for text in [
+            ":",
+            " :",
+            "abc :",
+            "a : :",
+            " : :",
+            "hello",
+            "a : b",
+            "a : : b",
+            " : : ",
+        ] {
+            let c = MessageBoxCommand {
+                message_text: text.to_string(),
+            };
+            let line = c.to_line();
+            let cmds =
+                crate::mcr::parse_commands(&line).unwrap_or_else(|e| panic!("parse `{line}`: {e}"));
+            assert_eq!(cmds.len(), 1, "text {text:?} line `{line}`");
+            assert_eq!(
+                cmds[0].lock().unwrap().describe(),
+                vec!["MESSAGE BOX".to_string(), text.to_string()],
+                "text {text:?} line `{line}`"
+            );
+            // Re-saving the reloaded command is a fixed point.
+            assert_eq!(cmds[0].lock().unwrap().to_line(), line, "text {text:?}");
+        }
+        // Lines written before the sacrificial suffix existed load
+        // exactly as they did: the strip still eats one trailing
+        // " :", and a lone ":" line still produces no command.
+        let cmds = crate::mcr::parse_commands("MESSAGE BOX : abc :").unwrap();
+        assert_eq!(
+            cmds[0].lock().unwrap().describe(),
+            vec!["MESSAGE BOX".to_string(), "abc".to_string()]
+        );
+        assert!(crate::mcr::parse_commands("MESSAGE BOX : :")
+            .unwrap()
+            .is_empty());
+    }
 
     #[test]
     fn to_line_golden_strings() {
