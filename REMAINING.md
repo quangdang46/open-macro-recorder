@@ -7,6 +7,30 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Three more audit slices merged 2026-12-22 (merged head
+  039bda3 targeted green `-j1`: engine settings_store 130/0,
+  app scheduler 157/0, ui launcher 128/0 Xvfb): launcher
+  store merge saves are serialised with a bounded cross-
+  process lock (directory flock on Unix, sibling .lock on
+  Windows, 2s fail-open with warning) so two copies saving
+  together no longer lose each other's merged changes; the
+  wrapped scheduled store preserves its wrapper spelling and
+  sibling keys verbatim across save (foreign wrap/unwrap/
+  sibling edit after load wins, bare stays bare, lone entry
+  still heals, clean wrapper save no longer churns .bak);
+  and the settings save now threads its store identity into
+  the writer race check like the license save, while a
+  direct identity-less write of the ambiguous Email/Code +
+  settings-keys payload is judged under both stores so
+  verbatim-carried content is neither refused nor waved
+  through. Residuals: Windows HKCU export / dialog commit
+  still use in-memory/draft state and registry exports run
+  after the launcher lock is released, crontab cross-process
+  lost-update race has no shared lock, clipboard snapshot
+  read-failure restore is a no-op without a dedicated
+  lost-restore warning, KDE locale chain unverified offline,
+  real Windows/macOS/desktop behaviour remains DOC-20,
+  maintainer decisions, glyph/halftone oracle.
+- Three more audit slices merged 2026-12-22 (merged head
   703fcf2 targeted green `-j1`: engine license 30/0, app
   scheduler 156/0, ui foreign/app_changes_win 4/0 Xvfb;
   slice suites ui launcher 121/0): launcher stores now
