@@ -22,10 +22,10 @@
 //!   `EvaluateCondition()` — see [`eval_condition`] methods appended to
 //!   `commands_if.rs`; `relative_coordinates` is ignored there exactly
 //!   like the specified.
-//! - ImageOverlayForm "cancel" (Escape) still reports a 0x0 rect — the
-//!   `SelectedRectangle` stays `(0,0,0,0)`; pixel-rect captures write
-//!   the zeros into the fields and image captures yield `None` (the specified
-//!   null bitmap -> "No image specified" on OK).
+//! - ImageOverlayForm "cancel" (Escape) reports a 0x0 rect; that empty
+//!   selection (or a failed image capture) leaves the dialog's previous
+//!   image / rect fields untouched instead of wiping them — cancelling
+//!   a re-capture must not destroy the capture already in the dialog.
 //!
 //! internal notes:
 //! - `SaveCommand` colour gate: C# only checks `Trim()==""` and lets
@@ -595,6 +595,11 @@ impl PixelSearchDraft {
     /// `btnCaptureRect_Click` — `SelectorUtils.CaptureRectangle` returns a
     /// `Rectangle` whose Bottom/Right are exclusive edges.
     pub fn apply_rect_capture(&mut self, rect: Rect) {
+        // Empty selection = cancelled overlay: keep the fields the
+        // user already had instead of zeroing them.
+        if rect.width() <= 0 || rect.height() <= 0 {
+            return;
+        }
         self.top_text = rect.top.to_string();
         self.bottom_text = rect.bottom.to_string();
         self.left_text = rect.left.to_string();
@@ -1114,6 +1119,10 @@ impl ImageRegionFields {
 
     /// `btnCaptureRect_Click` — writes Top/Left/Width/Height.
     pub fn apply_capture(&mut self, rect: Rect) {
+        // Empty selection = cancelled overlay: keep prior fields.
+        if rect.width() <= 0 || rect.height() <= 0 {
+            return;
+        }
         self.top_text = rect.top.to_string();
         self.left_text = rect.left.to_string();
         self.width_text = rect.width().to_string();
@@ -1222,7 +1231,12 @@ impl FindImageDraft {
 
     /// `btnCapture_Click` / `btnCaptureRect_Click` write-back helpers.
     pub fn apply_image_capture(&mut self, bytes: Option<Vec<u8>>) {
-        self.image_bytes = bytes;
+        // `None` = cancelled overlay or failed capture: keep the
+        // image already in the dialog instead of wiping it (OK then
+        // rejected with "No image specified" and the needle was lost).
+        if bytes.is_some() {
+            self.image_bytes = bytes;
+        }
     }
 
     // -- .slint form mapping -------------------------------------------------
@@ -1268,6 +1282,10 @@ impl FindImageDraft {
     /// After a capture the shell updates `image_bytes` on the draft and
     /// calls this to refresh the preview (like `picImage.Image = ...`).
     pub fn apply_capture_to_form(&self, form: &EditFindImageForm, bytes: Option<Vec<u8>>) {
+        // Failed/cancelled capture keeps the existing preview.
+        if bytes.is_none() {
+            return;
+        }
         let mut draft = self.clone();
         draft.image_bytes = bytes;
         draft.sync_preview(form);
@@ -1429,7 +1447,12 @@ impl IfImageDraft {
 
     /// `btnCapture_Click` / `btnCaptureRect_Click` write-back helpers.
     pub fn apply_image_capture(&mut self, bytes: Option<Vec<u8>>) {
-        self.image_bytes = bytes;
+        // `None` = cancelled overlay or failed capture: keep the
+        // image already in the dialog instead of wiping it (OK then
+        // rejected with "No image specified" and the needle was lost).
+        if bytes.is_some() {
+            self.image_bytes = bytes;
+        }
     }
 
     // -- .slint form mapping -------------------------------------------------
@@ -1479,6 +1502,10 @@ impl IfImageDraft {
     /// After a capture the shell updates `image_bytes` on the draft and
     /// calls this to refresh the preview (like `picImage.Image = ...`).
     pub fn apply_capture_to_form(&self, form: &EditIfImageForm, bytes: Option<Vec<u8>>) {
+        // Failed/cancelled capture keeps the existing preview.
+        if bytes.is_none() {
+            return;
+        }
         let mut draft = self.clone();
         draft.image_bytes = bytes;
         draft.sync_preview(form);
@@ -1913,6 +1940,13 @@ fn open_color_picker(
 /// that follows `ShowDialog`'s return).
 const OVERLAY_SETTLE: Duration = Duration::from_millis(100);
 
+/// An empty overlay rect is a cancel (Escape / native close / click
+/// without a drag), not a selection: the capture tail must not run,
+/// or it overwrites the dialog's previous image/rect with zeros/None.
+fn overlay_selection_applies(rect: Rect) -> bool {
+    rect.width() > 0 && rect.height() > 0
+}
+
 /// Deferred tail of an overlay selection. `ImageOverlayForm.MouseUp`
 /// calls `Close()` and `ShowDialog` only returns once the window is
 /// gone; `SelectorUtils.CaptureImage`/`CaptureRectangle` then
@@ -1935,7 +1969,9 @@ fn finish_overlay_selection(
             // the hidden flags or `dialog_main_hidden` latches with
             // the main window + transport stuck.
             let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                on_region(rect);
+                if overlay_selection_applies(rect) {
+                    on_region(rect);
+                }
             }));
             if let Some(set) = &set_main_hidden {
                 set(false);
@@ -3022,11 +3058,13 @@ pub fn open_edit_find_image(
                         if session_finished(&session2) {
                             return;
                         }
-                        // `SelectorUtils.CaptureImage`: overlay rect -> capture ->
-                        // BMP bytes; an empty/cancelled rect yields `None` (the
-                        // C# null bitmap -> "No image specified" on OK).
+                        // Overlay rect -> capture -> BMP bytes. A failed
+                        // capture (`None`) keeps the image already in
+                        // the dialog instead of wiping it.
                         let bytes = capture_image_bytes(&*host3, rect);
-                        *image_bytes2.borrow_mut() = bytes.clone();
+                        if bytes.is_some() {
+                            *image_bytes2.borrow_mut() = bytes.clone();
+                        }
                         if let Some(f) = weak2.upgrade() {
                             FindImageDraft::from_form(&f).apply_capture_to_form(&f, bytes);
                         }
@@ -3242,7 +3280,9 @@ pub fn open_edit_if_image(
                             return;
                         }
                         let bytes = capture_image_bytes(&*host3, rect);
-                        *image_bytes2.borrow_mut() = bytes.clone();
+                        if bytes.is_some() {
+                            *image_bytes2.borrow_mut() = bytes.clone();
+                        }
                         if let Some(f) = weak2.upgrade() {
                             IfImageDraft::from_form(&f).apply_capture_to_form(&f, bytes);
                         }
@@ -4193,6 +4233,59 @@ mod tests {
         let host = MockHost::new();
         assert!(capture_image_bytes(&host, Rect::new(0, 0, 0, 0)).is_none());
         assert!(capture_image_bytes(&host, Rect::new(5, 5, 4, 9)).is_none());
+    }
+
+    #[test]
+    fn cancelled_or_failed_capture_keeps_previous_image_and_rect() {
+        // Escape on the overlay (empty rect) and a failed capture
+        // (permission denied / portal refusal -> `None` bytes) must
+        // not destroy what the dialog already holds: previously the
+        // image was wiped (OK then rejected "No image specified")
+        // and the rect fields were zeroed.
+        assert!(!overlay_selection_applies(Rect::EMPTY));
+        assert!(!overlay_selection_applies(Rect::new(5, 5, 5, 9)));
+        assert!(overlay_selection_applies(Rect::new(5, 5, 6, 9)));
+
+        let mut find = FindImageDraft {
+            image_bytes: Some(vec![1, 2, 3]),
+            ..Default::default()
+        };
+        find.apply_image_capture(None);
+        assert_eq!(find.image_bytes, Some(vec![1, 2, 3]));
+        find.apply_image_capture(Some(vec![4, 5]));
+        assert_eq!(find.image_bytes, Some(vec![4, 5]));
+
+        let mut if_img = IfImageDraft {
+            image_bytes: Some(vec![1, 2, 3]),
+            ..Default::default()
+        };
+        if_img.apply_image_capture(None);
+        assert_eq!(if_img.image_bytes, Some(vec![1, 2, 3]));
+
+        let mut pixel = PixelSearchDraft::default();
+        pixel.apply_rect_capture(Rect::new(5, 6, 105, 66));
+        pixel.apply_rect_capture(Rect::EMPTY);
+        assert_eq!(
+            (
+                pixel.left_text.as_str(),
+                pixel.top_text.as_str(),
+                pixel.right_text.as_str(),
+                pixel.bottom_text.as_str()
+            ),
+            ("5", "6", "105", "66")
+        );
+
+        let mut region = ImageRegionFields::load(Some(Rect::new(5, 6, 105, 66)));
+        region.apply_capture(Rect::EMPTY);
+        assert_eq!(
+            (
+                region.left_text.as_str(),
+                region.top_text.as_str(),
+                region.width_text.as_str(),
+                region.height_text.as_str()
+            ),
+            ("5", "6", "100", "60")
+        );
     }
 
     #[test]

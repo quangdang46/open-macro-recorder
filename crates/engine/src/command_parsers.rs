@@ -767,6 +767,25 @@ mod tests {
     }
 
     #[test]
+    fn printscreen_alias_parses_to_snapshot_vk() {
+        // The hotkey surfaces label VK 44 "PrintScreen" while the
+        // Keyboard table's canonical name is "Snapshot"; a
+        // hand-authored line using the displayed name used to load
+        // as key 0 ("none"), play back as a no-op, and re-save with
+        // the intent destroyed. It must parse to 44 and round-trip
+        // through the canonical spelling. "Print" stays VK 42.
+        assert_eq!(key_code_strict("PrintScreen"), Ok(44));
+        assert_eq!(key_code_strict("Snapshot"), Ok(44));
+        assert_eq!(key_code_strict("Print"), Ok(42));
+        let cmds = crate::mcr::parse_commands("Keyboard : PrintScreen : KeyPress").unwrap();
+        assert_eq!(cmds.len(), 1);
+        assert_eq!(
+            cmds[0].lock().unwrap().to_line(),
+            "Keyboard : Snapshot : KeyPress"
+        );
+    }
+
+    #[test]
     fn key_code_strict_embedded_substring_edges() {
         // `IndexOf("KeyCode")` hits at ANY position, but `Substring(7)`
         // is absolute: with a non-empty prefix the tail starts inside
