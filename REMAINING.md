@@ -7,6 +7,28 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Three more audit slices merged 2026-12-23 (merged head
+  1b9f4b0, targeted green `-j1`: engine mcr_parse 47/0,
+  corpus_roundtrip 7/0, flow_edges 55/0, lib
+  commands_wait 50/0): i64-stored count fields (REPEAT
+  count/upper, IF ITERATION) saturate on .mcr load
+  instead of aborting the whole file, and a REPEAT extra
+  trailing field after a complete canonical tail is
+  ignored again instead of being re-read as the upper
+  limit — the two owed corpus tests
+  (all_valid_fixtures_parse, corpus_covers_all_command_types)
+  are green again; WAIT FOR USER paused+stopped at entry
+  no longer busy-spins forever, and WAIT degradation
+  warnings no longer fire after the user already aborted;
+  GOTO/LABEL exact-name, IF-crossing, empty-label and
+  tight-loop pause behaviour audited clean and pinned.
+  Residuals: REPEAT prompt/tail ambiguity when the prompt
+  tail mimics a canonical tail, WAIT FOR ms overflow
+  still falls back to default 0 by pinned try-semantics,
+  dialog trim/verbatim asymmetry and silent
+  missing-label GOTO stay deliberate, real
+  Windows/macOS/desktop behaviour remains DOC-20,
+  maintainer decisions, glyph/halftone oracle.
+- Three more audit slices merged 2026-12-23 (merged head
   21aefcd, targeted green `-j1`: engine mcr_parse
   encoding/NUL 3/0, engine lib vararith 4/0, ui step
   4/0 Xvfb): NUL padding at .mcr line boundaries (EOF,
