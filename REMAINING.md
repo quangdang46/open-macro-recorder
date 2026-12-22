@@ -6,6 +6,26 @@ verified on the target platform.
 
 ## Snapshot (2026-12-17)
 
+- Three more audit slices merged 2026-12-22 (merged head b092410
+  targeted green `-j1`: ui find_/type_ahead 44/0 Xvfb, app
+  scheduler 145/0; slice Windows/macOS cross-checks pass):
+  Find now drops the shared invisible set from both query and
+  row text (script-context spelling stays significant), an
+  invisible-only query counts as empty, and the scan is KMP
+  linear instead of quadratic on a pasted over-long query;
+  the Linux scheduler drift probe reads crontab once per
+  apply_all pass (lazily, invalidated after any crontab
+  mutation by the pass) instead of once per marker-current
+  entry, Windows staying per-task by design (unscoped
+  schtasks dump would blow the capture bound and lose heal);
+  command-list type-ahead audited CLEAN (ASCII command names,
+  ASCII-graphic filter already drops the whole invisible set)
+  and pinned. Residuals: Windows schtasks probe still one
+  query per marker-current entry, Find filler/braille-blank
+  placeholder drops rather than mapping to space, NBSP-vs-
+  space outside the shared set, KDE locale chain unverified
+  offline, real Windows/macOS/desktop behaviour remains
+  DOC-20, maintainer decisions, glyph/halftone oracle.
 - Two more audit slices merged 2026-12-22 (merged head dd15b9e
   targeted green `-j1` Xvfb: ui launcher type_ahead 8/0, ui
   autostart 22/0; edit-dialog combo type-ahead audited CLEAN,
