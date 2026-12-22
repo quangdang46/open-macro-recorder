@@ -1155,6 +1155,17 @@ struct EiMapper {
     /// a later episode warns again (the pending-warning stash
     /// alone would re-log after every GUI drain).
     warned_unknown_cursor: bool,
+    /// Rounded position of the last emitted mouse event (move,
+    /// button or scroll). Motion that rounds to the same point —
+    /// sub-pixel relative deltas during a slow drag, repeated
+    /// absolute reports — is coalesced away instead of emitting a
+    /// move per report: each emitted move records a command plus
+    /// its own DELAY, so a slow drag otherwise bloats the macro
+    /// with identical moves (the X11 capture dedups the same way
+    /// via its `last_pos`). A coalesced report never reaches the
+    /// recorder, so its time accumulates into the next recorded
+    /// event's DELAY and total timing is preserved.
+    last_emitted_pos: Option<(i32, i32)>,
 }
 
 impl EiMapper {
@@ -1164,6 +1175,11 @@ impl EiMapper {
 
     fn seed_cursor(&mut self, x: f64, y: f64) {
         self.cursor = Some(self.clamp(x as f32, y as f32));
+        // The position was re-established from outside the motion
+        // stream (activation): the next motion must emit even if
+        // it rounds to the point last emitted before the seed, or
+        // the recorded cursor never learns where it now is.
+        self.last_emitted_pos = None;
         if self.warned_unknown_cursor {
             self.warned_unknown_cursor = false;
             // Position established: the next seedless episode
@@ -1180,6 +1196,7 @@ impl EiMapper {
     /// point is not an anchor for the next one.
     fn clear_cursor(&mut self) {
         self.cursor = None;
+        self.last_emitted_pos = None;
     }
 
     /// Mouse input arrived with no known position (no `Activated`
@@ -1239,6 +1256,20 @@ impl EiMapper {
             .map(|(x, y)| (x.round() as i32, y.round() as i32))
     }
 
+    /// Emit a move for the fractional cursor position, coalescing
+    /// reports that round to the last emitted point (see
+    /// `last_emitted_pos`). The fractional cursor has already been
+    /// updated by the caller, so coalesced sub-pixel motion still
+    /// accumulates toward the next emitted point.
+    fn emit_move(&mut self, next: (f32, f32)) -> Vec<LinuxRecordedEvent> {
+        let pos = (next.0.round() as i32, next.1.round() as i32);
+        if self.last_emitted_pos == Some(pos) {
+            return Vec::new();
+        }
+        self.last_emitted_pos = Some(pos);
+        vec![LinuxRecordedEvent::MouseMove { x: pos.0, y: pos.1 }]
+    }
+
     fn map(&mut self, input: EiInput) -> Vec<LinuxRecordedEvent> {
         match input {
             EiInput::Key { evdev, down } => evdev_to_vk(evdev)
@@ -1257,10 +1288,7 @@ impl EiMapper {
                 };
                 let next = self.clamp(x + dx, y + dy);
                 self.cursor = Some(next);
-                vec![LinuxRecordedEvent::MouseMove {
-                    x: next.0.round() as i32,
-                    y: next.1.round() as i32,
-                }]
+                self.emit_move(next)
             }
             EiInput::AbsMotion { x, y } => {
                 let next = self.clamp(x, y);
@@ -1271,17 +1299,21 @@ impl EiMapper {
                         "portal-input-capture-cursor-unknown",
                     );
                 }
-                vec![LinuxRecordedEvent::MouseMove {
-                    x: next.0.round() as i32,
-                    y: next.1.round() as i32,
-                }]
+                self.emit_move(next)
             }
             EiInput::Button { button, down } => {
                 let Some((x, y)) = self.cursor_i32() else {
                     self.warn_unknown_cursor();
                     return Vec::new();
                 };
-                evdev_button_event(button, down, x, y).into_iter().collect()
+                let out: Vec<_> = evdev_button_event(button, down, x, y).into_iter().collect();
+                if !out.is_empty() {
+                    // The click already records this point; a
+                    // following motion report rounding to it is not
+                    // a move (mirrors the X11 capture's `last_pos`).
+                    self.last_emitted_pos = Some((x, y));
+                }
+                out
             }
             EiInput::ScrollDiscrete { dx, dy } => {
                 // Accumulate fractions of 120 and emit only whole
@@ -1321,6 +1353,9 @@ impl EiMapper {
                         y,
                     });
                 }
+                if !out.is_empty() {
+                    self.last_emitted_pos = Some((x, y));
+                }
                 out
             }
             EiInput::ScrollDelta { dx, dy } => {
@@ -1352,6 +1387,9 @@ impl EiMapper {
                         x,
                         y,
                     });
+                }
+                if !out.is_empty() {
+                    self.last_emitted_pos = Some((x, y));
                 }
                 out
             }
@@ -1699,12 +1737,17 @@ mod tests {
             height: 1080,
         }]);
         mapper.seed_cursor(100.0, 100.0);
+        // Reports rounding to the last emitted point coalesce, so
+        // track the last EMITTED move across the loop.
         let mut last = None;
         for _ in 0..10 {
-            last = mapper
+            if let Some(ev) = mapper
                 .map(EiInput::RelMotion { dx: 0.4, dy: -0.4 })
                 .into_iter()
-                .next();
+                .next()
+            {
+                last = Some(ev);
+            }
         }
         assert_eq!(last, Some(LinuxRecordedEvent::MouseMove { x: 104, y: 96 }));
         // A button after fractional motion lands at the accumulated
@@ -1719,6 +1762,69 @@ mod tests {
                 x: 104,
                 y: 96
             }]
+        );
+    }
+
+    #[test]
+    fn mapper_coalesces_motion_rounding_to_last_emitted_point() {
+        // Sub-pixel relative reports during a slow drag round to
+        // the same point several times in a row. Emitting a move
+        // per report records an identical move (plus its own
+        // DELAY) each time; coalescing them lets the gap accumulate
+        // into the next recorded event's DELAY instead. The
+        // fractional cursor must still accumulate underneath.
+        let mut mapper = EiMapper::default();
+        mapper.set_zones(vec![Zone {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        }]);
+        mapper.seed_cursor(100.0, 100.0);
+        let mut emitted = Vec::new();
+        for _ in 0..10 {
+            emitted.extend(mapper.map(EiInput::RelMotion { dx: 0.4, dy: -0.4 }));
+        }
+        assert_eq!(
+            emitted,
+            vec![
+                LinuxRecordedEvent::MouseMove { x: 100, y: 100 },
+                LinuxRecordedEvent::MouseMove { x: 101, y: 99 },
+                LinuxRecordedEvent::MouseMove { x: 102, y: 98 },
+                LinuxRecordedEvent::MouseMove { x: 103, y: 97 },
+                LinuxRecordedEvent::MouseMove { x: 104, y: 96 },
+            ]
+        );
+        // Repeated absolute reports of the same point coalesce too,
+        // and motion after a click at that point is not a move.
+        assert!(mapper
+            .map(EiInput::AbsMotion { x: 104.2, y: 95.8 })
+            .is_empty());
+        assert_eq!(
+            mapper.map(EiInput::Button {
+                button: 0x110,
+                down: true
+            }),
+            vec![LinuxRecordedEvent::MouseButton {
+                code: MouseEventCodes::LeftButtonDown,
+                x: 104,
+                y: 96
+            }]
+        );
+        assert!(mapper
+            .map(EiInput::RelMotion { dx: 0.1, dy: 0.0 })
+            .is_empty());
+        assert_eq!(
+            mapper.map(EiInput::RelMotion { dx: 1.0, dy: 0.0 }),
+            vec![LinuxRecordedEvent::MouseMove { x: 105, y: 96 }]
+        );
+        // A re-seed re-establishes the position from outside the
+        // motion stream: the next motion emits even when it rounds
+        // to the point emitted before the seed.
+        mapper.seed_cursor(105.0, 96.0);
+        assert_eq!(
+            mapper.map(EiInput::RelMotion { dx: 0.1, dy: 0.0 }),
+            vec![LinuxRecordedEvent::MouseMove { x: 105, y: 96 }]
         );
     }
 

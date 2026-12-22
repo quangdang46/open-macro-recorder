@@ -41,7 +41,7 @@ use std::sync::mpsc::channel;
 use std::time::Duration;
 
 use openrecorder_engine::single_instance::AcquireError;
-use openrecorder_ui::launcher::{next_sort, HotkeyEntry};
+use openrecorder_ui::launcher::{fold_launcher_text, next_sort, HotkeyEntry};
 use openrecorder_ui::launcher_dialogs::{
     self, commit_edit, commit_settings, settings_draft_from_form, LauncherSettingsCommitError,
 };
@@ -1995,10 +1995,10 @@ fn sorted_row_order(
             let e = row_entry(entries, ghosts, id);
             match (col, e) {
                 (1, Some(e)) => (
-                    e.path_display().to_lowercase(),
+                    fold_launcher_text(&e.path_display()),
                     e.path.as_os_str().as_encoded_bytes().to_vec(),
                 ),
-                (_, Some(e)) => (e.hotkey_display().to_lowercase(), Vec::new()),
+                (_, Some(e)) => (fold_launcher_text(&e.hotkey_display()), Vec::new()),
                 _ => (String::new(), Vec::new()),
             }
         })
@@ -2493,9 +2493,12 @@ fn type_ahead(state: &Rc<RefCell<LauncherState>>, window: &LauncherWindow, text:
 /// Fold typed chars into the type-ahead buffer. Every char counts —
 /// a key event can carry several (IME commit, dead-key composition),
 /// and taking only the first silently searched a shorter prefix than
-/// the user typed. Each char is lowercased in full: truncating a
+/// the user typed. Each char is folded in full
+/// ([`fold_launcher_text`]): truncating a
 /// multi-char lowercase expansion (e.g. 'İ' -> "i̇") to its first
-/// char made the needle match rows it should not ("I..."). A run of
+/// char made the needle match rows it should not ("I..."), and a
+/// fold-only variant (`ſ`, `ı`) must search as its regular letter
+/// (`s`, `i`) like the sort keys do. A run of
 /// the same char restarts the search so "sss" cycles S-items (the
 /// desktop UI incremental-search behaviour); a space only extends a
 /// live buffer, never starts one.
@@ -2504,7 +2507,7 @@ fn type_ahead_extend(buf: &mut String, chars: &[char]) {
         if c == ' ' && buf.is_empty() {
             continue;
         }
-        let lc: String = c.to_lowercase().collect();
+        let lc = fold_launcher_text(&c.to_string());
         let mut lc_chars = lc.chars();
         if let (Some(only), None) = (lc_chars.next(), lc_chars.next()) {
             if buf.chars().all(|b| b == only) {
@@ -2552,9 +2555,13 @@ fn type_ahead_target(texts: &[String], needle: &str, cur: Option<usize>) -> Opti
         return None;
     }
     let cur = cur.filter(|&c| c < n);
+    // Fold the needle here too (idempotent on the buffer
+    // `type_ahead_extend` built) so the pure target is
+    // case-insensitive however the caller spelled it.
+    let needle = fold_launcher_text(needle);
     if needle.chars().count() > 1 {
         if let Some(cur) = cur {
-            if texts[cur].to_lowercase().starts_with(needle) {
+            if fold_launcher_text(&texts[cur]).starts_with(&needle) {
                 return Some(cur);
             }
         }
@@ -2562,7 +2569,7 @@ fn type_ahead_target(texts: &[String], needle: &str, cur: Option<usize>) -> Opti
     let start = cur.map(|c| c + 1).unwrap_or(0);
     (0..n)
         .map(|off| (start + off) % n)
-        .find(|&row| texts[row].to_lowercase().starts_with(needle))
+        .find(|&row| fold_launcher_text(&texts[row]).starts_with(&needle))
 }
 
 /// `lstHotKeys_ItemChecked` -> `MacroHotkey.IsEnabled` for row id `idx`
@@ -4037,6 +4044,23 @@ mod tests {
         type_ahead_extend(&mut buf, &['İ']);
         assert_eq!(buf, "i̇");
         assert_eq!(type_ahead_target(&texts, &buf, None), Some(2));
+        // Fold-only variants search as their regular letter, like
+        // the sort keys: `ſ` finds S rows (and a following `s`
+        // restarts/cycles as the same char), `ı` finds I rows.
+        let texts: Vec<String> = ["Shift+X", "Ctrl+Y", "Iota"]
+            .iter()
+            .map(|t| t.to_string())
+            .collect();
+        let mut buf = String::new();
+        type_ahead_extend(&mut buf, &['ſ']);
+        assert_eq!(buf, "s");
+        assert_eq!(type_ahead_target(&texts, &buf, None), Some(0));
+        type_ahead_extend(&mut buf, &['s']);
+        assert_eq!(buf, "s");
+        let mut buf = String::new();
+        type_ahead_extend(&mut buf, &['ı']);
+        assert_eq!(buf, "i");
+        assert_eq!(type_ahead_target(&texts, &buf, None), Some(2));
     }
 
     #[test]
@@ -4543,6 +4567,32 @@ mod tests {
             sorted_row_order(&entries, &[], &prior, &hidden, 0, false),
             prior
         );
+    }
+
+    /// Fold-only case variants group with their regular letter:
+    /// plain lowercasing left `ſ`/`ı` untouched, so `ſ.mcr` sorted
+    /// past `t.mcr` away from `S.mcr` and `ı.mcr` past `j.mcr`
+    /// away from `I.mcr`. The ghost row folds by its snapshot the
+    /// same way and keeps its prior place among exact ties in
+    /// both directions (stable sort).
+    #[test]
+    fn sorted_row_order_folds_case_variant_letters() {
+        let entries = vec![
+            entry(0x58, "ſ.mcr"),
+            entry(0x58, "t.mcr"),
+            entry(0x58, "S.mcr"),
+            entry(0x58, "ı.mcr"),
+            entry(0x58, "j.mcr"),
+            entry(0x58, "I.mcr"),
+        ];
+        let ghosts = vec![entry(0x58, "ſ.mcr")];
+        let ghost_id = GHOST_ROW_ID_BASE;
+        let hidden = BTreeSet::new();
+        let view_order = vec![0, 1, 2, 3, 4, 5, ghost_id];
+        let asc = sorted_row_order(&entries, &ghosts, &view_order, &hidden, 1, true);
+        assert_eq!(asc, vec![5, 3, 4, 2, 0, ghost_id, 1]);
+        let desc = sorted_row_order(&entries, &ghosts, &view_order, &hidden, 1, false);
+        assert_eq!(desc, vec![1, 0, ghost_id, 2, 4, 3, 5]);
     }
 
     /// With the anchor gone but a multi-selection surviving (the

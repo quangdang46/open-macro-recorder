@@ -1723,12 +1723,27 @@ pub fn rows_from_entries(entries: &[HotkeyEntry], playing: Option<usize>) -> Vec
         .collect()
 }
 
+/// Case-insensitive comparison form for launcher sort/search text:
+/// full lowercase (so `İ` keeps its `i` + combining-dot expansion,
+/// matching the type-ahead buffer) with each resulting char then
+/// simple-folded. Plain lowercasing alone leaves the fold-only
+/// variant letters untouched — `ſ` stayed `ſ` instead of folding
+/// to `s`, `ı` to `i`, `µ` to `μ`, final sigma to `σ` — so a
+/// `ſame.mcr` row sorted away from its `Same.mcr` case twin,
+/// past `t.mcr`, instead of grouping with it.
+pub fn fold_launcher_text(text: &str) -> String {
+    text.chars()
+        .flat_map(char::to_lowercase)
+        .map(openrecorder_engine::command::simple_fold_char)
+        .collect()
+}
+
 /// `ListViewSorter.Compare` — case-insensitive text compare on the
 /// clicked column (`SubItems[column].Text`; column 0 is `item.Text`).
 /// Returns negative/0/positive like `IComparer.Compare`.
 #[cfg(test)]
 fn compare_text(a: &str, b: &str) -> std::cmp::Ordering {
-    a.to_lowercase().cmp(&b.to_lowercase())
+    fold_launcher_text(a).cmp(&fold_launcher_text(b))
 }
 
 /// Apply one `lstHotKeys_ColumnClick` toggle: same column flips
@@ -2755,6 +2770,10 @@ mod tests {
         // next_sort toggle semantics (ColumnClick handler).
         assert_eq!(next_sort(0, true, 0), (0, false));
         assert_eq!(next_sort(0, false, 1), (1, true));
+        // Fold-only variants fold to their regular letter while
+        // the full-lowercase expansion of `İ` is kept.
+        assert_eq!(fold_launcher_text("ſıµς"), "siμσ");
+        assert_eq!(fold_launcher_text("İ"), "i̇");
         entries.clear();
     }
 
