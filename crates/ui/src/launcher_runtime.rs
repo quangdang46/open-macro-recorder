@@ -66,7 +66,7 @@ use crate::launcher::rows_from_entries;
 use crate::dialog_text::{
     backend_warning_dialog_texts, bounded_display_line, bounded_error_line,
 };
-use crate::launcher::LauncherStore;
+use crate::launcher::{main_hotkey_conflict, LauncherStore};
 use crate::record_play::UiRequest;
 #[cfg(test)]
 use crate::LauncherRow;
@@ -231,6 +231,10 @@ struct Inner {
     /// this latch a stored duplicate pair would queue a modal
     /// warning on every pass.
     duplicate_chords_warned: Mutex<std::collections::HashSet<(i32, i32)>>,
+    /// Chords already surfaced by the stored main-hotkey-conflict
+    /// warning (see [`Inner::warn_main_hotkey_conflicts`]) — same
+    /// once-per-runtime latch as `duplicate_chords_warned`.
+    main_conflicts_warned: Mutex<std::collections::HashSet<(i32, i32)>>,
     /// Deleted entries whose orphaned `MacroHotkey` is still alive. C#
     /// `HotkeyCollection.RemoveAt` never calls `UnregisterHotkey`, so a
     /// registered entry's OS hotkey keeps firing the removed
@@ -576,6 +580,7 @@ impl LauncherRuntime {
             #[cfg(all(not(target_os = "macos"), not(windows)))]
             hotkey_registration_warned: AtomicBool::new(false),
             duplicate_chords_warned: Mutex::new(std::collections::HashSet::new()),
+            main_conflicts_warned: Mutex::new(std::collections::HashSet::new()),
             ghosts: Mutex::new(Vec::new()),
             pending_ghost_replays: Mutex::new(std::collections::VecDeque::new()),
         });
@@ -847,18 +852,27 @@ impl LauncherRuntime {
             if e.enabled == enabled {
                 None
             } else {
+                // Enabling onto the main window's Record /
+                // Step-by-step chord refuses the same way (see
+                // `main_hotkey_conflict`): first-wins against the
+                // recorder process would leave one side silently
+                // dead. The engine settings snapshot is the
+                // backstop; the shell pre-checks the persisted
+                // settings for the exact refusal text.
                 let duplicate = enabled
                     && e.vk != 0
-                    && store.entries.iter().enumerate().any(|(i, other)| {
-                        i != index
-                            && other.enabled
-                            && hotkey_chords_collide(
-                                other.vk,
-                                HotkeyModifiers(other.modifier),
-                                e.vk,
-                                HotkeyModifiers(e.modifier),
-                            )
-                    });
+                    && (main_hotkey_conflict(e.vk, e.modifier, &self.inner.engine.settings())
+                        .is_some()
+                        || store.entries.iter().enumerate().any(|(i, other)| {
+                            i != index
+                                && other.enabled
+                                && hotkey_chords_collide(
+                                    other.vk,
+                                    HotkeyModifiers(other.modifier),
+                                    e.vk,
+                                    HotkeyModifiers(e.modifier),
+                                )
+                        }));
                 Some((e.vk, e.modifier, duplicate))
             }
         };
@@ -1822,6 +1836,62 @@ impl Inner {
         self.queue_warning_message(&duplicate_chord_warning_text(&fresh));
     }
 
+    /// Surface stored entries armed on the main window's Record /
+    /// Step-by-step chord once per chord per runtime: edit/enable
+    /// can no longer create that state, but stored data (or a
+    /// Record chord changed in the recorder afterwards) can carry
+    /// it in, and registration is first-wins against the recorder
+    /// process — one side silently never fires, or the macro
+    /// launches where Record/step was meant. Same queued-warning
+    /// path and latch shape as [`Self::warn_stored_duplicates`].
+    fn warn_main_hotkey_conflicts(&self) {
+        let settings = self.engine.settings();
+        let mut fresh: Vec<String> = Vec::new();
+        {
+            let store = self.store_lock();
+            let mut warned = self
+                .main_conflicts_warned
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for e in store.entries.iter().filter(|e| e.enabled && e.vk != 0) {
+                let Some(message) = main_hotkey_conflict(e.vk, e.modifier, &settings) else {
+                    continue;
+                };
+                let key = (
+                    canonical_hotkey_vk(e.vk),
+                    HotkeyModifiers(e.modifier).canonical().0,
+                );
+                if warned.insert(key) {
+                    let path = if e.path.as_os_str().is_empty() {
+                        "(no macro file)".to_string()
+                    } else {
+                        e.path_display()
+                    };
+                    let action = if message == crate::launcher::RECORD_CHORD_CONFLICT_MESSAGE {
+                        "Record"
+                    } else {
+                        "Step-by-step play"
+                    };
+                    fresh.push(format!(
+                        "{} ({}) uses the same hotkey as '{action}'",
+                        e.hotkey_display(),
+                        bounded_display_line(&path)
+                    ));
+                }
+            }
+        }
+        if fresh.is_empty() {
+            return;
+        }
+        self.queue_warning_message(&format!(
+            "Warning: enabled launcher entries share a hotkey with the \
+             main window, so only one of them will respond:\n\n{}\n\n\
+             Assign a different hotkey to the entry, or change the \
+             main-window hotkey in Settings.",
+            fresh.join("\n")
+        ));
+    }
+
     /// `MacroHotkeyCollection.UnregisterAllHotkeys` — every live entry
     /// whose `Registered` flag is set. Ghosts are not in the collection
     /// and keep their registration, exactly like C#.
@@ -1844,6 +1914,7 @@ impl Inner {
 
     fn register_all(&self) {
         self.warn_stored_duplicates();
+        self.warn_main_hotkey_conflicts();
         let n = self.store_lock().entries.len();
         // C# RegisterAllHotkeys iterates the collection in order;
         // `register_entry_at` applies the KeyCode!=0 && IsEnabled gate
@@ -1909,15 +1980,16 @@ impl Inner {
             };
             if let Some((false, vk, mods)) = peek {
                 let live_duplicate = vk != 0
-                    && self.store_lock().entries.iter().any(|other| {
-                        other.enabled
-                            && hotkey_chords_collide(
-                                other.vk,
-                                HotkeyModifiers(other.modifier),
-                                vk,
-                                HotkeyModifiers(mods),
-                            )
-                    });
+                    && (main_hotkey_conflict(vk, mods, &self.engine.settings()).is_some()
+                        || self.store_lock().entries.iter().any(|other| {
+                            other.enabled
+                                && hotkey_chords_collide(
+                                    other.vk,
+                                    HotkeyModifiers(other.modifier),
+                                    vk,
+                                    HotkeyModifiers(mods),
+                                )
+                        }));
                 if live_duplicate || (vk != 0 && self.chord_held(vk, mods)) {
                     return false;
                 }
@@ -3410,6 +3482,50 @@ mod tests {
             2,
             "ghost enable after refusal must register once free"
         );
+    }
+
+    #[test]
+    fn enabling_onto_record_or_step_chord_is_refused_and_stored_warns_once() {
+        // Record (Ctrl+R) / Step-by-step (Ctrl+Alt+F10) are armed
+        // by the recorder window, never by the launcher: enabling
+        // an entry onto either chord must refuse like a duplicate
+        // entry chord instead of arming a first-wins race, and a
+        // stored enabled entry already on one must warn once at
+        // register_all rather than silently shadow/be shadowed.
+        let (rt, host) = runtime_with(vec![
+            entry(0x52, 2, "rec.mcr", false),
+            entry(0x79, 2 | 1, "step.mcr", false),
+            entry(0x50, 2, "pause.mcr", false), // Play/Pause dual use
+        ]);
+        rt.register_all();
+        assert!(!rt.set_enabled(0, true));
+        assert!(!rt.entries()[0].enabled);
+        assert!(!rt.set_enabled(1, true));
+        assert!(!rt.entries()[1].enabled);
+        assert!(rt.set_enabled(2, true), "Play/Pause chord stays enableable");
+        assert_eq!(host.calls_named("try_register_hotkey").len(), 1);
+
+        let (rt, _host) = runtime_with(vec![
+            entry(0x52, 2, "rec.mcr", true),
+            entry(0x58, 2, "ok.mcr", true),
+        ]);
+        rt.register_all();
+        let warnings: Vec<String> = rt
+            .drain_ui_requests()
+            .into_iter()
+            .filter_map(|req| match req {
+                UiRequest::ShowMessageTitled { text, .. } => Some(text),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("rec.mcr") && warnings[0].contains("'Record'"),
+            "{}",
+            warnings[0]
+        );
+        rt.register_all();
+        assert!(rt.drain_ui_requests().is_empty(), "warn once per runtime");
     }
 
     #[test]

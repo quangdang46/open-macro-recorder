@@ -47,6 +47,8 @@ use openrecorder_engine::settings_store::config_dir;
 
 #[cfg(test)]
 use crate::LauncherRow;
+use openrecorder_engine::primitives::hotkey_chords_collide;
+use openrecorder_engine::settings::Settings;
 use openrecorder_engine::{keys_representation, HotkeyModifiers};
 
 /// `SaveHotkeysToRegistry` deletes stale `Hotkey1`..`Hotkey255`
@@ -147,6 +149,48 @@ pub(crate) fn sanitize_hotkey_vk(vk: i32) -> i32 {
         vk
     } else {
         0
+    }
+}
+
+/// Rejection text when a launcher entry chord equals the main
+/// window's Record chord, in the voice of the Settings hotkey
+/// conflict messages.
+pub const RECORD_CHORD_CONFLICT_MESSAGE: &str =
+    "Sorry, you can't assign the same hotkey to a launcher entry and 'Record'. \
+     Choose a different hotkey, or change the 'Record' hotkey in Settings first.";
+
+/// Same rejection for the main window's Step-by-step chord.
+pub const STEP_CHORD_CONFLICT_MESSAGE: &str =
+    "Sorry, you can't assign the same hotkey to a launcher entry and 'Step-by-step play'. \
+     Choose a different hotkey, or change the 'Step-by-step play' hotkey in Settings first.";
+
+/// Why an enabled launcher entry must not arm `(vk, modifier)`, if
+/// it collides with a main-window hotkey: Record and Step-by-step
+/// are armed by the recorder whenever its window is open and are
+/// never armed by the launcher, so an entry on either chord is
+/// first-wins against the recorder process — one side silently
+/// never fires, or the macro launches where Record/step was meant.
+/// Play/Pause and Abort-playback are deliberately exempt: launcher
+/// entries unregister for a launcher run, so reusing those chords
+/// is the idle-launches / playing-pauses-or-aborts behaviour (and
+/// Abort-record shares the Abort-playback default chord, so it
+/// cannot be told apart from that dual use). Chords compare by
+/// effective form (alias VK spellings and stray modifier bits
+/// collide, the Win bit distinguishes), and an unbound chord
+/// conflicts with nothing.
+pub fn main_hotkey_conflict(vk: i32, modifier: i32, settings: &Settings) -> Option<&'static str> {
+    let mods = HotkeyModifiers(modifier);
+    if hotkey_chords_collide(vk, mods, settings.record_key, settings.record_key_mod) {
+        Some(RECORD_CHORD_CONFLICT_MESSAGE)
+    } else if hotkey_chords_collide(
+        vk,
+        mods,
+        settings.step_by_step_play_key,
+        settings.step_by_step_play_key_mod,
+    ) {
+        Some(STEP_CHORD_CONFLICT_MESSAGE)
+    } else {
+        None
     }
 }
 
