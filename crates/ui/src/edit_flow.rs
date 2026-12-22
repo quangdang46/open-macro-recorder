@@ -4927,8 +4927,13 @@ impl AppState {
     /// so it stops occupying one of the five slots, and let the caller
     /// surface `NotFound` as an error. Only a genuinely missing file
     /// prunes — a directory or permission error keeps the entry (the
-    /// file may come back, e.g. an unmounted drive). Deliberate
-    /// divergence from the specified silent `File.Exists` no-op.
+    /// file may come back, e.g. an unmounted drive). Every spelling
+    /// of the missing file prunes with it (`sub/../gone.mcr` next to
+    /// `gone.mcr`, a relative entry next to its absolute form): both
+    /// can hold slots while the file is missing, and dropping only
+    /// the clicked spelling would leave a second dead row behind.
+    /// Deliberate divergence from the specified silent
+    /// `File.Exists` no-op.
     pub fn open_recent_file(&mut self, path: &Path) -> FileOutcome {
         let outcome = self.open_file(path);
         if matches!(outcome, FileOutcome::NotFound)
@@ -4937,7 +4942,10 @@ impl AppState {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound
             )
         {
-            self.recent_files.retain(|f| Path::new(f) != path);
+            let resolved = resolve_path(path);
+            self.recent_files.retain(|f| {
+                !settings_store::same_recent_path(&resolve_path(Path::new(f)), &resolved)
+            });
             if self.persist_recent {
                 if let Err(e) = settings_store::save_recent_files(&self.recent_files) {
                     openrecorder_engine::err_line!(
@@ -10431,6 +10439,34 @@ mod tests {
             matches!(outcome, MenuOutcome::FileOpenFailed { .. }),
             "missing recent file must notify"
         );
+        assert_eq!(state.recent_files(), &["/nonexistent/dir/other.mcr"]);
+    }
+
+    #[test]
+    fn open_recent_missing_file_prunes_every_spelling() {
+        // Two spellings of one missing file can both hold Recent
+        // slots (they keyed lexically while missing). Picking one
+        // must prune both, not leave the second as a dead row that
+        // errors again on its own click. A relative entry and its
+        // absolute form are the same file the same way.
+        let mut state = AppState::new();
+        state.record_recent(Path::new("/nonexistent/dir/sub/../gone.mcr"));
+        state.record_recent(Path::new("/nonexistent/dir/gone.mcr"));
+        state.record_recent(Path::new("/nonexistent/dir/other.mcr"));
+        let outcome = state.menu_action("file.open-recent:/nonexistent/dir/gone.mcr");
+        assert!(matches!(outcome, MenuOutcome::FileOpenFailed { .. }));
+        assert_eq!(state.recent_files(), &["/nonexistent/dir/other.mcr"]);
+
+        let mut state = AppState::new();
+        state.record_recent(Path::new("orr-gone-relative.mcr"));
+        let absolute = std::env::current_dir()
+            .unwrap()
+            .join("orr-gone-relative.mcr");
+        state.record_recent(&absolute);
+        state.record_recent(Path::new("/nonexistent/dir/other.mcr"));
+        assert_eq!(state.recent_files().len(), 3);
+        let outcome = state.open_recent_file(&absolute);
+        assert!(matches!(outcome, FileOutcome::NotFound));
         assert_eq!(state.recent_files(), &["/nonexistent/dir/other.mcr"]);
     }
 
