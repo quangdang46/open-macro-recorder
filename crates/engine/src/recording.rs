@@ -789,12 +789,27 @@ impl Recorder {
     /// list itself so trims and `clear()` are reflected, like
     /// [`Recorder::has_unmatched_key_down`].
     fn has_unmatched_button_down(&self, stored_up: MouseEventCodes) -> bool {
-        let down = match stored_up {
-            MouseEventCodes::LeftButtonUp => MouseEventCodes::LeftButtonDown,
-            MouseEventCodes::RightButtonUp => MouseEventCodes::RightButtonDown,
-            MouseEventCodes::MiddleButtonUp => MouseEventCodes::MiddleButtonDown,
-            _ => return false,
+        // Side buttons record as the raw codes 523 (press) / 524
+        // (release), and a double-click press can arrive as 525 —
+        // both press forms pair with a 524 release.
+        let is_down = |c: MouseEventCodes| match stored_up {
+            MouseEventCodes::LeftButtonUp => c == MouseEventCodes::LeftButtonDown,
+            MouseEventCodes::RightButtonUp => c == MouseEventCodes::RightButtonDown,
+            MouseEventCodes::MiddleButtonUp => c == MouseEventCodes::MiddleButtonDown,
+            MouseEventCodes::Other(524) => {
+                c == MouseEventCodes::Other(523) || c == MouseEventCodes::Other(525)
+            }
+            _ => false,
         };
+        if !matches!(
+            stored_up,
+            MouseEventCodes::LeftButtonUp
+                | MouseEventCodes::RightButtonUp
+                | MouseEventCodes::MiddleButtonUp
+                | MouseEventCodes::Other(524)
+        ) {
+            return false;
+        }
         matches!(
             self.commands
                 .iter()
@@ -804,8 +819,8 @@ impl Recorder {
                         .unwrap_or_else(|e| e.into_inner())
                         .mouse_event_code()
                 })
-                .find(|c| *c == down || *c == stored_up),
-            Some(c) if c == down
+                .find(|c| is_down(*c) || *c == stored_up),
+            Some(c) if is_down(c)
         )
     }
 
@@ -829,12 +844,16 @@ impl Recorder {
         // on playback. A button whose press was recorded before the
         // pause is still held — its release must record, or playback
         // keeps dragging with the button down. The dropped release
-        // records no delay either, like a skipped keyup.
+        // records no delay either, like a skipped keyup. Side-button
+        // releases (raw code 524) get the same treatment: playback
+        // of a lone 524 only repositions the cursor to the release
+        // point, teleporting it mid-macro.
         if matches!(
             code,
             MouseEventCodes::LeftButtonUp
                 | MouseEventCodes::RightButtonUp
                 | MouseEventCodes::MiddleButtonUp
+                | MouseEventCodes::Other(524)
         ) && (self.just_resumed || self.commands.is_empty())
         {
             let stored = if host.mouse_buttons_swapped() || settings.invert_mouse_buttons {
@@ -1860,6 +1879,58 @@ mod tests {
                 MouseEventCodes::RightButtonUp,
             ]
         );
+    }
+
+    /// Side buttons record as raw codes 523 (press) / 524
+    /// (release), with 525 for a double-click press. A 524 whose
+    /// press was never recorded (pressed before start or while
+    /// paused, released after) must drop like the other buttons:
+    /// playback of a lone 524 only repositions the cursor to the
+    /// release point. A press recorded before a pause still pairs
+    /// with its release after resume, for both press forms.
+    #[test]
+    fn side_button_release_without_recorded_press_dropped() {
+        let (mut rec, mut host, settings) = started_recorder(0);
+        // Released after start, pressed before it: dropped, no delay.
+        host.tick_ms = 10;
+        rec.on_mouse_button(5, 5, MouseEventCodes::Other(524), &host, &settings);
+        assert_eq!(rec.command_count(), 0);
+        // Pressed before pause, held through it, released after
+        // resume: the release pairs with the recorded press.
+        host.tick_ms = 20;
+        rec.on_mouse_button(5, 5, MouseEventCodes::Other(523), &host, &settings);
+        rec.pause();
+        host.tick_ms = 100;
+        rec.resume(&host);
+        host.tick_ms = 110;
+        rec.on_mouse_button(50, 50, MouseEventCodes::Other(524), &host, &settings);
+        // Double-click press form (525) pairs the same way.
+        host.tick_ms = 120;
+        rec.on_mouse_button(5, 5, MouseEventCodes::Other(525), &host, &settings);
+        rec.pause();
+        host.tick_ms = 200;
+        rec.resume(&host);
+        host.tick_ms = 210;
+        rec.on_mouse_button(60, 60, MouseEventCodes::Other(524), &host, &settings);
+        let codes: Vec<MouseEventCodes> = rec.commands().iter().filter_map(mouse_code).collect();
+        assert_eq!(
+            codes,
+            vec![
+                MouseEventCodes::Other(523),
+                MouseEventCodes::Other(524),
+                MouseEventCodes::Other(525),
+                MouseEventCodes::Other(524),
+            ]
+        );
+        // Pressed while paused, released after resume, with only a
+        // completed pair in the list: dropped.
+        let before = rec.command_count();
+        rec.pause();
+        host.tick_ms = 300;
+        rec.resume(&host);
+        host.tick_ms = 310;
+        rec.on_mouse_button(9, 9, MouseEventCodes::Other(524), &host, &settings);
+        assert_eq!(rec.command_count(), before);
     }
 
     #[test]
