@@ -1457,3 +1457,175 @@ fn int_parse_whitespace_and_sign_normalize() {
         "Mouse : 1 : 2 : Click : 0 : 0 : 0"
     );
 }
+
+/// NUL padding at a line boundary (fixed-buffer writer, clipboard
+/// terminators appended to a saved file) used to silently drop
+/// that line's command: a bare keyword no longer matched verbatim
+/// (`ENDIF\0` at EOF, `\0DELAY : 5` at a line start) and a
+/// `LABEL : x\0` no longer matched its `GOTO : x`. Boundary NUL
+/// runs are now stripped at decode and at every parse entry,
+/// while an interior NUL stays payload verbatim. A NUL after
+/// leading spaces is not at a boundary and that line stays
+/// unknown, exactly like a line-start U+FEFF after spaces.
+#[test]
+fn nul_padding_at_line_boundaries_rescued_interior_kept() {
+    let lines_of = |cmds: &[SharedCommand]| -> Vec<String> {
+        cmds.iter().map(|c| c.lock().unwrap().to_line()).collect()
+    };
+    for (bytes, expected) in [
+        (
+            &b"\0\0DELAY : 5\n\0ENDIF\0\nDELAY : 6\0\0"[..],
+            vec!["DELAY : 5", "ENDIF", "DELAY : 6"],
+        ),
+        (
+            b"DELAY : 5\r\n\0ENDIF\0\r\nDELAY : 6\0",
+            vec!["DELAY : 5", "ENDIF", "DELAY : 6"],
+        ),
+        (
+            b"DELAY : 5\r\0ENDIF\0\rDELAY : 6\0\0\0",
+            vec!["DELAY : 5", "ENDIF", "DELAY : 6"],
+        ),
+        // NUL-only lines between commands, padding after the
+        // final newline.
+        (
+            b"DELAY : 5\n\0\0\n\0\nDELAY : 6\n\0\0",
+            vec!["DELAY : 5", "DELAY : 6"],
+        ),
+    ] {
+        let text = mcr::decode_csharp_bytes(bytes);
+        assert!(!text.contains('\0'), "{bytes:?} -> {text:?}");
+        let cmds = mcr::parse_commands(&text).unwrap();
+        assert_eq!(lines_of(&cmds), expected, "{bytes:?}");
+    }
+    // A padded label matches its goto again.
+    let cmds =
+        mcr::parse_commands(&mcr::decode_csharp_bytes(b"\0LABEL : x\0\nGOTO : x\0\n")).unwrap();
+    assert_eq!(lines_of(&cmds), vec!["LABEL : x", "GOTO : x"]);
+    // Interior NUL is payload and survives save/reload; a
+    // trailing payload NUL is boundary padding and goes.
+    let cmds = mcr::parse_commands(&mcr::decode_csharp_bytes(
+        b"TYPE TEXT : a\0b\nCOMMENT : c\0d\nTYPE TEXT : hi\0\n",
+    ))
+    .unwrap();
+    assert_eq!(
+        lines_of(&cmds),
+        vec!["TYPE TEXT : a\0b", "COMMENT : c\0d", "TYPE TEXT : hi"]
+    );
+    let saved = openrecorder_engine::mcr_write::serialize_commands(&cmds);
+    let reloaded = mcr::parse_commands(&mcr::decode_csharp_bytes(saved.as_bytes())).unwrap();
+    assert_eq!(lines_of(&reloaded), lines_of(&cmds));
+    // Only the exact boundary position is stripped.
+    let cmds = mcr::parse_commands("DELAY : 5\n \0DELAY : 6\n").unwrap();
+    assert_eq!(lines_of(&cmds), vec!["DELAY : 5"]);
+    // Already-decoded text at every parse entry.
+    assert_eq!(
+        lines_of(&mcr::parse_commands("\0ENDIF\0").unwrap()),
+        vec!["ENDIF"]
+    );
+    assert_eq!(mcr::parse_commands_lossy("\0DELAY : 5\0\n").len(), 1);
+    assert_eq!(
+        lines_of(&mcr::parse_multiline("\0DELAY : 5\0\n\0ENDIF\0\n").unwrap()),
+        vec!["DELAY : 5", "ENDIF"]
+    );
+    // Multiline/single-line: a NUL after a lone `\r` inside the
+    // segment/line is interior payload, kept verbatim.
+    assert_eq!(
+        lines_of(&mcr::parse_multiline("COMMENT : a\r\0b\n").unwrap()),
+        vec!["COMMENT : a\r\0b"]
+    );
+    let one = mcr::parse_command_string_auto("\0ENDIF\0")
+        .unwrap()
+        .unwrap();
+    assert_eq!(one.lock().unwrap().to_line(), "ENDIF");
+    let one = mcr::parse_command_string_auto("COMMENT : a\r\0b")
+        .unwrap()
+        .unwrap();
+    assert_eq!(one.lock().unwrap().to_line(), "COMMENT : a\r\0b");
+}
+
+/// An empty file, a whitespace-only file, and a BOM-only file (in
+/// every BOM encoding) all load as an empty macro — no error, no
+/// phantom command — and serialize back to empty text. Exotic
+/// whitespace (NBSP from a legacy byte, VT/FF) counts as blank.
+#[test]
+fn empty_whitespace_and_bom_only_files_load_empty() {
+    let mut utf16le_bom_crlf = vec![0xFF, 0xFE];
+    utf16le_bom_crlf.extend("\r\n".encode_utf16().flat_map(|u| u.to_le_bytes()));
+    let cases: Vec<&[u8]> = vec![
+        b"",
+        b" \t\r\n \r \n",
+        b"\x0b\x0c\n",
+        b"\xa0\n", // legacy NBSP byte
+        b"\xef\xbb\xbf",
+        b"\xef\xbb\xbf \r\n",
+        &[0xFF, 0xFE],
+        &[0xFE, 0xFF],
+        &[0xFF, 0xFE, 0x00, 0x00],
+        &[0x00, 0x00, 0xFE, 0xFF],
+        &utf16le_bom_crlf,
+    ];
+    for bytes in cases {
+        let text = mcr::decode_csharp_bytes(bytes);
+        let cmds = mcr::parse_commands(&text)
+            .unwrap_or_else(|e| panic!("{bytes:?} should load empty: {e}"));
+        assert!(cmds.is_empty(), "{bytes:?} -> {text:?}");
+        assert_eq!(
+            openrecorder_engine::mcr_write::serialize_commands(&cmds),
+            ""
+        );
+    }
+}
+
+/// Encoding x line-ending combinations a hand-edited file
+/// actually arrives in — UTF-16BE BOM + CRLF + no final newline,
+/// UTF-16LE BOM + lone-CR endings, UTF-8 BOM with a legacy
+/// Windows-1252 byte after it, CR-only legacy bytes with smart
+/// quotes — all load with their text intact, and Save (UTF-8,
+/// LF, no BOM) reloads to the identical commands.
+#[test]
+fn encoding_line_ending_matrix_save_reload_identity() {
+    let lines_of = |cmds: &[SharedCommand]| -> Vec<String> {
+        cmds.iter().map(|c| c.lock().unwrap().to_line()).collect()
+    };
+    let check = |bytes: &[u8], expected: Vec<&str>| {
+        let text = mcr::decode_csharp_bytes(bytes);
+        let cmds = mcr::parse_commands(&text).unwrap();
+        assert_eq!(lines_of(&cmds), expected, "{bytes:?}");
+        let saved = openrecorder_engine::mcr_write::serialize_commands(&cmds);
+        assert!(!saved.as_bytes().starts_with(&[0xEF, 0xBB, 0xBF]));
+        assert!(!saved.contains('\r') && !saved.contains('\0'));
+        let reloaded = mcr::parse_commands(&mcr::decode_csharp_bytes(saved.as_bytes())).unwrap();
+        assert_eq!(lines_of(&reloaded), expected, "reload of {bytes:?}");
+    };
+    // UTF-16BE BOM, CRLF, no final newline.
+    let src = "TYPE TEXT : caf\u{e9}\r\nMESSAGE BOX : \u{201c}hi\u{201d}\r\nENDIF";
+    let mut bytes = vec![0xFE, 0xFF];
+    bytes.extend(src.encode_utf16().flat_map(|u| u.to_be_bytes()));
+    check(
+        &bytes,
+        vec![
+            "TYPE TEXT : caf\u{e9}",
+            "MESSAGE BOX : \u{201c}hi\u{201d}",
+            "ENDIF",
+        ],
+    );
+    // UTF-16LE BOM, lone-CR endings, no final terminator.
+    let src = "DELAY : 5\rTYPE TEXT : hi\rENDIF";
+    let mut bytes = vec![0xFF, 0xFE];
+    bytes.extend(src.encode_utf16().flat_map(|u| u.to_le_bytes()));
+    check(&bytes, vec!["DELAY : 5", "TYPE TEXT : hi", "ENDIF"]);
+    // UTF-8 BOM, then a legacy byte later in the file.
+    let mut bytes = vec![0xEF, 0xBB, 0xBF];
+    bytes.extend_from_slice(b"TYPE TEXT : caf\xe9\nDELAY : 5");
+    check(&bytes, vec!["TYPE TEXT : caf\u{e9}", "DELAY : 5"]);
+    // CR-only legacy bytes, smart quotes, no final terminator.
+    check(
+        b"TYPE TEXT : \x93hi\x94\rDELAY : 5\rENDIF",
+        vec!["TYPE TEXT : \u{201c}hi\u{201d}", "DELAY : 5", "ENDIF"],
+    );
+    // Mixed endings in one file, error-free, last line kept.
+    check(
+        b"DELAY : 1\r\nDELAY : 2\rDELAY : 3\nDELAY : 4",
+        vec!["DELAY : 1", "DELAY : 2", "DELAY : 3", "DELAY : 4"],
+    );
+}

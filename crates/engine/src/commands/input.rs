@@ -2140,6 +2140,10 @@ mod tests {
         assert_eq!(delay_pause_plan(500.0, 250), vec![(500, 250)]);
         assert_eq!(delay_pause_plan(0.0, 250), vec![(0, 250)]);
         assert_eq!(delay_pause_plan(-5.0, 0), vec![(-5, 0)]);
+        // A negative base (hand-edited file) still carries its
+        // randomize add-on on the same pause: the draw is added to
+        // the base downstream, not dropped with it.
+        assert_eq!(delay_pause_plan(-5.0, 250), vec![(-5, 250)]);
         // Multi-chunk (scaled past i32::MAX): the first chunk is
         // i32::MAX, so a randomize riding there would saturate and
         // vanish; it trails as its own pause and the base total is

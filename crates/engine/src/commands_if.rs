@@ -1808,6 +1808,40 @@ mod tests {
     }
 
     #[test]
+    fn if_iteration_negative_and_zero_numbers() {
+        // Hand-edited files can carry iteration numbers the edit
+        // dialog would clamp away. Plain 0 / negative numbers never
+        // equal the 1-based current iteration; MOD keeps the usual
+        // divisibility meaning for negative divisors (every
+        // iteration is a multiple of -1, only every third of -3),
+        // and the most negative divisor matches nothing. MOD 0
+        // outside any loop is plain false (no repeater to peek),
+        // not the unevaluatable case reported inside a loop.
+        let plain = |n: i64| IfCurIterCommand {
+            iteration_number: n,
+            mod_flag: false,
+        };
+        let modulo = |n: i64| IfCurIterCommand {
+            iteration_number: n,
+            mod_flag: true,
+        };
+        for iter in [0, 1, 5] {
+            assert_eq!(plain(0).eval_condition(Some(iter)), Some(false));
+            assert_eq!(plain(-2).eval_condition(Some(iter)), Some(false));
+            assert_eq!(modulo(-1).eval_condition(Some(iter)), Some(true));
+            assert_eq!(
+                modulo(i64::from(i32::MIN)).eval_condition(Some(iter)),
+                Some(false)
+            );
+        }
+        assert_eq!(modulo(-3).eval_condition(Some(2)), Some(true));
+        assert_eq!(modulo(-3).eval_condition(Some(1)), Some(false));
+        assert_eq!(modulo(0).eval_condition(None), Some(false));
+        assert_eq!(modulo(0).eval_condition(Some(0)), None);
+        assert_eq!(plain(1).eval_condition(None), Some(false));
+    }
+
+    #[test]
     fn if_window_in_focus_exact_like_regex() {
         let commands = if_layout();
         let labels = HashMap::new();

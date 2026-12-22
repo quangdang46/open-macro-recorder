@@ -2495,6 +2495,10 @@ mod tests {
             ("2147483647", 1, "-2147483648"),
             ("-2147483648", -1, "2147483647"),
             ("2147483647", 2147483647, "-2"),
+            // The most negative step itself: exact at zero, wraps
+            // past the low end from -1.
+            ("0", i32::MIN, "-2147483648"),
+            ("-1", i32::MIN, "2147483647"),
         ] {
             let host = MockHost::new(false).with_text(text);
             assert!(increment_clipboard(step, &host), "input {text:?}");
