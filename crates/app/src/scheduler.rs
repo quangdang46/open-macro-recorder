@@ -1347,11 +1347,30 @@ impl ScheduledMacros {
     ///   capture shared by every gate in this `apply_all` pass
     ///   (filled lazily on the first probe, invalidated by
     ///   `apply_all` whenever it mutates the crontab itself).
-    ///   Windows has no scoped batch form to share: `schtasks
-    ///   /query /xml` without `/tn` dumps every task definition on
-    ///   the machine as concatenated XML, which would blow the
-    ///   capture bound and degrade every verdict to "unknown", so
-    ///   the per-task query stays.
+    ///   Windows has no scoped batch form to share: this app's
+    ///   tasks live in the Task Scheduler root folder (the task
+    ///   name is the bare `<basename> - Macro`, no app folder),
+    ///   and `schtasks /query` takes `/tn` as one specific task
+    ///   by full path and name — no wildcards, no folder
+    ///   enumeration form. Without `/tn`, `/query /xml` dumps
+    ///   every task definition on the machine as concatenated
+    ///   XML, which would blow the capture bound on a typical
+    ///   install; falling back to the per-task queries then
+    ///   pays for the full dump AND the probes it was meant to
+    ///   replace, so it is not a saving either. Moving the tasks
+    ///   into an app folder would not create a scoped schtasks
+    ///   query (and would orphan/double-fire every existing
+    ///   root task until migrated); the remaining batch routes
+    ///   — one PowerShell `Export-ScheduledTask` pass, or COM
+    ///   task-folder enumeration — need real-Windows evidence
+    ///   first (exported-XML dialect vs the `/query /xml` one
+    ///   the verdict is tuned to, absent-vs-denied error
+    ///   mapping, stdout encoding, and startup cost against a
+    ///   handful of `schtasks` spawns) before they can replace
+    ///   the probe without risking a false mismatch — and a
+    ///   `/create /f` on every launch. Until then the per-task
+    ///   query stays: one bounded capture per marker-current
+    ///   entry, scoped to exactly that entry's task.
     /// - **other platforms**: always `true`; `apply` reports
     ///   [`ApplyOutcome::UnsupportedPlatform` anyway.
     fn apply_all_gate(
@@ -2542,12 +2561,7 @@ impl ScheduledMacros {
     /// a false positive would `/create /f` on every launch and
     /// reset the repetition anchor the dedup exists to protect.
     fn schtasks_os_task_mismatch(&self, m: &ScheduledMacro, env: &SchedulerEnv) -> bool {
-        let args = [
-            "/query".to_string(),
-            "/tn".to_string(),
-            task_name(m),
-            "/xml".to_string(),
-        ];
+        let args = schtasks_query_xml_args(m);
         let Some((true, bytes)) = env.runner.capture_argv("schtasks", &args) else {
             return false;
         };
@@ -3018,6 +3032,21 @@ fn cron_block_mismatch(
             .iter()
             .zip(&expected)
             .all(|(got, want)| got == want))
+}
+
+/// Argv for the Windows drift probe: exactly one task, by its
+/// root-folder name, as XML. Deliberately never the unscoped
+/// `/query /xml` form (every task on the machine — see
+/// [`ScheduledMacros::apply_all_gate`]); pinned by
+/// `schtasks_query_xml_args_are_scoped_to_one_root_task` and the
+/// Windows `apply_all` drift test.
+fn schtasks_query_xml_args(m: &ScheduledMacro) -> Vec<String> {
+    vec![
+        "/query".to_string(),
+        "/tn".to_string(),
+        task_name(m),
+        "/xml".to_string(),
+    ]
 }
 
 /// Decode `schtasks /query /xml` output: Task Scheduler XML is
@@ -13833,6 +13862,155 @@ mod tests {
             Some(text.as_str())
         );
         assert_eq!(decode_schtasks_xml(&[0xFF, 0xFE, 0x41]), None);
+    }
+
+    /// Windows drift-probe shape (pinned on any host): the probe
+    /// argv names exactly one root-folder task — `/tn` is always
+    /// present with the bare `<basename> - Macro` name (no app
+    /// folder prefix), so the capture can never degrade into the
+    /// unscoped every-task-on-the-machine dump. Batching this
+    /// probe needs a scoped form schtasks does not offer; see
+    /// `apply_all_gate` for why the alternatives stay out until
+    /// real-Windows evidence exists.
+    #[test]
+    fn schtasks_query_xml_args_are_scoped_to_one_root_task() {
+        let m = entry(Frequency::Daily); // /tmp/macros/test.mcr
+        assert_eq!(
+            schtasks_query_xml_args(&m),
+            ["/query", "/tn", "test.mcr - Macro", "/xml"]
+        );
+    }
+
+    /// Same-slot race, Windows arm: store+marker settled on the
+    /// winner but the installed task still holds the loser's
+    /// schedule — `apply_all` must probe each marker-current
+    /// entry with its own scoped `/query /tn <name> /xml` capture
+    /// (one per entry; there is no scoped batch form) and heal
+    /// only the provably drifted one. A matching task, an absent
+    /// task (hand-deleted stays deleted), an unreadable capture
+    /// and unparseable XML all trust the marker — no `/create`,
+    /// so no resurrected task and no reset repetition anchor.
+    #[cfg(windows)]
+    #[test]
+    fn apply_all_windows_probes_each_task_and_heals_only_drift() {
+        #[derive(Clone, Default)]
+        struct QueryXmlRec {
+            rec: Rec,
+            /// Scripted capture per task name; a name missing from
+            /// the map is an unreadable probe (`None`).
+            captures: Rc<RefCell<std::collections::HashMap<String, Option<(bool, Vec<u8>)>>>>,
+            queries: Rc<RefCell<Vec<Vec<String>>>>,
+        }
+        impl CommandRunner for QueryXmlRec {
+            fn run(&self, program: &str, args: &str) {
+                self.rec.run(program, args);
+            }
+            fn run_argv(&self, program: &str, args: &[String]) {
+                self.rec.run_argv(program, args);
+            }
+            fn try_run_argv(&self, program: &str, args: &[String]) -> Option<bool> {
+                self.run_argv(program, args);
+                Some(true)
+            }
+            fn capture_argv(&self, program: &str, args: &[String]) -> Option<(bool, Vec<u8>)> {
+                assert_eq!(program, "schtasks");
+                self.queries.borrow_mut().push(args.to_vec());
+                self.captures
+                    .borrow()
+                    .get(&args[2])
+                    .cloned()
+                    .unwrap_or(None)
+            }
+        }
+
+        let dir = tmpdir("apply_windows_drift");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut entries = Vec::new();
+        for name in ["a.mcr", "b.mcr", "c.mcr"] {
+            let mcr = dir.join(name);
+            fs::write(&mcr, "DELAY : 1\n").unwrap();
+            entries.push(file_entry(
+                &mcr.to_string_lossy().into_owned(),
+                Frequency::Daily,
+            ));
+        }
+        let xml = |m: &ScheduledMacro, hhmm: &str| {
+            format!(
+                "<Task><Triggers><CalendarTrigger>\
+                 <StartBoundary>2099-06-10T{hhmm}:00</StartBoundary>\
+                 <ScheduleByDay><DaysInterval>1</DaysInterval></ScheduleByDay>\
+                 </CalendarTrigger></Triggers><Actions><Exec>\
+                 <Command>/usr/local/bin/openrecorder</Command>\
+                 <Arguments>&quot;{}&quot; /a /c</Arguments>\
+                 </Exec></Actions></Task>",
+                m.file
+            )
+            .into_bytes()
+        };
+        let creates = |rec: &Rec| {
+            rec.calls()
+                .iter()
+                .filter(|(_, a)| a.contains("/create"))
+                .count()
+        };
+
+        let probe = QueryXmlRec::default();
+        let env = test_env(probe.clone(), dir.join("LaunchAgents"));
+        let mut store = ScheduledMacros::at_path(dir.join("scheduled.json"));
+        store.all.extend(entries.iter().cloned());
+        for m in &entries {
+            assert_eq!(store.apply(m, &env), ApplyOutcome::Applied);
+        }
+        assert_eq!(creates(&probe.rec), 3);
+        assert!(probe.queries.borrow().is_empty(), "apply must not probe");
+
+        // All matching: one scoped query per entry, no rewrites.
+        for m in &entries {
+            probe
+                .captures
+                .borrow_mut()
+                .insert(task_name(m), Some((true, xml(m, "14:30"))));
+        }
+        store.apply_all(&env);
+        assert_eq!(
+            *probe.queries.borrow(),
+            entries
+                .iter()
+                .map(|m| schtasks_query_xml_args(m))
+                .collect::<Vec<_>>(),
+            "one scoped probe per marker-current entry"
+        );
+        assert_eq!(creates(&probe.rec), 3, "matching tasks rewritten");
+
+        // b drifted (loser's 09:00), a matching, c hand-deleted
+        // (nonzero query): only b heals.
+        probe.captures.borrow_mut().insert(
+            task_name(&entries[1]),
+            Some((true, xml(&entries[1], "09:00"))),
+        );
+        probe
+            .captures
+            .borrow_mut()
+            .insert(task_name(&entries[2]), Some((false, Vec::new())));
+        store.apply_all(&env);
+        assert_eq!(probe.queries.borrow().len(), 6);
+        assert_eq!(creates(&probe.rec), 4, "only the drifted task heals");
+
+        // a unparseable, b unreadable, c still absent: every
+        // verdict is unknown/absent — trust the marker, no heal.
+        probe
+            .captures
+            .borrow_mut()
+            .insert(task_name(&entries[0]), Some((true, b"not xml".to_vec())));
+        probe
+            .captures
+            .borrow_mut()
+            .insert(task_name(&entries[1]), None);
+        store.apply_all(&env);
+        assert_eq!(probe.queries.borrow().len(), 9);
+        assert_eq!(creates(&probe.rec), 4, "unknown/absent probe rewrote");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// Same-slot race, macOS arm (already correct — pinned): the
