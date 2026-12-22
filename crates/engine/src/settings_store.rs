@@ -1736,19 +1736,66 @@ fn stored_value_is_preserving(
     false
 }
 
-/// Whether a STRICT-parsed license document would lose content on
-/// save: [`save_license_to`] writes only `Email`/`Code`, so a
-/// wrong-typed credential field (dropped to empty by the lenient
-/// load) or any foreign/future key would be destroyed silently —
-/// the same lossy-but-valid class [`settings_document_is_lossy`]
-/// guards. A non-object document is [`preserve_corrupt_store`]'s
-/// case, not this one's.
+/// The canonical spelling of a known license key, matched
+/// case-insensitively. The store this JSON mirrors is a registry
+/// key, whose value names look up case-insensitively, so a
+/// hand-edited `email`/`CODE` spelling the user plainly meant
+/// must load as that credential instead of being silently
+/// ignored forever as a foreign key (and left behind as a stale
+/// shadow once the canonical key is written) — the same rule
+/// [`canonical_settings_key`] applies to settings. `None` for
+/// genuinely foreign/unknown keys (including non-case aliases
+/// like `username`), which keep verbatim preservation.
+fn canonical_license_key(key: &str) -> Option<&'static str> {
+    ["Email", "Code"]
+        .into_iter()
+        .find(|known| known.eq_ignore_ascii_case(key))
+}
+
+/// Whether a STRICT-parsed license document would lose content
+/// on a [`save_license_to`] save: the save writes the
+/// `Email`/`Code` pair and preserves foreign/future keys
+/// verbatim, so only a case-variant spelling (healed to the
+/// canonical key, the original spelling destroyed) or a
+/// wrong-typed credential field (dropped to empty by the
+/// lenient load) is lossy — the same lossy-but-valid class
+/// [`settings_document_is_lossy`] guards. A non-object document
+/// is [`preserve_corrupt_store`]'s case, not this one's.
 fn license_document_is_lossy(text: &str) -> bool {
     let Ok(serde_json::Value::Object(raw)) = serde_json::from_str::<serde_json::Value>(text) else {
         return false;
     };
     raw.iter()
-        .any(|(key, value)| !matches!(key.as_str(), "Email" | "Code") || !value.is_string())
+        .any(|(key, value)| match canonical_license_key(key) {
+            Some(canonical) => canonical != key || !value.is_string(),
+            None => false,
+        })
+}
+
+/// Payload-aware form of [`license_document_is_lossy`] for the
+/// writer's own disk check, where the exact bytes about to land
+/// are known: a canonical string credential is overwritten by
+/// design (a register/clear replaces the pair), but anything
+/// else the payload does not carry verbatim — a foreign/future
+/// key a direct exact-`{Email, Code}` write would drop, a
+/// case-variant spelling the canonical save heals away, a
+/// wrong-typed credential — would be destroyed, so the
+/// original is `.bak`-preserved (or the write refused when no
+/// slot can take it). The canonical merged save carries every
+/// foreign key verbatim, so it stays preserve-free.
+fn license_payload_would_lose(payload: &str, text: &str) -> bool {
+    let Ok(serde_json::Value::Object(raw)) = serde_json::from_str::<serde_json::Value>(text) else {
+        return false;
+    };
+    let payload_map = match serde_json::from_str::<serde_json::Value>(payload) {
+        Ok(serde_json::Value::Object(map)) => map,
+        _ => serde_json::Map::new(),
+    };
+    raw.iter().any(|(key, value)| {
+        let overwritten_pair =
+            canonical_license_key(key) == Some(key.as_str()) && value.is_string();
+        !overwritten_pair && payload_map.get(key) != Some(value)
+    })
 }
 
 /// Whether a STRICT-parsed recent-files document would lose
@@ -3691,8 +3738,10 @@ struct RecentLossyContext<'a> {
 /// PAYLOAD being written may still identify the save — but
 /// only where its signature belongs to exactly one store
 /// among this writer's callers: the exact `{AutoStart: bool}`
-/// document the launcher-settings save writes, the exact
-/// `{Email, Code}` document the license save writes, the exact
+/// document the launcher-settings save writes, an
+/// `{Email, Code}` string pair (plus any foreign keys the
+/// license save preserved verbatim) that is not also a
+/// settings document, the exact
 /// `{Hotkeys, StartLauncherMinimized}` document the launcher
 /// save writes, an array carrying a scheduled-macro entry (the
 /// string-array stores never carry objects), and a settings
@@ -3734,7 +3783,7 @@ fn known_store_document_is_lossy(
             };
         }
         if name.eq_ignore_ascii_case(LICENSE_FILE) {
-            return license_document_is_lossy(text);
+            return license_payload_would_lose(payload, text);
         }
         if name.eq_ignore_ascii_case(LAUNCHER_SETTINGS_FILE) {
             return launcher_settings_document_is_lossy(text);
@@ -3816,32 +3865,31 @@ fn payload_signature_document_is_lossy(payload: &str, text: &str) -> bool {
     if map.len() == 1 && map.get("AutoStart").is_some_and(|v| v.is_boolean()) {
         return launcher_settings_document_is_lossy(text);
     }
-    if map.len() == 2
-        && map.get("Email").is_some_and(|v| v.is_string())
-        && map.get("Code").is_some_and(|v| v.is_string())
-    {
-        return license_document_is_lossy(text);
-    }
     // A settings save writes the whole merged document (every
     // known key, foreign keys preserved), so several known
     // keys in one payload is a signature no other caller
     // produces; a partial one- or two-key object stays
-    // unguessed. The known-key set is the serialized default
-    // document plus the window-geometry keys it omits while
-    // unset.
-    static KNOWN_SETTINGS_KEYS: std::sync::OnceLock<std::collections::HashSet<String>> =
-        std::sync::OnceLock::new();
-    let known = KNOWN_SETTINGS_KEYS.get_or_init(|| {
-        let mut keys: std::collections::HashSet<String> =
-            settings_to_json_map(&Settings::default())
-                .map(|doc| doc.keys().cloned().collect())
-                .unwrap_or_default();
-        for key in ["WindowTop", "WindowLeft", "WindowWidth", "WindowHeight"] {
-            keys.insert(key.to_string());
-        }
-        keys
-    });
-    map.keys().filter(|key| known.contains(*key)).count() >= 4 && settings_document_is_lossy(text)
+    // unguessed.
+    let settings_keys = map
+        .keys()
+        .filter(|key| canonical_settings_key(key) == Some(key.as_str()))
+        .count();
+    // The license save writes the `Email`/`Code` string pair
+    // plus every foreign key already on disk, verbatim — so
+    // the pair identifies it unless the payload also carries
+    // several known settings keys, which makes it a settings
+    // document that merely preserves `Email`/`Code` as foreign
+    // keys. (A license document whose foreign keys happen to
+    // spell four settings keys is judged as settings here;
+    // `save_license_to`'s own preserve step has already run by
+    // then, so only this writer-side race check is affected.)
+    if settings_keys < 4
+        && map.get("Email").is_some_and(|v| v.is_string())
+        && map.get("Code").is_some_and(|v| v.is_string())
+    {
+        return license_payload_would_lose(payload, text);
+    }
+    settings_keys >= 4 && settings_document_is_lossy(text)
 }
 
 /// The writer's own preserve check, run on the bytes actually
@@ -6342,7 +6390,7 @@ pub fn load_license() -> LicenseRecord {
             // Lenient-parse aware (ftx): a wrong-typed field drops only
             // that field now, so "corrupt" means missing file or a
             // non-object top level — the only shapes
-            // `load_license_from`/`parse_record_lenient` can't recover.
+            // `load_license_from`/`parse_license_record` can't recover.
             #[cfg(windows)]
             let registry_shadowed = match read_store_text(&path) {
                 Ok(text) => parse_store_value(&text).map_or(true, |v| !v.is_object()),
@@ -6365,12 +6413,48 @@ pub fn load_license_from(path: &Path) -> LicenseRecord {
     let Ok(text) = read_store_text(path) else {
         return LicenseRecord::default();
     };
-    parse_record_lenient(&text)
+    parse_license_record(&text)
+}
+
+/// Per-field tolerant license parse: a wrong-typed field drops
+/// to empty while its sibling still loads, and a non-object top
+/// level yields the empty record, matching the corrupt-file
+/// fallback. A case-variant spelling of `Email`/`Code` loads as
+/// that credential (see [`canonical_license_key`]), but an
+/// exact canonical key in the same document is authoritative —
+/// the variant is a shadowed duplicate then, even when the
+/// exact value is wrong-typed and falls back to empty, so a
+/// stale shadow can never supply a credential the canonical
+/// key did not. Among variants of one key the last spelling
+/// in map order wins, like duplicate keys. Only a JSON string
+/// is a credential: a numeric or otherwise wrong-typed value
+/// is never coerced into one, so verification downstream sees
+/// exactly the stored strings or nothing.
+fn parse_license_record(text: &str) -> LicenseRecord {
+    let Some(serde_json::Value::Object(map)) = parse_store_value(text) else {
+        return LicenseRecord::default();
+    };
+    let field = |canonical: &str| -> String {
+        let value = map.get(canonical).or_else(|| {
+            map.iter()
+                .filter(|(key, _)| canonical_license_key(key) == Some(canonical))
+                .map(|(_, value)| value)
+                .last()
+        });
+        value
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_string()
+    };
+    LicenseRecord {
+        email: field("Email"),
+        code: field("Code"),
+    }
 }
 
 /// Per-field tolerant record parse — the same isolation strategy as
-/// [`parse_settings_lenient`], generalized for the sibling JSON stores
-/// (license.json). `T` must use a container-level `#[serde(default)]`
+/// [`parse_settings_lenient`], generalized for the sibling JSON stores.
+/// `T` must use a container-level `#[serde(default)]`
 /// so each field's own default fills in when its key is dropped.
 /// A wrong-typed field is dropped (its `serde(default)` applies on the
 /// final pass) while sibling fields still load; a non-object top level
@@ -6428,13 +6512,49 @@ pub fn export_windows_license(record: &LicenseRecord) {
 #[cfg(not(windows))]
 pub fn export_windows_license(_record: &LicenseRecord) {}
 
+/// Write the `Email`/`Code` pair to `path`, preserving every
+/// foreign/future key currently in the document verbatim —
+/// per-value registry `SetValue` never deletes sibling values,
+/// so neither does this save (a register or a clear must not
+/// destroy keys a newer version or a hand edit added, including
+/// ones added after this process loaded). The pair itself is
+/// written as a unit: every caller saves an explicit record
+/// (a verified register pair, a registry import, a clear), so
+/// a per-key merge against a load snapshot could persist a
+/// mismatched pair — one half foreign-edited, one half ours —
+/// that no longer verifies. Case-variant spellings of the pair
+/// are removed instead of being left as stale shadows of the
+/// canonical keys (the original document is `.bak`-preserved
+/// by the lossy check), and a salvaged partial document keeps
+/// its intact foreign keys while the torn original is
+/// `.bak`-preserved by the corrupt guard. The read-merge-write
+/// runs under the same per-path save lock as the settings
+/// merge so a concurrent save cannot clobber the foreign keys
+/// this one just read, or vice versa.
 pub fn save_license_to(path: &Path, record: &LicenseRecord) -> io::Result<()> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
     preserve_store_before_save(path, StoreShape::Object, license_document_is_lossy);
-    let json =
-        serde_json::to_string(record).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let _save_lock = acquire_settings_save_lock(path);
+    let mut merged = match read_store_text(path)
+        .ok()
+        .and_then(|text| parse_store_value(&text))
+    {
+        Some(serde_json::Value::Object(map)) => map,
+        _ => serde_json::Map::new(),
+    };
+    merged.retain(|key, _| canonical_license_key(key).is_none());
+    merged.insert(
+        "Email".to_string(),
+        serde_json::Value::String(record.email.clone()),
+    );
+    merged.insert(
+        "Code".to_string(),
+        serde_json::Value::String(record.code.clone()),
+    );
+    let json = serde_json::to_string(&serde_json::Value::Object(merged))
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     // Email+Code credentials: `write_json_atomic` creates the tmp file
     // mode 0600 on unix (HKCU per-user ACL analogue) before the rename.
     write_json_atomic(path, &json)
@@ -7239,8 +7359,10 @@ mod tests {
             original
         );
 
-        // License: a wrong-typed credential field and a foreign
-        // key would both be dropped by the save.
+        // License: a wrong-typed credential field is dropped by
+        // the load and healed by the save, so the original is
+        // `.bak`-preserved; the foreign key survives the save
+        // itself, verbatim.
         let path = temp_file("lossy-license-bak");
         let original = br#"{"Email":123,"Code":"XYZ","FutureKey":true}"#;
         fs::write(&path, original).unwrap();
@@ -7253,6 +7375,9 @@ mod tests {
             original
         );
         assert_eq!(load_license_from(&path).code, "XYZ");
+        let doc: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(doc["FutureKey"], serde_json::json!(true));
 
         // Recent: non-string / duplicate / over-cap entries are
         // dropped by the load and must not vanish silently.
@@ -8670,6 +8795,121 @@ mod tests {
         // Non-object top level -> pure defaults, same as corrupt.
         fs::write(&path, br#"["Email"]"#).unwrap();
         assert_eq!(load_license_from(&path), LicenseRecord::default());
+    }
+
+    #[test]
+    fn license_case_variant_keys_load_and_foreign_keys_survive_save() {
+        // The store mirrors a registry key (value names look up
+        // case-insensitively), so a hand-edited `email`/`CODE`
+        // spelling must load as that credential instead of being
+        // silently ignored as a foreign key — and genuinely
+        // unknown/future keys must survive a save verbatim, not
+        // only in the `.bak`. The variant spelling itself heals
+        // to the canonical key on save, with the original
+        // document `.bak`-preserved like other lossy spellings.
+        let path = temp_file("license-case-variant");
+        let original = br#"{"email":"jane@example.com","CODE":"XYZ","FutureKey":{"nested":[1,true]},"FutureNum":7}"#;
+        fs::write(&path, original).unwrap();
+        let loaded = load_license_from(&path);
+        assert_eq!(loaded.email, "jane@example.com");
+        assert_eq!(loaded.code, "XYZ");
+        save_license_to(&path, &loaded).unwrap();
+        assert_eq!(
+            fs::read(path.with_file_name("data.json.bak")).unwrap(),
+            original
+        );
+        let doc: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(doc["Email"], serde_json::json!("jane@example.com"));
+        assert_eq!(doc["Code"], serde_json::json!("XYZ"));
+        assert!(doc.get("email").is_none(), "{doc}");
+        assert!(doc.get("CODE").is_none(), "{doc}");
+        assert_eq!(doc["FutureKey"], serde_json::json!({"nested": [1, true]}));
+        assert_eq!(doc["FutureNum"], serde_json::json!(7));
+
+        // An exact canonical key is authoritative over a variant
+        // shadow in the same document, even when the exact value
+        // is wrong-typed: the shadow never supplies a credential
+        // the canonical key did not, and a wrong-typed variant
+        // is dropped per-field, never coerced into a credential.
+        let path = temp_file("license-case-variant-shadowed");
+        fs::write(
+            &path,
+            br#"{"Email":"exact@example.com","email":"shadow@example.com","Code":"XYZ"}"#,
+        )
+        .unwrap();
+        assert_eq!(load_license_from(&path).email, "exact@example.com");
+        fs::write(
+            &path,
+            br#"{"Email":123,"email":"shadow@example.com","Code":"XYZ"}"#,
+        )
+        .unwrap();
+        let loaded = load_license_from(&path);
+        assert_eq!(loaded.email, "");
+        assert_eq!(loaded.code, "XYZ");
+        fs::write(&path, br#"{"email":123,"Code":"XYZ"}"#).unwrap();
+        let loaded = load_license_from(&path);
+        assert_eq!(loaded.email, "");
+        assert_eq!(loaded.code, "XYZ");
+
+        // Foreign keys added after load survive a register-style
+        // save of a new credential pair and a clear, verbatim;
+        // a clean canonical-plus-foreign document needs no
+        // `.bak` at all now that the save preserves the foreign
+        // keys itself. Non-case aliases stay foreign: they are
+        // preserved, never read as credentials.
+        let path = temp_file("license-foreign-preserved");
+        fs::write(
+            &path,
+            br#"{"Email":"old@example.com","Code":"OLD","username":"not-a-credential"}"#,
+        )
+        .unwrap();
+        let _loaded = load_license_from(&path);
+        fs::write(
+            &path,
+            br#"{"Email":"old@example.com","Code":"OLD","username":"not-a-credential","FutureKey":"keep"}"#,
+        )
+        .unwrap();
+        save_license_to(
+            &path,
+            &LicenseRecord {
+                email: "new@example.com".to_string(),
+                code: "NEW".to_string(),
+            },
+        )
+        .unwrap();
+        assert!(!path.with_file_name("data.json.bak").exists());
+        let doc: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(doc["Email"], serde_json::json!("new@example.com"));
+        assert_eq!(doc["Code"], serde_json::json!("NEW"));
+        assert_eq!(doc["FutureKey"], serde_json::json!("keep"));
+        assert_eq!(doc["username"], serde_json::json!("not-a-credential"));
+        save_license_to(&path, &LicenseRecord::default()).unwrap();
+        let doc: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(doc["Email"], serde_json::json!(""));
+        assert_eq!(doc["Code"], serde_json::json!(""));
+        assert_eq!(doc["FutureKey"], serde_json::json!("keep"));
+        assert!(!path.with_file_name("data.json.bak").exists());
+
+        // A torn (partial) document still salvages its intact
+        // fields on load, and the save that heals it keeps the
+        // salvaged foreign key while `.bak`-preserving the torn
+        // original.
+        let path = temp_file("license-partial-foreign");
+        let original = br#"{"Email":"a@b.c","Code":"XYZ","FutureKey":1"#;
+        fs::write(&path, original).unwrap();
+        let loaded = load_license_from(&path);
+        assert_eq!(loaded.email, "a@b.c");
+        save_license_to(&path, &loaded).unwrap();
+        assert_eq!(
+            fs::read(path.with_file_name("data.json.bak")).unwrap(),
+            original
+        );
+        let doc: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(doc["FutureKey"], serde_json::json!(1));
     }
 
     #[test]
@@ -12501,6 +12741,33 @@ mod tests {
             );
             assert_eq!(fs::read_to_string(&path).unwrap(), payload, "{tag}");
         }
+
+        // A direct exact-pair license payload that would drop a
+        // foreign key is still preserved-or-refused, while the
+        // merged payload the canonical save writes (pair plus
+        // the foreign key verbatim) needs no backup and saves
+        // with every slot blocked.
+        let path = temp_file("xproc-renamed-license-foreign");
+        let original = br#"{"Email":"a@b.c","Code":"XYZ","FutureKey":true}"#;
+        fs::write(&path, original).unwrap();
+        block_bak_slots(&path, 0..MAX_BAK_SLOTS);
+        let err = write_json_atomic(&path, "{\"Email\":\"a@b.c\",\"Code\":\"XYZ\"}").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(fs::read(&path).unwrap(), original);
+        // On a fresh path (no failed preserve recorded against
+        // it) the merged payload itself needs no backup.
+        let path = temp_file("xproc-renamed-license-merged");
+        fs::write(&path, original).unwrap();
+        block_bak_slots(&path, 0..MAX_BAK_SLOTS);
+        write_json_atomic(
+            &path,
+            "{\"Code\":\"XYZ\",\"Email\":\"a@b.c\",\"FutureKey\":true}",
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "{\"Code\":\"XYZ\",\"Email\":\"a@b.c\",\"FutureKey\":true}"
+        );
 
         // No false positives: opaque, ambiguous-array and
         // generic-object payloads save with every slot blocked
