@@ -678,9 +678,15 @@ pub const MOUSE_EVENT_NAMES: [&str; 11] = [
     "HorizontalWheel",
 ];
 
-// NumericUpDown designer bounds: textX/textY ±10000, txWheelDelta ±1000,
-// numRandomize default 0..=100.
-const MOUSE_XY_MAX: i64 = 10_000;
+// txWheelDelta ±1000, numRandomize default 0..=100. The X/Y designer
+// bound was ±10000, which cannot represent a point on a far monitor
+// (three 4K displays span past x=11520): recording produced such
+// coordinates, but opening this dialog clamped them and a no-op OK
+// silently moved the click. Widened to ±100000 like the other
+// coordinate fields (rect edges, move-window, pixel X/Y); the
+// `.slint` spins carry the same min/max so their text sync does not
+// rewrite the displayed value.
+const MOUSE_XY_MAX: i64 = 100_000;
 const WHEEL_DELTA_MAX: i64 = 1_000;
 const RANDOMIZE_MAX: i64 = 100;
 
@@ -2405,9 +2411,9 @@ mod tests {
     fn mouse_apply_clamps_and_rejects() {
         let mut cmd = MouseCommand::default();
         let mut draft = MouseDraft::load(&cmd).unwrap();
-        draft.x_text = "99999".to_string();
+        draft.x_text = "999999".to_string();
         draft.apply(&mut cmd).unwrap();
-        assert_eq!(cmd.mouse_x, 10_000);
+        assert_eq!(cmd.mouse_x, 100_000);
 
         draft.x_text = "abc".to_string();
         assert_eq!(draft.apply(&mut cmd), Err(DialogReject::InvalidNumber("X")));
@@ -2460,7 +2466,7 @@ mod tests {
     }
 
     #[test]
-    fn mouse_capture_position_clamps() {
+    fn mouse_capture_position_preserves_far_monitor() {
         struct PosHost;
         impl PlatformHost for PosHost {
             fn get_cursor_pos(&self) -> Option<(i32, i32)> {
@@ -2469,8 +2475,48 @@ mod tests {
         }
         let mut draft = MouseDraft::load(&MouseCommand::default()).unwrap();
         mouse_capture_position(&mut draft, &PosHost);
-        assert_eq!(draft.x_text, "10000");
-        assert_eq!(draft.y_text, "-10000");
+        // Past the old ±10000 designer bound: a cursor captured on a
+        // far monitor must land in the fields verbatim, not clamped
+        // to a point on a different display.
+        assert_eq!(draft.x_text, "20000");
+        assert_eq!(draft.y_text, "-20000");
+    }
+
+    #[test]
+    fn mouse_far_monitor_coordinates_round_trip() {
+        // Stored coordinates past ±10000 (recorded on a multi-monitor
+        // desktop) survive load -> no-op OK -> save line -> reload
+        // instead of being silently clamped on open.
+        let mut cmd = MouseCommand {
+            mouse_x: 20_000,
+            mouse_y: -20_000,
+            ..Default::default()
+        };
+        let draft = MouseDraft::load(&cmd).unwrap();
+        assert_eq!(draft.x_text, "20000");
+        assert_eq!(draft.y_text, "-20000");
+        draft.apply(&mut cmd).unwrap();
+        assert_eq!(cmd.mouse_x, 20_000);
+        assert_eq!(cmd.mouse_y, -20_000);
+        let line = cmd.to_line();
+        assert!(line.contains("20000"), "{line}");
+        assert!(line.contains("-20000"), "{line}");
+        let reloaded = MouseDraft::load(&cmd).unwrap();
+        assert_eq!(reloaded.x_text, "20000");
+        assert_eq!(reloaded.y_text, "-20000");
+
+        // Typed boundary values: surrounding space, a leading `+` and
+        // leading zeros parse to the number shown; the widened bound
+        // itself is accepted and one past it clamps to the bound.
+        let mut draft = MouseDraft::load(&cmd).unwrap();
+        draft.x_text = "  +0011520 ".to_string();
+        draft.y_text = "-100000".to_string();
+        draft.apply(&mut cmd).unwrap();
+        assert_eq!(cmd.mouse_x, 11_520);
+        assert_eq!(cmd.mouse_y, -100_000);
+        draft.x_text = "100001".to_string();
+        draft.apply(&mut cmd).unwrap();
+        assert_eq!(cmd.mouse_x, 100_000);
     }
 
     // ----- Keyboard -----
@@ -3116,10 +3162,11 @@ mod tests {
 
     #[test]
     fn mouse_out_of_range_stored_values_clamp_on_load_and_ok() {
-        // C# EditMouseForm_Load: textX/textY.Value = MouseX/MouseY
-        // (designer ±10000), txWheelDelta.Value = WheelDelta (±1000),
+        // EditMouseForm_Load: textX/textY.Value = MouseX/MouseY
+        // (widened ±100000, so 20000 survives), txWheelDelta (±1000),
         // numRandomize.Value = RandomizeCoordinatesBy (default 0..=100)
-        // — each `.Value` throws on the stored values below.
+        // — the wheel/randomize `.Value` writes throw on the stored
+        // values below; X/Y no longer do at 20000.
         let mut cmd = MouseCommand {
             mouse_x: 20_000,
             mouse_y: -20_000,
@@ -3128,15 +3175,15 @@ mod tests {
             ..Default::default()
         };
         let mut draft = MouseDraft::load(&cmd).unwrap();
-        assert_eq!(draft.x_text, "10000");
-        assert_eq!(draft.y_text, "-10000");
+        assert_eq!(draft.x_text, "20000");
+        assert_eq!(draft.y_text, "-20000");
         assert_eq!(draft.wheel_delta_text, "1000");
         assert_eq!(draft.randomize_text, "100");
         // WheelDelta saves for wheel events.
         draft.event_text = "Wheel".to_string();
         draft.apply(&mut cmd).unwrap();
-        assert_eq!(cmd.mouse_x, 10_000);
-        assert_eq!(cmd.mouse_y, -10_000);
+        assert_eq!(cmd.mouse_x, 20_000);
+        assert_eq!(cmd.mouse_y, -20_000);
         assert_eq!(cmd.wheel_delta, 1_000);
         assert_eq!(cmd.randomize_coordinates_by, 100);
     }
