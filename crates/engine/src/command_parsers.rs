@@ -786,6 +786,39 @@ mod tests {
     }
 
     #[test]
+    fn keyboard_displayed_name_case_and_padding_round_trip() {
+        // Hand-authored Keyboard lines using the name the hotkey
+        // surfaces display (`PageUp`, `LWin`), a lowercase key, or
+        // extra spaces around the separator used to load as key 0 /
+        // KeyUp and re-save with the intent destroyed. They now
+        // parse to the intended key/event and serialize in the
+        // canonical spelling, which is a fixed point.
+        let round_trip = |line: &str| -> String {
+            let cmds = crate::mcr::parse_commands(line).unwrap();
+            assert_eq!(cmds.len(), 1, "`{line}`");
+            let line = cmds[0].lock().unwrap().to_line();
+            line
+        };
+        assert_eq!(
+            round_trip("Keyboard : PageUp : KeyPress"),
+            "Keyboard : PageUP : KeyPress"
+        );
+        assert_eq!(
+            round_trip("Keyboard : LWin : keydown"),
+            "Keyboard : LWindows : KeyDown"
+        );
+        assert_eq!(
+            round_trip("Keyboard :  enter : KEYPRESS"),
+            "Keyboard : Enter : KeyPress"
+        );
+        // Canonical form is unchanged and stable.
+        assert_eq!(
+            round_trip("Keyboard : PageUP : KeyPress"),
+            "Keyboard : PageUP : KeyPress"
+        );
+    }
+
+    #[test]
     fn key_code_strict_embedded_substring_edges() {
         // `IndexOf("KeyCode")` hits at ANY position, but `Substring(7)`
         // is absolute: with a non-empty prefix the tail starts inside
