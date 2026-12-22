@@ -535,6 +535,15 @@ fn chrono_specifier(c: char, n: usize, sentinel_char: char) -> String {
 
 // ---------- DELAY (DelayCommand) ----------
 
+/// Speed-scale a DELAY payload. `Math.Round` is banker's rounding —
+/// `round_ties_even` matches. Small delays at the fastest speed
+/// round down to the `pause_execution` <=2ms no-op (9ms at
+/// coefficient 1.3^-5 scales to 2ms); that is the specified
+/// arithmetic, not a separate floor.
+fn scaled_delay_ms(pause_in_milliseconds: i32, coefficient: f64) -> f64 {
+    (pause_in_milliseconds as f64 * coefficient).round_ties_even()
+}
+
 /// Split a speed-scaled delay into the i32 chunks `ctx.pause` accepts,
 /// preserving the total. Non-positive or in-range values stay a single
 /// chunk (including the exact value, so `pause_execution`'s <=2ms no-op
@@ -545,7 +554,11 @@ fn delay_pause_chunks(scaled_ms: f64) -> Vec<i32> {
     if !scaled_ms.is_finite() || scaled_ms <= i32::MAX as f64 {
         return vec![scaled_ms as i32];
     }
-    let mut remaining = scaled_ms as i64;
+    // The largest legitimate scaled value is a near-i32::MAX delay at
+    // the slowest coefficient (1.3^4 ~= 2.86), i.e. under 3 chunks.
+    // Cap the total there so a nonsensical scaled value can never
+    // make this allocate an unbounded chunk list.
+    let mut remaining = (scaled_ms as i64).min(i32::MAX as i64 * 3);
     let mut chunks = Vec::new();
     while remaining > 0 {
         let chunk = remaining.min(i32::MAX as i64);
@@ -553,6 +566,25 @@ fn delay_pause_chunks(scaled_ms: f64) -> Vec<i32> {
         remaining -= chunk;
     }
     chunks
+}
+
+/// The `(base_ms, randomize_ms)` pauses a DELAY performs. The
+/// randomize add-on is NOT speed-scaled (specified) and normally
+/// rides on the single base chunk. When the scaled base needs
+/// several i32 chunks the first chunk is i32::MAX, so riding there
+/// would saturate inside `pause_execution` and silently drop the
+/// whole random component; it gets its own trailing pause instead,
+/// preserving the total distribution.
+fn delay_pause_plan(scaled_ms: f64, randomize_ms: i32) -> Vec<(i32, i32)> {
+    let chunks = delay_pause_chunks(scaled_ms);
+    if chunks.len() == 1 {
+        return vec![(chunks[0], randomize_ms)];
+    }
+    let mut plan: Vec<(i32, i32)> = chunks.into_iter().map(|chunk| (chunk, 0)).collect();
+    if randomize_ms != 0 {
+        plan.push((0, randomize_ms));
+    }
+    plan
 }
 
 /// Port of `DelayCommand` — `'DELAY : <ms> [: 1 : <randMs>]'`, gray row.
@@ -586,25 +618,22 @@ impl MacroCommand for DelayCommand {
                 coefficient = 1.0;
             }
         }
-        // `Math.Round` is banker's rounding — `round_ties_even` matches.
         // Keep the scaled value wide: at a coefficient above 1 a delay
         // near i32::MAX scales past i32, and a plain `as i32` cast
         // saturates, silently shortening playback. Pause in i32 chunks
-        // instead (the randomize add-on rides on the first chunk only,
-        // as before).
-        let scaled = (self.pause_in_milliseconds as f64 * coefficient).round_ties_even();
+        // instead (see `delay_pause_plan` for the randomize add-on).
+        let scaled = scaled_delay_ms(self.pause_in_milliseconds, coefficient);
         let randomize_ms = if self.randomize {
             self.randomize_milliseconds
         } else {
             0
         };
-        let chunks = delay_pause_chunks(scaled);
-        for (i, chunk) in chunks.iter().enumerate() {
+        for (chunk, randomize_ms) in delay_pause_plan(scaled, randomize_ms) {
             // Frozen while paused: the wait IS the command, so a
             // pause landing mid-DELAY must preserve the remaining
             // time instead of expiring behind the "Paused" status
             // (same freeze the WAIT deadlines already have).
-            ctx.pause_frozen(*chunk, if i == 0 { randomize_ms } else { 0 });
+            ctx.pause_frozen(chunk, randomize_ms);
         }
         None
     }
@@ -2070,6 +2099,98 @@ mod tests {
         assert!(chunks.len() > 1);
         assert!(chunks.iter().all(|c| *c > 0));
         assert_eq!(chunks.iter().map(|c| *c as i64).sum::<i64>(), scaled as i64);
+        // A nonsensical scaled value cannot allocate an unbounded
+        // chunk list: the total caps at the largest legitimate
+        // scaling (under 3 chunks).
+        let chunks = delay_pause_chunks(1e30);
+        assert!(chunks.len() <= 3);
+        assert_eq!(
+            chunks.iter().map(|c| *c as i64).sum::<i64>(),
+            i32::MAX as i64 * 3
+        );
+    }
+
+    #[test]
+    fn scaled_delay_ms_rounding_and_small_delays() {
+        // Banker's rounding on exact halves.
+        assert_eq!(scaled_delay_ms(5, 0.5), 2.0);
+        assert_eq!(scaled_delay_ms(7, 0.5), 4.0);
+        assert_eq!(scaled_delay_ms(25, 0.5), 12.0);
+        // Normal speed is identity, including zero/negative payloads
+        // (hand-edited files): they stay non-positive and the pause
+        // is a no-op downstream.
+        assert_eq!(scaled_delay_ms(1000, 1.0), 1000.0);
+        assert_eq!(scaled_delay_ms(0, 2.8561), 0.0);
+        assert_eq!(scaled_delay_ms(-100, 2.8561), -286.0);
+        // Fastest speed (1.3^-5 ~= 0.269): delays up to 9ms scale to
+        // the <=2ms no-op, 10ms is the first that still waits.
+        let fastest = 1.3f64.powi(-5);
+        assert_eq!(scaled_delay_ms(1, fastest), 0.0);
+        assert_eq!(scaled_delay_ms(9, fastest), 2.0);
+        assert_eq!(scaled_delay_ms(10, fastest), 3.0);
+        // Slowest speed inflates, it does not shrink: 30ms -> 86ms.
+        assert_eq!(scaled_delay_ms(30, 1.3f64.powi(4)), 86.0);
+        // Ignore-timeouts coefficient zeroes any payload.
+        assert_eq!(scaled_delay_ms(i32::MAX, 0.0), 0.0);
+    }
+
+    #[test]
+    fn delay_pause_plan_keeps_randomize_past_i32() {
+        // Single chunk: randomize rides on the base, unscaled.
+        assert_eq!(delay_pause_plan(500.0, 250), vec![(500, 250)]);
+        assert_eq!(delay_pause_plan(0.0, 250), vec![(0, 250)]);
+        assert_eq!(delay_pause_plan(-5.0, 0), vec![(-5, 0)]);
+        // Multi-chunk (scaled past i32::MAX): the first chunk is
+        // i32::MAX, so a randomize riding there would saturate and
+        // vanish; it trails as its own pause and the base total is
+        // preserved exactly.
+        let scaled = scaled_delay_ms(i32::MAX, 1.3f64.powi(4));
+        let plan = delay_pause_plan(scaled, 60_000);
+        assert_eq!(plan.last(), Some(&(0, 60_000)));
+        assert!(plan[..plan.len() - 1].iter().all(|&(_, r)| r == 0));
+        assert_eq!(
+            plan.iter().map(|&(c, _)| c as i64).sum::<i64>(),
+            scaled as i64
+        );
+        // No randomize: no trailing pause.
+        let plan = delay_pause_plan(scaled, 0);
+        assert!(plan.iter().all(|&(_, r)| r == 0));
+        assert_eq!(
+            plan.iter().map(|&(c, _)| c as i64).sum::<i64>(),
+            scaled as i64
+        );
+    }
+
+    #[test]
+    fn delay_quirk_applies_under_ignore_timeouts() {
+        // Pin the current interaction: ignore-timeouts zeroes the
+        // coefficient, which is < 1, so a short DELAY bracketed by
+        // two keyboard commands still keeps its full duration
+        // instead of vanishing. Unbracketed delays do vanish.
+        let settings = Settings {
+            playback_ignore_timeouts: true,
+            ..Default::default()
+        };
+        let commands: Vec<_> = vec![
+            shared(KeyboardCommand::default()),
+            shared(KeyboardCommand::default()),
+            shared(KeyboardCommand::default()),
+        ];
+        let host = mock_host();
+        let mut playback = mock_playback();
+        let mut d = DelayCommand {
+            pause_in_milliseconds: 29,
+            randomize: false,
+            randomize_milliseconds: 0,
+        };
+        let start = std::time::Instant::now();
+        run(&mut d, 1, &commands, &host, &mut playback, &settings);
+        assert!(start.elapsed() >= Duration::from_millis(25));
+
+        let mut playback = mock_playback();
+        let start = std::time::Instant::now();
+        run(&mut d, 0, &commands, &host, &mut playback, &settings);
+        assert!(start.elapsed() < Duration::from_millis(25));
     }
 
     #[test]
