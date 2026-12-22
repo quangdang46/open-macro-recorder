@@ -108,8 +108,16 @@
 //!   sidecar fingerprint — a user-deleted block is not resurrected
 //!   (the recorded spec no longer matches once the entry is edited,
 //!   so the heal path still works), while a present block provably
-//!   differing from the entry (same-slot race loser, hand edit)
-//!   heals through the idempotent upsert. That drift probe reads
+//!   differing from the entry (same-slot race loser, a hand-edited
+//!   schedule/command — the app-owned job lines) heals through the
+//!   idempotent upsert. The probe is semantic, like the launchd
+//!   one: whitespace/order/`@daily`-style serialisation variants
+//!   and user lines inside the block (comments, environment
+//!   assignments) are not drift, a commented-out job line is user
+//!   intent (the `Disabled` analogue) and is never healed back
+//!   on by `apply_all`, and a heal/re-schedule preserves the
+//!   user's comment/environment lines inside the block. That
+//!   drift probe reads
 //!   the crontab once per `apply_all` pass (one shared `crontab
 //!   -l` snapshot for every marker-current entry, refreshed
 //!   after the pass itself rewrites the crontab), not once per
@@ -1358,7 +1366,12 @@ impl ScheduledMacros {
     ///   ([`cron_os_block_mismatch`](Self::cron_os_block_mismatch)):
     ///   an unchanged spec with a matching (or absent/unreadable)
     ///   block is skipped and a user-deleted block stays deleted; a
-    ///   present block that provably differs heals. Unlike Windows
+    ///   present block that provably differs heals. A block whose
+    ///   job line the user commented out is disabled intent, like
+    ///   the macOS `Disabled` agent: it never heals back on here,
+    ///   whatever else drifted or changed in the store — explicit
+    ///   re-scheduling (`register`/`apply`) still re-enables it.
+    ///   Unlike Windows
     ///   the probe is batched: every block lives in the one user
     ///   crontab, so `cron_snapshot` carries a single `crontab -l`
     ///   capture shared by every gate in this `apply_all` pass
@@ -1427,7 +1440,12 @@ impl ScheduledMacros {
         } else if cfg!(windows) {
             !self.schtasks_spec_is_current(m, env) || self.schtasks_os_task_mismatch(m, env)
         } else if cfg!(target_os = "linux") {
-            !self.cron_spec_is_current(m, env) || self.cron_os_block_mismatch(m, env, cron_snapshot)
+            // Disabled (commented-out job line) wins over a stale
+            // marker too, exactly like the macOS arm above: the
+            // probe therefore runs even when the spec changed.
+            !self.cron_os_block_disabled(m, env, cron_snapshot)
+                && (!self.cron_spec_is_current(m, env)
+                    || self.cron_os_block_mismatch(m, env, cron_snapshot))
         } else {
             true
         }
@@ -2661,44 +2679,70 @@ impl ScheduledMacros {
         schtasks_xml_mismatch(&xml, m, &env.exe, self.recorded_onetime_boundary(m))
     }
 
-    /// OS-side drift probe (Linux): the crontab analogue of
-    /// [`schtasks_os_task_mismatch`](Self::schtasks_os_task_mismatch).
-    /// A present block (current or legacy marker) whose lines
-    /// differ from the block this entry would install — the
-    /// same-slot race loser, a hand-edited time/file, a duplicate
-    /// block — re-registers through the idempotent upsert. An
-    /// absent block stays deleted, and an unreadable crontab or a
-    /// hand-broken unterminated block is unknown: trust the
-    /// marker rather than rewrite the user's crontab on a guess
-    /// (the upsert itself preserves unterminated blocks verbatim,
-    /// so probing them as mismatch would rewrite every launch).
-    ///
-    /// `snapshot` is the `apply_all`-shared capture (see
+    /// The `apply_all`-shared `crontab -l` capture (see
     /// [`apply_all_gate`](Self::apply_all_gate)): the first probe
     /// of a pass runs the one `crontab -l` and every later gate
     /// judges its block in that same text, instead of spawning
-    /// `crontab -l` once per marker-current entry at startup. A
+    /// `crontab -l` once per entry at startup. A
     /// failed/unreadable capture is cached as `Some(None)` too —
     /// the verdict is the same trust-the-marker `false` each
     /// entry would have reached on its own failed probe, and a
     /// transient failure defers any heal to the next startup
     /// rather than risking a false one.
+    fn cron_snapshot_text<'a>(
+        env: &SchedulerEnv,
+        snapshot: &'a mut Option<Option<String>>,
+    ) -> Option<&'a str> {
+        snapshot
+            .get_or_insert_with(
+                || match env.runner.capture_argv("crontab", &["-l".to_string()]) {
+                    Some((true, bytes)) => Some(String::from_utf8_lossy(&bytes).into_owned()),
+                    _ => None,
+                },
+            )
+            .as_deref()
+    }
+
+    /// OS-side drift probe (Linux): the crontab analogue of
+    /// [`schtasks_os_task_mismatch`](Self::schtasks_os_task_mismatch).
+    /// A present block (current or legacy marker) whose job lines
+    /// provably differ from the block this entry would install —
+    /// the same-slot race loser, a hand-edited time/file/command,
+    /// a duplicate block — re-registers through the idempotent
+    /// upsert. An absent block stays deleted, a commented-out
+    /// job line is disabled intent, serialisation variants and
+    /// user comment/environment lines inside the block are not
+    /// drift, and an unreadable crontab or a hand-broken
+    /// unterminated block is unknown: trust the marker rather
+    /// than rewrite the user's crontab on a guess (the upsert
+    /// itself preserves unterminated blocks verbatim, so probing
+    /// them as mismatch would rewrite every launch).
     fn cron_os_block_mismatch(
         &self,
         m: &ScheduledMacro,
         env: &SchedulerEnv,
         snapshot: &mut Option<Option<String>>,
     ) -> bool {
-        let text = snapshot.get_or_insert_with(|| {
-            match env.runner.capture_argv("crontab", &["-l".to_string()]) {
-                Some((true, bytes)) => Some(String::from_utf8_lossy(&bytes).into_owned()),
-                _ => None,
-            }
-        });
-        let Some(text) = text else {
+        let Some(text) = Self::cron_snapshot_text(env, snapshot) else {
             return false;
         };
         cron_block_mismatch(text, m, &env.exe, self.recorded_onetime_boundary(m))
+    }
+
+    /// Whether the installed block is user-disabled (a
+    /// commented-out job line inside it — see
+    /// [`cron_block_disabled`]). An unreadable crontab proves
+    /// nothing and reports `false`, like the drift probe.
+    fn cron_os_block_disabled(
+        &self,
+        m: &ScheduledMacro,
+        env: &SchedulerEnv,
+        snapshot: &mut Option<Option<String>>,
+    ) -> bool {
+        let Some(text) = Self::cron_snapshot_text(env, snapshot) else {
+            return false;
+        };
+        cron_block_disabled(text, m)
     }
 
     /// macOS analogue of [`schtasks_spec_is_current`].
@@ -3067,13 +3111,146 @@ fn launchd_spec_key(m: &ScheduledMacro, exe: &str) -> String {
 // repetition anchor / rewriting the crontab) — the exact harm the
 // dedup gate exists to prevent.
 
+/// The complete marker blocks for `m` in `crontab`, as
+/// `(is_current_marker, lines)` including the begin/end lines.
+/// Marker lines compare ignoring trailing blanks/CR, so a block
+/// saved with CRLF endings or trailing spaces is still the same
+/// block (the upsert's delete filter applies the same rule —
+/// otherwise a heal could never remove such a block and would
+/// append a fresh copy on every launch). `None` when a block is
+/// hand-broken (a second begin before the matching end, or no
+/// end at all): unknown, trust the marker.
+fn cron_blocks<'a>(crontab: &'a str, m: &ScheduledMacro) -> Option<Vec<(bool, Vec<&'a str>)>> {
+    let current = cron_marker(m);
+    let legacy = cron_marker_legacy(m);
+    let mut blocks: Vec<(bool, Vec<&str>)> = Vec::new();
+    let mut open: Option<(bool, Vec<&str>)> = None;
+    for line in crontab.lines() {
+        let trimmed = line.trim_end_matches([' ', '\t', '\r']);
+        let begin = if trimmed == format!("# openrecorder-begin: {current}") {
+            Some(true)
+        } else if legacy != current && trimmed == format!("# openrecorder-begin: {legacy}") {
+            Some(false)
+        } else {
+            None
+        };
+        if let Some(is_current) = begin {
+            if open.is_some() {
+                return None;
+            }
+            open = Some((is_current, vec![line]));
+            continue;
+        }
+        if let Some((is_current, lines)) = &mut open {
+            lines.push(line);
+            let marker = if *is_current { &current } else { &legacy };
+            if trimmed == format!("# openrecorder-end: {marker}") {
+                blocks.push(open.take().unwrap());
+            }
+        }
+    }
+    if open.is_some() {
+        return None; // unterminated: hand-broken, unknown
+    }
+    Some(blocks)
+}
+
+/// One line inside a managed block, judged for the drift probe.
+/// The job lines are app-owned (schedule + command, like the
+/// launchd `ProgramArguments`); everything else the user put
+/// there is theirs.
+enum CronBlockLine {
+    /// Blank line: formatting only.
+    Blank,
+    /// A user comment or environment assignment (`NAME=value`,
+    /// the crontab way to give the job e.g. `DISPLAY`): not
+    /// drift, and preserved across a heal/re-schedule by the
+    /// upsert script.
+    Extra,
+    /// A commented-out job line: the user disabled this
+    /// schedule in the crontab, the analogue of a launchd
+    /// `Disabled` agent / a disabled scheduled task.
+    CommentedJob,
+    /// An active job line, as its normalised semantic key
+    /// ([`cron_job_key`]).
+    Job(String),
+    /// An active line that is neither an environment assignment
+    /// nor a parseable job: hand-broken, proven drift (a heal
+    /// drops it; preserving it could make `crontab -` reject
+    /// the whole install).
+    Garbage,
+}
+
+fn cron_block_line(line: &str, onetime: bool) -> CronBlockLine {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return CronBlockLine::Blank;
+    }
+    if let Some(rest) = trimmed.strip_prefix('#') {
+        // A comment that parses as a job line is a disabled job;
+        // any other comment is the user's note. (A note that
+        // happens to spell a whole job line is indistinguishable
+        // from a disable and is treated as one — explicit
+        // re-scheduling still re-enables.)
+        return if cron_job_key(rest.trim(), onetime).is_some() {
+            CronBlockLine::CommentedJob
+        } else {
+            CronBlockLine::Extra
+        };
+    }
+    // Environment assignment: `NAME=value` (blanks around `=`
+    // are allowed by crontab(5)).
+    let name_end = trimmed
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .unwrap_or(trimmed.len());
+    if name_end > 0
+        && !trimmed.as_bytes()[0].is_ascii_digit()
+        && trimmed[name_end..].trim_start().starts_with('=')
+    {
+        return CronBlockLine::Extra;
+    }
+    match cron_job_key(trimmed, onetime) {
+        Some(key) => CronBlockLine::Job(key),
+        None => CronBlockLine::Garbage,
+    }
+}
+
+/// Whether the user disabled `m`'s installed block by commenting
+/// out its job line. Any commented job line inside a complete
+/// block counts, even beside an active line or real drift —
+/// exactly like a launchd `Disabled` key beside drifted fields.
+/// An absent or hand-broken (unterminated) block proves no
+/// intent and reports `false`.
+fn cron_block_disabled(crontab: &str, m: &ScheduledMacro) -> bool {
+    let onetime = m.frequency == Frequency::OneTime;
+    let Some(blocks) = cron_blocks(crontab, m) else {
+        return false;
+    };
+    blocks.iter().any(|(_, lines)| {
+        lines[1..lines.len() - 1]
+            .iter()
+            .any(|line| matches!(cron_block_line(line, onetime), CronBlockLine::CommentedJob))
+    })
+}
+
 /// Whether the crontab text holds a present block for `m` that
 /// provably differs from the block `m` would install now: a
-/// complete current/legacy block with different lines, a legacy
-/// block not yet migrated, or duplicate blocks. No block at all
-/// (deleted / never installed), an unterminated block (hand-broken;
-/// the upsert preserves it verbatim, so it can never converge),
-/// and a spec cron cannot express all report `false`.
+/// complete current/legacy block whose active job lines differ
+/// semantically, a legacy block not yet migrated, or duplicate
+/// blocks. Serialisation variants of the same jobs — extra
+/// blanks/tabs, field spellings with the same value set
+/// (`09`, `*/1`, `mon`, `1-7`), `@daily`-style specials,
+/// reordered hourly lines, CRLF, trailing blanks, a trailing
+/// shell comment — are the same schedule and do not rewrite.
+/// User comment/environment lines inside the block are not
+/// drift either, and a commented-out job line is disabled
+/// intent, never drift. No block at all (deleted / never
+/// installed), an unterminated block (hand-broken; the upsert
+/// preserves it verbatim, so it can never converge), and a spec
+/// cron cannot express all report `false`. A hand-edited
+/// schedule or command with the markers left in place IS drift:
+/// the job lines are app-owned, as on the other backends, and
+/// the store entry is where the schedule is edited.
 fn cron_block_mismatch(
     crontab: &str,
     m: &ScheduledMacro,
@@ -3084,51 +3261,229 @@ fn cron_block_mismatch(
     let Ok(expected) = cron_block_lines_at(m, exe, hh, mm, onetime) else {
         return false;
     };
-    let current = cron_marker(m);
-    let legacy = cron_marker_legacy(m);
-    let mut blocks: Vec<(bool, Vec<&str>)> = Vec::new(); // (is_current, lines)
-    let mut open: Option<(bool, Vec<&str>)> = None;
-    for line in crontab.lines() {
-        let begin = if line == format!("# openrecorder-begin: {current}") {
-            Some(true)
-        } else if legacy != current && line == format!("# openrecorder-begin: {legacy}") {
-            Some(false)
-        } else {
-            None
-        };
-        if let Some(is_current) = begin {
-            if open.is_some() {
-                // A second begin before the matching end: the first
-                // block is hand-broken — unknown, trust the marker.
-                return false;
-            }
-            open = Some((is_current, vec![line]));
-            continue;
-        }
-        if let Some((is_current, lines)) = &mut open {
-            lines.push(line);
-            let marker = if *is_current { &current } else { &legacy };
-            if line == format!("# openrecorder-end: {marker}") {
-                blocks.push(open.take().unwrap());
-            }
-        }
-    }
-    if open.is_some() {
-        return false; // unterminated: hand-broken, unknown
-    }
+    let Some(blocks) = cron_blocks(crontab, m) else {
+        return false;
+    };
     if blocks.is_empty() {
         return false; // absent: deleted stays deleted
     }
-    // Current exactly when there is one block, it carries the
-    // current marker, and its lines are the expected block.
-    !(blocks.len() == 1
-        && blocks[0].0
-        && blocks[0].1.len() == expected.len()
-        && blocks[0]
-            .1
+    if cron_block_disabled(crontab, m) {
+        return false; // disabled is user intent, never drift
+    }
+    if blocks.len() != 1 || !blocks[0].0 {
+        return true; // duplicate blocks, or legacy not yet migrated
+    }
+    let is_onetime = m.frequency == Frequency::OneTime;
+    let mut got: Vec<String> = Vec::new();
+    for line in &blocks[0].1[1..blocks[0].1.len() - 1] {
+        match cron_block_line(line, is_onetime) {
+            CronBlockLine::Blank | CronBlockLine::Extra => {}
+            CronBlockLine::Job(key) => got.push(key),
+            // CommentedJob was handled above; Garbage is proven
+            // drift.
+            CronBlockLine::CommentedJob | CronBlockLine::Garbage => return true,
+        }
+    }
+    let mut want: Vec<String> = Vec::new();
+    for line in &expected[1..expected.len() - 1] {
+        match cron_job_key(line, is_onetime) {
+            Some(key) => want.push(key),
+            None => return false, // our own line unparseable: unknown
+        }
+    }
+    got.sort();
+    want.sort();
+    got != want
+}
+
+/// Normalised semantic key of one cron job line: the schedule
+/// fields as value sets plus the command with whitespace
+/// collapsed outside quotes. `None` when the line is not a
+/// parseable job (bad fields, `@reboot`, no command).
+fn cron_job_key(line: &str, onetime: bool) -> Option<String> {
+    // Split the schedule tokens from the command substring; the
+    // command may contain quoted blanks, so it is not tokenised
+    // here.
+    let mut rest = line.trim_start();
+    let mut take_token = |rest: &mut &str| -> Option<&str> {
+        let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        if end == 0 {
+            return None;
+        }
+        let (token, tail) = rest.split_at(end);
+        *rest = tail.trim_start();
+        Some(token)
+    };
+    let fields: Vec<&str> = if rest.starts_with('@') {
+        let special = take_token(&mut rest)?;
+        // The @special spellings and their explicit fields.
+        // `@reboot` has no field equivalent and never matches an
+        // installed schedule.
+        match special.to_ascii_lowercase().as_str() {
+            "@daily" | "@midnight" => vec!["0", "0", "*", "*", "*"],
+            "@weekly" => vec!["0", "0", "*", "*", "0"],
+            "@monthly" => vec!["0", "0", "1", "*", "*"],
+            "@yearly" | "@annually" => vec!["0", "0", "1", "1", "*"],
+            "@hourly" => vec!["0", "*", "*", "*", "*"],
+            _ => return None,
+        }
+    } else {
+        let mut fields = Vec::new();
+        for _ in 0..5 {
+            fields.push(take_token(&mut rest)?);
+        }
+        fields
+    };
+    if rest.is_empty() {
+        return None; // schedule with no command runs nothing
+    }
+    const MONTHS: [&str; 12] = [
+        "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
+    ];
+    const DAYS: [&str; 7] = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"];
+    let ranges = [(0, 59), (0, 23), (1, 31), (1, 12), (0, 7)];
+    let mut key = String::new();
+    for (i, field) in fields.iter().enumerate() {
+        let names: &[&str] = match i {
+            3 => &MONTHS,
+            4 => &DAYS,
+            _ => &[],
+        };
+        key.push_str(&cron_field_key(field, ranges[i], names, i == 4)?);
+        key.push('|');
+    }
+    key.push_str(&cron_command_key(rest, onetime)?);
+    Some(key)
+}
+
+/// Normalised key of one cron schedule field: whether it is a
+/// star field (matters for the day-of-month/day-of-week OR
+/// rule: `*` beside a restricted weekday means that weekday
+/// only, `1-31` beside it means every day) plus the sorted
+/// value set, so `09`, `9`, `*/1`, `mon` and `1-7` spellings of
+/// the same set compare equal. `None` for an unparseable or
+/// out-of-range field.
+fn cron_field_key(
+    field: &str,
+    (min, max): (i64, i64),
+    names: &[&str],
+    day_of_week: bool,
+) -> Option<String> {
+    let value = |token: &str| -> Option<i64> {
+        if let Some(pos) = names
             .iter()
-            .zip(&expected)
-            .all(|(got, want)| got == want))
+            .position(|name| token.eq_ignore_ascii_case(name))
+        {
+            // Month names are 1-based, weekday names 0-based;
+            // both are `min`-based in their field's range.
+            return Some(min + pos as i64);
+        }
+        if token.is_empty() || !token.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        token.parse().ok()
+    };
+    let star = field == "*" || field.starts_with("*/");
+    let mut set = std::collections::BTreeSet::new();
+    for part in field.split(',') {
+        if part.is_empty() {
+            return None;
+        }
+        let (base, step) = match part.split_once('/') {
+            Some((base, step)) => {
+                if step.is_empty() || !step.bytes().all(|b| b.is_ascii_digit()) {
+                    return None;
+                }
+                let step: i64 = step.parse().ok()?;
+                if step == 0 {
+                    return None;
+                }
+                (base, step)
+            }
+            None => (part, 1),
+        };
+        let (lo, hi) = if base == "*" {
+            (min, max)
+        } else if let Some((a, b)) = base.split_once('-') {
+            (value(a)?, value(b)?)
+        } else {
+            let a = value(base)?;
+            // `a/step` means `a-max/step` in cron.
+            (a, if part.contains('/') { max } else { a })
+        };
+        if lo < min || hi > max || lo > hi {
+            return None;
+        }
+        let mut v = lo;
+        while v <= hi {
+            // Weekday 7 is Sunday, like 0.
+            set.insert(if day_of_week && v == 7 { 0 } else { v });
+            match v.checked_add(step) {
+                Some(next) => v = next,
+                None => break,
+            }
+        }
+    }
+    if set.is_empty() {
+        return None;
+    }
+    let values: Vec<String> = set.iter().map(i64::to_string).collect();
+    Some(format!("{}:{}", u8::from(star), values.join(",")))
+}
+
+/// Normalised key of a cron command: whitespace runs outside
+/// quotes collapse to one blank, so re-indenting or tabbing a
+/// job line is not drift, while blanks inside a quoted path
+/// stay significant. A trailing shell comment is dropped —
+/// except on a OneTime line, whose trailing marker comment is
+/// what the self-deletion filter matches, so losing it is real
+/// drift. `None` for an empty command.
+fn cron_command_key(command: &str, onetime: bool) -> Option<String> {
+    let mut tokens: Vec<String> = Vec::new();
+    let mut token = String::new();
+    let mut quote: Option<char> = None;
+    let mut chars = command.chars().peekable();
+    while let Some(c) = chars.next() {
+        match quote {
+            Some(q) => {
+                token.push(c);
+                if c == q {
+                    quote = None;
+                } else if c == '\\' && q == '"' {
+                    if let Some(next) = chars.next() {
+                        token.push(next);
+                    }
+                }
+            }
+            None if c.is_whitespace() => {
+                if !token.is_empty() {
+                    tokens.push(std::mem::take(&mut token));
+                }
+            }
+            None if c == '#' && token.is_empty() && !onetime => {
+                break; // trailing shell comment
+            }
+            None => {
+                if c == '\'' || c == '"' {
+                    quote = Some(c);
+                }
+                token.push(c);
+                if c == '\\' {
+                    if let Some(next) = chars.next() {
+                        token.push(next);
+                    }
+                }
+            }
+        }
+    }
+    if !token.is_empty() {
+        tokens.push(token);
+    }
+    if tokens.is_empty() {
+        None
+    } else {
+        Some(tokens.join(" "))
+    }
 }
 
 /// Argv for the Windows drift probe: exactly one task, by its
@@ -4624,7 +4979,9 @@ fn cron_marker_pattern(marker: &str) -> String {
 /// marker and the legacy one (migration). Whole-line equality on
 /// the begin/end comments (markers are passed via `-v`, so no
 /// regex escaping is involved and a marker that is a prefix of
-/// another entry's cannot match its lines).
+/// another entry's cannot match its lines), ignoring trailing
+/// blanks/CR so a block saved with CRLF endings or trailing
+/// spaces is still removed instead of duplicated by every heal.
 ///
 /// Deliberately NOT a `sed '/begin/,/end/d'` range delete: when
 /// the end line is missing (hand-edited crontab, truncated copy)
@@ -4636,13 +4993,31 @@ fn cron_marker_pattern(marker: &str) -> String {
 /// the complete block after it still removed). Preserving a
 /// hand-broken block may leave its job firing alongside the new
 /// one — recoverable, unlike silently deleted user jobs.
+///
+/// With `preserve` (the upsert path), the user's own lines
+/// inside a dropped block — comments and environment
+/// assignments, the launchd extra-keys analogue — are appended
+/// to the files named by the `xf`/`yf` environment variables
+/// (lines before the first job line to `xf`, lines after it to
+/// `yf`, so an environment assignment keeps its position
+/// relative to the job it affects), and the upsert script
+/// re-emits them inside the new block. Commented-out job lines
+/// are NOT preserved: an explicit re-schedule re-enables a
+/// disabled block, and keeping the comment would leave the
+/// block reading as disabled. Blank lines are formatting and
+/// are dropped. The remove path preserves nothing: removing
+/// the schedule removes its block, user lines included.
 fn cron_block_delete_filter(m: &ScheduledMacro) -> String {
+    cron_block_filter(m, false)
+}
+
+fn cron_block_filter(m: &ScheduledMacro, preserve: bool) -> String {
     let mut markers = vec![cron_marker(m)];
     let legacy = cron_marker_legacy(m);
     if legacy != markers[0] {
         markers.push(legacy);
     }
-    let mut vars = String::new();
+    let mut vars = String::from(" -v z='' -v xk='xf' -v yk='yf'");
     let mut begin_rules = String::new();
     let mut end_conds = Vec::new();
     for (i, marker) in markers.iter().enumerate() {
@@ -4651,17 +5026,40 @@ fn cron_block_delete_filter(m: &ScheduledMacro) -> String {
             " -v b{n}='# openrecorder-begin: {marker}' -v e{n}='# openrecorder-end: {marker}'"
         ));
         begin_rules.push_str(&format!(
-            "$0 == b{n} {{ flush(); skip = 1; cur = {n}; buf[++n] = $0; next }} "
+            "norm($0) == b{n} {{ flush(); skip = 1; cur = {n}; buf[++n] = $0; next }} "
         ));
-        end_conds.push(format!("(cur == {n} && $0 == e{n})"));
+        end_conds.push(format!("(cur == {n} && norm($0) == e{n})"));
     }
     // No double quotes anywhere (the upsert script must round-trip
     // the default runner's naive quoting), and no string literals
-    // in the program at all — the marker lines arrive via `-v`.
+    // in the program at all — the marker lines and the empty
+    // string arrive via `-v`, the preserve-file names via the
+    // environment. The `extra` classification mirrors
+    // `cron_block_line` approximately: a comment spelling a job
+    // line (five schedule-shaped fields plus a command, or an
+    // `@special`) is a disabled job, not a note to preserve.
+    let assign = if preserve { "xf=$x yf=$y " } else { "" };
+    let keep = if preserve { 1 } else { 0 };
     format!(
-        "awk{vars} 'function flush(i) {{ for (i = 1; i <= n; i++) print buf[i]; \
+        "{assign}awk{vars} 'BEGIN {{ keep = {keep}; xf = ENVIRON[xk]; yf = ENVIRON[yk] }} \
+         function norm(s) {{ sub(/[ \\t\\r]+$/, z, s); return s }} \
+         function flush(i) {{ for (i = 1; i <= n; i++) print buf[i]; \
+         delete buf; n = 0; skip = 0; cur = 0 }} \
+         function extra(s, t) {{ t = s; sub(/^[ \\t]+/, z, t); \
+         if (t ~ /^#/) {{ sub(/^#[ \\t]*/, z, t); \
+         if (t ~ /^@(daily|midnight|weekly|monthly|yearly|annually|hourly)[ \\t]/) return 0; \
+         if (t ~ /^([0-9*][0-9A-Za-z*,\\/-]*|[A-Za-z][A-Za-z][A-Za-z])[ \\t]+[0-9A-Za-z*,\\/-]+[ \\t]+[0-9A-Za-z*,\\/-]+[ \\t]+[0-9A-Za-z*,\\/-]+[ \\t]+[0-9A-Za-z*,\\/-]+[ \\t]+/) return 0; \
+         return 1 }} \
+         if (t ~ /^[A-Za-z_][A-Za-z0-9_]*[ \\t]*=/) return 1; return 0 }} \
+         function jobline(s, t) {{ t = s; sub(/^[ \\t]+/, z, t); \
+         if (t == z) return 0; if (t ~ /^#/) return 1; \
+         if (t ~ /^[A-Za-z_][A-Za-z0-9_]*[ \\t]*=/) return 0; return 1 }} \
+         function drop(i, seen) {{ if (keep) {{ seen = 0; \
+         for (i = 2; i <= n; i++) {{ if (extra(buf[i])) {{ \
+         if (seen) print buf[i] >> yf; else print buf[i] >> xf }} \
+         else if (jobline(buf[i])) seen = 1 }} }} \
          delete buf; n = 0; skip = 0; cur = 0 }} {begin_rules}\
-         skip && ({}) {{ delete buf; n = 0; skip = 0; cur = 0; next }} \
+         skip && ({}) {{ drop(); next }} \
          skip {{ buf[++n] = $0; next }} {{ print }} END {{ flush() }}'",
         end_conds.join(" || ")
     )
@@ -5059,7 +5457,9 @@ fn cron_command_at(m: &ScheduledMacro, exe: &str, marker: &str, start: NaiveDate
 /// yet — any other `crontab -l` failure aborts, see
 /// [`cron_read_current`]), delete any previous block for this task
 /// (the block filter makes the upsert idempotent and lets a
-/// re-registered entry replace the old cadence), append the new
+/// re-registered entry replace the old cadence — preserving the
+/// user's comment/environment lines inside it, see
+/// [`cron_block_filter`]), append the new
 /// block, and install the result with `crontab -`. Every step is
 /// status-checked before the install, so a failed read or filter
 /// leaves the existing crontab untouched and reports failure
@@ -5101,13 +5501,31 @@ fn cron_upsert_script_at(
     onetime: Option<NaiveDateTime>,
 ) -> Result<String, String> {
     let lines = cron_block_lines_at(m, exe, hh, mm, onetime)?;
-    let quoted: Vec<String> = lines.iter().map(|l| sh_single_quote(l)).collect();
+    // The user's comment/environment lines from the block being
+    // replaced are re-emitted inside the new block, before and
+    // after the job lines as they stood (see
+    // [`cron_block_filter`]): `$x`/`$y` carry them from the
+    // filter to here. `cat <$x` (redirection, not an argument)
+    // keeps a `TMPDIR` with blanks from splitting, like `$t`.
+    let quoted = |lines: &[String]| {
+        lines
+            .iter()
+            .map(|l| sh_single_quote(l))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
     Ok(format!(
-        "{CRON_PATH_SETUP}{CRON_LOCK_SETUP}{CRON_TMP_SETUP}{}{} <$t >$u || exit 1; \
+        "{CRON_PATH_SETUP}{CRON_LOCK_SETUP}{CRON_TMP_SETUP}\
+         x=$(mktemp) || exit 1; y=$(mktemp) || exit 1; \
+         trap 'IFS=; rm -f $t $u $e $x $y' EXIT; {}{} <$t >$u || exit 1; \
+         printf '%s\\n' {} >>$u || exit 1; cat <$x >>$u || exit 1; \
+         printf '%s\\n' {} >>$u || exit 1; cat <$y >>$u || exit 1; \
          printf '%s\\n' {} >>$u || exit 1; crontab - <$u",
         cron_read_current(": >$t"),
-        cron_block_delete_filter(m),
-        quoted.join(" ")
+        cron_block_filter(m, true),
+        quoted(&lines[..1]),
+        quoted(&lines[1..lines.len() - 1]),
+        quoted(&lines[lines.len() - 1..])
     ))
 }
 
@@ -11576,6 +11994,156 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn cron_upsert_preserves_user_lines_inside_block() {
+        // A heal/re-schedule replaces the app-owned job lines,
+        // but the user's comment/environment lines inside the
+        // block (e.g. `DISPLAY` for the macro) survive in place
+        // relative to the job, other entries' blocks and user
+        // jobs outside the block are untouched, and re-upserting
+        // does not duplicate the preserved lines. A commented-out
+        // job line is not preserved: explicit upsert re-enables.
+        // A block saved with CRLF endings / trailing blanks on
+        // the markers is still replaced, not duplicated.
+        let dir = tmpdir("cron_preserve_extras");
+        let _ = fs::remove_dir_all(&dir);
+        let bin = dir.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let cron_file = dir.join("crontab.txt");
+        let stub = bin.join("crontab");
+        fs::write(
+            &stub,
+            "#!/bin/sh\nif [ \"$1\" = \"-l\" ]; then cat \"$CRON_FILE\" 2>/dev/null || exit 1; else cat > \"$CRON_FILE.tmp\" && mv \"$CRON_FILE.tmp\" \"$CRON_FILE\"; fi\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let run_script = |script: &str| {
+            let path = format!(
+                "{}:{}",
+                bin.display(),
+                std::env::var("PATH").unwrap_or_default()
+            );
+            let status = std::process::Command::new("sh")
+                .args(["-c", script])
+                .env("PATH", path)
+                .env("CRON_FILE", &cron_file)
+                .status()
+                .unwrap();
+            assert!(status.success(), "script failed: {script}");
+            fs::read_to_string(&cron_file).unwrap_or_default()
+        };
+        let m = entry(Frequency::Daily);
+        let marker = cron_marker(&m);
+        let other = file_entry("/tmp/other.mcr", Frequency::Daily);
+        let other_marker = cron_marker(&other);
+        fs::write(
+            &cron_file,
+            format!(
+                "0 0 * * * /usr/bin/user-backup\n\
+                 # openrecorder-begin: {marker}\n\
+                 # my note\n\
+                 DISPLAY=:0\n\
+                 30 14 * * * '/bin/old'\n\
+                 # after note\n\
+                 FOO=bar\n\
+                 # openrecorder-end: {marker}\n\
+                 15 3 * * * /usr/bin/user-job2\n\
+                 # openrecorder-begin: {other_marker}\n\
+                 30 14 * * * '/bin/other'\n\
+                 # openrecorder-end: {other_marker}\n"
+            ),
+        )
+        .unwrap();
+        let script = cron_upsert_script(&m, "/usr/local/bin/openrecorder", 14, 30).unwrap();
+        let text = run_script(&script);
+        assert!(text.contains("0 0 * * * /usr/bin/user-backup\n"), "{text}");
+        assert!(text.contains("15 3 * * * /usr/bin/user-job2\n"), "{text}");
+        assert!(text.contains("'/bin/other'"), "other block touched: {text}");
+        assert!(!text.contains("'/bin/old'"), "stale job kept: {text}");
+        let pos = |needle: &str| {
+            text.find(needle)
+                .unwrap_or_else(|| panic!("{needle} in {text}"))
+        };
+        assert!(pos("# my note") < pos("DISPLAY=:0"), "{text}");
+        assert!(pos("DISPLAY=:0") < pos("'/tmp/macros/test.mcr'"), "{text}");
+        assert!(
+            pos("'/tmp/macros/test.mcr'") < pos("# after note"),
+            "{text}"
+        );
+        assert!(pos("# after note") < pos("FOO=bar"), "{text}");
+        assert!(
+            pos("FOO=bar") < pos(&format!("# openrecorder-end: {marker}")),
+            "{text}"
+        );
+        // Re-upsert: preserved lines appear exactly once.
+        let text = run_script(&script);
+        assert_eq!(text.matches("# my note").count(), 1, "{text}");
+        assert_eq!(text.matches("DISPLAY=:0").count(), 1, "{text}");
+        assert_eq!(text.matches("openrecorder-begin").count(), 2, "{text}");
+
+        // Disabled block: explicit upsert re-enables, drops the
+        // commented job, keeps the note/environment lines.
+        fs::write(
+            &cron_file,
+            format!(
+                "# openrecorder-begin: {marker}\n\
+                 # my note\n\
+                 DISPLAY=:0\n\
+                 # 30 14 * * * '/bin/old'\n\
+                 # openrecorder-end: {marker}\n"
+            ),
+        )
+        .unwrap();
+        let text = run_script(&script);
+        assert!(text.contains("'/tmp/macros/test.mcr'"), "{text}");
+        assert!(!text.contains("'/bin/old'"), "commented job kept: {text}");
+        assert!(text.contains("# my note"), "{text}");
+        assert!(text.contains("DISPLAY=:0"), "{text}");
+        assert!(!cron_block_disabled(&text, &m), "{text}");
+
+        // CRLF + trailing blanks on the markers: replaced once,
+        // not duplicated, user job kept.
+        fs::write(
+            &cron_file,
+            format!(
+                "0 0 * * * /usr/bin/user-backup\r\n\
+                 # openrecorder-begin: {marker}  \r\n\
+                 30 14 * * * '/bin/old'\r\n\
+                 # openrecorder-end: {marker}\t\r\n"
+            ),
+        )
+        .unwrap();
+        let text = run_script(&script);
+        assert_eq!(text.matches("openrecorder-begin").count(), 1, "{text:?}");
+        assert!(!text.contains("'/bin/old'"), "{text:?}");
+        assert!(text.contains("/usr/bin/user-backup"), "{text:?}");
+        let text = run_script(&script);
+        assert_eq!(text.matches("openrecorder-begin").count(), 1, "{text:?}");
+
+        // Remove deletes the whole block, user lines included,
+        // and leaves outside jobs alone.
+        fs::write(
+            &cron_file,
+            format!(
+                "0 0 * * * /usr/bin/user-backup\n\
+                 # openrecorder-begin: {marker}\n\
+                 # my note\n\
+                 DISPLAY=:0\n\
+                 30 14 * * * '/bin/old'\n\
+                 # openrecorder-end: {marker}\n"
+            ),
+        )
+        .unwrap();
+        let text = run_script(&cron_remove_script(&m));
+        assert_eq!(text, "0 0 * * * /usr/bin/user-backup\n", "{text:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn cron_scripts_abort_instead_of_clobbering_on_read_or_filter_failure() {
         // The read/filter/install steps used to be one pipeline
         // (`crontab -l 2>/dev/null | awk ... | crontab -`), whose
@@ -15065,6 +15633,38 @@ mod tests {
             Some((true, format!("{}\n{}\n", block(&winner), block(&loser))));
         store.apply_all(&env);
         assert_eq!(probe.rec.calls().len(), 3, "duplicate block not healed");
+
+        // User comment/environment lines inside a matching block
+        // are not drift: no rewrite that would delete them.
+        let winner_lines = block(&winner);
+        let mut parts = winner_lines.lines();
+        let begin = parts.next().unwrap().to_string();
+        let job = parts.next().unwrap().to_string();
+        let end = parts.next().unwrap().to_string();
+        *probe.capture.borrow_mut() = Some((
+            true,
+            format!("{begin}\n# my note\nDISPLAY=:0\n{job}\n{end}\n"),
+        ));
+        store.apply_all(&env);
+        assert_eq!(probe.rec.calls().len(), 3, "user lines treated as drift");
+
+        // Commented-out job line: disabled intent. `apply_all`
+        // must not re-enable it — not even when the store entry
+        // changed meanwhile (stale marker), like a launchd
+        // `Disabled` agent. Explicit apply re-enables.
+        *probe.capture.borrow_mut() = Some((true, format!("{begin}\n# {job}\n{end}\n")));
+        store.apply_all(&env);
+        assert_eq!(probe.rec.calls().len(), 3, "disabled block re-enabled");
+        store.all[0].time = "16:00".into();
+        store.apply_all(&env);
+        assert_eq!(
+            probe.rec.calls().len(),
+            3,
+            "disabled block re-enabled over a stale marker"
+        );
+        let rescheduled = store.all[0].clone();
+        assert_eq!(store.apply(&rescheduled, &env), ApplyOutcome::Applied);
+        assert_eq!(probe.rec.calls().len(), 4, "explicit apply must re-enable");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -15194,6 +15794,138 @@ mod tests {
             exe,
             Some(other)
         ));
+
+        // User lines inside the block — comments, environment
+        // assignments, blanks — are not drift and not a disable.
+        let with_extras = format!(
+            "{}\n# my note\nDISPLAY=:0\n\n{}\nFOO=bar\n{}\n",
+            lines[0], lines[1], lines[2]
+        );
+        assert!(!cron_block_mismatch(&with_extras, &m, exe, None), "extras");
+        assert!(!cron_block_disabled(&with_extras, &m), "extras disabled");
+
+        // Serialisation variants of the same job: tabs/extra
+        // blanks, trailing blanks on every line, CRLF endings,
+        // star-step field spellings, a trailing shell comment.
+        let spaced = lines[1].replacen("30 14 * * * ", "30\t14  */1   */1 */1   ", 1);
+        let variant = format!("{}  \n{spaced}  # my note\n{}\t\n", lines[0], lines[2]);
+        assert!(!cron_block_mismatch(&variant, &m, exe, None), "spaced");
+        let crlf = format!("{}\r\n", lines.join("\r\n"));
+        assert!(!cron_block_mismatch(&crlf, &m, exe, None), "crlf");
+
+        // Weekday name / degenerate range spellings.
+        let weekly = entry(Frequency::Weekly); // Wed 14:30
+        let weekly_lines = cron_block_lines_at(&weekly, exe, hh, mm, None).unwrap();
+        for spelling in ["30 14 * * wed", "30 14 * * 3-3", "30 14 * * WED"] {
+            let text = format!(
+                "{}\n{}\n{}\n",
+                weekly_lines[0],
+                weekly_lines[1].replacen("30 14 * * 3", spelling, 1),
+                weekly_lines[2]
+            );
+            assert!(
+                !cron_block_mismatch(&text, &weekly, exe, None),
+                "{spelling}"
+            );
+        }
+
+        // `@daily`/`@midnight` for a midnight entry, `@weekly`
+        // for a Sunday-midnight weekly entry.
+        let mut midnight = entry(Frequency::Daily);
+        midnight.time = "00:00".into();
+        let midnight_lines = cron_block_lines_at(&midnight, exe, 0, 0, None).unwrap();
+        for special in ["@daily", "@midnight"] {
+            let text = format!(
+                "{}\n{}\n{}\n",
+                midnight_lines[0],
+                midnight_lines[1].replacen("0 0 * * *", special, 1),
+                midnight_lines[2]
+            );
+            assert!(
+                !cron_block_mismatch(&text, &midnight, exe, None),
+                "{special}"
+            );
+        }
+        // `@daily` is not a 14:30 schedule: proven drift.
+        let wrong_special = format!(
+            "{}\n{}\n{}\n",
+            lines[0],
+            lines[1].replacen("30 14 * * *", "@daily", 1),
+            lines[2]
+        );
+        assert!(cron_block_mismatch(&wrong_special, &m, exe, None));
+
+        // Reordered hourly lines are the same firing set.
+        let mut hourly = entry(Frequency::Hourly);
+        hourly.interval_hours = 8;
+        hourly.interval_minutes = 0;
+        let hourly_lines = cron_block_lines_at(&hourly, exe, hh, mm, None).unwrap();
+        assert!(hourly_lines.len() > 3, "{hourly_lines:?}");
+        let mut reordered = hourly_lines.clone();
+        reordered[1..reordered.len() - 1].reverse();
+        assert!(!cron_block_mismatch(
+            &reordered.join("\n"),
+            &hourly,
+            exe,
+            None
+        ));
+
+        // Commented-out job line: disabled intent, never drift —
+        // even beside a drifted active line. A plain comment is
+        // not a disable.
+        for commented in [
+            format!("{}\n# {}\n{}\n", lines[0], lines[1], lines[2]),
+            format!("{}\n#  {}\n{}\n", lines[0], lines[1], lines[2]),
+            format!(
+                "{}\n# {}\n{}\n{}\n",
+                lines[0],
+                lines[1],
+                lines[1].replacen("30 14", "0 9", 1),
+                lines[2]
+            ),
+        ] {
+            assert!(cron_block_disabled(&commented, &m), "{commented}");
+            assert!(!cron_block_mismatch(&commented, &m, exe, None));
+        }
+        let note = format!(
+            "{}\n# off for holidays\n{}\n{}\n",
+            lines[0], lines[1], lines[2]
+        );
+        assert!(!cron_block_disabled(&note, &m));
+
+        // Another entry's commented block does not disable ours.
+        let other_entry = file_entry("/tmp/macros/other.mcr", Frequency::Daily);
+        let other_lines = cron_block_lines_at(&other_entry, exe, hh, mm, None).unwrap();
+        let both = format!(
+            "{}\n# {}\n{}\n{}\n",
+            other_lines[0], other_lines[1], other_lines[2], text
+        );
+        assert!(!cron_block_disabled(&both, &m));
+        assert!(!cron_block_mismatch(&both, &m, exe, None));
+
+        // App-owned job lines: a hand-edited schedule or command
+        // (markers left in place), an extra active job, a garbage
+        // line, or a block emptied of its job all heal. Extra
+        // jobs belong outside the block, where they are preserved.
+        for drifted in [
+            format!(
+                "{}\n{}\n{}\n",
+                lines[0],
+                lines[1].replacen("30 14", "31 14", 1),
+                lines[2]
+            ),
+            format!("{}\n{} >>/tmp/log 2>&1\n{}\n", lines[0], lines[1], lines[2]),
+            format!(
+                "{}\n{}\n0 0 * * * /bin/true\n{}\n",
+                lines[0], lines[1], lines[2]
+            ),
+            format!("{}\n{}\nhello\n{}\n", lines[0], lines[1], lines[2]),
+            format!("{}\n{}\n", lines[0], lines[2]),
+            format!("{}\nDISPLAY=:0\n{}\n", lines[0], lines[2]),
+        ] {
+            assert!(cron_block_mismatch(&drifted, &m, exe, None), "{drifted}");
+            assert!(!cron_block_disabled(&drifted, &m), "{drifted}");
+        }
     }
 
     /// Pure schtasks-XML verdict (the Windows probe's brain,
