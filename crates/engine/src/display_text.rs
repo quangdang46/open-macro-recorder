@@ -134,6 +134,19 @@ fn is_contextual_blank(c: char) -> bool {
         )
 }
 
+/// The full invisible/blank-placeholder union, with no script
+/// context: every invisible format char plus every contextual
+/// blank. For a value whose alphabet has no script spelling at
+/// all — a serial key, where no base64 char takes a variation
+/// selector, joins with a ZWJ, or sits beside a Hangul filler —
+/// each of these is a paste artifact wherever it lands, so the
+/// serial cleanup drops the union unconditionally instead of
+/// consulting [`escapes_in_context`]. Display renderings keep
+/// using the context-aware rule so script spelling survives.
+pub(crate) fn is_invisible_or_contextual_blank(c: char) -> bool {
+    is_invisible_format(c) || is_contextual_blank(c)
+}
+
 /// Whether `c` must escape (bounded lines) or drop (message
 /// titles, the registered-user display) given its neighbours in
 /// the original text. Tag chars always escape here; the

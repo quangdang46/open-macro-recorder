@@ -52,7 +52,11 @@
 //!   `apply_all` skips entries whose recorded spec fingerprint
 //!   (`scheduled.applied.json` sidecar) is unchanged — no per-launch
 //!   `/create /f`, so deleted tasks stay deleted and repetition
-//!   anchors survive restarts — and a nonzero schtasks exit, or an
+//!   anchors survive restarts — except that a present task provably
+//!   differing from the entry (`schtasks /query /xml` drift probe,
+//!   e.g. a same-slot race loser left installed while store+marker
+//!   settled on the winner) re-registers; absent/unreadable trusts
+//!   the marker. And a nonzero schtasks exit, or an
 //!   exit status the runner cannot determine, surfaces as
 //!   [`ApplyOutcome::Failed`] instead of an unconditional `Applied`:
 //!   no applied-marker is recorded, so the next `apply_all` retries
@@ -95,7 +99,9 @@
 //!   backend, `apply_all` dedups through the `scheduled.applied.json`
 //!   sidecar fingerprint — a user-deleted block is not resurrected
 //!   (the recorded spec no longer matches once the entry is edited,
-//!   so the heal path still works). The scripts run under
+//!   so the heal path still works), while a present block provably
+//!   differing from the entry (same-slot race loser, hand edit)
+//!   heals through the idempotent upsert. The scripts run under
 //!   `/bin/sh` and append the system directories to the inherited
 //!   `PATH` (see [`CRON_PATH_SETUP`]), so a GUI/cron environment
 //!   with a minimal `PATH` still finds
@@ -417,6 +423,17 @@ pub trait CommandRunner {
         self.run_argv(program, args);
         None
     }
+
+    /// Run `program` argv-form and capture stdout: `Some((success,
+    /// stdout))` when the child ran and its output fit the capture
+    /// bound, `None` when the output cannot be trusted (runner has
+    /// no capture channel, output over the bound, status unknown).
+    /// Used only by the `apply_all` OS-side drift probe, which
+    /// treats `None` as "unknown — trust the applied marker", never
+    /// as absence or mismatch.
+    fn capture_argv(&self, _program: &str, _args: &[String]) -> Option<(bool, Vec<u8>)> {
+        None
+    }
 }
 
 /// `ProcessStartInfo.WaitForExit(10000)` — wait up to 10s, then kill so a
@@ -483,6 +500,52 @@ impl CommandRunner for ProcessRunner {
         // After `wait_exit_timeout` the child has exited (or been
         // killed); `try_wait` reaps the status without blocking.
         child.try_wait().ok()?.map(|s| s.success())
+    }
+
+    fn capture_argv(&self, program: &str, args: &[String]) -> Option<(bool, Vec<u8>)> {
+        use std::io::Read;
+        // Bound the kept output: a crontab / task XML is small, and
+        // an unbounded capture at startup is a memory hazard. The
+        // reader keeps DRAINING past the bound (discarding) so the
+        // child never blocks on a full pipe; over-bound output
+        // reports `None` (unknown) instead of a truncated verdict.
+        const CAPTURE_BOUND: usize = 1024 * 1024;
+        let mut child = match std::process::Command::new(program)
+            .args(args)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        {
+            Ok(c) => c,
+            // Spawn failure = the command definitively never ran.
+            Err(_) => return Some((false, Vec::new())),
+        };
+        let mut stdout = child.stdout.take()?;
+        let reader = std::thread::spawn(move || {
+            let mut kept = Vec::new();
+            let mut buf = [0u8; 8192];
+            let mut over = false;
+            loop {
+                match stdout.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if kept.len() + n <= CAPTURE_BOUND {
+                            kept.extend_from_slice(&buf[..n]);
+                        } else {
+                            over = true;
+                        }
+                    }
+                }
+            }
+            (kept, over)
+        });
+        wait_exit_timeout(&mut child);
+        let success = child.try_wait().ok()??.success();
+        let (kept, over) = reader.join().ok()?;
+        if over {
+            return None;
+        }
+        Some((success, kept))
     }
 }
 
@@ -1250,32 +1313,38 @@ impl ScheduledMacros {
     ///   gate is "plist exists" — a user-deleted agent is NOT
     ///   resurrected; an existing-but-changed plist is healed
     ///   ([`write_launchd`] itself skips byte-identical rewrites).
-    /// - **Windows**: a `/query` exit code can probe existence (the
-    ///   removal paths use it), but the runner cannot capture its
-    ///   output to tell whether the installed task still matches
-    ///   this entry, so the gate is a
-    ///   spec-marker check — [`schtasks_spec_is_current`] compares the
-    ///   entry+exe fingerprint recorded at the last successful
-    ///   `/create` ([`record_schtasks_marker`]). An unchanged spec is
-    ///   skipped entirely: no per-launch `/create /f`, so the schtasks
+    /// - **Windows**: the gate is a spec-marker check —
+    ///   [`schtasks_spec_is_current`] compares the entry+exe
+    ///   fingerprint recorded at the last successful `/create`
+    ///   ([`record_schtasks_marker`]). An unchanged spec is skipped
+    ///   entirely: no per-launch `/create /f`, so the schtasks
     ///   repetition anchor is not reset on every app start / `/a /c`
     ///   firing, and a user-deleted task stays deleted (b2q — the
     ///   Windows analogue of the macOS plist probe + identical-plist
     ///   skip). A changed entry (edited `scheduled.json`, moved exe)
-    ///   still re-registers — the heal path is preserved.
-    /// - **Linux**: same shape as Windows — the gate is the cron-spec
-    ///   marker ([`cron_spec_is_current`]); the crontab itself cannot
-    ///   be probed without output capture, so an unchanged spec is
-    ///   skipped and a user-deleted block stays deleted.
+    ///   still re-registers — the heal path is preserved. The marker
+    ///   cannot see the OS side, though: a same-slot race between
+    ///   two processes can leave the task holding the loser's
+    ///   schedule while store+marker agree on the winner, so an
+    ///   unchanged spec additionally probes the installed task
+    ///   ([`schtasks_os_task_mismatch`](Self::schtasks_os_task_mismatch))
+    ///   and re-registers only on a PROVEN difference; absent or
+    ///   unreadable still trusts the marker.
+    /// - **Linux**: same shape as Windows — the cron-spec marker
+    ///   ([`cron_spec_is_current`]) plus the installed-block probe
+    ///   ([`cron_os_block_mismatch`](Self::cron_os_block_mismatch)):
+    ///   an unchanged spec with a matching (or absent/unreadable)
+    ///   block is skipped and a user-deleted block stays deleted; a
+    ///   present block that provably differs heals.
     /// - **other platforms**: always `true`; `apply` reports
     ///   [`ApplyOutcome::UnsupportedPlatform` anyway.
     fn apply_all_gate(&self, m: &ScheduledMacro, env: &SchedulerEnv) -> bool {
         if cfg!(target_os = "macos") {
             Self::plist_path(m, &env.launchd_dir).exists()
         } else if cfg!(windows) {
-            !self.schtasks_spec_is_current(m, env)
+            !self.schtasks_spec_is_current(m, env) || self.schtasks_os_task_mismatch(m, env)
         } else if cfg!(target_os = "linux") {
-            !self.cron_spec_is_current(m, env)
+            !self.cron_spec_is_current(m, env) || self.cron_os_block_mismatch(m, env)
         } else {
             true
         }
@@ -2148,10 +2217,11 @@ impl ScheduledMacros {
     //
     // The cron analogue of `write_launchd` / `write_schtasks`: the
     // entry becomes a marker-delimited block in the user's crontab
-    // (see [`cron_upsert_script`]). `crontab` has no cheap existence
-    // probe without output capture, so `apply_all` dedup reuses the
+    // (see [`cron_upsert_script`]). `apply_all` dedup reuses the
     // same `scheduled.applied.json` sidecar as the schtasks backend
-    // ([`record_cron_marker`] / [`cron_spec_is_current`]).
+    // ([`record_cron_marker`] / [`cron_spec_is_current`]), plus a
+    // `crontab -l` drift probe for a present-but-different block
+    // ([`cron_os_block_mismatch`](Self::cron_os_block_mismatch)).
     //
     // Returns the child's exit status when the runner can report one
     // ([`CommandRunner::try_run_argv`]); `None` means "unknown" and
@@ -2177,13 +2247,12 @@ impl ScheduledMacros {
 
     // ---------------- Windows: applied-spec marker ----------------
     //
-    // `schtasks /query`'s exit code probes existence (removal paths
-    // use it), but without output capture the runner cannot tell
-    // whether the installed task matches this entry, so `apply_all`
-    // dedup is driven by a sidecar file recording WHICH spec each
-    // task name was last
+    // `apply_all` dedup is driven by a sidecar file recording WHICH
+    // spec each task name was last
     // `/create`-d with — the Windows analogue of the macOS
-    // identical-plist skip (b2q). It lives next to `scheduled.json` as
+    // identical-plist skip (b2q); a present task provably differing
+    // from the entry still heals via the `/query /xml` drift probe
+    // (`schtasks_os_task_mismatch`). It lives next to `scheduled.json` as
     // `scheduled.applied.json` (`{ "<task name>": "<spec fingerprint>" }`)
     // so it never pollutes the specified-shaped store schema.
 
@@ -2399,6 +2468,68 @@ impl ScheduledMacros {
     /// Linux analogue of [`schtasks_spec_is_current`].
     fn cron_spec_is_current(&self, m: &ScheduledMacro, env: &SchedulerEnv) -> bool {
         self.applied_spec_is_current(&task_name(m), &cron_spec_key(m, &env.exe))
+    }
+
+    /// The OneTime boundary recorded in `m`'s applied marker, when
+    /// one is recorded — the boundary the OS registration was
+    /// actually installed with (see [`marker_with_onetime_boundary`]).
+    fn recorded_onetime_boundary(&self, m: &ScheduledMacro) -> Option<NaiveDateTime> {
+        self.applied_marker(&task_name(m))
+            .and_then(|marker| marker_onetime_stamp(&marker, ONETIME_BOUNDARY_SEP))
+    }
+
+    /// OS-side drift probe (Windows): does the installed task
+    /// PROVABLY differ from `m`'s current spec? The applied marker
+    /// alone cannot see a same-slot race — two processes
+    /// registering the same slot interleave OS write / marker /
+    /// store save, and one ordering leaves store+marker agreeing
+    /// on the winner while the task still holds the loser's
+    /// schedule, which the marker gate then skipped forever (the
+    /// macOS plist byte-compare already healed this shape).
+    /// `schtasks /query /xml` closes it: a present task whose
+    /// action/trigger provably differs re-registers. Everything
+    /// else trusts the marker: an ABSENT task stays deleted (the
+    /// user removing it in Task Scheduler is not drift), and an
+    /// unreadable/unparseable probe is unknown, not a mismatch —
+    /// a false positive would `/create /f` on every launch and
+    /// reset the repetition anchor the dedup exists to protect.
+    fn schtasks_os_task_mismatch(&self, m: &ScheduledMacro, env: &SchedulerEnv) -> bool {
+        let args = [
+            "/query".to_string(),
+            "/tn".to_string(),
+            task_name(m),
+            "/xml".to_string(),
+        ];
+        let Some((true, bytes)) = env.runner.capture_argv("schtasks", &args) else {
+            return false;
+        };
+        let Some(xml) = decode_schtasks_xml(&bytes) else {
+            return false;
+        };
+        schtasks_xml_mismatch(&xml, m, &env.exe, self.recorded_onetime_boundary(m))
+    }
+
+    /// OS-side drift probe (Linux): the crontab analogue of
+    /// [`schtasks_os_task_mismatch`](Self::schtasks_os_task_mismatch).
+    /// A present block (current or legacy marker) whose lines
+    /// differ from the block this entry would install — the
+    /// same-slot race loser, a hand-edited time/file, a duplicate
+    /// block — re-registers through the idempotent upsert. An
+    /// absent block stays deleted, and an unreadable crontab or a
+    /// hand-broken unterminated block is unknown: trust the
+    /// marker rather than rewrite the user's crontab on a guess
+    /// (the upsert itself preserves unterminated blocks verbatim,
+    /// so probing them as mismatch would rewrite every launch).
+    fn cron_os_block_mismatch(&self, m: &ScheduledMacro, env: &SchedulerEnv) -> bool {
+        let Some((true, bytes)) = env.runner.capture_argv("crontab", &["-l".to_string()]) else {
+            return false;
+        };
+        cron_block_mismatch(
+            &String::from_utf8_lossy(&bytes),
+            m,
+            &env.exe,
+            self.recorded_onetime_boundary(m),
+        )
     }
 
     /// macOS analogue of [`record_schtasks_marker`]. The launchd
@@ -2738,6 +2869,365 @@ fn launchd_spec_key(m: &ScheduledMacro, exe: &str) -> String {
         "launchd:{}",
         serde_json::to_string(&(exe, m)).unwrap_or_default()
     )
+}
+
+// ---------------- OS-side drift probe (pure verdicts) ----------------
+//
+// The `apply_all` marker gate trusts `scheduled.applied.json`, but
+// the marker and the OS registration are written by whichever
+// process registers last — and "last" need not be the same process
+// for both: two processes registering the same slot interleave OS
+// write / marker record / store save, and one ordering settles
+// store+marker on the winner while the OS task still holds the
+// loser's schedule (or an external edit changes the OS side
+// afterwards). The marker then matches forever and the wrong
+// schedule fires forever. macOS never had this hole (the plist
+// byte-compare sees the OS side); these verdicts give Windows and
+// Linux the same present-but-drifted heal. Both are deliberately
+// conservative — only a PROVEN difference reports mismatch:
+// absent (user-deleted stays deleted), unreadable, unparseable and
+// hand-broken shapes all trust the marker, because a false
+// positive re-registers on every launch (resetting the schtasks
+// repetition anchor / rewriting the crontab) — the exact harm the
+// dedup gate exists to prevent.
+
+/// Whether the crontab text holds a present block for `m` that
+/// provably differs from the block `m` would install now: a
+/// complete current/legacy block with different lines, a legacy
+/// block not yet migrated, or duplicate blocks. No block at all
+/// (deleted / never installed), an unterminated block (hand-broken;
+/// the upsert preserves it verbatim, so it can never converge),
+/// and a spec cron cannot express all report `false`.
+fn cron_block_mismatch(
+    crontab: &str,
+    m: &ScheduledMacro,
+    exe: &str,
+    onetime: Option<NaiveDateTime>,
+) -> bool {
+    let (hh, mm) = parse_time(&m.time);
+    let Ok(expected) = cron_block_lines_at(m, exe, hh, mm, onetime) else {
+        return false;
+    };
+    let current = cron_marker(m);
+    let legacy = cron_marker_legacy(m);
+    let mut blocks: Vec<(bool, Vec<&str>)> = Vec::new(); // (is_current, lines)
+    let mut open: Option<(bool, Vec<&str>)> = None;
+    for line in crontab.lines() {
+        let begin = if line == format!("# openrecorder-begin: {current}") {
+            Some(true)
+        } else if legacy != current && line == format!("# openrecorder-begin: {legacy}") {
+            Some(false)
+        } else {
+            None
+        };
+        if let Some(is_current) = begin {
+            if open.is_some() {
+                // A second begin before the matching end: the first
+                // block is hand-broken — unknown, trust the marker.
+                return false;
+            }
+            open = Some((is_current, vec![line]));
+            continue;
+        }
+        if let Some((is_current, lines)) = &mut open {
+            lines.push(line);
+            let marker = if *is_current { &current } else { &legacy };
+            if line == format!("# openrecorder-end: {marker}") {
+                blocks.push(open.take().unwrap());
+            }
+        }
+    }
+    if open.is_some() {
+        return false; // unterminated: hand-broken, unknown
+    }
+    if blocks.is_empty() {
+        return false; // absent: deleted stays deleted
+    }
+    // Current exactly when there is one block, it carries the
+    // current marker, and its lines are the expected block.
+    !(blocks.len() == 1
+        && blocks[0].0
+        && blocks[0].1.len() == expected.len()
+        && blocks[0]
+            .1
+            .iter()
+            .zip(&expected)
+            .all(|(got, want)| got == want))
+}
+
+/// Decode `schtasks /query /xml` output: Task Scheduler XML is
+/// commonly UTF-16LE with a BOM (the exported-task encoding), but
+/// a UTF-8 capture is equally possible depending on the console
+/// code page — accept both, plus UTF-16BE. `None` when the bytes
+/// decode as neither (unknown probe, trust the marker).
+fn decode_schtasks_xml(bytes: &[u8]) -> Option<String> {
+    let decode_utf16 = |units: &[u8], big_endian: bool| -> Option<String> {
+        if units.len() % 2 != 0 {
+            return None;
+        }
+        let units: Vec<u16> = units
+            .chunks_exact(2)
+            .map(|c| {
+                if big_endian {
+                    u16::from_be_bytes([c[0], c[1]])
+                } else {
+                    u16::from_le_bytes([c[0], c[1]])
+                }
+            })
+            .collect();
+        String::from_utf16(&units).ok()
+    };
+    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        decode_utf16(rest, false)
+    } else if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        decode_utf16(rest, true)
+    } else {
+        let rest = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+        String::from_utf8(rest.to_vec()).ok()
+    }
+}
+
+/// Text of the first `<tag>...</tag>` element in `xml`, XML-
+/// unescaped and trimmed. Deliberately a small scanner, not a
+/// parser: the probe only reads flat leaf elements of the
+/// canonical Task Scheduler schema, and anything it cannot find
+/// is unknown (trust the marker), never a mismatch.
+fn xml_element_text(xml: &str, tag: &str) -> Option<String> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let start = xml.find(&open)? + open.len();
+    let end = xml[start..].find(&close)? + start;
+    Some(xml_unescape(xml[start..end].trim()))
+}
+
+/// Inner XML of the first `<tag>...</tag>` element, untrimmed.
+fn xml_element_inner<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let start = xml.find(&open)? + open.len();
+    let end = xml[start..].find(&close)? + start;
+    Some(&xml[start..end])
+}
+
+/// Undo the five predefined XML entities plus numeric character
+/// references; anything unrecognised stays verbatim (it then
+/// simply will not match the expected value — but only fields
+/// that parsed cleanly can prove a mismatch, and a path that
+/// legitimately contains `&amp;` unescapes correctly here).
+fn xml_unescape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(idx) = rest.find('&') {
+        out.push_str(&rest[..idx]);
+        let tail = &rest[idx..];
+        let Some(semi) = tail.find(';').filter(|&i| i <= 10) else {
+            out.push('&');
+            rest = &tail[1..];
+            continue;
+        };
+        let entity = &tail[1..semi];
+        let decoded = match entity {
+            "amp" => Some('&'),
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            "quot" => Some('"'),
+            "apos" => Some('\''),
+            _ => entity
+                .strip_prefix("#x")
+                .and_then(|h| u32::from_str_radix(h, 16).ok())
+                .or_else(|| entity.strip_prefix('#').and_then(|d| d.parse().ok()))
+                .and_then(char::from_u32),
+        };
+        match decoded {
+            Some(c) => {
+                out.push(c);
+                rest = &tail[semi + 1..];
+            }
+            None => {
+                out.push('&');
+                rest = &tail[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Parse a Task Scheduler repetition interval (`PT2H30M`, `PT45M`,
+/// `P1DT2H`) into whole minutes. `None` for shapes outside the
+/// day/hour/minute subset (seconds, fractional) — unknown, not a
+/// mismatch.
+fn iso8601_interval_minutes(text: &str) -> Option<i64> {
+    let rest = text.strip_prefix('P')?;
+    let (days, rest) = match rest.split_once('T') {
+        Some((d, t)) => (
+            if d.is_empty() {
+                0
+            } else {
+                d.strip_suffix('D')?.parse::<i64>().ok()?
+            },
+            t,
+        ),
+        None => (rest.strip_suffix('D')?.parse::<i64>().ok()?, ""),
+    };
+    let mut minutes = days.checked_mul(1440)?;
+    let mut rest = rest;
+    for (suffix, scale) in [('H', 60i64), ('M', 1i64)] {
+        if let Some(idx) = rest.find(suffix) {
+            let (num, tail) = rest.split_at(idx);
+            minutes = minutes.checked_add(num.parse::<i64>().ok()?.checked_mul(scale)?)?;
+            rest = &tail[1..];
+        }
+    }
+    rest.is_empty().then_some(minutes)
+}
+
+/// Whether the installed task's XML provably differs from `m`'s
+/// current spec (see the section comment). Only fields that parse
+/// cleanly can prove a difference: the action command/arguments,
+/// the trigger kind, the start-boundary wall time (full date for
+/// OneTime, against the recorded boundary when there is one), the
+/// weekly day set, the monthly day/month sets, and the hourly
+/// repetition interval. A disabled task is user intent, like a
+/// deleted one, and is never drift.
+fn schtasks_xml_mismatch(
+    xml: &str,
+    m: &ScheduledMacro,
+    exe: &str,
+    onetime: Option<NaiveDateTime>,
+) -> bool {
+    // Action: `/tr "<exe>" "<file>" /a /c` lands as Command=<exe>,
+    // Arguments="<file>" /a /c (quotes may or may not survive the
+    // schtasks parse — compare quote-insensitively, and paths
+    // case-insensitively like the Windows filesystem).
+    let strip_quotes = |s: &str| s.trim().trim_matches('"').to_string();
+    if let Some(command) = xml_element_text(xml, "Command") {
+        if strip_quotes(&command).to_lowercase() != strip_quotes(exe).to_lowercase() {
+            return true;
+        }
+    }
+    if let Some(arguments) = xml_element_text(xml, "Arguments") {
+        let normalise = |s: &str| s.replace('"', "").to_lowercase();
+        if normalise(&arguments) != normalise(&format!("{} /a /c", m.file)) {
+            return true;
+        }
+    }
+    // Trigger kind + start boundary.
+    let (hh, mm) = parse_time(&m.time);
+    if let Some(boundary) = xml_element_text(xml, "StartBoundary") {
+        // `YYYY-MM-DDTHH:MM:SS` (offset suffix possible).
+        let date_time = boundary.get(..16);
+        let time_ok = date_time.is_some_and(|dt| dt.ends_with(&format!("T{hh:02}:{mm:02}")));
+        if date_time.is_some() && !time_ok {
+            return true;
+        }
+        if m.frequency == Frequency::OneTime {
+            let expected = onetime.unwrap_or_else(|| onetime_candidate(m, hh, mm));
+            let want = format!(
+                "{:04}-{:02}-{:02}T{:02}:{:02}",
+                expected.year(),
+                expected.month(),
+                expected.day(),
+                expected.hour(),
+                expected.minute()
+            );
+            if date_time.is_some_and(|dt| dt != want) {
+                return true;
+            }
+        }
+    }
+    let has = |tag: &str| xml.contains(&format!("<{tag}>")) || xml.contains(&format!("<{tag} "));
+    match m.frequency {
+        Frequency::Daily => {
+            if has("ScheduleByWeek") || has("ScheduleByMonth") {
+                return true;
+            }
+            if let Some(days) = xml_element_text(xml, "DaysInterval") {
+                if days.parse::<i64>().is_ok_and(|d| d != 1) {
+                    return true;
+                }
+            }
+        }
+        Frequency::Weekly => {
+            if has("ScheduleByDay") || has("ScheduleByMonth") {
+                return true;
+            }
+            if let Some(days) = xml_element_inner(xml, "DaysOfWeek") {
+                let present: Vec<&str> = (0..7)
+                    .map(day_name)
+                    .filter(|d| days.contains(&format!("<{d}")))
+                    .collect();
+                let expected: Vec<&str> = if (0..=6).contains(&m.day_of_week) {
+                    vec![day_name(m.day_of_week)]
+                } else {
+                    (0..7).map(day_name).collect()
+                };
+                if present != expected {
+                    return true;
+                }
+            }
+        }
+        Frequency::Monthly => {
+            if has("ScheduleByDay") || has("ScheduleByWeek") {
+                return true;
+            }
+            if let Some(days) = xml_element_inner(xml, "DaysOfMonth") {
+                let present: Vec<i64> = days
+                    .split("<Day>")
+                    .skip(1)
+                    .filter_map(|t| t.split('<').next()?.trim().parse().ok())
+                    .collect();
+                if !present.is_empty() && present != [i64::from(m.day_of_month.clamp(1, 31))] {
+                    return true;
+                }
+            }
+            if let Some(months) = xml_element_inner(xml, "Months") {
+                const MONTHS: [&str; 12] = [
+                    "January",
+                    "February",
+                    "March",
+                    "April",
+                    "May",
+                    "June",
+                    "July",
+                    "August",
+                    "September",
+                    "October",
+                    "November",
+                    "December",
+                ];
+                if MONTHS.iter().any(|mo| !months.contains(&format!("<{mo}"))) {
+                    return true;
+                }
+            }
+        }
+        Frequency::Hourly => {
+            // `/sc hourly|minute` may land as a TimeTrigger or a
+            // daily CalendarTrigger, both carrying the repetition;
+            // only the interval itself is checked.
+            if let Some(interval) = xml_element_text(xml, "Interval") {
+                let interval_hours = m.interval_hours.max(0);
+                let interval_minutes = m.interval_minutes.max(0);
+                let expected = if interval_hours > 0 && interval_minutes == 0 {
+                    i64::from(interval_hours.min(23)) * 60
+                } else {
+                    (i64::from(interval_hours) * 60 + i64::from(interval_minutes)).clamp(1, 1439)
+                };
+                if iso8601_interval_minutes(&interval).is_some_and(|got| got != expected) {
+                    return true;
+                }
+            }
+        }
+        Frequency::OneTime => {
+            if has("ScheduleByDay") || has("ScheduleByWeek") || has("ScheduleByMonth") {
+                return true;
+            }
+            if xml_element_text(xml, "Interval").is_some() {
+                return true; // a repeating "once" is not this spec
+            }
+        }
+    }
+    false
 }
 
 // ---------------- OneTime expiry bookkeeping ----------------
@@ -3388,6 +3878,29 @@ fn cron_upsert_script_at(
     mm: i32,
     onetime: Option<NaiveDateTime>,
 ) -> Result<String, String> {
+    let lines = cron_block_lines_at(m, exe, hh, mm, onetime)?;
+    let quoted: Vec<String> = lines.iter().map(|l| sh_single_quote(l)).collect();
+    Ok(format!(
+        "{CRON_PATH_SETUP}{CRON_LOCK_SETUP}{CRON_TMP_SETUP}{}{} <$t >$u || exit 1; \
+         printf '%s\\n' {} >>$u || exit 1; crontab - <$u",
+        cron_read_current(": >$t"),
+        cron_block_delete_filter(m),
+        quoted.join(" ")
+    ))
+}
+
+/// The exact crontab block lines installing `m` — shared by
+/// [`cron_upsert_script_at`] (which installs them) and the
+/// `apply_all` drift probe (which compares the installed block
+/// against them), so the two can never disagree about what a
+/// current block looks like.
+fn cron_block_lines_at(
+    m: &ScheduledMacro,
+    exe: &str,
+    hh: i32,
+    mm: i32,
+    onetime: Option<NaiveDateTime>,
+) -> Result<Vec<String>, String> {
     // A newline in either path cannot be represented in a crontab
     // line at all — it would split the entry and inject the remainder
     // as further crontab lines. Fail loudly (like an inexpressible
@@ -3406,14 +3919,7 @@ fn cron_upsert_script_at(
         lines.push(format!("{expr} {cmd}"));
     }
     lines.push(format!("# openrecorder-end: {marker}"));
-    let quoted: Vec<String> = lines.iter().map(|l| sh_single_quote(l)).collect();
-    Ok(format!(
-        "{CRON_PATH_SETUP}{CRON_LOCK_SETUP}{CRON_TMP_SETUP}{}{} <$t >$u || exit 1; \
-         printf '%s\\n' {} >>$u || exit 1; crontab - <$u",
-        cron_read_current(": >$t"),
-        cron_block_delete_filter(m),
-        quoted.join(" ")
-    ))
+    Ok(lines)
 }
 
 /// The `sh -c` script removing `m`'s crontab block (used by
@@ -12854,6 +13360,369 @@ mod tests {
             1,
             "applied entry must be deduped by the marker"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Runner with a scripted `crontab -l` capture for the drift
+    /// probe: `capture` is what the probe sees (`None` = no capture
+    /// channel / unreadable), installs record like [`Rec`].
+    #[cfg(target_os = "linux")]
+    #[derive(Clone, Default)]
+    struct ProbeRec {
+        rec: Rec,
+        capture: Rc<RefCell<Option<(bool, String)>>>,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl CommandRunner for ProbeRec {
+        fn run(&self, program: &str, args: &str) {
+            self.rec.run(program, args);
+        }
+        fn run_argv(&self, program: &str, args: &[String]) {
+            self.rec.run_argv(program, args);
+        }
+        fn try_run_argv(&self, program: &str, args: &[String]) -> Option<bool> {
+            self.run_argv(program, args);
+            Some(true)
+        }
+        fn capture_argv(&self, program: &str, args: &[String]) -> Option<(bool, Vec<u8>)> {
+            assert_eq!(program, "crontab");
+            assert_eq!(args, ["-l".to_string()]);
+            self.capture
+                .borrow()
+                .clone()
+                .map(|(ok, text)| (ok, text.into_bytes()))
+        }
+    }
+
+    /// Same-slot race, Linux arm: store+marker settled on the
+    /// winner (14:30) but the installed crontab block still holds
+    /// the loser's schedule (09:00) — the marker gate alone skipped
+    /// this forever. `apply_all` must probe the block and heal it,
+    /// while a matching block, an absent block (user-deleted stays
+    /// deleted), an unreadable crontab and a hand-broken
+    /// unterminated block all trust the marker (no rewrite).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn apply_all_linux_heals_drifted_cron_block_but_trusts_absent_or_unknown() {
+        let dir = tmpdir("apply_linux_drift");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mcr = dir.join("test.mcr");
+        fs::write(&mcr, "DELAY : 1\n").unwrap();
+        let pm = mcr.to_string_lossy().into_owned();
+        let winner = file_entry(&pm, Frequency::Daily); // 14:30
+        let mut loser = winner.clone();
+        loser.time = "09:00".into();
+        let block = |m: &ScheduledMacro| {
+            let (hh, mm) = parse_time(&m.time);
+            cron_block_lines_at(m, "/usr/local/bin/openrecorder", hh, mm, None)
+                .unwrap()
+                .join("\n")
+        };
+
+        let probe = ProbeRec::default();
+        let env = test_env(probe.clone(), dir.join("LaunchAgents"));
+        let mut store = ScheduledMacros::at_path(dir.join("scheduled.json"));
+        store.all.push(winner.clone());
+        // Winner applied: marker recorded, one install recorded.
+        assert_eq!(store.apply(&winner, &env), ApplyOutcome::Applied);
+        assert_eq!(probe.rec.calls().len(), 1);
+
+        // Installed block is the loser's -> heal (one more install).
+        *probe.capture.borrow_mut() =
+            Some((true, format!("0 0 * * * /bin/true\n{}\n", block(&loser))));
+        store.apply_all(&env);
+        assert_eq!(
+            probe.rec.calls().len(),
+            2,
+            "drifted block must heal: {:?}",
+            probe.rec.calls()
+        );
+
+        // Matching block -> dedup, no rewrite.
+        *probe.capture.borrow_mut() = Some((true, format!("{}\n", block(&winner))));
+        store.apply_all(&env);
+        assert_eq!(probe.rec.calls().len(), 2, "matching block rewritten");
+
+        // Absent block (user deleted it) -> stays deleted.
+        *probe.capture.borrow_mut() = Some((true, "0 0 * * * /bin/true\n".into()));
+        store.apply_all(&env);
+        assert_eq!(probe.rec.calls().len(), 2, "deleted block resurrected");
+
+        // No crontab / unreadable / no capture channel -> unknown,
+        // trust the marker.
+        *probe.capture.borrow_mut() = Some((false, String::new()));
+        store.apply_all(&env);
+        *probe.capture.borrow_mut() = None;
+        store.apply_all(&env);
+        assert_eq!(probe.rec.calls().len(), 2, "unknown probe rewrote");
+
+        // Hand-broken unterminated block -> unknown, never a
+        // rewrite-every-launch loop.
+        let marker = cron_marker(&winner);
+        *probe.capture.borrow_mut() = Some((
+            true,
+            format!("# openrecorder-begin: {marker}\n30 14 * * * /bin/true\n"),
+        ));
+        store.apply_all(&env);
+        assert_eq!(probe.rec.calls().len(), 2, "unterminated block rewrote");
+
+        // Duplicate blocks (one current, one stale) -> heal: the
+        // stale copy would fire alongside the winner.
+        *probe.capture.borrow_mut() =
+            Some((true, format!("{}\n{}\n", block(&winner), block(&loser))));
+        store.apply_all(&env);
+        assert_eq!(probe.rec.calls().len(), 3, "duplicate block not healed");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Pure crontab verdict: legacy-marker block is present-but-
+    /// unmigrated (mismatch), garbage around a matching block is
+    /// not, and a OneTime block is judged against the recorded
+    /// boundary, not a recomputed roll-forward.
+    #[test]
+    fn cron_block_mismatch_verdicts() {
+        let m = entry(Frequency::Daily);
+        let exe = "/usr/local/bin/openrecorder";
+        let (hh, mm) = parse_time(&m.time);
+        let lines = cron_block_lines_at(&m, exe, hh, mm, None).unwrap();
+        let text = format!("0 0 * * * /bin/true\n{}\n", lines.join("\n"));
+        assert!(!cron_block_mismatch(&text, &m, exe, None));
+        assert!(!cron_block_mismatch("", &m, exe, None), "absent");
+        assert!(
+            !cron_block_mismatch("# openrecorder-begin: other\n", &m, exe, None),
+            "someone else's stray begin is not our block"
+        );
+        // Legacy marker spelling of the same block: unmigrated.
+        let legacy_text = text.replace(&cron_marker(&m), &cron_marker_legacy(&m));
+        if cron_marker_legacy(&m) != cron_marker(&m) {
+            assert!(cron_block_mismatch(&legacy_text, &m, exe, None));
+        }
+        // OneTime: block installed for the recorded boundary
+        // matches even though the pick is now in the past.
+        let once = entry(Frequency::OneTime);
+        let boundary = NaiveDate::from_ymd_opt(2020, 1, 2)
+            .unwrap()
+            .and_hms_opt(14, 30, 0)
+            .unwrap();
+        let once_lines = cron_block_lines_at(&once, exe, hh, mm, Some(boundary)).unwrap();
+        assert!(!cron_block_mismatch(
+            &once_lines.join("\n"),
+            &once,
+            exe,
+            Some(boundary)
+        ));
+        let other = NaiveDate::from_ymd_opt(2020, 1, 3)
+            .unwrap()
+            .and_hms_opt(14, 30, 0)
+            .unwrap();
+        assert!(cron_block_mismatch(
+            &once_lines.join("\n"),
+            &once,
+            exe,
+            Some(other)
+        ));
+    }
+
+    /// Pure schtasks-XML verdict (the Windows probe's brain,
+    /// testable on any host): matching task XML is current;
+    /// a different action, start time, weekly day, monthly day,
+    /// hourly interval or OneTime date is a proven mismatch;
+    /// garbage / missing fields are unknown, never a mismatch.
+    #[test]
+    fn schtasks_xml_mismatch_verdicts() {
+        let exe = r"C:\Program Files\OpenMacroRecorder\openrecorder.exe";
+        let mut m = entry(Frequency::Daily);
+        m.file = r"C:\macros\test.mcr".into();
+        let xml = |trigger: &str, command: &str, args: &str| {
+            format!(
+                "<Task><Triggers>{trigger}</Triggers><Actions><Exec>\
+                 <Command>{command}</Command><Arguments>{args}</Arguments>\
+                 </Exec></Actions></Task>"
+            )
+        };
+        let daily = "<CalendarTrigger><StartBoundary>2099-06-10T14:30:00</StartBoundary>\
+                     <ScheduleByDay><DaysInterval>1</DaysInterval></ScheduleByDay></CalendarTrigger>";
+        let good_args = r#"&quot;C:\macros\test.mcr&quot; /a /c"#;
+        assert!(!schtasks_xml_mismatch(
+            &xml(daily, exe, good_args),
+            &m,
+            exe,
+            None
+        ));
+        // Race loser: same slot, old start time.
+        let loser = daily.replace("T14:30", "T09:00");
+        assert!(schtasks_xml_mismatch(
+            &xml(&loser, exe, good_args),
+            &m,
+            exe,
+            None
+        ));
+        // Different macro file / different exe.
+        assert!(schtasks_xml_mismatch(
+            &xml(daily, exe, r#"&quot;C:\macros\other.mcr&quot; /a /c"#),
+            &m,
+            exe,
+            None
+        ));
+        assert!(schtasks_xml_mismatch(
+            &xml(daily, r"C:\old\openrecorder.exe", good_args),
+            &m,
+            exe,
+            None
+        ));
+        // Unknown shapes trust the marker.
+        assert!(!schtasks_xml_mismatch("not xml at all", &m, exe, None));
+        assert!(!schtasks_xml_mismatch("", &m, exe, None));
+        assert!(!schtasks_xml_mismatch(
+            &xml("<CalendarTrigger/>", exe, good_args),
+            &m,
+            exe,
+            None
+        ));
+
+        // Weekly: Wednesday entry, Tuesday task.
+        m.frequency = Frequency::Weekly;
+        let weekly = |day: &str| {
+            format!(
+                "<CalendarTrigger><StartBoundary>2099-06-10T14:30:00</StartBoundary>\
+                 <ScheduleByWeek><DaysOfWeek><{day}/></DaysOfWeek></ScheduleByWeek></CalendarTrigger>"
+            )
+        };
+        assert!(!schtasks_xml_mismatch(
+            &xml(&weekly("Wednesday"), exe, good_args),
+            &m,
+            exe,
+            None
+        ));
+        assert!(schtasks_xml_mismatch(
+            &xml(&weekly("Tuesday"), exe, good_args),
+            &m,
+            exe,
+            None
+        ));
+
+        // Monthly: day 15 entry, day 1 task; subset months too.
+        m.frequency = Frequency::Monthly;
+        let monthly = |day: i32, months: &str| {
+            format!(
+                "<CalendarTrigger><StartBoundary>2099-06-10T14:30:00</StartBoundary>\
+                 <ScheduleByMonth><DaysOfMonth><Day>{day}</Day></DaysOfMonth>{months}\
+                 </ScheduleByMonth></CalendarTrigger>"
+            )
+        };
+        assert!(!schtasks_xml_mismatch(
+            &xml(&monthly(15, ""), exe, good_args),
+            &m,
+            exe,
+            None
+        ));
+        assert!(schtasks_xml_mismatch(
+            &xml(&monthly(1, ""), exe, good_args),
+            &m,
+            exe,
+            None
+        ));
+        assert!(schtasks_xml_mismatch(
+            &xml(&monthly(15, "<Months><January/></Months>"), exe, good_args),
+            &m,
+            exe,
+            None
+        ));
+
+        // Hourly: every 2h30m entry (150m), PT1H task.
+        m.frequency = Frequency::Hourly;
+        let hourly = |interval: &str| {
+            format!(
+                "<TimeTrigger><StartBoundary>2099-06-10T14:30:00</StartBoundary>\
+                 <Repetition><Interval>{interval}</Interval></Repetition></TimeTrigger>"
+            )
+        };
+        assert!(!schtasks_xml_mismatch(
+            &xml(&hourly("PT2H30M"), exe, good_args),
+            &m,
+            exe,
+            None
+        ));
+        assert!(schtasks_xml_mismatch(
+            &xml(&hourly("PT1H"), exe, good_args),
+            &m,
+            exe,
+            None
+        ));
+
+        // OneTime: judged against the recorded boundary date.
+        m.frequency = Frequency::OneTime;
+        let boundary = NaiveDate::from_ymd_opt(2099, 6, 10)
+            .unwrap()
+            .and_hms_opt(14, 30, 0)
+            .unwrap();
+        let once = |date: &str| {
+            format!("<TimeTrigger><StartBoundary>{date}T14:30:00</StartBoundary></TimeTrigger>")
+        };
+        assert!(!schtasks_xml_mismatch(
+            &xml(&once("2099-06-10"), exe, good_args),
+            &m,
+            exe,
+            Some(boundary)
+        ));
+        assert!(schtasks_xml_mismatch(
+            &xml(&once("2099-06-11"), exe, good_args),
+            &m,
+            exe,
+            Some(boundary)
+        ));
+        // UTF-16LE/BE and UTF-8 BOM captures all decode.
+        let text = xml(daily, exe, good_args);
+        let mut le = vec![0xFF, 0xFE];
+        le.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
+        assert_eq!(decode_schtasks_xml(&le).as_deref(), Some(text.as_str()));
+        let mut be = vec![0xFE, 0xFF];
+        be.extend(text.encode_utf16().flat_map(u16::to_be_bytes));
+        assert_eq!(decode_schtasks_xml(&be).as_deref(), Some(text.as_str()));
+        assert_eq!(
+            decode_schtasks_xml(text.as_bytes()).as_deref(),
+            Some(text.as_str())
+        );
+        assert_eq!(decode_schtasks_xml(&[0xFF, 0xFE, 0x41]), None);
+    }
+
+    /// Same-slot race, macOS arm (already correct — pinned): the
+    /// plist on disk holds the loser's schedule while the store
+    /// holds the winner; `apply_all`'s plist-exists gate plus the
+    /// byte-compare in `write_launchd` rewrites it. An absent plist
+    /// still stays deleted.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn apply_all_macos_heals_drifted_plist_but_not_absent() {
+        let dir = tmpdir("apply_macos_drift");
+        let _ = fs::remove_dir_all(&dir);
+        let launchd = dir.join("LaunchAgents");
+        fs::create_dir_all(&dir).unwrap();
+        let mcr = dir.join("test.mcr");
+        fs::write(&mcr, "DELAY : 1\n").unwrap();
+        let pm = mcr.to_string_lossy().into_owned();
+        let winner = file_entry(&pm, Frequency::Daily); // 14:30
+        let mut loser = winner.clone();
+        loser.time = "09:00".into();
+
+        let rec = Rec::default();
+        let env = test_env(rec.clone(), launchd.clone());
+        let mut store = ScheduledMacros::at_path(dir.join("scheduled.json"));
+        store.all.push(winner.clone());
+        // Loser installed last on the OS side.
+        assert_eq!(store.apply(&loser, &env), ApplyOutcome::Applied);
+        assert_eq!(rec.calls().len(), 1);
+        // Startup heal: present-but-drifted plist is rewritten.
+        store.apply_all(&env);
+        assert_eq!(rec.calls().len(), 2, "drifted plist must heal");
+        let plist = fs::read_to_string(launchd.join("test.mcr - Macro.plist")).unwrap();
+        assert!(plist.contains("<integer>14</integer>"), "{plist}");
+        // Absent plist: user-deleted, not resurrected.
+        fs::remove_file(launchd.join("test.mcr - Macro.plist")).unwrap();
+        store.apply_all(&env);
+        assert_eq!(rec.calls().len(), 2, "deleted plist resurrected");
         let _ = fs::remove_dir_all(&dir);
     }
 
