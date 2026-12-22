@@ -6,6 +6,29 @@ verified on the target platform.
 
 ## Snapshot (2026-12-17)
 
+- Three more audit slices merged 2026-12-22 (merged head 4152dda
+  targeted green `-j1`: app scheduler 150/0, ui combo 12/0 and
+  autostart 23/0 Xvfb): a commented-out Linux crontab job line
+  is disabled intent and apply_all no longer heals it back on,
+  the drift probe is semantic (whitespace, field spellings,
+  @daily-style specials, reordered hourly lines, CRLF, user
+  comment/environment lines inside the block are not drift) and
+  a heal preserves those user lines in place, marker lines with
+  trailing blanks/CR are replaced instead of duplicated;
+  Linux autostart heal respects hand edits — Hidden=1 /
+  X-GNOME-Autostart-enabled=0 probe as disabled (GLib keyfile
+  boolean) instead of being rewritten back on, X-systemd-skip
+  and 1/0-spelled known booleans are carried across the heal,
+  a malformed last duplicate key supersedes an earlier carried
+  value, and the launcher's nominimize Exec argument survives
+  a stale-path heal; and an open edit-dialog combo now commits
+  the highlighted item on Enter, Alt+Up/Alt+Down, F4 and
+  Tab/Shift+Tab (Tab still moves focus), only Esc cancels,
+  with F4/Alt+arrow as exact chords so Alt+F4, Ctrl+F4 and
+  Ctrl/Shift+Alt+arrow fall through. Residuals: KDE locale
+  chain unverified offline, real Windows/macOS/desktop
+  behaviour remains DOC-20, maintainer decisions,
+  glyph/halftone oracle.
 - Three more audit slices merged 2026-12-22 (merged head d27f479
   targeted green `-j1`: app scheduler 149/0, ui type_ahead 37/0
   and combo 11/0 Xvfb): menu/context/popup type-ahead now
