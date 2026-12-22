@@ -27,6 +27,10 @@ notify = "8.2.2"
 directories.workspace = true
 chrono.workspace = true
 ab_glyph = "0.2.32"
+# Canonical decomposition tables for Find's decomposed/precomposed
+# matching (edit_flow::find_search_chars). Already in the workspace
+# lockfile via Slint, so no new crates enter the tree.
+icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # Portal liveness probe for the fallback-prompt detection
