@@ -3757,6 +3757,29 @@ struct RecentLossyContext<'a> {
     canonicalize: &'a RecentCanonicalizer,
 }
 
+/// What the calling save knows about which store it is writing,
+/// threaded into the writer's preserve re-check. `Recent`
+/// carries the shared canonicalisation deadline above.
+/// `License` is the store identity itself: a merged license
+/// payload (the `Email`/`Code` pair plus every foreign key
+/// verbatim) whose foreign keys happen to spell several
+/// settings keys is byte-for-byte indistinguishable from a
+/// settings payload preserving the pair as foreign keys, so
+/// neither the payload nor a renamed path can settle which
+/// predicate judges the race window between the merge read
+/// and the write — only the caller can. Judging it as
+/// settings both refused healthy register/clear saves whose
+/// settings-spelled foreign values were settings-garbage
+/// (nothing would be lost; they ride along verbatim) and
+/// waved through a foreign edit landed in the race window
+/// (the settings predicate sees nothing lossy in an added
+/// foreign key, a case-variant credential spelling, or a
+/// wrong-typed credential the payload does not carry).
+enum WriterStoreContext<'a> {
+    Recent(&'a RecentLossyContext<'a>),
+    License,
+}
+
 /// Whether the valid-shaped document `text` is lossy for a
 /// store whose lossy predicate lives in this module,
 /// identified by its canonical file name (the addressed path
@@ -3799,13 +3822,28 @@ struct RecentLossyContext<'a> {
 /// [`save_recent_files_to`]'s preserve step, and a generic or
 /// opaque payload implies no store at all (see
 /// [`payload_store_shape`]).
+///
+/// A caller-identified license save ([`WriterStoreContext::License`],
+/// from [`save_license_to`]) outranks both the file name and
+/// the payload signature: the caller knows the document is
+/// the license store even at a renamed path, and its foreign
+/// keys — settings-spelled or not — are judged by exact
+/// identity against what the payload carries, never by
+/// another store's predicate.
 fn known_store_document_is_lossy(
     path: &Path,
     effective: &Path,
     payload: &str,
     text: &str,
-    recent: Option<&RecentLossyContext<'_>>,
+    store: Option<WriterStoreContext<'_>>,
 ) -> bool {
+    let recent = match store {
+        Some(WriterStoreContext::License) => {
+            return license_payload_would_lose(payload, text);
+        }
+        Some(WriterStoreContext::Recent(ctx)) => Some(ctx),
+        None => None,
+    };
     for candidate in [path, effective] {
         let Some(name) = candidate.file_name().and_then(|n| n.to_str()) else {
             continue;
@@ -3920,9 +3958,13 @@ fn payload_signature_document_is_lossy(payload: &str, text: &str) -> bool {
     // several known settings keys, which makes it a settings
     // document that merely preserves `Email`/`Code` as foreign
     // keys. (A license document whose foreign keys happen to
-    // spell four settings keys is judged as settings here;
-    // `save_license_to`'s own preserve step has already run by
-    // then, so only this writer-side race check is affected.)
+    // spell four settings keys is judged as settings here —
+    // but only on a direct write with no caller identity: the
+    // canonical `save_license_to` passes
+    // `WriterStoreContext::License`, which settles the race
+    // check by identity before this signature is consulted.
+    // A direct payload alone cannot distinguish the two
+    // stores, so that ambiguity stays with the heuristic.)
     if settings_keys < 4
         && map.get("Email").is_some_and(|v| v.is_string())
         && map.get("Code").is_some_and(|v| v.is_string())
@@ -3962,7 +4004,7 @@ fn preserve_existing_store_before_overwrite(
     path: &Path,
     effective: &Path,
     json: &str,
-    recent: Option<&RecentLossyContext<'_>>,
+    store: Option<WriterStoreContext<'_>>,
 ) -> io::Result<()> {
     let Some(shape) = payload_store_shape(json) else {
         return Ok(());
@@ -3981,7 +4023,7 @@ fn preserve_existing_store_before_overwrite(
     );
     let reason = if !loadable {
         "is corrupt and could not be loaded"
-    } else if known_store_document_is_lossy(path, effective, json, &text, recent) {
+    } else if known_store_document_is_lossy(path, effective, json, &text, store) {
         "contains entries that could not be loaded"
     } else if store_text_has_duplicate_keys(&text) {
         "contains duplicate keys that could not all be loaded"
@@ -4073,17 +4115,18 @@ pub fn write_json_atomic(path: &Path, json: &str) -> io::Result<()> {
     write_json_atomic_within(path, json, None)
 }
 
-/// [`write_json_atomic`] with a Recent save's shared
-/// canonicalisation deadline for the preserve re-check (see
-/// [`RecentLossyContext`]).
+/// [`write_json_atomic`] with the calling save's store
+/// context for the preserve re-check (see
+/// [`WriterStoreContext`]): a Recent save's shared
+/// canonicalisation deadline, or the license save's identity.
 fn write_json_atomic_within(
     path: &Path,
     json: &str,
-    recent: Option<&RecentLossyContext<'_>>,
+    store: Option<WriterStoreContext<'_>>,
 ) -> io::Result<()> {
     let effective = resolve_symlink_target(path)?;
     refuse_unpreserved_overwrite(path, &effective)?;
-    preserve_existing_store_before_overwrite(path, &effective, json, recent)?;
+    preserve_existing_store_before_overwrite(path, &effective, json, store)?;
     if let Ok(md) = fs::metadata(&effective) {
         if !md.is_file() {
             return Err(io::Error::new(
@@ -5795,11 +5838,11 @@ fn save_recent_files_to_within(
     write_json_atomic_within(
         path,
         &json,
-        Some(&RecentLossyContext {
+        Some(WriterStoreContext::Recent(&RecentLossyContext {
             deadline,
             registry,
             canonicalize,
-        }),
+        })),
     )
 }
 
@@ -6597,7 +6640,10 @@ pub fn save_license_to(path: &Path, record: &LicenseRecord) -> io::Result<()> {
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     // Email+Code credentials: `write_json_atomic` creates the tmp file
     // mode 0600 on unix (HKCU per-user ACL analogue) before the rename.
-    write_json_atomic(path, &json)
+    // The writer's race re-check is told this is the license
+    // store, so foreign keys spelling settings keys are judged
+    // by identity against the merged payload, not as settings.
+    write_json_atomic_within(path, &json, Some(WriterStoreContext::License))
 }
 
 // ---------------- Windows registry import (E1) ----------------
@@ -8950,6 +8996,101 @@ mod tests {
         let doc: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(doc["FutureKey"], serde_json::json!(1));
+    }
+
+    #[test]
+    fn license_settings_spelled_foreign_keys_do_not_misjudge_writer_check() {
+        // Foreign keys that happen to spell several settings
+        // keys (exact and case-variant) are still foreign to
+        // the license store: the save preserves them verbatim,
+        // so their settings-garbage values must not make the
+        // writer's race check demand a `.bak` (and refuse the
+        // register/clear outright when every slot is blocked)
+        // for content nothing would lose. The renamed
+        // `data.json` path is the case filename identity cannot
+        // settle; the save itself knows which store it is.
+        let path = temp_file("license-settings-foreign");
+        fs::write(
+            &path,
+            br#"{"Email":"old@example.com","Code":"OLD","PlaybackSpeed":"fast","NumberOfPlaybacks":"many","PauseOnMouse":"yes","HidePlayWnd":{"nested":true},"uiscalpercent":"wide"}"#,
+        )
+        .unwrap();
+        block_bak_slots(&path, 0..MAX_BAK_SLOTS);
+        save_license_to(
+            &path,
+            &LicenseRecord {
+                email: "new@example.com".to_string(),
+                code: "NEW".to_string(),
+            },
+        )
+        .unwrap();
+        let doc: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(doc["Email"], serde_json::json!("new@example.com"));
+        assert_eq!(doc["Code"], serde_json::json!("NEW"));
+        assert_eq!(doc["PlaybackSpeed"], serde_json::json!("fast"));
+        assert_eq!(doc["NumberOfPlaybacks"], serde_json::json!("many"));
+        assert_eq!(doc["PauseOnMouse"], serde_json::json!("yes"));
+        assert_eq!(doc["HidePlayWnd"], serde_json::json!({"nested": true}));
+        assert_eq!(doc["uiscalpercent"], serde_json::json!("wide"));
+        // A clear under the same blocked slots likewise loses
+        // nothing foreign and must not be refused.
+        save_license_to(&path, &LicenseRecord::default()).unwrap();
+        assert_eq!(load_license_from(&path), LicenseRecord::default());
+        let doc: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(doc["PlaybackSpeed"], serde_json::json!("fast"));
+        assert_eq!(doc["uiscalpercent"], serde_json::json!("wide"));
+    }
+
+    #[test]
+    fn license_writer_race_check_judges_foreign_keys_by_identity() {
+        // The other direction: the merged payload (pair plus
+        // well-typed settings-spelled foreign keys verbatim)
+        // must not be judged as a settings document when the
+        // file changed between the merge read and the writer
+        // check. A foreign key added in that window, a
+        // case-variant credential spelling, or a wrong-typed
+        // credential is content the payload does not carry:
+        // preserve-or-refuse, never silently overwrite it
+        // because the settings predicate saw nothing lossy.
+        // (An exact string pair changed in the window is the
+        // register/clear unit overwrite by design and is not
+        // in this table.)
+        let payload = "{\"Email\":\"new@example.com\",\"Code\":\"NEW\",\
+            \"PlaybackSpeed\":5,\"NumberOfPlaybacks\":7,\
+            \"PauseOnMouse\":false,\"HidePlayWnd\":false}";
+        for (tag, raced) in [
+            (
+                "license-settings-foreign-race-added",
+                br#"{"Email":"old@example.com","Code":"OLD","PlaybackSpeed":5,"NumberOfPlaybacks":7,"PauseOnMouse":false,"HidePlayWnd":false,"FutureKey":"keep"}"#.as_slice(),
+            ),
+            (
+                "license-settings-foreign-race-variant",
+                br#"{"Email":"old@example.com","Code":"OLD","PlaybackSpeed":5,"NumberOfPlaybacks":7,"PauseOnMouse":false,"HidePlayWnd":false,"email":"raced@example.com"}"#.as_slice(),
+            ),
+            (
+                "license-settings-foreign-race-wrong-typed",
+                br#"{"Email":"old@example.com","Code":123,"PlaybackSpeed":5,"NumberOfPlaybacks":7,"PauseOnMouse":false,"HidePlayWnd":false}"#.as_slice(),
+            ),
+            (
+                "license-settings-foreign-race-changed",
+                br#"{"Email":"old@example.com","Code":"OLD","PlaybackSpeed":9,"NumberOfPlaybacks":7,"PauseOnMouse":false,"HidePlayWnd":false}"#.as_slice(),
+            ),
+        ] {
+            let path = temp_file(tag);
+            fs::write(&path, raced).unwrap();
+            block_bak_slots(&path, 0..MAX_BAK_SLOTS);
+            let err = preserve_existing_store_before_overwrite(
+                &path,
+                &path,
+                payload,
+                Some(WriterStoreContext::License),
+            )
+            .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{tag}");
+            assert_eq!(fs::read(&path).unwrap(), raced, "{tag}: original destroyed");
+        }
     }
 
     #[test]
