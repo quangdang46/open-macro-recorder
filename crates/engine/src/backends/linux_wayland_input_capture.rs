@@ -988,11 +988,17 @@ fn edge_barriers(zones: &[Zone]) -> Vec<Barrier> {
     let mut barriers = Vec::new();
     let mut id = 0u32;
     for z in zones {
+        // Saturating: zone geometry is portal-supplied, and an
+        // origin near i32::MAX must not overflow-panic the
+        // capture setup (the compositor refuses such barriers
+        // and reports them in `failed_barriers`).
+        let right = z.x.saturating_add(z.width);
+        let bottom = z.y.saturating_add(z.height);
         for position in [
-            (z.x, z.y, z.x + z.width - 1, z.y),
-            (z.x, z.y + z.height, z.x + z.width - 1, z.y + z.height),
-            (z.x, z.y, z.x, z.y + z.height - 1),
-            (z.x + z.width, z.y, z.x + z.width, z.y + z.height - 1),
+            (z.x, z.y, right.saturating_sub(1), z.y),
+            (z.x, bottom, right.saturating_sub(1), bottom),
+            (z.x, z.y, z.x, bottom.saturating_sub(1)),
+            (right, z.y, right, bottom.saturating_sub(1)),
         ] {
             id += 1;
             barriers.push(Barrier { id, position });
@@ -1174,6 +1180,17 @@ impl EiMapper {
     }
 
     fn seed_cursor(&mut self, x: f64, y: f64) {
+        // A NaN seed (buggy portal `cursor_position`) is no seed
+        // at all: stored, it would poison the synthetic cursor
+        // for the whole activation — every move/button then
+        // records at (0, 0) (`NaN.round() as i32 == 0`) and no
+        // relative motion can ever recover it. Drop to the
+        // unknown-cursor state instead, which warns and waits
+        // for absolute motion, like a missing seed.
+        if x.is_nan() || y.is_nan() {
+            self.clear_cursor();
+            return;
+        }
         self.cursor = Some(self.clamp(x as f32, y as f32));
         // The position was re-established from outside the motion
         // stream (activation): the next motion must emit even if
@@ -1238,8 +1255,18 @@ impl EiMapper {
             if z.width <= 0 || z.height <= 0 {
                 continue;
             }
-            let cx = x.clamp(z.x as f32, (z.x + z.width - 1) as f32);
-            let cy = y.clamp(z.y as f32, (z.y + z.height - 1) as f32);
+            // Saturating edges: portal-supplied geometry near
+            // i32::MAX must not overflow-panic, and a wrapped
+            // edge below the origin would make `f32::clamp`
+            // panic on min > max.
+            let cx = x.clamp(
+                z.x as f32,
+                z.x.saturating_add(z.width).saturating_sub(1).max(z.x) as f32,
+            );
+            let cy = y.clamp(
+                z.y as f32,
+                z.y.saturating_add(z.height).saturating_sub(1).max(z.y) as f32,
+            );
             let dist_sq = (x - cx) * (x - cx) + (y - cy) * (y - cy);
             if best.is_none_or(|(d, _, _)| dist_sq < d) {
                 best = Some((dist_sq, cx, cy));
@@ -1247,7 +1274,14 @@ impl EiMapper {
         }
         match best {
             Some((_, cx, cy)) => (cx, cy),
-            None => (x, y),
+            // No usable zone: still bound to the i32 coordinate
+            // range so an infinite motion report cannot leave
+            // the cursor at infinity, where a later opposite
+            // infinity would turn it NaN and poison it.
+            None => (
+                x.clamp(i32::MIN as f32, i32::MAX as f32),
+                y.clamp(i32::MIN as f32, i32::MAX as f32),
+            ),
         }
     }
 
@@ -1286,11 +1320,30 @@ impl EiMapper {
                     self.warn_unknown_cursor();
                     return Vec::new();
                 };
+                // A NaN delta is dropped per axis, like the
+                // smooth-scroll feed: stored, it poisons the
+                // synthetic cursor for the rest of the drag —
+                // every later move/button records at (0, 0) and
+                // no relative motion recovers it. An infinite
+                // delta is a direction, not poison: the clamp
+                // lands it on the zone edge it points at.
+                let dx = if dx.is_nan() { 0.0 } else { dx };
+                let dy = if dy.is_nan() { 0.0 } else { dy };
                 let next = self.clamp(x + dx, y + dy);
                 self.cursor = Some(next);
                 self.emit_move(next)
             }
             EiInput::AbsMotion { x, y } => {
+                // A NaN report carries no position: keep the
+                // known cursor instead of poisoning it (see the
+                // relative-motion arm). Infinite reports clamp
+                // to the edge they point at.
+                if x.is_nan() || y.is_nan() {
+                    if self.cursor.is_none() {
+                        self.warn_unknown_cursor();
+                    }
+                    return Vec::new();
+                }
                 let next = self.clamp(x, y);
                 self.cursor = Some(next);
                 if self.warned_unknown_cursor {
@@ -1710,6 +1763,85 @@ mod tests {
         // Absolute motion clamps to the zone union too.
         let out = mapper.map(EiInput::AbsMotion { x: -5.0, y: 9999.0 });
         assert_eq!(out, vec![LinuxRecordedEvent::MouseMove { x: 0, y: 1079 }]);
+    }
+
+    #[test]
+    fn mapper_nan_motion_does_not_poison_cursor() {
+        // Non-finite motion from a buggy compositor/libei feed:
+        // the smooth-scroll arm already drops it per axis, but
+        // motion stored it — one NaN delta/seed/absolute report
+        // poisoned the synthetic cursor for the whole drag, so
+        // every later move and the button release recorded at
+        // (0, 0) instead of where the drag actually ended.
+        let mut mapper = EiMapper::default();
+        mapper.set_zones(vec![Zone {
+            x: -1920,
+            y: -1080,
+            width: 1920,
+            height: 1080,
+        }]);
+        // NaN seed = no seed: unknown, not a (0, 0) anchor.
+        mapper.seed_cursor(f64::NAN, -500.0);
+        assert_eq!(mapper.cursor(), None);
+        assert!(mapper
+            .map(EiInput::Button {
+                button: 0x110,
+                down: true,
+            })
+            .is_empty());
+        // A real seed on the negative monitor keeps its sign.
+        mapper.seed_cursor(-1000.0, -500.0);
+        assert_eq!(mapper.cursor(), Some((-1000.0, -500.0)));
+        // NaN relative delta drops per axis; the drag continues
+        // from the last honest point.
+        let out = mapper.map(EiInput::RelMotion {
+            dx: f32::NAN,
+            dy: 10.0,
+        });
+        assert_eq!(
+            out,
+            vec![LinuxRecordedEvent::MouseMove { x: -1000, y: -490 }]
+        );
+        // NaN absolute report keeps the known cursor.
+        assert!(mapper
+            .map(EiInput::AbsMotion {
+                x: f32::NAN,
+                y: -100.0,
+            })
+            .is_empty());
+        assert_eq!(mapper.cursor(), Some((-1000.0, -490.0)));
+        // Infinite relative motion is a direction: it lands on
+        // the zone edge it points at, and the release records
+        // there — not at the origin.
+        let out = mapper.map(EiInput::RelMotion {
+            dx: f32::INFINITY,
+            dy: f32::NEG_INFINITY,
+        });
+        assert_eq!(out, vec![LinuxRecordedEvent::MouseMove { x: -1, y: -1080 }]);
+        let out = mapper.map(EiInput::Button {
+            button: 0x110,
+            down: false,
+        });
+        assert_eq!(
+            out,
+            vec![LinuxRecordedEvent::MouseButton {
+                code: MouseEventCodes::LeftButtonUp,
+                x: -1,
+                y: -1080
+            }]
+        );
+        // Extreme portal zone geometry must not overflow the
+        // edge arithmetic (panic in debug, clamp min > max).
+        mapper.set_zones(vec![Zone {
+            x: i32::MAX - 10,
+            y: i32::MIN,
+            width: 1920,
+            height: 1080,
+        }]);
+        mapper.seed_cursor(f64::INFINITY, f64::NEG_INFINITY);
+        let (cx, cy) = mapper.cursor().unwrap();
+        assert!(cx.is_finite() && cy.is_finite(), "cursor ({cx}, {cy})");
+        assert_eq!(cy, f64::from(i32::MIN));
     }
 
     #[test]
