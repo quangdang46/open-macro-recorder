@@ -4107,6 +4107,84 @@ mod tests {
         assert_eq!(st.play_count, "1");
     }
 
+    /// Stepping row by row through flow structure: each step is a
+    /// fresh one-command playback, so a REPEAT row, its body, the
+    /// ENDREPEAT row and a stray ENDIF each run (or no-op) on their
+    /// own and finish with `last_cmd_played == 1` at that row —
+    /// no loop state leaks from one step into the next and nothing
+    /// hangs waiting for a matching closer.
+    #[test]
+    fn step_through_flow_rows_finishes_each_row() {
+        let (app, _host) = test_app();
+        app.with_collection_mut(|c| {
+            for cmd in mcr::parse_commands(
+                "REPEAT : 2 : 0 : 0 :  : 0 : 0\nCOMMENT : body\nENDREPEAT\nENDIF\n",
+            )
+            .unwrap()
+            {
+                c.add(cmd);
+            }
+        });
+        assert_eq!(app.command_count(), 4);
+        for i in 0..4 {
+            app.play_at_cursor(&[i]);
+            assert!(
+                wait_for(|| app.last_playback_result().is_some()),
+                "step at row {i} never finished"
+            );
+            let results = app.take_playback_results();
+            assert_eq!(results.len(), 1, "step at row {i}");
+            assert_eq!(results[0].mode, PlayMode::Current);
+            assert_eq!(results[0].start_index, i);
+            assert_eq!(results[0].last_cmd_played, 1);
+            assert!(app.main_window_visible(), "step at row {i}");
+            assert!(!app.is_playing(), "step at row {i}");
+        }
+    }
+
+    /// Pause/stop transitions around a step: a second step (or a
+    /// selection play) while the step is running or paused is
+    /// dropped instead of replacing the live engine, stop while
+    /// paused finishes the run, and stepping the same row again
+    /// afterwards starts cleanly from a reset state.
+    #[test]
+    fn step_pause_stop_then_step_again() {
+        let (app, _host) = test_app();
+        app.with_collection_mut(|c| {
+            c.add(delay_cmd(500));
+            c.add(key_cmd(0x41));
+        });
+        app.play_at_cursor(&[0]);
+        std::thread::sleep(Duration::from_millis(60)); // inside the delay
+        // Double-start attempts are dropped, not queued.
+        app.play_at_cursor(&[1]);
+        app.play_selection(&[1]);
+        app.play_pause_toggle();
+        assert!(app.inner.engine().unwrap().is_paused());
+        // A step while paused must not replace the parked run.
+        app.play_at_cursor(&[1]);
+        app.play_stop();
+        assert!(wait_for(|| app.playback_state().finished));
+        app.playback_strip_close();
+        assert!(wait_for(|| app.main_window_visible()));
+        assert!(!app.is_playing());
+        // Exactly one finish despite the extra start attempts.
+        let results = app.take_playback_results();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].mode, PlayMode::Current);
+        assert_eq!(results[0].start_index, 0);
+
+        // Stepping again after pause+stop runs the row afresh.
+        app.play_at_cursor(&[0]);
+        assert!(wait_for(|| app.playback_state().finished));
+        let results = app.take_playback_results();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].mode, PlayMode::Current);
+        assert_eq!(results[0].start_index, 0);
+        assert_eq!(results[0].last_cmd_played, 1);
+        assert!(!app.inner.engine().unwrap().is_paused());
+    }
+
     #[test]
     fn number_of_playbacks_saved_and_restored() {
         let (app, _host) = test_app();

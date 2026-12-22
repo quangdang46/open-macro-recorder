@@ -10869,6 +10869,97 @@ mod tests {
         assert!(matches!(empty.play_all(), MenuOutcome::Handled));
     }
 
+    /// Step-by-step finish tail: the highlight must land on the row
+    /// AFTER the one just played (that row is what the next step
+    /// runs), including the degenerate no-selection step, which
+    /// selects row 0 without playing anything. Stepping the last
+    /// row leaves the highlight on it — there is no next row, so
+    /// the bounds check keeps the selection where it was instead
+    /// of clearing it or wrapping to the top.
+    #[test]
+    fn step_finish_advances_highlight_to_next_row() {
+        let mut state =
+            state_with_commands(&["DELAY : 1", "DELAY : 2", "DELAY : 3", "DELAY : 4"]);
+        state.set_selection(&[1]);
+        let done = state.playback_finished(1, 1, true);
+        assert_eq!(done.selected, Some(2));
+        assert_eq!(state.selection(), &[2]);
+        assert_eq!(state.current_index(), Some(2));
+
+        // Last row: no advance, no wrap, selection untouched.
+        state.set_selection(&[3]);
+        let done = state.playback_finished(1, 3, true);
+        assert_eq!(done.selected, None);
+        assert_eq!(state.selection(), &[3]);
+
+        // No-selection step plays nothing and selects row 0, so the
+        // following step runs the first command.
+        state.set_selection(&[]);
+        let done = state.playback_finished(0, 0, true);
+        assert_eq!(done.selected, Some(0));
+        assert_eq!(state.selection(), &[0]);
+    }
+
+    /// Empty-selection / single-row play specials and the
+    /// double-start latch: an empty selection still produces the
+    /// degenerate empty-slice request (the shell flashes the strip
+    /// and the finish tail decides the highlight), a one-row
+    /// selection plays exactly that row, play-from-cursor with no
+    /// selection on a one-row list slices past the end, and a
+    /// second step while transport is live is refused.
+    #[test]
+    fn play_specials_empty_selection_and_double_step() {
+        let mut state = state_with_commands(&["DELAY : 1", "DELAY : 2", "DELAY : 3"]);
+        state.set_selection(&[]);
+        match state.play_selection() {
+            MenuOutcome::Play(req) => {
+                assert!(req.commands.is_empty());
+                assert_eq!(req.start_index, 0);
+                assert!(!req.is_current);
+            }
+            _ => panic!("expected Play"),
+        }
+        state.set_transport_live(false);
+        state.set_selection(&[2]);
+        match state.play_selection() {
+            MenuOutcome::Play(req) => {
+                assert_eq!(req.commands.len(), 1);
+                assert_eq!(req.start_index, 2);
+            }
+            _ => panic!("expected Play"),
+        }
+
+        // Double step: the first latches transport, the second is a
+        // silent no-op until the finish tail releases the latch.
+        state.set_transport_live(false);
+        assert!(matches!(state.play_step(), MenuOutcome::PlayStep));
+        assert!(matches!(state.play_step(), MenuOutcome::Handled));
+        let _ = state.playback_finished(1, 2, true);
+        assert!(matches!(state.play_step(), MenuOutcome::PlayStep));
+
+        // One-row list, no selection: from-cursor starts at index 1
+        // (past the only row), so the slice is empty and the finish
+        // tail re-selects row 0.
+        let mut single = state_with_commands(&["DELAY : 1"]);
+        single.set_selection(&[]);
+        match single.play_from_cursor() {
+            MenuOutcome::Play(req) => {
+                assert!(req.commands.is_empty());
+                assert_eq!(req.start_index, 1);
+            }
+            _ => panic!("expected Play"),
+        }
+        let done = single.playback_finished(0, 1, false);
+        assert_eq!(done.selected, Some(0));
+
+        // Step on an empty list is refused without latching
+        // transport, so a later insert + step still works.
+        let mut empty = AppState::new();
+        assert!(matches!(empty.play_step(), MenuOutcome::Handled));
+        assert!(matches!(empty.play_selection(), MenuOutcome::Handled));
+        assert!(matches!(empty.play_from_cursor(), MenuOutcome::Handled));
+    }
+
     #[test]
     fn play_then_record_and_x_times_restore() {
         let mut state = state_with_commands(&["DELAY : 1"]);
