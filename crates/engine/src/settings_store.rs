@@ -1670,6 +1670,29 @@ fn garbage_settings_values(
 /// not strict-parse as an object is not lossy here — that is
 /// [`preserve_corrupt_store`]'s case.
 fn settings_document_is_lossy(text: &str) -> bool {
+    settings_document_is_lossy_carried(text, None)
+}
+
+/// Payload-aware form of [`settings_document_is_lossy`] for the
+/// writer's own disk check on a payload ambiguous between the
+/// settings and license stores (see
+/// [`payload_signature_document_is_lossy`]): a settings-lossy
+/// entry the payload carries verbatim is not destroyed by this
+/// write — under the license reading it is a foreign key riding
+/// along — so only a lossy entry the payload heals, replaces
+/// or drops counts.
+fn settings_payload_would_lose(payload: &str, text: &str) -> bool {
+    let payload_map = match serde_json::from_str::<serde_json::Value>(payload) {
+        Ok(serde_json::Value::Object(map)) => map,
+        _ => serde_json::Map::new(),
+    };
+    settings_document_is_lossy_carried(text, Some(&payload_map))
+}
+
+fn settings_document_is_lossy_carried(
+    text: &str,
+    carried: Option<&serde_json::Map<String, serde_json::Value>>,
+) -> bool {
     let Ok(serde_json::Value::Object(raw)) = serde_json::from_str::<serde_json::Value>(text) else {
         return false;
     };
@@ -1681,6 +1704,9 @@ fn settings_document_is_lossy(text: &str) -> bool {
     // a different chord counts as lost.
     let migrating = raw.get("PausePlayKey").and_then(serde_json::Value::as_f64) == Some(19.0);
     raw.iter().any(|(key, value)| {
+        if carried.is_some_and(|map| map.get(key) == Some(value)) {
+            return false;
+        }
         match canonical_settings_key(key) {
             // A case-variant spelling load recognized is removed
             // by the heal on the next save (see
@@ -3760,8 +3786,8 @@ struct RecentLossyContext<'a> {
 /// What the calling save knows about which store it is writing,
 /// threaded into the writer's preserve re-check. `Recent`
 /// carries the shared canonicalisation deadline above.
-/// `License` is the store identity itself: a merged license
-/// payload (the `Email`/`Code` pair plus every foreign key
+/// `Settings` and `License` are the store identity itself: a
+/// merged license payload (the `Email`/`Code` pair plus every foreign key
 /// verbatim) whose foreign keys happen to spell several
 /// settings keys is byte-for-byte indistinguishable from a
 /// settings payload preserving the pair as foreign keys, so
@@ -3777,6 +3803,7 @@ struct RecentLossyContext<'a> {
 /// wrong-typed credential the payload does not carry).
 enum WriterStoreContext<'a> {
     Recent(&'a RecentLossyContext<'a>),
+    Settings,
     License,
 }
 
@@ -3823,13 +3850,17 @@ enum WriterStoreContext<'a> {
 /// opaque payload implies no store at all (see
 /// [`payload_store_shape`]).
 ///
-/// A caller-identified license save ([`WriterStoreContext::License`],
-/// from [`save_license_to`]) outranks both the file name and
-/// the payload signature: the caller knows the document is
-/// the license store even at a renamed path, and its foreign
-/// keys — settings-spelled or not — are judged by exact
-/// identity against what the payload carries, never by
-/// another store's predicate.
+/// A caller-identified save ([`WriterStoreContext::License`]
+/// from [`save_license_to`], [`WriterStoreContext::Settings`]
+/// from [`save_settings_to`]) outranks both the file name and
+/// the payload signature: the caller knows which store the
+/// document is even at a renamed path, and its foreign keys —
+/// settings-spelled or not — are judged by that store's
+/// predicate alone, never by another store's. The one payload
+/// signature that stays ambiguous without caller identity —
+/// the credential pair plus several settings keys — is judged
+/// payload-aware under both stores instead of guessed (see
+/// [`payload_signature_document_is_lossy`]).
 fn known_store_document_is_lossy(
     path: &Path,
     effective: &Path,
@@ -3840,6 +3871,9 @@ fn known_store_document_is_lossy(
     let recent = match store {
         Some(WriterStoreContext::License) => {
             return license_payload_would_lose(payload, text);
+        }
+        Some(WriterStoreContext::Settings) => {
+            return settings_document_is_lossy(text);
         }
         Some(WriterStoreContext::Recent(ctx)) => Some(ctx),
         None => None,
@@ -3955,20 +3989,33 @@ fn payload_signature_document_is_lossy(payload: &str, text: &str) -> bool {
     // The license save writes the `Email`/`Code` string pair
     // plus every foreign key already on disk, verbatim — so
     // the pair identifies it unless the payload also carries
-    // several known settings keys, which makes it a settings
-    // document that merely preserves `Email`/`Code` as foreign
-    // keys. (A license document whose foreign keys happen to
-    // spell four settings keys is judged as settings here —
-    // but only on a direct write with no caller identity: the
-    // canonical `save_license_to` passes
-    // `WriterStoreContext::License`, which settles the race
-    // check by identity before this signature is consulted.
-    // A direct payload alone cannot distinguish the two
-    // stores, so that ambiguity stays with the heuristic.)
-    if settings_keys < 4
-        && map.get("Email").is_some_and(|v| v.is_string())
-        && map.get("Code").is_some_and(|v| v.is_string())
-    {
+    // several known settings keys. That payload is genuinely
+    // ambiguous from the bytes alone: a merged license payload
+    // whose foreign keys spell settings keys, or a settings
+    // payload preserving the pair as foreign keys. The
+    // canonical saves settle it by caller identity
+    // (`WriterStoreContext::License` / `::Settings`) before
+    // this signature is consulted; a direct identity-less
+    // write is not guessed either way but judged payload-aware
+    // under BOTH stores: content carried verbatim is lost
+    // under neither reading (settings-garbage foreign values
+    // ride along, so no false refusal), and content the
+    // payload would destroy under either reading — a foreign
+    // edit landed after the merge read, a case-variant or
+    // wrong-typed credential, settings garbage healed away —
+    // is preserved-or-refused instead of waved through. The
+    // cost lands only on the direct write: a changed known
+    // key is a legitimate settings overwrite but a destroyed
+    // foreign value under the license reading, so it earns a
+    // backup (and a refusal only when every slot is blocked);
+    // the identified settings save never pays it.
+    let credential_pair = map.get("Email").is_some_and(|v| v.is_string())
+        && map.get("Code").is_some_and(|v| v.is_string());
+    if credential_pair && settings_keys >= 4 {
+        return license_payload_would_lose(payload, text)
+            || settings_payload_would_lose(payload, text);
+    }
+    if credential_pair {
         return license_payload_would_lose(payload, text);
     }
     settings_keys >= 4 && settings_document_is_lossy(text)
@@ -4118,7 +4165,7 @@ pub fn write_json_atomic(path: &Path, json: &str) -> io::Result<()> {
 /// [`write_json_atomic`] with the calling save's store
 /// context for the preserve re-check (see
 /// [`WriterStoreContext`]): a Recent save's shared
-/// canonicalisation deadline, or the license save's identity.
+/// canonicalisation deadline, or a save's store identity.
 fn write_json_atomic_within(
     path: &Path,
     json: &str,
@@ -5488,7 +5535,12 @@ pub fn save_settings_to(path: &Path, settings: &Settings) -> io::Result<()> {
     let merged = merge_settings_document(path, &ours);
     let json = serde_json::to_string(&serde_json::Value::Object(merged))
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    write_json_atomic(path, &json)?;
+    // The writer's race re-check is told this is the settings
+    // store, so a merged document preserving an `Email`/`Code`
+    // foreign pair is judged as settings by identity, not by
+    // the ambiguous payload signature (the license save's
+    // mirror image).
+    write_json_atomic_within(path, &json, Some(WriterStoreContext::Settings))?;
     // The file now holds `merged`; our last-known document is OUR
     // serialization (`ours`), NOT `merged` — unchanged keys may carry
     // foreign values we must keep deferring to on the next save. This
@@ -13006,6 +13058,97 @@ mod tests {
         block_bak_slots(&path, 0..MAX_BAK_SLOTS);
         write_json_atomic(&path, "{\"a\":1}").unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), "{\"a\":1}");
+    }
+
+    /// A direct identity-less write whose payload is ambiguous
+    /// between the two object stores — the `Email`/`Code` string
+    /// pair plus several known settings keys, as a merged
+    /// license payload with settings-spelled foreign keys or a
+    /// settings payload preserving the pair as foreign keys —
+    /// is judged payload-aware under BOTH stores: content the
+    /// payload carries verbatim is not lost (settings-garbage
+    /// foreign values ride along, so no refusal with every slot
+    /// blocked), and content it would destroy under either
+    /// reading (a foreign edit landed after the merge read, a
+    /// case-variant or wrong-typed credential, settings garbage
+    /// the payload heals away) is preserved-or-refused. The
+    /// canonical saves settle the same payload by caller
+    /// identity instead (see
+    /// `license_settings_spelled_foreign_keys_do_not_misjudge_writer_check`).
+    #[test]
+    fn direct_write_ambiguous_license_settings_payload_judged_payload_aware() {
+        // Settings-garbage foreign values carried verbatim:
+        // nothing is destroyed, so the write saves even with
+        // every backup slot blocked.
+        let path = temp_file("xproc-ambiguous-carried-garbage");
+        let payload = "{\"Email\":\"a@b.c\",\"Code\":\"XYZ\",\
+             \"PlaybackSpeed\":\"fast\",\"NumberOfPlaybacks\":\"many\",\
+             \"PauseOnMouse\":\"yes\",\"HidePlayWnd\":{\"nested\":true}}";
+        fs::write(&path, payload).unwrap();
+        block_bak_slots(&path, 0..MAX_BAK_SLOTS);
+        write_json_atomic(&path, payload).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), payload);
+
+        // Content the payload would destroy under either
+        // reading is preserved-or-refused.
+        let payload = "{\"Email\":\"a@b.c\",\"Code\":\"XYZ\",\
+             \"PlaybackSpeed\":5,\"NumberOfPlaybacks\":7,\
+             \"PauseOnMouse\":false,\"HidePlayWnd\":false}";
+        for (tag, original) in [
+            // A foreign key added after the merge read.
+            (
+                "xproc-ambiguous-added-foreign",
+                "{\"Email\":\"old@b.c\",\"Code\":\"OLD\",\
+                 \"PlaybackSpeed\":5,\"NumberOfPlaybacks\":7,\
+                 \"PauseOnMouse\":false,\"HidePlayWnd\":false,\
+                 \"FutureKey\":\"keep\"}",
+            ),
+            // A case-variant credential spelling.
+            (
+                "xproc-ambiguous-variant-credential",
+                "{\"Email\":\"old@b.c\",\"Code\":\"OLD\",\
+                 \"PlaybackSpeed\":5,\"NumberOfPlaybacks\":7,\
+                 \"PauseOnMouse\":false,\"HidePlayWnd\":false,\
+                 \"email\":\"raced@b.c\"}",
+            ),
+            // A wrong-typed credential the payload replaces.
+            (
+                "xproc-ambiguous-wrong-typed-credential",
+                "{\"Email\":\"old@b.c\",\"Code\":123,\
+                 \"PlaybackSpeed\":5,\"NumberOfPlaybacks\":7,\
+                 \"PauseOnMouse\":false,\"HidePlayWnd\":false}",
+            ),
+            // A valid settings-spelled foreign value changed
+            // after the merge read.
+            (
+                "xproc-ambiguous-changed-foreign",
+                "{\"Email\":\"old@b.c\",\"Code\":\"OLD\",\
+                 \"PlaybackSpeed\":9,\"NumberOfPlaybacks\":7,\
+                 \"PauseOnMouse\":false,\"HidePlayWnd\":false}",
+            ),
+            // Settings garbage the payload heals away.
+            (
+                "xproc-ambiguous-healed-garbage",
+                "{\"Email\":\"old@b.c\",\"Code\":\"OLD\",\
+                 \"PlaybackSpeed\":\"fast\",\"NumberOfPlaybacks\":7,\
+                 \"PauseOnMouse\":false,\"HidePlayWnd\":false}",
+            ),
+        ] {
+            let path = temp_file(tag);
+            fs::write(&path, original).unwrap();
+            block_bak_slots(&path, 0..MAX_BAK_SLOTS);
+            let err = write_json_atomic(&path, payload).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{tag}");
+            assert_eq!(fs::read_to_string(&path).unwrap(), original, "{tag}");
+            fs::remove_dir(bak_candidate(&path, 0)).unwrap();
+            write_json_atomic(&path, payload).unwrap();
+            assert_eq!(
+                fs::read_to_string(bak_candidate(&path, 0)).unwrap(),
+                original,
+                "{tag}"
+            );
+            assert_eq!(fs::read_to_string(&path).unwrap(), payload, "{tag}");
+        }
     }
 
     /// Direct `write_json_atomic` (no preserve step first) also
