@@ -156,10 +156,19 @@ impl MacroCommand for RepeatCommand {
         // Resolved once per REPEAT execution — mirrors the specified assigning
         // RepeatCount inside ProcessCommand.
         if self.prompt_number_repeats {
-            // `PromptForm` NumericUpDown always opens at Value=1 and
-            // `PromptForValue` ignores the dialog result — OK-without-edit
-            // yields 1, not 0.
-            self.repeat_count = ctx.playback.prompt_int(&self.prompt_text, 1) as i64;
+            // Entry stop check like MESSAGE BOX / SET CLIPBOARD: a
+            // stop landing after the worker's boundary check must
+            // not pop a blocking count prompt the user then has to
+            // dismiss before the abort takes effect. The stack entry
+            // above is still pushed (and mirrored below), so the
+            // loop structure stays consistent; the count simply
+            // keeps its setter-written value.
+            if !ctx.playback.is_stopped() {
+                // The integer prompt always opens at Value=1 and the
+                // dialog result is ignored — OK-without-edit yields
+                // 1, not 0.
+                self.repeat_count = ctx.playback.prompt_int(&self.prompt_text, 1) as i64;
+            }
         } else if self.clipboard_number_repeats {
             // Capped read: only a counter is wanted, a huge
             // clipboard must not be materialized to fail the parse.
@@ -1492,6 +1501,25 @@ mod tests {
         cmd.process(&mut f.ctx());
         assert_eq!(f.repeaters[0].repeat_count, 9);
         assert_eq!(cmd.repeat_count, 9);
+    }
+
+    #[test]
+    fn repeat_prompt_stopped_at_entry_never_prompts() {
+        // A stop landing after the worker's boundary check must not
+        // pop the blocking count prompt (entry check, like MESSAGE
+        // BOX / SET CLIPBOARD). The stack entry is still pushed so
+        // the loop structure stays consistent, with the count at its
+        // setter-written value instead of the prompt answer.
+        let mut f = Fixture::new();
+        f.playback.prompt_value = 9;
+        f.playback.stopped.set(true);
+        let mut cmd = RepeatCommand::new();
+        cmd.prompt_text = "How many?".to_string();
+        cmd.set_prompt_number_repeats(true);
+        assert!(cmd.process(&mut f.ctx()).is_none());
+        assert_eq!(cmd.repeat_count, 0);
+        assert_eq!(f.repeaters.len(), 1);
+        assert_eq!(f.repeaters[0].repeat_count, 0);
     }
 
     #[test]

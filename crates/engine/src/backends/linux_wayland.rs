@@ -566,12 +566,22 @@ impl PortalInjector {
 fn pick_stream(streams: &[PortalStream], x: i32, y: i32) -> Option<PortalStream> {
     streams
         .iter()
-        .filter(|s| s.has_geometry)
+        // A degenerate stream (zero/negative size from a buggy
+        // portal) has no addressable point: it must not win the
+        // nearest contest at its origin and swallow a click that
+        // belongs on a real monitor's edge.
+        .filter(|s| s.has_geometry && s.width > 0 && s.height > 0)
         .min_by_key(|s| {
             let cx = x.clamp(s.x, s.x.saturating_add(s.width).saturating_sub(1).max(s.x));
             let cy = y.clamp(s.y, s.y.saturating_add(s.height).saturating_sub(1).max(s.y));
-            let dx = i64::from(x) - i64::from(cx);
-            let dy = i64::from(y) - i64::from(cy);
+            // i128: an extreme target (hand-edited macro, wrapped
+            // relative offset) against a monitor left of/above the
+            // primary makes dx/dy ~2^31 each, whose squares sum
+            // past i64::MAX — overflow-panicking in debug and
+            // wrapping negative in release, which made the
+            // FARTHEST monitor win and teleported the click there.
+            let dx = i128::from(x) - i128::from(cx);
+            let dy = i128::from(y) - i128::from(cy);
             dx * dx + dy * dy
         })
         .copied()
@@ -748,6 +758,66 @@ mod tests {
             ..streams[0]
         }];
         assert_eq!(pick_stream(&unplaced, 0, 0), None);
+    }
+
+    #[test]
+    fn pick_stream_extreme_target_and_degenerate_stream() {
+        // Monitor left of and above the primary (negative origin)
+        // plus the primary. An extreme target — a hand-edited
+        // macro or a relative offset that wrapped to i32::MAX —
+        // is nearest the primary's far corner; the squared
+        // distance to the negative monitor overflows i64, which
+        // used to panic (debug) or wrap negative and pick that
+        // farthest monitor (release), teleporting the click.
+        let streams = [
+            PortalStream {
+                node_id: 1,
+                pipewire_serial: None,
+                x: -3840,
+                y: -2160,
+                width: 1920,
+                height: 1080,
+                has_geometry: true,
+            },
+            PortalStream {
+                node_id: 2,
+                pipewire_serial: None,
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                has_geometry: true,
+            },
+        ];
+        assert_eq!(
+            pick_stream(&streams, i32::MAX, i32::MAX).unwrap().node_id,
+            2
+        );
+        assert_eq!(
+            pick_stream(&streams, i32::MIN, i32::MIN).unwrap().node_id,
+            1
+        );
+        // A point on the negative monitor stays there (sign kept).
+        assert_eq!(pick_stream(&streams, -3000, -2000).unwrap().node_id, 1);
+        // A degenerate stream sitting exactly on the target must
+        // not swallow the click: the real monitor wins, and a
+        // lone degenerate stream is no stream at all.
+        let degenerate = PortalStream {
+            node_id: 3,
+            pipewire_serial: None,
+            x: 10,
+            y: 10,
+            width: 0,
+            height: -1080,
+            has_geometry: true,
+        };
+        assert_eq!(
+            pick_stream(&[degenerate, streams[1]], 10, 10)
+                .unwrap()
+                .node_id,
+            2
+        );
+        assert_eq!(pick_stream(&[degenerate], 10, 10), None);
     }
 
     #[test]

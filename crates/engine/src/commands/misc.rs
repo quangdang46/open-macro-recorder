@@ -1612,6 +1612,8 @@ mod tests {
         // already round-trips in this re-joined last field and must
         // keep doing so.
         for text in [
+            "",
+            "   ",
             ":",
             " :",
             "abc :",
@@ -1621,6 +1623,10 @@ mod tests {
             "a : b",
             "a : : b",
             " : : ",
+            // Long multi-line Unicode with an interior separator:
+            // the escape chain must carry it whole, not truncate
+            // at the first " : " or mangle non-ASCII text.
+            "d\u{00f2}ng m\u{1ed9}t : ti\u{1ebf}p\r\nd\u{00f2}ng hai \u{1f600}",
         ] {
             let c = MessageBoxCommand {
                 message_text: text.to_string(),
