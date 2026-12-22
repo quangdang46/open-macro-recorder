@@ -7,6 +7,27 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Three more audit slices merged 2026-12-23 (merged head
+  a416899, targeted green `-j1`: engine lib mapper_ 8/0,
+  repeated_stop_retries 1/0, printscreen_alias 1/0, ui lib
+  cancelled_or_failed_capture 1/0): Wayland smooth-scroll
+  recording coalesces whole notches into one bounded event
+  instead of one command per notch (huge/NaN/inf steps no
+  longer hang the capture thread or poison the
+  accumulator); repeated stop/finish now retries a
+  retained held-input release, so a modifier left stuck by
+  a failed cleanup release can be freed by pressing abort
+  again instead of only by restarting; cancelling or
+  failing a region capture in the image/pixel dialogs
+  keeps the previously captured image and rect instead of
+  clearing them, and the `PrintScreen` key name parses to
+  VK 44 (serializes as `Snapshot`) instead of silently
+  becoming key 0. Residuals: real Wayland compositor
+  smooth-scroll amounts, real OS release-failure recovery
+  (UIPI/Accessibility/portal), real capture overlay and
+  permissions, and macOS Snapshot having no keycode
+  (warn-once skip) remain DOC-20, maintainer decisions,
+  glyph/halftone oracle.
+- Three more audit slices merged 2026-12-23 (merged head
   1b9f4b0, targeted green `-j1`: engine mcr_parse 47/0,
   corpus_roundtrip 7/0, flow_edges 55/0, lib
   commands_wait 50/0): i64-stored count fields (REPEAT
