@@ -1699,7 +1699,16 @@ impl AppState {
         }
         // Space joins the buffer only mid-search (multi-word command
         // names); a leading/standalone space is the selection key
-        // and must fall through unconsumed.
+        // and must fall through unconsumed. Command names are plain
+        // ASCII, so the ASCII-graphic filter also drops the whole
+        // shared invisible set (soft hyphen, bidi marks, zero-width
+        // format chars, tag chars, Hangul fillers, the braille
+        // blank, variation selectors, space lookalikes, private-use
+        // named-key text) instead of letting a typed one poison the
+        // prefix until the timeout — script-context spellings drop
+        // too, since no command name contains them. An event with
+        // nothing typeable falls through below without touching the
+        // buffer or its timer.
         let chars: Vec<char> = text
             .chars()
             .filter(|c| c.is_ascii_graphic() || *c == ' ')
@@ -8478,6 +8487,83 @@ mod tests {
         assert_eq!(s.type_buf, "de");
         assert!(s.type_ahead("l"));
         assert_eq!(s.current_index(), Some(0));
+    }
+
+    #[test]
+    fn type_ahead_drops_invisible_set_instead_of_poisoning_prefix() {
+        // Command names are plain ASCII, so no typed invisible
+        // char (soft hyphen, bidi mark, tag char, Hangul filler,
+        // braille blank, variation selector, ...) can ever match:
+        // it must drop out of the event rather than enter the
+        // prefix and kill the search until the 1s timeout, and an
+        // invisible-only key must fall through unconsumed without
+        // touching the buffer or its timer. Script-context
+        // spellings (a variation selector after its base, ZWNJ/ZWJ
+        // between letters, a well-formed flag tag sequence) drop
+        // as well — unlike menu/launcher labels, command names
+        // never carry them. Space lookalikes and private-use
+        // named-key text drop the same way.
+        let mut s = state_with_commands(&["DELAY : 1", "COMMENT : x"]);
+        assert!(s.type_ahead("d"));
+        assert!(s.type_ahead("e"));
+        for invisible in [
+            "\u{00ad}",
+            "\u{034f}",
+            "\u{061c}",
+            "\u{17b4}",
+            "\u{180e}",
+            "\u{200b}",
+            "\u{200e}",
+            "\u{2060}",
+            "\u{2800}",
+            "\u{3164}",
+            "\u{fe0f}",
+            "\u{feff}",
+            "\u{e0041}",
+            "\u{00a0}",
+            "\u{2003}",
+            "\u{e000}",
+            "\u{f0000}",
+        ] {
+            assert!(!s.type_ahead(invisible), "{invisible:?} must fall through");
+            assert_eq!(s.type_buf, "de", "{invisible:?} must not poison");
+            assert_eq!(s.current_index(), Some(0));
+        }
+        // The live prefix still extends normally afterwards.
+        assert!(s.type_ahead("l"));
+        assert_eq!(s.type_buf, "del");
+        assert_eq!(s.current_index(), Some(0));
+
+        // An invisible-only key neither revives an expired buffer
+        // nor moves its timer.
+        s.type_at = std::time::Instant::now() - std::time::Duration::from_secs(2);
+        let expired_at = s.type_at;
+        assert!(!s.type_ahead("\u{00ad}"));
+        assert_eq!(s.type_at, expired_at);
+        assert!(!s.type_ahead_active());
+
+        // With no live search, an invisible-only key leaves no
+        // buffer behind, so the next Space is the selection key
+        // (collapse), not a search character.
+        let mut s = state_with_commands(&["DELAY : 1", "COMMENT : x"]);
+        s.set_current_index(Some(1));
+        s.set_selection(&[0, 1]);
+        assert!(!s.type_ahead("\u{200b}"));
+        s.space_key(0);
+        assert_eq!(s.selection(), &[1]);
+
+        // Invisible chars mixed into a typed event drop out; the
+        // visible chars still search, including script-context
+        // spellings between/after them.
+        let mut s = state_with_commands(&["DELAY : 1", "COMMENT : x"]);
+        assert!(s.type_ahead("d\u{00ad}e\u{200d}"));
+        assert_eq!(s.type_buf, "de");
+        assert_eq!(s.current_index(), Some(0));
+        let mut s = state_with_commands(&["DELAY : 1", "COMMENT : x"]);
+        assert!(s.type_ahead("d\u{200c}e"));
+        assert_eq!(s.type_buf, "de");
+        assert!(!s.type_ahead("\u{1f3f4}\u{e0067}\u{e0062}\u{e0065}\u{e006e}\u{e0067}\u{e007f}"));
+        assert_eq!(s.type_buf, "de");
     }
 
     #[test]
