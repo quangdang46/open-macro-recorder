@@ -7,6 +7,26 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Three more audit slices merged 2026-12-23 (merged head
+  970ef79 + pin fix d647fc0, targeted `-j1`: engine
+  flow_edges 49/0, ui launcher 133/0 + edit_toggle_drop
+  1/0 Xvfb; ui schedule_ 11/13 — 2 calendar-keyboard
+  tests fail on this VM for missing system
+  libxkbcommon-x11.so, environmental, not the diff):
+  a past OneTime schedule pick now asks for confirmation
+  (it runs about a minute after registering) instead of
+  silently firing right away, with typed invalid
+  time/date pins; launcher entries on the main Record /
+  Step-by-step chords are refused on edit/enable and
+  warn once when stored enabled, instead of racing the
+  recorder first-wins (Play/Pause + Abort stay dual-use);
+  and crossing IF/REPEAT structures plus 64-deep nesting
+  are pinned clean (unbalanced macros truncate silently
+  by design, no hang/crash). Residuals: changing
+  Record/Step in main Settings after an entry exists is
+  only warn-once at launcher register, confirm prompt
+  and real Windows/macOS/desktop behaviour remain
+  DOC-20, maintainer decisions, glyph/halftone oracle.
+- Three more audit slices merged 2026-12-23 (merged head
   2ffb0d0, targeted green `-j1`: engine mcr_roundtrip_losses
   7/0, speed/delay 8/0, ui find_/raw_fields_reject 26/0
   Xvfb): Find now matches the row's display text (command
