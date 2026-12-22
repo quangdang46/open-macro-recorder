@@ -221,6 +221,75 @@ pub struct ScheduledMacro {
     /// (empty -> "now + 5 minutes", the specified `FirstRunDate` fallback).
     #[serde(rename = "FirstRun", default, deserialize_with = "de_string_empty")]
     pub first_run: String,
+    /// Unknown/future entry keys, preserved verbatim across
+    /// load/save (like foreign settings keys) instead of being
+    /// dropped by the typed re-serialize on the next save: an
+    /// entry written by a newer build, or a hand-added note,
+    /// must not silently lose content just because this build
+    /// does not know the key yet. Re-registering the same macro
+    /// inherits the replaced entry's keys (see `register`).
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// The eight stored entry keys, canonical spelling.
+const SCHEDULED_ENTRY_KEYS: [&str; 8] = [
+    "File",
+    "Time",
+    "Frequency",
+    "DayOfWeek",
+    "DayOfMonth",
+    "IntervalHours",
+    "IntervalMinutes",
+    "FirstRun",
+];
+
+/// Parse one stored entry, recognizing a case-variant spelling
+/// of a known field (`file`, `frequency`, ...) as that field:
+/// hand-edited, it was previously ignored as an unknown key, so
+/// the entry loaded with defaults (empty file, Daily) and the
+/// schedule the user plainly wrote never ran, then the next
+/// save dropped their values. An exact canonical key in the
+/// same entry is authoritative over a variant shadow; among
+/// variants of one field the last in map order wins. The next
+/// save heals the spelling to canonical, with the original
+/// document `.bak`-preserved by the lossy predicate. Genuinely
+/// unknown keys pass through untouched into
+/// [`ScheduledMacro::extra`].
+fn parse_scheduled_entry(entry: &serde_json::Value) -> Result<ScheduledMacro, serde_json::Error> {
+    let Some(fields) = entry.as_object() else {
+        return serde_json::from_value(entry.clone());
+    };
+    let canonical_of = |key: &str| {
+        SCHEDULED_ENTRY_KEYS
+            .iter()
+            .find(|known| known.eq_ignore_ascii_case(key))
+            .copied()
+    };
+    if !fields
+        .keys()
+        .any(|key| canonical_of(key).is_some_and(|canonical| canonical != key))
+    {
+        return serde_json::from_value(entry.clone());
+    }
+    let mut normalized = serde_json::Map::with_capacity(fields.len());
+    let mut variants: Vec<(&'static str, serde_json::Value)> = Vec::new();
+    for (key, value) in fields {
+        match canonical_of(key) {
+            Some(canonical) if canonical != key => {
+                variants.push((canonical, value.clone()));
+            }
+            _ => {
+                normalized.insert(key.clone(), value.clone());
+            }
+        }
+    }
+    for (canonical, value) in variants {
+        if !fields.contains_key(canonical) {
+            normalized.insert(canonical.to_string(), value);
+        }
+    }
+    serde_json::from_value(serde_json::Value::Object(normalized))
 }
 
 /// STJ accepts `null` for reference-type fields — map it to the same
@@ -291,6 +360,7 @@ impl ScheduledMacro {
             } else {
                 String::new()
             },
+            extra: serde_json::Map::new(),
         }
     }
 }
@@ -308,6 +378,7 @@ impl Default for ScheduledMacro {
             interval_hours: default_interval_hours(),
             interval_minutes: 0,
             first_run: String::new(),
+            extra: serde_json::Map::new(),
         }
     }
 }
@@ -338,11 +409,15 @@ pub enum Frequency {
 impl<'de> Deserialize<'de> for Frequency {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let s = Option::<String>::deserialize(d)?;
+        // A case-variant spelling (`weekly`) is the frequency
+        // the hand editor plainly meant, like a case-variant
+        // field name (see `parse_scheduled_entry`); anything
+        // else unrecognized still falls through to Daily.
         Ok(match s.as_deref() {
-            Some("Weekly") => Self::Weekly,
-            Some("Monthly") => Self::Monthly,
-            Some("OneTime") => Self::OneTime,
-            Some("Hourly") => Self::Hourly,
+            Some(v) if v.eq_ignore_ascii_case("Weekly") => Self::Weekly,
+            Some(v) if v.eq_ignore_ascii_case("Monthly") => Self::Monthly,
+            Some(v) if v.eq_ignore_ascii_case("OneTime") => Self::OneTime,
+            Some(v) if v.eq_ignore_ascii_case("Hourly") => Self::Hourly,
             _ => Self::Daily,
         })
     }
@@ -724,7 +799,7 @@ impl ScheduledMacros {
         let mut disk_all = Vec::new();
         let mut disk_unparsed = Vec::new();
         for entry in entries {
-            match serde_json::from_value::<ScheduledMacro>(entry.clone()) {
+            match parse_scheduled_entry(&entry) {
                 Ok(m) => {
                     disk_all.push(m.clone());
                     self.all.push(m);
@@ -828,8 +903,9 @@ impl ScheduledMacros {
         }
         let (all, unparsed) = self.merged_with_disk();
         // A non-array store loads as empty (see `load`), and a
-        // valid-shaped but lossy one (unknown keys, an unknown
-        // `Frequency`, wrong-typed fields) would lose content
+        // valid-shaped but lossy one (a case-variant field
+        // spelling, an unknown `Frequency`, wrong-typed fields)
+        // would lose content
         // on this save; preserve its bytes before replacing it,
         // like the other stores. The predicate lives in the
         // engine, shared with the shared writer, so a direct
@@ -895,7 +971,24 @@ impl ScheduledMacros {
             };
             match merged.iter().position(|e| replaces(e)) {
                 Some(i) => {
-                    merged[i] = entry.clone();
+                    // Unknown/future keys of the replaced disk
+                    // entries ride along (the added entry's own
+                    // keys win): a concurrent newer build's
+                    // entry content must not be dropped just
+                    // because this process re-registered the
+                    // same slot from an older snapshot.
+                    let mut replacement = entry.clone();
+                    let mut inherited = serde_json::Map::new();
+                    for old in merged.iter().filter(|e| replaces(e)) {
+                        for (k, v) in &old.extra {
+                            inherited.insert(k.clone(), v.clone());
+                        }
+                    }
+                    for (k, v) in &replacement.extra {
+                        inherited.insert(k.clone(), v.clone());
+                    }
+                    replacement.extra = inherited;
+                    merged[i] = replacement;
                     let mut seen = false;
                     merged.retain(|e| {
                         if !replaces(e) {
@@ -968,7 +1061,7 @@ impl ScheduledMacros {
         let mut all = Vec::new();
         let mut unparsed = Vec::new();
         for entry in entries {
-            match serde_json::from_value::<ScheduledMacro>(entry.clone()) {
+            match parse_scheduled_entry(&entry) {
                 Ok(m) => all.push(m),
                 Err(_) => unparsed.push(entry),
             }
@@ -1052,6 +1145,22 @@ impl ScheduledMacros {
             .filter(|e| !replaces(e))
             .map(task_name)
             .collect();
+        // The fresh dialog entry carries no unknown/future
+        // keys; inherit the replaced entries' so re-scheduling
+        // a macro does not silently delete content a newer
+        // build (or a hand edit) stored on it. The new entry's
+        // own keys, when present, win.
+        let mut entry = entry.clone();
+        let mut inherited = serde_json::Map::new();
+        for old in self.all.iter().filter(|e| replaces(e)) {
+            for (k, v) in &old.extra {
+                inherited.insert(k.clone(), v.clone());
+            }
+        }
+        for (k, v) in &entry.extra {
+            inherited.insert(k.clone(), v.clone());
+        }
+        entry.extra = inherited;
         match self.all.iter().position(|e| replaces(e)) {
             Some(i) => {
                 self.all[i] = entry.clone();
@@ -1133,7 +1242,7 @@ impl ScheduledMacros {
             && outcome == ApplyOutcome::SkippedMissingFile
             && presence == Some(false)
             && replaced_same_slot
-            && !self.remove_os_registration(entry, env)
+            && !self.remove_os_registration(&entry, env)
         {
             openrecorder_engine::err_line!(
                 "openrecorder: could not remove the replaced scheduled \
@@ -9917,6 +10026,7 @@ mod tests {
             // (specified TimeTrigger run-ASAP-once semantics), so the
             // deterministic fixture date must stay in the future.
             first_run: "2099-06-10T09:15:00".into(),
+            extra: serde_json::Map::new(),
         }
     }
 
@@ -10082,6 +10192,113 @@ mod tests {
         let mut reloaded = ScheduledMacros::at_path(path);
         reloaded.load();
         assert_eq!(reloaded.all.len(), 2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unknown_future_entry_keys_survive_save_merge_and_reregister() {
+        // A newer build's entry keys (or a hand-added note) parse
+        // fine today, so the entry is not `unparsed` — but the
+        // typed re-serialize used to drop them on the next save,
+        // leaving only the `.bak`. They must ride along verbatim,
+        // like foreign settings keys: across a plain save, a
+        // foreign edit merged at save time, and a re-registration
+        // of the same macro from a fresh dialog entry.
+        let dir = tmpdir("futurekeys");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("scheduled.json");
+        fs::write(
+            &path,
+            r#"[{"File":"/tmp/a.mcr","Time":"09:00","Frequency":"Weekly","DayOfWeek":2,"FutureOption":{"nested":[1,true]},"Note":"keep me"}]"#,
+        )
+        .unwrap();
+        let mut store = ScheduledMacros::at_path(path.clone());
+        store.load();
+        assert_eq!(store.all.len(), 1);
+        store.save().unwrap();
+        let disk = fs::read_to_string(&path).unwrap();
+        assert!(
+            disk.contains(r#""FutureOption":{"nested":[1,true]}"#),
+            "{disk}"
+        );
+        assert!(disk.contains(r#""Note":"keep me""#), "{disk}");
+
+        // Foreign edit after load: another process changes the
+        // unknown value; this object's save must merge, not
+        // resurrect its stale copy or drop the key.
+        fs::write(
+            &path,
+            r#"[{"File":"/tmp/a.mcr","Time":"09:00","Frequency":"Weekly","DayOfWeek":2,"FutureOption":{"nested":[2]},"Note":"edited"}]"#,
+        )
+        .unwrap();
+        store.save().unwrap();
+        let disk = fs::read_to_string(&path).unwrap();
+        assert!(disk.contains(r#""FutureOption":{"nested":[2]}"#), "{disk}");
+        assert!(disk.contains(r#""Note":"edited""#), "{disk}");
+
+        // Re-registering the same macro replaces the schedule but
+        // keeps the unknown keys the fresh entry does not carry.
+        let mut fresh = entry(Frequency::Monthly);
+        fresh.file = "/tmp/a.mcr".into();
+        let env = test_env(Rec::default(), dir.join("LaunchAgents"));
+        store.register(&fresh, &env);
+        let disk = fs::read_to_string(&path).unwrap();
+        assert!(disk.contains(r#""Frequency":"Monthly""#), "{disk}");
+        assert!(disk.contains(r#""FutureOption":{"nested":[2]}"#), "{disk}");
+        assert!(disk.contains(r#""Note":"edited""#), "{disk}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn case_variant_known_entry_fields_load_and_heal_on_save() {
+        // Hand-edited spellings like `file`/`frequency` were
+        // silently ignored as unknown keys: the entry loaded with
+        // an empty file and Daily frequency, so the schedule the
+        // user plainly wrote never ran, and the next save dropped
+        // their values. Recognize known fields (and the frequency
+        // value) case-insensitively, heal to the canonical
+        // spelling on save, and keep the original as `.bak`.
+        let dir = tmpdir("casevariant");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("scheduled.json");
+        let original = r#"[{"file":"/tmp/a.mcr","time":"07:30","frequency":"weekly","dayofweek":3,"dayofmonth":9,"intervalhours":4,"intervalminutes":5,"firstrun":"2099-01-01T07:30:00"}]"#;
+        fs::write(&path, original).unwrap();
+        let mut store = ScheduledMacros::at_path(path.clone());
+        store.load();
+        assert_eq!(store.all.len(), 1);
+        assert_eq!(store.all[0].file, "/tmp/a.mcr");
+        assert_eq!(store.all[0].time, "07:30");
+        assert_eq!(store.all[0].frequency, Frequency::Weekly);
+        assert_eq!(store.all[0].day_of_week, 3);
+        assert_eq!(store.all[0].day_of_month, 9);
+        assert_eq!(store.all[0].interval_hours, 4);
+        assert_eq!(store.all[0].interval_minutes, 5);
+        assert_eq!(store.all[0].first_run, "2099-01-01T07:30:00");
+        store.save().unwrap();
+        let disk = fs::read_to_string(&path).unwrap();
+        assert!(disk.contains(r#""File":"/tmp/a.mcr""#), "{disk}");
+        assert!(disk.contains(r#""Frequency":"Weekly""#), "{disk}");
+        assert!(!disk.contains(r#""file":"#), "variant shadow left: {disk}");
+        assert_eq!(
+            fs::read(dir.join("scheduled.json.bak")).unwrap(),
+            original.as_bytes(),
+            "lossy spelling preserved as .bak"
+        );
+
+        // An exact canonical key in the same entry is
+        // authoritative over a variant shadow.
+        fs::write(
+            &path,
+            r#"[{"File":"/tmp/exact.mcr","file":"/tmp/shadow.mcr","Frequency":"Daily","frequency":"Weekly"}]"#,
+        )
+        .unwrap();
+        let mut store = ScheduledMacros::at_path(path.clone());
+        store.load();
+        assert_eq!(store.all.len(), 1);
+        assert_eq!(store.all[0].file, "/tmp/exact.mcr");
+        assert_eq!(store.all[0].frequency, Frequency::Daily);
         let _ = fs::remove_dir_all(&dir);
     }
 

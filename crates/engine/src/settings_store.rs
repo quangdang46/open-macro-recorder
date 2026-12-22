@@ -2039,24 +2039,39 @@ pub fn launcher_document_is_lossy(text: &str) -> bool {
 /// (`scheduled.json`, a JSON array of scheduled-macro entries)
 /// would lose content on save: a non-object element (the app
 /// load keeps it verbatim only in its own process — a direct
-/// write destroys it), an unknown entry key (dropped by the
-/// entry deserialize), a `Frequency` that is not one of the
-/// five stored spellings (anything else loads as `Daily`), a
+/// write destroys it), a case-variant spelling of a known
+/// entry key (load recognizes it as that field and the save
+/// heals it to the canonical spelling, dropping any variant
+/// shadow of an exact key), a `Frequency` that is not one of
+/// the five stored spellings (a case-variant loads as that
+/// frequency and heals; anything else loads as `Daily`), a
 /// `null`/wrong-typed `File`/`Time`/`FirstRun` (loads as the
 /// empty/`"09:00"` default), or a wrong-typed/out-of-`i32`
 /// numeric field (the whole entry then fails to parse and only
-/// the loading process re-emits it). Absent fields are NOT
-/// lossy — the load defaults them and the save writes the
-/// defaults back, destroying nothing stored. A non-array
-/// document is [`preserve_corrupt_store`]'s case, and a
-/// shadowed duplicate key is caught there too. `pub` so the
-/// app caller's preserve step and this module's writer share
-/// the one predicate, like [`launcher_document_is_lossy`].
+/// the loading process re-emits it). Genuinely unknown/future
+/// entry keys are NOT lossy — the entry carries them verbatim
+/// across load/save. Absent fields are NOT lossy either — the
+/// load defaults them and the save writes the defaults back,
+/// destroying nothing stored. A non-array document is
+/// [`preserve_corrupt_store`]'s case, and a shadowed duplicate
+/// key is caught there too. `pub` so the app caller's preserve
+/// step and this module's writer share the one predicate, like
+/// [`launcher_document_is_lossy`].
 pub fn scheduled_document_is_lossy(text: &str) -> bool {
     let Ok(serde_json::Value::Array(entries)) = serde_json::from_str::<serde_json::Value>(text)
     else {
         return false;
     };
+    const KNOWN_KEYS: [&str; 8] = [
+        "File",
+        "Time",
+        "Frequency",
+        "DayOfWeek",
+        "DayOfMonth",
+        "IntervalHours",
+        "IntervalMinutes",
+        "FirstRun",
+    ];
     entries.iter().any(|entry| {
         let serde_json::Value::Object(fields) = entry else {
             return true;
@@ -2071,7 +2086,11 @@ pub fn scheduled_document_is_lossy(text: &str) -> bool {
                 !value.as_i64().is_some_and(|n| i32::try_from(n).is_ok())
                     && !value.as_u64().is_some_and(|n| i32::try_from(n).is_ok())
             }
-            _ => true,
+            // A case-variant of a known key heals on save; a
+            // genuinely unknown key is preserved verbatim.
+            _ => KNOWN_KEYS
+                .iter()
+                .any(|known| known.eq_ignore_ascii_case(key)),
         })
     })
 }
