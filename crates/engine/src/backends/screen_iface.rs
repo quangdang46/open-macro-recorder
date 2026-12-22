@@ -61,9 +61,20 @@ pub const MAX_CAPTURE_PIXELS: i64 = 1 << 28;
 /// and within [`MAX_CAPTURE_PIXELS`]. Call BEFORE `normalize_rect`,
 /// which would silently resurrect an inverted rect into a real capture.
 pub fn capture_rect_within_limits(rect: Rect) -> bool {
-    rect.width() > 0
-        && rect.height() > 0
-        && i64::from(rect.width()) * i64::from(rect.height()) <= MAX_CAPTURE_PIXELS
+    // Geometric extents in i64, NOT `Rect::width()`/`height()`:
+    // those wrap, so a region whose `left + width` overflowed i32
+    // (e.g. `L=2147483000;W=1000` -> right wraps far negative) is
+    // geometrically inverted yet reports a small positive wrapping
+    // width and used to pass this check. The per-axis ceiling
+    // short-circuits before the product, so `w * h` cannot
+    // overflow i64 either.
+    let w = i64::from(rect.right) - i64::from(rect.left);
+    let h = i64::from(rect.bottom) - i64::from(rect.top);
+    w > 0
+        && h > 0
+        && w <= MAX_CAPTURE_PIXELS
+        && h <= MAX_CAPTURE_PIXELS
+        && w * h <= MAX_CAPTURE_PIXELS
 }
 
 /// Normalise a capture/search rect so `left <= right` and `top <= bottom`.
@@ -93,7 +104,11 @@ pub fn clamp_rect_to_screen(rect: Rect, screen: Rect) -> Option<Rect> {
         rect.right.min(screen.right),
         rect.bottom.min(screen.bottom),
     );
-    if r.width() > 0 && r.height() > 0 {
+    // Geometric comparison, not wrapping `width()`/`height()`:
+    // an overflow-inverted rect clamps to left=far-positive,
+    // right=far-negative, whose wrapping width is small and
+    // positive — it must still yield no capture.
+    if r.right > r.left && r.bottom > r.top {
         Some(r)
     } else {
         None
@@ -113,7 +128,11 @@ pub fn clamp_rect_to_screen(rect: Rect, screen: Rect) -> Option<Rect> {
 /// needle partly off-screen and move the cursor there, and a fully
 /// off-screen capture could report invented black pixels.
 pub fn clamped_capture_rect(rect: Rect, screen: Rect) -> Option<Rect> {
-    if rect.width() <= 0 || rect.height() <= 0 {
+    // Geometric inverted/empty check (see `capture_rect_within_limits`):
+    // wrapping `width()` both resurrects overflow-inverted regions
+    // and rejects a full-span region (left=i32::MIN, right=i32::MAX
+    // wraps to width -1) that should clamp to the whole screen.
+    if rect.right <= rect.left || rect.bottom <= rect.top {
         return None;
     }
     let clamped = clamp_rect_to_screen(rect, screen)?;
@@ -305,5 +324,39 @@ mod tests {
             clamped_capture_rect(Rect::new(-100_000, -100_000, 100_000, 100_000), screen),
             Some(screen)
         );
+    }
+
+    #[test]
+    fn overflow_inverted_region_never_captures() {
+        // `L;T;W;H` = `2147483000;0;1000;10`: `left + width`
+        // overflows i32, so the stored right edge wraps far
+        // negative — geometrically inverted, yet wrapping
+        // `width()` reports +1000. Every capture gate must reject
+        // it instead of handing a far-off-screen origin (and a
+        // plausible 1000x10 size) to the platform capture, where a
+        // dark needle could match invented pixels and move the
+        // cursor to an absurd coordinate. Same vertically.
+        let screen = Rect::new(0, 0, 1920, 1080);
+        let wide = Rect::new(2_147_483_000, 0, 2_147_483_000i32.wrapping_add(1000), 10);
+        assert!(wide.right < wide.left && wide.width() == 1000);
+        assert!(!capture_rect_within_limits(wide));
+        assert_eq!(clamp_rect_to_screen(wide, screen), None);
+        assert_eq!(clamped_capture_rect(wide, screen), None);
+        let tall = Rect::new(0, 2_147_483_000, 10, 2_147_483_000i32.wrapping_add(1000));
+        assert!(tall.bottom < tall.top && tall.height() == 1000);
+        assert!(!capture_rect_within_limits(tall));
+        assert_eq!(clamped_capture_rect(tall, screen), None);
+        // The mirror image: a full-span region (wrapping width -1)
+        // geometrically covers the screen and clamps to it, while
+        // the unclamped rect itself is far over the pixel ceiling.
+        let full = Rect::new(i32::MIN, i32::MIN, i32::MAX, i32::MAX);
+        assert!(!capture_rect_within_limits(full));
+        assert_eq!(clamped_capture_rect(full, screen), Some(screen));
+        // 1x1 at the screen's last pixel still captures.
+        assert_eq!(
+            clamped_capture_rect(Rect::new(1919, 1079, 1920, 1080), screen),
+            Some(Rect::new(1919, 1079, 1920, 1080))
+        );
+        assert!(capture_rect_within_limits(Rect::new(1919, 1079, 1920, 1080)));
     }
 }

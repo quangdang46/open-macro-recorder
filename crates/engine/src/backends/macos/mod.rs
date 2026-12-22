@@ -1002,7 +1002,9 @@ impl PlatformHost for MacosHost {
     }
 
     fn capture_screen_rgb24_located(&self, rect: Rect) -> Option<ScreenCapture> {
-        if rect.width() <= 0 || rect.height() <= 0 {
+        // Geometric check: wrapping `width()` is positive for an
+        // overflow-inverted region (`left + width` past i32::MAX).
+        if rect.right <= rect.left || rect.bottom <= rect.top {
             return None;
         }
         // Intersect with the union of all monitor bounds. A single

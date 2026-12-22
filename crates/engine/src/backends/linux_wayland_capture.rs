@@ -420,7 +420,9 @@ fn convert_frame(
 /// monitor), the crop is nearest-neighbour resampled so the output
 /// is exactly the clamped logical rect, matching X11 semantics.
 fn crop_frame(frame: &Frame, stream: &PortalStream, rect: Rect) -> Option<ScreenCapture> {
-    if rect.width() <= 0 || rect.height() <= 0 {
+    // Geometric check: wrapping `width()` is positive for an
+    // overflow-inverted region (`left + width` past i32::MAX).
+    if rect.right <= rect.left || rect.bottom <= rect.top {
         return None;
     }
     let (origin_x, origin_y, logical_w, logical_h) = if stream.has_geometry {

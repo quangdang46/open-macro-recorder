@@ -22810,6 +22810,86 @@ mod tests {
         );
     }
 
+    #[test]
+    fn find_pixel_inverted_empty_and_offscreen_rects_never_match() {
+        let mut host = MockHost::new(4, 4, 0);
+        host.set_pixel(1, 1, 1, 2, 3);
+        host.set_pixel(0, 0, 1, 2, 3);
+        // Inverted on either axis (right/bottom are the INCLUSIVE
+        // last-scanned pixel here): no match and no capture at all.
+        for rect in [
+            Rect::new(3, 0, 1, 3),
+            Rect::new(0, 3, 3, 1),
+            Rect::new(3, 3, 0, 0),
+            // Overflow-inverted stored edges.
+            Rect::new(2_147_483_000, 0, -2_147_483_296, 3),
+        ] {
+            assert_eq!(find_pixel(0x010203, false, true, rect, &host), None, "{rect:?}");
+        }
+        assert!(host.events.lock().unwrap().is_empty());
+        // A single-pixel rect (left == right, top == bottom) scans
+        // exactly that pixel.
+        assert_eq!(
+            find_pixel(0x010203, false, true, Rect::new(1, 1, 1, 1), &host),
+            Some((1, 1))
+        );
+        assert_eq!(
+            find_pixel(0x010203, false, true, Rect::new(2, 2, 2, 2), &host),
+            None
+        );
+        // Negative origin partially on screen clamps to the corner
+        // pixel only; fully off-screen on any side never matches
+        // (the black background must not be "found" off-screen).
+        assert_eq!(
+            find_pixel(0x010203, false, true, Rect::new(-5, -5, 0, 0), &host),
+            Some((0, 0))
+        );
+        for rect in [
+            Rect::new(4, 0, 9, 3),
+            Rect::new(0, 4, 3, 9),
+            Rect::new(-9, 0, -1, 3),
+            Rect::new(0, -9, 3, -1),
+        ] {
+            assert_eq!(find_pixel(0, false, true, rect, &host), None, "{rect:?}");
+        }
+        // Extreme probe coords feed the caller's sentinel (None),
+        // never a clamped edge pixel and never a panic.
+        for (x, y) in [(i32::MAX, 0), (0, i32::MAX), (i32::MIN, i32::MIN), (4, 0), (0, -1)] {
+            assert_eq!(get_pixel_color(x, y, &host), None, "({x},{y})");
+        }
+        assert_eq!(get_pixel_color(1, 1, &host), Some(0x010203));
+    }
+
+    #[test]
+    fn search_bitmap_tolerance_extremes() {
+        // Tolerance is `1 + similarity` in wrapping i32 math.
+        let needle = img(1, 1, vec![100, 100, 100]);
+        let exact = img(1, 1, vec![100, 100, 100]);
+        let off_by_one = img(1, 1, vec![101, 100, 100]);
+        // similarity -1 -> tol 0: exact only.
+        assert!(search_bitmap(&needle, &exact, -1, None).is_some());
+        assert!(search_bitmap(&needle, &off_by_one, -1, None).is_none());
+        // similarity -2 -> tol -1: nothing matches, not even exact.
+        assert!(search_bitmap(&needle, &exact, -2, None).is_none());
+        // similarity 100 -> tol 101: diff 101 matches, 102 does not.
+        let diff101 = img(1, 1, vec![201, 100, 100]);
+        let diff102 = img(1, 1, vec![202, 100, 100]);
+        assert!(search_bitmap(&needle, &diff101, 100, None).is_some());
+        assert!(search_bitmap(&needle, &diff102, 100, None).is_none());
+        // similarity 254 -> tol 255: even the opposite colour matches.
+        let opposite = img(1, 1, vec![0, 255, 0]);
+        let black = img(1, 1, vec![0, 0, 0]);
+        assert!(search_bitmap(&black, &opposite, 254, None).is_some());
+        // i32::MAX wraps tol to i32::MIN: never matches, no panic.
+        assert!(search_bitmap(&needle, &exact, i32::MAX, None).is_none());
+        // 1x1 needle in a 1x1 haystack, and an empty haystack.
+        assert_eq!(
+            search_bitmap(&needle, &exact, 0, None),
+            Some(Rect::new(0, 0, 1, 1))
+        );
+        assert!(search_bitmap(&needle, &img(0, 0, Vec::new()), 0, None).is_none());
+    }
+
     /// Wayland-portal-shaped host: `screen_bounds` is EMPTY until the
     /// first capture establishes the session (consent), after which
     /// the granted monitor geometry appears — the Linux backend's

@@ -1625,7 +1625,9 @@ impl X11Capture {
     }
 
     fn capture(&self, rect: Rect) -> Option<ScreenCapture> {
-        if rect.width() <= 0 || rect.height() <= 0 {
+        // Geometric check: wrapping `width()` is positive for an
+        // overflow-inverted region (`left + width` past i32::MAX).
+        if rect.right <= rect.left || rect.bottom <= rect.top {
             return None;
         }
         let setup = self.conn.setup();
