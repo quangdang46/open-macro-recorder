@@ -59,7 +59,9 @@ use openrecorder_engine::settings::Settings;
 use openrecorder_engine::settings_store::{self, config_dir};
 
 use crate::dialogs_edit1::path_field_text;
-use crate::launcher::{probe_paths_bounded, sanitize_hotkey_vk, HotkeyEntry, LauncherStore};
+use crate::launcher::{
+    main_hotkey_conflict, probe_paths_bounded, sanitize_hotkey_vk, HotkeyEntry, LauncherStore,
+};
 use crate::launcher_runtime::LauncherRuntime;
 use crate::{LauncherEditHotkeyForm, LauncherSettingsForm};
 
@@ -290,6 +292,36 @@ pub fn validate_no_duplicate_chord<'a>(
     Ok(())
 }
 
+/// Reject an edit that would arm an enabled entry on the main
+/// window's Record / Step-by-step chord (see
+/// [`main_hotkey_conflict`]). Same transition semantics as
+/// [`validate_no_duplicate_chord`]: only a chord *change* into the
+/// conflict rejects, so a stored entry already on that chord stays
+/// saveable for unrelated edits, and a disabled entry (enabling it
+/// is where the conflict is refused) or an unbound draft chord
+/// never conflicts.
+pub fn validate_no_main_hotkey_conflict(
+    current: &HotkeyEntry,
+    draft: &HotkeyDraft,
+    settings: &Settings,
+) -> Result<(), &'static str> {
+    if !current.enabled {
+        return Ok(());
+    }
+    let vk = sanitize_hotkey_vk(draft.vk);
+    let modifier = draft.modifier & LAUNCHER_MOD_MASK;
+    if vk == 0
+        || (canonical_hotkey_vk(sanitize_hotkey_vk(current.vk)) == canonical_hotkey_vk(vk)
+            && HotkeyModifiers(current.modifier).canonical().0 == modifier)
+    {
+        return Ok(());
+    }
+    match main_hotkey_conflict(vk, modifier, settings) {
+        Some(message) => Err(message),
+        None => Ok(()),
+    }
+}
+
 /// `MacroHotkey.OpenForEditing` OK path end-to-end: validate the draft,
 /// then [`LauncherRuntime::update_entry`] (which unregisters the old
 /// chord and registers the new one — equivalent to C#'s
@@ -298,11 +330,16 @@ pub fn validate_no_duplicate_chord<'a>(
 /// A chord change onto another enabled entry's chord (including an
 /// armed deleted-entry ghost, which keeps its OS registration)
 /// rejects with [`DUPLICATE_CHORD_MESSAGE`] — see
-/// [`validate_no_duplicate_chord`].
+/// [`validate_no_duplicate_chord`]. Moving onto the main window's
+/// Record / Step-by-step chord rejects likewise — see
+/// [`validate_no_main_hotkey_conflict`]; `settings` is the shared
+/// store as currently persisted, so a Record chord changed in the
+/// recorder since the launcher started is honoured.
 pub fn commit_edit(
     runtime: &LauncherRuntime,
     index: usize,
     draft: &HotkeyDraft,
+    settings: &Settings,
 ) -> Result<(), &'static str> {
     let entries = runtime.entries();
     let mut entry = match entries.get(index) {
@@ -321,6 +358,7 @@ pub fn commit_edit(
             .map(|(_, other)| other)
             .chain(ghosts.iter()),
     )?;
+    validate_no_main_hotkey_conflict(&entries[index], draft, settings)?;
     runtime.update_entry(index, entry);
     Ok(())
 }
@@ -4283,7 +4321,10 @@ mod tests {
             modifier: MOD_CTRL,
             verbatim_path: None,
         };
-        assert_eq!(commit_edit(&runtime, 0, &draft), Ok(()));
+        assert_eq!(
+            commit_edit(&runtime, 0, &draft, &Settings::default()),
+            Ok(())
+        );
         let entries = runtime.entries();
         assert_eq!(entries[0].vk, 0x59);
         assert_eq!(entries[0].modifier, MOD_CTRL);
@@ -4296,10 +4337,16 @@ mod tests {
             modifier: 0,
             verbatim_path: None,
         };
-        assert_eq!(commit_edit(&runtime, 0, &bad), Err(INVALID_PATH_MESSAGE));
+        assert_eq!(
+            commit_edit(&runtime, 0, &bad, &Settings::default()),
+            Err(INVALID_PATH_MESSAGE)
+        );
         assert_eq!(runtime.entries()[0].vk, 0x59);
         // out-of-range index is a no-op like a missing ListViewItem
-        assert_eq!(commit_edit(&runtime, 99, &draft), Ok(()));
+        assert_eq!(
+            commit_edit(&runtime, 99, &draft, &Settings::default()),
+            Ok(())
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -4352,7 +4399,7 @@ mod tests {
             verbatim_path: None,
         };
         assert_eq!(
-            commit_edit(&runtime, 1, &onto_held),
+            commit_edit(&runtime, 1, &onto_held, &Settings::default()),
             Err(DUPLICATE_CHORD_MESSAGE)
         );
         assert_eq!(runtime.entries()[1].vk, 0x59);
@@ -4362,7 +4409,10 @@ mod tests {
             modifier: MOD_ALT,
             ..onto_held.clone()
         };
-        assert_eq!(commit_edit(&runtime, 1, &other_mods), Ok(()));
+        assert_eq!(
+            commit_edit(&runtime, 1, &other_mods, &Settings::default()),
+            Ok(())
+        );
         assert_eq!(runtime.entries()[1].modifier, MOD_ALT);
 
         // A disabled entry may take the held chord — it is not
@@ -4375,7 +4425,10 @@ mod tests {
                 ..held.clone()
             },
         ]);
-        assert_eq!(commit_edit(&runtime, 1, &onto_held), Ok(()));
+        assert_eq!(
+            commit_edit(&runtime, 1, &onto_held, &Settings::default()),
+            Ok(())
+        );
         assert_eq!(runtime.entries()[1].vk, 0x58);
 
         // A disabled holder does not block an enabled entry.
@@ -4389,7 +4442,10 @@ mod tests {
                 ..held.clone()
             },
         ]);
-        assert_eq!(commit_edit(&runtime, 1, &onto_held), Ok(()));
+        assert_eq!(
+            commit_edit(&runtime, 1, &onto_held, &Settings::default()),
+            Ok(())
+        );
 
         // Pre-existing stored duplicate, chord untouched: a
         // path-only edit still saves. Moving that entry onto a
@@ -4408,16 +4464,134 @@ mod tests {
             modifier: MOD_CTRL,
             verbatim_path: None,
         };
-        assert_eq!(commit_edit(&runtime, 1, &path_only), Ok(()));
+        assert_eq!(
+            commit_edit(&runtime, 1, &path_only, &Settings::default()),
+            Ok(())
+        );
         let onto_third = HotkeyDraft {
             vk: 0x5A,
             ..path_only
         };
         assert_eq!(
-            commit_edit(&runtime, 1, &onto_third),
+            commit_edit(&runtime, 1, &onto_third, &Settings::default()),
             Err(DUPLICATE_CHORD_MESSAGE)
         );
         assert_eq!(runtime.entries()[1].vk, 0x58);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn commit_edit_rejects_record_and_step_chords_but_allows_dual_use() {
+        // Record / Step-by-step are armed by the recorder whenever
+        // its window is open and never by the launcher: an enabled
+        // entry edited onto either chord would race the recorder
+        // process first-wins — one side silently dead, or the macro
+        // launching where Record/step was meant. Play/Pause and
+        // Abort-playback stay assignable (idle-launches /
+        // playing-pauses-or-aborts), a disabled entry may hold the
+        // chord until enabling refuses, and a stored entry already
+        // on the chord stays saveable while untouched.
+        let dir = temp_dir("main-chord");
+        let mcr = dir.join("ok.mcr");
+        fs::write(&mcr, "Keyboard : A : KeyDown\n").unwrap();
+        let path = mcr.to_string_lossy().to_string();
+        let settings = Settings::default(); // Record Ctrl+R, Step Ctrl+Alt+F10
+        let make_runtime = |entries: Vec<HotkeyEntry>| {
+            let mut platform = MockHost::new();
+            platform.hotkey_registration_ok = true;
+            LauncherRuntime::with_hosts(
+                LauncherStore {
+                    entries,
+                    start_minimized: true,
+                },
+                Arc::new(platform),
+                Box::new(MockHost::new()),
+                Settings::default(),
+            )
+        };
+        let base = HotkeyEntry {
+            vk: 0x58, // X
+            modifier: MOD_CTRL,
+            path: PathBuf::from(&path),
+            enabled: true,
+            registered: false,
+            extra: Default::default(),
+        };
+        let draft = |vk, modifier| HotkeyDraft {
+            path: path.clone(),
+            vk,
+            modifier,
+            verbatim_path: None,
+        };
+
+        let runtime = make_runtime(vec![base.clone()]);
+        assert_eq!(
+            commit_edit(&runtime, 0, &draft(0x52, MOD_CTRL), &settings),
+            Err(crate::launcher::RECORD_CHORD_CONFLICT_MESSAGE)
+        );
+        assert_eq!(
+            runtime.entries()[0].vk,
+            0x58,
+            "rejection leaves store untouched"
+        );
+        assert_eq!(
+            commit_edit(&runtime, 0, &draft(0x79, MOD_CTRL | MOD_ALT), &settings),
+            Err(crate::launcher::STEP_CHORD_CONFLICT_MESSAGE)
+        );
+        // Win+Ctrl+R is a different chord from Ctrl+R.
+        assert_eq!(
+            commit_edit(&runtime, 0, &draft(0x52, MOD_CTRL | MOD_WIN), &settings),
+            Ok(())
+        );
+        // Play/Pause (Ctrl+P) and Abort-playback (Ctrl+Q) dual use.
+        assert_eq!(
+            commit_edit(&runtime, 0, &draft(0x50, MOD_CTRL), &settings),
+            Ok(())
+        );
+        assert_eq!(
+            commit_edit(&runtime, 0, &draft(0x51, MOD_CTRL), &settings),
+            Ok(())
+        );
+
+        // Alias spelling: Record on generic Shift (0x10) blocks an
+        // entry moved onto left Shift (0xA0), same physical key.
+        let mut alias_settings = Settings::default();
+        alias_settings.record_key = 0x10;
+        alias_settings.record_key_mod = HotkeyModifiers(MOD_CTRL);
+        let runtime = make_runtime(vec![base.clone()]);
+        assert_eq!(
+            commit_edit(&runtime, 0, &draft(0xA0, MOD_CTRL), &alias_settings),
+            Err(crate::launcher::RECORD_CHORD_CONFLICT_MESSAGE)
+        );
+
+        // Disabled entry may take the Record chord (not armed).
+        let runtime = make_runtime(vec![HotkeyEntry {
+            enabled: false,
+            ..base.clone()
+        }]);
+        assert_eq!(
+            commit_edit(&runtime, 0, &draft(0x52, MOD_CTRL), &settings),
+            Ok(())
+        );
+
+        // Stored entry already on the Record chord: path-only edit
+        // saves; moving off and back on rejects.
+        let runtime = make_runtime(vec![HotkeyEntry {
+            vk: 0x52,
+            ..base.clone()
+        }]);
+        assert_eq!(
+            commit_edit(&runtime, 0, &draft(0x52, MOD_CTRL), &settings),
+            Ok(())
+        );
+        assert_eq!(
+            commit_edit(&runtime, 0, &draft(0x58, MOD_CTRL), &settings),
+            Ok(())
+        );
+        assert_eq!(
+            commit_edit(&runtime, 0, &draft(0x52, MOD_CTRL), &settings),
+            Err(crate::launcher::RECORD_CHORD_CONFLICT_MESSAGE)
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -1542,3 +1542,110 @@ ENDIF
     assert!(!f.engine.is_paused());
     assert!(f.rig.messages().is_empty());
 }
+
+// ---------- audit pins: crossing IF/REPEAT the other way round,
+// deeply nested structure through real playback ----------
+
+/// Crossing structure, ELSE inside the loop but ENDIF after the
+/// ENDREPEAT, on the FALSE path (the true path is
+/// `else_skip_crossing_endrepeat_pops_repeater`): the IF skip lands
+/// on the ELSE inside the body, so the else body is part of the
+/// loop and runs once per iteration; the ENDIF after the loop is
+/// then a plain no-op. Expected: B, B, C.
+#[test]
+fn if_false_else_inside_repeat_endif_after_endrepeat_repeats_else_body() {
+    let f = fixture(
+        "\
+REPEAT : 2 : 0 : 0 :  : 0 : 0
+IF PROCESS EXISTS : no_such_process_xyz
+Keyboard : A : KeyDown
+ELSE
+Keyboard : B : KeyDown
+ENDREPEAT
+ENDIF
+Keyboard : C : KeyDown
+",
+    );
+    start_and_wait(&f);
+    assert_eq!(
+        f.rig.send_keys(),
+        with_stop_cleanup(vec![key(66), key(66), key(67)])
+    );
+    assert!(f.rig.messages().is_empty());
+}
+
+/// Crossing structure, IF body inside the loop but ELSE/ENDIF after
+/// the ENDREPEAT, on the TRUE path (the false path is
+/// `if_false_skip_crossing_endrepeat_pops_repeater`): the body runs
+/// once per iteration, and the ELSE reached after the loop skips
+/// its body to the ENDIF instead of running it. Expected: A, A, C.
+#[test]
+fn if_true_body_inside_repeat_else_after_endrepeat_skips_else_body() {
+    let f = fixture(
+        "\
+REPEAT : 2 : 0 : 0 :  : 0 : 0
+IF PROCESS EXISTS : some_process
+Keyboard : A : KeyDown
+ENDREPEAT
+ELSE
+Keyboard : B : KeyDown
+ENDIF
+Keyboard : C : KeyDown
+",
+    );
+    f.rig.process_exists_result.store(true, Ordering::SeqCst);
+    start_and_wait(&f);
+    assert_eq!(
+        f.rig.send_keys(),
+        with_stop_cleanup(vec![key(65), key(65), key(67)])
+    );
+    assert!(f.rig.messages().is_empty());
+}
+
+/// Deeply nested mixed structure through real playback: 64 REPEATs
+/// around 64 IFs (all true) run the innermost body exactly once and
+/// unwind cleanly, and a false outermost IF skips 64 nested IFs to
+/// its ELSE. No recursion is involved on either path, so depth is
+/// bounded by the command list, not the call stack.
+#[test]
+fn deeply_nested_repeat_and_if_playback() {
+    const DEPTH: usize = 64;
+    let mut text = String::new();
+    for _ in 0..DEPTH {
+        text.push_str("REPEAT : 1 : 0 : 0 :  : 0 : 0\n");
+    }
+    for _ in 0..DEPTH {
+        text.push_str("IF PROCESS EXISTS : some_process\n");
+    }
+    text.push_str("Keyboard : A : KeyDown\n");
+    for _ in 0..DEPTH {
+        text.push_str("ENDIF\n");
+    }
+    for _ in 0..DEPTH {
+        text.push_str("ENDREPEAT\n");
+    }
+    text.push_str("Keyboard : C : KeyDown\n");
+    let f = fixture(&text);
+    f.rig.process_exists_result.store(true, Ordering::SeqCst);
+    start_and_wait(&f);
+    assert_eq!(f.rig.send_keys(), with_stop_cleanup(vec![key(65), key(67)]));
+    assert!(f.rig.messages().is_empty());
+
+    // The rig answers every IF PROCESS EXISTS the same way, so the
+    // false outermost condition is IF ITERATION (no loop is active);
+    // the 64 nested IFs would all be true if the skip failed.
+    let mut text = String::from("IF ITERATION EQUALS : 1 : 0\n");
+    for _ in 0..DEPTH {
+        text.push_str("IF PROCESS EXISTS : some_process\n");
+    }
+    text.push_str("Keyboard : A : KeyDown\n");
+    for _ in 0..DEPTH {
+        text.push_str("ENDIF\n");
+    }
+    text.push_str("ELSE\nKeyboard : B : KeyDown\nENDIF\nKeyboard : C : KeyDown\n");
+    let f = fixture(&text);
+    f.rig.process_exists_result.store(true, Ordering::SeqCst);
+    start_and_wait(&f);
+    assert_eq!(f.rig.send_keys(), with_stop_cleanup(vec![key(66), key(67)]));
+    assert!(f.rig.messages().is_empty());
+}

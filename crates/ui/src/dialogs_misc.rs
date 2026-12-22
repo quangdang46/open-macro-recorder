@@ -1213,6 +1213,28 @@ impl ScheduleSpec {
         Ok(())
     }
 
+    /// Whether this is a one-time pick in a minute that has
+    /// already passed, judged at the picker's minute precision
+    /// against `now` (also minute precision). The backends roll
+    /// a past one-time boundary forward to about a minute from
+    /// registration, so an explicitly past pick (a wrong
+    /// day/month, or reopening an entry that already fired and
+    /// clicking OK unchanged) runs the macro almost immediately
+    /// instead of at the picked time — the shell confirms first
+    /// instead of closing as if the picked time were honoured.
+    /// The current minute is NOT past: the picker defaults to
+    /// now, and OK within that minute is the ordinary
+    /// run-right-away path. Recurring frequencies are exempt:
+    /// a past first-run there is the normal start boundary and
+    /// the next matching slot is in the future.
+    pub fn onetime_pick_is_past(&self, now: FirstRunDateTime) -> bool {
+        if self.frequency != ScheduleFrequency::OneTime {
+            return false;
+        }
+        let key = |dt: FirstRunDateTime| (dt.year, dt.month, dt.day, dt.hour, dt.minute);
+        key(self.first_run) < key(now)
+    }
+
     /// Rebuild the dialog state from a stored entry so reopening
     /// the scheduler for an already-scheduled macro EDITS that
     /// schedule instead of silently resetting every field to the
@@ -2836,6 +2858,13 @@ mod tests {
         assert!(FirstRunDateTime::parse("2023-02-29 10:00").is_none());
         assert!(FirstRunDateTime::parse("2024-13-01 10:00").is_none());
         assert!(FirstRunDateTime::parse("2024-01-01 24:00").is_none());
+        assert!(FirstRunDateTime::parse("2024-01-01 23:60").is_none());
+        // Short-month days typed into the picker are invalid
+        // dates, not a monthly day-31 schedule: February 30 and
+        // April 31 never parse (a Monthly pick starts from a
+        // real 31st and skips short months at the backend).
+        assert!(FirstRunDateTime::parse("2024-02-30 10:00").is_none());
+        assert!(FirstRunDateTime::parse("2024-04-31 10:00").is_none());
         assert!(FirstRunDateTime::parse("not a date").is_none());
         assert!(FirstRunDateTime::parse("2024-01-01").is_none());
         assert!(FirstRunDateTime::parse("2024-01-01 10:00 extra").is_none());
@@ -2918,6 +2947,49 @@ mod tests {
         assert_eq!(draft.to_spec().unwrap_err(), ScheduleError::InvalidFirstRun);
         let ok = ScheduleDraft::from_spec(&spec, "/tmp/x.mcr");
         assert_eq!(ok.to_spec().unwrap(), spec);
+    }
+
+    #[test]
+    fn schedule_onetime_past_pick_needs_confirmation() {
+        // A one-time pick in an already-passed minute rolls
+        // forward to about a minute after registration on every
+        // backend, so the shell must confirm it instead of
+        // silently running the macro right away. The current
+        // minute (the picker default) and any future pick are
+        // ordinary; recurring frequencies never need the
+        // confirmation, a past first-run is their normal start
+        // boundary.
+        let now = FirstRunDateTime {
+            year: 2026,
+            month: 3,
+            day: 15,
+            hour: 9,
+            minute: 5,
+        };
+        let pick = |frequency, year, month, day, hour, minute| ScheduleSpec {
+            frequency,
+            hours: 0,
+            minutes: 1,
+            first_run: FirstRunDateTime {
+                year,
+                month,
+                day,
+                hour,
+                minute,
+            },
+        };
+        use ScheduleFrequency as F;
+        assert!(pick(F::OneTime, 2026, 3, 15, 9, 4).onetime_pick_is_past(now));
+        assert!(pick(F::OneTime, 2026, 3, 14, 9, 5).onetime_pick_is_past(now));
+        assert!(pick(F::OneTime, 2025, 3, 15, 9, 5).onetime_pick_is_past(now));
+        assert!(!pick(F::OneTime, 2026, 3, 15, 9, 5).onetime_pick_is_past(now));
+        assert!(!pick(F::OneTime, 2026, 3, 15, 9, 6).onetime_pick_is_past(now));
+        for frequency in [F::Daily, F::Weekly, F::Monthly, F::Every] {
+            assert!(
+                !pick(frequency, 2020, 1, 1, 0, 0).onetime_pick_is_past(now),
+                "{frequency:?}"
+            );
+        }
     }
 
     #[test]

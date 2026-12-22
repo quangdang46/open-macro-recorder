@@ -41,7 +41,10 @@ use std::sync::mpsc::channel;
 use std::time::Duration;
 
 use openrecorder_engine::single_instance::AcquireError;
-use openrecorder_ui::launcher::{fold_launcher_text, next_sort, HotkeyEntry};
+use openrecorder_ui::launcher::{
+    fold_launcher_text, main_hotkey_conflict, next_sort, HotkeyEntry,
+    RECORD_CHORD_CONFLICT_MESSAGE, STEP_CHORD_CONFLICT_MESSAGE,
+};
 use openrecorder_ui::launcher_dialogs::{
     self, commit_edit, commit_settings, settings_draft_from_form, LauncherSettingsCommitError,
 };
@@ -1280,7 +1283,7 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
         window.on_row_toggled(move |row, enabled| {
             guard_ui_action(|| {
                 let Some(win) = weak.upgrade() else { return };
-                let accepted = {
+                let refusal = {
                     let mut st = state.borrow_mut();
                     if st.dialog_open {
                         return;
@@ -1294,17 +1297,17 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
                         return;
                     };
                     st.reset_type_ahead();
-                    let accepted = toggle_row_enabled(&mut st, idx, enabled);
+                    let refusal = toggle_row_enabled(&mut st, idx, enabled);
                     // C# lstHotKeys_ItemChecked repaints the row via
                     // FormatListItem — refresh so the tick/enabled state
                     // shows without waiting for an unrelated refresh.
                     // On a duplicate-chord refusal this also reverts
                     // the checkbox before the notice below.
                     st.refresh_rows(&win);
-                    accepted
+                    refusal
                 };
-                if !accepted {
-                    show_duplicate_chord_message();
+                if let Some(message) = refusal {
+                    show_chord_refusal_message(message);
                 }
             });
         });
@@ -2370,13 +2373,13 @@ fn key_toggle(state: &Rc<RefCell<LauncherState>>, window: &LauncherWindow) {
             .map(|e| e.enabled)
             .unwrap_or(true)
     };
-    let accepted = {
+    let refusal = {
         let mut st = state.borrow_mut();
         toggle_row_enabled(&mut st, idx, !enabled)
     };
     state.borrow_mut().refresh_rows(window);
-    if !accepted {
-        show_duplicate_chord_message();
+    if let Some(message) = refusal {
+        show_chord_refusal_message(message);
     }
 }
 
@@ -2577,12 +2580,39 @@ fn type_ahead_target(texts: &[String], needle: &str, cur: Option<usize>) -> Opti
 /// bin-side snapshot (display) and the runtime ghost (OS chord +
 /// dispatch), like C#'s `IsEnabled` setter on the orphaned
 /// `MacroHotkey`. Before this, `set_enabled(ghost_id)` missed the
-/// store lookup and the checkbox silently reverted. Returns `false`
-/// when enabling was refused as a duplicate chord (the entry stays
-/// disabled; the caller refreshes so the checkbox reverts, then
-/// shows [`launcher_dialogs::DUPLICATE_CHORD_MESSAGE`]).
-fn toggle_row_enabled(st: &mut LauncherState, idx: usize, enabled: bool) -> bool {
-    if is_ghost_row(idx) {
+/// store lookup and the checkbox silently reverted. Returns the
+/// refusal text when enabling was refused (the entry stays
+/// disabled; the caller
+/// refreshes so the checkbox reverts, then shows the refusal text):
+/// a duplicate chord ([`launcher_dialogs::DUPLICATE_CHORD_MESSAGE`])
+/// or the main window's Record / Step-by-step chord
+/// ([`main_hotkey_conflict`], checked against the shared settings
+/// as currently persisted so a chord changed in the recorder since
+/// the launcher started is honoured — the runtime backstop uses
+/// its engine snapshot).
+fn toggle_row_enabled(st: &mut LauncherState, idx: usize, enabled: bool) -> Option<&'static str> {
+    if enabled {
+        let chord = if is_ghost_row(idx) {
+            st.ghosts
+                .get(idx - GHOST_ROW_ID_BASE)
+                .filter(|g| !g.enabled)
+                .map(|g| (g.vk, g.modifier))
+        } else {
+            st.runtime
+                .entries()
+                .get(idx)
+                .filter(|e| !e.enabled)
+                .map(|e| (e.vk, e.modifier))
+        };
+        if let Some((vk, modifier)) = chord {
+            if let Some(message) =
+                main_hotkey_conflict(vk, modifier, &openrecorder_engine::load_settings())
+            {
+                return Some(message);
+            }
+        }
+    }
+    let accepted = if is_ghost_row(idx) {
         let slot = idx - GHOST_ROW_ID_BASE;
         // The runtime ghost is keyed by the row id (`ListViewItem.Tag`
         // identity) — chord fields can alias between ghost rows.
@@ -2599,15 +2629,37 @@ fn toggle_row_enabled(st: &mut LauncherState, idx: usize, enabled: bool) -> bool
         }
     } else {
         st.runtime.set_enabled(idx, enabled)
+    };
+    if accepted {
+        None
+    } else {
+        // The runtime refused: a duplicate chord, or its engine
+        // snapshot still holds a Record / Step-by-step chord the
+        // persisted settings have since moved off — name that
+        // conflict when the snapshot sees one.
+        let chord = if is_ghost_row(idx) {
+            st.ghosts
+                .get(idx - GHOST_ROW_ID_BASE)
+                .map(|g| (g.vk, g.modifier))
+        } else {
+            st.runtime.entries().get(idx).map(|e| (e.vk, e.modifier))
+        };
+        Some(
+            chord
+                .and_then(|(vk, modifier)| {
+                    main_hotkey_conflict(vk, modifier, &st.runtime.engine_settings())
+                })
+                .unwrap_or(launcher_dialogs::DUPLICATE_CHORD_MESSAGE),
+        )
     }
 }
 
-/// Duplicate-chord refusal notice for the enable checkbox — same
+/// Chord-refusal notice for the enable checkbox — same
 /// single-arg MessageBox shape as the edit dialog's rejections.
-fn show_duplicate_chord_message() {
+fn show_chord_refusal_message(message: &str) {
     openrecorder_ui::dialog_shell::native_message_box(
         "",
-        launcher_dialogs::DUPLICATE_CHORD_MESSAGE,
+        message,
         openrecorder_ui::dialog_shell::NativeMessageIcon::None,
         openrecorder_ui::dialog_shell::NativeMessageButtons::Ok,
     );
@@ -3452,7 +3504,14 @@ fn edit_dialog_modal(
                                                         .filter(|(i, _)| *i != slot)
                                                         .map(|(_, g)| g),
                                                 ),
-                                            ) {
+                                            )
+                                            .and_then(|()| {
+                                                launcher_dialogs::validate_no_main_hotkey_conflict(
+                                                    &current,
+                                                    &draft,
+                                                    &openrecorder_engine::load_settings(),
+                                                )
+                                            }) {
                                                 Ok(()) => {
                                                     if let Some(entry) = st.ghosts.get_mut(slot) {
                                                         *entry = edited;
@@ -3473,7 +3532,12 @@ fn edit_dialog_modal(
                             }
                             res
                         }
-                        None => commit_edit(&runtime, index, &draft),
+                        None => commit_edit(
+                            &runtime,
+                            index,
+                            &draft,
+                            &openrecorder_engine::load_settings(),
+                        ),
                     };
                     match committed {
                         Ok(()) => {
@@ -3513,12 +3577,16 @@ fn edit_dialog_modal(
                             // invalid values stick on the entry (no re-register;
                             // hotkeys stay down until the dialog closes). For a
                             // ghost row the mutation sticks on the snapshot.
-                            // A duplicate-chord refusal is the exception:
-                            // sticking the fields would store/arm exactly
-                            // the duplicate being refused, so nothing is
+                            // A chord-conflict refusal (duplicate entry,
+                            // or the main window's Record / Step-by-step
+                            // chord) is the exception: sticking the
+                            // fields would store/arm exactly the
+                            // conflict being refused, so nothing is
                             // written and the dialog stays open to pick
                             // a different hotkey.
-                            let duplicate = message == launcher_dialogs::DUPLICATE_CHORD_MESSAGE;
+                            let duplicate = message == launcher_dialogs::DUPLICATE_CHORD_MESSAGE
+                                || message == RECORD_CHORD_CONFLICT_MESSAGE
+                                || message == STEP_CHORD_CONFLICT_MESSAGE;
                             if !duplicate {
                                 match ghost_slot {
                                     Some(slot) => {
@@ -5984,7 +6052,7 @@ mod tests {
             .split(concat!("fn toggle_row", "_enabled("))
             .nth(1)
             .and_then(|rest| {
-                rest.split(concat!("fn show_duplicate", "_chord_message("))
+                rest.split(concat!("fn show_chord", "_refusal_message("))
                     .next()
             })
             .expect("toggle_row_enabled fn body");
