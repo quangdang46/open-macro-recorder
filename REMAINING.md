@@ -7,6 +7,31 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Three more audit slices merged 2026-12-23 (merged head
+  21aefcd, targeted green `-j1`: engine mcr_parse
+  encoding/NUL 3/0, engine lib vararith 4/0, ui step
+  4/0 Xvfb): NUL padding at .mcr line boundaries (EOF,
+  line start/end) no longer silently drops bare-keyword
+  or LABEL lines on load, interior NUL stays verbatim,
+  and the encoding/line-ending matrix (UTF-16/32 BOM,
+  cp1252 bytes, CR/CRLF/mixed, no trailing newline)
+  save/reloads identically; step-by-step playback
+  advance, flow-row stepping and pause/stop/restart
+  transitions audited clean and pinned; clipboard
+  counter / IF ITERATION / REPEAT count / DELAY
+  arithmetic edges (overflow, MOD 0, negative counts)
+  audited clean and pinned. Residuals: a TYPE TEXT
+  payload truly ending in NUL is now treated as padding
+  (indistinguishable), legacy double-byte codepages
+  without BOM stay mojibake by deliberate pin, and two
+  pre-existing mcr_parse corpus tests
+  (all_valid_fixtures_parse, corpus_covers_all_command_types)
+  fail on base and merged head alike over fixture
+  36-field-edge-numeric line 15 (REPEAT random upper
+  99999999999999999999 int.Parse overflow) — owed as its
+  own slice; real Windows/macOS/desktop behaviour
+  remains DOC-20, maintainer decisions, glyph/halftone
+  oracle.
+- Three more audit slices merged 2026-12-23 (merged head
   970ef79 + pin fix d647fc0, targeted `-j1`: engine
   flow_edges 49/0, ui launcher 133/0 + edit_toggle_drop
   1/0 Xvfb; ui schedule_ 11/13 — 2 calendar-keyboard
