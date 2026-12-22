@@ -292,8 +292,14 @@ impl SettingsDraft {
                 HotkeyChord::from_settings(s.step_by_step_play_key, s.step_by_step_play_key_mod),
             )
         });
+        // Effective-chord unchanged: respelling a stored chord to
+        // its alias VK (or dropping stray modifier bits) arms the
+        // same chord, so a pre-existing conflict stays exempt.
         let unchanged = |draft: HotkeyChord, stored: Option<HotkeyChord>| {
-            stored.is_some_and(|s| draft.vk == s.vk && draft.mods.canonical() == s.mods.canonical())
+            stored.is_some_and(|s| {
+                canonical_hotkey_vk(draft.vk) == canonical_hotkey_vk(s.vk)
+                    && draft.mods.canonical() == s.mods.canonical()
+            })
         };
         let pairs = [
             (
@@ -2495,6 +2501,50 @@ mod tests {
         d.spy_mode = !d.spy_mode;
         d.commit(&mut s).unwrap();
         assert_eq!(s.abort_play_key, 0x2A);
+    }
+
+    #[test]
+    fn validate_hotkeys_allows_pairs_that_are_never_armed_together() {
+        // Only co-armed pairs conflict: idle arms Play/Pause +
+        // Record + Step-by-step, recording arms Record +
+        // Abort-record, playback arms Abort-playback + Play/Pause.
+        // The remaining pairs share a chord by design (the defaults
+        // already give Abort-playback and Abort-record Ctrl+Q), so
+        // assigning them alike must not reject.
+        let mut d = SettingsDraft::from_settings(&Settings::default());
+        assert_eq!(d.abort_play, d.abort_rec, "defaults share Ctrl+Q");
+        assert!(d.validate_hotkeys().is_ok());
+        // Abort-playback onto Record / Step-by-step, Abort-record
+        // onto Play/Pause / Step-by-step: never armed together.
+        let mut d = SettingsDraft::from_settings(&Settings::default());
+        d.abort_play = d.record;
+        assert!(d.validate_hotkeys().is_ok());
+        let mut d = SettingsDraft::from_settings(&Settings::default());
+        d.abort_play = d.step_by_step;
+        assert!(d.validate_hotkeys().is_ok());
+        let mut d = SettingsDraft::from_settings(&Settings::default());
+        d.abort_rec = d.pause_play;
+        assert!(d.validate_hotkeys().is_ok());
+        let mut d = SettingsDraft::from_settings(&Settings::default());
+        d.abort_rec = d.step_by_step;
+        assert!(d.validate_hotkeys().is_ok());
+    }
+
+    #[test]
+    fn settings_commit_respelling_stored_alias_conflict_still_saves() {
+        // A stored alias conflict (Snapshot Play/Pause, Print
+        // Abort-playback) respelled to the exact same spelling
+        // arms the identical chord, so the pre-existing-conflict
+        // exemption still applies instead of wedging the edit.
+        let mut s = Settings::default();
+        s.pause_play_key = 0x2C;
+        s.pause_play_key_mod = HotkeyModifiers::CONTROL;
+        s.abort_play_key = 0x2A;
+        s.abort_play_key_mod = HotkeyModifiers::CONTROL;
+        let mut d = SettingsDraft::from_settings(&s);
+        d.abort_play = chord(0x2C, HotkeyModifiers::CONTROL);
+        d.commit(&mut s).unwrap();
+        assert_eq!(s.abort_play_key, 0x2C);
     }
 
     #[test]

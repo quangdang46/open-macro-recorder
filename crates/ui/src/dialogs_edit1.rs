@@ -49,8 +49,8 @@ use openrecorder_engine::command::{
     SharedCommand, WaitForProcessDialogFields, WaitForUserDialogFields, WaitForWindowDialogFields,
 };
 use openrecorder_engine::primitives::{
-    culture_contains, key_name_by_vk, vk_by_key_name, CoordinatesMode, HotkeyModifiers,
-    KeyboardEventType, MouseEventCodes,
+    canonical_hotkey_vk, culture_contains, hotkey_chords_collide, key_name_by_vk, vk_by_key_name,
+    CoordinatesMode, HotkeyModifiers, KeyboardEventType, MouseEventCodes,
 };
 use openrecorder_engine::PlatformHost;
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
@@ -1640,15 +1640,26 @@ impl WaitForUserDraft {
         if self.wait_index != 0 && self.hotkey_vk <= 0 {
             return Err(DialogReject::Message("Enter a hotkey please"));
         }
-        // Canonical modifiers (Win included): a Win resume chord
+        // Effective chords, like playback's own conflict check:
+        // canonical modifiers (Win included, so a Win resume chord
         // next to a plain abort chord is a different chord, and
-        // stray stored bits do not disguise an identical one.
+        // stray stored bits do not disguise an identical one) and
+        // canonical VK spellings (Print vs Snapshot, generic vs
+        // left-hand modifiers grab the same physical key, so an
+        // alias resume chord kills abort exactly like the exact
+        // spelling). The unchanged exemption is effective too:
+        // respelling a stored conflicting chord to its alias (or
+        // to the abort spelling) arms the same chord the stored
+        // command already carried, so it must not wedge the edit.
         if self.wait_index != 0
-            && abort_vk > 0
-            && self.hotkey_vk == abort_vk
-            && HotkeyModifiers(self.hotkey_mods).canonical() == abort_mods.canonical()
+            && hotkey_chords_collide(
+                self.hotkey_vk,
+                HotkeyModifiers(self.hotkey_mods),
+                abort_vk,
+                abort_mods,
+            )
             && (prev.wait_for_anything
-                || prev.key != self.hotkey_vk
+                || canonical_hotkey_vk(prev.key) != canonical_hotkey_vk(self.hotkey_vk)
                 || prev.modifiers.canonical() != HotkeyModifiers(self.hotkey_mods).canonical())
         {
             return Err(DialogReject::Message(
@@ -3095,6 +3106,44 @@ mod tests {
             .apply_with_abort_chord(&mut cmd, abort_vk, HotkeyModifiers::CONTROL)
             .is_err());
         assert!(cmd.wait_for_anything);
+
+        // Alias spellings of the abort key conflict like the exact
+        // spelling: Print (0x2A) and Snapshot (0x2C) grab the same
+        // physical key, so moving the resume chord onto Print next
+        // to a Snapshot abort chord rejects.
+        let mut cmd = WaitForUserCommand::new();
+        cmd.wait_for_anything = false;
+        cmd.key = 65;
+        cmd.modifiers = HotkeyModifiers::CONTROL;
+        let mut draft = WaitForUserDraft::load(&cmd).unwrap();
+        draft.hotkey_vk = 0x2A;
+        assert!(draft
+            .apply_with_abort_chord(&mut cmd, 0x2C, HotkeyModifiers::CONTROL)
+            .is_err());
+        assert_eq!(cmd.key, 65);
+        // Right-hand variants are distinct keys, not aliases.
+        draft.hotkey_vk = 0xA1; // right Shift
+        draft
+            .apply_with_abort_chord(&mut cmd, 0xA0, HotkeyModifiers::CONTROL)
+            .unwrap();
+
+        // A stored alias conflict left effectively untouched saves,
+        // including respelling it to the abort chord's own
+        // spelling: the armed chord is the one already stored.
+        let mut cmd = WaitForUserCommand::new();
+        cmd.wait_for_anything = false;
+        cmd.key = 0x2A;
+        cmd.modifiers = HotkeyModifiers::CONTROL;
+        let mut draft = WaitForUserDraft::load(&cmd).unwrap();
+        draft.timeout_text = "7000".to_string();
+        draft
+            .apply_with_abort_chord(&mut cmd, 0x2C, HotkeyModifiers::CONTROL)
+            .unwrap();
+        draft.hotkey_vk = 0x2C;
+        draft
+            .apply_with_abort_chord(&mut cmd, 0x2C, HotkeyModifiers::CONTROL)
+            .unwrap();
+        assert_eq!(cmd.key, 0x2C);
 
         // Staying in any-activity mode never arms the chord.
         draft.wait_index = 0;
