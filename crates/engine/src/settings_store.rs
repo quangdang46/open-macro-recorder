@@ -12576,13 +12576,16 @@ mod tests {
                 br#"{"Hotkeys":[],"Hotkeys":[]}"#.as_slice(),
                 LAUNCHER_PAYLOAD,
             ),
-            // Scheduler: unknown entry key, unknown/null
+            // Scheduler: case-variant entry key, unknown/null
             // Frequency, null/wrong-typed strings, wrong-typed
             // or out-of-i32 numerics, non-object element.
+            // (Unknown entry keys are NOT lossy any more: the
+            // entry carries them verbatim across load/save, like
+            // launcher foreign keys — see the valid list below.)
             (
-                "xproc-lossy-scheduled-unknown",
+                "xproc-lossy-scheduled-variant",
                 "scheduled.json",
-                br#"[{"File":"a.mcr","FutureKey":1}]"#.as_slice(),
+                br#"[{"file":"a.mcr","Frequency":"Weekly"}]"#.as_slice(),
                 SCHEDULED_PAYLOAD,
             ),
             (
@@ -12659,7 +12662,8 @@ mod tests {
         // every slot blocked — including launcher coercions the
         // load preserves (`"88"`, `Enabled: 0`), launcher foreign
         // keys (the real save keeps them verbatim), a scheduler
-        // entry relying on absent-field defaults, and empty
+        // entry relying on absent-field defaults or carrying
+        // an unknown/future key verbatim, and empty
         // stores.
         for (tag, name, original, payload) in [
             (
@@ -12691,6 +12695,12 @@ mod tests {
                 "xproc-empty-scheduled",
                 "scheduled.json",
                 "[]",
+                SCHEDULED_PAYLOAD,
+            ),
+            (
+                "xproc-foreign-scheduled",
+                "scheduled.json",
+                "[{\"File\":\"a.mcr\",\"FutureKey\":1}]",
                 SCHEDULED_PAYLOAD,
             ),
         ] {
