@@ -593,16 +593,37 @@ impl PlatformHost for MockHost {
         if text.as_deref().is_some_and(|t| t.len() > max_bytes) {
             return ClipboardFormatsSnapshot::TooLarge;
         }
+        if text.is_none() {
+            // Unreadable (`None`, vs empty-but-readable
+            // `Some("")`): nothing was retained, so this is a
+            // partial snapshot like the Windows backend's
+            // open/enumeration failure — reporting a clean
+            // snapshot would let the dance "restore" the
+            // unreadable state over the typed text with no
+            // lost-contents warning.
+            return ClipboardFormatsSnapshot::Partial;
+        }
         ClipboardFormatsSnapshot::Snapshot(Box::new(MockClipboardSnapshot { text }))
     }
 
     fn clipboard_restore_formats(&self, snapshot: Box<dyn Any + Send>) {
+        let _ = self.clipboard_try_restore_formats(snapshot);
+    }
+
+    fn clipboard_try_restore_formats(&self, snapshot: Box<dyn Any + Send>) -> bool {
         self.record(
             "clipboard_restore_formats",
             format!("<{} bytes>", snapshot_size_hint(&snapshot)),
         );
-        if let Some(snap) = snapshot.downcast_ref::<MockClipboardSnapshot>() {
-            *self.clipboard_text.lock().unwrap() = snap.text.clone();
+        match snapshot.downcast::<MockClipboardSnapshot>() {
+            Ok(snap) => {
+                *self.clipboard_text.lock().unwrap() = snap.text.clone();
+                true
+            }
+            // Foreign payload: nothing was restored, so report
+            // the loss like the Windows backend instead of
+            // passing it off as a clean restore.
+            Err(_) => false,
         }
     }
 
@@ -1312,6 +1333,42 @@ mod tests {
         host.clipboard_set_text("changed");
         host.clipboard_restore_formats(snap);
         assert_eq!(host.clipboard_get_text().as_deref(), Some("payload"));
+    }
+
+    #[test]
+    fn clipboard_formats_snapshot_unreadable_warns_instead_of_clean_restore() {
+        // `clipboard_text: None` is this mock's unreadable state
+        // (empty-but-readable is `Some("")`, like the shipped
+        // backends). An all-formats snapshot taken over it retained
+        // nothing, so it must read as partial — the dance then
+        // warns once that the previous contents may not come back
+        // instead of "restoring" the unreadable state cleanly and
+        // silently. The typed text stays: no fallback was retained.
+        let mut host = MockHost::new();
+        host.clipboard_formats_supported = true;
+        assert_eq!(host.clipboard_get_text(), None);
+        let mut playback = MockHost::new();
+        crate::clipboard::type_text_via_clipboard(|| "typed".to_string(), &host, &mut playback);
+        assert_eq!(host.clipboard_get_text().as_deref(), Some("typed"));
+        let warnings = host.take_backend_warnings();
+        assert_eq!(warnings.len(), 1, "warnings {warnings:?}");
+        assert!(
+            warnings[0].contains("could not snapshot every clipboard format"),
+            "warnings {warnings:?}"
+        );
+    }
+
+    #[test]
+    fn clipboard_try_restore_formats_foreign_payload_reports_loss() {
+        // A payload this host never produced restores nothing;
+        // reporting success would let a caller pass the loss off
+        // as a clean restore (the Windows backend reports
+        // `false` for the same guard).
+        let mut host = MockHost::new();
+        host.clipboard_formats_supported = true;
+        host.clipboard_set_text("keep");
+        assert!(!host.clipboard_try_restore_formats(Box::new(42u32)));
+        assert_eq!(host.clipboard_get_text().as_deref(), Some("keep"));
     }
 
     #[test]
