@@ -250,6 +250,89 @@ pub fn version_line(name: &str) -> String {
     format!("{name} {}", env!("CARGO_PKG_VERSION"))
 }
 
+/// The known option a mistyped `arg` most likely meant, for
+/// "did you mean" usage errors: a near-miss spelling (`--outpu`,
+/// `--licenced`), an abbreviation (`--abortkeym`), the single-dash
+/// or slash spelling of a long option (`-output`, `/help`), or a
+/// case variant (`-O`). `None` when nothing is close — guessing at
+/// a genuinely unknown flag (`--bogus`) would mislead. Comparison
+/// ignores leading `-`/`/` and case and any `=value` tail, so the
+/// caller passes the argument exactly as typed.
+pub fn option_suggestion<'a>(arg: &str, known: &[&'a str]) -> Option<&'a str> {
+    fn bare(option: &str) -> String {
+        option
+            .split('=')
+            .next()
+            .unwrap_or(option)
+            .trim_start_matches(['-', '/'])
+            .to_ascii_lowercase()
+    }
+    let typed = bare(arg);
+    // A crafted mega-argument must not turn the suggestion scan
+    // into work proportional to its length; no real option is
+    // anywhere near this long.
+    if typed.is_empty() || typed.len() > 64 {
+        return None;
+    }
+    // Exact modulo dashes/slash/case (`-output`, `/help`, `-O`).
+    // Prefer the longest spelling so `-help` suggests `--help`,
+    // not a shorter alias that also normalises equal.
+    if let Some(hit) = known
+        .iter()
+        .filter(|k| bare(k) == typed)
+        .max_by_key(|k| k.len())
+    {
+        return Some(hit);
+    }
+    // Abbreviation: the typed text is a prefix of a known option
+    // (`--abortkeym` -> `--abortkeymod`, never `--abortkey` just
+    // because that is a prefix of the typed text). Shortest such
+    // option wins (`--abortke` -> `--abortkey`).
+    if typed.len() >= 3 {
+        if let Some(hit) = known
+            .iter()
+            .filter(|k| bare(k).starts_with(&typed))
+            .min_by_key(|k| bare(k).len())
+        {
+            return Some(hit);
+        }
+    }
+    // Near miss by edit distance, tighter for short names: any
+    // single letter is one edit from `-o`, so `-x` must not
+    // "suggest" it — one/two-letter input only matches exactly
+    // (handled above).
+    let limit = match typed.len() {
+        0..=2 => 0,
+        3..=4 => 1,
+        _ => 2,
+    };
+    known
+        .iter()
+        .map(|k| (edit_distance(&typed, &bare(k)), *k))
+        .filter(|(d, _)| *d <= limit)
+        .min_by_key(|(d, _)| *d)
+        .map(|(_, k)| k)
+}
+
+/// Levenshtein distance over chars (option names are short ASCII,
+/// but a typed argument need not be).
+fn edit_distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.chars().enumerate() {
+        let mut cur = vec![i + 1];
+        for (j, cb) in b.iter().enumerate() {
+            cur.push(
+                (prev[j] + usize::from(ca != *cb))
+                    .min(prev[j + 1] + 1)
+                    .min(cur[j] + 1),
+            );
+        }
+        prev = cur;
+    }
+    prev[b.len()]
+}
+
 /// `std::env::args()` panics on non-UTF-8 argv. Lossy argv for
 /// callers that take NO path argument (the launcher's
 /// `nominimize`/help/version checks, argument counting): a
@@ -859,6 +942,37 @@ mod tests {
         assert_eq!(info_flag(Some(OsStr::new("--play"))), None);
         assert_eq!(info_flag(None), None);
         assert!(version_line("openrecorder").starts_with("openrecorder 0."));
+    }
+
+    #[test]
+    fn option_suggestion_names_near_miss_only() {
+        let known = ["-o", "--output", "--abortkey", "--abortkeymod", "--help"];
+        // Typo, abbreviation, single-dash/slash long form, case.
+        assert_eq!(option_suggestion("--outpu", &known), Some("--output"));
+        assert_eq!(option_suggestion("-output", &known), Some("--output"));
+        assert_eq!(option_suggestion("/help", &known), Some("--help"));
+        assert_eq!(option_suggestion("-O", &known), Some("-o"));
+        assert_eq!(option_suggestion("--abortky", &known), Some("--abortkey"));
+        // Abbreviation resolves to the longer option it prefixes,
+        // not the shorter one that prefixes the typed text.
+        assert_eq!(
+            option_suggestion("--abortkeym", &known),
+            Some("--abortkeymod")
+        );
+        // An `=value` tail does not hide the option name.
+        assert_eq!(
+            option_suggestion("--outputx=x.exe", &known),
+            Some("--output")
+        );
+        // Nothing close: no guess, however short or long the input.
+        assert_eq!(option_suggestion("--bogus", &known), None);
+        assert_eq!(option_suggestion("-x", &known), None);
+        assert_eq!(option_suggestion("-", &known), None);
+        assert_eq!(option_suggestion("", &known), None);
+        assert_eq!(
+            option_suggestion(&format!("--{}", "o".repeat(200)), &known),
+            None
+        );
     }
 
     #[test]
