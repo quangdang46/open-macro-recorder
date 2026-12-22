@@ -7,6 +7,23 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Three more audit slices merged 2026-12-22 (merged head
+  0979652, targeted green `-j1`: engine rearm 10/0 +
+  display_text 5/0, ui spin_step/bounded_ 20/0 Xvfb, app
+  runner_prompt 12/0): non-clipboard warn-once latches
+  (shutdown/lock, wait, playback-hotkey, mouse-relative,
+  backend pending/block warnings) now re-arm after the
+  corresponding operation succeeds, so a second distinct
+  failure in one session warns again while consecutive
+  failures stay warn-once and caps are not refunded;
+  backend-warning dialog and title-bar surfaces escape
+  isolated zero-width characters instead of dropping them
+  (joining ZWJ/ZWNJ spelling kept); and spin fields step
+  from the clamped typed text, so stepping an out-of-range
+  typed value lands next to the bound instead of rewriting
+  from the old value. Residuals: real Windows/macOS/desktop
+  behaviour remains DOC-20, maintainer decisions,
+  glyph/halftone oracle.
+- Three more audit slices merged 2026-12-22 (merged head
   76b6246, targeted green `-j1`: engine rearm/display_text
   11/0, app bounded_display_line 1/0, ui mouse_ 12/0 Xvfb):
   clipboard warnings outside snapshot/restore (write/clear/
