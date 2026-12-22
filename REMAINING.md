@@ -7,6 +7,28 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Three more audit slices merged 2026-12-23 (merged head
+  9153480, targeted green `-j1`: engine lib 9/0 covering
+  overflow-inverted region, inverted/offscreen find-pixel,
+  tolerance extremes, pick_stream, mapper NaN, IF MESSAGE /
+  REPEAT stopped prompts): FIND/IF IMAGE regions inverted by
+  i32 overflow (wrapping width looking sane) no longer pass
+  the capture gate to platform capture with a far-offscreen
+  origin, and a full-span region clamps to the screen instead
+  of being refused; Wayland absolute playback no longer
+  overflows its monitor-distance math (extreme targets could
+  teleport clicks to the farthest monitor, degenerate portal
+  streams could swallow them) and libei recording no longer
+  lets a NaN motion sample poison the synthetic cursor so
+  later moves and the button release record at (0,0);
+  IF MESSAGE and REPEAT prompt-for-count no longer pop a
+  blocking prompt after stop, and dismissing IF MESSAGE
+  after stop no longer applies the ELSE branch jump.
+  Residuals: a prompt already open when stop lands stays
+  until dismissed (auto-dismiss needs the prompt service to
+  poll the stop flag), real Wayland compositor/portal,
+  Windows/macOS capture and native dialogs remain DOC-20,
+  maintainer decisions, glyph/halftone oracle.
+- Three more audit slices merged 2026-12-23 (merged head
   a416899, targeted green `-j1`: engine lib mapper_ 8/0,
   repeated_stop_retries 1/0, printscreen_alias 1/0, ui lib
   cancelled_or_failed_capture 1/0): Wayland smooth-scroll
