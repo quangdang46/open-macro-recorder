@@ -368,11 +368,7 @@ fn keys_flags_fallback(vk_code: i32) -> String {
     }
     let mut rem = vk_code;
     let mut high: Vec<&'static str> = Vec::new();
-    for (flag, name) in [
-        (0x10000, "Shift"),
-        (0x20000, "Control"),
-        (0x40000, "Alt"),
-    ] {
+    for (flag, name) in [(0x10000, "Shift"), (0x20000, "Control"), (0x40000, "Alt")] {
         if rem & flag == flag {
             high.push(name);
             rem &= !flag;
@@ -398,8 +394,8 @@ fn keys_flags_fallback(vk_code: i32) -> String {
 /// `System.Windows.Forms.Keys` value `HotkeyControl` keeps in
 /// `_modifiers`: Keys.Shift=0x10000, Keys.Control=0x20000,
 /// Keys.Alt=0x40000.
-/// Win has no `Keys.Modifiers` bit — the setter drops it — so MOD_WIN
-/// contributes nothing here.
+/// Win has no `Keys.Modifiers` bit, so MOD_WIN contributes nothing
+/// here; display helpers append it separately.
 pub fn modifiers_to_keys(modifier: i32) -> i32 {
     let mut v = 0;
     if modifier & MOD_SHIFT != 0 {
@@ -414,14 +410,13 @@ pub fn modifiers_to_keys(modifier: i32) -> i32 {
     v
 }
 
-/// `_modifiers.ToString()` — .NET [Flags] `Enum.ToString` joins member
-/// names with `", "` in ascending-value order, yielding
-/// `"Shift, Control, Alt"` for the full set; `(Keys)0` renders `"None"`.
+/// Modifier names joined `", "` in Shift/Control/Alt/Win order,
+/// yielding `"Shift, Control, Alt, Win"` for the full set and
+/// `"None"` when empty. Win is shown like every other modifier:
+/// every backend arms it, so dropping it here would label a stored
+/// Win chord as the plain chord.
 pub fn modifiers_display(modifier: i32) -> String {
     let v = modifiers_to_keys(modifier);
-    if v == 0 {
-        return "None".to_string();
-    }
     let mut parts = Vec::new();
     if v & 0x10000 != 0 {
         parts.push("Shift");
@@ -432,6 +427,12 @@ pub fn modifiers_display(modifier: i32) -> String {
     if v & 0x40000 != 0 {
         parts.push("Alt");
     }
+    if modifier & MOD_WIN != 0 {
+        parts.push("Win");
+    }
+    if parts.is_empty() {
+        return "None".to_string();
+    }
     parts.join(", ")
 }
 
@@ -439,7 +440,7 @@ pub fn modifiers_display(modifier: i32) -> String {
 /// chord — `Redraw(bCalledProgramatically: true)`
 ///:
 ///   * `_hotkey == 0 || 91 || 92` -> `"None"`
-///   * `_modifiers == 0` -> `_hotkey.ToString()`
+///   * no modifiers -> `_hotkey.ToString()`
 ///   * else -> `_modifiers.ToString() + " + " + _hotkey.ToString()`,
 ///     after zeroing `_hotkey` 16/17/18 (ShiftKey/ControlKey/Menu),
 ///     which makes the key part render `"None"`.
@@ -450,7 +451,7 @@ pub fn redraw_text(vk_code: i32, modifier: i32) -> String {
     if vk_code == 0 || vk_code == 91 || vk_code == 92 {
         return "None".to_string();
     }
-    if modifiers_to_keys(modifier) == 0 {
+    if modifiers_to_keys(modifier) == 0 && modifier & MOD_WIN == 0 {
         return key_name(vk_code);
     }
     let key = if vk_code == 16 || vk_code == 17 || vk_code == 18 {
@@ -648,18 +649,14 @@ pub fn vk_for_text(t: &str) -> i32 {
 /// (that format is only for the hotkey editor). Verified against the real
 /// .NET Framework 4.x `KeysConverter` in the Wine reference prefix: modifiers
 /// emit in display-table order Ctrl, Alt, Shift; key names come from the
-/// converter's table with `Enum.GetName` fallback; a Win-modified chord
-/// collapses degenerately because `Keys.LWin` (0x5B) is OR'd into the
-/// low 16 bits (e.g. Win+X -> "LWin", Win+F1 -> "F12").
+/// converter's table with `Enum.GetName` fallback. Win is named as a
+/// modifier like the others ("Win+X") — every backend arms it, so the
+/// label must not collapse it into the key term.
 pub fn menu_label(vk_code: i32, modifiers: i32) -> String {
     if is_empty(vk_code) {
         return String::new();
     }
-    // GetKeyWithModifiers: keyCode | Keys.Shift/Control/Alt/LWin.
     let mut key: i32 = vk_code & 0xFFFF;
-    if modifiers & MOD_WIN != 0 {
-        key |= vk::LWIN;
-    }
     if modifiers & MOD_SHIFT != 0 {
         key |= 0x0001_0000; // Keys.Shift
     }
@@ -680,6 +677,9 @@ pub fn menu_label(vk_code: i32, modifiers: i32) -> String {
             out.push_str(name);
             out.push('+');
         }
+    }
+    if modifiers & MOD_WIN != 0 {
+        out.push_str("Win+");
     }
     push_keys_converter_name(&mut out, key & 0xFFFF);
     out
@@ -884,8 +884,7 @@ mod tests {
         assert_eq!(key_name(0x70000), "Shift, Control, Alt");
     }
 
-    // `modifiers_display` = `_modifiers.ToString()` on the Keys-space
-    // value: ", "-joined names in ascending order, Win dropped.
+    // `modifiers_display`: ", "-joined names, Win shown last.
     #[test]
     fn modifiers_display_is_flags_tostring() {
         assert_eq!(modifiers_display(0), "None");
@@ -897,9 +896,13 @@ mod tests {
             modifiers_display(MOD_SHIFT | MOD_CTRL | MOD_ALT),
             "Shift, Control, Alt"
         );
-        // Win has no Keys.Modifiers bit — dropped like the specified setter.
-        assert_eq!(modifiers_display(MOD_WIN), "None");
-        assert_eq!(modifiers_display(MOD_SHIFT | MOD_WIN), "Shift");
+        // Win is a real armed modifier — never dropped from the label.
+        assert_eq!(modifiers_display(MOD_WIN), "Win");
+        assert_eq!(modifiers_display(MOD_SHIFT | MOD_WIN), "Shift, Win");
+        assert_eq!(
+            modifiers_display(MOD_SHIFT | MOD_CTRL | MOD_ALT | MOD_WIN),
+            "Shift, Control, Alt, Win"
+        );
     }
 
     // `redraw_text` ports HotkeyControl.Redraw's programmatic path.
@@ -920,8 +923,9 @@ mod tests {
         assert_eq!(redraw_text(16, MOD_SHIFT), "Shift + None");
         assert_eq!(redraw_text(17, MOD_CTRL), "Control + None");
         assert_eq!(redraw_text(18, MOD_ALT), "Alt + None");
-        // Win-only modifier collapses to the bare key (no Keys bit).
-        assert_eq!(redraw_text(0x58, MOD_WIN), "X");
+        // Win-only and Win-combined chords show the Win modifier.
+        assert_eq!(redraw_text(0x58, MOD_WIN), "Win + X");
+        assert_eq!(redraw_text(0x58, MOD_CTRL | MOD_WIN), "Control, Win + X");
     }
 
     // menu_label mirrors KeysConverter.ConvertToString, probed from the
@@ -952,10 +956,10 @@ mod tests {
         assert_eq!(menu_label(0x6E, 0), "Decimal");
         assert_eq!(menu_label(0xA0, 0), "LShiftKey");
         assert_eq!(menu_label(0xB5, 0), "SelectMedia");
-        // Win modifier ORs Keys.LWin (0x5B) into the low bits — degenerate.
-        assert_eq!(menu_label(0x58, MOD_WIN), "LWin");
-        assert_eq!(menu_label(0x70, MOD_WIN), "F12"); // 0x5B|0x70 = 0x7B
-        assert_eq!(menu_label(0x58, MOD_WIN | MOD_CTRL), "Ctrl+LWin");
+        // Win modifier is named, not collapsed into the key term.
+        assert_eq!(menu_label(0x58, MOD_WIN), "Win+X");
+        assert_eq!(menu_label(0x70, MOD_WIN), "Win+F1");
+        assert_eq!(menu_label(0x58, MOD_WIN | MOD_CTRL), "Ctrl+Win+X");
         // VKs with no Keys member leave a trailing '+' after modifiers.
         assert_eq!(menu_label(0x07, MOD_CTRL), "Ctrl+");
     }
@@ -1212,16 +1216,15 @@ mod tests {
         );
     }
 
-    /// Meta (Win/Super/Cmd-swapped Control) is not representable in
-    /// the capture control's modifier set: `mods-keys` only encodes
-    /// Shift/Control/Alt, so without a guard a Meta+X press commits
-    /// the BARE X chord (every later X press fires the action) and a
-    /// bare Meta press commits vk 91/92, which displays as "None"
-    /// yet persists as an invisible binding. The capture logic lives
-    /// in `hotkey_control.slint`, so pin its Meta guard by source
-    /// scan (the established pattern for Slint-only logic).
+    /// Meta (Win/Super/Command) captures as the Win modifier: the
+    /// control stores flag 8 and labels it, a bare Meta press is a
+    /// modifier-only "Win + None" (never an invisible vk 91/92
+    /// binding, never the bare key), and Win+Enter/Win+Escape reach
+    /// the control instead of committing/cancelling the dialog.
+    /// The capture logic lives in Slint, so pin it by source scan
+    /// (the established pattern for Slint-only logic).
     #[test]
-    fn meta_capture_is_not_committed_as_bare_key() {
+    fn meta_capture_assigns_win_modifier() {
         assert_eq!(vk_for_text("Meta"), 91);
         assert_eq!(vk_for_text("MetaR"), 92);
         assert_eq!(vk_for_text("x"), 88);
@@ -1230,10 +1233,30 @@ mod tests {
         )
         .unwrap();
         assert!(
-            slint.contains("if (event.modifiers.meta) {"),
-            "hotkey_control.slint must guard Meta presses before \
-             committing a chord, or Meta+X binds bare X and bare \
-             Meta binds an invisible vk 91/92 chord"
+            slint.contains("root.win-modifier = event.modifiers.meta;"),
+            "hotkey_control.slint must capture Meta as the Win modifier"
+        );
+        assert!(
+            slint.contains("(root.win-modifier ? 8 : 0)"),
+            "captured Win must commit as modifier flag 8"
+        );
+        assert!(
+            slint.contains("root.modifier-flags = Math.mod(mods, 16);"),
+            "programmatic load must keep the Win bit"
+        );
+        assert!(
+            !slint.contains("if (event.modifiers.meta) {"),
+            "Meta presses must not be rejected as invalid chords"
+        );
+        let base = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("ui/edit_dialog_base.slint"),
+        )
+        .unwrap();
+        assert!(
+            base.contains(
+                "&& !event.modifiers.shift && !event.modifiers.meta) {\n            root.cancel();"
+            ),
+            "Win+Escape must reach the capture control, not cancel"
         );
     }
 
