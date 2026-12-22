@@ -93,7 +93,10 @@ fn null_playback_speed_falls_back_per_field() {
 /// 4) Wrong types per field are tolerated PER FIELD (W4-M8): the bad
 /// field falls back to its default while the sentinel valid fields
 /// (`NumberOfPlaybacks:42`, `PlaybackSpeed:9`) still load. Covers
-/// int<-string, bool<-string, bool<-int, int<-bool, and mod<-string.
+/// int<-string, bool<-string, bool<-null, int<-bool, and mod<-string.
+/// (bool<-int is NOT in the fallback list: a numeric 0/1 spelling
+/// coerces to the boolean it denotes, like the launcher store —
+/// `SpyMode:1` below loads as true, not the false default.)
 #[test]
 fn wrong_field_types_fall_back_per_field() {
     for (name, key, value) in [
@@ -141,7 +144,8 @@ fn wrong_field_types_fall_back_per_field() {
                 assert_eq!(s.number_of_playbacks, d.number_of_playbacks, "case {name}")
             }
             "PauseOnMouse" => assert!(!s.pause_on_mouse, "case {name}"),
-            "SpyMode" => assert!(!s.spy_mode, "case {name}"),
+            // Numeric bool spelling coerces (1 -> true).
+            "SpyMode" => assert!(s.spy_mode, "case {name}"),
             "HidePlayWnd" => assert!(!s.hide_play_wnd, "case {name}"),
             "AbortPlayKeyMod" => {
                 assert_eq!(s.abort_play_key_mod, d.abort_play_key_mod, "case {name}")

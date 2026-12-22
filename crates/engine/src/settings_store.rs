@@ -1541,11 +1541,11 @@ pub fn load_settings_from(path: &Path) -> Settings {
         Ok(text) => (settings_from_store_text(&text), Some(text)),
         Err(_) => (Settings::default(), None),
     };
-    let garbage = raw_text
+    let (garbage, heal_insert) = raw_text
         .as_deref()
         .map(|text| garbage_settings_values(text, &settings))
         .unwrap_or_default();
-    record_settings_snapshot(path, &settings, garbage);
+    record_settings_snapshot(path, &settings, garbage, heal_insert);
     settings
 }
 
@@ -1563,6 +1563,40 @@ fn settings_from_store_text(text: &str) -> Settings {
     settings
 }
 
+/// Canonical settings key names: every serialized field plus the
+/// `Window*` geometry keys the default document omits while unset.
+/// Derived from the serialized defaults so a future field is
+/// covered automatically.
+fn canonical_settings_keys() -> &'static [String] {
+    static KEYS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    KEYS.get_or_init(|| {
+        let mut keys: Vec<String> = settings_to_json_map(&Settings::default())
+            .map(|doc| doc.keys().cloned().collect())
+            .unwrap_or_default();
+        for key in ["WindowTop", "WindowLeft", "WindowWidth", "WindowHeight"] {
+            keys.push(key.to_string());
+        }
+        keys
+    })
+}
+
+/// The canonical spelling of a known settings key, matched
+/// case-insensitively. The store this JSON mirrors is a registry
+/// key, whose value names look up case-insensitively, and some
+/// settings (e.g. `UiScalePercent`) are only reachable by
+/// hand-editing the file — a `playbackspeed` / `uiscalpercent`
+/// spelling the user plainly meant must load as that setting
+/// instead of being silently ignored forever as a foreign key
+/// (and left behind as a stale shadow once the canonical key is
+/// written). `None` for genuinely foreign/unknown keys, which
+/// keep the verbatim-preservation semantics.
+fn canonical_settings_key(key: &str) -> Option<&'static str> {
+    canonical_settings_keys()
+        .iter()
+        .find(|known| known.eq_ignore_ascii_case(key))
+        .map(String::as_str)
+}
+
 /// Known keys whose raw stored value load had to alter or drop —
 /// clamped (`PlaybackSpeed: 1000`), reset (`WindowWidth: 0`),
 /// wrong-typed (`NumberOfPlaybacks: "many"`), migrated
@@ -1574,23 +1608,48 @@ fn settings_from_store_text(text: &str) -> Settings {
 /// still holds that exact value, so a foreign edit after load wins.
 /// Unknown/foreign keys are never garbage; absent keys are not
 /// garbage either (a deleted key must not be resurrected).
-fn garbage_settings_values(text: &str, settings: &Settings) -> SettingsDocument {
+///
+/// A case-variant spelling of a known key (see
+/// [`canonical_settings_key`]) is garbage too: load recognized it,
+/// so the next save removes the variant spelling instead of
+/// leaving it as a stale shadow of the canonical key. When the
+/// canonical key was absent at load, the loaded value is also
+/// returned in the second map so the heal can materialize the
+/// canonical key (the merge diff alone would not: the loaded
+/// value equals the snapshot). When the canonical key was
+/// present at load it was authoritative, so no insert is owed —
+/// a canonical key deleted after load must stay deleted.
+fn garbage_settings_values(
+    text: &str,
+    settings: &Settings,
+) -> (SettingsDocument, SettingsDocument) {
     let Some(serde_json::Value::Object(raw)) = parse_store_value(text) else {
-        return SettingsDocument::new();
+        return (SettingsDocument::new(), SettingsDocument::new());
     };
     let Ok(loaded) = settings_to_json_map(settings) else {
-        return SettingsDocument::new();
+        return (SettingsDocument::new(), SettingsDocument::new());
     };
-    raw.into_iter()
-        .filter(|(key, value)| {
-            let known = loaded.contains_key(key)
-                || matches!(
-                    key.as_str(),
-                    "WindowTop" | "WindowLeft" | "WindowWidth" | "WindowHeight"
-                );
-            known && loaded.get(key) != Some(value)
-        })
-        .collect()
+    let mut garbage = SettingsDocument::new();
+    let mut heal_insert = SettingsDocument::new();
+    for (key, value) in &raw {
+        match canonical_settings_key(key) {
+            Some(canonical) if canonical != key => {
+                garbage.insert(key.clone(), value.clone());
+                if !raw.contains_key(canonical) {
+                    if let Some(loaded_value) = loaded.get(canonical) {
+                        heal_insert.insert(canonical.to_string(), loaded_value.clone());
+                    }
+                }
+            }
+            Some(_) => {
+                if loaded.get(key) != Some(value) {
+                    garbage.insert(key.clone(), value.clone());
+                }
+            }
+            None => {}
+        }
+    }
+    (garbage, heal_insert)
 }
 
 /// Whether a STRICT-parsed settings document would lose content
@@ -1622,15 +1681,19 @@ fn settings_document_is_lossy(text: &str) -> bool {
     // a different chord counts as lost.
     let migrating = raw.get("PausePlayKey").and_then(serde_json::Value::as_f64) == Some(19.0);
     raw.iter().any(|(key, value)| {
-        let known = loaded.contains_key(key)
-            || matches!(
-                key.as_str(),
-                "WindowTop" | "WindowLeft" | "WindowWidth" | "WindowHeight"
-            );
-        if !known || (migrating && key == "PausePlayKey") {
-            return false;
+        match canonical_settings_key(key) {
+            // A case-variant spelling load recognized is removed
+            // by the heal on the next save (see
+            // `garbage_settings_values`): the original spelling
+            // would be lost, so it is `.bak`-preserved like a
+            // shadowed duplicate key.
+            Some(canonical) if canonical != key => true,
+            Some(_) => {
+                !(migrating && key == "PausePlayKey")
+                    && !stored_value_is_preserving(key, value, loaded.get(key))
+            }
+            None => false,
         }
-        !stored_value_is_preserving(key, value, loaded.get(key))
     })
 }
 
@@ -2021,7 +2084,33 @@ fn parse_settings_lenient(text: &str) -> Settings {
     // (unset sentinel omitted) and are integers.
     let defaults = settings_to_json_map(&Settings::default()).unwrap_or_default();
     let mut clean = serde_json::Map::with_capacity(map.len());
+    // Case-variant spellings of known keys load as that setting
+    // (see `canonical_settings_key`), but an exact canonical key
+    // in the same document is authoritative — the variant is a
+    // shadowed duplicate then, even when the exact value is
+    // wrong-typed and falls back to the default. Among variants
+    // of one key the last spelling wins, like duplicate keys.
+    let exact_keys: std::collections::HashSet<String> = map
+        .keys()
+        .filter(|key| canonical_settings_key(key) == Some(key.as_str()))
+        .cloned()
+        .collect();
+    let mut variants: Vec<(String, serde_json::Value)> = Vec::new();
+    let mut entries: Vec<(String, serde_json::Value)> = Vec::with_capacity(map.len());
     for (key, value) in map {
+        match canonical_settings_key(&key) {
+            Some(canonical) if canonical != key => {
+                variants.push((canonical.to_string(), value));
+            }
+            _ => entries.push((key, value)),
+        }
+    }
+    for (canonical, value) in variants {
+        if !exact_keys.contains(&canonical) {
+            entries.push((canonical, value));
+        }
+    }
+    for (key, value) in entries {
         // `UiScalePercent` is this implementation's own accessibility
         // setting, hand-edited in the store: any JSON number is a
         // percent the user meant, so clamp/truncate it into
@@ -2091,7 +2180,14 @@ fn normalize_stored_window_origin(text: &str, settings: &mut Settings) {
         // -1 too (the lenient parse coerces it to the integer), so
         // compare through `as_f64`, which covers both spellings and
         // still rejects strings.
-        if map.get(key).and_then(serde_json::Value::as_f64) == Some(-1.0) {
+        // Exact spelling wins; a case-variant spelling counts too
+        // (load recognized it as this key).
+        let stored = map.get(key).or_else(|| {
+            map.iter()
+                .find(|(k, _)| canonical_settings_key(k) == Some(key))
+                .map(|(_, v)| v)
+        });
+        if stored.and_then(serde_json::Value::as_f64) == Some(-1.0) {
             *slot = stored_window_origin(Some(-1));
         }
     }
@@ -4882,6 +4978,10 @@ type SettingsDocument = serde_json::Map<String, serde_json::Value>;
 struct SettingsSnapshot {
     doc: SettingsDocument,
     garbage: SettingsDocument,
+    /// Canonical keys to materialize when a case-variant spelling
+    /// heals away and the canonical key is still absent (see
+    /// [`garbage_settings_values`]).
+    heal_insert: SettingsDocument,
 }
 
 static SETTINGS_SNAPSHOTS: Mutex<Option<HashMap<PathBuf, SettingsSnapshot>>> = Mutex::new(None);
@@ -4951,11 +5051,23 @@ fn snapshot_key(path: &Path) -> PathBuf {
 }
 
 /// Record `settings` as this process's last-known document for `path`.
-fn record_settings_snapshot(path: &Path, settings: &Settings, garbage: SettingsDocument) {
+fn record_settings_snapshot(
+    path: &Path,
+    settings: &Settings,
+    garbage: SettingsDocument,
+    heal_insert: SettingsDocument,
+) {
     if let Ok(doc) = settings_to_json_map(settings) {
         settings_snapshots()
             .get_or_insert_with(HashMap::new)
-            .insert(snapshot_key(path), SettingsSnapshot { doc, garbage });
+            .insert(
+                snapshot_key(path),
+                SettingsSnapshot {
+                    doc,
+                    garbage,
+                    heal_insert,
+                },
+            );
     }
 }
 
@@ -5073,20 +5185,49 @@ fn merge_settings_document(path: &Path, ours: &SettingsDocument) -> SettingsDocu
             // file still holds exactly that raw value. A foreign
             // rewrite (merged differs from the raw garbage) or
             // deletion (key absent) after load wins.
+            let mut variant_healed: Vec<&str> = Vec::new();
             for (key, raw) in &snapshot.garbage {
                 if merged.get(key) == Some(raw) {
-                    match ours.get(key) {
-                        Some(value) => {
-                            merged.insert(key.clone(), value.clone());
-                        }
-                        None => {
+                    match canonical_settings_key(key) {
+                        // Case-variant spelling: remove it; the
+                        // canonical key is materialized below
+                        // when it was absent at load and is still
+                        // absent (a canonical key written or
+                        // deleted after load wins).
+                        Some(canonical) if canonical != key => {
                             merged.remove(key);
+                            variant_healed.push(canonical);
                         }
+                        _ => match ours.get(key) {
+                            Some(value) => {
+                                merged.insert(key.clone(), value.clone());
+                            }
+                            None => {
+                                merged.remove(key);
+                            }
+                        },
+                    }
+                }
+            }
+            for canonical in snapshot.heal_insert.keys() {
+                if variant_healed.contains(&canonical.as_str())
+                    && !merged.contains_key(canonical)
+                {
+                    if let Some(value) = ours.get(canonical) {
+                        merged.insert(canonical.clone(), value.clone());
                     }
                 }
             }
         }
         None => {
+            // Every known key is written below, so a case-variant
+            // spelling already on disk would become a stale
+            // shadow of the canonical key; drop it (the original
+            // document is `.bak`-preserved by the lossy check).
+            // Genuinely foreign keys stay verbatim.
+            merged.retain(|key, _| {
+                canonical_settings_key(key).is_none_or(|canonical| canonical == key)
+            });
             for (key, value) in ours {
                 merged.insert(key.clone(), value.clone());
             }
@@ -5229,6 +5370,7 @@ pub fn save_settings_to(path: &Path, settings: &Settings) -> io::Result<()> {
             SettingsSnapshot {
                 doc: ours,
                 garbage: SettingsDocument::new(),
+                heal_insert: SettingsDocument::new(),
             },
         );
     Ok(())
@@ -8666,6 +8808,84 @@ mod tests {
             serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(doc["UiScalePercent"], serde_json::json!(50));
         assert_eq!(doc["PlaybackSpeed"], serde_json::json!(0));
+    }
+
+    #[test]
+    fn case_variant_known_keys_load_and_heal_to_canonical() {
+        // The store mirrors a registry key (value names look up
+        // case-insensitively) and some settings are hand-edit-only,
+        // so a case-variant spelling of a known key must load as
+        // that setting instead of being silently ignored as a
+        // foreign key. The next save heals it to the canonical
+        // spelling — the original document is `.bak`-preserved,
+        // like other lossy spellings — and genuinely foreign keys
+        // stay verbatim.
+        let path = temp_file("case-variant-keys");
+        let original =
+            br#"{"playbackspeed":9,"UISCALEPERCENT":150,"windowtop":-1,"FutureKey":"keep"}"#;
+        fs::write(&path, original).unwrap();
+        let loaded = load_settings_from(&path);
+        assert_eq!(loaded.playback_speed, 9);
+        assert_eq!(loaded.ui_scale_percent, 150);
+        // Stored -1 origin normalizes to the clamped 0, variant
+        // spelling included.
+        assert_eq!(loaded.window_top, 0);
+
+        save_settings_to(&path, &loaded).unwrap();
+        assert_eq!(
+            fs::read(path.with_file_name("data.json.bak")).unwrap(),
+            original
+        );
+        let doc: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(doc["PlaybackSpeed"], serde_json::json!(9));
+        assert_eq!(doc["UiScalePercent"], serde_json::json!(150));
+        assert_eq!(doc["WindowTop"], serde_json::json!(0));
+        assert!(doc.get("playbackspeed").is_none(), "{doc}");
+        assert!(doc.get("UISCALEPERCENT").is_none(), "{doc}");
+        assert!(doc.get("windowtop").is_none(), "{doc}");
+        assert_eq!(doc["FutureKey"], serde_json::json!("keep"));
+
+        // An exact canonical key is authoritative over a variant
+        // shadow in the same document; the shadow is removed on
+        // save and the canonical value is untouched.
+        let path = temp_file("case-variant-shadowed");
+        fs::write(&path, br#"{"PlaybackSpeed":3,"playbackspeed":9}"#).unwrap();
+        let loaded = load_settings_from(&path);
+        assert_eq!(loaded.playback_speed, 3);
+        save_settings_to(&path, &loaded).unwrap();
+        let doc: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(doc["PlaybackSpeed"], serde_json::json!(3));
+        assert!(doc.get("playbackspeed").is_none(), "{doc}");
+
+        // A wrong-typed variant value falls back per-field like
+        // the canonical spelling, without poisoning siblings.
+        let path = temp_file("case-variant-wrong-type");
+        fs::write(
+            &path,
+            br#"{"playbackspeed":"fast","NumberOfPlaybacks":7}"#,
+        )
+        .unwrap();
+        let loaded = load_settings_from(&path);
+        assert_eq!(loaded.playback_speed, 5);
+        assert_eq!(loaded.number_of_playbacks, 7);
+        save_settings_to(&path, &loaded).unwrap();
+        let doc: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(doc["PlaybackSpeed"], serde_json::json!(5));
+        assert!(doc.get("playbackspeed").is_none(), "{doc}");
+
+        // A foreign edit of the variant spelling after load wins
+        // over the heal, like other garbage values.
+        let path = temp_file("case-variant-foreign-edit");
+        fs::write(&path, br#"{"playbackspeed":9}"#).unwrap();
+        let loaded = load_settings_from(&path);
+        fs::write(&path, br#"{"playbackspeed":4}"#).unwrap();
+        save_settings_to(&path, &loaded).unwrap();
+        let doc: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(doc["playbackspeed"], serde_json::json!(4), "{doc}");
     }
 
     #[test]
