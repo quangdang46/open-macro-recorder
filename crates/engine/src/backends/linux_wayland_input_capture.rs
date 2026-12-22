@@ -1360,29 +1360,47 @@ impl EiMapper {
             }
             EiInput::ScrollDelta { dx, dy } => {
                 // Same unknown-position rule as discrete scroll:
-                // keep accumulating, emit at the seeded point.
-                self.scroll_acc_x += dx;
-                self.scroll_acc_y += dy;
+                // keep accumulating, emit at the seeded point. A
+                // non-finite step is dropped per axis instead of
+                // poisoning the accumulator: NaN would make every
+                // later comparison false (smooth scroll silently
+                // never records again) and an infinite total would
+                // spin the per-notch loop below forever.
+                if dx.is_finite() {
+                    self.scroll_acc_x += dx;
+                }
+                if dy.is_finite() {
+                    self.scroll_acc_y += dy;
+                }
                 let Some((x, y)) = self.cursor_i32() else {
                     self.warn_unknown_cursor();
                     return Vec::new();
                 };
+                // Whole notches from one step coalesce into a
+                // single event, like discrete scroll: a fast fling
+                // reporting hundreds of logical pixels otherwise
+                // records one command per notch (all at the same
+                // timestamp), and an absurd total must not wedge
+                // the capture thread emitting events. The
+                // sub-notch remainder — including a direction
+                // reversal unwinding it — carries into the next
+                // step. Recorded delta is WHEEL_DELTA-signed:
+                // +120 = up/right; libei dy positive = down,
+                // dx positive = right.
                 let mut out = Vec::new();
-                while self.scroll_acc_y.abs() >= SCROLL_DELTA_PER_NOTCH {
-                    let notch = self.scroll_acc_y.signum();
-                    self.scroll_acc_y -= notch * SCROLL_DELTA_PER_NOTCH;
+                let notches_y = take_smooth_notches(&mut self.scroll_acc_y);
+                if notches_y != 0 {
                     out.push(LinuxRecordedEvent::Scroll {
-                        delta: if notch > 0.0 { -120 } else { 120 },
+                        delta: smooth_scroll_delta(-notches_y),
                         horizontal: false,
                         x,
                         y,
                     });
                 }
-                while self.scroll_acc_x.abs() >= SCROLL_DELTA_PER_NOTCH {
-                    let notch = self.scroll_acc_x.signum();
-                    self.scroll_acc_x -= notch * SCROLL_DELTA_PER_NOTCH;
+                let notches_x = take_smooth_notches(&mut self.scroll_acc_x);
+                if notches_x != 0 {
                     out.push(LinuxRecordedEvent::Scroll {
-                        delta: if notch > 0.0 { 120 } else { -120 },
+                        delta: smooth_scroll_delta(notches_x),
                         horizontal: true,
                         x,
                         y,
@@ -1395,6 +1413,43 @@ impl EiMapper {
             }
         }
     }
+}
+
+/// Largest notch count one smooth-scroll step records: the same
+/// delta cap the discrete path applies (`17_895_697 * 120` is the
+/// largest multiple of 120 inside `i32`), so an absurd total is
+/// bounded instead of overflowing the recorded delta.
+const MAX_SMOOTH_NOTCHES: i64 = 17_895_697;
+
+/// Drain the whole notches from a smooth-scroll accumulator,
+/// leaving the signed sub-notch remainder for the next step. An
+/// accumulator that overflowed to infinity (finite steps summing
+/// past `f32::MAX`) drains as the capped count and resets, so it
+/// cannot wedge or poison later steps; NaN (unreachable through
+/// the sanitized feed, kept total here) drains as nothing.
+fn take_smooth_notches(acc: &mut f32) -> i64 {
+    if !acc.is_finite() {
+        let notches = if *acc == f32::INFINITY {
+            MAX_SMOOTH_NOTCHES
+        } else if *acc == f32::NEG_INFINITY {
+            -MAX_SMOOTH_NOTCHES
+        } else {
+            0
+        };
+        *acc = 0.0;
+        return notches;
+    }
+    let notches = (*acc / SCROLL_DELTA_PER_NOTCH).trunc();
+    *acc %= SCROLL_DELTA_PER_NOTCH;
+    // The float-to-int cast saturates; clamp before the caller
+    // scales by 120 so the product stays inside `i32`.
+    (notches as i64).clamp(-MAX_SMOOTH_NOTCHES, MAX_SMOOTH_NOTCHES)
+}
+
+/// Recorded WHEEL_DELTA delta for a signed notch count already
+/// bounded by [`MAX_SMOOTH_NOTCHES`].
+fn smooth_scroll_delta(notches: i64) -> i32 {
+    (notches * 120) as i32
 }
 
 /// evdev button code -> recorded event shape, mirroring the X11
@@ -1890,22 +1945,16 @@ mod tests {
                 y: 90
             }]
         );
+        // The two accumulated smooth notches coalesce into one
+        // event, like a multi-notch discrete step.
         assert_eq!(
             mapper.map(EiInput::ScrollDelta { dx: 0.0, dy: 0.0 }),
-            vec![
-                LinuxRecordedEvent::Scroll {
-                    delta: -120,
-                    horizontal: false,
-                    x: 2010,
-                    y: 90
-                },
-                LinuxRecordedEvent::Scroll {
-                    delta: -120,
-                    horizontal: false,
-                    x: 2010,
-                    y: 90
-                },
-            ]
+            vec![LinuxRecordedEvent::Scroll {
+                delta: -240,
+                horizontal: false,
+                x: 2010,
+                y: 90
+            }]
         );
 
         // Clearing (deactivation / a seedless re-activation) drops
@@ -2036,6 +2085,109 @@ mod tests {
         );
         assert_eq!(
             mapper.map(EiInput::ScrollDiscrete { dx: 0, dy: 60 }),
+            vec![scroll(-120, false)]
+        );
+    }
+
+    /// Smooth steps coalesce their whole notches into one event
+    /// (like discrete steps) instead of one command per notch,
+    /// and a non-finite or absurd step can neither wedge the
+    /// capture thread in a per-notch loop nor poison the
+    /// accumulator for every later step.
+    #[test]
+    fn mapper_smooth_scroll_coalesces_and_bounds_extreme_steps() {
+        let mut mapper = EiMapper::default();
+        mapper.set_zones(vec![Zone {
+            x: 0,
+            y: 0,
+            width: 800,
+            height: 600,
+        }]);
+        mapper.seed_cursor(10.0, 10.0);
+        let scroll = |delta: i32, horizontal: bool| LinuxRecordedEvent::Scroll {
+            delta,
+            horizontal,
+            x: 10,
+            y: 10,
+        };
+        // Three notches down in one step: one event, delta -360.
+        assert_eq!(
+            mapper.map(EiInput::ScrollDelta { dx: 0.0, dy: 45.0 }),
+            vec![scroll(-360, false)]
+        );
+        // Horizontal keeps its own sign: dx negative = left.
+        assert_eq!(
+            mapper.map(EiInput::ScrollDelta { dx: -45.0, dy: 0.0 }),
+            vec![scroll(-360, true)]
+        );
+        // A huge finite step is one bounded event, and its
+        // sub-notch remainder (1_000_000 % 15 = 10) still carries.
+        assert_eq!(
+            mapper.map(EiInput::ScrollDelta {
+                dx: 0.0,
+                dy: 1_000_000.0
+            }),
+            vec![scroll(-7_999_920, false)]
+        );
+        assert_eq!(
+            mapper.map(EiInput::ScrollDelta { dx: 0.0, dy: 5.0 }),
+            vec![scroll(-120, false)]
+        );
+        // NaN is dropped per axis; the next real step still
+        // records instead of comparing against a poisoned total.
+        assert!(mapper
+            .map(EiInput::ScrollDelta {
+                dx: f32::NAN,
+                dy: f32::NAN
+            })
+            .is_empty());
+        assert_eq!(
+            mapper.map(EiInput::ScrollDelta { dx: 15.0, dy: -15.0 }),
+            vec![scroll(120, false), scroll(120, true)]
+        );
+        // Infinity is dropped the same way, not looped on.
+        assert!(mapper
+            .map(EiInput::ScrollDelta {
+                dx: f32::INFINITY,
+                dy: f32::NEG_INFINITY
+            })
+            .is_empty());
+        assert_eq!(
+            mapper.map(EiInput::ScrollDelta { dx: 0.0, dy: 15.0 }),
+            vec![scroll(-120, false)]
+        );
+        // One absurd finite step drains once at the cap.
+        assert_eq!(
+            mapper.map(EiInput::ScrollDelta {
+                dx: 0.0,
+                dy: f32::MAX
+            }),
+            vec![scroll(-2_147_483_640, false)]
+        );
+        // Finite steps accumulated while the cursor is unknown
+        // can sum past f32::MAX to infinity: that drains once at
+        // the cap after the seed and resets, so later steps
+        // record normally instead of looping or staying poisoned.
+        mapper.clear_cursor();
+        assert!(mapper
+            .map(EiInput::ScrollDelta {
+                dx: 0.0,
+                dy: f32::MAX
+            })
+            .is_empty());
+        assert!(mapper
+            .map(EiInput::ScrollDelta {
+                dx: 0.0,
+                dy: f32::MAX
+            })
+            .is_empty());
+        mapper.seed_cursor(10.0, 10.0);
+        assert_eq!(
+            mapper.map(EiInput::ScrollDelta { dx: 0.0, dy: 0.0 }),
+            vec![scroll(-2_147_483_640, false)]
+        );
+        assert_eq!(
+            mapper.map(EiInput::ScrollDelta { dx: 0.0, dy: 15.0 }),
             vec![scroll(-120, false)]
         );
     }
