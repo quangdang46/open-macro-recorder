@@ -1733,19 +1733,34 @@ impl AppState {
         }
         // Space joins the buffer only mid-search (multi-word command
         // names); a leading/standalone space is the selection key
-        // and must fall through unconsumed. Command names are plain
-        // ASCII, so the ASCII-graphic filter also drops the whole
-        // shared invisible set (soft hyphen, bidi marks, zero-width
-        // format chars, tag chars, Hangul fillers, the braille
-        // blank, variation selectors, space lookalikes, private-use
-        // named-key text) instead of letting a typed one poison the
-        // prefix until the timeout — script-context spellings drop
-        // too, since no command name contains them. An event with
-        // nothing typeable falls through below without touching the
-        // buffer or its timer.
+        // and must fall through unconsumed. A space separator (NBSP
+        // and the other Unicode spaces) folds to that same Space:
+        // command names spell their blanks with a plain Space, and
+        // a typed separator (Shift+Space on typographic layouts, an
+        // IME commit) is the user spelling the blank — dropping it
+        // left a needle with the blank missing ("ifc" for
+        // "IF CLIPBOARD...") that could never match until the
+        // timeout. It obeys the same mid-search-only rule below.
+        // Command names are plain ASCII, so the ASCII-graphic
+        // filter also drops the whole shared invisible set (soft
+        // hyphen, bidi marks, zero-width format chars, tag chars,
+        // Hangul fillers, the braille blank, variation selectors,
+        // private-use named-key text) instead of letting a typed
+        // one poison the prefix until the timeout — script-context
+        // spellings drop too, since no command name contains them.
+        // An event with nothing typeable falls through below
+        // without touching the buffer or its timer.
         let chars: Vec<char> = text
             .chars()
-            .filter(|c| c.is_ascii_graphic() || *c == ' ')
+            .filter_map(|c| {
+                if c.is_ascii_graphic() || c == ' ' {
+                    Some(c)
+                } else if crate::menu_nav::is_space_separator(c) {
+                    Some(' ')
+                } else {
+                    None
+                }
+            })
             .collect();
         if chars.is_empty() || (chars.iter().all(|c| *c == ' ') && !self.type_ahead_active()) {
             return false;
@@ -8549,6 +8564,47 @@ mod tests {
     }
 
     #[test]
+    fn type_ahead_space_separator_extends_multiword_name() {
+        // Command names spell blanks with a plain Space; a typed
+        // space separator (NBSP, ideographic space, ...) is the
+        // user spelling that blank and must extend the search as
+        // a Space — dropping it left "ifc", which matches nothing
+        // until the timeout. A separator with no live search
+        // falls through like a leading Space, leaving the next
+        // Space as the selection key.
+        for sep in [
+            "\u{00a0}", "\u{1680}", "\u{2003}", "\u{202f}", "\u{205f}", "\u{3000}",
+        ] {
+            let mut s = state_with_commands(&[
+                "IF FILE EXISTS : plain.txt",
+                "IF CLIPBOARD EQUALS : x",
+                "DELAY : 1",
+            ]);
+            s.set_current_index(Some(2));
+            s.set_selection(&[2]);
+            assert!(s.type_ahead("if"), "{sep:?}");
+            assert!(s.type_ahead(sep), "{sep:?} must extend mid-search");
+            assert_eq!(s.type_buf, "if ", "{sep:?}");
+            assert!(s.type_ahead("c"));
+            assert_eq!(s.current_index(), Some(1), "{sep:?}");
+        }
+        // Inside one multi-char event too.
+        let mut s = state_with_commands(&["IF FILE EXISTS : a", "IF CLIPBOARD EQUALS : x"]);
+        s.set_current_index(Some(0));
+        s.set_selection(&[0]);
+        assert!(s.type_ahead("if\u{00a0}c"));
+        assert_eq!(s.current_index(), Some(1));
+        // No live search: falls through, no buffer left behind.
+        let mut s = state_with_commands(&["DELAY : 1", "COMMENT : x"]);
+        s.set_current_index(Some(1));
+        s.set_selection(&[0, 1]);
+        assert!(!s.type_ahead("\u{00a0}"));
+        assert!(s.type_buf.is_empty());
+        s.space_key(0);
+        assert_eq!(s.selection(), &[1]);
+    }
+
+    #[test]
     fn type_ahead_buffer_resets_on_user_intervention() {
         // The incremental-search buffer must not survive an
         // intervening user action: typing "de", clicking another
@@ -8655,8 +8711,9 @@ mod tests {
         // spellings (a variation selector after its base, ZWNJ/ZWJ
         // between letters, a well-formed flag tag sequence) drop
         // as well — unlike menu/launcher labels, command names
-        // never carry them. Space lookalikes and private-use
-        // named-key text drop the same way.
+        // never carry them. Private-use named-key text drops the
+        // same way. (Space separators are NOT here: they fold to
+        // the blank in multi-word names — pinned separately.)
         let mut s = state_with_commands(&["DELAY : 1", "COMMENT : x"]);
         assert!(s.type_ahead("d"));
         assert!(s.type_ahead("e"));
@@ -8674,8 +8731,6 @@ mod tests {
             "\u{fe0f}",
             "\u{feff}",
             "\u{e0041}",
-            "\u{00a0}",
-            "\u{2003}",
             "\u{e000}",
             "\u{f0000}",
         ] {

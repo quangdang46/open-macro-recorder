@@ -21,7 +21,7 @@
 //! the desktop UI skips them entirely. There is no `visible` flag on the
 //! context-menu structs (every row renders).
 
-use crate::menu_nav::{NavKey, NavRow};
+use crate::menu_nav::{fold_type_ahead_text, NavKey, NavRow};
 use crate::{
     ContextMenuItem as SlintItem, ContextMenuLeaf as SlintLeaf, ContextMenuSubItem as SlintSubItem,
 };
@@ -448,7 +448,7 @@ pub fn nav_key(st: &ContextNavState, key: NavKey, ctx: &ContextNavCtx) -> Contex
 }
 
 /// Index of the next selectable row whose `text` starts with `needle`
-/// (already lowercase), searching AFTER `from` and wrapping (an extended
+/// (already lowercase and space-folded), searching AFTER `from` and wrapping (an extended
 /// multi-char needle stays on `from` while it still matches) —
 /// the desktop UI menu/dropdown incremental search cycles. -1 when none.
 /// `extend` is whether the needle as typed had more than one char —
@@ -471,14 +471,14 @@ fn type_match(rows: &[NavRow], needle: &str, from: i32, extend: bool) -> i32 {
     // to the next match. Same rule as the command list type-ahead.
     if extend && from >= 0 {
         let r = &rows[from as usize];
-        if r.selectable && r.text.to_lowercase().starts_with(needle) {
+        if r.selectable && fold_type_ahead_text(&r.text).starts_with(needle) {
             return from;
         }
     }
     for off in 1..=n {
         let i = (from + off).rem_euclid(n);
         let r = &rows[i as usize];
-        if r.selectable && r.text.to_lowercase().starts_with(needle) {
+        if r.selectable && fold_type_ahead_text(&r.text).starts_with(needle) {
             return i;
         }
     }
@@ -499,7 +499,7 @@ pub fn type_ahead(st: &ContextNavState, needle: &str, ctx: &ContextNavCtx) -> Co
     }
     sanitize(&mut s, ctx);
     let extend = needle.chars().count() > 1;
-    let needle = &needle.to_lowercase();
+    let needle = &fold_type_ahead_text(needle);
     match level(&s) {
         Level::Top => {
             let hit = type_match(ctx.top, needle, s.sel_top, extend);
@@ -919,6 +919,27 @@ mod tests {
         assert_eq!(ns.sel_top, 3);
         let ns = type_ahead(&ns, "I", &c);
         assert_eq!(ns.sel_top, 4);
+    }
+
+    #[test]
+    fn type_ahead_space_separators_fold_on_both_sides() {
+        // Static labels spell blanks with a plain Space; a typed
+        // separator (NBSP and friends) is the same blank, and a
+        // label carrying one matches a plain-Space needle — the
+        // shared fold with `menu_nav`, whose buffer feeds this
+        // surface too.
+        let mut t = top();
+        for (i, r) in t.iter_mut().enumerate() {
+            r.text = ["Save", "Save as...", "Select\u{00a0}all", "Delete", "Exit"][i].to_string();
+            r.selectable = true;
+        }
+        let st = ContextNavState::default();
+        let s = vec![];
+        let l = vec![];
+        let c = ctx(&t, &s, &l);
+        assert_eq!(type_ahead(&st, "save\u{00a0}as", &c).sel_top, 1);
+        assert_eq!(type_ahead(&st, "select all", &c).sel_top, 2);
+        assert_eq!(type_ahead(&st, "select\u{3000}all", &c).sel_top, 2);
     }
 
     #[test]
