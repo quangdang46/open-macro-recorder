@@ -7,6 +7,35 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Three more audit slices merged 2026-12-22 (merged head
+  703fcf2 targeted green `-j1`: engine license 30/0, app
+  scheduler 156/0, ui foreign/app_changes_win 4/0 Xvfb;
+  slice suites ui launcher 121/0): launcher stores now
+  three-way merge on save, so a foreign known-key/entry
+  edit after load (a hand-disabled hotkey, AutoStart)
+  survives instead of losing to a whole-store save, while
+  session edits and deletions still win and a deleted
+  file is not resurrected; the license writer race check
+  is judged by caller store identity instead of payload
+  signature, so foreign keys spelling several settings
+  keys no longer misjudge it in either direction
+  (spurious refuse, or a foreign edit overwritten with
+  no backup); and the scheduled store rescues a wrapped
+  (`{"entries":[...]}`) or lone-entry top-level shape and
+  refuses to overwrite an unrecognised strictly-parseable
+  shape instead of `.bak`+overwriting it, while an
+  unknown-key-only entry edit no longer re-applies the
+  OS task (spec fingerprint covers known fields only,
+  legacy markers judged the same way). Residuals:
+  launcher merge has no cross-process lock and Windows
+  HKCU export / dialog commit still use in-memory/draft
+  state, direct identity-less writes of an ambiguous
+  license payload still follow the signature heuristic,
+  wrapper sibling keys survive only in `.bak` and an
+  unrecognised scheduled shape blocks scheduling until
+  fixed/moved, KDE locale chain unverified offline, real
+  Windows/macOS/desktop behaviour remains DOC-20,
+  maintainer decisions, glyph/halftone oracle.
+- Three more audit slices merged 2026-12-22 (merged head
   9769e59 targeted green `-j1`: engine settings_store 127/0,
   app scheduler 152/0, ui launcher/launcher_settings 29/0
   Xvfb; one stale direct-write pin aligned on the merged
