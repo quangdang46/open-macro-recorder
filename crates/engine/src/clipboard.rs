@@ -35,7 +35,8 @@ const SET_CLIPBOARD_RETRY_DELAY: Duration = Duration::from_millis(150);
 /// and re-published seconds later, with the OOM/hang that risks
 /// mid-playback. Past the cap the dance still types, but the
 /// restore is skipped or degraded to the in-cap text and the
-/// loss is warned about once — see [`ClipboardSnapshot::TooLarge`].
+/// loss is warned about (once per failure stretch; a clean
+/// restore re-arms it) — see [`ClipboardSnapshot::TooLarge`].
 pub const MAX_CLIPBOARD_SNAPSHOT_BYTES: usize = 32 * 1024 * 1024;
 
 /// Cap on a clipboard read that only needs an integer
@@ -62,7 +63,7 @@ pub enum ClipboardSnapshot {
     /// non-text) clipboard as `Some("")`, which restores the
     /// empty state — so nothing was retained to put back:
     /// `restore` is a no-op and reports `false`, and the dance
-    /// warns once that the previous contents may be lost instead
+    /// warns that the previous contents may be lost instead
     /// of overwriting them silently.
     Text(Option<String>),
     /// The clipboard passed [`MAX_CLIPBOARD_SNAPSHOT_BYTES`], so
@@ -131,7 +132,7 @@ fn snapshot_all_capped(host: &dyn PlatformHost, max_bytes: usize) -> ClipboardSn
 /// format restore. Returns whether the restore was issued — `false`
 /// means the backend knows it did not land and the clipboard no
 /// longer holds the snapshot contents, so the TYPE TEXT dance
-/// surfaces a one-time warning. A text snapshot that retained
+/// surfaces a warning. A text snapshot that retained
 /// nothing (`Text(None)` — the snapshot read produced no text)
 /// restores nothing and likewise reports `false`: whatever was
 /// on the clipboard before the dance is not coming back. A
@@ -154,61 +155,85 @@ pub fn restore(snapshot: ClipboardSnapshot, host: &dyn PlatformHost) -> bool {
     }
 }
 
-/// Restore the dance's snapshot, warning once when the restore
-/// write did not land: the user's previous clipboard contents are
-/// then gone (the clipboard holds the typed text or the cleared
-/// state), which must not happen silently. Distinct from the
-/// write-failed warning — a failed write AND a failed restore
-/// queue both, since they report different losses. An oversize
-/// snapshot gets its own warning naming the size limit, an
-/// incomplete all-formats snapshot its own naming the partial
-/// copy, and a snapshot whose read produced no text
-/// (`Text(None)`) its own naming the failed read, since those
-/// losses were decided
-/// at snapshot time, not by a failed write; they are only
-/// queued here, once the clipboard has actually been disturbed
-/// (an abort during the snapshot pause leaves the contents
-/// untouched and stays quiet). Every key/message pair here is
-/// static, so the warning gate deduplicates repeats to one.
-fn restore_or_warn(snapshot: ClipboardSnapshot, host: &dyn PlatformHost) {
-    let too_large = matches!(snapshot, ClipboardSnapshot::TooLarge { .. });
-    let incomplete = matches!(snapshot, ClipboardSnapshot::Incomplete { .. });
-    let unreadable = matches!(snapshot, ClipboardSnapshot::Text(None));
-    if !restore(snapshot, host) {
-        if unreadable {
-            host.queue_backend_warning(
-                "type-text-clipboard-snapshot-unreadable",
-                "TYPE TEXT could not read the previous clipboard \
-                 contents to snapshot them, so they could not be \
-                 restored and the clipboard may no longer hold them"
-                    .to_string(),
-            );
-        } else if incomplete {
-            host.queue_backend_warning(
-                "type-text-clipboard-snapshot-incomplete",
-                "TYPE TEXT could not snapshot every clipboard format, \
-                 so the previous clipboard contents may not have been \
-                 restored in full"
-                    .to_string(),
-            );
-        } else if too_large {
-            host.queue_backend_warning(
-                "type-text-clipboard-snapshot-too-large",
-                format!(
-                    "TYPE TEXT could not restore the previous clipboard \
-                     contents in full: they were too large to snapshot \
-                     (limit {} bytes)",
-                    MAX_CLIPBOARD_SNAPSHOT_BYTES
-                ),
-            );
-        } else {
-            host.queue_backend_warning(
-                "type-text-clipboard-restore-failed",
+/// The four lost-clipboard warnings, one per cause: an
+/// unreadable snapshot, an incomplete all-formats snapshot, an
+/// oversize snapshot, and a restore write that did not land.
+/// Distinct keys (and messages), so one cause never latches
+/// another's first warning; the shared list is also what a
+/// successful restore re-arms (see [`restore_or_warn`]).
+fn clipboard_loss_warnings() -> [(&'static str, String); 4] {
+    [
+        (
+            "type-text-clipboard-snapshot-unreadable",
+            "TYPE TEXT could not read the previous clipboard \
+             contents to snapshot them, so they could not be \
+             restored and the clipboard may no longer hold them"
+                .to_string(),
+        ),
+        (
+            "type-text-clipboard-snapshot-incomplete",
+            "TYPE TEXT could not snapshot every clipboard format, \
+             so the previous clipboard contents may not have been \
+             restored in full"
+                .to_string(),
+        ),
+        (
+            "type-text-clipboard-snapshot-too-large",
+            format!(
                 "TYPE TEXT could not restore the previous clipboard \
-                 contents, so the clipboard may no longer hold them"
-                    .to_string(),
-            );
+                 contents in full: they were too large to snapshot \
+                 (limit {} bytes)",
+                MAX_CLIPBOARD_SNAPSHOT_BYTES
+            ),
+        ),
+        (
+            "type-text-clipboard-restore-failed",
+            "TYPE TEXT could not restore the previous clipboard \
+             contents, so the clipboard may no longer hold them"
+                .to_string(),
+        ),
+    ]
+}
+
+/// Restore the dance's snapshot, warning when the restore
+/// write did not land: the user's previous clipboard contents
+/// are then gone (the clipboard holds the typed text or the
+/// cleared state), which must not happen silently. Distinct
+/// from the write-failed warning — a failed write AND a
+/// failed restore queue both, since they report different
+/// losses. An oversize snapshot gets its own warning naming
+/// the size limit, an incomplete all-formats snapshot its own
+/// naming the partial copy, and a snapshot whose read
+/// produced no text (`Text(None)`) its own naming the failed
+/// read, since those losses were decided at snapshot time,
+/// not by a failed write; they are only queued here, once
+/// the clipboard has actually been disturbed (an abort during
+/// the snapshot pause leaves the contents untouched and stays
+/// quiet).
+///
+/// Each cause warns once per failure stretch: repeats with no
+/// intervening success stay silent (a TYPE TEXT loop losing
+/// the clipboard every iteration must not stack dialogs), but
+/// a restore that lands cleanly re-arms every loss warning —
+/// the clipboard demonstrably works again, so a later loss,
+/// of whatever the user copied since, is new information and
+/// warns again (as a distinct occurrence line, within the
+/// warning gate's dialog caps) instead of staying silent for
+/// the host's whole lifetime.
+fn restore_or_warn(snapshot: ClipboardSnapshot, host: &dyn PlatformHost) {
+    let loss = match &snapshot {
+        ClipboardSnapshot::Text(None) => Some(0),
+        ClipboardSnapshot::Incomplete { .. } => Some(1),
+        ClipboardSnapshot::TooLarge { .. } => Some(2),
+        _ => None,
+    };
+    if restore(snapshot, host) {
+        for (key, msg) in clipboard_loss_warnings() {
+            host.forget_backend_warning(key, &msg);
         }
+    } else {
+        let (key, msg) = clipboard_loss_warnings()[loss.unwrap_or(3)].clone();
+        host.queue_backend_warning(key, msg);
     }
 }
 
@@ -998,9 +1023,11 @@ mod tests {
         /// (`Text(None)` — no backend / the read failed), whatever
         /// `text` holds.
         snapshot_unreadable: AtomicBool,
-        /// `(key, message)` pairs queued via `queue_backend_warning`
-        /// (recorded verbatim; dedup is the real hosts' job).
+        /// `(key, message)` pairs that survived the warning gate
+        /// in `queue_backend_warning` (mirroring the real hosts:
+        /// exact repeats stay silent until re-armed).
         warnings: Mutex<Vec<(String, String)>>,
+        warning_gate: Mutex<crate::host::WarningGate>,
     }
 
     impl MockHost {
@@ -1025,6 +1052,7 @@ mod tests {
                 text_too_large: AtomicBool::new(false),
                 snapshot_unreadable: AtomicBool::new(false),
                 warnings: Mutex::new(Vec::new()),
+                warning_gate: Mutex::new(crate::host::WarningGate::default()),
             }
         }
         fn with_text(self, text: &str) -> Self {
@@ -1165,7 +1193,34 @@ mod tests {
             self.gate_free.load(Ordering::Relaxed)
         }
         fn queue_backend_warning(&self, key: &str, msg: String) {
-            self.warnings.lock().unwrap().push((key.to_string(), msg));
+            // Mirror the real backends' warn-once gate so repeat
+            // warnings in one host lifetime dedup here too.
+            let claim = self
+                .warning_gate
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .claim(key, &msg);
+            match claim {
+                crate::host::WarningClaim::Show { occurrence } => {
+                    let line = crate::host::warning_line(&msg, occurrence);
+                    self.warnings.lock().unwrap().push((key.to_string(), line));
+                }
+                crate::host::WarningClaim::Duplicate => {}
+                crate::host::WarningClaim::Capped { summary, .. } => {
+                    if let Some(summary) = summary {
+                        self.warnings
+                            .lock()
+                            .unwrap()
+                            .push((key.to_string(), summary.to_string()));
+                    }
+                }
+            }
+        }
+        fn forget_backend_warning(&self, key: &str, msg: &str) {
+            self.warning_gate
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .forget(key, msg);
         }
         fn clipboard_clear(&self) {
             self.log.lock().unwrap().push("clear".to_string());
@@ -1513,6 +1568,77 @@ mod tests {
             assert!(!warnings[0].1.contains("typed"));
             assert!(!warnings[0].1.contains("keep"));
         }
+    }
+
+    #[test]
+    fn lost_clipboard_warning_rearms_after_successful_restore() {
+        // A lost clipboard warns once per failure stretch: an
+        // immediate repeat (a TYPE TEXT loop) stays silent, but
+        // after a dance whose snapshot restore lands cleanly the
+        // clipboard demonstrably works again, so a later loss —
+        // of whatever the user copied since — is new information
+        // and must warn again instead of staying silent for the
+        // host's whole lifetime. The repeat line must differ
+        // from the first, or the GUI's seen-warning set would
+        // swallow the re-queued identical text.
+        let host = MockHost::new(false).with_text("keep").restore_fails();
+        restore_or_warn(ClipboardSnapshot::Text(Some("keep".into())), &host);
+        restore_or_warn(ClipboardSnapshot::Text(Some("keep".into())), &host);
+        assert_eq!(host.warnings().len(), 1, "warnings {:?}", host.warnings());
+        // Recovery: a restore that lands re-arms the warning.
+        host.restore_fails.store(false, Ordering::Relaxed);
+        restore_or_warn(ClipboardSnapshot::Text(Some("keep".into())), &host);
+        assert_eq!(host.warnings().len(), 1, "warnings {:?}", host.warnings());
+        // A different cause is not latched by the restore-failed
+        // warning: each loss kind warns on its own first time.
+        restore_or_warn(
+            ClipboardSnapshot::TooLarge {
+                fallback_text: None,
+            },
+            &host,
+        );
+        restore_or_warn(
+            ClipboardSnapshot::Incomplete {
+                fallback_text: None,
+            },
+            &host,
+        );
+        restore_or_warn(ClipboardSnapshot::Text(None), &host);
+        let keys: Vec<String> = host.warnings().into_iter().map(|w| w.0).collect();
+        assert_eq!(
+            keys,
+            vec![
+                "type-text-clipboard-restore-failed".to_string(),
+                "type-text-clipboard-snapshot-too-large".to_string(),
+                "type-text-clipboard-snapshot-incomplete".to_string(),
+                "type-text-clipboard-snapshot-unreadable".to_string(),
+            ]
+        );
+        // The next successful restore re-arms every loss kind:
+        // a second too-large loss and a second failed restore
+        // both warn again, as distinct occurrence lines.
+        restore_or_warn(ClipboardSnapshot::Text(Some("keep".into())), &host);
+        restore_or_warn(
+            ClipboardSnapshot::TooLarge {
+                fallback_text: None,
+            },
+            &host,
+        );
+        host.restore_fails.store(true, Ordering::Relaxed);
+        restore_or_warn(ClipboardSnapshot::Text(Some("keep".into())), &host);
+        let warnings = host.warnings();
+        assert_eq!(warnings.len(), 6, "warnings {warnings:?}");
+        assert_eq!(warnings[4].0, "type-text-clipboard-snapshot-too-large");
+        assert!(
+            warnings[4].1.contains("occurrence 2"),
+            "repeat must be a distinct line: {warnings:?}"
+        );
+        assert_eq!(warnings[5].0, "type-text-clipboard-restore-failed");
+        assert!(
+            warnings[5].1.contains("occurrence 2"),
+            "repeat must be a distinct line: {warnings:?}"
+        );
+        assert_ne!(warnings[0].1, warnings[5].1);
     }
 
     #[test]
@@ -2586,18 +2712,14 @@ mod tests {
         assert!(clipboard_matches(&host, "x", Empty));
 
         // Contains/GreaterThan past the cap report false with a
-        // one-time warning instead of reading without bound.
+        // one-time warning instead of reading without bound:
+        // both compares queue the identical key+message, so the
+        // gate surfaces it once, as the real hosts do.
         let host = MockHost::new(false).with_text("hello").text_too_large();
         assert!(!clipboard_matches(&host, "hell", Contains));
         assert!(!clipboard_matches(&host, "1", GreaterThan));
         let keys: Vec<String> = host.warnings().into_iter().map(|w| w.0).collect();
-        assert_eq!(
-            keys,
-            vec![
-                "if-clipboard-text-too-large".to_string(),
-                "if-clipboard-text-too-large".to_string(),
-            ]
-        );
+        assert_eq!(keys, vec!["if-clipboard-text-too-large".to_string()]);
     }
 
     #[test]

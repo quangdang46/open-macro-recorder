@@ -1681,7 +1681,7 @@ mod tests {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .claim(key, &msg);
-            if claim == WarningClaim::Show {
+            if matches!(claim, WarningClaim::Show { .. }) {
                 self.warnings.lock().unwrap().push((key.to_string(), msg));
             }
         }

@@ -63,8 +63,8 @@ use super::linux_wayland_hotkeys::PortalHotkeyClient;
 use super::linux_wayland_input_capture::{PortalCaptureStatus, PortalInputCapture};
 use super::screen_iface::capture_rect_within_limits;
 use crate::host::{
-    bounded_warning_line, monotonic_tick_ms, ClipboardTextRead, InputWatch, PlatformHost,
-    ScreenCapture, ScreenCaptureRgb24, WarningClaim, WarningGate,
+    bounded_warning_line, monotonic_tick_ms, warning_line, ClipboardTextRead, InputWatch,
+    PlatformHost, ScreenCapture, ScreenCaptureRgb24, WarningClaim, WarningGate,
 };
 use crate::primitives::{
     canonical_hotkey_vk, HotkeyModifiers, KeyboardEventType, MouseEventCodes, Rect,
@@ -497,15 +497,18 @@ impl LinuxHost {
         // Render bounded/escaped for both surfaces (the message
         // may embed an untrusted path/title/OS error); dedup
         // still keys on the raw key+message.
-        let line = bounded_warning_line(&msg);
         match self.claim_warning(key, &msg) {
-            WarningClaim::Show => {
+            WarningClaim::Show { occurrence } => {
+                let line = warning_line(&msg, occurrence);
                 crate::err_line!("openrecorder: warning: {line}");
                 self.push_backend_warning(line);
             }
             WarningClaim::Duplicate => {}
-            WarningClaim::Capped { summary } => {
-                crate::err_line!("openrecorder: warning: {line}");
+            WarningClaim::Capped {
+                summary,
+                occurrence,
+            } => {
+                crate::err_line!("openrecorder: warning: {}", warning_line(&msg, occurrence));
                 if let Some(summary) = summary {
                     crate::err_line!("openrecorder: warning: {summary}");
                     self.push_backend_warning(summary.to_string());
@@ -537,9 +540,11 @@ impl LinuxHost {
     fn queue_pending_backend_warnings(&self, pending: Vec<(String, String)>) {
         for (key, msg) in pending {
             match self.claim_warning(&key, &msg) {
-                WarningClaim::Show => self.push_backend_warning(bounded_warning_line(&msg)),
+                WarningClaim::Show { occurrence } => {
+                    self.push_backend_warning(warning_line(&msg, occurrence))
+                }
                 WarningClaim::Duplicate => {}
-                WarningClaim::Capped { summary } => {
+                WarningClaim::Capped { summary, .. } => {
                     if let Some(summary) = summary {
                         crate::err_line!("openrecorder: warning: {summary}");
                         self.push_backend_warning(summary.to_string());
@@ -557,12 +562,20 @@ impl LinuxHost {
     /// every time but dialogs once, a different subject gets
     /// its own dialog within the caps.
     fn log_and_queue_first_warning(&self, key: &str, msg: String) {
-        let line = bounded_warning_line(&msg);
-        crate::err_line!("openrecorder: warning: {line}");
         match self.claim_warning(key, &msg) {
-            WarningClaim::Show => self.push_backend_warning(line),
-            WarningClaim::Duplicate => {}
-            WarningClaim::Capped { summary } => {
+            WarningClaim::Show { occurrence } => {
+                let line = warning_line(&msg, occurrence);
+                crate::err_line!("openrecorder: warning: {line}");
+                self.push_backend_warning(line);
+            }
+            WarningClaim::Duplicate => {
+                crate::err_line!("openrecorder: warning: {}", bounded_warning_line(&msg));
+            }
+            WarningClaim::Capped {
+                summary,
+                occurrence,
+            } => {
+                crate::err_line!("openrecorder: warning: {}", warning_line(&msg, occurrence));
                 if let Some(summary) = summary {
                     crate::err_line!("openrecorder: warning: {summary}");
                     self.push_backend_warning(summary.to_string());
@@ -631,7 +644,7 @@ impl LinuxHost {
              on this host — physical input will not be blocked while \
              the macro plays";
         match self.claim_warning("block-input-unavailable", GENERIC) {
-            WarningClaim::Show => {
+            WarningClaim::Show { .. } => {
                 crate::err_line!("openrecorder: warning: {GENERIC}");
                 self.push_backend_warning(GENERIC.to_string());
             }
@@ -641,7 +654,7 @@ impl LinuxHost {
                     Self::BLOCK_INPUT_REBLOCK_WARNING.to_string(),
                 );
             }
-            WarningClaim::Capped { summary } => {
+            WarningClaim::Capped { summary, .. } => {
                 crate::err_line!("openrecorder: warning: {GENERIC}");
                 if let Some(summary) = summary {
                     crate::err_line!("openrecorder: warning: {summary}");
@@ -5136,6 +5149,12 @@ impl LinuxHost {
 impl PlatformHost for LinuxHost {
     fn queue_backend_warning(&self, key: &str, msg: String) {
         self.warn_backend(key, msg);
+    }
+    fn forget_backend_warning(&self, key: &str, msg: &str) {
+        self.warning_gate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .forget(key, msg);
     }
     fn take_backend_warnings(&self) -> Vec<String> {
         // Async portal verdicts land in client status, not in a

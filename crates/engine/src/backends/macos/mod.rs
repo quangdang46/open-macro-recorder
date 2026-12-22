@@ -51,8 +51,8 @@ use xcap::Monitor;
 use crate::backends::pixel_rgb_from_located_capture;
 use crate::command::{fold_case_simple, like, window_exists_in_titles_warned};
 use crate::host::{
-    bounded_warning_line, ClipboardTextRead, InputWatch, PlatformHost, PlaybackHost, ScreenCapture,
-    ScreenCaptureRgb24, WarningClaim, WarningGate,
+    bounded_warning_line, warning_line, ClipboardTextRead, InputWatch, PlatformHost, PlaybackHost,
+    ScreenCapture, ScreenCaptureRgb24, WarningClaim, WarningGate,
 };
 use crate::primitives::{
     canonical_hotkey_vk, HotkeyModifiers, KeyboardEventType, MouseEventCodes, Rect,
@@ -1778,15 +1778,18 @@ impl PlatformHost for MacosHost {
     fn queue_backend_warning(&self, key: &str, msg: String) {
         // Bounded/escaped rendering for log + GUI queue; dedup
         // still keys on the raw key+message.
-        let line = bounded_warning_line(&msg);
         match self.claim_warning(key, &msg) {
-            WarningClaim::Show => {
+            WarningClaim::Show { occurrence } => {
+                let line = warning_line(&msg, occurrence);
                 crate::err_line!("openrecorder: warning: {line}");
                 self.push_backend_warning(line);
             }
             WarningClaim::Duplicate => {}
-            WarningClaim::Capped { summary } => {
-                crate::err_line!("openrecorder: warning: {line}");
+            WarningClaim::Capped {
+                summary,
+                occurrence,
+            } => {
+                crate::err_line!("openrecorder: warning: {}", warning_line(&msg, occurrence));
                 if let Some(summary) = summary {
                     crate::err_line!("openrecorder: warning: {summary}");
                     self.push_backend_warning(summary.to_string());
@@ -1795,6 +1798,12 @@ impl PlatformHost for MacosHost {
         }
     }
 
+    fn forget_backend_warning(&self, key: &str, msg: &str) {
+        self.warning_gate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .forget(key, msg);
+    }
     fn take_backend_warnings(&self) -> Vec<String> {
         std::mem::take(
             &mut *self
@@ -1975,12 +1984,20 @@ impl MacosHost {
     /// Log every failure, queue the GUI warning once per
     /// kind+subject within the dialog caps (OPEN FILE).
     fn log_and_queue_warning(&self, key: &str, msg: String) {
-        let line = bounded_warning_line(&msg);
-        crate::err_line!("openrecorder: warning: {line}");
         match self.claim_warning(key, &msg) {
-            WarningClaim::Show => self.push_backend_warning(line),
-            WarningClaim::Duplicate => {}
-            WarningClaim::Capped { summary } => {
+            WarningClaim::Show { occurrence } => {
+                let line = warning_line(&msg, occurrence);
+                crate::err_line!("openrecorder: warning: {line}");
+                self.push_backend_warning(line);
+            }
+            WarningClaim::Duplicate => {
+                crate::err_line!("openrecorder: warning: {}", bounded_warning_line(&msg));
+            }
+            WarningClaim::Capped {
+                summary,
+                occurrence,
+            } => {
+                crate::err_line!("openrecorder: warning: {}", warning_line(&msg, occurrence));
                 if let Some(summary) = summary {
                     crate::err_line!("openrecorder: warning: {summary}");
                     self.push_backend_warning(summary.to_string());

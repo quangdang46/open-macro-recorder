@@ -832,28 +832,55 @@ pub trait PlatformHost: Send + Sync {
     /// subjects that merely render alike past the elision
     /// still warn separately.
     fn queue_backend_warning(&self, key: &str, msg: String) {
-        static GATE: std::sync::LazyLock<std::sync::Mutex<WarningGate>> =
-            std::sync::LazyLock::new(|| std::sync::Mutex::new(WarningGate::default()));
         // Headless analogue of the GUI backends' per-host gate:
         // with no per-host state to key on, claim per process.
         // Capped warnings still log (the terminal is the only
         // surface here); exact repeats stay silent.
-        let line = bounded_warning_line(&msg);
-        match GATE
+        match process_warning_gate()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .claim(key, &msg)
         {
-            WarningClaim::Show => crate::err_line!("openrecorder: warning: {line}"),
+            WarningClaim::Show { occurrence } => {
+                crate::err_line!("openrecorder: warning: {}", warning_line(&msg, occurrence))
+            }
             WarningClaim::Duplicate => {}
-            WarningClaim::Capped { summary } => {
-                crate::err_line!("openrecorder: warning: {line}");
+            WarningClaim::Capped {
+                summary,
+                occurrence,
+            } => {
+                crate::err_line!("openrecorder: warning: {}", warning_line(&msg, occurrence));
                 if let Some(summary) = summary {
                     crate::err_line!("openrecorder: warning: {summary}");
                 }
             }
         }
     }
+    /// Re-arm one warning identity queued through
+    /// [`queue_backend_warning`](Self::queue_backend_warning):
+    /// the degradation recovered, so its next recurrence warns
+    /// again (as a distinct occurrence line, within the usual
+    /// dialog caps) instead of staying silent for the host's
+    /// lifetime. Callers pass the exact `key` + `msg` they
+    /// queue; forgetting an unclaimed identity is a no-op. The
+    /// default re-arms the process-wide headless gate; the GUI
+    /// backends override to re-arm their per-host gate.
+    fn forget_backend_warning(&self, key: &str, msg: &str) {
+        process_warning_gate()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .forget(key, msg);
+    }
+}
+
+/// The process-wide gate behind the default (headless)
+/// [`PlatformHost::queue_backend_warning`], shared with its
+/// [`PlatformHost::forget_backend_warning`] so a re-arm lands
+/// in the same gate the warning claimed.
+fn process_warning_gate() -> &'static std::sync::Mutex<WarningGate> {
+    static GATE: std::sync::LazyLock<std::sync::Mutex<WarningGate>> =
+        std::sync::LazyLock::new(|| std::sync::Mutex::new(WarningGate::default()));
+    &GATE
 }
 
 /// Most dialogs one warning kind may queue per gate lifetime.
@@ -909,15 +936,38 @@ pub(crate) fn bounded_warning_line(msg: &str) -> String {
 /// Outcome of claiming one warning in a [`WarningGate`].
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum WarningClaim {
-    /// First occurrence of this kind+subject, within the dialog
-    /// caps: log it and queue the dialog.
-    Show,
+    /// This kind+subject, within the dialog caps: log it and
+    /// queue the dialog. `occurrence` counts claims of this
+    /// identity over the gate's lifetime (1 = first; a claim
+    /// after a [`WarningGate::forget`] re-arm is 2, 3, ...), so
+    /// the rendered line can name the repeat — an identical
+    /// line would be swallowed by the GUI's seen-warning set
+    /// even though the gate re-queued it.
+    Show { occurrence: usize },
     /// Exact repeat of an already-claimed warning: stay silent.
     Duplicate,
     /// A distinct warning past a dialog cap: log it, queue no
     /// dialog for it, and queue `summary` instead when present
-    /// (once per kind, within the total cap).
-    Capped { summary: Option<&'static str> },
+    /// (once per kind, within the total cap). `occurrence` is
+    /// as in `Show` (0 = untracked past the tracking cap, so
+    /// no count is known).
+    Capped {
+        summary: Option<&'static str>,
+        occurrence: usize,
+    },
+}
+
+/// Render one claimed warning for the log/GUI queue: the
+/// bounded escaped line, naming the occurrence from the
+/// second claim of a re-armed identity on so a recurrence
+/// reads as new information (and is not deduped away as the
+/// identical line the GUI already showed).
+pub(crate) fn warning_line(msg: &str, occurrence: usize) -> String {
+    if occurrence >= 2 {
+        bounded_warning_line(&format!("{msg} (occurrence {occurrence} in this session)"))
+    } else {
+        bounded_warning_line(msg)
+    }
 }
 
 /// Deduplication + dialog cap behind every backend-warning
@@ -940,6 +990,11 @@ pub(crate) enum WarningClaim {
 #[derive(Default)]
 pub(crate) struct WarningGate {
     seen: std::collections::HashSet<(u64, u64)>,
+    /// Claims per identity over the gate's lifetime, retained
+    /// across [`forget`](Self::forget) so a re-armed recurrence
+    /// knows its occurrence number. Bounded like `seen`: only
+    /// tracked identities are counted.
+    occurrences: std::collections::HashMap<(u64, u64), usize>,
     /// Per-kind dialog counts, keyed by the kind's hash pair
     /// like `seen` — a key with no `:` makes the whole
     /// (potentially extreme-length) key the kind, and retaining
@@ -957,9 +1012,14 @@ impl WarningGate {
             return WarningClaim::Duplicate;
         }
         let tracked = self.seen.len() < MAX_TRACKED_WARNINGS;
-        if tracked {
+        let occurrence = if tracked {
             self.seen.insert(identity);
-        }
+            let count = self.occurrences.entry(identity).or_insert(0);
+            *count += 1;
+            *count
+        } else {
+            0
+        };
         let kind = match key.split(':').next() {
             Some(kind) if !kind.is_empty() => kind,
             _ => key,
@@ -973,7 +1033,7 @@ impl WarningGate {
         {
             *self.shown_per_kind.entry(kind).or_insert(0) += 1;
             self.shown_total += 1;
-            return WarningClaim::Show;
+            return WarningClaim::Show { occurrence };
         }
         let summary =
             if self.shown_total < MAX_WARNING_DIALOGS_TOTAL && self.summarized_kinds.insert(kind) {
@@ -982,7 +1042,10 @@ impl WarningGate {
             } else {
                 None
             };
-        WarningClaim::Capped { summary }
+        WarningClaim::Capped {
+            summary,
+            occurrence,
+        }
     }
 
     /// Re-arm one warning identity: the next claim of the same
@@ -994,8 +1057,8 @@ impl WarningGate {
     /// many dialogs a flapping degradation can queue; past the
     /// cap each recurrence is log-only (with the usual one
     /// summary). Forgetting an unclaimed identity is a no-op.
-    /// (Only the Linux block-input re-grab re-arms today.)
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    /// (The Linux block-input re-grab and the clipboard dance's
+    /// successful restore re-arm today.)
     pub(crate) fn forget(&mut self, key: &str, msg: &str) {
         self.seen.remove(&warning_identity(key, msg));
     }
@@ -1132,8 +1195,9 @@ pub trait PlaybackHost: Send {
 #[cfg(test)]
 mod tests {
     use super::{
-        bounded_warning_line, WarningClaim, WarningGate, MAX_WARNING_DIALOGS_PER_KIND,
-        MAX_WARNING_DIALOGS_TOTAL, MAX_WARNING_LINE_CHARS, WARNING_DIALOG_LIMIT_SUMMARY,
+        bounded_warning_line, warning_line, WarningClaim, WarningGate,
+        MAX_WARNING_DIALOGS_PER_KIND, MAX_WARNING_DIALOGS_TOTAL, MAX_WARNING_LINE_CHARS,
+        WARNING_DIALOG_LIMIT_SUMMARY,
     };
 
     #[test]
@@ -1146,7 +1210,7 @@ mod tests {
         let mut gate = WarningGate::default();
         assert_eq!(
             gate.claim("open-file-failed", "could not open /tmp/a.txt: missing"),
-            WarningClaim::Show
+            WarningClaim::Show { occurrence: 1 }
         );
         assert_eq!(
             gate.claim("open-file-failed", "could not open /tmp/a.txt: missing"),
@@ -1162,17 +1226,17 @@ mod tests {
         );
         assert_eq!(
             gate.claim("open-file-failed", "could not open /tmp/b.txt: missing"),
-            WarningClaim::Show
+            WarningClaim::Show { occurrence: 1 }
         );
         assert_eq!(
             gate.claim("lock-failed", "could not open /tmp/b.txt: missing"),
-            WarningClaim::Show
+            WarningClaim::Show { occurrence: 1 }
         );
         // A subject carried in the key (regex pattern) separates
         // warnings whose messages are identical.
         assert_eq!(
             gate.claim("unmatchable-window-regex:([", "bad pattern"),
-            WarningClaim::Show
+            WarningClaim::Show { occurrence: 1 }
         );
         assert_eq!(
             gate.claim("unmatchable-window-regex:([", "bad pattern"),
@@ -1180,7 +1244,7 @@ mod tests {
         );
         assert_eq!(
             gate.claim("unmatchable-window-regex:)*", "bad pattern"),
-            WarningClaim::Show
+            WarningClaim::Show { occurrence: 1 }
         );
     }
 
@@ -1193,10 +1257,13 @@ mod tests {
         let mut gate = WarningGate::default();
         // Forgetting an unclaimed identity is a no-op.
         gate.forget("reblock-failed", "could not re-block");
-        for _ in 0..MAX_WARNING_DIALOGS_PER_KIND {
+        for occurrence in 1..=MAX_WARNING_DIALOGS_PER_KIND {
+            // Each re-armed recurrence claims afresh and knows
+            // its occurrence number, so its rendered line is
+            // distinct from the ones already shown.
             assert_eq!(
                 gate.claim("reblock-failed", "could not re-block"),
-                WarningClaim::Show
+                WarningClaim::Show { occurrence }
             );
             // Without a forget in between it stays a duplicate.
             assert_eq!(
@@ -1208,13 +1275,21 @@ mod tests {
         assert_eq!(
             gate.claim("reblock-failed", "could not re-block"),
             WarningClaim::Capped {
-                summary: Some(WARNING_DIALOG_LIMIT_SUMMARY)
+                summary: Some(WARNING_DIALOG_LIMIT_SUMMARY),
+                occurrence: MAX_WARNING_DIALOGS_PER_KIND + 1,
             }
+        );
+        // The rendered repeat names its occurrence; the first
+        // claim renders exactly as before.
+        assert_eq!(warning_line("could not re-block", 1), "could not re-block");
+        assert_eq!(
+            warning_line("could not re-block", 2),
+            "could not re-block (occurrence 2 in this session)"
         );
         // A different identity is untouched by the forget.
         assert_eq!(
             gate.claim("other-kind", "could not re-block"),
-            WarningClaim::Show
+            WarningClaim::Show { occurrence: 1 }
         );
     }
 
@@ -1224,7 +1299,7 @@ mod tests {
         for i in 0..MAX_WARNING_DIALOGS_PER_KIND {
             assert_eq!(
                 gate.claim("open-file-failed", &format!("could not open /tmp/{i}.txt")),
-                WarningClaim::Show,
+                WarningClaim::Show { occurrence: 1 },
                 "subject {i}"
             );
         }
@@ -1234,7 +1309,8 @@ mod tests {
         assert_eq!(
             gate.claim("open-file-failed", "could not open /tmp/more.txt"),
             WarningClaim::Capped {
-                summary: Some(WARNING_DIALOG_LIMIT_SUMMARY)
+                summary: Some(WARNING_DIALOG_LIMIT_SUMMARY),
+                occurrence: 1,
             }
         );
         assert_eq!(
@@ -1243,12 +1319,15 @@ mod tests {
         );
         assert_eq!(
             gate.claim("open-file-failed", "could not open /tmp/even-more.txt"),
-            WarningClaim::Capped { summary: None }
+            WarningClaim::Capped {
+                summary: None,
+                occurrence: 1,
+            }
         );
         // Another kind is unaffected by this kind's cap.
         assert_eq!(
             gate.claim("lock-failed", "workstation is NOT locked"),
-            WarningClaim::Show
+            WarningClaim::Show { occurrence: 1 }
         );
     }
 
@@ -1262,8 +1341,8 @@ mod tests {
         let mut summaries = 0;
         for kind in 0..MAX_WARNING_DIALOGS_TOTAL {
             match gate.claim(&format!("kind-{kind}"), "degraded") {
-                WarningClaim::Show => shown += 1,
-                WarningClaim::Capped { summary } => {
+                WarningClaim::Show { .. } => shown += 1,
+                WarningClaim::Capped { summary, .. } => {
                     if summary.is_some() {
                         summaries += 1;
                     }
@@ -1276,7 +1355,10 @@ mod tests {
         // Once the total is spent, even a fresh kind is log-only.
         assert_eq!(
             gate.claim("one-more-kind", "degraded"),
-            WarningClaim::Capped { summary: None }
+            WarningClaim::Capped {
+                summary: None,
+                occurrence: 1,
+            }
         );
     }
 
@@ -1362,8 +1444,14 @@ mod tests {
             "y".repeat(500)
         );
         assert_eq!(bounded_warning_line(&a), bounded_warning_line(&b));
-        assert_eq!(gate.claim("open-file-failed", &a), WarningClaim::Show);
-        assert_eq!(gate.claim("open-file-failed", &b), WarningClaim::Show);
+        assert_eq!(
+            gate.claim("open-file-failed", &a),
+            WarningClaim::Show { occurrence: 1 }
+        );
+        assert_eq!(
+            gate.claim("open-file-failed", &b),
+            WarningClaim::Show { occurrence: 1 }
+        );
         assert_eq!(gate.claim("open-file-failed", &a), WarningClaim::Duplicate);
     }
 
@@ -1377,7 +1465,7 @@ mod tests {
         for i in 0..MAX_WARNING_DIALOGS_PER_KIND {
             assert_eq!(
                 gate.claim(&kind, &format!("degraded {i}")),
-                WarningClaim::Show,
+                WarningClaim::Show { occurrence: 1 },
                 "subject {i}"
             );
         }
@@ -1385,7 +1473,8 @@ mod tests {
         assert_eq!(
             gate.claim(&kind, "degraded more"),
             WarningClaim::Capped {
-                summary: Some(WARNING_DIALOG_LIMIT_SUMMARY)
+                summary: Some(WARNING_DIALOG_LIMIT_SUMMARY),
+                occurrence: 1,
             }
         );
         assert_eq!(gate.summarized_kinds.len(), 1);

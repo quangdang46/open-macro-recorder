@@ -3490,14 +3490,14 @@ mod tests {
             // host's lifetime, like the real backends — draining
             // must not resurrect the warning.
             match self.warning_gate.lock().unwrap().claim(key, &msg) {
-                crate::host::WarningClaim::Show => {
+                crate::host::WarningClaim::Show { .. } => {
                     self.backend_warnings
                         .lock()
                         .unwrap()
                         .push(format!("{key}: {msg}"));
                 }
                 crate::host::WarningClaim::Duplicate => {}
-                crate::host::WarningClaim::Capped { summary } => {
+                crate::host::WarningClaim::Capped { summary, .. } => {
                     if let Some(summary) = summary {
                         self.backend_warnings
                             .lock()

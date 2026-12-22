@@ -9,8 +9,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use crate::host::{
-    bounded_warning_line, ClipboardFormatsSnapshot, InputWatch, PlatformHost, PlaybackHost,
-    ScreenCapture, ScreenCaptureRgb24, WarningClaim, WarningGate,
+    warning_line, ClipboardFormatsSnapshot, InputWatch, PlatformHost, PlaybackHost, ScreenCapture,
+    ScreenCaptureRgb24, WarningClaim, WarningGate,
 };
 use crate::primitives::{
     canonical_hotkey_vk, HotkeyModifiers, KeyboardEventType, MouseEventCodes, Rect,
@@ -873,10 +873,10 @@ impl PlatformHost for MockHost {
             .unwrap_or_else(|e| e.into_inner())
             .claim(key, &msg);
         match claim {
-            WarningClaim::Show => {
+            WarningClaim::Show { occurrence } => {
                 // Mirror the real backends' bounded/escaped
                 // rendering; dedup above keyed on the raw message.
-                let line = bounded_warning_line(&msg);
+                let line = warning_line(&msg, occurrence);
                 self.record("queue_backend_warning", format!("({key:?}, {line:?})"));
                 self.backend_warnings
                     .lock()
@@ -884,7 +884,7 @@ impl PlatformHost for MockHost {
                     .push(line);
             }
             WarningClaim::Duplicate => {}
-            WarningClaim::Capped { summary } => {
+            WarningClaim::Capped { summary, .. } => {
                 if let Some(summary) = summary {
                     self.record("queue_backend_warning", format!("({key:?}, {summary:?})"));
                     self.backend_warnings
@@ -894,6 +894,12 @@ impl PlatformHost for MockHost {
                 }
             }
         }
+    }
+    fn forget_backend_warning(&self, key: &str, msg: &str) {
+        self.warning_gate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .forget(key, msg);
     }
     fn take_backend_warnings(&self) -> Vec<String> {
         std::mem::take(
