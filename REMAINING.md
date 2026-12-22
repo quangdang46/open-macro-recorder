@@ -7,6 +7,29 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Three more audit slices merged 2026-12-22 (merged head
+  76b6246, targeted green `-j1`: engine rearm/display_text
+  11/0, app bounded_display_line 1/0, ui mouse_ 12/0 Xvfb):
+  clipboard warnings outside snapshot/restore (write/clear/
+  not-integer/too-large/paste-chord, Linux backend set/clear/
+  unavailable/portal) now re-arm after the corresponding
+  operation succeeds, so a second distinct loss in one
+  session warns again while consecutive failures stay
+  warn-once and dialog caps are not refunded; app CLI/log
+  lines escape isolated zero-width characters like the
+  window-title path instead of dropping them (joining
+  ZWJ/ZWNJ spelling kept, the drop mode removed from the
+  shared helper); and the Mouse edit dialog accepts
+  far-monitor coordinates to ±100000 like the other
+  coordinate fields, so opening it on a multi-4K desktop no
+  longer clamps a recorded click to ±10000 on a no-op OK.
+  Residuals: backend-warning dialog and title-bar surfaces
+  still drop isolated zero-width (dedup/title design),
+  non-clipboard warnings still warn once per host lifetime,
+  spinner stepping from out-of-range typed text rewrites
+  from the old value, real Windows/macOS/desktop behaviour
+  remains DOC-20, maintainer decisions, glyph/halftone
+  oracle.
+- Three more audit slices merged 2026-12-22 (merged head
   47fd0c0 + pin fix 19e393a, targeted green `-j1`: engine
   clipboard/warning-gate 103/0, ui dialog_text/hotkey 50/0
   and launcher_dialogs/dialogs_misc/dialogs_edit1 138/0
