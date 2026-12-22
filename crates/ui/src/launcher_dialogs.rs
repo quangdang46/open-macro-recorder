@@ -3356,19 +3356,30 @@ pub fn load_launcher_settings() -> LauncherSettingsStore {
 }
 
 pub fn load_launcher_settings_from(path: &Path) -> LauncherSettingsStore {
-    // Per-field tolerant parse (w10-settings-lenient-siblings-ftx):
-    // a wrong-typed `AutoStart` falls back to the `false` default
-    // instead of resetting the document. A case-variant spelling
-    // (`autostart`) loads as the key, like settings.json — the
-    // exact spelling is authoritative over a variant shadow and
-    // the last variant wins among variants. Unknown keys are not
-    // carried in memory: the save merges them verbatim from the
-    // document currently on disk.
-    let Ok(text) = settings_store::read_store_text(path) else {
-        return LauncherSettingsStore::default();
+    let store = match settings_store::read_store_text(path) {
+        Ok(text) => parse_launcher_settings(&text).unwrap_or_default(),
+        Err(_) => LauncherSettingsStore::default(),
     };
-    let Some(serde_json::Value::Object(map)) = settings_store::parse_store_value(&text) else {
-        return LauncherSettingsStore::default();
+    // Record the merge base for the next save: an `AutoStart`
+    // edit another writer makes after this load must not lose to
+    // a save that did not change it in this session (the launcher
+    // stores' analogue of the settings per-key merge).
+    crate::launcher::record_launcher_settings_snapshot(path, store.auto_start);
+    store
+}
+
+/// Parse one `launcher_settings.json` document; `None` when it is
+/// not a JSON object at all. Per-field tolerant parse
+/// (w10-settings-lenient-siblings-ftx): a wrong-typed `AutoStart`
+/// falls back to the `false` default instead of resetting the
+/// document. A case-variant spelling (`autostart`) loads as the
+/// key, like settings.json — the exact spelling is authoritative
+/// over a variant shadow and the last variant wins among
+/// variants. Unknown keys are not carried in memory: the save
+/// merges them verbatim from the document currently on disk.
+fn parse_launcher_settings(text: &str) -> Option<LauncherSettingsStore> {
+    let serde_json::Value::Object(map) = settings_store::parse_store_value(text)? else {
+        return None;
     };
     let mut exact: Option<&serde_json::Value> = None;
     let mut variant: Option<&serde_json::Value> = None;
@@ -3379,12 +3390,12 @@ pub fn load_launcher_settings_from(path: &Path) -> LauncherSettingsStore {
             variant = Some(value);
         }
     }
-    LauncherSettingsStore {
+    Some(LauncherSettingsStore {
         auto_start: exact
             .or(variant)
             .and_then(serde_json::Value::as_bool)
             .unwrap_or_default(),
-    }
+    })
 }
 
 /// Write to the platform path, creating the config dir.
@@ -3414,12 +3425,36 @@ pub fn save_launcher_settings_to(path: &Path, store: &LauncherSettingsStore) -> 
         settings_store::StoreShape::Object,
         settings_store::launcher_settings_document_is_lossy,
     );
-    let json = serde_json::to_string_pretty(store)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    // Three-way merge like the settings per-key merge: when this
+    // session did not change `AutoStart` since its load, the
+    // document currently on disk wins, so a foreign edit after
+    // load survives. A deleted file is a reset to the default; a
+    // corrupt one falls back to our value (the preserve step has
+    // `.bak`-guarded its bytes). With no load snapshot the save
+    // writes whole, as before.
+    let effective = match crate::launcher::launcher_settings_snapshot(path) {
+        Some(base) if base == store.auto_start => match settings_store::read_store_text(path) {
+            Ok(text) => {
+                parse_launcher_settings(&text).map_or(store.auto_start, |disk| disk.auto_start)
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+            Err(_) => store.auto_start,
+        },
+        _ => store.auto_start,
+    };
+    let json = serde_json::to_string_pretty(&LauncherSettingsStore {
+        auto_start: effective,
+    })
+    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     // Foreign/future keys stay verbatim; a case-variant spelling
     // is healed away, not merged.
     let json = crate::launcher::merge_foreign_top_keys(path, &["AutoStart"], json);
-    settings_store::write_json_atomic(path, &json)
+    settings_store::write_json_atomic(path, &json)?;
+    // Merge base is OUR value, not the merged one: an unchanged
+    // key carrying a foreign value must keep deferring to disk
+    // on the next save (same rule as the settings merge).
+    crate::launcher::record_launcher_settings_snapshot(path, store.auto_start);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -6258,6 +6293,11 @@ mod tests {
         ] {
             let _ = fs::remove_file(&bak);
             fs::write(&path, original).unwrap();
+            // Load first (the real flow): the save then either
+            // deliberately changes the loaded value or heals its
+            // spelling, instead of reading as an unchanged save
+            // that defers to the document on disk.
+            let _ = load_launcher_settings_from(&path);
             save_launcher_settings_to(&path, &LauncherSettingsStore { auto_start: true }).unwrap();
             assert_eq!(fs::read_to_string(&bak).unwrap(), original, "{original}");
             assert!(load_launcher_settings_from(&path).auto_start);
@@ -6312,6 +6352,32 @@ mod tests {
         assert!(json.contains("\"FutureKey\""), "{json}");
         assert!(json.contains("\"ForeignAdded\""), "{json}");
         assert!(!bak.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn launcher_settings_foreign_autostart_edit_after_load_survives_save() {
+        // Same standard as the settings per-key merge: an
+        // `AutoStart` edit another writer makes after our load
+        // must not lose to a save that did not change it in this
+        // session; a deliberate session change still wins.
+        let dir = temp_dir("foreign-autostart");
+        let path = dir.join("launcher_settings.json");
+        fs::write(&path, r#"{"AutoStart":false}"#).unwrap();
+        let store = load_launcher_settings_from(&path);
+        fs::write(&path, r#"{"AutoStart":true,"ForeignKey":1}"#).unwrap();
+        save_launcher_settings_to(&path, &store).unwrap();
+        assert!(load_launcher_settings_from(&path).auto_start);
+        assert!(fs::read_to_string(&path)
+            .unwrap()
+            .contains("\"ForeignKey\""));
+
+        // Session deliberately flips it back: that change wins
+        // over a foreign edit of the same key.
+        let store = LauncherSettingsStore { auto_start: false };
+        fs::write(&path, r#"{"autostart":true}"#).unwrap();
+        save_launcher_settings_to(&path, &store).unwrap();
+        assert!(!load_launcher_settings_from(&path).auto_start);
         let _ = fs::remove_dir_all(&dir);
     }
 
