@@ -46,9 +46,9 @@ pub use collection::{
     FileMacroParser, MacroCommandsCollection, MacroFileParser, DUP_LABEL_WARNING,
 };
 pub use command::{
-    escape_text, escape_text_last_field, hotkey_string, is_integer, is_numeric, like, parse_integer, parse_numeric,
-    parse_updown_decimal, parse_updown_int,
-    parse_unsigned_integer, pause_execution, unescape_text, CommandContext, CommandKind, ItemColor,
+    escape_text, escape_text_last_field, hotkey_string, is_integer, is_numeric, like,
+    parse_integer, parse_numeric, parse_unsigned_integer, parse_updown_decimal, parse_updown_int,
+    pause_execution, raw_last_field, unescape_text, CommandContext, CommandKind, ItemColor,
     MacroCommand, RepeatState, SharedCommand, StructureIndex,
 };
 pub use host::{

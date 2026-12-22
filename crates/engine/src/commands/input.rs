@@ -12,8 +12,8 @@ use crate::clipboard::{
     type_text_via_clipboard,
 };
 use crate::command::{
-    escape_text, escape_text_last_field, pause_execution, CommandContext, CommandKind, ItemColor,
-    MacroCommand,
+    escape_text, escape_text_last_field, pause_execution, raw_last_field, CommandContext,
+    CommandKind, ItemColor, MacroCommand,
 };
 use crate::primitives::{key_name_by_vk, CoordinatesMode, KeyboardEventType, MouseEventCodes};
 
@@ -1253,7 +1253,7 @@ impl MacroCommand for TypeDateCommand {
     }
 
     fn to_line(&self) -> String {
-        format!("TYPE DATE : {}", self.format_string)
+        format!("TYPE DATE : {}", raw_last_field(&self.format_string))
     }
 
     // ---- EditTypeDateForm dialog accessors (batch 2) ----
@@ -1335,7 +1335,7 @@ impl MacroCommand for TypeEnvironmentCommand {
     }
 
     fn to_line(&self) -> String {
-        format!("TYPE ENVIRONMENT : {}", self.var_name)
+        format!("TYPE ENVIRONMENT : {}", raw_last_field(&self.var_name))
     }
 
     // ---- EditTypeEnvirForm dialog accessors (batch 2) ----
@@ -1438,7 +1438,7 @@ impl MacroCommand for SetClipboardCommand {
             "SET CLIPBOARD : {} : {} : {}",
             escape_text(&self.text),
             if self.prompt_for_value { "1" } else { "0" },
-            self.prompt_text
+            raw_last_field(&self.prompt_text)
         )
     }
 

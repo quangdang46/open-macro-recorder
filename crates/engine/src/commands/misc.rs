@@ -11,8 +11,8 @@
 use std::path::Path;
 
 use crate::command::{
-    escape_text_last_field, parse_integer, parse_unsigned_integer, CommandContext, CommandKind,
-    MacroCommand, SharedCommand,
+    escape_text_last_field, parse_integer, parse_unsigned_integer, raw_last_field, CommandContext,
+    CommandKind, MacroCommand, SharedCommand,
 };
 use crate::mcr::{self, CommandParser, MatchedLine};
 use crate::primitives::{Rect, ShutdownType};
@@ -130,7 +130,7 @@ impl MacroCommand for UrlCommand {
         vec!["OPEN URL".to_string(), self.url.clone()]
     }
     fn to_line(&self) -> String {
-        format!("OPEN WEBSITE : {}", self.url)
+        format!("OPEN WEBSITE : {}", raw_last_field(&self.url))
     }
 
     // ---- EditURLForm dialog accessors (batch 4) ----
@@ -307,7 +307,7 @@ impl MacroCommand for DeleteFileCommand {
         vec!["DELETE FILE".to_string(), self.filename.clone()]
     }
     fn to_line(&self) -> String {
-        format!("DELETE FILE : {}", self.filename)
+        format!("DELETE FILE : {}", raw_last_field(&self.filename))
     }
 
     // ---- EditDelFileForm dialog accessors (batch 2) ----
@@ -419,7 +419,11 @@ impl MacroCommand for CopyFileCommand {
         ]
     }
     fn to_line(&self) -> String {
-        format!("COPY FILE : {} : {}", self.from_filename, self.to_filename)
+        format!(
+            "COPY FILE : {} : {}",
+            self.from_filename,
+            raw_last_field(&self.to_filename)
+        )
     }
 
     // ---- EditCopyFileForm dialog accessors (batch 2) ----
@@ -539,7 +543,7 @@ impl MacroCommand for RasCommand {
         vec!["DIAL-UP/VPN".to_string(), self.connection_name.clone()]
     }
     fn to_line(&self) -> String {
-        format!("RASCONNECT : {}", self.connection_name)
+        format!("RASCONNECT : {}", raw_last_field(&self.connection_name))
     }
 
     // ---- EditRasForm dialog accessors (batch 4) ----
@@ -1129,7 +1133,7 @@ impl MacroCommand for RunCSharpCommand {
         // Only {#crlf#} escaping — " :: " must survive literally.
         format!(
             "RUN CSHARP : {}",
-            self.csharp_code.replace('\n', "{#crlf#}").replace('\r', "")
+            raw_last_field(&self.csharp_code.replace('\n', "{#crlf#}").replace('\r', ""),)
         )
     }
 

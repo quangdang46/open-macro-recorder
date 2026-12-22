@@ -273,11 +273,13 @@ pub(crate) fn path_field_text(text: &str) -> String {
 ///
 /// The loader splits command lines on `" : "`. Escaped text fields
 /// (TYPE TEXT, MESSAGE BOX, captions, SET CLIPBOARD text) write
-/// `" :: "` and unescape on load, but the raw fields — file paths,
-/// GOTO/LABEL names, URL, RAS name, REPEAT prompt text, OPEN FILE
-/// arguments (the raw text fields whose loader re-joins the tail —
-/// TYPE DATE/ENVIRONMENT, SET CLIPBOARD prompt, RUN CSHARP code —
-/// use [`reject_rejoined_last_field_separator`] instead) —
+/// `" :: "` and unescape on load, but the raw MIDDLE fields — OPEN
+/// FILE filename/arguments, COPY FILE source (the raw LAST fields
+/// whose loader re-joins the tail —
+/// GOTO, PLAY MACRO, IF FILE EXISTS, TYPE DATE/ENVIRONMENT, SET
+/// CLIPBOARD prompt, RUN CSHARP code — need no check at all: the
+/// re-join carries an interior `" : "` and the writer's sacrificial
+/// suffix carries a trailing `" :"` / lone `":"`) —
 /// store `" :: "` literally (pinned by the raw-field fixtures), so
 /// there is no escape to write: a stored `" : "` re-splits on
 /// save/reload, truncating the value and shifting every field after
@@ -285,11 +287,11 @@ pub(crate) fn path_field_text(text: &str) -> String {
 /// existing files whose values literally contain `" :: "` (a file
 /// named `a :: b.txt` would load as `a : b.txt`), so the dialog
 /// refuses the unrepresentable text up front instead of letting
-/// save silently corrupt it. A trailing `" :"` is equally lossy:
-/// the loader strips one trailing `" :"` before splitting, and in a
-/// middle field it merges with the following separator into an
-/// extra empty field. Callers pass the exact value that will be
-/// stored (after `single_line_text`/trim normalization, which can
+/// save silently corrupt it. A trailing `" :"` is equally lossy in
+/// a middle field: it merges with the following separator into an
+/// extra empty field, shifting every field after it. A lone `":"`
+/// re-splits to itself in a middle field and stays accepted.
+/// Callers pass the exact value that will be stored (after `single_line_text`/trim normalization, which can
 /// itself create the separator from a pasted newline).
 pub(crate) fn reject_field_separator(stored: &str) -> Result<(), DialogReject> {
     if stored.contains(" : ") || stored.ends_with(" :") {
@@ -300,34 +302,33 @@ pub(crate) fn reject_field_separator(stored: &str) -> Result<(), DialogReject> {
     Ok(())
 }
 
-/// [`reject_field_separator`] for a raw field that is the LAST field
-/// of its command line, plus the lone-`":"` case: a stored `":"`
-/// serializes to a line ending in `" : :"`, the loader's trailing
-/// `" :"` strip leaves a bare keyword with a dangling colon
-/// (`DELETE FILE :`), and the row silently vanishes on save/reload.
-/// A lone `":"` in a MIDDLE field re-splits to itself
-/// (`COPY FILE : : : x`), so middle-field callers keep the plain
-/// check and stay able to store it. LABEL also uses this variant:
-/// it is a prefix field and could carry `":"`, but no GOTO (a raw
-/// last field) could ever reference such a label.
+/// [`reject_field_separator`] for a raw LAST field whose loader does
+/// NOT re-join the split tail (DELETE FILE, COPY FILE destination,
+/// OPEN WEBSITE, RASCONNECT): only an interior `" : "` is
+/// unrepresentable — it re-splits and truncates the value. A
+/// trailing `" :"` and a lone `":"` are exact now: the writer
+/// (`raw_last_field`) appends a sacrificial `" :"` for the loader's
+/// trailing-strip to consume, the same trick the escaped last
+/// fields use. LABEL needs no check either: it is a prefix field
+/// (never stripped or split), and GOTO's re-joined last field can
+/// reference any label spelling, `":"` and `"a : b"` included.
 pub(crate) fn reject_last_field_separator(stored: &str) -> Result<(), DialogReject> {
-    if stored == ":" {
+    if stored.contains(" : ") {
         return Err(DialogReject::Message(
-            "This text cannot be just \":\" — the macro file format would drop the whole command when the macro is saved and reloaded. Please change it.",
+            "This text cannot contain \" : \" — the macro file format uses it to separate fields, so the text would be cut off when the macro is saved and reloaded. Please remove it.",
         ));
     }
-    reject_field_separator(stored)
+    Ok(())
 }
 
-/// [`reject_last_field_separator`] for a raw LAST field whose loader
-/// re-joins the split tail (SET CLIPBOARD prompt text, TYPE DATE
-/// format, TYPE ENVIRONMENT name, RUN CSHARP code): an interior
-/// " : " is representable there and round-trips verbatim, so only
-/// the shapes the loader's trailing-" :" strip still eats are
-/// refused — a trailing " :" (reloads without it) and a lone ":"
-/// (the whole row vanishes).
-pub(crate) fn reject_rejoined_last_field_separator(stored: &str) -> Result<(), DialogReject> {
-    if stored == ":" || stored.ends_with(" :") {
+/// Reject only a trailing `" :"` — for the REPEAT prompt text, a raw
+/// middle field whose loader anchors the random flag / upper limit
+/// to the last two fields and re-joins the prompt between them. An
+/// interior `" : "` and a lone `":"` therefore round-trip exactly;
+/// a trailing `" :"` merges with the following separator into an
+/// extra empty field and reloads with a trailing space instead.
+pub(crate) fn reject_trailing_field_separator(stored: &str) -> Result<(), DialogReject> {
+    if stored.ends_with(" :") {
         return Err(DialogReject::Message(
             "This text cannot end with \" :\" — the macro file format would cut it off when the macro is saved and reloaded. Please change it (for example, add a trailing space).",
         ));

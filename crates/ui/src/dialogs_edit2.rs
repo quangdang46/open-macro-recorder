@@ -89,8 +89,8 @@ use crate::dialogs_edit1::{
     multiline_text, notify_reject_focus, path_field_text, process_names_for_dialog,
     reject_caption_unrepresentable, reject_escaped_field_unrepresentable,
     reject_escaped_last_field_unrepresentable, reject_field_separator, reject_last_field_separator,
-    reject_rejoined_last_field_separator, reject_unmatchable_regex, single_line_text,
-    window_titles_for_dialog, DialogReject, EditDialogHooks, FocusField, NotifyRequest,
+    reject_unmatchable_regex, single_line_text, window_titles_for_dialog, DialogReject,
+    EditDialogHooks, FocusField, NotifyRequest,
 };
 /// `BaseEditIfForm` chrome texts — re-exported from `dialogs_edit3`
 /// (same C# base form).
@@ -612,7 +612,9 @@ impl IfFileExistsDraft {
                 focus: "path",
             });
         }
-        reject_last_field_separator(&filename)?;
+        // No separator check: IF FILE EXISTS is a raw last field
+        // whose loader re-joins the tail, and the writer's
+        // sacrificial suffix carries a trailing " :" / lone ":".
         // The dialog invites wildcard patterns, but a pattern with
         // no directory part ("*.txt") can never be evaluated: the
         // directory part is empty, so playback reports an error and
@@ -1247,8 +1249,9 @@ impl SetClipDraft {
         if !self.prompt_for_value {
             reject_escaped_field_unrepresentable(&text)?;
         }
+        // Raw last field, loader re-joins the tail and the writer
+        // carries a trailing " :" / lone ":" — no separator check.
         let prompt_text = single_line_text(&self.prompt_text).trim().to_string();
-        reject_rejoined_last_field_separator(&prompt_text)?;
         cmd.apply_edit_dialog_fields(&EditDialogFields::SetClipboard(
             openrecorder_engine::command::SetClipboardDialogFields {
                 text,
@@ -1439,9 +1442,9 @@ impl TypeDateDraft {
             });
         }
         let text = single_line_text(&self.format_text).trim().to_string();
-        // Raw last field, but the loader re-joins the tail, so a
-        // format like "HH : mm" round-trips.
-        reject_rejoined_last_field_separator(&text)?;
+        // Raw last field, loader re-joins the tail and the writer
+        // carries a trailing " :" / lone ":", so "HH : mm" and
+        // "HH :" both round-trip — no separator check.
         cmd.apply_edit_dialog_fields(&EditDialogFields::PlainText(
             openrecorder_engine::command::PlainTextDialogFields { text },
         ));
@@ -1503,8 +1506,8 @@ impl TypeEnvirDraft {
             });
         }
         let text = single_line_text(&self.var_name_text);
-        // Raw last field, but the loader re-joins the tail.
-        reject_rejoined_last_field_separator(&text)?;
+        // Raw last field, loader re-joins the tail and the writer
+        // carries a trailing " :" / lone ":" — no separator check.
         cmd.apply_edit_dialog_fields(&EditDialogFields::PlainText(
             openrecorder_engine::command::PlainTextDialogFields { text },
         ));
@@ -2508,17 +2511,27 @@ mod tests {
             fields(&cmd),
             EditDialogFields::FilePath(ref f) if f.filename == "orig"
         ));
-        // IF FILE EXISTS shares the FilePath payload and the check.
+        // IF FILE EXISTS shares the FilePath payload but NOT the
+        // check: its loader re-joins the tail, so an interior
+        // " : " is exact there (unlike DELETE FILE above).
+        let cmd = shared(IfFileExistsCommand {
+            filename: "orig".into(),
+        });
         let draft = IfFileExistsDraft {
             path_text: "a : b.txt".into(),
         };
-        assert!(draft.commit(&cmd).is_err());
+        draft.commit(&cmd).unwrap();
+        let line = lock_command(&cmd).unwrap().to_line();
+        assert_eq!(line, "IF FILE EXISTS : a : b.txt");
+        let back = mcr::parse_commands(&format!("{line}\n")).unwrap();
+        assert_eq!(lock_command(&back[0]).unwrap().to_line(), line);
 
         // SET CLIPBOARD prompt text, TYPE DATE format and TYPE
         // ENVIRONMENT name are raw LAST fields whose loader
         // re-joins the split tail, so an interior " : " is
         // representable and must be accepted (and reload as-is);
-        // only a trailing " :" is still eaten by the loader strip.
+        // a trailing " :" is carried by the writer's sacrificial
+        // suffix and must be accepted too.
         let cmd = shared(SetClipboardCommand::new("orig"));
         let draft = SetClipDraft {
             clip_text: "a : b".into(),
@@ -2533,7 +2546,11 @@ mod tests {
             prompt_text: "Enter :".into(),
             ..draft
         };
-        assert!(draft.commit(&cmd).is_err());
+        draft.commit(&cmd).unwrap();
+        let line = lock_command(&cmd).unwrap().to_line();
+        assert!(line.ends_with(" : 1 : Enter : :"), "{line}");
+        let back = mcr::parse_commands(&format!("{line}\n")).unwrap();
+        assert_eq!(lock_command(&back[0]).unwrap().to_line(), line);
 
         let cmd = shared(TypeDateCommand {
             format_string: "yyyy".into(),
@@ -2546,7 +2563,11 @@ mod tests {
         let draft = TypeDateDraft {
             format_text: "HH :".into(),
         };
-        assert!(draft.commit(&cmd).is_err());
+        draft.commit(&cmd).unwrap();
+        assert_eq!(
+            lock_command(&cmd).unwrap().to_line(),
+            "TYPE DATE : HH : :"
+        );
 
         let cmd = shared(TypeEnvironmentCommand {
             var_name: "PATH".into(),
@@ -2562,13 +2583,16 @@ mod tests {
     }
 
     #[test]
-    fn raw_trailing_fields_reject_lone_colon() {
-        // A raw LAST field of exactly ":" serializes to a line ending
-        // in " : :" — the loader strips one trailing " :" before
+    fn raw_trailing_fields_accept_lone_colon() {
+        // A raw LAST field of exactly ":" used to vanish on
+        // save/reload (the loader strips one trailing " :" before
         // splitting, leaving e.g. `DELETE FILE :`, which matches no
-        // command: the row silently vanishes on save/reload. A lone
-        // ":" in a MIDDLE field round-trips (`COPY FILE : : : x`
-        // re-splits to from=":"), so middle fields keep accepting it.
+        // command) and the dialogs refused it. The writer now
+        // appends a sacrificial " :" for the strip to consume, so
+        // ":" — and a trailing " :" — round-trip exactly in every
+        // raw last field. A lone ":" in a MIDDLE field always
+        // round-tripped (`COPY FILE : : : x` re-splits to
+        // from=":") and stays accepted.
         let cmd = shared(CopyFileCommand {
             from_filename: "a".into(),
             to_filename: "b".into(),
@@ -2577,7 +2601,17 @@ mod tests {
             from_text: "a.txt".into(),
             to_text: ":".into(),
         };
-        assert!(draft.commit(&cmd).is_err());
+        draft.commit(&cmd).unwrap();
+        assert_eq!(
+            lock_command(&cmd).unwrap().to_line(),
+            "COPY FILE : a.txt : : :"
+        );
+        let back = mcr::parse_commands("COPY FILE : a.txt : : :\n").unwrap();
+        assert_eq!(back.len(), 1);
+        assert_eq!(
+            lock_command(&back[0]).unwrap().to_line(),
+            "COPY FILE : a.txt : : :"
+        );
         let draft = CopyFileDraft {
             from_text: ":".into(),
             to_text: "c.txt".into(),
@@ -2614,49 +2648,61 @@ mod tests {
         let cmd = shared(DeleteFileCommand {
             filename: "orig".into(),
         });
-        assert!(DelFileDraft {
+        DelFileDraft {
             path_text: ":".into(),
         }
         .commit(&cmd)
-        .is_err());
-        assert!(IfFileExistsDraft {
+        .unwrap();
+        assert_eq!(lock_command(&cmd).unwrap().to_line(), "DELETE FILE : : :");
+        let cmd = shared(IfFileExistsCommand {
+            filename: "orig".into(),
+        });
+        IfFileExistsDraft {
             path_text: ":".into(),
         }
         .commit(&cmd)
-        .is_err());
-        assert!(matches!(
-            fields(&cmd),
-            EditDialogFields::FilePath(ref f) if f.filename == "orig"
-        ));
+        .unwrap();
+        assert_eq!(
+            lock_command(&cmd).unwrap().to_line(),
+            "IF FILE EXISTS : : :"
+        );
 
         // SET CLIPBOARD prompt text is the raw last field (trimmed,
-        // so " : " around a lone colon is caught too — the inner
-        // " : " already was; the trimmed ":" was not).
+        // so " : " around a lone colon stores ":").
         let cmd = shared(SetClipboardCommand::new("orig"));
         let draft = SetClipDraft {
             clip_text: "x".into(),
             prompt_for_value: true,
             prompt_text: ":".into(),
         };
-        assert!(draft.commit(&cmd).is_err());
+        draft.commit(&cmd).unwrap();
+        let line = lock_command(&cmd).unwrap().to_line();
+        assert!(line.ends_with(" : 1 : : :"), "{line}");
+        let back = mcr::parse_commands(&format!("{line}\n")).unwrap();
+        assert_eq!(lock_command(&back[0]).unwrap().to_line(), line);
 
         let cmd = shared(TypeDateCommand {
             format_string: "yyyy".into(),
         });
-        assert!(TypeDateDraft {
+        TypeDateDraft {
             format_text: ":".into(),
         }
         .commit(&cmd)
-        .is_err());
+        .unwrap();
+        assert_eq!(lock_command(&cmd).unwrap().to_line(), "TYPE DATE : : :");
 
         let cmd = shared(TypeEnvironmentCommand {
             var_name: "PATH".into(),
         });
-        assert!(TypeEnvirDraft {
+        TypeEnvirDraft {
             var_name_text: ":".into(),
         }
         .commit(&cmd)
-        .is_err());
+        .unwrap();
+        assert_eq!(
+            lock_command(&cmd).unwrap().to_line(),
+            "TYPE ENVIRONMENT : : :"
+        );
     }
 
     #[test]
