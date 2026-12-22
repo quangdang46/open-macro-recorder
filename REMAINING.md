@@ -6,6 +6,25 @@ verified on the target platform.
 
 ## Snapshot (2026-12-17)
 
+- Three more audit slices merged 2026-12-23 (merged head
+  658e560 + test-pin fix 3f4b65f, targeted green `-j1`:
+  engine raw_text_fields/add_recent/same_recent 5/0, ui
+  raw_trailing/validate_hotkeys/settings_respelling/
+  open_recent_missing 9/0 Xvfb): raw last-field free text
+  (paths, env/date formats, prompt texts, RUN CSHARP code)
+  ending in " :" or exactly ":" now survives save/reload
+  via a sacrificial suffix instead of losing its tail or
+  vanishing, and dialogs accept those spellings; alias
+  hotkey spellings (e.g. left/right modifier variants) are
+  treated as the same chord in WAIT FOR USER and Settings
+  conflict checks without rejecting pairs never armed
+  together; and Recent drops duplicate spellings of the
+  same file on record and prunes every spelling when the
+  file is missing. Residuals: interior " : " in
+  non-re-joined last fields stays refused by dialogs,
+  native picker behaviour and real Windows/macOS/desktop
+  behaviour remain DOC-20, maintainer decisions,
+  glyph/halftone oracle.
 - Two more audit slices merged 2026-12-22 (merged head
   5b002fa, targeted green `-j1`: engine trailing_colon
   4/0 + lone_colon 2/0, app unknown_arg_hint 1/0, ui
