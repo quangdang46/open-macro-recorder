@@ -8689,6 +8689,57 @@ mod tests {
         assert!(!dotnet_has_extension(Path::new("dir.name/foo")));
     }
 
+    /// Save-picker filename matrix: the `DefaultExt` append must
+    /// never double an extension the user already typed (any case),
+    /// must append to a bare name, and must leave leading-dot and
+    /// other-extension names exactly as typed. The overwrite
+    /// confirm always sees that final path, and a cancelled pick
+    /// never reaches it.
+    #[test]
+    fn save_pick_default_ext_filename_matrix() {
+        for (typed, expected) in [
+            ("/tmp/file.mcr", "/tmp/file.mcr"),
+            ("/tmp/file.MCR", "/tmp/file.MCR"),
+            ("/tmp/file.McR", "/tmp/file.McR"),
+            ("/tmp/file", "/tmp/file.mcr"),
+            ("/tmp/.mcr", "/tmp/.mcr"),
+            ("/tmp/.hidden", "/tmp/.hidden"),
+            ("/tmp/file.txt", "/tmp/file.txt"),
+            ("/tmp/file.", "/tmp/file..mcr"),
+            ("/tmp/dir.name/file", "/tmp/dir.name/file.mcr"),
+        ] {
+            let mut confirmed: Vec<PathBuf> = Vec::new();
+            let picked = pick_save_path(
+                || Some(PathBuf::from(typed)),
+                Some("mcr"),
+                |_| OverwriteAnswer::Proceed,
+                |path| {
+                    confirmed.push(path.to_path_buf());
+                    OverwriteAnswer::Proceed
+                },
+            );
+            assert_eq!(picked, Some(PathBuf::from(expected)), "typed {typed}");
+            assert_eq!(confirmed, vec![PathBuf::from(expected)], "typed {typed}");
+        }
+        // The compile export shares the loop with `exe`.
+        let picked = pick_save_path(
+            || Some(PathBuf::from("/tmp/out.EXE")),
+            Some("exe"),
+            |_| OverwriteAnswer::Proceed,
+            |_| OverwriteAnswer::Proceed,
+        );
+        assert_eq!(picked, Some(PathBuf::from("/tmp/out.EXE")));
+
+        // Cancel: no final path, no overwrite confirm.
+        let picked = pick_save_path(
+            || None,
+            Some("mcr"),
+            |_| panic!("validate must not run for a cancelled pick"),
+            |_| panic!("confirm must not run for a cancelled pick"),
+        );
+        assert_eq!(picked, None);
+    }
+
     /// Keyboard/focus audit: Slint `capture-key-pressed` runs
     /// outermost-first, so a dialog's `DialogKeyScope` sees Enter/Esc
     /// BEFORE the focused descendant. Every descendant that owns those

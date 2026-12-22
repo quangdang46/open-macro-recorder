@@ -4730,6 +4730,17 @@ impl AppState {
         if let Some(w) = &self.file_watch {
             w.end_self_write(written.is_ok());
         }
+        if written.is_err() {
+            // The document is not on disk at the target — a clean
+            // document reaches here when its file vanished or was
+            // replaced and recreating it failed, and a dirty one
+            // when the write itself failed. Invalidate the snapshot
+            // (like a failed Save-As to a new path) so the document
+            // stays dirty and closing still prompts, instead of
+            // reading clean against a snapshot no file holds.
+            self.saved_text = None;
+            self.dirty = true;
+        }
         written?;
         // Drop reload prompts queued while the tick was blocked
         // (native picker/prompt up) for an external change this save
@@ -4777,21 +4788,12 @@ impl AppState {
         self.file_path = Some(path.clone());
         self.title_set = true;
         self.title_license_suffix = false;
-        let result = self.save_file(&path);
-        if result.is_err() && previous_path.as_deref() != Some(path.as_path()) {
-            // The document now points at a file that was never
-            // written, while `saved_text` still describes the
-            // previous file. Keeping it would let an undo back to
-            // the previous content clear `dirty` — closing then
-            // skips the save prompt even though the current path
-            // holds something else (or nothing). Invalidate the
-            // snapshot and stay dirty until a save/open/new
-            // re-anchors it. A failed Save-As onto the SAME path
-            // keeps the snapshot: that file still holds it.
-            self.saved_text = None;
-            self.dirty = true;
-        }
-        result
+        // On failure `save_file` invalidates the snapshot and keeps
+        // the document dirty — for a different target the current
+        // path holds something else (or nothing), and onto the same
+        // path a clean document only attempts the write when that
+        // file no longer holds the snapshot either.
+        self.save_file(&path)
     }
 
     /// `InitFileSystemWatcher` — (re)arm on `path`; a watcher already on
@@ -10096,6 +10098,67 @@ mod tests {
             format!("DELAY : 5{nl}")
         );
         assert!(!state.dirty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A clean document whose file vanished (or was replaced by a
+    /// directory) still owes a write: plain Save and Save-As onto
+    /// that same path attempt it, and when the write fails the
+    /// document must read dirty — otherwise closing skips the save
+    /// prompt and the only copy is lost. Undoing back to the exact
+    /// loaded content must not clear it either, because that
+    /// content is no longer what the current path holds. A later
+    /// successful save re-anchors clean, and neither the failed
+    /// nor the successful save-as touches the recent list (only
+    /// opening a file records it).
+    #[test]
+    fn failed_save_of_clean_document_stays_dirty() {
+        let dir =
+            std::env::temp_dir().join(format!("orr-ef-clean-save-fail-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.mcr");
+        fs::write(&path, "DELAY : 5\n").unwrap();
+
+        // Plain Save: file replaced by a directory, write cannot land.
+        let mut state = AppState::new();
+        assert!(matches!(state.open_file(&path), FileOutcome::Loaded { .. }));
+        assert!(!state.dirty());
+        let recent_before = state.recent_files().to_vec();
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert!(
+            matches!(state.save(), MenuOutcome::Notify(_)),
+            "failed plain save must surface an error"
+        );
+        assert!(state.dirty(), "failed save of a clean document is unsaved");
+        state.set_selection(&[0]);
+        state.delete_selected(false);
+        assert!(state.undo());
+        assert!(
+            state.dirty(),
+            "undo to the loaded content is not saved while the path holds no file"
+        );
+        fs::remove_dir(&path).unwrap();
+        assert!(matches!(state.save(), MenuOutcome::Handled));
+        assert!(!state.dirty());
+        assert!(fs::read_to_string(&path).unwrap().contains("DELAY : 5"));
+        assert_eq!(state.recent_files(), recent_before.as_slice());
+
+        // Save-As onto the currently open file itself, same failure.
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert!(state.save_as_file(&path).is_err());
+        assert!(
+            state.dirty(),
+            "failed save-as onto the open file must not read clean"
+        );
+        assert_eq!(state.file_path(), Some(path.as_path()));
+        assert_eq!(state.recent_files(), recent_before.as_slice());
+        fs::remove_dir(&path).unwrap();
+        state.save_as_file(&path).unwrap();
+        assert!(!state.dirty());
+        assert_eq!(state.recent_files(), recent_before.as_slice());
         let _ = fs::remove_dir_all(&dir);
     }
 
