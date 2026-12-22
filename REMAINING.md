@@ -6,6 +6,35 @@ verified on the target platform.
 
 ## Snapshot (2026-12-17)
 
+- Three more audit slices merged 2026-12-22 (merged head c048f5c
+  targeted green `-j1`: engine license/display_text 30/0, app
+  scheduler 144/0, ui type_ahead 27+7+7/0 Xvfb; slice Windows/
+  macOS cross-checks pass): menu/context/popup type-ahead now
+  drops the full shared invisible set from the typed prefix
+  instead of poisoning it until the 1s timeout (invisible-only
+  key events fall through without consuming the key or flipping
+  keyboard mode; script-context VS/filler/flag/ZWJ-ZWNJ kept,
+  Recent rows match on the displayed label); pasted serials
+  strip the full invisible set before classification so a valid
+  key copied from web/email/PDF with tag chars, fillers, bidi
+  overrides or space-lookalikes still activates, while visible
+  lookalikes and altered serials still fail and
+  artifacts-only credentials count as empty; and the scheduler
+  same-slot race residual was wrong — a present-but-drifted OS
+  registration (Linux crontab block, Windows schtasks XML
+  fields) now heals at apply_all instead of the marker making
+  the wrong schedule permanent (macOS plist drift already
+  healed, now pinned; hand-deleted OS entries still stay
+  deleted by design on all backends). Residuals: launcher and
+  edit-dialog combo type-ahead are separate paths still
+  unaudited for the invisible set, stored username with
+  invisible chars the signature does not cover stays Wrong by
+  design, Windows schtasks XML shape needs a real-machine
+  smoke (unparseable shapes trust the marker, the old
+  behaviour), probe cost is one crontab -l / schtasks /query
+  per marker-current entry at startup, real Windows/macOS/
+  desktop behaviour remains DOC-20, maintainer decisions,
+  glyph/halftone oracle.
 - Three more audit slices merged 2026-12-22 (merged head 66c560c
   targeted green `-j1`: engine display_text/fold/macos bare-name
   8/0, app runner title 1/0, ui fallback_prompt/licensing/
