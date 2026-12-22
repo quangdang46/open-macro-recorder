@@ -2451,6 +2451,34 @@ mod tests {
     }
 
     #[test]
+    fn type_text_unreadable_snapshot_stop_after_clear_still_warns() {
+        // Abort observed after the clear (the text evaluation is
+        // where the stop lands): no write, no paste, and the
+        // unreadable snapshot's restore is a no-op over the
+        // cleared clipboard — the previous contents are gone
+        // just the same, so the dedicated lost-restore warning
+        // fires even though playback stopped, unlike the
+        // abort-before-clear case above.
+        let host = MockHost::new(false).with_text("keep").snapshot_unreadable();
+        let mut playback = MockPlayback::running();
+        let flag = playback.stop_flag();
+        type_text_via_clipboard(
+            move || {
+                flag.store(true, Ordering::Relaxed);
+                "typed".to_string()
+            },
+            &host,
+            &mut playback,
+        );
+        assert!(playback.noted_keys.is_empty());
+        assert_eq!(host.text.lock().unwrap().clone(), "");
+        let warnings = host.warnings();
+        assert_eq!(warnings.len(), 1, "warnings {warnings:?}");
+        assert_eq!(warnings[0].0, "type-text-clipboard-snapshot-unreadable");
+        assert!(!warnings[0].1.contains("keep"));
+    }
+
+    #[test]
     fn snapshot_unreadable_restore_reports_loss_empty_restores() {
         // `Text(None)` retained nothing, so its restore is a
         // no-op reporting the loss; an empty-but-readable
