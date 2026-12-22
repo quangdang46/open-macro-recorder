@@ -19010,7 +19010,7 @@ mod tests {
         assert_eq!(loaded.len(), 8192);
         assert_eq!(loaded.first().map(String::as_str), Some("keep-0"));
         assert_eq!(loaded.last().map(String::as_str), Some("keep-8191"));
-        eprintln!(
+        openrecorder_engine::err_line!(
             "probe-rotation salvage load: peak_live={peak_live} \
              allocated={allocated_bytes} allocations={allocations}"
         );
@@ -19035,7 +19035,7 @@ mod tests {
         let loaded = load_probe_rotation(&store_path);
         let (allocations, allocated_bytes, peak_live) = super::probe_rotation_alloc_count::take();
         assert_eq!(loaded, ["after"]);
-        eprintln!(
+        openrecorder_engine::err_line!(
             "probe-rotation nested-giant salvage: peak_live={peak_live} \
              allocated={allocated_bytes} allocations={allocations}"
         );
@@ -19064,7 +19064,7 @@ mod tests {
         assert_eq!(loaded.len(), 2);
         assert_eq!(loaded[0].len(), 3 * 1024 * 1024);
         assert_eq!(loaded[1], "after");
-        eprintln!(
+        openrecorder_engine::err_line!(
             "probe-rotation giant-retained salvage: peak_live={peak_live} \
              allocated={allocated_bytes} allocations={allocations}"
         );
@@ -19121,7 +19121,7 @@ mod tests {
         // being skipped), and chunk buffers. The old load
         // held the raw bytes and decoded text of the whole
         // >12 MiB file at once — over 24 MiB live.
-        eprintln!(
+        openrecorder_engine::err_line!(
             "probe-rotation streaming load: peak_live={peak_live} \
              allocated={allocated_bytes} allocations={allocations}"
         );
