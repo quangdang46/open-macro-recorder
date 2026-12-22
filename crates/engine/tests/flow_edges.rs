@@ -923,6 +923,243 @@ Keyboard : C : KeyDown
     assert!(f.rig.messages().is_empty());
 }
 
+/// Label names match EXACTLY at playback — no trimming, no invisible-
+/// character folding, no space-lookalike folding (unlike Find, which
+/// normalizes all of those for searching). A GOTO whose name differs
+/// from every LABEL only by padding / a trailing space / a zero-width
+/// space / a non-breaking space is a missing label: it falls through.
+/// The identically-spelled pair jumps. This is the user-visible side
+/// of the dialog split (LABEL stores trimmed, GOTO stores verbatim):
+/// padding typed into the GOTO dialog never matches the trimmed
+/// LABEL, while padding authored in the file on BOTH rows does.
+#[test]
+fn goto_label_names_match_whitespace_and_invisibles_exactly() {
+    let cases: &[(&str, &[i32])] = &[
+        // Padded GOTO, plain LABEL: miss, fall through (A, then C).
+        (
+            "GOTO :  top\nKeyboard : A : KeyDown\nGOTO : end\nLABEL : top\nKeyboard : B : KeyDown\nLABEL : end\nKeyboard : C : KeyDown\n",
+            &[65, 67],
+        ),
+        // Padded on both rows: hit, A skipped.
+        (
+            "GOTO :  top\nKeyboard : A : KeyDown\nLABEL :  top\nKeyboard : B : KeyDown\n",
+            &[66],
+        ),
+        // Trailing space on the LABEL only: miss.
+        (
+            "GOTO : top\nKeyboard : A : KeyDown\nGOTO : end\nLABEL : top \nKeyboard : B : KeyDown\nLABEL : end\nKeyboard : C : KeyDown\n",
+            &[65, 67],
+        ),
+        // Trailing space on both rows: hit.
+        (
+            "GOTO : top \nKeyboard : A : KeyDown\nLABEL : top \nKeyboard : B : KeyDown\n",
+            &[66],
+        ),
+        // Zero-width space inside the LABEL name: the plain spelling
+        // misses, the identical spelling hits.
+        (
+            "GOTO : top\nKeyboard : A : KeyDown\nGOTO : end\nLABEL : t\u{200b}op\nKeyboard : B : KeyDown\nLABEL : end\nKeyboard : C : KeyDown\n",
+            &[65, 67],
+        ),
+        (
+            "GOTO : t\u{200b}op\nKeyboard : A : KeyDown\nLABEL : t\u{200b}op\nKeyboard : B : KeyDown\n",
+            &[66],
+        ),
+        // Non-breaking space is not a plain space.
+        (
+            "GOTO : a b\nKeyboard : A : KeyDown\nGOTO : end\nLABEL : a\u{a0}b\nKeyboard : B : KeyDown\nLABEL : end\nKeyboard : C : KeyDown\n",
+            &[65, 67],
+        ),
+    ];
+    for (text, expected) in cases {
+        let f = fixture(text);
+        start_and_wait(&f);
+        let expected: Vec<String> = expected.iter().map(|vk| key(*vk)).collect();
+        assert_eq!(f.rig.send_keys(), with_stop_cleanup(expected), "{text:?}");
+        assert!(f.rig.messages().is_empty(), "{text:?}");
+    }
+}
+
+/// Empty / blank label names from a hand-edited file (the dialogs
+/// reject blank names, so these are file-only shapes): `LABEL : `
+/// loads as the empty name, `GOTO : ` targets it, and the pair is a
+/// working jump; a single-space name on both rows likewise. But
+/// the truncated spellings `LABEL :`, bare `LABEL` and `GOTO :`
+/// (no trailing space) are parse errors, so the whole macro fails
+/// to load rather than silently dropping the row.
+#[test]
+fn empty_and_blank_label_names_from_file() {
+    // Empty name on both rows: GOTO lands past B.
+    let f = fixture("GOTO : \nKeyboard : B : KeyDown\nLABEL : \nKeyboard : C : KeyDown\n");
+    start_and_wait(&f);
+    assert_eq!(f.rig.send_keys(), with_stop_cleanup(vec![key(67)]));
+    assert!(f.rig.messages().is_empty());
+
+    // Single-space name on both rows: GOTO lands past B.
+    let f = fixture("GOTO :  \nKeyboard : B : KeyDown\nLABEL :  \nKeyboard : C : KeyDown\n");
+    start_and_wait(&f);
+    assert_eq!(f.rig.send_keys(), with_stop_cleanup(vec![key(67)]));
+    assert!(f.rig.messages().is_empty());
+
+    openrecorder_engine::register_command_parsers();
+    for text in ["LABEL :\n", "LABEL\n", "GOTO :\n"] {
+        assert!(
+            mcr::parse_commands(text).is_err(),
+            "{text:?} must be a parse error"
+        );
+    }
+}
+
+/// GOTO crossing IF structure: there is no IF state on the playback
+/// stack, so jumping into a branch runs it regardless of the
+/// condition (which is never evaluated), jumping into the ELSE
+/// branch does not trigger the ELSE skip, and jumping out of a
+/// branch to a label still inside the enclosing REPEAT keeps the
+/// repeater iterating.
+#[test]
+fn goto_crossing_if_branches() {
+    // Into the IF body from outside: A runs even though the
+    // condition is false (and is never evaluated); the ELSE row
+    // then skips B as usual.
+    let f = fixture(
+        "\
+GOTO : in
+IF PROCESS EXISTS : no_such_process_xyz
+LABEL : in
+Keyboard : A : KeyDown
+ELSE
+Keyboard : B : KeyDown
+ENDIF
+Keyboard : C : KeyDown
+",
+    );
+    start_and_wait(&f);
+    assert!(!f.rig.log_contains("process_exists", "no_such_process_xyz"));
+    assert_eq!(f.rig.send_keys(), with_stop_cleanup(vec![key(65), key(67)]));
+    assert!(f.rig.messages().is_empty());
+
+    // Into the ELSE branch: the ELSE row itself never processes, so
+    // its skip-to-ENDIF never fires and B runs.
+    let f = fixture(
+        "\
+GOTO : els
+IF PROCESS EXISTS : no_such_process_xyz
+Keyboard : A : KeyDown
+ELSE
+LABEL : els
+Keyboard : B : KeyDown
+ENDIF
+Keyboard : C : KeyDown
+",
+    );
+    start_and_wait(&f);
+    assert_eq!(f.rig.send_keys(), with_stop_cleanup(vec![key(66), key(67)]));
+    assert!(f.rig.messages().is_empty());
+
+    // Out of the IF body to a label inside the enclosing REPEAT:
+    // the repeater is kept, so C runs once per pass.
+    let f = fixture(
+        "\
+REPEAT : 2 : 0 : 0 :  : 0 : 0
+IF PROCESS EXISTS : some_process
+GOTO : out
+Keyboard : A : KeyDown
+ELSE
+Keyboard : B : KeyDown
+ENDIF
+LABEL : out
+Keyboard : C : KeyDown
+ENDREPEAT
+Keyboard : D : KeyDown
+",
+    );
+    f.rig.process_exists_result.store(true, Ordering::SeqCst);
+    start_and_wait(&f);
+    assert_eq!(
+        f.rig.send_keys(),
+        with_stop_cleanup(vec![key(67), key(67), key(68)])
+    );
+    assert!(f.rig.messages().is_empty());
+}
+
+/// GOTO to a label on the LAST row: the jump lands on the label,
+/// the engine's +1 steps past the end, and playback finishes
+/// normally (no out-of-range, no wrap into another pass).
+#[test]
+fn goto_label_on_last_row_ends_playback() {
+    let f = fixture(
+        "\
+GOTO : end
+Keyboard : A : KeyDown
+LABEL : end
+",
+    );
+    start_and_wait(&f);
+    assert_eq!(f.rig.send_keys(), with_stop_cleanup(vec![]));
+    assert!(f.rig.messages().is_empty());
+}
+
+/// Re-entering a REPEAT via a backward GOTO to a label before it
+/// starts the loop fresh each time: the clipboard counter exits
+/// after the second entry, and A has run the full count twice —
+/// no repeater state from the first entry leaks into the second.
+#[test]
+fn goto_back_before_repeat_reenters_it_fresh() {
+    let f = fixture(
+        "\
+LABEL : top
+REPEAT : 2 : 0 : 0 :  : 0 : 0
+Keyboard : A : KeyDown
+ENDREPEAT
+INCREMENT CLIPBOARD : 1
+IF CLIPBOARD EQUALS : 2 : 0 : 0
+GOTO : done
+ELSE
+GOTO : top
+ENDIF
+LABEL : done
+Keyboard : B : KeyDown
+",
+    );
+    f.rig.set_clipboard("0");
+    start_and_wait(&f);
+    assert_eq!(
+        f.rig.send_keys(),
+        with_stop_cleanup(vec![key(65), key(65), key(65), key(65), key(66)])
+    );
+    assert!(f.rig.messages().is_empty());
+}
+
+/// A tight LABEL/GOTO self-loop must also PAUSE promptly (not only
+/// stop): the worker checks the pause flag at every command
+/// boundary, parks without finishing, resumes into the same loop,
+/// and a later stop still ends it.
+#[test]
+fn tight_goto_loop_pauses_and_resumes() {
+    let f = fixture(
+        "\
+LABEL : top
+GOTO : top
+",
+    );
+    f.engine.start();
+    std::thread::sleep(Duration::from_millis(100));
+    f.engine.pause();
+    assert!(
+        wait_for(|| f.engine.is_paused(), 2000),
+        "tight GOTO loop did not pause"
+    );
+    assert_eq!(finished_count(&f.events), 0);
+    f.engine.resume();
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(finished_count(&f.events), 0);
+    f.engine.stop();
+    assert!(
+        wait_for(|| finished_count(&f.events) == 1, 2000),
+        "tight GOTO loop did not stop after resume"
+    );
+}
+
 /// IF ITERATION EQUALS with MOD and iteration number 0 (only reachable
 /// from a hand-edited file — the edit dialog clamps to >= 1): the
 /// condition cannot be evaluated, so playback must take the ELSE
