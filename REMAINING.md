@@ -6,6 +6,29 @@ verified on the target platform.
 
 ## Snapshot (2026-12-17)
 
+- Three more audit slices merged 2026-12-22 (merged head d27f479
+  targeted green `-j1`: app scheduler 149/0, ui type_ahead 37/0
+  and combo 11/0 Xvfb): menu/context/popup type-ahead now
+  canonically decomposes needle and label (decomposed Recent
+  names reachable precomposed and reverse, Vietnamese mark
+  order, Hangul jamo; compatibility forms stay distinct, a
+  decomposed letter/jamo syllable counts as one typed unit for
+  extend/cycle); read-only combo type-ahead folds space
+  separators (NBSP/Zs from typographic layouts) to plain Space
+  on the typed side instead of sticking the prefix, other
+  non-ASCII still rejected without poisoning, editable-combo
+  preselect deliberately does not fold stored pattern data;
+  and the macOS launchd drift probe parses the plist
+  semantically — serialisation variants and user-added keys
+  (WorkingDirectory, EnvironmentVariables, RunAtLoad,
+  KeepAlive, Disabled) no longer read as drift, Disabled is
+  never healed back on at startup, only proven app-owned
+  field differences heal, and a rewrite preserves extra
+  top-level user keys. Residuals: command-list/launcher
+  type-ahead stay ASCII-label-only by design, KDE locale
+  chain unverified offline, real Windows/macOS/desktop
+  behaviour remains DOC-20, maintainer decisions,
+  glyph/halftone oracle.
 - Three more audit slices merged 2026-12-22 (merged head 3955af9
   targeted green `-j1`: ui find/type_ahead/space 62/0 Xvfb, app
   schtasks 16/0; slice Windows cross-check pass, ui bin check
