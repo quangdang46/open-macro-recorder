@@ -418,26 +418,15 @@ fn parse_args_from(argv: &[OsString], mut args: Args) -> Result<Parsed> {
                     None => true,
                 });
             }
-            "--force" if inline_val.is_some() => {
-                bail!(
-                    "unknown option `{}`\n{USAGE}",
-                    app::bounded_display_line(arg)
-                );
+            // Known options that take no value: `--force=true`
+            // used to be reported as an unknown option, sending
+            // the user hunting for a spelling mistake that is not
+            // there.
+            "--force" | "-h" | "--help" | "-V" | "--version" if inline_val.is_some() => {
+                bail!("`{name}` does not take a value\n{USAGE}");
             }
             "--force" => args.force = true,
-            "-h" | "--help" if inline_val.is_some() => {
-                bail!(
-                    "unknown option `{}`\n{USAGE}",
-                    app::bounded_display_line(arg)
-                );
-            }
             "-h" | "--help" => return Ok(Parsed::Help),
-            "-V" | "--version" if inline_val.is_some() => {
-                bail!(
-                    "unknown option `{}`\n{USAGE}",
-                    app::bounded_display_line(arg)
-                );
-            }
             "-V" | "--version" => return Ok(Parsed::Version),
             _ if name.starts_with('-') => {
                 // A dash-leading `.mcr` name (or a bare `-`) is a
@@ -450,8 +439,33 @@ fn parse_args_from(argv: &[OsString], mut args: Args) -> Result<Parsed> {
                         app::bounded_display_line(arg)
                     );
                 }
+                // Near-miss typo/abbreviation (`--outpu`, `-output`):
+                // name the likely option instead of only dumping
+                // the full usage at the user.
+                let suggestion = app::cli::option_suggestion(
+                    arg,
+                    &[
+                        "-o",
+                        "--output",
+                        "--runner",
+                        "--abortkey",
+                        "--abortkeymod",
+                        "--pausekey",
+                        "--pausekeymod",
+                        "--hideplaybox",
+                        "--blockinput",
+                        "--licensed",
+                        "--force",
+                        "-h",
+                        "--help",
+                        "-V",
+                        "--version",
+                    ],
+                )
+                .map(|s| format!(" (did you mean `{s}`?)"))
+                .unwrap_or_default();
                 bail!(
-                    "unknown option `{}`\n{USAGE}",
+                    "unknown option `{}`{suggestion}\n{USAGE}",
                     app::bounded_display_line(arg)
                 )
             }
@@ -818,9 +832,12 @@ mod tests {
             format!("{err:#}").contains("--blockinput expects true or false"),
             "{err:#}"
         );
-        // `-h=...` / `--force=...` are still unknown options.
+        // `--force=...` is a known option that takes no value.
         let err = parse(&["in.mcr", "-o", "out.exe", "--force=true"]).unwrap_err();
-        assert!(format!("{err:#}").contains("unknown option"), "{err:#}");
+        assert!(
+            format!("{err:#}").contains("`--force` does not take a value"),
+            "{err:#}"
+        );
     }
 
     #[test]
@@ -1316,5 +1333,54 @@ mod tests {
         assert_eq!(a.settings.abort_play_key, 82);
         assert!(!a.settings.hide_play_wnd);
         assert!(a.force);
+    }
+
+    #[test]
+    fn unknown_option_suggests_near_miss_and_value_flags_reject_values() {
+        // A near-miss typo/abbreviation/single-dash long option used
+        // to get only the full usage dump; name the likely option.
+        for (parts, want) in [
+            (
+                vec!["in.mcr", "--outpu", "x.exe"],
+                "did you mean `--output`",
+            ),
+            (
+                vec!["in.mcr", "-output", "x.exe"],
+                "did you mean `--output`",
+            ),
+            (vec!["in.mcr", "-O", "x.exe"], "did you mean `-o`"),
+            (
+                vec!["in.mcr", "-o", "x.exe", "--abortky", "81"],
+                "did you mean `--abortkey`",
+            ),
+            (
+                vec!["in.mcr", "-o", "x.exe", "--abortkeym", "2"],
+                "did you mean `--abortkeymod`",
+            ),
+            (
+                vec!["in.mcr", "-o", "x.exe", "--licenced"],
+                "did you mean `--licensed`",
+            ),
+        ] {
+            let err = parse(&parts).unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(msg.contains(want), "{parts:?}: {msg}");
+            assert!(msg.contains(USAGE), "{parts:?}: {msg}");
+        }
+        // A flag nowhere near a known option gets no guess.
+        let err = parse(&["in.mcr", "-o", "x.exe", "--bogus"]).unwrap_err();
+        assert!(!format!("{err:#}").contains("did you mean"), "{err:#}");
+        // `--force`/`--help`/`--version` are KNOWN options that take
+        // no value: say so instead of calling them unknown.
+        for flag in ["--force=true", "--help=x", "--version=x"] {
+            let err = parse(&["in.mcr", "-o", "x.exe", flag]).unwrap_err();
+            let msg = format!("{err:#}");
+            let name = flag.split('=').next().unwrap();
+            assert!(
+                msg.contains(&format!("`{name}` does not take a value")),
+                "{flag}: {msg}"
+            );
+            assert!(!msg.contains("unknown option"), "{flag}: {msg}");
+        }
     }
 }

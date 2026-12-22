@@ -73,6 +73,13 @@ fn unknown_flags<'a>(argv: &'a [OsString]) -> Vec<&'a OsString> {
 /// name (or a bare `-`): point at the `--` spelling instead of
 /// leaving the user to guess why their file is an "option". A
 /// typo'd flag (`--bogus`) gets no hint.
+/// "Did you mean" for a near-miss help/version flag (`--hel`,
+/// `-help`, `--verson`): the runner takes no other options, so
+/// those are the only spellings worth suggesting.
+fn unknown_flag_suggestion(flag: &OsStr) -> Option<&'static str> {
+    app::cli::option_suggestion(flag.to_str()?, &["-h", "--help", "-V", "--version"])
+}
+
 fn unknown_flag_hint(flag: &OsStr) -> Option<String> {
     let text = flag.to_str()?;
     let lower = text.to_ascii_lowercase();
@@ -288,8 +295,11 @@ fn main() -> ExitCode {
     if no_embedded {
         let unknown = unknown_flags(&args);
         if let Some(flag) = unknown.first() {
+            let suggestion = unknown_flag_suggestion(flag)
+                .map(|s| format!(" (did you mean `{s}`?)"))
+                .unwrap_or_default();
             openrecorder_engine::err_line!(
-                "openrecorder-run: unknown option {}",
+                "openrecorder-run: unknown option {}{suggestion}",
                 app::bounded_display_line(&flag.to_string_lossy())
             );
             if let Some(hint) = unknown_flag_hint(flag) {
@@ -461,6 +471,22 @@ mod tests {
         assert!(unknown_flag_hint(OsStr::new("-macro.exe")).is_some());
         // A typo'd flag gets no dash-path hint.
         assert_eq!(unknown_flag_hint(OsStr::new("--bogus")), None);
+    }
+
+    #[test]
+    fn unknown_flag_suggests_near_miss_help_or_version() {
+        // Near-miss spellings name the likely flag; a genuinely
+        // unknown flag and a dash-leading file name get no guess
+        // (the latter keeps its `--` hint instead).
+        assert_eq!(unknown_flag_suggestion(OsStr::new("--hel")), Some("--help"));
+        assert_eq!(unknown_flag_suggestion(OsStr::new("-help")), Some("--help"));
+        assert_eq!(
+            unknown_flag_suggestion(OsStr::new("--verson")),
+            Some("--version")
+        );
+        assert_eq!(unknown_flag_suggestion(OsStr::new("--bogus")), None);
+        assert_eq!(unknown_flag_suggestion(OsStr::new("-in.mcr")), None);
+        assert_eq!(unknown_flag_suggestion(OsStr::new("-")), None);
     }
 
     #[test]
