@@ -1920,9 +1920,11 @@ impl AutostartExecTarget {
 
 /// One locale name in
 /// `lang[_FIELD][_FIELD][.ENCODING][@MODIFIER]` form, split for
-/// matching: the encoding is validated then dropped, as the
-/// desktop-entry matching rules strip it. The fields are the
-/// country (`vi_VN`) or a script and country (`zh_Hans_CN`,
+/// matching. The encoding is reported separately: the
+/// desktop-entry matching rules strip it from the session
+/// locale, but a `Name[…]` key carrying one is not the same
+/// key as its stripped form (see [`autostart_entry_name`]).
+/// The fields are the country (`vi_VN`) or a script and country (`zh_Hans_CN`,
 /// `sr_Latn_RS`) or a country and variant (`de_DE_1996`); a
 /// lone four-letter field is a script (`zh_Hans`). `None` for
 /// anything outside that form (more fields, empty parts, stray
@@ -1931,7 +1933,7 @@ impl AutostartExecTarget {
 #[cfg(any(target_os = "linux", test))]
 fn autostart_locale_parts(
     locale: &str,
-) -> Option<(&str, Option<&str>, Option<&str>, Option<&str>)> {
+) -> Option<(&str, Option<&str>, Option<&str>, Option<&str>, Option<&str>)> {
     let (base, modifier) = match locale.split_once('@') {
         Some((base, modifier)) => {
             if modifier.is_empty()
@@ -1945,7 +1947,7 @@ fn autostart_locale_parts(
         }
         None => (locale, None),
     };
-    let base = match base.split_once('.') {
+    let (base, encoding) = match base.split_once('.') {
         Some((base, encoding)) => {
             if encoding.is_empty()
                 || !encoding
@@ -1954,9 +1956,9 @@ fn autostart_locale_parts(
             {
                 return None;
             }
-            base
+            (base, Some(encoding))
         }
-        None => base,
+        None => (base, None),
     };
     let mut fields = base.split('_');
     let lang = fields.next()?;
@@ -1973,7 +1975,7 @@ fn autostart_locale_parts(
     if lang.is_empty() || !lang.chars().all(|c| c.is_ascii_alphabetic()) {
         return None;
     }
-    Some((lang, field1, field2, modifier))
+    Some((lang, field1, field2, modifier, encoding))
 }
 
 /// The two `Name[LOCALE]` fallback chains desktops are known to
@@ -2005,7 +2007,7 @@ struct AutostartLocaleCandidates {
 /// only, with the modifier tried right after the full form.
 #[cfg(any(target_os = "linux", test))]
 fn autostart_locale_candidates_for(locale: &str) -> Option<AutostartLocaleCandidates> {
-    let (lang, field1, field2, modifier) = autostart_locale_parts(locale)?;
+    let (lang, field1, field2, modifier, _encoding) = autostart_locale_parts(locale)?;
     let mut full = lang.to_string();
     for field in [field1, field2].into_iter().flatten() {
         full.push('_');
@@ -2123,10 +2125,20 @@ fn autostart_locale_candidates(
 /// form (which
 /// localisation the desktop would pick for it cannot be
 /// reproduced, so a token embedding `%c` declines instead of
-/// probing a guessed program path). Last key wins per name,
-/// like the probe's duplicate-key handling; a key's encoding
-/// part is stripped before matching, so `Name[vi.UTF-8]`
-/// counts as `Name[vi]`.
+/// probing a guessed program path). Last key wins per exact
+/// key, like the probe's duplicate-key handling. A key
+/// carrying an encoding (`Name[vi.UTF-8]`) is a distinct key,
+/// not `Name[vi]`: GLib selects it only when the session
+/// encoding matches it exactly (probed against GLib 2.80:
+/// `vi_VN.UTF-8` selects it, `vi_VN`, `vi_VN.utf8` and
+/// `vi_VN.ISO8859-1` fall back past it), while the
+/// specification's key form has no encoding at all — so when
+/// such a key's stripped form is one either chain would try
+/// and its value differs from the value both chains select
+/// without it, which name the launching desktop expands is
+/// undecidable and the entry declines. An encoding key no
+/// chain tries, or one carrying the selected value, changes
+/// nothing and does not block the expansion.
 #[cfg(any(target_os = "linux", test))]
 fn autostart_entry_name(
     text: &str,
@@ -2134,7 +2146,9 @@ fn autostart_entry_name(
 ) -> Option<String> {
     let mut in_entry = false;
     let mut name = None;
-    let mut localised: Vec<(String, String)> = Vec::new();
+    // (stripped locale, encoding, value); an encoding key is
+    // a distinct key from its stripped form (see above).
+    let mut localised: Vec<(String, Option<String>, String)> = Vec::new();
     for line in text.lines() {
         let line = line.trim();
         if line.starts_with('[') {
@@ -2150,7 +2164,7 @@ fn autostart_entry_name(
                 name = Some(value.trim().to_string());
             } else if let Some(locale) = k.strip_prefix("Name[") {
                 let locale = locale.strip_suffix(']')?;
-                let (lang, field1, field2, modifier) = autostart_locale_parts(locale)?;
+                let (lang, field1, field2, modifier, encoding) = autostart_locale_parts(locale)?;
                 let mut key = lang.to_string();
                 for field in [field1, field2].into_iter().flatten() {
                     key.push('_');
@@ -2161,9 +2175,13 @@ fn autostart_entry_name(
                     key.push_str(modifier);
                 }
                 let value = value.trim().to_string();
-                match localised.iter_mut().find(|(known, _)| *known == key) {
-                    Some((_, known)) => *known = value,
-                    None => localised.push((key, value)),
+                let encoding = encoding.map(str::to_string);
+                match localised
+                    .iter_mut()
+                    .find(|(known, known_encoding, _)| *known == key && *known_encoding == encoding)
+                {
+                    Some((_, _, known)) => *known = value,
+                    None => localised.push((key, encoding, value)),
                 }
             }
         }
@@ -2182,13 +2200,25 @@ fn autostart_entry_name(
             .find_map(|candidate| {
                 localised
                     .iter()
-                    .find(|(locale, _)| locale == candidate)
-                    .map(|(_, value)| value.as_str())
+                    .find(|(locale, encoding, _)| locale == candidate && encoding.is_none())
+                    .map(|(_, _, value)| value.as_str())
             })
             .or(name.as_deref())
     };
     let selected = select(&candidates.spec);
     if selected != select(&candidates.glib) {
+        return None;
+    }
+    // An encoding-bearing key either chain would try in
+    // stripped form may be the one the launching desktop
+    // selects instead (see above); only a value identical to
+    // the agreed selection leaves the expansion decidable.
+    let encoding_disagrees = localised.iter().any(|(locale, encoding, value)| {
+        encoding.is_some()
+            && (candidates.spec.contains(locale) || candidates.glib.contains(locale))
+            && Some(value.as_str()) != selected
+    });
+    if encoding_disagrees {
         return None;
     }
     desktop_string_unescape(selected?).filter(|name| !name.is_empty())
@@ -5562,15 +5592,24 @@ mod tests {
                 Some("sr@latin"),
                 "/opt/Lang/run",
             ),
-            // The encoding part of a key is stripped before
-            // matching, so it duplicates the bare locale key.
+            // An encoding-bearing key carrying the value both
+            // chains already select, and one no chain tries,
+            // change nothing (differing ones decline below).
             (
-                "Name[vi]=Old\nName[vi.UTF-8]=New\nExec=/opt/%c/run\n",
+                "Name[vi]=Same\nName[vi.UTF-8]=Same\nExec=/opt/%c/run\n",
                 None,
                 None,
                 None,
-                Some("vi_VN"),
-                "/opt/New/run",
+                Some("vi_VN.UTF-8"),
+                "/opt/Same/run",
+            ),
+            (
+                "Name=Plain\nName[fr.UTF-8]=FrEnc\nExec=/opt/%c/run\n",
+                None,
+                None,
+                None,
+                Some("vi_VN.UTF-8"),
+                "/opt/Plain/run",
             ),
             // LANGUAGE: each list entry's whole chain is tried
             // before the next entry, and it wins over LANG.
@@ -5934,6 +5973,50 @@ mod tests {
                 None,
                 None,
                 None,
+            ),
+            // Encoding-bearing keys: GLib selects
+            // Name[vi.UTF-8] only under an exactly matching
+            // session encoding and the specification's key
+            // form has no encoding, so a differing value on a
+            // key either chain tries in stripped form is
+            // undecidable — beside the bare key, on its own
+            // beside the plain Name (matching, non-matching
+            // and absent session encoding alike), and on a
+            // script intermediate.
+            (
+                "Name[vi]=Old\nName[vi.UTF-8]=New\nExec=/opt/%c/run\n",
+                None,
+                None,
+                None,
+                Some("vi_VN"),
+            ),
+            (
+                "Name=Plain\nName[vi.UTF-8]=Enc\nExec=/opt/%c/run\n",
+                None,
+                None,
+                None,
+                Some("vi_VN.UTF-8"),
+            ),
+            (
+                "Name=Plain\nName[vi.UTF-8]=Enc\nExec=/opt/%c/run\n",
+                None,
+                None,
+                None,
+                Some("vi_VN"),
+            ),
+            (
+                "Name=Plain\nName[vi.UTF-8]=Enc\nExec=/opt/%c/run\n",
+                None,
+                None,
+                None,
+                Some("vi_VN.utf8"),
+            ),
+            (
+                "Name=Plain\nName[zh_Hans.UTF-8]=ScriptEnc\nExec=/opt/%c/run\n",
+                None,
+                None,
+                None,
+                Some("zh_Hans_CN.UTF-8"),
             ),
             // More than two locale fields is outside the form
             // this reader matches, in a key or in the session.
