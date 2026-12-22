@@ -1840,7 +1840,7 @@ mod tests {
         // spelling stays verbatim.
         let mut evil = entry();
         evil.path = "/tmp/evil\n\u{202e}\u{200b}x.mcr".into();
-        assert_eq!(evil.path_label(), "/tmp/evil\\n\\u{202e}x.mcr");
+        assert_eq!(evil.path_label(), "/tmp/evil\\n\\u{202e}\\u{200b}x.mcr");
         assert_eq!(evil.path_display(), "/tmp/evil\n\u{202e}\u{200b}x.mcr");
         assert_eq!(entry().path_label(), entry().path_display());
         assert!(HotkeyEntry::default().enabled);

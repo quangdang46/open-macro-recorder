@@ -12,10 +12,10 @@
 //!   the emptiness check trims (see [`macro_path_valid`]). On success the
 //!   form writes `Macropath`/`KeyCode`/`Modifiers` back onto the
 //!   `MacroHotkey`; `IsEnabled` is NOT touched by the dialog.
-//! - `EditHotkeyForm_Load` assigns `HotkeyModifiersNative`, whose setter
-//!   maps only Control/Alt/Shift — a stored Win bit is dropped when the
-//!   dialog loads (and again on OK). [`HotkeyDraft::from_entry`] masks
-//!   `modifier & 0x07` to match.
+//! - The capture control shows and assigns all four modifiers
+//!   (Alt/Ctrl/Shift/Win — every backend arms Win), so a stored Win
+//!   chord loads, displays and commits intact; only stray bits
+//!   outside the four defined flags are masked.
 //! - `MacroHotkey.OpenForEditing` wraps the dialog in
 //!   `UnregisterAllHotkeys`/`RegisterAllHotkeys`; [`commit_edit`] goes
 //!   through [`LauncherRuntime::update_entry`], which re-arms only the
@@ -90,18 +90,18 @@ pub struct HotkeyDraft {
     pub verbatim_path: Option<PathBuf>,
     /// `hotkeyControl1.Hotkey` — Windows VK code, 0 = "None".
     pub vk: i32,
-    /// `hotkeyControl1.HotkeyModifiersNative` — Alt=1 Ctrl=2 Shift=4.
-    /// Never contains Win (the launcher's native modifiers drop it).
+    /// Modifier flags — Alt=1 Ctrl=2 Shift=4 Win=8.
     pub modifier: i32,
 }
 
-/// Bits the launcher `HotkeyModifiersNative` can represent (Alt|Ctrl|Shift;
-/// Win=8 is dropped by both the control's getter and its native setter).
-const LAUNCHER_MOD_MASK: i32 = 0x07;
+/// The four defined modifier bits (Alt|Ctrl|Shift|Win). The capture
+/// control represents all of them; stray stored bits are masked so
+/// display, commit and registration agree on the armed chord.
+const LAUNCHER_MOD_MASK: i32 = 0x0F;
 
 impl HotkeyDraft {
-    /// `EditHotkeyForm_Load`: seed the form from a `MacroHotkey`. The Win
-    /// bit is masked off like the specified `HotkeyModifiersNative` setter.
+    /// `EditHotkeyForm_Load`: seed the form from a `MacroHotkey`,
+    /// Win bit included.
     pub fn from_entry(entry: &HotkeyEntry) -> Self {
         Self {
             path: entry.path_display(),
@@ -258,7 +258,7 @@ pub const DUPLICATE_CHORD_MESSAGE: &str =
 /// armed; enabling it is where the conflict is refused) or an
 /// unbound draft chord never conflicts. Chords compare as
 /// registration sees them: the draft's sanitized VK and
-/// Alt/Ctrl/Shift-masked modifiers against each other entry's
+/// canonical modifiers against each other entry's
 /// stored VK/modifiers by effective chord: a Win-bit holder is a
 /// different chord, stray modifier bits arm identically and so
 /// collide, and VKs compare through `canonical_hotkey_vk`, because
@@ -341,7 +341,7 @@ pub struct LauncherSettingsDraft {
     /// `Settings.AbortPlayKey` — Windows VK code (0 = "None").
     pub abort_play_key: i32,
     /// `Settings.AbortPlayKeyMod` — engine `HotkeyModifiers` flags
-    /// (Alt=1 Ctrl=2 Shift=4 Win=8); the launcher control never yields Win.
+    /// (Alt=1 Ctrl=2 Shift=4 Win=8).
     pub abort_play_key_mod: i32,
 }
 
@@ -363,8 +363,7 @@ impl Default for LauncherSettingsDraft {
 
 /// `SettingsForm_Load`: gather the five values from their canonical stores
 /// — launcher `StartMinimized` from [`LauncherStore`], the shared engine
-/// trio from [`Settings`] (already Win-masked like the specified
-/// `HotkeyModifiersNative` setter) and `AutoStart` from
+/// trio from [`Settings`] and `AutoStart` from
 /// [`LauncherSettingsStore`].
 pub fn settings_draft(
     store: &LauncherStore,
@@ -380,7 +379,6 @@ pub fn settings_draft(
         // (load already sanitizes — this covers in-memory settings),
         // like `HotkeyDraft::from_entry`.
         abort_play_key: sanitize_hotkey_vk(settings.abort_play_key),
-        // HotkeyModifiersNative drops the Win bit on load.
         abort_play_key_mod: (settings.abort_play_key_mod.0 & LAUNCHER_MOD_MASK),
     }
 }
@@ -427,9 +425,8 @@ pub fn apply_settings_draft_to_form(draft: &LauncherSettingsDraft, form: &Launch
 
 /// `btnOk_Click` write side, in-memory: mutate the three stores exactly
 /// like the specified setters (`Settings.AutoStart`, `Settings.StartMinimized`,
-/// `Settings.AbortPlayKey(+Mod)`, `Settings.HidePlayWnd`). The Win bit is
-/// masked off `abort_play_key_mod` because the launcher
-/// `HotkeyModifiersNative` getter can't represent it.
+/// `Settings.AbortPlayKey(+Mod)`, `Settings.HidePlayWnd`), Win bit
+/// included; only stray modifier bits are masked.
 pub fn apply_settings_draft(
     store: &mut LauncherStore,
     settings: &mut Settings,
@@ -455,8 +452,9 @@ pub const ABORT_PAUSE_CONFLICT_MESSAGE: &str =
 /// so an identical chord silently kills Play/Pause (pause, resume
 /// and restart-by-hotkey) for every launcher playback. Semantics
 /// mirror the main dialog exactly: chords compare on
-/// `(vk, modifiers)` with modifiers masked to the three bits the
-/// capture control can represent, and an unbound abort chord
+/// `(vk, modifiers)` with canonical modifiers (Win included, so
+/// Win+Ctrl abort next to Ctrl Play/Pause is no conflict), and an
+/// unbound abort chord
 /// (`vk == 0`, via Backspace/Delete or a modifier-only capture;
 /// out-of-range VKs sanitize to unbound) never conflicts. A
 /// stored abort chord that already equals Play/Pause
@@ -4109,7 +4107,7 @@ mod tests {
         assert_eq!(d.commit(&mut e), Ok(()));
         assert_eq!(e.path, good);
         assert_eq!(e.vk, 0x59);
-        assert_eq!(e.modifier, MOD_SHIFT); // Win dropped
+        assert_eq!(e.modifier, MOD_SHIFT | MOD_WIN); // Win kept
         assert!(!e.enabled);
         let _ = fs::remove_dir_all(&dir);
     }
@@ -4436,7 +4434,7 @@ mod tests {
         assert!(!draft.start_minimized);
         assert!(draft.hide_play_wnd);
         assert_eq!(draft.abort_play_key, 0x51);
-        assert_eq!(draft.abort_play_key_mod, MOD_CTRL); // Win masked on load
+        assert_eq!(draft.abort_play_key_mod, MOD_CTRL | MOD_WIN); // Win kept on load
 
         // btnOk_Click write side
         let mut auto = LauncherSettingsStore::default();
@@ -4445,7 +4443,7 @@ mod tests {
             start_minimized: true,
             hide_play_wnd: false,
             abort_play_key: 0x70,
-            abort_play_key_mod: MOD_ALT | MOD_SHIFT | MOD_WIN, // Win dropped
+            abort_play_key_mod: MOD_ALT | MOD_SHIFT | MOD_WIN,
         };
         apply_settings_draft(&mut store, &mut settings, &mut auto, &draft2);
         assert!(!auto.auto_start);
@@ -4454,7 +4452,7 @@ mod tests {
         assert_eq!(settings.abort_play_key, 0x70);
         assert_eq!(
             settings.abort_play_key_mod,
-            HotkeyModifiers::ALT | HotkeyModifiers::SHIFT
+            HotkeyModifiers::ALT | HotkeyModifiers::SHIFT | HotkeyModifiers::WIN
         );
         assert_eq!(store.entries.len(), 0);
         assert!(store.entries.len() <= MAX_HOTKEYS);
@@ -4544,9 +4542,9 @@ mod tests {
         // (and storing) garbage.
         draft.abort_play_key = 999_999;
         assert_eq!(validate_settings_draft(&draft, &settings), Ok(()));
-        // Modifier comparison masks to the bits the capture control
-        // can represent, like the main dialog: a stored Win bit on
-        // Play/Pause does not make Ctrl+P a different chord there.
+        // Win is part of the chord: Win+Ctrl abort duplicates a
+        // Win+Ctrl Play/Pause, but plain Ctrl abort next to it (and
+        // Win+Ctrl abort next to plain Ctrl Play/Pause) is distinct.
         let win_pause = Settings {
             pause_play_key_mod: HotkeyModifiers::CONTROL | HotkeyModifiers::WIN,
             ..Settings::default()
@@ -4557,6 +4555,10 @@ mod tests {
             validate_settings_draft(&draft, &win_pause),
             Err(ABORT_PAUSE_CONFLICT_MESSAGE)
         );
+        draft.abort_play_key_mod = MOD_CTRL;
+        assert_eq!(validate_settings_draft(&draft, &win_pause), Ok(()));
+        draft.abort_play_key_mod = MOD_CTRL | MOD_WIN;
+        assert_eq!(validate_settings_draft(&draft, &settings), Ok(()));
         // Garbage abort VKs also seed/commit as unbound, so the
         // displayed "None" is what an OK stores.
         let garbage = Settings {
@@ -4679,6 +4681,31 @@ mod tests {
         };
         assert_eq!(
             validate_no_duplicate_chord(&current, &onto_right, [&holder]),
+            Ok(())
+        );
+        // Win is part of the chord: editing onto another entry's
+        // Win+Ctrl chord rejects, plain Ctrl next to it does not.
+        let win_holder = HotkeyEntry {
+            vk: 0x58,
+            modifier: MOD_CTRL | MOD_WIN,
+            ..current.clone()
+        };
+        let onto_win = HotkeyDraft {
+            path: "a.mcr".into(),
+            vk: 0x58,
+            modifier: MOD_CTRL | MOD_WIN,
+            verbatim_path: None,
+        };
+        assert_eq!(
+            validate_no_duplicate_chord(&current, &onto_win, [&win_holder]),
+            Err(DUPLICATE_CHORD_MESSAGE)
+        );
+        let onto_plain = HotkeyDraft {
+            modifier: MOD_CTRL,
+            ..onto_win.clone()
+        };
+        assert_eq!(
+            validate_no_duplicate_chord(&current, &onto_plain, [&win_holder]),
             Ok(())
         );
     }

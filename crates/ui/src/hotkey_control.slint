@@ -12,7 +12,8 @@
 //   vk-code        - Windows virtual-key code, 0 = none (91/92 = LWin/RWin,
 //                    displayed as "None" but kept, like `_hotkey`)
 //   modifier-flags - Alt=1, Ctrl=2, Shift=4, Win=8
-//   display-text   - what the box shows ("None", "Control, Alt + X", ...)
+//   display-text   - what the box shows ("None", "Control, Alt + X",
+//                    "Win + X", ...)
 //   hotkey-string  - same chord text without the transient override label
 //
 export component HotkeyControl inherits Rectangle {
@@ -77,17 +78,25 @@ export component HotkeyControl inherits Rectangle {
     // in BOTH directions — the low-VK "type confusion" in the reference
     // `HotkeyModifiersNative` is an ILSpy artifact, not real behaviour.
     //   * programmatic load (the property SETTER) maps engine flags to
-    //     the same high Keys bits (Win has no Keys.Modifiers bit and is
-    //     dropped);
+    //     the same high Keys bits (Win rides in `win-modifier`);
     //   * user capture stores `e.Modifiers` = the same high flag bits.
     // `mods-keys-valid` distinguishes captured state from "derive from
     // the bound modifier-flags" (the load path); -1 unused.
     private property <int> mods-keys: 0;
     private property <bool> mods-keys-valid: false;
+    // The Win modifier (engine flag 8) has no Keys-space bit, so it
+    // rides beside `mods-keys`: captured state when `win-valid`,
+    // otherwise derived from the bound `modifier-flags` load value.
+    // Every backend arms the Win bit (RegisterHotKey MOD_WIN, X11
+    // Mod4, portal LOGO, macOS Command), so capture accepts it like
+    // the other modifiers instead of dropping it from the label.
+    private property <bool> win-modifier: false;
+    private property <bool> win-valid: false;
 
     private property <string> override-label: "";
     private property <int> override-vk: -1;
     private property <int> override-emods: -1;
+    private property <bool> override-win: false;
     // Bumped by `ti.edited` whenever the inner TextInput's text changes
     // through ANY internal path. The `ti.text` binding below references
     // it so the one-way binding re-evaluates and re-asserts display-text
@@ -98,14 +107,17 @@ export component HotkeyControl inherits Rectangle {
     private property <bool> override-active:
         root.override-label != ""
         && root.vk-code == root.override-vk
-        && root.effective-mods-keys() == root.override-emods;
+        && root.effective-mods-keys() == root.override-emods
+        && root.effective-win() == root.override-win;
 
-    // `HotkeyModifiersNative` round-trip: `modifier-flags` always carries
-    // the DECODED committed value. An external write (programmatic load)
-    // is re-encoded to high Keys bits and decoded straight back — a
-    // clean fixed point for every flag combo.
+    // `modifier-flags` always carries the DECODED committed value
+    // (Alt=1 Ctrl=2 Shift=4 Win=8). An external write (programmatic
+    // load) is re-encoded and decoded straight back — a clean fixed
+    // point for every flag combo, Win included; only stray bits
+    // outside the four defined flags are dropped.
     changed modifier-flags => {
-        let want = root.decode-mods(root.effective-mods-keys());
+        let want = root.decode-mods(root.effective-mods-keys())
+            + (root.effective-win() ? 8 : 0);
         if (root.modifier-flags != want) {
             root.modifier-flags = want;
         }
@@ -123,7 +135,8 @@ export component HotkeyControl inherits Rectangle {
         // path (low Keys bits) — `mods-keys-valid` stays false so the
         // display derives the low-bit encoding from modifier-flags.
         root.mods-keys-valid = false;
-        root.modifier-flags = Math.mod(mods, 8);
+        root.win-valid = false;
+        root.modifier-flags = Math.mod(mods, 16);
         root.override-label = "";
     }
 
@@ -180,7 +193,8 @@ export component HotkeyControl inherits Rectangle {
 
         key-pressed(event) => {
             let vk = root.vk-for-text(event.text);
-            if (vk == 9 && !event.modifiers.control && !event.modifiers.alt) {
+            if (vk == 9 && !event.modifiers.control && !event.modifiers.alt
+                && !event.modifiers.meta) {
                 // Bare Tab / Shift+Tab: let focus traversal happen (the desktop UI
                 // moves focus too). Ctrl/Alt+Tab fail the specified
                 // `ProcessDialogKey` modifier check and reach KeyDown, so
@@ -204,6 +218,8 @@ export component HotkeyControl inherits Rectangle {
                 root.vk-code = 0;
                 root.modifier-flags = 0;
                 root.mods-keys-valid = false;
+                root.win-modifier = false;
+                root.win-valid = false;
                 root.override-label = "";
                 root.chord-changed(0, 0);
                 return accept;
@@ -212,54 +228,35 @@ export component HotkeyControl inherits Rectangle {
                 // Unmapped key (e.g. non-ASCII char, IME): swallow but keep state.
                 return accept;
             }
-            if (event.modifiers.meta) {
-                // Meta (Win/Super, or physical Control under the macOS
-                // Cmd/Ctrl swap) has no bit in the capture modifier set
-                // below, so committing here would silently bind the
-                // BARE key (Meta+X -> X, firing on every X press) and
-                // a bare Meta press would commit vk 91/92, which
-                // displays as "None" yet persists as an invisible
-                // binding. Treat Meta like the other invalid chords:
-                // clear the key, show the held modifiers, and let
-                // key-release settle back to "None". Programmatic
-                // loads of vk 91/92 / Win-modified chords are
-                // unaffected — only capture is guarded.
-                root.mods-keys = (event.modifiers.shift ? 65536 : 0)
-                    + (event.modifiers.control ? 131072 : 0)
-                    + (event.modifiers.alt ? 262144 : 0);
-                root.mods-keys-valid = true;
-                root.vk-code = 0;
-                if (vk == 91 || vk == 92) {
-                    root.set-override(root.mods-keys == 0
-                        ? "None"
-                        : root.mods-keys-name(root.mods-keys) + " + None");
-                } else {
-                    root.set-override(root.mods-keys == 0
-                        ? "Invalid key"
-                        : root.mods-keys-name(root.mods-keys) + " + Invalid key");
-                }
-                root.modifier-flags = root.decode-mods(root.mods-keys);
-                root.chord-changed(root.vk-code, root.modifier-flags);
-                return accept;
-            }
-
-            // `_modifiers = e.Modifiers` — the Keys HIGH flag bits. Win is
-            // never part of `KeyData & Keys.Modifiers`; Meta presses are
-            // guarded above instead of being dropped into a bare chord.
+            // `_modifiers = e.Modifiers` — the Keys HIGH flag bits for
+            // Shift/Control/Alt; Meta (Win/Super/Command) is the Win
+            // modifier beside them.
             root.mods-keys = (event.modifiers.shift ? 65536 : 0)
                 + (event.modifiers.control ? 131072 : 0)
                 + (event.modifiers.alt ? 262144 : 0);
             root.mods-keys-valid = true;
+            root.win-modifier = event.modifiers.meta;
+            root.win-valid = true;
             root.vk-code = vk;
 
             // Port of HotkeyControl.Redraw() capture-time validation — the
             // comparisons run against the Keys-space `_modifiers` value.
             let emods = root.mods-keys;
             if (vk == 91 || vk == 92) {
-                // LWin/RWin: `_hotkey` keeps 91/92 (the Hotkey property returns
-                // and persists them) while Redraw shows "None".
+                // Bare Win key: a modifier-only press like Shift alone —
+                // clear the key, show the held modifiers ("Win + None"),
+                // and let key-release settle back to "None". Committing
+                // vk 91/92 would persist an invisible "None" binding.
+                root.vk-code = 0;
+                root.set-override(root.mods-display-name() == ""
+                    ? "None"
+                    : root.mods-display-name() + " + None");
             } else {
-                if ((emods == 65536 || emods == 0) && root.need-non-shift(vk)) {
+                // Win is a real modifier: Win+Space / Shift+Win+Return
+                // and friends are valid chords, so the bare/Shift-only
+                // validation below only runs without it.
+                if (!root.win-modifier
+                    && (emods == 65536 || emods == 0) && root.need-non-shift(vk)) {
                     if (emods != 0) {
                         // Shift + a key that needs a non-shift modifier: invalid.
                         root.vk-code = 0;
@@ -278,7 +275,8 @@ export component HotkeyControl inherits Rectangle {
                         }
                     }
                 }
-                if (root.mods-keys == 393216 && root.need-non-altgr(vk)) {
+                if (!root.win-modifier && root.mods-keys == 393216
+                    && root.need-non-altgr(vk)) {
                     // AltGr (Ctrl+Alt) + digit is invalid on layouts that use
                     // AltGr for character input.
                     root.vk-code = 0;
@@ -297,32 +295,29 @@ export component HotkeyControl inherits Rectangle {
                     // AltGr may report no Ctrl/Alt modifier bits, hence the
                     // bare "None" label when no modifiers are held.
                     root.vk-code = 0;
-                    root.set-override(root.mods-keys == 0
+                    root.set-override(root.mods-display-name() == ""
                         ? "None"
-                        : root.mods-keys-name(root.mods-keys) + " + None");
+                        : root.mods-display-name() + " + None");
                 }
             }
 
-            // `HotkeyModifiersNative` getter: mask the high Keys flag bits
-            // (Win is never part of `KeyData & Keys.Modifiers`). Committed
-            // after the Redraw validation above may have replaced
+            // Committed after the validation above may have replaced
             // `mods-keys` with default modifier combos.
-            root.modifier-flags = root.decode-mods(root.mods-keys);
+            root.modifier-flags = root.decode-mods(root.mods-keys)
+                + (root.win-modifier ? 8 : 0);
             root.chord-changed(root.vk-code, root.modifier-flags);
             if (vk == 13
                 && !event.modifiers.control && !event.modifiers.alt
-                && !event.modifiers.shift) {
+                && !event.modifiers.shift && !event.modifiers.meta) {
                 // Bare Enter: the chord is stored (C# HotkeyControl_KeyDown
                 // runs before ProcessDialogKey), but the key is left
                 // unhandled so the dialog's AcceptButton logic still fires —
                 // this implementation's DialogKeyScope rejects Enter in its capture
                 // phase while `hotkey-focused` is set, and this reject lets
                 // the event bubble back up to its `key-pressed`, which calls
-                // ok() with the chord already committed. `meta` is NOT
-                // excluded: Win is not a `Keys` modifier, so Win+Enter still
-                // hits keyData == Enter -> AcceptButton (same reasoning as
-                // the Escape branch). Modified Enter (Ctrl/Alt/Shift) is not
-                // a the desktop UI dialog key, so it stays swallowed here.
+                // ok() with the chord already committed. Modified Enter
+                // (Ctrl/Alt/Shift/Win) is a captured chord, not a dialog
+                // key, so it stays swallowed here.
                 return reject;
             }
             return accept;
@@ -339,14 +334,16 @@ export component HotkeyControl inherits Rectangle {
 
         key-released(event) => {
             // Port of HotkeyControl_KeyUp: once nothing is held and no chord was
-            // captured, go back to "None". Meta is included so the
-            // Meta-guard override above stays up until Meta itself is
-            // released, not just the key pressed with it.
+            // captured, go back to "None". Meta is included so a bare
+            // Win press ("Win + None") stays up until Win itself is
+            // released, not just a key pressed with it.
             if (root.vk-code == 0
                 && !event.modifiers.control && !event.modifiers.alt
                 && !event.modifiers.shift && !event.modifiers.meta) {
                 root.modifier-flags = 0;
                 root.mods-keys-valid = false;
+                root.win-modifier = false;
+                root.win-valid = false;
                 root.override-label = "";
             }
             return reject;
@@ -368,6 +365,24 @@ export component HotkeyControl inherits Rectangle {
         root.override-label = label;
         root.override-vk = root.vk-code;
         root.override-emods = root.effective-mods-keys();
+        root.override-win = root.effective-win();
+    }
+
+    /// The Win modifier the display/commit paths should use: the
+    /// captured state after a key press, else flag 8 of the bound
+    /// `modifier-flags` (the programmatic-load path).
+    function effective-win() -> bool {
+        return root.win-valid
+            ? root.win-modifier
+            : Math.mod(root.modifier-flags, 16) >= 8;
+    }
+
+    /// All held modifiers as display names, Win last:
+    /// "Shift, Control, Alt, Win" ("" when none).
+    function mods-display-name() -> string {
+        let base = root.mods-keys-name(root.effective-mods-keys());
+        if (!root.effective-win()) { return base; }
+        return base == "" ? "Win" : base + ", Win";
     }
 
     /// The `_modifiers` value the display/commit paths should use:
@@ -380,8 +395,8 @@ export component HotkeyControl inherits Rectangle {
             : root.flags-to-keys(root.modifier-flags);
     }
 
-    /// Engine flags (Alt=1 Ctrl=2 Shift=4, Win has no Keys.Modifiers
-    /// bit and is dropped) -> the HIGH Keys flag values the real
+    /// Engine flags Alt=1 Ctrl=2 Shift=4 (Win=8 rides separately in
+    /// `effective-win`) -> the HIGH Keys flag values the real
     /// `HotkeyModifiersNative` setter OR-s together:
     /// Shift=65536, Control=131072, Alt=262144.
     function flags-to-keys(f: int) -> int {
@@ -425,14 +440,16 @@ export component HotkeyControl inherits Rectangle {
         return "";
     }
 
-    /// `Redraw`'s final Text: `"None"` for empty/LWin/RWin, bare key
-    /// name when `_modifiers == 0`, else `mods + " + " + key`.
+    /// Final chord text: `"None"` for empty/LWin/RWin, bare key name
+    /// when no modifiers are held, else `mods + " + " + key` with Win
+    /// shown like every other modifier — a stored Win chord must not
+    /// read as the plain chord.
     function display-chord() -> string {
         let vk = root.vk-code;
         if (vk <= 0 || vk == 91 || vk == 92) { return "None"; }
-        let mk = root.effective-mods-keys();
-        if (mk == 0) { return root.keys-name(vk); }
-        return root.mods-keys-name(mk) + " + " + root.keys-name(vk);
+        let name = root.mods-display-name();
+        if (name == "") { return root.keys-name(vk); }
+        return name + " + " + root.keys-name(vk);
     }
 
     /// Keys that cannot be used with Shift only (implemented from

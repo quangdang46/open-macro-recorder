@@ -413,9 +413,7 @@ pub(crate) fn reject_escaped_field_unrepresentable(stored: &str) -> Result<(), D
 /// of against a sentinel tail. A literal " :: " or "{#crlf#}" and
 /// a trailing " :" still corrupt and are refused; a value loaded
 /// from disk always passes.
-pub(crate) fn reject_escaped_last_field_unrepresentable(
-    stored: &str,
-) -> Result<(), DialogReject> {
+pub(crate) fn reject_escaped_last_field_unrepresentable(stored: &str) -> Result<(), DialogReject> {
     if stored == ":" || stored.ends_with(" :") {
         return Err(DialogReject::Message(
             "This text cannot end with \" :\" — the macro file format would cut it off when the macro is saved and reloaded. Please change it (for example, add a trailing space).",
@@ -794,22 +792,12 @@ impl MouseDraft {
         // previously stored coordinates, like a NumericUpDown whose
         // Value never took the invalid text. Enabled fields still
         // reject garbage.
-        let mouse_x = match parse_clamped(
-            &self.x_text,
-            -MOUSE_XY_MAX,
-            MOUSE_XY_MAX,
-            "X",
-        ) {
+        let mouse_x = match parse_clamped(&self.x_text, -MOUSE_XY_MAX, MOUSE_XY_MAX, "X") {
             Ok(v) => v as i32,
             Err(_) if self.use_current_coords => prev.mouse_x,
             Err(e) => return Err(e),
         };
-        let mouse_y = match parse_clamped(
-            &self.y_text,
-            -MOUSE_XY_MAX,
-            MOUSE_XY_MAX,
-            "Y",
-        ) {
+        let mouse_y = match parse_clamped(&self.y_text, -MOUSE_XY_MAX, MOUSE_XY_MAX, "Y") {
             Ok(v) => v as i32,
             Err(_) if self.use_current_coords => prev.mouse_y,
             Err(e) => return Err(e),
@@ -1654,13 +1642,16 @@ impl WaitForUserDraft {
         if self.wait_index != 0 && self.hotkey_vk <= 0 {
             return Err(DialogReject::Message("Enter a hotkey please"));
         }
+        // Canonical modifiers (Win included): a Win resume chord
+        // next to a plain abort chord is a different chord, and
+        // stray stored bits do not disguise an identical one.
         if self.wait_index != 0
             && abort_vk > 0
             && self.hotkey_vk == abort_vk
-            && self.hotkey_mods == abort_mods.0
+            && HotkeyModifiers(self.hotkey_mods).canonical() == abort_mods.canonical()
             && (prev.wait_for_anything
                 || prev.key != self.hotkey_vk
-                || prev.modifiers.0 != self.hotkey_mods)
+                || prev.modifiers.canonical() != HotkeyModifiers(self.hotkey_mods).canonical())
         {
             return Err(DialogReject::Message(
                 "That hotkey is already assigned to 'Abort playback' — \
@@ -3022,7 +3013,17 @@ mod tests {
         assert!(matches!(reject, DialogReject::Message(_)), "{reject:?}");
         assert_eq!(cmd.key, 65);
 
-        // Same vk with different modifiers is a different chord.
+        // Same vk with different modifiers is a different chord —
+        // Win included: Win+Q resume next to Ctrl+Q abort saves,
+        // and the Win bit persists on the command.
+        draft.hotkey_mods = (HotkeyModifiers::CONTROL | HotkeyModifiers::WIN).0;
+        draft
+            .apply_with_abort_chord(&mut cmd, abort_vk, HotkeyModifiers::CONTROL)
+            .unwrap();
+        assert_eq!(
+            cmd.modifiers,
+            HotkeyModifiers::CONTROL | HotkeyModifiers::WIN
+        );
         draft.hotkey_mods = HotkeyModifiers::ALT.0;
         draft
             .apply_with_abort_chord(&mut cmd, abort_vk, HotkeyModifiers::CONTROL)

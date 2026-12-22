@@ -10878,7 +10878,9 @@ mod tests {
         assert_eq!(ms.file_path.lines().count(), 1, "{:?}", ms.file_path);
         assert!(
             ms.file_path
-                .contains("evil\\nOpenMacroRecorder - fake\\r\\t\\u{1b}[31m\\u{202e}x.mcr"),
+                .contains(
+                    "evil\\nOpenMacroRecorder - fake\\r\\t\\u{1b}[31m\\u{202e}\\u{200b}x\\u{2060}.mcr"
+                ),
             "{:?}",
             ms.file_path
         );

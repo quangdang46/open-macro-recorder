@@ -885,7 +885,7 @@ mod tests {
         assert!(
             title.contains(
                 "evil\\nOpenMacroRecorder - fake\\r\\t\\u{1b}[31m\\u{202e}\
-                 ab  c  de\\u{ad}f\\u{feff}g.mcr (UNLICENSED)"
+                 a\\u{200b}b \\u{200c} c \\u{200d} d\\u{2060}e\\u{ad}f\\u{feff}g.mcr (UNLICENSED)"
             ),
             "{title:?}"
         );
@@ -895,7 +895,7 @@ mod tests {
             ]),
             "{title:?}"
         );
-        // A name of nothing but dropped zero-width chars still
+        // A name of nothing but zero-width chars still
         // shows as a name, not as an empty (Untitled) title.
         assert_eq!(
             lic.title_base(Some("\u{200b}\u{2060}"), true),

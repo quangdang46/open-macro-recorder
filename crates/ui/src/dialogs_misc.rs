@@ -79,10 +79,9 @@ impl HotkeyChord {
     fn from_i32(vk: i32, mods: i32) -> Self {
         Self {
             vk,
-            // C# compares `HotkeyModifiersNative` — masked to the three
-            // representable bits; out-of-range stored bits can't form a
-            // distinct chord.
-            mods: HotkeyModifiers(mods & 0x07),
+            // Masked to the four defined modifier bits (Win included);
+            // out-of-range bits can't form a distinct chord.
+            mods: HotkeyModifiers(mods & 0x0F),
         }
     }
 }
@@ -276,10 +275,8 @@ impl SettingsDraft {
     /// — the user must still be able to save unrelated edits, and
     /// the stored chords round-trip untouched. Changing either
     /// chord of a pair into a conflict rejects as usual. Chord
-    /// comparison for "unchanged" masks modifiers to the three
-    /// bits the capture control can represent, like
-    /// [`HotkeyChord::from_i32`], so the form's Win-bit drop does
-    /// not count as a change.
+    /// comparison uses the canonical modifier bits (Win included),
+    /// so Win+Ctrl and Ctrl are different chords.
     fn validate_hotkey_changes(&self, settings: &Settings) -> Result<(), HotkeyConflict> {
         self.validate_hotkeys_against(Some(settings))
     }
@@ -296,7 +293,7 @@ impl SettingsDraft {
             )
         });
         let unchanged = |draft: HotkeyChord, stored: Option<HotkeyChord>| {
-            stored.is_some_and(|s| draft.vk == s.vk && draft.mods.0 & 0x07 == s.mods.0 & 0x07)
+            stored.is_some_and(|s| draft.vk == s.vk && draft.mods.canonical() == s.mods.canonical())
         };
         let pairs = [
             (
@@ -341,14 +338,12 @@ impl SettingsDraft {
             ),
         ];
         for (a, b, stored_a, stored_b, message, field) in pairs {
-            // Compare the chords that will actually be armed: an
-            // unchanged chord keeps its stored Win bit (below), so
-            // assigning the visible Ctrl chord next to a stored
-            // Win+Ctrl chord is not a duplicate.
-            let (a_eff, b_eff) = (effective_chord(a, stored_a), effective_chord(b, stored_b));
+            // Compare the chords that will actually be armed
+            // (canonical modifiers, Win included): Ctrl next to a
+            // stored Win+Ctrl chord is not a duplicate.
             if a.vk != 0
                 && canonical_hotkey_vk(a.vk) == canonical_hotkey_vk(b.vk)
-                && a_eff.mods == b_eff.mods
+                && a.mods.canonical() == b.mods.canonical()
                 && !(unchanged(a, stored_a) && unchanged(b, stored_b))
             {
                 return Err(HotkeyConflict { message, field });
@@ -389,45 +384,6 @@ impl SettingsDraft {
         let mut draft = self.clone();
         draft.number_of_playbacks = number_of_playbacks;
         draft.ui_scale_percent = ui_scale_percent;
-        // Chords the user did not change keep the stored Win bit
-        // the capture control cannot represent (see
-        // `effective_chord`); a changed chord is exactly what the
-        // control shows.
-        draft.pause_play = effective_chord(
-            self.pause_play,
-            Some(HotkeyChord::from_settings(
-                settings.pause_play_key,
-                settings.pause_play_key_mod,
-            )),
-        );
-        draft.abort_play = effective_chord(
-            self.abort_play,
-            Some(HotkeyChord::from_settings(
-                settings.abort_play_key,
-                settings.abort_play_key_mod,
-            )),
-        );
-        draft.record = effective_chord(
-            self.record,
-            Some(HotkeyChord::from_settings(
-                settings.record_key,
-                settings.record_key_mod,
-            )),
-        );
-        draft.abort_rec = effective_chord(
-            self.abort_rec,
-            Some(HotkeyChord::from_settings(
-                settings.abort_rec_key,
-                settings.abort_rec_key_mod,
-            )),
-        );
-        draft.step_by_step = effective_chord(
-            self.step_by_step,
-            Some(HotkeyChord::from_settings(
-                settings.step_by_step_play_key,
-                settings.step_by_step_play_key_mod,
-            )),
-        );
         draft.apply_to_settings(settings);
         Ok(())
     }
@@ -450,23 +406,6 @@ impl SettingsDraft {
             return Err(SettingsCommitError::Persist(e));
         }
         Ok(())
-    }
-}
-
-/// The chord an OK actually arms for `draft` against the stored
-/// chord. The capture control represents only Alt/Ctrl/Shift, so a
-/// stored Win modifier (hand-edited store; every backend arms it)
-/// reads back from the form as plain Alt/Ctrl/Shift. When the
-/// visible chord is unchanged, restore the stored Win bit instead
-/// of silently rebinding the action on an unrelated OK; a changed
-/// chord keeps exactly the modifiers the control shows.
-fn effective_chord(draft: HotkeyChord, stored: Option<HotkeyChord>) -> HotkeyChord {
-    match stored {
-        Some(s) if draft.vk == s.vk && draft.mods.0 & 0x07 == s.mods.0 & 0x07 => HotkeyChord {
-            vk: draft.vk,
-            mods: HotkeyModifiers(draft.mods.0 | (s.mods.0 & HotkeyModifiers::WIN.0)),
-        },
-        _ => draft,
     }
 }
 
@@ -1861,8 +1800,8 @@ pub struct HotkeyBindEntry {
 /// `Hotkey.ToString`-style modifier list for the "Modifiers" column —
 /// delegates to [`crate::hotkey::modifiers_display`], the .NET [Flags]
 /// `Enum.ToString` of the `Keys`-space `_modifiers` value: names joined
-/// `", "` in ascending-value order (`"Shift, Control, Alt"`), `"None"`
-/// when empty, Win dropped (no `Keys.Modifiers` bit). Display-only; the
+/// `", "` in Shift/Control/Alt/Win order (`"Shift, Control, Alt, Win"`),
+/// `"None"` when empty. Display-only; the
 /// port's grid never edits bindings.
 pub fn modifiers_display(modifier: i32) -> String {
     hotkey_modifiers_display(modifier)
@@ -2518,16 +2457,13 @@ mod tests {
     }
 
     #[test]
-    fn settings_commit_preserves_win_modifier_the_form_cannot_show() {
-        // A stored Win+Ctrl chord (hand-edited store; every backend
-        // arms the Win bit) round-trips through the capture control
-        // as plain Ctrl — the control has no Win representation.
-        // An OK that did not change that chord (even an unrelated
-        // edit) must not silently rebind it to Ctrl alone.
+    fn settings_commit_win_modifier_round_trips_and_conflicts() {
+        // The capture control shows and assigns Win like every other
+        // modifier (every backend arms it): a stored Win+Ctrl chord
+        // round-trips through an unrelated OK unchanged.
         let mut s = Settings::default();
         s.pause_play_key_mod = HotkeyModifiers::CONTROL | HotkeyModifiers::WIN;
         let mut d = SettingsDraft::from_settings(&s);
-        d.pause_play = chord(s.pause_play_key, HotkeyModifiers::CONTROL);
         d.spy_mode = !d.spy_mode;
         d.commit(&mut s).unwrap();
         assert_eq!(
@@ -2536,10 +2472,9 @@ mod tests {
             "unchanged chord keeps its Win modifier"
         );
 
-        // Assigning another action the visible Ctrl chord is not a
-        // conflict: the armed chords still differ by Win.
+        // Assigning another action the plain Ctrl chord is not a
+        // conflict: the armed chords differ by Win.
         let mut d = SettingsDraft::from_settings(&s);
-        d.pause_play = chord(s.pause_play_key, HotkeyModifiers::CONTROL);
         d.record = chord(s.pause_play_key, HotkeyModifiers::CONTROL);
         d.commit(&mut s).unwrap();
         assert_eq!(s.record_key_mod, HotkeyModifiers::CONTROL);
@@ -2548,13 +2483,29 @@ mod tests {
             HotkeyModifiers::CONTROL | HotkeyModifiers::WIN
         );
 
-        // Changing the Win chord itself drops Win: the new chord is
-        // exactly what the capture control shows.
+        // Assigning the same Win+Ctrl chord to another action is a
+        // conflict, exactly like any duplicate chord.
         let mut d = SettingsDraft::from_settings(&s);
-        d.pause_play = chord(0x70, HotkeyModifiers::CONTROL);
+        d.record = chord(
+            s.pause_play_key,
+            HotkeyModifiers::CONTROL | HotkeyModifiers::WIN,
+        );
+        assert!(d.commit(&mut s).is_err());
+
+        // Re-capturing the Win chord without Win drops it: the new
+        // chord is exactly what the capture control shows.
+        let mut d = SettingsDraft::from_settings(&s);
+        d.record = chord(0x71, HotkeyModifiers::CONTROL);
+        d.pause_play = chord(s.pause_play_key, HotkeyModifiers::CONTROL);
+        d.commit(&mut s).unwrap();
+        assert_eq!(s.pause_play_key_mod, HotkeyModifiers::CONTROL);
+
+        // A fresh Win chord assigns and persists.
+        let mut d = SettingsDraft::from_settings(&s);
+        d.pause_play = chord(0x70, HotkeyModifiers::WIN);
         d.commit(&mut s).unwrap();
         assert_eq!(s.pause_play_key, 0x70);
-        assert_eq!(s.pause_play_key_mod, HotkeyModifiers::CONTROL);
+        assert_eq!(s.pause_play_key_mod, HotkeyModifiers::WIN);
     }
 
     /// Dialog-flow audit probe: Settings OK whose persist step fails
@@ -3436,7 +3387,7 @@ mod tests {
         // Unbound row -> "None" (Redraw's `_hotkey == 0` arm).
         assert_eq!(rows[1].hotkey.as_str(), "None");
         assert_eq!(rows[1].modifiers.as_str(), "None");
-        assert_eq!(modifiers_display(MOD_SHIFT | MOD_WIN), "Shift");
+        assert_eq!(modifiers_display(MOD_SHIFT | MOD_WIN), "Shift, Win");
     }
 
     // ---------------- Update dialogs --------------------------------------

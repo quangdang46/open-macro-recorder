@@ -177,13 +177,11 @@ export component WinKeyScope inherits FocusScope {
             root.space-down = true;
             return accept;
         }
-        // Bare Enter on a button: the desktop UI keyData == Keys.Return with no
-        // Keys.Modifiers bits — `meta` is NOT excluded (Win is not a
-        // Keys modifier, so Win+Enter still activates the button), same
-        // reasoning as DialogKeyScope's Escape branch.
+        // Bare Enter on a button activates it; modified Enter
+        // (Ctrl/Alt/Shift/Win) falls through untouched.
         if (root.enter-activates && root.enabled && event.text == Key.Return
             && !event.modifiers.control && !event.modifiers.alt
-            && !event.modifiers.shift) {
+            && !event.modifiers.shift && !event.modifiers.meta) {
             root.space-pressed();
             return accept;
         }
@@ -2437,26 +2435,22 @@ export component DialogKeyScope inherits FocusScope {
     callback cancel();
 
     capture-key-pressed(event) => {
-        // the desktop UI `Form.ProcessDialogKey` only matches the EXACT
-        // `Keys.Escape` — modified Escapes (Ctrl/Alt/Shift) fall through
-        // to KeyDown (e.g. HotkeyControl captures "Control + Escape" or
-        // shows "Shift + Invalid key") instead of cancelling. `meta` is
-        // NOT excluded: Win is not a `Keys` modifier, so Win+Esc still
-        // hits keyData == Escape -> CancelButton.
+        // Only bare Escape cancels — modified Escapes (Ctrl/Alt/Shift/
+        // Win) fall through to the focused control (e.g. HotkeyControl
+        // captures "Control + Escape" / "Win + Escape" or shows
+        // "Shift + Invalid key") instead of cancelling.
         if (event.text == Key.Escape && root.esc-cancels
             && !event.modifiers.control && !event.modifiers.alt
-            && !event.modifiers.shift) {
+            && !event.modifiers.shift && !event.modifiers.meta) {
             root.cancel();
             return accept;
         }
-        // the desktop UI IsDialogKey only matches bare Enter — Ctrl/Alt/Shift+Enter
-        // falls through to KeyDown (e.g. HotkeyControl rejects it as an
-        // invalid chord instead of committing the dialog). `meta` is NOT
-        // excluded: Win is not a `Keys` modifier, so Win+Enter still hits
-        // keyData == Enter -> AcceptButton (same reasoning as Escape).
+        // Only bare Enter commits — Ctrl/Alt/Shift/Win+Enter falls
+        // through to the focused control as a captured chord instead
+        // of committing the dialog (same reasoning as Escape).
         if (event.text == Key.Return && root.enter-commits
             && !event.modifiers.control && !event.modifiers.alt
-            && !event.modifiers.shift) {
+            && !event.modifiers.shift && !event.modifiers.meta) {
             if (root.hotkey-focused) {
                 // Defer to the focused HotkeyControl: capture phase runs
                 // before the control's `key-pressed`, so rejecting here
@@ -2487,7 +2481,7 @@ export component DialogKeyScope inherits FocusScope {
     key-pressed(event) => {
         if (event.text == Key.Return && root.enter-commits
             && !event.modifiers.control && !event.modifiers.alt
-            && !event.modifiers.shift) {
+            && !event.modifiers.shift && !event.modifiers.meta) {
             root.ok();
             return accept;
         }

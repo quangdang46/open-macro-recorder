@@ -1990,7 +1990,7 @@ mod tests {
         // keeps the verbatim path for opening.
         let evil = vec!["/tmp/evil\n\u{202e}\u{200b}x.mcr".to_string()];
         let rows = recent_rows(&evil);
-        assert_eq!(rows[0].text, "/tmp/evil\\n\\u{202e}x.mcr");
+        assert_eq!(rows[0].text, "/tmp/evil\\n\\u{202e}\\u{200b}x.mcr");
         assert_eq!(
             rows[0].action,
             "file.open-recent:/tmp/evil\n\u{202e}\u{200b}x.mcr"
@@ -2705,10 +2705,11 @@ mod tests {
     fn type_ahead_recent_rows_match_on_displayed_label() {
         // The one dynamic menu label set (File > Recent) matches
         // on the displayed escaped label, not the verbatim path:
-        // a dropped zero-width char is simply absent, so the
-        // visible spelling matches, and an escaped tag char
-        // matches by its visible `\u{...}` spelling. An invisible
-        // key typed mid-search does not break the match.
+        // an escaped zero-width or tag char matches by its visible
+        // `\u{...}` spelling, so a name carrying one stays
+        // distinct from the plain name in the menu and reachable
+        // by what is shown. An invisible key typed mid-search does
+        // not break the match.
         use std::time::Duration;
         let t0 = std::time::Instant::now();
         let files = vec![
@@ -2716,7 +2717,7 @@ mod tests {
             "/tmp/sa\u{e0067}ve.mcr".to_string(),
         ];
         let mid = recent_rows(&files);
-        assert_eq!(mid[0].text, "/tmp/save.mcr");
+        assert_eq!(mid[0].text, "/tmp/sa\\u{200b}ve.mcr");
         assert_eq!(mid[1].text, "/tmp/sa\\u{e0067}ve.mcr");
         let menus = seven_menus();
         let l = vec![];
@@ -2741,9 +2742,9 @@ mod tests {
             None
         );
         let needle = buf
-            .push("ve", (0, 0, -1), t0 + Duration::from_millis(100))
+            .push("\\u{200b}ve", (0, 0, -1), t0 + Duration::from_millis(100))
             .unwrap();
-        assert_eq!(needle, "/tmp/save");
+        assert_eq!(needle, "/tmp/sa\\u{200b}ve");
         assert_eq!(type_ahead(&ns, &needle, &c).sel_mid, 0);
 
         // The escaped spelling reaches the second row.
