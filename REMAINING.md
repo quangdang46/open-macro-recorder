@@ -7,6 +7,26 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Three more audit slices merged 2026-12-22 (merged head
+  662bcaf targeted green `-j1`: engine clipboard 95/0,
+  app scheduler 158/0, ui launcher 130/0 Xvfb, launcher
+  bin check pass): the Windows registry exports now mirror
+  the merged launcher document while the store lock is held
+  (foreign edits included; a second copy's newer export can
+  no longer be overwritten by an older one), and the
+  launcher Settings commit resolves untouched fields to
+  current state instead of the stale dialog seed, with the
+  merged AutoStart driving the OS registration and the
+  merged StartMinimized adopted by the runtime; crontab
+  lock failure/timeout now warns instead of proceeding
+  unlocked or aborting silently (proven contention still
+  aborts, fingerprint cron9 re-registers once); and the
+  mock clipboard snapshot of an unreadable state reports
+  partial and warns like the shipped backends, with a
+  foreign restore payload reported as a failed restore.
+  Residuals: KDE locale chain unverified offline, real
+  Windows/macOS/desktop behaviour remains DOC-20,
+  maintainer decisions, glyph/halftone oracle.
+- Three more audit slices merged 2026-12-22 (merged head
   039bda3 targeted green `-j1`: engine settings_store 130/0,
   app scheduler 157/0, ui launcher 128/0 Xvfb): launcher
   store merge saves are serialised with a bounded cross-
