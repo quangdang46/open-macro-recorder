@@ -2357,6 +2357,58 @@ fn key_toggle(state: &Rc<RefCell<LauncherState>>, window: &LauncherWindow) {
     }
 }
 
+/// The chars of one key event that may feed the type-ahead
+/// buffer, judged against the live prefix (empty when no search
+/// is live). Control chars and the private-use strings Slint
+/// emits for named keys never feed it, and neither does the
+/// shared invisible set (soft hyphen, bidi marks, zero-width
+/// format chars, tag chars, Hangul fillers, the braille blank,
+/// stray variation selectors, ...) or a space lookalike (NBSP
+/// and the other Unicode spaces): the Hotkey column text carries
+/// none of them, so a typed one could only poison the prefix —
+/// every later visible char would extend a needle that can
+/// never match until the 1s timeout — and an invisible-only key
+/// would be consumed and leave a live buffer behind, so the
+/// next Space extended the search instead of toggling the
+/// checkbox. Script-context spelling stays typeable, as on the
+/// menu type-ahead: a variation selector after its base, a
+/// filler or braille blank beside its script, a well-formed
+/// flag tag sequence, and ZWNJ/ZWJ unconditionally (typed
+/// between two letters, the following letter has not arrived
+/// yet, so joining context cannot be judged here). Neighbours
+/// are the live prefix plus this event's own chars. A plain
+/// Space stays: mid-search it is a search character (the
+/// caller decides whether it may start a buffer).
+fn type_ahead_chars(text: &str, live_prefix: &str) -> Vec<char> {
+    let prefix: Vec<char> = live_prefix.chars().collect();
+    let combined: Vec<char> = prefix.iter().copied().chain(text.chars()).collect();
+    let keep_tag = openrecorder_engine::display_text::flag_tag_keep_mask(&combined);
+    combined[prefix.len()..]
+        .iter()
+        .enumerate()
+        .filter(|(off, c)| {
+            let i = prefix.len() + off;
+            (**c == ' ' || !c.is_whitespace())
+                && !c.is_control()
+                && !matches!(
+                    c,
+                    '\u{e000}'..='\u{f8ff}'
+                        | '\u{f0000}'..='\u{ffffd}'
+                        | '\u{100000}'..='\u{10fffd}'
+                )
+                && (matches!(c, '\u{200c}' | '\u{200d}')
+                    || keep_tag[i]
+                    || !openrecorder_engine::display_text::escapes_in_context(
+                        **c,
+                        i.checked_sub(1).map(|j| combined[j]),
+                        combined.get(i + 1).copied(),
+                        true,
+                    ))
+        })
+        .map(|(_, c)| *c)
+        .collect()
+}
+
 /// `ListView` incremental search (type-ahead): printable chars build a
 /// prefix buffer that resets after a pause, and each keystroke selects the
 /// next row (wrapping, starting after the current item) whose Hotkey
@@ -2367,17 +2419,23 @@ fn key_toggle(state: &Rc<RefCell<LauncherState>>, window: &LauncherWindow) {
 /// only accepts the key event on true, so arrows/Space/Enter (which
 /// arrive as PUA/control text) still reach the KeyBindings.
 fn type_ahead(state: &Rc<RefCell<LauncherState>>, window: &LauncherWindow, text: &str) -> bool {
-    // the desktop UI incremental search matches the item text (column 0 =
-    // Hotkey) and accepts any typed char. Reject control chars and the
-    // private-use strings Slint emits for named keys.
-    let chars: Vec<char> = text
-        .chars()
-        .filter(|c| !c.is_control() && !('\u{E000}'..='\u{F8FF}').contains(c))
-        .collect();
+    let mut st = state.borrow_mut();
+    // An expired buffer is no prefix at all: its chars must not
+    // lend script context to this event, and it is cleared
+    // below once a typeable char actually arrives.
+    let live_prefix = if type_ahead_active(&st.type_buf, st.type_at) {
+        st.type_buf.clone()
+    } else {
+        String::new()
+    };
+    let chars = type_ahead_chars(text, &live_prefix);
     if chars.is_empty() {
+        // Nothing typeable arrived: fall through unconsumed
+        // without touching the buffer or its timer, so an
+        // invisible-only key neither starts a search nor
+        // extends a live one.
         return false;
     }
-    let mut st = state.borrow_mut();
     // Space joins the buffer only mid-search; a leading/standalone
     // space is the checkbox-toggle key and must fall through
     // unconsumed — accepting it would leave a live " " buffer that
@@ -3747,7 +3805,7 @@ mod tests {
         focus_changed_anchor, focus_position, marquee_selection, marquee_started,
         minimize_to_tray_action, recover_edit_dialog_open_failure, resize_reveal_target, row_entry,
         should_exit_after_save, sort_reveal_target, sorted_row_order, type_ahead_active,
-        type_ahead_extend, type_ahead_target, type_ahead_texts, view_position_of,
+        type_ahead_chars, type_ahead_extend, type_ahead_target, type_ahead_texts, view_position_of,
         with_exit_prompt_latched, HotkeyEntry, LauncherRuntime, LauncherState,
         MinimizeToTrayAction,
     };
@@ -3951,6 +4009,118 @@ mod tests {
         type_ahead_extend(&mut buf, &['İ']);
         assert_eq!(buf, "i̇");
         assert_eq!(type_ahead_target(&texts, &buf, None), Some(2));
+    }
+
+    #[test]
+    fn type_ahead_chars_drop_invisible_set_and_keep_script_context() {
+        // The Hotkey column text carries none of the shared
+        // invisible set, so a typed one (soft hyphen, bidi mark,
+        // tag char, Hangul filler, braille blank, stray
+        // variation selector, ...) must not enter the buffer,
+        // where it would poison the prefix until the timeout.
+        // An event with nothing typeable yields no chars, which
+        // `type_ahead` turns into an unconsumed fall-through
+        // that touches neither buffer nor timer — so it cannot
+        // leave a live buffer that makes the next Space extend
+        // a search instead of toggling the checkbox. Space
+        // lookalikes and private-use text (named keys, every
+        // plane) drop the same way; a plain Space stays for the
+        // caller's mid-search rule.
+        for invisible in [
+            "\u{00ad}",
+            "\u{034f}",
+            "\u{061c}",
+            "\u{17b4}",
+            "\u{180b}",
+            "\u{180e}",
+            "\u{200b}",
+            "\u{200e}",
+            "\u{200f}",
+            "\u{2028}",
+            "\u{202e}",
+            "\u{2061}",
+            "\u{2060}",
+            "\u{feff}",
+            "\u{fff9}",
+            "\u{e0067}",
+            "\u{3164}",
+            "\u{115f}",
+            "\u{2800}",
+            "\u{fe0f}",
+            "\u{e0100}",
+            "\u{13430}",
+            "\u{1bca0}",
+            "\u{1d173}",
+            // Space lookalikes are not the Space key.
+            "\u{00a0}",
+            "\u{1680}",
+            "\u{2003}",
+            "\u{202f}",
+            "\u{205f}",
+            "\u{3000}",
+            // Named-key private-use text, BMP and supplementary.
+            "\u{e000}",
+            "\u{f8ff}",
+            "\u{f0000}",
+            "\u{10fffd}",
+        ] {
+            assert!(
+                type_ahead_chars(invisible, "").is_empty(),
+                "{invisible:?} must fall through"
+            );
+            // Mid-search the same holds, except a variation
+            // selector: after the prefix's last letter it has a
+            // base and stays, as pinned below.
+            if !matches!(invisible, "\u{fe0f}" | "\u{e0100}") {
+                assert!(
+                    type_ahead_chars(invisible, "ctrl").is_empty(),
+                    "{invisible:?} must not extend a live search"
+                );
+            }
+        }
+        // A stray selector after a Space or a dropped zero-width
+        // char drops too, leaving only the Space for the
+        // caller's leading-space rule.
+        assert_eq!(type_ahead_chars(" \u{fe0f}", ""), [' ']);
+        assert_eq!(type_ahead_chars("\u{00ad} ", ""), [' ']);
+        assert_eq!(type_ahead_chars("a\u{200b}\u{fe0f}", ""), ['a']);
+
+        // An invisible char inside a multi-char event drops out
+        // of the middle, so the visible spelling still searches
+        // and matches.
+        let mut buf = String::from("s");
+        let chars = type_ahead_chars("a\u{202e}v", &buf);
+        type_ahead_extend(&mut buf, &chars);
+        assert_eq!(buf, "sav");
+        let texts: Vec<String> = ["Save", "Shift+F9"].iter().map(|t| t.to_string()).collect();
+        assert_eq!(type_ahead_target(&texts, &buf, None), Some(0));
+
+        // Kept as written, matching the menu type-ahead: a
+        // variation selector after its base (in the event or in
+        // the live prefix), a flag tag sequence, braille
+        // spacing, a Hangul filler beside a Hangul letter, and
+        // joiners typed between letters as separate keystrokes.
+        assert_eq!(
+            type_ahead_chars("\u{2764}\u{fe0f}", ""),
+            ['\u{2764}', '\u{fe0f}']
+        );
+        assert_eq!(type_ahead_chars("\u{fe0f}", "\u{2764}"), ['\u{fe0f}']);
+        let england = "\u{1f3f4}\u{e0067}\u{e0062}\u{e0065}\u{e006e}\u{e0067}\u{e007f}";
+        assert_eq!(
+            type_ahead_chars(england, ""),
+            england.chars().collect::<Vec<_>>()
+        );
+        assert_eq!(
+            type_ahead_chars("\u{2801}\u{2800}\u{2803}", ""),
+            ['\u{2801}', '\u{2800}', '\u{2803}']
+        );
+        assert_eq!(
+            type_ahead_chars("\u{3131}\u{3164}", ""),
+            ['\u{3131}', '\u{3164}']
+        );
+        assert_eq!(type_ahead_chars("\u{3164}", "\u{3131}"), ['\u{3164}']);
+        assert_eq!(type_ahead_chars("\u{200c}", "\u{645}"), ['\u{200c}']);
+        assert_eq!(type_ahead_chars("\u{200d}", "\u{1f468}"), ['\u{200d}']);
     }
 
     #[test]
