@@ -379,6 +379,13 @@ impl MacroCommand for WaitForUserCommand {
             watch = ctx.host.watch_any_input(Box::new(move || {
                 flag.store(true, Ordering::SeqCst);
             }));
+            if watch.is_some() {
+                // The watch armed: a later failure to watch warns
+                // again instead of staying latched for the host's
+                // lifetime (consecutive failures still warn once;
+                // dialog caps are not refunded).
+                ctx.host.forget_backend_warning_key("wait-for-user-watch");
+            }
             if watch.is_none() {
                 // The host can't watch for input (a macOS event tap
                 // that failed to spawn, the headless fallback): no
@@ -456,6 +463,19 @@ impl MacroCommand for WaitForUserCommand {
                         resume_flag.store(true, Ordering::SeqCst);
                     }),
                 );
+            if !abort_chord_conflict {
+                // Distinct chords: a later recreated conflict
+                // warns again instead of staying latched.
+                ctx.host
+                    .forget_backend_warning_key("wait-for-user-abort-chord-conflict");
+            }
+            if abort_registered {
+                // The abort chord armed: a later failed
+                // registration warns again instead of staying
+                // latched (consecutive failures still warn once).
+                ctx.host
+                    .forget_backend_warning_key("wait-for-user-abort-chord-unavailable");
+            }
             if abort_chord_conflict {
                 ctx.host.queue_backend_warning(
                     "wait-for-user-abort-chord-conflict",
@@ -886,6 +906,12 @@ impl WaitForCursorCommand {
 
 impl MacroCommand for WaitForCursorCommand {
     fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
+        if !ctx.playback.is_stopped() && ctx.host.wait_cursor_supported() {
+            // The query works: a later loss of it warns again
+            // instead of staying latched for the host's lifetime.
+            ctx.host
+                .forget_backend_warning_key("wait-cursor-unsupported");
+        }
         if !ctx.playback.is_stopped() && !ctx.host.wait_cursor_supported() {
             // The host has no wait-cursor query (macOS, Wayland-native,
             // headless): `is_wait_cursor` reads false forever, so the
@@ -997,6 +1023,7 @@ mod tests {
         /// `(key, message)` pairs queued via `queue_backend_warning`,
         /// deduplicated by key like the real GUI backends.
         backend_warnings: Mutex<Vec<(String, String)>>,
+        warning_gate: Mutex<crate::host::WarningGate>,
     }
 
     impl MockHost {
@@ -1023,6 +1050,7 @@ mod tests {
                 watch_fired: Arc::new(AtomicBool::new(false)),
                 watch_unavailable: AtomicBool::new(false),
                 backend_warnings: Mutex::new(Vec::new()),
+                warning_gate: Mutex::new(crate::host::WarningGate::default()),
             }
         }
     }
@@ -1101,10 +1129,25 @@ mod tests {
         }
 
         fn queue_backend_warning(&self, key: &str, msg: String) {
-            let mut warnings = self.backend_warnings.lock().unwrap();
-            if !warnings.iter().any(|(k, m)| k == key && m == &msg) {
-                warnings.push((key.to_string(), msg));
+            // Mirror the real backends' gate (dedup + caps), so
+            // re-arm behaviour is exercised faithfully.
+            let claim = self
+                .warning_gate
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .claim(key, &msg);
+            if matches!(claim, crate::host::WarningClaim::Show { .. }) {
+                self.backend_warnings
+                    .lock()
+                    .unwrap()
+                    .push((key.to_string(), msg));
             }
+        }
+        fn forget_backend_warning_key(&self, key: &str) {
+            self.warning_gate
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .forget_key(key);
         }
     }
 
@@ -2058,6 +2101,55 @@ mod tests {
             warnings[0].1.contains("WAIT FOR USER"),
             "warnings: {warnings:?}"
         );
+    }
+
+    #[test]
+    fn wait_warnings_rearm_after_success() {
+        // Watch unavailable -> available -> unavailable: the
+        // second loss warns again; consecutive losses warn once.
+        let mut f = Fixture::new();
+        f.host.watch_unavailable.store(true, Ordering::SeqCst);
+        let mut cmd = WaitForUserCommand::new();
+        cmd.pause_in_milliseconds = 10;
+        cmd.process(&mut f.ctx());
+        cmd.process(&mut f.ctx());
+        assert_eq!(f.host.backend_warnings.lock().unwrap().len(), 1);
+        f.host.watch_unavailable.store(false, Ordering::SeqCst);
+        cmd.process(&mut f.ctx());
+        f.host.watch_unavailable.store(true, Ordering::SeqCst);
+        cmd.process(&mut f.ctx());
+        cmd.process(&mut f.ctx());
+        assert_eq!(f.host.backend_warnings.lock().unwrap().len(), 2);
+
+        // Wait-cursor unsupported -> supported -> unsupported.
+        let mut f = Fixture::new();
+        f.host.wait_cursor_supported.store(false, Ordering::SeqCst);
+        let mut cmd = WaitForCursorCommand::new();
+        cmd.process(&mut f.ctx());
+        cmd.process(&mut f.ctx());
+        assert_eq!(f.host.backend_warnings.lock().unwrap().len(), 1);
+        f.host.wait_cursor_supported.store(true, Ordering::SeqCst);
+        cmd.process(&mut f.ctx());
+        f.host.wait_cursor_supported.store(false, Ordering::SeqCst);
+        cmd.process(&mut f.ctx());
+        assert_eq!(f.host.backend_warnings.lock().unwrap().len(), 2);
+
+        // Abort chord unavailable -> registered -> unavailable.
+        let mut f = Fixture::new();
+        f.host.register_fail_vks = vec![f.settings.abort_play_key];
+        f.host.fire_on_register = vec![88];
+        let mut cmd = WaitForUserCommand::new();
+        cmd.wait_for_anything = false;
+        cmd.process(&mut f.ctx());
+        let _ = crate::command::take_wait_user_pending_unregisters();
+        assert_eq!(f.host.backend_warnings.lock().unwrap().len(), 1);
+        f.host.register_fail_vks = Vec::new();
+        cmd.process(&mut f.ctx());
+        let _ = crate::command::take_wait_user_pending_unregisters();
+        f.host.register_fail_vks = vec![f.settings.abort_play_key];
+        cmd.process(&mut f.ctx());
+        let _ = crate::command::take_wait_user_pending_unregisters();
+        assert_eq!(f.host.backend_warnings.lock().unwrap().len(), 2);
     }
 
     // ---- WAIT FOR USER any-input poll blind spot (reproducing tests) ----

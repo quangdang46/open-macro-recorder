@@ -299,6 +299,18 @@ impl Manager {
     fn run(mut self, verdict_tx: mpsc::Sender<PortalResult<()>>) {
         match self.establish() {
             Ok(()) => {
+                // Capture armed again: the disabled/revoked/
+                // stream-ended/barriers latches re-arm, so a
+                // later loss warns afresh.
+                for key in [
+                    "portal-input-capture-disabled",
+                    "portal-input-capture-revoked",
+                    "portal-input-capture-stream-ended",
+                    "portal-input-capture-barriers",
+                    "portal-input-capture-start",
+                ] {
+                    super::linux::forget_pending_warning_key(key);
+                }
                 let _ = verdict_tx.send(Ok(()));
                 self.set_state(PortalCaptureState::Enabled);
                 crate::err_line!(
@@ -381,16 +393,23 @@ impl Manager {
                         // old barriers are invalid. Re-read zones,
                         // re-install barriers (which suspends the
                         // session) and re-Enable.
-                        if let Err(e) = self.install_barriers().and_then(|()| self.enable()) {
-                            self.set_failed(e.clone());
-                            super::linux::warn_pending_once(
-                                "portal-input-capture-barriers",
-                                &format!(
-                                    "openrecorder: warning: Wayland input capture could \
-                                     not re-establish barriers after a zone change ({e}) \
-                                     — recording will capture nothing further"
-                                ),
-                            );
+                        match self.install_barriers().and_then(|()| self.enable()) {
+                            Ok(()) => {
+                                super::linux::forget_pending_warning_key(
+                                    "portal-input-capture-barriers",
+                                );
+                            }
+                            Err(e) => {
+                                self.set_failed(e.clone());
+                                super::linux::warn_pending_once(
+                                    "portal-input-capture-barriers",
+                                    &format!(
+                                        "openrecorder: warning: Wayland input capture could \
+                                         not re-establish barriers after a zone change ({e}) \
+                                         — recording will capture nothing further"
+                                    ),
+                                );
+                            }
                         }
                     }
                 }
@@ -532,6 +551,12 @@ impl Manager {
         self.check_stop()?;
         if capabilities & (CAP_KEYBOARD | CAP_POINTER) == 0 {
             return Err("portal granted neither keyboard nor pointer capture".to_owned());
+        }
+        if capabilities & CAP_KEYBOARD != 0 {
+            super::linux::forget_pending_warning_key("portal-input-capture-pointer-only");
+        }
+        if capabilities & CAP_POINTER != 0 {
+            super::linux::forget_pending_warning_key("portal-input-capture-keyboard-only");
         }
         if capabilities & CAP_KEYBOARD == 0 {
             super::linux::warn_pending_once(
@@ -766,6 +791,9 @@ impl Manager {
             .unwrap_or_default();
         if failed.len() >= barriers.len() {
             return Err("the desktop refused every pointer barrier".to_owned());
+        }
+        if failed.is_empty() {
+            super::linux::forget_pending_warning_key("portal-input-capture-barriers-refused");
         }
         if !failed.is_empty() {
             super::linux::warn_pending_once(
@@ -1136,7 +1164,13 @@ impl EiMapper {
 
     fn seed_cursor(&mut self, x: f64, y: f64) {
         self.cursor = Some(self.clamp(x as f32, y as f32));
-        self.warned_unknown_cursor = false;
+        if self.warned_unknown_cursor {
+            self.warned_unknown_cursor = false;
+            // Position established: the next seedless episode
+            // warns again (the host gate would otherwise dedup
+            // it against the previous episode for its lifetime).
+            super::linux::forget_pending_warning_key("portal-input-capture-cursor-unknown");
+        }
     }
 
     /// Forget the synthetic position: deactivation, or a
@@ -1231,7 +1265,12 @@ impl EiMapper {
             EiInput::AbsMotion { x, y } => {
                 let next = self.clamp(x, y);
                 self.cursor = Some(next);
-                self.warned_unknown_cursor = false;
+                if self.warned_unknown_cursor {
+                    self.warned_unknown_cursor = false;
+                    super::linux::forget_pending_warning_key(
+                        "portal-input-capture-cursor-unknown",
+                    );
+                }
                 vec![LinuxRecordedEvent::MouseMove {
                     x: next.0.round() as i32,
                     y: next.1.round() as i32,

@@ -589,9 +589,12 @@ impl Manager {
 
         let bound = parse_bound_shortcuts(&results);
         let bound_ids: HashSet<&str> = bound.iter().map(|(id, _)| id.as_str()).collect();
+        let mut any_bound = false;
+        let mut any_unbound = false;
         for entry in self.desired.values() {
             let id = shortcut_id(entry.vk, entry.mods);
             if bound_ids.contains(id.as_str()) {
+                any_bound = true;
                 let trigger = bound
                     .iter()
                     .find(|(bid, _)| *bid == id)
@@ -605,6 +608,7 @@ impl Manager {
                     ))
                 );
             } else {
+                any_unbound = true;
                 super::linux::warn_pending_once(
                     "portal-hotkey-not-bound",
                     &format!(
@@ -615,6 +619,17 @@ impl Manager {
                     ),
                 );
             }
+        }
+        // Recovery re-arms: a bound session forgets the
+        // session-closed latch, and every desired chord bound
+        // forgets the not-bound latch, so a later revocation /
+        // refusal warns again instead of staying silent for the
+        // process's lifetime.
+        if any_bound {
+            super::linux::forget_pending_warning_key("portal-hotkeys-session-closed");
+        }
+        if any_bound && !any_unbound {
+            super::linux::forget_pending_warning_key("portal-hotkey-not-bound");
         }
         Ok((session, bound))
     }

@@ -240,6 +240,11 @@ impl WindowsHost {
     /// the macOS arm's `macos-window-ops` pattern. A merely
     /// not-found title stays a silent no-op, like every backend.
     fn warn_window_op_failure(&self, failure: Option<String>) {
+        if failure.is_none() {
+            // The op landed: a later refusal warns again instead
+            // of staying latched for the host's lifetime.
+            self.forget_backend_warning_key("windows-window-ops");
+        }
         if let Some(msg) = failure {
             self.queue_backend_warning(
                 "windows-window-ops",
@@ -752,11 +757,12 @@ impl PlatformHost for WindowsHost {
         // the GUI once per subject: stderr alone is invisible
         // in the GUI app, and a second file failing must not be
         // suppressed by the first.
-        if let Err(e) = self.open_file_checked(path, arguments, run_as_admin) {
-            self.log_and_queue_warning(
+        match self.open_file_checked(path, arguments, run_as_admin) {
+            Ok(()) => self.forget_backend_warning_key("open-file-failed"),
+            Err(e) => self.log_and_queue_warning(
                 "open-file-failed",
                 pure::open_file_failure_warning(path, &e),
-            );
+            ),
         }
     }
     /// UI Test launch / edit-in-editor error surface, like
@@ -798,26 +804,35 @@ impl PlatformHost for WindowsHost {
         let flags = EXIT_WINDOWS_FLAGS(pure::shutdown_exit_flags(code));
         enable_shutdown_privilege();
         // SAFETY: plain Win32 call; dwReason uint.MaxValue like the specified.
-        if let Err(e) = unsafe { ExitWindowsEx(flags, SHUTDOWN_REASON(u32::MAX)) } {
-            // A refused shutdown (privilege not held, policy) used
-            // to reach stderr only — invisible in the GUI app —
-            // while playback carried on as if the machine were
-            // going down. Queue the first failure for the GUI,
-            // like OPEN FILE; playback itself continues.
-            self.queue_backend_warning(
-                "shutdown-failed",
-                pure::shutdown_failure_warning(code, &e.to_string()),
-            );
+        match unsafe { ExitWindowsEx(flags, SHUTDOWN_REASON(u32::MAX)) } {
+            Ok(()) => self.forget_backend_warning_key("shutdown-failed"),
+            Err(e) => {
+                // A refused shutdown (privilege not held, policy)
+                // used to reach stderr only — invisible in the GUI
+                // app — while playback carried on as if the machine
+                // were going down. Queue the first failure for the
+                // GUI, like OPEN FILE; playback itself continues.
+                self.queue_backend_warning(
+                    "shutdown-failed",
+                    pure::shutdown_failure_warning(code, &e.to_string()),
+                );
+            }
         }
     }
     /// `LockWorkStation()`.
     fn lock_workstation(&self) {
         // SAFETY: plain Win32 call.
-        if let Err(e) = unsafe { LockWorkStation() } {
-            // Same stderr-only trap as shutdown above, with a
-            // security flavour: the user walks away believing the
-            // workstation locked. Queue it for the GUI once.
-            self.queue_backend_warning("lock-failed", pure::lock_failure_warning(&e.to_string()));
+        match unsafe { LockWorkStation() } {
+            Ok(()) => self.forget_backend_warning_key("lock-failed"),
+            Err(e) => {
+                // Same stderr-only trap as shutdown above, with a
+                // security flavour: the user walks away believing
+                // the workstation locked. Queue it for the GUI once.
+                self.queue_backend_warning(
+                    "lock-failed",
+                    pure::lock_failure_warning(&e.to_string()),
+                );
+            }
         }
     }
     /// `GetTickCount64` — only deltas are meaningful.
@@ -835,7 +850,10 @@ impl PlatformHost for WindowsHost {
     fn set_keep_awake(&self, awake: bool) {
         let mut state = self.keep_awake.lock().unwrap_or_else(|e| e.into_inner());
         if awake {
-            if !state.acquire() {
+            if state.acquire() {
+                drop(state);
+                self.forget_backend_warning_key("keep-awake");
+            } else {
                 drop(state);
                 self.queue_backend_warning(
                     "keep-awake",
@@ -853,7 +871,15 @@ impl PlatformHost for WindowsHost {
     /// returns the API result like the specified `Native.BlockInput(b)`.
     fn block_input(&self, block: bool) -> bool {
         // SAFETY: plain Win32 call.
-        unsafe { BlockInput(block) }.is_ok()
+        let ok = unsafe { BlockInput(block) }.is_ok();
+        if ok && block {
+            // Blocking works again: a later refusal warns afresh
+            // instead of staying latched (the Linux arm re-arms
+            // through its re-block key; macOS can never block, so
+            // its latch correctly never re-arms).
+            self.forget_backend_warning_key("block-input-unavailable");
+        }
+        ok
     }
     fn last_injected_input_ms(&self) -> i64 {
         self.last_injected_ms.load(Ordering::Relaxed)

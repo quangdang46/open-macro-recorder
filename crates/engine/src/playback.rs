@@ -991,6 +991,15 @@ impl Shared {
         }));
         if matches!(released, Ok(true)) {
             self.input_block_held.store(false, Ordering::SeqCst);
+            // The release landed: a later failed release warns
+            // again instead of staying latched for the host's
+            // lifetime. Consecutive failures still warn once
+            // (no success intervenes), and the gate's dialog
+            // caps are not refunded.
+            self.quiet(|| {
+                self.host
+                    .forget_backend_warning_key("block-input-release-failed");
+            });
         } else if self.input_block_held.load(Ordering::SeqCst) {
             self.quiet(|| {
                 self.host.queue_backend_warning(
@@ -1591,6 +1600,36 @@ impl Shared {
                     }),
                 )
             });
+        // A chord that armed (or was already armed) re-arms its
+        // unavailable warning, and distinct chords re-arm the
+        // conflict warning: a later failed grab, or the same
+        // conflict recreated after the chords were distinct, is
+        // fresh information, not a repeat of the state an
+        // earlier warning described. Consecutive failures still
+        // warn once, and dialog caps are not refunded.
+        if abort_registered || !abort_attempted {
+            let (eff_vk, eff_mods) = effective_hotkey_chord(abort_vk, abort_mods);
+            self.host.forget_backend_warning_key(&format!(
+                "playback-abort-hotkey-unavailable:{eff_vk}:{}",
+                eff_mods.0
+            ));
+        }
+        if !chord_conflict && (pause_registered || !pause_attempted) {
+            let (eff_vk, eff_mods) = effective_hotkey_chord(pause_vk, pause_mods);
+            self.host.forget_backend_warning_key(&format!(
+                "playback-pause-hotkey-unavailable:{eff_vk}:{}",
+                eff_mods.0
+            ));
+        }
+        if !chord_conflict {
+            for (vk, mods) in [(abort_vk, abort_mods), (pause_vk, pause_mods)] {
+                let (eff_vk, eff_mods) = effective_hotkey_chord(vk, mods);
+                self.host.forget_backend_warning_key(&format!(
+                    "playback-hotkey-chord-conflict:{eff_vk}:{}",
+                    eff_mods.0
+                ));
+            }
+        }
         // Report what actually armed, once per chord through the
         // host warning gate. The conflict warning used to be queued
         // before the abort registration was attempted, so when that
@@ -3936,6 +3975,51 @@ mod tests {
     }
 
     #[test]
+    fn playback_hotkey_warnings_rearm_after_success() {
+        // Fail -> succeed -> fail again in one session: the
+        // second failure is fresh information and must warn
+        // again, not stay latched for the host's lifetime.
+        // Consecutive failures still warn once.
+        let f = fixture(settings(), vec![kb(65)]);
+        f.host.hotkey_ok.store(false, Ordering::SeqCst);
+        f.engine.register_playback_hotkeys();
+        f.engine.register_playback_hotkeys();
+        assert_eq!(f.host.take_backend_warnings().len(), 2);
+        f.host.hotkey_ok.store(true, Ordering::SeqCst);
+        f.engine.register_playback_hotkeys();
+        assert_eq!(f.host.hotkeys.lock().unwrap().len(), 2);
+        assert!(f.host.take_backend_warnings().is_empty());
+        f.engine.unregister_playback_hotkeys();
+        f.host.hotkey_ok.store(false, Ordering::SeqCst);
+        f.engine.register_playback_hotkeys();
+        f.engine.register_playback_hotkeys();
+        let warnings = f.host.take_backend_warnings();
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+
+        // Conflict -> distinct chords -> same conflict again:
+        // the recreated conflict warns again.
+        let mut s = settings();
+        s.abort_play_key = 0x10;
+        s.abort_play_key_mod = HotkeyModifiers::CONTROL;
+        s.pause_play_key = 0xA0;
+        s.pause_play_key_mod = HotkeyModifiers::CONTROL;
+        let f = fixture(s.clone(), vec![kb(65)]);
+        f.engine.register_playback_hotkeys();
+        assert_eq!(f.host.take_backend_warnings().len(), 1);
+        let mut distinct = s.clone();
+        distinct.pause_play_key = 0x2C;
+        f.engine.set_settings(distinct);
+        f.engine.register_playback_hotkeys();
+        assert!(f.host.take_backend_warnings().is_empty());
+        f.engine.set_settings(s);
+        f.engine.register_playback_hotkeys();
+        f.engine.register_playback_hotkeys();
+        let warnings = f.host.take_backend_warnings();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("only Abort playback is armed"));
+    }
+
+    #[test]
     fn playback_hotkey_conflict_with_failed_abort_grab_warns_both_dead() {
         // Conflict + the winning abort grab itself fails: the
         // warning must not claim "only Abort playback is armed"
@@ -4504,6 +4588,20 @@ mod tests {
             ]
         );
         assert!(f.host.take_backend_warnings().is_empty());
+
+        // The landed finish release re-armed the warning: a
+        // later run whose release fails warns again instead of
+        // staying latched for the host's lifetime.
+        f.host.block_input_release_ok.store(false, Ordering::SeqCst);
+        f.engine.start();
+        std::thread::sleep(Duration::from_millis(120));
+        f.engine.stop();
+        assert!(wait_for(|| !f.engine.worker_alive(), 5000));
+        let warnings = f.host.take_backend_warnings();
+        assert_eq!(warnings.len(), 1, "warnings: {warnings:?}");
+        assert!(warnings[0].contains("block-input-release-failed"));
+        f.host.block_input_release_ok.store(true, Ordering::SeqCst);
+        f.engine.stop();
     }
 
     #[test]

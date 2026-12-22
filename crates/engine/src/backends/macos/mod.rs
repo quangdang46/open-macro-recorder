@@ -217,8 +217,12 @@ impl MacosHost {
     /// the rest of the process.
     fn post_event_access(&self) -> bool {
         let access = permissions::preflight_post_event_access();
-        if let Some((key, msg)) = crate::backends::macos_pure::post_event_access_warning(access) {
-            self.queue_backend_warning(key, msg.to_string());
+        match crate::backends::macos_pure::post_event_access_warning(access) {
+            Some((key, msg)) => self.queue_backend_warning(key, msg.to_string()),
+            // Permission granted (possibly while the app runs):
+            // a later revocation warns again instead of staying
+            // latched for the host's lifetime.
+            None => self.forget_backend_warning_key("macos-post-event-access-denied"),
         }
         access
     }
@@ -451,10 +455,9 @@ impl PlatformHost for MacosHost {
         // the motion event below reports the target point — the
         // next button event posts at the queried (old) position
         // and clicks the wrong spot, silently. Warn once.
-        if let Some((key, msg)) =
-            crate::backends::macos_pure::mouse_warp_warning(input::warp_cursor(x, y))
-        {
-            self.queue_backend_warning(key, msg.to_string());
+        match crate::backends::macos_pure::mouse_warp_warning(input::warp_cursor(x, y)) {
+            Some((key, msg)) => self.queue_backend_warning(key, msg.to_string()),
+            None => self.forget_backend_warning_key("macos-mouse-warp-failed"),
         }
         // The warp lands without post-event permission, but the
         // motion event does not; surface a denied permission
@@ -470,10 +473,14 @@ impl PlatformHost for MacosHost {
         // post means hover/drag never reaches the target app —
         // warn once like the mouse-button/key arms instead of
         // discarding the result.
-        if let Some((key, msg)) = crate::backends::macos_pure::mouse_move_post_warning(
-            input::post_mouse_move(x, y, kind, click_state),
-        ) {
-            self.queue_backend_warning(key, msg.to_string());
+        match crate::backends::macos_pure::mouse_move_post_warning(input::post_mouse_move(
+            x,
+            y,
+            kind,
+            click_state,
+        )) {
+            Some((key, msg)) => self.queue_backend_warning(key, msg.to_string()),
+            None => self.forget_backend_warning_key("macos-mouse-move-post-failed"),
         }
     }
 
@@ -512,6 +519,7 @@ impl PlatformHost for MacosHost {
             // was released.
             return false;
         };
+        self.forget_backend_warning_key("macos-mouse-cursor-unknown");
         // Track the transition before posting so the event carries
         // its click state (double/triple-click chaining) and later
         // moves know a button is held. Position is the current
@@ -553,6 +561,7 @@ impl PlatformHost for MacosHost {
             }
             return false;
         }
+        self.forget_backend_warning_key("macos-mouse-post-failed");
         true
     }
 
@@ -611,6 +620,11 @@ impl PlatformHost for MacosHost {
         // retries instead of believing the key was let go.
         // `send_keybd_event_checked` routes here, so the
         // clipboard chord gets the same verdict.
+        // The event creation landed for this key: a later
+        // creation failure warns again instead of staying
+        // latched. (The unmapped-key latch is deterministic per
+        // VK and deliberately never re-arms.)
+        self.forget_backend_warning_key(&format!("macos-key-post-failed:{vk}"));
         crate::backends::macos_pure::injection_checked_result(self.post_event_access(), posted)
     }
 
@@ -1398,8 +1412,10 @@ impl PlatformHost for MacosHost {
         // like the Windows arm: stderr alone is invisible in
         // the GUI app, and a second file failing must not be
         // suppressed by the first.
-        if let Err(e) = self.open_file_checked(path, arguments, run_as_admin) {
-            self.log_and_queue_warning("open-file-failed", format!("could not open {path}: {e}"));
+        match self.open_file_checked(path, arguments, run_as_admin) {
+            Ok(()) => self.forget_backend_warning_key("open-file-failed"),
+            Err(e) => self
+                .log_and_queue_warning("open-file-failed", format!("could not open {path}: {e}")),
         }
     }
 
@@ -1418,9 +1434,10 @@ impl PlatformHost for MacosHost {
         run_as_admin: bool,
         is_stopped: &dyn Fn() -> bool,
     ) {
-        if let Err(e) = self.open_file_checked_stoppable(path, arguments, run_as_admin, is_stopped)
-        {
-            self.log_and_queue_warning("open-file-failed", format!("could not open {path}: {e}"));
+        match self.open_file_checked_stoppable(path, arguments, run_as_admin, is_stopped) {
+            Ok(()) => self.forget_backend_warning_key("open-file-failed"),
+            Err(e) => self
+                .log_and_queue_warning("open-file-failed", format!("could not open {path}: {e}")),
         }
     }
 
@@ -1585,22 +1602,28 @@ impl PlatformHost for MacosHost {
         // stop during the script wait abandons it without the
         // failure warning — the request already issued is left
         // to the OS.
-        if let Some(msg) = run_apple_script_stoppable(
+        match run_apple_script_stoppable(
             &format!("tell application \"System Events\" to {event}"),
             "shutdown",
             is_stopped,
         ) {
-            if is_stopped() {
-                return;
+            None if !is_stopped() => {
+                self.forget_backend_warning_key("macos-shutdown-failed");
             }
-            self.queue_backend_warning(
-                "macos-shutdown-failed",
-                format!(
-                    "{msg} — the {event} did not happen; shutdown commands need \
-                     Automation permission for System Events (System Settings \
-                     > Privacy & Security > Automation)"
-                ),
-            );
+            None => {}
+            Some(msg) => {
+                if is_stopped() {
+                    return;
+                }
+                self.queue_backend_warning(
+                    "macos-shutdown-failed",
+                    format!(
+                        "{msg} — the {event} did not happen; shutdown commands need \
+                         Automation permission for System Events (System Settings \
+                         > Privacy & Security > Automation)"
+                    ),
+                );
+            }
         }
     }
 
@@ -1613,19 +1636,23 @@ impl PlatformHost for MacosHost {
         // Same stderr-only trap as shutdown above, with a security
         // flavour: the user walks away believing the workstation
         // locked. Queue the first failure for the GUI once.
-        if let Some(msg) = run_tool_stoppable(
+        match run_tool_stoppable(
             "/System/Library/CoreServices/Menu Extras/User.menu/Contents/Resources/CGSession",
             &["-suspend"],
             "lock workstation",
             is_stopped,
         ) {
-            if is_stopped() {
-                return;
+            None if !is_stopped() => self.forget_backend_warning_key("macos-lock-failed"),
+            None => {}
+            Some(msg) => {
+                if is_stopped() {
+                    return;
+                }
+                self.queue_backend_warning(
+                    "macos-lock-failed",
+                    format!("{msg} — the workstation is NOT locked; playback continues"),
+                );
             }
-            self.queue_backend_warning(
-                "macos-lock-failed",
-                format!("{msg} — the workstation is NOT locked; playback continues"),
-            );
         }
     }
 
@@ -1766,8 +1793,10 @@ impl PlatformHost for MacosHost {
                 None
             }
         };
-        if let Some((key, msg)) = failure {
-            self.queue_backend_warning(key, msg.to_string());
+        match failure {
+            Some((key, msg)) => self.queue_backend_warning(key, msg.to_string()),
+            None if awake => self.forget_backend_warning_key("keep-awake"),
+            None => self.forget_backend_warning_key("keep-awake-release"),
         }
     }
 
@@ -2037,15 +2066,18 @@ impl MacosHost {
     /// leg. The `try`-guarded legs still exit 0 when an attribute
     /// is merely unsupported, so this fires only on real failures.
     fn apple_script(&self, script: &str, what: &str) {
-        if let Some(msg) = run_apple_script(script, what) {
-            self.queue_backend_warning(
-                "macos-window-ops",
-                format!(
-                    "{msg} — window commands need Automation \
-                     permission for System Events (System Settings \
-                     > Privacy & Security > Automation)"
-                ),
-            );
+        match run_apple_script(script, what) {
+            None => self.forget_backend_warning_key("macos-window-ops"),
+            Some(msg) => {
+                self.queue_backend_warning(
+                    "macos-window-ops",
+                    format!(
+                        "{msg} — window commands need Automation \
+                         permission for System Events (System Settings \
+                         > Privacy & Security > Automation)"
+                    ),
+                );
+            }
         }
     }
 
