@@ -230,9 +230,9 @@ pub fn flag_tag_keep_mask(chars: &[char]) -> Vec<bool> {
     keep_tag
 }
 
-/// How [`bounded_display_line`] treats zero-width format chars;
-/// every other invisible/contextual-blank char escapes in all
-/// modes.
+/// How [`bounded_display_line`] treats joining ZWNJ/ZWJ;
+/// isolated zero-width chars and every other
+/// invisible/contextual-blank char escape in all modes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BoundedLineMode {
     /// Escape every invisible char, joiners included, so two
@@ -242,14 +242,11 @@ pub enum BoundedLineMode {
     /// A ZWNJ/ZWJ in joining context renders as written (emoji
     /// sequence, complex-script word); an isolated joiner and
     /// every other invisible char still escape (title/label
-    /// surfaces).
+    /// surfaces and the app CLI/prompt line, where a name
+    /// differing from a plain one only by an isolated
+    /// zero-width char must not impersonate it, and a joining
+    /// one must not decompose the word it joins).
     KeepJoining,
-    /// Drop the zero-width space and word joiner, keep a
-    /// ZWNJ/ZWJ in joining context and drop an isolated one,
-    /// escape the rest (the app CLI/prompt line, where a dropped
-    /// zero-width char cannot hide inside the shown text and a
-    /// joining one must not decompose the word it joins).
-    DropZeroWidth,
 }
 
 /// Render untrusted display text (a stored macro path, a dropped
@@ -336,15 +333,9 @@ pub fn bounded_display_line(text: &str, mode: BoundedLineMode) -> String {
             continue;
         }
         let next = chars.peek().copied();
-        let drop = mode == BoundedLineMode::DropZeroWidth
-            && (matches!(c, '\u{200b}' | '\u{2060}')
-                || (matches!(c, '\u{200c}' | '\u{200d}') && !is_joining_context(prev, next)));
         let escape = c.is_control()
             || escapes_in_context(c, prev, next, mode != BoundedLineMode::EscapeInvisible);
         prev = Some(c);
-        if drop {
-            continue;
-        }
         match c {
             '\n' => push_rendered("\\n"),
             '\r' => push_rendered("\\r"),
@@ -580,28 +571,28 @@ mod tests {
     #[test]
     fn modes_differ_only_on_zero_width_and_joiners() {
         // Notice/warning mode escapes every joiner so names
-        // differing only by one stay distinct; label mode keeps
-        // a joining ZWJ/ZWNJ as written; the app line drops the
-        // zero-width space/word joiner and an isolated joiner
-        // but keeps a joining one, so an emoji sequence or a
-        // Persian word in a path does not decompose.
+        // differing only by one stay distinct; label/CLI mode
+        // keeps a joining ZWJ/ZWNJ as written, so an emoji
+        // sequence or a Persian word in a path does not
+        // decompose, while an isolated zero-width char escapes
+        // in both modes instead of dropping — a name differing
+        // from a plain one only by such a char stays visibly
+        // distinct on every bounded line.
         let family = "\u{1f468}\u{200d}\u{1f469}";
         assert_eq!(
             bounded_display_line(family, EscapeInvisible),
             "\u{1f468}\\u{200d}\u{1f469}"
         );
         assert_eq!(bounded_display_line(family, KeepJoining), family);
-        assert_eq!(bounded_display_line(family, DropZeroWidth), family);
         let persian = "\u{645}\u{6cc}\u{200c}\u{62e}";
-        assert_eq!(bounded_display_line(persian, DropZeroWidth), persian);
-        assert_eq!(
-            bounded_display_line("a\u{200b}b\u{2060}c \u{200d} d", DropZeroWidth),
-            "abc  d"
-        );
-        assert_eq!(
-            bounded_display_line("a\u{200b}b", KeepJoining),
-            "a\\u{200b}b"
-        );
+        assert_eq!(bounded_display_line(persian, KeepJoining), persian);
+        for mode in [EscapeInvisible, KeepJoining] {
+            assert_eq!(
+                bounded_display_line("a\u{200b}b\u{2060}c \u{200d} d\u{feff}e", mode),
+                "a\\u{200b}b\\u{2060}c \\u{200d} d\\u{feff}e",
+                "{mode:?}"
+            );
+        }
     }
 
     #[test]
@@ -613,7 +604,7 @@ mod tests {
         // same chars in context (flag sequence, braille spacing,
         // Hangul jamo placeholder, selector after a base) render
         // as written.
-        for mode in [EscapeInvisible, KeepJoining, DropZeroWidth] {
+        for mode in [EscapeInvisible, KeepJoining] {
             assert_eq!(
                 bounded_display_line(
                     "safe\u{e0067}\u{3164}\u{2800}\u{fe0f} \u{2065}\u{fff0}\u{17b4}\u{00ad}",
@@ -647,7 +638,7 @@ mod tests {
             "café (2).txt"
         );
         let long = format!("start{}end", "x".repeat(100_000));
-        let line = bounded_display_line(&long, DropZeroWidth);
+        let line = bounded_display_line(&long, KeepJoining);
         assert_eq!(line.chars().count(), MAX_DISPLAY_LINE_CHARS);
         assert!(line.starts_with("start") && line.ends_with("end"), "{line}");
     }
