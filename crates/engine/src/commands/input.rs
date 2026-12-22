@@ -1406,7 +1406,7 @@ impl MacroCommand for SetClipboardCommand {
             // surface it once (without the text), like INCREMENT
             // CLIPBOARD does.
             ctx.host.queue_backend_warning(
-                "set-clipboard-write-failed",
+                crate::clipboard::WARN_SET_WRITE_FAILED,
                 "SET CLIPBOARD could not update the clipboard, so its \
                  previous contents are still in place"
                     .to_string(),
@@ -1536,7 +1536,7 @@ impl MacroCommand for ClearClipboardCommand {
             // with no clue why — surface it once, like SET
             // CLIPBOARD does.
             ctx.host.queue_backend_warning(
-                "clear-clipboard-write-failed",
+                crate::clipboard::WARN_CLEAR_FAILED,
                 "CLEAR CLIPBOARD could not clear the clipboard, so its \
                  previous contents are still in place"
                     .to_string(),
@@ -1684,6 +1684,12 @@ mod tests {
             if matches!(claim, WarningClaim::Show { .. }) {
                 self.warnings.lock().unwrap().push((key.to_string(), msg));
             }
+        }
+        fn forget_backend_warning_key(&self, key: &str) {
+            self.warning_gate
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .forget_key(key);
         }
     }
 
@@ -3016,6 +3022,73 @@ mod tests {
         assert_eq!(warnings.len(), 1, "warnings {warnings:?}");
         assert_eq!(warnings[0].0, "clear-clipboard-write-failed");
         assert!(!warnings[0].1.contains("keep"));
+    }
+
+    #[test]
+    fn set_and_clear_clipboard_warnings_rearm_after_success() {
+        // SET/CLEAR failure warnings used to latch for the
+        // host's lifetime: after the clipboard demonstrably
+        // worked again, a second failure stayed silent. A
+        // landed write/clear now re-arms its warning; repeats
+        // with no success between still warn once.
+        let commands = Vec::new();
+        let settings = Settings::default();
+        let host = mock_host();
+        let mut playback = mock_playback();
+        let warn_keys = |host: &MockHost| {
+            host.warnings
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|w| w.0.clone())
+                .collect::<Vec<_>>()
+        };
+
+        host.clipboard_gate_free.store(false, Ordering::Relaxed);
+        for _ in 0..2 {
+            let mut s = SetClipboardCommand::new("new");
+            run(&mut s, 0, &commands, &host, &mut playback, &settings);
+        }
+        assert_eq!(warn_keys(&host), vec!["set-clipboard-write-failed"]);
+        host.clipboard_gate_free.store(true, Ordering::Relaxed);
+        let mut s = SetClipboardCommand::new("new");
+        run(&mut s, 0, &commands, &host, &mut playback, &settings);
+        host.clipboard_gate_free.store(false, Ordering::Relaxed);
+        let mut s = SetClipboardCommand::new("newer");
+        run(&mut s, 0, &commands, &host, &mut playback, &settings);
+        assert_eq!(
+            warn_keys(&host),
+            vec!["set-clipboard-write-failed", "set-clipboard-write-failed"]
+        );
+
+        host.clipboard_clear_fails.store(true, Ordering::Relaxed);
+        for _ in 0..2 {
+            let mut c = ClearClipboardCommand;
+            run(&mut c, 0, &commands, &host, &mut playback, &settings);
+        }
+        assert_eq!(
+            warn_keys(&host),
+            vec![
+                "set-clipboard-write-failed",
+                "set-clipboard-write-failed",
+                "clear-clipboard-write-failed"
+            ]
+        );
+        host.clipboard_clear_fails.store(false, Ordering::Relaxed);
+        let mut c = ClearClipboardCommand;
+        run(&mut c, 0, &commands, &host, &mut playback, &settings);
+        host.clipboard_clear_fails.store(true, Ordering::Relaxed);
+        let mut c = ClearClipboardCommand;
+        run(&mut c, 0, &commands, &host, &mut playback, &settings);
+        assert_eq!(
+            warn_keys(&host),
+            vec![
+                "set-clipboard-write-failed",
+                "set-clipboard-write-failed",
+                "clear-clipboard-write-failed",
+                "clear-clipboard-write-failed"
+            ]
+        );
     }
 
     // ---------- date formatting ----------

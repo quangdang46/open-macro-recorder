@@ -871,6 +871,23 @@ pub trait PlatformHost: Send + Sync {
             .unwrap_or_else(|e| e.into_inner())
             .forget(key, msg);
     }
+    /// Re-arm every warning identity queued under `key`,
+    /// whatever message each carried: for degradations whose
+    /// message embeds a dynamic part (an OS error string, a
+    /// fallback count) the recovering caller cannot reproduce
+    /// the exact `key` + `msg` pair
+    /// [`forget_backend_warning`](Self::forget_backend_warning)
+    /// needs, but the key alone names the degradation that
+    /// recovered. Same caps rule: dialog counts are not
+    /// refunded. The default re-arms the process-wide headless
+    /// gate; the GUI backends override to re-arm their per-host
+    /// gate.
+    fn forget_backend_warning_key(&self, key: &str) {
+        process_warning_gate()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .forget_key(key);
+    }
 }
 
 /// The process-wide gate behind the default (headless)
@@ -989,7 +1006,11 @@ pub(crate) fn warning_line(msg: &str, occurrence: usize) -> String {
 /// repeat.
 #[derive(Default)]
 pub(crate) struct WarningGate {
-    seen: std::collections::HashSet<(u64, u64)>,
+    /// Claimed identities, each mapped to its key's hash pair
+    /// so [`forget_key`](Self::forget_key) can re-arm every
+    /// message variant of one degradation without retaining
+    /// the key text.
+    seen: std::collections::HashMap<(u64, u64), (u64, u64)>,
     /// Claims per identity over the gate's lifetime, retained
     /// across [`forget`](Self::forget) so a re-armed recurrence
     /// knows its occurrence number. Bounded like `seen`: only
@@ -1008,12 +1029,12 @@ pub(crate) struct WarningGate {
 impl WarningGate {
     pub(crate) fn claim(&mut self, key: &str, msg: &str) -> WarningClaim {
         let identity = warning_identity(key, msg);
-        if self.seen.contains(&identity) {
+        if self.seen.contains_key(&identity) {
             return WarningClaim::Duplicate;
         }
         let tracked = self.seen.len() < MAX_TRACKED_WARNINGS;
         let occurrence = if tracked {
-            self.seen.insert(identity);
+            self.seen.insert(identity, warning_identity(key, ""));
             let count = self.occurrences.entry(identity).or_insert(0);
             *count += 1;
             *count
@@ -1057,10 +1078,24 @@ impl WarningGate {
     /// many dialogs a flapping degradation can queue; past the
     /// cap each recurrence is log-only (with the usual one
     /// summary). Forgetting an unclaimed identity is a no-op.
-    /// (The Linux block-input re-grab and the clipboard dance's
-    /// successful restore re-arm today.)
+    /// (The Linux block-input re-grab and the clipboard
+    /// dance's successful restore re-arm this way; clipboard
+    /// operations that recover re-arm by key, see
+    /// [`forget_key`](Self::forget_key).)
     pub(crate) fn forget(&mut self, key: &str, msg: &str) {
         self.seen.remove(&warning_identity(key, msg));
+    }
+
+    /// Re-arm every claimed identity under `key`, whatever
+    /// message it carried — [`forget`](Self::forget) for a
+    /// degradation whose message embeds a dynamic part (an OS
+    /// error string, a fallback count) the recovering caller
+    /// cannot reproduce exactly. Dialog counts are NOT
+    /// refunded, like `forget`; other keys stay latched.
+    pub(crate) fn forget_key(&mut self, key: &str) {
+        let key_identity = warning_identity(key, "");
+        self.seen
+            .retain(|_, claimed_key| *claimed_key != key_identity);
     }
 }
 
@@ -1291,6 +1326,44 @@ mod tests {
             gate.claim("other-kind", "could not re-block"),
             WarningClaim::Show { occurrence: 1 }
         );
+    }
+
+    #[test]
+    fn warning_gate_forget_key_rearms_every_message_variant() {
+        // A degradation whose message embeds a dynamic part (an
+        // OS error string) cannot be re-armed by exact
+        // key+message when it recovers: `forget_key` re-arms
+        // every variant under the key, leaves other keys
+        // latched, and does not refund the dialog caps (the
+        // occurrence count keeps rising).
+        let mut gate = WarningGate::default();
+        assert_eq!(
+            gate.claim("clipboard-set-failed", "set failed (gone)"),
+            WarningClaim::Show { occurrence: 1 }
+        );
+        assert_eq!(
+            gate.claim("clipboard-set-failed", "set failed (busy)"),
+            WarningClaim::Show { occurrence: 1 }
+        );
+        assert_eq!(
+            gate.claim("clipboard-clear-failed", "clear failed (gone)"),
+            WarningClaim::Show { occurrence: 1 }
+        );
+        gate.forget_key("clipboard-set-failed");
+        assert_eq!(
+            gate.claim("clipboard-set-failed", "set failed (gone)"),
+            WarningClaim::Show { occurrence: 2 }
+        );
+        assert_eq!(
+            gate.claim("clipboard-set-failed", "set failed (busy)"),
+            WarningClaim::Show { occurrence: 2 }
+        );
+        assert_eq!(
+            gate.claim("clipboard-clear-failed", "clear failed (gone)"),
+            WarningClaim::Duplicate
+        );
+        // Forgetting an unclaimed key is a no-op.
+        gate.forget_key("never-claimed");
     }
 
     #[test]

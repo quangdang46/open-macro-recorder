@@ -3507,6 +3507,9 @@ mod tests {
                 }
             }
         }
+        fn forget_backend_warning_key(&self, key: &str) {
+            self.warning_gate.lock().unwrap().forget_key(key);
+        }
         fn take_backend_warnings(&self) -> Vec<String> {
             std::mem::take(&mut *self.backend_warnings.lock().unwrap())
         }

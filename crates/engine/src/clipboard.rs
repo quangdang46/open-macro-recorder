@@ -47,6 +47,41 @@ pub const MAX_CLIPBOARD_SNAPSHOT_BYTES: usize = 32 * 1024 * 1024;
 /// of being copied just to fail `int.TryParse`.
 pub(crate) const MAX_CLIPBOARD_NUMERIC_BYTES: usize = 64 * 1024;
 
+/// Warning keys for the clipboard failures outside the
+/// snapshot/restore dance (whose loss warnings re-arm in
+/// [`restore_or_warn`]). Each warns once per failure stretch:
+/// repeats with no intervening success stay silent so a loop
+/// cannot stack dialogs, but the corresponding operation
+/// succeeding re-arms its key
+/// ([`PlatformHost::forget_backend_warning_key`]), so a later
+/// failure — of whatever the user copied since — warns again
+/// instead of staying silent for the host's whole lifetime.
+/// Dialog caps are not refunded by a re-arm.
+pub(crate) const WARN_TYPE_TEXT_WRITE_FAILED: &str = "type-text-clipboard-write-failed";
+pub(crate) const WARN_INCREMENT_WRITE_FAILED: &str = "increment-clipboard-write-failed";
+pub(crate) const WARN_SET_WRITE_FAILED: &str = "set-clipboard-write-failed";
+pub(crate) const WARN_CLEAR_FAILED: &str = "clear-clipboard-write-failed";
+pub(crate) const WARN_INCREMENT_NOT_INTEGER: &str = "increment-clipboard-not-integer";
+pub(crate) const WARN_REPEAT_NOT_INTEGER: &str = "repeat-clipboard-count-not-integer";
+pub(crate) const WARN_IF_TOO_LARGE: &str = "if-clipboard-text-too-large";
+pub(crate) const WARN_PASTE_CHORD_FAILED: &str = "paste-chord-failed";
+pub(crate) const WARN_PASTE_HELD_KEY_RESTORE_FAILED: &str = "paste-chord-held-key-restore-failed";
+pub(crate) const WARN_PASTE_RELEASE_FAILED: &str = "paste-chord-release-failed";
+
+/// A clipboard text write landed: re-arm every write-failed
+/// warning (TYPE TEXT / INCREMENT / SET share the one write
+/// path, so one success proves the clipboard writable again
+/// for all three).
+fn rearm_clipboard_write_warnings(host: &dyn PlatformHost) {
+    for key in [
+        WARN_TYPE_TEXT_WRITE_FAILED,
+        WARN_INCREMENT_WRITE_FAILED,
+        WARN_SET_WRITE_FAILED,
+    ] {
+        host.forget_backend_warning_key(key);
+    }
+}
+
 /// Opaque clipboard snapshot — implementation of the `object` returned by
 /// `ClipboardHelper.Snapshot()`. `Formats` wraps whatever
 /// `PlatformHost::clipboard_snapshot_formats` produced (the Windows backend
@@ -297,6 +332,7 @@ pub(crate) fn set_clipboard_value_stoppable(
     // initial attempt, then up to 20 write retries at 150 ms, stopping
     // at the first success. No read-back, no verify poll.
     if host.clipboard_try_set_text(text) {
+        rearm_clipboard_write_warnings(host);
         return true;
     }
     for _ in 0..SET_CLIPBOARD_RETRIES {
@@ -305,6 +341,7 @@ pub(crate) fn set_clipboard_value_stoppable(
             return false;
         }
         if host.clipboard_try_set_text(text) {
+            rearm_clipboard_write_warnings(host);
             return true;
         }
     }
@@ -392,7 +429,7 @@ impl PasteChordGuard<'_> {
             .note_injected_key(vk, KeyboardEventType::KeyDown);
         true
     }
-    fn release(&mut self, vk: i32) {
+    fn release(&mut self, vk: i32) -> bool {
         // The down flag clears only after the KeyUp lands: if the
         // injection itself panics, the drop path retries the release
         // once (contained there) and the registry entry stays until
@@ -404,8 +441,12 @@ impl PasteChordGuard<'_> {
             .host
             .send_keybd_event_checked(vk, KeyboardEventType::KeyUp)
         {
-            return;
+            return false;
         }
+        // The chord key let go cleanly: a later stuck release
+        // is a new failure, not a repeat of the latched one.
+        self.host
+            .forget_backend_warning_key(WARN_PASTE_RELEASE_FAILED);
         self.playback
             .note_injected_key(vk, KeyboardEventType::KeyUp);
         if vk == 0x56 {
@@ -413,6 +454,7 @@ impl PasteChordGuard<'_> {
         } else {
             self.mod_down = false;
         }
+        true
     }
     /// Release macro-held keys that would change the chord's
     /// meaning (a held Shift/Alt turns Ctrl+V into Ctrl+Shift+V /
@@ -444,6 +486,8 @@ impl PasteChordGuard<'_> {
     /// Re-press the suspended keys in press order. A panic leaves
     /// the not-yet-restored tail in `suspended` for the drop path.
     fn restore_suspended(&mut self) {
+        let mut restored_any = false;
+        let mut failed_any = false;
         while let Some(&vk) = self.suspended.first() {
             self.playback
                 .note_injected_key(vk, KeyboardEventType::KeyDown);
@@ -455,8 +499,9 @@ impl PasteChordGuard<'_> {
                 self.playback
                     .note_injected_key(vk, KeyboardEventType::KeyUp);
                 self.suspended.remove(0);
+                failed_any = true;
                 self.host.queue_backend_warning(
-                    "paste-chord-held-key-restore-failed",
+                    WARN_PASTE_HELD_KEY_RESTORE_FAILED,
                     "PASTE/TYPE TEXT could not re-press a key the macro \
                      was holding, so it is no longer held"
                         .to_string(),
@@ -470,6 +515,13 @@ impl PasteChordGuard<'_> {
             self.playback
                 .note_injected_key(vk, KeyboardEventType::KeyDown);
             self.suspended.remove(0);
+            restored_any = true;
+        }
+        // Every suspended key went back down: the held-key
+        // restore works again, so a later failure warns anew.
+        if restored_any && !failed_any {
+            self.host
+                .forget_backend_warning_key(WARN_PASTE_HELD_KEY_RESTORE_FAILED);
         }
     }
     /// Playback stopped mid-chord: the suspended keys stay
@@ -501,12 +553,13 @@ impl Drop for PasteChordGuard<'_> {
                     // the entry: the note is never reached.
                     if host.send_keybd_event_checked(vk, KeyboardEventType::KeyUp) {
                         playback.note_injected_key(vk, KeyboardEventType::KeyUp);
+                        host.forget_backend_warning_key(WARN_PASTE_RELEASE_FAILED);
                     } else {
                         // Last attempt failed too: the entry stays
                         // for the stop cleanup, and the possibly
                         // stuck key must not stay silent.
                         host.queue_backend_warning(
-                            "paste-chord-release-failed",
+                            WARN_PASTE_RELEASE_FAILED,
                             "PASTE/TYPE TEXT could not release the paste \
                              shortcut key, so it may still be held"
                                 .to_string(),
@@ -530,10 +583,11 @@ impl Drop for PasteChordGuard<'_> {
                         // Re-note after the injection (stop-race, as
                         // in `press`/`restore_suspended`).
                         playback.note_injected_key(vk, KeyboardEventType::KeyDown);
+                        host.forget_backend_warning_key(WARN_PASTE_HELD_KEY_RESTORE_FAILED);
                     } else {
                         playback.note_injected_key(vk, KeyboardEventType::KeyUp);
                         host.queue_backend_warning(
-                            "paste-chord-held-key-restore-failed",
+                            WARN_PASTE_HELD_KEY_RESTORE_FAILED,
                             "PASTE/TYPE TEXT could not re-press a key the macro \
                              was holding, so it is no longer held"
                                 .to_string(),
@@ -594,7 +648,7 @@ fn send_control_v(host: &dyn PlatformHost, playback: &mut dyn PlaybackHost) {
             chord.abandon_suspended();
         } else {
             chord.host.queue_backend_warning(
-                "paste-chord-failed",
+                WARN_PASTE_CHORD_FAILED,
                 "PASTE/TYPE TEXT could not send the paste shortcut, so \
                  nothing was pasted"
                     .to_string(),
@@ -639,6 +693,12 @@ fn send_control_v(host: &dyn PlatformHost, playback: &mut dyn PlaybackHost) {
         chord_failed(&mut chord);
         return;
     }
+    // The chord landed (modifier + 'V' both went down), so a
+    // later chord failure warns again instead of staying
+    // latched from an earlier stretch.
+    chord
+        .host
+        .forget_backend_warning_key(WARN_PASTE_CHORD_FAILED);
     pause_execution(100, 0, Some(&*chord.playback));
     chord.release(0x56);
     pause_execution(100, 0, Some(&*chord.playback));
@@ -703,7 +763,9 @@ pub fn type_text_via_clipboard(
     // additionally self-report on some backends — a spurious
     // warning when the set then succeeds, a duplicate when it
     // fails — the same split CLEAR CLIPBOARD uses.
-    let _ = host.clipboard_try_clear();
+    if host.clipboard_try_clear() {
+        host.forget_backend_warning_key(WARN_CLEAR_FAILED);
+    }
     let text = text();
     if playback.is_stopped() {
         restore_or_warn(snapshot, host);
@@ -723,7 +785,7 @@ pub fn type_text_via_clipboard(
         // the chord, restore the snapshot, and surface it once
         // (without the text), like INCREMENT CLIPBOARD does.
         host.queue_backend_warning(
-            "type-text-clipboard-write-failed",
+            WARN_TYPE_TEXT_WRITE_FAILED,
             "TYPE TEXT could not put the text on the clipboard, so \
              nothing was pasted"
                 .to_string(),
@@ -751,7 +813,11 @@ pub fn paste(host: &dyn PlatformHost, playback: &mut dyn PlaybackHost) {
 /// clear it and the previous contents are still in place, so the
 /// CLEAR CLIPBOARD command caller surfaces a one-time warning.
 pub fn empty_clipboard(host: &dyn PlatformHost) -> bool {
-    host.clipboard_try_clear()
+    let cleared = host.clipboard_try_clear();
+    if cleared {
+        host.forget_backend_warning_key(WARN_CLEAR_FAILED);
+    }
+    cleared
 }
 
 /// Port of `IncrementClpbrdCommand.ProcessCommand`: parse the clipboard text
@@ -783,7 +849,7 @@ pub(crate) fn increment_clipboard_stoppable(
         // written), but silent it reads as a hang in a counter
         // loop: surface it once, without the clipboard contents.
         host.queue_backend_warning(
-            "increment-clipboard-not-integer",
+            WARN_INCREMENT_NOT_INTEGER,
             "INCREMENT CLIPBOARD skipped: the clipboard does not contain \
              an integer, so the counter was left unchanged"
                 .to_string(),
@@ -798,7 +864,7 @@ pub(crate) fn increment_clipboard_stoppable(
     let written = set_clipboard_value_stoppable(&result.to_string(), host, playback);
     if !written && !playback.is_some_and(|p| p.is_stopped()) {
         host.queue_backend_warning(
-            "increment-clipboard-write-failed",
+            WARN_INCREMENT_WRITE_FAILED,
             "INCREMENT CLIPBOARD could not update the clipboard, so the \
              counter was left unchanged"
                 .to_string(),
@@ -813,10 +879,18 @@ pub(crate) fn increment_clipboard_stoppable(
 /// [`MAX_CLIPBOARD_NUMERIC_BYTES`] is refused before allocation
 /// and parses as `None`, exactly like non-integer contents.
 pub(crate) fn clipboard_integer(host: &dyn PlatformHost) -> Option<i64> {
-    match host.clipboard_get_text_capped(MAX_CLIPBOARD_NUMERIC_BYTES) {
+    let parsed = match host.clipboard_get_text_capped(MAX_CLIPBOARD_NUMERIC_BYTES) {
         ClipboardTextRead::Text(text) => text.and_then(|text| parse_integer(&text)),
         ClipboardTextRead::TooLarge => None,
+    };
+    if parsed.is_some() {
+        // The clipboard holds an integer again: a later
+        // non-integer skip (INCREMENT or REPEAT count, the two
+        // readers of this helper) warns anew.
+        host.forget_backend_warning_key(WARN_INCREMENT_NOT_INTEGER);
+        host.forget_backend_warning_key(WARN_REPEAT_NOT_INTEGER);
     }
+    parsed
 }
 
 /// Port of `ClipboardHelper.GetText` for the IF/INCREMENT commands.
@@ -929,6 +1003,12 @@ pub fn clipboard_matches(
     };
     match host.clipboard_get_text_capped(max_bytes) {
         ClipboardTextRead::Text(text) => {
+            if text.is_some() {
+                // An in-cap read landed: a later oversize
+                // clipboard warns again. `Text(None)` is a
+                // failed read, not evidence the size recovered.
+                host.forget_backend_warning_key(WARN_IF_TOO_LARGE);
+            }
             clipboard_value_matches(text.as_deref(), compared_text, compare_type)
         }
         ClipboardTextRead::TooLarge => {
@@ -944,7 +1024,7 @@ pub fn clipboard_matches(
                 ClipboardCompareType::Contains | ClipboardCompareType::GreaterThan
             ) {
                 host.queue_backend_warning(
-                    "if-clipboard-text-too-large",
+                    WARN_IF_TOO_LARGE,
                     format!(
                         "IF CLIPBOARD could not compare the clipboard \
                          contents: they are too large to read (limit \
@@ -1221,6 +1301,12 @@ mod tests {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .forget(key, msg);
+        }
+        fn forget_backend_warning_key(&self, key: &str) {
+            self.warning_gate
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .forget_key(key);
         }
         fn clipboard_clear(&self) {
             self.log.lock().unwrap().push("clear".to_string());
@@ -1568,6 +1654,128 @@ mod tests {
             assert!(!warnings[0].1.contains("typed"));
             assert!(!warnings[0].1.contains("keep"));
         }
+    }
+
+    #[test]
+    fn clipboard_warnings_outside_snapshot_rearm_after_success() {
+        // The clipboard warnings outside snapshot/restore used
+        // to latch for the host's whole lifetime: a second
+        // failure after the operation had demonstrably worked
+        // again stayed silent. Each now warns once per failure
+        // stretch and re-arms on the corresponding success.
+        let keys = |host: &MockHost| host.warnings().into_iter().map(|w| w.0).collect::<Vec<_>>();
+
+        // INCREMENT not-integer: repeat stays silent, an
+        // integer clipboard re-arms, the next skip warns again
+        // (as a distinct occurrence line).
+        let host = MockHost::new(false).with_text("abc");
+        assert!(!increment_clipboard(1, &host));
+        assert!(!increment_clipboard(1, &host));
+        assert_eq!(keys(&host), vec![WARN_INCREMENT_NOT_INTEGER]);
+        *host.text.lock().unwrap() = "41".to_string();
+        assert!(increment_clipboard(1, &host));
+        *host.text.lock().unwrap() = "abc".to_string();
+        assert!(!increment_clipboard(1, &host));
+        let warnings = host.warnings();
+        assert_eq!(warnings.len(), 2, "warnings {warnings:?}");
+        assert_ne!(warnings[0].1, warnings[1].1);
+
+        // Write-failed (shared TYPE TEXT / INCREMENT / SET
+        // path): a landed write re-arms all three keys.
+        let host = MockHost::new(false).with_text("41").contended();
+        assert!(!increment_clipboard(1, &host));
+        assert!(!increment_clipboard(1, &host));
+        assert_eq!(keys(&host), vec![WARN_INCREMENT_WRITE_FAILED]);
+        host.gate_free.store(true, Ordering::Relaxed);
+        assert!(set_clipboard_value("42", &host));
+        host.gate_free.store(false, Ordering::Relaxed);
+        *host.text.lock().unwrap() = "41".to_string();
+        assert!(!increment_clipboard(1, &host));
+        assert_eq!(
+            keys(&host),
+            vec![WARN_INCREMENT_WRITE_FAILED, WARN_INCREMENT_WRITE_FAILED]
+        );
+
+        // IF CLIPBOARD too-large: an in-cap read re-arms.
+        let host = MockHost::new(false).with_text("hello").text_too_large();
+        assert!(!clipboard_matches(
+            &host,
+            "hell",
+            ClipboardCompareType::Contains
+        ));
+        assert!(!clipboard_matches(
+            &host,
+            "hell",
+            ClipboardCompareType::Contains
+        ));
+        assert_eq!(keys(&host), vec![WARN_IF_TOO_LARGE]);
+        host.text_too_large.store(false, Ordering::Relaxed);
+        assert!(clipboard_matches(
+            &host,
+            "hell",
+            ClipboardCompareType::Contains
+        ));
+        host.text_too_large.store(true, Ordering::Relaxed);
+        assert!(!clipboard_matches(
+            &host,
+            "hell",
+            ClipboardCompareType::Contains
+        ));
+        assert_eq!(keys(&host), vec![WARN_IF_TOO_LARGE, WARN_IF_TOO_LARGE]);
+
+        // Paste chord: a landed chord re-arms the failure.
+        let host = MockHost::new(false).fail_keybd_down_checked(162);
+        let mut playback = MockPlayback::running();
+        paste(&host, &mut playback);
+        host.fail_keybd_down_checked.lock().unwrap().push(162);
+        paste(&host, &mut playback);
+        assert_eq!(keys(&host), vec![WARN_PASTE_CHORD_FAILED]);
+        paste(&host, &mut playback);
+        host.fail_keybd_down_checked.lock().unwrap().push(162);
+        paste(&host, &mut playback);
+        assert_eq!(
+            keys(&host),
+            vec![WARN_PASTE_CHORD_FAILED, WARN_PASTE_CHORD_FAILED]
+        );
+
+        // Held-key restore: a clean re-press re-arms.
+        let host = MockHost::new(false).fail_send_key_checked(161, KeyboardEventType::KeyDown);
+        let mut playback = MockPlayback::running();
+        playback.note_injected_key(161, KeyboardEventType::KeyDown);
+        paste(&host, &mut playback);
+        assert_eq!(keys(&host), vec![WARN_PASTE_HELD_KEY_RESTORE_FAILED]);
+        playback.note_injected_key(161, KeyboardEventType::KeyDown);
+        paste(&host, &mut playback);
+        host.fail_send_key_checked
+            .lock()
+            .unwrap()
+            .push((161, KeyboardEventType::KeyDown));
+        playback.note_injected_key(161, KeyboardEventType::KeyDown);
+        paste(&host, &mut playback);
+        assert_eq!(
+            keys(&host),
+            vec![
+                WARN_PASTE_HELD_KEY_RESTORE_FAILED,
+                WARN_PASTE_HELD_KEY_RESTORE_FAILED
+            ]
+        );
+
+        // Chord release: a clean release re-arms the stuck-key
+        // warning (two failed 'V' KeyUps: the chord's own
+        // release and the drop retry).
+        let host = MockHost::new(false)
+            .fail_keybd_up_checked(86)
+            .fail_keybd_up_checked(86);
+        let mut playback = MockPlayback::running();
+        paste(&host, &mut playback);
+        assert_eq!(keys(&host), vec![WARN_PASTE_RELEASE_FAILED]);
+        paste(&host, &mut playback);
+        host.fail_keybd_up_checked.lock().unwrap().extend([86, 86]);
+        paste(&host, &mut playback);
+        assert_eq!(
+            keys(&host),
+            vec![WARN_PASTE_RELEASE_FAILED, WARN_PASTE_RELEASE_FAILED]
+        );
     }
 
     #[test]

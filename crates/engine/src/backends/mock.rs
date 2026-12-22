@@ -901,6 +901,12 @@ impl PlatformHost for MockHost {
             .unwrap_or_else(|e| e.into_inner())
             .forget(key, msg);
     }
+    fn forget_backend_warning_key(&self, key: &str) {
+        self.warning_gate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .forget_key(key);
+    }
     fn take_backend_warnings(&self) -> Vec<String> {
         std::mem::take(
             &mut *self

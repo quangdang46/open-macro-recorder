@@ -679,6 +679,16 @@ impl LinuxHost {
         op: &str,
         result: Option<Result<(), E>>,
     ) {
+        if matches!(result, Some(Ok(()))) {
+            // The write landed: a later failure of the same
+            // operation warns again instead of staying latched
+            // (the failure message embeds the OS error, so
+            // re-arm by key).
+            self.warning_gate
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .forget_key(key);
+        }
         if let Some(Err(e)) = result {
             self.warn_backend(
                 key,
@@ -784,7 +794,16 @@ impl LinuxHost {
         if slot.is_none() {
             warn_session_once();
             match arboard::Clipboard::new() {
-                Ok(c) => *slot = Some(Some(c)),
+                Ok(c) => {
+                    *slot = Some(Some(c));
+                    // Creation recovered after an earlier
+                    // failure warned: a later loss of the
+                    // clipboard warns again.
+                    self.warning_gate
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .forget_key("clipboard-unavailable");
+                }
                 Err(e) => {
                     // Not cached: a transient failure (X server or
                     // XWayland socket not ready at first use) must
@@ -1124,13 +1143,27 @@ impl LinuxHost {
     /// (not enabled, read failed) warns once and degrades the
     /// command; it never drops the injection session, which is
     /// why the inner result is wrapped in `Ok` for `with_portal`.
+    /// A portal clipboard operation landed: re-arm the
+    /// portal-clipboard warning (its message embeds the OS
+    /// error, so re-arm by key) so a later refusal warns
+    /// again instead of staying latched for the host lifetime.
+    fn forget_portal_clipboard_warning(&self) {
+        self.warning_gate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .forget_key("portal-clipboard");
+    }
+
     fn portal_clipboard_get_text(&self) -> Option<String> {
         match self.with_portal(|p| Ok::<_, String>(p.clipboard_get_text())) {
             // `Ok(None)` = session works, clipboard simply has no
             // text selection: empty-but-readable `Some("")` like
             // the other backends, so snapshot/restore round-trips
             // the empty state instead of leaking typed text.
-            Some(Ok(text)) => Some(text.unwrap_or_default()),
+            Some(Ok(text)) => {
+                self.forget_portal_clipboard_warning();
+                Some(text.unwrap_or_default())
+            }
             Some(Err(e)) => {
                 self.warn_backend(
                     "portal-clipboard",
@@ -1153,6 +1186,7 @@ impl LinuxHost {
     fn portal_clipboard_get_text_capped(&self, max_bytes: usize) -> ClipboardTextRead {
         match self.with_portal(|p| Ok::<_, String>(p.clipboard_get_text_capped(max_bytes))) {
             Some(Ok(ClipboardTextRead::Text(text))) => {
+                self.forget_portal_clipboard_warning();
                 ClipboardTextRead::Text(Some(text.unwrap_or_default()))
             }
             Some(Ok(read @ ClipboardTextRead::TooLarge)) => read,
@@ -1178,7 +1212,10 @@ impl LinuxHost {
     /// uses. `false` = the write did not land.
     fn portal_clipboard_set_text(&self, text: &str, report: bool) -> bool {
         match self.with_portal(|p| Ok::<_, String>(p.clipboard_set_text(text))) {
-            Some(Ok(())) => true,
+            Some(Ok(())) => {
+                self.forget_portal_clipboard_warning();
+                true
+            }
             Some(Err(e)) => {
                 if report {
                     self.warn_backend(
@@ -1210,10 +1247,22 @@ impl LinuxHost {
         // new helper taking ownership makes any previous helper
         // exit on its own. In-process fallback is the old path.
         if self.spawn_clipboard_helper(text) {
+            self.warning_gate
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .forget_key("clipboard-set-failed");
             return true;
         }
         let result = self.with_clipboard(|c| c.set_text(text.to_owned()));
         let written = matches!(result, Some(Ok(())));
+        if written && !report {
+            // Fallible path: `report_clipboard_write` (which
+            // re-arms on success) is skipped, so re-arm here.
+            self.warning_gate
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .forget_key("clipboard-set-failed");
+        }
         if report {
             self.report_clipboard_write("clipboard-set-failed", "set", result);
         }
@@ -1226,7 +1275,10 @@ impl LinuxHost {
     /// does not warn twice. `false` = the clear did not land.
     fn portal_clipboard_clear(&self, report: bool) -> bool {
         match self.with_portal(|p| Ok::<_, String>(p.clipboard_clear())) {
-            Some(Ok(())) => true,
+            Some(Ok(())) => {
+                self.forget_portal_clipboard_warning();
+                true
+            }
             Some(Err(e)) => {
                 if report {
                     self.warn_backend(
@@ -1259,11 +1311,21 @@ impl LinuxHost {
         // when this process exits. If no helper can run, kill any
         // serving helper first so its text cannot come back.
         if self.spawn_clipboard_helper("") {
+            self.warning_gate
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .forget_key("clipboard-clear-failed");
             return true;
         }
         self.kill_clipboard_helpers();
         let result = self.with_clipboard(|c| c.clear());
         let cleared = matches!(result, Some(Ok(())));
+        if cleared && !report {
+            self.warning_gate
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .forget_key("clipboard-clear-failed");
+        }
         if report {
             self.report_clipboard_write("clipboard-clear-failed", "clear", result);
         }
@@ -5156,6 +5218,12 @@ impl PlatformHost for LinuxHost {
             .unwrap_or_else(|e| e.into_inner())
             .forget(key, msg);
     }
+    fn forget_backend_warning_key(&self, key: &str) {
+        self.warning_gate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .forget_key(key);
+    }
     fn take_backend_warnings(&self) -> Vec<String> {
         // Async portal verdicts land in client status, not in a
         // call result: GlobalShortcuts bind denial (registration
@@ -5635,7 +5703,19 @@ impl PlatformHost for LinuxHost {
         // are unchanged.
         warn_session_once();
         match super::linux_x11_clipboard::clipboard_get_text_capped(max_bytes) {
-            Ok(read) => read,
+            Ok(read) => {
+                if matches!(read, ClipboardTextRead::Text(Some(_))) {
+                    // The capped read recovered after an earlier
+                    // unavailable warning: a later loss warns
+                    // again. `Text(None)`/`TooLarge` prove no
+                    // such recovery.
+                    self.warning_gate
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .forget_key("clipboard-unavailable");
+                }
+                read
+            }
             Err(e) => {
                 self.warn_backend(
                     "clipboard-unavailable",
@@ -7644,6 +7724,19 @@ mod tests {
         assert!(warnings[1].contains("gone again"), "{warnings:?}");
         assert!(
             warnings[2].contains("clipboard clear failed"),
+            "{warnings:?}"
+        );
+        // A landed write re-arms its operation's warning: the
+        // same failure after the success warns again (as a
+        // distinct occurrence line), while the clear warning,
+        // with no successful clear between, stays latched.
+        host.report_clipboard_write::<&str>("clipboard-set-failed", "set", Some(Ok(())));
+        host.report_clipboard_write("clipboard-set-failed", "set", Some(Err("gone")));
+        host.report_clipboard_write("clipboard-clear-failed", "clear", Some(Err("gone")));
+        let warnings = drain_warnings(&host);
+        assert_eq!(warnings.len(), 1, "warnings: {warnings:?}");
+        assert!(
+            warnings[0].contains("clipboard set failed") && warnings[0].contains("occurrence 2"),
             "{warnings:?}"
         );
     }

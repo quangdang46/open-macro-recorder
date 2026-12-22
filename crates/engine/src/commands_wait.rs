@@ -173,7 +173,7 @@ impl MacroCommand for RepeatCommand {
                     // the count actually used and without carrying
                     // the clipboard contents.
                     ctx.host.queue_backend_warning(
-                        "repeat-clipboard-count-not-integer",
+                        crate::clipboard::WARN_REPEAT_NOT_INTEGER,
                         format!(
                             "REPEAT count from clipboard skipped: the clipboard \
                              does not contain an integer, so the previous count \
