@@ -15859,8 +15859,8 @@ mod tests {
 
         // Reordered hourly lines are the same firing set.
         let mut hourly = entry(Frequency::Hourly);
-        hourly.interval_hours = 8;
-        hourly.interval_minutes = 0;
+        hourly.interval_hours = 1;
+        hourly.interval_minutes = 30;
         let hourly_lines = cron_block_lines_at(&hourly, exe, hh, mm, None).unwrap();
         assert!(hourly_lines.len() > 3, "{hourly_lines:?}");
         let mut reordered = hourly_lines.clone();
