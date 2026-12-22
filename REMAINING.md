@@ -7,6 +7,31 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Three more audit slices merged 2026-12-23 (merged head
+  2ffb0d0, targeted green `-j1`: engine mcr_roundtrip_losses
+  7/0, speed/delay 8/0, ui find_/raw_fields_reject 26/0
+  Xvfb): Find now matches the row's display text (command
+  name + detail columns) as well as its serialization, so
+  END IF, DIAL-UP/VPN, formatted labels/numbers and
+  unescaped text are findable as shown, with visits merged
+  per row so repeat never double-visits a spelling pair;
+  interior " : " in the four raw non-re-joined last fields
+  (DELETE FILE, COPY FILE destination, OPEN WEBSITE,
+  RASCONNECT) is a proven format limit — every encoding
+  either breaks existing files or truncates dangerously
+  under an older parser — so the dialog refusal stays and
+  is now pinned on both dialog and load/save sides (two
+  stale loss pins fixed); and the playback speed
+  coefficient clamps at the accessor (an unsanitised
+  programmatic speed can no longer freeze or vanish every
+  DELAY), while a scaled DELAY past i32::MAX keeps its
+  randomize add-on as a trailing pause instead of
+  saturating it away. Residuals: serialized-only Find
+  queries still match by design, the <30ms delay quirk
+  still applies under ignore-timeouts (pinned, needs an
+  oracle/maintainer call to change), real
+  Windows/macOS/desktop behaviour remains DOC-20,
+  maintainer decisions, glyph/halftone oracle.
+- Three more audit slices merged 2026-12-23 (merged head
   ffa4628, targeted green `-j1`: engine mapper_ 7/0, ui
   find_ 21/0 + launcher sorted_row_order/type_ahead 11/0
   Xvfb): Find now folds control characters to the plain
