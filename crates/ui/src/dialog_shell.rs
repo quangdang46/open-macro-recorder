@@ -9853,6 +9853,50 @@ mod tests {
         );
     }
 
+    /// Stepping from out-of-range typed text: `changed text`
+    /// only syncs an in-range float into `value`, so every
+    /// stepping path that used to do `value += 1` rewrote the
+    /// buffer from the stale value (typed 999999 at maximum
+    /// 300, spinner-down showed the old value minus one).
+    /// All paths — spinner halves, hold-to-repeat timer,
+    /// Up/Down arrows, wheel bands, accessible increment/
+    /// decrement — must go through the shared `step-by`,
+    /// which clamps finite typed text into range before
+    /// stepping and falls back to the last valid value for
+    /// text that is not a finite number. The behavioural
+    /// cases live in dialogs_misc
+    /// (`spin_step_clamps_typed_text_before_stepping`); this
+    /// pin covers the paths that test cannot drive (timer,
+    /// wheel, accessible actions).
+    #[test]
+    fn spin_stepping_shares_clamp_then_step_path() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let widgets =
+            std::fs::read_to_string(dir.join("ui/dialogs/misc_widgets.slint")).unwrap();
+        let spin = widgets
+            .split("export component WinCheckBox")
+            .next()
+            .unwrap();
+        for needle in [
+            "function step-by(delta: int)",
+            "let clamped = min(max(v, root.min-value), root.max-value);",
+            "root.text.is-float() && v * 0 == 0",
+            "root.step-by(root.spin-state);",
+            "root.step-by(scroll-bands);",
+            "accessible-action-increment => { if (root.enabled) { root.step-by(1); } }",
+            "accessible-action-decrement => { if (root.enabled) { root.step-by(-1); } }",
+        ] {
+            assert!(spin.contains(needle), "WinSpinInt missing: {needle}");
+        }
+        // Spinner halves + arrow keys: four more ±1 call sites.
+        assert_eq!(spin.matches("root.step-by(1);").count(), 3);
+        assert_eq!(spin.matches("root.step-by(-1);").count(), 3);
+        assert!(
+            !spin.contains("root.value +=") && !spin.contains("root.value -="),
+            "no stepping path may bypass step-by and rewrite from the stale value"
+        );
+    }
+
     /// Combo dropdown scrollbar audit: a long list (112-item key
     /// list, window-title/process lists) overflowed the 200px cap
     /// with no visual scrollbar at all — mouse users got no scroll
