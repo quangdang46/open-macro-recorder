@@ -532,6 +532,22 @@ impl MacroCommand for RasCommand {
         // activation wait abandons promptly (and silently) on
         // stop instead of holding playback — or surfacing a
         // playback error for an abort the user asked for.
+        if ctx.playback.is_stopped() {
+            return None;
+        }
+        // The edit dialog rejects a blank name, but a hand-edited
+        // macro file can still carry one (or an embedded NUL).
+        // Dialing it anyway is never right: the helper tools fail
+        // with a cryptic message, and the Windows dial dialog
+        // truncates at the NUL and would dial the prefix — a
+        // different connection than the file names. Fail clearly
+        // before any backend is touched.
+        if self.connection_name.is_empty() {
+            panic!("DIAL-UP/VPN: connection name is empty");
+        }
+        if self.connection_name.contains('\0') {
+            panic!("DIAL-UP/VPN: connection name contains a NUL character");
+        }
         ctx.host
             .connect_vpn_stoppable(&self.connection_name, &|| ctx.playback.is_stopped());
         None
@@ -1954,6 +1970,40 @@ mod tests {
         run(&mut r, &host, &mut pb);
         assert!(host.shutdown_codes.lock().unwrap().is_empty());
         assert!(!host.locked.load(Ordering::SeqCst));
+        assert!(host.vpn.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn vpn_empty_or_nul_name_errors_without_dialing() {
+        // The dialog rejects a blank name, but a hand-edited file
+        // can carry `RASCONNECT : ` or an embedded NUL. Playback
+        // must fail clearly and dial nothing — on Windows the
+        // NUL form would otherwise truncate and dial the prefix.
+        // A stop already set stays silent, like every other
+        // command's entry gate.
+        let host = MockHost::new(10, 10);
+        let mut pb = playback();
+        for name in ["", "Office\0Other"] {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                run(
+                    &mut RasCommand {
+                        connection_name: name.into(),
+                    },
+                    &host,
+                    &mut pb,
+                );
+            }));
+            assert!(result.is_err(), "name {name:?} must error");
+        }
+        assert!(host.vpn.lock().unwrap().is_empty());
+        pb.stopped.store(true, Ordering::SeqCst);
+        run(
+            &mut RasCommand {
+                connection_name: String::new(),
+            },
+            &host,
+            &mut pb,
+        );
         assert!(host.vpn.lock().unwrap().is_empty());
     }
 

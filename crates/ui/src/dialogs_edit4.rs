@@ -1206,12 +1206,22 @@ mod ras_pbk {
 /// dials with), unioned with any pbk sections found.
 pub fn ras_phonebook_connections() -> Vec<String> {
     let mut names = ras_pbk::connections();
-    for name in native_vpn_connections() {
-        if !names.iter().any(|n| n.eq_ignore_ascii_case(&name)) {
-            names.push(name);
+    names.extend(native_vpn_connections());
+    dedup_connection_names(names)
+}
+
+/// First spelling wins, case-insensitively — the same connection
+/// can appear in both phonebook files, twice in the native
+/// listing (NetworkManager names are not unique), or in both
+/// sources, and the combo must not offer it twice.
+fn dedup_connection_names(names: Vec<String>) -> Vec<String> {
+    let mut unique: Vec<String> = Vec::with_capacity(names.len());
+    for name in names {
+        if !unique.iter().any(|n| n.eq_ignore_ascii_case(&name)) {
+            unique.push(name);
         }
     }
-    names
+    unique
 }
 
 /// VPN connection names from the platform tool playback uses:
@@ -1251,20 +1261,50 @@ fn capture_tool(argv: &[&str]) -> Option<String> {
     // Drain stdout concurrently: reading it only after exit
     // deadlocks a tool whose listing exceeds the ~64 KiB pipe
     // buffer (thousands of connections) until the timeout kills
-    // it and the combo comes up empty.
+    // it and the combo comes up empty. The drained bytes live in
+    // a shared buffer so collecting them after exit can be
+    // bounded: joining the reader instead waits for pipe EOF,
+    // which a grandchild that inherited stdout (an agent the
+    // tool spawned) can delay arbitrarily after the tool itself
+    // has exited — hanging the dialog opening past the timeout
+    // this function exists to enforce.
     let stdout = child.stdout.take()?;
-    let reader = std::thread::spawn(move || {
-        use std::io::Read as _;
-        let mut buf = Vec::new();
-        let mut stdout = stdout;
-        let _ = stdout.read_to_end(&mut buf);
-        buf
-    });
+    let drained = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let drain_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    {
+        let drained = std::sync::Arc::clone(&drained);
+        let drain_done = std::sync::Arc::clone(&drain_done);
+        std::thread::spawn(move || {
+            use std::io::Read as _;
+            let mut stdout = stdout;
+            let mut chunk = [0u8; 8192];
+            loop {
+                match stdout.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => drained
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .extend_from_slice(&chunk[..n]),
+                }
+            }
+            drain_done.store(true, std::sync::atomic::Ordering::Relaxed);
+        });
+    }
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
     loop {
         match child.try_wait() {
             Ok(Some(status)) if status.success() => {
-                let out = reader.join().ok()?;
+                // Bounded grace for output still in flight; a
+                // grandchild holding stdout open must not stall
+                // the dialog (see above). Whatever arrived by
+                // then is the listing.
+                let grace = std::time::Instant::now() + std::time::Duration::from_millis(500);
+                while std::time::Instant::now() < grace
+                    && !drain_done.load(std::sync::atomic::Ordering::Relaxed)
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                let out = drained.lock().unwrap_or_else(|e| e.into_inner());
                 return Some(String::from_utf8_lossy(&out).into_owned());
             }
             Ok(Some(_)) => return None,
@@ -1281,8 +1321,10 @@ fn capture_tool(argv: &[&str]) -> Option<String> {
 }
 
 /// Parse `nmcli -t -f NAME,TYPE connection show` terse output,
-/// keeping only VPN-type connections (`vpn`, `wireguard`) — the
-/// ones `RASCONNECT` can meaningfully activate. Terse mode escapes
+/// keeping the dial-up/VPN connection types (`vpn`, `wireguard`,
+/// plus the `pppoe`/`gsm`/`cdma` dial-up types the Windows
+/// phonebook and macOS PPP listings include) — the ones
+/// `RASCONNECT` can meaningfully activate. Terse mode escapes
 /// `:` and `\` inside values with a backslash; the type field
 /// never contains either, so the last `:` is the separator.
 #[cfg(any(target_os = "linux", test))]
@@ -1290,7 +1332,7 @@ fn parse_nmcli_connections(out: &str) -> Vec<String> {
     out.lines()
         .filter_map(|line| {
             let (name, kind) = line.rsplit_once(':')?;
-            if !matches!(kind.trim(), "vpn" | "wireguard") {
+            if !matches!(kind.trim(), "vpn" | "wireguard" | "pppoe" | "gsm" | "cdma") {
                 return None;
             }
             let mut unescaped = String::with_capacity(name.len());
@@ -4845,6 +4887,8 @@ mod tests {
                    Home WG:wireguard\n\
                    Weird\\: Name:vpn\n\
                    Back\\\\slash:vpn\n\
+                   DSL Dial-up:pppoe\n\
+                   Mobile Broadband:gsm\n\
                    lo:loopback\n";
         assert_eq!(
             parse_nmcli_connections(out),
@@ -4853,6 +4897,8 @@ mod tests {
                 "Home WG".to_string(),
                 "Weird: Name".to_string(),
                 "Back\\slash".to_string(),
+                "DSL Dial-up".to_string(),
+                "Mobile Broadband".to_string(),
             ]
         );
         assert!(parse_nmcli_connections("").is_empty());
@@ -4884,6 +4930,42 @@ mod tests {
         ])
         .expect("large listing captured");
         assert_eq!(out.lines().count(), 4000);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ras_capture_tool_does_not_wait_for_grandchild_stdout() {
+        // Regression: collecting the listing by joining the reader
+        // thread waits for pipe EOF, which a grandchild that
+        // inherited stdout delays long after the tool exited —
+        // opening the dialog hung past the 3 s timeout. The
+        // listing that already arrived must come back promptly.
+        let started = std::time::Instant::now();
+        let out = capture_tool(&["/bin/sh", "-c", "sleep 10 & echo 'Office VPN:vpn'; exit 0"])
+            .expect("listing captured");
+        assert_eq!(out.trim(), "Office VPN:vpn");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "waited on grandchild stdout: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn ras_connection_names_dedup_across_sources() {
+        // The same connection in both phonebook files, twice in
+        // the native listing, or in both sources is offered once,
+        // first spelling wins.
+        assert_eq!(
+            dedup_connection_names(vec![
+                "Office VPN".into(),
+                "office vpn".into(),
+                "Home WG".into(),
+                "Home WG".into(),
+            ]),
+            vec!["Office VPN".to_string(), "Home WG".to_string()]
+        );
+        assert!(dedup_connection_names(Vec::new()).is_empty());
     }
 
     #[test]

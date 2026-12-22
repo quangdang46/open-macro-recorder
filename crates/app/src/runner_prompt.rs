@@ -306,6 +306,82 @@ struct PendingPrompt {
     fallback: PromptReply,
 }
 
+/// System alert sound a prompt dialog carries, mirroring the icon of
+/// the native message box it stands in for: the OS plays the sound
+/// associated with that icon when the box appears. The runner's
+/// dialogs are custom-drawn, so without this they appeared silently
+/// even though the same MESSAGE BOX / IF MESSAGE in the main window
+/// (a real native box) dings. The captioned box has no icon and the
+/// PromptForm modes are plain forms — both stay silent, like their
+/// native counterparts.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum AlertSound {
+    None,
+    Information,
+    Question,
+}
+
+fn alert_sound_for(req: &RunnerPromptRequest) -> AlertSound {
+    match req {
+        // MESSAGE BOX / engine error reports: Information icon.
+        RunnerPromptRequest::MessageOk { .. } => AlertSound::Information,
+        // IF MESSAGE: Question icon.
+        RunnerPromptRequest::Confirm { .. } => AlertSound::Question,
+        RunnerPromptRequest::MessageCaptioned { .. }
+        | RunnerPromptRequest::PromptString { .. }
+        | RunnerPromptRequest::PromptInt { .. } => AlertSound::None,
+    }
+}
+
+/// Win32 `MB_ICON*` value naming the system sound for `sound`
+/// (`MB_ICONINFORMATION` 0x40, `MB_ICONQUESTION` 0x20), or `None`
+/// for a silent dialog. Pure so the mapping is unit-testable off
+/// Windows.
+#[cfg(any(windows, test))]
+fn alert_sound_style(sound: AlertSound) -> Option<u32> {
+    match sound {
+        AlertSound::None => None,
+        AlertSound::Information => Some(0x40),
+        AlertSound::Question => Some(0x20),
+    }
+}
+
+/// Play `sound` once, fire-and-forget: the native call queues the
+/// system sound and returns immediately, so it never blocks the
+/// macro (the dialog itself is what blocks the worker), and a stop
+/// or pause neither needs nor gets a way to cut a short OS-owned
+/// alert sound — exactly like the native box. Best-effort: a
+/// failure (no sound device, sounds disabled in the user's scheme)
+/// is silent, because the dialog is already on screen and a
+/// compiled macro has no console to warn on. Linux has no standard
+/// alert-sound call without spawning a helper player, so the
+/// dialog stays silent there, like the main window's Linux boxes.
+fn play_alert_sound(sound: AlertSound) {
+    #[cfg(windows)]
+    if let Some(style) = alert_sound_style(sound) {
+        // SAFETY: `MessageBeep` takes only the style value; it
+        // queues the associated system sound asynchronously.
+        unsafe {
+            windows_sys::Win32::System::Diagnostics::Debug::MessageBeep(style);
+        }
+    }
+    #[cfg(target_os = "macos")]
+    if sound != AlertSound::None {
+        // AppKit's alert sound (the user's chosen one, at their
+        // alert volume); macOS has a single alert sound, so
+        // Information and Question share it. Already linked via
+        // the objc2-app-kit dependency the strip chrome uses.
+        extern "C" {
+            fn NSBeep();
+        }
+        // SAFETY: `NSBeep` takes no arguments and only queues the
+        // system alert sound.
+        unsafe { NSBeep() }
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let _ = sound;
+}
+
 /// UI-thread prompt service: owns the request receiver and the set of
 /// open dialogs. [`Self::drain`] runs on every strip tick (and on the
 /// prompt-only loop's tick); [`Self::shutdown`] answers everything
@@ -683,6 +759,7 @@ impl PromptService {
     /// component error, show() error) answers with the fallback so the
     /// worker never wedges.
     fn spawn(&self, req: RunnerPromptRequest) {
+        let sound = alert_sound_for(&req);
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             match req {
                 RunnerPromptRequest::MessageOk { text, reply } => {
@@ -694,6 +771,7 @@ impl PromptService {
                         "",
                         reply,
                         PromptReply::Ok,
+                        sound,
                     );
                 }
                 RunnerPromptRequest::MessageCaptioned {
@@ -712,6 +790,7 @@ impl PromptService {
                         "",
                         reply,
                         PromptReply::Ok,
+                        sound,
                     );
                 }
                 RunnerPromptRequest::Confirm { text, reply } => {
@@ -723,6 +802,7 @@ impl PromptService {
                         "",
                         reply,
                         PromptReply::Yes(false),
+                        sound,
                     );
                 }
                 RunnerPromptRequest::PromptString {
@@ -740,6 +820,7 @@ impl PromptService {
                         "",
                         reply,
                         PromptReply::Text(String::new()),
+                        sound,
                     );
                 }
                 RunnerPromptRequest::PromptInt {
@@ -755,6 +836,7 @@ impl PromptService {
                         "",
                         reply,
                         PromptReply::Int(default_value),
+                        sound,
                     );
                 }
             }
@@ -799,6 +881,7 @@ impl PromptService {
         string_value: &str,
         reply: mpsc::Sender<PromptReply>,
         fallback: PromptReply,
+        sound: AlertSound,
     ) {
         let dlg = match RunnerPromptDialog::new() {
             Ok(d) => d,
@@ -888,6 +971,11 @@ impl PromptService {
             done.set(true);
             return;
         }
+        // The box is on screen: ding like the native message box
+        // it stands in for (once, here — never on a failed show,
+        // whose fallback answer must stay silent, and never again
+        // on later drain ticks).
+        play_alert_sound(sound);
         // Centre on the primary working area (PromptForm is
         // `StartPosition=CenterScreen`; MessageBox centres on its owner —
         // the strip — approximated by screen centre). AFTER show:
@@ -1076,6 +1164,71 @@ mod tests {
         assert!(!eng::PlaybackHost::confirm_yes_no(&host, "q?"));
         assert_eq!(eng::PlaybackHost::prompt_int(&host, "t", 3), 3);
         eng::PlaybackHost::show_message_blocking(&host, "m");
+    }
+
+    /// The runner's custom-drawn boxes must ding like the native
+    /// message boxes they stand in for: MESSAGE BOX (Information
+    /// icon) and IF MESSAGE (Question icon) carry their icon's
+    /// system sound, while the icon-less captioned box and the
+    /// PromptForm modes stay silent. Before this the compiled
+    /// runner's MESSAGE BOX / IF MESSAGE appeared silently on
+    /// every platform, unlike the same commands in the main
+    /// window.
+    #[test]
+    fn alert_sound_matches_dialog_icon() {
+        let (reply, _rx) = mpsc::channel();
+        let cases = [
+            (
+                RunnerPromptRequest::MessageOk {
+                    text: "hi".into(),
+                    reply: reply.clone(),
+                },
+                AlertSound::Information,
+                Some(0x40),
+            ),
+            (
+                RunnerPromptRequest::Confirm {
+                    text: "q?".into(),
+                    reply: reply.clone(),
+                },
+                AlertSound::Question,
+                Some(0x20),
+            ),
+            (
+                RunnerPromptRequest::MessageCaptioned {
+                    text: "hi".into(),
+                    caption: "cap".into(),
+                    reply: reply.clone(),
+                },
+                AlertSound::None,
+                None,
+            ),
+            (
+                RunnerPromptRequest::PromptString {
+                    text: "t".into(),
+                    multiline: true,
+                    reply: reply.clone(),
+                },
+                AlertSound::None,
+                None,
+            ),
+            (
+                RunnerPromptRequest::PromptInt {
+                    text: "t".into(),
+                    default_value: 1,
+                    reply,
+                },
+                AlertSound::None,
+                None,
+            ),
+        ];
+        for (req, sound, style) in cases {
+            assert_eq!(alert_sound_for(&req), sound);
+            assert_eq!(alert_sound_style(sound), style);
+        }
+        // Silent dialogs are a no-op on every platform (and must
+        // not panic where there is no alert-sound backend).
+        play_alert_sound(AlertSound::None);
     }
 
     /// A live receiver that never answers still can't wedge forever in
