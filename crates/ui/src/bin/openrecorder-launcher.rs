@@ -401,10 +401,33 @@ fn main_inner() -> ExitCode {
             // a crafted argument must not forge extra log lines or
             // smuggle terminal escapes/bidi controls into stderr.
             // An ordinary argument renders exactly as before.
-            openrecorder_engine::err_line!(
-                "openrecorder-launcher: unknown argument `{}`",
-                bounded_display_line(arg)
-            );
+            // A near-miss spelling (`nominimze`, `--nominimize`,
+            // `NoMinimize`) names the likely option, and a known
+            // flag handed an `=value` it does not take
+            // (`nominimize=1`, `--help=x`) says so instead of
+            // posing as an unknown argument — the same hints the
+            // compile/runner usage errors give. The hint carries
+            // a known name only, never any part of the typed
+            // argument.
+            let rendered = bounded_display_line(arg);
+            let known = ["nominimize", "-h", "--help", "-V", "--version"];
+            match openrecorder_app::cli::unknown_arg_hint(arg, &known, &known) {
+                Some(openrecorder_app::cli::UnknownArgHint::DoesNotTakeValue(name)) => {
+                    openrecorder_engine::err_line!(
+                        "openrecorder-launcher: `{name}` does not take a value"
+                    );
+                }
+                Some(openrecorder_app::cli::UnknownArgHint::DidYouMean(name)) => {
+                    openrecorder_engine::err_line!(
+                        "openrecorder-launcher: unknown argument `{rendered}` (did you mean `{name}`?)"
+                    );
+                }
+                None => {
+                    openrecorder_engine::err_line!(
+                        "openrecorder-launcher: unknown argument `{rendered}`"
+                    );
+                }
+            }
         }
         openrecorder_engine::err_line!("usage: openrecorder-launcher [nominimize]");
         return ExitCode::FAILURE;
@@ -6099,5 +6122,10 @@ mod tests {
             "error sinks must render via bounded_error_line"
         );
         assert_eq!(src.matches(concat!("bounded_display_line(", "arg)")).count(), 1);
+        // The unknown-argument diagnostic keeps its near-miss /
+        // does-not-take-a-value hint (shared helper, known names
+        // only — the typed argument still renders bounded above).
+        let hint = concat!("unknown_arg_hint", "(");
+        assert_eq!(src.matches(hint).count(), 1);
     }
 }

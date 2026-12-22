@@ -314,6 +314,47 @@ pub fn option_suggestion<'a>(arg: &str, known: &[&'a str]) -> Option<&'a str> {
         .map(|(_, k)| k)
 }
 
+/// What to add to a GUI binary's unknown-argument usage error:
+/// the likely option for a near-miss spelling, or the fact that a
+/// known flag was handed a value it does not take. The payload is
+/// always one of the caller's known option names, never any part
+/// of the typed argument, so a crafted argument (controls,
+/// zero-width/bidi chars, a forged extra line in an `=value`
+/// tail) cannot smuggle anything into the diagnostic through
+/// the hint; the caller renders the typed argument itself
+/// through its bounded escaped-line helper, as before.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnknownArgHint<'a> {
+    DidYouMean(&'a str),
+    DoesNotTakeValue(&'a str),
+}
+
+/// Hint for an argument a GUI binary does not understand, given
+/// its `known` options (suggestion candidates) and the subset
+/// `no_value` that take no `=value`. A known no-value flag handed
+/// `--flag=x` is reported as such instead of as an unknown
+/// argument (sending the user hunting for a spelling mistake
+/// that is not there); otherwise [`option_suggestion`] names the
+/// likely option for a near miss. An exact known spelling in a
+/// position where it is not accepted (after `--`, a second
+/// positional flag) gets no hint — suggesting it back would be
+/// nonsense. `None` for a genuinely unknown argument.
+pub fn unknown_arg_hint<'a>(
+    arg: &str,
+    known: &[&'a str],
+    no_value: &[&'a str],
+) -> Option<UnknownArgHint<'a>> {
+    if let Some((name, _value)) = arg.split_once('=') {
+        if let Some(hit) = no_value.iter().find(|k| **k == name) {
+            return Some(UnknownArgHint::DoesNotTakeValue(hit));
+        }
+    }
+    if known.contains(&arg) {
+        return None;
+    }
+    option_suggestion(arg, known).map(UnknownArgHint::DidYouMean)
+}
+
 /// Levenshtein distance over chars (option names are short ASCII,
 /// but a typed argument need not be).
 fn edit_distance(a: &str, b: &str) -> usize {
@@ -972,6 +1013,137 @@ mod tests {
         assert_eq!(
             option_suggestion(&format!("--{}", "o".repeat(200)), &known),
             None
+        );
+    }
+
+    #[test]
+    fn unknown_arg_hint_suggests_gui_and_launcher_near_misses() {
+        // The GUI binary's public options (`--play` takes a value,
+        // the rest do not) and the launcher's (none take a value).
+        let gui = [
+            "/a",
+            "/c",
+            "/sched",
+            "--play",
+            "-h",
+            "--help",
+            "-V",
+            "--version",
+        ];
+        let gui_no_value = [
+            "/a",
+            "/c",
+            "/sched",
+            "/restart-admin",
+            "-h",
+            "--help",
+            "-V",
+            "--version",
+        ];
+        let launcher = ["nominimize", "-h", "--help", "-V", "--version"];
+        // Near-miss typo / wrong prefix / case names the likely
+        // option, like the compile/runner usage errors already do.
+        for (arg, want) in [
+            ("--playy", "--play"),
+            ("--ply", "--play"),
+            ("-play", "--play"),
+            ("--sched", "/sched"),
+            ("/schd", "/sched"),
+            ("/A", "/a"),
+            ("-a", "/a"),
+            ("--hel", "--help"),
+            ("--verson", "--version"),
+            // An `=value` tail does not hide a near-miss name.
+            ("--playy=x.mcr", "--play"),
+        ] {
+            assert_eq!(
+                unknown_arg_hint(arg, &gui, &gui_no_value),
+                Some(UnknownArgHint::DidYouMean(want)),
+                "{arg}"
+            );
+        }
+        for (arg, want) in [
+            ("nominimze", "nominimize"),
+            ("NoMinimize", "nominimize"),
+            ("--nominimize", "nominimize"),
+            ("nominimise", "nominimize"),
+            ("--hel", "--help"),
+        ] {
+            assert_eq!(
+                unknown_arg_hint(arg, &launcher, &launcher),
+                Some(UnknownArgHint::DidYouMean(want)),
+                "{arg}"
+            );
+        }
+        // Genuinely unknown / far arguments get no guess, and an
+        // exact known spelling in a position where it is not
+        // accepted (after `--`, or a second `nominimize`) is not
+        // "suggested" back at the user.
+        for arg in [
+            "--bogus",
+            "--minimised",
+            "notes.txt",
+            "x.mcr",
+            "/a",
+            "--help",
+        ] {
+            assert_eq!(unknown_arg_hint(arg, &gui, &gui_no_value), None, "{arg}");
+        }
+        for arg in ["--bogus", "--minimised", "x.mcr", "nominimize"] {
+            assert_eq!(unknown_arg_hint(arg, &launcher, &launcher), None, "{arg}");
+        }
+        // A known flag handed an `=value` it does not take is
+        // reported as such, not as an unknown argument; `--play`
+        // DOES take a value, so it is never reported this way.
+        for (arg, want) in [
+            ("/a=1", "/a"),
+            ("/sched=x", "/sched"),
+            ("--help=x", "--help"),
+            ("-V=x", "-V"),
+        ] {
+            assert_eq!(
+                unknown_arg_hint(arg, &gui, &gui_no_value),
+                Some(UnknownArgHint::DoesNotTakeValue(want)),
+                "{arg}"
+            );
+        }
+        assert_eq!(
+            unknown_arg_hint("nominimize=1", &launcher, &launcher),
+            Some(UnknownArgHint::DoesNotTakeValue("nominimize"))
+        );
+        assert_ne!(
+            unknown_arg_hint("--play=x.mcr", &gui, &gui_no_value),
+            Some(UnknownArgHint::DoesNotTakeValue("--play"))
+        );
+        // The hint only ever carries a known option name, never
+        // any part of the typed argument: a value (or name) full
+        // of controls / zero-width chars cannot forge a line or
+        // smuggle escapes through the hint. The caller renders
+        // the typed argument itself through its bounded escaped
+        // line helper, as before.
+        for arg in [
+            "--help=\nforged\u{1b}[31m",
+            "/a=\u{200b}\u{202e}x",
+            "--play\u{200b}",
+        ] {
+            match unknown_arg_hint(arg, &gui, &gui_no_value) {
+                Some(UnknownArgHint::DidYouMean(name))
+                | Some(UnknownArgHint::DoesNotTakeValue(name)) => {
+                    assert!(
+                        gui.contains(&name) || gui_no_value.contains(&name),
+                        "{arg:?} -> {name:?}"
+                    );
+                    assert!(
+                        !name.contains(['\n', '\u{1b}', '\u{200b}', '\u{202e}']),
+                        "{name:?}"
+                    );
+                }
+                None => {}
+            }
+        }
+        assert_eq!(
+            unknown_arg_hint("--help=\nforged", &gui, &gui_no_value),
+            Some(UnknownArgHint::DoesNotTakeValue("--help"))
         );
     }
 

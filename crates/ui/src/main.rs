@@ -542,10 +542,55 @@ fn main_inner() -> ExitCode {
             // a crafted argument must not forge extra log lines or
             // smuggle terminal escapes/bidi controls into stderr.
             // An ordinary argument renders exactly as before.
-            openrecorder_engine::err_line!(
-                "openrecorder: unknown argument `{}`",
-                ui::file_drop::path_notice_line(Path::new(arg))
-            );
+            // A near-miss spelling (`--playy`, `/A`, `--sched`)
+            // names the likely option, and a known flag handed an
+            // `=value` it does not take (`--help=x`, `/a=1`) says
+            // so instead of posing as an unknown argument — the
+            // same hints the compile/runner usage errors give.
+            // `--play` takes a value, so it is a suggestion
+            // candidate only; the internal `/restart-admin` is
+            // never suggested, only recognised when typed exactly
+            // with a value. The hint carries a known name only,
+            // never any part of the typed argument.
+            let rendered = ui::file_drop::path_notice_line(Path::new(arg));
+            let hint = arg.to_str().and_then(|text| {
+                app::cli::unknown_arg_hint(
+                    text,
+                    &[
+                        "/a",
+                        "/c",
+                        "/sched",
+                        "--play",
+                        "-h",
+                        "--help",
+                        "-V",
+                        "--version",
+                    ],
+                    &[
+                        "/a",
+                        "/c",
+                        "/sched",
+                        "/restart-admin",
+                        "-h",
+                        "--help",
+                        "-V",
+                        "--version",
+                    ],
+                )
+            });
+            match hint {
+                Some(app::cli::UnknownArgHint::DoesNotTakeValue(name)) => {
+                    openrecorder_engine::err_line!("openrecorder: `{name}` does not take a value");
+                }
+                Some(app::cli::UnknownArgHint::DidYouMean(name)) => {
+                    openrecorder_engine::err_line!(
+                        "openrecorder: unknown argument `{rendered}` (did you mean `{name}`?)"
+                    );
+                }
+                None => {
+                    openrecorder_engine::err_line!("openrecorder: unknown argument `{rendered}`");
+                }
+            }
         }
         openrecorder_engine::err_line!(
             "usage: openrecorder [file.mcr] [/a] [/c] [/sched]\n       \
@@ -4499,6 +4544,11 @@ mod tests {
         assert_eq!(src.matches(verbatim).count(), 0);
         let unknown_arg = concat!("path_notice_line(Path::new(", "arg))");
         assert_eq!(src.matches(unknown_arg).count(), 1);
+        // The unknown-argument diagnostic keeps its near-miss /
+        // does-not-take-a-value hint (shared helper, known names
+        // only — the typed argument still renders bounded above).
+        let hint = concat!("unknown_arg_hint", "(");
+        assert_eq!(src.matches(hint).count(), 1);
         let description = concat!("cannot_load_description(&path, ", "&e)");
         assert_eq!(src.matches(description).count(), 3);
     }
