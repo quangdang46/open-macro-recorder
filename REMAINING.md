@@ -6,6 +6,22 @@ verified on the target platform.
 
 ## Snapshot (2026-12-17)
 
+- Two more audit slices merged 2026-12-22 (merged head
+  5b002fa, targeted green `-j1`: engine trailing_colon
+  4/0 + lone_colon 2/0, app unknown_arg_hint 1/0, ui
+  unrepresentable 5/0 Xvfb; third slice, schedule-dialog
+  prefill, audited stale with no commit): MESSAGE BOX /
+  IF MESSAGE text ending in " :" (or exactly ":") now
+  survives save/reload like TYPE TEXT, middle-field
+  IF CLIPBOARD / SET CLIPBOARD lone ":" is no longer
+  refused by its dialog, and the GUI/launcher binaries
+  suggest near-miss options in unknown-argument errors
+  (known flag given an =value says so) like the
+  compile/runner tools. Residuals: other free-text
+  fields' trailing-colon round-trip under audit,
+  native picker behaviour and real Windows/macOS/desktop
+  behaviour remain DOC-20, maintainer decisions,
+  glyph/halftone oracle.
 - Three more audit slices merged 2026-12-22 (merged head
   82ac8cc + stdio-guard fix 3cd7958, targeted green `-j1`:
   engine type_text_ 29/0, app option_suggestion/stdio
