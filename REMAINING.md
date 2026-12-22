@@ -7,6 +7,30 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Three more audit slices merged 2026-12-23 (merged head
+  7f86c13, targeted green `-j1`: engine lib 11/0 covering
+  stoppable launch defaults, macOS admin shell command,
+  key-name/event parsing, side-button orphan release):
+  OPEN FILE / OPEN WEBSITE trait defaults no longer launch
+  when stop is already set at entry, and macOS run-as-admin
+  OPEN FILE keeps the working directory and abandons the
+  password-prompt wait on stop instead of holding playback
+  finish for up to ten minutes; Keyboard lines now accept
+  the key names the UI itself displays (PageUp, LWin,
+  LShiftKey, Oem1, …), any ASCII case and padding, instead
+  of silently parsing to VK 0, and a mis-cased event name
+  (keydown/KEYPRESS) no longer degrades to KeyUp and breaks
+  chord pairing; recording drops orphan side-button
+  releases (Other(524) with no recorded press) like
+  Left/Right/Middle, so playback no longer teleports the
+  cursor to a stray release point. Residuals: unknown key
+  names in a .mcr still parse to 0 and unknown events to
+  KeyUp (historical catch-arm), the EditKeyboard dialog
+  still validates event case exactly, side-button
+  press/release stays inert on playback by design, an
+  approved-after-stop macOS admin prompt can still launch,
+  and real Windows/macOS/desktop behaviour remains DOC-20,
+  maintainer decisions, glyph/halftone oracle.
+- Three more audit slices merged 2026-12-23 (merged head
   9153480, targeted green `-j1`: engine lib 9/0 covering
   overflow-inverted region, inverted/offscreen find-pixel,
   tolerance extremes, pick_stream, mapper NaN, IF MESSAGE /
