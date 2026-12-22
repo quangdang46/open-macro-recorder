@@ -1367,9 +1367,17 @@ fn clipboard_read_back_landed(host: &dyn PlatformHost, want: &str) -> bool {
 /// so a tab on either side can only have arrived by paste and
 /// reads as the gap the row shows. The line/paragraph separators
 /// are likewise breaks that a single-line row and prompt can only
-/// show as a gap. The serialization's own newline is NOT folded:
-/// it is the row boundary, and folding it would let a query match
-/// across rows.
+/// show as a gap. Every other control char joins them in
+/// [`find_search_chars`]: the row detail flattens all of them to
+/// a space, so a vertical tab / form feed / NEL (the remaining
+/// Unicode whitespace) or any other C0/C1/DEL control on either
+/// side reads as that gap too. The serialization's own newline
+/// is NOT folded on the document side: it is the row boundary,
+/// and folding it would let a query match across rows. A newline
+/// in the query (pasted, since the prompt is one line) does fold
+/// to the space, a CRLF pair to one space like the row shows, so
+/// a pasted two-line query reads as its space spelling and still
+/// cannot match across rows.
 fn is_space_lookalike(c: char) -> bool {
     matches!(
         c,
@@ -1475,7 +1483,12 @@ fn push_canonical(
 /// canonically precedes) are the same word too. Compatibility
 /// spellings are NOT folded: a ligature stays itself, so "file"
 /// does not match a row spelled with the ﬁ ligature.
-fn find_search_chars(text: &str) -> Vec<(char, usize)> {
+///
+/// `is_query` distinguishes the two sides only for the newline:
+/// in the document it is the row boundary and stays verbatim,
+/// in the query it is a pasted line break and folds to the
+/// space (a CRLF pair to one space, as the row shows it).
+fn find_search_chars(text: &str, is_query: bool) -> Vec<(char, usize)> {
     let chars: Vec<(char, usize)> = text.char_indices().map(|(i, c)| (c, i)).collect();
     let plain: Vec<char> = chars.iter().map(|&(c, _)| c).collect();
     let keep_tag = openrecorder_engine::display_text::flag_tag_keep_mask(&plain);
@@ -1486,6 +1499,17 @@ fn find_search_chars(text: &str) -> Vec<(char, usize)> {
             push_canonical(&decomp, c, off, &mut out, 0);
         } else if is_space_lookalike(c) {
             out.push((' ', off));
+        } else if c.is_control() {
+            // The row detail flattens every control char to a
+            // space, so each one matches as the gap it shows
+            // as — except the document newline, which is the
+            // row boundary. A query CRLF is one pasted line
+            // break, hence one space, not two.
+            if c == '\n' && !is_query {
+                out.push(('\n', off));
+            } else if !(is_query && c == '\n' && i > 0 && plain[i - 1] == '\r') {
+                out.push((' ', off));
+            }
         } else if openrecorder_engine::display_text::escapes_in_context(
             c,
             i.checked_sub(1).map(|j| plain[j]),
@@ -4182,11 +4206,11 @@ impl AppState {
         // 'i' + combining dot, so a plain "i" query matched it, and
         // it leaves 'ſ'/'µ' unfolded, so "secret"/"μ" missed rows
         // containing them. The shared invisible set drops out of
-        // needle and haystack alike and space lookalikes match as
-        // the plain space and both sides are canonically
+        // needle and haystack alike, space lookalikes and control
+        // chars match as the plain space, and both sides are canonically
         // decomposed (see `find_search_chars`), so a pasted query
         // matches the text as it reads, decomposed or precomposed.
-        let needle: Vec<char> = find_search_chars(text)
+        let needle: Vec<char> = find_search_chars(text, true)
             .into_iter()
             .map(|(c, _)| c)
             .collect();
@@ -4201,7 +4225,7 @@ impl AppState {
         // Remember for prefill even if nothing matches below.
         self.find_query = text.to_string();
         let all = self.collection.to_lines();
-        let haystack = find_search_chars(&all);
+        let haystack = find_search_chars(&all, false);
         if needle.len() > haystack.len() {
             // Longer than the whole document: cannot match, and
             // the scan below stays linear in document + query
@@ -4232,7 +4256,7 @@ impl AppState {
                 // format chars, which space it carries or whether
                 // it is decomposed is the same search and advances
                 // instead of restarting.
-                if find_search_chars(query)
+                if find_search_chars(query, true)
                     .into_iter()
                     .map(|(c, _)| c)
                     .eq(needle.iter().copied())
@@ -8410,6 +8434,69 @@ mod tests {
     }
 
     #[test]
+    fn find_treats_control_chars_as_space_on_both_sides() {
+        // The command-list row flattens every control char to a
+        // space (a CRLF pair to one space), so a row carrying a
+        // vertical tab, form feed, NEL or any other C0/C1/DEL
+        // control reads as two words with a gap, and a query
+        // pasted from a PDF/web page routinely carries one where
+        // the row has a plain space. Kept verbatim, the
+        // plain-space spelling could never reach such a row and
+        // a control-carrying query could never match the
+        // plain-space row — the same invisible-reason miss the
+        // tab/line-separator folding already fixed.
+        let mut state = state_with_commands(&[
+            "COMMENT : needle here",
+            "COMMENT : alpha\u{b}beta",
+            "COMMENT : alpha\u{c}beta",
+            "COMMENT : alpha\u{85}beta",
+            "COMMENT : alpha\u{7}beta",
+            "DELAY : 5",
+        ]);
+        // Query side: each control in the query matches the
+        // plain space in the row, including a pasted line break
+        // (LF, CR and CRLF each read as the one gap).
+        for query in [
+            "needle\u{b}here",
+            "needle\u{c}here",
+            "needle\u{85}here",
+            "needle\nhere",
+            "needle\rhere",
+            "needle\r\nhere",
+        ] {
+            assert_eq!(state.find(query), Some(0), "{query:?}");
+            state.set_selection(&[5]);
+        }
+        // Row side: the plain-space query walks the
+        // control-carrying rows in turn, then wraps past the
+        // plain-space row's own earlier match position.
+        assert_eq!(state.find("alpha beta"), Some(1));
+        assert_eq!(state.find("alpha\u{c}beta"), Some(2));
+        assert_eq!(state.find("alpha beta"), Some(3));
+        assert_eq!(state.find("alpha\r\nbeta"), Some(4));
+        assert_eq!(state.find("alpha beta"), Some(1));
+        // The gap is real: the joined spelling must not match,
+        // and a control query must not match a joined row.
+        assert_eq!(state.find("alphabeta"), None);
+        let mut joined = state_with_commands(&["COMMENT : needlehere"]);
+        assert_eq!(joined.find("needle\u{b}here"), None);
+        assert_eq!(joined.find("needle\nhere"), None);
+        // A control-only query is the space query, not the
+        // empty query: it matches the first plain space.
+        let mut state = state_with_commands(&["DELAY : 5", "COMMENT : x"]);
+        state.set_selection(&[1]);
+        assert_eq!(state.find("\u{c}"), Some(0));
+        state.set_selection(&[1]);
+        assert_eq!(state.find("\r\n"), Some(0));
+        // The serialization newline stays the row boundary on
+        // the document side: a pasted two-line query reads as
+        // the space spelling and must not match across rows.
+        let mut rows = state_with_commands(&["COMMENT : alpha", "COMMENT : beta"]);
+        assert_eq!(rows.find("alpha\nCOMMENT"), None);
+        assert_eq!(rows.find("alpha\r\nCOMMENT"), None);
+    }
+
+    #[test]
     fn find_matches_decomposed_and_precomposed_on_both_sides() {
         // The same visible word arrives decomposed from one
         // platform and precomposed from another (macOS paste is
@@ -8501,14 +8588,14 @@ mod tests {
             "\u{1f71}\u{340}\u{344}",
             "x\u{1ead}y",
         ] {
-            let got: Vec<char> = find_search_chars(text).into_iter().map(|(c, _)| c).collect();
+            let got: Vec<char> = find_search_chars(text, false).into_iter().map(|(c, _)| c).collect();
             let want: Vec<char> = nfd.normalize(text).chars().collect();
             assert_eq!(got, want, "{text:?}");
         }
         // 'x' at 0, U+1EAD (3 bytes) at 1 expanding to
         // a + dot below + circumflex in canonical order, 'y' at 4.
         assert_eq!(
-            find_search_chars("x\u{1ead}y"),
+            find_search_chars("x\u{1ead}y", false),
             vec![('x', 0), ('a', 1), ('\u{323}', 1), ('\u{302}', 1), ('y', 4)]
         );
     }
