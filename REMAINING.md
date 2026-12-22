@@ -7,6 +7,25 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Three more audit slices merged 2026-12-23 (merged head
+  66e780f, targeted green `-j1`: app lib 1/0 alert sound,
+  engine lib 3/0 VPN/RAS, ui lib 4/0 Xvfb shutdown clamp +
+  RAS listing): a stored SHUTDOWN type of i32::MIN clamps
+  to the empty selection instead of underflowing to Lock
+  (an OK would have rewritten the inert line into a real
+  lock command); Dial-up/VPN playback rejects empty or
+  NUL-bearing connection names before any backend runs,
+  the edit-dialog connection listing is bounded even when
+  a listing-tool grandchild holds stdout open, dial-up
+  types (pppoe/gsm/cdma) are listed alongside vpn/
+  wireguard, and duplicate connection names are deduped;
+  the compiled runner plays the system alert sound for
+  MESSAGE BOX / IF MESSAGE like the native boxes, while
+  icon-less and PromptForm modes stay silent. Residuals:
+  audible playback and real dial-up need a real
+  Windows/macOS desktop (DOC-20), Linux runner stays
+  silent (no standard alert-sound call), maintainer
+  decisions, glyph/halftone oracle.
+- Three more audit slices merged 2026-12-23 (merged head
   7f86c13, targeted green `-j1`: engine lib 11/0 covering
   stoppable launch defaults, macOS admin shell command,
   key-name/event parsing, side-button orphan release):
