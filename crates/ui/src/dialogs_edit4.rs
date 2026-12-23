@@ -22,8 +22,13 @@
 //!   strip a quoted/padded paste spelling before storing; RUN
 //!   CSHARP stores `Text.Trim()`; IF CLIPBOARD stores the raw text.
 //! - Single-line editors sanitize pasted CRLF on save
-//!   ([`single_line_text`]): Slint keeps the `\r`, and a stored raw
-//!   `\r` would split the `.mcr` line on reload.
+//!   (`single_line_text` in `dialogs_edit1`): Slint keeps the `\r`,
+//!   and a stored raw `\r` would split the `.mcr` line on reload.
+//!   A field left untouched keeps its stored value verbatim,
+//!   though: the field cannot hold a stored CR/LF (or a
+//!   padded/quoted path spelling), and OK must not overwrite it
+//!   with the mangled/healed spelling when only another field
+//!   changed (`preserved_*_field` in `dialogs_edit1`).
 //! - OPEN URL rejects anything that is not an `http://`/`https://`
 //!   address (case-sensitive, so `HTTP://…` still rejects) or that
 //!   carries control characters; a quoted/padded paste spelling
@@ -94,10 +99,11 @@ use slint::ComponentHandle;
 use crate::dialogs_edit1::impl_focus_field;
 use crate::dialogs_edit1::{
     arm_prevent_form_close, multiline_text, notify_reject_focus, path_field_text,
-    reject_escaped_field_unrepresentable, reject_escaped_last_field_unrepresentable,
-    reject_last_field_separator, reject_repeat_prompt_unrepresentable, reject_trailing_nul,
-    single_line_text,
-    DialogOutcome, DialogReject, EditDialogHooks, FocusField, NotifyRequest,
+    preserved_path_field, preserved_single_line_field, preserved_text_field,
+    preserved_trimmed_field, reject_escaped_field_unrepresentable,
+    reject_escaped_last_field_unrepresentable, reject_last_field_separator,
+    reject_repeat_prompt_unrepresentable, reject_trailing_nul, DialogOutcome, DialogReject,
+    EditDialogHooks, FocusField, NotifyRequest,
 };
 use crate::dialogs_edit2::{
     lock_command, notify_reject, string_model, INVALID_PATH_MESSAGE, INVALID_TEXT_MESSAGE,
@@ -360,19 +366,21 @@ impl CommentDraft {
 
     /// `SaveCommand` — `Trim()==""` rejected; the TRIMMED text stored.
     pub fn apply(&self, cmd: &mut dyn MacroCommand) -> Result<(), DialogReject> {
-        if !matches!(cmd.edit_dialog_fields(), Some(EditDialogFields::Comment(_))) {
-            return Err(DialogReject::WrongCommand);
-        }
-        let sanitized = comment_text(&self.text);
-        let text = sanitized.trim();
-        if text.is_empty() {
+        let prev = match cmd.edit_dialog_fields() {
+            Some(EditDialogFields::Comment(f)) => f,
+            _ => return Err(DialogReject::WrongCommand),
+        };
+        let comment = preserved_single_line_field(&prev.text, &self.text, |text| {
+            comment_text(text).trim().to_string()
+        });
+        if comment.normalized.is_empty() {
             return Err(DialogReject::MessageFocused {
                 text: INVALID_COMMENT_MESSAGE,
                 focus: "comment",
             });
         }
         cmd.apply_edit_dialog_fields(&EditDialogFields::Comment(CommentDialogFields {
-            text: text.to_string(),
+            text: comment.stored,
         }));
         Ok(())
     }
@@ -524,9 +532,10 @@ impl GotoDraft {
     /// `SaveCommand` — blank (after `Trim`) rejected; the combo text is
     /// stored VERBATIM.
     pub fn apply(&self, cmd: &mut dyn MacroCommand) -> Result<(), DialogReject> {
-        if !matches!(cmd.edit_dialog_fields(), Some(EditDialogFields::Goto(_))) {
-            return Err(DialogReject::WrongCommand);
-        }
+        let prev = match cmd.edit_dialog_fields() {
+            Some(EditDialogFields::Goto(f)) => f,
+            _ => return Err(DialogReject::WrongCommand),
+        };
         if self.label_name.trim().is_empty() {
             return Err(DialogReject::MessageFocused {
                 text: INVALID_LABEL_MESSAGE,
@@ -539,9 +548,13 @@ impl GotoDraft {
         // spelling is referenceable except a trailing NUL, which
         // the loader strips as line-boundary padding (and LABEL
         // refuses it too, so the pair stays matchable).
-        let label_name = single_line_text(&self.label_name);
-        reject_trailing_nul(&label_name)?;
-        cmd.apply_edit_dialog_fields(&EditDialogFields::Goto(GotoDialogFields { label_name }));
+        let label = preserved_text_field(&prev.label_name, &self.label_name);
+        if label.needs_representability_check() {
+            reject_trailing_nul(&label.stored)?;
+        }
+        cmd.apply_edit_dialog_fields(&EditDialogFields::Goto(GotoDialogFields {
+            label_name: label.stored,
+        }));
         Ok(())
     }
 
@@ -915,12 +928,12 @@ impl LabelDraft {
 
     /// `SaveCommand` — `Trim()==""` rejected; the TRIMMED name stored.
     pub fn apply(&self, cmd: &mut dyn MacroCommand) -> Result<(), DialogReject> {
-        if !matches!(cmd.edit_dialog_fields(), Some(EditDialogFields::Label(_))) {
-            return Err(DialogReject::WrongCommand);
-        }
-        let sanitized = single_line_text(&self.label_name);
-        let name = sanitized.trim();
-        if name.is_empty() {
+        let prev = match cmd.edit_dialog_fields() {
+            Some(EditDialogFields::Label(f)) => f,
+            _ => return Err(DialogReject::WrongCommand),
+        };
+        let label = preserved_trimmed_field(&prev.label_name, &self.label_name);
+        if label.normalized.is_empty() {
             return Err(DialogReject::MessageFocused {
                 text: INVALID_LABEL_MESSAGE,
                 focus: "label",
@@ -932,9 +945,11 @@ impl LabelDraft {
         // trailing NUL, which is still at the line boundary the
         // loader strips padding from (the trim above can expose
         // one from "abc\0 ").
-        reject_trailing_nul(name)?;
+        if label.needs_representability_check() {
+            reject_trailing_nul(&label.stored)?;
+        }
         cmd.apply_edit_dialog_fields(&EditDialogFields::Label(LabelDialogFields {
-            label_name: name.to_string(),
+            label_name: label.stored,
         }));
         Ok(())
     }
@@ -1039,17 +1054,16 @@ impl PlayMacroDraft {
     /// `SaveCommand` — blank path rejected, then length > 256
     /// rejected with the long-path text. A quoted "copy as path"
     /// spelling / stray surrounding spaces strip first
-    /// (`path_field_text`), so the length gate measures the path
-    /// that will actually be stored and played.
+    /// (`path_field_text`), so the length gate measures the
+    /// normalised spelling the user sees; an untouched stored
+    /// spelling (CR/LF, padding) is kept verbatim instead.
     pub fn apply(&self, cmd: &mut dyn MacroCommand) -> Result<(), DialogReject> {
-        if !matches!(
-            cmd.edit_dialog_fields(),
-            Some(EditDialogFields::PlayMacro(_))
-        ) {
-            return Err(DialogReject::WrongCommand);
-        }
-        let filename = path_field_text(&self.path);
-        if filename.is_empty() {
+        let prev = match cmd.edit_dialog_fields() {
+            Some(EditDialogFields::PlayMacro(f)) => f,
+            _ => return Err(DialogReject::WrongCommand),
+        };
+        let path = preserved_path_field(&prev.filename, &self.path);
+        if path.normalized.is_empty() {
             return Err(DialogReject::MessageFocused {
                 text: INVALID_PATH_MESSAGE,
                 focus: "path",
@@ -1058,7 +1072,7 @@ impl PlayMacroDraft {
         // The length gate counts UTF-16 code units —
         // `encode_utf16().count()` matches exactly (a `chars().count()`
         // would under-count non-BMP text).
-        if filename.encode_utf16().count() > PLAY_MACRO_PATH_MAX {
+        if path.normalized.encode_utf16().count() > PLAY_MACRO_PATH_MAX {
             return Err(DialogReject::MessageFocused {
                 text: PLAY_MACRO_PATH_TOO_LONG_MESSAGE,
                 focus: "path",
@@ -1069,9 +1083,11 @@ impl PlayMacroDraft {
         // sacrificial suffix carries a trailing " :" / lone ":".
         // A trailing NUL is still line-boundary padding to the
         // loader, so refuse that one shape.
-        reject_trailing_nul(&filename)?;
+        if path.needs_representability_check() {
+            reject_trailing_nul(&path.stored)?;
+        }
         cmd.apply_edit_dialog_fields(&EditDialogFields::PlayMacro(PlayMacroDialogFields {
-            filename,
+            filename: path.stored,
         }));
         Ok(())
     }
@@ -1451,15 +1467,20 @@ impl RasDraft {
     /// rejects (it dials nothing at playback, and every other
     /// name/path dialog gates blank input the same way).
     pub fn apply(&self, cmd: &mut dyn MacroCommand) -> Result<(), DialogReject> {
-        if !matches!(cmd.edit_dialog_fields(), Some(EditDialogFields::Ras(_))) {
-            return Err(DialogReject::WrongCommand);
-        }
+        let prev = match cmd.edit_dialog_fields() {
+            Some(EditDialogFields::Ras(f)) => f,
+            _ => return Err(DialogReject::WrongCommand),
+        };
         if self.connection_name.trim().is_empty() {
             return Err(DialogReject::Message("Enter a connection name please"));
         }
-        let connection_name = single_line_text(&self.connection_name);
-        reject_last_field_separator(&connection_name)?;
-        cmd.apply_edit_dialog_fields(&EditDialogFields::Ras(RasDialogFields { connection_name }));
+        let name = preserved_text_field(&prev.connection_name, &self.connection_name);
+        if name.needs_representability_check() {
+            reject_last_field_separator(&name.stored)?;
+        }
+        cmd.apply_edit_dialog_fields(&EditDialogFields::Ras(RasDialogFields {
+            connection_name: name.stored,
+        }));
         Ok(())
     }
 
@@ -1535,9 +1556,10 @@ impl RepeatDraft {
     /// engine accessor reproduces the specified property-write order, so a
     /// dynamic mode zeroes `RepeatCount` exactly like the setters).
     pub fn apply(&self, cmd: &mut dyn MacroCommand) -> Result<(), DialogReject> {
-        if !matches!(cmd.edit_dialog_fields(), Some(EditDialogFields::Repeat(_))) {
-            return Err(DialogReject::WrongCommand);
-        }
+        let prev = match cmd.edit_dialog_fields() {
+            Some(EditDialogFields::Repeat(f)) => f,
+            _ => return Err(DialogReject::WrongCommand),
+        };
         // Only the ACTIVE mode's spin field is validated: the other is
         // disabled in the form, and rejecting on its text would wedge
         // OK on a field the user can't edit (E4 principle). Inactive
@@ -1583,13 +1605,15 @@ impl RepeatDraft {
         // or a tail mimicking the random flag/upper limit pair
         // corrupts it (and flips the mode) on reload, whatever
         // mode is active when OK is pressed.
-        let prompt_text = single_line_text(&self.prompt_text);
-        reject_repeat_prompt_unrepresentable(&prompt_text)?;
+        let prompt = preserved_text_field(&prev.prompt_text, &self.prompt_text);
+        if prompt.needs_representability_check() {
+            reject_repeat_prompt_unrepresentable(&prompt.stored)?;
+        }
         cmd.apply_edit_dialog_fields(&EditDialogFields::Repeat(RepeatDialogFields {
             repeat_count,
             prompt_number_repeats: self.repeat_mode == 1,
             clipboard_number_repeats: self.repeat_mode == 2,
-            prompt_text,
+            prompt_text: prompt.stored,
             random_number_repeats: self.repeat_mode == 3,
             random_repeats_upper_limit: random_upper_limit,
         }));
@@ -1721,10 +1745,17 @@ impl UrlDraft {
     /// clean one instead of the dirty spelling showing in the
     /// list/dialog; a quote inside the URL is data and stays.
     pub fn apply(&self, cmd: &mut dyn MacroCommand) -> Result<(), DialogReject> {
-        if !matches!(cmd.edit_dialog_fields(), Some(EditDialogFields::Url(_))) {
-            return Err(DialogReject::WrongCommand);
-        }
-        let url = path_field_text(&self.url);
+        let prev = match cmd.edit_dialog_fields() {
+            Some(EditDialogFields::Url(f)) => f,
+            _ => return Err(DialogReject::WrongCommand),
+        };
+        // Validate the normalised spelling the user sees; an
+        // untouched stored spelling the field cannot hold
+        // (CR/LF, padding, quotes) is kept verbatim instead of
+        // becoming the mangled address, and playback's own
+        // control-character guard still applies to it.
+        let field = preserved_path_field(&prev.url, &self.url);
+        let url = &field.normalized;
         let rest = url
             .strip_prefix("http://")
             .or_else(|| url.strip_prefix("https://"));
@@ -1734,8 +1765,12 @@ impl UrlDraft {
                 focus: "url",
             });
         }
-        reject_last_field_separator(&url)?;
-        cmd.apply_edit_dialog_fields(&EditDialogFields::Url(UrlDialogFields { url }));
+        if field.needs_representability_check() {
+            reject_last_field_separator(&field.stored)?;
+        }
+        cmd.apply_edit_dialog_fields(&EditDialogFields::Url(UrlDialogFields {
+            url: field.stored,
+        }));
         Ok(())
     }
 
@@ -4504,6 +4539,149 @@ mod tests {
     }
 
     // -- PLAY MACRO ----------------------------------------------------------
+
+    #[test]
+    fn untouched_unholdable_fields_stay_verbatim_on_ok() {
+        // Same rule as the batch-2 dialogs: a stored value the
+        // single-line field cannot hold (CR/LF, or a padded/quoted
+        // path spelling) is not overwritten by the field's mangled
+        // or healed spelling when OK leaves the field untouched —
+        // the form hands an LF back as a space and keeps the CR.
+        // Editing the field to a different value still wins.
+        let cmd = shared(PlayMacroCommand {
+            filename: "dir/child\r\nmacro.mcr".into(),
+        });
+        PlayMacroDraft {
+            path: "dir/child\r macro.mcr".into(),
+        }
+        .commit(&cmd)
+        .unwrap();
+        assert!(matches!(
+            fields(&cmd),
+            EditDialogFields::PlayMacro(ref f) if f.filename == "dir/child\r\nmacro.mcr"
+        ));
+
+        // Padded stored path (a file really named with a leading
+        // space next to the macro) stays verbatim.
+        let cmd = shared(PlayMacroCommand {
+            filename: " child.mcr".into(),
+        });
+        PlayMacroDraft {
+            path: " child.mcr".into(),
+        }
+        .commit(&cmd)
+        .unwrap();
+        assert!(matches!(
+            fields(&cmd),
+            EditDialogFields::PlayMacro(ref f) if f.filename == " child.mcr"
+        ));
+
+        let cmd = shared(CommentCommand {
+            text: "first\r\nsecond".into(),
+        });
+        CommentDraft {
+            text: "first\r second".into(),
+        }
+        .commit(&cmd)
+        .unwrap();
+        assert!(matches!(
+            fields(&cmd),
+            EditDialogFields::Comment(ref f) if f.text == "first\r\nsecond"
+        ));
+
+        // LABEL/GOTO pair: both keep the stored spelling, so the
+        // pair still matches after a no-op OK on either dialog.
+        let cmd = shared(LabelCommand {
+            label_name: " top\n".into(),
+        });
+        LabelDraft {
+            label_name: " top ".into(),
+        }
+        .commit(&cmd)
+        .unwrap();
+        assert!(matches!(
+            fields(&cmd),
+            EditDialogFields::Label(ref f) if f.label_name == " top\n"
+        ));
+        let cmd = shared(GotoCommand {
+            label_name: " top\n".into(),
+        });
+        GotoDraft {
+            label_name: " top ".into(),
+            label_index: -1,
+        }
+        .commit(&cmd)
+        .unwrap();
+        assert!(matches!(
+            fields(&cmd),
+            EditDialogFields::Goto(ref f) if f.label_name == " top\n"
+        ));
+
+        let cmd = shared(RasCommand {
+            connection_name: "Office\nVPN".into(),
+        });
+        RasDraft {
+            connection_name: "Office VPN".into(),
+            connection_index: -1,
+        }
+        .commit(&cmd)
+        .unwrap();
+        assert!(matches!(
+            fields(&cmd),
+            EditDialogFields::Ras(ref f) if f.connection_name == "Office\nVPN"
+        ));
+
+        // REPEAT prompt untouched while the count changes.
+        let mut repeat = RepeatCommand::new();
+        repeat.repeat_count = 2;
+        repeat.prompt_text = "How\r\nmany?".into();
+        let cmd = shared(repeat);
+        RepeatDraft {
+            repeat_mode: 0,
+            repeat_count: 3,
+            repeat_count_text: "3".into(),
+            prompt_text: "How\r many?".into(),
+            random_upper_limit: 0,
+            random_upper_limit_text: "0".into(),
+        }
+        .commit(&cmd)
+        .unwrap();
+        assert!(matches!(
+            fields(&cmd),
+            EditDialogFields::Repeat(ref f)
+                if f.prompt_text == "How\r\nmany?" && f.repeat_count == 3
+        ));
+
+        // A stored URL spelling the field cannot hold stays
+        // verbatim instead of becoming the space-mangled address;
+        // playback's own control-character guard still applies.
+        let cmd = shared(UrlCommand {
+            url: "https://example.com/a\r\nb".into(),
+        });
+        UrlDraft {
+            url: "https://example.com/a\r b".into(),
+        }
+        .commit(&cmd)
+        .unwrap();
+        assert!(matches!(
+            fields(&cmd),
+            EditDialogFields::Url(ref f) if f.url == "https://example.com/a\r\nb"
+        ));
+
+        // Editing the field itself still wins, healing included.
+        let cmd = shared(PlayMacroCommand {
+            filename: "dir/child\r\nmacro.mcr".into(),
+        });
+        PlayMacroDraft {
+            path: "  \"other.mcr\"  ".into(),
+        }
+        .commit(&cmd)
+        .unwrap();
+        assert!(matches!(
+            fields(&cmd),
+            EditDialogFields::PlayMacro(ref f) if f.filename == "other.mcr"
+        ));
+    }
 
     #[test]
     fn play_macro_validates_blank_and_length() {
