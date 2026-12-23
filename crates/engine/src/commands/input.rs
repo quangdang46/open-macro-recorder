@@ -1463,6 +1463,23 @@ impl SetClipboardCommand {
             self.text.clear();
         }
     }
+
+    /// The text as stored/shown outside playback. Playback writes
+    /// the prompted value into `text` (the specified assignment),
+    /// but that value was entered for this run only: the loader's
+    /// `PromptForValue` setter clears it on reload, so serialising
+    /// it would persist a run-time entry (often a credential the
+    /// prompt exists to keep out of the macro) for no functional
+    /// gain, and showing it would leave it in the command list and
+    /// the edit dialog after playback. Mask it everywhere except
+    /// the in-memory `text()` itself.
+    fn stored_text(&self) -> &str {
+        if self.prompt_for_value {
+            ""
+        } else {
+            &self.text
+        }
+    }
 }
 
 impl MacroCommand for SetClipboardCommand {
@@ -1497,16 +1514,17 @@ impl MacroCommand for SetClipboardCommand {
     }
 
     fn describe(&self) -> Vec<String> {
-        vec!["SET CLIPBOARD".to_string(), self.text.clone()]
+        vec!["SET CLIPBOARD".to_string(), self.stored_text().to_string()]
     }
 
     fn to_line(&self) -> String {
         // Full escape_text chain like TYPE TEXT: the parser applies
         // the matching unescape, so emitting " : " raw re-split the
         // fields on reload and shifted flag/prompt into the text.
+        // A prompted value is never serialised (see `stored_text`).
         format!(
             "SET CLIPBOARD : {} : {} : {}",
-            escape_text(&self.text),
+            escape_text(self.stored_text()),
             if self.prompt_for_value { "1" } else { "0" },
             raw_last_field(&self.prompt_text)
         )
@@ -1521,7 +1539,10 @@ impl MacroCommand for SetClipboardCommand {
     fn edit_dialog_fields(&self) -> Option<crate::command::EditDialogFields> {
         Some(crate::command::EditDialogFields::SetClipboard(
             crate::command::SetClipboardDialogFields {
-                text: self.text().to_string(),
+                // Masked like `to_line`: the edit dialog must not
+                // prefill (or, on switching to the explicit radio,
+                // store) the value entered at the last prompt.
+                text: self.stored_text().to_string(),
                 prompt_for_value: self.prompt_for_value(),
                 prompt_text: self.prompt_text.clone(),
             },
@@ -3299,6 +3320,25 @@ mod tests {
         run(&mut s, 0, &commands, &host, &mut playback, &settings);
         assert_eq!(host.clipboard.lock().unwrap().as_deref(), Some("entered"));
         assert_eq!(s.text(), "entered");
+        // The entered value is for this run only: it must not be
+        // serialised into the macro on a later save (the loader
+        // would clear it anyway), shown in the command list, or
+        // prefilled into the edit dialog.
+        assert_eq!(
+            s.to_line(),
+            "SET CLIPBOARD :  : 1 : Please enter the text to store in clipboard:"
+        );
+        assert_eq!(
+            s.describe(),
+            vec!["SET CLIPBOARD".to_string(), String::new()]
+        );
+        match s.edit_dialog_fields() {
+            Some(crate::command::EditDialogFields::SetClipboard(f)) => {
+                assert_eq!(f.text, "");
+                assert!(f.prompt_for_value);
+            }
+            other => panic!("expected SetClipboard fields, got {other:?}"),
+        }
 
         // Plain set.
         let host2 = mock_host();
