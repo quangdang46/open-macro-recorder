@@ -2130,10 +2130,15 @@ pub fn scheduled_document_is_lossy(text: &str) -> bool {
 /// boolean field (`EnableKeyboardRecording: 0` is off — dropping
 /// it to the `true` default would record the keyboard the user
 /// turned off; the launcher store coerces the same spellings).
-/// Anything ambiguous passes through untouched and keeps the
-/// per-field fallback: non-integral or out-of-i32 floats, strings
-/// (pinned: `WindowHeight: "700"` stays unset), booleans in
-/// numeric fields, and unknown keys.
+/// An integral number outside `i32` range clamps to the nearest
+/// `i32` bound instead of failing the probe: `PlaybackSpeed:
+/// 1000` already clamps to 9 in [`sanitize_loaded_settings`], so
+/// `3000000000` must not fall back to the default 5, and a hotkey
+/// VK that large must drop to unbound there, not resurrect the
+/// default chord. Anything ambiguous passes through untouched
+/// and keeps the per-field fallback: non-integral floats,
+/// strings (pinned: `WindowHeight: "700"` stays unset), booleans
+/// in numeric fields, and unknown keys.
 fn coerce_numeric_spelling(
     key: &str,
     value: serde_json::Value,
@@ -2159,17 +2164,26 @@ fn coerce_numeric_spelling(
         }
     } else if is_int_field {
         if let Some(n) = value.as_f64() {
-            // Plain integers already pass the probe; only the
-            // float spelling needs rewriting. `as_i64` is `None`
-            // for a float even when integral.
-            if value.as_i64().is_none()
-                && value.as_u64().is_none()
-                && n.is_finite()
-                && n.fract() == 0.0
-                && n >= i32::MIN as f64
-                && n <= i32::MAX as f64
-            {
-                return serde_json::json!(n as i64);
+            if n.is_finite() && n.fract() == 0.0 {
+                // Integral but outside `i32`: clamp to the bound
+                // so the probe passes and the load sanitize
+                // applies the field's own range rule (see the
+                // doc comment). `as_f64` covers big-integer and
+                // float spellings alike; at this magnitude its
+                // precision loss cannot move the value back
+                // inside the range.
+                if n < i32::MIN as f64 {
+                    return serde_json::json!(i32::MIN);
+                }
+                if n > i32::MAX as f64 {
+                    return serde_json::json!(i32::MAX);
+                }
+                // Plain integers already pass the probe; only the
+                // float spelling needs rewriting. `as_i64` is
+                // `None` for a float even when integral.
+                if value.as_i64().is_none() && value.as_u64().is_none() {
+                    return serde_json::json!(n as i64);
+                }
             }
         }
     }
@@ -7826,6 +7840,50 @@ mod tests {
         let path = temp_file("clamp-zero-playbacks");
         fs::write(&path, br#"{"NumberOfPlaybacks":0}"#).unwrap();
         assert_eq!(load_settings_from(&path).number_of_playbacks, 0);
+    }
+
+    #[test]
+    fn beyond_i32_values_clamp_like_in_range_extremes() {
+        // An integral number outside `i32` used to fail the
+        // per-field probe and fall back to the field DEFAULT,
+        // while a merely-large in-range value clamps: speed
+        // 3000000000 loaded as 5 (not 9), playbacks as 1 (not
+        // 99999), and a garbage hotkey VK resurrected the default
+        // chord instead of dropping to unbound. The value must
+        // clamp to the `i32` bound first so the load sanitize
+        // applies the same rule as for in-range extremes.
+        let path = temp_file("clamp-beyond-i32-hi");
+        fs::write(
+            &path,
+            br#"{"PlaybackSpeed":3000000000,"NumberOfPlaybacks":3000000000,"RecordKey":3000000000,"PausePlayKey":-3000000000,"RecordKeyMod":3000000000}"#,
+        )
+        .unwrap();
+        let loaded = load_settings_from(&path);
+        assert_eq!(loaded.playback_speed, 9);
+        assert_eq!(loaded.number_of_playbacks, 99_999);
+        assert_eq!(loaded.record_key, 0, "garbage VK drops to unbound");
+        assert_eq!(loaded.pause_play_key, 0, "garbage VK drops to unbound");
+        assert_eq!(loaded.record_key_mod.0, i32::MAX & 0xF);
+
+        let path = temp_file("clamp-beyond-i32-lo");
+        fs::write(
+            &path,
+            br#"{"PlaybackSpeed":-3000000000,"NumberOfPlaybacks":-3000000000}"#,
+        )
+        .unwrap();
+        let loaded = load_settings_from(&path);
+        assert_eq!(loaded.playback_speed, 0);
+        assert_eq!(loaded.number_of_playbacks, 1);
+
+        // The float spelling of the same magnitude clamps too,
+        // and the healed values are what the next save writes
+        // (round-trip stable from then on).
+        let path = temp_file("clamp-beyond-i32-float");
+        fs::write(&path, br#"{"PlaybackSpeed":3000000000.0}"#).unwrap();
+        let loaded = load_settings_from(&path);
+        assert_eq!(loaded.playback_speed, 9);
+        save_settings_to(&path, &loaded).unwrap();
+        assert_eq!(load_settings_from(&path).playback_speed, 9);
     }
 
     #[test]

@@ -69,7 +69,7 @@ impl HotkeyChord {
     };
 
     fn from_settings(vk: i32, mods: HotkeyModifiers) -> Self {
-        Self { vk, mods }
+        Self::from_i32(vk, mods.0)
     }
 
     fn mods_i32(self) -> i32 {
@@ -78,11 +78,21 @@ impl HotkeyChord {
 
     fn from_i32(vk: i32, mods: i32) -> Self {
         Self {
-            vk,
+            // A VK is a byte code (0 = unbound): an out-of-range
+            // value can never register and renders as a truncated
+            // chord, so it prefills as unbound — the same rule the
+            // settings load sanitize applies — instead of riding
+            // through an untouched OK back into the live settings.
+            // In-range alias spellings pass through verbatim.
+            vk: if (0..=255).contains(&vk) { vk } else { 0 },
             // Masked to the four defined modifier bits (Win included);
             // out-of-range bits can't form a distinct chord.
             mods: HotkeyModifiers(mods & 0x0F),
         }
+    }
+
+    fn normalized(self) -> Self {
+        Self::from_i32(self.vk, self.mods.0)
     }
 }
 
@@ -227,16 +237,24 @@ impl SettingsDraft {
         settings.auto_close_shell_open = self.auto_close_shell_open;
         settings.invert_mouse_buttons = self.inverted_mouse;
         settings.disable_startup_screen = self.disable_startup_screen;
-        settings.pause_play_key = self.pause_play.vk;
-        settings.pause_play_key_mod = self.pause_play.mods;
-        settings.abort_play_key = self.abort_play.vk;
-        settings.abort_play_key_mod = self.abort_play.mods;
-        settings.abort_rec_key = self.abort_rec.vk;
-        settings.abort_rec_key_mod = self.abort_rec.mods;
-        settings.record_key = self.record.vk;
-        settings.record_key_mod = self.record.mods;
-        settings.step_by_step_play_key = self.step_by_step.vk;
-        settings.step_by_step_play_key_mod = self.step_by_step.mods;
+        // Normalized on write-back too: a draft chord built
+        // outside the prefill/form paths must not mint a VK or
+        // modifier value the dialog cannot represent.
+        let pause_play = self.pause_play.normalized();
+        let abort_play = self.abort_play.normalized();
+        let abort_rec = self.abort_rec.normalized();
+        let record = self.record.normalized();
+        let step_by_step = self.step_by_step.normalized();
+        settings.pause_play_key = pause_play.vk;
+        settings.pause_play_key_mod = pause_play.mods;
+        settings.abort_play_key = abort_play.vk;
+        settings.abort_play_key_mod = abort_play.mods;
+        settings.abort_rec_key = abort_rec.vk;
+        settings.abort_rec_key_mod = abort_rec.mods;
+        settings.record_key = record.vk;
+        settings.record_key_mod = record.mods;
+        settings.step_by_step_play_key = step_by_step.vk;
+        settings.step_by_step_play_key_mod = step_by_step.mods;
         settings.spy_mode = self.spy_mode;
         settings.playback_ignore_timeouts = self.playback_ignore_timeouts;
         settings.hide_play_wnd = self.hide_play_wnd;
@@ -273,7 +291,9 @@ impl SettingsDraft {
     /// conflicting pair whose chords are both unchanged from the
     /// stored config (hand-edited / older version) does not reject
     /// — the user must still be able to save unrelated edits, and
-    /// the stored chords round-trip untouched. Changing either
+    /// representable stored chords round-trip untouched (an
+    /// unrepresentable VK/modifier heals to unbound/masked on
+    /// commit). Changing either
     /// chord of a pair into a conflict rejects as usual. Chord
     /// comparison uses the canonical modifier bits (Win included),
     /// so Win+Ctrl and Ctrl are different chords.
@@ -347,7 +367,11 @@ impl SettingsDraft {
             // Compare the chords that will actually be armed
             // (canonical modifiers, Win included): Ctrl next to a
             // stored Win+Ctrl chord is not a duplicate.
-            if a.vk != 0
+            // Only armable VKs can conflict: an unbound (0) or
+            // out-of-byte-range chord arms nothing, like the
+            // registration skip.
+            if (1..=255).contains(&a.vk)
+                && (1..=255).contains(&b.vk)
                 && canonical_hotkey_vk(a.vk) == canonical_hotkey_vk(b.vk)
                 && a.mods.canonical() == b.mods.canonical()
                 && !(unchanged(a, stored_a) && unchanged(b, stored_b))
@@ -441,16 +465,21 @@ pub enum SettingsCommitError {
 /// `Settings.PlaybackSpeed -> trackBar1.Value` (`10 - speed`), clamped to
 /// the trackbar range like the the desktop UI setter would require.
 fn speed_position_from_playback_speed(speed: i32) -> i32 {
-    (10 - speed).clamp(SPEED_POSITION_MIN, SPEED_POSITION_MAX)
+    // Clamp the speed first: `10 - i32::MIN` would overflow (and
+    // wrap to the wrong end of the slider in release builds), so
+    // an extreme crafted value must land on the nearest end.
+    10 - speed.clamp(0, 9)
 }
 
 /// `trackBar1.Value -> Settings.PlaybackSpeed` (`btnOK_Click` verbatim:
-/// Value 0 -> 9, else `10 - Value`).
+/// Value 0 -> 9, else `10 - Value`). Positions outside the slider
+/// range clamp to the nearest valid speed instead of producing
+/// an out-of-range one (or overflowing at `i32::MIN`).
 pub fn playback_speed_from_position(position: i32) -> i32 {
     if position == 0 {
         9
     } else {
-        10 - position
+        10i32.saturating_sub(position).clamp(0, 9)
     }
 }
 
@@ -2467,6 +2496,46 @@ mod tests {
         // speed -> lower slider position).
         assert_eq!(speed_position_from_playback_speed(0), SPEED_POSITION_MAX);
         assert_eq!(speed_position_from_playback_speed(12), SPEED_POSITION_MIN);
+        // Extreme crafted values land on the nearest end instead
+        // of overflowing `10 - speed` (panic in debug, wrap to
+        // the wrong end in release).
+        assert_eq!(
+            speed_position_from_playback_speed(i32::MIN),
+            SPEED_POSITION_MAX
+        );
+        assert_eq!(
+            speed_position_from_playback_speed(i32::MAX),
+            SPEED_POSITION_MIN
+        );
+        assert_eq!(playback_speed_from_position(i32::MIN), 9);
+        assert_eq!(playback_speed_from_position(i32::MAX), 0);
+        assert_eq!(playback_speed_from_position(-5), 9);
+        assert_eq!(playback_speed_from_position(11), 0);
+    }
+
+    #[test]
+    fn settings_draft_prefill_normalizes_crafted_hotkey_chords() {
+        // A chord outside the representable range (VK past the
+        // byte range, stray modifier bits) prefills as the chord
+        // that can actually arm — unbound / masked — like the
+        // settings load sanitize, instead of riding through an
+        // untouched OK back into the live settings. In-range
+        // values (alias VK spellings included) pass verbatim.
+        let mut s = Settings::default();
+        s.record_key = 999;
+        s.record_key_mod = HotkeyModifiers(0x4002);
+        s.pause_play_key = -5;
+        s.abort_play_key = 0x2A; // Print alias spelling, kept
+        let d = SettingsDraft::from_settings(&s);
+        assert_eq!(d.record.vk, 0);
+        assert_eq!(d.record.mods, HotkeyModifiers::CONTROL);
+        assert_eq!(d.pause_play.vk, 0);
+        assert_eq!(d.abort_play.vk, 0x2A);
+        let mut back = s.clone();
+        d.commit(&mut back).unwrap();
+        assert_eq!(back.record_key, 0);
+        assert_eq!(back.pause_play_key, 0);
+        assert_eq!(back.abort_play_key, 0x2A);
     }
 
     #[test]
