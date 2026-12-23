@@ -7,6 +7,33 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Three more audit slices merged 2026-12-24
+  (merged head 187a819, targeted green `-j1`:
+  engine lib recording 66/0, app lib scheduler
+  165/0, ui lib browse 12/0 Xvfb): the three
+  residuals named by the previous batch are
+  closed — pause/stop key trim now pins the
+  enable-keyboard-recording gate at the trigger
+  press, so toggling it before trim neither
+  leaves the trigger chord nor eats a genuine
+  key event recorded before a filtered trigger;
+  the schedule dialog prefills from a
+  healed-spelling twin entry (same proof as
+  register/remove) instead of opening with
+  defaults that would silently reset the old
+  schedule on OK, and no longer reports that
+  twin as a same-name collision; launcher
+  edit-dialog Browse seeds from the edited
+  field like the main app, re-capturing the
+  display text after each pick so a second
+  untouched Browse still seeds the picked
+  file's real folder. Residuals: gate toggled
+  mid-chord can orphan a recorded modifier,
+  apply_all dedup does not yet collapse a
+  verbatim entry plus its healed twin at
+  startup, real Windows/macOS/desktop
+  behaviour remains DOC-20, maintainer
+  decisions, glyph/halftone oracle.
+- Three more audit slices merged 2026-12-24
   (merged head 19e6c9d, targeted green `-j1`:
   engine lib recording 65/0, app lib scheduler
   163/0, ui lib browse 11/0 Xvfb): the three
