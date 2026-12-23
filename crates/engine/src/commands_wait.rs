@@ -653,6 +653,28 @@ fn escape_caption(s: &str) -> String {
     s.replace(" : ", " :: ")
 }
 
+/// Freeze at command entry while playback is paused.
+///
+/// Pause only parks the worker at command boundaries, so a pause
+/// landing just before a WAIT command starts (a strip click or
+/// pause-on-mouse racing the boundary) leaves playback paused at
+/// entry. The poll loops freeze once they are running, but the
+/// entry side effects that precede them — WAIT FOR WINDOW's
+/// blank-caption error and unmatchable-regex warning, WAIT FOR
+/// CURSOR's unsupported-host warning and immediate return — used
+/// to fire behind the "Paused" status anyway: the warning dialog
+/// popped while paused, and on a host without a wait-cursor query
+/// the command was consumed entirely instead of freezing like the
+/// supported path. Freeze first, like WAIT FOR USER does before
+/// arming; stop breaks the freeze, and the callers' stopped guards
+/// then keep the entry side effects silent for a wait that never
+/// ran.
+fn freeze_while_paused_at_entry(ctx: &CommandContext) {
+    while ctx.playback.is_paused() && !ctx.playback.is_stopped() {
+        ctx.pause(50, 0);
+    }
+}
+
 /// Shared poll loop for WAIT FOR / WAIT FOR PROCESS: sleep in 500ms slices
 /// while the existence check disagrees with the target, the timeout
 /// hasn't elapsed and playback isn't stopped.
@@ -767,6 +789,7 @@ impl WaitForWindowCommand {
 
 impl MacroCommand for WaitForWindowCommand {
     fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
+        freeze_while_paused_at_entry(ctx);
         // Blank caption: invalid in the edit dialog, reachable
         // from a hand-edited file. The blank pattern matches an
         // arbitrary titled window, so appear mode would return
@@ -979,6 +1002,7 @@ impl WaitForCursorCommand {
 
 impl MacroCommand for WaitForCursorCommand {
     fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
+        freeze_while_paused_at_entry(ctx);
         if !ctx.playback.is_stopped() && ctx.host.wait_cursor_supported() {
             // The query works: a later loss of it warns again
             // instead of staying latched for the host's lifetime.
@@ -2057,6 +2081,119 @@ mod tests {
     }
 
     #[test]
+    fn wait_window_and_cursor_freeze_before_entry_side_effects() {
+        // A pause landing just before the command starts leaves
+        // playback paused at entry. The poll loops froze, but the
+        // entry side effects ahead of them did not: WAIT FOR
+        // CURSOR on a host without a wait-cursor query warned and
+        // returned (consumed) behind the "Paused" status instead
+        // of freezing like the supported path, and WAIT FOR
+        // WINDOW's blank-caption error / unmatchable-regex warning
+        // fired while paused. All of them must wait for resume;
+        // a stop during the freeze keeps them silent, like a stop
+        // already set at entry.
+        let mut f = Fixture::new();
+        f.host.wait_cursor_supported.store(false, Ordering::SeqCst);
+        f.playback.paused.store(true, Ordering::SeqCst);
+        let paused = Arc::clone(&f.playback.paused);
+        let flipper = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            paused.store(false, Ordering::SeqCst);
+        });
+        let start = Instant::now();
+        WaitForCursorCommand::new().process(&mut f.ctx());
+        let elapsed = start.elapsed();
+        flipper.join().unwrap();
+        assert!(
+            elapsed >= Duration::from_millis(250),
+            "unsupported WAIT FOR CURSOR ran during pause: {elapsed:?}"
+        );
+        assert_eq!(f.host.backend_warnings.lock().unwrap().len(), 1);
+
+        // Stop during the entry freeze: no warning for a wait
+        // that never ran, and no wedge on the still-set pause.
+        let mut f = Fixture::new();
+        f.host.wait_cursor_supported.store(false, Ordering::SeqCst);
+        f.playback.paused.store(true, Ordering::SeqCst);
+        let stopped = Arc::clone(&f.playback.stopped_flag);
+        let flipper = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            stopped.store(true, Ordering::SeqCst);
+        });
+        let start = Instant::now();
+        WaitForCursorCommand::new().process(&mut f.ctx());
+        let elapsed = start.elapsed();
+        flipper.join().unwrap();
+        assert!(elapsed < Duration::from_millis(1000), "elapsed {elapsed:?}");
+        assert!(
+            f.host.backend_warnings.lock().unwrap().is_empty(),
+            "stopped-during-freeze WAIT FOR CURSOR warned"
+        );
+
+        // Blank caption: the error waits for resume too.
+        let mut f = Fixture::new();
+        f.playback.paused.store(true, Ordering::SeqCst);
+        let paused = Arc::clone(&f.playback.paused);
+        let flipper = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            paused.store(false, Ordering::SeqCst);
+        });
+        let mut cmd = WaitForWindowCommand::new();
+        let start = Instant::now();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            cmd.process(&mut f.ctx());
+        }));
+        let elapsed = start.elapsed();
+        flipper.join().unwrap();
+        assert!(result.is_err(), "blank caption must still error");
+        assert!(
+            elapsed >= Duration::from_millis(250),
+            "blank-caption error fired during pause: {elapsed:?}"
+        );
+        assert_eq!(f.host.window_exists_calls.load(Ordering::SeqCst), 0);
+
+        // Blank caption + stop during the freeze: silent return.
+        let mut f = Fixture::new();
+        f.playback.paused.store(true, Ordering::SeqCst);
+        let stopped = Arc::clone(&f.playback.stopped_flag);
+        let flipper = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            stopped.store(true, Ordering::SeqCst);
+        });
+        let start = Instant::now();
+        WaitForWindowCommand::new().process(&mut f.ctx());
+        let elapsed = start.elapsed();
+        flipper.join().unwrap();
+        assert!(elapsed < Duration::from_millis(1000), "elapsed {elapsed:?}");
+        assert_eq!(f.host.window_exists_calls.load(Ordering::SeqCst), 0);
+
+        // Unmatchable regex (disappear returns on the first poll):
+        // the warning waits for resume.
+        let mut f = Fixture::new();
+        f.host.window_exists_result = false;
+        f.playback.paused.store(true, Ordering::SeqCst);
+        let paused = Arc::clone(&f.playback.paused);
+        let flipper = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            paused.store(false, Ordering::SeqCst);
+        });
+        let mut cmd = WaitForWindowCommand::new();
+        cmd.window_caption = "([".to_string();
+        cmd.exists = false;
+        cmd.treat_as_regex = true;
+        let start = Instant::now();
+        cmd.process(&mut f.ctx());
+        let elapsed = start.elapsed();
+        flipper.join().unwrap();
+        assert!(
+            elapsed >= Duration::from_millis(250),
+            "unmatchable-regex warning fired during pause: {elapsed:?}"
+        );
+        assert_eq!(f.host.backend_warnings.lock().unwrap().len(), 1);
+        assert_eq!(f.host.window_exists_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
     fn wait_for_window_blank_caption_errors_without_polling() {
         // Hand-edited blank caption (the dialog rejects it): the
         // blank pattern matches an arbitrary titled window, so
@@ -2700,6 +2837,7 @@ mod tests {
         let mut f = Fixture::new();
         f.host.window_exists_result = false;
         let mut cmd = WaitForWindowCommand::new();
+        cmd.window_caption = "Ghost".to_string();
         cmd.pause_in_milliseconds = i64::MIN;
         let start = Instant::now();
         cmd.process(&mut f.ctx());
@@ -2720,6 +2858,7 @@ mod tests {
         f.host.window_exists_result = false;
         f.playback.stopped.set(true);
         let mut cmd = WaitForWindowCommand::new();
+        cmd.window_caption = "Ghost".to_string();
         cmd.pause_in_milliseconds = i64::MAX;
         let start = Instant::now();
         cmd.process(&mut f.ctx());
