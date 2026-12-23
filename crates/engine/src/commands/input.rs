@@ -569,19 +569,32 @@ fn delay_pause_chunks(scaled_ms: f64) -> Vec<i32> {
 }
 
 /// The `(base_ms, randomize_ms)` pauses a DELAY performs. The
-/// randomize add-on is NOT speed-scaled (specified) and normally
-/// rides on the single base chunk. When the scaled base needs
-/// several i32 chunks the first chunk is i32::MAX, so riding there
-/// would saturate inside `pause_execution` and silently drop the
-/// whole random component; it gets its own trailing pause instead,
-/// preserving the total distribution.
+/// randomize add-on is NOT speed-scaled and normally rides on the
+/// single base chunk. When the scaled base needs several i32
+/// chunks the first chunk is i32::MAX, so riding there would
+/// saturate inside `pause_execution` and silently drop the whole
+/// random component; it gets its own trailing pause instead,
+/// preserving the total distribution. The same saturation bites
+/// a single chunk close enough to i32::MAX that base + draw
+/// (draw < randomize_ms) passes it, so that case splits too. A
+/// negative randomize is an error the pause raises before
+/// sleeping, so it rides the FIRST chunk even in a multi-chunk
+/// plan — trailing it would only report the invalid value after
+/// the whole base delay had elapsed.
 fn delay_pause_plan(scaled_ms: f64, randomize_ms: i32) -> Vec<(i32, i32)> {
     let chunks = delay_pause_chunks(scaled_ms);
     if chunks.len() == 1 {
-        return vec![(chunks[0], randomize_ms)];
+        let chunk = chunks[0];
+        if randomize_ms > 0 && i64::from(chunk) + i64::from(randomize_ms) - 1 > i64::from(i32::MAX)
+        {
+            return vec![(chunk, 0), (0, randomize_ms)];
+        }
+        return vec![(chunk, randomize_ms)];
     }
     let mut plan: Vec<(i32, i32)> = chunks.into_iter().map(|chunk| (chunk, 0)).collect();
-    if randomize_ms != 0 {
+    if randomize_ms < 0 {
+        plan[0].1 = randomize_ms;
+    } else if randomize_ms != 0 {
         plan.push((0, randomize_ms));
     }
     plan
@@ -2159,6 +2172,33 @@ mod tests {
         // No randomize: no trailing pause.
         let plan = delay_pause_plan(scaled, 0);
         assert!(plan.iter().all(|&(_, r)| r == 0));
+        assert_eq!(
+            plan.iter().map(|&(c, _)| c as i64).sum::<i64>(),
+            scaled as i64
+        );
+        // Single chunk near i32::MAX: base + draw saturating inside
+        // the pause would silently shorten the random component.
+        // The draw is < randomize_ms, so a base whose largest
+        // possible total is exactly i32::MAX still rides, and one
+        // millisecond more splits into base + trailing random.
+        assert_eq!(
+            delay_pause_plan(f64::from(i32::MAX - 9), 10),
+            vec![(i32::MAX - 9, 10)]
+        );
+        assert_eq!(
+            delay_pause_plan(f64::from(i32::MAX - 8), 10),
+            vec![(i32::MAX - 8, 0), (0, 10)]
+        );
+        assert_eq!(
+            delay_pause_plan(f64::from(i32::MAX), i32::MAX),
+            vec![(i32::MAX, 0), (0, i32::MAX)]
+        );
+        // A negative randomize errors before sleeping, so even a
+        // multi-chunk plan carries it on the first chunk instead
+        // of reporting it after the base delay.
+        let plan = delay_pause_plan(scaled, -5);
+        assert_eq!(plan[0].1, -5);
+        assert!(plan[1..].iter().all(|&(_, r)| r == 0));
         assert_eq!(
             plan.iter().map(|&(c, _)| c as i64).sum::<i64>(),
             scaled as i64
