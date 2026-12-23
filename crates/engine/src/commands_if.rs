@@ -265,6 +265,14 @@ impl IfFileExistsCommand {
 
 impl MacroCommand for IfFileExistsCommand {
     fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
+        // Entry stop check like IF MESSAGE / IF CLIPBOARD: a stop
+        // landing after the worker's boundary check must not still
+        // stat/enumerate (a wildcard scan of a slow directory can
+        // block), pop the error dialog below, or apply the branch
+        // jump into a branch that never ran.
+        if ctx.playback.is_stopped() {
+            return None;
+        }
         // An unevaluatable condition (bare wildcard, missing directory)
         // must not panic into the engine's catch_unwind: that continues
         // at the next command, inside the IF body as if the condition
@@ -273,13 +281,20 @@ impl MacroCommand for IfFileExistsCommand {
         let ok = match self.evaluate_result() {
             Ok(ok) => ok,
             Err(e) => {
-                ctx.playback.show_message(&format!(
-                    "Error executing command '{}':\n{e}",
-                    self.command_name()
-                ));
+                if !ctx.playback.is_stopped() {
+                    ctx.playback.show_message(&format!(
+                        "Error executing command '{}':\n{e}",
+                        self.command_name()
+                    ));
+                }
                 false
             }
         };
+        if ctx.playback.is_stopped() {
+            // Stopped during the evaluation or the error dialog: no
+            // branch jump, the playback boundary finishes the run.
+            return None;
+        }
         if_process(ok, ctx)
     }
     fn command_name(&self) -> &'static str {
@@ -492,6 +507,13 @@ pub struct IfWindowExistsCommand {
 
 impl MacroCommand for IfWindowExistsCommand {
     fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
+        // Entry stop check like IF MESSAGE / IF CLIPBOARD: a stop
+        // landing after the worker's boundary check must not still
+        // queue the regex warning, enumerate windows, or apply the
+        // branch jump into a branch that never ran.
+        if ctx.playback.is_stopped() {
+            return None;
+        }
         // .NET-only syntax (AC20) and invalid patterns both return
         // no-match from every backend; this only adds the warning —
         // the silent `false` stops being silent.
@@ -501,6 +523,11 @@ impl MacroCommand for IfWindowExistsCommand {
         let ok = ctx
             .host
             .window_exists_for_playback(&self.window_name, self.treat_as_regex);
+        if ctx.playback.is_stopped() {
+            // Stopped while enumerating: no branch jump, the
+            // playback boundary finishes the run.
+            return None;
+        }
         if_process(ok, ctx)
     }
     fn command_name(&self) -> &'static str {
@@ -646,8 +673,10 @@ impl IfWindowInFocusCommand {
     }
 }
 
-impl MacroCommand for IfWindowInFocusCommand {
-    fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
+impl IfWindowInFocusCommand {
+    /// Evaluation + branch jump; `process` wraps it with the entry
+    /// and post-evaluation stop checks.
+    fn process_evaluated(&mut self, ctx: &mut CommandContext) -> Option<usize> {
         // Blank caption (hand-edited file; the dialog rejects it):
         // match nothing and take the ELSE branch in either mode,
         // like IF WINDOW EXISTS — see `evaluate`. The regex arm
@@ -673,24 +702,38 @@ impl MacroCommand for IfWindowInFocusCommand {
                         UserRegex::Fancy(re) => {
                             // Step-limit abort warns once per
                             // pattern through the GUI queue, like
-                            // the unsupported case below.
-                            let warn =
-                                |key: &str, msg: String| ctx.host.queue_backend_warning(key, msg);
+                            // the unsupported case below. A stop
+                            // landing mid-match suppresses the
+                            // warning: the run is already ending.
+                            let host = ctx.host;
+                            let playback = &*ctx.playback;
+                            let warn = |key: &str, msg: String| {
+                                if !playback.is_stopped() {
+                                    host.queue_backend_warning(key, msg);
+                                }
+                            };
                             return if_process(
                                 fancy_is_match_warned(&re, &title, &self.window_name, Some(&warn)),
                                 ctx,
                             );
                         }
                         UserRegex::Balancing(re) => {
-                            let warn =
-                                |key: &str, msg: String| ctx.host.queue_backend_warning(key, msg);
+                            let host = ctx.host;
+                            let playback = &*ctx.playback;
+                            let warn = |key: &str, msg: String| {
+                                if !playback.is_stopped() {
+                                    host.queue_backend_warning(key, msg);
+                                }
+                            };
                             return if_process(re.is_match_warned(&title, Some(&warn)), ctx);
                         }
                         UserRegex::UnsupportedDotNet(_what) => {
                             // Queue for the GUI, once per pattern —
                             // stderr per execution was invisible in
                             // the GUI and spammed headless loops.
-                            warn_unmatchable_window_regex(Some(ctx.host), &self.window_name);
+                            if !ctx.playback.is_stopped() {
+                                warn_unmatchable_window_regex(Some(ctx.host), &self.window_name);
+                            }
                             return Some(skip_to_else_or_endif(ctx));
                         }
                         UserRegex::Invalid(e) => {
@@ -698,12 +741,15 @@ impl MacroCommand for IfWindowInFocusCommand {
                             // panicking into the engine's catch_unwind,
                             // which would continue inside the IF body as
                             // if the condition were true (same rule as
-                            // IF ITERATION MOD 0).
-                            ctx.playback.show_message(&format!(
-                                "Error executing command '{}':\nparsing \"{}\": {e}",
-                                self.command_name(),
-                                self.window_name
-                            ));
+                            // IF ITERATION MOD 0). No dialog when a stop
+                            // already landed during the title query.
+                            if !ctx.playback.is_stopped() {
+                                ctx.playback.show_message(&format!(
+                                    "Error executing command '{}':\nparsing \"{}\": {e}",
+                                    self.command_name(),
+                                    self.window_name
+                                ));
+                            }
                             return Some(skip_to_else_or_endif(ctx));
                         }
                     }
@@ -712,6 +758,26 @@ impl MacroCommand for IfWindowInFocusCommand {
             return Some(skip_to_else_or_endif(ctx));
         }
         if_process(self.evaluate(ctx.host), ctx)
+    }
+}
+
+impl MacroCommand for IfWindowInFocusCommand {
+    fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
+        // Entry stop check like IF MESSAGE / IF CLIPBOARD: a stop
+        // landing after the worker's boundary check must not still
+        // query the foreground window, queue a warning, pop the
+        // invalid-regex dialog, or apply the branch jump into a
+        // branch that never ran.
+        if ctx.playback.is_stopped() {
+            return None;
+        }
+        let jump = self.process_evaluated(ctx);
+        if ctx.playback.is_stopped() {
+            // Stopped during the evaluation or its dialog: no
+            // branch jump, the playback boundary finishes the run.
+            return None;
+        }
+        jump
     }
     fn command_name(&self) -> &'static str {
         "IF WINDOW IN FOCUS"
@@ -759,6 +825,13 @@ pub struct IfProcessExistsCommand {
 
 impl MacroCommand for IfProcessExistsCommand {
     fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
+        // Entry stop check like IF MESSAGE / IF CLIPBOARD: a stop
+        // landing after the worker's boundary check must not still
+        // enumerate processes, pop the invalid-regex dialog below,
+        // or apply the branch jump into a branch that never ran.
+        if ctx.playback.is_stopped() {
+            return None;
+        }
         // NOTE: C# falls back to a `ps` scan when Host.ProcessExists is null;
         // the PlatformHost trait cannot express "unsupported", so hosts that
         // don't implement process_exists report false (see bead report).
@@ -777,14 +850,21 @@ impl MacroCommand for IfProcessExistsCommand {
         {
             Some(ok) => ok,
             None => {
-                ctx.playback.show_message(&format!(
-                    "Error executing command '{}':\ninvalid regular expression \"{}\"",
-                    self.command_name(),
-                    self.process_name
-                ));
+                if !ctx.playback.is_stopped() {
+                    ctx.playback.show_message(&format!(
+                        "Error executing command '{}':\ninvalid regular expression \"{}\"",
+                        self.command_name(),
+                        self.process_name
+                    ));
+                }
                 false
             }
         };
+        if ctx.playback.is_stopped() {
+            // Stopped during the enumeration or the error dialog:
+            // no branch jump, the playback boundary finishes the run.
+            return None;
+        }
         if_process(ok, ctx)
     }
     fn command_name(&self) -> &'static str {
@@ -837,6 +917,14 @@ pub struct IfCurIterCommand {
 
 impl MacroCommand for IfCurIterCommand {
     fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
+        // Entry stop check like IF MESSAGE / IF CLIPBOARD: the
+        // evaluation is pure, but a stop landing after the worker's
+        // boundary check must not still pop the MOD-0 error dialog
+        // below or apply the branch jump into a branch that never
+        // ran.
+        if ctx.playback.is_stopped() {
+            return None;
+        }
         // Same condition as `eval_condition` (the edit-dialog `btnTest`
         // path). `IterationNumber == 0` with MOD makes the specified
         // `%` throw DivideByZero — an unhandled worker exception that
@@ -849,13 +937,20 @@ impl MacroCommand for IfCurIterCommand {
         let ok = match self.eval_condition(ctx.repeaters.last().map(|s| s.iteration)) {
             Some(ok) => ok,
             None => {
-                ctx.playback.show_message(&format!(
-                    "Error executing command '{}':\niteration number must not be 0 with MOD",
-                    self.command_name()
-                ));
+                if !ctx.playback.is_stopped() {
+                    ctx.playback.show_message(&format!(
+                        "Error executing command '{}':\niteration number must not be 0 with MOD",
+                        self.command_name()
+                    ));
+                }
                 false
             }
         };
+        if ctx.playback.is_stopped() {
+            // Stopped while the error dialog was open: no branch
+            // jump, the playback boundary finishes the run.
+            return None;
+        }
         if_process(ok, ctx)
     }
     fn command_name(&self) -> &'static str {
@@ -1516,6 +1611,8 @@ mod tests {
         capture_calls: std::sync::atomic::AtomicUsize,
         pixel_calls: std::sync::atomic::AtomicUsize,
         clipboard_calls: std::sync::atomic::AtomicUsize,
+        fg_title_calls: std::sync::atomic::AtomicUsize,
+        window_exists_calls: std::sync::atomic::AtomicUsize,
         cursor: Mutex<Option<(i32, i32)>>,
         set_cursor_calls: Mutex<Vec<(i32, i32)>>,
     }
@@ -1526,9 +1623,11 @@ mod tests {
             self.clipboard.clone()
         }
         fn foreground_window_title(&self) -> Option<String> {
+            self.fg_title_calls.fetch_add(1, Ordering::SeqCst);
             self.fg_title.clone()
         }
         fn window_exists(&self, _title: &str, _re: bool) -> bool {
+            self.window_exists_calls.fetch_add(1, Ordering::SeqCst);
             self.window_exists
         }
         fn queue_backend_warning(&self, key: &str, msg: String) {
@@ -1931,6 +2030,277 @@ mod tests {
             structure: None,
         };
         assert_eq!(c.process(&mut cx), None);
+    }
+
+    #[test]
+    fn remaining_ifs_stopped_never_evaluate_warn_dialog_or_branch() {
+        // IF FILE EXISTS / WINDOW EXISTS / WINDOW IN FOCUS / PROCESS
+        // EXISTS / ITERATION carry the same entry + post-evaluation
+        // stop checks as IF MESSAGE / IF CLIPBOARD: a stop landing
+        // after the worker's boundary check must not enumerate,
+        // queue a warning, pop an error dialog, or apply the ELSE
+        // jump (moving the reported last-played position into a
+        // branch that never ran); a stop landing during evaluation
+        // or its dialog must not apply the jump either. Every
+        // command below would otherwise take the ELSE at index 1.
+        struct RecordingPlayback {
+            stopped: Arc<AtomicBool>,
+            messages: Mutex<Vec<String>>,
+            stop_on_message: bool,
+        }
+        impl PlaybackHost for RecordingPlayback {
+            fn is_stopped(&self) -> bool {
+                self.stopped.load(Ordering::Relaxed)
+            }
+            fn pause_playback(&mut self) {}
+            fn resume_playback(&mut self) {}
+            fn stop_playback(&mut self) {}
+            fn pause_play_wait_for_user(&mut self) {}
+            fn resume_play_wait_for_user(&mut self) {}
+            fn show_message(&self, text: &str) {
+                self.messages.lock().unwrap().push(text.to_string());
+                if self.stop_on_message {
+                    self.stopped.store(true, Ordering::Relaxed);
+                }
+            }
+        }
+        fn recording(stopped: bool) -> RecordingPlayback {
+            RecordingPlayback {
+                stopped: Arc::new(AtomicBool::new(stopped)),
+                messages: Mutex::new(Vec::new()),
+                stop_on_message: false,
+            }
+        }
+        fn one_repeater() -> Vec<RepeatState> {
+            vec![RepeatState {
+                command_index: 0,
+                repeat_count: 3,
+                iteration: 0,
+                nested_prefix: false,
+            }]
+        }
+        fn run_with(
+            commands: &[SharedCommand],
+            host: &dyn PlatformHost,
+            playback: &mut RecordingPlayback,
+            f: impl FnOnce(&mut CommandContext) -> Option<usize>,
+        ) -> Option<usize> {
+            run_with_repeaters(commands, host, playback, Vec::new(), f)
+        }
+        fn run_with_repeaters(
+            commands: &[SharedCommand],
+            host: &dyn PlatformHost,
+            playback: &mut RecordingPlayback,
+            mut repeaters: Vec<RepeatState>,
+            f: impl FnOnce(&mut CommandContext) -> Option<usize>,
+        ) -> Option<usize> {
+            let labels = HashMap::new();
+            let settings = Settings::default();
+            let (own_kind, own_mouse_event_code) = crate::command::probe(commands, 0);
+            let mut cx = CommandContext {
+                index: 0,
+                commands,
+                label_commands: &labels,
+                repeaters: &mut repeaters,
+                host,
+                playback,
+                settings: &settings,
+                own_kind,
+                own_mouse_event_code,
+                compiled_runner: false,
+                structure: None,
+            };
+            f(&mut cx)
+        }
+
+        let commands = if_layout();
+
+        // --- stopped at entry: no evaluation, warning, dialog, jump ---
+        // IF FILE EXISTS: a bare wildcard errors (dialog + ELSE).
+        let host = MockHost::default();
+        let mut playback = recording(true);
+        let mut c = IfFileExistsCommand {
+            filename: "*.txt".into(),
+        };
+        assert_eq!(
+            run_with(&commands, &host, &mut playback, |cx| c.process(cx)),
+            None
+        );
+        assert!(playback.messages.lock().unwrap().is_empty());
+
+        // IF WINDOW EXISTS: an invalid regex warns, then enumerates.
+        let host = MockHost::default();
+        let mut playback = recording(true);
+        let mut c = IfWindowExistsCommand {
+            window_name: "(".into(),
+            treat_as_regex: true,
+        };
+        assert_eq!(
+            run_with(&commands, &host, &mut playback, |cx| c.process(cx)),
+            None
+        );
+        assert_eq!(host.window_exists_calls.load(Ordering::SeqCst), 0);
+        assert!(host.backend_warnings.lock().unwrap().is_empty());
+
+        // IF WINDOW IN FOCUS: the foreground title is never queried.
+        let host = MockHost {
+            fg_title: Some("Other".into()),
+            ..Default::default()
+        };
+        let mut playback = recording(true);
+        let mut c = IfWindowInFocusCommand {
+            window_name: "Nope".into(),
+            treat_as_regex: false,
+        };
+        assert_eq!(
+            run_with(&commands, &host, &mut playback, |cx| c.process(cx)),
+            None
+        );
+        assert_eq!(host.fg_title_calls.load(Ordering::SeqCst), 0);
+
+        // IF PROCESS EXISTS: no enumeration.
+        let host = MockHost::default();
+        let mut playback = recording(true);
+        let mut c = IfProcessExistsCommand {
+            process_name: "nope".into(),
+            treat_as_regex: false,
+        };
+        assert_eq!(
+            run_with(&commands, &host, &mut playback, |cx| c.process(cx)),
+            None
+        );
+        assert_eq!(*host.process_playback_calls.lock().unwrap(), 0);
+
+        // IF ITERATION MOD 0 (inside a loop, where MOD 0 errors):
+        // no error dialog.
+        let host = MockHost::default();
+        let mut playback = recording(true);
+        let mut c = IfCurIterCommand {
+            iteration_number: 0,
+            mod_flag: true,
+        };
+        assert_eq!(
+            run_with_repeaters(&commands, &host, &mut playback, one_repeater(), |cx| {
+                c.process(cx)
+            }),
+            None
+        );
+        assert!(playback.messages.lock().unwrap().is_empty());
+
+        // --- stop lands during evaluation / dialog: no jump ---
+        struct StopOnEvalHost {
+            stopped: Arc<AtomicBool>,
+            process_result: Option<bool>,
+        }
+        impl PlatformHost for StopOnEvalHost {
+            fn foreground_window_title(&self) -> Option<String> {
+                self.stopped.store(true, Ordering::Relaxed);
+                Some("Other".into())
+            }
+            fn window_exists(&self, _title: &str, _re: bool) -> bool {
+                self.stopped.store(true, Ordering::Relaxed);
+                false
+            }
+            fn process_exists_checked_for_playback(&self, _name: &str, _re: bool) -> Option<bool> {
+                self.stopped.store(true, Ordering::Relaxed);
+                self.process_result
+            }
+        }
+
+        // IF WINDOW EXISTS: enumeration happened, the jump must not.
+        let mut playback = recording(false);
+        let host = StopOnEvalHost {
+            stopped: playback.stopped.clone(),
+            process_result: Some(false),
+        };
+        let mut c = IfWindowExistsCommand {
+            window_name: "Nope".into(),
+            treat_as_regex: false,
+        };
+        assert_eq!(
+            run_with(&commands, &host, &mut playback, |cx| c.process(cx)),
+            None
+        );
+
+        // IF WINDOW IN FOCUS, plain mismatch.
+        let mut playback = recording(false);
+        let host = StopOnEvalHost {
+            stopped: playback.stopped.clone(),
+            process_result: Some(false),
+        };
+        let mut c = IfWindowInFocusCommand {
+            window_name: "Nope".into(),
+            treat_as_regex: false,
+        };
+        assert_eq!(
+            run_with(&commands, &host, &mut playback, |cx| c.process(cx)),
+            None
+        );
+
+        // IF WINDOW IN FOCUS, invalid regex: the error dialog is
+        // suppressed once stopped, and no jump follows.
+        let mut playback = recording(false);
+        let host = StopOnEvalHost {
+            stopped: playback.stopped.clone(),
+            process_result: Some(false),
+        };
+        let mut c = IfWindowInFocusCommand {
+            window_name: "(".into(),
+            treat_as_regex: true,
+        };
+        assert_eq!(
+            run_with(&commands, &host, &mut playback, |cx| c.process(cx)),
+            None
+        );
+        assert!(playback.messages.lock().unwrap().is_empty());
+
+        // IF PROCESS EXISTS, plain false.
+        let mut playback = recording(false);
+        let host = StopOnEvalHost {
+            stopped: playback.stopped.clone(),
+            process_result: Some(false),
+        };
+        let mut c = IfProcessExistsCommand {
+            process_name: "nope".into(),
+            treat_as_regex: false,
+        };
+        assert_eq!(
+            run_with(&commands, &host, &mut playback, |cx| c.process(cx)),
+            None
+        );
+
+        // IF PROCESS EXISTS, invalid regex: dialog suppressed.
+        let mut playback = recording(false);
+        let host = StopOnEvalHost {
+            stopped: playback.stopped.clone(),
+            process_result: None,
+        };
+        let mut c = IfProcessExistsCommand {
+            process_name: "(".into(),
+            treat_as_regex: true,
+        };
+        assert_eq!(
+            run_with(&commands, &host, &mut playback, |cx| c.process(cx)),
+            None
+        );
+        assert!(playback.messages.lock().unwrap().is_empty());
+
+        // IF ITERATION MOD 0: stop lands while the error dialog is
+        // open — the dialog showed, the jump must not.
+        let host = MockHost::default();
+        let mut playback = recording(false);
+        playback.stop_on_message = true;
+        let mut c = IfCurIterCommand {
+            iteration_number: 0,
+            mod_flag: true,
+        };
+        assert_eq!(
+            run_with_repeaters(&commands, &host, &mut playback, one_repeater(), |cx| {
+                c.process(cx)
+            }),
+            None
+        );
+        assert_eq!(playback.messages.lock().unwrap().len(), 1);
     }
 
     #[test]
