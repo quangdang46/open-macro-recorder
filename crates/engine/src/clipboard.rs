@@ -727,9 +727,10 @@ fn send_control_v(host: &dyn PlatformHost, playback: &mut dyn PlaybackHost) {
 /// snapshot is NOT restored (the specified has no `finally` around the dance).
 ///
 /// Callers keep their own guards: TYPE TEXT returns early on empty text
-/// while TYPE ENVIRONMENT pastes even an empty value (raw env value in
-/// app mode, `ToString("")` -> "G" date in compiled-runner mode) — the
-/// helper performs the full sequence unconditionally.
+/// while TYPE ENVIRONMENT pastes even an empty value (undefined and
+/// defined-but-empty variables type nothing in both app and
+/// compiled-runner mode) — the helper performs the full sequence
+/// unconditionally.
 pub fn type_text_via_clipboard(
     text: impl FnOnce() -> String,
     host: &dyn PlatformHost,

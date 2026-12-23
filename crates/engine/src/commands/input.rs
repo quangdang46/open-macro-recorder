@@ -1325,14 +1325,16 @@ impl MacroCommand for TypeEnvironmentCommand {
         if self.var_name.is_empty() {
             return None;
         }
-        // The two reference builds disagree: `extp_etl`'s
-        // `TypeEnvirVar` treats the env var's VALUE as a .NET
-        // date-format string (`DateTime.Now.ToString(value ?? "")`),
-        // while the recorder/launcher trees paste the raw value.
-        // `compiled_runner` selects the template behavior; the app
-        // path pastes verbatim. Unset/empty in runner mode -> ToString
-        // ("") -> the "G" general date/time pattern; invalid specifiers
-        // throw FormatException through the same path as TYPE DATE.
+        // The compiled runner treats the env var's VALUE as a
+        // date-format string, while the app path pastes the raw
+        // value; `compiled_runner` selects between them. An
+        // undefined variable and a defined-but-empty one both type
+        // nothing in either mode: feeding the empty string to the
+        // date formatter would type the current date/time, which
+        // neither an absent nor an empty variable asks for (the
+        // TYPE DATE empty-format guard makes the same call).
+        // Invalid specifiers in a non-empty runner value still
+        // fail through the same path as TYPE DATE.
         // .NET returns the raw environment string; `var_os` + lossy
         // keeps non-UTF8 values instead of collapsing them to "".
         // `var_os` panics on a key containing '=' or NUL — .NET
@@ -1348,26 +1350,20 @@ impl MacroCommand for TypeEnvironmentCommand {
         };
         // An undefined variable (a typo, the `%NAME%` spelling
         // typed expecting expansion, a macro authored on a
-        // machine where the variable exists) types the empty
-        // string in the app path — and the current date/time in
-        // the compiled-runner path below — with no clue why.
-        // Surface it once per name, like the INCREMENT/REPEAT
-        // clipboard skips; a defined variable (empty included)
-        // re-arms the warning. Semantics are unchanged.
+        // machine where the variable exists) types nothing in
+        // either mode, with no clue why. Surface it once per
+        // name, like the INCREMENT/REPEAT clipboard skips; a
+        // defined variable (empty included) re-arms the warning
+        // and is itself authored behaviour, so it stays silent.
         match &value {
             Some(_) => ctx
                 .host
                 .forget_backend_warning_key(crate::clipboard::WARN_TYPE_ENV_UNDEFINED),
             None if !ctx.playback.is_stopped() => {
-                let typed = if ctx.compiled_runner {
-                    "typed the current date and time instead"
-                } else {
-                    "typed nothing"
-                };
                 ctx.host.queue_backend_warning(
                     crate::clipboard::WARN_TYPE_ENV_UNDEFINED,
                     format!(
-                        "TYPE ENVIRONMENT {typed}: the environment \
+                        "TYPE ENVIRONMENT typed nothing: the environment \
                          variable '{}' is not defined",
                         self.var_name
                     ),
@@ -1376,15 +1372,16 @@ impl MacroCommand for TypeEnvironmentCommand {
             None => {}
         }
         let value = value.unwrap_or_default();
-        // The env var read stays ahead of the dance — the specified
-        // `GetEnvironmentVariable` runs before `GetClipboard`. Only the
-        // compiled-runner `DateTime.Now.ToString(value)` is lazy: it is
-        // the `SetClipboardValue` argument, evaluated after
-        // snapshot+300ms+clear inside `type_text_via_clipboard`.
+        // The env var read stays ahead of the dance. Only the
+        // compiled-runner date formatting is lazy: it is evaluated
+        // after snapshot+300ms+clear inside
+        // `type_text_via_clipboard`, and only for a non-empty
+        // value — undefined and defined-but-empty both paste the
+        // empty string instead of the current date/time.
         let compiled = ctx.compiled_runner;
         type_text_via_clipboard(
             move || {
-                if compiled {
+                if compiled && !value.is_empty() {
                     format_local_now(&value)
                 } else {
                     value
@@ -3090,8 +3087,8 @@ mod tests {
         assert_eq!(bytes[2], b':');
         assert!(bytes[3].is_ascii_digit() && bytes[4].is_ascii_digit());
 
-        // Missing var -> ToString("") -> "G" general date/time
-        // ("M/d/yyyy h:mm:ss tt"), still pasted.
+        // Undefined var -> types nothing, never the current
+        // date/time an empty format string would produce.
         let host2 = mock_host();
         let mut e2 = TypeEnvironmentCommand {
             var_name: "OPENREC_DEFINITELY_MISSING".to_string(),
@@ -3105,9 +3102,46 @@ mod tests {
             &settings,
             true,
         );
-        let clip2 = host2.clipboard.lock().unwrap().clone().unwrap();
-        assert!(clip2.contains('/'), "G output {clip2:?}");
-        assert!(clip2.ends_with("AM") || clip2.ends_with("PM"), "{clip2:?}");
+        assert_eq!(host2.clipboard.lock().unwrap().as_deref(), Some(""));
+
+        // Defined-but-empty is the same empty payload, silently:
+        // it must not fall into the empty-format date either, in
+        // runner or app mode, and it raises no undefined warning.
+        let _empty = EnvVar::set("OPENREC_TEST_EMPTY", "");
+        for compiled in [true, false] {
+            let host3 = mock_host();
+            // Seed a readable clipboard so the snapshot dance does
+            // not add its own unreadable-snapshot warning; the
+            // staged empty payload is then visible in the events
+            // before the snapshot is restored over it.
+            *host3.clipboard.lock().unwrap() = Some("old".to_string());
+            let mut e3 = TypeEnvironmentCommand {
+                var_name: "OPENREC_TEST_EMPTY".to_string(),
+            };
+            run_mode(
+                &mut e3,
+                0,
+                &commands,
+                &host3,
+                &mut playback,
+                &settings,
+                compiled,
+            );
+            assert!(
+                host3
+                    .events
+                    .lock()
+                    .unwrap()
+                    .contains(&"clip:set:".to_string()),
+                "compiled={compiled} events {:?}",
+                host3.events.lock().unwrap()
+            );
+            assert!(
+                host3.warnings.lock().unwrap().is_empty(),
+                "compiled={compiled} warnings {:?}",
+                host3.warnings.lock().unwrap()
+            );
+        }
     }
 
     #[test]
@@ -3277,9 +3311,10 @@ mod tests {
         run(&mut e, 0, &commands, &host, &mut playback, &settings);
         assert_eq!(host.warnings.lock().unwrap().len(), 2);
 
-        // Compiled-runner mode types the current date/time for an
-        // undefined variable; the warning must say so, and a stop
-        // that landed before dispatch must not warn at all.
+        // Compiled-runner mode types nothing for an undefined
+        // variable, exactly like the app path; the warning must
+        // say so, and a stop that landed before dispatch must not
+        // warn at all.
         let host2 = mock_host();
         *host2.clipboard.lock().unwrap() = Some("old".to_string());
         run_mode(
@@ -3295,7 +3330,7 @@ mod tests {
             let warnings = host2.warnings.lock().unwrap();
             assert_eq!(warnings.len(), 1, "warnings {warnings:?}");
             assert!(
-                warnings[0].1.contains("current date and time"),
+                warnings[0].1.contains("typed nothing"),
                 "warning {:?}",
                 warnings[0].1
             );
