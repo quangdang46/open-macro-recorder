@@ -1768,16 +1768,25 @@ pub fn rows_from_entries(entries: &[HotkeyEntry], playing: Option<usize>) -> Vec
 }
 
 /// Case-insensitive comparison form for launcher sort/search text:
-/// full lowercase (so `İ` keeps its `i` + combining-dot expansion,
-/// matching the type-ahead buffer) with each resulting char then
-/// simple-folded. Plain lowercasing alone leaves the fold-only
-/// variant letters untouched — `ſ` stayed `ſ` instead of folding
-/// to `s`, `ı` to `i`, `µ` to `μ`, final sigma to `σ` — so a
-/// `ſame.mcr` row sorted away from its `Same.mcr` case twin,
-/// past `t.mcr`, instead of grouping with it.
+/// the shared type-ahead fold (full lowercase, so `İ` keeps its
+/// `i` + combining-dot expansion; space separators fold to a plain
+/// Space; canonical decomposition with mark ordering) with each
+/// resulting char then simple-folded. Plain lowercasing alone
+/// leaves the fold-only variant letters untouched — `ſ` stayed
+/// `ſ` instead of folding to `s`, `ı` to `i`, `µ` to `μ`, final
+/// sigma to `σ` — so a `ſame.mcr` row sorted away from its
+/// `Same.mcr` case twin, past `t.mcr`, instead of grouping with
+/// it. Without decomposition the same visible macro name spelled
+/// precomposed (`Ế.mcr`) and decomposed (`E` + circumflex + acute,
+/// as macOS file names and some IMEs deliver) sorted into
+/// different neighbourhoods — the precomposed spelling past
+/// `f.mcr`, its decomposed twin beside `e.mcr` — and a name with
+/// an NBSP sorted away from its plain-space twin. Decomposition
+/// is canonical only: compatibility spellings (`ﬁ`, `ß`) stay
+/// themselves, like the other type-ahead surfaces.
 pub fn fold_launcher_text(text: &str) -> String {
-    text.chars()
-        .flat_map(char::to_lowercase)
+    crate::menu_nav::fold_type_ahead_text(text)
+        .chars()
         .map(openrecorder_engine::command::simple_fold_char)
         .collect()
 }
@@ -2818,6 +2827,21 @@ mod tests {
         // the full-lowercase expansion of `İ` is kept.
         assert_eq!(fold_launcher_text("ſıµς"), "siμσ");
         assert_eq!(fold_launcher_text("İ"), "i̇");
+        // Canonical spellings of one visible name fold identically
+        // (precomposed vs decomposed; marks typed out of canonical
+        // order reorder by combining class), and a space separator
+        // folds to a plain Space; compatibility spellings stay
+        // distinct.
+        assert_eq!(
+            fold_launcher_text("Ế.mcr"),
+            fold_launcher_text("E\u{302}\u{301}.mcr")
+        );
+        assert_eq!(
+            fold_launcher_text("E\u{302}\u{323}.mcr"),
+            fold_launcher_text("Ệ.mcr")
+        );
+        assert_eq!(fold_launcher_text("a\u{a0}b.mcr"), "a b.mcr");
+        assert_eq!(fold_launcher_text("ß.mcr"), "ß.mcr");
         entries.clear();
     }
 

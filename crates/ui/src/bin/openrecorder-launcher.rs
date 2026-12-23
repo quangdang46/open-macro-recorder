@@ -2511,11 +2511,21 @@ fn type_ahead_extend(buf: &mut String, chars: &[char]) {
             continue;
         }
         let lc = fold_launcher_text(&c.to_string());
-        let mut lc_chars = lc.chars();
-        if let (Some(only), None) = (lc_chars.next(), lc_chars.next()) {
-            if buf.chars().all(|b| b == only) {
-                buf.clear();
-            }
+        // A buffer that is only repetitions of this same folded
+        // unit restarts (cycle), whether the unit is one char
+        // (`s`) or a decomposed letter (`é` -> `e` + combining
+        // acute): judging by single chars alone made the second
+        // `é` extend to a two-letter needle that matches nothing
+        // instead of cycling like its plain-letter peers.
+        if !buf.is_empty()
+            && !lc.is_empty()
+            && buf.len() % lc.len() == 0
+            && buf
+                .as_bytes()
+                .chunks(lc.len())
+                .all(|chunk| chunk == lc.as_bytes())
+        {
+            buf.clear();
         }
         buf.push_str(&lc);
     }
@@ -2562,7 +2572,11 @@ fn type_ahead_target(texts: &[String], needle: &str, cur: Option<usize>) -> Opti
     // `type_ahead_extend` built) so the pure target is
     // case-insensitive however the caller spelled it.
     let needle = fold_launcher_text(needle);
-    if needle.chars().count() > 1 {
+    // Extended means more than one typed unit, not more than one
+    // char: a decomposed letter (`e` + combining acute) or the
+    // `İ` expansion (`i` + combining dot) is a single unit and
+    // must cycle like a plain letter instead of staying put.
+    if openrecorder_ui::menu_nav::type_ahead_is_extended(&needle) {
         if let Some(cur) = cur {
             if fold_launcher_text(&texts[cur]).starts_with(&needle) {
                 return Some(cur);
@@ -4097,17 +4111,35 @@ mod tests {
         assert_eq!(buf, "c");
         type_ahead_extend(&mut buf, &[' ']);
         assert_eq!(buf, "c ");
-        // Diacritics fold case-insensitively, and a multi-char
-        // lowercase expansion is kept whole: 'İ' -> "i̇" must not
-        // match an "I..." row the way the truncated "i" did.
+        // Diacritics fold case-insensitively and canonically
+        // decompose, so a precomposed needle matches a decomposed
+        // row spelling and vice versa; a multi-char lowercase
+        // expansion is kept whole: 'İ' -> "i̇" must not match an
+        // "I..." row the way the truncated "i" did.
         let mut buf = String::new();
         type_ahead_extend(&mut buf, &['É']);
-        assert_eq!(buf, "é");
-        let texts: Vec<String> = ["Éclair", "Iota", "İstanbul"]
+        assert_eq!(buf, "e\u{301}");
+        let texts: Vec<String> = ["E\u{301}clair", "Iota", "İstanbul"]
             .iter()
             .map(|t| t.to_string())
             .collect();
         assert_eq!(type_ahead_target(&texts, &buf, None), Some(0));
+        assert_eq!(type_ahead_target(&texts, "É", None), Some(0));
+        // Repeating the same precomposed letter restarts/cycles
+        // like a plain letter instead of extending to a
+        // two-letter needle, and the single decomposed unit
+        // cycles in the target instead of staying on the match.
+        type_ahead_extend(&mut buf, &['é']);
+        assert_eq!(buf, "e\u{301}");
+        let texts: Vec<String> = ["Éclair", "Épée", "Iota"]
+            .iter()
+            .map(|t| t.to_string())
+            .collect();
+        assert_eq!(type_ahead_target(&texts, &buf, Some(0)), Some(1));
+        let texts: Vec<String> = ["Éclair", "Iota", "İstanbul"]
+            .iter()
+            .map(|t| t.to_string())
+            .collect();
         let mut buf = String::new();
         type_ahead_extend(&mut buf, &['İ']);
         assert_eq!(buf, "i̇");
@@ -4603,7 +4635,8 @@ mod tests {
     /// Sort keys are the displayed text, case-insensitively: digits
     /// order lexicographically (`macro10` before `macro2`), a
     /// case-only duplicate pair orders deterministically, a
-    /// non-ASCII name orders by its lowercased text, and an entry
+    /// non-ASCII name orders by its decomposed base letter
+    /// (`émacro` with the e-names, not past `missing`), and an entry
     /// whose file is missing still displays and sorts by its path
     /// text (only Play gates on existence). Equal hotkey text keeps
     /// the prior display order in BOTH directions (stable sort).
@@ -4621,9 +4654,9 @@ mod tests {
         let hidden = BTreeSet::new();
         let view_order: Vec<usize> = (0..entries.len()).collect();
         let asc = sorted_row_order(&entries, &[], &view_order, &hidden, 1, true);
-        assert_eq!(asc, vec![0, 1, 2, 4, 3]);
+        assert_eq!(asc, vec![3, 0, 1, 2, 4]);
         let desc = sorted_row_order(&entries, &[], &view_order, &hidden, 1, false);
-        assert_eq!(desc, vec![3, 4, 2, 1, 0]);
+        assert_eq!(desc, vec![4, 2, 1, 0, 3]);
         // Every hotkey displays "X": ties keep the prior display
         // order ascending AND descending.
         let prior = vec![2, 0, 1, 4, 3];
@@ -4661,6 +4694,33 @@ mod tests {
         assert_eq!(asc, vec![5, 3, 4, 2, 0, ghost_id, 1]);
         let desc = sorted_row_order(&entries, &ghosts, &view_order, &hidden, 1, false);
         assert_eq!(desc, vec![1, 0, ghost_id, 2, 4, 3, 5]);
+    }
+
+    /// One visible macro name in its canonical spellings sorts as
+    /// one name: the precomposed `Ế.mcr` used to land past
+    /// `f.mcr` while its decomposed twin sorted beside `e.mcr`,
+    /// and an NBSP name sorted away from its plain-space twin.
+    /// Fold ties order by the encoded-bytes tie-break, so the
+    /// order is deterministic in both directions.
+    #[test]
+    fn sorted_row_order_groups_canonical_spellings() {
+        let entries = vec![
+            entry(0x58, "f.mcr"),
+            entry(0x58, "Ế.mcr"),
+            entry(0x58, "e.mcr"),
+            entry(0x58, "E\u{302}\u{301}.mcr"),
+            entry(0x58, "a\u{a0}b.mcr"),
+            entry(0x58, "a b.mcr"),
+            entry(0x58, "a!b.mcr"),
+        ];
+        let hidden = BTreeSet::new();
+        let view_order: Vec<usize> = (0..entries.len()).collect();
+        // a b / a NBSP b (fold tie, bytes order), a!b, e, the two
+        // Ế spellings (fold tie, bytes order), f.
+        let asc = sorted_row_order(&entries, &[], &view_order, &hidden, 1, true);
+        assert_eq!(asc, vec![5, 4, 6, 2, 3, 1, 0]);
+        let desc = sorted_row_order(&entries, &[], &view_order, &hidden, 1, false);
+        assert_eq!(desc, vec![0, 1, 3, 2, 6, 4, 5]);
     }
 
     /// With the anchor gone but a multi-selection surviving (the

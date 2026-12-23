@@ -850,7 +850,7 @@ pub(crate) fn fold_type_ahead_text(text: &str) -> String {
 /// precomposed spelling instead of staying on the current match.
 /// A needle of combining marks alone keeps the plain char count:
 /// there is no base for the marks to belong to.
-pub(crate) fn type_ahead_is_extended(needle: &str) -> bool {
+pub fn type_ahead_is_extended(needle: &str) -> bool {
     fn is_lead(c: char) -> bool {
         matches!(c, '\u{1100}'..='\u{115e}' | '\u{a960}'..='\u{a97c}')
     }
