@@ -1050,10 +1050,12 @@ pub(crate) fn keycode_tail(key: &str) -> String {
 /// PrintScreen` must not silently degrade to key 0 / "none"). The
 /// same applies to every other name those surfaces display
 /// ([`keys_enum_name`]: `PageUp`, `LWin`, `LShiftKey`, `ShiftKey`,
-/// `Oem1`, `VolumeUp`, …) and to padded / differently-cased
-/// spellings of a known name (`" enter "`, `"f5"`): all resolve to
-/// the same VK instead of 0. The `KeyCode<n>` escape keeps its
-/// exact, case-sensitive semantics. Unknown names return 0.
+/// `Oem1`, `VolumeUp`, … — including the bare digit [`keys_representation`]
+/// shows for the D0–D9 row, so `Keyboard : 5 : …` is the `5` key, not
+/// key 0) and to padded / differently-cased spellings of a known name
+/// (`" enter "`, `"f5"`): all resolve to the same VK instead of 0.
+/// The `KeyCode<n>` escape keeps its exact, case-sensitive semantics.
+/// Unknown names return 0.
 pub fn vk_by_key_name(key: &str) -> i32 {
     // `GetCodeByKey`: `key.IndexOf("KeyCode") > -1` (ANY position, not
     // a prefix; culture-sensitive — `Key\u{AD}Code` and `\u{212A}eyCode`
@@ -1069,6 +1071,14 @@ pub fn vk_by_key_name(key: &str) -> i32 {
         }
     }
     let key = key.trim();
+    // The D0–D9 row displays as the bare digit on the hotkey
+    // surfaces (`keys_representation` strips the `D`), so a lone
+    // digit is that key's name here. Callers that also accept a
+    // numeric VK (`--abortkey`) parse the number first, so their
+    // `5` still means VK 5, not D5.
+    if key.len() == 1 && key.as_bytes()[0].is_ascii_digit() {
+        return 48 + i32::from(key.as_bytes()[0] - b'0');
+    }
     let exact = match key {
         "Back" => 8,
         "Tab" => 9,
@@ -1543,7 +1553,17 @@ mod tests {
             if !canonical.starts_with("KeyCode") {
                 assert_eq!(vk_by_key_name(&canonical), vk, "canonical {canonical}");
             }
+            // The read-only hotkey display strips the `D` from
+            // D0–D9, showing the bare digit; that spelling must
+            // parse back too (`Keyboard : 5 : …` was key 0).
+            let displayed = keys_representation(vk, HotkeyModifiers::NONE);
+            if !displayed.is_empty() {
+                assert_eq!(vk_by_key_name(&displayed), vk, "displayed {displayed}");
+            }
         }
+        assert_eq!(vk_by_key_name("0"), 48);
+        assert_eq!(vk_by_key_name(" 5 "), 53);
+        assert_eq!(vk_by_key_name("9"), 57);
         // Spot-check the spellings that differ between the tables.
         assert_eq!(vk_by_key_name("PageUp"), 33);
         assert_eq!(vk_by_key_name("PageDown"), 34);

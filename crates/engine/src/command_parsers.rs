@@ -811,6 +811,13 @@ mod tests {
             round_trip("Keyboard :  enter : KEYPRESS"),
             "Keyboard : Enter : KeyPress"
         );
+        // The digit row displays as the bare digit on the hotkey
+        // surfaces; a hand-authored line using it used to load as
+        // key 0 ("none") and re-save with the intent destroyed.
+        assert_eq!(
+            round_trip("Keyboard : 5 : KeyPress"),
+            "Keyboard : D5 : KeyPress"
+        );
         // Canonical form is unchanged and stable.
         assert_eq!(
             round_trip("Keyboard : PageUP : KeyPress"),
