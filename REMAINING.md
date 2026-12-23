@@ -6,6 +6,30 @@ verified on the target platform.
 
 ## Snapshot (2026-12-17)
 
+- Two held audit slices drained and merged 2026-12-23
+  (merged head b1fe6a9, targeted green `-j1`: engine lib
+  4/0, ui lib 3/0 Xvfb; a third slice, FIND PIXEL/IMAGE
+  bounds, audited clean with no commit): crafted settings
+  values beyond i32 now clamp like in-range extremes
+  instead of falling back to defaults (a huge
+  PlaybackSpeed no longer resets to 5, a huge hotkey VK
+  no longer resurrects the default chord), crafted
+  hotkey chords normalise on dialog prefill and
+  write-back (VK outside 0..=255 becomes unbound,
+  modifiers masked) instead of round-tripping an
+  unarmable chord into live settings, and the speed
+  slider mapping no longer overflows at i32::MIN;
+  WAIT FOR PROCESS now rejects blank names (empty,
+  whitespace, or a bare ".exe") in the dialog and at
+  playback instead of matching every running process
+  (appear returned instantly, disappear waited forever
+  at timeout 0). Residuals: WindowLeft/Top beyond i32
+  clamp to i32::MAX and stay raw like in-range extremes
+  (apply-time getter handles off-screen), collation-
+  ignorable characters around ".exe" are not blank but
+  cannot match-all, real Windows/macOS/desktop behaviour
+  remains DOC-20, maintainer decisions, glyph/halftone
+  oracle.
 - Three more audit slices merged 2026-12-23 (merged head
   a065270, targeted green `-j1`: engine lib 34/0 commands_if
   + 27/0 license, app lib 1/0 scheduler describe, ui lib
