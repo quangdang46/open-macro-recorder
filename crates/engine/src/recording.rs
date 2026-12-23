@@ -34,9 +34,9 @@
 //!   resume: that press cannot be told apart from auto-repeat
 //!   of a key held through the pause, so the held-through case
 //!   normalizes to release plus immediate re-press, preserving
-//!   the recorded down (repeat) count. A holder never
-//!   re-pressed pairs at `stop` instead of ending the macro as
-//!   an orphan down.
+//!   the recorded down (repeat) count. A holder — key or mouse
+//!   button — never re-pressed pairs at `stop` instead of
+//!   ending the macro as an orphan down.
 //! - Toggling a recording filter mid-chord keeps the chord whole:
 //!   a recorded modifier whose partner press was filtered out is
 //!   removed with its release instead of remaining as a bare tap,
@@ -460,6 +460,24 @@ pub struct Recorder {
     /// marking at `pause` covers stopping while still paused.
     /// Cleared at start and on `clear()`.
     pause_held_keys: Vec<i32>,
+    /// Mouse analogue of `pause_held_keys`: stored release codes
+    /// (L/R/M button-up, side already pinned by the recorded
+    /// press in the list) whose recorded press was still
+    /// unmatched when a pause began, recomputed at resume. A
+    /// re-press already synthesizes the missing release (see
+    /// `on_mouse_button_inner`) and a release after resume pairs
+    /// normally; either consumes the mark, so a button pressed
+    /// after the resume and held at `stop` keeps the
+    /// faithful-capture behaviour. A mark still present at
+    /// `stop` appends the missing release there — in place
+    /// (`use_current_position_ignore_xy`), since `stop` has no
+    /// cursor position and the holder point would teleport the
+    /// cursor back — instead of ending the macro as an orphan
+    /// down that keeps dragging at playback. Double-click
+    /// (515/518/521) and side-button (523/525) presses inject
+    /// no button at playback, so they are never marked.
+    /// Cleared at start and on `clear()`.
+    pause_held_buttons: Vec<MouseEventCodes>,
     /// Stored release code pinned at each recorded button press,
     /// keyed by the raw (unswapped, double-click-folded) press
     /// code. `invert_mouse_buttons` and the OS button swap are
@@ -544,6 +562,7 @@ impl Recorder {
             filtered_buttons_down: Vec::new(),
             split_chord_modifiers: Vec::new(),
             pause_held_keys: Vec::new(),
+            pause_held_buttons: Vec::new(),
             recorded_buttons_down: Vec::new(),
             last_primary_click: None,
             last_key_press_recorded: None,
@@ -928,6 +947,40 @@ impl Recorder {
                     if event == KeyboardEventType::KeyDown {
                         self.pause_held_keys.push(code);
                     }
+                }
+            }
+        }
+    }
+
+    /// (Re)mark every button whose recorded press is still
+    /// unmatched (latest recorded L/R/M event for the button is
+    /// a down), most recent press first — see
+    /// `pause_held_buttons`. The stored codes in the list
+    /// already carry the side pinned at the press, so the mark
+    /// is simply the matching stored release code. Called at
+    /// `pause` and again at `resume`, like
+    /// [`Recorder::mark_pause_held_keys`].
+    fn mark_pause_held_buttons(&mut self) {
+        self.pause_held_buttons.clear();
+        let mut seen: Vec<MouseEventCodes> = Vec::new();
+        for cmd in self.commands.iter().rev() {
+            let code = cmd
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .mouse_event_code();
+            let (stored_up, is_down) = match code {
+                Some(MouseEventCodes::LeftButtonDown) => (MouseEventCodes::LeftButtonUp, true),
+                Some(MouseEventCodes::LeftButtonUp) => (MouseEventCodes::LeftButtonUp, false),
+                Some(MouseEventCodes::RightButtonDown) => (MouseEventCodes::RightButtonUp, true),
+                Some(MouseEventCodes::RightButtonUp) => (MouseEventCodes::RightButtonUp, false),
+                Some(MouseEventCodes::MiddleButtonDown) => (MouseEventCodes::MiddleButtonUp, true),
+                Some(MouseEventCodes::MiddleButtonUp) => (MouseEventCodes::MiddleButtonUp, false),
+                _ => continue,
+            };
+            if !seen.contains(&stored_up) {
+                seen.push(stored_up);
+                if is_down {
+                    self.pause_held_buttons.push(stored_up);
                 }
             }
         }
@@ -1450,6 +1503,48 @@ impl Recorder {
         } else {
             code
         });
+        // The first press or release of a pause-held button
+        // after resume resolves its mark either way (see
+        // `pause_held_buttons`): a release pairs normally, a
+        // re-press synthesizes the missing release below, and
+        // the new hold must not gain a second synthesized
+        // release at `stop`. The stored side that counts is
+        // the pinned one when there is a recorded press, else
+        // the side this event itself is stored as. Filtered
+        // events resolve the mark too, like the pairing
+        // synthesis below.
+        let mark_up = if release_press_code.is_some() {
+            Some(stored_up)
+        } else {
+            match press_code {
+                Some(
+                    press @ (MouseEventCodes::LeftButtonDown
+                    | MouseEventCodes::RightButtonDown
+                    | MouseEventCodes::MiddleButtonDown),
+                ) => Some(
+                    self.recorded_buttons_down
+                        .iter()
+                        .find(|(p, _)| *p == press)
+                        .map(|(_, up)| *up)
+                        .unwrap_or_else(|| {
+                            let raw_up = match press {
+                                MouseEventCodes::LeftButtonDown => MouseEventCodes::LeftButtonUp,
+                                MouseEventCodes::RightButtonDown => MouseEventCodes::RightButtonUp,
+                                _ => MouseEventCodes::MiddleButtonUp,
+                            };
+                            if swapped {
+                                swap_mouse_buttons(raw_up)
+                            } else {
+                                raw_up
+                            }
+                        }),
+                ),
+                _ => None,
+            }
+        };
+        if let Some(up) = mark_up {
+            self.pause_held_buttons.retain(|b| *b != up);
+        }
         // A fresh press of a button whose recorded press is
         // still unmatched proves its release happened
         // unrecorded — released during a pause (gate dropped
@@ -1820,6 +1915,7 @@ impl InputRecorder for Recorder {
         self.filtered_buttons_down.clear();
         self.split_chord_modifiers.clear();
         self.pause_held_keys.clear();
+        self.pause_held_buttons.clear();
         self.recorded_buttons_down.clear();
         self.last_primary_click = None;
         self.last_key_press_recorded = None;
@@ -1841,9 +1937,10 @@ impl InputRecorder for Recorder {
         // not combine with the first scroll after resume.
         self.macos_scroll_remainder = (0, 0);
         // Mark holders now, not only at resume: stopping while
-        // still paused must pair a key released during the
-        // pause (see `pause_held_keys`).
+        // still paused must pair a holder released during the
+        // pause (see `pause_held_keys` / `pause_held_buttons`).
         self.mark_pause_held_keys();
+        self.mark_pause_held_buttons();
         self.paused = true;
         self.sync_accepting();
     }
@@ -1889,6 +1986,7 @@ impl InputRecorder for Recorder {
             // press after resume, or at `stop` if never
             // re-pressed.
             self.mark_pause_held_keys();
+            self.mark_pause_held_buttons();
         }
         self.paused = false;
         self.just_resumed = true;
@@ -1913,6 +2011,7 @@ impl InputRecorder for Recorder {
         // emptied list: drop them, or the next genuine press
         // would gain a synthesized orphan release.
         self.pause_held_keys.clear();
+        self.pause_held_buttons.clear();
         self.macos_scroll_remainder = (0, 0);
         // The offsets anchor points into the emptied list: reset it
         // so the next mouse event is a fresh first event (absolute /
@@ -2030,6 +2129,22 @@ impl InputRecorder for Recorder {
                 self.commands.push(shared(KeyboardCommand {
                     key_code: vk,
                     key_event_type: KeyboardEventType::KeyUp,
+                }));
+            }
+        }
+        // Mouse analogue (see `pause_held_buttons`): a button
+        // released during a pause and never re-pressed pairs
+        // here, on the side pinned at its recorded press,
+        // released in place so the cursor does not teleport
+        // back to the holder point. The unmatched check guards
+        // presses a trim already removed; draining the marks
+        // keeps a second `stop` from duplicating the releases.
+        for stored_up in std::mem::take(&mut self.pause_held_buttons) {
+            if self.has_unmatched_button_down(stored_up) {
+                self.commands.push(shared(MouseCommand {
+                    mouse_event_code: stored_up,
+                    use_current_position_ignore_xy: true,
+                    ..Default::default()
                 }));
             }
         }
@@ -5732,6 +5847,219 @@ mod tests {
         assert_eq!(
             out_keys(&rec.stop()),
             vec![(0x41, down), (0x41, up), (0x42, down)]
+        );
+    }
+
+    /// Mouse analogue of `pause_held_key_never_repressed_pairs_at_stop`:
+    /// a button pressed before a pause, released during it (gate
+    /// dropped the release) and never re-pressed must not end the
+    /// macro as an orphan down that keeps dragging at playback —
+    /// `stop` appends the missing release, on the side pinned at
+    /// the recorded press, in place (`use_current_position_ignore_xy`)
+    /// so it does not teleport the cursor. A button pressed (or
+    /// re-pressed) after the resume and held at stop keeps the
+    /// faithful-capture behaviour, like a key.
+    #[test]
+    fn pause_held_button_never_repressed_pairs_at_stop() {
+        let out_codes = |cmds: &[SharedCommand]| -> Vec<MouseEventCodes> {
+            cmds.iter().filter_map(mouse_code).collect()
+        };
+
+        // Released during the pause, never re-pressed; other
+        // commands record after the resume.
+        let (mut rec, mut host, settings) = started_recorder(0);
+        host.tick_ms = 10;
+        rec.on_mouse_button(5, 5, MouseEventCodes::LeftButtonDown, &host, &settings);
+        rec.pause();
+        host.tick_ms = 20;
+        rec.on_mouse_button(5, 5, MouseEventCodes::LeftButtonUp, &host, &settings);
+        host.tick_ms = 100;
+        rec.resume(&host);
+        host.tick_ms = 110;
+        rec.on_mouse_move(50, 50, &host, &settings);
+        let out = rec.stop();
+        assert_eq!(
+            out_codes(&out),
+            vec![
+                MouseEventCodes::LeftButtonDown,
+                MouseEventCodes::Move,
+                MouseEventCodes::LeftButtonUp,
+            ]
+        );
+        // The synthesized release fires in place, not at 0,0.
+        let last_line = out.last().unwrap().lock().unwrap().to_line();
+        assert_eq!(last_line, "Mouse : 0 : 0 : LeftButtonUp : 0 : 1 : 0");
+        // A second stop must not duplicate the release.
+        assert_eq!(out_codes(&rec.stop()), out_codes(&out));
+
+        // Stopped while still paused, after the release was
+        // gated out by the pause.
+        let (mut rec, mut host, settings) = started_recorder(0);
+        host.tick_ms = 10;
+        rec.on_mouse_button(5, 5, MouseEventCodes::RightButtonDown, &host, &settings);
+        rec.pause();
+        host.tick_ms = 20;
+        rec.on_mouse_button(5, 5, MouseEventCodes::RightButtonUp, &host, &settings);
+        assert_eq!(
+            out_codes(&rec.stop()),
+            vec![
+                MouseEventCodes::RightButtonDown,
+                MouseEventCodes::RightButtonUp
+            ]
+        );
+
+        // Drag: down, move, released during the pause, more
+        // moves after the resume — the release still pairs at
+        // stop instead of leaving the whole tail dragging.
+        let (mut rec, mut host, settings) = started_recorder(0);
+        host.tick_ms = 10;
+        rec.on_mouse_button(5, 5, MouseEventCodes::LeftButtonDown, &host, &settings);
+        host.tick_ms = 20;
+        rec.on_mouse_move(30, 30, &host, &settings);
+        rec.pause();
+        host.tick_ms = 30;
+        rec.on_mouse_button(30, 30, MouseEventCodes::LeftButtonUp, &host, &settings);
+        host.tick_ms = 100;
+        rec.resume(&host);
+        host.tick_ms = 110;
+        rec.on_mouse_move(60, 60, &host, &settings);
+        assert_eq!(
+            out_codes(&rec.stop()),
+            vec![
+                MouseEventCodes::LeftButtonDown,
+                MouseEventCodes::Move,
+                MouseEventCodes::Move,
+                MouseEventCodes::LeftButtonUp,
+            ]
+        );
+
+        // Side pinned at the recorded press: invert on at the
+        // press (stored as Right), toggled off during the pause —
+        // the synthesized release is still the Right button.
+        let (mut rec, mut host, mut settings) = started_recorder(0);
+        settings.invert_mouse_buttons = true;
+        host.tick_ms = 10;
+        rec.on_mouse_button(5, 5, MouseEventCodes::LeftButtonDown, &host, &settings);
+        rec.pause();
+        settings.invert_mouse_buttons = false;
+        host.tick_ms = 20;
+        rec.on_mouse_button(5, 5, MouseEventCodes::LeftButtonUp, &host, &settings);
+        host.tick_ms = 100;
+        rec.resume(&host);
+        assert_eq!(
+            out_codes(&rec.stop()),
+            vec![
+                MouseEventCodes::RightButtonDown,
+                MouseEventCodes::RightButtonUp
+            ]
+        );
+
+        // Mouse filter turned off after the resume: pairing at
+        // stop is not gated by the filter, like a pairing
+        // release.
+        let (mut rec, mut host, mut settings) = started_recorder(0);
+        host.tick_ms = 10;
+        rec.on_mouse_button(5, 5, MouseEventCodes::MiddleButtonDown, &host, &settings);
+        rec.pause();
+        host.tick_ms = 20;
+        rec.on_mouse_button(5, 5, MouseEventCodes::MiddleButtonUp, &host, &settings);
+        host.tick_ms = 100;
+        rec.resume(&host);
+        settings.enable_mouse_recording = false;
+        host.tick_ms = 110;
+        rec.on_mouse_move(50, 50, &host, &settings);
+        assert_eq!(
+            out_codes(&rec.stop()),
+            vec![
+                MouseEventCodes::MiddleButtonDown,
+                MouseEventCodes::MiddleButtonUp
+            ]
+        );
+
+        // Released after resume: pairs normally, stop adds
+        // nothing.
+        let (mut rec, mut host, settings) = started_recorder(0);
+        host.tick_ms = 10;
+        rec.on_mouse_button(5, 5, MouseEventCodes::LeftButtonDown, &host, &settings);
+        rec.pause();
+        host.tick_ms = 100;
+        rec.resume(&host);
+        host.tick_ms = 110;
+        rec.on_mouse_button(5, 5, MouseEventCodes::LeftButtonUp, &host, &settings);
+        assert_eq!(
+            out_codes(&rec.stop()),
+            vec![
+                MouseEventCodes::LeftButtonDown,
+                MouseEventCodes::LeftButtonUp
+            ]
+        );
+
+        // Re-pressed after resume and held at stop: the re-press
+        // synthesizes the missing release first (existing
+        // behaviour) and the new hold is faithful capture — no
+        // second synthesized release at stop.
+        let (mut rec, mut host, settings) = started_recorder(0);
+        host.tick_ms = 10;
+        rec.on_mouse_button(5, 5, MouseEventCodes::LeftButtonDown, &host, &settings);
+        rec.pause();
+        host.tick_ms = 20;
+        rec.on_mouse_button(5, 5, MouseEventCodes::LeftButtonUp, &host, &settings);
+        host.tick_ms = 100;
+        rec.resume(&host);
+        host.tick_ms = 110;
+        rec.on_mouse_button(50, 50, MouseEventCodes::LeftButtonDown, &host, &settings);
+        assert_eq!(
+            out_codes(&rec.stop()),
+            vec![
+                MouseEventCodes::LeftButtonDown,
+                MouseEventCodes::LeftButtonUp,
+                MouseEventCodes::LeftButtonDown,
+            ]
+        );
+
+        // Pressed after the resume and held at stop: faithful
+        // capture, no synthesized release.
+        let (mut rec, mut host, settings) = started_recorder(0);
+        host.tick_ms = 10;
+        rec.on_mouse_button(5, 5, MouseEventCodes::LeftButtonDown, &host, &settings);
+        host.tick_ms = 20;
+        rec.on_mouse_button(5, 5, MouseEventCodes::LeftButtonUp, &host, &settings);
+        rec.pause();
+        host.tick_ms = 100;
+        rec.resume(&host);
+        host.tick_ms = 110;
+        rec.on_mouse_button(50, 50, MouseEventCodes::LeftButtonDown, &host, &settings);
+        assert_eq!(
+            out_codes(&rec.stop()),
+            vec![
+                MouseEventCodes::LeftButtonDown,
+                MouseEventCodes::LeftButtonUp,
+                MouseEventCodes::LeftButtonDown,
+            ]
+        );
+
+        // Double-click holder: the stored 515 press injects no
+        // button at playback (positioning only), so it is not a
+        // holder — no release is synthesized for it at stop.
+        let (mut rec, mut host, settings) = started_recorder(0);
+        host.tick_ms = 10;
+        rec.on_mouse_button(5, 5, MouseEventCodes::LeftButtonDown, &host, &settings);
+        host.tick_ms = 20;
+        rec.on_mouse_button(5, 5, MouseEventCodes::LeftButtonUp, &host, &settings);
+        host.tick_ms = 30;
+        rec.on_mouse_button(5, 5, MouseEventCodes::Other(515), &host, &settings);
+        rec.pause();
+        host.tick_ms = 40;
+        rec.on_mouse_button(5, 5, MouseEventCodes::LeftButtonUp, &host, &settings);
+        host.tick_ms = 100;
+        rec.resume(&host);
+        assert_eq!(
+            out_codes(&rec.stop()),
+            vec![
+                MouseEventCodes::LeftButtonDown,
+                MouseEventCodes::LeftButtonUp,
+                MouseEventCodes::Other(515),
+            ]
         );
     }
 
