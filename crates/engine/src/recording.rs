@@ -24,6 +24,11 @@
 //!   when the fg window is not desktop/taskbar/self) → absolute.
 //! - Left/right button codes are swapped when the OS reports swapped buttons
 //!   or `Settings.InvertMouseButtons` is on.
+//! - A holder released during a pause leaves no orphan: a
+//!   re-press of a button whose recorded press is still
+//!   unmatched synthesizes the missing release first, and a
+//!   split-chord modifier down is dropped at resume so its
+//!   stale mark cannot eat the next genuine tap.
 //! - Toggling a recording filter mid-chord keeps the chord whole:
 //!   a recorded modifier whose partner press was filtered out is
 //!   removed with its release instead of remaining as a bare tap,
@@ -882,9 +887,13 @@ impl Recorder {
     /// `split_chord_modifiers`): when no partner was recorded,
     /// remove the recorded down and report `true` so the caller
     /// drops the release too — nothing of the chord remains.
-    /// With a recorded partner, or no unmatched down left (a
-    /// trim already took it), report `false` and let the normal
-    /// pairing paths record or drop the release.
+    /// With a recorded partner, report `false` and let the
+    /// normal pairing paths record the release. With no
+    /// unmatched down left (a trim or the resume cleanup took
+    /// it), the release has nothing to pair with: report `true`
+    /// so it drops instead of recording as an orphan up. A fresh
+    /// press clears the mark before recording, so a genuine tap
+    /// after the cleanup is unaffected.
     fn drop_split_modifier_release(&mut self, vk: i32) -> bool {
         if !self.split_chord_modifiers.contains(&vk) {
             return false;
@@ -905,7 +914,8 @@ impl Recorder {
                 self.last_key_press_recorded = Some(false);
                 true
             }
-            _ => false,
+            Some((_, true)) => false,
+            None => true,
         }
     }
 
@@ -1238,6 +1248,31 @@ impl Recorder {
         } else {
             code
         });
+        // A fresh press of a button whose recorded press is
+        // still unmatched proves its release happened
+        // unrecorded — released during a pause (gate dropped
+        // it) or trimmed away: a held button cannot be pressed
+        // again. Synthesize the missing release, on the side
+        // pinned at the recorded press, before this press, or
+        // the unmatched down turns the new click into a drag
+        // from the holder point. Like a pairing release, it
+        // records even when this press itself is filtered out.
+        if let Some(press) = press_code {
+            let pinned = self
+                .recorded_buttons_down
+                .iter()
+                .find(|(p, _)| *p == press)
+                .map(|(_, up)| *up);
+            if let Some(pinned_up) = pinned {
+                if self.has_unmatched_button_down(pinned_up) {
+                    self.add_delay(host, hook_ms);
+                    let mut cmd = self.mouse.create(x, y, pinned_up, 0, host, settings);
+                    cmd.mouse_event_code = pinned_up;
+                    self.recorded_buttons_down.retain(|(p, _)| *p != press);
+                    self.add(shared(cmd));
+                }
+            }
+        }
         if !settings.enable_mouse_recording {
             if let Some(press) = press_code {
                 if press == MouseEventCodes::LeftButtonDown {
@@ -1615,6 +1650,32 @@ impl InputRecorder for Recorder {
         if !self.recording {
             return;
         }
+        if self.paused {
+            // A split-chord modifier (partner filtered out) may
+            // have been released during the pause, where the
+            // gate dropped its release: keeping its down would
+            // leave the modifier held for every later command,
+            // and keeping the split mark would let the next
+            // genuine tap's release remove that tap as well.
+            // Remove the down now, like `stop` does, but keep
+            // the mark so a modifier still held through the
+            // pause drops its release instead of orphaning it;
+            // a fresh press clears the mark. With a recorded
+            // partner the chord stands and the mark goes.
+            for vk in self.split_chord_modifiers.clone() {
+                match self.split_modifier_downs(vk) {
+                    Some((indices, false)) => {
+                        for index in indices.into_iter().rev() {
+                            self.commands.remove(index);
+                        }
+                    }
+                    Some((_, true)) => {
+                        self.split_chord_modifiers.retain(|k| *k != vk);
+                    }
+                    None => {}
+                }
+            }
+        }
         self.paused = false;
         self.just_resumed = true;
         self.last_event_ms = host.tick_count();
@@ -1957,7 +2018,9 @@ mod tests {
         // Not recorded while paused; must not move the anchor either.
         rec.on_mouse_button(999, 999, MouseEventCodes::LeftButtonDown, &host, &settings);
         rec.resume(&host);
-        rec.on_mouse_button(160, 130, MouseEventCodes::LeftButtonDown, &host, &settings);
+        // Held through the pause; its release is the first
+        // post-resume event and deltas from the pre-pause point.
+        rec.on_mouse_button(160, 130, MouseEventCodes::LeftButtonUp, &host, &settings);
         let lines: Vec<String> = rec
             .commands()
             .iter()
@@ -4288,6 +4351,145 @@ mod tests {
         host.tick_ms = 50;
         rec.on_macos_scroll(1, 0, &host, &settings);
         assert_eq!(rec.command_count(), 0);
+    }
+
+    /// A button held as a chord holder when the pause hotkey
+    /// lands, then released during the pause, must not leave an
+    /// unmatched down that turns the next click after resume
+    /// into a drag: a fresh press of a button whose recorded
+    /// press is still unmatched proves the release happened
+    /// unrecorded (a held button cannot be pressed again), so
+    /// the missing release is synthesized before the new press.
+    /// The mirror split-modifier mark must likewise not survive
+    /// a resume and eat a genuine modifier tap after it.
+    #[test]
+    fn holder_released_during_pause_does_not_orphan_or_eat_next_press() {
+        let codes = |rec: &Recorder| -> Vec<MouseEventCodes> {
+            rec.commands().iter().filter_map(mouse_code).collect()
+        };
+        let down = KeyboardEventType::KeyDown;
+        let up = KeyboardEventType::KeyUp;
+
+        // Mouse holder + pause hotkey: trim removes the hotkey
+        // chord, the holder is released while paused (gated,
+        // unrecorded), and the first click after resume must
+        // pair the holder down before pressing again.
+        let (mut rec, mut host, settings) = started_recorder(0);
+        host.tick_ms = 10;
+        rec.on_mouse_button(5, 5, MouseEventCodes::LeftButtonDown, &host, &settings);
+        host.tick_ms = 20;
+        rec.on_key_event(162, down, &host, &settings);
+        host.tick_ms = 30;
+        rec.on_key_event(0x50, down, &host, &settings);
+        rec.pause();
+        rec.trim_last_key_event(&settings);
+        // Released during the pause: never reaches the list.
+        host.tick_ms = 40;
+        rec.on_mouse_button(5, 5, MouseEventCodes::LeftButtonUp, &host, &settings);
+        host.tick_ms = 100;
+        rec.resume(&host);
+        host.tick_ms = 110;
+        rec.on_mouse_button(50, 50, MouseEventCodes::LeftButtonDown, &host, &settings);
+        host.tick_ms = 120;
+        rec.on_mouse_button(50, 50, MouseEventCodes::LeftButtonUp, &host, &settings);
+        assert_eq!(
+            codes(&rec),
+            vec![
+                MouseEventCodes::LeftButtonDown,
+                MouseEventCodes::LeftButtonUp,
+                MouseEventCodes::LeftButtonDown,
+                MouseEventCodes::LeftButtonUp,
+            ],
+            "holder down left unmatched across pause/resume"
+        );
+
+        // Split modifier released during the pause: the stale
+        // split mark must not eat the next genuine tap.
+        let (mut rec, mut host, mut settings) = started_recorder(0);
+        host.tick_ms = 10;
+        rec.on_key_event(162, down, &host, &settings);
+        settings.enable_mouse_recording = false;
+        host.tick_ms = 20;
+        rec.on_mouse_button(5, 5, MouseEventCodes::LeftButtonDown, &host, &settings);
+        host.tick_ms = 30;
+        rec.on_mouse_button(5, 5, MouseEventCodes::LeftButtonUp, &host, &settings);
+        settings.enable_mouse_recording = true;
+        rec.pause();
+        host.tick_ms = 40;
+        rec.on_key_event(162, up, &host, &settings);
+        host.tick_ms = 100;
+        rec.resume(&host);
+        host.tick_ms = 110;
+        rec.on_key_event(162, down, &host, &settings);
+        host.tick_ms = 120;
+        rec.on_key_event(162, up, &host, &settings);
+        let keys: Vec<_> = rec.commands().iter().filter_map(keyboard_info).collect();
+        // Only the genuine tap remains: the split down was
+        // dropped at resume and the tap was not eaten with it.
+        assert_eq!(
+            keys,
+            vec![(162, down), (162, up)],
+            "stale split mark ate the genuine tap after resume"
+        );
+
+        // Pins: the surrounding holder/filter/trim combinations
+        // already pair correctly and must stay that way.
+        // Opposite-button holder + pause click: the trim eats
+        // only the trigger pair, the holder still pairs after.
+        let (mut rec, mut host, settings) = started_recorder(0);
+        host.tick_ms = 10;
+        rec.on_mouse_button(5, 5, MouseEventCodes::RightButtonDown, &host, &settings);
+        host.tick_ms = 20;
+        rec.on_mouse_button(50, 50, MouseEventCodes::LeftButtonDown, &host, &settings);
+        host.tick_ms = 30;
+        rec.on_mouse_button(50, 50, MouseEventCodes::LeftButtonUp, &host, &settings);
+        rec.pause();
+        rec.trim_last_mouse_clicks(&host, &settings);
+        host.tick_ms = 100;
+        rec.resume(&host);
+        host.tick_ms = 110;
+        rec.on_mouse_button(5, 5, MouseEventCodes::RightButtonUp, &host, &settings);
+        assert_eq!(
+            codes(&rec),
+            vec![
+                MouseEventCodes::RightButtonDown,
+                MouseEventCodes::RightButtonUp
+            ]
+        );
+
+        // Mouse holder + key partner filtered out, and key
+        // holder + click partner filtered out: both holders
+        // still pair, no orphan on either side.
+        let (mut rec, mut host, mut settings) = started_recorder(0);
+        host.tick_ms = 10;
+        rec.on_mouse_button(5, 5, MouseEventCodes::LeftButtonDown, &host, &settings);
+        settings.enable_keyboard_recording = false;
+        host.tick_ms = 20;
+        rec.on_key_event(0x41, down, &host, &settings);
+        host.tick_ms = 30;
+        rec.on_key_event(0x41, up, &host, &settings);
+        settings.enable_keyboard_recording = true;
+        host.tick_ms = 40;
+        rec.on_mouse_button(5, 5, MouseEventCodes::LeftButtonUp, &host, &settings);
+        host.tick_ms = 50;
+        rec.on_key_event(0x42, down, &host, &settings);
+        settings.enable_mouse_recording = false;
+        host.tick_ms = 60;
+        rec.on_mouse_button(9, 9, MouseEventCodes::LeftButtonDown, &host, &settings);
+        host.tick_ms = 70;
+        rec.on_mouse_button(9, 9, MouseEventCodes::LeftButtonUp, &host, &settings);
+        settings.enable_mouse_recording = true;
+        host.tick_ms = 80;
+        rec.on_key_event(0x42, up, &host, &settings);
+        assert_eq!(
+            codes(&rec),
+            vec![
+                MouseEventCodes::LeftButtonDown,
+                MouseEventCodes::LeftButtonUp
+            ]
+        );
+        let keys: Vec<_> = rec.commands().iter().filter_map(keyboard_info).collect();
+        assert_eq!(keys, vec![(0x42, down), (0x42, up)]);
     }
 
     /// Stopping while a button and a key are still held records
