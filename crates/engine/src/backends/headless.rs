@@ -319,6 +319,13 @@ impl PlatformHost for HeadlessHost {
         if is_stopped() {
             return Ok(());
         }
+        // A NUL in the path or arguments can never launch as
+        // written (see `macro_path::open_file_nul_error`): report
+        // it like any other launch failure instead of handing the
+        // spawn APIs a value they reject with a bare OS error.
+        if let Some(e) = crate::macro_path::open_file_nul_error(path, arguments) {
+            return Err(e.to_string());
+        }
         let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
         let path_var = std::env::var_os("PATH");
         // Environment spellings (`~/tool.sh`, `$HOME/tool.sh`,
@@ -2467,6 +2474,27 @@ mod tests {
                 .is_err(),
             "missing target must not report a successful launch"
         );
+    }
+
+    /// Regression: a NUL in the OPEN FILE path or arguments (both
+    /// middle fields, so a hand-edited macro round-trips one into
+    /// playback) reached the spawn APIs, which reject it with a
+    /// bare OS error here and truncate to the prefix at the
+    /// Windows shell. The checked launch refuses it up front with
+    /// a message naming the field, so playback queues that
+    /// warning and Test launch shows it; nothing launches.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_open_file_checked_rejects_nul_in_path_or_arguments() {
+        let host = HeadlessHost::new_without_backend_warning();
+        let err = host
+            .open_file_checked("/bin/true\0evil", "", true)
+            .expect_err("NUL path must not launch its prefix");
+        assert_eq!(err, "the path contains a NUL character");
+        let err = host
+            .open_file_checked("/bin/true", "--flag\0evil", false)
+            .expect_err("NUL arguments must not launch truncated");
+        assert_eq!(err, "the arguments contain a NUL character");
     }
 
     /// Regression: an executable script without a shebang fails

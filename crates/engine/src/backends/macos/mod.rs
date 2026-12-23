@@ -1462,6 +1462,13 @@ impl PlatformHost for MacosHost {
         if is_stopped() {
             return Ok(());
         }
+        // A NUL in the path or arguments can never launch as
+        // written (see `macro_path::open_file_nul_error`): report
+        // it like any other launch failure instead of handing the
+        // spawn APIs a value they reject with a bare OS error.
+        if let Some(e) = crate::macro_path::open_file_nul_error(path, arguments) {
+            return Err(e.to_string());
+        }
         // Environment spellings (`~/tool.sh`, `$HOME/tool.sh`,
         // `%USERPROFILE%\notes.txt`) expand first: `ShellExecuteW`
         // expands `%VAR%` on Windows, but `open` expands nothing,

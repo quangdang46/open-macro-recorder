@@ -777,6 +777,14 @@ impl PlatformHost for WindowsHost {
         arguments: &str,
         run_as_admin: bool,
     ) -> Result<(), String> {
+        // A NUL in the path or arguments would truncate at the
+        // shell boundary and launch the prefix instead of the
+        // target the macro shows (see
+        // `macro_path::open_file_nul_error`): report it like any
+        // other launch failure and launch nothing.
+        if let Some(e) = crate::macro_path::open_file_nul_error(path, arguments) {
+            return Err(e.to_string());
+        }
         let cwd = std::env::current_dir()
             .ok()
             .map(|p| p.to_string_lossy().into_owned());

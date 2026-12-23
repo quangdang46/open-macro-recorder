@@ -406,6 +406,17 @@ impl FileOpenDraft {
         };
         reject_field_separator(&filename)?;
         reject_field_separator(&arguments)?;
+        // A NUL in either field round-trips (both are middle
+        // fields) but can never launch as written: the Unix spawn
+        // APIs reject it and the Windows shell would launch the
+        // truncated prefix. Refuse it here like the other
+        // unrepresentable spellings; playback guards hand-edited
+        // files the same way.
+        if filename.contains('\0') || arguments.contains('\0') {
+            return Err(DialogReject::Message(
+                "This text cannot contain a NUL character — no program or file can be opened with one in its path or parameters. Please remove it.",
+            ));
+        }
         cmd.apply_edit_dialog_fields(&EditDialogFields::FileOpen(
             openrecorder_engine::command::FileOpenDialogFields {
                 filename,
@@ -2368,6 +2379,55 @@ mod tests {
             fields(&cmd),
             EditDialogFields::FileOpen(ref f) if f.filename == "orig"
         ));
+    }
+
+    #[test]
+    fn file_open_rejects_nul_in_path_or_parameters() {
+        // Regression: a NUL pasted into the path or parameters
+        // round-tripped (both are middle fields) into playback,
+        // where the Windows shell launched the truncated prefix
+        // and the Unix spawn APIs rejected the value. The dialog
+        // refuses it and leaves the command untouched; a tab in
+        // the path (a legal Unix file-name character) stays
+        // accepted.
+        let cmd = shared(FileOpenCommand {
+            filename: "orig".into(),
+            arguments: String::new(),
+            run_as_administrator: false,
+        });
+        for draft in [
+            FileOpenDraft {
+                path_text: "/bin/true\0evil".into(),
+                parameters_text: String::new(),
+                run_as_admin: true,
+            },
+            FileOpenDraft {
+                path_text: "/bin/true".into(),
+                parameters_text: "--flag\0evil".into(),
+                run_as_admin: false,
+            },
+            FileOpenDraft {
+                path_text: "\0".into(),
+                parameters_text: String::new(),
+                run_as_admin: false,
+            },
+        ] {
+            assert!(
+                matches!(draft.commit(&cmd), Err(DialogReject::Message(_))),
+                "draft {draft:?} must be rejected"
+            );
+        }
+        assert!(matches!(
+            fields(&cmd),
+            EditDialogFields::FileOpen(ref f) if f.filename == "orig"
+        ));
+        FileOpenDraft {
+            path_text: "/tmp/my\tfile.txt".into(),
+            parameters_text: "--flag".into(),
+            run_as_admin: false,
+        }
+        .commit(&cmd)
+        .unwrap();
     }
 
     #[test]
