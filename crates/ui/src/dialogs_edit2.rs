@@ -3612,7 +3612,10 @@ mod tests {
             EditDialogFields::SetClipboard(ref f) if f.text == "orig"
         ));
         // Representable neighbours stay accepted (trimmed store).
-        for ok in ["a : b", "a ::", ":: b", ":"] {
+        // A trailing NUL included: this is a middle field, so the
+        // NUL sits before the flag separator, not at the line
+        // boundary the loader strips padding from.
+        for ok in ["a : b", "a ::", ":: b", ":", "abc\0"] {
             SetClipDraft {
                 clip_text: ok.into(),
                 prompt_for_value: false,
@@ -3715,7 +3718,10 @@ mod tests {
         let cmd = shared(TypeTextCommand {
             text: "orig".into(),
         });
-        for bad in ["a :: b", "line1{#crlf#}line2", "{#crlf#}"] {
+        // A trailing NUL is written raw at the end of the line and
+        // stripped as line-boundary padding on reload, so it too
+        // would silently vanish (a lone NUL reloads as empty text).
+        for bad in ["a :: b", "line1{#crlf#}line2", "{#crlf#}", "abc\0", "\0", "a\n\0"] {
             assert!(
                 matches!(
                     TypeTextDraft {
@@ -3747,6 +3753,9 @@ mod tests {
             ":: b",
             "{ENTER} +^%~ (x)",
             "tab\there e\u{301} \u{1F600}",
+            // A NUL that is not at the very end round-trips.
+            "a\0b",
+            "\0abc",
         ] {
             TypeTextDraft {
                 text_value: ok.into(),
