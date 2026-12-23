@@ -302,6 +302,22 @@ impl SettingsDraft {
     }
 
     fn validate_hotkeys_against(&self, stored: Option<&Settings>) -> Result<(), HotkeyConflict> {
+        // The Pause key (VK 19) is capturable here, but it cannot
+        // persist as the Play/Pause chord: the settings load
+        // migration resets a stored `PausePlayKey == 19` to
+        // Ctrl+P, so accepting it would arm Pause for this
+        // session and silently revert on the next launch. Reject
+        // it up front instead (the other actions have no such
+        // migration and may use the Pause key). A stored config
+        // can never carry 19 past load, so this cannot wedge an
+        // unrelated edit.
+        if self.pause_play.normalized().vk == 0x13 {
+            return Err(HotkeyConflict {
+                message: "Sorry, you can't assign the Pause key to 'Play/Pause' — \
+                          it would not survive a restart. Please assign a different key.",
+                field: SettingsErrorField::PausePlayHotkey,
+            });
+        }
         // (draft a, draft b, stored a, stored b, message)
         let stored_chords = stored.map(|s| {
             (
@@ -2716,6 +2732,40 @@ mod tests {
         d.record = chord(0x52, HotkeyModifiers::CONTROL);
         d.pause_play = chord(0x52, HotkeyModifiers::CONTROL);
         assert!(d.validate_hotkeys().is_err());
+    }
+
+    #[test]
+    fn settings_commit_rejects_pause_key_for_play_pause() {
+        // The Pause key (VK 19) captures fine in the hotkey
+        // control, but a stored PausePlayKey of 19 is reset to
+        // Ctrl+P by the settings load migration — committing it
+        // would work for one session and silently revert on the
+        // next launch. OK must reject it (dialog stays open on
+        // the Play/Pause field) and leave settings untouched,
+        // whatever modifiers ride along.
+        for mods in [
+            HotkeyModifiers::NONE,
+            HotkeyModifiers::CONTROL,
+            HotkeyModifiers::CONTROL | HotkeyModifiers::ALT,
+        ] {
+            let mut d = SettingsDraft::from_settings(&Settings::default());
+            d.pause_play = chord(0x13, mods);
+            let mut s = Settings::default();
+            let before = serde_json::to_string(&s).unwrap();
+            let err = d.commit(&mut s).unwrap_err();
+            assert_eq!(err.field, SettingsErrorField::PausePlayHotkey);
+            assert!(err.message.contains("Pause key"), "{}", err.message);
+            assert_eq!(serde_json::to_string(&s).unwrap(), before);
+        }
+        // The other actions have no load migration: the Pause
+        // key stays assignable there and round-trips.
+        let mut d = SettingsDraft::from_settings(&Settings::default());
+        d.abort_play = chord(0x13, HotkeyModifiers::CONTROL);
+        d.record = chord(0x13, HotkeyModifiers::ALT);
+        let mut s = Settings::default();
+        d.commit(&mut s).unwrap();
+        assert_eq!(s.abort_play_key, 0x13);
+        assert_eq!(s.record_key, 0x13);
     }
 
     #[test]
