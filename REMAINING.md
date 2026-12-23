@@ -7,6 +7,28 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Three more audit slices merged 2026-12-23
+  (merged head be117e3, targeted green `-j1` Xvfb:
+  engine lib file_exists+wait_ 65/0, ui lib
+  unrepresentable 5/0): TYPE TEXT / MESSAGE BOX /
+  IF MESSAGE dialogs now refuse a trailing NUL the
+  macro file format would silently drop on
+  save/reload (interior NULs still round-trip);
+  IF FILE EXISTS wildcard checks surface a matching
+  entry that cannot be stat'ed (and mid-scan
+  enumeration errors) instead of silently taking the
+  ELSE branch, while a real matching file still
+  proves existence; WAIT FOR WINDOW / WAIT FOR
+  CURSOR freeze at entry while playback is paused
+  instead of firing warnings/errors or consuming an
+  unsupported-cursor wait behind the Paused state,
+  and a pre-existing red extreme-timeout test was
+  repaired. Residuals: WAIT FOR PROCESS has the same
+  pause-at-entry twin, other raw last fields (e.g.
+  SET CLIPBOARD prompt text) still lose a trailing
+  NUL, real Windows/macOS/desktop behaviour remains
+  DOC-20, maintainer decisions, glyph/halftone
+  oracle.
+- Three more audit slices merged 2026-12-23
   (merged head 0abdcd5, targeted green `-j1` Xvfb:
   engine lib set_clipboard 11/0, ui lib comment_pasted
   + commit_edit_rejects 4/0): a SET CLIPBOARD value
