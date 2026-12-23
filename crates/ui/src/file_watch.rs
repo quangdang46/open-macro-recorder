@@ -1118,7 +1118,16 @@ fn write_file_guarded_with_hook(
     before: &DiskSnapshot,
     hook: &mut dyn FnMut(GuardedWritePhase),
 ) -> std::io::Result<()> {
+    // A reserved Windows device name (`CON.mcr`, `nul.txt`) is
+    // not a file in any directory there: refuse up front with
+    // the engine writers' clear error, before the tmp staging
+    // below can aim its sibling (same reserved stem) at the
+    // device. The resolved target is checked too — a link
+    // spelling can hide the device name. Off Windows these are
+    // ordinary names and the guard is a no-op.
+    openrecorder_engine::ensure_not_reserved_windows_device_path(path)?;
     let effective = openrecorder_engine::resolve_symlink_target(path)?;
+    openrecorder_engine::ensure_not_reserved_windows_device_path(&effective)?;
     // The link was retargeted (or the snapshot is for another
     // file): writing would land somewhere the snapshot never
     // described. Abort like any other external change.

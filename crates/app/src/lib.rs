@@ -2523,41 +2523,6 @@ const APP_BINARY_NAMES: [&str; 4] = [
     "openrecorder-run",
 ];
 
-/// Whether a single path component is a reserved Windows device
-/// name. The device check is on the stem before the first dot
-/// (trailing spaces stripped from it), case-insensitive, so
-/// `nul.txt`, `NUL.tar.gz` and `CON .exe` are the device just as
-/// much as `NUL` and `CON` are — writing the compiled exe there
-/// reports success for a file that was never created (the null
-/// device discards it, the console displays it). The reserved
-/// stems are `CON`, `PRN`, `AUX`, `NUL`, `CONIN$`, `CONOUT$`,
-/// `COM1`–`COM9` and `LPT1`–`LPT9`, including the
-/// superscript-digit spellings `COM¹`–`COM³` and `LPT¹`–`LPT³`.
-/// `COM0`/`LPT0` and two-digit ports (`COM10`) are not reserved
-/// by the Win32 namespace and pass. Byte-wise is exact: the
-/// stems are ASCII apart from the superscript digits, whose
-/// UTF-8 encoding (`C2 B9`/`B2`/`B3`) is also their WTF-8
-/// encoding in a Windows `OsStr`.
-#[cfg(any(windows, test))]
-fn windows_reserved_device_component(bytes: &[u8]) -> bool {
-    let stem_end = bytes.iter().position(|&b| b == b'.').unwrap_or(bytes.len());
-    let mut stem = &bytes[..stem_end];
-    while matches!(stem.last(), Some(b' ')) {
-        stem = &stem[..stem.len() - 1];
-    }
-    if [&b"CON"[..], b"PRN", b"AUX", b"NUL", b"CONIN$", b"CONOUT$"]
-        .iter()
-        .any(|reserved| stem.eq_ignore_ascii_case(reserved))
-    {
-        return true;
-    }
-    let port_prefix = stem.len() >= 3
-        && (stem[..3].eq_ignore_ascii_case(b"COM") || stem[..3].eq_ignore_ascii_case(b"LPT"));
-    port_prefix
-        && ((stem.len() == 4 && matches!(stem[3], b'1'..=b'9'))
-            || (stem.len() == 5 && stem[3] == 0xC2 && matches!(stem[4], 0xB9 | 0xB2 | 0xB3)))
-}
-
 /// Why a single path component would not survive the Windows
 /// file namespace verbatim, or `None` when it would. A `:` does
 /// not name a file there: `out.exe:hidden` addresses an alternate
@@ -2566,7 +2531,8 @@ fn windows_reserved_device_component(bytes: &[u8]) -> bool {
 /// file the user cannot see or run (and no overwrite prompt ever
 /// fires, because the stream need not exist even when its host
 /// file does). A reserved device name (`nul.exe`, `CON`,
-/// `com1.txt` — see [`windows_reserved_device_component`]) is
+/// `com1.txt` — see [`eng::windows_reserved_device_component`],
+/// shared with the save/copy/store writers) is
 /// likewise not a file in any directory. A trailing space or
 /// dot is stripped by the Win32 namespace, silently renaming
 /// the output (`out.exe ` becomes `out.exe`, `...` becomes
@@ -2580,7 +2546,7 @@ fn windows_mangled_name_component(name: &std::ffi::OsStr) -> Option<&'static str
     if bytes.contains(&b':') {
         return Some("contains ':' (an alternate-data-stream separator on Windows)");
     }
-    if windows_reserved_device_component(bytes) {
+    if eng::windows_reserved_device_component(bytes) {
         return Some("uses a reserved Windows device name (such as CON, NUL or COM1)");
     }
     if matches!(bytes.last(), Some(b' ') | Some(b'.')) {
