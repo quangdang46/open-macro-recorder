@@ -1248,33 +1248,80 @@ impl ScheduleSpec {
     /// match), because those are what the backends fire on. An
     /// unparseable `FirstRun` falls back to today's date with the
     /// stored time (recurring entries only use it as a start
-    /// boundary). Intervals clamp into the dialog domain
-    /// (0..=23 h, 0..=59 min); a stored zero total stays zero so
-    /// OK validation prompts the user instead of silently
-    /// rewriting it.
+    /// boundary, so the next firing is unchanged).
+    ///
+    /// Crafted store values the dialog cannot represent must not
+    /// prefill as a plausible-but-different schedule that an
+    /// unchanged OK then silently installs:
+    /// - Weekly with `DayOfWeek` outside 0..=6 fires EVERY day on
+    ///   every backend (the all-days fallback), so it prefills as
+    ///   Daily — the same cadence — not as Sunday.
+    /// - The interval is normalized by its backend-effective
+    ///   total (operands clamped at 0, like every backend):
+    ///   0h90m prefills 1h30m, not 0h59m. A total past the dialog
+    ///   domain (23h59m) — where the backends themselves diverge
+    ///   (clamp, error, or a multi-day interval) — and a zero
+    ///   total both stay 0h0m so OK validation prompts the user
+    ///   instead of silently rewriting the cadence.
+    /// - A OneTime `FirstRun` the backends accept but the picker
+    ///   cannot show (year 9999, or before 1753) clamps to the
+    ///   nearest picker bound instead of today: the far-future
+    ///   pick stays far-future, and the ancient pick stays in
+    ///   the past, where the OK path's past-pick confirmation
+    ///   fires. Recurring entries keep the today fallback above.
     pub fn from_entry(entry: &openrecorder_app::scheduler::ScheduledMacro) -> Self {
         use openrecorder_app::scheduler::Frequency as F;
-        let frequency = match entry.frequency {
+        let mut frequency = match entry.frequency {
             F::Daily => ScheduleFrequency::Daily,
             F::Weekly => ScheduleFrequency::Weekly,
             F::Monthly => ScheduleFrequency::Monthly,
             F::OneTime => ScheduleFrequency::OneTime,
             F::Hourly => ScheduleFrequency::Every,
         };
+        if frequency == ScheduleFrequency::Weekly && !(0..=6).contains(&entry.day_of_week) {
+            frequency = ScheduleFrequency::Daily;
+        }
         let (hour, minute) = openrecorder_app::scheduler::parse_time(&entry.time);
         let today = FirstRunDateTime::now();
-        let mut date =
-            parse_first_run_date(&entry.first_run).unwrap_or((today.year, today.month, today.day));
+        let mut date = match parse_first_run_date(&entry.first_run) {
+            Some(date) => date,
+            None if frequency == ScheduleFrequency::OneTime => {
+                // Backend-parseable but outside the picker range
+                // (see above); unparseable keeps the today
+                // fallback, matching the backend's no-boundary
+                // behaviour as closely as the picker can show.
+                match openrecorder_app::scheduler::first_run_local_date(&entry.first_run) {
+                    // Day clamped too: a leap-day pick clamped
+                    // into a non-leap bound year (1752-02-29 ->
+                    // 1753) must stay a real date.
+                    Some((year, month, day)) if year > 9998 => {
+                        (9998, month, day.min(days_in_month(9998, month)))
+                    }
+                    Some((year, month, day)) if year < 1753 => {
+                        (1753, month, day.min(days_in_month(1753, month)))
+                    }
+                    _ => (today.year, today.month, today.day),
+                }
+            }
+            None => (today.year, today.month, today.day),
+        };
         match frequency {
             ScheduleFrequency::Weekly => {
-                let target = if (0..=6).contains(&entry.day_of_week) {
-                    entry.day_of_week
-                } else {
-                    0
-                };
+                let target = entry.day_of_week;
                 if let Some(d) = chrono::NaiveDate::from_ymd_opt(date.0, date.1, date.2) {
                     let current = d.weekday().num_days_from_sunday() as i32;
-                    let shifted = d + chrono::Duration::days(i64::from(target - current));
+                    let mut shifted = d + chrono::Duration::days(i64::from(target - current));
+                    // Keep the shifted date inside the picker
+                    // range: a stored date at either bound can
+                    // shift a few days past it, and the resulting
+                    // invalid spec prefills as today in the form.
+                    // A whole week keeps the weekday (the field
+                    // the backends fire on).
+                    if shifted.year() > 9998 {
+                        shifted -= chrono::Duration::days(7);
+                    } else if shifted.year() < 1753 {
+                        shifted += chrono::Duration::days(7);
+                    }
                     date = (shifted.year(), shifted.month(), shifted.day());
                 }
             }
@@ -1297,10 +1344,22 @@ impl ScheduleSpec {
             }
             _ => {}
         }
+        // Backend-effective interval total (see the doc above):
+        // exact h/m split inside the dialog domain, else 0h0m
+        // so OK validation prompts instead of clamping to a
+        // different cadence. i64 math: crafted i32::MAX operands
+        // must not wrap into a small total.
+        let total_minutes =
+            i64::from(entry.interval_hours.max(0)) * 60 + i64::from(entry.interval_minutes.max(0));
+        let (hours, minutes) = if (1..=23 * 60 + 59).contains(&total_minutes) {
+            ((total_minutes / 60) as i32, (total_minutes % 60) as i32)
+        } else {
+            (0, 0)
+        };
         Self {
             frequency,
-            hours: entry.interval_hours.clamp(0, 23),
-            minutes: entry.interval_minutes.clamp(0, 59),
+            hours,
+            minutes,
             first_run: FirstRunDateTime {
                 year: date.0,
                 month: date.1,
@@ -3108,6 +3167,111 @@ mod tests {
             (y, mo, d)
         );
         assert_eq!((spec.first_run.hour, spec.first_run.minute), (0, 30));
+    }
+
+    #[test]
+    fn schedule_prefill_crafted_store_values_do_not_silently_change_cadence() {
+        use openrecorder_app::scheduler::{Frequency as F, ScheduledMacro};
+        let entry = |freq, ih, im| {
+            ScheduledMacro::at_first_run("/tmp/x.mcr", freq, 2026, 3, 15, 9, 5, ih, im)
+        };
+        // Weekly DayOfWeek outside 0..=6 fires every day on
+        // every backend; prefill must keep that cadence (Daily),
+        // not narrow it to Sunday on an unchanged OK.
+        for dow in [-1, 7, 100, i32::MIN] {
+            let mut e = entry(F::Weekly, 0, 1);
+            e.day_of_week = dow;
+            let spec = ScheduleSpec::from_entry(&e);
+            assert_eq!(spec.frequency, ScheduleFrequency::Daily, "dow {dow}");
+            assert_eq!((spec.first_run.hour, spec.first_run.minute), (9, 5));
+        }
+        // Interval: normalized by backend-effective total
+        // (operands clamped at 0), exact inside the dialog
+        // domain; past it (or zero) stays 0h0m so OK validation
+        // prompts instead of clamping to a different cadence.
+        for ((ih, im), want) in [
+            ((0, 90), (1, 30)),
+            ((2, 90), (3, 30)),
+            ((-5, 30), (0, 30)),
+            ((2, -30), (2, 0)),
+            ((23, 59), (23, 59)),
+            ((24, 0), (0, 0)),
+            ((100, 30), (0, 0)),
+            ((i32::MAX, i32::MAX), (0, 0)),
+            ((0, 0), (0, 0)),
+            ((-3, -30), (0, 0)),
+        ] {
+            let spec = ScheduleSpec::from_entry(&entry(F::Hourly, ih, im));
+            assert_eq!((spec.hours, spec.minutes), want, "interval {ih}h{im}m");
+        }
+        let spec = ScheduleSpec::from_entry(&entry(F::Hourly, 24, 0));
+        let draft = ScheduleDraft::from_spec(&spec, "/tmp/x.mcr");
+        assert_eq!(draft.to_spec().unwrap_err(), ScheduleError::InvalidInterval);
+        // OneTime FirstRun the backends accept but the picker
+        // cannot show clamps to the picker bound, never today:
+        // far-future stays far-future, ancient stays past (so
+        // the past-pick confirmation fires on OK).
+        let mut e = entry(F::OneTime, 0, 1);
+        e.first_run = "9999-06-10T09:05:00".into();
+        let spec = ScheduleSpec::from_entry(&e);
+        assert_eq!(
+            (
+                spec.first_run.year,
+                spec.first_run.month,
+                spec.first_run.day
+            ),
+            (9998, 6, 10)
+        );
+        e.first_run = "1700-06-10T09:05:00".into();
+        let spec = ScheduleSpec::from_entry(&e);
+        assert_eq!(
+            (
+                spec.first_run.year,
+                spec.first_run.month,
+                spec.first_run.day
+            ),
+            (1753, 6, 10)
+        );
+        assert!(spec.onetime_pick_is_past(FirstRunDateTime::now()));
+        e.first_run = "1752-02-29T09:05:00".into();
+        let spec = ScheduleSpec::from_entry(&e);
+        assert_eq!(
+            (
+                spec.first_run.year,
+                spec.first_run.month,
+                spec.first_run.day
+            ),
+            (1753, 2, 28)
+        );
+        assert!(spec.first_run.is_valid());
+        // Weekly date at a picker bound shifting to the stored
+        // weekday stays a valid picker date with that weekday.
+        for first_run in ["9998-12-31T09:05:00", "1753-01-01T09:05:00"] {
+            for dow in 0..=6 {
+                let mut e = entry(F::Weekly, 0, 1);
+                e.first_run = first_run.into();
+                e.day_of_week = dow;
+                let spec = ScheduleSpec::from_entry(&e);
+                assert!(spec.first_run.is_valid(), "{first_run} dow {dow}");
+                assert_eq!(spec.first_run.day_of_week(), dow as u32);
+            }
+        }
+        // Monthly day clamps like the backends (1..=31).
+        for (dom, want_day) in [(0, 1), (-5, 1), (40, 31)] {
+            let mut e = entry(F::Monthly, 0, 1);
+            e.day_of_month = dom;
+            let spec = ScheduleSpec::from_entry(&e);
+            assert_eq!(spec.first_run.day, want_day, "dom {dom}");
+            assert!(spec.first_run.is_valid());
+        }
+        // Crafted Time clamps/defaults exactly like parse_time,
+        // which is what the backends fire on.
+        for (time, want) in [("25:99", (23, 59)), ("-5:-5", (0, 0)), ("garbage", (9, 0))] {
+            let mut e = entry(F::Daily, 0, 1);
+            e.time = time.into();
+            let spec = ScheduleSpec::from_entry(&e);
+            assert_eq!((spec.first_run.hour, spec.first_run.minute), want, "{time}");
+        }
     }
 
     #[test]
