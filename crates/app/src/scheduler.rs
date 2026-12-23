@@ -9206,7 +9206,10 @@ fn same_sched_file_with_keys(
 /// literal name existed at the time, so both spellings count.
 /// Registering (or removing) the verbatim macro must replace
 /// (or remove) that twin instead of leaving a second entry and
-/// OS registration behind.
+/// OS registration behind, and the schedule dialog must
+/// prefill from it: opening on fresh defaults would let an
+/// unchanged OK silently reset the twin's schedule when
+/// register replaces it.
 ///
 /// The healed spelling can equally be a real, different macro,
 /// so this only fires when it cannot be one right now: the
@@ -9248,9 +9251,13 @@ fn healed_schedule_twin(
 /// `./`/`../` detour, relative-vs-absolute and (where the
 /// filesystem folds case) case-variant spellings of one file
 /// all match, while a deleted file falls back to normalized
-/// spelling comparison instead of failing. Every schedule-identity
-/// comparison — dialog prefill, collision confirm, store upsert,
-/// `apply_all` superseded check — goes through this identity so
+/// spelling comparison instead of failing. A stored spelling
+/// that is the opened macro's healed twin ([`healed_schedule_twin`],
+/// proof included, stored spelling first) also matches: it is
+/// that macro's schedule, however the older build spelled it.
+/// Every schedule-identity comparison — dialog prefill,
+/// collision confirm, store upsert, `apply_all` superseded
+/// check — goes through this identity so
 /// they cannot disagree: an exact-string compare let a
 /// differently-spelled symlink open the dialog on fresh defaults
 /// and register a second OS task that ran the same macro twice.
@@ -9272,12 +9279,13 @@ pub fn same_scheduled_file(a: &str, b: &str) -> bool {
         return true;
     }
     let keys = sched_file_keys(&[a, b]);
-    same_sched_file_with_keys(&keys, a, b)
+    same_sched_file_with_keys(&keys, a, b) || healed_schedule_twin(&keys, a, b)
 }
 
-/// Batch form of [`same_scheduled_file`]: whether each spelling
-/// in `spellings` names the same file as `candidate`, in input
-/// order. Every spelling that needs identity probing — distinct,
+/// Batch form of [`same_scheduled_file`]: whether each stored
+/// spelling in `spellings` names the same file as `candidate`
+/// (or is its proven healed twin), in input order. Every
+/// spelling that needs identity probing — distinct,
 /// non-empty, not already the candidate's exact spelling — plus
 /// the candidate itself goes through ONE bounded probe batch
 /// ([`sched_file_keys`]: one worker, progress deadline, total
@@ -9330,7 +9338,18 @@ where
     let keys = batch(&probe);
     spellings
         .iter()
-        .map(|s| same_sched_file_with_keys(&keys, s, candidate))
+        .map(|s| {
+            same_sched_file_with_keys(&keys, s, candidate)
+                // The candidate's healed twin is its schedule
+                // too (see [`healed_schedule_twin`]): prefill
+                // surfaces it instead of fresh defaults an
+                // unchanged OK would write over it, and the
+                // collision confirm does not ask about replacing
+                // the macro's own entry. Proof rides the same
+                // batch — a real namesake at the healed spelling
+                // stays a different file.
+                || healed_schedule_twin(&keys, s, candidate)
+        })
         .collect()
 }
 
@@ -9338,8 +9357,10 @@ where
 /// schedule-dialog prefill lookup. Matching is by file identity
 /// ([`scheduled_files_match`]), not task name and not exact
 /// spelling: a symlink/`./`/case-variant spelling of a stored
-/// file IS that file and must prefill its schedule, while a
-/// same-basename macro in another folder is a different file.
+/// file IS that file and must prefill its schedule, as must a
+/// proven healed twin of the candidate (the spelling an older
+/// build stored for it), while a same-basename macro in
+/// another folder is a different file.
 /// With duplicate entries for the file (hand-edited store) the
 /// last one wins, matching `apply_all`. An unverifiable entry
 /// is conservatively not the same file, so it never prefills on
@@ -9400,8 +9421,9 @@ where
 /// Re-scheduling the same file edits its own entry and is not a
 /// collision, however the path is spelled ([`same_scheduled_file`],
 /// like the dialog prefill): a symlink/`./`/case-variant spelling
-/// of the stored file prefills its schedule, so an unchanged OK
-/// rewrites that schedule instead of replacing it with fresh
+/// of the stored file — or its proven healed twin — prefills
+/// its schedule, so an unchanged OK rewrites that schedule
+/// instead of replacing it with fresh
 /// defaults. With duplicate entries (hand-edited store)
 /// the last one is the effective registration, so it is the one
 /// returned.
@@ -18115,6 +18137,98 @@ mod tests {
         assert!(matching_scheduled_entry_with(&entries, "/tmp/x.mcr", |_| keys.clone()).is_none());
         assert!(matching_scheduled_entry_with(&entries, "", |_| keys.clone()).is_none());
         assert!(matching_scheduled_entry(&[], "/tmp/x.mcr").is_none());
+    }
+
+    /// Dialog prefill must surface an entry an older build stored
+    /// under the healed spelling of the opened macro (LF to a
+    /// space here): registering the verbatim path replaces that
+    /// twin, so opening on fresh defaults would let an unchanged
+    /// OK silently reset its schedule. The same proof as
+    /// register/remove gates it — verbatim present, healed
+    /// spelling not a regular file — so a real namesake macro at
+    /// the healed spelling, a missing verbatim macro, or an
+    /// unverifiable side never prefills.
+    #[test]
+    fn matching_scheduled_entry_prefills_healed_twin_with_proof() {
+        fn keys(
+            verbatim: Option<bool>,
+            stored: Option<bool>,
+        ) -> HashMap<String, Option<SchedFileKey>> {
+            [("/tmp/a\nb.mcr", verbatim), ("/tmp/a b.mcr", stored)]
+                .iter()
+                .map(|(spelling, present)| {
+                    (
+                        spelling.to_string(),
+                        present.map(|is_file| SchedFileKey {
+                            is_file,
+                            hard: None,
+                            resolved: PathBuf::from(spelling),
+                        }),
+                    )
+                })
+                .collect()
+        }
+        let entries = vec![file_entry("/tmp/a b.mcr", Frequency::Daily)];
+        let hit = matching_scheduled_entry_with(&entries, "/tmp/a\nb.mcr", |_| {
+            keys(Some(true), Some(false))
+        })
+        .expect("proven healed twin prefills its schedule");
+        assert_eq!(hit.frequency, Frequency::Daily);
+        for (verbatim, stored) in [
+            (Some(true), Some(true)),
+            (Some(false), Some(false)),
+            (None, Some(false)),
+            (Some(true), None),
+        ] {
+            assert!(
+                matching_scheduled_entry_with(&entries, "/tmp/a\nb.mcr", |_| {
+                    keys(verbatim, stored)
+                })
+                .is_none(),
+                "verbatim {verbatim:?} / stored {stored:?} must not prefill"
+            );
+        }
+    }
+
+    /// On the real filesystem: the healed twin prefills, and
+    /// where the healing was in a directory component (same
+    /// basename, same OS slot) it is the macro's own schedule,
+    /// not a same-name collision to confirm replacing. Once a
+    /// real namesake file exists at the healed spelling, its
+    /// entry is that namesake's: no prefill, and the slot
+    /// collision surfaces for the confirm.
+    #[cfg(unix)]
+    #[test]
+    fn healed_twin_prefill_and_collision_on_disk() {
+        let dir = tmpdir("healed_prefill");
+        let _ = fs::remove_dir_all(&dir);
+        let verbatim_dir = dir.join("a\nb");
+        fs::create_dir_all(&verbatim_dir).unwrap();
+        let verbatim = verbatim_dir.join("x.mcr");
+        fs::write(&verbatim, "DELAY : 1\n").unwrap();
+        let verbatim = verbatim.to_string_lossy().into_owned();
+        let healed = dir.join("a b").join("x.mcr");
+        let entries = vec![file_entry(&healed.to_string_lossy(), Frequency::Daily)];
+
+        let hit =
+            matching_scheduled_entry(&entries, &verbatim).expect("healed twin on disk prefills");
+        assert_eq!(hit.frequency, Frequency::Daily);
+        assert!(
+            colliding_schedule_entry(&entries, &verbatim).is_none(),
+            "own healed twin is not a same-name collision"
+        );
+
+        fs::create_dir_all(healed.parent().unwrap()).unwrap();
+        fs::write(&healed, "DELAY : 2\n").unwrap();
+        assert!(
+            matching_scheduled_entry(&entries, &verbatim).is_none(),
+            "real namesake entry must not prefill the verbatim macro"
+        );
+        assert!(
+            colliding_schedule_entry(&entries, &verbatim).is_some(),
+            "real namesake in the same slot still confirms"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// Schedule identity is the file, not the spelling: a symlink

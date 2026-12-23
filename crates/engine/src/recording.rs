@@ -416,6 +416,22 @@ pub struct Recorder {
     /// the live swap and gate); survives `clear()` like the
     /// pins above.
     last_primary_click: Option<LastPrimaryClick>,
+    /// Whether the most recent key press was recorded (`true`) or
+    /// dropped by the keyboard-recording filter (`false`). The
+    /// pause/stop key trim pins its gate at that press — the
+    /// trigger chord's last press is the command-list tail the
+    /// trim removes — not at the live
+    /// `enable_keyboard_recording`: turning the filter off after
+    /// a recorded trigger press would leave the chord in the
+    /// macro, and turning it back on after a filtered-out
+    /// trigger press would make the trim eat an earlier genuine
+    /// key event in its place. Releases never move the pin: a
+    /// pairing release records despite the filter, and the
+    /// trigger release is gated by the pause/stop itself.
+    /// `None` until a key press arrives this session (the trim
+    /// then falls back to the live gate); survives `clear()`
+    /// like the pins above.
+    last_key_press_recorded: Option<bool>,
     /// Carried sub-notch scroll remainders (vertical, horizontal)
     /// in macOS scroll lines, each in `-1..=1` — see
     /// [`Recorder::on_macos_scroll`]. Cleared at start, on pause
@@ -458,6 +474,7 @@ impl Recorder {
             filtered_buttons_down: Vec::new(),
             recorded_buttons_down: Vec::new(),
             last_primary_click: None,
+            last_key_press_recorded: None,
             macos_scroll_remainder: (0, 0),
             commands_changed: None,
             accepting: Arc::new(AtomicBool::new(false)),
@@ -703,6 +720,9 @@ impl Recorder {
             // but a release pairing a recorded press still records
             // (see `filtered_keys_down`).
             if down {
+                // Filtered press: a later trim must not remove an
+                // earlier genuine key event in its place.
+                self.last_key_press_recorded = Some(false);
                 if !self.filtered_keys_down.contains(&vk) {
                     self.filtered_keys_down.push(vk);
                 }
@@ -713,6 +733,7 @@ impl Recorder {
                 return;
             }
         } else if down {
+            self.last_key_press_recorded = Some(true);
             self.filtered_keys_down.retain(|k| *k != vk);
         } else if self.filtered_keys_down.contains(&vk) && !self.has_unmatched_key_down(vk) {
             // Press was filtered out; this release has no recorded
@@ -770,6 +791,9 @@ impl Recorder {
             // filter must not leave the key down at playback.
             match event {
                 KeyboardEventType::KeyDown => {
+                    // Filtered press: a later trim must not remove
+                    // an earlier genuine key event in its place.
+                    self.last_key_press_recorded = Some(false);
                     if !self.filtered_keys_down.contains(&vk) {
                         self.filtered_keys_down.push(vk);
                     }
@@ -791,7 +815,10 @@ impl Recorder {
             }
         }
         match event {
-            KeyboardEventType::KeyDown => self.filtered_keys_down.retain(|k| *k != vk),
+            KeyboardEventType::KeyDown => {
+                self.last_key_press_recorded = Some(true);
+                self.filtered_keys_down.retain(|k| *k != vk);
+            }
             KeyboardEventType::KeyUp
                 if self.filtered_keys_down.contains(&vk) && !self.has_unmatched_key_down(vk) =>
             {
@@ -1331,6 +1358,7 @@ impl InputRecorder for Recorder {
         self.filtered_buttons_down.clear();
         self.recorded_buttons_down.clear();
         self.last_primary_click = None;
+        self.last_key_press_recorded = None;
         self.macos_scroll_remainder = (0, 0);
         self.commands.clear();
         self.recording = true;
@@ -1386,7 +1414,19 @@ impl InputRecorder for Recorder {
     }
 
     fn trim_last_key_event(&mut self, settings: &Settings) {
-        remove_last_key_event(&mut self.commands, settings.enable_keyboard_recording);
+        // The `enable_keyboard_recording` gate pins at the most
+        // recent key press — the trigger chord's last press,
+        // drained to the command-list tail before this trim —
+        // not at the live setting: turning the filter off after
+        // a recorded trigger press must not leave that chord in
+        // the macro, and turning it back on after a filtered-out
+        // trigger press must not eat a genuine key event in its
+        // place. Fall back to the live gate only when no key
+        // press arrived this session.
+        let enable_keyboard_recording = self
+            .last_key_press_recorded
+            .unwrap_or(settings.enable_keyboard_recording);
+        remove_last_key_event(&mut self.commands, enable_keyboard_recording);
     }
 
     fn trim_last_mouse_clicks(&mut self, host: &dyn PlatformHost, settings: &Settings) {
@@ -2651,6 +2691,82 @@ mod tests {
         settings.enable_mouse_recording = true;
         rec.trim_last_mouse_clicks(&host, &settings);
         assert_eq!(codes(&rec), genuine_pair);
+    }
+
+    /// Keyboard analogue of the mouse trim gate: the pause/stop
+    /// trim gate must follow the keyboard-recording filter at the
+    /// trigger press, not the live one. Toggling
+    /// `enable_keyboard_recording` between that press and the trim
+    /// either leaves a recorded trigger chord in the macro
+    /// (filter turned off) or eats an earlier genuine key event
+    /// when the trigger press was filtered out (filter turned
+    /// back on). The trigger release is not in the list at trim
+    /// time — pause/stop gates it — so the chord tail is the
+    /// modifier and main-key presses.
+    #[test]
+    fn trim_last_key_event_uses_keyboard_gate_at_trigger_press() {
+        let keys = |rec: &Recorder| -> Vec<(i32, KeyboardEventType)> {
+            rec.commands().iter().filter_map(keyboard_info).collect()
+        };
+        let genuine_pair = vec![
+            (0x41, KeyboardEventType::KeyDown),
+            (0x41, KeyboardEventType::KeyUp),
+        ];
+        let genuine = |rec: &mut Recorder, host: &mut MockHost, settings: &Settings| {
+            host.tick_ms = 10;
+            rec.on_key_event(0x41, KeyboardEventType::KeyDown, host, settings);
+            host.tick_ms = 20;
+            rec.on_key_event(0x41, KeyboardEventType::KeyUp, host, settings);
+        };
+
+        // Trigger chord recorded, filter turned off before the
+        // trim: the chord must still be removed.
+        let (mut rec, mut host, mut settings) = started_recorder(0);
+        genuine(&mut rec, &mut host, &settings);
+        host.tick_ms = 30;
+        rec.on_key_event(162, KeyboardEventType::KeyDown, &host, &settings);
+        host.tick_ms = 40;
+        rec.on_key_event(0x52, KeyboardEventType::KeyDown, &host, &settings);
+        settings.enable_keyboard_recording = false;
+        rec.trim_last_key_event(&settings);
+        assert_eq!(keys(&rec), genuine_pair);
+
+        // Trigger chord filtered out, filter turned back on before
+        // the trim: nothing of the trigger was recorded, so the
+        // genuine pair must survive untouched.
+        let (mut rec, mut host, mut settings) = started_recorder(0);
+        genuine(&mut rec, &mut host, &settings);
+        settings.enable_keyboard_recording = false;
+        host.tick_ms = 30;
+        rec.on_key_event(162, KeyboardEventType::KeyDown, &host, &settings);
+        host.tick_ms = 40;
+        rec.on_key_event(0x52, KeyboardEventType::KeyDown, &host, &settings);
+        settings.enable_keyboard_recording = true;
+        rec.trim_last_key_event(&settings);
+        assert_eq!(keys(&rec), genuine_pair);
+
+        // The macOS modifier feed pins the same way: a filtered
+        // modifier press must not let the trim eat the genuine
+        // pair once the filter turns back on, and a recorded one
+        // still trims after the filter turns off.
+        let (mut rec, mut host, mut settings) = started_recorder(0);
+        genuine(&mut rec, &mut host, &settings);
+        settings.enable_keyboard_recording = false;
+        host.tick_ms = 30;
+        rec.on_macos_modifier_event(162, true, &host, &settings);
+        settings.enable_keyboard_recording = true;
+        rec.trim_last_key_event(&settings);
+        assert_eq!(keys(&rec), genuine_pair);
+
+        let (mut rec, mut host, mut settings) = started_recorder(0);
+        genuine(&mut rec, &mut host, &settings);
+        host.tick_ms = 30;
+        rec.on_macos_modifier_event(162, true, &host, &settings);
+        host.tick_ms = 40;
+        rec.on_key_event_macos(0x52, KeyboardEventType::KeyDown, &host, &settings);
+        settings.enable_keyboard_recording = false;
+        rec.trim_last_key_event(&settings);
+        assert_eq!(keys(&rec), genuine_pair);
     }
 
     // ---- merge modes ----

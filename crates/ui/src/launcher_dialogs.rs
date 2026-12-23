@@ -379,6 +379,53 @@ pub fn browse_initial_dir_for_field_display(
     browse_initial_dir(text)
 }
 
+/// Browse seeding state for the launcher edit dialog: the
+/// verbatim path behind the field (entry seed or previous Browse
+/// pick) paired with the field text as first displayed for it.
+/// The pair must move together — unlike the main-window edit
+/// dialogs, whose stored value is fixed for the dialog's life,
+/// a Browse pick here replaces the verbatim path, so the display
+/// it is judged against is recaptured from the field after the
+/// pick lands. Judging a pick's untouched display against the
+/// open-time text would read it as an edit and seed the mangled
+/// spelling's folder on the next Browse; judging an edit
+/// against the verbatim path by normalised spelling alone (the
+/// old check) seeded the captured folder when the field had
+/// been edited to a spelling that normalises alike.
+pub struct EditBrowseSeed {
+    verbatim: Option<PathBuf>,
+    display: String,
+}
+
+impl EditBrowseSeed {
+    /// `display` is the field text as first shown for `verbatim`
+    /// (read back from the form, so any single-line mangle the
+    /// field applied on load is already in it).
+    pub fn new(display: String, verbatim: Option<PathBuf>) -> Self {
+        Self { verbatim, display }
+    }
+
+    /// The verbatim path the draft commits while the field still
+    /// shows its display spelling.
+    pub fn verbatim_path(&self) -> Option<&Path> {
+        self.verbatim.as_deref()
+    }
+
+    /// Folder to seed the picker in for the field's current text.
+    pub fn seed_dir(&self, text: &str) -> Option<PathBuf> {
+        browse_initial_dir_for_field_display(text, self.verbatim.as_deref(), &self.display)
+    }
+
+    /// A Browse pick landed in the field: the picked file becomes
+    /// the verbatim path and `display` — the field text read back
+    /// after the pick was written into it — the spelling it is
+    /// judged untouched against.
+    pub fn record_pick(&mut self, path: PathBuf, display: String) {
+        self.verbatim = Some(path);
+        self.display = display;
+    }
+}
+
 /// Duplicate-chord rejection shared by the edit dialog and the
 /// enable checkbox, in the same voice as the Settings hotkey
 /// conflict messages.
@@ -4590,6 +4637,103 @@ mod tests {
                 "shown {shown:?}"
             );
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Launcher edit-dialog Browse seed-after-edit audit: an edit
+    /// to a spelling that normalises alike must seed the folder
+    /// now in the field, not the verbatim folder captured when
+    /// the dialog opened (the main-window edit dialogs already
+    /// seed this way). A stored CR directory edited to its
+    /// CR-less namesake, and the reverse paste onto an ordinary
+    /// entry, both normalise to the stored text.
+    #[cfg(unix)]
+    #[test]
+    fn launcher_edit_browse_seeds_from_edited_field() {
+        use std::os::unix::ffi::OsStringExt;
+        let dir = temp_dir("browse-seed-launcher-edited");
+        let cr_dir = dir.join("carriage\rreturn");
+        let namesake = dir.join("carriagereturn");
+        let lf_dir = dir.join("two\nlines");
+        let plain = dir.join("plain");
+        let padded_non_utf8 = dir.join(std::ffi::OsString::from_vec(b" \xffdir".to_vec()));
+        for d in [&cr_dir, &namesake, &lf_dir, &plain, &padded_non_utf8] {
+            fs::create_dir_all(d).unwrap();
+        }
+
+        // Stored CR directory: untouched seeds the verbatim
+        // folder, an edit to its CR-less namesake seeds the
+        // namesake even though both spellings normalise alike.
+        let stored = cr_dir.join("a.mcr");
+        let display = stored.to_string_lossy().into_owned();
+        let seed = EditBrowseSeed::new(display.clone(), Some(stored.clone()));
+        assert_eq!(seed.seed_dir(&display), Some(cr_dir.clone()), "untouched");
+        let edited = namesake.join("a.mcr").to_string_lossy().into_owned();
+        assert_eq!(
+            seed.seed_dir(&edited),
+            Some(namesake.clone()),
+            "edited to the CR-less namesake"
+        );
+        // An edit to a plain different folder seeds the typed one.
+        let edited = plain.join("b.mcr").to_string_lossy().into_owned();
+        assert_eq!(seed.seed_dir(&edited), Some(plain.clone()), "edited plain");
+
+        // Ordinary entry (no verbatim seed): pasting the CR
+        // spelling seeds the typed CR folder, not its namesake.
+        let seed = EditBrowseSeed::new(edited.clone(), None);
+        let pasted = stored.to_string_lossy().into_owned();
+        assert_eq!(
+            seed.seed_dir(&pasted),
+            Some(cr_dir.clone()),
+            "pasted CR spelling onto an ordinary entry"
+        );
+
+        // Untouched LF / padded non-UTF-8 entries keep the
+        // verbatim seed through the field's mangle (LF handed
+        // back as a space, padding trimmed by normalisation).
+        let lf = lf_dir.join("a.mcr");
+        let display = lf.to_string_lossy().into_owned();
+        let seed = EditBrowseSeed::new(display.clone(), Some(lf));
+        assert_eq!(
+            seed.seed_dir(&display.replace('\n', " ")),
+            Some(lf_dir.clone()),
+            "untouched LF, field-mangled"
+        );
+        let verbatim = padded_non_utf8.join("a.mcr");
+        let display = verbatim.to_string_lossy().into_owned();
+        let seed = EditBrowseSeed::new(display.clone(), Some(verbatim));
+        assert_eq!(
+            seed.seed_dir(&display),
+            Some(padded_non_utf8.clone()),
+            "untouched padded non-UTF-8"
+        );
+
+        // After a Browse pick the display judgement moves with
+        // the verbatim path: a second Browse with the field
+        // untouched seeds the picked file's real folder (here a
+        // CR folder whose display the field handed back with
+        // the CR dropped), and editing from there into the
+        // namesake folder seeds the namesake. (Editing to the
+        // namesake spelling of the picked file itself is the
+        // display text verbatim — indistinguishable from
+        // untouched, so the verbatim folder wins there, as it
+        // does on commit.)
+        let mut seed = EditBrowseSeed::new(edited, None);
+        let picked = cr_dir.join("picked.mcr");
+        let picked_display = picked.to_string_lossy().replace('\r', "");
+        seed.record_pick(picked.clone(), picked_display.clone());
+        assert_eq!(seed.verbatim_path(), Some(picked.as_path()));
+        assert_eq!(
+            seed.seed_dir(&picked_display),
+            Some(cr_dir.clone()),
+            "second Browse after a CR pick, untouched"
+        );
+        let edited = namesake.join("other.mcr").to_string_lossy().into_owned();
+        assert_eq!(
+            seed.seed_dir(&edited),
+            Some(namesake.clone()),
+            "edited into the namesake after a CR pick"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
