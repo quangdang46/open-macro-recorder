@@ -214,6 +214,28 @@ pub const INVALID_CLIP_TEXT_MESSAGE: &str = "Enter valid text please";
 pub const INVALID_VALUE_MESSAGE: &str = "Enter a valid value please";
 pub const INVALID_SIZE_MESSAGE: &str = "Enter a valid width/height please";
 
+/// Reject a window caption carrying a real line break. A title
+/// picked from the combo can contain one (the backends report
+/// titles verbatim), but the macro file is line-based and the
+/// caption escape has no line-break spelling, so the caption
+/// cannot be stored exactly: `single_line_text` would silently
+/// rewrite the break to a space, and the stored pattern could
+/// then match a different window than the one picked (for CLOSE
+/// WINDOW, close it). Only `\n` is rejected — a pasted CRLF
+/// reaches the draft as `\r` plus the space the single-line
+/// editor substituted for `\n`, and that paste artefact keeps
+/// collapsing to the one space. A value loaded from disk never
+/// contains `\n`, so this never traps an unchanged command.
+fn reject_caption_line_break(text: &str) -> Result<(), DialogReject> {
+    if text.contains('\n') {
+        return Err(DialogReject::MessageFocused {
+            text: "This window title contains a line break, which the macro file format cannot store — the title would change when the macro is saved and reloaded. Please match part of the title instead, or use a regular expression with \\s for the line break.",
+            focus: "windows",
+        });
+    }
+    Ok(())
+}
+
 /// `bool.ToString()` for the Test result box.
 pub fn if_test_result_text(ok: bool) -> &'static str {
     if ok {
@@ -746,6 +768,7 @@ impl WindowTitleDraft {
                 focus: "windows",
             });
         }
+        reject_caption_line_break(&self.window_title_text)?;
         let window_caption = single_line_text(&self.window_title_text);
         reject_caption_unrepresentable(&window_caption)?;
         reject_unmatchable_regex(
@@ -1008,6 +1031,7 @@ impl MoveWndDraft {
         if self.window_state == SLINT_STATE_NORMAL && (w == 0 || h == 0) {
             return Err(DialogReject::Message(INVALID_SIZE_MESSAGE));
         }
+        reject_caption_line_break(&self.window_title_text)?;
         let window_caption = single_line_text(&self.window_title_text);
         reject_caption_unrepresentable(&window_caption)?;
         reject_unmatchable_regex(
@@ -3064,6 +3088,84 @@ mod tests {
                 Some(EditDialogFields::WindowCaption(ref f)) if f.window_caption == ok
             ));
         }
+    }
+
+    #[test]
+    fn caption_drafts_reject_line_break_titles() {
+        // A title picked from the combo can contain a real line
+        // break, which the line-based macro file cannot store:
+        // `single_line_text` silently rewrote it to a space, so
+        // the stored pattern could match (and for CLOSE WINDOW,
+        // close) a different window than the one picked. Reject
+        // it in both caption drafts, leaving the command
+        // untouched; the pasted-CRLF artefact (`\r` + the space
+        // the editor substituted for `\n`) still collapses.
+        for bad in ["a\nb", "a\r\nb", "title\n"] {
+            let cmd = shared(CloseWindowCommand {
+                window_caption: "orig".into(),
+                treat_as_regex: false,
+            });
+            assert!(
+                matches!(
+                    WindowTitleDraft {
+                        window_title_text: bad.into(),
+                        treat_as_regex: false,
+                    }
+                    .commit(&cmd),
+                    Err(DialogReject::MessageFocused {
+                        focus: "windows",
+                        ..
+                    })
+                ),
+                "caption {bad:?} must be rejected"
+            );
+            assert_eq!(
+                lock_command(&cmd).unwrap().to_line(),
+                "CLOSE WINDOW : orig : 0"
+            );
+
+            let cmd = shared(MoveWindowCommand {
+                window_caption: "orig".into(),
+                treat_as_regex: false,
+                state: 0,
+                rect: Rect::new(0, 0, 10, 10),
+            });
+            let mut d = MoveWndDraft::load(&*lock_command(&cmd).unwrap()).unwrap();
+            d.window_title_text = bad.into();
+            assert!(
+                matches!(
+                    d.commit(&cmd),
+                    Err(DialogReject::MessageFocused {
+                        focus: "windows",
+                        ..
+                    })
+                ),
+                "move caption {bad:?} must be rejected"
+            );
+            assert!(lock_command(&cmd).unwrap().to_line().contains(" : orig : "));
+        }
+        // Paste artefact and the regex spelling of a line break
+        // stay accepted.
+        let cmd = shared(SwitchToWindowCommand {
+            window_caption: "orig".into(),
+            treat_as_regex: false,
+        });
+        WindowTitleDraft {
+            window_title_text: "My\r App".into(),
+            treat_as_regex: false,
+        }
+        .commit(&cmd)
+        .unwrap();
+        assert_eq!(
+            lock_command(&cmd).unwrap().to_line(),
+            "SWITCH TO WINDOW : My App : 0"
+        );
+        WindowTitleDraft {
+            window_title_text: r"a\sb".into(),
+            treat_as_regex: true,
+        }
+        .commit(&cmd)
+        .unwrap();
     }
 
     #[test]

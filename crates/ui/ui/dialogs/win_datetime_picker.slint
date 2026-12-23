@@ -157,6 +157,18 @@ export component WinDateTimePicker inherits Rectangle {
             root.day = td;
             root.view-year = ty;
             root.view-month = tm;
+            // The field owns focus throughout the calendar
+            // interaction, and `sync-edit-text` deliberately
+            // does not overwrite a focused field's buffer (that
+            // protects typed text) — so without this the buffer
+            // keeps the previous date and the host's OK, which
+            // validates the buffer verbatim, silently schedules
+            // that instead of the picked day (the focus-loss
+            // commit on the way to OK would even write the old
+            // date back into the value properties). A calendar
+            // pick is an explicit commit: mirror it into the
+            // buffer like WinSpinInt's step does.
+            root.edit-text = root.display-text;
         }
         root.popup-open = false;
     }
@@ -368,10 +380,9 @@ export component WinDateTimePicker inherits Rectangle {
                 return accept;
             }
             if (bare && event.text == Key.Return) {
-                root.year = root.focus-year;
-                root.month = root.focus-month;
-                root.day = root.focus-day;
-                root.popup-open = false;
+                // Same commit as a day-cell click, buffer sync
+                // included (see `pick-day`).
+                root.pick-day(root.focus-year, root.focus-month, root.focus-day);
                 return accept;
             }
             if (bare && event.text == Key.LeftArrow) {

@@ -3639,6 +3639,109 @@ mod tests {
         form.hide().unwrap();
     }
 
+    /// A calendar pick must reach the draft the OK handler
+    /// schedules. The picker field owns focus throughout the
+    /// calendar interaction, and `sync-edit-text` deliberately
+    /// does not overwrite the buffer of a focused field (that
+    /// protects typed text) — so a pick that only writes the
+    /// y/m/d value properties leaves the buffer holding the
+    /// previous date, and OK (which validates the buffer
+    /// verbatim) silently schedules that previous date instead
+    /// of the picked one. Both commit paths are pinned:
+    /// keyboard (arrows + Enter) and a day-cell click.
+    #[test]
+    fn schedule_calendar_pick_reaches_ok_draft() {
+        crate::ui_test_harness::run_on_ui_thread(schedule_calendar_pick_reaches_ok_draft_body);
+    }
+
+    fn schedule_calendar_pick_reaches_ok_draft_body() {
+        use slint::platform::{Key, PointerEventButton, WindowEvent};
+        use slint::ComponentHandle as _;
+        fn pump() {
+            for _ in 0..5 {
+                slint::platform::update_timers_and_animations();
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            slint::platform::update_timers_and_animations();
+        }
+        let form = ScheduleForm::new().unwrap();
+        // The shell's focus-loss commit, wired as in
+        // `open_schedule_dialog`: a good parse writes the value
+        // properties, a bad one leaves the buffer as typed.
+        {
+            let weak = form.as_weak();
+            form.on_first_run_commit(move |text| {
+                let Some(form) = weak.upgrade() else { return };
+                if let Some(dt) = first_run_commit_value(&text) {
+                    form.set_first_run_year(dt.year);
+                    form.set_first_run_month(dt.month as i32);
+                    form.set_first_run_day(dt.day as i32);
+                    form.set_first_run_hour(dt.hour as i32);
+                    form.set_first_run_minute(dt.minute as i32);
+                }
+            });
+        }
+        let draft = ScheduleDraft::from_spec(&spec_for(ScheduleFrequency::OneTime), "/tmp/x.mcr");
+        apply_schedule_draft_to_form(&draft, &form);
+        form.show().unwrap();
+        pump();
+        form.invoke_focus_primary();
+        pump();
+        let click = |form: &ScheduleForm, x: f32, y: f32| {
+            let pos = slint::LogicalPosition::new(x, y);
+            form.window().dispatch_event(WindowEvent::PointerPressed {
+                position: pos,
+                button: PointerEventButton::Left,
+            });
+            form.window().dispatch_event(WindowEvent::PointerReleased {
+                position: pos,
+                button: PointerEventButton::Left,
+            });
+            pump();
+        };
+        let key = |form: &ScheduleForm, k: Key| {
+            form.window()
+                .dispatch_event(WindowEvent::KeyPressed { text: k.into() });
+            form.window()
+                .dispatch_event(WindowEvent::KeyReleased { text: k.into() });
+            pump();
+        };
+        // Keyboard commit: open the calendar (dropdown button at
+        // client 371..391,74..94; +32px caption), Right moves
+        // the focus day 15th -> 16th, Enter commits it. The
+        // draft OK would schedule must carry the 16th, not the
+        // buffer's previous 15th.
+        click(&form, 381.0, 116.0);
+        key(&form, Key::RightArrow);
+        key(&form, Key::Return);
+        assert_eq!(form.get_first_run_day(), 16);
+        let spec = schedule_draft_from_form(&form).to_spec().unwrap();
+        assert_eq!(
+            spec.first_run.day, 16,
+            "keyboard calendar pick must reach the OK draft"
+        );
+        // Day-cell click: reopen and click 2024-03-20 (March
+        // 2024 starts on a Friday, so the 20th is grid row 3,
+        // column 3; cells are 21x19 at client x=242, y=130,
+        // +32px caption). Clicking OK afterwards moves focus
+        // out of the field first, firing the focus-loss commit
+        // of whatever buffer remains — it must not resurrect
+        // the pre-pick date either.
+        click(&form, 381.0, 116.0);
+        click(&form, 315.0, 228.0);
+        assert_eq!(form.get_first_run_day(), 20);
+        // OK button centre (client 257..332,214..237; +32px
+        // caption) — no on_ok handler is wired, the click only
+        // moves focus like the real OK path's first step.
+        click(&form, 294.0, 257.0);
+        let spec = schedule_draft_from_form(&form).to_spec().unwrap();
+        assert_eq!(
+            spec.first_run.day, 20,
+            "day-cell calendar pick must reach the OK draft"
+        );
+        form.hide().unwrap();
+    }
+
     // ---------------- WelcomeForm ----------------------------------------
 
     #[test]
