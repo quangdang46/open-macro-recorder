@@ -35,7 +35,9 @@
 //!   and a recorded partner whose modifier press was filtered out
 //!   gains the modifier down (its release then pairs normally).
 //!   The partner may itself be a modifier (a modifier-only chord),
-//!   and Win/Command (VK 91/92) count as chord modifiers.
+//!   and Win/Command (VK 91/92) and the generic Shift/Ctrl/Alt
+//!   (VK 16/17/18, which injected input can feed the Windows hook
+//!   verbatim) count as chord modifiers.
 //! - `flagsChanged` modifier inference stays platform-side: backends map
 //!   modifier events to plain VK `KeyDown`/`KeyUp` before calling
 //!   [`Recorder::on_key_event`]. `KeyPress` is never recorded.
@@ -402,8 +404,8 @@ pub struct Recorder {
     /// `Other(523)`.
     filtered_keys_down: Vec<i32>,
     filtered_buttons_down: Vec<MouseEventCodes>,
-    /// Recorded modifier keys (VK 91/92 and 160-165) still held
-    /// whose chord partner press — another modifier, a
+    /// Recorded modifier keys (VK 16/17/18, 91/92 and 160-165)
+    /// still held whose chord partner press — another modifier, a
     /// non-modifier key, a mouse button, a wheel tick — was
     /// dropped by a recording filter toggled
     /// mid-chord. Pairing alone would leave a bare modifier tap
@@ -822,13 +824,20 @@ impl Recorder {
         )
     }
 
-    /// Chord modifiers: Shift/Ctrl/Alt (VK 160-165) plus
-    /// Win/Command (VK 91/92). Wider than the trimmer's
+    /// Chord modifiers: sided Shift/Ctrl/Alt (VK 160-165) plus
+    /// Win/Command (VK 91/92) and the generic Shift/Ctrl/Alt
+    /// (VK 16/17/18). Wider than the trimmer's
     /// `MODIFIER_VK_MIN..=MODIFIER_VK_MAX` range on purpose —
     /// a bare Win/Command tap left by a split chord is just as
-    /// wrong at playback as a bare Alt tap.
+    /// wrong at playback as a bare Alt tap. Physical capture
+    /// always maps to the sided VKs, but the Windows hook
+    /// forwards VKs verbatim with injected events included, and
+    /// playback sends VK 17/18 verbatim (only 16 is remapped),
+    /// so a macro holding `ControlKey`/`Menu` played back
+    /// mid-recording — or any app injecting a generic modifier
+    /// — really does feed 16/17/18 in here.
     fn is_modifier_vk(vk: i32) -> bool {
-        vk == 91 || vk == 92 || (MODIFIER_VK_MIN..=MODIFIER_VK_MAX).contains(&vk)
+        matches!(vk, 16 | 17 | 18 | 91 | 92) || (MODIFIER_VK_MIN..=MODIFIER_VK_MAX).contains(&vk)
     }
 
     /// A chord partner press was just dropped by a recording
@@ -838,16 +847,19 @@ impl Recorder {
     fn mark_split_chord_modifiers(&mut self) {
         // One reverse pass: the latest recorded event per
         // modifier decides whether its down is still unmatched.
-        // Slots: VK 91, 92, then 160-165.
-        let mut seen = [false; 8];
+        // Slots: VK 16, 17, 18, 91, 92, then 160-165.
+        let mut seen = [false; 11];
         let mut held = Vec::new();
         for cmd in self.commands.iter().rev() {
             if let Some((code, event)) = keyboard_info(cmd) {
                 if Self::is_modifier_vk(code) {
                     let slot_index = match code {
-                        91 => 0,
-                        92 => 1,
-                        _ => (code - MODIFIER_VK_MIN + 2) as usize,
+                        16 => 0,
+                        17 => 1,
+                        18 => 2,
+                        91 => 3,
+                        92 => 4,
+                        _ => (code - MODIFIER_VK_MIN + 5) as usize,
                     };
                     let slot = &mut seen[slot_index];
                     if !*slot {
@@ -3977,6 +3989,144 @@ mod tests {
         host.tick_ms = 20;
         rec.on_key_event(91, up, &host, &settings);
         assert_eq!(keys(&rec), vec![(91, down), (91, up)]);
+    }
+
+    /// The generic Shift/Ctrl/Alt keys (VK 16/17/18) are chord
+    /// modifiers too. Physical capture maps to the sided VKs
+    /// (160-165) on every backend, but the Windows low-level hook
+    /// forwards VKs verbatim, injected events included: a macro
+    /// holding `ControlKey`/`Menu` (VK 17/18, sent verbatim at
+    /// playback) played back mid-recording, or any other app
+    /// injecting a generic modifier, feeds 16/17/18 straight into
+    /// the recorder. Toggling a filter between their press and
+    /// the partner must keep the chord whole, not leave a bare
+    /// generic-modifier tap or a partner recorded without it.
+    #[test]
+    fn filter_toggle_generic_modifier_chord_keeps_whole() {
+        let keys = |rec: &Recorder| -> Vec<(i32, KeyboardEventType)> {
+            rec.commands().iter().filter_map(keyboard_info).collect()
+        };
+        let down = KeyboardEventType::KeyDown;
+        let up = KeyboardEventType::KeyUp;
+
+        for generic in [16, 17, 18] {
+            // Generic modifier recorded, partner filtered out:
+            // no bare tap.
+            let (mut rec, mut host, mut settings) = started_recorder(0);
+            host.tick_ms = 10;
+            rec.on_key_event(generic, down, &host, &settings);
+            settings.enable_keyboard_recording = false;
+            host.tick_ms = 20;
+            rec.on_key_event(0x41, down, &host, &settings);
+            host.tick_ms = 30;
+            rec.on_key_event(0x41, up, &host, &settings);
+            host.tick_ms = 40;
+            rec.on_key_event(generic, up, &host, &settings);
+            assert_eq!(
+                keys(&rec),
+                vec![],
+                "bare generic modifier {generic} tap left behind"
+            );
+
+            // Generic modifier filtered out, partner recorded:
+            // the partner gains the modifier down/up pair.
+            let (mut rec, mut host, mut settings) = started_recorder(0);
+            settings.enable_keyboard_recording = false;
+            host.tick_ms = 10;
+            rec.on_key_event(generic, down, &host, &settings);
+            settings.enable_keyboard_recording = true;
+            host.tick_ms = 20;
+            rec.on_key_event(0x41, down, &host, &settings);
+            host.tick_ms = 30;
+            rec.on_key_event(0x41, up, &host, &settings);
+            host.tick_ms = 40;
+            rec.on_key_event(generic, up, &host, &settings);
+            assert_eq!(
+                keys(&rec),
+                vec![(generic, down), (0x41, down), (0x41, up), (generic, up)],
+                "main key recorded without its generic modifier {generic}"
+            );
+
+            // Modifier-only chord, generic first: the sided
+            // partner filtered out leaves no bare generic tap.
+            let (mut rec, mut host, mut settings) = started_recorder(0);
+            host.tick_ms = 10;
+            rec.on_key_event(generic, down, &host, &settings);
+            settings.enable_keyboard_recording = false;
+            host.tick_ms = 20;
+            rec.on_key_event(162, down, &host, &settings);
+            host.tick_ms = 30;
+            rec.on_key_event(162, up, &host, &settings);
+            host.tick_ms = 40;
+            rec.on_key_event(generic, up, &host, &settings);
+            assert_eq!(
+                keys(&rec),
+                vec![],
+                "bare generic modifier {generic} tap left behind"
+            );
+
+            // Modifier-only chord, generic filtered out first:
+            // the recorded sided partner gains the generic down.
+            let (mut rec, mut host, mut settings) = started_recorder(0);
+            settings.enable_keyboard_recording = false;
+            host.tick_ms = 10;
+            rec.on_key_event(generic, down, &host, &settings);
+            settings.enable_keyboard_recording = true;
+            host.tick_ms = 20;
+            rec.on_key_event(162, down, &host, &settings);
+            host.tick_ms = 30;
+            rec.on_key_event(162, up, &host, &settings);
+            host.tick_ms = 40;
+            rec.on_key_event(generic, up, &host, &settings);
+            assert_eq!(
+                keys(&rec),
+                vec![(generic, down), (162, down), (162, up), (generic, up)],
+                "sided modifier recorded without generic partner {generic}"
+            );
+
+            // An intentional generic tap with no partner is
+            // unchanged, including across the toggle and with
+            // auto-repeat crossing it.
+            let (mut rec, mut host, mut settings) = started_recorder(0);
+            host.tick_ms = 10;
+            rec.on_key_event(generic, down, &host, &settings);
+            settings.enable_keyboard_recording = false;
+            host.tick_ms = 20;
+            rec.on_key_event(generic, down, &host, &settings);
+            host.tick_ms = 30;
+            rec.on_key_event(generic, up, &host, &settings);
+            assert_eq!(keys(&rec), vec![(generic, down), (generic, up)]);
+        }
+
+        // Same split across the mouse filter, in both directions
+        // (generic Alt arrives as a sys key on Windows).
+        let (mut rec, mut host, mut settings) = started_recorder(0);
+        host.tick_ms = 10;
+        rec.on_sys_key_event(18, down, &host, &settings);
+        settings.enable_mouse_recording = false;
+        host.tick_ms = 20;
+        rec.on_mouse_button(5, 5, MouseEventCodes::LeftButtonDown, &host, &settings);
+        host.tick_ms = 30;
+        rec.on_mouse_button(5, 5, MouseEventCodes::LeftButtonUp, &host, &settings);
+        host.tick_ms = 40;
+        rec.on_sys_key_event(18, up, &host, &settings);
+        assert_eq!(keys(&rec), vec![], "bare generic Alt tap left behind");
+
+        let (mut rec, mut host, mut settings) = started_recorder(0);
+        settings.enable_keyboard_recording = false;
+        host.tick_ms = 10;
+        rec.on_sys_key_event(18, down, &host, &settings);
+        host.tick_ms = 20;
+        rec.on_mouse_button(5, 5, MouseEventCodes::LeftButtonDown, &host, &settings);
+        host.tick_ms = 30;
+        rec.on_mouse_button(5, 5, MouseEventCodes::LeftButtonUp, &host, &settings);
+        host.tick_ms = 40;
+        rec.on_sys_key_event(18, up, &host, &settings);
+        assert_eq!(
+            keys(&rec),
+            vec![(18, down), (18, up)],
+            "click recorded without its generic Alt modifier"
+        );
     }
 
     /// Toggling `invert_mouse_buttons` (or the OS button swap)
