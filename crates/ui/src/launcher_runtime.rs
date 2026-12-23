@@ -2565,6 +2565,11 @@ impl Inner {
         let commands =
             mcr::parse_commands(&text).map_err(|e| macro_file_error_text("parse", path, &e))?;
         let mut collection = MacroCommandsCollection::new();
+        // Relative PLAY MACRO children anchor to the entry file's
+        // folder (CWD fallback): the launcher process's working
+        // directory is wherever it was started from, not where the
+        // macro lives.
+        collection.set_play_macro_anchor_file(Some(path));
         // PLAY MACRO children parse strict-all-or-nothing like the specified
         // `ReadCommandsFromFile` throw — a bad child line drops the whole
         // child file rather than keeping the commands before the error.

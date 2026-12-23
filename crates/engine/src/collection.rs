@@ -17,6 +17,7 @@
 //! split where the collection only owns the command list.
 
 use std::collections::HashMap;
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use crate::command::SharedCommand;
@@ -42,10 +43,13 @@ pub trait MacroFileParser: Send + Sync {
     fn parse_file(&self, path: &str) -> Vec<SharedCommand>;
 }
 
-/// `MacroFileParser` that reads the file itself (path used verbatim, so
-/// relative paths resolve against the process CWD exactly like C#
-/// `File.Exists`/`File.ReadLines`) and delegates line parsing to an injected
-/// function — keeps `collection` independent of the `mcr` module.
+/// `MacroFileParser` that reads the file itself and delegates line
+/// parsing to an injected function — keeps `collection` independent of
+/// the `mcr` module. The path arrives already resolved by the
+/// collection (see `resolve_play_macro_path`): a relative PLAY MACRO
+/// path anchors to the containing macro's folder when that file
+/// exists there, and otherwise resolves against the process CWD
+/// exactly like `File.Exists`/`File.ReadLines`.
 pub struct FileMacroParser<F> {
     parse_commands: F,
 }
@@ -75,7 +79,21 @@ where
 /// `commands` using the standard strict `.mcr` parser — the headless/CLI
 /// equivalent of `PrepareCollectionForPlayback` + the collection ctor.
 pub fn playback_collection(commands: Vec<SharedCommand>) -> MacroCommandsCollection {
+    playback_collection_anchored(commands, None)
+}
+
+/// [`playback_collection`] for a macro loaded from `anchor_file`:
+/// relative PLAY MACRO paths resolve against that file's folder
+/// first (falling back to the process CWD), so a parent macro and its
+/// children can live together in one folder and play from any
+/// working directory. `None` (unsaved document, payload text) keeps
+/// the plain CWD resolution.
+pub fn playback_collection_anchored(
+    commands: Vec<SharedCommand>,
+    anchor_file: Option<&Path>,
+) -> MacroCommandsCollection {
     let mut c = MacroCommandsCollection::new();
+    c.set_play_macro_anchor_file(anchor_file);
     c.set_parser(FileMacroParser::new(|text: &str| {
         crate::mcr::parse_commands(text).unwrap_or_default()
     }));
@@ -120,6 +138,13 @@ pub struct MacroCommandsCollection {
     /// command budget) already fired for this collection — it fires at
     /// most once per build, however many rows were truncated.
     play_macro_truncation_warned: bool,
+    /// Folder relative PLAY MACRO paths anchor to — the containing
+    /// macro file's directory, when the surface that built this
+    /// collection knows it (document file, launcher entry, `--play`
+    /// file, compiled exe). `None` = resolve against the process CWD
+    /// only. A nested PLAY MACRO re-anchors to the child file's own
+    /// folder during expansion, whatever this holds.
+    play_macro_base_dir: Option<PathBuf>,
 }
 
 impl Default for MacroCommandsCollection {
@@ -139,6 +164,7 @@ impl MacroCommandsCollection {
             message_handler: None,
             inline_play_macro: true,
             play_macro_truncation_warned: false,
+            play_macro_base_dir: None,
         }
     }
 
@@ -157,6 +183,27 @@ impl MacroCommandsCollection {
         self.inline_play_macro = inline;
     }
 
+    /// Anchor relative PLAY MACRO paths to `dir` (the containing
+    /// macro's folder), with the process CWD as fallback when no such
+    /// file exists there — macros that rely on CWD resolution keep
+    /// working, and a child sitting beside its parent is found even
+    /// when the app was launched from elsewhere. `None` restores
+    /// CWD-only resolution (unsaved document).
+    pub fn set_play_macro_base_dir(&mut self, dir: Option<PathBuf>) {
+        self.play_macro_base_dir = dir;
+    }
+
+    /// [`Self::set_play_macro_base_dir`] from the containing macro
+    /// file's path. A bare file name (no folder part) anchors
+    /// nowhere: its folder IS the CWD, which the fallback already
+    /// covers.
+    pub fn set_play_macro_anchor_file(&mut self, file: Option<&Path>) {
+        self.play_macro_base_dir = file
+            .and_then(|f| f.parent())
+            .filter(|d| !d.as_os_str().is_empty())
+            .map(Path::to_path_buf);
+    }
+
     /// `new MacroCommandsCollection(playbackForm, cmds)` —
     /// `PrepareCollectionForPlayback` + the `IEnumerable<MacroCommand>`
     /// ctor: a FRESH collection (inlining enabled, own `#ext` counter)
@@ -166,6 +213,7 @@ impl MacroCommandsCollection {
         let mut c = MacroCommandsCollection::new();
         c.parser = self.parser.clone();
         c.message_handler = self.message_handler.clone();
+        c.play_macro_base_dir = self.play_macro_base_dir.clone();
         for command in commands {
             c.add(command.clone());
         }
@@ -183,6 +231,7 @@ impl MacroCommandsCollection {
     ) -> MacroCommandsCollection {
         let mut c = MacroCommandsCollection::new();
         c.parser = self.parser.clone();
+        c.play_macro_base_dir = self.play_macro_base_dir.clone();
         c.set_message_handler(handler);
         for command in commands {
             c.add(command.clone());
@@ -201,7 +250,8 @@ impl MacroCommandsCollection {
     /// Port of `Add(MacroCommand)`: appends the command, registers LABELs and
     /// recursively inlines PLAY MACRO files with `#ext<N>` suffixes.
     pub fn add(&mut self, command: SharedCommand) {
-        self.add_inner(command, 0, &mut Vec::new());
+        let base_dir = self.play_macro_base_dir.clone();
+        self.add_inner(command, 0, &mut Vec::new(), base_dir);
     }
 
     /// Recursion depth cap for PLAY MACRO inlining — the specified recurses
@@ -218,7 +268,13 @@ impl MacroCommandsCollection {
     /// file is no longer inlined. 100k is far above any real macro.
     const PLAY_MACRO_MAX_COMMANDS: usize = 100_000;
 
-    fn add_inner(&mut self, command: SharedCommand, depth: usize, import_stack: &mut Vec<String>) {
+    fn add_inner(
+        &mut self,
+        command: SharedCommand,
+        depth: usize,
+        import_stack: &mut Vec<String>,
+        base_dir: Option<PathBuf>,
+    ) {
         let label_name = command
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -264,11 +320,12 @@ impl MacroCommandsCollection {
                     );
                     return;
                 }
-                // A Windows-authored `sub\child.mcr` spelling resolves
-                // to the real file on Unix (see `macro_path`); the
-                // resolved spelling also keys the cycle guard, so the
-                // same file reached via both spellings is one entry.
-                let path = crate::macro_path::resolve_existing(&path).into_owned();
+                // Resolve the child path: anchored to the containing
+                // macro's folder first, CWD fallback (see
+                // `resolve_play_macro_path`). The resolved spelling
+                // also keys the cycle guard, so the same file reached
+                // via both spellings is one entry.
+                let path = resolve_play_macro_path(&path, base_dir.as_deref());
                 // Cycle guard: the specified recurses unboundedly and overflows
                 // its own stack on a cyclic include; this implementation keeps the
                 // PLAY MACRO command but skips inlining when the target
@@ -314,14 +371,90 @@ impl MacroCommandsCollection {
                     item.lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .apply_import_suffix(&suffix);
-                    self.add_inner(item, depth + 1, import_stack);
+                    // A nested relative PLAY MACRO anchors to THIS
+                    // child's folder, not the top macro's and not
+                    // the CWD: `sub/child.mcr` playing `grand.mcr`
+                    // means `sub/grand.mcr`. A child found through
+                    // the CWD fallback as a bare name has no folder
+                    // part, so its children keep resolving against
+                    // the CWD — the folder it was actually found in.
+                    let child_base = Path::new(&path)
+                        .parent()
+                        .filter(|d| !d.as_os_str().is_empty())
+                        .map(Path::to_path_buf);
+                    self.add_inner(item, depth + 1, import_stack, child_base);
                     self.imported_commands_counter += 1;
                 }
                 import_stack.pop();
             }
         }
     }
+}
 
+/// Resolve a PLAY MACRO path for reading.
+///
+/// A relative path first anchors to `base_dir` — the folder of the
+/// macro file that contains the PLAY MACRO row — when a file exists
+/// there: a parent and child kept together in one folder play
+/// correctly no matter what working directory the app, scheduler or
+/// compiled exe was launched from, and a same-named file in the CWD
+/// no longer silently shadows the intended sibling. When no sibling
+/// exists the path resolves against the process CWD exactly as
+/// before, so macros authored around CWD resolution keep working.
+/// Absolute paths (and Windows drive-relative / rooted spellings,
+/// which name their own anchor) never re-anchor. A missing child in
+/// both places returns the CWD spelling verbatim, preserving the
+/// silent optional-child behaviour downstream.
+fn resolve_play_macro_path(path: &str, base_dir: Option<&Path>) -> String {
+    if let Some(base) = base_dir {
+        if is_anchorable_relative(path) {
+            // Same spelling leniency as the CWD resolution, in the
+            // same order: literal first (a real backslash-named or
+            // quote-named file beside the parent wins), then the
+            // unquoted paste spelling, then `\` -> `/` for a
+            // Windows-authored `sub\child.mcr` on Unix.
+            let unquoted = crate::macro_path::unquote_pasted_path(path);
+            let mut candidates = vec![base.join(path)];
+            if unquoted != path {
+                candidates.push(base.join(unquoted.as_ref()));
+            }
+            #[cfg(not(windows))]
+            if unquoted.contains('\\') {
+                candidates.push(base.join(unquoted.replace('\\', "/")));
+            }
+            for candidate in candidates {
+                // The parser trait is `&str`-typed; a non-UTF-8
+                // anchor folder cannot be spelled through it, so
+                // such a candidate is skipped and the CWD spelling
+                // below decides, as before anchoring existed.
+                if let Some(spelling) = candidate.to_str() {
+                    if crate::macro_path::literal_entry_exists(spelling) {
+                        return spelling.to_string();
+                    }
+                }
+            }
+        }
+    }
+    crate::macro_path::resolve_existing(path).into_owned()
+}
+
+/// True when `path` is a plain relative spelling that may anchor to
+/// the containing macro's folder: no root/prefix component (absolute,
+/// rooted and drive-relative spellings name their own anchor) and a
+/// real file-name component (`` , `.` and `..` name no child file —
+/// anchoring them would resolve to a directory).
+fn is_anchorable_relative(path: &str) -> bool {
+    let p = Path::new(path);
+    if p.file_name().is_none() {
+        return false;
+    }
+    !matches!(
+        p.components().next(),
+        Some(Component::RootDir) | Some(Component::Prefix(_))
+    )
+}
+
+impl MacroCommandsCollection {
     /// Report a PLAY MACRO truncation (cycle / depth cap / command
     /// budget) through the message handler, at most once per
     /// collection build — a branching include tree could otherwise
@@ -1660,5 +1793,147 @@ mod poison_tests {
         let mut c = MacroCommandsCollection::new();
         c.add(poisoned);
         assert_eq!(c.to_lines(), "COMMENT : payload\n");
+    }
+
+    fn play(path: &str) -> SharedCommand {
+        Arc::new(Mutex::new(crate::commands::flow::PlayMacroCommand {
+            filename: path.to_string(),
+        }))
+    }
+
+    /// Unique temp folder for the PLAY MACRO anchoring tests (real
+    /// files: anchoring is an existence check, a stub parser keyed
+    /// by spelling cannot prove it). Caller removes it.
+    fn anchor_temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "omr-play-macro-anchor-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_macro(path: &Path, text: &str) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+
+    fn real_parser_collection() -> MacroCommandsCollection {
+        let mut c = MacroCommandsCollection::new();
+        c.set_parser(FileMacroParser::new(|text: &str| {
+            crate::mcr::parse_commands(text).unwrap_or_default()
+        }));
+        c
+    }
+
+    #[test]
+    fn play_macro_relative_anchors_to_parent_folder() {
+        // Parent + child in one folder, played from an unrelated
+        // CWD: the sibling child must inline instead of silently
+        // vanishing (the old CWD-only resolution), and a nested
+        // relative PLAY MACRO anchors to the child's own folder,
+        // not the top parent's (the `wrong` decoy) or the CWD.
+        let root = anchor_temp_dir("sibling");
+        write_macro(&root.join("sub/child.mcr"), "PLAY MACRO : grand.mcr\n");
+        write_macro(&root.join("sub/grand.mcr"), "LABEL : grand\n");
+        write_macro(&root.join("grand.mcr"), "LABEL : wrong\n");
+
+        let mut c = real_parser_collection();
+        c.set_play_macro_anchor_file(Some(&root.join("main.mcr")));
+        c.add(play("sub/child.mcr"));
+        // PLAY MACRO, PLAY MACRO#ext1, LABEL grand#ext2.
+        assert_eq!(c.len(), 3);
+        assert!(c.label_index("grand#ext2").is_some(), "{:?}", c.to_lines());
+        assert!(c.label_index("wrong#ext2").is_none());
+
+        // Backslash spelling of the same sibling resolves too.
+        let mut c = real_parser_collection();
+        c.set_play_macro_anchor_file(Some(&root.join("main.mcr")));
+        c.add(play(r"sub\child.mcr"));
+        assert_eq!(c.len(), 3);
+        assert!(c.label_index("grand#ext2").is_some());
+
+        // No anchor (unsaved document): the relative child is not
+        // found from this CWD and stays silently unexpanded — the
+        // optional-child leniency is unchanged.
+        let warnings = Arc::new(Mutex::new(Vec::new()));
+        let w = warnings.clone();
+        let mut c = real_parser_collection();
+        c.set_message_handler(move |msg| w.lock().unwrap().push(msg.to_string()));
+        c.add(play("sub/child.mcr"));
+        assert_eq!(c.len(), 1);
+        assert!(warnings.lock().unwrap().is_empty());
+
+        // Anchored but missing in both places: still silent.
+        let mut c = real_parser_collection();
+        c.set_play_macro_anchor_file(Some(&root.join("main.mcr")));
+        c.add(play("no-such-child.mcr"));
+        assert_eq!(c.len(), 1);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn play_macro_relative_falls_back_to_cwd() {
+        // Child NOT beside the parent but reachable from the CWD:
+        // macros authored around CWD resolution keep working. The
+        // CWD-relative spelling is computed from the real CWD so
+        // the test never mutates process state.
+        let root = anchor_temp_dir("fallback");
+        write_macro(
+            &root.join("elsewhere/child.mcr"),
+            "PLAY MACRO : grand.mcr\n",
+        );
+        write_macro(&root.join("elsewhere/grand.mcr"), "LABEL : grand\n");
+        let cwd = std::env::current_dir().unwrap();
+        let mut rel = PathBuf::new();
+        for _ in cwd.components() {
+            rel.push("..");
+        }
+        rel.push(root.strip_prefix("/").unwrap_or(&root));
+        rel.push("elsewhere/child.mcr");
+        let rel = rel.to_string_lossy().into_owned();
+
+        let mut c = real_parser_collection();
+        // Anchor folder exists but holds no such child. It is far
+        // deeper than the CWD, so the anchored candidate (the
+        // `..`-laden relative spelling joined onto it) cannot
+        // traverse back out to the real file — only the CWD
+        // fallback can find it.
+        let deep = root.join("a/b/c/d/e/f/g/h/i/j/k/l/m/n/o/p/main.mcr");
+        c.set_play_macro_anchor_file(Some(&deep));
+        c.add(play(&rel));
+        // The CWD-found child's own nested relative row anchors to
+        // the child's folder (`elsewhere/`), so grand inlines too.
+        assert_eq!(c.len(), 3, "{:?}", c.to_lines());
+        assert!(c.label_index("grand#ext2").is_some());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn play_macro_anchor_survives_playback_collection_and_clear() {
+        // The document collection carries the anchor; the per-play
+        // collection inherits it, and `clear` (document re-sync)
+        // does not drop it.
+        let root = anchor_temp_dir("inherit");
+        write_macro(&root.join("child.mcr"), "LABEL : inner\n");
+
+        let mut doc = real_parser_collection();
+        doc.set_inline_play_macro(false);
+        doc.set_play_macro_anchor_file(Some(&root.join("main.mcr")));
+        doc.add(play("child.mcr"));
+        let slice: Vec<SharedCommand> = doc.commands().to_vec();
+        let playback = doc.playback_collection(&slice);
+        assert_eq!(playback.len(), 2);
+        assert!(playback.label_index("inner#ext1").is_some());
+
+        doc.clear();
+        doc.set_inline_play_macro(true);
+        doc.add(play("child.mcr"));
+        assert_eq!(doc.len(), 2);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

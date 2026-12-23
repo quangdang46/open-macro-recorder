@@ -111,7 +111,9 @@ fn unknown_flag_hint(flag: &OsStr) -> Option<String> {
     }
 }
 
-fn payload_arg(argv: &[OsString]) -> Result<Option<(String, app::PayloadSource)>> {
+fn payload_arg(
+    argv: &[OsString],
+) -> Result<Option<(String, app::PayloadSource, PathBuf)>> {
     // `--` ends option scanning so dash-leading filenames work
     // (`openrecorder-run -- -odd.mcr`); the specified behaviour runner ignores
     // argv entirely, so this only widens our file-arg extension.
@@ -130,7 +132,10 @@ fn payload_arg(argv: &[OsString]) -> Result<Option<(String, app::PayloadSource)>
             app::bounded_display_line(&positional[1].to_string_lossy())
         );
     }
-    app::read_payload_file(&PathBuf::from(path)).map(Some)
+    let path = PathBuf::from(path);
+    // Keep the file path: relative PLAY MACRO children anchor to
+    // its folder (CWD fallback), like every other surface.
+    app::read_payload_file(&path).map(|(payload, source)| Some((payload, source, path)))
 }
 
 /// Read this process's own executable image ONCE — both the `-h`
@@ -228,11 +233,14 @@ fn run_with(
         Err(e) => e,
     };
     match payload_arg(argv)? {
-        Some((payload, source)) => Ok(app::play_payload_source_with_before_playback(
-            &payload,
-            source,
-            request_permissions,
-        )),
+        Some((payload, source, path)) => {
+            Ok(app::play_payload_source_anchored_with_before_playback(
+                &payload,
+                source,
+                &path,
+                request_permissions,
+            ))
+        }
         None => {
             // Mirror MacroRunner's "No embedded macro found." -> exit 1.
             if self_err.to_string() == "No embedded macro found." {

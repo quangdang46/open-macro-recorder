@@ -90,8 +90,9 @@ pub struct HotkeyEntry {
     /// `openrecorder_engine::primitives::HotkeyModifiers`.
     pub modifier: i32,
     /// `Hotkey{n}path` — `.mcr` file path verbatim (may be relative;
-    /// `FileMacroParser` resolves against the process CWD like C#
-    /// `File.ReadLines`). A `PathBuf`, not a `String`: a macro file
+    /// replay resolves it against the process CWD, while relative
+    /// PLAY MACRO children inside it anchor to its folder first).
+    /// A `PathBuf`, not a `String`: a macro file
     /// name may be non-UTF-8 (legal on Unix; unpaired surrogates on
     /// Windows), and browse/drop must store and replay the file
     /// actually named instead of rejecting it or baking in U+FFFD.
