@@ -70,7 +70,7 @@ use openrecorder_engine::{
     SharedCommand, WheelScroll,
 };
 #[cfg(target_os = "macos")]
-use openrecorder_engine::{RecordedInputEvent, MACOS_SCROLL_UNITS_PER_NOTCH};
+use openrecorder_engine::RecordedInputEvent;
 
 use crate::dialog_text::backend_warning_dialog_texts;
 use crate::record_tap::{self, InputTapHandle};
@@ -1225,33 +1225,14 @@ impl Inner {
                 self.record_mouse_button(x, y, button.event_code(down))
             }
             RecordedInputEvent::Scroll { delta_y, delta_x } => {
-                // `RecordScroll`: `round(delta / 3)` notches with
-                // `UseCurrentPositionIgnoreXY`. The shared
-                // `wheel_delta_units` truncates, so pre-round to a whole
-                // number of notches — a multiple of `units_per_notch`
-                // divides exactly. Windows records horizontal scrolls as
-                // a separate WM_MOUSEHWHEEL → `HorizontalWheel` command;
-                // emit one wheel record per nonzero axis.
-                for (delta, code) in [
-                    (delta_y, MouseEventCodes::Wheel),
-                    (delta_x, MouseEventCodes::HorizontalWheel),
-                ] {
-                    if delta == 0 {
-                        continue;
-                    }
-                    let notches =
-                        (f64::from(delta) / f64::from(MACOS_SCROLL_UNITS_PER_NOTCH)).round() as i32;
-                    self.record_mouse_wheel(
-                        0,
-                        0,
-                        WheelScroll {
-                            code,
-                            raw_delta: notches.saturating_mul(MACOS_SCROLL_UNITS_PER_NOTCH),
-                            units_per_notch: MACOS_SCROLL_UNITS_PER_NOTCH,
-                            use_current_position: true,
-                        },
-                    );
-                }
+                // Raw scroll lines (3 per notch); the recorder
+                // carries sub-notch remainders between events, so
+                // a slow trackpad gesture records as whole notches
+                // instead of a zero-delta wheel command per step.
+                let settings = self.settings();
+                let host = self.host.clone();
+                let _ = self
+                    .with_recorder(|rec| rec.on_macos_scroll(delta_y, delta_x, &*host, &settings));
             }
         }
     }

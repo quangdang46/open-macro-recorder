@@ -41,6 +41,13 @@ use crate::settings::Settings;
 /// `units_per_notch` to [`Recorder::on_mouse_wheel`].
 pub const WINDOWS_WHEEL_DELTA: i32 = 120;
 
+/// Scroll lines per wheel notch on macOS — the recorded
+/// `WheelDelta` is in notches and playback injects 3 lines per
+/// notch, so a recorded delta of 3 lines is one notch. See
+/// [`Recorder::on_macos_scroll`] for how sub-notch remainders
+/// carry between events.
+pub const MACOS_SCROLL_UNITS_PER_NOTCH: i32 = 3;
+
 fn shared(cmd: impl MacroCommand + 'static) -> SharedCommand {
     Arc::new(Mutex::new(cmd))
 }
@@ -372,6 +379,13 @@ pub struct Recorder {
     /// `Other(523)`.
     filtered_keys_down: Vec<i32>,
     filtered_buttons_down: Vec<MouseEventCodes>,
+    /// Carried sub-notch scroll remainders (vertical, horizontal)
+    /// in macOS scroll lines, each in `-1..=1` — see
+    /// [`Recorder::on_macos_scroll`]. Cleared at start, on pause
+    /// and on `clear`, and whenever a scroll arrives while the
+    /// mouse-recording filter is off, so a remainder never
+    /// combines with an unrelated later gesture.
+    macos_scroll_remainder: (i32, i32),
     commands_changed: Option<Box<dyn FnMut() + Send>>,
     /// Hook-time mirror of [`Recorder::accepts_events`] — `true` iff
     /// `recording && !paused`, re-synced by every flag mutation below.
@@ -405,6 +419,7 @@ impl Recorder {
             hook_finalized: true,
             filtered_keys_down: Vec::new(),
             filtered_buttons_down: Vec::new(),
+            macos_scroll_remainder: (0, 0),
             commands_changed: None,
             accepting: Arc::new(AtomicBool::new(false)),
         }
@@ -1063,6 +1078,84 @@ impl Recorder {
         self.add(shared(cmd));
     }
 
+    /// macOS scroll feed — `delta_y` / `delta_x` are raw scroll
+    /// lines (3 per notch, positive = up/right), recorded with
+    /// `UseCurrentPositionIgnoreXY` semantics, one wheel command
+    /// per axis that reaches a whole notch.
+    ///
+    /// A slow trackpad gesture arrives as many 1-line events.
+    /// Rounding each event on its own (`round(delta / 3)`)
+    /// recorded a zero-delta wheel command per event and lost
+    /// the gesture entirely, while a stream of 2-line events
+    /// inflated to a notch each. Instead the sub-notch remainder
+    /// carries per axis: each event emits
+    /// `round((remainder + delta) / 3)` notches and keeps the
+    /// leftover line, so a single event behaves exactly as the
+    /// plain rounding did and the recorded total over a gesture
+    /// tracks the scrolled total within one line. An event that
+    /// reaches no notch records nothing — no command, no delay —
+    /// so the next recorded event's DELAY spans it.
+    pub fn on_macos_scroll(
+        &mut self,
+        delta_y: i32,
+        delta_x: i32,
+        host: &dyn PlatformHost,
+        settings: &Settings,
+    ) {
+        if !self.accepts_events() || !settings.enable_mouse_recording {
+            // Scroll during a pause / with the filter off must not
+            // accumulate into the next recorded gesture.
+            self.macos_scroll_remainder = (0, 0);
+            return;
+        }
+        for (delta, code, slot) in [
+            (delta_y, MouseEventCodes::Wheel, 0usize),
+            (delta_x, MouseEventCodes::HorizontalWheel, 1usize),
+        ] {
+            if delta == 0 {
+                continue;
+            }
+            let remainder = if slot == 0 {
+                self.macos_scroll_remainder.0
+            } else {
+                self.macos_scroll_remainder.1
+            };
+            let total = i64::from(remainder) + i64::from(delta);
+            let units = i64::from(MACOS_SCROLL_UNITS_PER_NOTCH);
+            // Round half away from zero, like `f64::round` on
+            // `total / 3` (integer totals never land on a half).
+            let notches = if total >= 0 {
+                (total + units / 2) / units
+            } else {
+                -((-total + units / 2) / units)
+            };
+            let leftover = (total - notches * units) as i32;
+            if slot == 0 {
+                self.macos_scroll_remainder.0 = leftover;
+            } else {
+                self.macos_scroll_remainder.1 = leftover;
+            }
+            if notches == 0 {
+                continue;
+            }
+            self.on_mouse_wheel_inner(
+                0,
+                0,
+                WheelScroll {
+                    code,
+                    // `notches * 3` stays inside i32: `total` is an
+                    // i32 delta plus a remainder in `-1..=1`.
+                    raw_delta: (notches * units) as i32,
+                    units_per_notch: MACOS_SCROLL_UNITS_PER_NOTCH,
+                    use_current_position: true,
+                },
+                None,
+                host,
+                settings,
+            );
+        }
+    }
+
     /// `RecordForm_Load` arms `_timeHolder = TimeGetTime()` only AFTER
     /// `SystemHook.InstallHooks` + `TimeBeginPeriod(2)` succeed; our
     /// `InputRecorder::start` runs before the platform hooks exist, so
@@ -1140,6 +1233,7 @@ impl InputRecorder for Recorder {
         self.just_resumed = false;
         self.filtered_keys_down.clear();
         self.filtered_buttons_down.clear();
+        self.macos_scroll_remainder = (0, 0);
         self.commands.clear();
         self.recording = true;
         self.sync_accepting();
@@ -1153,6 +1247,9 @@ impl InputRecorder for Recorder {
         if !self.recording {
             return;
         }
+        // A sub-notch scroll remainder from before the pause must
+        // not combine with the first scroll after resume.
+        self.macos_scroll_remainder = (0, 0);
         self.paused = true;
         self.sync_accepting();
     }
@@ -1179,6 +1276,7 @@ impl InputRecorder for Recorder {
         // survive: a press filtered out before the clear is still
         // physically held, and its release must not record as an
         // orphan into the fresh list.
+        self.macos_scroll_remainder = (0, 0);
         // The offsets anchor points into the emptied list: reset it
         // so the next mouse event is a fresh first event (absolute /
         // relative fallthrough) instead of a delta from a point that
@@ -3103,6 +3201,76 @@ mod tests {
                 "Mouse : 7 : 8 : HorizontalWheel : -1 : 0 : 0",
             ]
         );
+    }
+
+    /// macOS scroll deltas are in lines (3 per notch) and a slow
+    /// trackpad gesture arrives as many 1-line events. Rounding
+    /// each event on its own recorded a zero-delta wheel command
+    /// per event and lost the whole gesture; the remainder must
+    /// carry between events (per axis) so the recorded total
+    /// tracks the scrolled total, and a sub-notch remainder must
+    /// not leak across a pause or a mouse-recording filter-off
+    /// period into an unrelated later gesture.
+    #[test]
+    fn macos_scroll_sub_notch_deltas_accumulate_without_zero_wheel() {
+        let (mut rec, mut host, mut settings) = started_recorder(0);
+        // Three 1-line steps = one notch, recorded once — and the
+        // steps that emit nothing record no command and no delay,
+        // so the notch's DELAY spans the whole gesture.
+        for tick in [10, 20, 30] {
+            host.tick_ms = tick;
+            rec.on_macos_scroll(1, 0, &host, &settings);
+        }
+        assert_eq!(
+            lines(&rec),
+            vec!["DELAY : 20", "Mouse : 0 : 0 : Wheel : 1 : 1 : 0",]
+        );
+        // A single 2-line step still rounds to one notch (the
+        // pre-accumulation behaviour), and the carried -1 then
+        // unwinds against the next 2-line step instead of
+        // inflating it to a second notch.
+        host.tick_ms = 40;
+        rec.on_macos_scroll(2, 0, &host, &settings);
+        host.tick_ms = 50;
+        rec.on_macos_scroll(2, 0, &host, &settings);
+        // Horizontal axis accumulates independently, sign intact.
+        host.tick_ms = 60;
+        rec.on_macos_scroll(0, -1, &host, &settings);
+        host.tick_ms = 70;
+        rec.on_macos_scroll(0, -1, &host, &settings);
+        assert_eq!(
+            lines(&rec),
+            vec![
+                "DELAY : 20",
+                "Mouse : 0 : 0 : Wheel : 1 : 1 : 0",
+                "DELAY : 20",
+                "Mouse : 0 : 0 : Wheel : 1 : 1 : 0",
+                "DELAY : 30",
+                "Mouse : 0 : 0 : HorizontalWheel : -1 : 1 : 0",
+            ]
+        );
+        // Pause drops the carried remainder: 1 line before the
+        // pause plus 1 after resume is not a notch.
+        let (mut rec, mut host, mut settings) = started_recorder(0);
+        host.tick_ms = 10;
+        rec.on_macos_scroll(1, 0, &host, &settings);
+        rec.pause();
+        host.tick_ms = 20;
+        rec.on_macos_scroll(1, 0, &host, &settings);
+        rec.resume(&host);
+        host.tick_ms = 30;
+        rec.on_macos_scroll(1, 0, &host, &settings);
+        assert_eq!(rec.command_count(), 0);
+        // Same for the mouse-recording filter: scroll while it is
+        // off neither records nor accumulates, and turning it off
+        // drops the remainder carried from before.
+        settings.enable_mouse_recording = false;
+        host.tick_ms = 40;
+        rec.on_macos_scroll(1, 0, &host, &settings);
+        settings.enable_mouse_recording = true;
+        host.tick_ms = 50;
+        rec.on_macos_scroll(1, 0, &host, &settings);
+        assert_eq!(rec.command_count(), 0);
     }
 
     /// Stopping while a button and a key are still held records

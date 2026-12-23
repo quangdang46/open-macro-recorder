@@ -24,12 +24,10 @@
 //!   `MouseEventCodes::Other(523/524)`, the inert `WM_XBUTTON*` codes
 //!   Windows records (W4-M1 — the reference implementation mapped every
 //!   `OtherMouse*` to `Middle`, making buttons 3+ live middle clicks)
-//! - `Scroll { delta_y, delta_x }` -> one `Recorder::on_mouse_wheel`
-//!   per nonzero axis (`Wheel` for `delta_y`, `HorizontalWheel` for
-//!   `delta_x`) with `units_per_notch: MACOS_SCROLL_UNITS_PER_NOTCH,
-//!   use_current_position: true` (note the specified `Math.Round` vs
-//!   truncating `wheel_delta_units` caveat on
-//!   [`MACOS_SCROLL_UNITS_PER_NOTCH`])
+//! - `Scroll { delta_y, delta_x }` -> `Recorder::on_macos_scroll`,
+//!   which carries sub-notch remainders between events so a slow
+//!   trackpad gesture of 1-line steps records as whole notches
+//!   instead of zero-delta wheel commands
 //!
 //! Events injected by this process (playback) are filtered out via
 //! [`is_injected_event`] — an improvement over the specified tap, which recorded
@@ -79,14 +77,10 @@ impl RecordedMouseButton {
     }
 }
 
-/// Scroll units per wheel notch for [`RecordedInputEvent::Scroll`].
-/// Port of `MacInputRecorder.RecordScroll`: the recorded `WheelDelta` is
-/// `round(delta / 3)` — playback sends `WheelDelta * 120` WHEEL_DELTA
-/// units, the injector maps that to `WheelDelta * 3` scroll lines, so /3
-/// round-trips faithfully. NOTE: the specified used `Math.Round`; the shared
-/// `recording::wheel_delta_units` truncates — glue code should round
-/// explicitly to match.
-pub const MACOS_SCROLL_UNITS_PER_NOTCH: i32 = 3;
+/// Scroll units per wheel notch for [`RecordedInputEvent::Scroll`]
+/// — defined with the recording core that consumes it
+/// (`Recorder::on_macos_scroll`).
+pub use crate::recording::MACOS_SCROLL_UNITS_PER_NOTCH;
 
 /// Minimal recorded-input vocabulary, decoupled from the (future)
 /// `recording.rs` `InputEvent` type. `vk` fields are Windows VK codes,
@@ -109,11 +103,11 @@ pub enum RecordedInputEvent {
         y: i32,
     },
     /// Scroll wheel. `delta_y` / `delta_x` are the raw
-    /// `kCGScrollWheelEventDeltaAxis1` / `Axis2` values; convert each
-    /// with `round(delta / MACOS_SCROLL_UNITS_PER_NOTCH)` and record
-    /// with `UseCurrentPositionIgnoreXY` semantics — one wheel
-    /// command per nonzero axis (vertical `Wheel`, horizontal
-    /// `HorizontalWheel`).
+    /// `kCGScrollWheelEventDeltaAxis1` / `Axis2` values in scroll
+    /// lines; feed both to `Recorder::on_macos_scroll`, which
+    /// accumulates sub-notch remainders per axis and records
+    /// whole notches with `UseCurrentPositionIgnoreXY` semantics
+    /// (vertical `Wheel`, horizontal `HorizontalWheel`).
     Scroll { delta_y: i32, delta_x: i32 },
     /// Keyboard event whose macOS keycode has no VK mapping
     /// (`mac_keycode_to_vk` returned `None`, including keycodes outside
