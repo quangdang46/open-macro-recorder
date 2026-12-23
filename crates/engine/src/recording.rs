@@ -329,6 +329,17 @@ pub trait InputRecorder {
     fn stop(&mut self) -> Vec<SharedCommand>;
 }
 
+/// How the most recent primary-button press was treated — see
+/// `Recorder::last_primary_click`.
+#[derive(Debug, Clone, Copy)]
+enum LastPrimaryClick {
+    /// Recorded under this effective L/R swap.
+    Recorded { swapped: bool },
+    /// Dropped by the mouse-recording filter; nothing of this
+    /// click is in the command list to trim.
+    Filtered,
+}
+
 /// Shared recording state machine — the parts of `WinInputHook` /
 /// `MacInputRecorder` that are platform-independent: command accumulation,
 /// delay insertion, pause/resume gating, keyup suppression and the
@@ -388,18 +399,23 @@ pub struct Recorder {
     /// playback leaves the pressed button down and fires a stray
     /// release of the other button.
     recorded_buttons_down: Vec<(MouseEventCodes, MouseEventCodes)>,
-    /// Effective L/R swap in effect at the most recent recorded
-    /// primary-button press — the side that press (and its pinned
-    /// release) was stored as. The pause/stop trim qualifies the
-    /// trigger click by this, not by the live swap: toggling
-    /// `invert_mouse_buttons` or the OS button swap between the
-    /// trigger press and the trim would otherwise leave the
-    /// trigger click in the macro and eat an earlier genuine
-    /// click stored on the opposite side. `None` until a primary
-    /// press records (and after one is filtered out, so a stale
-    /// side never qualifies a trim whose trigger press was not
-    /// recorded); survives `clear()` like the pins above.
-    last_primary_click_swapped: Option<bool>,
+    /// Most recent primary-button press and how it was treated.
+    /// The pause/stop trim qualifies the trigger click by the
+    /// effective L/R swap at that press — the side the press
+    /// (and its pinned release) was stored as — not by the live
+    /// swap: toggling `invert_mouse_buttons` or the OS button
+    /// swap between the trigger press and the trim would
+    /// otherwise leave the trigger click in the macro and eat an
+    /// earlier genuine click stored on the opposite side. The
+    /// trim gate pins the same way: a recorded press trims even
+    /// if `enable_mouse_recording` turned off before the trim,
+    /// and a filtered-out press never trims even if the filter
+    /// turned back on, or the trim eats a genuine click in
+    /// place of the unrecorded trigger. `None` until a primary
+    /// press arrives this session (the trim then falls back to
+    /// the live swap and gate); survives `clear()` like the
+    /// pins above.
+    last_primary_click: Option<LastPrimaryClick>,
     /// Carried sub-notch scroll remainders (vertical, horizontal)
     /// in macOS scroll lines, each in `-1..=1` — see
     /// [`Recorder::on_macos_scroll`]. Cleared at start, on pause
@@ -441,7 +457,7 @@ impl Recorder {
             filtered_keys_down: Vec::new(),
             filtered_buttons_down: Vec::new(),
             recorded_buttons_down: Vec::new(),
-            last_primary_click_swapped: None,
+            last_primary_click: None,
             macos_scroll_remainder: (0, 0),
             commands_changed: None,
             accepting: Arc::new(AtomicBool::new(false)),
@@ -997,10 +1013,10 @@ impl Recorder {
         if !settings.enable_mouse_recording {
             if let Some(press) = press_code {
                 if press == MouseEventCodes::LeftButtonDown {
-                    // This primary press is not recorded, so it must
-                    // not leave an earlier press's stored side
-                    // qualifying a later trim.
-                    self.last_primary_click_swapped = None;
+                    // This primary press is not recorded, so a
+                    // later trim must not remove an earlier
+                    // genuine click in its place.
+                    self.last_primary_click = Some(LastPrimaryClick::Filtered);
                 }
                 if !self.filtered_buttons_down.contains(&press) {
                     self.filtered_buttons_down.push(press);
@@ -1020,7 +1036,7 @@ impl Recorder {
         } else if let Some(press) = press_code {
             self.filtered_buttons_down.retain(|c| *c != press);
             if press == MouseEventCodes::LeftButtonDown {
-                self.last_primary_click_swapped = Some(swapped);
+                self.last_primary_click = Some(LastPrimaryClick::Recorded { swapped });
             }
             // Pin the stored release side for this press. The raw
             // release code mirrors the press button; the live swap
@@ -1314,7 +1330,7 @@ impl InputRecorder for Recorder {
         self.filtered_keys_down.clear();
         self.filtered_buttons_down.clear();
         self.recorded_buttons_down.clear();
-        self.last_primary_click_swapped = None;
+        self.last_primary_click = None;
         self.macos_scroll_remainder = (0, 0);
         self.commands.clear();
         self.recording = true;
@@ -1382,14 +1398,24 @@ impl InputRecorder for Recorder {
         // an earlier genuine click stored as Left*. The swap that counts
         // is the one at the trigger press, not the live one: either
         // toggle can flip between that press and this trim, re-siding
-        // the qualification onto a genuine click. Fall back to the live
-        // swap only when no primary press was recorded this session.
-        let removed = remove_last_mouse_clicks(
-            &mut self.commands,
-            self.last_primary_click_swapped
-                .unwrap_or_else(|| host.mouse_buttons_swapped() || settings.invert_mouse_buttons),
-            settings.enable_mouse_recording,
-        );
+        // the qualification onto a genuine click. The
+        // `enable_mouse_recording` gate pins at the press too:
+        // turning the filter off after a recorded trigger press
+        // must not leave that click in the macro, and turning it
+        // back on after a filtered-out trigger press must not
+        // eat a genuine click in its place. Fall back to the live
+        // swap and gate only when no primary press arrived this
+        // session.
+        let (swapped, enable_mouse_recording) = match self.last_primary_click {
+            Some(LastPrimaryClick::Recorded { swapped }) => (swapped, true),
+            // Gate pinned off; the swap side is never consulted.
+            Some(LastPrimaryClick::Filtered) => (false, false),
+            None => (
+                host.mouse_buttons_swapped() || settings.invert_mouse_buttons,
+                settings.enable_mouse_recording,
+            ),
+        };
+        let removed = remove_last_mouse_clicks(&mut self.commands, swapped, enable_mouse_recording);
         if removed > 0 {
             // The trimmed click (typically the strip Pause button)
             // already moved the offsets anchor to its point, but it
@@ -2561,6 +2587,70 @@ mod tests {
                 MouseEventCodes::LeftButtonUp,
             ]
         );
+    }
+
+    /// The pause/stop trim gate must follow the mouse-recording
+    /// filter at the trigger press, not the live one: toggling
+    /// `enable_mouse_recording` between that press and the trim
+    /// either leaves a recorded trigger click in the macro
+    /// (filter turned off) or eats an earlier genuine click when
+    /// the trigger press was filtered out (filter turned on).
+    #[test]
+    fn trim_last_mouse_clicks_uses_mouse_gate_at_trigger_press() {
+        let codes = |rec: &Recorder| -> Vec<MouseEventCodes> {
+            rec.commands().iter().filter_map(mouse_code).collect()
+        };
+        let genuine_pair = vec![
+            MouseEventCodes::LeftButtonDown,
+            MouseEventCodes::LeftButtonUp,
+        ];
+
+        // Trigger pair recorded, filter turned off before the
+        // trim: the trigger pair must still be removed.
+        let (mut rec, mut host, mut settings) = started_recorder(0);
+        host.tick_ms = 10;
+        rec.on_mouse_button(5, 5, MouseEventCodes::LeftButtonDown, &host, &settings);
+        host.tick_ms = 20;
+        rec.on_mouse_button(5, 5, MouseEventCodes::LeftButtonUp, &host, &settings);
+        host.tick_ms = 30;
+        rec.on_mouse_button(9, 9, MouseEventCodes::LeftButtonDown, &host, &settings);
+        host.tick_ms = 40;
+        rec.on_mouse_button(9, 9, MouseEventCodes::LeftButtonUp, &host, &settings);
+        settings.enable_mouse_recording = false;
+        rec.trim_last_mouse_clicks(&host, &settings);
+        assert_eq!(codes(&rec), genuine_pair);
+
+        // Filter turned off mid-hold: the pairing release still
+        // records, and the trim must remove the whole trigger pair.
+        let (mut rec, mut host, mut settings) = started_recorder(0);
+        host.tick_ms = 10;
+        rec.on_mouse_button(5, 5, MouseEventCodes::LeftButtonDown, &host, &settings);
+        host.tick_ms = 20;
+        rec.on_mouse_button(5, 5, MouseEventCodes::LeftButtonUp, &host, &settings);
+        host.tick_ms = 30;
+        rec.on_mouse_button(9, 9, MouseEventCodes::LeftButtonDown, &host, &settings);
+        settings.enable_mouse_recording = false;
+        host.tick_ms = 40;
+        rec.on_mouse_button(9, 9, MouseEventCodes::LeftButtonUp, &host, &settings);
+        rec.trim_last_mouse_clicks(&host, &settings);
+        assert_eq!(codes(&rec), genuine_pair);
+
+        // Trigger press filtered out, filter turned back on before
+        // the trim: nothing of the trigger was recorded, so the
+        // genuine pair must survive untouched.
+        let (mut rec, mut host, mut settings) = started_recorder(0);
+        host.tick_ms = 10;
+        rec.on_mouse_button(5, 5, MouseEventCodes::LeftButtonDown, &host, &settings);
+        host.tick_ms = 20;
+        rec.on_mouse_button(5, 5, MouseEventCodes::LeftButtonUp, &host, &settings);
+        settings.enable_mouse_recording = false;
+        host.tick_ms = 30;
+        rec.on_mouse_button(9, 9, MouseEventCodes::LeftButtonDown, &host, &settings);
+        host.tick_ms = 40;
+        rec.on_mouse_button(9, 9, MouseEventCodes::LeftButtonUp, &host, &settings);
+        settings.enable_mouse_recording = true;
+        rec.trim_last_mouse_clicks(&host, &settings);
+        assert_eq!(codes(&rec), genuine_pair);
     }
 
     // ---- merge modes ----
