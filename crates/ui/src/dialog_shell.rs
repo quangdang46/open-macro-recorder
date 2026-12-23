@@ -2384,7 +2384,7 @@ fn pick_open_file_in(directory: Option<&Path>) -> Option<PathBuf> {
             ("Macro files (*.mcr)", &["mcr"]),
             ("All files (*.*)", &["*"]),
         ],
-        None,
+        directory,
         None,
         "Open",
     )
@@ -2432,10 +2432,11 @@ fn pick_save_file() -> Option<(PathBuf, crate::file_watch::DiskSnapshot)> {
     )
 }
 
-fn pick_browse_file(target: BrowseTarget, current: &str) -> Option<String> {
+fn pick_browse_file(target: BrowseTarget, current: &str, stored: &str) -> Option<String> {
     pick_browse_file_with(
         target,
         current,
+        stored,
         |dir| pick_file_dialog(&[], dir, None, "Open"),
         // The COPY FILE "To" browse is a save dialog — the overwrite
         // prompt applies here too (no default extension).
@@ -2449,11 +2450,20 @@ fn pick_browse_file(target: BrowseTarget, current: &str) -> Option<String> {
 /// routing through the unusable-pick guard and the seed folder are
 /// testable without a native dialog. The picker seeds in the folder
 /// the field already names (`current`, resolved to an existing
-/// folder by `launcher_dialogs::browse_initial_dir` — a deleted
-/// folder falls back to its nearest existing ancestor, a bare or
-/// empty field to the picker default), so a second Browse after
-/// picking a file starts where the first pick landed instead of
-/// the picker default. The picked path lands in a `String` command
+/// folder by `launcher_dialogs::browse_initial_dir_for_field` — a
+/// deleted folder falls back to its nearest existing ancestor, a
+/// bare or empty field to the picker default), so a second Browse
+/// after picking a file starts where the first pick landed
+/// instead of the picker default. While the field still shows the
+/// stored value (`stored`, as loaded), the seed comes from that
+/// verbatim spelling: the single-line field turns a stored LF in
+/// a directory component into a space and commit normalisation
+/// drops a CR, so seeding from the shown text alone opened the
+/// picker in the mangled namesake folder (or an ancestor when no
+/// namesake exists) instead of the file's real folder. Text
+/// edited to a different file seeds from the typed spelling, and
+/// cancel still leaves the field — and its verbatim OK commit —
+/// untouched. The picked path lands in a `String` command
 /// field that is written back into the `.mcr` verbatim — a
 /// non-UTF-8 name would bake U+FFFD into the file (our model is
 /// UTF-8 `String` end-to-end, documented residual BD44) and a
@@ -2469,12 +2479,14 @@ fn pick_browse_file(target: BrowseTarget, current: &str) -> Option<String> {
 fn pick_browse_file_with(
     target: BrowseTarget,
     current: &str,
+    stored: &str,
     mut open_pick: impl FnMut(Option<&Path>) -> Option<PathBuf>,
     mut save_pick: impl FnMut(Option<&Path>) -> Option<PathBuf>,
     mut confirm: impl FnMut(&Path, bool) -> OverwriteAnswer,
     report: impl Fn(&Path),
 ) -> Option<String> {
-    let seed = crate::launcher_dialogs::browse_initial_dir(current);
+    let seed =
+        crate::launcher_dialogs::browse_initial_dir_for_field(current, Some(Path::new(stored)));
     match target {
         BrowseTarget::CopyFileTo => pick_utf8_path(
             || {
@@ -2502,16 +2514,23 @@ fn pick_browse_file_with(
 /// seeding as [`pick_browse_file`] — an unusable pick is reported
 /// and the picker re-shown instead of silently leaving the field
 /// unchanged or baking a mangled namesake into the `.mcr`.
-fn pick_play_macro_file(current: &str) -> Option<String> {
-    pick_play_macro_file_with(current, pick_open_file_in, report_unusable_picked_path)
+fn pick_play_macro_file(current: &str, stored: &str) -> Option<String> {
+    pick_play_macro_file_with(
+        current,
+        stored,
+        pick_open_file_in,
+        report_unusable_picked_path,
+    )
 }
 
 fn pick_play_macro_file_with(
     current: &str,
+    stored: &str,
     mut pick: impl FnMut(Option<&Path>) -> Option<PathBuf>,
     report: impl FnMut(&Path),
 ) -> Option<String> {
-    let seed = crate::launcher_dialogs::browse_initial_dir(current);
+    let seed =
+        crate::launcher_dialogs::browse_initial_dir_for_field(current, Some(Path::new(stored)));
     pick_utf8_path(|| pick(seed.as_deref()), report)
 }
 
@@ -3262,7 +3281,7 @@ fn open_edit_dialog(ctx: &ShellCtx, index: usize, kind: DialogKind, dialog_id: u
             edit14!(|cb| { dialogs_edit4::open_edit_message_box(cmd.clone(), hooks1.clone(), cb) })
         }
         DialogKind::EditPlayMacro => {
-            let browse: Rc<dyn Fn(&str) -> Option<String>> = Rc::new(pick_play_macro_file);
+            let browse: Rc<dyn Fn(&str, &str) -> Option<String>> = Rc::new(pick_play_macro_file);
             edit14!(|cb| {
                 dialogs_edit4::open_edit_play_macro(
                     cmd.clone(),
@@ -6904,6 +6923,37 @@ fn scheduler_frequency(f: dialogs_misc::ScheduleFrequency) -> app::scheduler::Fr
     }
 }
 
+/// The store entry an OK on the schedule dialog registers for
+/// `macro_file_path`. The dialog has no path field — the path is
+/// seeded verbatim from the open macro file and only the
+/// frequency / first-run controls are editable — so it registers
+/// exactly as seeded, never healed like a typed path field:
+/// single-line healing turned a CR/LF in the name into a
+/// different file (LF to space, CR dropped) that the task then
+/// ran or missed, and stripping padding/quotes after the literal
+/// file was deleted scheduled a namesake instead of reporting
+/// the open file missing. A verbatim CR/LF path reaches the
+/// backends, which reject it loudly where they cannot represent
+/// it, and reopening the dialog prefills from the same spelling
+/// the entry was stored under.
+fn scheduled_macro_entry(
+    spec: &dialogs_misc::ScheduleSpec,
+    macro_file_path: &str,
+) -> app::scheduler::ScheduledMacro {
+    let fr = spec.first_run;
+    app::scheduler::ScheduledMacro::at_first_run(
+        macro_file_path,
+        scheduler_frequency(spec.frequency),
+        fr.year,
+        fr.month,
+        fr.day,
+        fr.hour,
+        fr.minute,
+        spec.hours,
+        spec.minutes,
+    )
+}
+
 /// Create the scheduled task for `spec`: build the
 /// [`app::scheduler::ScheduledMacro`] entry (the `SchedulerDialog`
 /// OK-click mapping), then `register` it — upsert into `scheduled.json`
@@ -6914,16 +6964,11 @@ fn scheduler_frequency(f: dialogs_misc::ScheduleFrequency) -> app::scheduler::Fr
 /// rejects the spec, so the caller keeps the dialog open; every
 /// other outcome closes it as before.
 fn create_scheduled_task(spec: &dialogs_misc::ScheduleSpec, macro_file_path: &str) -> bool {
-    use app::scheduler::{ApplyOutcome, ScheduledMacro, ScheduledMacros, SchedulerEnv};
+    use app::scheduler::{ApplyOutcome, ScheduledMacros, SchedulerEnv};
 
-    // A quoted "copy as path" spelling / stray surrounding spaces
-    // in the path field strip before validation and storage: the
-    // verbatim spelling registered a task pointing at a quoted
-    // file name that never exists when it fires.
-    let macro_file_path = &crate::dialogs_edit1::path_field_text(macro_file_path);
     if let Err(e) = spec.validate(macro_file_path) {
-        // Reachable when the stripped path spelling collapses to
-        // nothing (or a future caller hands over an invalid spec):
+        // Reachable when no macro file is open (or a future caller
+        // hands over an invalid spec):
         // surface it and keep the dialog open like the draft-parse
         // rejection — returning `true` here closed the dialog
         // exactly like a successful schedule while registering
@@ -6960,18 +7005,7 @@ fn create_scheduled_task(spec: &dialogs_misc::ScheduleSpec, macro_file_path: &st
     {
         return false;
     }
-    let fr = spec.first_run;
-    let entry = ScheduledMacro::at_first_run(
-        macro_file_path,
-        scheduler_frequency(spec.frequency),
-        fr.year,
-        fr.month,
-        fr.day,
-        fr.hour,
-        fr.minute,
-        spec.hours,
-        spec.minutes,
-    );
+    let entry = scheduled_macro_entry(spec, macro_file_path);
     let Some(mut store) = ScheduledMacros::platform_default() else {
         // Nothing was created or saved — closing silently here looked
         // exactly like success.
@@ -7237,6 +7271,44 @@ pub fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn schedule_dialog_entry_keeps_macro_path_verbatim() {
+        // The schedule dialog has no path field: the path is seeded
+        // verbatim from the open macro file and only the frequency /
+        // first-run controls are editable, so OK must register that
+        // exact file. Healing it like a typed path field turned a
+        // CR/LF in the name into a different (space-joined or
+        // CR-less) file, and stripped padding/quotes off a name
+        // whose literal file had been deleted after the dialog
+        // opened — scheduling a namesake instead of reporting the
+        // open file missing.
+        let spec = dialogs_misc::ScheduleSpec {
+            frequency: dialogs_misc::ScheduleFrequency::Daily,
+            hours: 0,
+            minutes: 1,
+            first_run: dialogs_misc::FirstRunDateTime {
+                year: 2027,
+                month: 1,
+                day: 2,
+                hour: 9,
+                minute: 30,
+            },
+        };
+        for path in [
+            "/tmp/a\nb.mcr",
+            "/tmp/a\rb.mcr",
+            "/tmp/a\r\nb.mcr",
+            "/tmp/ padded .mcr ",
+            "\"/tmp/quoted.mcr\"",
+        ] {
+            assert_eq!(
+                scheduled_macro_entry(&spec, path).file,
+                path,
+                "path {path:?} must register verbatim"
+            );
+        }
+    }
 
     /// Residual #4: insert dialogs never suspend the main hotkeys
     /// (parity), so the RECORD hotkey can start a Replace session
@@ -8046,6 +8118,7 @@ mod tests {
             let picked = pick_browse_file_with(
                 target,
                 "",
+                "",
                 |_| {
                     open_calls.set(open_calls.get() + 1);
                     open_picks.next().flatten()
@@ -8074,6 +8147,7 @@ mod tests {
             let picked = pick_browse_file_with(
                 target,
                 "",
+                "",
                 |_| open_picks.next().flatten(),
                 |_| save_picks.next().flatten(),
                 |_, _| OverwriteAnswer::Proceed,
@@ -8087,6 +8161,7 @@ mod tests {
         let mut picks = vec![Some(bad()), Some(PathBuf::from("/tmp/good.mcr"))].into_iter();
         let reports = Cell::new(0);
         let picked = pick_play_macro_file_with(
+            "",
             "",
             |_| picks.next().flatten(),
             |_| reports.set(reports.get() + 1),
@@ -8128,6 +8203,7 @@ mod tests {
                 let picked = pick_browse_file_with(
                     target,
                     "",
+                    "",
                     |_| open_picks.next().flatten(),
                     |_| save_picks.next().flatten(),
                     |_, _| OverwriteAnswer::Proceed,
@@ -8146,6 +8222,7 @@ mod tests {
         let mut picks = vec![Some(PathBuf::from("/tmp/two\nlines/a.mcr")), None].into_iter();
         let reports = Cell::new(0);
         let picked = pick_play_macro_file_with(
+            "",
             "",
             |_| picks.next().flatten(),
             |_| reports.set(reports.get() + 1),
@@ -8179,6 +8256,7 @@ mod tests {
             let picked = pick_browse_file_with(
                 target,
                 &current,
+                &current,
                 |seed| {
                     seeds.borrow_mut().push(seed.map(Path::to_path_buf));
                     Some(PathBuf::from("/tmp/good.bin"))
@@ -8200,6 +8278,7 @@ mod tests {
         let seeds: std::cell::RefCell<Vec<Option<PathBuf>>> = Default::default();
         let picked = pick_play_macro_file_with(
             &gone.to_string_lossy(),
+            &gone.to_string_lossy(),
             |seed| {
                 seeds.borrow_mut().push(seed.map(Path::to_path_buf));
                 None
@@ -8212,6 +8291,7 @@ mod tests {
         let seeds: std::cell::RefCell<Vec<Option<PathBuf>>> = Default::default();
         let picked = pick_play_macro_file_with(
             "",
+            "",
             |seed| {
                 seeds.borrow_mut().push(seed.map(Path::to_path_buf));
                 None
@@ -8221,6 +8301,142 @@ mod tests {
         assert_eq!(picked, None);
         assert_eq!(seeds.into_inner(), vec![None]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Edit-dialog browse seed-from-mangled-text audit: a stored
+    /// path whose directory component carries a CR/LF is shown by
+    /// the single-line field mangled (LF as a space, CR dropped by
+    /// normalisation), and seeding the picker from that shown text
+    /// opened it in the mangled namesake folder — or, with no
+    /// namesake, an ancestor — instead of the file's real folder,
+    /// even though OK keeps the untouched stored value verbatim.
+    /// While the field is untouched the seed must come from the
+    /// stored spelling on every target (PLAY MACRO included);
+    /// text edited to a different file seeds from the typed
+    /// spelling, a padded/quoted stored spelling still seeds the
+    /// healed folder, and cancel returns `None` so the field (and
+    /// its verbatim commit) stays untouched.
+    #[cfg(unix)]
+    #[test]
+    fn edit_browse_seeds_from_stored_verbatim_when_field_mangled() {
+        let dir = std::env::temp_dir().join(format!(
+            "omr-browse-seed-mangled-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let lf_dir = dir.join("two\nlines");
+        let lf_namesake = dir.join("two lines");
+        let cr_dir = dir.join("carriage\rreturn");
+        let cr_namesake = dir.join("carriagereturn");
+        let plain = dir.join("plain");
+        for d in [&lf_dir, &lf_namesake, &cr_dir, &cr_namesake, &plain] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+
+        for target in [
+            BrowseTarget::FileOpenPath,
+            BrowseTarget::CopyFileFrom,
+            BrowseTarget::CopyFileTo,
+            BrowseTarget::DelFilePath,
+            BrowseTarget::IfFileExistsPath,
+        ] {
+            // Untouched LF field: shown with a space, seeded from
+            // the stored LF folder, never the space namesake.
+            // Cancel leaves the field untouched (`None`).
+            let stored = lf_dir.join("a.bin").to_string_lossy().into_owned();
+            let shown = stored.replace('\n', " ");
+            let seeds: std::cell::RefCell<Vec<Option<PathBuf>>> = Default::default();
+            let picked = pick_browse_file_with(
+                target,
+                &shown,
+                &stored,
+                |seed| {
+                    seeds.borrow_mut().push(seed.map(Path::to_path_buf));
+                    None
+                },
+                |seed| {
+                    seeds.borrow_mut().push(seed.map(Path::to_path_buf));
+                    None
+                },
+                |_, _| OverwriteAnswer::Proceed,
+                |_| panic!("cancel must not be reported"),
+            );
+            assert_eq!(picked, None, "{target:?}");
+            assert_eq!(seeds.into_inner(), vec![Some(lf_dir.clone())], "{target:?}");
+        }
+
+        // PLAY MACRO, untouched CR field: the field keeps the CR
+        // and normalisation drops it, so the shown text names the
+        // CR-less namesake; the seed is the stored CR folder.
+        let stored = cr_dir.join("a.mcr").to_string_lossy().into_owned();
+        let seeds: std::cell::RefCell<Vec<Option<PathBuf>>> = Default::default();
+        let picked = pick_play_macro_file_with(
+            &stored,
+            &stored,
+            |seed| {
+                seeds.borrow_mut().push(seed.map(Path::to_path_buf));
+                None
+            },
+            |_| panic!("cancel must not be reported"),
+        );
+        assert_eq!(picked, None);
+        assert_eq!(seeds.into_inner(), vec![Some(cr_dir.clone())]);
+
+        // Edited to a different file: the typed spelling seeds,
+        // the stored verbatim folder no longer applies.
+        let stored = lf_dir.join("a.mcr").to_string_lossy().into_owned();
+        let edited = plain.join("b.mcr").to_string_lossy().into_owned();
+        let seeds: std::cell::RefCell<Vec<Option<PathBuf>>> = Default::default();
+        let picked = pick_play_macro_file_with(
+            &edited,
+            &stored,
+            |seed| {
+                seeds.borrow_mut().push(seed.map(Path::to_path_buf));
+                None
+            },
+            |_| panic!("cancel must not be reported"),
+        );
+        assert_eq!(picked, None);
+        assert_eq!(seeds.into_inner(), vec![Some(plain.clone())]);
+
+        // Padded/quoted stored spelling, untouched: seed the
+        // healed real folder, not a quoted namesake or ancestor.
+        let stored = format!(" \"{}\" ", plain.join("b.mcr").display());
+        let seeds: std::cell::RefCell<Vec<Option<PathBuf>>> = Default::default();
+        let picked = pick_play_macro_file_with(
+            &stored,
+            &stored,
+            |seed| {
+                seeds.borrow_mut().push(seed.map(Path::to_path_buf));
+                None
+            },
+            |_| panic!("cancel must not be reported"),
+        );
+        assert_eq!(picked, None);
+        assert_eq!(seeds.into_inner(), vec![Some(plain.clone())]);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // The real PLAY MACRO picker must receive the seed too:
+        // `pick_open_file_in` once took the directory and handed
+        // the native dialog `None`, so the computed seed never
+        // reached the picker (the injected-picker tests above
+        // cannot see that wiring).
+        let src = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/dialog_shell.rs"),
+        )
+        .unwrap();
+        let body = src
+            .split("fn pick_open_file_in")
+            .nth(1)
+            .expect("picker present")
+            .split("\n}\n")
+            .next()
+            .unwrap();
+        let call = body.split("pick_file_dialog(").nth(1).expect("dialog call");
+        assert!(
+            call.contains("directory,"),
+            "PLAY MACRO picker drops its seed directory"
+        );
     }
 
     /// COPY FILE browse "To" ordering audit: the save-dialog target
@@ -8242,6 +8458,7 @@ mod tests {
         let reports = Cell::new(0);
         let picked = pick_browse_file_with(
             BrowseTarget::CopyFileTo,
+            "",
             "",
             |_| panic!("CopyFileTo must not use the open picker"),
             |_| save_picks.next().flatten(),
@@ -8266,6 +8483,7 @@ mod tests {
         let confirmed: std::cell::RefCell<Vec<PathBuf>> = std::cell::RefCell::new(Vec::new());
         let picked = pick_browse_file_with(
             BrowseTarget::CopyFileTo,
+            "",
             "",
             |_| panic!("CopyFileTo must not use the open picker"),
             |_| save_picks.next().flatten(),
