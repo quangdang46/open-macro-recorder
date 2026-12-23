@@ -1886,3 +1886,211 @@ fn deeply_nested_repeat_and_if_playback() {
     assert_eq!(f.rig.send_keys(), with_stop_cleanup(vec![key(66), key(67)]));
     assert!(f.rig.messages().is_empty());
 }
+
+// ---------- audit pins: dynamic-count re-resolution, nested
+// IF ITERATION, save-after-play round-trip, EXIT LOOP in a branch ----------
+
+/// A clipboard-count REPEAT resolves its count once per ENTRY, from
+/// the clipboard at that moment, and the running loop keeps that
+/// snapshot even when the body mutates the clipboard: the inner
+/// loop first reads 2 (body increments the clipboard to 4 across
+/// its two passes — the count does not grow mid-loop), then the
+/// second outer pass re-enters it and reads the new value 4
+/// (clipboard ends at 8). A x(2+4), not A x(2+2) or an unbounded
+/// chase of the incrementing clipboard.
+#[test]
+fn nested_clipboard_repeat_reresolves_per_outer_entry() {
+    let f = fixture(
+        "\
+REPEAT : 2 : 0 : 0 :  : 0 : 0
+REPEAT : 0 : 0 : 1 :  : 0 : 0
+Keyboard : A : KeyDown
+INCREMENT CLIPBOARD : 1
+ENDREPEAT
+ENDREPEAT
+Keyboard : Z : KeyDown
+",
+    );
+    f.rig.set_clipboard("2");
+    start_and_wait(&f);
+    assert_eq!(
+        f.rig.send_keys(),
+        with_stop_cleanup(vec![
+            key(65),
+            key(65),
+            key(65),
+            key(65),
+            key(65),
+            key(65),
+            key(90),
+        ])
+    );
+    assert_eq!(
+        f.rig.clipboard.lock().unwrap().clone(),
+        Some("8".to_string())
+    );
+    assert!(f.rig.messages().is_empty());
+}
+
+/// `IF ITERATION` reads the INNERMOST active loop only: inside the
+/// inner REPEAT it sees the inner counter (A B A per outer pass),
+/// after the inner ENDREPEAT the outer counter is visible again
+/// (D on outer pass 1, C on pass 2), and a later sequential REPEAT
+/// starts from a fresh counter (E then F) instead of inheriting
+/// either finished loop's state.
+#[test]
+fn if_iteration_reads_innermost_then_outer_then_fresh() {
+    let f = fixture(
+        "\
+REPEAT : 2 : 0 : 0 :  : 0 : 0
+REPEAT : 3 : 0 : 0 :  : 0 : 0
+IF ITERATION EQUALS : 2 : 0
+Keyboard : B : KeyDown
+ELSE
+Keyboard : A : KeyDown
+ENDIF
+ENDREPEAT
+IF ITERATION EQUALS : 2 : 0
+Keyboard : C : KeyDown
+ELSE
+Keyboard : D : KeyDown
+ENDIF
+ENDREPEAT
+REPEAT : 2 : 0 : 0 :  : 0 : 0
+IF ITERATION EQUALS : 1 : 0
+Keyboard : E : KeyDown
+ELSE
+Keyboard : F : KeyDown
+ENDIF
+ENDREPEAT
+",
+    );
+    start_and_wait(&f);
+    assert_eq!(
+        f.rig.send_keys(),
+        with_stop_cleanup(vec![
+            key(65),
+            key(66),
+            key(65),
+            key(68),
+            key(65),
+            key(66),
+            key(65),
+            key(67),
+            key(69),
+            key(70),
+        ])
+    );
+    assert!(f.rig.messages().is_empty());
+}
+
+/// Playing a dynamic-count REPEAT resolves the count into the
+/// command (prompt answer 2, clipboard 2, a random draw), and
+/// saving afterwards writes that resolved count next to the mode
+/// flag — but reloading must restore the dynamic mode, not turn
+/// the macro into a fixed-count loop: the loader's mode setters
+/// zero the count again, and the prompt text / random upper limit
+/// survive the round-trip.
+#[test]
+fn dynamic_repeat_save_after_play_reloads_as_dynamic() {
+    let text = "\
+REPEAT : 0 : 1 : 0 : How many : 0 : 0
+Keyboard : A : KeyDown
+ENDREPEAT
+REPEAT : 0 : 0 : 1 : clip prompt : 0 : 0
+Keyboard : B : KeyDown
+ENDREPEAT
+REPEAT : 0 : 0 : 0 : rand prompt : 1 : 1
+Keyboard : C : KeyDown
+ENDREPEAT
+";
+    let commands = parse(text);
+    let rig = Rig::new();
+    rig.set_clipboard("2");
+    *rig.prompt_int.lock().unwrap() = Some(2);
+    let engine = PlaybackEngine::new(
+        Box::new(rig.clone()),
+        Box::new(rig.clone()),
+        Settings::default(),
+    );
+    engine.load_commands(commands.clone());
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let events2 = events.clone();
+    engine.add_event_handler(move |e| events2.lock().unwrap().push(e));
+    engine.start();
+    assert!(
+        wait_for(|| finished_count(&events) == 1, 5000),
+        "playback did not finish"
+    );
+    // Prompt and clipboard loops ran twice each; the random loop
+    // (upper 1) ran once or twice.
+    let keys = rig.send_keys();
+    assert_eq!(keys.iter().filter(|k| **k == key(65)).count(), 2);
+    assert_eq!(keys.iter().filter(|k| **k == key(66)).count(), 2);
+    assert!((1..=2).contains(&keys.iter().filter(|k| **k == key(67)).count()));
+
+    let saved: Vec<String> = commands
+        .iter()
+        .map(|c| c.lock().unwrap().to_line())
+        .collect();
+    let reloaded: Vec<String> = parse(&saved.join("\n"))
+        .iter()
+        .map(|c| c.lock().unwrap().to_line())
+        .collect();
+    let reloaded_loops: Vec<&String> = reloaded
+        .iter()
+        .filter(|line| line.starts_with("REPEAT") || *line == "ENDREPEAT")
+        .collect();
+    assert_eq!(
+        reloaded_loops,
+        vec![
+            "REPEAT : 0 : 1 : 0 : How many : 0 : 0",
+            "ENDREPEAT",
+            "REPEAT : 0 : 0 : 1 : clip prompt : 0 : 0",
+            "ENDREPEAT",
+            "REPEAT : 0 : 0 : 0 : rand prompt : 1 : 1",
+            "ENDREPEAT",
+        ]
+    );
+    assert!(rig.messages().is_empty());
+}
+
+/// EXIT LOOP inside an IF/ELSE branch of a REPEAT body: on the
+/// false path the branch holding EXIT LOOP is skipped and the loop
+/// runs its full count; on the true path it breaks on the first
+/// pass and the rest of the body never runs.
+#[test]
+fn exit_loop_inside_if_else_branch_of_repeat() {
+    let text = "\
+REPEAT : 3 : 0 : 0 :  : 0 : 0
+IF PROCESS EXISTS : some_process
+EXIT LOOP
+ELSE
+Keyboard : A : KeyDown
+ENDIF
+Keyboard : B : KeyDown
+ENDREPEAT
+Keyboard : Z : KeyDown
+";
+    let f = fixture(text);
+    start_and_wait(&f);
+    assert_eq!(
+        f.rig.send_keys(),
+        with_stop_cleanup(vec![
+            key(65),
+            key(66),
+            key(65),
+            key(66),
+            key(65),
+            key(66),
+            key(90),
+        ])
+    );
+    assert!(f.rig.messages().is_empty());
+
+    let f = fixture(text);
+    f.rig.process_exists_result.store(true, Ordering::SeqCst);
+    start_and_wait(&f);
+    assert_eq!(f.rig.send_keys(), with_stop_cleanup(vec![key(90)]));
+    assert!(f.rig.messages().is_empty());
+}
