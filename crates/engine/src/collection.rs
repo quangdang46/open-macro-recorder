@@ -25,6 +25,23 @@ use crate::command::SharedCommand;
 /// (`MacroCommandsCollection.Add` -> `Host.ShowMessage`).
 pub const DUP_LABEL_WARNING: &str = "Warning!\nMultiple LABELS with the same name detected in your macro.\nThis may cause incorrect playback when using GOTO commands.";
 
+/// The duplicate-LABEL warning for one collection build, coalesced:
+/// `add` fires the warning once per duplicate LABEL, so a macro with
+/// thousands of duplicates would otherwise queue thousands of
+/// identical modal dialogs (or stdout lines) before playback could
+/// proceed. Surfaces count the firings during the build and show
+/// this single text instead — the exact warning for one duplicate,
+/// the warning plus the count for more, nothing for none.
+pub fn duplicate_label_warning_text(count: u64) -> Option<String> {
+    match count {
+        0 => None,
+        1 => Some(DUP_LABEL_WARNING.to_string()),
+        n => Some(format!(
+            "{DUP_LABEL_WARNING}\n({n} duplicate LABELs in this macro.)"
+        )),
+    }
+}
+
 /// Parses an `.mcr` file into commands — the Rust counterpart of
 /// `MacroCommand.ReadCommandsFromFile` + `PlayMacroCommand.GetCommandsCollection`.
 ///
@@ -79,12 +96,30 @@ pub fn playback_collection(commands: Vec<SharedCommand>) -> MacroCommandsCollect
     c.set_parser(FileMacroParser::new(|text: &str| {
         crate::mcr::parse_commands(text).unwrap_or_default()
     }));
-    // Headless/CLI surface: the duplicate-LABEL warning goes to stdout
-    // like `HeadlessHost::show_message` (`Console.WriteLine`) instead
-    // of being dropped for want of a handler.
-    c.set_message_handler(|msg| crate::out_line!("{msg}"));
+    // Headless/CLI surface: warnings go to stdout like
+    // `HeadlessHost::show_message` (`Console.WriteLine`) instead of
+    // being dropped for want of a handler. Duplicate-LABEL firings
+    // are counted and printed once (see
+    // `duplicate_label_warning_text`) so a macro with thousands of
+    // duplicates does not flood the console; other warnings (PLAY
+    // MACRO truncation, already capped to one per build) print as
+    // they fire.
+    let dup_warnings = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let dup_counter = std::sync::Arc::clone(&dup_warnings);
+    c.set_message_handler(move |msg| {
+        if msg == DUP_LABEL_WARNING {
+            dup_counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        } else {
+            crate::out_line!("{msg}");
+        }
+    });
     for command in commands {
         c.add(command);
+    }
+    if let Some(text) =
+        duplicate_label_warning_text(dup_warnings.load(std::sync::atomic::Ordering::SeqCst))
+    {
+        crate::out_line!("{text}");
     }
     c
 }
@@ -714,6 +749,21 @@ mod tests {
         let w = warnings.lock().unwrap();
         assert_eq!(w.len(), 1);
         assert_eq!(w[0], DUP_LABEL_WARNING);
+    }
+
+    #[test]
+    fn duplicate_label_warning_text_coalesces_by_count() {
+        assert_eq!(duplicate_label_warning_text(0), None);
+        assert_eq!(
+            duplicate_label_warning_text(1).as_deref(),
+            Some(DUP_LABEL_WARNING)
+        );
+        let many = duplicate_label_warning_text(49).unwrap();
+        assert!(many.starts_with(DUP_LABEL_WARNING), "{many}");
+        assert!(
+            many.contains("(49 duplicate LABELs in this macro.)"),
+            "{many}"
+        );
     }
 
     #[test]

@@ -2235,15 +2235,7 @@ impl Inner {
         let others = std::mem::take(&mut *lock(&other_warnings));
         if dup_count > 0 || !others.is_empty() {
             let mut requests = lock(&self.ui_requests);
-            if dup_count > 0 {
-                let text = if dup_count == 1 {
-                    openrecorder_engine::DUP_LABEL_WARNING.to_string()
-                } else {
-                    format!(
-                        "{}\n({dup_count} duplicate LABELs in this macro.)",
-                        openrecorder_engine::DUP_LABEL_WARNING
-                    )
-                };
+            if let Some(text) = openrecorder_engine::duplicate_label_warning_text(dup_count) {
                 requests.push(UiRequest::ShowMessageTitled {
                     text,
                     title: "Warning".to_string(),

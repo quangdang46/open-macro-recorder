@@ -2571,15 +2571,30 @@ impl Inner {
         collection.set_parser(FileMacroParser::new(|text: &str| {
             mcr::parse_commands(text).unwrap_or_default()
         }));
-        // Route the duplicate-LABEL ShowMessage warning to our sink.
+        // Route collection warnings to our sink. Duplicate-LABEL
+        // firings are counted and queued once (see
+        // `duplicate_label_warning_text`): queueing one modal per
+        // duplicate trapped the user dismissing identical boxes
+        // before the macro could play. Other warnings (PLAY MACRO
+        // truncation, already capped to one per build) queue as
+        // they fire.
+        let dup_warnings = Arc::new(AtomicU64::new(0));
+        let dup_counter = Arc::clone(&dup_warnings);
         let weak = self.weak();
         collection.set_message_handler(move |msg| {
-            if let Some(inner) = weak.upgrade() {
+            if msg == openrecorder_engine::DUP_LABEL_WARNING {
+                dup_counter.fetch_add(1, Ordering::SeqCst);
+            } else if let Some(inner) = weak.upgrade() {
                 inner.queue_warning_message(msg);
             }
         });
         for command in commands {
             collection.add(command);
+        }
+        if let Some(text) =
+            openrecorder_engine::duplicate_label_warning_text(dup_warnings.load(Ordering::SeqCst))
+        {
+            self.queue_warning_message(&text);
         }
         Ok(collection)
     }
@@ -3065,6 +3080,37 @@ mod tests {
         let (rt, _host) = runtime_with(vec![entry(0x58, 0, "/nonexistent/none.mcr", true)]);
         assert!(!rt.replay_index(0));
         assert!(!rt.is_playing());
+    }
+
+    #[test]
+    fn duplicate_label_warnings_coalesce_into_one_dialog_per_replay() {
+        // The duplicate-LABEL warning fires per duplicate add while
+        // the playback collection is built — queueing one modal per
+        // duplicate trapped the user dismissing identical boxes.
+        // One dialog per replay, naming the count.
+        let dir = std::env::temp_dir().join(format!("launcher-rt-duplabel-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mcr = dir.join("dup.mcr");
+        std::fs::write(&mcr, "LABEL : x\n".repeat(50)).unwrap();
+
+        let (rt, _host) = runtime_with(vec![entry(0x58, 0, &mcr.to_string_lossy(), true)]);
+        assert!(rt.replay_index(0));
+        wait_until_stopped(&rt);
+        let warnings: Vec<String> = rt
+            .drain_ui_requests()
+            .into_iter()
+            .filter_map(|r| match r {
+                UiRequest::ShowMessageTitled { text, title } if title == "Warning" => Some(text),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(warnings.len(), 1, "warnings: {warnings:?}");
+        assert!(
+            warnings[0].contains("49 duplicate LABELs"),
+            "{}",
+            warnings[0]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
