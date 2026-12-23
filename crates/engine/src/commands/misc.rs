@@ -420,7 +420,7 @@ impl MacroCommand for CopyFileCommand {
             // copy silently never happened and later commands ran
             // against the stale destination.
             match std::fs::metadata(from) {
-                Ok(md) if md.is_file() && !same_existing_file(from, to) => {
+                Ok(md) if md.is_file() => {
                     // On Windows a reserved device destination
                     // (`nul.txt`, `con`, `dir\com1\out.txt`), an
                     // alternate data stream (`out.txt:hidden`) or
@@ -428,16 +428,23 @@ impl MacroCommand for CopyFileCommand {
                     // as the spelled file — the bytes go to a
                     // device or an invisible stream, or under a
                     // silently renamed file, while the copy
-                    // reports success. Refuse clearly instead.
-                    // Only once the copy would actually run, so a
-                    // missing source stays a silent no-op; the
-                    // source (a read) is never checked. Off
-                    // Windows these are ordinary names.
+                    // reports success. Refuse clearly instead,
+                    // including a mangled spelling of the source
+                    // itself (`src.txt` onto `src.txt `), which
+                    // the same-file no-op below would otherwise
+                    // pass as success. Only once the copy would
+                    // actually run, so a missing source stays a
+                    // silent no-op; the source (a read) is never
+                    // checked. Off Windows these are ordinary
+                    // names.
                     #[cfg(windows)]
                     if let Some(reason) =
                         crate::macro_path::windows_mangled_write_path(to_resolved.as_ref())
                     {
                         panic!("{} {reason}", to.display());
+                    }
+                    if same_existing_file(from, to) {
+                        return None;
                     }
                     // Atomic tmp+rename copy, not `fs::copy`: a full disk
                     // mid-copy must not truncate the old destination into a

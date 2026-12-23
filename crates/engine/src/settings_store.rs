@@ -4158,16 +4158,88 @@ pub fn windows_reserved_device_path_reason(path: &Path) -> Option<&'static str> 
 /// device (`CON.mcr`, `nul.txt`, `dir/COM1/out.mcr`): on Windows
 /// that is not a file in any directory, so the write would land
 /// on the device — discarded, displayed, or failed with a
-/// misleading error — instead of creating the named file. Every
-/// atomic writer here applies this before touching the disk, so
-/// a user-named save/copy destination gets the same clear
-/// refusal the compile output already had; the fixed-name
-/// internal stores can never trip it on a real Windows path.
+/// misleading error — instead of creating the named file. The
+/// atomic writers here apply the wider
+/// [`ensure_not_mangled_windows_write_path`] (which includes
+/// this check) before touching the disk; this reserved-only
+/// form stays for callers that need exactly that distinction.
 /// Off Windows these are ordinary file names, preserved
 /// verbatim, so the guard is a no-op there.
 pub fn ensure_not_reserved_windows_device_path(path: &Path) -> io::Result<()> {
     #[cfg(windows)]
     if let Some(reason) = windows_reserved_device_path_reason(path) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} {reason} — choose a different file name", path.display()),
+        ));
+    }
+    #[cfg(not(windows))]
+    let _ = path;
+    Ok(())
+}
+
+/// Why a single path component would not survive the Windows
+/// file namespace verbatim, or `None` when it would: a reserved
+/// device name (see [`windows_reserved_device_component`]), a
+/// `:` (which addresses an alternate data stream of the host
+/// file instead of naming a file), or a trailing space or dot
+/// (stripped by the Win32 namespace, silently renaming the
+/// component). Byte-wise is exact: `:`, space and dot are
+/// ASCII, distinct in both UTF-8 and the WTF-8 encoding
+/// `OsStr` uses on Windows. Leading/internal spaces, inner
+/// dots and unicode are all preserved by Windows and pass.
+fn windows_mangled_write_component(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.contains(&b':') {
+        return Some("contains ':' (an alternate-data-stream separator on Windows)");
+    }
+    if windows_reserved_device_component(bytes) {
+        return Some("uses a reserved Windows device name (such as CON, NUL or COM1)");
+    }
+    if matches!(bytes.last(), Some(b' ') | Some(b'.')) {
+        return Some("ends with a space or dot (stripped by Windows)");
+    }
+    None
+}
+
+/// Why `path` would not survive the Windows file namespace
+/// verbatim, or `None` when every normal component would (see
+/// [`windows_mangled_write_component`]). A mangled directory
+/// component (`dir /out.mcr`, `dir:name/out.mcr`) counts too:
+/// the write lands in the stripped directory or a stream of
+/// it, not where spelled. The drive prefix (`C:`) and the UNC
+/// server/share are not normal components and never trip the
+/// check; `.` / `..` stay navigation. Pure and
+/// platform-independent so the logic is testable everywhere;
+/// only the refusal built on it is Windows-gated (see
+/// [`ensure_not_mangled_windows_write_path`]).
+pub fn windows_mangled_write_path_reason(path: &Path) -> Option<&'static str> {
+    path.components().find_map(|component| match component {
+        std::path::Component::Normal(name) => {
+            windows_mangled_write_component(name.as_encoded_bytes())
+        }
+        _ => None,
+    })
+}
+
+/// Refuse a write whose destination Windows would silently
+/// mangle: a reserved device name (`CON.mcr`, `nul.txt`), an
+/// alternate data stream (`foo:bar.mcr`, `foo.mcr:hidden`), or
+/// a trailing space or dot (`foo.mcr `, `foo.mcr.`, a `dir `
+/// directory component) — in each case the spelled file is
+/// never created, yet the write can report success for bytes
+/// that landed on a device, in an invisible stream, or under
+/// the stripped name. Every atomic writer here applies this
+/// before touching the disk, so a user-named save/copy
+/// destination gets the same clear refusal the compile output
+/// and the COPY/DELETE FILE targets already had. The
+/// fixed-name internal stores cannot trip it on a real Windows
+/// path: their file names are constants and an existing
+/// directory component there cannot end in a space or dot or
+/// contain a colon. Off Windows these are ordinary file
+/// names, preserved verbatim, so the guard is a no-op there.
+pub fn ensure_not_mangled_windows_write_path(path: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    if let Some(reason) = windows_mangled_write_path_reason(path) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("{} {reason} — choose a different file name", path.display()),
@@ -4260,13 +4332,15 @@ fn write_json_atomic_within(
     json: &str,
     store: Option<WriterStoreContext<'_>>,
 ) -> io::Result<()> {
-    // A reserved device name is not a store file on Windows —
-    // refuse before the preserve step can aim a `.bak` beside it
-    // (that name carries the same reserved stem). The resolved
-    // target is checked too: a link spelling can hide it.
-    ensure_not_reserved_windows_device_path(path)?;
+    // A name Windows would mangle (reserved device, alternate
+    // data stream, stripped trailing space/dot) is not a store
+    // file there — refuse before the preserve step can aim a
+    // `.bak` beside it (that name carries the same stem). The
+    // resolved target is checked too: a link spelling can
+    // hide it.
+    ensure_not_mangled_windows_write_path(path)?;
     let effective = resolve_symlink_target(path)?;
-    ensure_not_reserved_windows_device_path(&effective)?;
+    ensure_not_mangled_windows_write_path(&effective)?;
     refuse_unpreserved_overwrite(path, &effective)?;
     preserve_existing_store_before_overwrite(path, &effective, json, store)?;
     if let Ok(md) = fs::metadata(&effective) {
@@ -4829,10 +4903,13 @@ fn sync_parent_dir(path: &Path) {
 ///   refused instead of renamed over: the rename would silently
 ///   destroy the node, where a truncating writer would have
 ///   written through it (or blocked) and left it in place;
-/// - a destination naming a reserved Windows device (`CON.mcr`,
-///   `nul.txt`) is refused up front on Windows instead of
-///   writing to the device (see
-///   [`ensure_not_reserved_windows_device_path`]);
+/// - a destination Windows would silently mangle — a reserved
+///   device name (`CON.mcr`, `nul.txt`), an alternate data
+///   stream (`foo:bar.mcr`), a trailing space or dot stripped
+///   to a different name (`foo.mcr `, `foo.mcr.`) — is refused
+///   up front on Windows instead of reporting success for a
+///   file never created under the spelled name (see
+///   [`ensure_not_mangled_windows_write_path`]);
 /// - a destination name near the filesystem's component-length
 ///   limit, which leaves no room for the tmp suffix beside it,
 ///   stages under a short name in the same directory instead of
@@ -4933,6 +5010,13 @@ pub fn copy_file_atomic_stoppable(
     if is_stopped() {
         return Ok(false);
     }
+    // A destination Windows would mangle is refused before the
+    // same-file no-op below can pass it as success: copying
+    // `src.mcr` onto its own stripped spelling `src.mcr ` never
+    // creates the spelled file there. The shared core re-checks
+    // (including the symlink-resolved target); this entry check
+    // only closes the no-op bypass.
+    ensure_not_mangled_windows_write_path(to)?;
     let aborted = AtomicBool::new(false);
     let source = fs::File::open(from)?;
     // Copying a file onto itself (same spelling, symlink back to
@@ -5059,14 +5143,17 @@ fn write_file_atomic_core(
         _ => false,
     };
     let abort_err = || io::Error::new(io::ErrorKind::Interrupted, "copy aborted: playback stopped");
-    // A reserved device name (`CON.mcr` save, `nul.txt` copy
-    // destination) is not a file on Windows — refuse before the
-    // orphan sweep or tmp staging can touch the device (the tmp
-    // sibling carries the same reserved stem). The resolved
-    // target is checked too: a link spelling can hide it.
-    ensure_not_reserved_windows_device_path(path)?;
+    // A name Windows would mangle (a `CON.mcr` save or
+    // `nul.txt` copy destination naming a device, a
+    // `foo:bar.mcr` alternate data stream, a `foo.mcr `
+    // trailing space stripped to a different name) is not the
+    // spelled file there — refuse before the orphan sweep or
+    // tmp staging can touch it (the tmp sibling carries the
+    // same stem). The resolved target is checked too: a link
+    // spelling can hide it.
+    ensure_not_mangled_windows_write_path(path)?;
     let effective = resolve_symlink_target(path)?;
-    ensure_not_reserved_windows_device_path(&effective)?;
+    ensure_not_mangled_windows_write_path(&effective)?;
     // Clean up a previous crash's orphan tmp for THIS destination
     // in the user's directory (the config-dir startup sweep never
     // sees it), once per destination per process.
@@ -10317,6 +10404,114 @@ mod tests {
             assert_eq!(fs::read_to_string(&save).unwrap(), "DELAY : 1\n");
             copy_file_atomic(&copy_src, &copy_dst).unwrap();
             assert_eq!(fs::read_to_string(&copy_dst).unwrap(), "DELAY : 1\n");
+            write_json_atomic(&store, "{}").unwrap();
+            assert_eq!(fs::read_to_string(&store).unwrap(), "{}");
+        }
+    }
+
+    /// Beyond reserved device names, Windows silently mangles
+    /// two more spellings: a `:` in a component addresses an
+    /// alternate data stream (`foo:bar.mcr` writes a stream of
+    /// `foo`, not the named file) and a trailing space or dot is
+    /// stripped (`foo.mcr ` / `foo.mcr.` land as `foo.mcr`), in
+    /// a directory component just as in the final one. The
+    /// compile output and the COPY/DELETE FILE targets already
+    /// refuse these; the save/copy/store atomic writers must
+    /// too, instead of reporting success for a file that was
+    /// never created under the spelled name. Off Windows these
+    /// are ordinary file names and must stay writable verbatim.
+    /// The pure path check runs on every platform so the logic
+    /// is pinned here; only the refusal is Windows-gated.
+    #[test]
+    fn mangled_windows_names_refused_for_writes() {
+        for bad in [
+            "foo.mcr ",
+            "foo.mcr.",
+            "foo:bar.mcr",
+            "foo.mcr:hidden",
+            "dir /out.mcr",
+            "dir./out.mcr",
+            "dir:name/out.mcr",
+            "...",
+            ". ",
+            ".. ",
+            // Reserved device names are part of the same check.
+            "CON.mcr",
+            "dir/nul.txt/out.mcr",
+        ] {
+            assert!(
+                windows_mangled_write_path_reason(Path::new(bad)).is_some(),
+                "{bad:?} has no mangled component"
+            );
+        }
+        for good in [
+            "foo.mcr",
+            " foo.mcr",
+            "my macro.v2.mcr",
+            ".hidden.mcr",
+            // A space before the extension is preserved by
+            // Windows; only a trailing one is stripped.
+            "foo .mcr",
+            "a..b.mcr",
+            "dir/out.mcr",
+            "CONSOLE.mcr",
+            "COM10.mcr",
+        ] {
+            assert_eq!(
+                windows_mangled_write_path_reason(Path::new(good)),
+                None,
+                "{good:?}"
+            );
+        }
+
+        let dir = temp_file("mangled-windows-name")
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let save = dir.join("foo.mcr ");
+        let copy_src = dir.join("src.mcr");
+        fs::write(&copy_src, "DELAY : 1\n").unwrap();
+        let copy_dst = dir.join("copy.txt.");
+        // Copying onto a mangled spelling of the source itself
+        // must not pass as a same-file no-op success either.
+        let copy_self = dir.join("src.mcr ");
+        let store = dir.join("settings.json:hidden");
+        #[cfg(windows)]
+        {
+            for (result, fragment) in [
+                (
+                    write_file_atomic(&save, b"DELAY : 1\n"),
+                    "ends with a space or dot",
+                ),
+                (
+                    copy_file_atomic(&copy_src, &copy_dst),
+                    "ends with a space or dot",
+                ),
+                (
+                    copy_file_atomic(&copy_src, &copy_self),
+                    "ends with a space or dot",
+                ),
+                (
+                    write_json_atomic(&store, "{}"),
+                    "alternate-data-stream separator",
+                ),
+            ] {
+                let err = result.unwrap_err();
+                assert!(err.to_string().contains(fragment), "{err}");
+            }
+            assert!(ensure_not_mangled_windows_write_path(&save).is_err());
+        }
+        #[cfg(not(windows))]
+        {
+            // Ordinary names off Windows: the guard is a no-op and
+            // the writes land exactly where named, byte-for-byte.
+            assert!(ensure_not_mangled_windows_write_path(&save).is_ok());
+            write_file_atomic(&save, b"DELAY : 1\n").unwrap();
+            assert_eq!(fs::read_to_string(&save).unwrap(), "DELAY : 1\n");
+            copy_file_atomic(&copy_src, &copy_dst).unwrap();
+            assert_eq!(fs::read_to_string(&copy_dst).unwrap(), "DELAY : 1\n");
+            copy_file_atomic(&copy_src, &copy_self).unwrap();
+            assert_eq!(fs::read_to_string(&copy_self).unwrap(), "DELAY : 1\n");
             write_json_atomic(&store, "{}").unwrap();
             assert_eq!(fs::read_to_string(&store).unwrap(), "{}");
         }
