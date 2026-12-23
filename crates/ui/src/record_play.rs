@@ -2216,25 +2216,46 @@ impl Inner {
         // ONE dialog for the run, naming the duplicate count.
         let dup_warnings = Arc::new(AtomicU64::new(0));
         let dup_counter = Arc::clone(&dup_warnings);
+        // Non-duplicate warnings (e.g. PLAY MACRO truncation) are
+        // shown verbatim — counting them as duplicate LABELs would
+        // mislabel the problem. The engine already caps those to
+        // one per build.
+        let other_warnings = Arc::new(Mutex::new(Vec::new()));
+        let other_sink = Arc::clone(&other_warnings);
         let playback = self.with_collection(|c| {
-            c.playback_collection_with_message_handler(&commands, move |_msg| {
-                dup_counter.fetch_add(1, Ordering::SeqCst);
+            c.playback_collection_with_message_handler(&commands, move |msg| {
+                if msg == openrecorder_engine::DUP_LABEL_WARNING {
+                    dup_counter.fetch_add(1, Ordering::SeqCst);
+                } else {
+                    lock(&other_sink).push(msg.to_string());
+                }
             })
         });
         let dup_count = dup_warnings.load(Ordering::SeqCst);
-        if dup_count > 0 {
-            let text = if dup_count == 1 {
-                openrecorder_engine::DUP_LABEL_WARNING.to_string()
-            } else {
-                format!(
-                    "{}\n({dup_count} duplicate LABELs in this macro.)",
-                    openrecorder_engine::DUP_LABEL_WARNING
-                )
-            };
-            lock(&self.ui_requests).push(UiRequest::ShowMessageTitled {
-                text,
-                title: "Warning".to_string(),
-            });
+        let others = std::mem::take(&mut *lock(&other_warnings));
+        if dup_count > 0 || !others.is_empty() {
+            let mut requests = lock(&self.ui_requests);
+            if dup_count > 0 {
+                let text = if dup_count == 1 {
+                    openrecorder_engine::DUP_LABEL_WARNING.to_string()
+                } else {
+                    format!(
+                        "{}\n({dup_count} duplicate LABELs in this macro.)",
+                        openrecorder_engine::DUP_LABEL_WARNING
+                    )
+                };
+                requests.push(UiRequest::ShowMessageTitled {
+                    text,
+                    title: "Warning".to_string(),
+                });
+            }
+            for text in others {
+                requests.push(UiRequest::ShowMessageTitled {
+                    text,
+                    title: "Warning".to_string(),
+                });
+            }
+            drop(requests);
             self.notify();
         }
         engine.load_collection(&playback);

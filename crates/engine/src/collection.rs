@@ -116,6 +116,10 @@ pub struct MacroCommandsCollection {
     /// document model (`listCommands.Items`, one row per command) must
     /// keep PLAY MACRO as a single row, so the app sets this `false`.
     inline_play_macro: bool,
+    /// Whether the PLAY MACRO truncation warning (cycle / depth cap /
+    /// command budget) already fired for this collection — it fires at
+    /// most once per build, however many rows were truncated.
+    play_macro_truncation_warned: bool,
 }
 
 impl Default for MacroCommandsCollection {
@@ -134,6 +138,7 @@ impl MacroCommandsCollection {
             parser: None,
             message_handler: None,
             inline_play_macro: true,
+            play_macro_truncation_warned: false,
         }
     }
 
@@ -241,11 +246,24 @@ impl MacroCommandsCollection {
 
         // The command was pushed above, so over-budget PLAY MACRO rows
         // are kept but never expanded — bounding total inlined commands.
-        if self.inline_play_macro
-            && depth < Self::PLAY_MACRO_MAX_DEPTH
-            && self.commands.len() < Self::PLAY_MACRO_MAX_COMMANDS
-        {
+        // Truncation by the cycle/depth/budget guards is reported once
+        // through the message handler: the macro still plays, but the
+        // user must not be left thinking the whole child ran. (A
+        // missing/corrupt child stays silent — that leniency is the
+        // specified behaviour, and optional-child macros rely on it.)
+        if self.inline_play_macro {
             if let Some(path) = play_macro_path {
+                if depth >= Self::PLAY_MACRO_MAX_DEPTH {
+                    self.warn_play_macro_truncated(&path, "the nesting depth limit was reached");
+                    return;
+                }
+                if self.commands.len() >= Self::PLAY_MACRO_MAX_COMMANDS {
+                    self.warn_play_macro_truncated(
+                        &path,
+                        "the total inlined-command limit was reached",
+                    );
+                    return;
+                }
                 // A Windows-authored `sub\child.mcr` spelling resolves
                 // to the real file on Unix (see `macro_path`); the
                 // resolved spelling also keys the cycle guard, so the
@@ -259,6 +277,10 @@ impl MacroCommandsCollection {
                     .map(|p| p.to_string_lossy().into_owned())
                     .unwrap_or_else(|_| path.clone());
                 if import_stack.iter().any(|p| p == &key) {
+                    self.warn_play_macro_truncated(
+                        &path,
+                        "it is already being played by an outer PLAY MACRO (a cycle)",
+                    );
                     return;
                 }
                 // C#: GetCommandsCollection() (empty list when the file is
@@ -276,6 +298,10 @@ impl MacroCommandsCollection {
                     // single huge child file could otherwise overshoot the
                     // budget arbitrarily. Stop expanding mid-file too.
                     if self.commands.len() >= Self::PLAY_MACRO_MAX_COMMANDS {
+                        self.warn_play_macro_truncated(
+                            &path,
+                            "the total inlined-command limit was reached",
+                        );
                         break;
                     }
                     // C# builds `"#ext" + _nestedPlayMacroCounter` per
@@ -293,6 +319,23 @@ impl MacroCommandsCollection {
                 }
                 import_stack.pop();
             }
+        }
+    }
+
+    /// Report a PLAY MACRO truncation (cycle / depth cap / command
+    /// budget) through the message handler, at most once per
+    /// collection build — a branching include tree could otherwise
+    /// queue thousands of identical warnings.
+    fn warn_play_macro_truncated(&mut self, path: &str, reason: &str) {
+        if self.play_macro_truncation_warned {
+            return;
+        }
+        self.play_macro_truncation_warned = true;
+        if let Some(handler) = &self.message_handler {
+            handler(&format!(
+                "Warning!\nPLAY MACRO \"{path}\" was not fully expanded: {reason}.\n\
+                 Playback continues without the truncated part."
+            ));
         }
     }
 
@@ -458,6 +501,7 @@ impl MacroCommandsCollection {
         self.label_commands.clear();
         self.imported_commands_counter = 0;
         self.nested_play_macro_counter = 0;
+        self.play_macro_truncation_warned = false;
     }
 
     // ---------- read access ----------
@@ -828,6 +872,60 @@ mod tests {
         assert_eq!(to_line_of(&c, 2), "LABEL : in-a#ext1");
         assert_eq!(c.label_index("in-a#ext1"), Some(2));
         assert_eq!(c.imported_commands_counter(), 2);
+    }
+
+    #[test]
+    fn play_macro_truncation_warns_once_and_missing_child_stays_silent() {
+        // Cycle truncation is reported through the message handler
+        // exactly once per build, however many rows are truncated —
+        // playback continues, but not silently.
+        let warnings = Arc::new(Mutex::new(Vec::new()));
+        let w = warnings.clone();
+        let mut c = MacroCommandsCollection::new();
+        c.set_message_handler(move |msg| w.lock().unwrap().push(msg.to_string()));
+        c.set_parser(parser(&[("a.mcr", vec![play("a.mcr"), play("a.mcr")])]));
+        c.add(play("a.mcr"));
+        c.add(play("a.mcr"));
+        {
+            let w = warnings.lock().unwrap();
+            assert_eq!(w.len(), 1, "{w:?}");
+            assert!(w[0].contains("PLAY MACRO \"a.mcr\""), "{}", w[0]);
+            assert!(w[0].contains("cycle"), "{}", w[0]);
+        }
+
+        // A missing child keeps the specified silent leniency, and a
+        // shared (diamond) child is not a truncation: no warning.
+        let warnings = Arc::new(Mutex::new(Vec::new()));
+        let w = warnings.clone();
+        let mut c = MacroCommandsCollection::new();
+        c.set_message_handler(move |msg| w.lock().unwrap().push(msg.to_string()));
+        c.set_parser(parser(&[("child.mcr", vec![label("inner")])]));
+        c.add(play("missing.mcr"));
+        c.add(play("child.mcr"));
+        c.add(play("child.mcr"));
+        assert!(warnings.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn play_macro_depth_cap_warns_once() {
+        let mut files: Vec<(String, Vec<SharedCommand>)> = Vec::new();
+        for i in 0..150 {
+            files.push((format!("l{i}.mcr"), vec![play(&format!("l{}.mcr", i + 1))]));
+        }
+        let warnings = Arc::new(Mutex::new(Vec::new()));
+        let w = warnings.clone();
+        let mut c = MacroCommandsCollection::new();
+        c.set_message_handler(move |msg| w.lock().unwrap().push(msg.to_string()));
+        c.set_parser(parser(
+            &files
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.clone()))
+                .collect::<Vec<_>>(),
+        ));
+        c.add(play("l0.mcr"));
+        let w = warnings.lock().unwrap();
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(w[0].contains("depth limit"), "{}", w[0]);
     }
 
     #[test]
