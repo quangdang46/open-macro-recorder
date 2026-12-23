@@ -7,6 +7,37 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Three more audit slices merged 2026-12-24
+  (merged head 69d2206, targeted green `-j1`:
+  engine lib recording 71/0, app compile
+  33+1/0, Windows cross-check EXIT=0):
+  modifier-only chords and Win/Command
+  (VK 91/92) now stay whole across recording
+  filter toggles like ordinary chords — a
+  second modifier counts as the chord partner
+  and Win/Cmd is a chord modifier, so no bare
+  modifier/Win tap or partner without its
+  modifier is recorded; a mouse holder
+  released during pause no longer orphans its
+  recorded down (the next press synthesizes
+  the missing up on the pinned side) and a
+  split-modifier mark no longer survives
+  resume to eat a genuine tap; compile output
+  names Windows would silently mangle (colon
+  alternate-data-stream components, trailing
+  space/dot per component) are refused with a
+  clear message instead of reporting success
+  for an invisible or renamed file, while
+  special-character input/output paths stay
+  byte-for-byte elsewhere. Residuals:
+  generic VK 16/17/18 not chord modifiers
+  (no backend feeds them), non-modifier key
+  holder released during pause still orphans
+  (indistinguishable from auto-repeat),
+  reserved device names (CON/NUL/COM1) not
+  yet refused, Windows reject path not yet
+  executed on a real machine, DOC-20,
+  maintainer decisions, glyph/halftone oracle.
+- Three more audit slices merged 2026-12-24
   (merged head 83304b6, targeted green `-j1`:
   engine lib recording 67/0, engine lib
   last-field colon 1/0, app lib scheduler
