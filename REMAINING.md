@@ -7,6 +7,27 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Three more audit slices merged 2026-12-23
+  (merged head e81c775, targeted green `-j1` Xvfb:
+  engine lib recent 21/0, type_environment 5/0, ui lib
+  mouse_ 13/0; Windows/macOS engine cross-checks pass
+  in slice): the mouse dialog no longer keeps a stuck
+  checked-but-disabled "ignore coordinates" on Move
+  (which saved a silent no-op command) - it can be
+  unchecked and saving Move clears the flag while
+  keeping stored coordinates; TYPE ENVIRONMENT with an
+  undefined variable now warns once (naming the
+  variable and what was typed instead) instead of
+  silently typing nothing, or the current date/time in
+  a compiled runner; Recent dedupes hard-link names of
+  the same macro by file identity (device+inode /
+  volume+file index) instead of letting one file take
+  two of five slots. Residuals: hand-edited Move+ignore
+  still plays as no-op, defined-but-empty TYPE
+  ENVIRONMENT in a runner still types the date,
+  identity-less filesystems keep two Recent slots, real
+  Windows/macOS/desktop behaviour remains DOC-20,
+  maintainer decisions, glyph/halftone oracle.
+- Three more audit slices merged 2026-12-23
   (merged head ff7a490, targeted green `-j1`: engine
   lib single_instance 40/0, app compile/run bins
   24/0+11/0, ui lib file_watch 46/0 Xvfb; Windows
