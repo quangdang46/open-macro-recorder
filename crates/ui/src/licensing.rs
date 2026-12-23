@@ -318,10 +318,12 @@ pub fn title_suffix_for(registered_user: Option<&str>) -> String {
     }
 }
 
-/// Upper bound for one Register field. Real serials are well under a
-/// hundred characters and usernames are names or email addresses, so
-/// this only ever rejects paste accidents.
-const MAX_REGISTER_FIELD_CHARS: usize = 4096;
+/// Upper bound for one Register field — the engine's credential
+/// cap, shared so the form and stored-record verification reject
+/// exactly the same fields. Real serials are well under a hundred
+/// characters and usernames are names or email addresses, so this
+/// only ever rejects paste accidents.
+const MAX_REGISTER_FIELD_CHARS: usize = eng::MAX_CREDENTIAL_CHARS;
 
 /// Username with paste artefacts removed: whitespace (including
 /// non-breaking and other Unicode spaces a line wrap introduces),

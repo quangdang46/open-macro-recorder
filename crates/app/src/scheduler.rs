@@ -9750,8 +9750,19 @@ pub fn day_name(d: i32) -> &'static str {
 /// `Describe(m)` — one-line summary for UI/logging.
 pub fn describe(m: &ScheduledMacro) -> String {
     let when = match m.frequency {
-        Frequency::Weekly => format!("Weekly on {} at {}", day_name(m.day_of_week), m.time),
-        Frequency::Monthly => format!("Monthly on day {} at {}", m.day_of_month, m.time),
+        // Out-of-range crafted `DayOfWeek` fires every day on
+        // every backend (the all-days fallback) — the summary
+        // must not claim Sunday (`day_name`'s fallback).
+        Frequency::Weekly if (0..=6).contains(&m.day_of_week) => {
+            format!("Weekly on {} at {}", day_name(m.day_of_week), m.time)
+        }
+        Frequency::Weekly => format!("Weekly on every day at {}", m.time),
+        // Backends clamp the monthly day into 1..=31.
+        Frequency::Monthly => format!(
+            "Monthly on day {} at {}",
+            m.day_of_month.clamp(1, 31),
+            m.time
+        ),
         Frequency::OneTime => format!("Once at {}", m.time),
         Frequency::Hourly => format!("Every {}h {}m", m.interval_hours, m.interval_minutes),
         Frequency::Daily => format!("Daily at {}", m.time),
@@ -11119,6 +11130,15 @@ mod tests {
             describe(&entry(Frequency::Daily)),
             "Daily at 14:30  →  test.mcr"
         );
+        // Crafted values describe the cadence the backends
+        // actually fire: out-of-range DayOfWeek is every day
+        // (not Sunday), monthly day clamps into 1..=31.
+        let mut m = entry(Frequency::Weekly);
+        m.day_of_week = 9;
+        assert_eq!(describe(&m), "Weekly on every day at 14:30  →  test.mcr");
+        let mut m = entry(Frequency::Monthly);
+        m.day_of_month = 40;
+        assert_eq!(describe(&m), "Monthly on day 31 at 14:30  →  test.mcr");
     }
 
     #[test]

@@ -57,7 +57,8 @@ pub use host::{
     ScreenCapture, ScreenCaptureRgb24,
 };
 pub use license::{
-    serial_expiration_date, trial_days_left, verify_credentials, VerifyResult, PUBLIC_KEY_XML,
+    serial_expiration_date, trial_days_left, verify_credentials, VerifyResult,
+    MAX_CREDENTIAL_CHARS, PUBLIC_KEY_XML,
 };
 pub use macro_path::unquote_pasted_path;
 pub use mcr_write::{
