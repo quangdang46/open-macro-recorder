@@ -275,8 +275,19 @@ pub fn sync_recorder_collection_after_load(
     state: &Rc<RefCell<AppState>>,
     recorder: &RecorderApp,
 ) {
-    let commands: Vec<SharedCommand> = state.borrow().collection().commands().to_vec();
+    let (commands, file_path): (Vec<SharedCommand>, Option<std::path::PathBuf>) = {
+        let state = state.borrow();
+        (
+            state.collection().commands().to_vec(),
+            state.file_path().map(std::path::Path::to_path_buf),
+        )
+    };
     recorder.with_collection_mut(|c| {
+        // Relative PLAY MACRO children anchor to the document
+        // file's folder (CWD fallback); an unsaved document anchors
+        // nowhere. `clear` preserves the anchor, so set it on every
+        // sync — Save-As re-points it at the new folder.
+        c.set_play_macro_anchor_file(file_path.as_deref());
         c.clear();
         for cmd in commands {
             c.add(cmd);
@@ -326,7 +337,12 @@ pub fn sync_recorder_collection_after_import(
         .filter(|cmd| !before.contains(&(Arc::as_ptr(cmd) as *const () as usize)))
         .cloned()
         .collect();
+    let file_path = state
+        .borrow()
+        .file_path()
+        .map(std::path::Path::to_path_buf);
     recorder.with_collection_mut(|c| {
+        c.set_play_macro_anchor_file(file_path.as_deref());
         for cmd in imported {
             c.add(cmd);
         }

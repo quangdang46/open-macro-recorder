@@ -28,10 +28,16 @@
 //! keeps the literal spelling. On Windows both separators are
 //! native and every path is returned verbatim.
 //!
-//! Relative paths still resolve against the process working
-//! directory on every surface (UI, `--play`, scheduler, launcher,
-//! compiled runner), exactly like the specified `File.Exists` /
-//! `Process.Start`; nothing here anchors them to the `.mcr` folder.
+//! Relative paths resolve against the process working directory on
+//! every surface (UI, `--play`, scheduler, launcher, compiled
+//! runner), exactly like the specified `File.Exists` /
+//! `Process.Start` — with one exception: a relative `PLAY MACRO`
+//! path anchors to the containing macro's folder first when a file
+//! exists there (see `collection::resolve_play_macro_path`), because
+//! a child macro kept beside its parent must not silently vanish —
+//! or be shadowed by a same-named CWD file — when the app is
+//! launched from elsewhere. The CWD spelling remains the fallback,
+//! and the plain file commands keep CWD-only resolution.
 //!
 //! A path pasted in the quoted "copy as path" spelling
 //! (`"C:\\dir\\file.txt"`, quotes included) or with stray
@@ -85,7 +91,7 @@ pub fn unquote_pasted_path(path: &str) -> Cow<'_, str> {
 /// dangling symlink (which `Path::exists` reports as missing): the
 /// literal spelling of such an entry must win over any spelling
 /// translation below.
-fn literal_entry_exists(path: &str) -> bool {
+pub(crate) fn literal_entry_exists(path: &str) -> bool {
     std::fs::symlink_metadata(path).is_ok()
 }
 

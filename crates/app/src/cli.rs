@@ -531,10 +531,23 @@ pub fn run_headless_playback(
     platform: Box<dyn eng::PlatformHost>,
     playback: Box<dyn eng::PlaybackHost>,
 ) -> HeadlessOutcome {
-    // C# playback always goes through `MacroCommandsCollection.Add`, which
+    run_headless_playback_anchored(commands, settings, platform, playback, None)
+}
+
+/// [`run_headless_playback`] for commands loaded from `anchor_file`:
+/// relative PLAY MACRO paths anchor to that file's folder first,
+/// CWD fallback.
+pub fn run_headless_playback_anchored(
+    commands: Vec<eng::SharedCommand>,
+    settings: eng::Settings,
+    platform: Box<dyn eng::PlatformHost>,
+    playback: Box<dyn eng::PlaybackHost>,
+    anchor_file: Option<&Path>,
+) -> HeadlessOutcome {
+    // Playback always goes through `MacroCommandsCollection.Add`, which
     // inlines PLAY MACRO children — `load_commands` on the raw slice would
     // skip expansion entirely.
-    let collection = eng::collection::playback_collection(commands);
+    let collection = eng::collection::playback_collection_anchored(commands, anchor_file);
     let engine = eng::PlaybackEngine::new(platform, playback, settings);
     engine.load_collection(&collection);
 
@@ -605,6 +618,7 @@ fn headless_status_is_notice(status: &str) -> bool {
 pub fn play_text_headless(text: &str) -> i32 {
     play_text_headless_platform(
         text,
+        None,
         eng::backends::create_host,
         || eng::SingleInstanceGuard::try_acquire_playback().map(Some),
         || {},
@@ -619,11 +633,12 @@ pub fn play_text_headless(text: &str) -> i32 {
 /// production lock behaviour is covered by tests calling
 /// `play_text_headless_platform` directly with a stub acquire.
 pub fn play_text_headless_with(text: &str, platform: Box<dyn eng::PlatformHost>) -> i32 {
-    play_text_headless_platform(text, || platform, || Ok(None), || {})
+    play_text_headless_platform(text, None, || platform, || Ok(None), || {})
 }
 
 fn play_text_headless_platform(
     text: &str,
+    anchor_file: Option<&Path>,
     make_platform: impl FnOnce() -> Box<dyn eng::PlatformHost>,
     acquire_playback_lock: impl FnOnce() -> Result<Option<eng::SingleInstanceGuard>, eng::AcquireError>,
     before_playback: impl FnOnce(),
@@ -691,11 +706,12 @@ fn play_text_headless_platform(
     let mut playback_host = eng::HeadlessHost::new_without_backend_warning();
     playback_host.set_is_stopped_func(|| false);
 
-    run_headless_playback(
+    run_headless_playback_anchored(
         commands,
         eng::load_settings(),
         make_platform(),
         Box::new(playback_host),
+        anchor_file,
     );
     0
 }
@@ -779,6 +795,7 @@ fn play_file_headless_platform(
         Ok((text, crate::PayloadSource::CompiledExe)) => crate::play_payload_source_headless_with(
             &text,
             crate::PayloadSource::CompiledExe,
+            Some(path),
             make_platform,
             acquire_playback_lock,
             before_playback,
@@ -786,12 +803,14 @@ fn play_file_headless_platform(
         Ok((text, _)) if is_pack => crate::play_payload_source_headless_with(
             &text,
             crate::PayloadSource::RawMcrPack,
+            Some(path),
             make_platform,
             acquire_playback_lock,
             before_playback,
         ),
         Ok((text, _)) => play_text_headless_platform(
             &text,
+            Some(path),
             make_platform,
             acquire_playback_lock,
             before_playback,
@@ -1658,6 +1677,7 @@ mod tests {
         let created2 = std::sync::Arc::clone(&created);
         let code = play_text_headless_platform(
             "DELAY : 1\n",
+            None,
             move || {
                 created2.store(true, std::sync::atomic::Ordering::SeqCst);
                 Box::new(eng::HeadlessHost::new())
@@ -1675,6 +1695,7 @@ mod tests {
         // play unguarded rather than wedging scheduled playback.
         let code = play_text_headless_platform(
             "DELAY : 1\n",
+            None,
             || Box::new(eng::HeadlessHost::new()),
             || {
                 Err(eng::AcquireError::Io(std::io::Error::new(
@@ -1775,6 +1796,7 @@ mod tests {
         let dir2 = dir.clone();
         let code = play_text_headless_platform(
             "DELAY : 1\n",
+            None,
             || Box::new(eng::HeadlessHost::new()),
             move || eng::SingleInstanceGuard::try_acquire_playback_in(&dir2).map(Some),
             || {},
@@ -1785,6 +1807,7 @@ mod tests {
         let dir3 = dir.clone();
         let code = play_text_headless_platform(
             "DELAY : 1\n",
+            None,
             || Box::new(eng::HeadlessHost::new()),
             move || eng::SingleInstanceGuard::try_acquire_playback_in(&dir3).map(Some),
             || {},

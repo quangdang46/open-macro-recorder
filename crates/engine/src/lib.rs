@@ -43,7 +43,8 @@ pub use clipboard::{
     MAX_CLIPBOARD_SNAPSHOT_BYTES,
 };
 pub use collection::{
-    FileMacroParser, MacroCommandsCollection, MacroFileParser, DUP_LABEL_WARNING,
+    duplicate_label_warning_text, FileMacroParser, MacroCommandsCollection, MacroFileParser,
+    DUP_LABEL_WARNING,
 };
 pub use command::{
     escape_text, escape_text_last_field, hotkey_string, is_integer, is_numeric, like,

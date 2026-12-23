@@ -1599,7 +1599,7 @@ pub fn play_payload(payload: &str) -> i32 {
 /// prompts for a run that injects nothing, mirroring the `--play`
 /// hook in `cli.rs`.
 pub fn play_payload_with_before_playback(payload: &str, before_playback: impl FnOnce()) -> i32 {
-    play_payload_auto(payload, PayloadSource::CompiledExe, before_playback)
+    play_payload_auto(payload, PayloadSource::CompiledExe, None, before_playback)
 }
 
 /// [`play_payload`] for `openrecorder-run <file>`: the source decides the
@@ -1634,7 +1634,21 @@ pub fn play_payload_source_with_before_playback(
     source: PayloadSource,
     before_playback: impl FnOnce(),
 ) -> i32 {
-    play_payload_auto(payload, source, before_playback)
+    play_payload_auto(payload, source, None, before_playback)
+}
+
+/// [`play_payload_source_with_before_playback`] for a payload read
+/// from `anchor_file` (`openrecorder-run <file>`): relative
+/// PLAY MACRO paths anchor to that file's folder first, CWD
+/// fallback — a macro and its children in one folder play from any
+/// working directory.
+pub fn play_payload_source_anchored_with_before_playback(
+    payload: &str,
+    source: PayloadSource,
+    anchor_file: &Path,
+    before_playback: impl FnOnce(),
+) -> i32 {
+    play_payload_auto(payload, source, Some(anchor_file), before_playback)
 }
 
 /// Public-runner entry point: identical to `play_payload_with` but the
@@ -1653,10 +1667,30 @@ pub fn play_payload_source_with_before_playback(
 /// run never touches the OS backend, and `before_playback` (the
 /// macOS permission prompts) fires after the lock but before the
 /// host exists.
-fn play_payload_auto(payload: &str, source: PayloadSource, before_playback: impl FnOnce()) -> i32 {
+fn play_payload_auto(
+    payload: &str,
+    source: PayloadSource,
+    anchor_file: Option<&Path>,
+    before_playback: impl FnOnce(),
+) -> i32 {
+    // A compiled exe's macro lives in the exe itself, so its folder
+    // is the anchor: children shipped beside the exe are found from
+    // any working directory (CWD remains the fallback). Other
+    // sources anchor only when the caller names the file the
+    // payload was read from.
+    let exe_anchor;
+    let anchor_file = match (anchor_file, source) {
+        (Some(file), _) => Some(file),
+        (None, PayloadSource::CompiledExe) => {
+            exe_anchor = std::env::current_exe().ok();
+            exe_anchor.as_deref()
+        }
+        (None, _) => None,
+    };
     play_payload_impl(
         payload,
         source,
+        anchor_file,
         eng::backends::create_host,
         true,
         || eng::SingleInstanceGuard::try_acquire_playback().map(Some),
@@ -1763,6 +1797,7 @@ fn play_payload_with_lock_and_hook(
     play_payload_impl(
         payload,
         source,
+        None,
         make_platform,
         false,
         acquire_playback_lock,
@@ -1779,6 +1814,7 @@ fn play_payload_with_lock_and_hook(
 pub(crate) fn play_payload_source_headless_with(
     payload: &str,
     source: PayloadSource,
+    anchor_file: Option<&Path>,
     make_platform: impl FnOnce() -> Box<dyn eng::PlatformHost>,
     acquire_playback_lock: impl FnOnce() -> Result<Option<eng::SingleInstanceGuard>, eng::AcquireError>,
     before_playback: impl FnOnce(),
@@ -1786,6 +1822,7 @@ pub(crate) fn play_payload_source_headless_with(
     play_payload_impl(
         payload,
         source,
+        anchor_file,
         make_platform,
         false,
         acquire_playback_lock,
@@ -1796,6 +1833,7 @@ pub(crate) fn play_payload_source_headless_with(
 fn play_payload_impl(
     payload: &str,
     source: PayloadSource,
+    anchor_file: Option<&Path>,
     make_platform: impl FnOnce() -> Box<dyn eng::PlatformHost>,
     ui: bool,
     acquire_playback_lock: impl FnOnce() -> Result<Option<eng::SingleInstanceGuard>, eng::AcquireError>,
@@ -2003,7 +2041,10 @@ fn play_payload_impl(
     playback_host.set_is_stopped_func(|| false);
 
     // Same PLAY MACRO inlining as the UI playback path — see cli.rs.
-    let collection = eng::collection::playback_collection(commands);
+    // Relative children anchor to the macro's own folder (the
+    // compiled exe's, or the file the payload was read from), CWD
+    // fallback.
+    let collection = eng::collection::playback_collection_anchored(commands, anchor_file);
     let engine = eng::PlaybackEngine::new(platform_host, Box::new(playback_host), settings);
     // The compiled runner is the `extp.etl` template build — its
     // command semantics (e.g. TYPE ENVIRONMENT) differ from the

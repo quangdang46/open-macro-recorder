@@ -5412,6 +5412,127 @@ mod tests {
     }
 
     #[test]
+    fn pause_mid_drag_keeps_button_and_resume_completes_it() {
+        // Mouse analogue of the held-key pause pin: pausing between
+        // a button-down and its up must not release the button
+        // (resume continues the same drag), and the resumed run's
+        // own button-up is the only release — finish adds none.
+        use crate::primitives::MouseEventCodes;
+        let f = fixture(
+            settings(),
+            vec![
+                mouse(MouseEventCodes::LeftButtonDown),
+                delay(500),
+                mouse(MouseEventCodes::LeftButtonUp),
+            ],
+        );
+        f.engine.start();
+        assert!(wait_for(
+            || f.host.has_call("send_mouse_button:LeftButtonDown:0"),
+            3000
+        ));
+        f.engine.pause();
+        assert!(wait_for(|| f.engine.is_paused(), 3000));
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(
+            !f.host.has_call("send_mouse_button:LeftButtonUp:0"),
+            "pause released the held button: {:?}",
+            f.host.calls("send_mouse_button:")
+        );
+        f.engine.resume();
+        assert!(wait_for(
+            || f.engine.is_stopped() && !f.engine.worker_alive(),
+            3000
+        ));
+        assert_eq!(
+            f.host.calls("send_mouse_button:"),
+            vec![
+                "send_mouse_button:LeftButtonDown:0",
+                "send_mouse_button:LeftButtonUp:0",
+            ]
+        );
+    }
+
+    #[test]
+    fn double_down_stray_up_and_unmatched_middle_button() {
+        // A repeated button-down is one held entry: the macro's
+        // single up releases it and finish emits no second release.
+        // A stray up (no recorded press) is injected as authored,
+        // once. An unmatched middle-button down at finish is
+        // released as MiddleButtonUp — the right/middle arms of the
+        // held registry, not just the left button the stop/finish
+        // pins exercise.
+        use crate::primitives::MouseEventCodes;
+        let f = fixture(
+            settings(),
+            vec![
+                mouse(MouseEventCodes::RightButtonDown),
+                mouse(MouseEventCodes::RightButtonDown),
+                mouse(MouseEventCodes::RightButtonUp),
+                mouse(MouseEventCodes::MiddleButtonUp),
+                mouse(MouseEventCodes::MiddleButtonDown),
+            ],
+        );
+        f.engine.start();
+        assert!(wait_for(
+            || f.engine.is_stopped() && !f.engine.worker_alive(),
+            3000
+        ));
+        assert_eq!(
+            f.host.calls("send_mouse_button:"),
+            vec![
+                "send_mouse_button:RightButtonDown:0",
+                "send_mouse_button:RightButtonDown:0",
+                "send_mouse_button:RightButtonUp:0",
+                "send_mouse_button:MiddleButtonUp:0",
+                "send_mouse_button:MiddleButtonDown:0",
+                "send_mouse_button:MiddleButtonUp:0",
+            ]
+        );
+    }
+
+    #[test]
+    fn command_fault_between_button_down_and_up_keeps_held_state() {
+        // A command faulting mid-drag is reported and playback
+        // continues; the held button must survive it so the macro's
+        // later button-up is the release that lands, with no extra
+        // cleanup release at finish.
+        use crate::primitives::MouseEventCodes;
+        struct PanicCommand;
+        impl MacroCommand for PanicCommand {
+            fn process(&mut self, _ctx: &mut CommandContext) -> Option<usize> {
+                panic!("boom");
+            }
+            fn command_name(&self) -> &'static str {
+                "PANIC"
+            }
+            fn to_line(&self) -> String {
+                "PANIC".into()
+            }
+        }
+        let f = fixture(
+            settings(),
+            vec![
+                mouse(MouseEventCodes::LeftButtonDown),
+                sc(PanicCommand),
+                mouse(MouseEventCodes::LeftButtonUp),
+            ],
+        );
+        f.engine.start();
+        assert!(wait_for(
+            || f.engine.is_stopped() && !f.engine.worker_alive(),
+            3000
+        ));
+        assert_eq!(
+            f.host.calls("send_mouse_button:"),
+            vec![
+                "send_mouse_button:LeftButtonDown:0",
+                "send_mouse_button:LeftButtonUp:0",
+            ]
+        );
+    }
+
+    #[test]
     fn double_stop_and_finish_cleanup_input_once() {
         // Abort runs the StopPlayback cleanup immediately, then the
         // worker's `finish_tail` ran it AGAIN: a second cursor
