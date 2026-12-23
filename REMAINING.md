@@ -7,6 +7,26 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Three more audit slices merged 2026-12-23
+  (merged head 68969eb, targeted green `-j1`:
+  engine lib recording+clipboard_matches 65/0,
+  ui lib save_as_expecting/save_pick 2/0 Xvfb):
+  toggling a recording filter mid-hold no longer
+  breaks down/up pairing (a recorded press keeps
+  its release, a filtered press drops its release,
+  so playback cannot stick a key/button or fire an
+  orphan up); IF CLIPBOARD warns once when the
+  clipboard cannot be read instead of silently
+  evaluating as empty; Save As honours the
+  overwrite-confirm snapshot, so a target that
+  appears or changes while the prompt is open is
+  refused instead of overwritten unseen.
+  Residuals: invert-mouse-buttons toggled together
+  with the mouse filter mid-hold can still skew the
+  stored side, native-picker confirm-to-return gap
+  on macOS/Linux, real Windows/macOS/desktop
+  behaviour remains DOC-20, maintainer decisions,
+  glyph/halftone oracle.
+- Three more audit slices merged 2026-12-23
   (merged head 60a2660, targeted green `-j1`:
   engine lib play_macro 22/0, app runner bin
   12/0 + compiled PLAY MACRO anchor 1/0, ui lib
