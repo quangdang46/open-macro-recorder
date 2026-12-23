@@ -5,10 +5,10 @@
 //! - `TypeEnvirVar` DISAGREES across the reference trees: the
 //!   recorder/launcher paste the env var's raw value, while the
 //!   compiled-runner template `extp_etl` uses the VALUE as a .NET
-//!   date-format string: `DateTime.Now.ToString(GetEnvironmentVariable
-//!   (VarName) ?? "")`. `compiled_runner` selects which runs — the
-//!   tests below exercise the runner path; unset var -> "" -> the "G"
-//!   general date/time pattern.
+//!   date-format string. `compiled_runner` selects which runs — the
+//!   tests below exercise the runner path; an unset variable and a
+//!   defined-but-empty one both type nothing, never the current
+//!   date/time an empty format string would produce.
 //! - `DateTime.ToString` resolves a single-character format string (and
 //!   the empty string) as a .NET STANDARD format specifier before custom
 //!   parsing — e.g. "d" is the short date "M/d/yyyy", "t" is "h:mm tt",
@@ -172,10 +172,11 @@ fn type_environment_app_mode_pastes_raw_value() {
 }
 
 #[test]
-fn type_environment_unset_var_types_general_date() {
-    // Runner mode `?? ""` -> ToString("") -> "G" = short date + long
-    // time ("M/d/yyyy h:mm:ss tt"), e.g. "11/11/2026 3:04:05 PM".
-    // In app mode an unset var types the empty string instead.
+fn type_environment_unset_and_empty_vars_type_nothing() {
+    // An unset var types the empty string in both modes — feeding
+    // "" to the runner's date formatter would type the current
+    // date/time, which an absent variable does not ask for. A
+    // defined-but-empty var is the same empty payload.
     // `unset` (not just "hope it's absent"): a leaked
     // OPENREC_ITEST_DEFINITELY_MISSING in the environment would flip
     // the runner branch to date-format parsing of its value.
@@ -183,16 +184,30 @@ fn type_environment_unset_var_types_general_date() {
     let mut cmd = TypeEnvironmentCommand {
         var_name: "OPENREC_ITEST_DEFINITELY_MISSING".to_string(),
     };
-    let text = typed_text_runner(&mut cmd).expect("clipboard text");
-    assert!(text.contains('/'), "G output {text:?}");
-    assert!(text.ends_with("AM") || text.ends_with("PM"), "{text:?}");
-    assert!(text.contains(':'), "{text:?}");
+    let text = typed_text_runner(&mut cmd);
+    assert!(text.is_none() || text.as_deref() == Some(""), "{text:?}");
 
     let mut cmd = TypeEnvironmentCommand {
         var_name: "OPENREC_ITEST_DEFINITELY_MISSING".to_string(),
     };
     let text = typed_text(&mut cmd);
     assert!(text.is_none() || text.as_deref() == Some(""), "{text:?}");
+
+    let _empty = EnvVar::set("OPENREC_ITEST_EMPTY", "");
+    for runner in [true, false] {
+        let mut cmd = TypeEnvironmentCommand {
+            var_name: "OPENREC_ITEST_EMPTY".to_string(),
+        };
+        let text = if runner {
+            typed_text_runner(&mut cmd)
+        } else {
+            typed_text(&mut cmd)
+        };
+        assert!(
+            text.is_none() || text.as_deref() == Some(""),
+            "runner={runner} {text:?}"
+        );
+    }
 }
 
 #[test]
