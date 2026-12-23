@@ -85,10 +85,12 @@ pub struct HotkeyDraft {
     /// verbatim path rides in [`HotkeyDraft::verbatim_path`].
     pub path: String,
     /// The verbatim path behind `path` when the text cannot hold it:
-    /// seeded from a non-UTF-8 entry on load and from the browse
-    /// picker's chosen file. Honoured only while `path` still shows
-    /// its lossy spelling — once the user edits the text, the typed
-    /// spelling wins and this is ignored.
+    /// seeded from an entry whose name is non-UTF-8 or carries a
+    /// CR/LF the single-line field destroys on load (see
+    /// [`verbatim_seed_path`]), and from the browse picker's chosen
+    /// file. Honoured only while `path` still shows its display
+    /// spelling — once the user edits the text, the typed spelling
+    /// wins and this is ignored.
     pub verbatim_path: Option<PathBuf>,
     /// `hotkeyControl1.Hotkey` — Windows VK code, 0 = "None".
     pub vk: i32,
@@ -101,13 +103,27 @@ pub struct HotkeyDraft {
 /// display, commit and registration agree on the armed chord.
 const LAUNCHER_MOD_MASK: i32 = 0x0F;
 
+/// The verbatim path to seed behind an entry's display text, when
+/// the single-line path field cannot hold the name as-is: non-UTF-8
+/// (the field shows the lossy spelling) or a CR/LF in the name
+/// (legal on Unix, arrives via file drop or the store; the field
+/// turns LF into a space and the commit normalisation drops CR,
+/// so an untouched hotkey-only edit validated — and on failed OK
+/// stored — a mangled spelling naming no file). Ordinary names
+/// seed nothing: their typed spelling, paste artefacts included,
+/// keeps the `path_field_text` healing.
+pub fn verbatim_seed_path(entry: &HotkeyEntry) -> Option<PathBuf> {
+    let display = entry.path_display();
+    (entry.path.to_str().is_none() || display.contains(['\r', '\n'])).then(|| entry.path.clone())
+}
+
 impl HotkeyDraft {
     /// `EditHotkeyForm_Load`: seed the form from a `MacroHotkey`,
     /// Win bit included.
     pub fn from_entry(entry: &HotkeyEntry) -> Self {
         Self {
             path: entry.path_display(),
-            verbatim_path: entry.path.to_str().is_none().then(|| entry.path.clone()),
+            verbatim_path: verbatim_seed_path(entry),
             // A garbage VK displayed as "None"/"?" yet committed
             // back verbatim; seed it unbound so display and commit
             // agree (load already sanitizes — this covers entries
@@ -140,16 +156,23 @@ impl HotkeyDraft {
     }
 
     /// The path this draft actually names: the verbatim entry/pick
-    /// while the field still shows its lossy spelling, else the
+    /// while the field still shows its display spelling, else the
     /// typed text with single-line-field normalisation (strip a
     /// pasted CR, stray surrounding spaces and a quoted "copy as
     /// path" spelling — see `path_field_text`; the verbatim quoted
     /// spelling always failed validation even when the macro file
-    /// was right there).
+    /// was right there). The untouched check compares NORMALISED
+    /// spellings: the field itself may already have turned a
+    /// name's LF into a space, and normalisation trims a leading
+    /// space off a non-UTF-8 name's lossy spelling — comparing
+    /// against the raw lossy text missed both and committed the
+    /// mangled spelling. A typed path that normalises to the same
+    /// text as the display spelling is indistinguishable from
+    /// untouched, so the verbatim file wins there.
     fn effective_path(&self) -> PathBuf {
         let text = path_field_text(&self.path);
         if let Some(verbatim) = &self.verbatim_path {
-            if text == verbatim.to_string_lossy() {
+            if text == path_field_text(&verbatim.to_string_lossy()) {
                 return verbatim.clone();
             }
         }
@@ -4285,6 +4308,67 @@ mod tests {
         let mut e4 = entry();
         assert_eq!(edited.commit(&mut e4), Ok(()));
         assert_eq!(e4.path, plain);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Existing entry whose name the single-line field cannot hold
+    /// verbatim — a newline/CR in the name (legal on Unix, arrives
+    /// via file drop or the store), or a non-UTF-8 name with a
+    /// leading space the field normalisation trims: a hotkey-only
+    /// edit must commit the entry's own file back, not fail
+    /// validation on the mangled spelling (the failed-OK unchecked
+    /// assignment then overwrote the stored path with it, so even
+    /// Cancel left the entry pointing at a nonexistent file).
+    /// Editing the text to a different file still wins.
+    #[cfg(unix)]
+    #[test]
+    fn field_unholdable_entry_path_commits_verbatim() {
+        use std::os::unix::ffi::OsStringExt;
+        let dir = temp_dir("unholdable");
+        for name in [
+            std::ffi::OsString::from("two\nlines.mcr"),
+            std::ffi::OsString::from("carriage\rreturn.mcr"),
+            std::ffi::OsString::from_vec(b" \xff.mcr".to_vec()),
+        ] {
+            let real = dir.join(&name);
+            fs::write(&real, "x").unwrap();
+            let mut e = entry();
+            e.path = real.clone();
+            let seeded = HotkeyDraft::from_entry(&e);
+            assert_eq!(
+                seeded.verbatim_path.as_deref(),
+                Some(real.as_path()),
+                "seed for {name:?}"
+            );
+            // The field may hand the text back with the newline
+            // already turned into a space (single-line input);
+            // either spelling is the untouched entry path.
+            for shown in [seeded.path.clone(), seeded.path.replace('\n', " ")] {
+                let d = HotkeyDraft {
+                    path: shown,
+                    ..seeded.clone()
+                };
+                let mut target = entry();
+                assert_eq!(d.commit(&mut target), Ok(()), "commit {name:?}");
+                assert_eq!(target.path, real, "commit {name:?}");
+                let mut unchecked = entry();
+                d.apply_unchecked(&mut unchecked);
+                assert_eq!(unchecked.path, real, "apply_unchecked {name:?}");
+            }
+        }
+        // Editing the text to a different existing file wins over
+        // the seeded verbatim path.
+        let plain = dir.join("plain.mcr");
+        fs::write(&plain, "x").unwrap();
+        let mut e = entry();
+        e.path = dir.join("two\nlines.mcr");
+        let edited = HotkeyDraft {
+            path: plain.to_string_lossy().into_owned(),
+            ..HotkeyDraft::from_entry(&e)
+        };
+        let mut target = entry();
+        assert_eq!(edited.commit(&mut target), Ok(()));
+        assert_eq!(target.path, plain);
         let _ = fs::remove_dir_all(&dir);
     }
 
