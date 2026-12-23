@@ -23,8 +23,10 @@ pub struct RepeatCommand {
     pub repeat_count: i64,
     prompt_number_repeats: bool,
     clipboard_number_repeats: bool,
-    /// `PromptText` — written RAW into `to_line` (the specified does not escape it,
-    /// so an embedded `" : "` corrupts the round-trip; preserved flaw).
+    /// `PromptText` — written RAW into `to_line` (no escaping); the
+    /// loader re-joins an embedded `" : "` by anchoring the random
+    /// pair to the last two fields, except a prompt tail mimicking
+    /// that pair, which the edit dialog refuses to create.
     pub prompt_text: String,
     random_number_repeats: bool,
     /// `RandomRepeatsUpperLimit` — random count is `rand(0, upper + 1)`
@@ -1630,7 +1632,7 @@ mod tests {
     #[test]
     fn repeat_to_line_writes_all_fields_raw() {
         let mut cmd = RepeatCommand::new();
-        cmd.prompt_text = "a : b".to_string(); // raw — corrupts round-trip (flaw)
+        cmd.prompt_text = "a : b".to_string(); // raw — loader re-joins it
         cmd.set_random_number_repeats(true);
         cmd.repeat_count = 4; // set after the mode flag: the setter zeroes it
         cmd.random_repeats_upper_limit = 9;
