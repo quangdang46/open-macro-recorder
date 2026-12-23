@@ -7,6 +7,30 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Three more audit slices merged 2026-12-23
+  (merged head 50e08b1, targeted green `-j1`:
+  engine lib play_macro+duplicate_label+mouse-drag
+  pins 26/0, app headless_play 7/0, ui lib
+  duplicate_label 3/0 Xvfb): relative PLAY MACRO
+  child paths now anchor to the parent macro's
+  folder first with a CWD fallback (nested children
+  re-anchor to the folder actually found; compiled
+  exes anchor to the exe folder), so a macro and
+  its sibling child keep working when launched
+  from another CWD instead of silently skipping
+  the child or running a CWD namesake; duplicate
+  LABEL warnings coalesce into one dialog/stdout
+  line in the launcher and headless playback
+  instead of one modal per duplicate; mouse
+  drag hold semantics across pause, command
+  faults and repeated down/stray up audited clean
+  and pinned. Residuals: a non-UTF-8 anchor
+  folder falls back to CWD, an imported macro
+  anchors to the document file, compiled exes
+  still read PLAY MACRO children from disk at run
+  time, real Windows/macOS/desktop behaviour
+  remains DOC-20, maintainer decisions,
+  glyph/halftone oracle.
+- Three more audit slices merged 2026-12-23
   (merged head 2d7ee98, targeted green `-j1`:
   engine lib play_macro+type_environment 22/0,
   engine type_date_env 4/0, ui lib
