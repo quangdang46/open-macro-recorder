@@ -6,6 +6,29 @@ verified on the target platform.
 
 ## Snapshot (2026-12-17)
 
+- Three more audit slices merged 2026-12-23
+  (merged head 40e054f, targeted green `-j1`:
+  engine lib open_file+digit 29/0 and
+  vk_by_key_name 1/0, ui lib settings_commit+
+  file_open_rejects 11/0 Xvfb; windows-gnu and
+  aarch64-apple-darwin engine checks green):
+  a hand-authored Keyboard line with a bare digit
+  key name (the spelling the hotkey surfaces
+  display) now resolves to the D0-D9 row instead
+  of loading as key 0 and re-saving with the
+  intent destroyed; the Settings dialog refuses
+  the Pause key for Play/Pause, which the stored
+  settings migration would silently revert to
+  Ctrl+P on the next load (Pause stays assignable
+  to other actions); OPEN FILE refuses a NUL in
+  the path or parameters at the dialog and in
+  every checked-launch backend instead of letting
+  the shell launch a truncated prefix. Residuals:
+  compile CLI/trailer pausekey=19 still bypasses
+  the Settings refusal (does not persist to the
+  settings store), real Windows/macOS/desktop
+  behaviour remains DOC-20, maintainer decisions,
+  glyph/halftone oracle.
 - Four more audit slices merged 2026-12-23
   (merged head ee4bbfc, targeted green `-j1`:
   engine lib freezes_before_entry 1/0, ui lib
