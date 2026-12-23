@@ -3498,41 +3498,48 @@ fn edit_dialog_modal(
                             let mut st = state.borrow_mut();
                             let res = match st.ghosts.get(slot).cloned() {
                                 Some(current) => {
-                                    let mut edited = current.clone();
-                                    match draft.commit(&mut edited) {
+                                    // Same duplicate-chord refusal as
+                                    // a live entry: an enabled ghost
+                                    // moved onto another enabled
+                                    // entry's chord would arm (or
+                                    // shadow) first-wins silently.
+                                    // Validated BEFORE the path, like
+                                    // `commit_edit`: an invalid-path
+                                    // failure sticks the draft fields
+                                    // onto the snapshot below, so a
+                                    // conflicting chord must be
+                                    // reported first or it would be
+                                    // written (and re-armed) anyway.
+                                    let live = runtime.entries();
+                                    match launcher_dialogs::validate_no_duplicate_chord(
+                                        &current,
+                                        &draft,
+                                        live.iter().chain(
+                                            st.ghosts
+                                                .iter()
+                                                .enumerate()
+                                                .filter(|(i, _)| *i != slot)
+                                                .map(|(_, g)| g),
+                                        ),
+                                    )
+                                    .and_then(|()| {
+                                        launcher_dialogs::validate_no_main_hotkey_conflict(
+                                            &current,
+                                            &draft,
+                                            &openrecorder_engine::load_settings(),
+                                        )
+                                    }) {
                                         Err(e) => Err(e),
                                         Ok(()) => {
-                                            // Same duplicate-chord refusal as
-                                            // a live entry: an enabled ghost
-                                            // moved onto another enabled
-                                            // entry's chord would arm (or
-                                            // shadow) first-wins silently.
-                                            let live = runtime.entries();
-                                            match launcher_dialogs::validate_no_duplicate_chord(
-                                                &current,
-                                                &draft,
-                                                live.iter().chain(
-                                                    st.ghosts
-                                                        .iter()
-                                                        .enumerate()
-                                                        .filter(|(i, _)| *i != slot)
-                                                        .map(|(_, g)| g),
-                                                ),
-                                            )
-                                            .and_then(|()| {
-                                                launcher_dialogs::validate_no_main_hotkey_conflict(
-                                                    &current,
-                                                    &draft,
-                                                    &openrecorder_engine::load_settings(),
-                                                )
-                                            }) {
+                                            let mut edited = current.clone();
+                                            match draft.commit(&mut edited) {
+                                                Err(e) => Err(e),
                                                 Ok(()) => {
                                                     if let Some(entry) = st.ghosts.get_mut(slot) {
                                                         *entry = edited;
                                                     }
                                                     Ok(())
                                                 }
-                                                Err(e) => Err(e),
                                             }
                                         }
                                     }

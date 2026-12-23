@@ -335,6 +335,16 @@ pub fn validate_no_main_hotkey_conflict(
 /// [`validate_no_main_hotkey_conflict`]; `settings` is the shared
 /// store as currently persisted, so a Record chord changed in the
 /// recorder since the launcher started is honoured.
+///
+/// Chord conflicts are validated BEFORE the path: on an invalid-path
+/// failure the shell sticks the draft fields onto the entry anyway
+/// (the failed-OK quirk, [`HotkeyDraft::apply_unchecked`]), so
+/// reporting the path error first for a draft that ALSO moves onto a
+/// conflicting chord would write exactly the chord the conflict
+/// refusal exists to keep unarmed — and a later Cancel would leave
+/// it stored and re-registered first-wins. Reporting the conflict
+/// first keeps the refusal airtight; once the chord is fixed, the
+/// next OK surfaces the path error as usual.
 pub fn commit_edit(
     runtime: &LauncherRuntime,
     index: usize,
@@ -346,7 +356,6 @@ pub fn commit_edit(
         Some(entry) => entry.clone(),
         None => return Ok(()),
     };
-    draft.commit(&mut entry)?;
     let ghosts = runtime.armed_ghost_entries();
     validate_no_duplicate_chord(
         &entries[index],
@@ -359,6 +368,7 @@ pub fn commit_edit(
             .chain(ghosts.iter()),
     )?;
     validate_no_main_hotkey_conflict(&entries[index], draft, settings)?;
+    draft.commit(&mut entry)?;
     runtime.update_entry(index, entry);
     Ok(())
 }
@@ -4404,6 +4414,21 @@ mod tests {
         );
         assert_eq!(runtime.entries()[1].vk, 0x59);
 
+        // The conflict is reported even when the path is ALSO
+        // invalid: the shell sticks draft fields onto the entry on
+        // an invalid-path failure, so a path error here would let
+        // the conflicting chord be written (and re-registered on
+        // Cancel) despite the refusal.
+        let onto_held_bad_path = HotkeyDraft {
+            path: String::new(),
+            ..onto_held.clone()
+        };
+        assert_eq!(
+            commit_edit(&runtime, 1, &onto_held_bad_path, &Settings::default()),
+            Err(DUPLICATE_CHORD_MESSAGE)
+        );
+        assert_eq!(runtime.entries()[1].vk, 0x59);
+
         // Same key with different modifiers is a different chord.
         let other_mods = HotkeyDraft {
             modifier: MOD_ALT,
@@ -4538,6 +4563,18 @@ mod tests {
             commit_edit(&runtime, 0, &draft(0x79, MOD_CTRL | MOD_ALT), &settings),
             Err(crate::launcher::STEP_CHORD_CONFLICT_MESSAGE)
         );
+        // Conflict precedence over an invalid path, like the
+        // duplicate-chord case: a path error would stick the
+        // Record chord onto the entry via the failed-OK quirk.
+        let record_bad_path = HotkeyDraft {
+            path: String::new(),
+            ..draft(0x52, MOD_CTRL)
+        };
+        assert_eq!(
+            commit_edit(&runtime, 0, &record_bad_path, &settings),
+            Err(crate::launcher::RECORD_CHORD_CONFLICT_MESSAGE)
+        );
+        assert_eq!(runtime.entries()[0].vk, 0x58);
         // Win+Ctrl+R is a different chord from Ctrl+R.
         assert_eq!(
             commit_edit(&runtime, 0, &draft(0x52, MOD_CTRL | MOD_WIN), &settings),
