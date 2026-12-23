@@ -4794,17 +4794,27 @@ impl AppState {
             self.collection
                 .insert_range_at(ensure_at, parsed.iter().cloned());
             self.refresh_dirty_from_saved();
-            let payload = Self::serialize_commands(&parsed);
-            self.undo
-                .log(UndoActionKind::AddCommands, ensure_at, payload, &parsed);
+            // An empty import (empty file, or only blank/unknown
+            // lines) changed nothing: logging an empty `AddCommands`
+            // entry would enable Undo for a no-op Ctrl+Z and, worse,
+            // truncate a pending redo tail — the same phantom-entry
+            // hazard the empty-paste path already avoids. Only a
+            // real insert is an undoable edit.
+            if count > 0 {
+                let payload = Self::serialize_commands(&parsed);
+                self.undo
+                    .log(UndoActionKind::AddCommands, ensure_at, payload, &parsed);
+            }
             indent_redraw_from(&self.collection, ensure_at);
             // `BulkAddCommands` preserves the existing rows' selection —
             // indices at/past the insert point shift by the added count.
             self.remap_after_insert(ensure_at, parsed.len());
         }
         // `BulkAddCommands` -> `EnsureVisible(index)` when the insert
-        // point isn't the last row.
-        if ensure_at < self.collection.len().saturating_sub(1) {
+        // point isn't the last row. An empty import inserted no row
+        // to reveal — queueing one would yank the scroll position
+        // for a no-op.
+        if count > 0 && ensure_at < self.collection.len().saturating_sub(1) {
             self.pending_ensure_visible = Some(ensure_at);
         }
         FileOutcome::Loaded { count }
@@ -10549,6 +10559,49 @@ mod tests {
         state2.select_none();
         let _ = state2.import_file(Path::new(&inc_str));
         assert_eq!(names(&state2), vec!["COMMENT", "DELAY"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn empty_import_logs_no_undo_and_preserves_redo() {
+        // Importing a file with no commands (empty, or only
+        // blank/unknown lines) changes nothing, so it must not log
+        // a phantom undo entry: that enabled Undo for a no-op
+        // Ctrl+Z and truncated a pending redo tail, unlike the
+        // empty-paste no-op. Selection, dirty and the scroll
+        // position stay untouched too.
+        let dir = std::env::temp_dir().join(format!("orr-ef-impempty-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let empty = dir.join("empty.mcr");
+        fs::write(&empty, "\nnot a command\n").unwrap();
+
+        let mut state = state_with_commands(&["DELAY : 1", "DELAY : 2", "DELAY : 3"]);
+        mark_saved(&mut state);
+        // No history yet: the empty import must not create any.
+        state.set_selection(&[0]);
+        assert!(matches!(
+            state.import_file(&empty),
+            FileOutcome::Loaded { count: 0 }
+        ));
+        assert!(!state.undo_engine().undo_enabled());
+        assert!(!state.undo_engine().redo_enabled());
+        assert!(!state.dirty());
+        assert_eq!(state.selection(), &[0]);
+        assert_eq!(state.take_ensure_visible(), None);
+
+        // A pending redo survives the empty import and still
+        // replays afterwards.
+        let _ = state.insert_command("ENDIF");
+        assert!(state.undo());
+        assert!(state.undo_engine().redo_enabled());
+        assert!(matches!(
+            state.import_file(&empty),
+            FileOutcome::Loaded { count: 0 }
+        ));
+        assert!(state.undo_engine().redo_enabled(), "redo tail truncated");
+        assert!(state.redo());
+        assert_eq!(names(&state), vec!["DELAY", "DELAY", "DELAY", "END IF"]);
         let _ = fs::remove_dir_all(&dir);
     }
 
