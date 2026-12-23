@@ -7,6 +7,34 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Three more audit slices merged 2026-12-24
+  (merged head 83304b6, targeted green `-j1`:
+  engine lib recording 67/0, engine lib
+  last-field colon 1/0, app lib scheduler
+  170/0): startup `apply_all` now collapses a
+  proven healed-spelling twin into its verbatim
+  entry regardless of store order (same-slot
+  included; a real namesake, missing verbatim
+  file, or unverifiable probe keeps both), and
+  schedule-dialog prefill prefers the exact
+  entry over its twin; toggling a recording
+  filter mid-chord keeps the chord whole —
+  a filtered partner no longer leaves a bare
+  modifier tap/unmatched down, and a recorded
+  partner after a filtered modifier press gets
+  the modifier down synthesized before it;
+  a last field ending in ` :` plus
+  collation-ignorable characters (zero-width
+  space, soft hyphen, BOM, ...) now survives
+  save/reload exact instead of being stripped
+  by the loader (a lone `:` plus ignorable
+  previously dropped the whole command).
+  Residuals: modifier-only split chords and
+  mouse-button-as-holder remain, hand-edited
+  old files with the ignorable spelling still
+  load stripped, real Windows/macOS/desktop
+  behaviour remains DOC-20, maintainer
+  decisions, glyph/halftone oracle.
+- Three more audit slices merged 2026-12-24
   (merged head 187a819, targeted green `-j1`:
   engine lib recording 66/0, app lib scheduler
   165/0, ui lib browse 12/0 Xvfb): the three
