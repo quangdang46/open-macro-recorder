@@ -6,6 +6,33 @@ verified on the target platform.
 
 ## Snapshot (2026-12-17)
 
+- Three more audit slices merged 2026-12-24
+  (merged head 366e849, targeted green `-j1`:
+  engine lib trim_last_mouse_clicks 3/0 +
+  invert_toggle_mid_hold 1/0, ui lib browse 10/0
+  + schedule_dialog_entry 1/0 Xvfb): the three
+  residuals named by the previous batch are
+  closed — pause/stop click trim qualifies by
+  the swap at the trigger press instead of the
+  live swap, so toggling invert/OS-swap before
+  trim no longer leaves the trigger pair in the
+  macro while eating a genuine opposite-side
+  click; the Schedule dialog registers the open
+  macro's path verbatim on OK instead of running
+  it through single-line healing (a CR/LF file
+  name was scheduled under a mangled spelling,
+  duplicating instead of replacing its entry);
+  edit-dialog Browse buttons seed the picker
+  from the stored verbatim folder when the
+  field text is mangled, and the PLAY MACRO
+  picker now actually receives its seed
+  directory. Residuals: trim's
+  enable-mouse-recording gate still reads live,
+  pre-existing mangled schedule entries do not
+  self-heal, Browse seed is the value captured
+  at dialog open, real Windows/macOS/desktop
+  behaviour remains DOC-20, maintainer
+  decisions, glyph/halftone oracle.
 - Three more audit slices merged 2026-12-23
   (merged head 9999f70, targeted green `-j1`:
   engine lib recording 63/0, ui lib dialogs_edit
