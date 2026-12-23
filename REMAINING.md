@@ -7,6 +7,24 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Three more audit slices merged 2026-12-23
+  (merged head 0abdcd5, targeted green `-j1` Xvfb:
+  engine lib set_clipboard 11/0, ui lib comment_pasted
+  + commit_edit_rejects 4/0): a SET CLIPBOARD value
+  entered at the playback prompt is no longer persisted
+  into the macro on a later save, shown in the command
+  list, or prefilled into the edit dialog (it is for
+  that run only); the COMMENT dialog keeps pasted
+  CR-only line breaks as the one space the editor shows
+  instead of joining the words, and drops NULs that
+  would not survive save/reload (a NUL-only comment is
+  now rejected as blank); launcher EditHotkey reports
+  a chord conflict before an invalid path, so the
+  failed-OK field-sticking cannot write and re-arm a
+  conflicting chord (live and ghost entries alike).
+  Residuals: real Windows/macOS/desktop behaviour
+  remains DOC-20, maintainer decisions, glyph/halftone
+  oracle.
+- Three more audit slices merged 2026-12-23
   (merged head e81c775, targeted green `-j1` Xvfb:
   engine lib recent 21/0, type_environment 5/0, ui lib
   mouse_ 13/0; Windows/macOS engine cross-checks pass
