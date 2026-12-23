@@ -360,6 +360,18 @@ pub struct Recorder {
     /// it. Cleared by `start`; `mark_stopped` deliberately leaves it
     /// clear so the pre-stop drain still reaches the trim.
     hook_finalized: bool,
+    /// Keys/buttons pressed while their recording filter
+    /// (`enable_keyboard_recording` / `enable_mouse_recording`) was
+    /// off and not yet released. The filter can toggle mid-hold
+    /// (live settings snapshot per event), so pairing must survive
+    /// the toggle both ways: a release whose press was filtered
+    /// drops instead of recording as an orphan up, and a release
+    /// whose press WAS recorded records even after the filter
+    /// turns off, or the key/button stays down at playback.
+    /// Raw (unswapped) button press codes, `Other(525)` folded to
+    /// `Other(523)`.
+    filtered_keys_down: Vec<i32>,
+    filtered_buttons_down: Vec<MouseEventCodes>,
     commands_changed: Option<Box<dyn FnMut() + Send>>,
     /// Hook-time mirror of [`Recorder::accepts_events`] — `true` iff
     /// `recording && !paused`, re-synced by every flag mutation below.
@@ -391,6 +403,8 @@ impl Recorder {
             ready_floor_ms: i64::MIN,
             hook_epoch_floor_ms: i64::MIN,
             hook_finalized: true,
+            filtered_keys_down: Vec::new(),
+            filtered_buttons_down: Vec::new(),
             commands_changed: None,
             accepting: Arc::new(AtomicBool::new(false)),
         }
@@ -627,7 +641,29 @@ impl Recorder {
         host: &dyn PlatformHost,
         settings: &Settings,
     ) {
-        if !self.accepts_events() || !settings.enable_keyboard_recording {
+        if !self.accepts_events() {
+            return;
+        }
+        if !settings.enable_keyboard_recording {
+            // Filter toggled off mid-hold: track the filtered press,
+            // but a release pairing a recorded press still records
+            // (see `filtered_keys_down`).
+            if down {
+                if !self.filtered_keys_down.contains(&vk) {
+                    self.filtered_keys_down.push(vk);
+                }
+                return;
+            }
+            self.filtered_keys_down.retain(|k| *k != vk);
+            if !self.has_unmatched_key_down(vk) {
+                return;
+            }
+        } else if down {
+            self.filtered_keys_down.retain(|k| *k != vk);
+        } else if self.filtered_keys_down.contains(&vk) && !self.has_unmatched_key_down(vk) {
+            // Press was filtered out; this release has no recorded
+            // press to pair with.
+            self.filtered_keys_down.retain(|k| *k != vk);
             return;
         }
         self.just_resumed = false;
@@ -667,11 +703,50 @@ impl Recorder {
         host: &dyn PlatformHost,
         settings: &Settings,
     ) {
-        if !self.accepts_direct_feed(hook_ms) || !settings.enable_keyboard_recording {
+        if !self.accepts_direct_feed(hook_ms) {
             return;
         }
         if event == KeyboardEventType::KeyPress {
             return;
+        }
+        if !settings.enable_keyboard_recording {
+            // Filter toggled off mid-hold (see `filtered_keys_down`):
+            // track filtered presses, drop their releases, but still
+            // record a release that pairs a recorded press — the
+            // filter must not leave the key down at playback.
+            match event {
+                KeyboardEventType::KeyDown => {
+                    if !self.filtered_keys_down.contains(&vk) {
+                        self.filtered_keys_down.push(vk);
+                    }
+                    return;
+                }
+                KeyboardEventType::KeyUp => {
+                    self.filtered_keys_down.retain(|k| *k != vk);
+                    if !self.has_unmatched_key_down(vk) {
+                        return;
+                    }
+                    self.add_delay(host, hook_ms);
+                    self.add(shared(KeyboardCommand {
+                        key_code: vk,
+                        key_event_type: event,
+                    }));
+                    return;
+                }
+                KeyboardEventType::KeyPress => return,
+            }
+        }
+        match event {
+            KeyboardEventType::KeyDown => self.filtered_keys_down.retain(|k| *k != vk),
+            KeyboardEventType::KeyUp
+                if self.filtered_keys_down.contains(&vk) && !self.has_unmatched_key_down(vk) =>
+            {
+                // Press was filtered out while recording was off;
+                // the release has no recorded press to pair with.
+                self.filtered_keys_down.retain(|k| *k != vk);
+                return;
+            }
+            _ => {}
         }
         // Specified: skip keyup when the command list is empty or just
         // resumed — and `_justResumed` is only cleared inside the add
@@ -833,8 +908,65 @@ impl Recorder {
         host: &dyn PlatformHost,
         settings: &Settings,
     ) {
-        if !self.accepts_direct_feed(hook_ms) || !settings.enable_mouse_recording {
+        if !self.accepts_direct_feed(hook_ms) {
             return;
+        }
+        // Filter toggled mid-hold (see `filtered_buttons_down`):
+        // track presses filtered out while mouse recording was off
+        // so their release drops instead of recording as an orphan
+        // button-up, and still record a release that pairs a
+        // recorded press after the filter turns off, or playback
+        // keeps dragging with the button down.
+        let press_code = match code {
+            MouseEventCodes::LeftButtonDown
+            | MouseEventCodes::RightButtonDown
+            | MouseEventCodes::MiddleButtonDown
+            | MouseEventCodes::Other(523) => Some(code),
+            MouseEventCodes::Other(525) => Some(MouseEventCodes::Other(523)),
+            _ => None,
+        };
+        let release_press_code = match code {
+            MouseEventCodes::LeftButtonUp => Some(MouseEventCodes::LeftButtonDown),
+            MouseEventCodes::RightButtonUp => Some(MouseEventCodes::RightButtonDown),
+            MouseEventCodes::MiddleButtonUp => Some(MouseEventCodes::MiddleButtonDown),
+            MouseEventCodes::Other(524) => Some(MouseEventCodes::Other(523)),
+            _ => None,
+        };
+        if !settings.enable_mouse_recording {
+            if let Some(press) = press_code {
+                if !self.filtered_buttons_down.contains(&press) {
+                    self.filtered_buttons_down.push(press);
+                }
+                return;
+            }
+            if let Some(press) = release_press_code {
+                self.filtered_buttons_down.retain(|c| *c != press);
+                let stored = if host.mouse_buttons_swapped() || settings.invert_mouse_buttons {
+                    swap_mouse_buttons(code)
+                } else {
+                    code
+                };
+                if !self.has_unmatched_button_down(stored) {
+                    return;
+                }
+                // Pairing release: record despite the filter.
+            } else {
+                return;
+            }
+        } else if let Some(press) = press_code {
+            self.filtered_buttons_down.retain(|c| *c != press);
+        } else if let Some(press) = release_press_code {
+            if self.filtered_buttons_down.contains(&press) {
+                let stored = if host.mouse_buttons_swapped() || settings.invert_mouse_buttons {
+                    swap_mouse_buttons(code)
+                } else {
+                    code
+                };
+                if !self.has_unmatched_button_down(stored) {
+                    self.filtered_buttons_down.retain(|c| *c != press);
+                    return;
+                }
+            }
         }
         // Mouse analogue of the keyup suppression in
         // `on_key_event_inner`: a button pressed before recording
@@ -1006,6 +1138,8 @@ impl InputRecorder for Recorder {
         self.mouse.clear();
         self.paused = false;
         self.just_resumed = false;
+        self.filtered_keys_down.clear();
+        self.filtered_buttons_down.clear();
         self.commands.clear();
         self.recording = true;
         self.sync_accepting();
@@ -1041,6 +1175,10 @@ impl InputRecorder for Recorder {
 
     fn clear(&mut self) {
         self.commands.clear();
+        // `filtered_keys_down`/`filtered_buttons_down` deliberately
+        // survive: a press filtered out before the clear is still
+        // physically held, and its release must not record as an
+        // orphan into the fresh list.
         // The offsets anchor points into the emptied list: reset it
         // so the next mouse event is a fresh first event (absolute /
         // relative fallthrough) instead of a delta from a point that
@@ -2397,6 +2535,89 @@ mod tests {
         settings.enable_mouse_recording = false;
         rec.on_mouse_button_at(1, 2, MouseEventCodes::LeftButtonDown, 100, &host, &settings);
         assert_eq!(rec.command_count(), 0);
+    }
+
+    /// Toggling a recording filter mid-hold must keep down/up pairs
+    /// intact: a press recorded before keyboard recording was
+    /// switched off still gets its release recorded (otherwise the
+    /// key stays down for every later command at playback), and a
+    /// press filtered out while disabled must not leave an orphan
+    /// release when recording is switched back on mid-hold. Same
+    /// for mouse buttons.
+    #[test]
+    fn filter_toggle_mid_hold_keeps_down_up_pairs() {
+        let (mut rec, mut host, mut settings) = started_recorder(0);
+
+        // Key down recorded, filter off, key up: release still pairs.
+        host.tick_ms = 10;
+        rec.on_key_event(0x41, KeyboardEventType::KeyDown, &host, &settings);
+        settings.enable_keyboard_recording = false;
+        host.tick_ms = 20;
+        rec.on_key_event(0x41, KeyboardEventType::KeyUp, &host, &settings);
+        let keys: Vec<_> = rec
+            .commands()
+            .iter()
+            .filter_map(|c| c.lock().unwrap().keyboard_key_info())
+            .collect();
+        assert_eq!(
+            keys,
+            vec![
+                (0x41, KeyboardEventType::KeyDown),
+                (0x41, KeyboardEventType::KeyUp)
+            ]
+        );
+
+        // Key pressed while filtered, filter on, key up: no orphan.
+        host.tick_ms = 30;
+        rec.on_key_event(0x42, KeyboardEventType::KeyDown, &host, &settings);
+        settings.enable_keyboard_recording = true;
+        host.tick_ms = 40;
+        rec.on_key_event(0x42, KeyboardEventType::KeyUp, &host, &settings);
+        assert!(
+            rec.commands()
+                .iter()
+                .all(|c| c.lock().unwrap().keyboard_key_info().map(|k| k.0) != Some(0x42)),
+            "orphan KeyUp for a filtered press recorded"
+        );
+        // A fresh press/release after the toggle records normally.
+        host.tick_ms = 50;
+        rec.on_key_event(0x42, KeyboardEventType::KeyDown, &host, &settings);
+        host.tick_ms = 60;
+        rec.on_key_event(0x42, KeyboardEventType::KeyUp, &host, &settings);
+        let keys: Vec<_> = rec
+            .commands()
+            .iter()
+            .filter_map(|c| c.lock().unwrap().keyboard_key_info())
+            .filter(|k| k.0 == 0x42)
+            .collect();
+        assert_eq!(
+            keys,
+            vec![
+                (0x42, KeyboardEventType::KeyDown),
+                (0x42, KeyboardEventType::KeyUp)
+            ]
+        );
+
+        // Mouse: down recorded, filter off, up still pairs.
+        host.tick_ms = 70;
+        rec.on_mouse_button(5, 5, MouseEventCodes::LeftButtonDown, &host, &settings);
+        settings.enable_mouse_recording = false;
+        host.tick_ms = 80;
+        rec.on_mouse_button(6, 6, MouseEventCodes::LeftButtonUp, &host, &settings);
+        // Mouse: pressed while filtered, filter on, up is no orphan.
+        host.tick_ms = 90;
+        rec.on_mouse_button(7, 7, MouseEventCodes::RightButtonDown, &host, &settings);
+        settings.enable_mouse_recording = true;
+        host.tick_ms = 100;
+        rec.on_mouse_button(8, 8, MouseEventCodes::RightButtonUp, &host, &settings);
+        let codes: Vec<_> = rec.commands().iter().filter_map(mouse_code).collect();
+        assert_eq!(
+            codes,
+            vec![
+                MouseEventCodes::LeftButtonDown,
+                MouseEventCodes::LeftButtonUp
+            ]
+        );
     }
 
     /// An event captured before the input source reported ready but
