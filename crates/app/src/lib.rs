@@ -2923,6 +2923,61 @@ mod tests {
     }
 
     #[test]
+    fn compiled_payload_play_macro_child_anchors_to_exe_folder() {
+        // A compiled macro's PLAY MACRO child is read from disk at
+        // run time: a relative child shipped beside the exe must
+        // play even when the exe is launched from another working
+        // directory (the CWD has no such child here). The child's
+        // COPY FILE landing is the observable proof it ran; the
+        // unanchored run first proves the anchor is what found it.
+        let dir = std::env::temp_dir().join(format!(
+            "omr-compiled-anchor-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("src.txt");
+        let dst = dir.join("dst.txt");
+        std::fs::write(&src, b"copied").unwrap();
+        std::fs::write(
+            dir.join("child.mcr"),
+            format!(
+                "COPY FILE : {} : {}\n",
+                src.to_string_lossy(),
+                dst.to_string_lossy()
+            ),
+        )
+        .unwrap();
+        let payload = "PLAY MACRO : child.mcr\n\
+                       abortkey=81;abortkeymod=2;pausekey=80;pausekeymod=2;hideplaybox=0;blockinput=0";
+
+        assert_eq!(
+            play_payload_with(
+                payload,
+                PayloadSource::CompiledExe,
+                Box::new(eng::HeadlessHost::new())
+            ),
+            0
+        );
+        assert!(!dst.exists(), "unanchored run must not find the child");
+
+        assert_eq!(
+            play_payload_source_headless_with(
+                payload,
+                PayloadSource::CompiledExe,
+                Some(&dir.join("macro.exe")),
+                || Box::new(eng::HeadlessHost::new()),
+                || Ok(None),
+                || {},
+            ),
+            0
+        );
+        assert_eq!(std::fs::read(&dst).unwrap(), b"copied");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn corrupt_compiled_payload_exits_1_and_plays_nothing() {
         // APP-4: a compiled payload with a malformed line exits 1 and
         // plays nothing (the specified behaviour extp would throw and play nothing);
