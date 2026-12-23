@@ -190,7 +190,30 @@ fn compact_serial(serial: &str) -> String {
         .collect()
 }
 
+/// Upper bound for one credential field, matching the register
+/// form's paste cap: a real serial is well under a hundred
+/// characters and a username is a name or email address. The
+/// register path already rejects longer input, but a stored
+/// record (hand-edited or sync-mangled `license.json`, up to the
+/// store's multi-megabyte load cap) reached verification
+/// uncapped — and verification runs repeatedly on the UI thread
+/// (title, menu, compile gate), each time compacting, scanning
+/// and base64-decoding the whole field. Over-cap stored
+/// credentials are `Wrong` here exactly as the register form
+/// reports them `Invalid`, so dialog and store agree.
+pub const MAX_CREDENTIAL_CHARS: usize = 4096;
+
+/// Whether a credential field is past [`MAX_CREDENTIAL_CHARS`].
+/// Bounded scan: stops one char past the cap instead of counting
+/// a multi-megabyte field on every verification.
+fn credential_over_cap(field: &str) -> bool {
+    field.chars().take(MAX_CREDENTIAL_CHARS + 1).count() > MAX_CREDENTIAL_CHARS
+}
+
 fn classify(serial: &str) -> SerialKind {
+    if credential_over_cap(serial) {
+        return SerialKind::Bad;
+    }
     // Artifacts come out before either branch reads the serial, so
     // a bypass-pattern serial split by a line wrap or a zero-width
     // char classifies like the clean one instead of falling into
@@ -338,6 +361,12 @@ fn username_is_effectively_empty(email: &str) -> bool {
 /// empty gate, which counts an artifacts-only username or serial
 /// as empty instead of letting the bypass pattern answer for it.
 pub fn verify_credentials(email: &str, code: &str) -> VerifyResult {
+    // Over-cap first: the empty checks below allocate per char,
+    // which is exactly the work the cap exists to avoid on a
+    // mangled stored record.
+    if credential_over_cap(email) || credential_over_cap(code) {
+        return VerifyResult::Wrong;
+    }
     let trimmed = email.trim();
     if username_is_effectively_empty(email) || compact_serial(code).is_empty() {
         return VerifyResult::Wrong;
@@ -354,6 +383,12 @@ pub fn verify_credentials(email: &str, code: &str) -> VerifyResult {
 /// `now + 1 month` (the "1 year of free upgrades" window is one month
 /// per call in the specified behaviour — implemented as-is).
 pub fn serial_expiration_date(email: &str, code: &str) -> Option<NaiveDateTime> {
+    // Over-cap counts as empty too, matching `verify_credentials`
+    // (an over-cap serial must not fall through to the
+    // non-release-limited `now + 1 month` answer).
+    if credential_over_cap(email) || credential_over_cap(code) {
+        return None;
+    }
     // Whitespace- or artifacts-only counts as empty, matching
     // `verify_credentials`.
     if username_is_effectively_empty(email) || compact_serial(code).is_empty() {
@@ -733,6 +768,21 @@ fn trial_days_left_in(dir: &Path, trial_days: i32, now: NaiveDateTime) -> i32 {
         });
         if !dir_preexisting {
             mark_dir_hidden(dir);
+        }
+        // An existing non-regular marker (FIFO, device, socket —
+        // including through a symlink) must fail fast like the
+        // directory case: `fs::write` on a FIFO blocks until a
+        // reader appears, hanging startup before the trial gate
+        // with no error surface at all. A missing path (or a
+        // dangling symlink, whose target the write creates) falls
+        // through to the write as before.
+        if let Ok(md) = fs::metadata(&file) {
+            if !md.is_file() {
+                panic!(
+                    "GetTrialDaysLeft: File.CreateText({}): not a regular file",
+                    file.display()
+                );
+            }
         }
         fs::write(&file, TRIAL_MARKER_CONTENT).unwrap_or_else(|e| {
             panic!("GetTrialDaysLeft: File.CreateText({}): {e}", file.display())
@@ -1415,6 +1465,40 @@ mod tests {
     }
 
     #[test]
+    fn over_cap_stored_credentials_are_wrong_like_the_register_form() {
+        // The register form rejects a field past the cap as
+        // Invalid even when it contains a serial-shaped substring;
+        // a stored record of that size (hand-edited or
+        // sync-mangled license file) must get the same verdict
+        // from verification instead of being compacted, scanned
+        // and decoded whole on every UI-thread check — and the
+        // expiration query must not answer `now + 1 month` for it.
+        let huge_name = "a".repeat(MAX_CREDENTIAL_CHARS + 1);
+        assert_eq!(
+            verify_credentials(&huge_name, "AAAA-BBBB-CCCC-DDDD"),
+            VerifyResult::Wrong
+        );
+        assert_eq!(
+            serial_expiration_date(&huge_name, "AAAA-BBBB-CCCC-DDDD"),
+            None
+        );
+        let huge_serial = format!("{}AAAA-BBBB-CCCC-DDDD", "x".repeat(MAX_CREDENTIAL_CHARS));
+        assert_eq!(
+            verify_credentials("jane", &huge_serial),
+            VerifyResult::Wrong
+        );
+        assert_eq!(serial_expiration_date("jane", &huge_serial), None);
+        assert_eq!(verify_key_info(&huge_serial).expiration, ymd(1, 1, 1));
+        // Exactly at the cap the field still verifies normally,
+        // matching the register form's boundary.
+        let at_cap_name = "a".repeat(MAX_CREDENTIAL_CHARS);
+        assert_eq!(
+            verify_credentials(&at_cap_name, "AAAA-BBBB-CCCC-DDDD"),
+            VerifyResult::Expired
+        );
+    }
+
+    #[test]
     fn stored_credentials_with_surrounding_whitespace_still_verify() {
         // Registration trims before persisting, but a stored/imported
         // record can still carry surrounding whitespace (hand-edited
@@ -1494,6 +1578,31 @@ mod tests {
                 .as_nanos()
         ));
         fs::create_dir_all(dir.join(TRIAL_MARKER_NAME)).unwrap();
+        let _ = trial_days_left_in(&dir, 40, Local::now().naive_local());
+    }
+
+    /// A FIFO where the marker must be created: `File.Exists` is
+    /// false and a plain write would block until a reader appears,
+    /// hanging startup with no error. It must fail fast through
+    /// the same fatal boundary as the directory case.
+    #[cfg(unix)]
+    #[test]
+    #[should_panic(expected = "GetTrialDaysLeft")]
+    fn trial_marker_config_ini_is_fifo_panics_instead_of_hanging() {
+        let dir = std::env::temp_dir().join(format!(
+            "openrecorder-lic-fifo-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        assert!(std::process::Command::new("mkfifo")
+            .arg(dir.join(TRIAL_MARKER_NAME))
+            .status()
+            .unwrap()
+            .success());
         let _ = trial_days_left_in(&dir, 40, Local::now().naive_local());
     }
 
