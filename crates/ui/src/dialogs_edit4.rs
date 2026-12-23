@@ -95,7 +95,8 @@ use crate::dialogs_edit1::impl_focus_field;
 use crate::dialogs_edit1::{
     arm_prevent_form_close, multiline_text, notify_reject_focus, path_field_text,
     reject_escaped_field_unrepresentable, reject_escaped_last_field_unrepresentable,
-    reject_last_field_separator, reject_repeat_prompt_unrepresentable, single_line_text,
+    reject_last_field_separator, reject_repeat_prompt_unrepresentable, reject_trailing_nul,
+    single_line_text,
     DialogOutcome, DialogReject, EditDialogHooks, FocusField, NotifyRequest,
 };
 use crate::dialogs_edit2::{
@@ -458,7 +459,8 @@ impl CSharpDraft {
         let csharp_code = multiline_text(self.code.trim());
         // The code is the only field and the loader re-joins the
         // tail, so a spaced ternary colon round-trips; the writer
-        // carries a trailing " :" / lone ":" too — no check.
+        // carries a trailing " :" / lone ":" too — no separator
+        // check.
         // The code field escapes only line breaks, so a literal
         // "{#crlf#}" in the source (e.g. in a string) would read
         // back as a line break on save/reload.
@@ -467,6 +469,10 @@ impl CSharpDraft {
                 "This code cannot contain \"{#crlf#}\" — the macro file format uses that spelling to store a line break, so it would change when the macro is saved and reloaded. Please change it.",
             ));
         }
+        // Likewise a trailing NUL (the trim above can expose one
+        // from "}\0 ") sits at the line boundary the loader
+        // strips padding from; an interior NUL round-trips.
+        reject_trailing_nul(&csharp_code)?;
         cmd.apply_edit_dialog_fields(&EditDialogFields::RunCSharp(RunCSharpDialogFields {
             csharp_code,
         }));
@@ -530,8 +536,11 @@ impl GotoDraft {
         // No separator check: GOTO is a raw last field whose
         // loader re-joins the tail, and the writer's sacrificial
         // suffix carries a trailing " :" / lone ":" — any label
-        // spelling is referenceable.
+        // spelling is referenceable except a trailing NUL, which
+        // the loader strips as line-boundary padding (and LABEL
+        // refuses it too, so the pair stays matchable).
         let label_name = single_line_text(&self.label_name);
+        reject_trailing_nul(&label_name)?;
         cmd.apply_edit_dialog_fields(&EditDialogFields::Goto(GotoDialogFields { label_name }));
         Ok(())
     }
@@ -918,8 +927,12 @@ impl LabelDraft {
             });
         }
         // No separator check: LABEL is a prefix field (never
-        // stripped or split) and GOTO's re-joined last field can
-        // reference any spelling, so the pair stays matchable.
+        // split) and GOTO's re-joined last field can reference
+        // any spelling, so the pair stays matchable — except a
+        // trailing NUL, which is still at the line boundary the
+        // loader strips padding from (the trim above can expose
+        // one from "abc\0 ").
+        reject_trailing_nul(name)?;
         cmd.apply_edit_dialog_fields(&EditDialogFields::Label(LabelDialogFields {
             label_name: name.to_string(),
         }));
@@ -1054,6 +1067,9 @@ impl PlayMacroDraft {
         // No separator check: PLAY MACRO is a raw last field
         // whose loader re-joins the tail, and the writer's
         // sacrificial suffix carries a trailing " :" / lone ":".
+        // A trailing NUL is still line-boundary padding to the
+        // loader, so refuse that one shape.
+        reject_trailing_nul(&filename)?;
         cmd.apply_edit_dialog_fields(&EditDialogFields::PlayMacro(PlayMacroDialogFields {
             filename,
         }));
@@ -3478,6 +3494,167 @@ mod tests {
         let line = lock_command(&cmd).unwrap().to_line();
         let back = mcr::parse_commands(&format!("{line}\n")).unwrap();
         assert_eq!(back.len(), 1);
+        assert_eq!(lock_command(&back[0]).unwrap().to_line(), line);
+    }
+
+    #[test]
+    fn raw_last_fields_reject_trailing_nul() {
+        // A trailing NUL in a raw last field (or the LABEL prefix
+        // payload) is written raw at the end of the line and
+        // stripped as line-boundary padding on reload, so it
+        // silently vanished (a lone NUL reloaded as empty). Every
+        // batch-4 draft with such a field refuses it — including
+        // the trim-exposed spelling in the trimming dialogs — and
+        // leaves the command untouched. An interior NUL
+        // round-trips and stays accepted. COMMENT already drops
+        // NULs (pinned in its own test) and OPEN WEBSITE already
+        // refuses control characters; both are pinned here only
+        // for the trailing shape.
+        let cmd = shared(GotoCommand {
+            label_name: "orig".into(),
+        });
+        for bad in ["abc\0", "\0"] {
+            assert!(
+                matches!(
+                    GotoDraft {
+                        label_name: bad.into(),
+                        label_index: -1,
+                    }
+                    .commit(&cmd),
+                    Err(DialogReject::Message(_))
+                ),
+                "GOTO {bad:?} must be rejected"
+            );
+        }
+        assert_eq!(lock_command(&cmd).unwrap().to_line(), "GOTO : orig");
+        // Verbatim store: "abc\0 " ends in a space, not at the
+        // stripped boundary, and round-trips like an interior NUL.
+        for ok in ["a\0b", "abc\0 "] {
+            GotoDraft {
+                label_name: ok.into(),
+                label_index: -1,
+            }
+            .commit(&cmd)
+            .unwrap();
+            let line = lock_command(&cmd).unwrap().to_line();
+            let back = mcr::parse_commands(&format!("{line}\n")).unwrap();
+            assert_eq!(lock_command(&back[0]).unwrap().to_line(), line);
+        }
+
+        let cmd = shared(LabelCommand {
+            label_name: "orig".into(),
+        });
+        for bad in ["abc\0", "abc\0 ", "\0"] {
+            assert!(
+                matches!(
+                    LabelDraft {
+                        label_name: bad.into()
+                    }
+                    .commit(&cmd),
+                    Err(DialogReject::Message(_))
+                ),
+                "LABEL {bad:?} must be rejected"
+            );
+        }
+        assert_eq!(lock_command(&cmd).unwrap().to_line(), "LABEL : orig");
+        LabelDraft {
+            label_name: "a\0b".into(),
+        }
+        .commit(&cmd)
+        .unwrap();
+        let line = lock_command(&cmd).unwrap().to_line();
+        let back = mcr::parse_commands(&format!("{line}\n")).unwrap();
+        assert_eq!(lock_command(&back[0]).unwrap().to_line(), line);
+
+        let cmd = shared(PlayMacroCommand {
+            filename: "orig.mcr".into(),
+        });
+        for bad in ["a.mcr\0", "a.mcr\0 ", "\0"] {
+            assert!(
+                matches!(
+                    PlayMacroDraft { path: bad.into() }.commit(&cmd),
+                    Err(DialogReject::Message(_))
+                ),
+                "PLAY MACRO {bad:?} must be rejected"
+            );
+        }
+        assert_eq!(
+            lock_command(&cmd).unwrap().to_line(),
+            "PLAY MACRO : orig.mcr"
+        );
+        PlayMacroDraft {
+            path: "a\0b.mcr".into(),
+        }
+        .commit(&cmd)
+        .unwrap();
+        let line = lock_command(&cmd).unwrap().to_line();
+        let back = mcr::parse_commands(&format!("{line}\n")).unwrap();
+        assert_eq!(lock_command(&back[0]).unwrap().to_line(), line);
+
+        let cmd = shared(RasCommand {
+            connection_name: "orig".into(),
+        });
+        for bad in ["VPN\0", "\0"] {
+            assert!(
+                matches!(
+                    RasDraft {
+                        connection_name: bad.into(),
+                        connection_index: -1,
+                    }
+                    .commit(&cmd),
+                    Err(DialogReject::Message(_))
+                ),
+                "RASCONNECT {bad:?} must be rejected"
+            );
+        }
+        assert_eq!(lock_command(&cmd).unwrap().to_line(), "RASCONNECT : orig");
+        RasDraft {
+            connection_name: "V\0PN".into(),
+            connection_index: -1,
+        }
+        .commit(&cmd)
+        .unwrap();
+        let line = lock_command(&cmd).unwrap().to_line();
+        let back = mcr::parse_commands(&format!("{line}\n")).unwrap();
+        assert_eq!(lock_command(&back[0]).unwrap().to_line(), line);
+
+        let cmd = shared(UrlCommand {
+            url: "https://example.com".into(),
+        });
+        assert!(
+            UrlDraft {
+                url: "https://example.com/\0".into(),
+            }
+            .commit(&cmd)
+            .is_err()
+        );
+        assert_eq!(
+            lock_command(&cmd).unwrap().to_line(),
+            "OPEN WEBSITE : https://example.com"
+        );
+
+        let cmd = shared(RunCSharpCommand {
+            csharp_code: "class Program { static void Main() {} }".into(),
+        });
+        for bad in [
+            "class Program { static void Main() {} }\0",
+            "class Program { static void Main() {} }\0 ",
+        ] {
+            assert!(
+                matches!(
+                    CSharpDraft { code: bad.into() }.commit(&cmd),
+                    Err(DialogReject::Message(_))
+                ),
+                "RUN CSHARP trailing NUL must be rejected"
+            );
+        }
+        CSharpDraft {
+            code: "class Program { static void Main() { var s = \"a\0b\"; } }".into(),
+        }
+        .commit(&cmd)
+        .unwrap();
+        let line = lock_command(&cmd).unwrap().to_line();
+        let back = mcr::parse_commands(&format!("{line}\n")).unwrap();
         assert_eq!(lock_command(&back[0]).unwrap().to_line(), line);
     }
 

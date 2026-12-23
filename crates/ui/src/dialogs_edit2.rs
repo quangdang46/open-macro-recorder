@@ -89,8 +89,8 @@ use crate::dialogs_edit1::{
     multiline_text, notify_reject_focus, path_field_text, process_names_for_dialog,
     reject_caption_unrepresentable, reject_escaped_field_unrepresentable,
     reject_escaped_last_field_unrepresentable, reject_field_separator, reject_last_field_separator,
-    reject_unmatchable_regex, single_line_text, window_titles_for_dialog, DialogReject,
-    EditDialogHooks, FocusField, NotifyRequest,
+    reject_trailing_nul, reject_unmatchable_regex, single_line_text, window_titles_for_dialog,
+    DialogReject, EditDialogHooks, FocusField, NotifyRequest,
 };
 /// `BaseEditIfForm` chrome texts — re-exported from `dialogs_edit3`
 /// (same C# base form).
@@ -637,6 +637,9 @@ impl IfFileExistsDraft {
         // No separator check: IF FILE EXISTS is a raw last field
         // whose loader re-joins the tail, and the writer's
         // sacrificial suffix carries a trailing " :" / lone ":".
+        // A trailing NUL still sits at the line boundary the
+        // loader strips padding from, so refuse that one shape.
+        reject_trailing_nul(&filename)?;
         // The dialog invites wildcard patterns, but a pattern with
         // no directory part ("*.txt") can never be evaluated: the
         // directory part is empty, so playback reports an error and
@@ -1275,7 +1278,11 @@ impl SetClipDraft {
         }
         // Raw last field, loader re-joins the tail and the writer
         // carries a trailing " :" / lone ":" — no separator check.
+        // The prompt is trimmed, so "abc\0 " stores a trailing
+        // NUL at the line boundary; refuse that shape (the clip
+        // text above is a middle field and keeps accepting it).
         let prompt_text = single_line_text(&self.prompt_text).trim().to_string();
+        reject_trailing_nul(&prompt_text)?;
         cmd.apply_edit_dialog_fields(&EditDialogFields::SetClipboard(
             openrecorder_engine::command::SetClipboardDialogFields {
                 text,
@@ -1468,7 +1475,9 @@ impl TypeDateDraft {
         let text = single_line_text(&self.format_text).trim().to_string();
         // Raw last field, loader re-joins the tail and the writer
         // carries a trailing " :" / lone ":", so "HH : mm" and
-        // "HH :" both round-trip — no separator check.
+        // "HH :" both round-trip — no separator check, only the
+        // trailing-NUL one (the trim above can expose it).
+        reject_trailing_nul(&text)?;
         cmd.apply_edit_dialog_fields(&EditDialogFields::PlainText(
             openrecorder_engine::command::PlainTextDialogFields { text },
         ));
@@ -1531,7 +1540,9 @@ impl TypeEnvirDraft {
         }
         let text = single_line_text(&self.var_name_text);
         // Raw last field, loader re-joins the tail and the writer
-        // carries a trailing " :" / lone ":" — no separator check.
+        // carries a trailing " :" / lone ":" — no separator check,
+        // only the trailing-NUL one.
+        reject_trailing_nul(&text)?;
         cmd.apply_edit_dialog_fields(&EditDialogFields::PlainText(
             openrecorder_engine::command::PlainTextDialogFields { text },
         ));
@@ -2728,6 +2739,176 @@ mod tests {
             lock_command(&cmd).unwrap().to_line(),
             "TYPE ENVIRONMENT : : :"
         );
+    }
+
+    #[test]
+    fn raw_last_fields_reject_trailing_nul() {
+        // A trailing NUL in a raw last field is written raw at the
+        // end of the line and stripped as line-boundary padding on
+        // reload, so it silently vanished (a lone NUL reloaded as
+        // empty). Every batch-2 raw-last-field draft refuses it —
+        // including the trim-exposed spelling in the trimming
+        // dialogs — and leaves the command untouched. An interior
+        // NUL round-trips and stays accepted, as does a trailing
+        // NUL in a middle field (COPY FILE source, SET CLIPBOARD
+        // text — the latter pinned in
+        // `set_clip_rejects_unrepresentable_spellings`).
+        let cmd = shared(CopyFileCommand {
+            from_filename: "a".into(),
+            to_filename: "b".into(),
+        });
+        for bad in ["c.txt\0", "c.txt\0 ", "\0"] {
+            let draft = CopyFileDraft {
+                from_text: "a.txt".into(),
+                to_text: bad.into(),
+            };
+            assert!(
+                matches!(draft.commit(&cmd), Err(DialogReject::Message(_))),
+                "COPY FILE destination {bad:?} must be rejected"
+            );
+        }
+        assert_eq!(lock_command(&cmd).unwrap().to_line(), "COPY FILE : a : b");
+        CopyFileDraft {
+            from_text: "a.txt\0".into(),
+            to_text: "c\0d.txt".into(),
+        }
+        .commit(&cmd)
+        .unwrap();
+        let line = lock_command(&cmd).unwrap().to_line();
+        let back = mcr::parse_commands(&format!("{line}\n")).unwrap();
+        assert_eq!(lock_command(&back[0]).unwrap().to_line(), line);
+
+        for bad in ["a.txt\0", "a.txt\0 ", "\0"] {
+            let cmd = shared(DeleteFileCommand {
+                filename: "orig".into(),
+            });
+            assert!(
+                matches!(
+                    DelFileDraft {
+                        path_text: bad.into()
+                    }
+                    .commit(&cmd),
+                    Err(DialogReject::Message(_))
+                ),
+                "DELETE FILE {bad:?} must be rejected"
+            );
+            assert_eq!(lock_command(&cmd).unwrap().to_line(), "DELETE FILE : orig");
+            let cmd = shared(IfFileExistsCommand {
+                filename: "orig".into(),
+            });
+            assert!(
+                matches!(
+                    IfFileExistsDraft {
+                        path_text: bad.into()
+                    }
+                    .commit(&cmd),
+                    Err(DialogReject::Message(_))
+                ),
+                "IF FILE EXISTS {bad:?} must be rejected"
+            );
+            assert_eq!(
+                lock_command(&cmd).unwrap().to_line(),
+                "IF FILE EXISTS : orig"
+            );
+        }
+        let cmd = shared(DeleteFileCommand {
+            filename: "orig".into(),
+        });
+        DelFileDraft {
+            path_text: "a\0b.txt".into(),
+        }
+        .commit(&cmd)
+        .unwrap();
+        let line = lock_command(&cmd).unwrap().to_line();
+        let back = mcr::parse_commands(&format!("{line}\n")).unwrap();
+        assert_eq!(lock_command(&back[0]).unwrap().to_line(), line);
+        let cmd = shared(IfFileExistsCommand {
+            filename: "orig".into(),
+        });
+        IfFileExistsDraft {
+            path_text: "a\0b.txt".into(),
+        }
+        .commit(&cmd)
+        .unwrap();
+        let line = lock_command(&cmd).unwrap().to_line();
+        let back = mcr::parse_commands(&format!("{line}\n")).unwrap();
+        assert_eq!(lock_command(&back[0]).unwrap().to_line(), line);
+
+        // SET CLIPBOARD prompt text is the raw last field (trimmed,
+        // so "abc\0 " stores the same trailing-NUL prompt).
+        let cmd = shared(SetClipboardCommand::new("orig"));
+        for bad in ["abc\0", "abc\0 ", "\0"] {
+            let draft = SetClipDraft {
+                clip_text: "x".into(),
+                prompt_for_value: true,
+                prompt_text: bad.into(),
+            };
+            assert!(
+                matches!(draft.commit(&cmd), Err(DialogReject::Message(_))),
+                "SET CLIPBOARD prompt {bad:?} must be rejected"
+            );
+        }
+        let draft = SetClipDraft {
+            clip_text: "x".into(),
+            prompt_for_value: true,
+            prompt_text: "a\0b".into(),
+        };
+        draft.commit(&cmd).unwrap();
+        let line = lock_command(&cmd).unwrap().to_line();
+        let back = mcr::parse_commands(&format!("{line}\n")).unwrap();
+        assert_eq!(lock_command(&back[0]).unwrap().to_line(), line);
+
+        let cmd = shared(TypeDateCommand {
+            format_string: "yyyy".into(),
+        });
+        for bad in ["HH\0", "HH\0 ", "\0"] {
+            assert!(
+                matches!(
+                    TypeDateDraft {
+                        format_text: bad.into()
+                    }
+                    .commit(&cmd),
+                    Err(DialogReject::Message(_))
+                ),
+                "TYPE DATE {bad:?} must be rejected"
+            );
+        }
+        TypeDateDraft {
+            format_text: "H\0H".into(),
+        }
+        .commit(&cmd)
+        .unwrap();
+        let line = lock_command(&cmd).unwrap().to_line();
+        let back = mcr::parse_commands(&format!("{line}\n")).unwrap();
+        assert_eq!(lock_command(&back[0]).unwrap().to_line(), line);
+
+        // TYPE ENVIRONMENT stores verbatim, so "PATH\0 " ends in a
+        // space, not at the stripped boundary, and round-trips.
+        let cmd = shared(TypeEnvironmentCommand {
+            var_name: "PATH".into(),
+        });
+        for bad in ["PATH\0", "\0"] {
+            assert!(
+                matches!(
+                    TypeEnvirDraft {
+                        var_name_text: bad.into()
+                    }
+                    .commit(&cmd),
+                    Err(DialogReject::Message(_))
+                ),
+                "TYPE ENVIRONMENT {bad:?} must be rejected"
+            );
+        }
+        for ok in ["PA\0TH", "PATH\0 "] {
+            TypeEnvirDraft {
+                var_name_text: ok.into(),
+            }
+            .commit(&cmd)
+            .unwrap();
+            let line = lock_command(&cmd).unwrap().to_line();
+            let back = mcr::parse_commands(&format!("{line}\n")).unwrap();
+            assert_eq!(lock_command(&back[0]).unwrap().to_line(), line);
+        }
     }
 
     #[test]
