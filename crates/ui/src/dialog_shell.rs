@@ -2432,11 +2432,17 @@ fn pick_save_file() -> Option<(PathBuf, crate::file_watch::DiskSnapshot)> {
     )
 }
 
-fn pick_browse_file(target: BrowseTarget, current: &str, stored: &str) -> Option<String> {
+fn pick_browse_file(
+    target: BrowseTarget,
+    current: &str,
+    stored: &str,
+    initial_display: &str,
+) -> Option<String> {
     pick_browse_file_with(
         target,
         current,
         stored,
+        initial_display,
         |dir| pick_file_dialog(&[], dir, None, "Open"),
         // The COPY FILE "To" browse is a save dialog — the overwrite
         // prompt applies here too (no default extension).
@@ -2450,7 +2456,7 @@ fn pick_browse_file(target: BrowseTarget, current: &str, stored: &str) -> Option
 /// routing through the unusable-pick guard and the seed folder are
 /// testable without a native dialog. The picker seeds in the folder
 /// the field already names (`current`, resolved to an existing
-/// folder by `launcher_dialogs::browse_initial_dir_for_field` — a
+/// folder by `launcher_dialogs::browse_initial_dir_for_field_display` — a
 /// deleted folder falls back to its nearest existing ancestor, a
 /// bare or empty field to the picker default), so a second Browse
 /// after picking a file starts where the first pick landed
@@ -2461,8 +2467,12 @@ fn pick_browse_file(target: BrowseTarget, current: &str, stored: &str) -> Option
 /// drops a CR, so seeding from the shown text alone opened the
 /// picker in the mangled namesake folder (or an ancestor when no
 /// namesake exists) instead of the file's real folder. Text
-/// edited to a different file seeds from the typed spelling, and
-/// cancel still leaves the field — and its verbatim OK commit —
+/// edited away from its initial display (`initial_display`, as
+/// first shown when the dialog opened) seeds from the typed
+/// spelling — including an edit to a CR-less namesake of a
+/// stored CR folder, which normalises alike and so slipped past
+/// the untouched check — and cancel still leaves the field —
+/// and its verbatim OK commit —
 /// untouched. The picked path lands in a `String` command
 /// field that is written back into the `.mcr` verbatim — a
 /// non-UTF-8 name would bake U+FFFD into the file (our model is
@@ -2480,13 +2490,17 @@ fn pick_browse_file_with(
     target: BrowseTarget,
     current: &str,
     stored: &str,
+    initial_display: &str,
     mut open_pick: impl FnMut(Option<&Path>) -> Option<PathBuf>,
     mut save_pick: impl FnMut(Option<&Path>) -> Option<PathBuf>,
     mut confirm: impl FnMut(&Path, bool) -> OverwriteAnswer,
     report: impl Fn(&Path),
 ) -> Option<String> {
-    let seed =
-        crate::launcher_dialogs::browse_initial_dir_for_field(current, Some(Path::new(stored)));
+    let seed = crate::launcher_dialogs::browse_initial_dir_for_field_display(
+        current,
+        Some(Path::new(stored)),
+        initial_display,
+    );
     match target {
         BrowseTarget::CopyFileTo => pick_utf8_path(
             || {
@@ -2514,10 +2528,11 @@ fn pick_browse_file_with(
 /// seeding as [`pick_browse_file`] — an unusable pick is reported
 /// and the picker re-shown instead of silently leaving the field
 /// unchanged or baking a mangled namesake into the `.mcr`.
-fn pick_play_macro_file(current: &str, stored: &str) -> Option<String> {
+fn pick_play_macro_file(current: &str, stored: &str, initial_display: &str) -> Option<String> {
     pick_play_macro_file_with(
         current,
         stored,
+        initial_display,
         pick_open_file_in,
         report_unusable_picked_path,
     )
@@ -2526,11 +2541,15 @@ fn pick_play_macro_file(current: &str, stored: &str) -> Option<String> {
 fn pick_play_macro_file_with(
     current: &str,
     stored: &str,
+    initial_display: &str,
     mut pick: impl FnMut(Option<&Path>) -> Option<PathBuf>,
     report: impl FnMut(&Path),
 ) -> Option<String> {
-    let seed =
-        crate::launcher_dialogs::browse_initial_dir_for_field(current, Some(Path::new(stored)));
+    let seed = crate::launcher_dialogs::browse_initial_dir_for_field_display(
+        current,
+        Some(Path::new(stored)),
+        initial_display,
+    );
     pick_utf8_path(|| pick(seed.as_deref()), report)
 }
 
@@ -3281,7 +3300,8 @@ fn open_edit_dialog(ctx: &ShellCtx, index: usize, kind: DialogKind, dialog_id: u
             edit14!(|cb| { dialogs_edit4::open_edit_message_box(cmd.clone(), hooks1.clone(), cb) })
         }
         DialogKind::EditPlayMacro => {
-            let browse: Rc<dyn Fn(&str, &str) -> Option<String>> = Rc::new(pick_play_macro_file);
+            let browse: Rc<dyn Fn(&str, &str, &str) -> Option<String>> =
+                Rc::new(pick_play_macro_file);
             edit14!(|cb| {
                 dialogs_edit4::open_edit_play_macro(
                     cmd.clone(),
@@ -8119,6 +8139,7 @@ mod tests {
                 target,
                 "",
                 "",
+                "",
                 |_| {
                     open_calls.set(open_calls.get() + 1);
                     open_picks.next().flatten()
@@ -8148,6 +8169,7 @@ mod tests {
                 target,
                 "",
                 "",
+                "",
                 |_| open_picks.next().flatten(),
                 |_| save_picks.next().flatten(),
                 |_, _| OverwriteAnswer::Proceed,
@@ -8161,6 +8183,7 @@ mod tests {
         let mut picks = vec![Some(bad()), Some(PathBuf::from("/tmp/good.mcr"))].into_iter();
         let reports = Cell::new(0);
         let picked = pick_play_macro_file_with(
+            "",
             "",
             "",
             |_| picks.next().flatten(),
@@ -8204,6 +8227,7 @@ mod tests {
                     target,
                     "",
                     "",
+                    "",
                     |_| open_picks.next().flatten(),
                     |_| save_picks.next().flatten(),
                     |_, _| OverwriteAnswer::Proceed,
@@ -8222,6 +8246,7 @@ mod tests {
         let mut picks = vec![Some(PathBuf::from("/tmp/two\nlines/a.mcr")), None].into_iter();
         let reports = Cell::new(0);
         let picked = pick_play_macro_file_with(
+            "",
             "",
             "",
             |_| picks.next().flatten(),
@@ -8257,6 +8282,7 @@ mod tests {
                 target,
                 &current,
                 &current,
+                &current,
                 |seed| {
                     seeds.borrow_mut().push(seed.map(Path::to_path_buf));
                     Some(PathBuf::from("/tmp/good.bin"))
@@ -8279,6 +8305,7 @@ mod tests {
         let picked = pick_play_macro_file_with(
             &gone.to_string_lossy(),
             &gone.to_string_lossy(),
+            &gone.to_string_lossy(),
             |seed| {
                 seeds.borrow_mut().push(seed.map(Path::to_path_buf));
                 None
@@ -8290,6 +8317,7 @@ mod tests {
 
         let seeds: std::cell::RefCell<Vec<Option<PathBuf>>> = Default::default();
         let picked = pick_play_macro_file_with(
+            "",
             "",
             "",
             |seed| {
@@ -8350,6 +8378,7 @@ mod tests {
                 target,
                 &shown,
                 &stored,
+                &shown,
                 |seed| {
                     seeds.borrow_mut().push(seed.map(Path::to_path_buf));
                     None
@@ -8373,6 +8402,7 @@ mod tests {
         let picked = pick_play_macro_file_with(
             &stored,
             &stored,
+            &stored,
             |seed| {
                 seeds.borrow_mut().push(seed.map(Path::to_path_buf));
                 None
@@ -8390,6 +8420,7 @@ mod tests {
         let picked = pick_play_macro_file_with(
             &edited,
             &stored,
+            &stored.replace('\n', " "),
             |seed| {
                 seeds.borrow_mut().push(seed.map(Path::to_path_buf));
                 None
@@ -8404,6 +8435,7 @@ mod tests {
         let stored = format!(" \"{}\" ", plain.join("b.mcr").display());
         let seeds: std::cell::RefCell<Vec<Option<PathBuf>>> = Default::default();
         let picked = pick_play_macro_file_with(
+            &stored,
             &stored,
             &stored,
             |seed| {
@@ -8439,6 +8471,124 @@ mod tests {
         );
     }
 
+    /// Edit-dialog browse seed-after-edit audit: the verbatim seed
+    /// captured when the dialog opened must not win over a field
+    /// the user has since edited to a different, valid folder.
+    /// The plain different-folder edit already seeded from the
+    /// typed spelling; the CR namesake edit did not — a stored
+    /// CR directory edited to its CR-less namesake (or the
+    /// reverse paste) normalises to the same text as the stored
+    /// value, so the untouched check mistook the edit for the
+    /// mangled display and seeded the folder captured at open
+    /// instead of the one now in the field.
+    #[cfg(unix)]
+    #[test]
+    fn edit_browse_seeds_from_edited_field_over_stored_verbatim() {
+        let dir =
+            std::env::temp_dir().join(format!("omr-browse-seed-edited-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cr_dir = dir.join("carriage\rreturn");
+        let cr_namesake = dir.join("carriagereturn");
+        let plain = dir.join("plain");
+        for d in [&cr_dir, &cr_namesake, &plain] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+
+        for target in [
+            BrowseTarget::FileOpenPath,
+            BrowseTarget::CopyFileFrom,
+            BrowseTarget::CopyFileTo,
+            BrowseTarget::DelFilePath,
+            BrowseTarget::IfFileExistsPath,
+        ] {
+            // Edited to a different valid folder: seed the typed
+            // folder, never the one captured at dialog open.
+            let stored = cr_dir.join("a.bin").to_string_lossy().into_owned();
+            let edited = plain.join("b.bin").to_string_lossy().into_owned();
+            let seeds: std::cell::RefCell<Vec<Option<PathBuf>>> = Default::default();
+            let picked = pick_browse_file_with(
+                target,
+                &edited,
+                &stored,
+                &stored,
+                |seed| {
+                    seeds.borrow_mut().push(seed.map(Path::to_path_buf));
+                    None
+                },
+                |seed| {
+                    seeds.borrow_mut().push(seed.map(Path::to_path_buf));
+                    None
+                },
+                |_, _| OverwriteAnswer::Proceed,
+                |_| panic!("cancel must not be reported"),
+            );
+            assert_eq!(picked, None, "{target:?}");
+            assert_eq!(seeds.into_inner(), vec![Some(plain.clone())], "{target:?}");
+
+            // Edited from the stored CR folder to its CR-less
+            // namesake: the field text changed, so the namesake
+            // seeds even though both spellings normalise alike.
+            let edited = cr_namesake.join("a.bin").to_string_lossy().into_owned();
+            let seeds: std::cell::RefCell<Vec<Option<PathBuf>>> = Default::default();
+            let picked = pick_browse_file_with(
+                target,
+                &edited,
+                &stored,
+                &stored,
+                |seed| {
+                    seeds.borrow_mut().push(seed.map(Path::to_path_buf));
+                    None
+                },
+                |seed| {
+                    seeds.borrow_mut().push(seed.map(Path::to_path_buf));
+                    None
+                },
+                |_, _| OverwriteAnswer::Proceed,
+                |_| panic!("cancel must not be reported"),
+            );
+            assert_eq!(picked, None, "{target:?}");
+            assert_eq!(
+                seeds.into_inner(),
+                vec![Some(cr_namesake.clone())],
+                "{target:?}"
+            );
+        }
+
+        // PLAY MACRO, same CR-namesake edit.
+        let stored = cr_dir.join("a.mcr").to_string_lossy().into_owned();
+        let edited = cr_namesake.join("a.mcr").to_string_lossy().into_owned();
+        let seeds: std::cell::RefCell<Vec<Option<PathBuf>>> = Default::default();
+        let picked = pick_play_macro_file_with(
+            &edited,
+            &stored,
+            &stored,
+            |seed| {
+                seeds.borrow_mut().push(seed.map(Path::to_path_buf));
+                None
+            },
+            |_| panic!("cancel must not be reported"),
+        );
+        assert_eq!(picked, None);
+        assert_eq!(seeds.into_inner(), vec![Some(cr_namesake.clone())]);
+
+        // Reverse paste: stored CR-less, field edited to the CR
+        // folder — the typed CR folder seeds.
+        let seeds: std::cell::RefCell<Vec<Option<PathBuf>>> = Default::default();
+        let picked = pick_play_macro_file_with(
+            &stored,
+            &edited,
+            &edited,
+            |seed| {
+                seeds.borrow_mut().push(seed.map(Path::to_path_buf));
+                None
+            },
+            |_| panic!("cancel must not be reported"),
+        );
+        assert_eq!(picked, None);
+        assert_eq!(seeds.into_inner(), vec![Some(cr_dir.clone())]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// COPY FILE browse "To" ordering audit: the save-dialog target
     /// ran the overwrite confirm inside `pick_save_path` and only
     /// afterwards rejected a non-UTF-8 pick in `pick_utf8_path`, so
@@ -8458,6 +8608,7 @@ mod tests {
         let reports = Cell::new(0);
         let picked = pick_browse_file_with(
             BrowseTarget::CopyFileTo,
+            "",
             "",
             "",
             |_| panic!("CopyFileTo must not use the open picker"),
@@ -8483,6 +8634,7 @@ mod tests {
         let confirmed: std::cell::RefCell<Vec<PathBuf>> = std::cell::RefCell::new(Vec::new());
         let picked = pick_browse_file_with(
             BrowseTarget::CopyFileTo,
+            "",
             "",
             "",
             |_| panic!("CopyFileTo must not use the open picker"),

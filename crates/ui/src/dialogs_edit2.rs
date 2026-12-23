@@ -1657,10 +1657,13 @@ pub struct Edit2DialogHooks {
     /// field mangles a stored CR/LF directory component (LF becomes
     /// a space, CR is dropped) and seeding from the shown text
     /// opened the picker in a namesake or ancestor folder instead
-    /// of the file's real folder. `Some(path)` fills the matching
-    /// text field; `None` leaves it untouched (picker cancelled,
+    /// of the file's real folder. The third argument is the field
+    /// text as first displayed: text edited away from it seeds
+    /// from the typed spelling even when it normalises alike (a
+    /// CR-less namesake of a stored CR folder). `Some(path)` fills
+    /// the matching text field; `None` leaves it untouched (picker cancelled,
     /// so an untouched field still commits verbatim on OK).
-    pub pick_file: Option<Rc<dyn Fn(BrowseTarget, &str, &str) -> Option<String>>>,
+    pub pick_file: Option<Rc<dyn Fn(BrowseTarget, &str, &str, &str) -> Option<String>>>,
     /// `EditMoveWndForm.btnGetWndPos` — resolves the window caption to
     /// its state + rect via `PlatformHost::window_info_by_title`
     /// (`WinApi.GetHWndByCaption` + `GetWindowState` +
@@ -1716,6 +1719,7 @@ fn apply_browse<C, G, F>(
     hooks: &Edit2DialogHooks,
     target: BrowseTarget,
     stored: &str,
+    initial_display: &str,
     get_text: G,
     set_text: F,
 ) where
@@ -1733,7 +1737,7 @@ fn apply_browse<C, G, F>(
         return;
     };
     let current = get_text(&form);
-    let Some(path) = pick(target, &current, stored) else {
+    let Some(path) = pick(target, &current, stored, initial_display) else {
         return;
     };
     if dialog_is_open(&form) {
@@ -1759,6 +1763,7 @@ pub fn open_edit_file_open(
         let weak = form.as_weak();
         let hooks = hooks.clone();
         let stored = draft.path_text.clone();
+        let initial_display = form.get_path_text().to_string();
         form.on_browse_file(move || {
             crate::dialog_shell::guard_dialog_action(|| {
                 apply_browse(
@@ -1766,6 +1771,7 @@ pub fn open_edit_file_open(
                     &hooks,
                     BrowseTarget::FileOpenPath,
                     &stored,
+                    &initial_display,
                     |f| f.get_path_text().to_string(),
                     |f, p| f.set_path_text(p.into()),
                 );
@@ -1814,6 +1820,7 @@ pub fn open_edit_copy_file(
         let weak = form.as_weak();
         let hooks = hooks.clone();
         let stored = draft.from_text.clone();
+        let initial_display = form.get_from_text().to_string();
         form.on_browse_from(move || {
             crate::dialog_shell::guard_dialog_action(|| {
                 apply_browse(
@@ -1821,6 +1828,7 @@ pub fn open_edit_copy_file(
                     &hooks,
                     BrowseTarget::CopyFileFrom,
                     &stored,
+                    &initial_display,
                     |f| f.get_from_text().to_string(),
                     |f, p| f.set_from_text(p.into()),
                 );
@@ -1831,6 +1839,7 @@ pub fn open_edit_copy_file(
         let weak = form.as_weak();
         let hooks = hooks.clone();
         let stored = draft.to_text.clone();
+        let initial_display = form.get_to_text().to_string();
         form.on_browse_to(move || {
             crate::dialog_shell::guard_dialog_action(|| {
                 apply_browse(
@@ -1838,6 +1847,7 @@ pub fn open_edit_copy_file(
                     &hooks,
                     BrowseTarget::CopyFileTo,
                     &stored,
+                    &initial_display,
                     |f| f.get_to_text().to_string(),
                     |f, p| f.set_to_text(p.into()),
                 );
@@ -1866,6 +1876,7 @@ pub fn open_edit_del_file(
         let weak = form.as_weak();
         let hooks = hooks.clone();
         let stored = draft.path_text.clone();
+        let initial_display = form.get_path_text().to_string();
         form.on_browse_file(move || {
             crate::dialog_shell::guard_dialog_action(|| {
                 apply_browse(
@@ -1873,6 +1884,7 @@ pub fn open_edit_del_file(
                     &hooks,
                     BrowseTarget::DelFilePath,
                     &stored,
+                    &initial_display,
                     |f| f.get_path_text().to_string(),
                     |f, p| f.set_path_text(p.into()),
                 );
@@ -1901,6 +1913,7 @@ pub fn open_edit_if_file_exists(
         let weak = form.as_weak();
         let hooks = hooks.clone();
         let stored = draft.path_text.clone();
+        let initial_display = form.get_path_text().to_string();
         form.on_browse_file(move || {
             crate::dialog_shell::guard_dialog_action(|| {
                 apply_browse(
@@ -1908,6 +1921,7 @@ pub fn open_edit_if_file_exists(
                     &hooks,
                     BrowseTarget::IfFileExistsPath,
                     &stored,
+                    &initial_display,
                     |f| f.get_path_text().to_string(),
                     |f, p| f.set_path_text(p.into()),
                 );
@@ -4764,7 +4778,7 @@ mod tests {
         let picked = Rc::new(Cell::new(false));
         let picked2 = picked.clone();
         let browse_hooks = Edit2DialogHooks {
-            pick_file: Some(Rc::new(move |_, _, _| {
+            pick_file: Some(Rc::new(move |_, _, _, _| {
                 picked2.set(true);
                 Some("picked.xyz".to_string())
             })),
@@ -4774,6 +4788,7 @@ mod tests {
             &form.as_weak(),
             &browse_hooks,
             BrowseTarget::IfFileExistsPath,
+            "stored.xyz",
             "stored.xyz",
             |f| f.get_path_text().to_string(),
             |f, path| f.set_path_text(path.into()),

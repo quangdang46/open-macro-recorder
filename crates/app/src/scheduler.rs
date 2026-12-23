@@ -1399,6 +1399,15 @@ impl ScheduledMacros {
         let replaces = |e: &ScheduledMacro| {
             task_names_same_slot(&task_name(e), &new_task_name)
                 || same_sched_file_with_keys(&keys, &e.file, &entry.file)
+                // An entry an older build stored under this
+                // macro's healed spelling (CR/LF/padding/quotes
+                // mangled) is this schedule too, when the healed
+                // spelling provably names no regular file now;
+                // a real namesake there is kept (see
+                // [`healed_schedule_twin`]). Its slot differs, so
+                // it flows through the displaced-removal path
+                // below like a same-file alias.
+                || healed_schedule_twin(&keys, &e.file, &entry.file)
         };
         let displaced: Vec<ScheduledMacro> = self
             .all
@@ -2499,6 +2508,11 @@ impl ScheduledMacros {
         let is_target = |e: &ScheduledMacro| {
             task_names_same_slot(&task_name(e), &name)
                 || same_sched_file_with_keys(&keys, &e.file, &m.file)
+                // The healed twin an older build stored for this
+                // macro goes with it, under the same proof as
+                // `register` (see [`healed_schedule_twin`]): a
+                // real namesake at the healed spelling is kept.
+                || healed_schedule_twin(&keys, &e.file, &m.file)
         };
         // One removal per distinct slot among the targets (plus
         // `m`'s own slot, which may have a registration even when
@@ -9182,6 +9196,51 @@ fn same_sched_file_with_keys(
         }
         _ => false,
     }
+}
+
+/// Whether `stored` is the healed twin of `verbatim`: the
+/// spelling an older build stored for this macro when it ran
+/// the seeded path through single-line healing (CR dropped, LF
+/// to a space) and then stripped paste padding / one wrapping
+/// quote pair — or kept the single-line spelling when that
+/// literal name existed at the time, so both spellings count.
+/// Registering (or removing) the verbatim macro must replace
+/// (or remove) that twin instead of leaving a second entry and
+/// OS registration behind.
+///
+/// The healed spelling can equally be a real, different macro,
+/// so this only fires when it cannot be one right now: the
+/// verbatim macro is proven present and the healed spelling is
+/// proven not a regular file, both from the caller's bounded
+/// probe batch. A namesake file that exists, a verbatim macro
+/// that is missing, or either side unverifiable keeps the
+/// stored entry — at worst the duplicate stays until a later
+/// register/remove can prove the same, and a genuine namesake
+/// schedule is never silently unscheduled. The accepted
+/// residual is a genuine schedule for a since-deleted namesake
+/// being replaced by the verbatim macro's registration, the
+/// same class as the same-basename slot replacement in
+/// [`ScheduledMacros::register`].
+fn healed_schedule_twin(
+    keys: &HashMap<String, Option<SchedFileKey>>,
+    stored: &str,
+    verbatim: &str,
+) -> bool {
+    if stored.is_empty() || verbatim.is_empty() || stored == verbatim {
+        return false;
+    }
+    if sched_presence(keys, verbatim) != Some(true) || sched_presence(keys, stored) != Some(false) {
+        return false;
+    }
+    let single: String = verbatim
+        .chars()
+        .filter_map(|c| match c {
+            '\r' => None,
+            '\n' => Some(' '),
+            _ => Some(c),
+        })
+        .collect();
+    stored == single || stored == openrecorder_engine::unquote_pasted_path(&single).as_ref()
 }
 
 /// Whether two stored/opened spellings name the same macro file:
@@ -19558,6 +19617,182 @@ mod tests {
                 .any(|(_, args)| *args == cron_remove_script(&old)),
             "old basename's cron block removed: {:?}",
             rec.calls()
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The healed-twin predicate covers every spelling the old
+    /// healing could store (CR dropped, LF to a space, padding
+    /// and one wrapping quote pair stripped, or the single-line
+    /// spelling kept when that literal name existed), and only
+    /// with proof on both sides: verbatim present, healed
+    /// spelling not a regular file.
+    #[test]
+    fn healed_schedule_twin_spellings_and_proof() {
+        fn keys(pairs: &[(&str, Option<bool>)]) -> HashMap<String, Option<SchedFileKey>> {
+            pairs
+                .iter()
+                .map(|(spelling, present)| {
+                    (
+                        spelling.to_string(),
+                        present.map(|is_file| SchedFileKey {
+                            is_file,
+                            hard: None,
+                            resolved: PathBuf::from(spelling),
+                        }),
+                    )
+                })
+                .collect()
+        }
+        for (verbatim, stored) in [
+            ("/tmp/a\nb.mcr", "/tmp/a b.mcr"),
+            ("/tmp/a\rb.mcr", "/tmp/ab.mcr"),
+            ("/tmp/a\r\nb.mcr", "/tmp/a b.mcr"),
+            ("/tmp/ padded .mcr ", "/tmp/ padded .mcr"),
+            ("\"/tmp/quoted.mcr\"", "/tmp/quoted.mcr"),
+            // Single-line spelling kept as-is (that literal name
+            // existed when the entry was stored).
+            ("\"/tmp/a\nb.mcr\"", "\"/tmp/a b.mcr\""),
+            ("\"/tmp/a\nb.mcr\"", "/tmp/a b.mcr"),
+        ] {
+            let proven = keys(&[(verbatim, Some(true)), (stored, Some(false))]);
+            assert!(
+                healed_schedule_twin(&proven, stored, verbatim),
+                "{stored:?} is the healed twin of {verbatim:?}"
+            );
+            // A real namesake at the healed spelling, a missing
+            // verbatim macro, or either side unverifiable: keep.
+            for pairs in [
+                vec![(verbatim, Some(true)), (stored, Some(true))],
+                vec![(verbatim, Some(false)), (stored, Some(false))],
+                vec![(verbatim, None), (stored, Some(false))],
+                vec![(verbatim, Some(true)), (stored, None)],
+            ] {
+                assert!(
+                    !healed_schedule_twin(&keys(&pairs), stored, verbatim),
+                    "{stored:?} vs {verbatim:?} with {pairs:?} must not heal"
+                );
+            }
+        }
+        // Unrelated and exact spellings never heal.
+        let proven = keys(&[
+            ("/tmp/a\nb.mcr", Some(true)),
+            ("/tmp/other.mcr", Some(false)),
+        ]);
+        assert!(!healed_schedule_twin(
+            &proven,
+            "/tmp/other.mcr",
+            "/tmp/a\nb.mcr"
+        ));
+        assert!(!healed_schedule_twin(
+            &proven,
+            "/tmp/a\nb.mcr",
+            "/tmp/a\nb.mcr"
+        ));
+    }
+
+    /// An entry stored under the healed spelling of the macro
+    /// being registered (padding stripped by an older build) is
+    /// the same schedule, not a second one: when the healed
+    /// spelling names no regular file and the verbatim macro is
+    /// present, registering the verbatim path replaces the
+    /// healed entry and removes its OS registration instead of
+    /// leaving both firing.
+    #[cfg(unix)]
+    #[test]
+    fn register_replaces_healed_twin_when_namesake_missing() {
+        let dir = tmpdir("reg_healed_twin");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let verbatim = dir.join(" padded .mcr ");
+        fs::write(&verbatim, "DELAY : 1\n").unwrap();
+        let healed = dir.join(" padded .mcr");
+        let old = file_entry(&healed.to_string_lossy(), Frequency::Daily);
+
+        let mut store = ScheduledMacros::at_path(dir.join("scheduled.json"));
+        store.all.push(old.clone());
+        let rec = Rec::default();
+        let env = test_env(rec.clone(), dir.join("LaunchAgents"));
+        let fresh = file_entry(&verbatim.to_string_lossy(), Frequency::Weekly);
+        let outcome = store.register(&fresh, &env);
+
+        assert_eq!(outcome.apply, ApplyOutcome::Applied);
+        assert_eq!(store.all.len(), 1, "no duplicate entry: {:?}", store.all);
+        assert_eq!(store.all[0].file, verbatim.to_string_lossy());
+        assert_eq!(store.all[0].frequency, Frequency::Weekly);
+        #[cfg(target_os = "linux")]
+        assert!(
+            rec.calls()
+                .iter()
+                .any(|(_, args)| *args == cron_remove_script(&old)),
+            "healed entry's cron block removed: {:?}",
+            rec.calls()
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The healed spelling can also be a real, different macro:
+    /// when it names an existing regular file, its entry is
+    /// ambiguous (a genuine namesake schedule, or an old healed
+    /// entry pointing at it) and registering the verbatim macro
+    /// must keep it rather than silently unscheduling the
+    /// namesake.
+    #[cfg(unix)]
+    #[test]
+    fn register_keeps_healed_entry_when_namesake_exists() {
+        let dir = tmpdir("reg_healed_namesake");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let verbatim = dir.join(" padded .mcr ");
+        fs::write(&verbatim, "DELAY : 1\n").unwrap();
+        let healed = dir.join(" padded .mcr");
+        fs::write(&healed, "DELAY : 2\n").unwrap();
+
+        let mut store = ScheduledMacros::at_path(dir.join("scheduled.json"));
+        store
+            .all
+            .push(file_entry(&healed.to_string_lossy(), Frequency::Daily));
+        let env = test_env(Rec::default(), dir.join("LaunchAgents"));
+        let fresh = file_entry(&verbatim.to_string_lossy(), Frequency::Weekly);
+        let outcome = store.register(&fresh, &env);
+
+        assert_eq!(outcome.apply, ApplyOutcome::Applied);
+        assert_eq!(store.all.len(), 2, "namesake kept: {:?}", store.all);
+        assert!(
+            store.all.iter().any(|e| e.file == healed.to_string_lossy()),
+            "namesake entry kept: {:?}",
+            store.all
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Removing the verbatim macro's schedule also removes its
+    /// healed twin (here the LF-to-space spelling an older build
+    /// stored) when that spelling names no regular file, so the
+    /// twin cannot keep firing after removal.
+    #[cfg(unix)]
+    #[test]
+    fn remove_also_removes_healed_twin_when_namesake_missing() {
+        let dir = tmpdir("remove_healed_twin");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let verbatim = dir.join("a\nb.mcr");
+        fs::write(&verbatim, "DELAY : 1\n").unwrap();
+        let healed = dir.join("a b.mcr");
+
+        let mut store = ScheduledMacros::at_path(dir.join("scheduled.json"));
+        store
+            .all
+            .push(file_entry(&healed.to_string_lossy(), Frequency::Daily));
+        let fresh = file_entry(&verbatim.to_string_lossy(), Frequency::Weekly);
+        store.all.push(fresh.clone());
+        let env = test_env(Rec::default(), dir.join("LaunchAgents"));
+        store.remove(&fresh, &env).unwrap();
+
+        assert!(
+            store.all.is_empty(),
+            "both entries removed: {:?}",
+            store.all
         );
         let _ = fs::remove_dir_all(&dir);
     }
