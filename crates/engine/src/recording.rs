@@ -24,6 +24,11 @@
 //!   when the fg window is not desktop/taskbar/self) → absolute.
 //! - Left/right button codes are swapped when the OS reports swapped buttons
 //!   or `Settings.InvertMouseButtons` is on.
+//! - Toggling a recording filter mid-chord keeps the chord whole:
+//!   a recorded modifier whose partner press was filtered out is
+//!   removed with its release instead of remaining as a bare tap,
+//!   and a recorded partner whose modifier press was filtered out
+//!   gains the modifier down (its release then pairs normally).
 //! - `flagsChanged` modifier inference stays platform-side: backends map
 //!   modifier events to plain VK `KeyDown`/`KeyUp` before calling
 //!   [`Recorder::on_key_event`]. `KeyPress` is never recorded.
@@ -390,6 +395,19 @@ pub struct Recorder {
     /// `Other(523)`.
     filtered_keys_down: Vec<i32>,
     filtered_buttons_down: Vec<MouseEventCodes>,
+    /// Recorded modifier keys (VK 160-165) still held whose chord
+    /// partner press — a non-modifier key, a mouse button, a
+    /// wheel tick — was dropped by a recording filter toggled
+    /// mid-chord. Pairing alone would leave a bare modifier tap
+    /// in the macro (the partner the user actually pressed is
+    /// missing), so at the modifier release the recorded down is
+    /// removed and the release dropped — unless a partner was
+    /// recorded after the filtered one, in which case the chord
+    /// stands with that partner. The mirror case needs no state:
+    /// a recorded partner whose modifier press was filtered out
+    /// synthesizes the modifier down from `filtered_keys_down`
+    /// (see `synthesize_filtered_modifiers`).
+    split_chord_modifiers: Vec<i32>,
     /// Stored release code pinned at each recorded button press,
     /// keyed by the raw (unswapped, double-click-folded) press
     /// code. `invert_mouse_buttons` and the OS button swap are
@@ -472,6 +490,7 @@ impl Recorder {
             hook_finalized: true,
             filtered_keys_down: Vec::new(),
             filtered_buttons_down: Vec::new(),
+            split_chord_modifiers: Vec::new(),
             recorded_buttons_down: Vec::new(),
             last_primary_click: None,
             last_key_press_recorded: None,
@@ -715,6 +734,12 @@ impl Recorder {
         if !self.accepts_events() {
             return;
         }
+        if !down && self.drop_split_modifier_release(vk) {
+            // Split chord: the partner was filtered out, so the
+            // recorded modifier down was removed with this
+            // release instead of leaving a bare modifier tap.
+            return;
+        }
         if !settings.enable_keyboard_recording {
             // Filter toggled off mid-hold: track the filtered press,
             // but a release pairing a recorded press still records
@@ -735,6 +760,12 @@ impl Recorder {
         } else if down {
             self.last_key_press_recorded = Some(true);
             self.filtered_keys_down.retain(|k| *k != vk);
+            if !self.has_unmatched_key_down(vk) {
+                // Fresh press, not auto-repeat of a held split
+                // chord: any stale split mark belongs to an
+                // earlier hold whose down is already gone.
+                self.split_chord_modifiers.retain(|k| *k != vk);
+            }
         } else if self.filtered_keys_down.contains(&vk) && !self.has_unmatched_key_down(vk) {
             // Press was filtered out; this release has no recorded
             // press to pair with.
@@ -768,6 +799,148 @@ impl Recorder {
         )
     }
 
+    fn is_modifier_vk(vk: i32) -> bool {
+        (MODIFIER_VK_MIN..=MODIFIER_VK_MAX).contains(&vk)
+    }
+
+    /// A chord partner press was just dropped by a recording
+    /// filter: every modifier whose recorded down is still
+    /// unmatched is now heading for a bare modifier tap unless a
+    /// later partner records (see `split_chord_modifiers`).
+    fn mark_split_chord_modifiers(&mut self) {
+        // One reverse pass: the latest recorded event per
+        // modifier decides whether its down is still unmatched.
+        let mut seen = [false; (MODIFIER_VK_MAX - MODIFIER_VK_MIN + 1) as usize];
+        let mut held = Vec::new();
+        for cmd in self.commands.iter().rev() {
+            if let Some((code, event)) = keyboard_info(cmd) {
+                if Self::is_modifier_vk(code) {
+                    let slot = &mut seen[(code - MODIFIER_VK_MIN) as usize];
+                    if !*slot {
+                        *slot = true;
+                        if event == KeyboardEventType::KeyDown {
+                            held.push(code);
+                        }
+                    }
+                }
+            }
+            if seen.iter().all(|s| *s) {
+                break;
+            }
+        }
+        for vk in held {
+            if !self.split_chord_modifiers.contains(&vk) {
+                self.split_chord_modifiers.push(vk);
+            }
+        }
+    }
+
+    /// Indices of `vk`'s unmatched recorded KeyDowns (auto-repeat
+    /// can record several) and whether a chord partner was
+    /// recorded after the first of them — a non-modifier key
+    /// press, a mouse button press or a wheel tick. Modifier
+    /// events, key/button releases and mouse moves do not count:
+    /// they do not give the modifier a chord to belong to.
+    fn split_modifier_downs(&self, vk: i32) -> Option<(Vec<usize>, bool)> {
+        // The unmatched segment starts after the latest recorded
+        // release of this modifier.
+        let segment_start = self
+            .commands
+            .iter()
+            .rposition(|cmd| keyboard_info(cmd) == Some((vk, KeyboardEventType::KeyUp)))
+            .map_or(0, |index| index + 1);
+        let downs: Vec<usize> = self.commands[segment_start..]
+            .iter()
+            .enumerate()
+            .filter(|(_, cmd)| keyboard_info(cmd) == Some((vk, KeyboardEventType::KeyDown)))
+            .map(|(index, _)| segment_start + index)
+            .collect();
+        let first_down = *downs.first()?;
+        let partner = self.commands[first_down + 1..].iter().any(|cmd| {
+            if let Some((code, event)) = keyboard_info(cmd) {
+                event == KeyboardEventType::KeyDown && !Self::is_modifier_vk(code)
+            } else {
+                matches!(
+                    cmd.lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .mouse_event_code(),
+                    Some(
+                        MouseEventCodes::LeftButtonDown
+                            | MouseEventCodes::RightButtonDown
+                            | MouseEventCodes::MiddleButtonDown
+                            | MouseEventCodes::Wheel
+                            | MouseEventCodes::HorizontalWheel
+                            | MouseEventCodes::Other(515 | 518 | 521 | 523 | 525)
+                    )
+                )
+            }
+        });
+        Some((downs, partner))
+    }
+
+    /// Modifier release for a split chord (see
+    /// `split_chord_modifiers`): when no partner was recorded,
+    /// remove the recorded down and report `true` so the caller
+    /// drops the release too — nothing of the chord remains.
+    /// With a recorded partner, or no unmatched down left (a
+    /// trim already took it), report `false` and let the normal
+    /// pairing paths record or drop the release.
+    fn drop_split_modifier_release(&mut self, vk: i32) -> bool {
+        if !self.split_chord_modifiers.contains(&vk) {
+            return false;
+        }
+        self.split_chord_modifiers.retain(|k| *k != vk);
+        // A filtered auto-repeat may have parked the modifier in
+        // `filtered_keys_down`; it is physically released now, so
+        // a later partner must not synthesize a down for it.
+        self.filtered_keys_down.retain(|k| *k != vk);
+        match self.split_modifier_downs(vk) {
+            Some((indices, false)) => {
+                for index in indices.into_iter().rev() {
+                    self.commands.remove(index);
+                }
+                // The modifier press is no longer in the list, so
+                // a later trim must not treat it as a recorded
+                // trigger press and eat an earlier genuine event.
+                self.last_key_press_recorded = Some(false);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// A chord partner is about to record while modifier presses
+    /// were filtered out: emit those modifier downs first, in
+    /// press order, so the partner does not play back without
+    /// its modifier. The synthesized downs pair with the real
+    /// releases through the normal unmatched-down paths, so the
+    /// modifiers leave `filtered_keys_down` here. Callers invoke
+    /// this after `add_delay`, immediately before adding the
+    /// partner command.
+    fn synthesize_filtered_modifiers(&mut self) {
+        let mut synthesized = false;
+        let mut index = 0;
+        while index < self.filtered_keys_down.len() {
+            let vk = self.filtered_keys_down[index];
+            if Self::is_modifier_vk(vk) && !self.has_unmatched_key_down(vk) {
+                self.filtered_keys_down.remove(index);
+                self.add(shared(KeyboardCommand {
+                    key_code: vk,
+                    key_event_type: KeyboardEventType::KeyDown,
+                }));
+                synthesized = true;
+            } else {
+                index += 1;
+            }
+        }
+        if synthesized {
+            // The modifier press is in the list now; a later trim
+            // may treat it as recorded, like a press that was
+            // never filtered.
+            self.last_key_press_recorded = Some(true);
+        }
+    }
+
     fn on_key_event_inner(
         &mut self,
         vk: i32,
@@ -784,6 +957,17 @@ impl Recorder {
         if event == KeyboardEventType::KeyPress {
             return;
         }
+        if event == KeyboardEventType::KeyUp
+            && Self::is_modifier_vk(vk)
+            && self.drop_split_modifier_release(vk)
+        {
+            // Split chord: the partner was filtered out, so the
+            // recorded modifier down was removed with this
+            // release instead of leaving a bare modifier tap.
+            // The keyup suppression is not consumed, like a held
+            // release pairing across a pause.
+            return;
+        }
         if !settings.enable_keyboard_recording {
             // Filter toggled off mid-hold (see `filtered_keys_down`):
             // track filtered presses, drop their releases, but still
@@ -796,6 +980,12 @@ impl Recorder {
                     self.last_key_press_recorded = Some(false);
                     if !self.filtered_keys_down.contains(&vk) {
                         self.filtered_keys_down.push(vk);
+                    }
+                    if !Self::is_modifier_vk(vk) {
+                        // A filtered chord partner: recorded
+                        // modifiers still held must not remain as
+                        // bare taps when they are released.
+                        self.mark_split_chord_modifiers();
                     }
                     return;
                 }
@@ -818,6 +1008,12 @@ impl Recorder {
             KeyboardEventType::KeyDown => {
                 self.last_key_press_recorded = Some(true);
                 self.filtered_keys_down.retain(|k| *k != vk);
+                if Self::is_modifier_vk(vk) && !self.has_unmatched_key_down(vk) {
+                    // Fresh press, not auto-repeat of a held split
+                    // chord: any stale split mark belongs to an
+                    // earlier hold whose down is already gone.
+                    self.split_chord_modifiers.retain(|k| *k != vk);
+                }
             }
             KeyboardEventType::KeyUp
                 if self.filtered_keys_down.contains(&vk) && !self.has_unmatched_key_down(vk) =>
@@ -863,6 +1059,11 @@ impl Recorder {
             self.just_resumed = false;
         }
         self.add_delay(host, hook_ms);
+        if event == KeyboardEventType::KeyDown && !Self::is_modifier_vk(vk) {
+            // Recorded chord partner: restore any modifier downs
+            // the filter dropped before it.
+            self.synthesize_filtered_modifiers();
+        }
         self.add(shared(KeyboardCommand {
             key_code: vk,
             key_event_type: event,
@@ -1048,6 +1249,10 @@ impl Recorder {
                 if !self.filtered_buttons_down.contains(&press) {
                     self.filtered_buttons_down.push(press);
                 }
+                // A filtered chord partner: recorded modifiers
+                // still held must not remain as bare taps when
+                // they are released.
+                self.mark_split_chord_modifiers();
                 return;
             }
             if let Some(press) = release_press_code {
@@ -1128,6 +1333,11 @@ impl Recorder {
             }
         }
         self.add_delay(host, hook_ms);
+        if press_code.is_some() && settings.enable_mouse_recording {
+            // Recorded chord partner: restore any modifier downs
+            // the keyboard filter dropped before it.
+            self.synthesize_filtered_modifiers();
+        }
         let mut cmd = self.mouse.create(x, y, code, 0, host, settings);
         if let Some(pinned) = pinned_up {
             // `create` applied the live swap; the release pairs
@@ -1178,7 +1388,13 @@ impl Recorder {
         host: &dyn PlatformHost,
         settings: &Settings,
     ) {
-        if !self.accepts_direct_feed(hook_ms) || !settings.enable_mouse_recording {
+        if !self.accepts_direct_feed(hook_ms) {
+            return;
+        }
+        if !settings.enable_mouse_recording {
+            // A filtered chord partner: recorded modifiers still
+            // held must not remain as bare taps when released.
+            self.mark_split_chord_modifiers();
             return;
         }
         let wheel_delta = wheel_delta_units(scroll.raw_delta, scroll.units_per_notch);
@@ -1186,6 +1402,9 @@ impl Recorder {
         // `MouseCommand` constructor for every mouse event — the delay
         // clock is sampled before the coordinate/foreground-window work.
         self.add_delay(host, hook_ms);
+        // Recorded chord partner: restore any modifier downs the
+        // keyboard filter dropped before it.
+        self.synthesize_filtered_modifiers();
         let cmd = if scroll.use_current_position {
             MouseCommand {
                 mouse_event_code: scroll.code,
@@ -1229,6 +1448,12 @@ impl Recorder {
             // Scroll during a pause / with the filter off must not
             // accumulate into the next recorded gesture.
             self.macos_scroll_remainder = (0, 0);
+            if self.accepts_events() && (delta_y != 0 || delta_x != 0) {
+                // A filtered chord partner: recorded modifiers
+                // still held must not remain as bare taps when
+                // they are released.
+                self.mark_split_chord_modifiers();
+            }
             return;
         }
         for (delta, code, slot) in [
@@ -1356,6 +1581,7 @@ impl InputRecorder for Recorder {
         self.just_resumed = false;
         self.filtered_keys_down.clear();
         self.filtered_buttons_down.clear();
+        self.split_chord_modifiers.clear();
         self.recorded_buttons_down.clear();
         self.last_primary_click = None;
         self.last_key_press_recorded = None;
@@ -1404,6 +1630,10 @@ impl InputRecorder for Recorder {
         // held, and its release must not record as an orphan into
         // the fresh list, nor pair with a different button's press
         // recorded after the clear.
+        // Split-chord marks point at downs in the emptied list:
+        // drop them, or a later fresh modifier tap would be
+        // removed as if its partner had been filtered.
+        self.split_chord_modifiers.clear();
         self.macos_scroll_remainder = (0, 0);
         // The offsets anchor points into the emptied list: reset it
         // so the next mouse event is a fresh first event (absolute /
@@ -1479,6 +1709,18 @@ impl InputRecorder for Recorder {
         self.paused = false;
         self.hook_finalized = true;
         self.sync_accepting();
+        // A split-chord modifier still held at stop (its partner
+        // was filtered out) must not end the macro as an
+        // unmatched down that leaves the modifier held for
+        // whatever plays after it. With a recorded partner the
+        // down stands, like any modifier held at stop.
+        for vk in std::mem::take(&mut self.split_chord_modifiers) {
+            if let Some((indices, false)) = self.split_modifier_downs(vk) {
+                for index in indices.into_iter().rev() {
+                    self.commands.remove(index);
+                }
+            }
+        }
         while self.commands.len() > 1
             && self
                 .commands
@@ -3091,6 +3333,204 @@ mod tests {
                 MouseEventCodes::LeftButtonDown,
                 MouseEventCodes::LeftButtonUp
             ]
+        );
+    }
+
+    /// Toggling a recording filter between a modifier press and
+    /// its chord partner must not split the chord: a recorded
+    /// modifier whose partner was filtered out must not remain as
+    /// a bare modifier tap (or an unmatched down at stop), and a
+    /// recorded partner whose modifier press was filtered out
+    /// must not play back without the modifier. The chord is
+    /// recorded whole or not at all, decided by the partner.
+    #[test]
+    fn filter_toggle_mid_chord_keeps_chord_whole() {
+        let keys = |rec: &Recorder| -> Vec<(i32, KeyboardEventType)> {
+            rec.commands().iter().filter_map(keyboard_info).collect()
+        };
+        let down = KeyboardEventType::KeyDown;
+        let up = KeyboardEventType::KeyUp;
+
+        // Modifier recorded, filter off before the main key: the
+        // main key is filtered, so the modifier pair goes too.
+        let (mut rec, mut host, mut settings) = started_recorder(0);
+        host.tick_ms = 10;
+        rec.on_key_event(162, down, &host, &settings);
+        settings.enable_keyboard_recording = false;
+        host.tick_ms = 20;
+        rec.on_key_event(0x41, down, &host, &settings);
+        host.tick_ms = 30;
+        rec.on_key_event(0x41, up, &host, &settings);
+        host.tick_ms = 40;
+        rec.on_key_event(162, up, &host, &settings);
+        assert_eq!(keys(&rec), vec![], "bare modifier tap left behind");
+
+        // Same split, but the filter is back on before the
+        // modifier release.
+        let (mut rec, mut host, mut settings) = started_recorder(0);
+        host.tick_ms = 10;
+        rec.on_key_event(162, down, &host, &settings);
+        settings.enable_keyboard_recording = false;
+        host.tick_ms = 20;
+        rec.on_key_event(0x41, down, &host, &settings);
+        host.tick_ms = 30;
+        rec.on_key_event(0x41, up, &host, &settings);
+        settings.enable_keyboard_recording = true;
+        host.tick_ms = 40;
+        rec.on_key_event(162, up, &host, &settings);
+        assert_eq!(keys(&rec), vec![], "bare modifier tap left behind");
+
+        // Two recorded modifiers, partner filtered: both go.
+        let (mut rec, mut host, mut settings) = started_recorder(0);
+        host.tick_ms = 10;
+        rec.on_key_event(162, down, &host, &settings);
+        host.tick_ms = 20;
+        rec.on_key_event(160, down, &host, &settings);
+        settings.enable_keyboard_recording = false;
+        host.tick_ms = 30;
+        rec.on_key_event(0x41, down, &host, &settings);
+        host.tick_ms = 40;
+        rec.on_key_event(0x41, up, &host, &settings);
+        host.tick_ms = 50;
+        rec.on_key_event(160, up, &host, &settings);
+        host.tick_ms = 60;
+        rec.on_key_event(162, up, &host, &settings);
+        assert_eq!(keys(&rec), vec![], "bare modifier taps left behind");
+
+        // Modifier filtered, filter on before the main key: the
+        // recorded main key gains its modifier down/up pair.
+        let (mut rec, mut host, mut settings) = started_recorder(0);
+        settings.enable_keyboard_recording = false;
+        host.tick_ms = 10;
+        rec.on_key_event(162, down, &host, &settings);
+        settings.enable_keyboard_recording = true;
+        host.tick_ms = 20;
+        rec.on_key_event(0x41, down, &host, &settings);
+        host.tick_ms = 30;
+        rec.on_key_event(0x41, up, &host, &settings);
+        host.tick_ms = 40;
+        rec.on_key_event(162, up, &host, &settings);
+        assert_eq!(
+            keys(&rec),
+            vec![(162, down), (0x41, down), (0x41, up), (162, up)],
+            "main key recorded without its modifier"
+        );
+
+        // A recorded partner after the filtered one keeps the
+        // modifier: only the filtered partner is missing.
+        let (mut rec, mut host, mut settings) = started_recorder(0);
+        host.tick_ms = 10;
+        rec.on_key_event(162, down, &host, &settings);
+        settings.enable_keyboard_recording = false;
+        host.tick_ms = 20;
+        rec.on_key_event(0x41, down, &host, &settings);
+        host.tick_ms = 30;
+        rec.on_key_event(0x41, up, &host, &settings);
+        settings.enable_keyboard_recording = true;
+        host.tick_ms = 40;
+        rec.on_key_event(0x42, down, &host, &settings);
+        host.tick_ms = 50;
+        rec.on_key_event(0x42, up, &host, &settings);
+        host.tick_ms = 60;
+        rec.on_key_event(162, up, &host, &settings);
+        assert_eq!(
+            keys(&rec),
+            vec![(162, down), (0x42, down), (0x42, up), (162, up)]
+        );
+
+        // An intentional modifier tap with no partner at all is
+        // recorded as before.
+        let (mut rec, mut host, settings) = started_recorder(0);
+        host.tick_ms = 10;
+        rec.on_key_event(162, down, &host, &settings);
+        host.tick_ms = 20;
+        rec.on_key_event(162, up, &host, &settings);
+        assert_eq!(keys(&rec), vec![(162, down), (162, up)]);
+
+        // Stop while a split modifier is still held: no unmatched
+        // modifier down at the end of the macro, and the genuine
+        // pair before it survives.
+        let (mut rec, mut host, mut settings) = started_recorder(0);
+        host.tick_ms = 10;
+        rec.on_key_event(0x42, down, &host, &settings);
+        host.tick_ms = 20;
+        rec.on_key_event(0x42, up, &host, &settings);
+        host.tick_ms = 30;
+        rec.on_key_event(162, down, &host, &settings);
+        settings.enable_keyboard_recording = false;
+        host.tick_ms = 40;
+        rec.on_key_event(0x41, down, &host, &settings);
+        let stopped = rec.stop();
+        let stopped_keys: Vec<_> = stopped.iter().filter_map(keyboard_info).collect();
+        assert_eq!(stopped_keys, vec![(0x42, down), (0x42, up)]);
+
+        // Modifier + click splits the same way across the two
+        // filters, in both directions.
+        let (mut rec, mut host, mut settings) = started_recorder(0);
+        host.tick_ms = 10;
+        rec.on_key_event(162, down, &host, &settings);
+        settings.enable_mouse_recording = false;
+        host.tick_ms = 20;
+        rec.on_mouse_button(5, 5, MouseEventCodes::LeftButtonDown, &host, &settings);
+        host.tick_ms = 30;
+        rec.on_mouse_button(5, 5, MouseEventCodes::LeftButtonUp, &host, &settings);
+        host.tick_ms = 40;
+        rec.on_key_event(162, up, &host, &settings);
+        assert_eq!(keys(&rec), vec![], "bare modifier tap left behind");
+        assert!(rec.commands().iter().all(|c| mouse_code(c).is_none()));
+
+        let (mut rec, mut host, mut settings) = started_recorder(0);
+        settings.enable_keyboard_recording = false;
+        host.tick_ms = 10;
+        rec.on_key_event(162, down, &host, &settings);
+        host.tick_ms = 20;
+        rec.on_mouse_button(5, 5, MouseEventCodes::LeftButtonDown, &host, &settings);
+        host.tick_ms = 30;
+        rec.on_mouse_button(5, 5, MouseEventCodes::LeftButtonUp, &host, &settings);
+        host.tick_ms = 40;
+        rec.on_key_event(162, up, &host, &settings);
+        assert_eq!(
+            keys(&rec),
+            vec![(162, down), (162, up)],
+            "click recorded without its modifier"
+        );
+        let codes: Vec<_> = rec.commands().iter().filter_map(mouse_code).collect();
+        assert_eq!(
+            codes,
+            vec![
+                MouseEventCodes::LeftButtonDown,
+                MouseEventCodes::LeftButtonUp
+            ]
+        );
+
+        // The macOS modifier feed splits and rejoins the same way.
+        let (mut rec, mut host, mut settings) = started_recorder(0);
+        host.tick_ms = 10;
+        rec.on_macos_modifier_event(162, true, &host, &settings);
+        settings.enable_keyboard_recording = false;
+        host.tick_ms = 20;
+        rec.on_key_event_macos(0x41, down, &host, &settings);
+        host.tick_ms = 30;
+        rec.on_key_event_macos(0x41, up, &host, &settings);
+        host.tick_ms = 40;
+        rec.on_macos_modifier_event(162, false, &host, &settings);
+        assert_eq!(keys(&rec), vec![], "bare modifier tap left behind");
+
+        let (mut rec, mut host, mut settings) = started_recorder(0);
+        settings.enable_keyboard_recording = false;
+        host.tick_ms = 10;
+        rec.on_macos_modifier_event(162, true, &host, &settings);
+        settings.enable_keyboard_recording = true;
+        host.tick_ms = 20;
+        rec.on_key_event_macos(0x41, down, &host, &settings);
+        host.tick_ms = 30;
+        rec.on_key_event_macos(0x41, up, &host, &settings);
+        host.tick_ms = 40;
+        rec.on_macos_modifier_event(162, false, &host, &settings);
+        assert_eq!(
+            keys(&rec),
+            vec![(162, down), (0x41, down), (0x41, up), (162, up)],
+            "main key recorded without its modifier"
         );
     }
 
