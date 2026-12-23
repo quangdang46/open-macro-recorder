@@ -354,6 +354,29 @@ pub fn open_url_control_char_error(url: &str) -> Option<&'static str> {
     None
 }
 
+/// Why an `OPEN FILE` launch must not reach the platform launcher,
+/// if the path or the arguments carry a NUL. Both are middle fields
+/// in the macro file, so an interior NUL from a hand-edited file (or
+/// a paste into the edit dialog) round-trips into playback. No path
+/// or argument can contain one: the Unix spawn APIs reject it, and
+/// the Windows shell reads its wide strings only up to the NUL, so
+/// it would launch the truncated prefix — a different program, or
+/// the right program with truncated parameters — than the macro
+/// shows, elevated when the command asks for that. Other control
+/// characters stay allowed: a tab is a legal Unix file-name
+/// character and reaches the launcher as one argument. The message
+/// never echoes the value: it can be arbitrarily long and the NUL
+/// is invisible anyway.
+pub fn open_file_nul_error(path: &str, arguments: &str) -> Option<&'static str> {
+    if path.contains('\0') {
+        return Some("the path contains a NUL character");
+    }
+    if arguments.contains('\0') {
+        return Some("the arguments contain a NUL character");
+    }
+    None
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tilde {
     /// Only at the very start of the string (a path target).
@@ -1013,6 +1036,31 @@ mod expand_tests {
         ] {
             assert_eq!(open_url_control_char_error(url), None, "{url:?}");
         }
+    }
+
+    #[test]
+    fn open_file_nul_in_path_or_arguments_is_rejected() {
+        // Regression: the OPEN FILE path and arguments are middle
+        // fields, so an interior NUL round-tripped into playback,
+        // where the Windows shell launched the truncated prefix
+        // (elevated, when asked) and the Unix spawn APIs rejected
+        // the value with a bare OS error. Both fields are refused
+        // with a message naming the field; other control
+        // characters (a tab in a Unix file name) stay allowed.
+        assert_eq!(
+            open_file_nul_error("/bin/true\0evil", ""),
+            Some("the path contains a NUL character")
+        );
+        assert_eq!(
+            open_file_nul_error("\0", "--flag"),
+            Some("the path contains a NUL character")
+        );
+        assert_eq!(
+            open_file_nul_error("/bin/true", "--flag\0evil"),
+            Some("the arguments contain a NUL character")
+        );
+        assert_eq!(open_file_nul_error("/tmp/my\tfile.txt", "--flag"), None);
+        assert_eq!(open_file_nul_error("", ""), None);
     }
 
     #[test]
