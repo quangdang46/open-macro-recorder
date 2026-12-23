@@ -7,6 +7,33 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Three more audit slices merged 2026-12-23 (merged head
+  d9f56a9, targeted green `-j1`: engine lib 7/0 IF WINDOW
+  IN FOCUS + 20/0 recent + 13/0 command parsers, ui lib
+  1/0 + 2/0 Xvfb dialog rejects): IF WINDOW IN FOCUS with
+  a blank or whitespace-only caption (hand-edited .mcr;
+  the dialog already rejects blank) now matches nothing
+  on all three paths (playback plain, playback regex,
+  dialog test button) instead of running the IF body for
+  any foreground window, closing the residual left by
+  the window-caption slice; explicit match-any (`*`,
+  `.*`) and the pinned empty-name IF PROCESS EXISTS
+  semantics are unchanged. Recording a recent file when
+  the caller hands in an over-cap list no longer evicts
+  the just-recorded entry: the cap is enforced before
+  the swap-to-front, so a past-cap entry records as new
+  and the last visible entry drops. The REPEAT edit
+  dialog refuses prompt text that mimics the random tail
+  (e.g. `How many : 1`, `x : 0 : 5`), which previously
+  saved fine but reloaded with the prompt truncated and
+  the mode flipped; near-miss prompts still round-trip
+  byte-identical. Residuals: a hand-edited .mcr line
+  mimicking the REPEAT tail still loads positionally
+  (indistinguishable from canonical tail plus trailing
+  extras, pinned), recent hardlink names still take two
+  slots and a failed clear/prune persist only logs,
+  real Windows/macOS/desktop behaviour remains DOC-20,
+  maintainer decisions, glyph/halftone oracle.
+- Three more audit slices merged 2026-12-23 (merged head
   73b3e58, targeted green `-j1`: engine lib 4/0 blank
   caption, app lib 2/0 truncated-exe gate, ui lib 1/0
   Xvfb detail flatten): CLOSE/SWITCH/MOVE/WAIT FOR WINDOW
