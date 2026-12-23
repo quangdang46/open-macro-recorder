@@ -7,6 +7,30 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Three more audit slices merged 2026-12-23
+  (merged head 60a2660, targeted green `-j1`:
+  engine lib play_macro 22/0, app runner bin
+  12/0 + compiled PLAY MACRO anchor 1/0, ui lib
+  browse seed/reject 10/0 Xvfb): Browse pickers
+  now seed from the field's real folder (deleted
+  folder falls back to the nearest existing
+  ancestor instead of a dead picker; edit-dialog
+  Browse seeds from the current field) and a
+  CR/LF pick into a single-line String field is
+  rejected with re-pick instead of being mangled
+  on OK; relative PLAY MACRO children anchor
+  verbatim inside non-UTF-8 folders instead of
+  falling back to the CWD (silently skipping the
+  child or running a CWD namesake); the bare
+  runner honours first-arg `--help`/`--version`
+  over a positional file instead of playing the
+  macro. Residuals: an imported macro anchors
+  to the document file, compiled exes still read
+  PLAY MACRO children from disk at run time,
+  edit-dialog fields loaded with a CR/LF path
+  still mangle on OK, real Windows/macOS/desktop
+  behaviour remains DOC-20, maintainer decisions,
+  glyph/halftone oracle.
+- Three more audit slices merged 2026-12-23
   (merged head 50e08b1, targeted green `-j1`:
   engine lib play_macro+duplicate_label+mouse-drag
   pins 26/0, app headless_play 7/0, ui lib
