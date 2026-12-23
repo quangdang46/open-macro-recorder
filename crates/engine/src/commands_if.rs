@@ -326,9 +326,25 @@ pub struct IfClipboardCommand {
 
 impl MacroCommand for IfClipboardCommand {
     fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
+        // Entry stop check like IF MESSAGE / SET CLIPBOARD: a stop
+        // landing after the worker's boundary check must not still
+        // read the clipboard (a portal read can block, and an
+        // oversize one queues a warning dialog) or apply the branch
+        // jump, which would move the reported last-played position
+        // into a branch that never ran.
+        if ctx.playback.is_stopped() {
+            return None;
+        }
         // Same condition as `eval_condition` (the edit-dialog `btnTest`
         // path) — both reduce to `flag != NOTEquals`.
         let ok = self.eval_condition(ctx.host);
+        if ctx.playback.is_stopped() {
+            // Stopped while the read was in flight: no branch jump,
+            // the playback boundary finishes the run (the same rule
+            // IF MESSAGE and the screen IF commands apply after a
+            // blocking evaluation).
+            return None;
+        }
         if_process(ok, ctx)
     }
     fn command_name(&self) -> &'static str {
@@ -1499,12 +1515,14 @@ mod tests {
         backend_warnings: Mutex<Vec<(String, String)>>,
         capture_calls: std::sync::atomic::AtomicUsize,
         pixel_calls: std::sync::atomic::AtomicUsize,
+        clipboard_calls: std::sync::atomic::AtomicUsize,
         cursor: Mutex<Option<(i32, i32)>>,
         set_cursor_calls: Mutex<Vec<(i32, i32)>>,
     }
 
     impl PlatformHost for MockHost {
         fn clipboard_get_text(&self) -> Option<String> {
+            self.clipboard_calls.fetch_add(1, Ordering::SeqCst);
             self.clipboard.clone()
         }
         fn foreground_window_title(&self) -> Option<String> {
@@ -1824,6 +1842,95 @@ mod tests {
             assert_eq!(got.is_none(), expect_true_branch, "case {:?} {:?}", ct, ne);
             assert_eq!(got, if expect_true_branch { None } else { Some(1) });
         }
+    }
+
+    #[test]
+    fn if_clipboard_stopped_never_reads_or_branches() {
+        // A stop landing after the worker's boundary check must not
+        // still read the clipboard (a portal read can block, an
+        // oversize one queues a warning) or apply the branch jump
+        // (entry check, like IF MESSAGE); a stop landing while the
+        // read is in flight must not apply the jump either. The
+        // clipboard below never equals the compared text, so an
+        // unguarded run would jump to the ELSE at index 1.
+        let commands = if_layout();
+        let labels = HashMap::new();
+        let settings = Settings::default();
+        let make_cmd = || IfClipboardCommand {
+            compared_text: "hello".into(),
+            contains: false,
+            not_equals: false,
+            compare_type: ClipboardCompareType::Equals,
+        };
+
+        // Stopped at entry: no read, no jump.
+        let mut repeaters = Vec::new();
+        let host = MockHost {
+            clipboard: Some("other".into()),
+            ..Default::default()
+        };
+        let mut playback = MockPlayback {
+            stopped: AtomicBool::new(true),
+            confirm: false,
+        };
+        let mut c = make_cmd();
+        let parts = base_parts(
+            &commands,
+            &labels,
+            &mut repeaters,
+            &host,
+            &mut playback,
+            &settings,
+        );
+        assert_eq!(run(0, parts, |cx| c.process(cx)), None);
+        assert_eq!(host.clipboard_calls.load(Ordering::SeqCst), 0);
+
+        // Stop lands during the read: the read happened, the jump
+        // must not.
+        struct StopOnReadHost {
+            stopped: Arc<AtomicBool>,
+        }
+        impl PlatformHost for StopOnReadHost {
+            fn clipboard_get_text(&self) -> Option<String> {
+                self.stopped.store(true, Ordering::Relaxed);
+                Some("other".into())
+            }
+        }
+        struct SharedStopPlayback {
+            stopped: Arc<AtomicBool>,
+        }
+        impl PlaybackHost for SharedStopPlayback {
+            fn is_stopped(&self) -> bool {
+                self.stopped.load(Ordering::Relaxed)
+            }
+            fn pause_playback(&mut self) {}
+            fn resume_playback(&mut self) {}
+            fn stop_playback(&mut self) {}
+            fn pause_play_wait_for_user(&mut self) {}
+            fn resume_play_wait_for_user(&mut self) {}
+        }
+        let stopped = Arc::new(AtomicBool::new(false));
+        let host = StopOnReadHost {
+            stopped: stopped.clone(),
+        };
+        let mut playback = SharedStopPlayback { stopped };
+        let mut repeaters = Vec::new();
+        let mut c = make_cmd();
+        let (own_kind, own_mouse_event_code) = crate::command::probe(&commands, 0);
+        let mut cx = CommandContext {
+            index: 0,
+            commands: &commands,
+            label_commands: &labels,
+            repeaters: &mut repeaters,
+            host: &host,
+            playback: &mut playback,
+            settings: &settings,
+            own_kind,
+            own_mouse_event_code,
+            compiled_runner: false,
+            structure: None,
+        };
+        assert_eq!(c.process(&mut cx), None);
     }
 
     #[test]
