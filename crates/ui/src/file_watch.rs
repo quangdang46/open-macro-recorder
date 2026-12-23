@@ -57,6 +57,16 @@
 //!   self-write TTL lapses, including right after the user answered
 //!   the previous prompt. A real `Changed` event for byte-identical
 //!   content still prompts once the TTL lapses, as before.
+//! - A macro opened through a symlink (final component or
+//!   parent) is watched under both spellings: the canonical
+//!   target and the as-opened alias, whose parent directory is
+//!   watched too. Retargeting the link changes what the open
+//!   path names without touching the target, so watching only
+//!   the target never prompted and the next save silently
+//!   overwrote the newly named file, which was never loaded.
+//!   Delete + recreate of the watched file queues the same
+//!   prompt (`Create`), since hard-link recreation and
+//!   unlink + symlink retargeting raise no `Modify` event.
 //! - Renaming/deleting the watched file's parent directory strands
 //!   the OS watch on the old inode; the parent-gone event marks the
 //!   watcher dead (and `sync_file_watch` also compares the parent
@@ -190,6 +200,16 @@ const CANON_SKIP_TTL: std::time::Duration = std::time::Duration::from_secs(300);
 struct CanonState {
     cache: HashMap<PathBuf, (PathBuf, std::time::Instant)>,
     skip: HashMap<PathBuf, std::time::Instant>,
+    /// Canonical path -> most recent differently-spelled path
+    /// that resolved to it (opened through a symlink). The
+    /// open/save caller canonicalises before arming, so by the
+    /// time [`FileWatch::watch`] sees the canonical path the
+    /// as-opened spelling is otherwise lost; this registry lets
+    /// the watcher also watch that spelling's parent and catch
+    /// the link being retargeted. Short-lived like the cache:
+    /// only a spelling canonicalised moments ago (the same
+    /// open/save operation) is adopted.
+    aliases: HashMap<PathBuf, (PathBuf, std::time::Instant)>,
 }
 
 static CANON_STATE: Mutex<Option<CanonState>> = Mutex::new(None);
@@ -249,8 +269,17 @@ where
         st.cache
             .retain(|_, (_, at)| now.duration_since(*at) < cache_ttl);
         st.skip.retain(|_, retry_at| *retry_at > now);
+        st.aliases
+            .retain(|_, (_, at)| now.duration_since(*at) < cache_ttl);
         if let Some((resolved, _)) = st.cache.get(&spelling) {
-            return resolved.clone();
+            let resolved = resolved.clone();
+            if spelling != resolved {
+                if st.aliases.len() > 128 {
+                    st.aliases.clear();
+                }
+                st.aliases.insert(resolved.clone(), (spelling, now));
+            }
+            return resolved;
         }
         if st.skip.contains_key(&spelling) || budget.is_zero() {
             return spelling;
@@ -282,6 +311,12 @@ where
             // and that must not re-probe a share that died while
             // the prompt was up.
             st.cache.insert(resolved.clone(), (resolved.clone(), now));
+            if spelling != resolved {
+                if st.aliases.len() > 128 {
+                    st.aliases.clear();
+                }
+                st.aliases.insert(resolved.clone(), (spelling.clone(), now));
+            }
             st.cache.insert(spelling, (resolved.clone(), now));
             resolved
         }
@@ -333,6 +368,14 @@ pub struct FileWatch {
     dead: Arc<AtomicBool>,
     /// The file currently being watched (for tests/diagnostics).
     watched: PathBuf,
+    /// The as-opened spelling when it differs from the canonical
+    /// `watched` (opened through a symlinked final component or
+    /// parent): its parent is watched too, so retargeting that
+    /// link — which changes what the open path names without
+    /// touching the canonical target — still queues the prompt
+    /// instead of letting the next save silently overwrite the
+    /// newly named file, which was never loaded.
+    alias: Option<PathBuf>,
     /// `(dev, ino)` of the parent directory at arm time. The OS
     /// watch follows the directory inode, so if the parent is
     /// renamed/deleted and recreated at the same path, the watch is
@@ -340,6 +383,9 @@ pub struct FileWatch {
     /// are never delivered — identity mismatch marks it stale.
     #[cfg(unix)]
     parent_id: Option<(u64, u64)>,
+    /// Same stale-watch identity for the alias parent.
+    #[cfg(unix)]
+    alias_parent_id: Option<(u64, u64)>,
 }
 
 /// `(dev, ino)` identity of a directory, for stale-watch detection.
@@ -1338,7 +1384,9 @@ fn queue_pending(pending: &Mutex<Vec<PathBuf>>, path: PathBuf) {
 /// notify watcher body — extracted so `watch` can wrap it in
 /// `catch_unwind` (the callback may run on FSEvents' C-callback
 /// thread). Mirrors `MainForm.InitFileSystemWatcher` subscribing
-/// ONLY `Changed`: Created/Deleted produce no prompt. Within Modify,
+/// ONLY `Changed`: Deleted produces no prompt, but Created of the
+/// watched file (or its alias) does — see the `Create` arm below.
+/// Within Modify,
 /// FSW `Changed` covers data/size/timestamp writes; notify's
 /// `Metadata` (chmod/attrib) kind has no FSW `Changed` counterpart —
 /// an attribute touch must not prompt.
@@ -1359,6 +1407,7 @@ fn queue_pending(pending: &Mutex<Vec<PathBuf>>, path: PathBuf) {
 fn notify_cb(
     res: notify::Result<notify::Event>,
     watched: &Path,
+    alias: Option<&Path>,
     pending: &Mutex<Vec<PathBuf>>,
     self_writes: &Mutex<HashMap<PathBuf, (Vec<u8>, std::time::Instant)>>,
     writing: &AtomicBool,
@@ -1395,7 +1444,14 @@ fn notify_cb(
         EventKind::Remove(RemoveKind::Folder)
             | EventKind::Modify(ModifyKind::Name(RenameMode::From))
     ) {
-        if let Some(parent) = watched.parent() {
+        // Either parent stranding (canonical or alias) kills the
+        // watch the same way: events under the recreated
+        // directory would never arrive.
+        for parent in [Some(watched), alias]
+            .into_iter()
+            .flatten()
+            .filter_map(|p| p.parent())
+        {
             if event
                 .paths
                 .iter()
@@ -1434,14 +1490,23 @@ fn notify_cb(
         }
         return;
     }
+    // `Create` counts too: delete + recreate is an external
+    // replacement like rename-over, but some shapes raise no
+    // `Modify` at all — recreating by hard link, or retargeting
+    // a symlink with unlink + symlink (`ln -sf`) — so filtering
+    // it out silently missed the new content and the next Save
+    // overwrote it unseen. Our own first save creates via
+    // tmp + rename inside the `writing` window (dropped above)
+    // and its rename echo is content-suppressed below.
     if !matches!(
         event.kind,
-        EventKind::Modify(
-            ModifyKind::Data(_)
-                | ModifyKind::Any
-                | ModifyKind::Other
-                | ModifyKind::Name(RenameMode::To | RenameMode::Any)
-        )
+        EventKind::Create(_)
+            | EventKind::Modify(
+                ModifyKind::Data(_)
+                    | ModifyKind::Any
+                    | ModifyKind::Other
+                    | ModifyKind::Name(RenameMode::To | RenameMode::Any)
+            )
     ) {
         return;
     }
@@ -1453,11 +1518,22 @@ fn notify_cb(
         // candidate is computed ONCE and reused for the match, the
         // echo check and the queued spelling — canonicalising the
         // parent separately for each tripled the filesystem probes
-        // on this thread per event.
+        // on this thread per event. The alias spelling (opened
+        // through a symlink) matches the same way, so retargeting
+        // the link queues even though the canonical target is
+        // untouched.
         let candidate = event_candidate(&p, watched);
-        if !candidate_matches(&p, &candidate, watched) {
+        let candidate = if candidate_matches(&p, &candidate, watched) {
+            candidate
+        } else if let Some(alias) = alias {
+            let alias_candidate = event_candidate(&p, alias);
+            if !candidate_matches(&p, &alias_candidate, alias) {
+                continue;
+            }
+            alias_candidate
+        } else {
             continue;
-        }
+        };
         if is_self_write_echo(&p, &candidate, self_writes, true) {
             continue;
         }
@@ -1594,13 +1670,32 @@ impl FileWatch {
     /// filter events down to `path` itself (FSW's `Filter` semantics).
     /// Returns `None` when there is no parent to watch.
     pub fn watch(path: &Path) -> Option<Self> {
+        // The as-opened spelling, when it differs from the
+        // canonical target: either `path` itself spells it, or
+        // the caller canonicalised moments ago and the registry
+        // in `canon` still holds it.
+        let spelling = lexical(path);
         let path = &canon(path);
         let parent = path.parent()?;
         if parent.as_os_str().is_empty() {
             return None;
         }
         let _ = path.file_name()?;
+        let alias = if spelling != *path {
+            Some(spelling)
+        } else {
+            let guard = CANON_STATE.lock().unwrap_or_else(|e| e.into_inner());
+            guard.as_ref().and_then(|st| {
+                st.aliases.get(path).and_then(|(alias, at)| {
+                    (alias != path && at.elapsed() < CANON_CACHE_TTL).then(|| alias.clone())
+                })
+            })
+        }
+        .filter(|alias| {
+            alias.parent().is_some_and(|p| !p.as_os_str().is_empty()) && alias.file_name().is_some()
+        });
         let watched_cb = path.to_path_buf();
+        let alias_cb = alias.clone();
 
         let pending: Arc<Mutex<Vec<PathBuf>>> = Arc::new(Mutex::new(Vec::new()));
         let self_writes: Arc<Mutex<HashMap<PathBuf, (Vec<u8>, std::time::Instant)>>> =
@@ -1619,6 +1714,7 @@ impl FileWatch {
                 notify_cb(
                     res,
                     &watched_cb,
+                    alias_cb.as_deref(),
                     &pending_cb,
                     &self_writes_cb,
                     &writing_cb,
@@ -1644,6 +1740,28 @@ impl FileWatch {
                 )
             })
             .ok()?;
+        // Also watch the alias parent (unless it is the directory
+        // already watched — the link sits beside its target, and
+        // the callback matching covers it): retargeting the link
+        // is an event there, not in the target's directory. A
+        // failure here degrades to the canonical watch alone but
+        // marks the watcher dead, so the next open/save retries
+        // the full arm instead of silently never prompting for
+        // a retarget.
+        if let Some(alias_parent) = alias.as_deref().and_then(|a| a.parent()) {
+            if alias_parent != parent
+                && watcher
+                    .watch(alias_parent, RecursiveMode::NonRecursive)
+                    .is_err()
+            {
+                dead.store(true, Ordering::SeqCst);
+                openrecorder_engine::err_line!(
+                    "openrecorder: cannot watch {}; \
+                     external-change prompts paused until the next open/save",
+                    crate::file_drop::path_notice_line(alias_parent)
+                );
+            }
+        }
         Some(Self {
             _watcher: watcher,
             pending,
@@ -1652,6 +1770,9 @@ impl FileWatch {
             write_snapshot: Mutex::new(None),
             dead,
             watched: path.to_path_buf(),
+            #[cfg(unix)]
+            alias_parent_id: alias.as_deref().and_then(|a| a.parent()).and_then(dir_id),
+            alias,
             #[cfg(unix)]
             parent_id: dir_id(parent),
         })
@@ -1871,10 +1992,18 @@ impl FileWatch {
     pub fn is_stale(&self) -> bool {
         #[cfg(unix)]
         {
-            match (self.parent_id, self.watched.parent()) {
+            let canonical_stale = match (self.parent_id, self.watched.parent()) {
                 (Some(armed), Some(parent)) => dir_id(parent) != Some(armed),
                 _ => false,
-            }
+            };
+            let alias_stale = match (
+                self.alias_parent_id,
+                self.alias.as_deref().and_then(|a| a.parent()),
+            ) {
+                (Some(armed), Some(parent)) => dir_id(parent) != Some(armed),
+                _ => false,
+            };
+            canonical_stale || alias_stale
         }
         #[cfg(not(unix))]
         {
@@ -2170,6 +2299,7 @@ mod tests {
             notify_cb(
                 Ok(ev),
                 &watched,
+                None,
                 &pending,
                 &self_writes,
                 &writing,
@@ -2234,6 +2364,7 @@ mod tests {
         notify_cb(
             Ok(event()),
             &watched,
+            None,
             &pending,
             &self_writes,
             &writing,
@@ -2256,6 +2387,7 @@ mod tests {
         notify_cb(
             Ok(event()),
             &watched,
+            None,
             &pending,
             &self_writes,
             &writing,
@@ -2279,6 +2411,7 @@ mod tests {
         notify_cb(
             Ok(event()),
             &watched,
+            None,
             &pending,
             &self_writes,
             &writing,
@@ -2306,6 +2439,7 @@ mod tests {
         notify_cb(
             Err(notify::Error::generic("watch limit reached")),
             Path::new("/tmp/macro.mcr"),
+            None,
             &pending,
             &self_writes,
             &writing,
@@ -2338,6 +2472,7 @@ mod tests {
             notify_cb(
                 Ok(ev),
                 &watched,
+                None,
                 &pending,
                 &self_writes,
                 &writing,
@@ -2377,6 +2512,7 @@ mod tests {
         notify_cb(
             Ok(ev),
             &watched,
+            None,
             &pending,
             &self_writes,
             &writing,
@@ -2415,7 +2551,15 @@ mod tests {
         let watched = canon(&file);
         let fire_rescan = || {
             let ev = notify::Event::new(EventKind::Other).set_flag(Flag::Rescan);
-            notify_cb(Ok(ev), &watched, &pending, &self_writes, &writing, &dead);
+            notify_cb(
+                Ok(ev),
+                &watched,
+                None,
+                &pending,
+                &self_writes,
+                &writing,
+                &dead,
+            );
         };
 
         fire_rescan();
@@ -2503,7 +2647,15 @@ mod tests {
 
         for _ in 0..3 {
             let ev = notify::Event::new(EventKind::Other).set_flag(Flag::Rescan);
-            notify_cb(Ok(ev), &watched, &pending, &self_writes, &writing, &dead);
+            notify_cb(
+                Ok(ev),
+                &watched,
+                None,
+                &pending,
+                &self_writes,
+                &writing,
+                &dead,
+            );
         }
         assert!(
             pending.lock().unwrap().is_empty(),
@@ -2513,7 +2665,15 @@ mod tests {
         // A real Changed event past the TTL still prompts, even for
         // byte-identical content.
         let ev = notify::Event::new(EventKind::Modify(ModifyKind::Any)).add_path(watched.clone());
-        notify_cb(Ok(ev), &watched, &pending, &self_writes, &writing, &dead);
+        notify_cb(
+            Ok(ev),
+            &watched,
+            None,
+            &pending,
+            &self_writes,
+            &writing,
+            &dead,
+        );
         assert_eq!(
             pending.lock().unwrap().len(),
             1,
@@ -2525,7 +2685,15 @@ mod tests {
         // the dropped events may have included that change.
         std::fs::write(&file, "DELAY : 9\n").unwrap();
         let ev = notify::Event::new(EventKind::Other).set_flag(Flag::Rescan);
-        notify_cb(Ok(ev), &watched, &pending, &self_writes, &writing, &dead);
+        notify_cb(
+            Ok(ev),
+            &watched,
+            None,
+            &pending,
+            &self_writes,
+            &writing,
+            &dead,
+        );
         assert_eq!(
             pending.lock().unwrap().len(),
             1,
@@ -2557,6 +2725,7 @@ mod tests {
             notify_cb(
                 Ok(ev),
                 w.watched_path(),
+                None,
                 &w.pending,
                 &w.self_writes,
                 &w.writing,
@@ -2620,6 +2789,7 @@ mod tests {
         notify_cb(
             Ok(ev),
             w.watched_path(),
+            None,
             &w.pending,
             &w.self_writes,
             &w.writing,
@@ -2668,7 +2838,15 @@ mod tests {
             let writing = AtomicBool::new(false);
             let dead = AtomicBool::new(false);
             let ev = notify::Event::new(kind).add_path(path);
-            notify_cb(Ok(ev), &watched, &pending, &self_writes, &writing, &dead);
+            notify_cb(
+                Ok(ev),
+                &watched,
+                None,
+                &pending,
+                &self_writes,
+                &writing,
+                &dead,
+            );
             assert!(pending.lock().unwrap().is_empty(), "parent-gone queued");
             dead.load(Ordering::SeqCst)
         };
@@ -2724,6 +2902,7 @@ mod tests {
         notify_cb(
             Ok(ev),
             w.watched_path(),
+            None,
             &w.pending,
             &w.self_writes,
             &w.writing,
@@ -2922,6 +3101,7 @@ mod tests {
             notify_cb(
                 Ok(ev),
                 &watched,
+                None,
                 &pending,
                 &self_writes,
                 &writing,
@@ -3167,6 +3347,7 @@ mod tests {
                 notify_cb(
                     Ok(ev),
                     &watched,
+                    None,
                     pending,
                     self_writes,
                     &writing,
@@ -3652,6 +3833,7 @@ mod tests {
             notify_cb(
                 Ok(ev),
                 w.watched_path(),
+                None,
                 &w.pending,
                 &w.self_writes,
                 &w.writing,
@@ -3888,5 +4070,98 @@ mod tests {
         assert!(message.chars().count() <= 384 + 96, "{message:?}");
         assert!(message.contains('\u{2026}'), "{message:?}");
         assert!(message.contains("tail.mcr"), "{message:?}");
+    }
+
+    /// A macro opened through a symlink: retargeting the link
+    /// changes what the open path names without touching the
+    /// canonical target, so watching only the target never
+    /// prompted and the next save silently overwrote the newly
+    /// named file. Both retarget shapes must queue — unlink +
+    /// symlink (`ln -sf`, a bare `Create`) and rename-over.
+    /// Arming goes through the canonical path, like the
+    /// open/save caller, so the alias must be recovered from
+    /// the `canon` registry.
+    #[cfg(unix)]
+    #[test]
+    fn watch_reports_symlink_retarget_of_opened_path() {
+        let dir = std::env::temp_dir().join(format!("orw-alias-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let target_dir = dir.join("targets");
+        let link_dir = dir.join("links");
+        std::fs::create_dir_all(&target_dir).unwrap();
+        std::fs::create_dir_all(&link_dir).unwrap();
+        let one = target_dir.join("one.mcr");
+        let two = target_dir.join("two.mcr");
+        std::fs::write(&one, "DELAY : 1\n").unwrap();
+        std::fs::write(&two, "DELAY : 2\n").unwrap();
+        let link = link_dir.join("macro.mcr");
+        std::os::unix::fs::symlink(&one, &link).unwrap();
+
+        // Caller shape: canonicalise first, then arm.
+        let w = FileWatch::watch(&canon(&link)).expect("watcher");
+        assert_eq!(w.alias.as_deref(), Some(lexical(&link).as_path()));
+        let _ = w.take_pending();
+
+        // Unlink + symlink retarget: only a Create for the link.
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&two, &link).unwrap();
+        assert!(
+            !wait_pending(&w, Duration::from_secs(5)).is_empty(),
+            "unlink+symlink retarget never queued a prompt"
+        );
+        let _ = drain_until_quiet(&w, Duration::from_millis(500), Duration::from_secs(5));
+
+        // Rename-over retarget back to the first target.
+        let tmp_link = link_dir.join("macro.mcr.new");
+        std::os::unix::fs::symlink(&one, &tmp_link).unwrap();
+        std::fs::rename(&tmp_link, &link).unwrap();
+        assert!(
+            !wait_pending(&w, Duration::from_secs(5)).is_empty(),
+            "rename-over retarget never queued a prompt"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Delete + recreate of the watched file itself queues via
+    /// `Create` (hard-link recreation raises no `Modify`), while
+    /// a sibling creation still does not.
+    #[test]
+    fn notify_cb_create_of_watched_file_queues() {
+        use notify::event::CreateKind;
+        let dir = std::env::temp_dir().join(format!("orw-create-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("recreated.mcr");
+        std::fs::write(&file, "DELAY : 1\n").unwrap();
+
+        let pending: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+        let self_writes: Mutex<HashMap<PathBuf, (Vec<u8>, std::time::Instant)>> =
+            Mutex::new(HashMap::new());
+        let writing = AtomicBool::new(false);
+        let watched = canon(&file);
+        let fire_create = |path: PathBuf| {
+            notify_cb(
+                Ok(notify::Event::new(EventKind::Create(CreateKind::File)).add_path(path)),
+                &watched,
+                None,
+                &pending,
+                &self_writes,
+                &writing,
+                &AtomicBool::new(false),
+            );
+        };
+        fire_create(dir.join("sibling.mcr"));
+        assert!(
+            pending.lock().unwrap().is_empty(),
+            "sibling create queued a prompt"
+        );
+        fire_create(canon(&file));
+        assert_eq!(
+            pending.lock().unwrap().len(),
+            1,
+            "recreate of the watched file did not queue"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
