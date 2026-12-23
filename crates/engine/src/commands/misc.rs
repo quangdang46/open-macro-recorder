@@ -128,6 +128,16 @@ impl MacroCommand for UrlCommand {
         if ctx.playback.is_stopped() {
             return None;
         }
+        // A hand-edited macro can carry control characters the edit
+        // dialog rejects: a NUL would truncate the target at the
+        // Windows shell boundary and a tab inside a URL is stripped
+        // by browsers, either way launching a different target than
+        // the one shown. Fail like a launch error instead. Scheme
+        // and local-path targets otherwise stay unrestricted, as
+        // before.
+        if let Some(e) = crate::macro_path::open_url_control_char_error(&self.url) {
+            panic!("could not open the address: {e}");
+        }
         if let Err(e) = ctx
             .host
             .open_url_checked_stoppable(&self.url, &|| ctx.playback.is_stopped())
@@ -1965,6 +1975,38 @@ mod tests {
         run(&mut f, &host, &mut pb);
         assert!(host.opened_urls.lock().unwrap().is_empty());
         assert!(host.opened_files.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn open_url_with_control_characters_fails_without_launching() {
+        // Regression: a hand-edited macro could carry a NUL or a
+        // tab inside the URL past the edit dialog's validation; the
+        // launcher/browser would then open a different target than
+        // the one shown (NUL truncation, tab-stripping before `@`).
+        // Playback must fail like a launch error and launch nothing,
+        // while scheme/local-path targets stay unrestricted.
+        let host = MockHost::new(10, 10);
+        let mut pb = playback();
+        for url in [
+            "https://example.com/\0evil",
+            "https://good.example\t@evil.example",
+        ] {
+            let mut u = UrlCommand { url: url.into() };
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                run(&mut u, &host, &mut pb);
+            }));
+            assert!(result.is_err(), "{url:?} should fail playback");
+        }
+        assert!(host.opened_urls.lock().unwrap().is_empty());
+        // A handler scheme and a local path still dispatch verbatim.
+        for url in ["mailto:a@example.com", "~/page.html"] {
+            let mut u = UrlCommand { url: url.into() };
+            run(&mut u, &host, &mut pb);
+        }
+        assert_eq!(
+            *host.opened_urls.lock().unwrap(),
+            ["mailto:a@example.com", "~/page.html"]
+        );
     }
 
     #[test]
