@@ -253,6 +253,23 @@ fn run_with(
     }
 }
 
+/// The `--help`/`--version` request `main` honours before playing,
+/// if any: the flag as the FIRST argument on the bare template —
+/// the same first-arg contract the GUI, launcher and compile
+/// binaries (and the README) give, so `--help file.mcr` prints
+/// usage instead of playing the macro, and an unknown flag before
+/// `--help` stays a usage error. Help after the file
+/// (`runner file.mcr -h`) still plays the file, and after `--` the
+/// flag spelling is a file name. `no_embedded` is
+/// [`no_embedded_payload`] on the own-exe image: a compiled exe
+/// ignores argv entirely, so it never honours either flag.
+fn info_flag_to_honour(argv: &[OsString], no_embedded: bool) -> Option<app::cli::InfoFlag> {
+    if !no_embedded {
+        return None;
+    }
+    app::cli::info_flag(argv.first().map(OsString::as_os_str))
+}
+
 fn main() -> ExitCode {
     // Linux clipboard-serve helper subprocess: a compiled macro
     // that ends with SET CLIPBOARD must leave the text pasteable
@@ -273,29 +290,20 @@ fn main() -> ExitCode {
         openrecorder_app::RUNNER_TEMPLATE_MARKER.as_ptr(),
         openrecorder_app::RUNNER_TEMPLATE_MARKER.len(),
     ));
-    // `-h`/`--help` only applies when there is nothing to play: the
-    // specified `extp_etl` runner ignores argv entirely, so a compiled
-    // exe invoked as `macro.exe --help` must still play its embedded
-    // payload, and `runner file.mcr -h` plays the file.
+    // `-h`/`--help` as the first argument applies only on the bare
+    // template: the specified `extp_etl` runner ignores argv
+    // entirely, so a compiled exe invoked as `macro.exe --help`
+    // must still play its embedded payload, and
+    // `runner file.mcr -h` plays the file.
     // `args_os`, not the lossy variant: the positional payload path
     // may be non-UTF-8 (legal on Unix) and must open verbatim.
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
-    // `--` ends option scanning: only the region BEFORE it can carry a
-    // help flag, and anything after it is a positional payload
-    // candidate (`-- -h` plays the file named `-h`, never usage).
-    let help_region = match args.iter().position(|a| a == "--") {
-        Some(i) => &args[..i],
-        None => &args[..],
-    };
-    let help = help_region.iter().any(|a| a == "-h" || a == "--help");
-    let version = help_region.iter().any(|a| a == "-V" || a == "--version");
-    let has_positional = !positional_args(&args).is_empty();
     // Read the own-exe image once up front — `run` needs it either way,
     // and the help-check below reuses the same bytes instead of a
     // second read+scan of a potentially tens-of-MB compiled exe.
     let self_bytes = read_self_bytes();
-    // Honour `-h` only when there is genuinely nothing to play: no
-    // positional payload AND no embedded one. An unreadable own-exe
+    // Honour a first-arg `-h`/`--version` only when there is no
+    // embedded payload to play. An unreadable own-exe
     // (deleted/replaced binary mid-upgrade) also counts as no
     // embedded payload: it cannot play one either way, so `--help`
     // must still print usage and an unknown flag must still be a
@@ -303,13 +311,16 @@ fn main() -> ExitCode {
     // playing a positional file. A bare invocation still falls
     // through to run(), which reports the real read error.
     let no_embedded = no_embedded_payload(&self_bytes);
-    if help && !has_positional && no_embedded {
-        openrecorder_engine::out_line!("{USAGE}");
-        return ExitCode::SUCCESS;
-    }
-    if version && !has_positional && no_embedded {
-        openrecorder_engine::out_line!("{}", app::cli::version_line("openrecorder-run"));
-        return ExitCode::SUCCESS;
+    match info_flag_to_honour(&args, no_embedded) {
+        Some(app::cli::InfoFlag::Help) => {
+            openrecorder_engine::out_line!("{USAGE}");
+            return ExitCode::SUCCESS;
+        }
+        Some(app::cli::InfoFlag::Version) => {
+            openrecorder_engine::out_line!("{}", app::cli::version_line("openrecorder-run"));
+            return ExitCode::SUCCESS;
+        }
+        None => {}
     }
     // Bare template + unknown flag: usage error instead of silently
     // dropping the flag and playing (or reporting "No embedded macro").
@@ -535,6 +546,44 @@ mod tests {
         for flag in ["--help", "-h", "--bogus=x", "--hel=x", "-x=1"] {
             assert_eq!(no_value_flag(OsStr::new(flag)), None, "{flag}");
         }
+    }
+
+    #[test]
+    fn info_flag_first_arg_wins_over_positional_on_bare_template() {
+        use app::cli::InfoFlag;
+        // README contract for every executable: `--help`/`--version`
+        // as the FIRST argument prints and exits 0. On the bare
+        // template `openrecorder-run --help file.mcr` used to play
+        // the macro instead (the any-position help scan required no
+        // positional), injecting input for a help request — the GUI,
+        // launcher and compile binaries all honour the first-arg
+        // flag even with more arguments after it.
+        for (parts, want) in [
+            (vec!["--help"], Some(InfoFlag::Help)),
+            (vec!["-h", "x.mcr"], Some(InfoFlag::Help)),
+            (vec!["--help", "x.mcr"], Some(InfoFlag::Help)),
+            (vec!["--version", "x.mcr"], Some(InfoFlag::Version)),
+            (vec!["-V", "--bogus"], Some(InfoFlag::Version)),
+            // Help AFTER the file still plays it (the pinned
+            // `runner file.mcr -h` behaviour), and an unknown flag
+            // before `--help` is a usage error, not masked by it —
+            // same order rule as `openrecorder-compile`.
+            (vec!["x.mcr", "--help"], None),
+            (vec!["--bogus", "--help"], None),
+            // After `--` the flag spelling is a file name.
+            (vec!["--", "--help"], None),
+            (vec!["x.mcr"], None),
+            (vec![], None),
+        ] {
+            assert_eq!(info_flag_to_honour(&argv(&parts), true), want, "{parts:?}");
+        }
+        // A compiled exe (embedded payload) ignores argv entirely:
+        // `--help` first still plays the embedded macro.
+        assert_eq!(info_flag_to_honour(&argv(&["--help"]), false), None);
+        assert_eq!(
+            info_flag_to_honour(&argv(&["--version", "x.mcr"]), false),
+            None
+        );
     }
 
     #[test]
