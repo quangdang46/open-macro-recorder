@@ -631,7 +631,7 @@ impl DiskSnapshot {
     /// matches — overwriting it loses nothing. An xattr-only
     /// external change is not detected (the watcher filters
     /// metadata events the same way).
-    fn matches_current(&self, path: &Path) -> bool {
+    pub(crate) fn matches_current(&self, path: &Path) -> bool {
         // A replacement that grew/shrank (or vanished) is a
         // mismatch from metadata alone — do not read a grown
         // file whole just to learn it differs.
@@ -1787,7 +1787,23 @@ impl FileWatch {
     /// pre-rename recheck (the same snapshot the end-of-write
     /// recheck uses, so the two checks describe one before-state).
     pub(crate) fn begin_self_write(&self, path: &Path, content: &[u8]) -> DiskSnapshot {
-        self.begin_self_write_with_hook(path, content, &mut || {})
+        self.begin_self_write_with_hook(path, content, None, &mut || {})
+    }
+
+    /// [`FileWatch::begin_self_write`] with a caller-taken
+    /// before-state: the Save-As picker snapshots the target
+    /// before its overwrite prompt, so a file appearing or
+    /// changing while that prompt is open differs from the
+    /// snapshot the guarded writer rechecks against instead of
+    /// being absorbed into a fresh snapshot taken at write time
+    /// and clobbered unasked.
+    pub(crate) fn begin_self_write_expecting(
+        &self,
+        path: &Path,
+        content: &[u8],
+        snapshot: &DiskSnapshot,
+    ) -> DiskSnapshot {
+        self.begin_self_write_with_hook(path, content, Some(snapshot.clone()), &mut || {})
     }
 
     /// [`FileWatch::begin_self_write`] with a seam invoked
@@ -1797,6 +1813,7 @@ impl FileWatch {
         &self,
         path: &Path,
         content: &[u8],
+        expecting: Option<DiskSnapshot>,
         hook: &mut dyn FnMut(),
     ) -> DiskSnapshot {
         // Snapshot BEFORE the `writing` window opens: events
@@ -1815,7 +1832,7 @@ impl FileWatch {
         // backend reports even when `canon` fell back lexically
         // on a slow share.
         let key = canon(path);
-        let snapshot = capture_disk_snapshot(path);
+        let snapshot = expecting.unwrap_or_else(|| capture_disk_snapshot(path));
         *self
             .write_snapshot
             .lock()
@@ -3791,7 +3808,7 @@ mod tests {
         let w = FileWatch::watch(&file).expect("watcher");
         let _ = w.take_pending();
 
-        let before = w.begin_self_write_with_hook(&file, b"DELAY : 2\n", &mut || {
+        let before = w.begin_self_write_with_hook(&file, b"DELAY : 2\n", None, &mut || {
             std::fs::write(&file, "DELAY : 9\n").unwrap();
         });
         let written = write_file_guarded(&file, b"DELAY : 2\n", &before);

@@ -2133,6 +2133,50 @@ fn pick_save_path(
     }
 }
 
+/// [`pick_save_path`] that also captures a before-state snapshot
+/// of the final path immediately before the overwrite confirm
+/// runs on it, and returns that snapshot with the pick. The
+/// writer must honour it: a file that appears after a
+/// no-existing-output pick, or is swapped in for the file the
+/// user confirmed replacing, while the confirm prompt is open
+/// was never confirmed, so writing over it unasked would
+/// clobber unseen content. Capturing only at write time (as
+/// Save As used to, unlike the compile export) absorbed exactly
+/// that change into the before-state. A "No" re-pick discards
+/// the earlier snapshot: the returned snapshot always describes
+/// the returned path. Where the save picker confirms natively
+/// (macOS/Linux), the final path is only known once the picker
+/// returns, so the capture runs immediately on that return; the
+/// residual window is the native confirm-to-return gap itself,
+/// which no caller-side snapshot can precede.
+fn pick_save_path_capturing<T>(
+    mut pick: impl FnMut() -> Option<PathBuf>,
+    default_ext: Option<&str>,
+    mut validate: impl FnMut(&Path) -> OverwriteAnswer,
+    mut confirm: impl FnMut(&Path, bool) -> OverwriteAnswer,
+    capture: impl Fn(&Path) -> T,
+) -> Option<(PathBuf, T)> {
+    let mut snapshot = None;
+    let output = pick_save_path(
+        || pick(),
+        default_ext,
+        |path| validate(path),
+        |path, appended| {
+            let captured = capture(path);
+            let answer = confirm(path, appended);
+            snapshot = match answer {
+                OverwriteAnswer::Proceed => Some(captured),
+                OverwriteAnswer::Repick | OverwriteAnswer::Abort => None,
+            };
+            answer
+        },
+    )?;
+    // `pick_save_path` only returns a path after `confirm`
+    // answered Proceed for it, which stores that path's snapshot.
+    let snapshot = snapshot.expect("confirmed save pick carries its snapshot");
+    Some((output, snapshot))
+}
+
 /// Whether a picked path can land in a `String` command field
 /// verbatim: valid UTF-8 and free of CR/LF. A CR/LF in the name
 /// (legal on Unix) is destroyed by the single-line field (LF
@@ -2369,17 +2413,22 @@ fn dotnet_has_extension(path: &Path) -> bool {
     }
 }
 
-fn pick_save_file() -> Option<PathBuf> {
+fn pick_save_file() -> Option<(PathBuf, crate::file_watch::DiskSnapshot)> {
     // `saveMacroDialog.DefaultExt = "mcr"` appends the extension when
     // the typed name has none; the overwrite confirm then runs on
-    // that final path (see `pick_save_path`).
-    pick_save_path(
+    // that final path (see `pick_save_path`). The snapshot is
+    // captured at that confirm and threaded to
+    // `save_as_file_expecting`, so a target appearing or changing
+    // while the prompt is open refuses instead of being
+    // clobbered unasked (see `pick_save_path_capturing`).
+    pick_save_path_capturing(
         || save_file_dialog(&[("Macro files", &["mcr"])], None, None, "Save As"),
         Some("mcr"),
         // The document path is kept verbatim, non-UTF-8 included —
         // no certain rejection beyond the directory-like check.
         |_| OverwriteAnswer::Proceed,
         confirm_save_overwrite,
+        crate::file_watch::capture_disk_snapshot,
     )
 }
 
@@ -3723,29 +3772,17 @@ fn compile_output_rejection(output: &Path, source: Option<&Path>) -> Option<Stri
 /// "No" re-pick discards the earlier snapshot: the returned
 /// expectation always describes the returned path.
 fn pick_compile_output_path(
-    mut pick: impl FnMut() -> Option<PathBuf>,
-    mut validate: impl FnMut(&Path) -> OverwriteAnswer,
-    mut confirm: impl FnMut(&Path, bool) -> OverwriteAnswer,
+    pick: impl FnMut() -> Option<PathBuf>,
+    validate: impl FnMut(&Path) -> OverwriteAnswer,
+    confirm: impl FnMut(&Path, bool) -> OverwriteAnswer,
 ) -> Option<(PathBuf, app::CompileOutputExpectation)> {
-    let mut expectation = None;
-    let output = pick_save_path(
-        || pick(),
+    pick_save_path_capturing(
+        pick,
         Some("exe"),
-        |path| validate(path),
-        |path, appended| {
-            let captured = app::CompileOutputExpectation::capture(path);
-            let answer = confirm(path, appended);
-            expectation = match answer {
-                OverwriteAnswer::Proceed => Some(captured),
-                OverwriteAnswer::Repick | OverwriteAnswer::Abort => None,
-            };
-            answer
-        },
-    )?;
-    // `pick_save_path` only returns a path after `confirm`
-    // answered Proceed for it, which stores that path's snapshot.
-    let expectation = expectation.expect("confirmed compile pick carries its snapshot");
-    Some((output, expectation))
+        validate,
+        confirm,
+        app::CompileOutputExpectation::capture,
+    )
 }
 
 /// `file.compile-exe` — `CompileToEXE`:
@@ -5989,15 +6026,22 @@ fn handle_menu_outcome_inner(ctx: &ShellCtx, outcome: MenuOutcome, _action: &str
             // `save_as_file` takes `&Path`: a non-UTF-8 pick saves
             // under exactly the chosen name, never a U+FFFD-mangled
             // namesake.
-            if let Some(path) = pick_save_file() {
+            if let Some((path, snapshot)) = pick_save_file() {
                 // Bounded escaped line for the log only (see the
                 // load/import errors); saving uses verbatim `path`,
                 // and the error text is bounded too because save
                 // errors embed the target path in their message.
                 let shown_save_name = crate::file_drop::path_notice_line(&path);
                 // `SaveAS` tail — rewrites `Text` (drops the license
-                // suffix) before `SaveFile` writes the bytes.
-                match ctx.state.borrow_mut().save_as_file(&path) {
+                // suffix) before `SaveFile` writes the bytes. The
+                // picker's confirm-time snapshot is honoured, so a
+                // target that appeared/changed during the prompt
+                // refuses here instead of being clobbered.
+                match ctx
+                    .state
+                    .borrow_mut()
+                    .save_as_file_expecting(&path, &snapshot)
+                {
                     Ok(()) => post_dialog(ctx),
                     // Reference `SaveFile` catch -> `MessageBox.Show(ex.Message,
                     // "Error")`; the specified behaviour crashes (no try/catch). Surface
@@ -6241,8 +6285,12 @@ fn save_for_close(ctx: &ShellCtx) -> SaveForClose {
         // aborts the close with the document intact.
         match pick_save_file() {
             None => SaveForClose::PickerCancelled,
-            Some(path) => {
-                if let Err(e) = ctx.state.borrow_mut().save_as_file(&path) {
+            Some((path, snapshot)) => {
+                if let Err(e) = ctx
+                    .state
+                    .borrow_mut()
+                    .save_as_file_expecting(&path, &snapshot)
+                {
                     let error = bounded_error_line(&e);
                     openrecorder_engine::err_line!(
                         "openrecorder: cannot save {}: {error}",
@@ -8432,6 +8480,68 @@ mod tests {
     /// compile: either divergence refuses with the current file
     /// untouched, while the unchanged confirmed file and a still
     /// absent output compile as before.
+    /// Save-As snapshot audit: like the compile export, the
+    /// document save pick must capture the target's before-state
+    /// before the overwrite confirm runs — a file created while
+    /// that prompt is open differs from the returned snapshot
+    /// (so `save_as_file_expecting` refuses it), and a "No"
+    /// re-pick returns the second path's snapshot, not the
+    /// rejected one's.
+    #[test]
+    fn save_pick_snapshots_at_overwrite_confirm() {
+        let tmp =
+            std::env::temp_dir().join(format!("or_save_pick_snapshot_{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        // Absent at the pick, created during the confirm: the
+        // snapshot still describes the absent file.
+        let appeared = tmp.join("appeared.mcr");
+        let _ = std::fs::remove_file(&appeared);
+        let (output, snapshot) = pick_save_path_capturing(
+            || Some(appeared.clone()),
+            Some("mcr"),
+            |_| OverwriteAnswer::Proceed,
+            |path, _| {
+                std::fs::write(path, b"CREATED-DURING-CONFIRM").unwrap();
+                OverwriteAnswer::Proceed
+            },
+            crate::file_watch::capture_disk_snapshot,
+        )
+        .unwrap();
+        assert_eq!(output, appeared);
+        assert!(
+            !snapshot.matches_current(&appeared),
+            "snapshot must predate the confirm-time creation"
+        );
+
+        // Re-pick: the returned snapshot describes the accepted
+        // path's confirm-time state.
+        let rejected = tmp.join("rejected.mcr");
+        let accepted = tmp.join("accepted.mcr");
+        std::fs::write(&rejected, b"REJECTED").unwrap();
+        let _ = std::fs::remove_file(&accepted);
+        let mut picks = vec![Some(rejected.clone()), Some(accepted.clone())].into_iter();
+        let confirms = Cell::new(0);
+        let (output, snapshot) = pick_save_path_capturing(
+            || picks.next().flatten(),
+            Some("mcr"),
+            |_| OverwriteAnswer::Proceed,
+            |_, _| {
+                confirms.set(confirms.get() + 1);
+                if confirms.get() == 1 {
+                    OverwriteAnswer::Repick
+                } else {
+                    OverwriteAnswer::Proceed
+                }
+            },
+            crate::file_watch::capture_disk_snapshot,
+        )
+        .unwrap();
+        assert_eq!(output, accepted);
+        assert!(snapshot.matches_current(&accepted));
+        std::fs::remove_dir_all(&tmp).ok();
+    }
+
     #[test]
     fn compile_pick_snapshots_at_overwrite_confirm() {
         let tmp =

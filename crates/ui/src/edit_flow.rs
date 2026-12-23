@@ -4866,6 +4866,20 @@ impl AppState {
     /// survives). Only `SaveAS`/`NewFile`/`LoadFile` rewrite `Text`;
     /// see [`AppState::save_as_file`] for the SaveAs tail.
     pub fn save_file(&mut self, path: &Path) -> io::Result<()> {
+        self.save_file_expecting(path, None)
+    }
+
+    /// [`AppState::save_file`] with the picker's confirm-time
+    /// before-state (see [`AppState::save_as_file_expecting`]):
+    /// the guarded write rechecks against that snapshot, not a
+    /// fresh one, so a target that appeared or changed while the
+    /// overwrite prompt was open refuses instead of being
+    /// clobbered unasked.
+    fn save_file_expecting(
+        &mut self,
+        path: &Path,
+        expecting: Option<&crate::file_watch::DiskSnapshot>,
+    ) -> io::Result<()> {
         // Clean save to the current file is a no-op: the document
         // already matches the last loaded/saved snapshot, so
         // rewriting would only canonicalise the file in place —
@@ -4882,6 +4896,13 @@ impl AppState {
             && self.saved_text.as_deref()
                 == Some(Self::serialize_commands(self.collection.commands()).as_str())
             && std::fs::metadata(path).is_ok_and(|md| md.is_file())
+            // A confirm-time snapshot that no longer matches means
+            // the file changed while the overwrite prompt was
+            // open: the clean no-op would silently keep that
+            // unseen content and report success, so fall through
+            // to the guarded write, which refuses against the
+            // snapshot and keeps the document dirty.
+            && expecting.is_none_or(|snapshot| snapshot.matches_current(path))
         {
             self.sync_file_watch(path);
             self.title_set = true;
@@ -4908,11 +4929,15 @@ impl AppState {
         // `EnableRaisingEvents = false` — arm
         // the watcher first so its suppression covers this write.
         self.sync_file_watch(path);
-        let before = match &self.file_watch {
-            Some(w) => w.begin_self_write(path, text.as_bytes()),
+        let before = match (&self.file_watch, expecting) {
+            (Some(w), Some(snapshot)) => {
+                w.begin_self_write_expecting(path, text.as_bytes(), snapshot)
+            }
+            (Some(w), None) => w.begin_self_write(path, text.as_bytes()),
             // No watcher could arm (unwatchable parent): the
             // guarded write still needs its before-state.
-            None => crate::file_watch::capture_disk_snapshot(path),
+            (None, Some(snapshot)) => snapshot.clone(),
+            (None, None) => crate::file_watch::capture_disk_snapshot(path),
         };
         // Atomic tmp+rename (symlink/permission-preserving) instead of
         // the truncating `fs::write`: a crash or full disk mid-save
@@ -4970,6 +4995,29 @@ impl AppState {
     /// title even when the subsequent write fails, so the flag clears
     /// up front here too.
     pub fn save_as_file(&mut self, path: &Path) -> io::Result<()> {
+        self.save_as_file_inner(path, None)
+    }
+
+    /// [`AppState::save_as_file`] honouring the snapshot the
+    /// save picker took before its overwrite prompt: a target
+    /// that appeared or changed while that prompt was open was
+    /// never the file the user confirmed replacing, so the save
+    /// refuses (document stays dirty, current file untouched)
+    /// instead of clobbering it — the same contract the compile
+    /// export already honours.
+    pub(crate) fn save_as_file_expecting(
+        &mut self,
+        path: &Path,
+        snapshot: &crate::file_watch::DiskSnapshot,
+    ) -> io::Result<()> {
+        self.save_as_file_inner(path, Some(snapshot))
+    }
+
+    fn save_as_file_inner(
+        &mut self,
+        path: &Path,
+        expecting: Option<&crate::file_watch::DiskSnapshot>,
+    ) -> io::Result<()> {
         // The native picker returns an absolute `FileName`, but the
         // typed-path fallback passes whatever was typed — absolutize
         // like `open_file`'s `resolve_path` so `_strCurrentFile` (and
@@ -4993,7 +5041,7 @@ impl AppState {
         // path holds something else (or nothing), and onto the same
         // path a clean document only attempts the write when that
         // file no longer holds the snapshot either.
-        self.save_file(&path)
+        self.save_file_expecting(&path, expecting)
     }
 
     /// `InitFileSystemWatcher` — (re)arm on `path`; a watcher already on
@@ -10559,6 +10607,52 @@ mod tests {
         state2.select_none();
         let _ = state2.import_file(Path::new(&inc_str));
         assert_eq!(names(&state2), vec!["COMMENT", "DELAY"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Save-As overwrite-confirm audit: the picker's snapshot is
+    /// taken before the overwrite prompt, so a file that appears
+    /// (or is swapped in) while that prompt is open was never the
+    /// file the user confirmed replacing. The save must refuse,
+    /// leave the current file untouched and keep the document
+    /// dirty; an unchanged confirmed target still saves.
+    #[test]
+    fn save_as_expecting_refuses_target_changed_after_pick() {
+        let dir = std::env::temp_dir().join(format!("orr-ef-saveas-snap-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // Absent at the pick, created while the confirm is open.
+        let appeared = dir.join("appeared.mcr");
+        let snapshot = crate::file_watch::capture_disk_snapshot(&appeared);
+        fs::write(&appeared, "COMMENT : created during confirm\n").unwrap();
+        let mut state = state_with_commands(&["DELAY : 1"]);
+        assert!(state.dirty());
+        assert!(state.save_as_file_expecting(&appeared, &snapshot).is_err());
+        assert_eq!(
+            fs::read_to_string(&appeared).unwrap(),
+            "COMMENT : created during confirm\n",
+            "file created after the pick must not be clobbered unasked"
+        );
+        assert!(state.dirty(), "refused save-as must keep the document dirty");
+
+        // Existing file confirmed, then swapped before the write.
+        let swapped = dir.join("swapped.mcr");
+        fs::write(&swapped, "COMMENT : confirmed\n").unwrap();
+        let snapshot = crate::file_watch::capture_disk_snapshot(&swapped);
+        fs::write(&swapped, "COMMENT : swapped after confirm\n").unwrap();
+        assert!(state.save_as_file_expecting(&swapped, &snapshot).is_err());
+        assert_eq!(
+            fs::read_to_string(&swapped).unwrap(),
+            "COMMENT : swapped after confirm\n"
+        );
+        assert!(state.dirty());
+
+        // Unchanged confirmed target: the save proceeds.
+        let snapshot = crate::file_watch::capture_disk_snapshot(&swapped);
+        state.save_as_file_expecting(&swapped, &snapshot).unwrap();
+        assert_eq!(fs::read_to_string(&swapped).unwrap(), "DELAY : 1\n");
+        assert!(!state.dirty());
         let _ = fs::remove_dir_all(&dir);
     }
 
