@@ -249,22 +249,73 @@ fn stored_macro_path(path: &Path) -> PathBuf {
     std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
+/// The folder a path spelling asks the picker to start in: the
+/// path itself when it names a folder (an existing directory, or a
+/// trailing-separator spelling), else its parent. `None` for a
+/// bare file name.
+fn browse_seed_candidate(path: &Path) -> Option<PathBuf> {
+    if path.is_dir() {
+        return Some(path.to_path_buf());
+    }
+    let spelling = path.to_string_lossy();
+    if spelling.ends_with(['/', '\\']) && spelling.len() > 1 {
+        return Some(path.to_path_buf());
+    }
+    path.parent()
+        .map(Path::to_path_buf)
+        .filter(|p| !p.as_os_str().is_empty())
+}
+
+/// Resolve a seed candidate to a folder that really exists: the
+/// candidate itself, else its nearest existing ancestor folder,
+/// else `None` for the picker default. Seeding a native picker
+/// with a nonexistent folder (a deleted/renamed macro folder, a
+/// typed path under a plain file) can make Browse open nowhere at
+/// all; the ancestor is where the file used to live. The
+/// filesystem root is only seeded when it is the candidate itself
+/// (a file directly in `/`), never as a walk-up fallback.
+fn resolve_browse_seed(candidate: &Path) -> Option<PathBuf> {
+    let mut current = Some(candidate);
+    while let Some(dir) = current {
+        if dir.is_dir() {
+            if dir.parent().is_some() || dir == candidate {
+                return Some(dir.to_path_buf());
+            }
+            return None;
+        }
+        current = dir.parent().filter(|p| !p.as_os_str().is_empty());
+    }
+    None
+}
+
 /// `btnBrowse_Click`: `OpenFileDialog.InitialDirectory =
 /// Path.GetDirectoryName(tbPath.Text)` when the text is non-empty.
 /// Returns the directory to seed the host's picker, or `None` for the
 /// picker default (C# passes "" -> default location). Path separators
 /// are platform-native, matching `File.Exists`/`Path::is_file`.
+/// The seed is resolved to a folder that exists (see
+/// [`resolve_browse_seed`]); a field naming a folder seeds that
+/// folder itself.
 pub fn browse_initial_dir(path: &str) -> Option<PathBuf> {
+    // A literal spelling whose folder really exists wins as-is: a
+    // leading-space folder name (`" macros/a.mcr"`, the file inside
+    // since deleted) would otherwise be paste-trimmed into a
+    // namesake folder. Only an exact existing folder qualifies, so
+    // quoted/padded pastes still fall through to the healing below.
+    if !path.contains(['\r', '\n']) {
+        if let Some(candidate) = browse_seed_candidate(Path::new(path)) {
+            if candidate.is_dir() {
+                return Some(candidate);
+            }
+        }
+    }
     // Seed from the unquoted spelling: a quoted/padded paste would
     // otherwise seed the picker in a nonexistent quoted folder.
     let path = path_field_text(path);
     if path.is_empty() {
         return None;
     }
-    Path::new(&path)
-        .parent()
-        .map(Path::to_path_buf)
-        .filter(|p| !p.as_os_str().is_empty())
+    browse_seed_candidate(Path::new(&path)).and_then(|c| resolve_browse_seed(&c))
 }
 
 /// [`browse_initial_dir`] for the edit dialog's field plus the
@@ -283,8 +334,14 @@ pub fn browse_initial_dir(path: &str) -> Option<PathBuf> {
 pub fn browse_initial_dir_for_field(text: &str, verbatim: Option<&Path>) -> Option<PathBuf> {
     if let Some(verbatim) = verbatim {
         if path_field_text(text) == path_field_text(&verbatim.to_string_lossy()) {
-            if let Some(parent) = verbatim.parent().filter(|p| !p.as_os_str().is_empty()) {
-                return Some(parent.to_path_buf());
+            // The verbatim folder (or its nearest existing ancestor
+            // when it was deleted/renamed since) — never the
+            // mangled field spelling's folder. A bare verbatim file
+            // name has no folder to seed and falls through.
+            if let Some(seed) =
+                browse_seed_candidate(verbatim).and_then(|c| resolve_browse_seed(&c))
+            {
+                return Some(seed);
             }
         }
     }
@@ -4400,18 +4457,23 @@ mod tests {
     fn browse_initial_dir_matches_getdirectoryname() {
         assert_eq!(browse_initial_dir(""), None);
         assert_eq!(browse_initial_dir("file.mcr"), None);
+        let dir = temp_dir("browse-initial");
+        let macros = dir.join("macros");
+        fs::create_dir_all(&macros).unwrap();
+        let file = macros.join("a.mcr");
         assert_eq!(
-            browse_initial_dir("/tmp/macros/a.mcr"),
-            Some(PathBuf::from("/tmp/macros"))
+            browse_initial_dir(&file.to_string_lossy()),
+            Some(macros.clone())
         );
         // A quoted/padded paste seeds from the unquoted folder.
         assert_eq!(
-            browse_initial_dir(" \"/tmp/macros/a.mcr\" "),
-            Some(PathBuf::from("/tmp/macros"))
+            browse_initial_dir(&format!(" \"{}\" ", file.display())),
+            Some(macros.clone())
         );
         // NOTE: separator semantics are platform-native like
         // `File.Exists` — a Windows-style "C:\macros\a.mcr" only yields a
         // parent on Windows (on Unix the whole string is one component).
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// Browse seeding behind a verbatim path whose DIRECTORY the
@@ -4424,34 +4486,41 @@ mod tests {
     /// the typed folder once the text names a different file.
     #[test]
     fn browse_seed_dir_uses_verbatim_parent_for_unholdable_dir() {
-        let lf = PathBuf::from("/tmp/omr-browse-seed/two\nlines/a.mcr");
+        let dir = temp_dir("browse-seed-unholdable");
+        let lf_dir = dir.join("two\nlines");
+        fs::create_dir_all(&lf_dir).unwrap();
+        let lf = lf_dir.join("a.mcr");
         for shown in [
-            "/tmp/omr-browse-seed/two\nlines/a.mcr",
+            lf.to_string_lossy().into_owned(),
             // As the single-line field hands it back.
-            "/tmp/omr-browse-seed/two lines/a.mcr",
+            lf.to_string_lossy().replace('\n', " "),
         ] {
             assert_eq!(
-                browse_initial_dir_for_field(shown, Some(&lf)),
-                Some(PathBuf::from("/tmp/omr-browse-seed/two\nlines")),
+                browse_initial_dir_for_field(&shown, Some(&lf)),
+                Some(lf_dir.clone()),
                 "shown {shown:?}"
             );
         }
-        let cr = PathBuf::from("/tmp/omr-browse-seed/carriage\rreturn/a.mcr");
+        let cr_dir = dir.join("carriage\rreturn");
+        fs::create_dir_all(&cr_dir).unwrap();
+        let cr = cr_dir.join("a.mcr");
         for shown in [
-            "/tmp/omr-browse-seed/carriage\rreturn/a.mcr",
-            "/tmp/omr-browse-seed/carriagereturn/a.mcr",
+            cr.to_string_lossy().into_owned(),
+            cr.to_string_lossy().replace('\r', ""),
         ] {
             assert_eq!(
-                browse_initial_dir_for_field(shown, Some(&cr)),
-                Some(PathBuf::from("/tmp/omr-browse-seed/carriage\rreturn")),
+                browse_initial_dir_for_field(&shown, Some(&cr)),
+                Some(cr_dir.clone()),
                 "shown {shown:?}"
             );
         }
         // Edited text naming a different file seeds from the typed
         // spelling, not the stale verbatim parent.
+        let other = dir.join("other");
+        fs::create_dir_all(&other).unwrap();
         assert_eq!(
-            browse_initial_dir_for_field("/tmp/omr-browse-seed/other/b.mcr", Some(&lf)),
-            Some(PathBuf::from("/tmp/omr-browse-seed/other"))
+            browse_initial_dir_for_field(&other.join("b.mcr").to_string_lossy(), Some(&lf)),
+            Some(other.clone())
         );
         // A bare verbatim file name has no folder to seed.
         let bare = PathBuf::from("two\nlines.mcr");
@@ -4461,9 +4530,10 @@ mod tests {
         );
         // No verbatim path: the plain field seeding is unchanged.
         assert_eq!(
-            browse_initial_dir_for_field(" \"/tmp/macros/a.mcr\" ", None),
-            Some(PathBuf::from("/tmp/macros"))
+            browse_initial_dir_for_field(&format!(" \"{}\" ", other.join("b.mcr").display()), None),
+            Some(other)
         );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// Padded non-UTF-8 directory: the lossy display spelling's
@@ -4474,12 +4544,14 @@ mod tests {
     #[test]
     fn browse_seed_dir_uses_verbatim_parent_for_padded_non_utf8_dir() {
         use std::os::unix::ffi::OsStringExt;
-        let verbatim = PathBuf::from(std::ffi::OsString::from_vec(b" \xffdir/a.mcr".to_vec()));
-        let parent = PathBuf::from(std::ffi::OsString::from_vec(b" \xffdir".to_vec()));
+        let dir = temp_dir("browse-seed-padded-nonutf8");
+        let parent = dir.join(std::ffi::OsString::from_vec(b" \xffdir".to_vec()));
+        fs::create_dir_all(&parent).unwrap();
+        let verbatim = parent.join("a.mcr");
         for shown in [
             verbatim.to_string_lossy().into_owned(),
-            // Display spelling after the padding is trimmed.
-            "\u{fffd}dir/a.mcr".to_string(),
+            // The same display spelling with paste padding around it.
+            format!(" {} ", verbatim.to_string_lossy()),
         ] {
             assert_eq!(
                 browse_initial_dir_for_field(&shown, Some(&verbatim)),
@@ -4487,6 +4559,84 @@ mod tests {
                 "shown {shown:?}"
             );
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Seed safety: the picker must never be seeded with a folder
+    /// that does not exist (a deleted/renamed macro folder, a typed
+    /// path under a plain file) — native pickers may refuse such a
+    /// starting folder outright, leaving Browse dead. Fall back to
+    /// the nearest existing ancestor folder, or to the picker
+    /// default when there is none. A field naming a folder itself
+    /// (or a trailing-separator spelling) seeds that folder, not
+    /// its parent, and a literal leading-space folder that really
+    /// exists wins over the paste-trimmed spelling.
+    #[test]
+    fn browse_seed_dir_falls_back_to_existing_ancestor() {
+        let dir = temp_dir("browse-seed-ancestor");
+        let macros = dir.join("macros");
+        fs::create_dir_all(&macros).unwrap();
+        let file = macros.join("a.mcr");
+        fs::write(&file, "Keyboard : A : KeyDown\n").unwrap();
+
+        // Existing file: its real parent, quoted/padded paste too.
+        assert_eq!(
+            browse_initial_dir(&file.to_string_lossy()),
+            Some(macros.clone())
+        );
+        assert_eq!(
+            browse_initial_dir(&format!(" \"{}\" ", file.display())),
+            Some(macros.clone())
+        );
+        // Deleted subfolder under an existing folder: the ancestor,
+        // never the nonexistent folder itself.
+        let gone = macros.join("gone").join("a.mcr");
+        assert_eq!(
+            browse_initial_dir(&gone.to_string_lossy()),
+            Some(macros.clone())
+        );
+        // Parent component is a plain file: seed its folder.
+        let under_file = file.join("a.mcr");
+        assert_eq!(
+            browse_initial_dir(&under_file.to_string_lossy()),
+            Some(macros.clone())
+        );
+        // No existing ancestor above the root: picker default.
+        assert_eq!(browse_initial_dir("/omr-no-such-dir-xyz/a.mcr"), None);
+        // The field names a folder itself: seed it, not its parent.
+        assert_eq!(
+            browse_initial_dir(&macros.to_string_lossy()),
+            Some(macros.clone())
+        );
+        assert_eq!(
+            browse_initial_dir(&format!("{}/", macros.display())),
+            Some(macros.clone())
+        );
+        // Trailing-separator spelling of a deleted folder: ancestor.
+        assert_eq!(
+            browse_initial_dir(&format!("{}/gone/", macros.display())),
+            Some(macros.clone())
+        );
+        // A literal leading-space folder that exists (relative
+        // spelling; the file inside need not) seeds verbatim
+        // instead of the paste-trimmed namesake.
+        let padded = dir.join(" padded");
+        fs::create_dir_all(&padded).unwrap();
+        let inside = padded.join("a.mcr");
+        assert_eq!(
+            browse_initial_dir(&inside.to_string_lossy()),
+            Some(padded.clone())
+        );
+        // Verbatim path in a since-deleted CR/LF folder: nearest
+        // existing ancestor of the verbatim parent, not the
+        // mangled field spelling's folder.
+        let lf_gone = macros.join("two\nlines").join("a.mcr");
+        let shown = lf_gone.to_string_lossy().replace('\n', " ");
+        assert_eq!(
+            browse_initial_dir_for_field(&shown, Some(&lf_gone)),
+            Some(macros.clone())
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

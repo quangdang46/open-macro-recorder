@@ -2133,12 +2133,22 @@ fn pick_save_path(
     }
 }
 
+/// Whether a picked path can land in a `String` command field
+/// verbatim: valid UTF-8 and free of CR/LF. A CR/LF in the name
+/// (legal on Unix) is destroyed by the single-line field (LF
+/// becomes a space) and by commit normalisation (CR is dropped),
+/// so accepting it would silently store a mangled spelling naming
+/// a different (or no) file.
+fn picked_path_usable_in_field(path: &Path) -> bool {
+    path.to_str().is_some_and(|s| !s.contains(['\r', '\n']))
+}
+
 /// Pick loop for the remaining `String`-typed destinations (edit-dialog
 /// browse fields and the PLAY MACRO browse, whose result is written
-/// back into the `.mcr` as text): a non-UTF-8 name can't round-trip
-/// (a U+FFFD-mangled path would name the wrong file), so report the
-/// rejection and re-show the picker instead of silently dropping the
-/// pick — the user just chose that file and deserves to know why
+/// back into the `.mcr` as text): a non-UTF-8 or CR/LF name can't
+/// round-trip (a mangled path would name the wrong file), so report
+/// the rejection and re-show the picker instead of silently dropping
+/// the pick — the user just chose that file and deserves to know why
 /// nothing happened. `None` = picker cancelled. The document
 /// Open/Save As/Import pickers do NOT use this: `open_file` /
 /// `save_as_file` / `import_file` take `&Path`, so those picks pass
@@ -2150,30 +2160,40 @@ fn pick_utf8_path(
 ) -> Option<String> {
     loop {
         let path = pick()?;
-        match path.to_str() {
-            Some(s) => return Some(s.to_string()),
-            None => report(&path),
+        if picked_path_usable_in_field(&path) {
+            return path.to_str().map(str::to_string);
         }
+        report(&path);
     }
 }
 
-/// The non-UTF-8 pick rejection shown by the `String`-typed picker
-/// sites (edit-dialog browse, PLAY MACRO browse, and the launcher's
-/// browse button, which keeps its field unchanged).
-pub fn report_non_utf8_picked_path(path: &Path) {
+/// The unusable-pick rejection shown by the `String`-typed picker
+/// sites (edit-dialog browse and PLAY MACRO browse, which keep
+/// their field unchanged on cancel).
+pub fn report_unusable_picked_path(path: &Path) {
     // `{:?}` escapes controls/non-UTF-8 bytes but is unbounded; run
     // it through the bounded line so an extreme-length pick cannot
     // flood the log (the escaped byte spelling survives).
+    let (log_reason, message) = if path.to_str().is_none() {
+        (
+            "is not valid UTF-8",
+            "The selected path is not valid UTF-8 and cannot be used. \
+             Please choose a different file.",
+        )
+    } else {
+        (
+            "contains a line break",
+            "The selected path contains a line break and cannot be used. \
+             Please choose a different file.",
+        )
+    };
     openrecorder_engine::err_line!(
-        "openrecorder: picked path {} is not valid UTF-8; cannot use it",
+        "openrecorder: picked path {} {log_reason}; cannot use it",
         bounded_display_line(&format!("{path:?}"))
     );
     message_dialog()
         .set_level(rfd::MessageLevel::Error)
-        .set_description(
-            "The selected path is not valid UTF-8 and cannot be used. \
-             Please choose a different file.",
-        )
+        .set_description(message)
         .show();
 }
 
@@ -2305,6 +2325,12 @@ fn fallback_file_dialog(
 }
 
 fn pick_open_file() -> Option<PathBuf> {
+    pick_open_file_in(None)
+}
+
+/// [`pick_open_file`] seeded in `directory` (the PLAY MACRO browse
+/// starts in the folder the field already names).
+fn pick_open_file_in(directory: Option<&Path>) -> Option<PathBuf> {
     // `openFileDialog1.Filter` = "Macro files (*.mcr)|*.mcr|All files
     // (*.*)|*.*". The `*` extension maps to the `*.*` pattern on the
     // Windows backend; on macOS `setAllowedFileTypes` has no wildcard
@@ -2357,47 +2383,57 @@ fn pick_save_file() -> Option<PathBuf> {
     )
 }
 
-fn pick_browse_file(target: BrowseTarget) -> Option<String> {
+fn pick_browse_file(target: BrowseTarget, current: &str) -> Option<String> {
     pick_browse_file_with(
         target,
-        || pick_file_dialog(&[], None, None, "Open"),
+        current,
+        |dir| pick_file_dialog(&[], dir, None, "Open"),
         // The COPY FILE "To" browse is a save dialog — the overwrite
         // prompt applies here too (no default extension).
-        || save_file_dialog(&[], None, None, "Save As"),
+        |dir| save_file_dialog(&[], dir, None, "Save As"),
         confirm_save_overwrite,
-        report_non_utf8_picked_path,
+        report_unusable_picked_path,
     )
 }
 
 /// [`pick_browse_file`] with injectable pickers, so the per-target
-/// routing through the non-UTF-8 guard is testable without a native
-/// dialog. The picked path lands in a `String` command field that is
-/// written back into the `.mcr` verbatim — a non-UTF-8 name would
-/// bake U+FFFD into the file (our model is UTF-8 `String`
-/// end-to-end, documented residual BD44), so every target rejects a
-/// non-UTF-8 pick loudly and re-shows the picker, never filling the
-/// field with a lossy spelling. For the save-dialog `CopyFileTo`
-/// target the rejection runs inside `pick_save_path` as its
-/// `validate` step, before the overwrite confirm: picking an
-/// existing non-UTF-8 file must not ask "replace it?" first and
-/// only then report the path unusable. `None` (cancel, including
-/// cancel after a rejection) leaves the field untouched at the
-/// call site.
+/// routing through the unusable-pick guard and the seed folder are
+/// testable without a native dialog. The picker seeds in the folder
+/// the field already names (`current`, resolved to an existing
+/// folder by `launcher_dialogs::browse_initial_dir` — a deleted
+/// folder falls back to its nearest existing ancestor, a bare or
+/// empty field to the picker default), so a second Browse after
+/// picking a file starts where the first pick landed instead of
+/// the picker default. The picked path lands in a `String` command
+/// field that is written back into the `.mcr` verbatim — a
+/// non-UTF-8 name would bake U+FFFD into the file (our model is
+/// UTF-8 `String` end-to-end, documented residual BD44) and a
+/// CR/LF name would be mangled by the single-line field, so every
+/// target rejects such a pick loudly and re-shows the picker,
+/// never filling the field with a lossy spelling. For the
+/// save-dialog `CopyFileTo` target the rejection runs inside
+/// `pick_save_path` as its `validate` step, before the overwrite
+/// confirm: picking an existing unusable file must not ask
+/// "replace it?" first and only then report the path unusable.
+/// `None` (cancel, including cancel after a rejection) leaves the
+/// field untouched at the call site.
 fn pick_browse_file_with(
     target: BrowseTarget,
-    mut open_pick: impl FnMut() -> Option<PathBuf>,
-    mut save_pick: impl FnMut() -> Option<PathBuf>,
+    current: &str,
+    mut open_pick: impl FnMut(Option<&Path>) -> Option<PathBuf>,
+    mut save_pick: impl FnMut(Option<&Path>) -> Option<PathBuf>,
     mut confirm: impl FnMut(&Path, bool) -> OverwriteAnswer,
     report: impl Fn(&Path),
 ) -> Option<String> {
+    let seed = crate::launcher_dialogs::browse_initial_dir(current);
     match target {
         BrowseTarget::CopyFileTo => pick_utf8_path(
             || {
                 pick_save_path(
-                    &mut save_pick,
+                    || save_pick(seed.as_deref()),
                     None,
                     |path| {
-                        if path.to_str().is_some() {
+                        if picked_path_usable_in_field(path) {
                             OverwriteAnswer::Proceed
                         } else {
                             report(path);
@@ -2409,23 +2445,25 @@ fn pick_browse_file_with(
             },
             &report,
         ),
-        _ => pick_utf8_path(&mut open_pick, &report),
+        _ => pick_utf8_path(|| open_pick(seed.as_deref()), &report),
     }
 }
 
-/// PLAY MACRO browse: same `String`-field guard as
-/// [`pick_browse_file`] — a non-UTF-8 pick is reported and the
-/// picker re-shown instead of silently leaving the field unchanged
-/// or baking a U+FFFD namesake into the `.mcr`.
-fn pick_play_macro_file() -> Option<String> {
-    pick_play_macro_file_with(pick_open_file, report_non_utf8_picked_path)
+/// PLAY MACRO browse: same `String`-field guard and field-folder
+/// seeding as [`pick_browse_file`] — an unusable pick is reported
+/// and the picker re-shown instead of silently leaving the field
+/// unchanged or baking a mangled namesake into the `.mcr`.
+fn pick_play_macro_file(current: &str) -> Option<String> {
+    pick_play_macro_file_with(current, pick_open_file_in, report_unusable_picked_path)
 }
 
 fn pick_play_macro_file_with(
-    pick: impl FnMut() -> Option<PathBuf>,
+    current: &str,
+    mut pick: impl FnMut(Option<&Path>) -> Option<PathBuf>,
     report: impl FnMut(&Path),
 ) -> Option<String> {
-    pick_utf8_path(pick, report)
+    let seed = crate::launcher_dialogs::browse_initial_dir(current);
+    pick_utf8_path(|| pick(seed.as_deref()), report)
 }
 
 // ===========================================================================
@@ -3175,7 +3213,7 @@ fn open_edit_dialog(ctx: &ShellCtx, index: usize, kind: DialogKind, dialog_id: u
             edit14!(|cb| { dialogs_edit4::open_edit_message_box(cmd.clone(), hooks1.clone(), cb) })
         }
         DialogKind::EditPlayMacro => {
-            let browse: Rc<dyn Fn() -> Option<String>> = Rc::new(pick_play_macro_file);
+            let browse: Rc<dyn Fn(&str) -> Option<String>> = Rc::new(pick_play_macro_file);
             edit14!(|cb| {
                 dialogs_edit4::open_edit_play_macro(
                     cmd.clone(),
@@ -7959,11 +7997,12 @@ mod tests {
             let reports = Cell::new(0);
             let picked = pick_browse_file_with(
                 target,
-                || {
+                "",
+                |_| {
                     open_calls.set(open_calls.get() + 1);
                     open_picks.next().flatten()
                 },
-                || {
+                |_| {
                     save_calls.set(save_calls.get() + 1);
                     save_picks.next().flatten()
                 },
@@ -7986,8 +8025,9 @@ mod tests {
             let reports = Cell::new(0);
             let picked = pick_browse_file_with(
                 target,
-                || open_picks.next().flatten(),
-                || save_picks.next().flatten(),
+                "",
+                |_| open_picks.next().flatten(),
+                |_| save_picks.next().flatten(),
                 |_, _| OverwriteAnswer::Proceed,
                 |_| reports.set(reports.get() + 1),
             );
@@ -7999,11 +8039,140 @@ mod tests {
         let mut picks = vec![Some(bad()), Some(PathBuf::from("/tmp/good.mcr"))].into_iter();
         let reports = Cell::new(0);
         let picked = pick_play_macro_file_with(
-            || picks.next().flatten(),
+            "",
+            |_| picks.next().flatten(),
             |_| reports.set(reports.get() + 1),
         );
         assert_eq!(picked.as_deref(), Some("/tmp/good.mcr"));
         assert_eq!(reports.get(), 1);
+    }
+
+    /// Edit-dialog browse CR/LF audit: a picked path whose name
+    /// carries a CR or LF (legal on Unix) is valid UTF-8, so it
+    /// passed the non-UTF-8 guard — but the single-line field turns
+    /// LF into a space and commit normalisation drops CR, so OK
+    /// silently stored a mangled spelling naming a different (or
+    /// no) file. Such picks must be reported and re-picked exactly
+    /// like non-UTF-8 ones, on every String-field target including
+    /// PLAY MACRO, and cancelling the re-shown picker leaves the
+    /// field untouched.
+    #[test]
+    fn edit_browse_targets_reject_cr_lf_picks_and_repick() {
+        for target in [
+            BrowseTarget::FileOpenPath,
+            BrowseTarget::CopyFileFrom,
+            BrowseTarget::CopyFileTo,
+            BrowseTarget::DelFilePath,
+            BrowseTarget::IfFileExistsPath,
+        ] {
+            for bad in ["/tmp/two\nlines/a.bin", "/tmp/carriage\rreturn/a.bin"] {
+                let mut open_picks = vec![
+                    Some(PathBuf::from(bad)),
+                    Some(PathBuf::from("/tmp/good.bin")),
+                ]
+                .into_iter();
+                let mut save_picks = vec![
+                    Some(PathBuf::from(bad)),
+                    Some(PathBuf::from("/tmp/good.bin")),
+                ]
+                .into_iter();
+                let reports = Cell::new(0);
+                let picked = pick_browse_file_with(
+                    target,
+                    "",
+                    |_| open_picks.next().flatten(),
+                    |_| save_picks.next().flatten(),
+                    |_, _| OverwriteAnswer::Proceed,
+                    |_| reports.set(reports.get() + 1),
+                );
+                assert_eq!(
+                    picked.as_deref(),
+                    Some("/tmp/good.bin"),
+                    "{target:?} {bad:?}"
+                );
+                assert_eq!(reports.get(), 1, "{target:?} {bad:?}");
+            }
+        }
+        // PLAY MACRO browse shares the guard; cancel after the
+        // rejection is a plain cancel.
+        let mut picks = vec![Some(PathBuf::from("/tmp/two\nlines/a.mcr")), None].into_iter();
+        let reports = Cell::new(0);
+        let picked = pick_play_macro_file_with(
+            "",
+            |_| picks.next().flatten(),
+            |_| reports.set(reports.get() + 1),
+        );
+        assert_eq!(picked, None);
+        assert_eq!(reports.get(), 1);
+    }
+
+    /// Edit-dialog browse seeding: the picker starts in the folder
+    /// the field already names (so a second Browse after a pick
+    /// starts where the pick landed), falls back to the nearest
+    /// existing ancestor when that folder is gone, and to the
+    /// picker default for an empty/bare field. PLAY MACRO likewise.
+    #[test]
+    fn edit_browse_seeds_picker_from_current_field_folder() {
+        let dir =
+            std::env::temp_dir().join(format!("omr-browse-seed-field-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let macros = dir.join("macros");
+        std::fs::create_dir_all(&macros).unwrap();
+
+        for target in [
+            BrowseTarget::FileOpenPath,
+            BrowseTarget::CopyFileFrom,
+            BrowseTarget::CopyFileTo,
+            BrowseTarget::DelFilePath,
+            BrowseTarget::IfFileExistsPath,
+        ] {
+            let seeds: std::cell::RefCell<Vec<Option<PathBuf>>> = Default::default();
+            let current = macros.join("a.bin").to_string_lossy().into_owned();
+            let picked = pick_browse_file_with(
+                target,
+                &current,
+                |seed| {
+                    seeds.borrow_mut().push(seed.map(Path::to_path_buf));
+                    Some(PathBuf::from("/tmp/good.bin"))
+                },
+                |seed| {
+                    seeds.borrow_mut().push(seed.map(Path::to_path_buf));
+                    Some(PathBuf::from("/tmp/good.bin"))
+                },
+                |_, _| OverwriteAnswer::Proceed,
+                |_| panic!("usable pick must not be reported"),
+            );
+            assert_eq!(picked.as_deref(), Some("/tmp/good.bin"), "{target:?}");
+            assert_eq!(seeds.into_inner(), vec![Some(macros.clone())], "{target:?}");
+        }
+
+        // Deleted folder: nearest existing ancestor, never the
+        // nonexistent folder. Empty field: picker default.
+        let gone = macros.join("gone").join("a.mcr");
+        let seeds: std::cell::RefCell<Vec<Option<PathBuf>>> = Default::default();
+        let picked = pick_play_macro_file_with(
+            &gone.to_string_lossy(),
+            |seed| {
+                seeds.borrow_mut().push(seed.map(Path::to_path_buf));
+                None
+            },
+            |_| panic!("cancel must not be reported"),
+        );
+        assert_eq!(picked, None);
+        assert_eq!(seeds.into_inner(), vec![Some(macros.clone())]);
+
+        let seeds: std::cell::RefCell<Vec<Option<PathBuf>>> = Default::default();
+        let picked = pick_play_macro_file_with(
+            "",
+            |seed| {
+                seeds.borrow_mut().push(seed.map(Path::to_path_buf));
+                None
+            },
+            |_| panic!("cancel must not be reported"),
+        );
+        assert_eq!(picked, None);
+        assert_eq!(seeds.into_inner(), vec![None]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// COPY FILE browse "To" ordering audit: the save-dialog target
@@ -8025,8 +8194,9 @@ mod tests {
         let reports = Cell::new(0);
         let picked = pick_browse_file_with(
             BrowseTarget::CopyFileTo,
-            || panic!("CopyFileTo must not use the open picker"),
-            || save_picks.next().flatten(),
+            "",
+            |_| panic!("CopyFileTo must not use the open picker"),
+            |_| save_picks.next().flatten(),
             |path, _| {
                 confirmed.borrow_mut().push(path.to_path_buf());
                 OverwriteAnswer::Proceed
@@ -8048,8 +8218,9 @@ mod tests {
         let confirmed: std::cell::RefCell<Vec<PathBuf>> = std::cell::RefCell::new(Vec::new());
         let picked = pick_browse_file_with(
             BrowseTarget::CopyFileTo,
-            || panic!("CopyFileTo must not use the open picker"),
-            || save_picks.next().flatten(),
+            "",
+            |_| panic!("CopyFileTo must not use the open picker"),
+            |_| save_picks.next().flatten(),
             |path, _| {
                 let mut seen = confirmed.borrow_mut();
                 seen.push(path.to_path_buf());
@@ -8186,8 +8357,7 @@ mod tests {
     /// (which previously got an overwrite prompt for a directory).
     #[test]
     fn save_pick_reprompts_for_directory_like_paths() {
-        let dir =
-            std::env::temp_dir().join(format!("or_save_pick_dir_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("or_save_pick_dir_{}", std::process::id()));
         let exe_dir = dir.join("already.exe");
         std::fs::create_dir_all(&exe_dir).unwrap();
         let mut picks = vec![
@@ -8264,17 +8434,20 @@ mod tests {
     /// absent output compile as before.
     #[test]
     fn compile_pick_snapshots_at_overwrite_confirm() {
-        let tmp = std::env::temp_dir().join(format!(
-            "or_compile_pick_snapshot_{}",
-            std::process::id()
-        ));
+        let tmp =
+            std::env::temp_dir().join(format!("or_compile_pick_snapshot_{}", std::process::id()));
         std::fs::create_dir_all(&tmp).unwrap();
         let runner = compile_pick_test_runner(&tmp);
         let commands = eng::mcr::parse_commands("DELAY : 1\n").unwrap();
         let settings = eng::CompiledExeSettings::default();
         let compile = |output: &Path, expectation: &app::CompileOutputExpectation| {
             app::compile_commands_with_expectation(
-                &commands, output, &runner, &settings, true, expectation,
+                &commands,
+                output,
+                &runner,
+                &settings,
+                true,
+                expectation,
             )
         };
 
@@ -8351,10 +8524,8 @@ mod tests {
     /// Cancel/abort yield no pick at all.
     #[test]
     fn compile_pick_snapshot_follows_repick() {
-        let tmp = std::env::temp_dir().join(format!(
-            "or_compile_pick_repick_{}",
-            std::process::id()
-        ));
+        let tmp =
+            std::env::temp_dir().join(format!("or_compile_pick_repick_{}", std::process::id()));
         std::fs::create_dir_all(&tmp).unwrap();
         let runner = compile_pick_test_runner(&tmp);
         let rejected = tmp.join("rejected.exe");
@@ -9359,13 +9530,19 @@ mod tests {
             "report_dialog_failure(\"create bulk-timeouts dialog\"",
             "report_dialog_failure(\"show bulk-timeouts dialog\"",
         ] {
-            assert!(shell.contains(needle), "missing dialog-failure report: {needle}");
+            assert!(
+                shell.contains(needle),
+                "missing dialog-failure report: {needle}"
+            );
         }
         for needle in [
             "report_dialog_failure(\"open color picker\"",
             "report_dialog_failure(\"open region capture\"",
         ] {
-            assert!(edit3.contains(needle), "missing picker-failure report: {needle}");
+            assert!(
+                edit3.contains(needle),
+                "missing picker-failure report: {needle}"
+            );
         }
         // No eprintln-only dialog create/show/open failure remains in
         // either file (the report helper itself keeps its eprintln).
@@ -9703,7 +9880,8 @@ mod tests {
                 && welcome.contains("accessible-role: list-item;")
                 && welcome.contains("accessible-item-selected: i == root.sel-index;")
                 && welcome.contains("accessible-enabled: root.has-recent;")
-                && welcome.contains("if (root.has-recent) { root.recent-picked(root.shown-files[i]); }"),
+                && welcome
+                    .contains("if (root.has-recent) { root.recent-picked(root.shown-files[i]); }"),
             "Welcome recent list needs list/list-item semantics guarded by has-recent"
         );
 

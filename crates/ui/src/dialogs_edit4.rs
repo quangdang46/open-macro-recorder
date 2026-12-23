@@ -2775,7 +2775,7 @@ pub fn open_edit_message_box(
 /// like `txPath.Text = dialog.FileName`.
 pub fn open_edit_play_macro(
     cmd: SharedCommand,
-    browse: Option<Rc<dyn Fn() -> Option<String>>>,
+    browse: Option<Rc<dyn Fn(&str) -> Option<String>>>,
     hooks: EditDialogHooks,
     on_closed: impl FnOnce(DialogOutcome) + 'static,
 ) -> Result<(), slint::PlatformError> {
@@ -2839,7 +2839,7 @@ pub fn open_edit_play_macro(
                 let (Some(f), Some(b)) = (weak.upgrade(), &browse) else {
                     return;
                 };
-                if let Some(path) = b() {
+                if let Some(path) = b(&f.get_path()) {
                     f.set_path(path.as_str().into());
                 }
             })
