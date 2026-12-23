@@ -372,6 +372,15 @@ pub struct Recorder {
     /// `Other(523)`.
     filtered_keys_down: Vec<i32>,
     filtered_buttons_down: Vec<MouseEventCodes>,
+    /// Stored release code pinned at each recorded button press,
+    /// keyed by the raw (unswapped, double-click-folded) press
+    /// code. `invert_mouse_buttons` and the OS button swap are
+    /// read live per event, so either can toggle mid-hold; the
+    /// release must pair with the side the press was stored as,
+    /// not the side the live settings would store it as now, or
+    /// playback leaves the pressed button down and fires a stray
+    /// release of the other button.
+    recorded_buttons_down: Vec<(MouseEventCodes, MouseEventCodes)>,
     commands_changed: Option<Box<dyn FnMut() + Send>>,
     /// Hook-time mirror of [`Recorder::accepts_events`] — `true` iff
     /// `recording && !paused`, re-synced by every flag mutation below.
@@ -405,6 +414,7 @@ impl Recorder {
             hook_finalized: true,
             filtered_keys_down: Vec::new(),
             filtered_buttons_down: Vec::new(),
+            recorded_buttons_down: Vec::new(),
             commands_changed: None,
             accepting: Arc::new(AtomicBool::new(false)),
         }
@@ -917,11 +927,17 @@ impl Recorder {
         // button-up, and still record a release that pairs a
         // recorded press after the filter turns off, or playback
         // keeps dragging with the button down.
+        // Double-click press forms (raw 515/518/521, like the
+        // side-button 525) fold to their button's press code for
+        // pairing: the release that follows pairs with them.
         let press_code = match code {
             MouseEventCodes::LeftButtonDown
             | MouseEventCodes::RightButtonDown
             | MouseEventCodes::MiddleButtonDown
             | MouseEventCodes::Other(523) => Some(code),
+            MouseEventCodes::Other(515) => Some(MouseEventCodes::LeftButtonDown),
+            MouseEventCodes::Other(518) => Some(MouseEventCodes::RightButtonDown),
+            MouseEventCodes::Other(521) => Some(MouseEventCodes::MiddleButtonDown),
             MouseEventCodes::Other(525) => Some(MouseEventCodes::Other(523)),
             _ => None,
         };
@@ -932,6 +948,24 @@ impl Recorder {
             MouseEventCodes::Other(524) => Some(MouseEventCodes::Other(523)),
             _ => None,
         };
+        // Effective L/R swap for THIS event, and the release side
+        // pinned when the matching press was recorded (see
+        // `recorded_buttons_down`). Every pairing decision below
+        // and the stored release code use the pinned side when
+        // there is one; the live swap only decides presses and
+        // releases with no recorded press to pair with.
+        let swapped = host.mouse_buttons_swapped() || settings.invert_mouse_buttons;
+        let pinned_up = release_press_code.and_then(|press| {
+            self.recorded_buttons_down
+                .iter()
+                .find(|(p, _)| *p == press)
+                .map(|(_, up)| *up)
+        });
+        let stored_up = pinned_up.unwrap_or(if swapped {
+            swap_mouse_buttons(code)
+        } else {
+            code
+        });
         if !settings.enable_mouse_recording {
             if let Some(press) = press_code {
                 if !self.filtered_buttons_down.contains(&press) {
@@ -941,12 +975,8 @@ impl Recorder {
             }
             if let Some(press) = release_press_code {
                 self.filtered_buttons_down.retain(|c| *c != press);
-                let stored = if host.mouse_buttons_swapped() || settings.invert_mouse_buttons {
-                    swap_mouse_buttons(code)
-                } else {
-                    code
-                };
-                if !self.has_unmatched_button_down(stored) {
+                if !self.has_unmatched_button_down(stored_up) {
+                    self.recorded_buttons_down.retain(|(p, _)| *p != press);
                     return;
                 }
                 // Pairing release: record despite the filter.
@@ -955,17 +985,39 @@ impl Recorder {
             }
         } else if let Some(press) = press_code {
             self.filtered_buttons_down.retain(|c| *c != press);
+            // Pin the stored release side for this press. The raw
+            // release code mirrors the press button; the live swap
+            // decides which side it is stored as.
+            let raw_up = match press {
+                MouseEventCodes::LeftButtonDown => MouseEventCodes::LeftButtonUp,
+                MouseEventCodes::RightButtonDown => MouseEventCodes::RightButtonUp,
+                MouseEventCodes::MiddleButtonDown => MouseEventCodes::MiddleButtonUp,
+                _ => MouseEventCodes::Other(524),
+            };
+            let pinned = if swapped {
+                swap_mouse_buttons(raw_up)
+            } else {
+                raw_up
+            };
+            match self
+                .recorded_buttons_down
+                .iter_mut()
+                .find(|(p, _)| *p == press)
+            {
+                Some(slot) => slot.1 = pinned,
+                None => self.recorded_buttons_down.push((press, pinned)),
+            }
         } else if let Some(press) = release_press_code {
-            if self.filtered_buttons_down.contains(&press) {
-                let stored = if host.mouse_buttons_swapped() || settings.invert_mouse_buttons {
-                    swap_mouse_buttons(code)
-                } else {
-                    code
-                };
-                if !self.has_unmatched_button_down(stored) {
-                    self.filtered_buttons_down.retain(|c| *c != press);
-                    return;
-                }
+            if self.filtered_buttons_down.contains(&press)
+                && (pinned_up.is_none() || !self.has_unmatched_button_down(stored_up))
+            {
+                // Press was filtered out and no recorded press of
+                // this button is held: the release is an orphan
+                // even if its live-swap side happens to match a
+                // different button still held.
+                self.filtered_buttons_down.retain(|c| *c != press);
+                self.recorded_buttons_down.retain(|(p, _)| *p != press);
+                return;
             }
         }
         // Mouse analogue of the keyup suppression in
@@ -988,17 +1040,23 @@ impl Recorder {
                 | MouseEventCodes::Other(524)
         ) && (self.just_resumed || self.commands.is_empty())
         {
-            let stored = if host.mouse_buttons_swapped() || settings.invert_mouse_buttons {
-                swap_mouse_buttons(code)
-            } else {
-                code
-            };
-            if !self.has_unmatched_button_down(stored) {
+            if !self.has_unmatched_button_down(stored_up) {
+                if let Some(press) = release_press_code {
+                    self.recorded_buttons_down.retain(|(p, _)| *p != press);
+                }
                 return;
             }
         }
         self.add_delay(host, hook_ms);
-        let cmd = self.mouse.create(x, y, code, 0, host, settings);
+        let mut cmd = self.mouse.create(x, y, code, 0, host, settings);
+        if let Some(pinned) = pinned_up {
+            // `create` applied the live swap; the release pairs
+            // with the side pinned at the recorded press.
+            cmd.mouse_event_code = pinned;
+        }
+        if let Some(press) = release_press_code {
+            self.recorded_buttons_down.retain(|(p, _)| *p != press);
+        }
         self.add(shared(cmd));
     }
 
@@ -1140,6 +1198,7 @@ impl InputRecorder for Recorder {
         self.just_resumed = false;
         self.filtered_keys_down.clear();
         self.filtered_buttons_down.clear();
+        self.recorded_buttons_down.clear();
         self.commands.clear();
         self.recording = true;
         self.sync_accepting();
@@ -1175,10 +1234,12 @@ impl InputRecorder for Recorder {
 
     fn clear(&mut self) {
         self.commands.clear();
-        // `filtered_keys_down`/`filtered_buttons_down` deliberately
-        // survive: a press filtered out before the clear is still
-        // physically held, and its release must not record as an
-        // orphan into the fresh list.
+        // `filtered_keys_down`/`filtered_buttons_down` and the
+        // `recorded_buttons_down` pins deliberately survive: a
+        // press filtered out before the clear is still physically
+        // held, and its release must not record as an orphan into
+        // the fresh list, nor pair with a different button's press
+        // recorded after the clear.
         // The offsets anchor points into the emptied list: reset it
         // so the next mouse event is a fresh first event (absolute /
         // relative fallthrough) instead of a delta from a point that
@@ -2616,6 +2677,207 @@ mod tests {
             vec![
                 MouseEventCodes::LeftButtonDown,
                 MouseEventCodes::LeftButtonUp
+            ]
+        );
+    }
+
+    /// Toggling `invert_mouse_buttons` (or the OS button swap)
+    /// mid-hold must not skew the stored side: the release pairs
+    /// with the side the press was stored as, not the side the
+    /// live settings would store it as now. Otherwise playback
+    /// leaves the pressed button down and fires a stray release
+    /// of the other button — and combined with the mouse filter
+    /// toggling off, the release was dropped entirely, or a
+    /// filtered press released as the other button's up.
+    #[test]
+    fn invert_toggle_mid_hold_keeps_stored_side() {
+        let codes = |rec: &Recorder| -> Vec<MouseEventCodes> {
+            rec.commands().iter().filter_map(mouse_code).collect()
+        };
+
+        // Invert off -> on mid-hold, no filter; the next pair then
+        // records under the new setting (the pin does not stick).
+        let (mut rec, mut host, mut settings) = started_recorder(0);
+        host.tick_ms = 10;
+        rec.on_mouse_button(5, 5, MouseEventCodes::LeftButtonDown, &host, &settings);
+        settings.invert_mouse_buttons = true;
+        host.tick_ms = 20;
+        rec.on_mouse_button(5, 5, MouseEventCodes::LeftButtonUp, &host, &settings);
+        host.tick_ms = 30;
+        rec.on_mouse_button(5, 5, MouseEventCodes::LeftButtonDown, &host, &settings);
+        host.tick_ms = 40;
+        rec.on_mouse_button(5, 5, MouseEventCodes::LeftButtonUp, &host, &settings);
+        assert_eq!(
+            codes(&rec),
+            vec![
+                MouseEventCodes::LeftButtonDown,
+                MouseEventCodes::LeftButtonUp,
+                MouseEventCodes::RightButtonDown,
+                MouseEventCodes::RightButtonUp,
+            ]
+        );
+
+        // Invert on -> off mid-hold.
+        let (mut rec, mut host, mut settings) = started_recorder(0);
+        settings.invert_mouse_buttons = true;
+        host.tick_ms = 10;
+        rec.on_mouse_button(5, 5, MouseEventCodes::RightButtonDown, &host, &settings);
+        settings.invert_mouse_buttons = false;
+        host.tick_ms = 20;
+        rec.on_mouse_button(5, 5, MouseEventCodes::RightButtonUp, &host, &settings);
+        assert_eq!(
+            codes(&rec),
+            vec![
+                MouseEventCodes::LeftButtonDown,
+                MouseEventCodes::LeftButtonUp,
+            ]
+        );
+
+        // Invert + filter both toggle mid-hold: the recorded press
+        // still gets its (pinned-side) release despite the filter,
+        // and a press filtered out under one invert setting does
+        // not orphan under the other.
+        let (mut rec, mut host, mut settings) = started_recorder(0);
+        host.tick_ms = 10;
+        rec.on_mouse_button(5, 5, MouseEventCodes::LeftButtonDown, &host, &settings);
+        settings.enable_mouse_recording = false;
+        settings.invert_mouse_buttons = true;
+        host.tick_ms = 20;
+        rec.on_mouse_button(5, 5, MouseEventCodes::LeftButtonUp, &host, &settings);
+        host.tick_ms = 30;
+        rec.on_mouse_button(7, 7, MouseEventCodes::RightButtonDown, &host, &settings);
+        settings.enable_mouse_recording = true;
+        settings.invert_mouse_buttons = false;
+        host.tick_ms = 40;
+        rec.on_mouse_button(7, 7, MouseEventCodes::RightButtonUp, &host, &settings);
+        assert_eq!(
+            codes(&rec),
+            vec![
+                MouseEventCodes::LeftButtonDown,
+                MouseEventCodes::LeftButtonUp,
+            ]
+        );
+
+        // A filtered press must not release a different button that
+        // is still held: its up, re-sided by the invert toggle,
+        // used to pair with the other button's recorded press.
+        let (mut rec, mut host, mut settings) = started_recorder(0);
+        host.tick_ms = 10;
+        rec.on_mouse_button(5, 5, MouseEventCodes::RightButtonDown, &host, &settings);
+        settings.enable_mouse_recording = false;
+        host.tick_ms = 20;
+        rec.on_mouse_button(7, 7, MouseEventCodes::LeftButtonDown, &host, &settings);
+        settings.enable_mouse_recording = true;
+        settings.invert_mouse_buttons = true;
+        host.tick_ms = 30;
+        rec.on_mouse_button(7, 7, MouseEventCodes::LeftButtonUp, &host, &settings);
+        host.tick_ms = 40;
+        rec.on_mouse_button(5, 5, MouseEventCodes::RightButtonUp, &host, &settings);
+        assert_eq!(
+            codes(&rec),
+            vec![
+                MouseEventCodes::RightButtonDown,
+                MouseEventCodes::RightButtonUp,
+            ]
+        );
+
+        // The OS button swap toggling mid-hold pins the same way.
+        let (mut rec, mut host, settings) = started_recorder(0);
+        host.tick_ms = 10;
+        rec.on_mouse_button(5, 5, MouseEventCodes::LeftButtonDown, &host, &settings);
+        host.buttons_swapped = true;
+        host.tick_ms = 20;
+        rec.on_mouse_button(5, 5, MouseEventCodes::LeftButtonUp, &host, &settings);
+        assert_eq!(
+            codes(&rec),
+            vec![
+                MouseEventCodes::LeftButtonDown,
+                MouseEventCodes::LeftButtonUp,
+            ]
+        );
+
+        // Held through pause/resume with invert toggled meanwhile:
+        // the release still pairs instead of dropping as an orphan.
+        let (mut rec, mut host, mut settings) = started_recorder(0);
+        host.tick_ms = 10;
+        rec.on_mouse_button(5, 5, MouseEventCodes::LeftButtonDown, &host, &settings);
+        rec.pause();
+        settings.invert_mouse_buttons = true;
+        host.tick_ms = 100;
+        rec.resume(&host);
+        host.tick_ms = 110;
+        rec.on_mouse_button(5, 5, MouseEventCodes::LeftButtonUp, &host, &settings);
+        assert_eq!(
+            codes(&rec),
+            vec![
+                MouseEventCodes::LeftButtonDown,
+                MouseEventCodes::LeftButtonUp,
+            ]
+        );
+
+        // Double-click press (raw 515) and wheel are not re-sided,
+        // and the release after a double-click keeps the side from
+        // the double-click even if invert toggles (and a wheel
+        // event lands) in between. Middle button likewise.
+        let (mut rec, mut host, mut settings) = started_recorder(0);
+        host.tick_ms = 10;
+        rec.on_mouse_button(5, 5, MouseEventCodes::LeftButtonDown, &host, &settings);
+        host.tick_ms = 20;
+        rec.on_mouse_button(5, 5, MouseEventCodes::LeftButtonUp, &host, &settings);
+        host.tick_ms = 30;
+        rec.on_mouse_button(5, 5, MouseEventCodes::Other(515), &host, &settings);
+        settings.invert_mouse_buttons = true;
+        host.tick_ms = 40;
+        rec.on_mouse_wheel(
+            5,
+            5,
+            WheelScroll {
+                code: MouseEventCodes::Wheel,
+                raw_delta: 120,
+                units_per_notch: WINDOWS_WHEEL_DELTA,
+                use_current_position: false,
+            },
+            &host,
+            &settings,
+        );
+        host.tick_ms = 50;
+        rec.on_mouse_button(5, 5, MouseEventCodes::LeftButtonUp, &host, &settings);
+        host.tick_ms = 60;
+        rec.on_mouse_button(5, 5, MouseEventCodes::MiddleButtonDown, &host, &settings);
+        settings.invert_mouse_buttons = false;
+        host.tick_ms = 70;
+        rec.on_mouse_button(5, 5, MouseEventCodes::MiddleButtonUp, &host, &settings);
+        assert_eq!(
+            codes(&rec),
+            vec![
+                MouseEventCodes::LeftButtonDown,
+                MouseEventCodes::LeftButtonUp,
+                MouseEventCodes::Other(515),
+                MouseEventCodes::Wheel,
+                MouseEventCodes::LeftButtonUp,
+                MouseEventCodes::MiddleButtonDown,
+                MouseEventCodes::MiddleButtonUp,
+            ]
+        );
+
+        // A double-click press filtered out mid-pair leaves no
+        // orphan release when the filter comes back on.
+        let (mut rec, mut host, mut settings) = started_recorder(0);
+        host.tick_ms = 10;
+        rec.on_mouse_button(5, 5, MouseEventCodes::LeftButtonDown, &host, &settings);
+        host.tick_ms = 20;
+        rec.on_mouse_button(5, 5, MouseEventCodes::LeftButtonUp, &host, &settings);
+        settings.enable_mouse_recording = false;
+        host.tick_ms = 30;
+        rec.on_mouse_button(5, 5, MouseEventCodes::Other(515), &host, &settings);
+        settings.enable_mouse_recording = true;
+        host.tick_ms = 40;
+        rec.on_mouse_button(5, 5, MouseEventCodes::LeftButtonUp, &host, &settings);
+        assert_eq!(
+            codes(&rec),
+            vec![
+                MouseEventCodes::LeftButtonDown,
+                MouseEventCodes::LeftButtonUp,
             ]
         );
     }
