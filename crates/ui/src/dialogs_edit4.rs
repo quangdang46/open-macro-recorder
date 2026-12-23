@@ -311,6 +311,43 @@ pub struct CommentDraft {
     pub text: String,
 }
 
+/// Comment text made safe to store on one `.mcr` line.
+///
+/// Like [`single_line_text`], a pasted line break becomes the one
+/// space the single-line editor shows — but a LONE `\r` (CR-only
+/// line breaks, which the editor keeps verbatim just like the `\r`
+/// of a CRLF paste) must become that space too: dropping it joined
+/// the words around it (`first\rsecond` was stored as
+/// `firstsecond`). A `\r` already followed by the space the editor
+/// substituted for `\n`, or by a raw `\n`, adds nothing. NULs are
+/// dropped as well: a trailing NUL is line-boundary padding to the
+/// `.mcr` loader, so `note\0` silently reloaded as `note` and a
+/// comment of only NULs — accepted here, since `Trim` does not
+/// remove them — reloaded as the empty comment this dialog
+/// rejects; an interior NUL also truncates the row's accessible
+/// description and clipboard copies of the command.
+fn comment_text(text: &str) -> String {
+    if !text.contains(['\r', '\n', '\0']) {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\0' => {}
+            '\n' => out.push(' '),
+            '\r' => match chars.peek() {
+                // CRLF (raw, or as the editor's `\r` + substituted
+                // space): the following char is the one separator.
+                Some('\n' | ' ') => {}
+                _ => out.push(' '),
+            },
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
 impl CommentDraft {
     /// `EditCommentForm_Load`.
     pub fn load(cmd: &dyn MacroCommand) -> Option<Self> {
@@ -325,7 +362,7 @@ impl CommentDraft {
         if !matches!(cmd.edit_dialog_fields(), Some(EditDialogFields::Comment(_))) {
             return Err(DialogReject::WrongCommand);
         }
-        let sanitized = single_line_text(&self.text);
+        let sanitized = comment_text(&self.text);
         let text = sanitized.trim();
         if text.is_empty() {
             return Err(DialogReject::MessageFocused {
@@ -3512,6 +3549,52 @@ mod tests {
             lock_command(&back[0]).unwrap().to_line(),
             "COMMENT : first second"
         );
+    }
+
+    #[test]
+    fn comment_pasted_cr_only_and_nul_survive_save_reload() {
+        // CR-only line breaks reach the draft as a lone `\r` with no
+        // substituted space after it: dropping it joined the words
+        // (`firstsecond`). It is a line break, so it stores as the
+        // one space the editor shows, exactly like LF/CRLF.
+        let cmd = shared(CommentCommand { text: "old".into() });
+        for (pasted, stored) in [
+            ("first\rsecond", "first second"),
+            ("first\r\nsecond", "first second"),
+            ("first\nsecond", "first second"),
+            // A trailing NUL is line-boundary padding to the loader
+            // and an interior one truncates copies/descriptions, so
+            // neither is stored — the in-memory text now matches
+            // what a save/reload round-trip would produce.
+            ("note\0\0", "note"),
+            ("a\0b", "ab"),
+        ] {
+            CommentDraft {
+                text: pasted.into(),
+            }
+            .commit(&cmd)
+            .unwrap();
+            let line = lock_command(&cmd).unwrap().to_line();
+            assert_eq!(line, format!("COMMENT : {stored}"), "pasted {pasted:?}");
+            let back = mcr::parse_commands(&format!("{line}\n")).unwrap();
+            assert_eq!(back.len(), 1);
+            assert_eq!(lock_command(&back[0]).unwrap().to_line(), line);
+        }
+
+        // A comment of only NULs used to be accepted (`Trim` keeps
+        // them) and then reload as the empty comment the dialog
+        // rejects; it is blank, and the command stays untouched.
+        assert_eq!(
+            CommentDraft {
+                text: "\0\0".into(),
+            }
+            .commit(&cmd),
+            Err(DialogReject::MessageFocused {
+                text: INVALID_COMMENT_MESSAGE,
+                focus: "comment",
+            })
+        );
+        assert_eq!(lock_command(&cmd).unwrap().to_line(), "COMMENT : ab");
     }
 
     // -- RUN CSHARP --------------------------------------------------------
