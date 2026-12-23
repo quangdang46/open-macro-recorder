@@ -7,6 +7,28 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Three more audit slices merged 2026-12-23
+  (merged head c08d212, targeted green `-j1`:
+  engine flow_edges 6/0 + lib compiled_trailer 1/0,
+  app compile-bin pause_key 1/0, ui lib
+  field_unholdable 1/0 Xvfb): launcher Edit Hotkey
+  now keeps CR/LF and padded non-UTF-8 macro paths
+  verbatim, so editing only the hotkey no longer
+  mangles the path, fails OK, and loses the entry
+  even on Cancel; the compile CLI/trailer
+  pausekey=19 residual is closed as not-a-bug (the
+  trailer persists the chord itself and the runner
+  never writes the settings store, so Pause arms
+  and fires for compiled macros, now pinned);
+  REPEAT/loop semantics audited clean with new pins
+  for dynamic re-resolution per outer entry, nested
+  IF ITERATION reads, save-after-play staying
+  dynamic, and EXIT LOOP inside IF/ELSE. Residuals:
+  a second Browse from a CR/LF directory name may
+  seed the picker in the wrong folder (no data
+  loss), real Windows/macOS/desktop behaviour
+  remains DOC-20, maintainer decisions,
+  glyph/halftone oracle.
+- Three more audit slices merged 2026-12-23
   (merged head 40e054f, targeted green `-j1`:
   engine lib open_file+digit 29/0 and
   vk_by_key_name 1/0, ui lib settings_commit+
