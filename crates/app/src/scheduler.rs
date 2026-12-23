@@ -1948,10 +1948,27 @@ impl ScheduledMacros {
             // re-registration. `register` drops duplicates outright
             // (and removes a displaced entry's OS registration);
             // the sweep after this loop does the same here.
-            if self.all[i + 1..].iter().any(|later| {
-                task_names_same_slot(&task_name(later), &task_name(m))
-                    || same_sched_file_with_keys(&keys, &later.file, &m.file)
-            }) {
+            //
+            // A proven healed twin ([`healed_schedule_twin`]) is
+            // superseded by its verbatim entry wherever the two
+            // sit in the store — the verbatim spelling is the
+            // schedule `register`/`remove`/prefill keep, so the
+            // twin never applies at startup either, and a later
+            // twin never supersedes the verbatim entry ahead of
+            // it (same slot included: last-wins would install
+            // the twin's schedule, or skip the verbatim entry
+            // behind a twin whose file is proven missing).
+            if self
+                .all
+                .iter()
+                .enumerate()
+                .any(|(j, other)| j != i && healed_schedule_twin(&keys, &m.file, &other.file))
+                || self.all[i + 1..].iter().any(|later| {
+                    !healed_schedule_twin(&keys, &later.file, &m.file)
+                        && (task_names_same_slot(&task_name(later), &task_name(m))
+                            || same_sched_file_with_keys(&keys, &later.file, &m.file))
+                })
+            {
                 continue;
             }
             // Expired OneTime heal runs BEFORE the gate: the gate
@@ -2048,15 +2065,48 @@ impl ScheduledMacros {
         // applied) until a startup where the winner settles, and
         // its slot is likewise never removed out from under the
         // unsettled entry sharing it.
+        //
+        // A proven healed twin is the one exception to
+        // last-wins: its verbatim entry wins wherever it sits,
+        // so a later twin neither takes nor settles the verbatim
+        // entry's slot, and the twin itself is pruned like a
+        // same-file spelling — removing its registration, or
+        // pruning without removal when a settled verbatim entry
+        // already owns the shared slot (a gate-skipped verbatim
+        // entry is settled, so a user-deleted/disabled
+        // registration is never removed out from under it).
+        // Behind an UNSETTLED verbatim entry sharing the slot
+        // the slot registration is removed with the twin: it
+        // points at the proven-missing healed spelling, and the
+        // verbatim entry stays to retry its own registration
+        // at the next startup. A slot taken by any other later
+        // entry still keeps the twin, exactly as above, so
+        // another macro's registration is never removed here.
         let mut prune = vec![false; self.all.len()];
         for i in (0..self.all.len()).rev() {
             let m = &self.all[i];
             let later = &self.all[i + 1..];
-            let slot_taken = later
+            let is_twin = self
+                .all
                 .iter()
-                .any(|e| task_names_same_slot(&task_name(e), &task_name(m)));
+                .enumerate()
+                .any(|(j, other)| j != i && healed_schedule_twin(&keys, &m.file, &other.file));
+            let slot_taken = later.iter().any(|e| {
+                !healed_schedule_twin(&keys, &e.file, &m.file)
+                    && task_names_same_slot(&task_name(e), &task_name(m))
+            });
+            // The slot is taken by a later entry that is neither
+            // this entry's twin nor its verbatim winner: that
+            // entry's registration must not be removed here.
+            let slot_taken_by_other = later.iter().any(|e| {
+                !healed_schedule_twin(&keys, &e.file, &m.file)
+                    && !healed_schedule_twin(&keys, &m.file, &e.file)
+                    && task_names_same_slot(&task_name(e), &task_name(m))
+            });
             let slot_settled = later.iter().enumerate().any(|(j, e)| {
-                settled[i + 1 + j] && task_names_same_slot(&task_name(e), &task_name(m))
+                settled[i + 1 + j]
+                    && !healed_schedule_twin(&keys, &e.file, &m.file)
+                    && task_names_same_slot(&task_name(e), &task_name(m))
             });
             let same_file = later
                 .iter()
@@ -2072,7 +2122,7 @@ impl ScheduledMacros {
                 );
                 prune[i] = true;
                 settled[i] = true;
-            } else if slot_taken {
+            } else if slot_taken && (!is_twin || slot_taken_by_other) {
                 openrecorder_engine::err_line!(
                     "openrecorder: scheduled macro {} is superseded by a later \
                      entry for the same scheduled task, but that entry could \
@@ -2080,6 +2130,25 @@ impl ScheduledMacros {
                      its scheduled task is not orphaned",
                     crate::bounded_display_line(&m.file)
                 );
+            } else if is_twin {
+                // A settled verbatim entry sharing this slot
+                // already owns its registration; anything else
+                // in the slot is this twin's own.
+                let settled_verbatim_owns_slot = self.all.iter().enumerate().any(|(j, other)| {
+                    j != i
+                        && settled[j]
+                        && healed_schedule_twin(&keys, &m.file, &other.file)
+                        && task_names_same_slot(&task_name(other), &task_name(m))
+                });
+                openrecorder_engine::err_line!(
+                    "openrecorder: scheduled macro {} is superseded by the \
+                     verbatim entry for the same file; removing the duplicate \
+                     entry so only the verbatim schedule remains",
+                    crate::bounded_display_line(&m.file)
+                );
+                prune[i] =
+                    settled_verbatim_owns_slot || self.remove_superseded_registration(m, env);
+                settled[i] = prune[i];
             } else if same_file {
                 openrecorder_engine::err_line!(
                     "openrecorder: scheduled macro {} is superseded by a later \
@@ -9206,10 +9275,12 @@ fn same_sched_file_with_keys(
 /// literal name existed at the time, so both spellings count.
 /// Registering (or removing) the verbatim macro must replace
 /// (or remove) that twin instead of leaving a second entry and
-/// OS registration behind, and the schedule dialog must
-/// prefill from it: opening on fresh defaults would let an
-/// unchanged OK silently reset the twin's schedule when
-/// register replaces it.
+/// OS registration behind, the schedule dialog must prefill
+/// from it (opening on fresh defaults would let an unchanged
+/// OK silently reset the twin's schedule when register
+/// replaces it), and `apply_all` must collapse a store already
+/// carrying both spellings to the verbatim entry alone instead
+/// of keeping the twin's registration alive at every startup.
 ///
 /// The healed spelling can equally be a real, different macro,
 /// so this only fires when it cannot be one right now: the
@@ -9305,12 +9376,21 @@ pub fn same_scheduled_file(a: &str, b: &str) -> bool {
 /// putting previously starved spellings first), so callers that
 /// prefer one end of the set under truncation order it first.
 pub fn scheduled_files_match(candidate: &str, spellings: &[&str]) -> Vec<bool> {
-    scheduled_files_match_with(candidate, spellings, sched_file_keys)
+    scheduled_files_match_with(candidate, spellings, sched_file_keys, true)
 }
 
 /// [`scheduled_files_match`] with the probe batch injected, so
 /// the one-batch behaviour is testable without a slow filesystem.
-fn scheduled_files_match_with<F>(candidate: &str, spellings: &[&str], batch: F) -> Vec<bool>
+/// `include_twin` is `false` only for the prefill lookup when an
+/// exact-spelling entry exists: that entry outranks its healed
+/// twin wherever the twin sits (see
+/// [`matching_scheduled_entry`]), so the twin must not match.
+fn scheduled_files_match_with<F>(
+    candidate: &str,
+    spellings: &[&str],
+    batch: F,
+    include_twin: bool,
+) -> Vec<bool>
 where
     F: FnOnce(&[&str]) -> HashMap<String, Option<SchedFileKey>>,
 {
@@ -9348,7 +9428,7 @@ where
                 // the macro's own entry. Proof rides the same
                 // batch — a real namesake at the healed spelling
                 // stays a different file.
-                || healed_schedule_twin(&keys, s, candidate)
+                || (include_twin && healed_schedule_twin(&keys, s, candidate))
         })
         .collect()
 }
@@ -9362,9 +9442,12 @@ where
 /// build stored for it), while a same-basename macro in
 /// another folder is a different file.
 /// With duplicate entries for the file (hand-edited store) the
-/// last one wins, matching `apply_all`. An unverifiable entry
-/// is conservatively not the same file, so it never prefills on
-/// a guess.
+/// last one wins, matching `apply_all` — except a proven healed
+/// twin, which never outranks an exact-spelling entry wherever
+/// it sits, also matching `apply_all`: the exact entry is the
+/// schedule startup keeps, so it is the one the dialog edits.
+/// An unverifiable entry is conservatively not the same file,
+/// so it never prefills on a guess.
 ///
 /// Identity for every spelling that can still win is probed as
 /// ONE bounded batch. Entries before the last exact-spelling
@@ -9394,13 +9477,14 @@ where
     if candidate.is_empty() {
         return None;
     }
-    let start = entries
-        .iter()
-        .rposition(|e| e.file == candidate)
-        .unwrap_or(0);
+    let exact = entries.iter().rposition(|e| e.file == candidate);
+    let start = exact.unwrap_or(0);
     let considered = &entries[start..];
     let spellings: Vec<&str> = considered.iter().rev().map(|e| e.file.as_str()).collect();
-    let verdicts = scheduled_files_match_with(candidate, &spellings, batch);
+    // An exact entry outranks its healed twin in either order
+    // (see above), so with one present the twin does not match
+    // at all; a later same-file alias still wins by identity.
+    let verdicts = scheduled_files_match_with(candidate, &spellings, batch, exact.is_none());
     considered
         .iter()
         .rev()
@@ -18008,11 +18092,16 @@ mod tests {
             "/missing/x.mcr",
             "/alias/x.mcr",
         ];
-        let verdicts = scheduled_files_match_with("/tmp/x.mcr", &spellings, |probe| {
-            calls += 1;
-            probed = probe.iter().map(|s| s.to_string()).collect();
-            keys.clone()
-        });
+        let verdicts = scheduled_files_match_with(
+            "/tmp/x.mcr",
+            &spellings,
+            |probe| {
+                calls += 1;
+                probed = probe.iter().map(|s| s.to_string()).collect();
+                keys.clone()
+            },
+            true,
+        );
         assert_eq!(calls, 1, "one batch for the whole comparison set");
         assert_eq!(
             probed,
@@ -18035,18 +18124,28 @@ mod tests {
         // Exact and empty spellings only: no batch at all, so an
         // exact-match prefill still hits while its share is dead.
         let mut calls = 0;
-        let verdicts = scheduled_files_match_with("/tmp/x.mcr", &["", "/tmp/x.mcr"], |_| {
-            calls += 1;
-            HashMap::new()
-        });
+        let verdicts = scheduled_files_match_with(
+            "/tmp/x.mcr",
+            &["", "/tmp/x.mcr"],
+            |_| {
+                calls += 1;
+                HashMap::new()
+            },
+            true,
+        );
         assert_eq!(verdicts, [false, true]);
         assert_eq!(calls, 0);
 
         // Empty candidate never matches and never probes.
-        let verdicts = scheduled_files_match_with("", &["", "/tmp/x.mcr"], |_| {
-            calls += 1;
-            HashMap::new()
-        });
+        let verdicts = scheduled_files_match_with(
+            "",
+            &["", "/tmp/x.mcr"],
+            |_| {
+                calls += 1;
+                HashMap::new()
+            },
+            true,
+        );
         assert_eq!(verdicts, [false, false]);
         assert_eq!(calls, 0);
     }
@@ -19909,6 +20008,266 @@ mod tests {
             store.all
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A store already carrying BOTH the verbatim entry and its
+    /// healed twin (registered by an older build, then the
+    /// verbatim path scheduled by a newer one without the twin
+    /// replacement, or hand-edited): startup must collapse to
+    /// the verbatim entry alone — whichever order the store
+    /// lists them in — removing the twin's OS registration and
+    /// pruning its entry, exactly as `register`/`remove` replace
+    /// the twin. Leaving both kept a second registration (and a
+    /// duplicate entry that resurrects if a namesake file later
+    /// appears at the healed spelling) until the next
+    /// register/remove happened to clean it up.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn apply_all_collapses_healed_twin_behind_verbatim() {
+        for twin_first in [true, false] {
+            let dir = tmpdir(if twin_first {
+                "apply_all_twin_first"
+            } else {
+                "apply_all_twin_last"
+            });
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            let verbatim = dir.join(" padded .mcr ");
+            fs::write(&verbatim, "DELAY : 1\n").unwrap();
+            let healed = dir.join(" padded .mcr");
+            let mut twin = file_entry(&healed.to_string_lossy(), Frequency::Daily);
+            twin.time = "08:00".into();
+            let mut fresh = file_entry(&verbatim.to_string_lossy(), Frequency::Daily);
+            fresh.time = "09:30".into();
+
+            let rec = Rec::default();
+            let env = test_env(rec.clone(), dir.join("LaunchAgents"));
+            let mut store = ScheduledMacros::at_path(dir.join("scheduled.json"));
+            if twin_first {
+                store.all.push(twin.clone());
+                store.all.push(fresh.clone());
+            } else {
+                store.all.push(fresh.clone());
+                store.all.push(twin.clone());
+            }
+
+            store.apply_all(&env);
+            let calls = rec.calls();
+            assert_eq!(calls.len(), 2, "twin_first={twin_first}: {calls:?}");
+            assert!(
+                calls[0].1.contains("30 9 * * *"),
+                "only the verbatim entry installs: {calls:?}"
+            );
+            assert_eq!(
+                calls[1].1,
+                cron_remove_script(&twin),
+                "the twin's registration is removed: {calls:?}"
+            );
+            assert_eq!(store.all.len(), 1, "twin pruned: {:?}", store.all);
+            assert_eq!(store.all[0].file, fresh.file);
+            // Second startup: winner current, no duplicate left.
+            store.apply_all(&env);
+            assert_eq!(rec.calls().len(), 2, "{:?}", rec.calls());
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// Same collapse when the healing was in a directory
+    /// component, so twin and verbatim share one OS slot: the
+    /// verbatim entry wins in either store order. On Linux the
+    /// verbatim path's newline cannot be represented in a
+    /// crontab line, so its apply fails loudly and stays
+    /// unsettled; the twin is still pruned and the shared
+    /// slot's registration removed (it points at the missing
+    /// healed spelling), leaving only the verbatim entry to
+    /// retry — never the twin applying or keeping the slot.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn apply_all_same_slot_healed_twin_yields_to_verbatim() {
+        for twin_first in [true, false] {
+            let dir = tmpdir(if twin_first {
+                "apply_all_slot_twin_first"
+            } else {
+                "apply_all_slot_twin_last"
+            });
+            let _ = fs::remove_dir_all(&dir);
+            let verbatim_dir = dir.join("a\nb");
+            fs::create_dir_all(&verbatim_dir).unwrap();
+            let verbatim = verbatim_dir.join("x.mcr");
+            fs::write(&verbatim, "DELAY : 1\n").unwrap();
+            let healed = dir.join("a b").join("x.mcr");
+            let mut twin = file_entry(&healed.to_string_lossy(), Frequency::Daily);
+            twin.time = "08:00".into();
+            let mut fresh = file_entry(&verbatim.to_string_lossy(), Frequency::Daily);
+            fresh.time = "09:30".into();
+            assert_eq!(task_name(&twin), task_name(&fresh), "one shared slot");
+
+            let rec = Rec::default();
+            let env = test_env(rec.clone(), dir.join("LaunchAgents"));
+            let mut store = ScheduledMacros::at_path(dir.join("scheduled.json"));
+            if twin_first {
+                store.all.push(twin.clone());
+                store.all.push(fresh.clone());
+            } else {
+                store.all.push(fresh.clone());
+                store.all.push(twin.clone());
+            }
+
+            store.apply_all(&env);
+            let calls = rec.calls();
+            assert_eq!(calls.len(), 1, "twin_first={twin_first}: {calls:?}");
+            assert_eq!(
+                calls[0].1,
+                cron_remove_script(&twin),
+                "only the twin's slot registration is removed: {calls:?}"
+            );
+            assert_eq!(store.all.len(), 1, "twin pruned: {:?}", store.all);
+            assert_eq!(store.all[0].file, fresh.file);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// The collapse proof is the same as register/remove: a
+    /// real namesake file at the healed spelling keeps both
+    /// entries (each is its own macro's schedule), and a
+    /// missing verbatim macro proves nothing, so neither entry
+    /// is removed or pruned on a guess.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn apply_all_keeps_healed_twin_namesake_and_missing_verbatim() {
+        // Namesake exists: both apply, nothing removed/pruned.
+        let dir = tmpdir("apply_all_twin_namesake");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let verbatim = dir.join(" padded .mcr ");
+        fs::write(&verbatim, "DELAY : 1\n").unwrap();
+        let healed = dir.join(" padded .mcr");
+        fs::write(&healed, "DELAY : 2\n").unwrap();
+        let twin = file_entry(&healed.to_string_lossy(), Frequency::Daily);
+        let fresh = file_entry(&verbatim.to_string_lossy(), Frequency::Weekly);
+        let rec = Rec::default();
+        let env = test_env(rec.clone(), dir.join("LaunchAgents"));
+        let mut store = ScheduledMacros::at_path(dir.join("scheduled.json"));
+        store.all.push(fresh.clone());
+        store.all.push(twin.clone());
+        store.apply_all(&env);
+        assert_eq!(store.all.len(), 2, "namesake kept: {:?}", store.all);
+        assert!(
+            rec.calls()
+                .iter()
+                .all(|(_, args)| *args != cron_remove_script(&twin)),
+            "no removal for a real namesake: {:?}",
+            rec.calls()
+        );
+        let _ = fs::remove_dir_all(&dir);
+
+        // Verbatim missing: no proof, both entries stay.
+        let dir = tmpdir("apply_all_twin_missing");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let verbatim = dir.join(" padded .mcr ");
+        let healed = dir.join(" padded .mcr");
+        let twin = file_entry(&healed.to_string_lossy(), Frequency::Daily);
+        let fresh = file_entry(&verbatim.to_string_lossy(), Frequency::Weekly);
+        let rec = Rec::default();
+        let env = test_env(rec.clone(), dir.join("LaunchAgents"));
+        let mut store = ScheduledMacros::at_path(dir.join("scheduled.json"));
+        store.all.push(fresh);
+        store.all.push(twin.clone());
+        store.apply_all(&env);
+        assert_eq!(store.all.len(), 2, "unproven pair kept: {:?}", store.all);
+        assert!(
+            rec.calls()
+                .iter()
+                .all(|(_, args)| *args != cron_remove_script(&twin)),
+            "nothing removed on a guess: {:?}",
+            rec.calls()
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A twin removal the backend cannot confirm keeps the
+    /// twin entry (unapplied) so the next startup retries,
+    /// exactly like a superseded same-file spelling; once the
+    /// removal lands the entry is pruned.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn apply_all_retries_failed_healed_twin_removal() {
+        let dir = tmpdir("apply_all_twin_retry");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let verbatim = dir.join(" padded .mcr ");
+        fs::write(&verbatim, "DELAY : 1\n").unwrap();
+        let healed = dir.join(" padded .mcr");
+        let twin = file_entry(&healed.to_string_lossy(), Frequency::Daily);
+        let fresh = file_entry(&verbatim.to_string_lossy(), Frequency::Weekly);
+
+        let failing = FailScriptRec {
+            rec: Rec::default(),
+            fail_script: cron_remove_script(&twin),
+        };
+        let failing_env = test_env(failing.clone(), dir.join("LaunchAgents"));
+        let mut store = ScheduledMacros::at_path(dir.join("scheduled.json"));
+        store.all.push(fresh.clone());
+        store.all.push(twin.clone());
+        store.apply_all(&failing_env);
+        assert_eq!(
+            store.all.len(),
+            2,
+            "unconfirmed removal keeps the twin for retry: {:?}",
+            store.all
+        );
+        store.apply_all(&failing_env);
+        let removals = failing
+            .rec
+            .calls()
+            .iter()
+            .filter(|(_, args)| *args == cron_remove_script(&twin))
+            .count();
+        assert_eq!(removals, 2, "removal retried: {:?}", failing.rec.calls());
+
+        let rec = Rec::default();
+        let env = test_env(rec.clone(), dir.join("LaunchAgents"));
+        store.apply_all(&env);
+        assert_eq!(store.all.len(), 1, "twin pruned once removed");
+        assert_eq!(store.all[0].file, fresh.file);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// With BOTH an exact entry and its proven healed twin in
+    /// the store, prefill is the exact entry's schedule
+    /// whichever order they sit in: the twin is the same
+    /// schedule's older spelling, never a later duplicate that
+    /// outranks the verbatim entry `apply_all` keeps.
+    #[test]
+    fn matching_scheduled_entry_exact_beats_healed_twin() {
+        fn keys() -> HashMap<String, Option<SchedFileKey>> {
+            [("/tmp/a\nb.mcr", true), ("/tmp/a b.mcr", false)]
+                .iter()
+                .map(|(spelling, is_file)| {
+                    (
+                        spelling.to_string(),
+                        Some(SchedFileKey {
+                            is_file: *is_file,
+                            hard: None,
+                            resolved: PathBuf::from(spelling),
+                        }),
+                    )
+                })
+                .collect()
+        }
+        let twin = file_entry("/tmp/a b.mcr", Frequency::Daily);
+        let exact = file_entry("/tmp/a\nb.mcr", Frequency::Weekly);
+        for entries in [vec![twin.clone(), exact.clone()], vec![exact, twin]] {
+            let hit = matching_scheduled_entry_with(&entries, "/tmp/a\nb.mcr", |_| keys())
+                .expect("exact entry prefills");
+            assert_eq!(
+                hit.frequency,
+                Frequency::Weekly,
+                "exact entry wins over its twin: {entries:?}"
+            );
+            assert_eq!(hit.file, "/tmp/a\nb.mcr");
+        }
     }
 
     /// Case-variant basenames (`X.mcr` vs `x.mcr`): where the OS
