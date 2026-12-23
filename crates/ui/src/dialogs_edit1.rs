@@ -279,7 +279,8 @@ pub(crate) fn path_field_text(text: &str) -> String {
 /// FILE filename/arguments, COPY FILE source (the raw LAST fields
 /// whose loader re-joins the tail —
 /// GOTO, PLAY MACRO, IF FILE EXISTS, TYPE DATE/ENVIRONMENT, SET
-/// CLIPBOARD prompt, RUN CSHARP code — need no check at all: the
+/// CLIPBOARD prompt, RUN CSHARP code — need no separator check
+/// (only [`reject_trailing_nul`]): the
 /// re-join carries an interior `" : "` and the writer's sacrificial
 /// suffix carries a trailing `" :"` / lone `":"`) —
 /// store `" :: "` literally (pinned by the raw-field fixtures), so
@@ -304,17 +305,37 @@ pub(crate) fn reject_field_separator(stored: &str) -> Result<(), DialogReject> {
     Ok(())
 }
 
+/// Reject a trailing NUL in a text payload that ends its command
+/// line (a raw or escaped last field, or the LABEL prefix payload):
+/// the writer emits it raw at the end of the line and the loader
+/// strips NUL padding at line boundaries, so it would silently
+/// vanish on save/reload (a lone NUL reloads as empty text). A NUL
+/// anywhere else in the text round-trips and stays accepted.
+/// Callers pass the exact value that will be stored, after any
+/// trim normalization that could expose a trailing NUL
+/// (`"abc\0 "` in a trimming dialog stores `"abc\0"`).
+pub(crate) fn reject_trailing_nul(stored: &str) -> Result<(), DialogReject> {
+    if stored.ends_with('\0') {
+        return Err(DialogReject::Message(
+            "This text cannot end with a NUL character — it would be lost when the macro is saved and reloaded. Please remove it.",
+        ));
+    }
+    Ok(())
+}
+
 /// [`reject_field_separator`] for a raw LAST field whose loader does
 /// NOT re-join the split tail (DELETE FILE, COPY FILE destination,
-/// OPEN WEBSITE, RASCONNECT): only an interior `" : "` is
-/// unrepresentable — it re-splits and truncates the value. A
+/// OPEN WEBSITE, RASCONNECT): an interior `" : "` is
+/// unrepresentable — it re-splits and truncates the value — and so
+/// is a trailing NUL (see [`reject_trailing_nul`]). A
 /// trailing `" :"` and a lone `":"` are exact now: the writer
 /// (`raw_last_field`) appends a sacrificial `" :"` for the loader's
 /// trailing-strip to consume, the same trick the escaped last
-/// fields use. LABEL needs no check either: it is a prefix field
-/// (never stripped or split), and GOTO's re-joined last field can
-/// reference any label spelling, `":"` and `"a : b"` included.
+/// fields use. The re-joined raw last fields and LABEL need only
+/// the trailing-NUL check: GOTO can reference any other label
+/// spelling, `":"` and `"a : b"` included.
 pub(crate) fn reject_last_field_separator(stored: &str) -> Result<(), DialogReject> {
+    reject_trailing_nul(stored)?;
     if stored.contains(" : ") {
         return Err(DialogReject::Message(
             "This text cannot contain \" : \" — the macro file format uses it to separate fields, so the text would be cut off when the macro is saved and reloaded. Please remove it.",
@@ -459,11 +480,7 @@ pub(crate) fn reject_escaped_field_unrepresentable(stored: &str) -> Result<(), D
 /// boundary strip) can load a trailing NUL, and refusing it on
 /// re-save is what stops the next save from dropping it.
 pub(crate) fn reject_escaped_last_field_unrepresentable(stored: &str) -> Result<(), DialogReject> {
-    if stored.ends_with('\0') {
-        return Err(DialogReject::Message(
-            "This text cannot end with a NUL character — it would be lost when the macro is saved and reloaded. Please remove it.",
-        ));
-    }
+    reject_trailing_nul(stored)?;
     if stored.contains("{#crlf#}") {
         return Err(DialogReject::Message(
             "This text cannot contain \"{#crlf#}\" — the macro file format uses that spelling to store a line break, so it would change when the macro is saved and reloaded. Please change it.",
