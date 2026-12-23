@@ -7,6 +7,37 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Three more audit slices merged 2026-12-24
+  (merged head c9471af, targeted green `-j1`:
+  engine lib recording 73/0, app lib compile
+  2/0, Windows cross-check EXIT=0): compile
+  output names that are reserved Windows device
+  names (CON/PRN/AUX/NUL/CONIN$/CONOUT$/COM1-9/
+  LPT1-9 plus superscript COM/LPT 1-3, any path
+  component, with or without extension) are now
+  refused like the silently-mangled names
+  instead of reporting success for a write to a
+  device; a non-modifier key holder released
+  during pause no longer orphans its recorded
+  down (the first press after resume synthesizes
+  the missing up, which also normalises the
+  first held-through auto-repeat without changing
+  its down count); and generic Shift/Ctrl/Alt
+  (VK 16/17/18) count as chord modifiers across
+  recording filter toggles, since the Windows
+  hook forwards injected VKs verbatim and
+  playback sends 17/18 verbatim, so they really
+  can reach the recorder. Residuals: modifier
+  holder with a recorded partner released during
+  pause still orphans, a key released during
+  pause and never re-pressed stays an orphan
+  down, the pause/stop trimmer stays sided-only
+  for synthetic generic trigger chords, other
+  file-write paths (e.g. saving a macro as a
+  reserved name) are not yet guarded, Windows
+  reject paths not yet executed on a real
+  machine, DOC-20, maintainer decisions,
+  glyph/halftone oracle.
+- Three more audit slices merged 2026-12-24
   (merged head 69d2206, targeted green `-j1`:
   engine lib recording 71/0, app compile
   33+1/0, Windows cross-check EXIT=0):
