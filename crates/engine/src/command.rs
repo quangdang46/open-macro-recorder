@@ -152,14 +152,23 @@ impl RepeatState {
         }
     }
 
-    /// Port of `RepeatCommand.Iterate`: increments the counter, returns true
-    /// to loop again; resets the counter and returns false when done.
-    /// `RepeatCount - 1` is unchecked `int` arithmetic in C# — at
-    /// `i32::MIN` it wraps to `i32::MAX` (a practically infinite loop);
-    /// emulate the wrap instead of using i64 math.
+    /// Increments the counter, returns true to loop again; resets
+    /// the counter and returns false when done. The count is an
+    /// `i64` here and the loader saturates out-of-`i32` file values
+    /// into it (a clipboard count can exceed `i32` too), so the
+    /// threshold must be computed in `i64`: truncating the count
+    /// to `i32` turned 2^31 into a practically infinite loop,
+    /// 2^32 + 5 into 5 iterations, and a count just below
+    /// `i32::MIN` into `i32::MAX`. The one retained wrap is a
+    /// count of exactly `i32::MIN`, whose `count - 1` wraps to
+    /// `i32::MAX` in unchecked 32-bit arithmetic.
     pub fn iterate(&mut self) -> bool {
-        self.iteration += 1;
-        let threshold = (self.repeat_count as i32).wrapping_sub(1) as i64;
+        self.iteration = self.iteration.saturating_add(1);
+        let threshold = if self.repeat_count == i64::from(i32::MIN) {
+            i64::from(i32::MAX)
+        } else {
+            self.repeat_count.saturating_sub(1)
+        };
         if self.iteration > threshold {
             self.iteration = 0;
             return false;
@@ -2002,14 +2011,34 @@ mod tests {
         assert!(s.iterate());
         assert!(!s.iterate());
         assert_eq!(s.iteration, 0);
-        // i32::MIN itself wraps `RepeatCount - 1` to i32::MAX — covered
-        // by `repeat_iterate_wraps_threshold_like_csharp_int` above;
-        // `repeat_count` is i64 in Rust but `RepeatCount` is `int`
-        // and `int.Parse` rejects out-of-range .mcr values at load, so
-        // values outside i32 can't arrive via the parser; the `as i32`
-        // cast is still total for programmatic construction.
+        // i32::MIN itself wraps `count - 1` to i32::MAX — covered
+        // by `repeat_iterate_wraps_threshold_like_csharp_int` above.
+        // Counts outside i32 DO arrive: the loader saturates file
+        // values into the i64 count and a clipboard count is parsed
+        // as i64, so the threshold is i64 math, never a truncating
+        // cast. 2^31 loops (it does not wrap to the i32::MIN
+        // threshold), 2^32 + 5 is not 5 iterations, and a count
+        // just below i32::MIN finishes at once instead of becoming
+        // i32::MAX. Preset counters pin the thresholds without
+        // running billions of iterations.
         let mut s = RepeatState::new(0, i64::from(i32::MAX) + 1);
-        assert!(s.iterate()); // `as i32` -> i32::MIN -> wrapped MAX threshold
+        assert!(s.iterate());
+        s.iteration = i64::from(i32::MAX);
+        assert!(!s.iterate(), "2^31 iterations then done");
+        let big = (1i64 << 32) + 5;
+        let mut s = RepeatState::new(0, big);
+        s.iteration = 5;
+        assert!(s.iterate(), "not truncated to a count of 5");
+        s.iteration = big - 1;
+        assert!(!s.iterate());
+        let mut s = RepeatState::new(0, i64::from(i32::MIN) - 1);
+        assert!(!s.iterate(), "below i32::MIN finishes on first Iterate");
+        // Saturated extremes stay total: no overflow at either end.
+        let mut s = RepeatState::new(0, i64::MAX);
+        s.iteration = i64::MAX - 1;
+        assert!(!s.iterate());
+        let mut s = RepeatState::new(0, i64::MIN);
+        assert!(!s.iterate());
     }
 
     #[test]
