@@ -28,12 +28,15 @@
 //!   re-press of a button whose recorded press is still
 //!   unmatched synthesizes the missing release first, and a
 //!   split-chord modifier down is dropped at resume so its
-//!   stale mark cannot eat the next genuine tap. A non-modifier
-//!   key held across the pause gets the same pairing on its
-//!   first press after resume — that press cannot be told apart
-//!   from auto-repeat of a key held through the pause, so the
-//!   held-through case normalizes to release plus immediate
-//!   re-press, preserving the recorded down (repeat) count.
+//!   stale mark cannot eat the next genuine tap. Any other key
+//!   held across the pause — modifier with a recorded partner
+//!   included — gets the same pairing on its first press after
+//!   resume: that press cannot be told apart from auto-repeat
+//!   of a key held through the pause, so the held-through case
+//!   normalizes to release plus immediate re-press, preserving
+//!   the recorded down (repeat) count. A holder never
+//!   re-pressed pairs at `stop` instead of ending the macro as
+//!   an orphan down.
 //! - Toggling a recording filter mid-chord keeps the chord whole:
 //!   a recorded modifier whose partner press was filtered out is
 //!   removed with its release instead of remaining as a bare tap,
@@ -210,8 +213,9 @@ pub fn windows_wheel_field_delta(mouse_data: u32) -> i32 {
 
 // ---------- RecordingTrimmer ----------
 
-/// VK range treated as modifiers by `RemoveLastKeyEvent`
-/// (VK_LSHIFT..VK_RMENU = 0xA0..0xA5).
+/// Sided modifier VK range (VK_LSHIFT..VK_RMENU = 0xA0..0xA5).
+/// The generic Shift/Ctrl/Alt (VK 16/17/18) and Win/Command
+/// (VK 91/92) are modifiers too — see `Recorder::is_modifier_vk`.
 const MODIFIER_VK_MIN: i32 = 160;
 const MODIFIER_VK_MAX: i32 = 165;
 
@@ -231,8 +235,14 @@ fn is_mouse_click_code(code: MouseEventCodes, swapped: bool) -> bool {
 
 /// Port of `RecordingTrimmer.RemoveLastKeyEvent` — drops the hotkey's own
 /// key event when pausing/aborting. Scans only the last ~10 commands,
-/// removes modifier key events (VK 160-165) unconditionally and the FIRST
-/// non-modifier keyboard event found. Returns whether a key event was
+/// removes modifier key events unconditionally and the FIRST
+/// non-modifier keyboard event found. Modifiers are the sided
+/// VK 160-165 plus generic Shift/Ctrl/Alt (VK 16/17/18) and
+/// Win/Command (VK 91/92): injected input can feed a synthetic
+/// generic trigger chord to the hook verbatim, and treating its
+/// modifier as the first non-modifier (or leaving it behind
+/// once the trigger key consumed that slot) would orphan the
+/// modifier down. Returns whether a key event was
 /// removed (the specified returns void; callers/UI may want the flag).
 ///
 /// Gated on `Settings.EnableKeyboardRecording` like the specified behaviour.
@@ -251,7 +261,7 @@ pub fn remove_last_key_event(
     // underflow-free usize equivalent (also true for all num when count < 10).
     while num > 0 && num + 10 > count {
         if let Some((key_code, _event)) = keyboard_info(&commands[num]) {
-            let is_modifier = (MODIFIER_VK_MIN..=MODIFIER_VK_MAX).contains(&key_code);
+            let is_modifier = Recorder::is_modifier_vk(key_code);
             if is_modifier {
                 commands.remove(num);
             } else if !removed {
@@ -423,8 +433,9 @@ pub struct Recorder {
     /// synthesizes the modifier down from `filtered_keys_down`
     /// (see `synthesize_filtered_modifiers`).
     split_chord_modifiers: Vec<i32>,
-    /// Non-modifier keys whose recorded down was still unmatched
-    /// when a pause ended. Such a key may have been released
+    /// Keys whose recorded down was still unmatched when a
+    /// pause began (recomputed at resume, after the split-chord
+    /// cleanup and any pause trim). Such a key may have been released
     /// during the pause, where the gate dropped its release,
     /// leaving the down to chord every later command at
     /// playback; or it may still be held, in which case its
@@ -438,9 +449,16 @@ pub struct Recorder {
     /// released case it pairs the orphan. A release arriving
     /// first pairs normally and clears the mark; only the first
     /// down after resume is normalized, later auto-repeat
-    /// records plainly. Modifiers are excluded: split-chord
-    /// handling owns them. Recomputed at every resume, cleared
-    /// at start and on `clear()`.
+    /// records plainly. Modifiers are included: split-chord
+    /// handling only owns a modifier whose partner was filtered
+    /// out (its down is dropped at resume, so it is never
+    /// marked), while a modifier with a recorded partner — or
+    /// no partner at all — orphans exactly like a plain key. A
+    /// mark still present at `stop` (never re-pressed, never
+    /// released after the resume) appends the missing release
+    /// there instead of ending the macro as an orphan down;
+    /// marking at `pause` covers stopping while still paused.
+    /// Cleared at start and on `clear()`.
     pause_held_keys: Vec<i32>,
     /// Stored release code pinned at each recorded button press,
     /// keyed by the raw (unswapped, double-click-folded) press
@@ -769,6 +787,13 @@ impl Recorder {
         if !self.accepts_events() {
             return;
         }
+        if !down {
+            // Held through the pause and released now: the
+            // release pairs through the normal paths below, so
+            // the pause-held mark is resolved with no
+            // synthesized release.
+            self.take_pause_held_key(vk);
+        }
         if !down && self.drop_split_modifier_release(vk) {
             // Split chord: the partner was filtered out, so the
             // recorded modifier down was removed with this
@@ -780,6 +805,18 @@ impl Recorder {
             // but a release pairing a recorded press still records
             // (see `filtered_keys_down`).
             if down {
+                if self.take_pause_held_key(vk) && self.has_unmatched_key_down(vk) {
+                    // First press after resume of a modifier held
+                    // across the pause (see `pause_held_keys`):
+                    // synthesize the possibly-missing release
+                    // even though this press is filtered out,
+                    // like a pairing release.
+                    self.add_delay(host, None);
+                    self.add(shared(KeyboardCommand {
+                        key_code: vk,
+                        key_event_type: KeyboardEventType::KeyUp,
+                    }));
+                }
                 // Filtered press: a later trim must not remove an
                 // earlier genuine key event in its place.
                 self.last_key_press_recorded = Some(false);
@@ -815,7 +852,20 @@ impl Recorder {
             return;
         }
         self.just_resumed = false;
+        // First press after resume of a modifier held across
+        // the pause (see `pause_held_keys`): synthesize the
+        // possibly-missing release ahead of this press, with no
+        // delay between them. The unmatched check guards a down
+        // trimmed or cleared after the resume.
+        let synthesize_release =
+            down && self.take_pause_held_key(vk) && self.has_unmatched_key_down(vk);
         self.add_delay(host, None);
+        if synthesize_release {
+            self.add(shared(KeyboardCommand {
+                key_code: vk,
+                key_event_type: KeyboardEventType::KeyUp,
+            }));
+        }
         if down && !self.has_unmatched_key_down(vk) {
             // A fresh recorded modifier is a recorded chord
             // partner: restore any modifier downs the filter
@@ -861,12 +911,36 @@ impl Recorder {
         marked
     }
 
+    /// (Re)mark every key whose recorded down is still
+    /// unmatched (latest recorded event for the key is a down),
+    /// most recent down first — see `pause_held_keys`. Called
+    /// at `pause` (so stopping while still paused can pair a
+    /// holder released during the pause) and again at `resume`
+    /// after the split-chord cleanup and any pause trim, so
+    /// only downs still in the list are marked then.
+    fn mark_pause_held_keys(&mut self) {
+        self.pause_held_keys.clear();
+        let mut seen: Vec<i32> = Vec::new();
+        for cmd in self.commands.iter().rev() {
+            if let Some((code, event)) = keyboard_info(cmd) {
+                if !seen.contains(&code) {
+                    seen.push(code);
+                    if event == KeyboardEventType::KeyDown {
+                        self.pause_held_keys.push(code);
+                    }
+                }
+            }
+        }
+    }
+
     /// Chord modifiers: sided Shift/Ctrl/Alt (VK 160-165) plus
     /// Win/Command (VK 91/92) and the generic Shift/Ctrl/Alt
-    /// (VK 16/17/18). Wider than the trimmer's
+    /// (VK 16/17/18). Wider than the sided
     /// `MODIFIER_VK_MIN..=MODIFIER_VK_MAX` range on purpose —
     /// a bare Win/Command tap left by a split chord is just as
-    /// wrong at playback as a bare Alt tap. Physical capture
+    /// wrong at playback as a bare Alt tap, and the pause/stop
+    /// trimmer uses this same set so a synthetic generic
+    /// trigger chord trims whole. Physical capture
     /// always maps to the sided VKs, but the Windows hook
     /// forwards VKs verbatim with injected events included, and
     /// playback sends VK 17/18 verbatim (only 16 is remapped),
@@ -1047,6 +1121,15 @@ impl Recorder {
         if event == KeyboardEventType::KeyPress {
             return;
         }
+        if event == KeyboardEventType::KeyUp {
+            // Held through the pause and released now: the
+            // release pairs with the recorded down through the
+            // normal paths below (or is dropped with a split
+            // chord), so the pause-held mark (see
+            // `pause_held_keys`) is resolved with no synthesized
+            // release.
+            self.take_pause_held_key(vk);
+        }
         if event == KeyboardEventType::KeyUp
             && Self::is_modifier_vk(vk)
             && self.drop_split_modifier_release(vk)
@@ -1057,14 +1140,6 @@ impl Recorder {
             // The keyup suppression is not consumed, like a held
             // release pairing across a pause.
             return;
-        }
-        if event == KeyboardEventType::KeyUp {
-            // Held through the pause and released now: the
-            // release pairs with the recorded down through the
-            // normal paths below, so the pause-held mark (see
-            // `pause_held_keys`) is resolved with no synthesized
-            // release.
-            self.take_pause_held_key(vk);
         }
         if !settings.enable_keyboard_recording {
             // Filter toggled off mid-hold (see `filtered_keys_down`):
@@ -1172,8 +1247,8 @@ impl Recorder {
         if !held_release {
             self.just_resumed = false;
         }
-        // First press after resume of a non-modifier key held
-        // across the pause (see `pause_held_keys`): synthesize
+        // First press after resume of a key held across the
+        // pause (see `pause_held_keys`): synthesize
         // the possibly-missing release ahead of this press, with
         // no delay between them, before any filtered modifier
         // downs this press restores. The unmatched check guards
@@ -1765,6 +1840,10 @@ impl InputRecorder for Recorder {
         // A sub-notch scroll remainder from before the pause must
         // not combine with the first scroll after resume.
         self.macos_scroll_remainder = (0, 0);
+        // Mark holders now, not only at resume: stopping while
+        // still paused must pair a key released during the
+        // pause (see `pause_held_keys`).
+        self.mark_pause_held_keys();
         self.paused = true;
         self.sync_accepting();
     }
@@ -1803,26 +1882,13 @@ impl InputRecorder for Recorder {
                     None => {}
                 }
             }
-            // Mark every non-modifier key whose recorded down is
-            // still unmatched (latest recorded event for the key
-            // is a down): it may have been released during the
-            // pause, and its first press after resume must pair
-            // the down instead of orphaning it (see
-            // `pause_held_keys`). Computed after the split-chord
-            // cleanup and any pause trim, so only downs still in
-            // the list are marked.
-            self.pause_held_keys.clear();
-            let mut seen: Vec<i32> = Vec::new();
-            for cmd in self.commands.iter().rev() {
-                if let Some((code, event)) = keyboard_info(cmd) {
-                    if !seen.contains(&code) {
-                        seen.push(code);
-                        if event == KeyboardEventType::KeyDown && !Self::is_modifier_vk(code) {
-                            self.pause_held_keys.push(code);
-                        }
-                    }
-                }
-            }
+            // Re-mark holders after the split-chord cleanup
+            // and any pause trim, so only downs still in the
+            // list are marked (see `pause_held_keys`): a holder
+            // released during the pause pairs on its first
+            // press after resume, or at `stop` if never
+            // re-pressed.
+            self.mark_pause_held_keys();
         }
         self.paused = false;
         self.just_resumed = true;
@@ -1946,6 +2012,26 @@ impl InputRecorder for Recorder {
                 .unwrap_or(false)
         {
             self.commands.pop();
+        }
+        // A holder released during a pause and never re-pressed
+        // (mark still present, down still unmatched) must not
+        // end the macro as an orphan down. The end is the only
+        // safe spot for the synthesized release: at resume it
+        // would break a chord held through the pause, and a key
+        // still held at stop plays back the same because
+        // playback releases held input at finish. Keys pressed
+        // after the last resume carry no mark and keep the
+        // faithful-capture behaviour. Draining the marks keeps
+        // a second `stop` from duplicating the releases; the
+        // unmatched check guards downs the split-chord cleanup
+        // above (or a trim) already removed.
+        for vk in std::mem::take(&mut self.pause_held_keys) {
+            if self.has_unmatched_key_down(vk) {
+                self.commands.push(shared(KeyboardCommand {
+                    key_code: vk,
+                    key_event_type: KeyboardEventType::KeyUp,
+                }));
+            }
         }
         self.commands.clone()
     }
@@ -3440,11 +3526,12 @@ mod tests {
         assert_eq!(rec.command_count(), 4);
         assert_eq!(rec.commands()[2].lock().unwrap().describe()[1], "200");
         // Stop, then a late delivery before the next start must not
-        // append to the finished list either.
+        // append to the finished list either. (Stop pairs the
+        // pause-held A down with a synthesized release, hence 5.)
         let out = rec.stop();
-        assert_eq!(out.len(), 4);
+        assert_eq!(out.len(), 5);
         rec.on_key_event_at(0x43, KeyboardEventType::KeyDown, 10_300, &host, &settings);
-        assert_eq!(rec.command_count(), 4, "post-stop event appended");
+        assert_eq!(rec.command_count(), 5, "post-stop event appended");
         // Next session: the previous session's queued event (stamped
         // before this start) must not pollute the new macro.
         host.tick_ms = 20_000;
@@ -4476,14 +4563,16 @@ mod tests {
         rec.on_key_event(0x41, KeyboardEventType::KeyDown, &host, &settings);
         rec.pause();
         let out = rec.stop();
-        assert_eq!(out.len(), 2);
+        // Delay + A down + synthesized A release (pause-held
+        // holder paired at stop).
+        assert_eq!(out.len(), 3);
         assert!(!rec.is_paused(), "stop-while-paused still reports paused");
         host.tick_ms = 100;
         rec.resume(&host);
         rec.pause();
         assert!(!rec.is_paused());
         rec.on_key_event_at(0x42, KeyboardEventType::KeyDown, 200, &host, &settings);
-        assert_eq!(rec.command_count(), 2, "post-stop resume reopened the feed");
+        assert_eq!(rec.command_count(), 3, "post-stop resume reopened the feed");
     }
 
     // ---- macOS bookkeeping paths ----
@@ -5279,9 +5368,9 @@ mod tests {
             vec![(0x42, down), (0x42, up), (0x41, down), (0x41, up)]
         );
 
-        // Pin: a modifier holder is out of this normalization's
-        // scope (split-chord handling owns modifiers), so its
-        // re-press after a pause still records plainly.
+        // A bare modifier holder pairs the same way (split-chord
+        // handling only owns modifiers whose partner was
+        // filtered out; see the modifier-holder test below).
         let (mut rec, mut host, settings) = started_recorder(0);
         host.tick_ms = 10;
         rec.on_key_event(162, down, &host, &settings);
@@ -5294,7 +5383,399 @@ mod tests {
         rec.on_key_event(162, down, &host, &settings);
         host.tick_ms = 120;
         rec.on_key_event(162, up, &host, &settings);
-        assert_eq!(keys(&rec), vec![(162, down), (162, down), (162, up)]);
+        assert_eq!(
+            keys(&rec),
+            vec![(162, down), (162, up), (162, down), (162, up)]
+        );
+    }
+
+    /// A modifier held when the pause lands, with a partner
+    /// already recorded, and released during the pause must not
+    /// leave an unmatched down that chords every later command
+    /// at playback: split-chord cleanup only covers modifiers
+    /// whose partner was filtered out, so the first press after
+    /// resume synthesizes the missing release, like a
+    /// non-modifier holder. Held through the pause, the first
+    /// auto-repeat normalizes the same way; a partner typed
+    /// after resume still chords and the real release pairs
+    /// plainly.
+    #[test]
+    fn modifier_holder_released_during_pause_pairs_on_next_press() {
+        let down = KeyboardEventType::KeyDown;
+        let up = KeyboardEventType::KeyUp;
+        let keys = |rec: &Recorder| -> Vec<(i32, KeyboardEventType)> {
+            rec.commands().iter().filter_map(keyboard_info).collect()
+        };
+
+        // Partner recorded before the pause, modifier released
+        // during it, another key typed after resume, then the
+        // modifier pressed again.
+        let (mut rec, mut host, settings) = started_recorder(0);
+        host.tick_ms = 10;
+        rec.on_key_event(162, down, &host, &settings);
+        host.tick_ms = 20;
+        rec.on_key_event(0x41, down, &host, &settings);
+        host.tick_ms = 30;
+        rec.on_key_event(0x41, up, &host, &settings);
+        rec.pause();
+        host.tick_ms = 40;
+        rec.on_key_event(162, up, &host, &settings);
+        host.tick_ms = 100;
+        rec.resume(&host);
+        host.tick_ms = 110;
+        rec.on_key_event(0x42, down, &host, &settings);
+        host.tick_ms = 120;
+        rec.on_key_event(0x42, up, &host, &settings);
+        host.tick_ms = 130;
+        rec.on_key_event(162, down, &host, &settings);
+        host.tick_ms = 140;
+        rec.on_key_event(162, up, &host, &settings);
+        assert_eq!(
+            keys(&rec),
+            vec![
+                (162, down),
+                (0x41, down),
+                (0x41, up),
+                (0x42, down),
+                (0x42, up),
+                (162, up),
+                (162, down),
+                (162, up),
+            ],
+            "modifier holder down left unmatched across pause/resume"
+        );
+
+        // Held through the pause: first auto-repeat after resume
+        // normalizes to release + re-press, later repeats plain.
+        let (mut rec, mut host, settings) = started_recorder(0);
+        host.tick_ms = 10;
+        rec.on_key_event(162, down, &host, &settings);
+        host.tick_ms = 20;
+        rec.on_key_event(0x41, down, &host, &settings);
+        host.tick_ms = 30;
+        rec.on_key_event(0x41, up, &host, &settings);
+        rec.pause();
+        host.tick_ms = 100;
+        rec.resume(&host);
+        host.tick_ms = 110;
+        rec.on_key_event(162, down, &host, &settings);
+        host.tick_ms = 140;
+        rec.on_key_event(162, down, &host, &settings);
+        host.tick_ms = 170;
+        rec.on_key_event(162, up, &host, &settings);
+        assert_eq!(
+            keys(&rec),
+            vec![
+                (162, down),
+                (0x41, down),
+                (0x41, up),
+                (162, up),
+                (162, down),
+                (162, down),
+                (162, up),
+            ]
+        );
+
+        // Held through the pause and used for a partner after
+        // resume: no synthesized release, the real release pairs,
+        // and a later genuine tap records plainly.
+        let (mut rec, mut host, settings) = started_recorder(0);
+        host.tick_ms = 10;
+        rec.on_key_event(162, down, &host, &settings);
+        host.tick_ms = 20;
+        rec.on_key_event(0x41, down, &host, &settings);
+        host.tick_ms = 30;
+        rec.on_key_event(0x41, up, &host, &settings);
+        rec.pause();
+        host.tick_ms = 100;
+        rec.resume(&host);
+        host.tick_ms = 110;
+        rec.on_key_event(0x42, down, &host, &settings);
+        host.tick_ms = 120;
+        rec.on_key_event(0x42, up, &host, &settings);
+        host.tick_ms = 130;
+        rec.on_key_event(162, up, &host, &settings);
+        host.tick_ms = 140;
+        rec.on_key_event(162, down, &host, &settings);
+        host.tick_ms = 150;
+        rec.on_key_event(162, up, &host, &settings);
+        assert_eq!(
+            keys(&rec),
+            vec![
+                (162, down),
+                (0x41, down),
+                (0x41, up),
+                (0x42, down),
+                (0x42, up),
+                (162, up),
+                (162, down),
+                (162, up),
+            ]
+        );
+
+        // macOS modifier path pairs the same way.
+        let (mut rec, mut host, settings) = started_recorder(0);
+        host.tick_ms = 10;
+        rec.on_macos_modifier_event(162, true, &host, &settings);
+        host.tick_ms = 20;
+        rec.on_key_event(0x41, down, &host, &settings);
+        host.tick_ms = 30;
+        rec.on_key_event(0x41, up, &host, &settings);
+        rec.pause();
+        host.tick_ms = 40;
+        rec.on_macos_modifier_event(162, false, &host, &settings);
+        host.tick_ms = 100;
+        rec.resume(&host);
+        host.tick_ms = 110;
+        rec.on_macos_modifier_event(162, true, &host, &settings);
+        host.tick_ms = 120;
+        rec.on_macos_modifier_event(162, false, &host, &settings);
+        assert_eq!(
+            keys(&rec),
+            vec![
+                (162, down),
+                (0x41, down),
+                (0x41, up),
+                (162, up),
+                (162, down),
+                (162, up),
+            ]
+        );
+
+        // Re-press filtered out after resume: the synthesized
+        // release still records, like a pairing release.
+        let (mut rec, mut host, mut settings) = started_recorder(0);
+        host.tick_ms = 10;
+        rec.on_key_event(162, down, &host, &settings);
+        host.tick_ms = 20;
+        rec.on_key_event(0x41, down, &host, &settings);
+        host.tick_ms = 30;
+        rec.on_key_event(0x41, up, &host, &settings);
+        rec.pause();
+        host.tick_ms = 40;
+        rec.on_key_event(162, up, &host, &settings);
+        host.tick_ms = 100;
+        rec.resume(&host);
+        settings.enable_keyboard_recording = false;
+        host.tick_ms = 110;
+        rec.on_key_event(162, down, &host, &settings);
+        host.tick_ms = 120;
+        rec.on_key_event(162, up, &host, &settings);
+        settings.enable_keyboard_recording = true;
+        host.tick_ms = 130;
+        rec.on_key_event(162, down, &host, &settings);
+        host.tick_ms = 140;
+        rec.on_key_event(162, up, &host, &settings);
+        assert_eq!(
+            keys(&rec),
+            vec![
+                (162, down),
+                (0x41, down),
+                (0x41, up),
+                (162, up),
+                (162, down),
+                (162, up),
+            ]
+        );
+
+        // Generic modifier (VK 17) holder pairs too.
+        let (mut rec, mut host, settings) = started_recorder(0);
+        host.tick_ms = 10;
+        rec.on_key_event(17, down, &host, &settings);
+        host.tick_ms = 20;
+        rec.on_key_event(0x41, down, &host, &settings);
+        host.tick_ms = 30;
+        rec.on_key_event(0x41, up, &host, &settings);
+        rec.pause();
+        host.tick_ms = 40;
+        rec.on_key_event(17, up, &host, &settings);
+        host.tick_ms = 100;
+        rec.resume(&host);
+        host.tick_ms = 110;
+        rec.on_key_event(17, down, &host, &settings);
+        host.tick_ms = 120;
+        rec.on_key_event(17, up, &host, &settings);
+        assert_eq!(
+            keys(&rec),
+            vec![
+                (17, down),
+                (0x41, down),
+                (0x41, up),
+                (17, up),
+                (17, down),
+                (17, up),
+            ]
+        );
+
+        // Split chord (partner filtered out) still belongs to
+        // split-chord cleanup: the down is dropped at resume and
+        // the next genuine tap gains no synthesized orphan up.
+        let (mut rec, mut host, mut settings) = started_recorder(0);
+        host.tick_ms = 10;
+        rec.on_key_event(162, down, &host, &settings);
+        settings.enable_keyboard_recording = false;
+        host.tick_ms = 20;
+        rec.on_key_event(0x41, down, &host, &settings);
+        host.tick_ms = 30;
+        rec.on_key_event(0x41, up, &host, &settings);
+        settings.enable_keyboard_recording = true;
+        rec.pause();
+        host.tick_ms = 100;
+        rec.resume(&host);
+        host.tick_ms = 110;
+        rec.on_key_event(162, down, &host, &settings);
+        host.tick_ms = 120;
+        rec.on_key_event(162, up, &host, &settings);
+        assert_eq!(keys(&rec), vec![(162, down), (162, up)]);
+    }
+
+    /// A holder released during the pause and never re-pressed
+    /// must not end the macro as an orphan down: `stop` appends
+    /// the missing release for keys still marked pause-held.
+    /// That spot is the only safe one — synthesizing at resume
+    /// would break a chord held through the pause — and a key
+    /// still held at stop plays back the same, since playback
+    /// releases held input at finish anyway. Keys pressed after
+    /// the resume keep the faithful-capture behaviour (see
+    /// `stop_while_held_adds_no_synthetic_release`).
+    #[test]
+    fn pause_held_key_never_repressed_pairs_at_stop() {
+        let down = KeyboardEventType::KeyDown;
+        let up = KeyboardEventType::KeyUp;
+        let out_keys = |cmds: &[SharedCommand]| -> Vec<(i32, KeyboardEventType)> {
+            cmds.iter().filter_map(keyboard_info).collect()
+        };
+
+        // Released during the pause, never re-pressed.
+        let (mut rec, mut host, settings) = started_recorder(0);
+        host.tick_ms = 10;
+        rec.on_key_event(0x41, down, &host, &settings);
+        rec.pause();
+        host.tick_ms = 20;
+        rec.on_key_event(0x41, up, &host, &settings);
+        host.tick_ms = 100;
+        rec.resume(&host);
+        host.tick_ms = 110;
+        rec.on_key_event(0x42, down, &host, &settings);
+        host.tick_ms = 120;
+        rec.on_key_event(0x42, up, &host, &settings);
+        let out = rec.stop();
+        assert_eq!(
+            out_keys(&out),
+            vec![(0x41, down), (0x42, down), (0x42, up), (0x41, up)]
+        );
+        // A second stop must not duplicate the release.
+        assert_eq!(out_keys(&rec.stop()), out_keys(&out));
+
+        // Stopped while still paused, after the release was
+        // gated out by the pause.
+        let (mut rec, mut host, settings) = started_recorder(0);
+        host.tick_ms = 10;
+        rec.on_key_event(0x41, down, &host, &settings);
+        rec.pause();
+        host.tick_ms = 20;
+        rec.on_key_event(0x41, up, &host, &settings);
+        assert_eq!(out_keys(&rec.stop()), vec![(0x41, down), (0x41, up)]);
+
+        // Modifier with a recorded partner, held through the
+        // pause and still held at stop: paired at the end.
+        let (mut rec, mut host, settings) = started_recorder(0);
+        host.tick_ms = 10;
+        rec.on_key_event(162, down, &host, &settings);
+        host.tick_ms = 20;
+        rec.on_key_event(0x41, down, &host, &settings);
+        host.tick_ms = 30;
+        rec.on_key_event(0x41, up, &host, &settings);
+        rec.pause();
+        host.tick_ms = 100;
+        rec.resume(&host);
+        host.tick_ms = 110;
+        rec.on_key_event(0x42, down, &host, &settings);
+        host.tick_ms = 120;
+        rec.on_key_event(0x42, up, &host, &settings);
+        assert_eq!(
+            out_keys(&rec.stop()),
+            vec![
+                (162, down),
+                (0x41, down),
+                (0x41, up),
+                (0x42, down),
+                (0x42, up),
+                (162, up),
+            ]
+        );
+
+        // Released after resume: pairs normally, stop adds
+        // nothing.
+        let (mut rec, mut host, settings) = started_recorder(0);
+        host.tick_ms = 10;
+        rec.on_key_event(0x41, down, &host, &settings);
+        rec.pause();
+        host.tick_ms = 100;
+        rec.resume(&host);
+        host.tick_ms = 110;
+        rec.on_key_event(0x41, up, &host, &settings);
+        assert_eq!(out_keys(&rec.stop()), vec![(0x41, down), (0x41, up)]);
+
+        // Pressed after the resume and held at stop: faithful
+        // capture, no synthesized release.
+        let (mut rec, mut host, settings) = started_recorder(0);
+        host.tick_ms = 10;
+        rec.on_key_event(0x41, down, &host, &settings);
+        host.tick_ms = 20;
+        rec.on_key_event(0x41, up, &host, &settings);
+        rec.pause();
+        host.tick_ms = 100;
+        rec.resume(&host);
+        host.tick_ms = 110;
+        rec.on_key_event(0x42, down, &host, &settings);
+        assert_eq!(
+            out_keys(&rec.stop()),
+            vec![(0x41, down), (0x41, up), (0x42, down)]
+        );
+    }
+
+    /// The pause/stop trimmer must treat generic Shift/Ctrl/Alt
+    /// (VK 16/17/18) and Win/Command (VK 91/92) as modifiers,
+    /// like chord handling does: a synthetic trigger chord fed
+    /// to the hook verbatim (generic Ctrl + trigger key) would
+    /// otherwise keep the generic modifier as an orphan down
+    /// while only the trigger key is trimmed.
+    #[test]
+    fn trim_last_key_event_removes_generic_and_win_modifiers() {
+        let mk = |vk: i32| {
+            shared_cmd(KeyboardCommand {
+                key_code: vk,
+                key_event_type: KeyboardEventType::KeyDown,
+            })
+        };
+        let vks = |cmds: &[SharedCommand]| -> Vec<i32> {
+            cmds.iter()
+                .filter_map(keyboard_info)
+                .map(|(c, _)| c)
+                .collect()
+        };
+
+        // Generic Ctrl + trigger key: both go, genuine key stays.
+        let mut cmds = vec![mk(0x41), mk(17), mk(0x78)];
+        assert!(remove_last_key_event(&mut cmds, true));
+        assert_eq!(vks(&cmds), vec![0x41]);
+
+        // Win + trigger key.
+        let mut cmds = vec![mk(0x41), mk(91), mk(0x78)];
+        assert!(remove_last_key_event(&mut cmds, true));
+        assert_eq!(vks(&cmds), vec![0x41]);
+
+        // Generic Alt plus sided Alt plus trigger key.
+        let mut cmds = vec![mk(0x41), mk(18), mk(164), mk(0x78)];
+        assert!(remove_last_key_event(&mut cmds, true));
+        assert_eq!(vks(&cmds), vec![0x41]);
+
+        // Still only the FIRST non-modifier goes: an earlier
+        // genuine key before the generic-modifier chord stays.
+        let mut cmds = vec![mk(0x41), mk(0x42), mk(17), mk(0x78)];
+        assert!(remove_last_key_event(&mut cmds, true));
+        assert_eq!(vks(&cmds), vec![0x41, 0x42]);
     }
 
     /// Stopping while a button and a key are still held records
