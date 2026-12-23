@@ -7,6 +7,34 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Three more audit slices merged 2026-12-24
+  (merged head 19e6c9d, targeted green `-j1`:
+  engine lib recording 65/0, app lib scheduler
+  163/0, ui lib browse 11/0 Xvfb): the three
+  residuals named by the previous batch are
+  closed — pause/stop click trim now pins the
+  enable-mouse-recording gate at the trigger
+  press too, so toggling it before trim neither
+  leaves the trigger pair nor eats a genuine
+  pair recorded before a filtered trigger;
+  registering/removing a schedule replaces a
+  healed-spelling twin entry left by older
+  mangled registrations when the verbatim file
+  exists and the healed spelling provably is
+  not a regular file (a real namesake, a missing
+  verbatim file, or an unverifiable probe keeps
+  the old entry); edit-dialog Browse seeds from
+  the edited field instead of the open-time
+  capture when the user changed the text, even
+  to a spelling that normalizes identically to
+  the stored value. Residuals: trim-last-key
+  still reads the keyboard gate live, schedule
+  dialog prefill does not surface a mangled
+  twin, launcher edit-dialog Browse still uses
+  the normalized comparison, real
+  Windows/macOS/desktop behaviour remains
+  DOC-20, maintainer decisions, glyph/halftone
+  oracle.
+- Three more audit slices merged 2026-12-24
   (merged head 366e849, targeted green `-j1`:
   engine lib trim_last_mouse_clicks 3/0 +
   invert_toggle_mid_hold 1/0, ui lib browse 10/0
