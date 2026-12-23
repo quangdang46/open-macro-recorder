@@ -6,6 +6,26 @@ verified on the target platform.
 
 ## Snapshot (2026-12-17)
 
+- Three more audit slices merged 2026-12-23
+  (merged head ff7a490, targeted green `-j1`: engine
+  lib single_instance 40/0, app compile/run bins
+  24/0+11/0, ui lib file_watch 46/0 Xvfb; Windows
+  engine cross-check pass in slice): retargeting the
+  symlink an open macro was opened through (or
+  delete+recreate of the watched file) now queues the
+  external-change reload prompt instead of letting the
+  next save silently overwrite a file that was never
+  loaded; a squatted/unreadable auxiliary lock
+  directory (or, on Windows, an unusable lock file)
+  no longer defeats single-instance exclusion and
+  drops callers to unguarded duplicate instances or
+  concurrent headless playback; dash-leading
+  non-UTF-8 CLI args are unknown options rather than
+  positional inputs, and `--help=x`-style no-value
+  flags say so instead of "unknown option".
+  Residuals: real Windows/macOS/desktop behaviour
+  remains DOC-20, maintainer decisions,
+  glyph/halftone oracle.
 - Two more audit slices merged 2026-12-23
   (merged head 9a1c9ea, targeted green `-j1` Xvfb:
   ui lib 11/0): importing a file with no commands no
