@@ -7,6 +7,32 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Three more audit slices merged 2026-12-23
+  (merged head 2d7ee98, targeted green `-j1`:
+  engine lib play_macro+type_environment 22/0,
+  engine type_date_env 4/0, ui lib
+  browse_seed/browse_initial/field_unholdable 4/0
+  Xvfb): launcher Browse now seeds the picker
+  from the verbatim folder when the directory name
+  contains CR/LF or padded non-UTF-8 (the field's
+  mangled spelling no longer falls back to a
+  nonexistent folder, first Browse included);
+  TYPE ENVIRONMENT with an undefined or
+  defined-but-empty variable types nothing in
+  compiled runners too, instead of the current
+  date/time, with the undefined warning saying so
+  in both modes; PLAY MACRO expansion truncated
+  by a cycle, the depth cap, or the command budget
+  now warns once per build naming the path and
+  reason instead of silently running a shortened
+  macro. Residuals: a missing/corrupt PLAY MACRO
+  child stays silent by design (optional-child
+  macros rely on it), relative PLAY MACRO paths
+  resolve against the process CWD not the macro
+  folder, compiled exes read PLAY MACRO children
+  from disk at run time, real picker/desktop
+  behaviour remains DOC-20, maintainer decisions,
+  glyph/halftone oracle.
+- Three more audit slices merged 2026-12-23
   (merged head c08d212, targeted green `-j1`:
   engine flow_edges 6/0 + lib compiled_trailer 1/0,
   app compile-bin pause_key 1/0, ui lib
