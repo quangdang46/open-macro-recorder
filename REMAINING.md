@@ -7,6 +7,30 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Three more audit slices merged 2026-12-23 (merged head
+  2842cef, targeted green `-j1`: engine lib 12/0 clipboard
+  stop + REPEAT/DELAY, app lib 8/0 first_run, ui lib 1/0
+  Xvfb schedule prefill): IF CLIPBOARD EQUALS now honours
+  stop at entry and after the clipboard read, so an abort
+  no longer triggers a blocking portal read, an oversize
+  warning, or an ELSE branch jump for a branch that never
+  ran. REPEAT counts beyond i32 (hand-edited .mcr or
+  clipboard count) no longer truncate through an i32 cast
+  (2^31 ran near-forever, 2^32+5 ran 5 times), and a DELAY
+  base near i32::MAX no longer saturates away its random
+  tail; a negative randomize in a multi-chunk plan errors
+  immediately instead of after the base delay. The Schedule
+  dialog prefills the FirstRun date through the backend's
+  own parser, so a zone-offset FirstRun crossing local
+  midnight no longer shows the wrong day and shifts the
+  schedule by one day on a no-op OK. Residuals: an oversize
+  clipboard warning can still queue if stop lands mid-read,
+  other IF commands lack an entry stop-check, crafted
+  scheduler store values (DayOfWeek out of range, oversize
+  interval, FirstRun year outside picker range) still
+  prefill approximately, real Windows/macOS/desktop
+  behaviour remains DOC-20, maintainer decisions,
+  glyph/halftone oracle.
+- Three more audit slices merged 2026-12-23 (merged head
   d9f56a9, targeted green `-j1`: engine lib 7/0 IF WINDOW
   IN FOCUS + 20/0 recent + 13/0 command parsers, ui lib
   1/0 + 2/0 Xvfb dialog rejects): IF WINDOW IN FOCUS with
