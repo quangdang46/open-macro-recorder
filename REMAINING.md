@@ -7,6 +7,29 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Three more audit slices merged 2026-12-23
+  (merged head 9999f70, targeted green `-j1`:
+  engine lib recording 63/0, ui lib dialogs_edit
+  197/0 Xvfb): toggling invert-mouse-buttons (or
+  the OS button swap) mid-hold no longer skews the
+  stored side — the release pairs with the side
+  the press was recorded as, including with the
+  mouse filter, pause/resume and double-click
+  presses; edit dialogs keep an untouched
+  single-line field verbatim on OK, so a loaded
+  CR/LF or padded/quoted path is no longer mangled
+  when only another field was edited (a changed
+  field still wins, representability rejects only
+  refuse values this OK introduces); macOS scroll
+  recording accumulates sub-notch trackpad deltas
+  per axis instead of recording `Wheel: 0`
+  commands and losing slow gestures. Residuals:
+  trim-last-click qualifies by the live swap,
+  scheduler dialog path field can still mangle on
+  OK, Browse seed still comes from the mangled
+  field text, real Windows/macOS/desktop
+  behaviour remains DOC-20, maintainer decisions,
+  glyph/halftone oracle.
+- Three more audit slices merged 2026-12-23
   (merged head 68969eb, targeted green `-j1`:
   engine lib recording+clipboard_matches 65/0,
   ui lib save_as_expecting/save_pick 2/0 Xvfb):
