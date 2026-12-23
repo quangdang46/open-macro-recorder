@@ -1318,17 +1318,16 @@ impl Default for ScheduleSpec {
     }
 }
 
-/// Date part of a stored `FirstRun` (`yyyy-MM-ddTHH:mm:ss…`), or
-/// `None` when it doesn't carry a valid picker-range date.
+/// Local date of a stored `FirstRun`, or `None` when it
+/// doesn't carry a valid picker-range date. Parsed through
+/// the app scheduler's own `FirstRun` parser, not by slicing
+/// the date text off the string: a zone-offset form converts
+/// to local time there, and when that conversion crosses
+/// midnight the naive slice prefilled the following day, so
+/// an unchanged OK silently moved the schedule a day later
+/// than the boundary the backends fire on.
 fn parse_first_run_date(text: &str) -> Option<(i32, u32, u32)> {
-    let date = text.split(['T', ' ']).next()?;
-    let mut parts = date.split('-');
-    let year: i32 = parts.next()?.parse().ok()?;
-    let month: u32 = parts.next()?.parse().ok()?;
-    let day: u32 = parts.next()?.parse().ok()?;
-    if parts.next().is_some() {
-        return None;
-    }
+    let (year, month, day) = openrecorder_app::scheduler::first_run_local_date(text)?;
     let dt = FirstRunDateTime {
         year,
         month,
@@ -3088,6 +3087,27 @@ mod tests {
         let spec = ScheduleSpec::from_entry(&entry);
         assert_eq!(spec.first_run.day, 31);
         assert!(spec.first_run.is_valid());
+        // A zone-offset FirstRun prefills the LOCAL date the
+        // backends fire on, not the date text sliced off the
+        // string: when the conversion crosses midnight those
+        // differ by a day, and an unchanged OK used to move
+        // the schedule to the sliced day. Expected date comes
+        // from the app parser so this holds in any timezone.
+        let mut entry =
+            ScheduledMacro::at_first_run("/tmp/x.mcr", F::OneTime, 2099, 6, 10, 0, 30, 0, 1);
+        entry.first_run = "2099-06-10T00:30:00+14:00".into();
+        let (y, mo, d) =
+            openrecorder_app::scheduler::first_run_local_date(&entry.first_run).unwrap();
+        let spec = ScheduleSpec::from_entry(&entry);
+        assert_eq!(
+            (
+                spec.first_run.year,
+                spec.first_run.month,
+                spec.first_run.day
+            ),
+            (y, mo, d)
+        );
+        assert_eq!((spec.first_run.hour, spec.first_run.minute), (0, 30));
     }
 
     #[test]

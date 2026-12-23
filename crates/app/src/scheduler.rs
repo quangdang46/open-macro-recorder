@@ -9461,6 +9461,27 @@ fn first_run_parsed(m: &ScheduledMacro) -> Option<NaiveDateTime> {
     }
 }
 
+/// Local calendar date of a stored `FirstRun` string, parsed
+/// exactly as the backends parse it ([`first_run_parsed`]:
+/// zone-offset/`Z` forms convert to local time, garbage and
+/// out-of-range years are `None`). The schedule dialog's
+/// prefill must use this rather than slicing the date text off
+/// the front of the string: for an offset form whose local
+/// conversion crosses midnight (`2099-06-10T00:30:00+14:00`
+/// read west of +14) the naive slice names the following day,
+/// so merely opening the dialog and clicking OK rewrote the
+/// entry a day later than the boundary every backend had been
+/// firing on. `None` likewise matches the backend's
+/// no-picked-boundary fallback instead of resurrecting a date
+/// from a string whose time part is garbage.
+pub fn first_run_local_date(first_run: &str) -> Option<(i32, u32, u32)> {
+    let entry = ScheduledMacro {
+        first_run: first_run.to_string(),
+        ..ScheduledMacro::default()
+    };
+    first_run_parsed(&entry).map(|dt| (dt.year(), dt.month(), dt.day()))
+}
+
 /// Naive `FirstRun` forms — `DateTime.TryParse` also accepts
 /// seconds-less ISO forms (`2025-06-10T09:15`, `2025-06-10 09:15`) and
 /// date-only (midnight); without them a hand-edited store silently
@@ -11187,6 +11208,50 @@ mod tests {
         assert!(parse_naive_first_run("2024-02-29T09:15:00").is_some());
         assert!(parse_naive_first_run("2025-13-01T09:15:00").is_none());
         assert!(parse_naive_first_run("2025-06-10T25:15:00").is_none());
+    }
+
+    #[test]
+    fn first_run_local_date_matches_backend_parse() {
+        // The dialog prefill date must be the date the backends
+        // derive from the same string. For zone-offset forms
+        // that is the LOCAL date of the instant — which can be
+        // the day before/after the date text when the
+        // conversion crosses midnight — not the naive slice.
+        // Expected values go through chrono's Local conversion
+        // so the test holds in any machine timezone.
+        for text in [
+            "2099-06-10T00:30:00+14:00",
+            "2099-06-10T23:30:00-12:00",
+            "2099-06-10T09:15:00Z",
+            "2099-06-10 09:15:00+0700",
+        ] {
+            let mut m = entry(Frequency::OneTime);
+            m.first_run = text.into();
+            let backend = first_run_parsed(&m).unwrap();
+            assert_eq!(
+                first_run_local_date(text),
+                Some((backend.year(), backend.month(), backend.day())),
+                "{text}"
+            );
+        }
+        // Naive and date-only forms keep their written date.
+        assert_eq!(
+            first_run_local_date("2099-06-10T09:15:00"),
+            Some((2099, 6, 10))
+        );
+        assert_eq!(first_run_local_date("2099-06-10"), Some((2099, 6, 10)));
+        // Garbage, a garbage time part, a bad offset and an
+        // out-of-range year have no picked date — the backend
+        // fallback — instead of a date sliced off the front.
+        for text in [
+            "garbage",
+            "2099-06-10T25:15:00",
+            "2099-06-10T09:15:00+15:00",
+            "10000-06-10T09:15:00",
+            "",
+        ] {
+            assert_eq!(first_run_local_date(text), None, "{text}");
+        }
     }
 
     #[test]
