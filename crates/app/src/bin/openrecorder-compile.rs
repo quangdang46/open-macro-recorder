@@ -360,8 +360,28 @@ fn parse_args_from(argv: &[OsString], mut args: Args) -> Result<Parsed> {
             i += 1;
             continue;
         }
-        // A non-UTF-8 arg cannot be a known option — it is a path.
+        // A non-UTF-8 arg cannot be a known option. A plain one is
+        // a path, but a dash-leading one is an unknown option like
+        // its UTF-8 spelling (`-in.mcr` errors above the same way):
+        // treating it as the input silently compiled a file named
+        // e.g. `--abortkey=<non-utf8>` — or reported a confusing
+        // extra/missing-argument error — instead of naming the
+        // option problem. `--` still makes it positional.
         let Some(arg) = argv[i].to_str() else {
+            if argv[i].as_encoded_bytes().first() == Some(&b'-') {
+                let lossy = argv[i].to_string_lossy();
+                if lossy.to_ascii_lowercase().ends_with(".mcr") {
+                    bail!(
+                        "unknown option `{0}` (for a dash-leading input path \
+                         use `-- {0}`, with options before the `--`)\n{USAGE}",
+                        app::bounded_display_line(&lossy)
+                    );
+                }
+                bail!(
+                    "unknown option `{}`\n{USAGE}",
+                    app::bounded_display_line(&lossy)
+                );
+            }
             positional.push(argv[i].clone());
             i += 1;
             continue;
@@ -426,6 +446,16 @@ fn parse_args_from(argv: &[OsString], mut args: Args) -> Result<Parsed> {
                 bail!("`{name}` does not take a value\n{USAGE}");
             }
             "--force" => args.force = true,
+            // Short spellings of the no-value flags with an `=value`
+            // tail (`-h=x`): only long options split on `=` above,
+            // so these reached the unknown-option arm — say they
+            // take no value, like `--help=x` does. (`-o=x` stays an
+            // unknown option: `-o` does take a value, just not in
+            // that spelling.)
+            _ if matches!(arg.split_once('='), Some(("-h" | "-V", _))) => {
+                let name = arg.split('=').next().unwrap_or(arg);
+                bail!("`{name}` does not take a value\n{USAGE}");
+            }
             "-h" | "--help" => return Ok(Parsed::Help),
             "-V" | "--version" => return Ok(Parsed::Version),
             _ if name.starts_with('-') => {
@@ -1372,7 +1402,7 @@ mod tests {
         assert!(!format!("{err:#}").contains("did you mean"), "{err:#}");
         // `--force`/`--help`/`--version` are KNOWN options that take
         // no value: say so instead of calling them unknown.
-        for flag in ["--force=true", "--help=x", "--version=x"] {
+        for flag in ["--force=true", "--help=x", "--version=x", "-h=x", "-V=x"] {
             let err = parse(&["in.mcr", "-o", "x.exe", flag]).unwrap_err();
             let msg = format!("{err:#}");
             let name = flag.split('=').next().unwrap();
@@ -1382,5 +1412,55 @@ mod tests {
             );
             assert!(!msg.contains("unknown option"), "{flag}: {msg}");
         }
+    }
+
+    /// A dash-leading non-UTF-8 arg is an unknown option, not the
+    /// input positional: `--abortkey=<non-utf8>` used to become
+    /// the input (extra/missing-argument confusion, or compiling
+    /// a same-named file), while the UTF-8 spelling errors. After
+    /// `--` it is still a positional path, byte-for-byte.
+    #[cfg(unix)]
+    #[test]
+    fn dash_leading_non_utf8_arg_is_unknown_option_not_input() {
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+        for bad in [
+            OsString::from_vec(b"--abortkey=\xff".to_vec()),
+            OsString::from_vec(b"--bogus\xff".to_vec()),
+            OsString::from_vec(b"-\xff.mcr".to_vec()),
+        ] {
+            let err = parse_args_from(
+                &[bad, OsString::from("-o"), OsString::from("out.exe")],
+                fresh_args(),
+            )
+            .unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(msg.contains("unknown option"), "{msg}");
+        }
+        // The dash-leading `.mcr` form points at the `--` spelling,
+        // and that spelling still accepts it as the input.
+        let dash_input = OsString::from_vec(b"-\xff.mcr".to_vec());
+        let err = parse_args_from(
+            &[
+                dash_input.clone(),
+                OsString::from("-o"),
+                OsString::from("out.exe"),
+            ],
+            fresh_args(),
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("-- -"), "{err:#}");
+        let a = args_of(
+            parse_args_from(
+                &[
+                    OsString::from("-o"),
+                    OsString::from("out.exe"),
+                    OsString::from("--"),
+                    dash_input,
+                ],
+                fresh_args(),
+            )
+            .unwrap(),
+        );
+        assert_eq!(a.input.as_os_str().as_bytes(), b"-\xff.mcr");
     }
 }

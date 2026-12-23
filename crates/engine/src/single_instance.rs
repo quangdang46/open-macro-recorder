@@ -137,7 +137,10 @@ impl From<io::Error> for AcquireError {
 /// file lock; the production [`SingleInstanceGuard::try_acquire`] adds
 /// the mutex on top.
 pub struct SingleInstanceGuard {
-    _lock: fd_lock::RwLockWriteGuard<'static, std::fs::File>,
+    /// File flock. `None` only on Windows when the file lock could
+    /// not be taken but the named mutex (the primary exclusion
+    /// there) is held — see [`SingleInstanceGuard::try_acquire`].
+    _lock: Option<fd_lock::RwLockWriteGuard<'static, std::fs::File>>,
     /// Unix only: flock on the per-kind lock DIRECTORY
     /// (`<kind>.instance.lock.d`). The file flock alone is defeated
     /// by deleting + recreating the lock file while the first
@@ -178,21 +181,45 @@ impl SingleInstanceGuard {
                     None
                 }
             };
-            let dir = config_dir().ok_or_else(|| {
-                AcquireError::Io(io::Error::new(
-                    io::ErrorKind::NotFound,
-                    "platform config dir unavailable",
-                ))
-            })?;
+            // The named mutex is the primary exclusion on Windows;
+            // the file lock only detects pre-mutex builds. A file
+            // lock that cannot even be attempted (no config dir, a
+            // read-only/squatted lock path) must not defeat the
+            // mutex: releasing it and reporting `Io` sends the
+            // caller down the forward-first/unguarded path and
+            // admits duplicate instances the mutex alone would
+            // have excluded. Only `AlreadyRunning` from the file
+            // lock (a pre-mutex build really is running) releases
+            // the mutex and refuses.
+            let Some(dir) = config_dir() else {
+                return match mutex {
+                    Some(h) => Ok(Self::mutex_only_guard(kind, PathBuf::new(), h)),
+                    None => Err(AcquireError::Io(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        "platform config dir unavailable",
+                    ))),
+                };
+            };
             return match Self::try_acquire_in(kind, &dir) {
                 Ok(mut guard) => {
                     guard._mutex = mutex;
                     Ok(guard)
                 }
+                Err(AcquireError::Io(e)) if mutex.is_some() => {
+                    crate::err_line!(
+                        "openrecorder: instance file lock unavailable ({e}); named mutex only"
+                    );
+                    Ok(Self::mutex_only_guard(
+                        kind,
+                        dir.join(kind.lock_file_name()),
+                        mutex.expect("checked is_some"),
+                    ))
+                }
                 Err(e) => {
-                    // File lock held by a pre-mutex earlier build (or an I/O
-                    // failure) — release the mutex so we don't squat it
-                    // while reporting AlreadyRunning/Io.
+                    // File lock held by a pre-mutex earlier build (or an
+                    // I/O failure with no mutex to fall back on) —
+                    // release the mutex so we don't squat it while
+                    // reporting AlreadyRunning/Io.
                     if let Some(h) = mutex {
                         win32::release_mutex(h);
                     }
@@ -209,6 +236,23 @@ impl SingleInstanceGuard {
                 ))
             })?;
             Self::try_acquire_in(kind, &dir)
+        }
+    }
+
+    /// Windows guard holding only the named mutex — the file lock
+    /// could not be attempted, but the mutex alone still excludes
+    /// every current build. `path` names where the file lock would
+    /// have lived (empty when no config dir resolved).
+    #[cfg(windows)]
+    fn mutex_only_guard(
+        _kind: InstanceKind,
+        path: PathBuf,
+        mutex: windows::Win32::Foundation::HANDLE,
+    ) -> Self {
+        SingleInstanceGuard {
+            _lock: None,
+            _mutex: Some(mutex),
+            path,
         }
     }
 
@@ -283,15 +327,42 @@ impl SingleInstanceGuard {
     /// from removing the directory under a live holder; recursive
     /// deletion of the whole config dir remains able to defeat any
     /// filesystem lock and is out of scope. Non-Unix: no-op.
-    #[cfg(unix)]
+    ///
+    /// The directory flock is hardening on top of the file flock,
+    /// not the exclusion itself: when it cannot be taken for an
+    /// I/O reason (a regular file/symlink/FIFO squatting the path,
+    /// a permission-stripped directory, a read-only config mount)
+    /// the acquire degrades to the file flock alone, which still
+    /// excludes every build. Reporting `Io` instead sent callers
+    /// down the forward-first/unguarded path — duplicate GUI
+    /// instances, or two headless playbacks injecting at once —
+    /// over auxiliary state. Only contention (`AlreadyRunning`,
+    /// a live holder) refuses.
     fn acquire_dir_lock(
+        dir: &Path,
+        lock_file_name: &str,
+    ) -> Result<Option<fd_lock::RwLockWriteGuard<'static, std::fs::File>>, AcquireError> {
+        match Self::try_acquire_dir_lock(dir, lock_file_name) {
+            Err(AcquireError::Io(e)) => {
+                crate::err_line!(
+                    "openrecorder: instance lock directory unavailable ({e}); file lock only"
+                );
+                Ok(None)
+            }
+            other => other,
+        }
+    }
+
+    #[cfg(unix)]
+    fn try_acquire_dir_lock(
         dir: &Path,
         lock_file_name: &str,
     ) -> Result<Option<fd_lock::RwLockWriteGuard<'static, std::fs::File>>, AcquireError> {
         let lock_dir = dir.join(format!("{lock_file_name}.d"));
         // A symlink or regular file squatting the path must not
         // redirect the flock somewhere a second launch would not
-        // look — report Io so the caller degrades forward-first.
+        // look — report Io; the wrapper degrades to the file
+        // flock alone rather than failing the whole acquire.
         if let Ok(meta) = std::fs::symlink_metadata(&lock_dir) {
             if !meta.file_type().is_dir() {
                 return Err(AcquireError::Io(io::Error::new(
@@ -341,7 +412,7 @@ impl SingleInstanceGuard {
     }
 
     #[cfg(not(unix))]
-    fn acquire_dir_lock(
+    fn try_acquire_dir_lock(
         _dir: &Path,
         _lock_file_name: &str,
     ) -> Result<Option<fd_lock::RwLockWriteGuard<'static, std::fs::File>>, AcquireError> {
@@ -387,7 +458,7 @@ impl SingleInstanceGuard {
                 Ok(guard) => {
                     if locked_file_is_current(&guard, path) {
                         return Ok(SingleInstanceGuard {
-                            _lock: guard,
+                            _lock: Some(guard),
                             #[cfg(unix)]
                             _dir_lock: dir_lock,
                             #[cfg(windows)]
@@ -2800,6 +2871,43 @@ mod tests {
         let _g1 = SingleInstanceGuard::try_acquire_in(InstanceKind::Recorder, &dir)
             .expect("squatted marker must not defeat the lock");
         match SingleInstanceGuard::try_acquire_in(InstanceKind::Recorder, &dir) {
+            Err(AcquireError::AlreadyRunning) => {}
+            other => panic!("expected AlreadyRunning, got {:?}", other.map(|_| ())),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The lock DIRECTORY flock is hardening on top of the file
+    /// flock, not the exclusion itself. A stray regular file (or
+    /// symlink) squatting `<kind>.instance.lock.d` — sync
+    /// conflict, backup restore, manual cleanup — must degrade
+    /// to the file flock alone, not fail the acquire as `Io`:
+    /// callers treat `Io` as forward-first/unguarded, so two GUI
+    /// instances could run, or two headless playbacks could
+    /// inject input at once, over auxiliary state.
+    #[cfg(unix)]
+    #[test]
+    fn guard_survives_squatted_lock_directory() {
+        // Regular file squatting the recorder lock directory.
+        let dir = temp_dir("lock-dir-file");
+        std::fs::write(dir.join("recorder.instance.lock.d"), b"stray").unwrap();
+        let _g1 = SingleInstanceGuard::try_acquire_in(InstanceKind::Recorder, &dir)
+            .expect("squatted lock directory must not defeat the file lock");
+        match SingleInstanceGuard::try_acquire_in(InstanceKind::Recorder, &dir) {
+            Err(AcquireError::AlreadyRunning) => {}
+            other => panic!("expected AlreadyRunning, got {:?}", other.map(|_| ())),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Symlink squatting the playback lock directory: same
+        // degrade, and playback exclusion still holds.
+        let dir = temp_dir("lock-dir-symlink");
+        let elsewhere = dir.join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, dir.join("playback.instance.lock.d")).unwrap();
+        let _p1 = SingleInstanceGuard::try_acquire_playback_in(&dir)
+            .expect("squatted playback lock directory must not defeat the file lock");
+        match SingleInstanceGuard::try_acquire_playback_in(&dir) {
             Err(AcquireError::AlreadyRunning) => {}
             other => panic!("expected AlreadyRunning, got {:?}", other.map(|_| ())),
         }

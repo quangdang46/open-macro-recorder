@@ -80,6 +80,20 @@ fn unknown_flag_suggestion(flag: &OsStr) -> Option<&'static str> {
     app::cli::option_suggestion(flag.to_str()?, &["-h", "--help", "-V", "--version"])
 }
 
+/// A known no-value flag handed an `=value` (`--help=x`, `-V=x`):
+/// the spelling is exact, so report that it takes no value
+/// instead of calling it unknown and suggesting the very flag
+/// the user typed.
+fn no_value_flag(flag: &OsStr) -> Option<&'static str> {
+    match flag.to_str()?.split_once('=')?.0 {
+        "-h" => Some("-h"),
+        "--help" => Some("--help"),
+        "-V" => Some("-V"),
+        "--version" => Some("--version"),
+        _ => None,
+    }
+}
+
 fn unknown_flag_hint(flag: &OsStr) -> Option<String> {
     let text = flag.to_str()?;
     let lower = text.to_ascii_lowercase();
@@ -295,13 +309,19 @@ fn main() -> ExitCode {
     if no_embedded {
         let unknown = unknown_flags(&args);
         if let Some(flag) = unknown.first() {
-            let suggestion = unknown_flag_suggestion(flag)
-                .map(|s| format!(" (did you mean `{s}`?)"))
-                .unwrap_or_default();
-            openrecorder_engine::err_line!(
-                "openrecorder-run: unknown option {}{suggestion}",
-                app::bounded_display_line(&flag.to_string_lossy())
-            );
+            if let Some(name) = no_value_flag(flag) {
+                openrecorder_engine::err_line!(
+                    "openrecorder-run: `{name}` does not take a value"
+                );
+            } else {
+                let suggestion = unknown_flag_suggestion(flag)
+                    .map(|s| format!(" (did you mean `{s}`?)"))
+                    .unwrap_or_default();
+                openrecorder_engine::err_line!(
+                    "openrecorder-run: unknown option {}{suggestion}",
+                    app::bounded_display_line(&flag.to_string_lossy())
+                );
+            }
             if let Some(hint) = unknown_flag_hint(flag) {
                 openrecorder_engine::err_line!("openrecorder-run: {hint}");
             }
@@ -487,6 +507,26 @@ mod tests {
         assert_eq!(unknown_flag_suggestion(OsStr::new("--bogus")), None);
         assert_eq!(unknown_flag_suggestion(OsStr::new("-in.mcr")), None);
         assert_eq!(unknown_flag_suggestion(OsStr::new("-")), None);
+    }
+
+    #[test]
+    fn no_value_flag_names_exact_spelling_with_value_tail() {
+        // `--help=x` used to be reported as an unknown option
+        // "did you mean `--help`?" — the spelling was exact, the
+        // value is the problem.
+        for (flag, want) in [
+            ("--help=x", "--help"),
+            ("-h=x", "-h"),
+            ("--version=x", "--version"),
+            ("-V=x", "-V"),
+        ] {
+            assert_eq!(no_value_flag(OsStr::new(flag)), Some(want), "{flag}");
+            // Still an unknown-flag usage error, never a play.
+            assert_eq!(unknown_flags(&argv(&[flag])).len(), 1, "{flag}");
+        }
+        for flag in ["--help", "-h", "--bogus=x", "--hel=x", "-x=1"] {
+            assert_eq!(no_value_flag(OsStr::new(flag)), None, "{flag}");
+        }
     }
 
     #[test]
