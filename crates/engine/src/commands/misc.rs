@@ -407,6 +407,15 @@ pub struct CopyFileCommand {
 
 impl MacroCommand for CopyFileCommand {
     fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
+        // Entry stop gate like DELETE FILE: the writer below polls
+        // the stop flag too, but only once the source stat and the
+        // destination checks have passed — a stop landing just
+        // before COPY FILE still surfaced the unstatable-source
+        // (or mangled-destination) error for a copy that never
+        // ran, instead of aborting silently.
+        if ctx.playback.is_stopped() {
+            return None;
+        }
         let from_resolved = crate::macro_path::resolve_existing(&self.from_filename);
         let to_resolved = crate::macro_path::resolve_for_write(&self.to_filename);
         let from = Path::new(from_resolved.as_ref());
@@ -2169,6 +2178,27 @@ mod tests {
         };
         run(&mut cp, &host, &mut pb);
         assert_eq!(std::fs::read(&dst).unwrap(), b"old content");
+
+        // Nor may it surface a copy error for a copy that never
+        // ran: an unstatable source (here a symlink loop in a
+        // parent component) errors during playback, but after a
+        // stop the command must stay silent, like DELETE FILE's
+        // read-only gate. The writer's own entry stop check sits
+        // behind the source stat, so it never got to refuse.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("loop", dir.join("loop")).unwrap();
+            let mut looped = CopyFileCommand {
+                from_filename: dir
+                    .join("loop")
+                    .join("file.txt")
+                    .to_string_lossy()
+                    .into_owned(),
+                to_filename: dst.to_string_lossy().into_owned(),
+            };
+            run(&mut looped, &host, &mut pb);
+            assert_eq!(std::fs::read(&dst).unwrap(), b"old content");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
