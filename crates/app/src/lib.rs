@@ -1013,8 +1013,9 @@ fn compile_commands_inner(
     // "yes" overrides it.
     ensure_compile_output_not_app_binary(output)?;
     // A name Windows would mangle (alternate data stream,
-    // stripped trailing space/dot) must not report success for a
-    // file that is not where the user named it.
+    // stripped trailing space/dot) or that names a reserved
+    // device (`nul.exe`) must not report success for a file
+    // that is not where the user named it.
     ensure_compile_output_name_not_mangled(output)?;
     ensure_compile_hotkeys_distinct(settings)?;
     // Fail fast when the output already diverged from the
@@ -2522,6 +2523,41 @@ const APP_BINARY_NAMES: [&str; 4] = [
     "openrecorder-run",
 ];
 
+/// Whether a single path component is a reserved Windows device
+/// name. The device check is on the stem before the first dot
+/// (trailing spaces stripped from it), case-insensitive, so
+/// `nul.txt`, `NUL.tar.gz` and `CON .exe` are the device just as
+/// much as `NUL` and `CON` are — writing the compiled exe there
+/// reports success for a file that was never created (the null
+/// device discards it, the console displays it). The reserved
+/// stems are `CON`, `PRN`, `AUX`, `NUL`, `CONIN$`, `CONOUT$`,
+/// `COM1`–`COM9` and `LPT1`–`LPT9`, including the
+/// superscript-digit spellings `COM¹`–`COM³` and `LPT¹`–`LPT³`.
+/// `COM0`/`LPT0` and two-digit ports (`COM10`) are not reserved
+/// by the Win32 namespace and pass. Byte-wise is exact: the
+/// stems are ASCII apart from the superscript digits, whose
+/// UTF-8 encoding (`C2 B9`/`B2`/`B3`) is also their WTF-8
+/// encoding in a Windows `OsStr`.
+#[cfg(any(windows, test))]
+fn windows_reserved_device_component(bytes: &[u8]) -> bool {
+    let stem_end = bytes.iter().position(|&b| b == b'.').unwrap_or(bytes.len());
+    let mut stem = &bytes[..stem_end];
+    while matches!(stem.last(), Some(b' ')) {
+        stem = &stem[..stem.len() - 1];
+    }
+    if [&b"CON"[..], b"PRN", b"AUX", b"NUL", b"CONIN$", b"CONOUT$"]
+        .iter()
+        .any(|reserved| stem.eq_ignore_ascii_case(reserved))
+    {
+        return true;
+    }
+    let port_prefix = stem.len() >= 3
+        && (stem[..3].eq_ignore_ascii_case(b"COM") || stem[..3].eq_ignore_ascii_case(b"LPT"));
+    port_prefix
+        && ((stem.len() == 4 && matches!(stem[3], b'1'..=b'9'))
+            || (stem.len() == 5 && stem[3] == 0xC2 && matches!(stem[4], 0xB9 | 0xB2 | 0xB3)))
+}
+
 /// Why a single path component would not survive the Windows
 /// file namespace verbatim, or `None` when it would. A `:` does
 /// not name a file there: `out.exe:hidden` addresses an alternate
@@ -2529,17 +2565,23 @@ const APP_BINARY_NAMES: [&str; 4] = [
 /// the exe in an invisible stream while reporting success for a
 /// file the user cannot see or run (and no overwrite prompt ever
 /// fires, because the stream need not exist even when its host
-/// file does). A trailing space or dot is stripped by the Win32
-/// namespace, silently renaming the output (`out.exe ` becomes
-/// `out.exe`, `...` becomes nothing). Byte-wise is exact: `:`,
-/// space and dot are ASCII, distinct in both UTF-8 and the WTF-8
-/// encoding `OsStr` uses on Windows. Leading/internal spaces,
-/// inner dots and unicode are all preserved by Windows and pass.
+/// file does). A reserved device name (`nul.exe`, `CON`,
+/// `com1.txt` — see [`windows_reserved_device_component`]) is
+/// likewise not a file in any directory. A trailing space or
+/// dot is stripped by the Win32 namespace, silently renaming
+/// the output (`out.exe ` becomes `out.exe`, `...` becomes
+/// nothing). Byte-wise is exact: `:`, space and dot are ASCII,
+/// distinct in both UTF-8 and the WTF-8 encoding `OsStr` uses
+/// on Windows. Leading/internal spaces, inner dots and unicode
+/// are all preserved by Windows and pass.
 #[cfg(any(windows, test))]
 fn windows_mangled_name_component(name: &std::ffi::OsStr) -> Option<&'static str> {
     let bytes = name.as_encoded_bytes();
     if bytes.contains(&b':') {
         return Some("contains ':' (an alternate-data-stream separator on Windows)");
+    }
+    if windows_reserved_device_component(bytes) {
+        return Some("uses a reserved Windows device name (such as CON, NUL or COM1)");
     }
     if matches!(bytes.last(), Some(b' ') | Some(b'.')) {
         return Some("ends with a space or dot (stripped by Windows)");
@@ -2548,15 +2590,17 @@ fn windows_mangled_name_component(name: &std::ffi::OsStr) -> Option<&'static str
 }
 
 /// Reject a compile output whose name Windows would silently
-/// mangle (alternate data streams, stripped trailing space/dot):
-/// every normal component is checked, so a mangled directory component
-/// (`dir /out.exe`, `dir:name/out.exe`) is refused too. The drive
-/// prefix (`C:`) is not a normal component and never trips the
-/// colon check. Off Windows these are ordinary file names —
-/// colons and trailing spaces/dots are legal and preserved — so
-/// the guard is a no-op there. [`compile_commands`] applies this
-/// for every caller; the compile CLI also calls it before its
-/// overwrite prompt.
+/// mangle (alternate data streams, stripped trailing space/dot)
+/// or that names a reserved Windows device (`nul.exe`, `CON`,
+/// `dir/com1/out.exe`): every normal component is checked, so a
+/// mangled or reserved directory component (`dir /out.exe`,
+/// `dir:name/out.exe`) is refused too. The drive prefix (`C:`)
+/// is not a normal component and never trips the colon check.
+/// Off Windows these are ordinary file names — colons, trailing
+/// spaces/dots and device-like stems are legal and preserved —
+/// so the guard is a no-op there. [`compile_commands`] applies
+/// this for every caller; the compile CLI also calls it before
+/// its overwrite prompt.
 pub fn ensure_compile_output_name_not_mangled(output: &Path) -> Result<()> {
     #[cfg(windows)]
     {
@@ -4554,6 +4598,104 @@ mod tests {
                 None,
                 "{good:?}"
             );
+            assert!(ensure_compile_output_name_not_mangled(Path::new(good)).is_ok());
+        }
+    }
+
+    /// Reserved Windows device names (`CON`, `NUL`, `COM1`, …)
+    /// do not name a file in any directory, and an extension does
+    /// not rescue them: `-o nul.exe` writes the compiled exe to
+    /// the null device and reports success for a file that was
+    /// never created, `-o con.exe` writes it to the console.
+    /// The check is on the stem before the first dot,
+    /// case-insensitive, for every component, and includes the
+    /// superscript-digit spellings (`COM¹`–`COM³`, `LPT¹`–`LPT³`)
+    /// and the console devices `CONIN$`/`CONOUT$`. Off Windows
+    /// these are ordinary file names and stay untouched.
+    #[test]
+    fn compile_output_windows_reserved_device_names_rejected() {
+        let mut bad: Vec<String> = [
+            "CON",
+            "con.exe",
+            "Con.Exe",
+            "PRN",
+            "aux.txt",
+            "NUL",
+            "nul.txt",
+            "NUL.tar.gz",
+            "COM¹",
+            "com².exe",
+            "LPT³.txt",
+            "CONIN$",
+            "conout$.exe",
+            // A space before the extension is stripped from the
+            // stem before the device check on Windows.
+            "CON .exe",
+            // A reserved directory component is refused too.
+            "dir/CON/out.exe",
+            "dir/nul.txt/out.exe",
+            "a/COM1/b.exe",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        for n in 1..=9 {
+            bad.push(format!("COM{n}"));
+            bad.push(format!("lpt{n}.exe"));
+        }
+        for bad in &bad {
+            assert!(
+                Path::new(bad).components().any(|c| {
+                    matches!(c, std::path::Component::Normal(_))
+                        && windows_mangled_name_component(c.as_os_str()).is_some()
+                }),
+                "{bad:?} has no reserved component"
+            );
+            #[cfg(windows)]
+            assert!(
+                ensure_compile_output_name_not_mangled(Path::new(bad)).is_err(),
+                "{bad:?} must be rejected on Windows"
+            );
+            #[cfg(not(windows))]
+            assert!(
+                ensure_compile_output_name_not_mangled(Path::new(bad)).is_ok(),
+                "{bad:?} is a legal name off Windows"
+            );
+        }
+        // Near-miss names are ordinary files on Windows too:
+        // longer stems, `COM0`/`LPT0` (not in the Win32 reserved
+        // list), two-digit ports, a reserved word that is not
+        // the stem, and superscript digits past ³.
+        for good in [
+            "CONSOLE.exe",
+            "COM10.exe",
+            "COM0.exe",
+            "LPT0",
+            "LPT10.txt",
+            "COM.exe",
+            "LPT",
+            "auxiliary.exe",
+            "printer.exe",
+            "null.exe",
+            "my-con.exe",
+            "xCON.exe",
+            "CONx.exe",
+            "my CON.exe",
+            ".CON.exe",
+            "v2.NUL.exe",
+            "CONIN.exe",
+            "CONOUT.txt",
+            "COM⁴.exe",
+            "COM¹0.exe",
+            "dir/out.exe",
+        ] {
+            for component in Path::new(good).components() {
+                assert_eq!(
+                    windows_mangled_name_component(component.as_os_str()),
+                    None,
+                    "{good:?}"
+                );
+            }
             assert!(ensure_compile_output_name_not_mangled(Path::new(good)).is_ok());
         }
     }

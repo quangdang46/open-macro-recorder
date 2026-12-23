@@ -619,8 +619,9 @@ fn run() -> Result<()> {
     let output = resolve_output_path(&requested)?;
     // A name Windows would mangle (`-o out.exe:hidden` is an
     // alternate data stream, `-o "out.exe "` loses its trailing
-    // space) is refused before the overwrite prompt below can
-    // ask about — or skip — a file that is not the one named
+    // space) or that names a reserved device (`-o nul.exe`) is
+    // refused before the overwrite prompt below can ask about —
+    // or skip — a file that is not the one named
     // (`compile_commands` guards this too for API/UI callers).
     app::ensure_compile_output_name_not_mangled(&output)?;
     app::ensure_output_differs(&input, &output)?;
