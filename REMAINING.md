@@ -6,6 +6,27 @@ verified on the target platform.
 
 ## Snapshot (2026-12-17)
 
+- Four more audit slices merged 2026-12-23
+  (merged head ee4bbfc, targeted green `-j1`:
+  engine lib freezes_before_entry 1/0, ui lib
+  raw_last_fields 2/0 + caption 2/0 Xvfb; schedule
+  calendar test passed 3/0 at ee49daa, rerun at
+  ee4bbfc blocked by missing system
+  libxkbcommon-x11, not a code failure): Schedule
+  calendar picks now reach the OK draft instead of
+  silently scheduling the previous date; window
+  caption dialogs reject a picked title containing a
+  real line break instead of rewriting it to a space;
+  WAIT FOR PROCESS freezes at entry while paused like
+  WAIT FOR WINDOW/CURSOR; every raw last field dialog
+  (SET CLIPBOARD prompt, GOTO, LABEL, PLAY MACRO,
+  DELETE FILE, COPY destination, IF FILE EXISTS,
+  TYPE DATE/ENVIRONMENT, RUN CSHARP, RASCONNECT,
+  OPEN WEBSITE) refuses a trailing NUL the macro
+  file would drop on save/reload, interior NULs
+  still round-trip. Residuals: real
+  Windows/macOS/desktop behaviour remains DOC-20,
+  maintainer decisions, glyph/halftone oracle.
 - Three more audit slices merged 2026-12-23
   (merged head be117e3, targeted green `-j1` Xvfb:
   engine lib file_exists+wait_ 65/0, ui lib
