@@ -661,7 +661,8 @@ fn escape_caption(s: &str) -> String {
 /// entry. The poll loops freeze once they are running, but the
 /// entry side effects that precede them — WAIT FOR WINDOW's
 /// blank-caption error and unmatchable-regex warning, WAIT FOR
-/// CURSOR's unsupported-host warning and immediate return — used
+/// PROCESS's blank-name error and negative-timeout return, WAIT
+/// FOR CURSOR's unsupported-host warning and immediate return — used
 /// to fire behind the "Paused" status anyway: the warning dialog
 /// popped while paused, and on a host without a wait-cursor query
 /// the command was consumed entirely instead of freezing like the
@@ -917,6 +918,7 @@ impl WaitForProcessCommand {
 
 impl MacroCommand for WaitForProcessCommand {
     fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
+        freeze_while_paused_at_entry(ctx);
         // Blank name: invalid in the edit dialog, reachable from a
         // hand-edited file (and ".exe" alone, which the matcher
         // strips to the empty pattern). The empty pattern matches
@@ -2191,6 +2193,74 @@ mod tests {
         );
         assert_eq!(f.host.backend_warnings.lock().unwrap().len(), 1);
         assert_eq!(f.host.window_exists_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn wait_for_process_freezes_before_entry_side_effects() {
+        // Same pause-at-entry residual as WAIT FOR WINDOW/CURSOR:
+        // the poll loop froze, but the entry paths ahead of it did
+        // not — a blank name errored behind the "Paused" status,
+        // and a negative timeout returned (consumed) without ever
+        // freezing. Both must wait for resume; a stop during the
+        // freeze keeps them silent, like a stop already set at
+        // entry.
+        let mut f = Fixture::new();
+        f.playback.paused.store(true, Ordering::SeqCst);
+        let paused = Arc::clone(&f.playback.paused);
+        let flipper = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            paused.store(false, Ordering::SeqCst);
+        });
+        let mut cmd = WaitForProcessCommand::new();
+        let start = Instant::now();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            cmd.process(&mut f.ctx());
+        }));
+        let elapsed = start.elapsed();
+        flipper.join().unwrap();
+        assert!(result.is_err(), "blank name must still error");
+        assert!(
+            elapsed >= Duration::from_millis(250),
+            "blank-name error fired during pause: {elapsed:?}"
+        );
+        assert!(f.host.last_process_name.lock().unwrap().is_empty());
+
+        // Blank name + stop during the freeze: silent return.
+        let mut f = Fixture::new();
+        f.playback.paused.store(true, Ordering::SeqCst);
+        let stopped = Arc::clone(&f.playback.stopped_flag);
+        let flipper = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            stopped.store(true, Ordering::SeqCst);
+        });
+        let start = Instant::now();
+        WaitForProcessCommand::new().process(&mut f.ctx());
+        let elapsed = start.elapsed();
+        flipper.join().unwrap();
+        assert!(elapsed < Duration::from_millis(1000), "elapsed {elapsed:?}");
+        assert!(f.host.last_process_name.lock().unwrap().is_empty());
+
+        // Negative timeout: consumed only after resume, still
+        // without polling.
+        let mut f = Fixture::new();
+        f.playback.paused.store(true, Ordering::SeqCst);
+        let paused = Arc::clone(&f.playback.paused);
+        let flipper = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            paused.store(false, Ordering::SeqCst);
+        });
+        let mut cmd = WaitForProcessCommand::new();
+        cmd.process_name = "ghost".to_string();
+        cmd.pause_in_milliseconds = -1;
+        let start = Instant::now();
+        cmd.process(&mut f.ctx());
+        let elapsed = start.elapsed();
+        flipper.join().unwrap();
+        assert!(
+            elapsed >= Duration::from_millis(250),
+            "negative-timeout WAIT FOR PROCESS ran during pause: {elapsed:?}"
+        );
+        assert!(f.host.last_process_name.lock().unwrap().is_empty());
     }
 
     #[test]
