@@ -4412,10 +4412,31 @@ impl AppState {
             // dirty flag, and the undo stack untouched.
             return MenuOutcome::Handled;
         }
+        let sel = self.selection.clone();
+        // Pasting the exact rows of a contiguous multi-selection
+        // over themselves changes nothing — the replace below
+        // would delete and re-insert identical rows at the same
+        // position. Logging it anyway enabled a phantom Ctrl+Z
+        // (undo appeared to do nothing) and, worse, truncated a
+        // pending redo tail, the same no-change hazard the empty
+        // paste above and a no-change bulk edit already avoid.
+        // A non-contiguous selection is NOT a no-change paste:
+        // the pasted block lands at the first selected index, so
+        // identical rows still reorder the document.
+        if sel.len() > 1 && sel.windows(2).all(|w| w[1] == w[0] + 1) {
+            let selected: Vec<SharedCommand> = sel
+                .iter()
+                .filter_map(|&i| self.collection.get(i).cloned())
+                .collect();
+            if selected.len() == sel.len()
+                && Self::serialize_commands(&selected) == Self::serialize_commands(&parsed)
+            {
+                return MenuOutcome::Handled;
+            }
+        }
         // Rows insert and the selection jumps to them — a live
         // search prefix must not extend from the pasted rows.
         self.reset_type_ahead();
-        let sel = self.selection.clone();
         let mut at = sel.first().map(|&i| i + 1).unwrap_or(self.collection.len());
         // Pasting over a multi-selection replaces it as ONE user
         // action: capture the deleted rows (with their positions)
@@ -8519,6 +8540,215 @@ mod tests {
         assert_eq!(
             external.collection().to_lines(),
             "ENDIF\nCOMMENT : keep\t\n"
+        );
+    }
+
+    #[test]
+    fn paste_flow_rows_undo_redo_restore_indents_and_selection() {
+        let mut state = state_with_commands(&["COMMENT : a", "COMMENT : b"]);
+        state.set_selection(&[0]);
+        state.set_clipboard_text("IF MESSAGE : q\nCOMMENT : in\nENDIF\n");
+        state.paste();
+        assert_eq!(indents(&state), vec![0, 0, 1, 0, 0], "paste indents");
+        assert!(state.undo());
+        assert_eq!(state.collection().to_lines(), "COMMENT : a\nCOMMENT : b\n");
+        assert_eq!(indents(&state), vec![0, 0], "undo paste indents");
+        assert!(state.redo());
+        assert_eq!(indents(&state), vec![0, 0, 1, 0, 0], "redo paste indents");
+        assert_eq!(state.selection(), &[1, 2, 3]);
+    }
+
+    #[test]
+    fn delete_noncontiguous_flow_rows_undo_redo_restore_indents() {
+        let mut state = state_with_commands(&[
+            "IF MESSAGE : q",
+            "COMMENT : then",
+            "ELSE",
+            "COMMENT : otherwise",
+            "ENDIF",
+            "COMMENT : tail",
+        ]);
+        assert_eq!(indents(&state), vec![0, 1, 1, 1, 0, 0]);
+        state.set_selection(&[0, 4]);
+        state.delete_selected(false);
+        assert!(state.undo());
+        assert_eq!(
+            indents(&state),
+            vec![0, 1, 1, 1, 0, 0],
+            "undo delete indents"
+        );
+        assert!(state.redo());
+        assert!(state.undo());
+        assert_eq!(
+            indents(&state),
+            vec![0, 1, 1, 1, 0, 0],
+            "second undo indents"
+        );
+    }
+
+    #[test]
+    fn paste_replace_flow_rows_undo_redo_restore_indents() {
+        let mut state = state_with_commands(&[
+            "IF MESSAGE : q",
+            "COMMENT : then",
+            "ENDIF",
+            "COMMENT : tail",
+        ]);
+        state.set_selection(&[0, 2]);
+        state.set_clipboard_text("REPEAT : 2\nCOMMENT : x\nENDREPEAT\n");
+        state.paste();
+        // paste over [0,2] inserts at 0, survivors then/tail follow
+        assert_eq!(
+            names(&state),
+            vec!["REPEAT", "COMMENT", "END REPEAT", "COMMENT", "COMMENT"]
+        );
+        assert_eq!(indents(&state), vec![0, 1, 0, 0, 0], "replace indents");
+        assert!(state.undo());
+        assert_eq!(indents(&state), vec![0, 1, 0, 0], "undo replace indents");
+        assert!(state.redo());
+        assert_eq!(indents(&state), vec![0, 1, 0, 0, 0], "redo replace indents");
+    }
+
+    #[test]
+    fn paste_identical_contiguous_selection_is_noop_and_keeps_redo() {
+        let mut state = state_with_commands(&["DELAY : 1", "DELAY : 2", "DELAY : 3"]);
+        state.set_selection(&[2]);
+        state.delete_selected(false);
+        assert!(state.undo());
+        assert!(state.undo_engine().redo_enabled());
+        // Paste the exact rows of a multi-selection over themselves:
+        // document unchanged, so pending redo should survive and no
+        // phantom undo entry should be logged.
+        state.set_selection(&[0, 1]);
+        state.selection_anchor = Some(1);
+        state.set_current_index(Some(1));
+        state.set_clipboard_text("DELAY : 1\nDELAY : 2\n");
+        state.paste();
+        assert_eq!(
+            state.collection().to_lines(),
+            "DELAY : 1\nDELAY : 2\nDELAY : 3\n"
+        );
+        assert_eq!(state.selection(), &[0, 1], "selection untouched");
+        assert_eq!(state.selection_anchor, Some(1), "anchor untouched");
+        assert_eq!(state.current_index(), Some(1), "focus untouched");
+        assert!(!state.undo_engine().undo_enabled(), "no phantom undo entry");
+        assert!(
+            state.undo_engine().redo_enabled(),
+            "no-change paste keeps redo"
+        );
+        // The pending redo still replays the original delete.
+        assert!(state.redo());
+        assert_eq!(state.collection().to_lines(), "DELAY : 1\nDELAY : 2\n");
+
+        // Identical rows over a NON-contiguous selection do change
+        // the document (the block lands at the first selected
+        // index), so that paste still replaces and logs one entry.
+        let mut moved = state_with_commands(&["DELAY : 1", "DELAY : 2", "DELAY : 3"]);
+        moved.set_selection(&[0, 2]);
+        moved.set_clipboard_text("DELAY : 1\nDELAY : 3\n");
+        moved.paste();
+        assert_eq!(
+            moved.collection().to_lines(),
+            "DELAY : 1\nDELAY : 3\nDELAY : 2\n"
+        );
+        assert!(moved.undo_engine().undo_enabled());
+        assert!(moved.undo());
+        assert_eq!(
+            moved.collection().to_lines(),
+            "DELAY : 1\nDELAY : 2\nDELAY : 3\n"
+        );
+    }
+
+    #[test]
+    fn cut_multi_paste_elsewhere_undo_redo_both_steps() {
+        let mut state = state_with_commands(&[
+            "COMMENT : a",
+            "DELAY : 1",
+            "COMMENT : b",
+            "DELAY : 2",
+            "COMMENT : c",
+        ]);
+        state.set_selection(&[1, 3]);
+        state.cut();
+        state.set_selection(&[2]);
+        state.paste();
+        assert_eq!(
+            state.collection().to_lines(),
+            "COMMENT : a\nCOMMENT : b\nCOMMENT : c\nDELAY : 1\nDELAY : 2\n"
+        );
+        assert!(state.undo(), "undo paste");
+        assert_eq!(
+            state.collection().to_lines(),
+            "COMMENT : a\nCOMMENT : b\nCOMMENT : c\n"
+        );
+        assert!(state.undo(), "undo cut");
+        assert_eq!(
+            state.collection().to_lines(),
+            "COMMENT : a\nDELAY : 1\nCOMMENT : b\nDELAY : 2\nCOMMENT : c\n"
+        );
+        assert!(state.redo(), "redo cut");
+        assert!(state.redo(), "redo paste");
+        assert_eq!(
+            state.collection().to_lines(),
+            "COMMENT : a\nCOMMENT : b\nCOMMENT : c\nDELAY : 1\nDELAY : 2\n"
+        );
+    }
+
+    #[test]
+    fn delete_all_undo_redo_restore_rows_indents_selection() {
+        let mut state = state_with_commands(&["IF MESSAGE : q", "COMMENT : x", "ENDIF"]);
+        state.select_all();
+        state.delete_selected(false);
+        assert_eq!(state.collection().len(), 0);
+        assert!(state.selection().is_empty());
+        assert!(state.undo());
+        assert_eq!(indents(&state), vec![0, 1, 0]);
+        assert_eq!(state.selection(), &[0, 1, 2]);
+        assert!(state.redo());
+        assert_eq!(state.collection().len(), 0);
+        assert!(state.selection().is_empty());
+    }
+
+    #[test]
+    fn find_repeat_after_delete_and_undo() {
+        let mut state =
+            state_with_commands(&["COMMENT : needle a", "DELAY : 1", "COMMENT : needle b"]);
+        assert_eq!(state.find("needle"), Some(0));
+        state.delete_selected(false);
+        // Remaining match slid to row 1; repeat find should land on it,
+        // not skip past it to wrap to itself only by luck / or miss.
+        assert_eq!(state.find("needle"), Some(1));
+        assert!(state.undo());
+        // Document restored and the undo moved the selection to the
+        // restored row 0, so a repeat find restarts from the top
+        // (like a hand-moved selection) instead of resuming.
+        assert_eq!(state.find("needle"), Some(0));
+        assert_eq!(state.find("needle"), Some(2));
+        assert_eq!(state.find("needle"), Some(0), "wrap");
+    }
+
+    #[test]
+    fn paste_multi_then_bulk_edit_undo_redo_both_steps() {
+        let mut state = state_with_commands(&["COMMENT : a"]);
+        state.set_clipboard_text("DELAY : 10\nDELAY : 20\n");
+        state.paste();
+        state.bulk_set_delays(DelayResetMode::All, 99);
+        assert_eq!(
+            state.collection().to_lines(),
+            "COMMENT : a\nDELAY : 99\nDELAY : 99\n"
+        );
+        assert!(state.undo(), "undo bulk");
+        assert_eq!(
+            state.collection().to_lines(),
+            "COMMENT : a\nDELAY : 10\nDELAY : 20\n"
+        );
+        assert!(state.undo(), "undo paste");
+        assert_eq!(state.collection().to_lines(), "COMMENT : a\n");
+        assert!(state.redo(), "redo paste");
+        assert!(state.redo(), "redo bulk");
+        assert_eq!(
+            state.collection().to_lines(),
+            "COMMENT : a\nDELAY : 99\nDELAY : 99\n"
         );
     }
 

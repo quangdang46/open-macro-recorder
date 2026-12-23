@@ -386,8 +386,10 @@ impl MacroCommand for IfClipboardCommand {
             return None;
         }
         // Same condition as `eval_condition` (the edit-dialog `btnTest`
-        // path) — both reduce to `flag != NOTEquals`.
-        let ok = self.eval_condition(ctx.host);
+        // path) — both reduce to `flag != NOTEquals` — but through
+        // the stoppable read, so a stop landing mid-read also
+        // suppresses the read's warning, not just the jump below.
+        let ok = self.eval_condition_stoppable(ctx.host, &*ctx.playback);
         if ctx.playback.is_stopped() {
             // Stopped while the read was in flight: no branch jump,
             // the playback boundary finishes the run (the same rule
@@ -1437,6 +1439,27 @@ impl IfClipboardCommand {
             flag
         }
     }
+
+    /// Playback variant of [`Self::eval_condition`]: identical
+    /// result, but a stop landing while the clipboard read is
+    /// in flight suppresses the read's warning.
+    fn eval_condition_stoppable(
+        &self,
+        host: &dyn crate::host::PlatformHost,
+        playback: &dyn crate::host::PlaybackHost,
+    ) -> bool {
+        let flag = crate::clipboard::clipboard_matches_stoppable(
+            host,
+            &self.compared_text,
+            self.compare_type,
+            Some(playback),
+        );
+        if self.not_equals {
+            !flag
+        } else {
+            flag
+        }
+    }
 }
 
 impl IfCurIterCommand {
@@ -2065,6 +2088,88 @@ mod tests {
             structure: None,
         };
         assert_eq!(c.process(&mut cx), None);
+    }
+
+    #[test]
+    fn if_clipboard_stop_mid_read_queues_no_warning() {
+        // A stop landing while the clipboard read is in flight
+        // already suppresses the branch jump; it must also
+        // suppress the read's warning (oversize approximation /
+        // failed read), or the user who just aborted playback
+        // still gets a warning dialog for a condition whose
+        // branch never ran.
+        use crate::host::ClipboardTextRead;
+
+        struct WarnOnReadHost {
+            stopped: Arc<AtomicBool>,
+            read: ClipboardTextRead,
+            warnings: Mutex<Vec<String>>,
+        }
+        impl PlatformHost for WarnOnReadHost {
+            fn clipboard_get_text_capped(&self, _max_bytes: usize) -> ClipboardTextRead {
+                self.stopped.store(true, Ordering::Relaxed);
+                match &self.read {
+                    ClipboardTextRead::Text(text) => ClipboardTextRead::Text(text.clone()),
+                    ClipboardTextRead::TooLarge => ClipboardTextRead::TooLarge,
+                }
+            }
+            fn queue_backend_warning(&self, key: &str, _msg: String) {
+                self.warnings.lock().unwrap().push(key.to_string());
+            }
+        }
+        struct SharedStopPlayback {
+            stopped: Arc<AtomicBool>,
+        }
+        impl PlaybackHost for SharedStopPlayback {
+            fn is_stopped(&self) -> bool {
+                self.stopped.load(Ordering::Relaxed)
+            }
+            fn pause_playback(&mut self) {}
+            fn resume_playback(&mut self) {}
+            fn stop_playback(&mut self) {}
+            fn pause_play_wait_for_user(&mut self) {}
+            fn resume_play_wait_for_user(&mut self) {}
+        }
+
+        let commands = if_layout();
+        let labels = HashMap::new();
+        let settings = Settings::default();
+        for read in [ClipboardTextRead::TooLarge, ClipboardTextRead::Text(None)] {
+            let stopped = Arc::new(AtomicBool::new(false));
+            let host = WarnOnReadHost {
+                stopped: stopped.clone(),
+                read,
+                warnings: Mutex::new(Vec::new()),
+            };
+            let mut playback = SharedStopPlayback { stopped };
+            let mut repeaters = Vec::new();
+            let mut c = IfClipboardCommand {
+                compared_text: "hello".into(),
+                contains: false,
+                not_equals: false,
+                compare_type: ClipboardCompareType::Contains,
+            };
+            let (own_kind, own_mouse_event_code) = crate::command::probe(&commands, 0);
+            let mut cx = CommandContext {
+                index: 0,
+                commands: &commands,
+                label_commands: &labels,
+                repeaters: &mut repeaters,
+                host: &host,
+                playback: &mut playback,
+                settings: &settings,
+                own_kind,
+                own_mouse_event_code,
+                compiled_runner: false,
+                structure: None,
+            };
+            assert_eq!(c.process(&mut cx), None);
+            assert!(
+                host.warnings.lock().unwrap().is_empty(),
+                "warnings {:?}",
+                host.warnings.lock().unwrap()
+            );
+        }
     }
 
     #[test]

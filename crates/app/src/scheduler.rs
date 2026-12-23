@@ -897,6 +897,33 @@ enum HealOutcome {
     RemovalUnconfirmed,
 }
 
+/// Why an Hourly entry's interval cannot be scheduled, or `None`
+/// when it can. Only a hand-edited store reaches this — the
+/// dialog rejects a zero total and its spins cannot go negative.
+/// Without the check every backend floored the degenerate
+/// interval to its minimum instead of refusing it: cron emitted
+/// `* * * * *`, schtasks `/sc minute /mo 1`, and launchd a 60s
+/// `StartInterval` — the macro fired EVERY MINUTE while `apply`
+/// reported success. A negative operand is invalid even when
+/// the other operand would make the total positive (`-1h90m`,
+/// `1h-30m`): the backends clamped each operand at 0 separately,
+/// silently installing a different cadence than the entry
+/// states. Non-Hourly entries ignore the interval fields, so a
+/// stale zero there is not an error.
+fn invalid_hourly_interval(m: &ScheduledMacro) -> Option<String> {
+    if m.frequency != Frequency::Hourly {
+        return None;
+    }
+    let total = i64::from(m.interval_hours) * 60 + i64::from(m.interval_minutes);
+    (m.interval_hours < 0 || m.interval_minutes < 0 || total < 1).then(|| {
+        format!(
+            "invalid hourly interval {}h {}m: the interval must be at least \
+             1 minute and neither part may be negative",
+            m.interval_hours, m.interval_minutes
+        )
+    })
+}
+
 impl ScheduledMacros {
     /// Platform store: `<config>/OpenMacroRecorder/scheduled.json`.
     /// `None` when the platform has no config dir (`StorePath` would
@@ -2191,6 +2218,26 @@ impl ScheduledMacros {
         env: &SchedulerEnv,
         presence: Option<bool>,
     ) -> Option<String> {
+        // An invalid Hourly interval with a recorded registration
+        // warns even when the file is present: the gate skipped
+        // `apply`, so nothing else this startup says the recorded
+        // task may be an every-minute floor installed by an older
+        // build (or a cadence the edited entry no longer states).
+        // The registration is left untouched — removing it here
+        // would also destroy the previous schedule when the entry
+        // was hand-edited into invalidity — but it must not stay
+        // silent. Without a recorded registration nothing fires,
+        // so there is nothing to warn about.
+        if let Some(error) = invalid_hourly_interval(m) {
+            if !self.os_registration_recorded(m, env) {
+                return None;
+            }
+            return Some(crate::bounded_display_line(&format!(
+                "openrecorder: scheduled macro {} has an {error}; its existing \
+                 scheduled task is unchanged — schedule it again with a valid interval",
+                m.file
+            )));
+        }
         // Only a PROVEN-missing file warns: `presence` is `None`
         // when the bounded probe could not verify the spelling
         // (dead share / probe budget spent), and claiming "not found"
@@ -2467,6 +2514,18 @@ impl ScheduledMacros {
                 );
                 return ApplyOutcome::SkippedMissingFile;
             }
+        }
+        // A degenerate Hourly interval installs nothing and
+        // reports `Failed` (so `register` persists no phantom and
+        // `apply_all` warns and moves on to the next entry)
+        // instead of flooring to an every-minute task on every
+        // backend — see [`invalid_hourly_interval`]. Any existing
+        // registration is left untouched, like the missing-file
+        // arm above: on a failed re-register it is still the
+        // previous schedule, and the gate-skip warning covers a
+        // recorded registration for the invalid entry itself.
+        if let Some(error) = invalid_hourly_interval(m) {
+            return ApplyOutcome::Failed(error);
         }
         let (hh, mm) = parse_time(&m.time);
         // ONE effective OneTime boundary computation, shared by the
@@ -20677,15 +20736,17 @@ mod tests {
         );
     }
 
-    /// F7 (bug NOT fixed, pinned): crafted `IntervalHours=0,
-    /// IntervalMinutes=0` — the UI enforces minutes>=1 (ScheduleForm
-    /// NumericUpDown), so only hand-edited `scheduled.json` reaches it.
-    /// CURRENT: schtasks emits `/sc minute /mo 1` (every 1 minute) and
-    /// launchd floors `StartInterval` at 60 s (also every minute). The
-    /// reference's `TimeSpan(0,0,0)` `Repetition.Interval` is degenerate —
-    /// Task Scheduler would likely reject or ignore it.
+    /// The pure spec generators still floor a crafted
+    /// `IntervalHours=0, IntervalMinutes=0` to one minute
+    /// (schtasks `/sc minute /mo 1`, launchd `StartInterval` 60)
+    /// rather than emitting an invalid spec — but that floor is
+    /// now unreachable through `apply`/`register`/`apply_all`,
+    /// which reject the entry first (see
+    /// `crafted_hourly_zero_or_negative_interval_is_rejected`).
+    /// Only hand-edited `scheduled.json` reaches either path; the
+    /// dialog rejects a zero total.
     #[test]
-    fn crafted_hourly_zero_interval_both_backends_floor_to_one_minute() {
+    fn crafted_hourly_zero_interval_spec_generators_floor_to_one_minute() {
         let mut m = entry(Frequency::Hourly);
         m.interval_hours = 0;
         m.interval_minutes = 0;
@@ -20703,6 +20764,75 @@ mod tests {
             plist.contains("<key>StartInterval</key><integer>60</integer>"),
             "{plist}"
         );
+    }
+
+    /// A crafted Hourly entry whose interval is zero or has a
+    /// negative operand (only reachable via a hand-edited store —
+    /// the dialog rejects a zero total) must be rejected loudly
+    /// instead of flooring to an every-minute task on every
+    /// backend: `apply`/`register` report `Failed`, install
+    /// nothing, and persist nothing, while other entries in
+    /// `apply_all` are unaffected (see the garbage-matrix test).
+    /// A registration recorded by an older build for such an
+    /// entry is left in place (removing it from `apply` would
+    /// also destroy the previous schedule on a failed
+    /// re-register), but the gate-skip path must warn instead of
+    /// staying silent about a task that may fire every minute.
+    #[test]
+    fn crafted_hourly_zero_or_negative_interval_is_rejected() {
+        let dir = tmpdir("invalid_interval");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mcr = dir.join("hourly.mcr");
+        fs::write(&mcr, "DELAY : 1\n").unwrap();
+        let rec = Rec::default();
+        let env = test_env(rec.clone(), dir.join("LaunchAgents"));
+        let mut store = ScheduledMacros::at_path(dir.join("scheduled.json"));
+
+        for (hours, minutes) in [(0, 0), (0, -30), (-1, 90), (1, -30)] {
+            let mut m = file_entry(&mcr.to_string_lossy(), Frequency::Hourly);
+            m.interval_hours = hours;
+            m.interval_minutes = minutes;
+            match store.apply(&m, &env) {
+                ApplyOutcome::Failed(e) => {
+                    assert!(e.contains("interval"), "{hours}h{minutes}m: {e}")
+                }
+                other => panic!("{hours}h{minutes}m must fail, got {other:?}"),
+            }
+            let outcome = store.register(&m, &env);
+            assert!(
+                matches!(outcome.apply, ApplyOutcome::Failed(_)),
+                "{hours}h{minutes}m register: {outcome:?}"
+            );
+            assert!(outcome.save_error.is_none(), "{outcome:?}");
+        }
+        // Nothing was installed or persisted for any of them.
+        assert!(rec.calls().is_empty(), "{:?}", rec.calls());
+        assert!(store.all.is_empty(), "{:?}", store.all);
+        assert!(!dir.join("scheduled.json").exists());
+
+        // A one-minute interval is valid and still applies.
+        let mut valid = file_entry(&mcr.to_string_lossy(), Frequency::Hourly);
+        valid.interval_hours = 0;
+        valid.interval_minutes = 1;
+        assert_eq!(store.apply(&valid, &env), ApplyOutcome::Applied);
+
+        // The same slot now holding a zero interval (hand-edited
+        // after that registration, or recorded by an older build
+        // that floored it to every minute): the gate-skip warning
+        // names the invalid interval instead of staying silent.
+        let mut invalid = valid.clone();
+        invalid.interval_minutes = 0;
+        let warning = store
+            .apply_all_gate_skip_warning(&invalid, &env, Some(true))
+            .expect("recorded registration + invalid interval warns");
+        assert!(warning.contains("interval"), "{warning}");
+        // No recorded registration: nothing fires, quiet.
+        let unregistered = ScheduledMacros::at_path(dir.join("other.json"));
+        assert!(unregistered
+            .apply_all_gate_skip_warning(&invalid, &env, Some(true))
+            .is_none());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// F13 (bug NOT fixed, pinned): the specified behaviour has ONE
@@ -21000,8 +21130,11 @@ mod tests {
         assert!(!joined.contains("huge.mcr"), "{joined}");
         // Invalid clock/date clamps to 23:59 and still installs.
         assert!(joined.contains("59 23 * * *"), "{joined}");
-        // Zero/negative interval floors to every minute.
-        assert!(joined.contains("* * * * *"), "{joined}");
+        // Zero/negative interval is rejected, not floored to an
+        // every-minute task — and it does not block the valid
+        // entries behind it (asserted below).
+        assert!(!joined.contains("zero.mcr"), "{joined}");
+        assert!(!joined.contains("* * * * *"), "{joined}");
         // Long-past OneTime is healed away, never run.
         assert!(
             calls.iter().any(|(_, a)| a == &cron_remove_script(&past)),

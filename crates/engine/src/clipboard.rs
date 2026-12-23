@@ -850,13 +850,17 @@ pub(crate) fn increment_clipboard_stoppable(
     let Some(result) = parsed else {
         // The no-op itself is the specified behaviour (nothing is
         // written), but silent it reads as a hang in a counter
-        // loop: surface it once, without the clipboard contents.
-        host.queue_backend_warning(
-            WARN_INCREMENT_NOT_INTEGER,
-            "INCREMENT CLIPBOARD skipped: the clipboard does not contain \
-             an integer, so the counter was left unchanged"
-                .to_string(),
-        );
+        // loop: surface it once, without the clipboard contents —
+        // unless the user stopped playback while the read was in
+        // flight, like the write-failed warning below.
+        if !playback.is_some_and(|p| p.is_stopped()) {
+            host.queue_backend_warning(
+                WARN_INCREMENT_NOT_INTEGER,
+                "INCREMENT CLIPBOARD skipped: the clipboard does not contain \
+                 an integer, so the counter was left unchanged"
+                    .to_string(),
+            );
+        }
         return false;
     };
     let result = (result as i32).wrapping_add(value);
@@ -993,6 +997,23 @@ pub fn clipboard_matches(
     compared_text: &str,
     compare_type: ClipboardCompareType,
 ) -> bool {
+    clipboard_matches_stoppable(host, compared_text, compare_type, None)
+}
+
+/// [`clipboard_matches`] with a playback stop flag, for the
+/// IF CLIPBOARD command: a stop landing while the read is in
+/// flight suppresses the branch jump, so the read's warning
+/// (oversize approximation / failed read) must stay silent too
+/// instead of dialoguing the user who just aborted. The result
+/// itself is unchanged; the edit-dialog Test path keeps the
+/// warning through [`clipboard_matches`].
+pub(crate) fn clipboard_matches_stoppable(
+    host: &dyn PlatformHost,
+    compared_text: &str,
+    compare_type: ClipboardCompareType,
+    playback: Option<&dyn PlaybackHost>,
+) -> bool {
+    let stopped = || playback.is_some_and(|p| p.is_stopped());
     if compare_type == ClipboardCompareType::GreaterThan {
         match parse_numeric(compared_text) {
             // Both sides must be numeric, and nothing is greater
@@ -1021,7 +1042,7 @@ pub fn clipboard_matches(
                 // either recovered.
                 host.forget_backend_warning_key(WARN_IF_TOO_LARGE);
                 host.forget_backend_warning_key(WARN_IF_READ_FAILED);
-            } else {
+            } else if !stopped() {
                 host.queue_backend_warning(
                     WARN_IF_READ_FAILED,
                     "IF CLIPBOARD could not read the clipboard \
@@ -1040,10 +1061,12 @@ pub fn clipboard_matches(
             if compare_type == ClipboardCompareType::Contains && compared_text.is_empty() {
                 return true;
             }
-            if matches!(
-                compare_type,
-                ClipboardCompareType::Contains | ClipboardCompareType::GreaterThan
-            ) {
+            if !stopped()
+                && matches!(
+                    compare_type,
+                    ClipboardCompareType::Contains | ClipboardCompareType::GreaterThan
+                )
+            {
                 host.queue_backend_warning(
                     WARN_IF_TOO_LARGE,
                     format!(
@@ -1091,6 +1114,10 @@ mod tests {
         /// this stop flag — an abort landing in the first 100 ms
         /// gap of the chord.
         stop_on_modifier_down: Mutex<Option<Arc<AtomicBool>>>,
+        /// When set, a capped clipboard text read flips this stop
+        /// flag before answering — an abort landing while the
+        /// read is in flight.
+        stop_on_read: Mutex<Option<Arc<AtomicBool>>>,
         /// When set, injecting 'V' KeyDown panics — a backend fault
         /// mid-chord.
         panic_on_v_down: AtomicBool,
@@ -1142,6 +1169,7 @@ mod tests {
                 concurrent_overwrite: Mutex::new(None),
                 reads: AtomicU64::new(0),
                 stop_on_modifier_down: Mutex::new(None),
+                stop_on_read: Mutex::new(None),
                 panic_on_v_down: AtomicBool::new(false),
                 fail_keybd_up_checked: Mutex::new(Vec::new()),
                 fail_keybd_down_checked: Mutex::new(Vec::new()),
@@ -1170,6 +1198,10 @@ mod tests {
         }
         fn stop_on_modifier_down(self, flag: Arc<AtomicBool>) -> Self {
             *self.stop_on_modifier_down.lock().unwrap() = Some(flag);
+            self
+        }
+        fn stop_on_read(self, flag: Arc<AtomicBool>) -> Self {
+            *self.stop_on_read.lock().unwrap() = Some(flag);
             self
         }
         fn clear_fails(self) -> Self {
@@ -1237,6 +1269,9 @@ mod tests {
         }
         fn clipboard_get_text_capped(&self, max_bytes: usize) -> ClipboardTextRead {
             self.reads.fetch_add(1, Ordering::Relaxed);
+            if let Some(flag) = self.stop_on_read.lock().unwrap().as_ref() {
+                flag.store(true, Ordering::Relaxed);
+            }
             if self.text_too_large.load(Ordering::Relaxed) {
                 return ClipboardTextRead::TooLarge;
             }
@@ -2924,6 +2959,24 @@ mod tests {
         let warnings = host.warnings();
         assert_eq!(warnings.len(), 1, "warnings {warnings:?}");
         assert_eq!(warnings[0].0, "increment-clipboard-not-integer");
+    }
+
+    #[test]
+    fn increment_stop_mid_read_queues_no_warning() {
+        // A stop landing while the clipboard read is in flight
+        // must not still queue the not-an-integer warning for a
+        // command the user just aborted — the write-failed
+        // warning already stays silent after a stop, and SET /
+        // CLEAR / TYPE TEXT do the same. The counter is still
+        // left unchanged either way.
+        let playback = MockPlayback::running();
+        let host = MockHost::new(false)
+            .with_text("abc")
+            .stop_on_read(playback.stop_flag());
+        assert!(!increment_clipboard_stoppable(1, &host, Some(&playback)));
+        assert_eq!(host.text.lock().unwrap().clone(), "abc");
+        assert_eq!(host.set_count(), 0);
+        assert!(host.warnings().is_empty(), "warnings {:?}", host.warnings());
     }
 
     #[test]
