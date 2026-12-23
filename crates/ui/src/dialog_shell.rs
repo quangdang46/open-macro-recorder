@@ -6904,6 +6904,37 @@ fn scheduler_frequency(f: dialogs_misc::ScheduleFrequency) -> app::scheduler::Fr
     }
 }
 
+/// The store entry an OK on the schedule dialog registers for
+/// `macro_file_path`. The dialog has no path field — the path is
+/// seeded verbatim from the open macro file and only the
+/// frequency / first-run controls are editable — so it registers
+/// exactly as seeded, never healed like a typed path field:
+/// single-line healing turned a CR/LF in the name into a
+/// different file (LF to space, CR dropped) that the task then
+/// ran or missed, and stripping padding/quotes after the literal
+/// file was deleted scheduled a namesake instead of reporting
+/// the open file missing. A verbatim CR/LF path reaches the
+/// backends, which reject it loudly where they cannot represent
+/// it, and reopening the dialog prefills from the same spelling
+/// the entry was stored under.
+fn scheduled_macro_entry(
+    spec: &dialogs_misc::ScheduleSpec,
+    macro_file_path: &str,
+) -> app::scheduler::ScheduledMacro {
+    let fr = spec.first_run;
+    app::scheduler::ScheduledMacro::at_first_run(
+        macro_file_path,
+        scheduler_frequency(spec.frequency),
+        fr.year,
+        fr.month,
+        fr.day,
+        fr.hour,
+        fr.minute,
+        spec.hours,
+        spec.minutes,
+    )
+}
+
 /// Create the scheduled task for `spec`: build the
 /// [`app::scheduler::ScheduledMacro`] entry (the `SchedulerDialog`
 /// OK-click mapping), then `register` it — upsert into `scheduled.json`
@@ -6914,16 +6945,11 @@ fn scheduler_frequency(f: dialogs_misc::ScheduleFrequency) -> app::scheduler::Fr
 /// rejects the spec, so the caller keeps the dialog open; every
 /// other outcome closes it as before.
 fn create_scheduled_task(spec: &dialogs_misc::ScheduleSpec, macro_file_path: &str) -> bool {
-    use app::scheduler::{ApplyOutcome, ScheduledMacro, ScheduledMacros, SchedulerEnv};
+    use app::scheduler::{ApplyOutcome, ScheduledMacros, SchedulerEnv};
 
-    // A quoted "copy as path" spelling / stray surrounding spaces
-    // in the path field strip before validation and storage: the
-    // verbatim spelling registered a task pointing at a quoted
-    // file name that never exists when it fires.
-    let macro_file_path = &crate::dialogs_edit1::path_field_text(macro_file_path);
     if let Err(e) = spec.validate(macro_file_path) {
-        // Reachable when the stripped path spelling collapses to
-        // nothing (or a future caller hands over an invalid spec):
+        // Reachable when no macro file is open (or a future caller
+        // hands over an invalid spec):
         // surface it and keep the dialog open like the draft-parse
         // rejection — returning `true` here closed the dialog
         // exactly like a successful schedule while registering
@@ -6960,18 +6986,7 @@ fn create_scheduled_task(spec: &dialogs_misc::ScheduleSpec, macro_file_path: &st
     {
         return false;
     }
-    let fr = spec.first_run;
-    let entry = ScheduledMacro::at_first_run(
-        macro_file_path,
-        scheduler_frequency(spec.frequency),
-        fr.year,
-        fr.month,
-        fr.day,
-        fr.hour,
-        fr.minute,
-        spec.hours,
-        spec.minutes,
-    );
+    let entry = scheduled_macro_entry(spec, macro_file_path);
     let Some(mut store) = ScheduledMacros::platform_default() else {
         // Nothing was created or saved — closing silently here looked
         // exactly like success.
@@ -7237,6 +7252,44 @@ pub fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn schedule_dialog_entry_keeps_macro_path_verbatim() {
+        // The schedule dialog has no path field: the path is seeded
+        // verbatim from the open macro file and only the frequency /
+        // first-run controls are editable, so OK must register that
+        // exact file. Healing it like a typed path field turned a
+        // CR/LF in the name into a different (space-joined or
+        // CR-less) file, and stripped padding/quotes off a name
+        // whose literal file had been deleted after the dialog
+        // opened — scheduling a namesake instead of reporting the
+        // open file missing.
+        let spec = dialogs_misc::ScheduleSpec {
+            frequency: dialogs_misc::ScheduleFrequency::Daily,
+            hours: 0,
+            minutes: 1,
+            first_run: dialogs_misc::FirstRunDateTime {
+                year: 2027,
+                month: 1,
+                day: 2,
+                hour: 9,
+                minute: 30,
+            },
+        };
+        for path in [
+            "/tmp/a\nb.mcr",
+            "/tmp/a\rb.mcr",
+            "/tmp/a\r\nb.mcr",
+            "/tmp/ padded .mcr ",
+            "\"/tmp/quoted.mcr\"",
+        ] {
+            assert_eq!(
+                scheduled_macro_entry(&spec, path).file,
+                path,
+                "path {path:?} must register verbatim"
+            );
+        }
+    }
 
     /// Residual #4: insert dialogs never suspend the main hotkeys
     /// (parity), so the RECORD hotkey can start a Replace session
