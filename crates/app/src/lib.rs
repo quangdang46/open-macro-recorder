@@ -1012,6 +1012,10 @@ fn compile_commands_inner(
     // overwrite prompt too, and neither `--force` nor a prompt
     // "yes" overrides it.
     ensure_compile_output_not_app_binary(output)?;
+    // A name Windows would mangle (alternate data stream,
+    // stripped trailing space/dot) must not report success for a
+    // file that is not where the user named it.
+    ensure_compile_output_name_not_mangled(output)?;
     ensure_compile_hotkeys_distinct(settings)?;
     // Fail fast when the output already diverged from the
     // overwrite snapshot (appeared / swapped / changed since the
@@ -2517,6 +2521,60 @@ const APP_BINARY_NAMES: [&str; 4] = [
     "openrecorder-compile",
     "openrecorder-run",
 ];
+
+/// Why a single path component would not survive the Windows
+/// file namespace verbatim, or `None` when it would. A `:` does
+/// not name a file there: `out.exe:hidden` addresses an alternate
+/// data stream of `out.exe`, so a compile rename onto it lands
+/// the exe in an invisible stream while reporting success for a
+/// file the user cannot see or run (and no overwrite prompt ever
+/// fires, because the stream need not exist even when its host
+/// file does). A trailing space or dot is stripped by the Win32
+/// namespace, silently renaming the output (`out.exe ` becomes
+/// `out.exe`, `...` becomes nothing). Byte-wise is exact: `:`,
+/// space and dot are ASCII, distinct in both UTF-8 and the WTF-8
+/// encoding `OsStr` uses on Windows. Leading/internal spaces,
+/// inner dots and unicode are all preserved by Windows and pass.
+#[cfg(any(windows, test))]
+fn windows_mangled_name_component(name: &std::ffi::OsStr) -> Option<&'static str> {
+    let bytes = name.as_encoded_bytes();
+    if bytes.contains(&b':') {
+        return Some("contains ':' (an alternate-data-stream separator on Windows)");
+    }
+    if matches!(bytes.last(), Some(b' ') | Some(b'.')) {
+        return Some("ends with a space or dot (stripped by Windows)");
+    }
+    None
+}
+
+/// Reject a compile output whose name Windows would silently
+/// mangle (alternate data streams, stripped trailing space/dot):
+/// every normal component is checked, so a mangled directory component
+/// (`dir /out.exe`, `dir:name/out.exe`) is refused too. The drive
+/// prefix (`C:`) is not a normal component and never trips the
+/// colon check. Off Windows these are ordinary file names —
+/// colons and trailing spaces/dots are legal and preserved — so
+/// the guard is a no-op there. [`compile_commands`] applies this
+/// for every caller; the compile CLI also calls it before its
+/// overwrite prompt.
+pub fn ensure_compile_output_name_not_mangled(output: &Path) -> Result<()> {
+    #[cfg(windows)]
+    {
+        for component in output.components() {
+            if let std::path::Component::Normal(name) = component {
+                if let Some(reason) = windows_mangled_name_component(name) {
+                    bail!(
+                        "output path {} {reason} — choose a different output path",
+                        bounded_path_line(output)
+                    );
+                }
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = output;
+    Ok(())
+}
 
 /// Reject a compile output that would overwrite an application
 /// binary: the running executable itself, or one of its shipped
@@ -4443,6 +4501,97 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
             .collect();
         assert!(litter.is_empty(), "tmp litter: {litter:?}");
+        std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    /// On Windows a `:` inside a path component does not name a
+    /// file: `out:stream` / `out.exe:hidden` address an alternate
+    /// data stream of `out` / `out.exe`, so the compile rename
+    /// landed the exe in an invisible stream and reported success
+    /// for a file the user cannot see or run (and the overwrite
+    /// prompt never fired, because the stream did not exist even
+    /// when its host file did). A trailing space or dot is
+    /// likewise stripped by the Win32 file namespace, silently
+    /// renaming the output. Both spellings must be refused on
+    /// Windows; on Unix they are ordinary file names and the
+    /// guard must stay out of the way.
+    #[test]
+    fn compile_output_windows_mangled_names_rejected() {
+        for bad in [
+            "out:stream",
+            "out.exe:hidden",
+            "dir:name/out.exe",
+            "out.exe ",
+            "out.exe.",
+            "dir /out.exe",
+            "dir./out.exe",
+            "...",
+            ". ",
+        ] {
+            assert!(
+                Path::new(bad).components().any(|c| {
+                    matches!(c, std::path::Component::Normal(_))
+                        && windows_mangled_name_component(c.as_os_str()).is_some()
+                }),
+                "{bad:?} has no mangled component"
+            );
+            #[cfg(windows)]
+            assert!(
+                ensure_compile_output_name_not_mangled(Path::new(bad)).is_err(),
+                "{bad:?} must be rejected on Windows"
+            );
+            #[cfg(not(windows))]
+            assert!(
+                ensure_compile_output_name_not_mangled(Path::new(bad)).is_ok(),
+                "{bad:?} is a legal name off Windows"
+            );
+        }
+        // Ordinary names — leading/internal spaces, unicode, dots
+        // inside the name — are never mangled.
+        for good in ["out.exe", " out ü.exe", "my macro.v2.exe", ".hidden.exe"] {
+            assert_eq!(
+                windows_mangled_name_component(std::ffi::OsStr::new(good)),
+                None,
+                "{good:?}"
+            );
+            assert!(ensure_compile_output_name_not_mangled(Path::new(good)).is_ok());
+        }
+    }
+
+    /// Off Windows, special characters in the input and output
+    /// names (leading/trailing spaces, a colon, CR/LF, unicode)
+    /// survive compile byte-for-byte: the payload embeds no path,
+    /// and the rename lands on exactly the named output.
+    #[cfg(unix)]
+    #[test]
+    fn compile_special_character_paths_verbatim() {
+        let tmp = std::env::temp_dir().join(format!("or_compile_special_{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let runner = fake_runner_template(&tmp);
+        let input = tmp.join(" đầu vào\r\n.mcr");
+        std::fs::write(&input, "DELAY : 1\n").unwrap();
+        let out_name = " ra: ü\n.exe ";
+        let out = tmp.join(out_name);
+        compile_macro(
+            &input,
+            &out,
+            &runner,
+            &eng::CompiledExeSettings::default(),
+            true,
+        )
+        .unwrap();
+        let names: Vec<_> = std::fs::read_dir(&tmp)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name())
+            .collect();
+        assert!(
+            names.iter().any(|n| n == out_name),
+            "exact output name missing: {names:?}"
+        );
+        let bytes = std::fs::read(&out).unwrap();
+        let payload = extract_embedded_payload(&bytes).expect("payload round-trips");
+        assert!(String::from_utf8_lossy(payload).contains("DELAY"));
         std::fs::remove_dir_all(&tmp).ok();
     }
 
