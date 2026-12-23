@@ -3890,6 +3890,51 @@ mod tests {
     }
 
     #[test]
+    fn compiled_trailer_pause_key_arms_playback_hotkey() {
+        // The Settings dialog refuses the Pause key (VK 19) for
+        // Play/Pause because the settings-store load migration
+        // resets a stored `PausePlayKey == 19` to Ctrl+P. The
+        // compiled runner never persists through that store: it
+        // zeroes the hotkey fields, applies the trailer onto
+        // in-memory settings, and hands those to the engine, so
+        // `pausekey=19` must survive apply verbatim and arm as
+        // the Play/Pause chord — not be migrated, dropped, or
+        // filtered at registration.
+        let mut s = settings();
+        s.abort_play_key = 0;
+        s.pause_play_key = 0;
+        s.abort_play_key_mod = HotkeyModifiers(0);
+        s.pause_play_key_mod = HotkeyModifiers(0);
+        crate::mcr_write::apply_compiled_exe_trailer(
+            &mut s,
+            "abortkey=81;abortkeymod=2;pausekey=19;pausekeymod=0;\
+             hideplaybox=0;blockinput=0",
+        );
+        assert_eq!(s.pause_play_key, 0x13);
+        assert_eq!(s.pause_play_key_mod, HotkeyModifiers::NONE);
+
+        let f = fixture(s, vec![kb(65)]);
+        f.engine.register_playback_hotkeys();
+        let mut armed: Vec<(i32, HotkeyModifiers)> = f
+            .host
+            .hotkeys
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(vk, mods, _)| (*vk, *mods))
+            .collect();
+        armed.sort_by_key(|(vk, _)| *vk);
+        assert_eq!(
+            armed,
+            vec![
+                (0x13, HotkeyModifiers::NONE),    // pause: Pause key
+                (0x51, HotkeyModifiers::CONTROL), // abort Q
+            ]
+        );
+        assert!(f.host.take_backend_warnings().is_empty());
+    }
+
+    #[test]
     fn playback_hotkey_effective_duplicate_abort_wins_and_warns_once() {
         // Hand-edited settings can spell abort and pause as alias
         // VKs with stray modifier bits: one effective chord. The

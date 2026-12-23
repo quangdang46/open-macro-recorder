@@ -1180,6 +1180,42 @@ mod tests {
     }
 
     #[test]
+    fn pause_key_accepted_for_compiled_pause_hotkey() {
+        // The Settings dialog refuses the Pause key (VK 19) for
+        // Play/Pause because the settings-store load migration
+        // resets a stored `PausePlayKey == 19` to Ctrl+P. A
+        // compiled exe does not persist through that store: the
+        // chord rides in the trailer and the runner applies it to
+        // in-memory settings it never saves back, so the migration
+        // never sees it and Pause genuinely arms at playback (see
+        // the engine's trailer/registration pin). The CLI must
+        // therefore keep accepting it — by code and by name — and
+        // emit it verbatim instead of refusing or rewriting it.
+        for spelling in ["19", "Pause"] {
+            let a = args_of(
+                parse(&[
+                    "in.mcr",
+                    "-o",
+                    "out.exe",
+                    "--pausekey",
+                    spelling,
+                    "--pausekeymod",
+                    "0",
+                ])
+                .unwrap(),
+            );
+            assert_eq!(a.settings.pause_play_key, 19, "{spelling}");
+            assert!(
+                a.settings
+                    .trailer_line()
+                    .contains("pausekey=19;pausekeymod=0"),
+                "{spelling}: {}",
+                a.settings.trailer_line()
+            );
+        }
+    }
+
+    #[test]
     fn key_value_whitespace_trimmed() {
         let a = args_of(parse(&["in.mcr", "-o", "out.exe", "--abortkey", " 81 "]).unwrap());
         assert_eq!(a.settings.abort_play_key, 81);

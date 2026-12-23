@@ -3399,14 +3399,14 @@ fn open_edit_dialog(
     };
     launcher_dialogs::HotkeyDraft::load_entry(&entry, &form);
     // The verbatim path behind the (possibly lossy) field text: the
-    // entry's own non-UTF-8 path until Browse replaces it with the
-    // picked file. The draft honours it only while the field still
-    // shows its lossy spelling, so a hotkey-only edit of a non-UTF-8
-    // entry — or a non-UTF-8 pick — commits the file actually named
-    // instead of the U+FFFD display text.
-    let verbatim_path = Rc::new(RefCell::new(
-        entry.path.to_str().is_none().then(|| entry.path.clone()),
-    ));
+    // entry's own path when the field cannot hold its name
+    // (non-UTF-8, or a CR/LF the single-line field destroys — see
+    // `launcher_dialogs::verbatim_seed_path`) until Browse replaces
+    // it with the picked file. The draft honours it only while the
+    // field still shows its display spelling, so a hotkey-only edit
+    // of such an entry — or a non-UTF-8 pick — commits the file
+    // actually named instead of the mangled display text.
+    let verbatim_path = Rc::new(RefCell::new(launcher_dialogs::verbatim_seed_path(&entry)));
 
     // `MacroHotkey.OpenForEditing`: `UnregisterAllHotkeys()` before
     // `ShowDialog`, `RegisterAllHotkeys()` after — hotkeys must not fire
