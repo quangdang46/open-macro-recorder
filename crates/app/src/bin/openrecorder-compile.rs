@@ -617,6 +617,12 @@ fn run() -> Result<()> {
     let input = args.input;
     let requested = args.output.clone().expect("checked in parse_args");
     let output = resolve_output_path(&requested)?;
+    // A name Windows would mangle (`-o out.exe:hidden` is an
+    // alternate data stream, `-o "out.exe "` loses its trailing
+    // space) is refused before the overwrite prompt below can
+    // ask about — or skip — a file that is not the one named
+    // (`compile_commands` guards this too for API/UI callers).
+    app::ensure_compile_output_name_not_mangled(&output)?;
     app::ensure_output_differs(&input, &output)?;
     // `-o` naming an existing directory: fail before the overwrite
     // prompt below asks to "overwrite" a directory it can never
@@ -1154,6 +1160,38 @@ mod tests {
         inline.push(&output);
         let a = args_of(parse_args_from(&[input, inline], fresh_args()).unwrap());
         assert_eq!(a.output.unwrap().as_os_str().as_bytes(), b"out-\xfe.exe");
+    }
+
+    #[test]
+    fn special_character_paths_and_flags_verbatim() {
+        // Leading/trailing spaces, a colon, CR/LF and unicode in
+        // the input/output names are the user's file names, not
+        // whitespace to trim or punctuation to normalize: argv
+        // parsing keeps them byte-for-byte, alongside the boolean
+        // compile flags.
+        let a = args_of(
+            parse(&[
+                " đầu vào\r\n.mcr",
+                "--output= ra: ü\n.exe ",
+                "--hideplaybox",
+                "--blockinput=false",
+                "--licensed=false",
+                "--force",
+            ])
+            .unwrap(),
+        );
+        assert_eq!(a.input, PathBuf::from(" đầu vào\r\n.mcr"));
+        assert_eq!(a.output, Some(PathBuf::from(" ra: ü\n.exe ")));
+        assert!(a.settings.hide_play_wnd);
+        assert!(!a.settings.block_input_on_playback);
+        assert_eq!(a.licensed_override, Some(false));
+        assert!(a.force);
+        // The extension-less append preserves a trailing space
+        // inside the name instead of trimming it away.
+        assert_eq!(
+            resolve_output_path(Path::new(" out ")).unwrap(),
+            PathBuf::from(" out .exe")
+        );
     }
 
     #[test]
