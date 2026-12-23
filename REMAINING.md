@@ -7,6 +7,28 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Three more audit slices merged 2026-12-24
+  (merged head c88fd1bf, targeted green `-j1`:
+  engine lib copy/delete 10/0, app lib cli
+  35/0, ui lib bulk/undo/redo 52/0 Xvfb):
+  bulk delay/coordinate edits are now one
+  undo step and invalidate redo (previously
+  Ctrl+Z skipped past them and undid an
+  earlier insert, and a stale redo could
+  remove a just-edited row; no-change bulk
+  edits log nothing); COPY FILE has the same
+  entry stop gate as DELETE/OPEN, so a stop
+  landing before it no longer surfaces a
+  copy error for a copy that never ran; and
+  a leading-dot `.mcrpack`/`.MCRPACK` name
+  is a pack under `--play` like the runner
+  instead of plain text with trailer ignored.
+  Residuals: bulk-undo row re-parse leniency
+  (same as delete-undo), Windows
+  trailing-dot/space pack spelling and
+  mangled-destination stop path not yet run
+  on a real machine, DOC-20, maintainer
+  decisions, glyph/halftone oracle.
+- Three more audit slices merged 2026-12-24
   (merged head 20f41d01, targeted green `-j1`:
   engine lib recording+mangled 79/0, ui lib
   failure_log 3/0 Xvfb): a mouse holder
