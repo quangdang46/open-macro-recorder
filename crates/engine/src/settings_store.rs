@@ -6465,6 +6465,15 @@ fn add_recent_file_within(
         });
         seen
     };
+    // The cap is a list invariant, not just a load-time cleanup: an
+    // over-cap list handed in by a caller must not keep extra entries
+    // the menu would show but the next load would silently drop.
+    // Enforce it BEFORE the swap/insert below: an entry past the cap
+    // is not a visible row, so recording it is recording a new path
+    // — swapping it with slot 0 first and truncating after evicted
+    // the most recent entry instead of the last visible one.
+    files.truncate(MAX_RECENT_FILES);
+    let cleaned_keys = &cleaned_keys[..files.len()];
     match cleaned_keys.iter().position(|k| *k == key) {
         Some(0) => {}
         Some(idx) => files.swap(0, idx),
@@ -6477,10 +6486,6 @@ fn add_recent_file_within(
             }
         }
     }
-    // The cap is a list invariant, not just a load-time cleanup: an
-    // over-cap list handed in by a caller must not keep extra entries
-    // the menu would show but the next load would silently drop.
-    files.truncate(MAX_RECENT_FILES);
 }
 
 /// Record `path` in `files` and persist the list, under ONE
@@ -7926,6 +7931,31 @@ mod tests {
         add_recent_file(&mut files, "/new.mcr");
         assert_eq!(files.len(), MAX_RECENT_FILES);
         assert_eq!(files[0], "/new.mcr");
+
+        // An over-cap entry past the cap is not a visible Recent
+        // row, so recording it must behave like recording a new
+        // path (drop the last visible entry, insert at the front)
+        // — swapping it with slot 0 and only then truncating
+        // evicted the most recent entry (`/m0.mcr`) instead.
+        let mut files: Vec<String> = (0..MAX_RECENT_FILES + 2)
+            .map(|i| format!("/m{i}.mcr"))
+            .collect();
+        add_recent_file(&mut files, "/m6.mcr");
+        assert_eq!(
+            files,
+            ["/m6.mcr", "/m0.mcr", "/m1.mcr", "/m2.mcr", "/m3.mcr"]
+        );
+
+        // A visible entry in an over-cap list still swaps with
+        // slot 0 exactly as in a capped list.
+        let mut files: Vec<String> = (0..MAX_RECENT_FILES + 2)
+            .map(|i| format!("/m{i}.mcr"))
+            .collect();
+        add_recent_file(&mut files, "/m2.mcr");
+        assert_eq!(
+            files,
+            ["/m2.mcr", "/m1.mcr", "/m0.mcr", "/m3.mcr", "/m4.mcr"]
+        );
     }
 
     #[test]

@@ -94,8 +94,8 @@ use crate::dialogs_edit1::impl_focus_field;
 use crate::dialogs_edit1::{
     arm_prevent_form_close, multiline_text, notify_reject_focus, path_field_text,
     reject_escaped_field_unrepresentable, reject_escaped_last_field_unrepresentable,
-    reject_last_field_separator, reject_trailing_field_separator, single_line_text, DialogOutcome,
-    DialogReject, EditDialogHooks, FocusField, NotifyRequest,
+    reject_last_field_separator, reject_repeat_prompt_unrepresentable, single_line_text,
+    DialogOutcome, DialogReject, EditDialogHooks, FocusField, NotifyRequest,
 };
 use crate::dialogs_edit2::{
     lock_command, notify_reject, string_model, INVALID_PATH_MESSAGE, INVALID_TEXT_MESSAGE,
@@ -1525,11 +1525,12 @@ impl RepeatDraft {
                 },
             });
         }
-        // Prompt text is a raw middle field: a separator in it
-        // shifts the random flag/upper limit on reload, whatever
+        // Prompt text is a raw middle field: a trailing separator
+        // or a tail mimicking the random flag/upper limit pair
+        // corrupts it (and flips the mode) on reload, whatever
         // mode is active when OK is pressed.
         let prompt_text = single_line_text(&self.prompt_text);
-        reject_trailing_field_separator(&prompt_text)?;
+        reject_repeat_prompt_unrepresentable(&prompt_text)?;
         cmd.apply_edit_dialog_fields(&EditDialogFields::Repeat(RepeatDialogFields {
             repeat_count,
             prompt_number_repeats: self.repeat_mode == 1,
@@ -3254,6 +3255,59 @@ mod tests {
             ..draft
         };
         assert!(matches!(draft.commit(&cmd), Err(DialogReject::Message(_))));
+
+        // A prompt tail mimicking the canonical random flag/upper
+        // pair is refused in every mode: written raw, the loader
+        // resolves it positionally, cutting the prompt at the
+        // separator and flipping the mode ("How many : 1" in
+        // prompt mode reloaded as random with upper 0; "x : 0" in
+        // random mode reloaded as fixed). The command is left
+        // untouched by each refused commit.
+        for (mode, prompt) in [
+            (1, "How many : 1"),
+            (1, "How many : 0"),
+            (1, "x : 1 : 5"),
+            (1, "x : 0 : -3"),
+            (3, "x : 0"),
+            (0, "x : 1 : 99999999999999999999"),
+        ] {
+            let cmd = shared(RepeatCommand::new());
+            let before = lock_command(&cmd).unwrap().to_line();
+            let draft = RepeatDraft {
+                repeat_mode: mode,
+                repeat_count: 3,
+                repeat_count_text: "3".into(),
+                prompt_text: prompt.into(),
+                random_upper_limit: 9,
+                random_upper_limit_text: "9".into(),
+            };
+            assert!(
+                matches!(draft.commit(&cmd), Err(DialogReject::Message(_))),
+                "mode {mode} prompt {prompt:?} must be refused"
+            );
+            assert_eq!(lock_command(&cmd).unwrap().to_line(), before);
+        }
+        // Near-miss spellings the loader's re-join does carry
+        // exactly stay accepted and round-trip byte-identically:
+        // a non-flag segment, a flag segment followed by a
+        // non-integer, and a flag segment only after a later
+        // separator.
+        for prompt in ["x : 2", "x : 1 : y", "x : 0 : y", "x : y : 1 : 5", ":"] {
+            let cmd = shared(RepeatCommand::new());
+            let draft = RepeatDraft {
+                repeat_mode: 1,
+                prompt_text: prompt.into(),
+                ..Default::default()
+            };
+            draft.commit(&cmd).unwrap();
+            let line = lock_command(&cmd).unwrap().to_line();
+            let back = mcr::parse_commands(&format!("{line}\n")).unwrap();
+            assert_eq!(
+                lock_command(&back[0]).unwrap().to_line(),
+                line,
+                "prompt {prompt:?}"
+            );
+        }
 
         // RUN CSHARP code is raw apart from {#crlf#}, but it is
         // the only field and the loader re-joins the tail, so a

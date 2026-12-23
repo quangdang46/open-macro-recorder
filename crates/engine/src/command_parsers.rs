@@ -1194,4 +1194,47 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn repeat_prompt_tail_mimicking_canonical_tail_resolves_positionally() {
+        // The one prompt/tail ambiguity the format cannot resolve:
+        // a raw prompt whose first separator is followed by a
+        // flag-like segment (and then an integer, or the written
+        // random flag itself) is indistinguishable from a
+        // canonical tail plus trailing extra fields. The loader
+        // deliberately keeps the positional reading (extra
+        // trailing fields are ignored, as pinned above), so such
+        // a line loads with the prompt cut at the separator and
+        // the random pair read from the prompt tail. The edit
+        // dialog refuses to create these spellings; near-miss
+        // prompts whose tail cannot mimic the pair anchor to the
+        // last two fields and round-trip exactly.
+        let round_trip = |line: &str| -> String {
+            let cmds =
+                crate::mcr::parse_commands(line).unwrap_or_else(|e| panic!("parse `{line}`: {e}"));
+            assert_eq!(cmds.len(), 1, "`{line}`");
+            let line = cmds[0].lock().unwrap().to_line();
+            line
+        };
+        // Prompt mode, prompt "How many : 1", random off: loads
+        // as prompt "How many" with random on, upper 0.
+        assert_eq!(
+            round_trip("REPEAT : 0 : 1 : 0 : How many : 1 : 0 : 0"),
+            "REPEAT : 0 : 1 : 0 : How many : 1 : 0"
+        );
+        // Random mode, prompt "x : 0", upper 9: loads as prompt
+        // "x" with random off, upper 1.
+        assert_eq!(
+            round_trip("REPEAT : 0 : 0 : 0 : x : 0 : 1 : 9"),
+            "REPEAT : 0 : 0 : 0 : x : 0 : 1"
+        );
+        // Near misses anchor and round-trip byte-identically.
+        for line in [
+            "REPEAT : 0 : 1 : 0 : x : 2 : 0 : 0",
+            "REPEAT : 0 : 1 : 0 : x : 1 : y : 0 : 0",
+            "REPEAT : 0 : 1 : 0 : x : y : 1 : 5 : 0 : 0",
+        ] {
+            assert_eq!(round_trip(line), line, "`{line}`");
+        }
+    }
 }

@@ -45,8 +45,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use openrecorder_engine::command::{
-    DelayDialogFields, EditDialogFields, KeyboardDialogFields, MacroCommand, MouseDialogFields,
-    SharedCommand, WaitForProcessDialogFields, WaitForUserDialogFields, WaitForWindowDialogFields,
+    parse_integer_saturating, DelayDialogFields, EditDialogFields, KeyboardDialogFields,
+    MacroCommand, MouseDialogFields, SharedCommand, WaitForProcessDialogFields,
+    WaitForUserDialogFields, WaitForWindowDialogFields,
 };
 use openrecorder_engine::primitives::{
     canonical_hotkey_vk, culture_contains, hotkey_chords_collide, key_name_by_vk, vk_by_key_name,
@@ -321,17 +322,51 @@ pub(crate) fn reject_last_field_separator(stored: &str) -> Result<(), DialogReje
     Ok(())
 }
 
-/// Reject only a trailing `" :"` — for the REPEAT prompt text, a raw
-/// middle field whose loader anchors the random flag / upper limit
-/// to the last two fields and re-joins the prompt between them. An
-/// interior `" : "` and a lone `":"` therefore round-trip exactly;
-/// a trailing `" :"` merges with the following separator into an
-/// extra empty field and reloads with a trailing space instead.
-pub(crate) fn reject_trailing_field_separator(stored: &str) -> Result<(), DialogReject> {
+/// Reject REPEAT prompt text the raw middle field cannot represent.
+/// The loader anchors the random flag / upper limit to the last two
+/// fields and re-joins the prompt between them, so most interior
+/// `" : "` (and a lone `":"`) round-trip exactly. Two shapes do not:
+///
+/// - a trailing `" :"` merges with the following separator into an
+///   extra empty field and reloads with a trailing space instead;
+/// - a prompt whose first separator is followed by a flag-like
+///   segment (`"How many : 1"`, `"x : 0 : 5"`) mimics a canonical
+///   tail: the loader's positional fields then already look like
+///   the random flag / upper limit pair, so it resolves the line
+///   positionally — the prompt is cut at the separator and the
+///   random mode flips to whatever the prompt tail spelled (a
+///   prompt-mode REPEAT reloads as random, a random REPEAT as
+///   fixed). The same line could equally be a canonical tail plus
+///   trailing extra fields, which the loader deliberately ignores,
+///   so no parser rule can honour both readings; like the other
+///   raw-field checks, the dialog refuses the spelling up front.
+///   A value loaded from disk never trips this: it is the re-join
+///   of a line the loader already resolved, so its first separator
+///   segment cannot mimic the tail (or it would have been cut).
+pub(crate) fn reject_repeat_prompt_unrepresentable(stored: &str) -> Result<(), DialogReject> {
     if stored.ends_with(" :") {
         return Err(DialogReject::Message(
             "This text cannot end with \" :\" — the macro file format would cut it off when the macro is saved and reloaded. Please change it (for example, add a trailing space).",
         ));
+    }
+    let mut segments = stored.split(" : ");
+    let _head = segments.next();
+    if let Some(second) = segments.next() {
+        // Positional tail check in the loader: fields[5] is this
+        // segment, fields[6] is the next segment — or, with only
+        // one separator, the written random flag itself, which is
+        // always an integer. The mimic therefore needs a flag-like
+        // second segment and (past one separator) an integer third.
+        let mimics_tail = matches!(second, "0" | "1")
+            && match segments.next() {
+                None => true,
+                Some(third) => parse_integer_saturating(third).is_some(),
+            };
+        if mimics_tail {
+            return Err(DialogReject::Message(
+                "This text cannot contain \" : 0\" or \" : 1\" here — the macro file format would read that part as the repeat settings when the macro is saved and reloaded, cutting the text off and changing the repeat mode. Please change it (for example, write \"0/1\" or add a word after the colon).",
+            ));
+        }
     }
     Ok(())
 }
