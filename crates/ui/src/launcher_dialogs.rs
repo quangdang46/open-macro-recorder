@@ -267,6 +267,30 @@ pub fn browse_initial_dir(path: &str) -> Option<PathBuf> {
         .filter(|p| !p.as_os_str().is_empty())
 }
 
+/// [`browse_initial_dir`] for the edit dialog's field plus the
+/// verbatim path behind it (entry seed or previous Browse pick).
+/// While the field still shows that path's display spelling, seed
+/// from its real parent: a CR/LF in a directory component is
+/// destroyed by the single-line field (LF becomes a space, CR is
+/// dropped by normalisation) and a padded non-UTF-8 spelling is
+/// trimmed, so seeding from the field text alone opened the picker
+/// in a mangled, usually nonexistent folder — on the first Browse
+/// from such an entry and again on every Browse after picking a
+/// file there. The untouched check compares NORMALISED spellings,
+/// exactly like `HotkeyDraft::effective_path`, so the seed and the
+/// commit agree on which file the field names; text edited to a
+/// different file seeds from the typed spelling.
+pub fn browse_initial_dir_for_field(text: &str, verbatim: Option<&Path>) -> Option<PathBuf> {
+    if let Some(verbatim) = verbatim {
+        if path_field_text(text) == path_field_text(&verbatim.to_string_lossy()) {
+            if let Some(parent) = verbatim.parent().filter(|p| !p.as_os_str().is_empty()) {
+                return Some(parent.to_path_buf());
+            }
+        }
+    }
+    browse_initial_dir(text)
+}
+
 /// Duplicate-chord rejection shared by the edit dialog and the
 /// enable checkbox, in the same voice as the Settings hotkey
 /// conflict messages.
@@ -4388,6 +4412,81 @@ mod tests {
         // NOTE: separator semantics are platform-native like
         // `File.Exists` — a Windows-style "C:\macros\a.mcr" only yields a
         // parent on Windows (on Unix the whole string is one component).
+    }
+
+    /// Browse seeding behind a verbatim path whose DIRECTORY the
+    /// single-line field cannot hold: the field hands an LF back as
+    /// a space (and normalisation drops a CR / trims padding), so
+    /// an exact-spelling check missed and the picker seeded from
+    /// the mangled text's folder — first Browse from such an entry
+    /// and every Browse after picking a file there. The seed must
+    /// be the verbatim parent while the field is untouched, and
+    /// the typed folder once the text names a different file.
+    #[test]
+    fn browse_seed_dir_uses_verbatim_parent_for_unholdable_dir() {
+        let lf = PathBuf::from("/tmp/omr-browse-seed/two\nlines/a.mcr");
+        for shown in [
+            "/tmp/omr-browse-seed/two\nlines/a.mcr",
+            // As the single-line field hands it back.
+            "/tmp/omr-browse-seed/two lines/a.mcr",
+        ] {
+            assert_eq!(
+                browse_initial_dir_for_field(shown, Some(&lf)),
+                Some(PathBuf::from("/tmp/omr-browse-seed/two\nlines")),
+                "shown {shown:?}"
+            );
+        }
+        let cr = PathBuf::from("/tmp/omr-browse-seed/carriage\rreturn/a.mcr");
+        for shown in [
+            "/tmp/omr-browse-seed/carriage\rreturn/a.mcr",
+            "/tmp/omr-browse-seed/carriagereturn/a.mcr",
+        ] {
+            assert_eq!(
+                browse_initial_dir_for_field(shown, Some(&cr)),
+                Some(PathBuf::from("/tmp/omr-browse-seed/carriage\rreturn")),
+                "shown {shown:?}"
+            );
+        }
+        // Edited text naming a different file seeds from the typed
+        // spelling, not the stale verbatim parent.
+        assert_eq!(
+            browse_initial_dir_for_field("/tmp/omr-browse-seed/other/b.mcr", Some(&lf)),
+            Some(PathBuf::from("/tmp/omr-browse-seed/other"))
+        );
+        // A bare verbatim file name has no folder to seed.
+        let bare = PathBuf::from("two\nlines.mcr");
+        assert_eq!(
+            browse_initial_dir_for_field("two lines.mcr", Some(&bare)),
+            None
+        );
+        // No verbatim path: the plain field seeding is unchanged.
+        assert_eq!(
+            browse_initial_dir_for_field(" \"/tmp/macros/a.mcr\" ", None),
+            Some(PathBuf::from("/tmp/macros"))
+        );
+    }
+
+    /// Padded non-UTF-8 directory: the lossy display spelling's
+    /// leading space is trimmed by normalisation, so the untouched
+    /// field no longer matches it exactly — the seed must still be
+    /// the verbatim (byte-exact) parent.
+    #[cfg(unix)]
+    #[test]
+    fn browse_seed_dir_uses_verbatim_parent_for_padded_non_utf8_dir() {
+        use std::os::unix::ffi::OsStringExt;
+        let verbatim = PathBuf::from(std::ffi::OsString::from_vec(b" \xffdir/a.mcr".to_vec()));
+        let parent = PathBuf::from(std::ffi::OsString::from_vec(b" \xffdir".to_vec()));
+        for shown in [
+            verbatim.to_string_lossy().into_owned(),
+            // Display spelling after the padding is trimmed.
+            "\u{fffd}dir/a.mcr".to_string(),
+        ] {
+            assert_eq!(
+                browse_initial_dir_for_field(&shown, Some(&verbatim)),
+                Some(parent.clone()),
+                "shown {shown:?}"
+            );
+        }
     }
 
     #[test]

@@ -3695,17 +3695,17 @@ fn edit_dialog_modal(
             guard_ui_action(|| {
                 // `btnBrowse_Click`: InitialDirectory =
                 // GetDirectoryName(tbPath.Text), filter "Macro files|*.mcr".
-                // When the field still shows a verbatim path's lossy
-                // spelling, seed from that path's real directory.
+                // When the field still shows a verbatim path's display
+                // spelling — as the single-line field hands it back,
+                // LF already turned into a space — seed from that
+                // path's real directory (see
+                // `launcher_dialogs::browse_initial_dir_for_field`).
                 let Some(form) = weak.upgrade() else { return };
                 let text = form.get_path_text();
-                let dir = verbatim_path
-                    .borrow()
-                    .as_ref()
-                    .filter(|v| text.as_str() == v.to_string_lossy())
-                    .and_then(|v| v.parent().map(std::path::Path::to_path_buf))
-                    .filter(|p| !p.as_os_str().is_empty())
-                    .or_else(|| launcher_dialogs::browse_initial_dir(text.as_ref()));
+                let dir = launcher_dialogs::browse_initial_dir_for_field(
+                    text.as_ref(),
+                    verbatim_path.borrow().as_deref(),
+                );
                 if let Some(path) = openrecorder_ui::dialog_shell::pick_file_dialog(
                     &[("Macro files", &["mcr"])],
                     dir.as_deref(),
