@@ -7,6 +7,41 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Three more audit slices merged 2026-12-23 (merged head
+  a065270, targeted green `-j1`: engine lib 34/0 commands_if
+  + 27/0 license, app lib 1/0 scheduler describe, ui lib
+  14/0 schedule_ + 21/0 licensing Xvfb): the five IF
+  commands that still lacked stop guards (FILE EXISTS,
+  WINDOW EXISTS, WINDOW IN FOCUS, PROCESS EXISTS,
+  ITERATION) now honour stop at entry and after
+  evaluation, so an abort no longer enumerates
+  windows/processes, scans wildcard directories, queues
+  regex warnings, pops a blocking error dialog, or
+  applies an ELSE jump for a branch that never ran -
+  closing the IF entry stop-check residual; crafted
+  scheduler store values no longer change cadence on a
+  no-op OK (Weekly DayOfWeek out of range prefills Daily
+  instead of Sunday, intervals normalise by effective
+  total instead of per-operand clamp, OneTime FirstRun
+  outside the picker range clamps to the nearest picker
+  edge instead of today, Weekly picker-edge dates keep
+  their weekday, describe() matches the real cadence);
+  stored license credentials over the Register form's
+  4096-char cap now verify as Wrong instead of being
+  compacted/regex-scanned/base64-decoded in full on
+  every UI-thread check, and a non-regular trial marker
+  (FIFO/device) fails fast instead of hanging startup
+  before the trial gate. Residuals: backend-internal
+  warn-once can still queue if stop lands mid-enumeration
+  (needs stop flag in the backend trait), IF FILE EXISTS
+  stop-mid-scan unpinned (no fs hook), OneTime garbage
+  FirstRun still prefills today+stored time, interval
+  totals over 23h59m force re-pick or Cancel, trial
+  clock-rollback window can show at most one extra day,
+  username case/NFC mismatch stays Wrong by exact-byte
+  signature, real Windows/macOS/desktop behaviour
+  remains DOC-20, maintainer decisions, glyph/halftone
+  oracle.
+- Three more audit slices merged 2026-12-23 (merged head
   2842cef, targeted green `-j1`: engine lib 12/0 clipboard
   stop + REPEAT/DELAY, app lib 8/0 first_run, ui lib 1/0
   Xvfb schedule prefill): IF CLIPBOARD EQUALS now honours
