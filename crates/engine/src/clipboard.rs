@@ -64,6 +64,7 @@ pub(crate) const WARN_CLEAR_FAILED: &str = "clear-clipboard-write-failed";
 pub(crate) const WARN_INCREMENT_NOT_INTEGER: &str = "increment-clipboard-not-integer";
 pub(crate) const WARN_REPEAT_NOT_INTEGER: &str = "repeat-clipboard-count-not-integer";
 pub(crate) const WARN_IF_TOO_LARGE: &str = "if-clipboard-text-too-large";
+pub(crate) const WARN_IF_READ_FAILED: &str = "if-clipboard-read-failed";
 pub(crate) const WARN_TYPE_ENV_UNDEFINED: &str = "type-environment-variable-undefined";
 pub(crate) const WARN_PASTE_CHORD_FAILED: &str = "paste-chord-failed";
 pub(crate) const WARN_PASTE_HELD_KEY_RESTORE_FAILED: &str = "paste-chord-held-key-restore-failed";
@@ -971,7 +972,15 @@ pub fn clipboard_value_matches(
 /// with a one-time warning instead of allocating without bound
 /// (the Wayland portal already refused such reads at the same
 /// size); the exact compare types stay silent, their `false`
-/// is not an approximation. Two outcomes are decided by the
+/// is not an approximation. A failed read (`Text(None)` — no
+/// clipboard backend, the clipboard would not open, an
+/// advertised text format could not be fetched) is not an
+/// empty clipboard — the shipped backends read empty/non-text
+/// as `Some("")` — so it warns once per failure stretch
+/// instead of silently evaluating as empty, which would take
+/// the EMPTY / NOT-EQUALS branch (or skip the EQUALS one) as
+/// if the contents had been checked; a landed read re-arms
+/// it. Two outcomes are decided by the
 /// compared text alone and never read at all / read only for
 /// non-emptiness: `GreaterThan` against a non-numeric, `NaN`
 /// or `+Infinity` compared value is `false` for every
@@ -1007,9 +1016,19 @@ pub fn clipboard_matches(
         ClipboardTextRead::Text(text) => {
             if text.is_some() {
                 // An in-cap read landed: a later oversize
-                // clipboard warns again. `Text(None)` is a
-                // failed read, not evidence the size recovered.
+                // clipboard or failed read warns again.
+                // `Text(None)` is a failed read, not evidence
+                // either recovered.
                 host.forget_backend_warning_key(WARN_IF_TOO_LARGE);
+                host.forget_backend_warning_key(WARN_IF_READ_FAILED);
+            } else {
+                host.queue_backend_warning(
+                    WARN_IF_READ_FAILED,
+                    "IF CLIPBOARD could not read the clipboard \
+                     contents, so the condition was evaluated as \
+                     if the clipboard were empty"
+                        .to_string(),
+                );
             }
             clipboard_value_matches(text.as_deref(), compared_text, compare_type)
         }
@@ -2934,6 +2953,45 @@ mod tests {
         assert!(!clipboard_matches(&host, "1", GreaterThan));
         let keys: Vec<String> = host.warnings().into_iter().map(|w| w.0).collect();
         assert_eq!(keys, vec!["if-clipboard-text-too-large".to_string()]);
+    }
+
+    #[test]
+    fn clipboard_matches_failed_read_warns_instead_of_silent_empty() {
+        use ClipboardCompareType::*;
+        // A failed read (`Text(None)` — no clipboard backend, the
+        // clipboard would not open, an advertised text format
+        // could not be fetched) is not an empty clipboard: the
+        // shipped backends read empty/non-text as `Some("")`.
+        // Folding the failure into empty silently took the
+        // EMPTY / NOT-EQUALS branch (or skipped the EQUALS one)
+        // as if the contents had been checked. The branch
+        // result is unchanged, but it must warn once per failure
+        // stretch, like the oversize approximation, and re-arm
+        // once a read lands again.
+        let host = MockHost::new(false)
+            .with_text("hello")
+            .snapshot_unreadable();
+        assert!(clipboard_matches(&host, "x", Empty));
+        assert!(!clipboard_matches(&host, "hello", Equals));
+        assert!(!clipboard_matches(&host, "hell", Contains));
+        let keys: Vec<String> = host.warnings().into_iter().map(|w| w.0).collect();
+        assert_eq!(keys, vec!["if-clipboard-read-failed".to_string()]);
+
+        // A readable clipboard again (empty included) re-arms:
+        // the next failed read is new information.
+        host.snapshot_unreadable.store(false, Ordering::Relaxed);
+        assert!(clipboard_matches(&host, "hello", Equals));
+        host.snapshot_unreadable.store(true, Ordering::Relaxed);
+        assert!(!clipboard_matches(&host, "hello", Equals));
+        let warnings = host.warnings();
+        assert_eq!(warnings.len(), 2, "warnings {warnings:?}");
+        assert_eq!(warnings[1].0, "if-clipboard-read-failed");
+        assert_ne!(warnings[0].1, warnings[1].1);
+
+        // A genuinely empty clipboard stays silent.
+        let host = MockHost::new(false).with_text("");
+        assert!(clipboard_matches(&host, "x", Empty));
+        assert!(host.warnings().is_empty(), "warnings {:?}", host.warnings());
     }
 
     #[test]
