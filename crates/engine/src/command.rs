@@ -7,8 +7,8 @@ use rand::Rng;
 
 use crate::host::{PlatformHost, PlaybackHost};
 use crate::primitives::{
-    keys_representation, ClipboardCompareType, CoordinatesMode, HotkeyModifiers, KeyboardEventType,
-    MouseEventCodes, Rect,
+    is_collation_ignorable, keys_representation, ClipboardCompareType, CoordinatesMode,
+    HotkeyModifiers, KeyboardEventType, MouseEventCodes, Rect,
 };
 use crate::settings::Settings;
 
@@ -1543,8 +1543,14 @@ pub fn escape_text_last_field(s: &str) -> String {
 /// as [`escape_text_last_field`], so a lone `":"` or a trailing
 /// `" :"` gets one sacrificial `" :"` appended for the strip to
 /// consume and reloads exactly — including under older parsers,
-/// which strip the same suffix and recover the same value. Every
-/// other value is byte-identical to before. This only covers the
+/// which strip the same suffix and recover the same value. The
+/// strip is culture-sensitive (collation-ignorable chars are
+/// skipped), so the suffix is also appended when the value ends
+/// in `" :"` plus ignorables, with an ignorable between the space
+/// and the colon, or as a lone `":"` behind ignorables — those
+/// spellings stripped too, eating the value's last two UTF-16
+/// units (or the whole command for a lone colon). Every other
+/// value is byte-identical to before. This only covers the
 /// tail shapes: an interior `" : "` in a last field whose loader
 /// does not re-join the tail (DELETE FILE, COPY FILE destination,
 /// OPEN WEBSITE, RASCONNECT) still re-splits, so those dialogs keep
@@ -1552,7 +1558,20 @@ pub fn escape_text_last_field(s: &str) -> String {
 /// LABEL / COMMENT must NOT use this — they are prefix fields the
 /// loader never strips or splits, so their payload is already exact.
 pub fn raw_last_field(s: &str) -> String {
-    if s == ":" || s.ends_with(" :") {
+    // The loader strips a trailing " :" culture-sensitively, so
+    // judge the whole written tail (`" : "` separator + value):
+    // it strips exactly when the last two significant
+    // (non-ignorable) chars are space + colon. That covers the
+    // literal lone-":" / trailing-" :" shapes and the ignorable
+    // variants (`":\u{200B}"`, `"a :\u{200B}"`, `"a \u{200B}:"`,
+    // `"\u{200B}:"`) the literal check missed.
+    let mut last_two = [None, None];
+    for c in " : ".chars().chain(s.chars()) {
+        if !is_collation_ignorable(c) {
+            last_two = [last_two[1], Some(c)];
+        }
+    }
+    if last_two == [Some(' '), Some(':')] {
         format!("{s} :")
     } else {
         s.to_string()

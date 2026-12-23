@@ -1123,6 +1123,62 @@ mod tests {
     }
 
     #[test]
+    fn last_field_colon_with_ignorable_tail_survives_save_reload() {
+        // The loader's trailing-" :" strip is culture-sensitive:
+        // collation-ignorable chars (zero-width space, soft hyphen,
+        // BOM, ...) are skipped, so a last-field value ending in
+        // " :" plus an ignorable — or with the ignorable between
+        // the space and the colon — still strips, eating the last
+        // two UTF-16 units of the value (a lone ":\u{200B}" made
+        // the whole command vanish). The writer only appended its
+        // sacrificial " :" for the literal spellings, so these
+        // dialog-accepted values (a pasted TYPE TEXT tail, a path
+        // or label ending in a zero-width space) silently changed
+        // on save/reload. The canonical writer spelling below
+        // carries the suffix; each line must re-serialize
+        // byte-identically, twice.
+        fn round_trip(line: &str) -> String {
+            let cmds = crate::mcr::parse_commands(&format!("{line}\n")).unwrap();
+            assert_eq!(cmds.len(), 1, "`{line}`");
+            let line = cmds[0].lock().unwrap().to_line();
+            line
+        }
+        for kw in ["PLAY MACRO", "GOTO", "DELETE FILE", "TYPE TEXT"] {
+            for value in [
+                ":\u{200B}",
+                "a :\u{200B}",
+                "a \u{200B}:",
+                "\u{200B}:",
+                "a :\u{AD}\u{200B}",
+                "a :\u{FEFF}",
+            ] {
+                let line = format!("{kw} : {value} :");
+                assert_eq!(round_trip(&line), line, "`{line}`");
+                assert_eq!(round_trip(&round_trip(&line)), line, "`{line}`");
+            }
+        }
+        // Middle/last fields behind a fixed tail use the same
+        // writer: COPY FILE destination and SET CLIPBOARD prompt.
+        for line in [
+            "COPY FILE : from.txt : a :\u{200B} :",
+            "SET CLIPBOARD : x : 0 : a :\u{200B} :",
+        ] {
+            assert_eq!(round_trip(line), line, "`{line}`");
+        }
+        // Neighbours that never triggered the strip stay
+        // suffix-free and exact: an ignorable tail without the
+        // colon, and a trailing space after the ignorable.
+        for line in [
+            "PLAY MACRO : a\u{200B}",
+            "PLAY MACRO : \u{200B}",
+            "TYPE TEXT : a :\u{200B} ",
+            "OPEN FILE : a :\u{200B} : args : 0",
+        ] {
+            assert_eq!(round_trip(line), line, "`{line}`");
+        }
+    }
+
+    #[test]
     fn i64_count_fields_saturate_instead_of_aborting_load() {
         // REPEAT count / random upper limit and IF ITERATION are
         // stored as i64: a syntactically valid integer past that
