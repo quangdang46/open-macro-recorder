@@ -7,6 +7,31 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Three more audit slices merged 2026-12-24
+  (merged head 62ab258d, targeted green `-j1`:
+  engine lib clipboard 18/0, app lib scheduler
+  crafted/garbage 3/0, ui lib paste/delete/cut
+  5/0 Xvfb): a stop landing mid-read no longer
+  queues IF CLIPBOARD oversize/read-failed or
+  INCREMENT CLIPBOARD not-an-integer warnings
+  for the aborted command; a crafted hourly
+  interval of zero or negative minutes is
+  rejected with a clear failure on every
+  backend instead of silently firing every
+  minute while reporting Applied (an existing
+  every-minute registration now warns at
+  apply_all instead of gate-skipping silently);
+  and pasting identical rows over their own
+  contiguous selection is a no-change edit
+  instead of logging a phantom undo step and
+  truncating the redo tail. Residuals: very
+  large hourly intervals still differ per
+  backend (cron fails, schtasks clamps, launchd
+  approximates), a nonexistent FirstRun date
+  still falls back instead of rejecting, an
+  old every-minute registration is warned about
+  but not auto-removed, DOC-20, maintainer
+  decisions, glyph/halftone oracle.
+- Three more audit slices merged 2026-12-24
   (merged head c88fd1bf, targeted green `-j1`:
   engine lib copy/delete 10/0, app lib cli
   35/0, ui lib bulk/undo/redo 52/0 Xvfb):
