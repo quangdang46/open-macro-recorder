@@ -3481,6 +3481,60 @@ mod tests {
         );
     }
 
+    #[test]
+    fn if_dialogs_reject_blank_caption_and_process_name() {
+        // OK must never store a blank caption/name for the IF
+        // commands: a blank window caption would otherwise match
+        // any foreground window at playback. The shared
+        // WindowTitleDraft blank reject is pinned above via
+        // SWITCH TO WINDOW; pin the IF WINDOW IN FOCUS and
+        // IF PROCESS EXISTS cells too, leaving the stored command
+        // untouched.
+        for blank in ["", "   ", "\t"] {
+            let cmd = shared(IfWindowInFocusCommand {
+                window_name: "orig".into(),
+                treat_as_regex: false,
+            });
+            assert_eq!(
+                WindowTitleDraft {
+                    window_title_text: blank.into(),
+                    treat_as_regex: true,
+                }
+                .commit(&cmd),
+                Err(DialogReject::MessageFocused {
+                    text: INVALID_WINDOW_TITLE_MESSAGE,
+                    focus: "windows",
+                }),
+                "caption {blank:?}"
+            );
+            assert_eq!(
+                lock_command(&cmd).unwrap().to_line(),
+                "IF WINDOW IN FOCUS : orig : 0"
+            );
+
+            let cmd = shared(IfProcessExistsCommand {
+                process_name: "orig".into(),
+                treat_as_regex: false,
+            });
+            assert_eq!(
+                IfProcessDraft {
+                    process_name_text: blank.into(),
+                    treat_as_regex: true,
+                }
+                .commit(&cmd),
+                Err(DialogReject::MessageFocused {
+                    text: INVALID_PROCESS_NAME_MESSAGE,
+                    focus: "processes",
+                }),
+                "process name {blank:?}"
+            );
+            assert_eq!(
+                lock_command(&cmd).unwrap().to_line(),
+                "IF PROCESS EXISTS : orig : 0"
+            );
+        }
+    }
+
     // -- SET CLIPBOARD -----------------------------------------------------------
 
     #[test]

@@ -541,6 +541,17 @@ impl IfWindowInFocusCommand {
     /// `btnTest` — only `ctx.host`/`host` is read, so the signature takes
     /// the host directly.
     fn evaluate(&self, host: &dyn crate::host::PlatformHost) -> bool {
+        // A blank caption is invalid in the edit dialog, but a
+        // hand-edited macro file can still carry one. It must match
+        // nothing, like IF WINDOW EXISTS: the empty pattern is an
+        // unanchored `Like`/regex match against EVERY foreground
+        // title (and a spaces-only one matches any title containing
+        // spaces), so the gated body would run no matter which
+        // window is focused. Explicit match-any spellings (`*`,
+        // `.*`) keep working.
+        if self.window_name.trim().is_empty() {
+            return false;
+        }
         let Some(title) = host.foreground_window_title() else {
             return false;
         };
@@ -587,6 +598,11 @@ impl IfWindowInFocusCommand {
     /// syntax is NOT `None`: it is valid C#, so playback evaluates it as
     /// no-match (AC20) and the Test button mirrors that as `Some(false)`.
     pub fn eval_condition_checked(&self, host: &dyn crate::host::PlatformHost) -> Option<bool> {
+        // Blank caption (hand-edited file; the dialog rejects it):
+        // no match, never an error — see `evaluate`.
+        if self.window_name.trim().is_empty() {
+            return Some(false);
+        }
         let Some(title) = host.foreground_window_title() else {
             return Some(false);
         };
@@ -616,6 +632,13 @@ impl IfWindowInFocusCommand {
 
 impl MacroCommand for IfWindowInFocusCommand {
     fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
+        // Blank caption (hand-edited file; the dialog rejects it):
+        // match nothing and take the ELSE branch in either mode,
+        // like IF WINDOW EXISTS — see `evaluate`. The regex arm
+        // below bypasses `evaluate`, so the gate lives here too.
+        if self.window_name.trim().is_empty() {
+            return Some(skip_to_else_or_endif(ctx));
+        }
         if self.treat_as_regex {
             // `new Regex(name, IgnoreCase)` throws ArgumentException on
             // an invalid pattern. The regex is only built when a
@@ -2017,6 +2040,79 @@ mod tests {
             &settings,
         );
         assert_eq!(run(0, parts, |cx| c.process(cx)), Some(1));
+    }
+
+    #[test]
+    fn if_window_in_focus_blank_caption_matches_nothing() {
+        // The edit dialog rejects a blank caption, but a
+        // hand-edited file can carry one. The empty pattern is an
+        // unanchored `Like`/regex match against every foreground
+        // title and a spaces-only one matches any title containing
+        // spaces, so the gated body ran no matter which window was
+        // focused. Blank now matches nothing in either mode —
+        // playback takes the ELSE branch and the Test button
+        // reports Some(false), like IF WINDOW EXISTS. Explicit
+        // match-any spellings keep working.
+        let commands = if_layout(); // [IF, ELSE, ENDIF]; else = Some(1)
+        let labels = HashMap::new();
+        let settings = Settings::default();
+        // Triple spaces in the title: a spaces-only caption would
+        // have matched it before the gate.
+        let host = MockHost {
+            fg_title: Some("Untitled   -   Editor".into()),
+            ..Default::default()
+        };
+        let mut playback = MockPlayback {
+            stopped: AtomicBool::new(false),
+            confirm: false,
+        };
+        for blank in ["", "   ", "\t"] {
+            for regex in [false, true] {
+                let mut c = IfWindowInFocusCommand {
+                    window_name: blank.into(),
+                    treat_as_regex: regex,
+                };
+                assert!(!c.eval_condition(&host), "caption {blank:?} regex={regex}");
+                assert_eq!(
+                    c.eval_condition_checked(&host),
+                    Some(false),
+                    "caption {blank:?} regex={regex}"
+                );
+                let mut repeaters = Vec::new();
+                let parts = base_parts(
+                    &commands,
+                    &labels,
+                    &mut repeaters,
+                    &host,
+                    &mut playback,
+                    &settings,
+                );
+                assert_eq!(
+                    run(0, parts, |cx| c.process(cx)),
+                    Some(1),
+                    "caption {blank:?} regex={regex}"
+                );
+            }
+        }
+        assert!(host.backend_warnings.lock().unwrap().is_empty());
+        for (pattern, regex) in [("*", false), (".*", true)] {
+            let mut c = IfWindowInFocusCommand {
+                window_name: pattern.into(),
+                treat_as_regex: regex,
+            };
+            assert!(c.eval_condition(&host), "pattern {pattern:?}");
+            assert_eq!(c.eval_condition_checked(&host), Some(true));
+            let mut repeaters = Vec::new();
+            let parts = base_parts(
+                &commands,
+                &labels,
+                &mut repeaters,
+                &host,
+                &mut playback,
+                &settings,
+            );
+            assert_eq!(run(0, parts, |cx| c.process(cx)), None);
+        }
     }
 
     #[test]
