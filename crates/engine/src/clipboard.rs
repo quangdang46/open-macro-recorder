@@ -64,6 +64,7 @@ pub(crate) const WARN_CLEAR_FAILED: &str = "clear-clipboard-write-failed";
 pub(crate) const WARN_INCREMENT_NOT_INTEGER: &str = "increment-clipboard-not-integer";
 pub(crate) const WARN_REPEAT_NOT_INTEGER: &str = "repeat-clipboard-count-not-integer";
 pub(crate) const WARN_IF_TOO_LARGE: &str = "if-clipboard-text-too-large";
+pub(crate) const WARN_TYPE_ENV_UNDEFINED: &str = "type-environment-variable-undefined";
 pub(crate) const WARN_PASTE_CHORD_FAILED: &str = "paste-chord-failed";
 pub(crate) const WARN_PASTE_HELD_KEY_RESTORE_FAILED: &str = "paste-chord-held-key-restore-failed";
 pub(crate) const WARN_PASTE_RELEASE_FAILED: &str = "paste-chord-release-failed";
