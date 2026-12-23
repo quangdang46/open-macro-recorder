@@ -1342,12 +1342,40 @@ impl MacroCommand for TypeEnvironmentCommand {
             || self.var_name.contains('=')
             || self.var_name.contains('\0')
         {
-            String::new()
+            None
         } else {
-            std::env::var_os(&self.var_name)
-                .map(|v| v.to_string_lossy().into_owned())
-                .unwrap_or_default()
+            std::env::var_os(&self.var_name).map(|v| v.to_string_lossy().into_owned())
         };
+        // An undefined variable (a typo, the `%NAME%` spelling
+        // typed expecting expansion, a macro authored on a
+        // machine where the variable exists) types the empty
+        // string in the app path — and the current date/time in
+        // the compiled-runner path below — with no clue why.
+        // Surface it once per name, like the INCREMENT/REPEAT
+        // clipboard skips; a defined variable (empty included)
+        // re-arms the warning. Semantics are unchanged.
+        match &value {
+            Some(_) => ctx
+                .host
+                .forget_backend_warning_key(crate::clipboard::WARN_TYPE_ENV_UNDEFINED),
+            None if !ctx.playback.is_stopped() => {
+                let typed = if ctx.compiled_runner {
+                    "typed the current date and time instead"
+                } else {
+                    "typed nothing"
+                };
+                ctx.host.queue_backend_warning(
+                    crate::clipboard::WARN_TYPE_ENV_UNDEFINED,
+                    format!(
+                        "TYPE ENVIRONMENT {typed}: the environment \
+                         variable '{}' is not defined",
+                        self.var_name
+                    ),
+                );
+            }
+            None => {}
+        }
+        let value = value.unwrap_or_default();
         // The env var read stays ahead of the dance — the specified
         // `GetEnvironmentVariable` runs before `GetClipboard`. Only the
         // compiled-runner `DateTime.Now.ToString(value)` is lazy: it is
@@ -3184,6 +3212,78 @@ mod tests {
             run(&mut e, 0, &commands, &host, &mut playback, &settings);
             assert_eq!(host.clipboard.lock().unwrap().as_deref(), Some(""));
         }
+    }
+
+    #[test]
+    fn type_environment_undefined_warns_once_and_rearms() {
+        // Regression: an undefined variable typed the empty string
+        // silently, so a typo'd name (or a macro moved from a
+        // machine where the variable exists) read as a hang.
+        // Semantics stay — empty is still pasted — but the skip
+        // warns once per name, a defined variable re-arms it, and
+        // a stopped playback stays silent.
+        let commands = Vec::new();
+        let settings = Settings::default();
+        let mut playback = mock_playback();
+        let host = mock_host();
+        // Seed a readable clipboard so the snapshot dance does
+        // not add its own unreadable-snapshot warning.
+        *host.clipboard.lock().unwrap() = Some("old".to_string());
+        let mut e = TypeEnvironmentCommand {
+            var_name: "OPENREC_TEST_UNDEFINED_WARN".to_string(),
+        };
+        run(&mut e, 0, &commands, &host, &mut playback, &settings);
+        run(&mut e, 0, &commands, &host, &mut playback, &settings);
+        {
+            let warnings = host.warnings.lock().unwrap();
+            assert_eq!(warnings.len(), 1, "warnings {warnings:?}");
+            assert_eq!(warnings[0].0, "type-environment-variable-undefined");
+            assert!(
+                warnings[0].1.contains("OPENREC_TEST_UNDEFINED_WARN")
+                    && warnings[0].1.contains("typed nothing"),
+                "warning {:?}",
+                warnings[0].1
+            );
+        }
+
+        // Defined-but-empty is authored behaviour: no warning,
+        // and it re-arms so a later undefined run warns again.
+        {
+            let _guard = EnvVar::set("OPENREC_TEST_UNDEFINED_WARN", "");
+            run(&mut e, 0, &commands, &host, &mut playback, &settings);
+            assert_eq!(host.warnings.lock().unwrap().len(), 1);
+        }
+        run(&mut e, 0, &commands, &host, &mut playback, &settings);
+        assert_eq!(host.warnings.lock().unwrap().len(), 2);
+
+        // Compiled-runner mode types the current date/time for an
+        // undefined variable; the warning must say so, and a stop
+        // that landed before dispatch must not warn at all.
+        let host2 = mock_host();
+        *host2.clipboard.lock().unwrap() = Some("old".to_string());
+        run_mode(
+            &mut e,
+            0,
+            &commands,
+            &host2,
+            &mut playback,
+            &settings,
+            true,
+        );
+        {
+            let warnings = host2.warnings.lock().unwrap();
+            assert_eq!(warnings.len(), 1, "warnings {warnings:?}");
+            assert!(
+                warnings[0].1.contains("current date and time"),
+                "warning {:?}",
+                warnings[0].1
+            );
+        }
+        let host3 = mock_host();
+        *host3.clipboard.lock().unwrap() = Some("old".to_string());
+        playback.stopped.store(true, Ordering::Relaxed);
+        run(&mut e, 0, &commands, &host3, &mut playback, &settings);
+        assert!(host3.warnings.lock().unwrap().is_empty());
     }
 
     #[test]
