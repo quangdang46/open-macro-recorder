@@ -42,8 +42,10 @@
 //!   [`crate::fallback_prompt`] (audit F6).
 //! - rfd's Windows backend never sets `FOS_OVERWRITEPROMPT`, so the
 //!   save pickers re-implement the desktop UI `OverwritePrompt` themselves
-//!   (`confirm_save_overwrite` — Windows and the typed-path fallback;
-//!   other rfd backends prompt natively).
+//!   (`confirm_save_overwrite` — Windows, the typed-path fallback,
+//!   and any final path whose default extension was appended after
+//!   the picker returned; other rfd backends prompt natively for
+//!   the exact name they return).
 //! - Playback `UiRequest::ConfirmYesNo` uses the same rfd Yes/No dialog;
 //!   `PromptString`/`PromptInt` show the non-blocking
 //!   `PromptForm` and answer the worker's channel on OK/cancel.
@@ -1971,7 +1973,14 @@ const RECORD_OVERWRITE_MESSAGE: &str =
 /// picker prompts nowhere natively, so it prompts here instead — on
 /// the FINAL path (after any `DefaultExt` append), not the typed name:
 /// typing `foo` writes `foo.mcr`, and prompting about `foo` would let
-/// an existing `foo.mcr` be replaced unconfirmed.
+/// an existing `foo.mcr` be replaced unconfirmed. That last gap is
+/// not fallback-only: a native picker that returns the extensionless
+/// typed name (`foo`) prompted, if at all, about `foo` — never about
+/// the `foo.mcr` the append then targets — so an appended final path
+/// prompts here on every platform. Only an un-appended final path
+/// (the exact name the native dialog returned, and therefore the
+/// exact name it already confirmed) skips the second prompt off
+/// Windows.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum OverwriteAnswer {
     Proceed,
@@ -1982,11 +1991,23 @@ enum OverwriteAnswer {
     Abort,
 }
 
-fn confirm_save_overwrite(path: &Path) -> OverwriteAnswer {
-    if !path.exists() {
+/// Whether [`confirm_save_overwrite`] must prompt itself for an
+/// existing final path: always on Windows (no native prompt) and
+/// for the typed-path fallback (no native prompt), and on every
+/// platform when the default extension was appended after the
+/// picker returned — the native prompt, if any, covered the typed
+/// name, not this final path. An un-appended existing path off
+/// Windows was already confirmed by the native dialog itself.
+fn overwrite_prompt_needed(exists: bool, fallback: bool, windows: bool, appended: bool) -> bool {
+    exists && (fallback || windows || appended)
+}
+
+fn confirm_save_overwrite(path: &Path, appended: bool) -> OverwriteAnswer {
+    let fallback = crate::fallback_prompt::file_fallback_needed();
+    if !overwrite_prompt_needed(path.exists(), fallback, cfg!(windows), appended) {
         return OverwriteAnswer::Proceed;
     }
-    if crate::fallback_prompt::file_fallback_needed() {
+    if fallback {
         use crate::fallback_prompt::{show_fallback_message, FallbackButtons, FallbackResult};
         return match show_fallback_message(
             "Confirm Save As",
@@ -2001,9 +2022,6 @@ fn confirm_save_overwrite(path: &Path) -> OverwriteAnswer {
             Some(_) => OverwriteAnswer::Repick,
             None => OverwriteAnswer::Abort,
         };
-    }
-    if !cfg!(windows) {
-        return OverwriteAnswer::Proceed;
     }
     // Closest rfd surface to the OS prompt: same caption and Yes/No
     // shape; the body keeps the OS wording with the full path.
@@ -2058,25 +2076,30 @@ fn save_pick_is_directory_like(path: &Path) -> bool {
 /// output naming the open macro) is rejected without first asking
 /// the user to confirm replacing the existing file: `Repick`
 /// re-shows the picker after reporting, `Abort` cancels outright.
+/// `confirm` also receives whether the default extension was
+/// appended: an appended final path was never the name the native
+/// dialog confirmed, so it needs its own overwrite prompt even
+/// where the native dialog prompts (see
+/// [`overwrite_prompt_needed`]).
 fn pick_save_path(
     mut pick: impl FnMut() -> Option<PathBuf>,
     default_ext: Option<&str>,
     mut validate: impl FnMut(&Path) -> OverwriteAnswer,
-    mut confirm: impl FnMut(&Path) -> OverwriteAnswer,
+    mut confirm: impl FnMut(&Path, bool) -> OverwriteAnswer,
 ) -> Option<PathBuf> {
     loop {
         let path = pick()?;
         if save_pick_is_directory_like(&path) {
             continue;
         }
-        let path = match default_ext {
+        let (path, appended) = match default_ext {
             Some(ext) if !dotnet_has_extension(&path) => {
                 let mut s = path.into_os_string();
                 s.push(".");
                 s.push(ext);
-                PathBuf::from(s)
+                (PathBuf::from(s), true)
             }
-            _ => path,
+            _ => (path, false),
         };
         if path.is_dir() {
             continue;
@@ -2086,7 +2109,7 @@ fn pick_save_path(
             OverwriteAnswer::Repick => continue,
             OverwriteAnswer::Abort => return None,
         }
-        match confirm(&path) {
+        match confirm(&path, appended) {
             OverwriteAnswer::Proceed => return Some(path),
             OverwriteAnswer::Repick => continue,
             OverwriteAnswer::Abort => return None,
@@ -2348,7 +2371,7 @@ fn pick_browse_file_with(
     target: BrowseTarget,
     mut open_pick: impl FnMut() -> Option<PathBuf>,
     mut save_pick: impl FnMut() -> Option<PathBuf>,
-    mut confirm: impl FnMut(&Path) -> OverwriteAnswer,
+    mut confirm: impl FnMut(&Path, bool) -> OverwriteAnswer,
     report: impl Fn(&Path),
 ) -> Option<String> {
     match target {
@@ -3648,16 +3671,16 @@ fn compile_output_rejection(output: &Path, source: Option<&Path>) -> Option<Stri
 fn pick_compile_output_path(
     mut pick: impl FnMut() -> Option<PathBuf>,
     mut validate: impl FnMut(&Path) -> OverwriteAnswer,
-    mut confirm: impl FnMut(&Path) -> OverwriteAnswer,
+    mut confirm: impl FnMut(&Path, bool) -> OverwriteAnswer,
 ) -> Option<(PathBuf, app::CompileOutputExpectation)> {
     let mut expectation = None;
     let output = pick_save_path(
         || pick(),
         Some("exe"),
         |path| validate(path),
-        |path| {
+        |path, appended| {
             let captured = app::CompileOutputExpectation::capture(path);
-            let answer = confirm(path);
+            let answer = confirm(path, appended);
             expectation = match answer {
                 OverwriteAnswer::Proceed => Some(captured),
                 OverwriteAnswer::Repick | OverwriteAnswer::Abort => None,
@@ -7928,7 +7951,7 @@ mod tests {
                     save_calls.set(save_calls.get() + 1);
                     save_picks.next().flatten()
                 },
-                |_| OverwriteAnswer::Proceed,
+                |_, _| OverwriteAnswer::Proceed,
                 |_| reports.set(reports.get() + 1),
             );
             assert_eq!(picked.as_deref(), Some("/tmp/good.bin"), "{target:?}");
@@ -7949,7 +7972,7 @@ mod tests {
                 target,
                 || open_picks.next().flatten(),
                 || save_picks.next().flatten(),
-                |_| OverwriteAnswer::Proceed,
+                |_, _| OverwriteAnswer::Proceed,
                 |_| reports.set(reports.get() + 1),
             );
             assert_eq!(picked, None, "{target:?}");
@@ -7988,7 +8011,7 @@ mod tests {
             BrowseTarget::CopyFileTo,
             || panic!("CopyFileTo must not use the open picker"),
             || save_picks.next().flatten(),
-            |path| {
+            |path, _| {
                 confirmed.borrow_mut().push(path.to_path_buf());
                 OverwriteAnswer::Proceed
             },
@@ -8011,7 +8034,7 @@ mod tests {
             BrowseTarget::CopyFileTo,
             || panic!("CopyFileTo must not use the open picker"),
             || save_picks.next().flatten(),
-            |path| {
+            |path, _| {
                 let mut seen = confirmed.borrow_mut();
                 seen.push(path.to_path_buf());
                 if seen.len() == 1 {
@@ -8037,7 +8060,13 @@ mod tests {
     /// `.exe` afterwards — typing `foo` could silently overwrite an
     /// existing `foo.mcr` with no prompt, or prompt about `foo` while
     /// writing `foo.mcr`. The overwrite confirm must see the FINAL
-    /// path, and No must re-show the picker.
+    /// path, and No must re-show the picker. It must also learn
+    /// whether the extension was appended: a native picker that
+    /// returned the extensionless typed name confirmed (if anything)
+    /// that name, not the appended final path, so the appended case
+    /// prompts in `confirm_save_overwrite` on every platform while
+    /// the un-appended case keeps relying on the native prompt off
+    /// Windows (no double-ask).
     #[test]
     fn save_pick_confirms_final_default_ext_path() {
         let mut picks = vec![
@@ -8045,13 +8074,13 @@ mod tests {
             Some(PathBuf::from("/tmp/bar.mcr")),
         ]
         .into_iter();
-        let mut confirmed: Vec<PathBuf> = Vec::new();
+        let mut confirmed: Vec<(PathBuf, bool)> = Vec::new();
         let picked = pick_save_path(
             || picks.next().flatten(),
             Some("mcr"),
             |_| OverwriteAnswer::Proceed,
-            |path| {
-                confirmed.push(path.to_path_buf());
+            |path, appended| {
+                confirmed.push((path.to_path_buf(), appended));
                 if confirmed.len() == 1 {
                     OverwriteAnswer::Repick
                 } else {
@@ -8062,8 +8091,22 @@ mod tests {
         assert_eq!(picked, Some(PathBuf::from("/tmp/bar.mcr")));
         assert_eq!(
             confirmed,
-            vec![PathBuf::from("/tmp/foo.mcr"), PathBuf::from("/tmp/bar.mcr")]
+            vec![
+                (PathBuf::from("/tmp/foo.mcr"), true),
+                (PathBuf::from("/tmp/bar.mcr"), false)
+            ]
         );
+
+        // Prompt policy: an existing appended final path prompts
+        // even where the native dialog prompts (Linux/macOS, no
+        // fallback); an existing un-appended path there was already
+        // confirmed natively; Windows and the typed-path fallback
+        // always prompt; a missing final path never does.
+        assert!(overwrite_prompt_needed(true, false, false, true));
+        assert!(!overwrite_prompt_needed(true, false, false, false));
+        assert!(overwrite_prompt_needed(true, false, true, false));
+        assert!(overwrite_prompt_needed(true, true, false, false));
+        assert!(!overwrite_prompt_needed(false, true, true, true));
 
         // Abort (prompt helper unavailable) cancels the whole pick
         // instead of looping the picker forever.
@@ -8071,7 +8114,7 @@ mod tests {
             || Some(PathBuf::from("/tmp/foo")),
             Some("exe"),
             |_| OverwriteAnswer::Proceed,
-            |_| OverwriteAnswer::Abort,
+            |_, _| OverwriteAnswer::Abort,
         );
         assert_eq!(picked, None);
 
@@ -8096,7 +8139,7 @@ mod tests {
                     OverwriteAnswer::Proceed
                 }
             },
-            |path| {
+            |path, _| {
                 confirmed.push(path.to_path_buf());
                 OverwriteAnswer::Proceed
             },
@@ -8108,7 +8151,7 @@ mod tests {
             || Some(PathBuf::from("/tmp/rejected")),
             Some("exe"),
             |_| OverwriteAnswer::Abort,
-            |_| panic!("confirm must not run for a rejected pick"),
+            |_, _| panic!("confirm must not run for a rejected pick"),
         );
         assert_eq!(picked, None);
     }
@@ -8148,7 +8191,7 @@ mod tests {
             || picks.next().flatten(),
             Some("exe"),
             |_| OverwriteAnswer::Proceed,
-            |path| {
+            |path, _| {
                 confirmed.push(path.to_path_buf());
                 OverwriteAnswer::Proceed
             },
@@ -8226,7 +8269,7 @@ mod tests {
         let (output, expectation) = pick_compile_output_path(
             || Some(appeared.clone()),
             |_| OverwriteAnswer::Proceed,
-            |path| {
+            |path, _| {
                 std::fs::write(path, b"CREATED-DURING-CONFIRM").unwrap();
                 OverwriteAnswer::Proceed
             },
@@ -8250,7 +8293,7 @@ mod tests {
         let (output, expectation) = pick_compile_output_path(
             || Some(swapped.clone()),
             |_| OverwriteAnswer::Proceed,
-            |_| OverwriteAnswer::Proceed,
+            |_, _| OverwriteAnswer::Proceed,
         )
         .unwrap();
         std::fs::remove_file(&swapped).unwrap();
@@ -8266,7 +8309,7 @@ mod tests {
         let (output, expectation) = pick_compile_output_path(
             || Some(swapped.clone()),
             |_| OverwriteAnswer::Proceed,
-            |_| OverwriteAnswer::Proceed,
+            |_, _| OverwriteAnswer::Proceed,
         )
         .unwrap();
         compile(&output, &expectation).unwrap();
@@ -8277,7 +8320,7 @@ mod tests {
         let (output, expectation) = pick_compile_output_path(
             || Some(fresh.clone()),
             |_| OverwriteAnswer::Proceed,
-            |_| OverwriteAnswer::Proceed,
+            |_, _| OverwriteAnswer::Proceed,
         )
         .unwrap();
         compile(&output, &expectation).unwrap();
@@ -8306,7 +8349,7 @@ mod tests {
         let (output, expectation) = pick_compile_output_path(
             || picks.next().flatten(),
             |_| OverwriteAnswer::Proceed,
-            |_| {
+            |_, _| {
                 confirms.set(confirms.get() + 1);
                 if confirms.get() == 1 {
                     OverwriteAnswer::Repick
@@ -8335,13 +8378,13 @@ mod tests {
         assert!(pick_compile_output_path(
             || None,
             |_| OverwriteAnswer::Proceed,
-            |_| panic!("confirm must not run for a cancelled pick"),
+            |_, _| panic!("confirm must not run for a cancelled pick"),
         )
         .is_none());
         assert!(pick_compile_output_path(
             || Some(tmp.join("aborted.exe")),
             |_| OverwriteAnswer::Proceed,
-            |_| OverwriteAnswer::Abort,
+            |_, _| OverwriteAnswer::Abort,
         )
         .is_none());
         std::fs::remove_dir_all(&tmp).ok();
@@ -8735,7 +8778,7 @@ mod tests {
                 || Some(PathBuf::from(typed)),
                 Some("mcr"),
                 |_| OverwriteAnswer::Proceed,
-                |path| {
+                |path, _| {
                     confirmed.push(path.to_path_buf());
                     OverwriteAnswer::Proceed
                 },
@@ -8748,7 +8791,7 @@ mod tests {
             || Some(PathBuf::from("/tmp/out.EXE")),
             Some("exe"),
             |_| OverwriteAnswer::Proceed,
-            |_| OverwriteAnswer::Proceed,
+            |_, _| OverwriteAnswer::Proceed,
         );
         assert_eq!(picked, Some(PathBuf::from("/tmp/out.EXE")));
 
@@ -8757,7 +8800,7 @@ mod tests {
             || None,
             Some("mcr"),
             |_| panic!("validate must not run for a cancelled pick"),
-            |_| panic!("confirm must not run for a cancelled pick"),
+            |_, _| panic!("confirm must not run for a cancelled pick"),
         );
         assert_eq!(picked, None);
     }
