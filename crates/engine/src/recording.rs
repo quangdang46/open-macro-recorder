@@ -388,6 +388,18 @@ pub struct Recorder {
     /// playback leaves the pressed button down and fires a stray
     /// release of the other button.
     recorded_buttons_down: Vec<(MouseEventCodes, MouseEventCodes)>,
+    /// Effective L/R swap in effect at the most recent recorded
+    /// primary-button press — the side that press (and its pinned
+    /// release) was stored as. The pause/stop trim qualifies the
+    /// trigger click by this, not by the live swap: toggling
+    /// `invert_mouse_buttons` or the OS button swap between the
+    /// trigger press and the trim would otherwise leave the
+    /// trigger click in the macro and eat an earlier genuine
+    /// click stored on the opposite side. `None` until a primary
+    /// press records (and after one is filtered out, so a stale
+    /// side never qualifies a trim whose trigger press was not
+    /// recorded); survives `clear()` like the pins above.
+    last_primary_click_swapped: Option<bool>,
     /// Carried sub-notch scroll remainders (vertical, horizontal)
     /// in macOS scroll lines, each in `-1..=1` — see
     /// [`Recorder::on_macos_scroll`]. Cleared at start, on pause
@@ -429,6 +441,7 @@ impl Recorder {
             filtered_keys_down: Vec::new(),
             filtered_buttons_down: Vec::new(),
             recorded_buttons_down: Vec::new(),
+            last_primary_click_swapped: None,
             macos_scroll_remainder: (0, 0),
             commands_changed: None,
             accepting: Arc::new(AtomicBool::new(false)),
@@ -983,6 +996,12 @@ impl Recorder {
         });
         if !settings.enable_mouse_recording {
             if let Some(press) = press_code {
+                if press == MouseEventCodes::LeftButtonDown {
+                    // This primary press is not recorded, so it must
+                    // not leave an earlier press's stored side
+                    // qualifying a later trim.
+                    self.last_primary_click_swapped = None;
+                }
                 if !self.filtered_buttons_down.contains(&press) {
                     self.filtered_buttons_down.push(press);
                 }
@@ -1000,6 +1019,9 @@ impl Recorder {
             }
         } else if let Some(press) = press_code {
             self.filtered_buttons_down.retain(|c| *c != press);
+            if press == MouseEventCodes::LeftButtonDown {
+                self.last_primary_click_swapped = Some(swapped);
+            }
             // Pin the stored release side for this press. The raw
             // release code mirrors the press button; the live swap
             // decides which side it is stored as.
@@ -1292,6 +1314,7 @@ impl InputRecorder for Recorder {
         self.filtered_keys_down.clear();
         self.filtered_buttons_down.clear();
         self.recorded_buttons_down.clear();
+        self.last_primary_click_swapped = None;
         self.macos_scroll_remainder = (0, 0);
         self.commands.clear();
         self.recording = true;
@@ -1356,10 +1379,15 @@ impl InputRecorder for Recorder {
         // `invert_mouse_buttons`, so the trim must use the same effective
         // swap — with invert alone the trigger click is stored as Right*
         // and a host-only check would leave it in the macro while eating
-        // an earlier genuine click stored as Left*.
+        // an earlier genuine click stored as Left*. The swap that counts
+        // is the one at the trigger press, not the live one: either
+        // toggle can flip between that press and this trim, re-siding
+        // the qualification onto a genuine click. Fall back to the live
+        // swap only when no primary press was recorded this session.
         let removed = remove_last_mouse_clicks(
             &mut self.commands,
-            host.mouse_buttons_swapped() || settings.invert_mouse_buttons,
+            self.last_primary_click_swapped
+                .unwrap_or_else(|| host.mouse_buttons_swapped() || settings.invert_mouse_buttons),
             settings.enable_mouse_recording,
         );
         if removed > 0 {
@@ -2452,6 +2480,87 @@ mod tests {
         ];
         assert_eq!(remove_last_mouse_clicks(&mut cmds, true, true), 0);
         assert_eq!(cmds.len(), 3);
+    }
+
+    /// The pause/stop trigger click is stored under the swap in
+    /// effect at its press (its release side is pinned there), so
+    /// toggling `invert_mouse_buttons` or the OS button swap
+    /// between that press and the trim must not re-side the trim:
+    /// qualifying by the live swap leaves the trigger click in the
+    /// macro and instead eats an earlier genuine click stored on
+    /// the opposite side.
+    #[test]
+    fn trim_last_mouse_clicks_uses_swap_at_trigger_press() {
+        let codes = |rec: &Recorder| -> Vec<MouseEventCodes> {
+            rec.commands().iter().filter_map(mouse_code).collect()
+        };
+
+        // Genuine Left pair (invert off), trigger press stored as
+        // Right (invert on), invert toggled back off mid-hold: the
+        // trim must remove the Right trigger pair, not the Left
+        // genuine pair.
+        let (mut rec, mut host, mut settings) = started_recorder(0);
+        host.tick_ms = 10;
+        rec.on_mouse_button(5, 5, MouseEventCodes::LeftButtonDown, &host, &settings);
+        host.tick_ms = 20;
+        rec.on_mouse_button(5, 5, MouseEventCodes::LeftButtonUp, &host, &settings);
+        settings.invert_mouse_buttons = true;
+        host.tick_ms = 30;
+        rec.on_mouse_button(9, 9, MouseEventCodes::LeftButtonDown, &host, &settings);
+        settings.invert_mouse_buttons = false;
+        host.tick_ms = 40;
+        rec.on_mouse_button(9, 9, MouseEventCodes::LeftButtonUp, &host, &settings);
+        rec.trim_last_mouse_clicks(&host, &settings);
+        assert_eq!(
+            codes(&rec),
+            vec![
+                MouseEventCodes::LeftButtonDown,
+                MouseEventCodes::LeftButtonUp,
+            ]
+        );
+
+        // Mirror image: genuine Right pair, trigger stored as Left,
+        // invert toggled on before the trim.
+        let (mut rec, mut host, mut settings) = started_recorder(0);
+        host.tick_ms = 10;
+        rec.on_mouse_button(5, 5, MouseEventCodes::RightButtonDown, &host, &settings);
+        host.tick_ms = 20;
+        rec.on_mouse_button(5, 5, MouseEventCodes::RightButtonUp, &host, &settings);
+        host.tick_ms = 30;
+        rec.on_mouse_button(9, 9, MouseEventCodes::LeftButtonDown, &host, &settings);
+        host.tick_ms = 40;
+        rec.on_mouse_button(9, 9, MouseEventCodes::LeftButtonUp, &host, &settings);
+        settings.invert_mouse_buttons = true;
+        rec.trim_last_mouse_clicks(&host, &settings);
+        assert_eq!(
+            codes(&rec),
+            vec![
+                MouseEventCodes::RightButtonDown,
+                MouseEventCodes::RightButtonUp,
+            ]
+        );
+
+        // The OS button swap toggling between the trigger press
+        // and the trim pins the same way.
+        let (mut rec, mut host, settings) = started_recorder(0);
+        host.tick_ms = 10;
+        rec.on_mouse_button(5, 5, MouseEventCodes::LeftButtonDown, &host, &settings);
+        host.tick_ms = 20;
+        rec.on_mouse_button(5, 5, MouseEventCodes::LeftButtonUp, &host, &settings);
+        host.buttons_swapped = true;
+        host.tick_ms = 30;
+        rec.on_mouse_button(9, 9, MouseEventCodes::LeftButtonDown, &host, &settings);
+        host.tick_ms = 40;
+        rec.on_mouse_button(9, 9, MouseEventCodes::LeftButtonUp, &host, &settings);
+        host.buttons_swapped = false;
+        rec.trim_last_mouse_clicks(&host, &settings);
+        assert_eq!(
+            codes(&rec),
+            vec![
+                MouseEventCodes::LeftButtonDown,
+                MouseEventCodes::LeftButtonUp,
+            ]
+        );
     }
 
     // ---- merge modes ----
