@@ -788,9 +788,18 @@ fn play_file_headless_platform(
     // binary text. A foreign executable (no embedded payload) fails
     // loudly, like the runner. Plain `.mcr` and any other text file
     // keep the recorder contract below.
+    // A leading-dot `.mcrpack` file name has NO `Path::extension()`
+    // in Rust, but it is still a pack — check the whole file name
+    // as well, or `--play .mcrpack` falls into the plain-text
+    // contract (full recorder settings, exit-1-on-empty) while
+    // `openrecorder-run .mcrpack` plays the same file as a pack
+    // (trailer settings, exit-0-on-empty).
     let is_pack = path
         .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("mcrpack"));
+        .is_some_and(|e| e.eq_ignore_ascii_case("mcrpack"))
+        || path
+            .file_name()
+            .is_some_and(|n| n.eq_ignore_ascii_case(".mcrpack"));
     match crate::payload_from_bytes(&bytes) {
         Ok((text, crate::PayloadSource::CompiledExe)) => crate::play_payload_source_headless_with(
             &text,
@@ -1594,6 +1603,13 @@ mod tests {
             ("empty.mcrpack", String::new()),
             ("trailer.mcrpack", trailer.to_string()),
             ("keys.MCRPACK", format!("DELAY : 1\n{trailer}")),
+            // A file literally named `.mcrpack` is a pack too:
+            // `Path::extension()` is `None` for leading-dot names,
+            // so an extension-only check misclassifies it as plain
+            // text (full recorder settings, exit-1-on-empty) while
+            // the runner plays the same file as a pack.
+            (".mcrpack", String::new()),
+            (".MCRPACK", trailer.to_string()),
         ] {
             let pack = dir.join(name);
             std::fs::write(&pack, &text).unwrap();
