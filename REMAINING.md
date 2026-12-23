@@ -6,6 +6,23 @@ verified on the target platform.
 
 ## Snapshot (2026-12-17)
 
+- Two more audit slices merged 2026-12-23
+  (merged head 9a1c9ea, targeted green `-j1` Xvfb:
+  ui lib 11/0): importing a file with no commands no
+  longer logs a phantom undo entry - Undo no longer
+  lights up for a no-op Ctrl+Z, a pending redo tail
+  survives an empty import, and no scroll jump is
+  queued; Save As / Compile-to-EXE on Linux/macOS now
+  confirm before overwriting when the default
+  extension was appended after the native picker
+  returned (typing `foo` no longer silently overwrites
+  an existing `foo.mcr`/`foo.exe` the picker never
+  asked about), while an exact-name pick still relies
+  on the native prompt and is not asked twice.
+  Residuals: dangling-symlink save targets do not
+  prompt (no existing data is lost), real
+  Windows/macOS/desktop behaviour remains DOC-20,
+  maintainer decisions, glyph/halftone oracle.
 - Two held audit slices drained and merged 2026-12-23
   (merged head a6f908d, targeted green `-j1`: engine lib
   7/0 open_url, ui lib 48/0 + launcher bin 12/0 Xvfb):
