@@ -3402,11 +3402,17 @@ fn open_edit_dialog(
     // entry's own path when the field cannot hold its name
     // (non-UTF-8, or a CR/LF the single-line field destroys — see
     // `launcher_dialogs::verbatim_seed_path`) until Browse replaces
-    // it with the picked file. The draft honours it only while the
-    // field still shows its display spelling, so a hotkey-only edit
-    // of such an entry — or a non-UTF-8 pick — commits the file
-    // actually named instead of the mangled display text.
-    let verbatim_path = Rc::new(RefCell::new(launcher_dialogs::verbatim_seed_path(&entry)));
+    // it with the picked file, paired with the field text as first
+    // displayed so Browse can tell an untouched field from an edit
+    // to a spelling that normalises alike. The draft honours the
+    // verbatim path only while the field still shows its display
+    // spelling, so a hotkey-only edit of such an entry — or a
+    // non-UTF-8 pick — commits the file actually named instead of
+    // the mangled display text.
+    let browse_seed = Rc::new(RefCell::new(launcher_dialogs::EditBrowseSeed::new(
+        form.get_path_text().to_string(),
+        launcher_dialogs::verbatim_seed_path(&entry),
+    )));
 
     // `MacroHotkey.OpenForEditing`: `UnregisterAllHotkeys()` before
     // `ShowDialog`, `RegisterAllHotkeys()` after — hotkeys must not fire
@@ -3426,7 +3432,7 @@ fn open_edit_dialog(
             is_new,
             ghost_slot,
             &window_weak,
-            &verbatim_path,
+            &browse_seed,
         )
     }));
     if let Err(payload) = result {
@@ -3463,13 +3469,13 @@ fn edit_dialog_modal(
     is_new: bool,
     ghost_slot: Option<usize>,
     window_weak: &slint::Weak<LauncherWindow>,
-    verbatim_path: &Rc<RefCell<Option<std::path::PathBuf>>>,
+    browse_seed: &Rc<RefCell<launcher_dialogs::EditBrowseSeed>>,
 ) {
     {
         let weak = form.as_weak();
         let state = Rc::clone(state);
         let window_weak = window_weak.clone();
-        let verbatim_path = Rc::clone(verbatim_path);
+        let browse_seed = Rc::clone(browse_seed);
         form.on_ok(move || {
             guard_ui_action(|| {
                 let Some(form) = weak.upgrade() else { return };
@@ -3482,7 +3488,10 @@ fn edit_dialog_modal(
                 // the outer guard surfaces the ExceptionForm.
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let mut draft = launcher_dialogs::HotkeyDraft::from_form(&form);
-                    draft.verbatim_path = verbatim_path.borrow().clone();
+                    draft.verbatim_path = browse_seed
+                        .borrow()
+                        .verbatim_path()
+                        .map(|p| p.to_path_buf());
                     // Ghost row: `commit_edit` writes the store — a ghost
                     // has no store slot, so commit onto the snapshot like
                     // C#'s `EditedMacroHotkey` field writes + `FormatListItem`.
@@ -3690,22 +3699,22 @@ fn edit_dialog_modal(
     }
     {
         let weak = form.as_weak();
-        let verbatim_path = Rc::clone(verbatim_path);
+        let browse_seed = Rc::clone(browse_seed);
         form.on_browse(move || {
             guard_ui_action(|| {
                 // `btnBrowse_Click`: InitialDirectory =
                 // GetDirectoryName(tbPath.Text), filter "Macro files|*.mcr".
-                // When the field still shows a verbatim path's display
-                // spelling — as the single-line field hands it back,
-                // LF already turned into a space — seed from that
-                // path's real directory (see
-                // `launcher_dialogs::browse_initial_dir_for_field`).
+                // While the field still shows the display spelling
+                // captured for the verbatim path behind it — as the
+                // single-line field hands it back, LF already turned
+                // into a space — seed from that path's real
+                // directory; text edited away from that display
+                // seeds from the typed spelling, even one that
+                // normalises alike (see
+                // `launcher_dialogs::EditBrowseSeed`).
                 let Some(form) = weak.upgrade() else { return };
                 let text = form.get_path_text();
-                let dir = launcher_dialogs::browse_initial_dir_for_field(
-                    text.as_ref(),
-                    verbatim_path.borrow().as_deref(),
-                );
+                let dir = browse_seed.borrow().seed_dir(text.as_ref());
                 if let Some(path) = openrecorder_ui::dialog_shell::pick_file_dialog(
                     &[("Macro files", &["mcr"])],
                     dir.as_deref(),
@@ -3715,9 +3724,13 @@ fn edit_dialog_modal(
                     // The field shows the lossy spelling; the picked
                     // file itself rides verbatim into the draft, so
                     // OK stores (and replay opens) the file actually
-                    // picked, non-UTF-8 name included.
+                    // picked, non-UTF-8 name included. The display
+                    // spelling is read back from the field so the
+                    // next Browse judges untouched against what the
+                    // field actually holds for this pick.
                     form.set_path_text(path.to_string_lossy().into_owned().into());
-                    *verbatim_path.borrow_mut() = Some(path);
+                    let display = form.get_path_text().to_string();
+                    browse_seed.borrow_mut().record_pick(path, display);
                 }
             });
         });
