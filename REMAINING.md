@@ -7,6 +7,25 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two held audit slices drained and merged 2026-12-23
+  (merged head a6f908d, targeted green `-j1`: engine lib
+  7/0 open_url, ui lib 48/0 + launcher bin 12/0 Xvfb):
+  launcher sort and type-ahead search now fold canonical
+  spellings together (precomposed vs decomposed accents
+  and NBSP vs space sort/search in one place, repeated
+  decomposed type-ahead cycles instead of extending into
+  a needle that matches nothing; compatibility spellings
+  like ß/ﬁ stay distinct); the OPEN URL dialog only saves
+  http:// or https:// targets without control characters
+  (previously any text containing "http" saved, including
+  file:/protocol-handler/javascript: spellings and tab/NUL
+  host spoofs), test-launch refuses control characters,
+  and hand-edited playback fails as a launch error on NUL
+  anywhere or control characters in a URL-shaped target
+  (including quoted/padded spellings), while handler
+  schemes and local paths still dispatch verbatim.
+  Residuals: real Windows/macOS/desktop behaviour remains
+  DOC-20, maintainer decisions, glyph/halftone oracle.
+- Two held audit slices drained and merged 2026-12-23
   (merged head b1fe6a9, targeted green `-j1`: engine lib
   4/0, ui lib 3/0 Xvfb; a third slice, FIND PIXEL/IMAGE
   bounds, audited clean with no commit): crafted settings
