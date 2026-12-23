@@ -1621,9 +1621,11 @@ pub struct Edit2DialogHooks {
     /// [`EditDialogHooks::notify`]).
     pub notify: Option<Rc<dyn Fn(NotifyRequest)>>,
     /// The browse-button file picker (`OpenFileDialog`/`SaveFileDialog`
-    /// in C#). `Some(path)` fills the matching text field; `None` leaves
+    /// in C#), seeded from the field's current text so a second
+    /// Browse starts in the folder the field already names.
+    /// `Some(path)` fills the matching text field; `None` leaves
     /// it untouched (picker cancelled).
-    pub pick_file: Option<Rc<dyn Fn(BrowseTarget) -> Option<String>>>,
+    pub pick_file: Option<Rc<dyn Fn(BrowseTarget, &str) -> Option<String>>>,
     /// `EditMoveWndForm.btnGetWndPos` — resolves the window caption to
     /// its state + rect via `PlatformHost::window_info_by_title`
     /// (`WinApi.GetHWndByCaption` + `GetWindowState` +
@@ -1674,13 +1676,15 @@ fn dialog_is_open<C: ComponentHandle + ?Sized>(form: &C) -> bool {
 /// behind the dialog's close opens no picker, and a close processed
 /// while the picker was up drops the write-back instead of filling
 /// the hidden form.
-fn apply_browse<C, F>(
+fn apply_browse<C, G, F>(
     form_weak: &slint::Weak<C>,
     hooks: &Edit2DialogHooks,
     target: BrowseTarget,
+    get_text: G,
     set_text: F,
 ) where
     C: slint::ComponentHandle,
+    G: FnOnce(&C) -> String,
     F: FnOnce(&C, &str),
 {
     let Some(form) = form_weak.upgrade() else {
@@ -1692,7 +1696,8 @@ fn apply_browse<C, F>(
     let Some(pick) = &hooks.pick_file else {
         return;
     };
-    let Some(path) = pick(target) else {
+    let current = get_text(&form);
+    let Some(path) = pick(target, &current) else {
         return;
     };
     if dialog_is_open(&form) {
@@ -1719,9 +1724,13 @@ pub fn open_edit_file_open(
         let hooks = hooks.clone();
         form.on_browse_file(move || {
             crate::dialog_shell::guard_dialog_action(|| {
-                apply_browse(&weak, &hooks, BrowseTarget::FileOpenPath, |f, p| {
-                    f.set_path_text(p.into());
-                });
+                apply_browse(
+                    &weak,
+                    &hooks,
+                    BrowseTarget::FileOpenPath,
+                    |f| f.get_path_text().to_string(),
+                    |f, p| f.set_path_text(p.into()),
+                );
             })
         });
     }
@@ -1768,9 +1777,13 @@ pub fn open_edit_copy_file(
         let hooks = hooks.clone();
         form.on_browse_from(move || {
             crate::dialog_shell::guard_dialog_action(|| {
-                apply_browse(&weak, &hooks, BrowseTarget::CopyFileFrom, |f, p| {
-                    f.set_from_text(p.into());
-                });
+                apply_browse(
+                    &weak,
+                    &hooks,
+                    BrowseTarget::CopyFileFrom,
+                    |f| f.get_from_text().to_string(),
+                    |f, p| f.set_from_text(p.into()),
+                );
             })
         });
     }
@@ -1779,9 +1792,13 @@ pub fn open_edit_copy_file(
         let hooks = hooks.clone();
         form.on_browse_to(move || {
             crate::dialog_shell::guard_dialog_action(|| {
-                apply_browse(&weak, &hooks, BrowseTarget::CopyFileTo, |f, p| {
-                    f.set_to_text(p.into());
-                });
+                apply_browse(
+                    &weak,
+                    &hooks,
+                    BrowseTarget::CopyFileTo,
+                    |f| f.get_to_text().to_string(),
+                    |f, p| f.set_to_text(p.into()),
+                );
             })
         });
     }
@@ -1808,9 +1825,13 @@ pub fn open_edit_del_file(
         let hooks = hooks.clone();
         form.on_browse_file(move || {
             crate::dialog_shell::guard_dialog_action(|| {
-                apply_browse(&weak, &hooks, BrowseTarget::DelFilePath, |f, p| {
-                    f.set_path_text(p.into());
-                });
+                apply_browse(
+                    &weak,
+                    &hooks,
+                    BrowseTarget::DelFilePath,
+                    |f| f.get_path_text().to_string(),
+                    |f, p| f.set_path_text(p.into()),
+                );
             })
         });
     }
@@ -1837,9 +1858,13 @@ pub fn open_edit_if_file_exists(
         let hooks = hooks.clone();
         form.on_browse_file(move || {
             crate::dialog_shell::guard_dialog_action(|| {
-                apply_browse(&weak, &hooks, BrowseTarget::IfFileExistsPath, |f, p| {
-                    f.set_path_text(p.into());
-                });
+                apply_browse(
+                    &weak,
+                    &hooks,
+                    BrowseTarget::IfFileExistsPath,
+                    |f| f.get_path_text().to_string(),
+                    |f, p| f.set_path_text(p.into()),
+                );
             })
         });
     }
@@ -4518,7 +4543,7 @@ mod tests {
         let picked = Rc::new(Cell::new(false));
         let picked2 = picked.clone();
         let browse_hooks = Edit2DialogHooks {
-            pick_file: Some(Rc::new(move |_| {
+            pick_file: Some(Rc::new(move |_, _| {
                 picked2.set(true);
                 Some("picked.xyz".to_string())
             })),
@@ -4528,6 +4553,7 @@ mod tests {
             &form.as_weak(),
             &browse_hooks,
             BrowseTarget::IfFileExistsPath,
+            |f| f.get_path_text().to_string(),
             |f, path| f.set_path_text(path.into()),
         );
         assert!(!picked.get(), "browse on a closed dialog opened the picker");

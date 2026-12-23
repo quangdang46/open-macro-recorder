@@ -57,7 +57,7 @@ pub fn duplicate_label_warning_text(count: u64) -> Option<String> {
 /// empties the whole file (`parse_commands_lossy` exists for callers
 /// that want the valid prefix instead).
 pub trait MacroFileParser: Send + Sync {
-    fn parse_file(&self, path: &str) -> Vec<SharedCommand>;
+    fn parse_file(&self, path: &Path) -> Vec<SharedCommand>;
 }
 
 /// `MacroFileParser` that reads the file itself and delegates line
@@ -81,11 +81,13 @@ impl<F> MacroFileParser for FileMacroParser<F>
 where
     F: Fn(&str) -> Vec<SharedCommand> + Send + Sync,
 {
-    fn parse_file(&self, path: &str) -> Vec<SharedCommand> {
-        // C# File.Exists gate + ReadLines; any IO error -> empty list.
-        // `read_text_csharp` mirrors `File.OpenText` BOM sniffing + UTF-8
-        // lossy decode — invalid bytes never fail the read.
-        match crate::mcr::read_text_csharp(path) {
+    fn parse_file(&self, path: &Path) -> Vec<SharedCommand> {
+        // File.Exists gate + ReadLines; any IO error -> empty list.
+        // `read_text_csharp_path` mirrors `File.OpenText` BOM sniffing
+        // + UTF-8 lossy decode — invalid bytes never fail the read,
+        // and the path stays verbatim so a child beside a parent in
+        // a non-UTF-8 folder is the file actually read.
+        match crate::mcr::read_text_csharp_path(path) {
             Ok(text) => (self.parse_commands)(&text),
             Err(_) => Vec::new(),
         }
@@ -307,7 +309,7 @@ impl MacroCommandsCollection {
         &mut self,
         command: SharedCommand,
         depth: usize,
-        import_stack: &mut Vec<String>,
+        import_stack: &mut Vec<PathBuf>,
         base_dir: Option<PathBuf>,
     ) {
         let label_name = command
@@ -365,12 +367,10 @@ impl MacroCommandsCollection {
                 // its own stack on a cyclic include; this implementation keeps the
                 // PLAY MACRO command but skips inlining when the target
                 // is already on the import stack (never-crash policy).
-                let key = std::fs::canonicalize(&path)
-                    .map(|p| p.to_string_lossy().into_owned())
-                    .unwrap_or_else(|_| path.clone());
+                let key = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
                 if import_stack.iter().any(|p| p == &key) {
                     self.warn_play_macro_truncated(
-                        &path,
+                        &path.to_string_lossy(),
                         "it is already being played by an outer PLAY MACRO (a cycle)",
                     );
                     return;
@@ -391,7 +391,7 @@ impl MacroCommandsCollection {
                     // budget arbitrarily. Stop expanding mid-file too.
                     if self.commands.len() >= Self::PLAY_MACRO_MAX_COMMANDS {
                         self.warn_play_macro_truncated(
-                            &path,
+                            &path.to_string_lossy(),
                             "the total inlined-command limit was reached",
                         );
                         break;
@@ -413,7 +413,7 @@ impl MacroCommandsCollection {
                     // the CWD fallback as a bare name has no folder
                     // part, so its children keep resolving against
                     // the CWD — the folder it was actually found in.
-                    let child_base = Path::new(&path)
+                    let child_base = path
                         .parent()
                         .filter(|d| !d.as_os_str().is_empty())
                         .map(Path::to_path_buf);
@@ -440,7 +440,7 @@ impl MacroCommandsCollection {
 /// which name their own anchor) never re-anchor. A missing child in
 /// both places returns the CWD spelling verbatim, preserving the
 /// silent optional-child behaviour downstream.
-fn resolve_play_macro_path(path: &str, base_dir: Option<&Path>) -> String {
+fn resolve_play_macro_path(path: &str, base_dir: Option<&Path>) -> PathBuf {
     if let Some(base) = base_dir {
         if is_anchorable_relative(path) {
             // Same spelling leniency as the CWD resolution, in the
@@ -458,19 +458,17 @@ fn resolve_play_macro_path(path: &str, base_dir: Option<&Path>) -> String {
                 candidates.push(base.join(unquoted.replace('\\', "/")));
             }
             for candidate in candidates {
-                // The parser trait is `&str`-typed; a non-UTF-8
-                // anchor folder cannot be spelled through it, so
-                // such a candidate is skipped and the CWD spelling
-                // below decides, as before anchoring existed.
-                if let Some(spelling) = candidate.to_str() {
-                    if crate::macro_path::literal_entry_exists(spelling) {
-                        return spelling.to_string();
-                    }
+                // Verbatim `Path` throughout: a non-UTF-8 anchor
+                // folder still names its sibling child, instead of
+                // falling back to a same-named CWD file (or silently
+                // dropping the child when the CWD has none).
+                if std::fs::symlink_metadata(&candidate).is_ok() {
+                    return candidate;
                 }
             }
         }
     }
-    crate::macro_path::resolve_existing(path).into_owned()
+    PathBuf::from(crate::macro_path::resolve_existing(path).into_owned())
 }
 
 /// True when `path` is a plain relative spelling that may anchor to
@@ -837,8 +835,11 @@ mod tests {
     }
 
     impl MacroFileParser for MapParser {
-        fn parse_file(&self, path: &str) -> Vec<SharedCommand> {
-            self.files.get(path).cloned().unwrap_or_default()
+        fn parse_file(&self, path: &Path) -> Vec<SharedCommand> {
+            self.files
+                .get(path.to_str().unwrap_or_default())
+                .cloned()
+                .unwrap_or_default()
         }
     }
 
@@ -1120,8 +1121,8 @@ mod tests {
         // parser (a shared Arc would accumulate both suffixes).
         struct DiamondParser;
         impl MacroFileParser for DiamondParser {
-            fn parse_file(&self, path: &str) -> Vec<SharedCommand> {
-                match path {
+            fn parse_file(&self, path: &Path) -> Vec<SharedCommand> {
+                match path.to_str().unwrap_or_default() {
                     "b.mcr" => vec![play("d.mcr"), label("b")],
                     "c.mcr" => vec![play("d.mcr"), label("c")],
                     "d.mcr" => vec![label("d")],
@@ -1683,10 +1684,10 @@ mod tests {
                 .map(|_| stub())
                 .collect::<Vec<SharedCommand>>()
         });
-        let cmds = p.parse_file("tests/fixtures/mcr/playmacro_child.mcr");
+        let cmds = p.parse_file(Path::new("tests/fixtures/mcr/playmacro_child.mcr"));
         assert_eq!(cmds.len(), 3);
         assert!(p
-            .parse_file("tests/fixtures/mcr/does_not_exist.mcr")
+            .parse_file(Path::new("tests/fixtures/mcr/does_not_exist.mcr"))
             .is_empty());
     }
 
@@ -1983,6 +1984,60 @@ mod poison_tests {
         doc.set_inline_play_macro(true);
         doc.add(play("child.mcr"));
         assert_eq!(doc.len(), 2);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Regression: an anchor folder whose name is not valid UTF-8
+    /// (a macro kept in such a folder, opened/launched by its
+    /// verbatim path) could not be spelled through the `&str`-typed
+    /// parser, so the anchored candidate was skipped and resolution
+    /// fell back to the CWD — silently dropping the sibling child,
+    /// or running a same-named CWD file instead. The nested row
+    /// must re-anchor inside the same non-UTF-8 folder too.
+    #[cfg(unix)]
+    #[test]
+    fn play_macro_relative_anchors_into_non_utf8_folder() {
+        use std::os::unix::ffi::OsStrExt;
+        let root = anchor_temp_dir("nonutf8");
+        let folder = root.join(std::ffi::OsStr::from_bytes(b"macros-\xff"));
+        write_macro(&folder.join("child.mcr"), "PLAY MACRO : grand.mcr\n");
+        write_macro(&folder.join("grand.mcr"), "LABEL : grand\n");
+
+        let mut c = real_parser_collection();
+        c.set_play_macro_anchor_file(Some(&folder.join("main.mcr")));
+        c.add(play("child.mcr"));
+        assert_eq!(c.len(), 3, "{:?}", c.to_lines());
+        assert!(c.label_index("grand#ext2").is_some(), "{:?}", c.to_lines());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// An absolute PLAY MACRO path names its own file: the anchor
+    /// folder's same-named decoy must never shadow it. A parent
+    /// reached through a symlinked folder anchors through the link
+    /// (the folder the user opened the macro from), so its sibling
+    /// child is found.
+    #[cfg(unix)]
+    #[test]
+    fn play_macro_absolute_path_and_symlinked_parent_folder() {
+        let root = anchor_temp_dir("abs-symlink");
+        write_macro(&root.join("elsewhere/child.mcr"), "LABEL : right\n");
+        write_macro(&root.join("home/child.mcr"), "LABEL : wrong\n");
+
+        let mut c = real_parser_collection();
+        c.set_play_macro_anchor_file(Some(&root.join("home/main.mcr")));
+        c.add(play(&root.join("elsewhere/child.mcr").to_string_lossy()));
+        assert_eq!(c.len(), 2, "{:?}", c.to_lines());
+        assert!(c.label_index("right#ext1").is_some());
+        assert!(c.label_index("wrong#ext1").is_none());
+
+        std::os::unix::fs::symlink(root.join("home"), root.join("link")).unwrap();
+        let mut c = real_parser_collection();
+        c.set_play_macro_anchor_file(Some(&root.join("link/main.mcr")));
+        c.add(play("child.mcr"));
+        assert_eq!(c.len(), 2, "{:?}", c.to_lines());
+        assert!(c.label_index("wrong#ext1").is_some());
 
         let _ = std::fs::remove_dir_all(&root);
     }
