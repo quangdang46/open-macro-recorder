@@ -49,6 +49,7 @@ use openrecorder_engine::command::{
     MacroCommand, MouseDialogFields, SharedCommand, WaitForProcessDialogFields,
     WaitForUserDialogFields, WaitForWindowDialogFields,
 };
+use openrecorder_engine::commands_wait::wait_process_name_is_blank;
 use openrecorder_engine::primitives::{
     canonical_hotkey_vk, culture_contains, hotkey_chords_collide, key_name_by_vk, vk_by_key_name,
     CoordinatesMode, HotkeyModifiers, KeyboardEventType, MouseEventCodes,
@@ -1564,19 +1565,23 @@ impl WaitForProcessDraft {
 
     /// `SaveCommand`: blank (after `Trim`) name -> MessageBox +
     /// `PreventFormClose`; otherwise the text is saved verbatim.
+    /// A name that is only whitespace around the ".exe" suffix
+    /// playback strips (".exe" alone) is blank too: it would
+    /// match every running process, so saving it would store a
+    /// wait that never waits for the named process.
     pub fn apply(&self, cmd: &mut dyn MacroCommand) -> Result<(), DialogReject> {
         let prev = match cmd.edit_dialog_fields() {
             Some(EditDialogFields::WaitForProcess(f)) => f,
             _ => return Err(DialogReject::WrongCommand),
         };
-        if self.process_name_text.trim().is_empty() {
+        let process_name = single_line_text(&self.process_name_text);
+        if wait_process_name_is_blank(&process_name) {
             return Err(DialogReject::MessageFocused {
                 text: "Enter a process name please",
                 focus: "processes",
             });
         }
         let timeout = parse_clamped(&self.timeout_text, 0, WAIT_TIMEOUT_MAX, "Wait timeout")?;
-        let process_name = single_line_text(&self.process_name_text);
         reject_caption_unrepresentable(&process_name)?;
         reject_unmatchable_regex(
             &process_name,
@@ -2882,6 +2887,23 @@ mod tests {
                 focus: "processes",
             })
         );
+
+        // ".exe" alone (any case, whitespace around it) strips to
+        // the empty pattern at playback, which matches every
+        // process — reject it like a blank name, untouched.
+        for name in [".exe", ".EXE", " .exe", ".exe\r"] {
+            let mut blank = draft.clone();
+            blank.process_name_text = name.to_string();
+            assert_eq!(
+                blank.apply(&mut cmd),
+                Err(DialogReject::MessageFocused {
+                    text: "Enter a process name please",
+                    focus: "processes",
+                }),
+                "name {name:?} must be rejected"
+            );
+            assert_eq!(cmd.process_name, "notepad");
+        }
 
         draft.apply(&mut cmd).unwrap();
         assert_eq!(cmd.process_name, "notepad");

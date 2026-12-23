@@ -852,6 +852,19 @@ impl MacroCommand for WaitForWindowCommand {
     }
 }
 
+/// Whether a WAIT FOR PROCESS name names nothing: blank, or only
+/// whitespace around the trailing ".exe" the matcher strips before
+/// matching (so ".exe" alone strips to the empty pattern, which
+/// matches every running process). Shared by playback and the edit
+/// dialog so a name the dialog accepts never errors at playback.
+pub fn wait_process_name_is_blank(name: &str) -> bool {
+    let stripped = match name.get(name.len().saturating_sub(4)..) {
+        Some(suffix) if suffix.eq_ignore_ascii_case(".exe") => &name[..name.len() - 4],
+        _ => name,
+    };
+    stripped.trim().is_empty()
+}
+
 /// Port of `WaitForProcessCommand` (`WAIT FOR PROCESS : ...`).
 pub struct WaitForProcessCommand {
     pub process_name: String,
@@ -881,6 +894,21 @@ impl WaitForProcessCommand {
 
 impl MacroCommand for WaitForProcessCommand {
     fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
+        // Blank name: invalid in the edit dialog, reachable from a
+        // hand-edited file (and ".exe" alone, which the matcher
+        // strips to the empty pattern). The empty pattern matches
+        // every running process, so appear mode would return at
+        // once and disappear mode would wait for every process to
+        // exit (forever at timeout 0); a spaces-only name matches
+        // only names containing spaces, so appear can likewise
+        // hang unexplained. Fail clearly before polling, like
+        // WAIT FOR WINDOW; a stop already set stays silent.
+        if wait_process_name_is_blank(&self.process_name) {
+            if ctx.playback.is_stopped() {
+                return None;
+            }
+            panic!("WAIT FOR PROCESS: process name is empty");
+        }
         // C# calls `IfProcessExistsCommand.FindProcessByName(ProcessName,
         // TreatAsRegex)` directly — the shared matcher strips ONE
         // trailing ".exe" itself for every pass, so the RAW name goes
@@ -2056,6 +2084,42 @@ mod tests {
         f.playback.stopped.set(true);
         WaitForWindowCommand::new().process(&mut f.ctx());
         assert_eq!(f.host.window_exists_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn wait_for_process_blank_name_errors_without_polling() {
+        // Hand-edited blank name (the dialog rejects it), including
+        // ".exe" alone, which the matcher strips to the empty
+        // pattern that matches every running process: appear
+        // returned at once and disappear waited for every process
+        // to exit. Fail clearly before polling, in both modes; a
+        // stop already set stays silent.
+        for name in ["", "   ", "\t", ".exe", ".EXE", " .exe"] {
+            for exists in [true, false] {
+                for regex in [false, true] {
+                    let mut f = Fixture::new();
+                    f.host.process_exists_result = true;
+                    *f.host.last_process_name.lock().unwrap() = "sentinel".to_string();
+                    let mut cmd = WaitForProcessCommand::new();
+                    cmd.process_name = name.to_string();
+                    cmd.exists = exists;
+                    cmd.treat_as_regex = regex;
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        cmd.process(&mut f.ctx());
+                    }));
+                    assert!(result.is_err(), "name {name:?} exists={exists}");
+                    assert_eq!(
+                        f.host.last_process_name.lock().unwrap().clone(),
+                        "sentinel",
+                        "name {name:?} was polled"
+                    );
+                }
+            }
+        }
+        let mut f = Fixture::new();
+        f.playback.stopped.set(true);
+        WaitForProcessCommand::new().process(&mut f.ctx());
+        assert!(f.host.last_process_name.lock().unwrap().is_empty());
     }
 
     #[test]
