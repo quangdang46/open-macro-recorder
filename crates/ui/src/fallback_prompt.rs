@@ -551,21 +551,82 @@ pub fn file_fallback_needed() -> bool {
 /// instead of growing without bound (a helper that dies on every
 /// prompt must not fill the disk). Best-effort — a log failure
 /// leaves the stderr note as the only trace, never a panic.
+///
+/// The path is app-chosen, never user-chosen, so nothing already
+/// sitting there may be written through: a symlink or hard link
+/// at the log path pointing at a user file must not have that
+/// file appended to — or, past the cap, truncated away — and a
+/// FIFO/device there must not park this failure path waiting for
+/// a reader. Only a regular file at the path itself is appended
+/// to; a fresh log is created exclusively and owner-only on Unix,
+/// like the JSON stores beside it.
 fn append_failure_log(path: &std::path::Path, line: &str) {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let oversized = std::fs::metadata(path).is_ok_and(|m| m.len() > 256 * 1024);
+    let existing = match std::fs::symlink_metadata(path) {
+        Ok(md) if md.file_type().is_file() => Some(md),
+        // Symlink, directory, FIFO, device: not ours to write.
+        Ok(_) => return,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => return,
+    };
+    #[cfg(unix)]
+    if let Some(md) = &existing {
+        use std::os::unix::fs::MetadataExt;
+        // A hard-linked log would rewrite the file's other name.
+        if md.nlink() > 1 {
+            return;
+        }
+    }
+    let oversized = existing.as_ref().is_some_and(|m| m.len() > 256 * 1024);
     let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create(true);
-    if oversized {
-        opts.truncate(true);
-    } else {
-        opts.append(true);
+    opts.write(true).append(true);
+    if existing.is_none() {
+        // Exclusive: a node planted after the check above (link,
+        // FIFO, another process's file) fails the open instead of
+        // being followed or truncated.
+        opts.create_new(true);
     }
-    if let Ok(mut file) = opts.open(path) {
-        let _ = writeln!(file, "{line}");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
     }
+    let Ok(mut file) = opts.open(path) else {
+        return;
+    };
+    // The opened handle must be the regular file the check saw
+    // (or the one just created): a swap between check and open
+    // must not redirect the write — or the rotation truncation
+    // below, which therefore runs only after this verification,
+    // never as an open flag.
+    let Ok(opened) = file.metadata() else {
+        return;
+    };
+    if !opened.is_file() {
+        return;
+    }
+    #[cfg(unix)]
+    if let Some(md) = &existing {
+        use std::os::unix::fs::MetadataExt;
+        if opened.dev() != md.dev() || opened.ino() != md.ino() || opened.nlink() > 1 {
+            return;
+        }
+    }
+    #[cfg(unix)]
+    {
+        // A log an older build created group/world-readable is
+        // tightened before more records land in it.
+        use std::os::unix::fs::PermissionsExt;
+        if opened.permissions().mode() & 0o077 != 0 {
+            let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+        }
+    }
+    if oversized && file.set_len(0).is_err() {
+        return;
+    }
+    let _ = writeln!(file, "{line}");
 }
 
 /// One log record: `ts=<unix-secs> mode=<n> title=<escaped>
@@ -1134,6 +1195,73 @@ mod tests {
         std::fs::write(&path, "x".repeat(300 * 1024)).unwrap();
         append_failure_log(&path, "fresh");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "fresh\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The log path is app-chosen, never user-chosen, so nothing
+    /// already sitting there may be written through: a symlink (or
+    /// hard link) at `fallback-prompt.log` pointing at a user file
+    /// must not have that file appended to — or, past the size cap,
+    /// truncated away — and a FIFO there must not park the failure
+    /// path waiting for a reader. A fresh log is owner-only, like
+    /// the JSON stores beside it.
+    #[cfg(unix)]
+    #[test]
+    fn failure_log_never_writes_through_links_or_non_regular() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let dir = std::env::temp_dir().join(format!(
+            "openrecorder-fallback-log-link-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("fallback-prompt.log");
+
+        // Fresh log: created owner-only.
+        append_failure_log(&log, "first");
+        let mode = std::fs::metadata(&log).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "fresh log mode {mode:o}");
+
+        // A loose-mode log from an older build is tightened.
+        std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o644)).unwrap();
+        append_failure_log(&log, "second");
+        let mode = std::fs::metadata(&log).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "tightened log mode {mode:o}");
+        std::fs::remove_file(&log).unwrap();
+
+        // Symlink to a small user file: no append through it.
+        let small = dir.join("small.txt");
+        std::fs::write(&small, "keep me\n").unwrap();
+        symlink(&small, &log).unwrap();
+        append_failure_log(&log, "must not land");
+        assert_eq!(std::fs::read_to_string(&small).unwrap(), "keep me\n");
+        std::fs::remove_file(&log).unwrap();
+
+        // Symlink to a user file past the cap: no truncation.
+        let big = dir.join("big.txt");
+        std::fs::write(&big, "y".repeat(300 * 1024)).unwrap();
+        symlink(&big, &log).unwrap();
+        append_failure_log(&log, "must not land");
+        assert_eq!(std::fs::metadata(&big).unwrap().len(), 300 * 1024);
+        std::fs::remove_file(&log).unwrap();
+
+        // Hard link: the other name's file is not ours to rewrite.
+        let linked = dir.join("linked.txt");
+        std::fs::write(&linked, "keep me too\n").unwrap();
+        std::fs::hard_link(&linked, &log).unwrap();
+        append_failure_log(&log, "must not land");
+        assert_eq!(std::fs::read_to_string(&linked).unwrap(), "keep me too\n");
+        std::fs::remove_file(&log).unwrap();
+
+        // FIFO: refused outright instead of blocking on open.
+        let fifo = dir.join("fifo");
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success());
+        symlink(&fifo, &log).unwrap();
+        append_failure_log(&log, "must not land");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
