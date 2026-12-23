@@ -2804,17 +2804,19 @@ pub fn open_edit_message_box(
 }
 
 /// Instantiate, populate and show `EditPlayMacroForm`. `browse` is the
-/// shell's `.mcr` file picker, called with the field text and the
-/// stored value it was loaded from (the seed must come from the
-/// stored spelling while the field is untouched — the single-line
-/// field mangles a stored CR/LF directory component) — return the
-/// picked path (the specified `OpenFileDialog` filter is
+/// shell's `.mcr` file picker, called with the field text, the
+/// stored value it was loaded from, and the field text as first
+/// displayed (the seed must come from the stored spelling while
+/// the field is untouched — the single-line field mangles a
+/// stored CR/LF directory component — and from the typed
+/// spelling once the text is edited away from that display) —
+/// return the picked path (the specified `OpenFileDialog` filter is
 /// `Macro files (*.mcr)|*.mcr|All files (*.*)|*.*`) or `None` on
 /// cancel; the path is written into the form like
 /// `txPath.Text = dialog.FileName`.
 pub fn open_edit_play_macro(
     cmd: SharedCommand,
-    browse: Option<Rc<dyn Fn(&str, &str) -> Option<String>>>,
+    browse: Option<Rc<dyn Fn(&str, &str, &str) -> Option<String>>>,
     hooks: EditDialogHooks,
     on_closed: impl FnOnce(DialogOutcome) + 'static,
 ) -> Result<(), slint::PlatformError> {
@@ -2871,6 +2873,7 @@ pub fn open_edit_play_macro(
         let browse = browse.clone();
         let session = session.clone();
         let stored = draft.path.clone();
+        let initial_display = form.get_path().to_string();
         form.on_browse(move || {
             crate::dialog_shell::guard_dialog_action(|| {
                 if session_finished(&session) {
@@ -2879,7 +2882,7 @@ pub fn open_edit_play_macro(
                 let (Some(f), Some(b)) = (weak.upgrade(), &browse) else {
                     return;
                 };
-                if let Some(path) = b(&f.get_path(), &stored) {
+                if let Some(path) = b(&f.get_path(), &stored, &initial_display) {
                     f.set_path(path.as_str().into());
                 }
             })

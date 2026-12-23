@@ -348,6 +348,37 @@ pub fn browse_initial_dir_for_field(text: &str, verbatim: Option<&Path>) -> Opti
     browse_initial_dir(text)
 }
 
+/// [`browse_initial_dir_for_field`] plus the field text as first
+/// displayed when the dialog opened. The normalised untouched
+/// check alone cannot tell an edit to a spelling that normalises
+/// alike from the mangled display: a stored CR directory edited
+/// to its CR-less namesake (or the reverse paste) normalises to
+/// the stored text, so the verbatim folder captured at open won
+/// over the folder the user had just typed. A field whose text
+/// still equals its initial display — or that display with the
+/// single-line field's LF-to-space mangle applied, when the
+/// mangle lands after the capture — is untouched and keeps the
+/// verbatim seed; any other text is an edit and seeds from the
+/// typed spelling, a typed CR folder included (the field keeps
+/// the CR, normalisation would drop it onto the namesake).
+pub fn browse_initial_dir_for_field_display(
+    text: &str,
+    verbatim: Option<&Path>,
+    initial_display: &str,
+) -> Option<PathBuf> {
+    if text == initial_display || text == initial_display.replace('\n', " ") {
+        return browse_initial_dir_for_field(text, verbatim);
+    }
+    if text.contains('\r') {
+        if let Some(seed) =
+            browse_seed_candidate(Path::new(text)).and_then(|c| resolve_browse_seed(&c))
+        {
+            return Some(seed);
+        }
+    }
+    browse_initial_dir(text)
+}
+
 /// Duplicate-chord rejection shared by the edit dialog and the
 /// enable checkbox, in the same voice as the Settings hotkey
 /// conflict messages.
