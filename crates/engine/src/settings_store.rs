@@ -4103,6 +4103,81 @@ fn preserve_existing_store_before_overwrite(
     refuse_unpreserved_overwrite(path, effective)
 }
 
+/// Whether a single path component is a reserved Windows device
+/// name. The device check is on the stem before the first dot
+/// (trailing spaces stripped from it), case-insensitive, so
+/// `nul.txt`, `NUL.tar.gz` and `CON .mcr` are the device just as
+/// much as `NUL` and `CON` are — writing there reports success
+/// for a file that was never created (the null device discards
+/// it, the console displays it). The reserved stems are `CON`,
+/// `PRN`, `AUX`, `NUL`, `CONIN$`, `CONOUT$`, `COM1`–`COM9` and
+/// `LPT1`–`LPT9`, including the superscript-digit spellings
+/// `COM¹`–`COM³` and `LPT¹`–`LPT³`. `COM0`/`LPT0` and
+/// two-digit ports (`COM10`) are not reserved by the Win32
+/// namespace and pass. Byte-wise is exact: the stems are ASCII
+/// apart from the superscript digits, whose UTF-8 encoding
+/// (`C2 B9`/`B2`/`B3`) is also their WTF-8 encoding in a Windows
+/// `OsStr`. Pure and platform-independent so the logic is
+/// testable everywhere; only the refusal built on it is
+/// Windows-gated (see [`ensure_not_reserved_windows_device_path`]).
+pub fn windows_reserved_device_component(bytes: &[u8]) -> bool {
+    let stem_end = bytes.iter().position(|&b| b == b'.').unwrap_or(bytes.len());
+    let mut stem = &bytes[..stem_end];
+    while matches!(stem.last(), Some(b' ')) {
+        stem = &stem[..stem.len() - 1];
+    }
+    if [&b"CON"[..], b"PRN", b"AUX", b"NUL", b"CONIN$", b"CONOUT$"]
+        .iter()
+        .any(|reserved| stem.eq_ignore_ascii_case(reserved))
+    {
+        return true;
+    }
+    let port_prefix = stem.len() >= 3
+        && (stem[..3].eq_ignore_ascii_case(b"COM") || stem[..3].eq_ignore_ascii_case(b"LPT"));
+    port_prefix
+        && ((stem.len() == 4 && matches!(stem[3], b'1'..=b'9'))
+            || (stem.len() == 5 && stem[3] == 0xC2 && matches!(stem[4], 0xB9 | 0xB2 | 0xB3)))
+}
+
+/// Why `path` names a reserved Windows device, or `None` when
+/// every normal component is an ordinary file name (see
+/// [`windows_reserved_device_component`]). A reserved directory
+/// component (`dir/CON/out.mcr`) counts too: no file can exist
+/// under it on Windows. The drive prefix (`C:`) is not a normal
+/// component and never trips the check.
+pub fn windows_reserved_device_path_reason(path: &Path) -> Option<&'static str> {
+    path.components()
+        .any(|component| {
+            matches!(component, std::path::Component::Normal(name)
+            if windows_reserved_device_component(name.as_encoded_bytes()))
+        })
+        .then_some("uses a reserved Windows device name (such as CON, NUL or COM1)")
+}
+
+/// Refuse a write whose destination names a reserved Windows
+/// device (`CON.mcr`, `nul.txt`, `dir/COM1/out.mcr`): on Windows
+/// that is not a file in any directory, so the write would land
+/// on the device — discarded, displayed, or failed with a
+/// misleading error — instead of creating the named file. Every
+/// atomic writer here applies this before touching the disk, so
+/// a user-named save/copy destination gets the same clear
+/// refusal the compile output already had; the fixed-name
+/// internal stores can never trip it on a real Windows path.
+/// Off Windows these are ordinary file names, preserved
+/// verbatim, so the guard is a no-op there.
+pub fn ensure_not_reserved_windows_device_path(path: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    if let Some(reason) = windows_reserved_device_path_reason(path) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} {reason} — choose a different file name", path.display()),
+        ));
+    }
+    #[cfg(not(windows))]
+    let _ = path;
+    Ok(())
+}
+
 /// Write `json` to `path` atomically (see [`atomic_replace`]): a
 /// crash mid-write leaves the previous store intact instead of a
 /// torn JSON file (the specified per-value registry writes were
@@ -4185,7 +4260,13 @@ fn write_json_atomic_within(
     json: &str,
     store: Option<WriterStoreContext<'_>>,
 ) -> io::Result<()> {
+    // A reserved device name is not a store file on Windows —
+    // refuse before the preserve step can aim a `.bak` beside it
+    // (that name carries the same reserved stem). The resolved
+    // target is checked too: a link spelling can hide it.
+    ensure_not_reserved_windows_device_path(path)?;
     let effective = resolve_symlink_target(path)?;
+    ensure_not_reserved_windows_device_path(&effective)?;
     refuse_unpreserved_overwrite(path, &effective)?;
     preserve_existing_store_before_overwrite(path, &effective, json, store)?;
     if let Ok(md) = fs::metadata(&effective) {
@@ -4748,6 +4829,10 @@ fn sync_parent_dir(path: &Path) {
 ///   refused instead of renamed over: the rename would silently
 ///   destroy the node, where a truncating writer would have
 ///   written through it (or blocked) and left it in place;
+/// - a destination naming a reserved Windows device (`CON.mcr`,
+///   `nul.txt`) is refused up front on Windows instead of
+///   writing to the device (see
+///   [`ensure_not_reserved_windows_device_path`]);
 /// - a destination name near the filesystem's component-length
 ///   limit, which leaves no room for the tmp suffix beside it,
 ///   stages under a short name in the same directory instead of
@@ -4973,9 +5058,15 @@ fn write_file_atomic_core(
         }
         _ => false,
     };
-    let abort_err =
-        || io::Error::new(io::ErrorKind::Interrupted, "copy aborted: playback stopped");
+    let abort_err = || io::Error::new(io::ErrorKind::Interrupted, "copy aborted: playback stopped");
+    // A reserved device name (`CON.mcr` save, `nul.txt` copy
+    // destination) is not a file on Windows — refuse before the
+    // orphan sweep or tmp staging can touch the device (the tmp
+    // sibling carries the same reserved stem). The resolved
+    // target is checked too: a link spelling can hide it.
+    ensure_not_reserved_windows_device_path(path)?;
     let effective = resolve_symlink_target(path)?;
+    ensure_not_reserved_windows_device_path(&effective)?;
     // Clean up a previous crash's orphan tmp for THIS destination
     // in the user's directory (the config-dir startup sweep never
     // sees it), once per destination per process.
@@ -10146,6 +10237,89 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
             .collect();
         assert!(litter.is_empty(), "tmp litter left behind: {litter:?}");
+    }
+
+    /// A reserved Windows device stem (`CON`, `NUL`, `COM1`, …)
+    /// does not name a file in any directory on Windows, and an
+    /// extension does not rescue it: saving a macro as `CON.mcr`
+    /// or copying onto `nul.txt` there writes to the device (or
+    /// fails with a misleading error) instead of creating the
+    /// named file, so every atomic writer refuses it up front
+    /// with a clear error — the same refusal the compile output
+    /// already had, now shared. Off Windows these are ordinary
+    /// file names and must stay writable. The pure path check
+    /// runs on every platform so the logic is pinned here; only
+    /// the refusal is Windows-gated.
+    #[test]
+    fn reserved_windows_device_names_refused_for_writes() {
+        for bad in [
+            "CON.mcr",
+            "con",
+            "aux.txt",
+            "NUL.tar.gz",
+            "COM1.mcr",
+            "lpt9",
+            "CON .mcr",
+            "dir/nul.txt/out.mcr",
+            "a/COM2/b.mcr",
+        ] {
+            assert!(
+                windows_reserved_device_path_reason(Path::new(bad)).is_some(),
+                "{bad:?} has no reserved component"
+            );
+        }
+        for good in [
+            "CONSOLE.mcr",
+            "COM10.mcr",
+            "COM0.mcr",
+            "null.mcr",
+            "my-con.mcr",
+            ".CON.mcr",
+            "dir/out.mcr",
+        ] {
+            assert_eq!(
+                windows_reserved_device_path_reason(Path::new(good)),
+                None,
+                "{good:?}"
+            );
+        }
+
+        let dir = temp_file("reserved-device-name")
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let save = dir.join("CON.mcr");
+        let copy_src = dir.join("src.mcr");
+        fs::write(&copy_src, "DELAY : 1\n").unwrap();
+        let copy_dst = dir.join("nul.txt");
+        let store = dir.join("AUX.json");
+        #[cfg(windows)]
+        {
+            for result in [
+                write_file_atomic(&save, b"DELAY : 1\n"),
+                copy_file_atomic(&copy_src, &copy_dst),
+                write_json_atomic(&store, "{}"),
+            ] {
+                let err = result.unwrap_err();
+                assert!(
+                    err.to_string().contains("reserved Windows device name"),
+                    "{err}"
+                );
+            }
+            assert!(ensure_not_reserved_windows_device_path(&save).is_err());
+        }
+        #[cfg(not(windows))]
+        {
+            // Ordinary names off Windows: the guard is a no-op and
+            // the writes land exactly where named.
+            assert!(ensure_not_reserved_windows_device_path(&save).is_ok());
+            write_file_atomic(&save, b"DELAY : 1\n").unwrap();
+            assert_eq!(fs::read_to_string(&save).unwrap(), "DELAY : 1\n");
+            copy_file_atomic(&copy_src, &copy_dst).unwrap();
+            assert_eq!(fs::read_to_string(&copy_dst).unwrap(), "DELAY : 1\n");
+            write_json_atomic(&store, "{}").unwrap();
+            assert_eq!(fs::read_to_string(&store).unwrap(), "{}");
+        }
     }
 
     /// A destination name near the 255-byte component limit is

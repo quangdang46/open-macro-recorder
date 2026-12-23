@@ -111,6 +111,101 @@ pub(crate) fn resolve_for_write(path: &str) -> Cow<'_, str> {
     resolve(path, true)
 }
 
+/// Why a write/delete target path would not survive the Windows
+/// file namespace verbatim, or `None` when it would. A reserved
+/// device stem (`CON`, `PRN`, `AUX`, `NUL`, `CONIN$`, `CONOUT$`,
+/// `COM1`–`COM9`, `LPT1`–`LPT9`, including the superscript-digit
+/// spellings `COM¹`–`COM³` / `LPT¹`–`LPT³`; the stem is taken
+/// before the first dot, trailing spaces stripped, so an extension
+/// does not rescue it) names a device in every directory: writing
+/// there discards the bytes (`NUL`), shows them on the console
+/// (`CON`) or sends them to a port, and reports success for a file
+/// that was never created. A `:` in a component addresses an
+/// alternate data stream, so the write lands in an invisible
+/// stream of the host file (and a delete removes only the stream)
+/// while the named file is untouched. A trailing space or dot is
+/// stripped, silently writing/deleting the stripped name instead
+/// of the spelled one. Every component is checked, so a reserved
+/// or mangled directory component is flagged too; the drive prefix
+/// (`C:`) and the UNC server/share components are not file names
+/// and never trip the check, and `.` / `..` stay navigation.
+///
+/// Pure spelling logic, compiled everywhere so it is unit-testable
+/// off Windows; callers apply it only on Windows, where these
+/// spellings are mangled — on Linux/macOS they are ordinary file
+/// names and must stay legal. Read targets are deliberately not
+/// checked: reading a device or a stream can be exactly what a
+/// macro means, and a missing one errors from the OS on its own.
+pub fn windows_mangled_write_path(path: &str) -> Option<&'static str> {
+    let mut rest = path;
+    // UNC / device-namespace prefix: `\\server\share\...` — the
+    // server and share are not file-name components. For the
+    // `\\.\` device namespace only the `.` is exempt, so an
+    // explicit `\\.\NUL` still flags.
+    if let Some(after) = rest
+        .strip_prefix("\\\\")
+        .or_else(|| rest.strip_prefix("//"))
+    {
+        let mut parts = after.splitn(3, ['\\', '/']);
+        let first = parts.next().unwrap_or("");
+        rest = if first == "." {
+            parts.next().unwrap_or("")
+        } else {
+            // Skip server + share (or `?` + drive for `\\?\C:\...`).
+            let _share = parts.next();
+            parts.next().unwrap_or("")
+        };
+    } else if rest.len() >= 2
+        && rest.as_bytes()[0].is_ascii_alphabetic()
+        && rest.as_bytes()[1] == b':'
+    {
+        // Drive prefix, absolute (`C:\...`) or drive-relative
+        // (`C:...`): its colon is not a stream separator.
+        rest = &rest[2..];
+    }
+    for component in rest.split(['\\', '/']) {
+        if component.is_empty() || component == "." || component == ".." {
+            continue;
+        }
+        if component.contains(':') {
+            return Some("contains ':' (an alternate-data-stream separator on Windows)");
+        }
+        if windows_reserved_device_component(component) {
+            return Some("uses a reserved Windows device name (such as CON, NUL or COM1)");
+        }
+        if component.ends_with(' ') || component.ends_with('.') {
+            return Some("ends with a space or dot (stripped by Windows)");
+        }
+    }
+    None
+}
+
+/// Whether one path component is a reserved Windows device name
+/// (see [`windows_mangled_write_path`]). Byte-wise is exact: the
+/// stems are ASCII apart from the superscript digits, whose UTF-8
+/// encoding (`C2 B9`/`B2`/`B3`) is also their WTF-8 encoding in a
+/// Windows `OsStr`. `COM0`/`LPT0` and two-digit ports (`COM10`)
+/// are not reserved and pass, as do longer stems (`CONSOLE`).
+fn windows_reserved_device_component(component: &str) -> bool {
+    let bytes = component.as_bytes();
+    let stem_end = bytes.iter().position(|&b| b == b'.').unwrap_or(bytes.len());
+    let mut stem = &bytes[..stem_end];
+    while matches!(stem.last(), Some(b' ')) {
+        stem = &stem[..stem.len() - 1];
+    }
+    if [&b"CON"[..], b"PRN", b"AUX", b"NUL", b"CONIN$", b"CONOUT$"]
+        .iter()
+        .any(|reserved| stem.eq_ignore_ascii_case(reserved))
+    {
+        return true;
+    }
+    let port_prefix = stem.len() >= 3
+        && (stem[..3].eq_ignore_ascii_case(b"COM") || stem[..3].eq_ignore_ascii_case(b"LPT"));
+    port_prefix
+        && ((stem.len() == 4 && matches!(stem[3], b'1'..=b'9'))
+            || (stem.len() == 5 && stem[3] == 0xC2 && matches!(stem[4], 0xB9 | 0xB2 | 0xB3)))
+}
+
 fn resolve(path: &str, for_write: bool) -> Cow<'_, str> {
     if literal_entry_exists(path) {
         return Cow::Borrowed(path);
@@ -1335,5 +1430,57 @@ mod expand_tests {
             literal.to_str().unwrap()
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn windows_mangled_write_paths_are_flagged() {
+        // Reserved device stems, with or without an extension, in
+        // the final or a directory component, either separator.
+        for bad in [
+            "CON",
+            "nul.txt",
+            "NUL.tar.gz",
+            "dir\\com1\\out.txt",
+            "dir/LPT9.txt",
+            "CONIN$",
+            "conout$.txt",
+            "aux .txt",
+            "COM\u{00b9}.txt",
+            "lpt\u{00b3}",
+            "C:\\data\\prn",
+            // Alternate data streams.
+            "out.txt:hidden",
+            "dir:name\\out.txt",
+            // Trailing space/dot stripped by the Win32 namespace.
+            "out.txt ",
+            "out.txt.",
+            "dir \\out.txt",
+            "dir.\\out.txt",
+            "...",
+        ] {
+            assert!(
+                windows_mangled_write_path(bad).is_some(),
+                "{bad:?} must be flagged"
+            );
+        }
+        // Ordinary names, drive/UNC prefixes, dot components and
+        // near-miss stems pass.
+        for good in [
+            "out.txt",
+            "C:\\data\\out.txt",
+            "C:out.txt",
+            "\\\\server\\share\\out.txt",
+            "dir\\sub dir\\my file.txt",
+            ".\\out.txt",
+            "..\\out.txt",
+            "console.txt",
+            "com0.txt",
+            "com10.txt",
+            "lpt0",
+            "nul-backup.txt",
+            ".hidden",
+            "archive.tar.gz",
+        ] {
+            assert_eq!(windows_mangled_write_path(good), None, "{good:?} must pass");
+        }
     }
 }
