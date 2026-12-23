@@ -275,6 +275,16 @@ impl MacroCommand for DeleteFileCommand {
             }
         }
         let path = Path::new(resolved.as_ref());
+        // On Windows a reserved device name, an alternate data
+        // stream (`file.txt:hidden` deletes only the stream) or a
+        // trailing space/dot (stripped, so a different file is
+        // deleted) never names the spelled file: refuse clearly
+        // instead of reporting a delete that did not happen to
+        // it. Off Windows these are ordinary names and stay legal.
+        #[cfg(windows)]
+        if let Some(reason) = crate::macro_path::windows_mangled_write_path(resolved.as_ref()) {
+            panic!("{} {reason}", path.display());
+        }
         // Judge the entry itself, not its target: `is_file` follows
         // links, so a dangling symlink or a symlink to a directory
         // silently survived even though `File.Delete` removes the
@@ -411,6 +421,24 @@ impl MacroCommand for CopyFileCommand {
             // against the stale destination.
             match std::fs::metadata(from) {
                 Ok(md) if md.is_file() && !same_existing_file(from, to) => {
+                    // On Windows a reserved device destination
+                    // (`nul.txt`, `con`, `dir\com1\out.txt`), an
+                    // alternate data stream (`out.txt:hidden`) or
+                    // a trailing space/dot (stripped) never lands
+                    // as the spelled file — the bytes go to a
+                    // device or an invisible stream, or under a
+                    // silently renamed file, while the copy
+                    // reports success. Refuse clearly instead.
+                    // Only once the copy would actually run, so a
+                    // missing source stays a silent no-op; the
+                    // source (a read) is never checked. Off
+                    // Windows these are ordinary names.
+                    #[cfg(windows)]
+                    if let Some(reason) =
+                        crate::macro_path::windows_mangled_write_path(to_resolved.as_ref())
+                    {
+                        panic!("{} {reason}", to.display());
+                    }
                     // Atomic tmp+rename copy, not `fs::copy`: a full disk
                     // mid-copy must not truncate the old destination into a
                     // torn prefix, and the destination keeps its own
@@ -2418,6 +2446,45 @@ mod tests {
         };
         run(&mut del, &host, &mut pb);
         assert!(!src.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Reserved Windows device stems are ordinary file names off
+    /// Windows: the mangled-name refusal is Windows-only, so COPY
+    /// FILE onto `nul.txt` and DELETE FILE of `con.txt` must keep
+    /// working here.
+    #[cfg(not(windows))]
+    #[test]
+    fn copy_and_delete_reserved_names_stay_legal_off_windows() {
+        let dir = std::env::temp_dir().join(format!("misc-reserved-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("src.txt");
+        std::fs::write(&src, b"data").unwrap();
+        let host = MockHost::new(10, 10);
+        let mut pb = playback();
+
+        let nul = dir.join("nul.txt");
+        run(
+            &mut CopyFileCommand {
+                from_filename: src.to_string_lossy().into_owned(),
+                to_filename: nul.to_string_lossy().into_owned(),
+            },
+            &host,
+            &mut pb,
+        );
+        assert_eq!(std::fs::read(&nul).unwrap(), b"data");
+
+        let con = dir.join("con.txt");
+        std::fs::write(&con, b"x").unwrap();
+        run(
+            &mut DeleteFileCommand {
+                filename: con.to_string_lossy().into_owned(),
+            },
+            &host,
+            &mut pb,
+        );
+        assert!(!con.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
