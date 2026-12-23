@@ -7,6 +7,38 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Three more audit slices merged 2026-12-24
+  (merged head e0bc60b9, targeted green `-j1`:
+  engine lib recording/reserved/mangled 90/0,
+  app lib compile/reserved/mangled 35/0, slice
+  ui guarded 12/0 Xvfb + Windows cross-check):
+  a modifier holder (sided, generic 16/17/18,
+  Win/Cmd 91/92) with a recorded partner
+  released during pause now pairs on the next
+  press instead of orphaning its down and
+  chording everything after it at playback, a
+  pause-held key never re-pressed pairs at
+  stop, and the pause/stop trimmer removes
+  generic/Win trigger chords whole; saving a
+  macro (and every atomic writer: copy, JSON
+  stores) as a reserved Windows device name is
+  refused on Windows via a shared engine
+  helper instead of writing to a device, with
+  Linux/macOS names untouched; and COPY FILE /
+  DELETE FILE targets that Windows would
+  silently mangle (reserved stem, ADS colon,
+  trailing space/dot) are refused with a clear
+  error, read paths deliberately unguarded.
+  Residuals: commands between resume and
+  re-press still chorded by a holder released
+  during pause (indistinguishable from
+  held-through), mouse holder released during
+  pause and never re-pressed still orphans at
+  stop, mangled-name refusal beyond compile
+  still open for save/copy, Windows refusal
+  paths not yet executed on a real machine,
+  DOC-20, maintainer decisions, glyph/halftone
+  oracle.
+- Three more audit slices merged 2026-12-24
   (merged head c9471af, targeted green `-j1`:
   engine lib recording 73/0, app lib compile
   2/0, Windows cross-check EXIT=0): compile
