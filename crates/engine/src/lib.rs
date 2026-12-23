@@ -35,7 +35,6 @@ pub use backends::{create_host, create_playback_host, HeadlessHost, MockHost, Re
 #[cfg(target_os = "macos")]
 pub use backends::{
     MacInputRecorder, MacOsPlaybackHost, MacosHost, RecordedInputEvent, RecordedMouseButton,
-    MACOS_SCROLL_UNITS_PER_NOTCH,
 };
 pub use clipboard::{
     clipboard_matches, clipboard_text, empty_clipboard, increment_clipboard, paste, restore,
@@ -76,7 +75,7 @@ pub use primitives::{
 pub use recording::{
     merge_recorded, remove_last_key_event, remove_last_mouse_clicks, wheel_delta_units,
     InputRecorder, MergeOutcome, RecordMergeMode, Recorder, RecordingMouse, WheelScroll,
-    WINDOWS_WHEEL_DELTA,
+    MACOS_SCROLL_UNITS_PER_NOTCH, WINDOWS_WHEEL_DELTA,
 };
 pub use screen_match::{
     capture_with_cursor_park, capture_with_cursor_park_located, decode_base64_image,

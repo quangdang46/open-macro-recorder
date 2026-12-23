@@ -271,6 +271,86 @@ pub(crate) fn path_field_text(text: &str) -> String {
     openrecorder_engine::unquote_pasted_path(&single).into_owned()
 }
 
+/// A single-line dialog field resolved against the stored value it
+/// was loaded from: `stored` is what OK writes back, `normalized`
+/// is the field text after the dialog's normalisation
+/// ([`single_line_text`], [`path_field_text`], trimming, ...).
+pub(crate) struct SingleLineField {
+    pub stored: String,
+    pub normalized: String,
+    /// The field still shows the stored value, judged by
+    /// normalised spellings (see [`preserved_single_line_field`]).
+    pub preserved: bool,
+}
+
+impl SingleLineField {
+    /// Whether the representability rejects (field separator,
+    /// trailing NUL, caption spelling, ...) still apply. A
+    /// preserved value that normalisation would have changed is
+    /// already stored as-is: refusing it would trap an unrelated
+    /// edit (toggling a checkbox, changing the other path) until
+    /// the user rewrites a value they never touched, so those
+    /// checks run only for a value this OK actually introduces.
+    pub fn needs_representability_check(&self) -> bool {
+        !self.preserved || self.stored == self.normalized
+    }
+}
+
+/// Resolve a single-line field against its stored value, keeping
+/// the stored value verbatim while the field is untouched.
+///
+/// The field cannot hold every stored spelling: a CR/LF in the
+/// value (a Unix file or window name, a prompt) comes back from
+/// the form with the LF turned into a space, a padded/quoted path
+/// spelling is healed by [`path_field_text`], and a trimmed field
+/// loses its padding — so a plain OK, or editing only another
+/// field, used to overwrite the stored value with the mangled or
+/// healed spelling. Judging "untouched" by normalised spellings
+/// (the launcher edit dialog's rule) makes that OK a no-op for
+/// the field; editing the field to a value that normalises
+/// differently still wins, paste healing included. A typed
+/// spelling that normalises to the same text as the stored one
+/// is indistinguishable from untouched, so the stored value wins
+/// there too.
+///
+/// Callers validate blank/length/scheme on `normalized` (the
+/// spelling the user sees) and gate the representability rejects
+/// on [`SingleLineField::needs_representability_check`].
+pub(crate) fn preserved_single_line_field(
+    prev: &str,
+    field: &str,
+    normalize: impl Fn(&str) -> String,
+) -> SingleLineField {
+    let normalized = normalize(field);
+    let preserved = normalized == normalize(prev);
+    SingleLineField {
+        stored: if preserved {
+            prev.to_string()
+        } else {
+            normalized.clone()
+        },
+        normalized,
+        preserved,
+    }
+}
+
+/// [`preserved_single_line_field`] for a plain single-line field.
+pub(crate) fn preserved_text_field(prev: &str, field: &str) -> SingleLineField {
+    preserved_single_line_field(prev, field, single_line_text)
+}
+
+/// [`preserved_single_line_field`] for a path field.
+pub(crate) fn preserved_path_field(prev: &str, field: &str) -> SingleLineField {
+    preserved_single_line_field(prev, field, path_field_text)
+}
+
+/// [`preserved_single_line_field`] for a field stored trimmed.
+pub(crate) fn preserved_trimmed_field(prev: &str, field: &str) -> SingleLineField {
+    preserved_single_line_field(prev, field, |text| {
+        single_line_text(text).trim().to_string()
+    })
+}
+
 /// Reject text a raw (non-escaped) `.mcr` field cannot represent.
 ///
 /// The loader splits command lines on `" : "`. Escaped text fields
@@ -1539,10 +1619,12 @@ impl WaitForWindowDraft {
             });
         }
         let timeout = parse_clamped(&self.timeout_text, 0, WAIT_TIMEOUT_MAX, "Wait timeout")?;
-        let window_caption = single_line_text(&self.window_title_text);
-        reject_caption_unrepresentable(&window_caption)?;
+        let caption = preserved_text_field(&prev.window_caption, &self.window_title_text);
+        if caption.needs_representability_check() {
+            reject_caption_unrepresentable(&caption.stored)?;
+        }
         reject_unmatchable_regex(
-            &window_caption,
+            &caption.stored,
             self.treat_as_regex,
             &prev.window_caption,
             prev.treat_as_regex,
@@ -1550,7 +1632,7 @@ impl WaitForWindowDraft {
             "windows",
         )?;
         let fields = WaitForWindowDialogFields {
-            window_caption,
+            window_caption: caption.stored,
             exists: self.wait_index == 0,
             pause_in_milliseconds: timeout,
             treat_as_regex: self.treat_as_regex,
@@ -1613,17 +1695,19 @@ impl WaitForProcessDraft {
             Some(EditDialogFields::WaitForProcess(f)) => f,
             _ => return Err(DialogReject::WrongCommand),
         };
-        let process_name = single_line_text(&self.process_name_text);
-        if wait_process_name_is_blank(&process_name) {
+        let name = preserved_text_field(&prev.process_name, &self.process_name_text);
+        if wait_process_name_is_blank(&name.normalized) {
             return Err(DialogReject::MessageFocused {
                 text: "Enter a process name please",
                 focus: "processes",
             });
         }
         let timeout = parse_clamped(&self.timeout_text, 0, WAIT_TIMEOUT_MAX, "Wait timeout")?;
-        reject_caption_unrepresentable(&process_name)?;
+        if name.needs_representability_check() {
+            reject_caption_unrepresentable(&name.stored)?;
+        }
         reject_unmatchable_regex(
-            &process_name,
+            &name.stored,
             self.treat_as_regex,
             &prev.process_name,
             prev.treat_as_regex,
@@ -1631,7 +1715,7 @@ impl WaitForProcessDraft {
             "processes",
         )?;
         let fields = WaitForProcessDialogFields {
-            process_name,
+            process_name: name.stored,
             exists: self.wait_index == 0,
             pause_in_milliseconds: timeout,
             treat_as_regex: self.treat_as_regex,
@@ -3004,6 +3088,42 @@ mod tests {
         draft.apply(&mut cmd).unwrap();
         assert_eq!(cmd.process_name, "note pad");
         assert!(!cmd.to_line().contains('\r'), "{}", cmd.to_line());
+    }
+
+    #[test]
+    fn wait_untouched_crlf_caption_and_process_stay_verbatim() {
+        // A stored caption/process name carrying CR/LF cannot be
+        // held by the single-line field: the form hands the LF back
+        // as a space (the CR stays), and commit normalisation then
+        // used to overwrite the stored value with that mangled
+        // spelling even when only the timeout/regex flag changed.
+        // An untouched field keeps the stored value verbatim; a
+        // field edited to a different value still wins.
+        let mut cmd = WaitForWindowCommand::new();
+        cmd.window_caption = "My\r\nApp".to_string();
+        let mut draft = WaitForWindowDraft::load(&cmd).unwrap();
+        draft.window_title_text = "My\r App".to_string(); // as the form returns it
+        draft.timeout_text = "250".to_string();
+        draft.apply(&mut cmd).unwrap();
+        assert_eq!(cmd.window_caption, "My\r\nApp");
+        assert_eq!(cmd.pause_in_milliseconds, 250);
+
+        let mut cmd = WaitForProcessCommand::new();
+        cmd.process_name = "note\npad".to_string();
+        let mut draft = WaitForProcessDraft::load(&cmd).unwrap();
+        draft.process_name_text = "note pad".to_string(); // LF shown as a space
+        draft.treat_as_regex = true;
+        draft.apply(&mut cmd).unwrap();
+        assert_eq!(cmd.process_name, "note\npad");
+        assert!(cmd.treat_as_regex);
+
+        // Editing the field to a different caption replaces it.
+        let mut cmd = WaitForWindowCommand::new();
+        cmd.window_caption = "My\r\nApp".to_string();
+        let mut draft = WaitForWindowDraft::load(&cmd).unwrap();
+        draft.window_title_text = "Other App".to_string();
+        draft.apply(&mut cmd).unwrap();
+        assert_eq!(cmd.window_caption, "Other App");
     }
 
     #[test]

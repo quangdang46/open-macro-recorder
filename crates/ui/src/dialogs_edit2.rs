@@ -24,7 +24,12 @@
 //!   strip via `path_field_text`, since the verbatim spelling only
 //!   ever missed at playback. Exceptions: SET CLIPBOARD stores
 //!   `Text.Trim()`/`PromptText.Trim()` and TYPE DATE stores
-//!   `FormatString.Trim()`.
+//!   `FormatString.Trim()`. A field left untouched keeps its
+//!   stored value verbatim, though: the single-line field cannot
+//!   hold a stored CR/LF (or a padded/quoted path spelling), and
+//!   OK must not overwrite it with the mangled/healed spelling
+//!   when only another field changed (`preserved_*_field` in
+//!   `dialogs_edit1`).
 //! - `EditFileOpenForm` writes `Arguments = null` when the parameters
 //!   box trims to empty — stored here as `""` (the .mcr field is empty
 //!   either way).
@@ -86,7 +91,8 @@ use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
 use crate::dialogs_edit1::impl_focus_field;
 use crate::dialogs_edit1::{
-    multiline_text, notify_reject_focus, path_field_text, process_names_for_dialog,
+    multiline_text, notify_reject_focus, preserved_path_field, preserved_single_line_field,
+    preserved_text_field, preserved_trimmed_field, process_names_for_dialog,
     reject_caption_unrepresentable, reject_escaped_field_unrepresentable,
     reject_escaped_last_field_unrepresentable, reject_field_separator, reject_last_field_separator,
     reject_trailing_nul, reject_unmatchable_regex, single_line_text, window_titles_for_dialog,
@@ -224,8 +230,9 @@ pub const INVALID_SIZE_MESSAGE: &str = "Enter a valid width/height please";
 /// WINDOW, close it). Only `\n` is rejected — a pasted CRLF
 /// reaches the draft as `\r` plus the space the single-line
 /// editor substituted for `\n`, and that paste artefact keeps
-/// collapsing to the one space. A value loaded from disk never
-/// contains `\n`, so this never traps an unchanged command.
+/// collapsing to the one space. Callers skip this for a preserved
+/// (untouched) stored value: that value is already stored, and
+/// refusing it would trap an unrelated edit.
 fn reject_caption_line_break(text: &str) -> Result<(), DialogReject> {
     if text.contains('\n') {
         return Err(DialogReject::MessageFocused {
@@ -386,41 +393,49 @@ impl FileOpenDraft {
     /// `SaveCommand` — blank path is rejected; parameters trim-empty
     /// becomes `""` (the specified `null`, identical on disk and to the host).
     pub fn apply(&self, cmd: &mut dyn MacroCommand) -> Result<(), DialogReject> {
-        if !matches!(
-            cmd.edit_dialog_fields(),
-            Some(EditDialogFields::FileOpen(_))
-        ) {
-            return Err(DialogReject::WrongCommand);
-        }
-        let filename = path_field_text(&self.path_text);
-        if filename.is_empty() {
+        let prev = match cmd.edit_dialog_fields() {
+            Some(EditDialogFields::FileOpen(f)) => f,
+            _ => return Err(DialogReject::WrongCommand),
+        };
+        let path = preserved_path_field(&prev.filename, &self.path_text);
+        if path.normalized.is_empty() {
             return Err(DialogReject::MessageFocused {
                 text: INVALID_PATH_MESSAGE,
                 focus: "path",
             });
         }
-        let arguments = if self.parameters_text.trim().is_empty() {
-            String::new()
-        } else {
-            single_line_text(&self.parameters_text)
-        };
-        reject_field_separator(&filename)?;
-        reject_field_separator(&arguments)?;
+        let params = preserved_single_line_field(&prev.arguments, &self.parameters_text, |text| {
+            if text.trim().is_empty() {
+                String::new()
+            } else {
+                single_line_text(text)
+            }
+        });
+        if path.needs_representability_check() {
+            reject_field_separator(&path.stored)?;
+        }
+        if params.needs_representability_check() {
+            reject_field_separator(&params.stored)?;
+        }
         // A NUL in either field round-trips (both are middle
         // fields) but can never launch as written: the Unix spawn
         // APIs reject it and the Windows shell would launch the
         // truncated prefix. Refuse it here like the other
         // unrepresentable spellings; playback guards hand-edited
-        // files the same way.
-        if filename.contains('\0') || arguments.contains('\0') {
+        // files the same way. A preserved value is already stored
+        // (and guarded at playback), so only a NUL this OK
+        // introduces refuses.
+        if (path.needs_representability_check() && path.stored.contains('\0'))
+            || (params.needs_representability_check() && params.stored.contains('\0'))
+        {
             return Err(DialogReject::Message(
                 "This text cannot contain a NUL character — no program or file can be opened with one in its path or parameters. Please remove it.",
             ));
         }
         cmd.apply_edit_dialog_fields(&EditDialogFields::FileOpen(
             openrecorder_engine::command::FileOpenDialogFields {
-                filename,
-                arguments,
+                filename: path.stored,
+                arguments: params.stored,
                 run_as_administrator: self.run_as_admin,
             },
         ));
@@ -509,32 +524,34 @@ impl CopyFileDraft {
 
     /// `SaveCommand` — From checked before To.
     pub fn apply(&self, cmd: &mut dyn MacroCommand) -> Result<(), DialogReject> {
-        if !matches!(
-            cmd.edit_dialog_fields(),
-            Some(EditDialogFields::CopyFile(_))
-        ) {
-            return Err(DialogReject::WrongCommand);
-        }
-        let from_filename = path_field_text(&self.from_text);
-        if from_filename.is_empty() {
+        let prev = match cmd.edit_dialog_fields() {
+            Some(EditDialogFields::CopyFile(f)) => f,
+            _ => return Err(DialogReject::WrongCommand),
+        };
+        let from = preserved_path_field(&prev.from_filename, &self.from_text);
+        if from.normalized.is_empty() {
             return Err(DialogReject::MessageFocused {
                 text: INVALID_PATH_MESSAGE,
                 focus: "from",
             });
         }
-        let to_filename = path_field_text(&self.to_text);
-        if to_filename.is_empty() {
+        let to = preserved_path_field(&prev.to_filename, &self.to_text);
+        if to.normalized.is_empty() {
             return Err(DialogReject::MessageFocused {
                 text: INVALID_PATH_MESSAGE,
                 focus: "to",
             });
         }
-        reject_field_separator(&from_filename)?;
-        reject_last_field_separator(&to_filename)?;
+        if from.needs_representability_check() {
+            reject_field_separator(&from.stored)?;
+        }
+        if to.needs_representability_check() {
+            reject_last_field_separator(&to.stored)?;
+        }
         cmd.apply_edit_dialog_fields(&EditDialogFields::CopyFile(
             openrecorder_engine::command::CopyFileDialogFields {
-                from_filename,
-                to_filename,
+                from_filename: from.stored,
+                to_filename: to.stored,
             },
         ));
         Ok(())
@@ -578,22 +595,24 @@ impl DelFileDraft {
     }
 
     pub fn apply(&self, cmd: &mut dyn MacroCommand) -> Result<(), DialogReject> {
-        if !matches!(
-            cmd.edit_dialog_fields(),
-            Some(EditDialogFields::FilePath(_))
-        ) {
-            return Err(DialogReject::WrongCommand);
-        }
-        let filename = path_field_text(&self.path_text);
-        if filename.is_empty() {
+        let prev = match cmd.edit_dialog_fields() {
+            Some(EditDialogFields::FilePath(f)) => f,
+            _ => return Err(DialogReject::WrongCommand),
+        };
+        let path = preserved_path_field(&prev.filename, &self.path_text);
+        if path.normalized.is_empty() {
             return Err(DialogReject::MessageFocused {
                 text: INVALID_PATH_MESSAGE,
                 focus: "path",
             });
         }
-        reject_last_field_separator(&filename)?;
+        if path.needs_representability_check() {
+            reject_last_field_separator(&path.stored)?;
+        }
         cmd.apply_edit_dialog_fields(&EditDialogFields::FilePath(
-            openrecorder_engine::command::FilePathDialogFields { filename },
+            openrecorder_engine::command::FilePathDialogFields {
+                filename: path.stored,
+            },
         ));
         Ok(())
     }
@@ -638,8 +657,8 @@ impl IfFileExistsDraft {
             Some(EditDialogFields::FilePath(f)) => f,
             _ => return Err(DialogReject::WrongCommand),
         };
-        let filename = path_field_text(&self.path_text);
-        if filename.is_empty() {
+        let path = preserved_path_field(&prev.filename, &self.path_text);
+        if path.normalized.is_empty() {
             return Err(DialogReject::MessageFocused {
                 text: INVALID_PATH_MESSAGE,
                 focus: "path",
@@ -650,7 +669,10 @@ impl IfFileExistsDraft {
         // sacrificial suffix carries a trailing " :" / lone ":".
         // A trailing NUL still sits at the line boundary the
         // loader strips padding from, so refuse that one shape.
-        reject_trailing_nul(&filename)?;
+        if path.needs_representability_check() {
+            reject_trailing_nul(&path.stored)?;
+        }
+        let filename = path.stored;
         // The dialog invites wildcard patterns, but a pattern with
         // no directory part ("*.txt") can never be evaluated: the
         // directory part is empty, so playback reports an error and
@@ -782,11 +804,13 @@ impl WindowTitleDraft {
                 focus: "windows",
             });
         }
-        reject_caption_line_break(&self.window_title_text)?;
-        let window_caption = single_line_text(&self.window_title_text);
-        reject_caption_unrepresentable(&window_caption)?;
+        let caption = preserved_text_field(&prev.window_caption, &self.window_title_text);
+        if caption.needs_representability_check() {
+            reject_caption_line_break(&self.window_title_text)?;
+            reject_caption_unrepresentable(&caption.stored)?;
+        }
         reject_unmatchable_regex(
-            &window_caption,
+            &caption.stored,
             self.treat_as_regex,
             &prev.window_caption,
             prev.treat_as_regex,
@@ -795,7 +819,7 @@ impl WindowTitleDraft {
         )?;
         cmd.apply_edit_dialog_fields(&EditDialogFields::WindowCaption(
             openrecorder_engine::command::WindowCaptionDialogFields {
-                window_caption,
+                window_caption: caption.stored,
                 treat_as_regex: self.treat_as_regex,
             },
         ));
@@ -1045,11 +1069,13 @@ impl MoveWndDraft {
         if self.window_state == SLINT_STATE_NORMAL && (w == 0 || h == 0) {
             return Err(DialogReject::Message(INVALID_SIZE_MESSAGE));
         }
-        reject_caption_line_break(&self.window_title_text)?;
-        let window_caption = single_line_text(&self.window_title_text);
-        reject_caption_unrepresentable(&window_caption)?;
+        let caption = preserved_text_field(&prev.window_caption, &self.window_title_text);
+        if caption.needs_representability_check() {
+            reject_caption_line_break(&self.window_title_text)?;
+            reject_caption_unrepresentable(&caption.stored)?;
+        }
         reject_unmatchable_regex(
-            &window_caption,
+            &caption.stored,
             self.treat_as_regex,
             &prev.window_caption,
             prev.treat_as_regex,
@@ -1058,7 +1084,7 @@ impl MoveWndDraft {
         )?;
         cmd.apply_edit_dialog_fields(&EditDialogFields::MoveWindow(
             openrecorder_engine::command::MoveWindowDialogFields {
-                window_caption,
+                window_caption: caption.stored,
                 treat_as_regex: self.treat_as_regex,
                 state: dialog_state_to_stored(self.window_state),
                 // Wrapping edges, like the file parser: parsed
@@ -1155,10 +1181,12 @@ impl IfProcessDraft {
                 focus: "processes",
             });
         }
-        let process_name = single_line_text(&self.process_name_text);
-        reject_caption_unrepresentable(&process_name)?;
+        let name = preserved_text_field(&prev.process_name, &self.process_name_text);
+        if name.needs_representability_check() {
+            reject_caption_unrepresentable(&name.stored)?;
+        }
         reject_unmatchable_regex(
-            &process_name,
+            &name.stored,
             self.treat_as_regex,
             &prev.process_name,
             prev.treat_as_regex,
@@ -1167,7 +1195,7 @@ impl IfProcessDraft {
         )?;
         cmd.apply_edit_dialog_fields(&EditDialogFields::ProcessName(
             openrecorder_engine::command::ProcessNameDialogFields {
-                process_name,
+                process_name: name.stored,
                 treat_as_regex: self.treat_as_regex,
             },
         ));
@@ -1266,12 +1294,10 @@ impl SetClipDraft {
     /// prompting; stored text/prompt are trimmed; the engine accessor
     /// reproduces the `PromptForValue`-clears-`Text` ordering.
     pub fn apply(&self, cmd: &mut dyn MacroCommand) -> Result<(), DialogReject> {
-        if !matches!(
-            cmd.edit_dialog_fields(),
-            Some(EditDialogFields::SetClipboard(_))
-        ) {
-            return Err(DialogReject::WrongCommand);
-        }
+        let prev = match cmd.edit_dialog_fields() {
+            Some(EditDialogFields::SetClipboard(f)) => f,
+            _ => return Err(DialogReject::WrongCommand),
+        };
         if self.clip_text.trim().is_empty() && !self.prompt_for_value {
             return Err(DialogReject::MessageFocused {
                 text: INVALID_CLIP_TEXT_MESSAGE,
@@ -1292,13 +1318,15 @@ impl SetClipDraft {
         // The prompt is trimmed, so "abc\0 " stores a trailing
         // NUL at the line boundary; refuse that shape (the clip
         // text above is a middle field and keeps accepting it).
-        let prompt_text = single_line_text(&self.prompt_text).trim().to_string();
-        reject_trailing_nul(&prompt_text)?;
+        let prompt = preserved_trimmed_field(&prev.prompt_text, &self.prompt_text);
+        if prompt.needs_representability_check() {
+            reject_trailing_nul(&prompt.stored)?;
+        }
         cmd.apply_edit_dialog_fields(&EditDialogFields::SetClipboard(
             openrecorder_engine::command::SetClipboardDialogFields {
                 text,
                 prompt_for_value: self.prompt_for_value,
-                prompt_text,
+                prompt_text: prompt.stored,
             },
         ));
         Ok(())
@@ -1471,26 +1499,28 @@ impl TypeDateDraft {
     /// `SaveCommand` — blank rejected; `FormatString` stored TRIMMED
     /// (the one text command that trims on save).
     pub fn apply(&self, cmd: &mut dyn MacroCommand) -> Result<(), DialogReject> {
-        if !matches!(
-            cmd.edit_dialog_fields(),
-            Some(EditDialogFields::PlainText(_))
-        ) {
-            return Err(DialogReject::WrongCommand);
-        }
+        let prev = match cmd.edit_dialog_fields() {
+            Some(EditDialogFields::PlainText(f)) => f,
+            _ => return Err(DialogReject::WrongCommand),
+        };
         if self.format_text.trim().is_empty() {
             return Err(DialogReject::MessageFocused {
                 text: INVALID_TEXT_MESSAGE,
                 focus: "format",
             });
         }
-        let text = single_line_text(&self.format_text).trim().to_string();
+        let format = preserved_trimmed_field(&prev.text, &self.format_text);
         // Raw last field, loader re-joins the tail and the writer
         // carries a trailing " :" / lone ":", so "HH : mm" and
         // "HH :" both round-trip — no separator check, only the
         // trailing-NUL one (the trim above can expose it).
-        reject_trailing_nul(&text)?;
+        if format.needs_representability_check() {
+            reject_trailing_nul(&format.stored)?;
+        }
         cmd.apply_edit_dialog_fields(&EditDialogFields::PlainText(
-            openrecorder_engine::command::PlainTextDialogFields { text },
+            openrecorder_engine::command::PlainTextDialogFields {
+                text: format.stored,
+            },
         ));
         Ok(())
     }
@@ -4355,6 +4385,181 @@ mod tests {
         .commit(&cmd)
         .unwrap();
         assert_eq!(line(&cmd), "TYPE ENVIRONMENT : MY VAR");
+    }
+
+    #[test]
+    fn untouched_unholdable_fields_stay_verbatim_on_ok() {
+        // A stored value the single-line field cannot hold (CR/LF
+        // in a path/caption/prompt/format, or a padded/quoted path
+        // spelling) used to be overwritten by the field's mangled
+        // or healed spelling on OK, even when the user only edited
+        // another field. The form hands an LF back as a space and
+        // keeps the CR, so the drafts below carry that shape.
+        // Untouched fields keep the stored value verbatim; a field
+        // edited to a different value still wins (paste healing
+        // included).
+        let cmd = shared(FileOpenCommand {
+            filename: "dir/my\r\napp.exe".into(),
+            arguments: "--opt\r\nvalue".into(),
+            run_as_administrator: false,
+        });
+        FileOpenDraft {
+            path_text: "dir/my\r app.exe".into(),
+            parameters_text: "--opt\r value".into(),
+            run_as_admin: true, // the only edit
+        }
+        .commit(&cmd)
+        .unwrap();
+        assert!(matches!(
+            fields(&cmd),
+            EditDialogFields::FileOpen(ref f)
+                if f.filename == "dir/my\r\napp.exe"
+                    && f.arguments == "--opt\r\nvalue"
+                    && f.run_as_administrator
+        ));
+
+        // Padded/quoted stored paths are verbatim too, while the
+        // other COPY FILE field is edited.
+        let cmd = shared(CopyFileCommand {
+            from_filename: "  \"from dir/a.txt\"  ".into(),
+            to_filename: "b.txt".into(),
+        });
+        CopyFileDraft {
+            from_text: "  \"from dir/a.txt\"  ".into(),
+            to_text: "c.txt".into(),
+        }
+        .commit(&cmd)
+        .unwrap();
+        assert!(matches!(
+            fields(&cmd),
+            EditDialogFields::CopyFile(ref f)
+                if f.from_filename == "  \"from dir/a.txt\"  " && f.to_filename == "c.txt"
+        ));
+
+        let cmd = shared(DeleteFileCommand {
+            filename: "gone\nfile.txt".into(),
+        });
+        DelFileDraft {
+            path_text: "gone file.txt".into(),
+        }
+        .commit(&cmd)
+        .unwrap();
+        assert!(matches!(
+            fields(&cmd),
+            EditDialogFields::FilePath(ref f) if f.filename == "gone\nfile.txt"
+        ));
+
+        let cmd = shared(IfFileExistsCommand {
+            filename: "dir\n*.txt".into(),
+        });
+        IfFileExistsDraft {
+            path_text: "dir *.txt".into(),
+        }
+        .commit(&cmd)
+        .unwrap();
+        assert!(matches!(
+            fields(&cmd),
+            EditDialogFields::FilePath(ref f) if f.filename == "dir\n*.txt"
+        ));
+
+        // Caption/process fields: toggling regex must not mangle.
+        let cmd = shared(SwitchToWindowCommand {
+            window_caption: "My\r\nApp".into(),
+            treat_as_regex: false,
+        });
+        WindowTitleDraft {
+            window_title_text: "My\r App".into(),
+            treat_as_regex: true,
+        }
+        .commit(&cmd)
+        .unwrap();
+        assert!(matches!(
+            fields(&cmd),
+            EditDialogFields::WindowCaption(ref f)
+                if f.window_caption == "My\r\nApp" && f.treat_as_regex
+        ));
+
+        let cmd = shared(MoveWindowCommand {
+            window_caption: "My\nApp".into(),
+            treat_as_regex: false,
+            state: 2,
+            rect: Rect::new(0, 0, 10, 10),
+        });
+        MoveWndDraft {
+            window_title_text: "My App".into(),
+            x_text: "5".into(),
+            y_text: "0".into(),
+            width_text: "10".into(),
+            height_text: "10".into(),
+            ..Default::default()
+        }
+        .commit(&cmd)
+        .unwrap();
+        assert!(matches!(
+            fields(&cmd),
+            EditDialogFields::MoveWindow(ref f) if f.window_caption == "My\nApp"
+        ));
+
+        let cmd = shared(IfProcessExistsCommand {
+            process_name: "note\npad".into(),
+            treat_as_regex: false,
+        });
+        IfProcessDraft {
+            process_name_text: "note pad".into(),
+            treat_as_regex: true,
+        }
+        .commit(&cmd)
+        .unwrap();
+        assert!(matches!(
+            fields(&cmd),
+            EditDialogFields::ProcessName(ref f)
+                if f.process_name == "note\npad" && f.treat_as_regex
+        ));
+
+        // Trimmed single-line fields (SET CLIPBOARD prompt, TYPE
+        // DATE format) keep a stored CR/LF/padding when untouched.
+        let mut clip = SetClipboardCommand::new("old");
+        clip.set_prompt_for_value(true);
+        clip.prompt_text = "  Enter\r\nvalue:  ".into();
+        let cmd = shared(clip);
+        SetClipDraft {
+            clip_text: String::new(),
+            prompt_for_value: true,
+            prompt_text: "  Enter\r value:  ".into(),
+        }
+        .commit(&cmd)
+        .unwrap();
+        assert!(matches!(
+            fields(&cmd),
+            EditDialogFields::SetClipboard(ref f) if f.prompt_text == "  Enter\r\nvalue:  "
+        ));
+
+        let cmd = shared(TypeDateCommand {
+            format_string: "yyyy\nMM".into(),
+        });
+        TypeDateDraft {
+            format_text: "yyyy MM".into(),
+        }
+        .commit(&cmd)
+        .unwrap();
+        assert!(matches!(
+            fields(&cmd),
+            EditDialogFields::PlainText(ref f) if f.text == "yyyy\nMM"
+        ));
+
+        // Editing the field itself still wins, healing included.
+        let cmd = shared(DeleteFileCommand {
+            filename: "gone\nfile.txt".into(),
+        });
+        DelFileDraft {
+            path_text: "  \"other.txt\"  ".into(),
+        }
+        .commit(&cmd)
+        .unwrap();
+        assert!(matches!(
+            fields(&cmd),
+            EditDialogFields::FilePath(ref f) if f.filename == "other.txt"
+        ));
     }
 
     // -- wrong-command guards ----------------------------------------------------
