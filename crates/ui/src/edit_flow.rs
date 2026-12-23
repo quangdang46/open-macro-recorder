@@ -31,6 +31,8 @@
 //!   selection, paste/insert/move re-select explicitly, and
 //!   undo/redo re-select the rows they bring back (anchor/focus on
 //!   the first restored row) so the next edit acts on them.
+//! - Bulk delay/coordinate edits ARE undoable as one step (a
+//!   no-change bulk edit logs nothing and keeps a pending redo).
 //! - Move up/down and drag-drop reorders ARE undoable and set
 //!   `_dirty` (deliberate deviation: a silent, unlogged reorder
 //!   was discarded on close and Ctrl+Z undid an earlier edit).
@@ -371,6 +373,15 @@ pub enum UndoActionKind {
     /// closing discarded it with no save prompt and Ctrl+Z skipped
     /// past it to undo (delete) an earlier edit instead.
     MoveCommands,
+    /// Rows were edited in place in bulk (bulk delay reset /
+    /// coordinate shift) — undo restores each row's pre-edit
+    /// serialization, redo re-applies the post-edit one.
+    /// Deliberate deviation, same rationale as
+    /// [`UndoActionKind::MoveCommands`]: a bulk edit used to log
+    /// nothing, so Ctrl+Z skipped past it and undid (deleted) an
+    /// earlier insert, and a pending redo survived the edit and
+    /// could remove a row the user had just bulk-edited.
+    EditCommands,
 }
 
 /// The deleted half of a [`UndoActionKind::ReplaceCommands`] entry:
@@ -442,6 +453,11 @@ pub struct UndoAction {
     /// Pre/post stored indents of every row the reorder affected
     /// — [`UndoActionKind::MoveCommands`] only, empty otherwise.
     pub move_indents: Vec<MoveIndent>,
+    /// Post-edit serialization of the edited rows (`"\n"`-joined,
+    /// parallel to `rows`; `commands_str` holds the pre-edit
+    /// side) — [`UndoActionKind::EditCommands`] only, empty
+    /// otherwise.
+    pub edit_after: String,
 }
 
 /// History caps for `UndoEngine`. Entries are fine-grained (only the
@@ -489,6 +505,7 @@ impl UndoEngine {
         let mut bytes = action
             .commands_str
             .len()
+            .saturating_add(action.edit_after.len())
             .saturating_add(
                 action
                     .rows
@@ -538,6 +555,7 @@ impl UndoEngine {
             replaced: None,
             move_to: Vec::new(),
             move_indents: Vec::new(),
+            edit_after: String::new(),
         });
     }
 
@@ -559,6 +577,7 @@ impl UndoEngine {
             replaced: None,
             move_to: Vec::new(),
             move_indents: Vec::new(),
+            edit_after: String::new(),
         });
     }
 
@@ -580,6 +599,7 @@ impl UndoEngine {
             replaced: Some(replaced),
             move_to: Vec::new(),
             move_indents: Vec::new(),
+            edit_after: String::new(),
         });
     }
 
@@ -604,6 +624,24 @@ impl UndoEngine {
             replaced: None,
             move_to: to,
             move_indents: indents,
+            edit_after: String::new(),
+        });
+    }
+
+    /// Log an in-place bulk edit: the changed rows with their
+    /// pre-edit (`before`) and post-edit (`after`) serializations,
+    /// both `"\n"`-joined and parallel to `rows`.
+    pub fn log_edit(&mut self, rows: &[SharedCommand], before: String, after: String) {
+        self.log_action(UndoAction {
+            kind: UndoActionKind::EditCommands,
+            index: 0,
+            commands_str: before,
+            rows: rows.iter().map(Arc::downgrade).collect(),
+            indices: Vec::new(),
+            replaced: None,
+            move_to: Vec::new(),
+            move_indents: Vec::new(),
+            edit_after: after,
         });
     }
 
@@ -2726,6 +2764,73 @@ impl AppState {
         indent_note_set_many(&self.collection, &values);
     }
 
+    /// Undo/redo of a bulk in-place edit: swap each edited row
+    /// (by identity, wherever it now sits) for a fresh row parsed
+    /// from the recorded pre/post-edit serialization. Rows that
+    /// left the document are skipped rather than disturbing a
+    /// neighbour; the swapped rows become the selection, like a
+    /// restore. `replace_row` re-points every entry (this one
+    /// included) at the fresh rows, so the inverse step finds
+    /// them and an earlier add/delete entry still tracks its row.
+    fn apply_logged_edit(&mut self, action: &UndoAction, payload: &str) {
+        let cmds = Self::deserialize_commands(payload);
+        let mut positions = Vec::new();
+        for (row, new) in action.rows.iter().zip(&cmds) {
+            let Some(old) = row.upgrade() else { continue };
+            let Some(pos) = self.collection.position_of(&old) else {
+                continue;
+            };
+            indent_note_replace(&self.collection, &old, new);
+            self.collection.remove_at(pos);
+            self.collection.insert_at(pos, new.clone());
+            self.undo.replace_row(&old, new);
+            positions.push(pos);
+        }
+        if !positions.is_empty() {
+            self.dirty = true;
+            self.select_restored_rows(&positions);
+            if let Some(&head) = positions.iter().min() {
+                self.pending_ensure_visible = Some(head);
+            }
+        }
+    }
+
+    /// Capture the selected rows' serializations before a bulk
+    /// in-place edit, for [`Self::log_bulk_edit`].
+    fn bulk_edit_before(&self) -> Vec<(SharedCommand, String)> {
+        self.selection
+            .iter()
+            .filter_map(|&i| self.collection.get(i).cloned())
+            .map(|cmd| {
+                let line = cmd.lock().unwrap_or_else(|e| e.into_inner()).to_line();
+                (cmd, line)
+            })
+            .collect()
+    }
+
+    /// Log a bulk in-place edit as ONE undo step — only the rows
+    /// whose serialization actually changed. A bulk edit that
+    /// changed nothing (same value, every row skipped) logs
+    /// nothing, so it neither enables a phantom Ctrl+Z nor
+    /// truncates a pending redo tail.
+    fn log_bulk_edit(&mut self, before: Vec<(SharedCommand, String)>) {
+        let mut rows = Vec::new();
+        let mut before_lines = Vec::new();
+        let mut after_lines = Vec::new();
+        for (cmd, before_line) in before {
+            let after_line = cmd.lock().unwrap_or_else(|e| e.into_inner()).to_line();
+            if after_line != before_line {
+                rows.push(cmd);
+                before_lines.push(before_line);
+                after_lines.push(after_line);
+            }
+        }
+        if !rows.is_empty() {
+            self.undo
+                .log_edit(&rows, before_lines.join("\n"), after_lines.join("\n"));
+        }
+    }
+
     /// Port of `UndoEngine.Undo` + `MainForm.UndoBulkAdd`/`UndoDeleteAt`.
     /// Returns true when an action was applied.
     pub fn undo(&mut self) -> bool {
@@ -2840,6 +2945,12 @@ impl AppState {
             UndoActionKind::MoveCommands => {
                 let targets = action.indices.clone();
                 self.apply_logged_move(&action, &targets, true);
+            }
+            // Undo of a bulk edit: rows return to their pre-edit
+            // serialization.
+            UndoActionKind::EditCommands => {
+                let payload = action.commands_str.clone();
+                self.apply_logged_edit(&action, &payload);
             }
         }
         self.refresh_dirty_from_saved();
@@ -2960,6 +3071,12 @@ impl AppState {
             UndoActionKind::MoveCommands => {
                 let targets = action.move_to.clone();
                 self.apply_logged_move(&action, &targets, false);
+            }
+            // Redo of a bulk edit: rows return to their post-edit
+            // serialization.
+            UndoActionKind::EditCommands => {
+                let payload = action.edit_after.clone();
+                self.apply_logged_edit(&action, &payload);
             }
         }
         self.refresh_dirty_from_saved();
@@ -4533,6 +4650,7 @@ impl AppState {
         if !self.selection.is_empty() {
             self.reset_type_ahead();
         }
+        let before = self.bulk_edit_before();
         let sel = self.selection.clone();
         for i in sel {
             let Some(cmd) = self.collection.get(i).cloned() else {
@@ -4550,6 +4668,7 @@ impl AppState {
                 }
             }
         }
+        self.log_bulk_edit(before);
         self.refresh_dirty_from_saved();
     }
 
@@ -4567,6 +4686,7 @@ impl AppState {
         if !self.selection.is_empty() {
             self.reset_type_ahead();
         }
+        let before = self.bulk_edit_before();
         let sel = self.selection.clone();
         for i in sel {
             let Some(cmd) = self.collection.get(i).cloned() else {
@@ -4575,6 +4695,7 @@ impl AppState {
             let mut c = cmd.lock().unwrap_or_else(|e| e.into_inner());
             c.shift_coordinates(if is_x { delta } else { 0 }, if is_x { 0 } else { delta });
         }
+        self.log_bulk_edit(before);
         self.refresh_dirty_from_saved();
     }
 
@@ -6994,7 +7115,7 @@ mod tests {
             .collection()
             .commands()
             .iter()
-            .map(|c| c.lock().unwrap().delay_milliseconds().unwrap())
+            .filter_map(|c| c.lock().unwrap().delay_milliseconds())
             .collect()
     }
 
@@ -9081,6 +9202,72 @@ mod tests {
             })
             .collect();
         assert_eq!(mouse_x, vec![17]);
+    }
+
+    #[test]
+    fn bulk_delay_edit_is_one_undo_step() {
+        // A bulk edit rewrites many rows at once; without its own
+        // undo entry Ctrl+Z skipped past it and undid (deleted) an
+        // earlier insert instead of reverting the delays.
+        let mut state = state_with_commands(&["DELAY : 100", "DELAY : 5", "COMMENT : x"]);
+        mark_saved(&mut state);
+        state.set_selection(&[0, 1]);
+        state.bulk_set_delays(DelayResetMode::All, 50);
+        assert_eq!(delay_values(&state), vec![50, 50]);
+        assert!(state.dirty());
+        assert!(state.undo(), "bulk edit must be undoable");
+        assert_eq!(delay_values(&state), vec![100, 5]);
+        assert_eq!(state.collection().len(), 3, "undo must not delete rows");
+        assert!(!state.dirty(), "undo back to the saved content is clean");
+        assert_eq!(state.selection(), &[0, 1]);
+        assert!(state.redo());
+        assert_eq!(delay_values(&state), vec![50, 50]);
+        assert!(state.dirty());
+    }
+
+    #[test]
+    fn bulk_shift_coords_is_one_undo_step() {
+        let mut state = state_with_commands(&["Mouse : 10 : 20 : Click : 0 : 0 : 0"]);
+        mark_saved(&mut state);
+        state.set_selection(&[0]);
+        state.bulk_shift_coords(true, 7);
+        assert!(state.dirty());
+        assert!(state.undo());
+        assert!(!state.dirty(), "undo back to the saved content is clean");
+        assert!(state.redo());
+        assert!(state.dirty());
+        let line = state.collection().get(0).unwrap().lock().unwrap().to_line();
+        assert!(line.contains("17"), "redo re-applies the shift: {line}");
+    }
+
+    #[test]
+    fn bulk_edit_after_undo_truncates_redo_but_no_change_bulk_keeps_it() {
+        let mut state = state_with_commands(&["DELAY : 100", "DELAY : 5"]);
+        state.set_selection(&[1]);
+        state.delete_selected(false);
+        assert!(state.undo(), "restore the deleted row; redo pending");
+        assert!(state.undo_engine().redo_enabled());
+        // A bulk edit that changes nothing is not a new edit: the
+        // pending redo survives it.
+        state.set_selection(&[0]);
+        state.bulk_set_delays(DelayResetMode::All, 100);
+        assert!(
+            state.undo_engine().redo_enabled(),
+            "no-change bulk edit must keep the redo tail"
+        );
+        // A real bulk edit is a new edit: redoing the old delete
+        // afterwards would remove a row the user just edited.
+        state.bulk_set_delays(DelayResetMode::All, 50);
+        assert!(
+            !state.undo_engine().redo_enabled(),
+            "real bulk edit must truncate the redo tail"
+        );
+        assert_eq!(delay_values(&state), vec![50, 5]);
+        assert!(state.undo());
+        assert_eq!(delay_values(&state), vec![100, 5]);
+        assert!(state.redo());
+        assert_eq!(delay_values(&state), vec![50, 5]);
+        assert_eq!(state.collection().len(), 2);
     }
 
     #[test]
