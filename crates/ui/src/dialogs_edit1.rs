@@ -848,7 +848,16 @@ impl MouseDraft {
             // representable behavior.
             mouse_event_code,
             wheel_delta,
-            use_current_position_ignore_xy: self.use_current_coords,
+            // A Move that ignores its coordinates does nothing at
+            // playback, and the dialog disables the ignore checkbox
+            // for Move — so a checked box carried over from another
+            // event (or loaded from a file) could not be unchecked
+            // there, and X/Y stayed disabled with it. Saving Move
+            // clears the flag; the coordinates above already fell
+            // back to the stored ones when their disabled fields
+            // held unparseable text.
+            use_current_position_ignore_xy: self.use_current_coords
+                && mouse_event_code != MouseEventCodes::Move,
             coordinates_mode,
             randomize_coordinates_by: parse_clamped(
                 &self.randomize_text,
@@ -2687,6 +2696,41 @@ mod tests {
             draft.apply(&mut cmd),
             Err(DialogReject::InvalidNumber(_))
         ));
+    }
+
+    #[test]
+    fn mouse_apply_move_clears_ignore_coordinates() {
+        // Switching a click-at-cursor command to Move left the
+        // ignore box checked but disabled (as were X/Y and the
+        // radios), so OK saved a Move that ignores its coordinates
+        // and does nothing at playback. Saving Move clears the
+        // flag, for the plain name and the numeric discriminant
+        // alike; other events keep it.
+        for event_text in ["Move", "512"] {
+            let mut cmd = MouseCommand {
+                mouse_x: 100,
+                mouse_y: -50,
+                use_current_position_ignore_xy: true,
+                ..Default::default()
+            };
+            let mut draft = MouseDraft::load(&cmd).unwrap();
+            draft.event_text = event_text.to_string();
+            draft.apply(&mut cmd).unwrap();
+            assert_eq!(cmd.mouse_event_code, MouseEventCodes::Move);
+            assert!(
+                !cmd.use_current_position_ignore_xy,
+                "event_text={event_text:?}"
+            );
+            assert_eq!((cmd.mouse_x, cmd.mouse_y), (100, -50));
+        }
+
+        let mut cmd = MouseCommand {
+            use_current_position_ignore_xy: true,
+            ..Default::default()
+        };
+        let draft = MouseDraft::load(&cmd).unwrap();
+        draft.apply(&mut cmd).unwrap();
+        assert!(cmd.use_current_position_ignore_xy);
     }
 
     #[test]

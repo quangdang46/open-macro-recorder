@@ -344,7 +344,12 @@ export component EditMouseForm inherits EditDialogBase {
             y: 145px;
             text: "Ignore the above coordinates - execute at the current position.";
             checked <=> root.use-current-coords;
-            enabled: root.event-text != "Move";
+            // Move cannot ignore its coordinates (that would make it
+            // a no-op), but a box already checked when the event
+            // becomes Move must stay uncheckable — disabling it
+            // checked also left X/Y and the radios disabled, with
+            // no way out short of changing the event back.
+            enabled: root.event-text != "Move" || root.use-current-coords;
         }
 
         // Randomize row: label1 @6,179, numRandomize @147,177 (35x20),
