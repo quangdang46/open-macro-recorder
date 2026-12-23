@@ -7,6 +7,39 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Three more audit slices merged 2026-12-24
+  (merged head 20f41d01, targeted green `-j1`:
+  engine lib recording+mangled 79/0, ui lib
+  failure_log 3/0 Xvfb): a mouse holder
+  released during pause and never re-pressed
+  now pairs at stop (release on the pinned
+  side at the current position, stop-from-pause
+  and drag included; double-click/side-button
+  codes never synthesise), closing the last
+  holder-orphan residual; save/copy and every
+  atomic writer (JSON stores, UI guarded save)
+  now refuse Windows-mangled names beyond
+  reserved devices (ADS colon, trailing
+  space/dot per component, spelling and
+  symlink-resolved target) instead of reporting
+  success for a stripped name or alternate
+  stream, Linux/macOS verbatim; and the
+  fallback-prompt diagnostic log never writes
+  through a symlink/hardlink/FIFO/device at
+  its app-chosen path (rotation no longer
+  truncates a linked user file, open no longer
+  blocks on a FIFO, new/tightened mode 0600).
+  Other write paths audited clean (stores,
+  scheduler, file association, autostart,
+  RUN CSHARP temp, locks, trial marker).
+  Residuals: moves recorded after resume still
+  play as drag when the holder was released
+  during pause (indistinguishable from
+  held-through, now bounded by the stop
+  release), Windows refusal paths not yet
+  executed on a real machine, a regular-to-FIFO
+  swap race on the log path, DOC-20, maintainer
+  decisions, glyph/halftone oracle.
+- Three more audit slices merged 2026-12-24
   (merged head e0bc60b9, targeted green `-j1`:
   engine lib recording/reserved/mangled 90/0,
   app lib compile/reserved/mangled 35/0, slice
