@@ -326,6 +326,34 @@ pub(crate) fn expand_open_url(url: &str) -> Cow<'_, str> {
     }
 }
 
+/// Why an `OPEN WEBSITE` target must not reach the launcher, if it
+/// carries control characters. A NUL truncates the target at the
+/// Windows shell boundary (the wide string is read up to the NUL),
+/// so the shell would open a different target than the macro
+/// shows, and no path or URL can contain one. Other control
+/// characters in a URL-shaped target are likewise unsafe to hand
+/// on verbatim: browsers strip tab/newline while parsing, so
+/// `https://good.example<TAB>@evil.example` navigates to the evil
+/// host while the command list shows the good one. A schemeless
+/// local path keeps its other control characters — a tab is a
+/// legal Unix file-name character and the launcher receives it as
+/// one argument. The message never echoes the target: it can be
+/// arbitrarily long and the controls are invisible anyway.
+pub fn open_url_control_char_error(url: &str) -> Option<&'static str> {
+    if url.contains('\0') {
+        return Some("the address contains a NUL character");
+    }
+    // Judge the spelling the launcher will actually receive:
+    // playback unwraps a quoted/padded paste spelling before
+    // launching, so `"https://good.example<TAB>@evil.example"`
+    // must not slip past as a schemeless local path.
+    let candidate = unquote_pasted_path(url);
+    if url_scheme(&candidate).is_some() && candidate.chars().any(char::is_control) {
+        return Some("the address contains control characters");
+    }
+    None
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tilde {
     /// Only at the very start of the string (a path target).
@@ -945,6 +973,46 @@ mod expand_tests {
             expand_open_url("/srv/a://b/$HOME"),
             expand_open_file_path("/srv/a://b/$HOME")
         );
+    }
+
+    #[test]
+    fn open_url_control_characters_are_rejected() {
+        // Regression: a target carrying a NUL reached the Windows
+        // shell, which reads the wide string only up to the NUL and
+        // opens a different target than the macro shows; a tab
+        // inside a URL is stripped by browsers, so the `@` after it
+        // turns the shown host into userinfo for another host.
+        for url in [
+            "https://example.com/\0evil",
+            "https://good.example\t@evil.example",
+            "https://example.com/\u{7f}",
+            "mailto:a@example.com\u{1}",
+            "page\0.html",
+            // Quoted/padded paste spellings unwrap before launch,
+            // so they are judged as the URL inside, not as a
+            // schemeless local path.
+            "\"https://good.example\t@evil.example\"",
+            "  https://good.example\t@evil.example  ",
+        ] {
+            assert!(
+                open_url_control_char_error(url).is_some(),
+                "{url:?} should reject"
+            );
+        }
+        // Ordinary targets stay unrestricted: web and handler
+        // schemes, local paths (a tab is a legal Unix file-name
+        // character there), spaces and unicode/IDN in a URL, and
+        // the empty target the empty-payload fixture pins.
+        for url in [
+            "https://example.com/a b?q=üñïçødé",
+            "https://münchen.example/",
+            "file:///tmp/page.html",
+            "custom:open/item",
+            "~/my\tpage.html",
+            "",
+        ] {
+            assert_eq!(open_url_control_char_error(url), None, "{url:?}");
+        }
     }
 
     #[test]

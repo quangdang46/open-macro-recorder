@@ -24,8 +24,9 @@
 //! - Single-line editors sanitize pasted CRLF on save
 //!   ([`single_line_text`]): Slint keeps the `\r`, and a stored raw
 //!   `\r` would split the `.mcr` line on reload.
-//! - OPEN URL rejects blank OR a missing `"http"` substring
-//!   (`IndexOf`, case-sensitive); a quoted/padded paste spelling
+//! - OPEN URL rejects anything that is not an `http://`/`https://`
+//!   address (case-sensitive, so `HTTP://…` still rejects) or that
+//!   carries control characters; a quoted/padded paste spelling
 //!   strips before storing (see `path_field_text`).
 //! - PLAY MACRO rejects blank paths and length > 256 with two
 //!   different MessageBox texts; a quoted/padded paste spelling
@@ -133,7 +134,7 @@ impl_focus_field!(
 pub const INVALID_COMMENT_MESSAGE: &str = "Enter a comment please";
 /// `EditLabelForm`/`EditGotoForm.SaveCommand` rejection.
 pub const INVALID_LABEL_MESSAGE: &str = "Enter a label name please";
-/// `EditURLForm.SaveCommand` rejection (blank OR missing `"http"`).
+/// `EditURLForm.SaveCommand` rejection (not an http(s) web address).
 pub const INVALID_URL_MESSAGE: &str = "Enter a valid URL please";
 /// `EditCSharpForm.SaveCommand` rejection (blank / no `Program` / no `Main()`).
 pub const INVALID_CSHARP_MESSAGE: &str = "Enter valid code please";
@@ -1652,8 +1653,16 @@ impl UrlDraft {
         Some(Self { url: f.url })
     }
 
-    /// `SaveCommand` — blank OR `IndexOf("http") < 0` rejected. A
-    /// quoted/padded paste spelling strips first
+    /// `SaveCommand` — only an `http://`/`https://` web address
+    /// with something after the scheme is stored. The specified
+    /// check was a bare `"http"` substring search, which also
+    /// accepted `file:///…?http`, protocol-handler spellings like
+    /// `ms-…:?http`, a bare `http`, and control characters a
+    /// browser strips while parsing (a tab before `@` silently
+    /// changes the host) — none of which is the web address this
+    /// dialog asks for, so those reject with the same message.
+    /// The scheme match stays case-sensitive (`HTTP://…` rejects,
+    /// as before). A quoted/padded paste spelling strips first
     /// (`path_field_text`, the same rule playback unwraps for
     /// macros already saved that way), so the stored URL is the
     /// clean one instead of the dirty spelling showing in the
@@ -1663,7 +1672,10 @@ impl UrlDraft {
             return Err(DialogReject::WrongCommand);
         }
         let url = path_field_text(&self.url);
-        if url.is_empty() || !culture_contains(&url, "http") {
+        let rest = url
+            .strip_prefix("http://")
+            .or_else(|| url.strip_prefix("https://"));
+        if rest.is_none_or(|rest| rest.is_empty()) || url.chars().any(char::is_control) {
             return Err(DialogReject::MessageFocused {
                 text: INVALID_URL_MESSAGE,
                 focus: "url",
@@ -1694,6 +1706,18 @@ impl UrlDraft {
     ) -> Option<()> {
         let url = path_field_text(&self.url);
         if url.is_empty() {
+            return None;
+        }
+        // Still no scheme validation, but a target carrying control
+        // characters would launch a different address than the one
+        // shown (NUL truncation at the Windows shell, tab-stripping
+        // in browsers) — refuse it like playback does.
+        if let Some(e) = openrecorder_engine::open_url_control_char_error(&url) {
+            if let Some(notify) = &hooks.notify {
+                notify(NotifyRequest::error(format!(
+                    "Could not open the address: {e}"
+                )));
+            }
             return None;
         }
         // `Process.Start(url)` throws when no handler/browser exists;
@@ -4680,16 +4704,12 @@ mod tests {
             ("  \" https://example.com \"  ", "https://example.com"),
             // A clean URL is stored unchanged.
             ("https://example.com/a?b=c#d", "https://example.com/a?b=c#d"),
-            // Single quotes are not a paste spelling: kept.
-            ("'https://example.com'", "'https://example.com'"),
+            // Spaces and unicode/IDN in the address stay accepted.
+            ("https://münchen.example/a b", "https://münchen.example/a b"),
             // A quote inside the URL is data: kept, padding aside.
             (
                 "  https://example.com/?q=\"x\"  ",
                 "https://example.com/?q=\"x\"",
-            ),
-            (
-                "\"https://example.com/?q=\"x\"\"",
-                "\"https://example.com/?q=\"x\"\"",
             ),
         ] {
             UrlDraft { url: pasted.into() }.commit(&cmd).unwrap();
@@ -4709,6 +4729,30 @@ mod tests {
             "example.com",
             "\"example.com\"",
             "\"\"",
+            // Regression: the old bare-"http"-substring check
+            // accepted every one of these — a non-web scheme or
+            // protocol handler that merely mentions http, a bare
+            // or schemeless spelling, an empty address after the
+            // scheme, and control characters a browser strips
+            // while parsing (the tab turns the shown host into
+            // userinfo for the real one).
+            "file:///tmp/page.html?http",
+            "ms-example:open?http",
+            "javascript:alert(1)//http",
+            "data:text/html,http",
+            "http",
+            "xhttp://example.com",
+            "example.com/http",
+            "https://",
+            "https://good.example\t@evil.example",
+            "https://example.com/\0evil",
+            // Quote spellings the paste cleanup does not unwrap
+            // (single quotes, a wrapping pair around a URL that
+            // itself contains quotes) are not the address itself:
+            // stored verbatim they would not launch as the shown
+            // URL, so they reject like any non-address.
+            "'https://example.com'",
+            "\"https://example.com/?q=\"x\"\"",
         ] {
             assert_eq!(
                 UrlDraft { url: bad.into() }.commit(&cmd),
@@ -4719,7 +4763,7 @@ mod tests {
                 "url {bad:?} should be rejected"
             );
         }
-        // Case-sensitive IndexOf like the specified.
+        // Case-sensitive scheme match, as before.
         assert_eq!(
             UrlDraft {
                 url: "HTTP://x".into()
@@ -4771,6 +4815,22 @@ mod tests {
         assert_eq!(calls.len(), 3);
         assert_eq!(calls[2].args, "(\"https://quoted.example\")");
         UrlDraft { url: "\"\"".into() }.test_launch(&cmd, &host, &hooks);
+        assert_eq!(host.calls_named("open_url").len(), 3);
+
+        // A target carrying control characters launches nothing:
+        // the shell/browser would open a different address than
+        // the one shown (NUL truncation, tab-stripping).
+        for bad in [
+            "https://example.com/\0evil",
+            "https://good.example\t@evil.example",
+        ] {
+            assert!(
+                UrlDraft { url: bad.into() }
+                    .test_launch(&cmd, &host, &hooks)
+                    .is_none(),
+                "{bad:?} should not launch"
+            );
+        }
         assert_eq!(host.calls_named("open_url").len(), 3);
 
         // The command was never mutated by Test launch.
