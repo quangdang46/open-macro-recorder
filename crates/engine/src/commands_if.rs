@@ -230,9 +230,44 @@ impl IfFileExistsCommand {
             // the plain branch below.
             let dir_resolved = crate::macro_path::resolve_existing(dir_fs);
             let entries = std::fs::read_dir(dir_resolved.as_ref()).map_err(|e| e.to_string())?;
-            return Ok(entries.flatten().any(|e| {
-                e.path().is_file() && wildcard_match(name, &e.file_name().to_string_lossy())
-            }));
+            // A matching entry that cannot be stat'ed for a reason
+            // other than "its target is not there" (a symlink loop,
+            // a readable-but-not-searchable directory) must not fold
+            // into `false` via `is_file`: the plain branch below
+            // surfaces the same failure, so the wildcard spelling of
+            // the same check silently taking the ELSE branch was the
+            // odd one out. Keep scanning after such an entry — a
+            // later matching regular file still proves existence —
+            // and only report the error when nothing matched. A
+            // dangling symlink (NotFound/NotADirectory) and a
+            // matching directory stay `false`, and entries whose
+            // names do not match are never stat'ed, so an unrelated
+            // broken entry cannot fail the check. An enumeration
+            // error likewise surfaces instead of truncating the scan
+            // into a silent `false`.
+            let mut unstatable: Option<String> = None;
+            for entry in entries {
+                let entry = entry.map_err(|e| e.to_string())?;
+                if !wildcard_match(name, &entry.file_name().to_string_lossy()) {
+                    continue;
+                }
+                match std::fs::metadata(entry.path()) {
+                    Ok(md) if md.is_file() => return Ok(true),
+                    Ok(_) => {}
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                        ) => {}
+                    Err(e) => {
+                        unstatable.get_or_insert_with(|| e.to_string());
+                    }
+                }
+            }
+            return match unstatable {
+                Some(e) => Err(e),
+                None => Ok(false),
+            };
         }
         let resolved = crate::macro_path::resolve_existing(&self.filename);
         // Only a genuinely missing entry is `false`: `is_file`
@@ -3898,6 +3933,49 @@ mod tests {
             let c = IfFileExistsCommand { filename };
             assert_eq!(c.evaluate_result(), Ok(false), "{}", c.filename);
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The wildcard spelling of the same check must surface the
+    /// same failure: a matching entry that cannot be stat'ed (here
+    /// a symlink loop; a readable-but-not-searchable directory is
+    /// the same class) folded into `false` via `is_file`, so
+    /// `dir/*.txt` silently took the ELSE branch while the plain
+    /// `dir/loop.txt` reported the error. A matching regular file
+    /// still proves existence despite the broken entry, and a
+    /// broken entry whose name does not match must not fail the
+    /// check at all.
+    #[cfg(unix)]
+    #[test]
+    fn file_exists_unstatable_wildcard_match_errors() {
+        let dir =
+            std::env::temp_dir().join(format!("or-if-wild-unstatable-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::os::unix::fs::symlink("loop.txt", dir.join("loop.txt")).unwrap();
+        std::os::unix::fs::symlink("loop.log", dir.join("loop.log")).unwrap();
+
+        let c = IfFileExistsCommand {
+            filename: format!("{}/*.txt", dir.display()),
+        };
+        assert!(
+            c.evaluate_result().is_err(),
+            "IF FILE EXISTS wildcard over a symlink loop must error"
+        );
+
+        // Non-matching broken entry only: plain `false`, no error.
+        let c = IfFileExistsCommand {
+            filename: format!("{}/*.md", dir.display()),
+        };
+        assert_eq!(c.evaluate_result(), Ok(false));
+
+        // A real matching file proves existence; the broken entry
+        // alongside it does not turn the answer into an error.
+        std::fs::write(dir.join("real.txt"), b"x").unwrap();
+        let c = IfFileExistsCommand {
+            filename: format!("{}/*.txt", dir.display()),
+        };
+        assert_eq!(c.evaluate_result(), Ok(true));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

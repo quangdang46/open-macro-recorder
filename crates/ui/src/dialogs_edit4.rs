@@ -3910,6 +3910,40 @@ mod tests {
                 EditDialogFields::IfClip(ref f) if f.compared_text == "orig"
             ));
         }
+        // A trailing NUL is refused in the last fields (written
+        // raw at the end of the line, stripped as line-boundary
+        // padding on reload) but representable in IF CLIPBOARD's
+        // middle field, where it sits before the flag separators.
+        for bad in ["abc\0", "abc\0 "] {
+            // MESSAGE BOX / IF MESSAGE trim first, so the second
+            // spelling stores the same trailing-NUL text.
+            let mb = shared(MessageBoxCommand {
+                message_text: "orig".into(),
+            });
+            assert!(
+                matches!(
+                    MessageBoxDraft {
+                        message_text: bad.into(),
+                    }
+                    .commit(&mb),
+                    Err(DialogReject::Message(_))
+                ),
+                "MESSAGE BOX {bad:?} must be rejected"
+            );
+            let im = shared(IfMessageCommand {
+                message_text: "orig".into(),
+            });
+            assert!(
+                matches!(
+                    IfMessageDraft {
+                        message_text: bad.into(),
+                    }
+                    .commit(&im),
+                    Err(DialogReject::Message(_))
+                ),
+                "IF MESSAGE {bad:?} must be rejected"
+            );
+        }
         // Representable neighbours stay accepted, trailing " :"
         // and lone ":" included. MESSAGE BOX / IF MESSAGE trim
         // (so "foo : " stores "foo :"); IF CLIPBOARD stores
@@ -3946,7 +3980,7 @@ mod tests {
             not_equals: false,
             compare_type: ClipboardCompareType::Equals,
         });
-        for ok in ["a : b", "a : :: b", "foo : ", "a ::", ":: b", ":"] {
+        for ok in ["a : b", "a : :: b", "foo : ", "a ::", ":: b", ":", "abc\0"] {
             IfClipDraft {
                 clipboard_text: ok.into(),
                 ..Default::default()

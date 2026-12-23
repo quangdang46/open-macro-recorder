@@ -449,8 +449,21 @@ pub(crate) fn reject_escaped_field_unrepresentable(stored: &str) -> Result<(), D
 /// (`escape_text_last_field`) appends a sacrificial " :" for the
 /// loader's strip to consume, and the simulation below runs that
 /// exact writer. A literal " :: " or "{#crlf#}" still corrupts
-/// and is refused; a value loaded from disk always passes.
+/// and is refused. A trailing NUL is refused for the same
+/// reason: the writer emits it raw at the end of the line and
+/// the loader strips NUL padding at line boundaries, so it
+/// would silently vanish on save/reload (a NUL anywhere else
+/// in the text round-trips). A value the writer itself produced
+/// always passes; only a hand-edited line (e.g. ending
+/// `abc\0 :`, whose sacrificial suffix shields the NUL from the
+/// boundary strip) can load a trailing NUL, and refusing it on
+/// re-save is what stops the next save from dropping it.
 pub(crate) fn reject_escaped_last_field_unrepresentable(stored: &str) -> Result<(), DialogReject> {
+    if stored.ends_with('\0') {
+        return Err(DialogReject::Message(
+            "This text cannot end with a NUL character — it would be lost when the macro is saved and reloaded. Please remove it.",
+        ));
+    }
     if stored.contains("{#crlf#}") {
         return Err(DialogReject::Message(
             "This text cannot contain \"{#crlf#}\" — the macro file format uses that spelling to store a line break, so it would change when the macro is saved and reloaded. Please change it.",
