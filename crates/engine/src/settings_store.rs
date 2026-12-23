@@ -5913,20 +5913,121 @@ fn save_recent_files_to_within(
 }
 
 /// Identity key for a Recent spelling. An existing file keys by its
-/// canonical path, so the same macro reached through a symlinked
-/// directory or file name, a `..` segment, or a case-variant spelling
-/// on a case-insensitive filesystem is one entry, not two of the five
-/// slots. A missing file cannot be canonicalized, so it keys
-/// lexically: component-wise, ignoring `.` segments and doubled
+/// canonical path plus, where the platform reports one, its file
+/// identity (device+inode on Unix, volume serial+file index on
+/// Windows): the same macro reached through a symlinked directory
+/// or file name, a `..` segment, a case-variant spelling on a
+/// case-insensitive filesystem, or a second hard-link name (whose
+/// canonical path differs from the first name's) is one entry, not
+/// two of the five slots. A missing file cannot be canonicalized,
+/// so it keys lexically: component-wise, ignoring `.` segments and doubled
 /// separators (`Path::components` already collapses both, except a
 /// leading `./`); `..` is kept (collapsing it lexically would be
 /// wrong across symlinks) and case stays significant, so two missing
 /// `A.mcr`/`a.mcr` spellings remain distinct entries like the
 /// specified string comparison.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 enum RecentPathKey {
-    Canonical(PathBuf),
+    Canonical(PathBuf, Option<(u64, u64)>),
     Lexical(Vec<std::ffi::OsString>),
+}
+
+impl PartialEq for RecentPathKey {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            // Same canonical path, or two hard-link names of one
+            // file (canonical paths differ, identity matches). An
+            // unknown identity never matches on identity alone.
+            (Self::Canonical(path_a, id_a), Self::Canonical(path_b, id_b)) => {
+                path_a == path_b || (id_a.is_some() && id_a == id_b)
+            }
+            (Self::Lexical(a), Self::Lexical(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+/// File identity of an existing path for [`RecentPathKey`]:
+/// device+inode on Unix, volume serial+file index on Windows,
+/// `None` where the platform/filesystem reports none (a zero
+/// Windows file index, as on FAT, is unknown, not an identity
+/// every file on the volume shares). Probed on the canonical
+/// path inside the bounded canonicalisation worker, so a slow
+/// filesystem cannot block the caller past the batch budget.
+fn recent_file_identity(path: &Path) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        store_inode(path)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        // kernel32, declared like `pid_is_alive` above.
+        extern "system" {
+            fn CreateFileW(
+                name: *const u16,
+                access: u32,
+                share: u32,
+                security: *mut std::ffi::c_void,
+                disposition: u32,
+                flags: u32,
+                template: *mut std::ffi::c_void,
+            ) -> *mut std::ffi::c_void;
+            fn GetFileInformationByHandle(
+                handle: *mut std::ffi::c_void,
+                info: *mut [u32; 13],
+            ) -> i32;
+            fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+        }
+        const GENERIC_READ: u32 = 0x8000_0000;
+        const FILE_SHARE_READ_WRITE_DELETE: u32 = 0x1 | 0x2 | 0x4;
+        const OPEN_EXISTING: u32 = 3;
+        const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        let wide: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        // SAFETY: `wide` is NUL-terminated and outlives the call;
+        // read-only access with full sharing, so probing identity
+        // never blocks a concurrent reader/writer/deleter, and
+        // BACKUP_SEMANTICS lets directories open like the Unix
+        // metadata probe. The handle is closed on every path.
+        unsafe {
+            let handle = CreateFileW(
+                wide.as_ptr(),
+                GENERIC_READ,
+                FILE_SHARE_READ_WRITE_DELETE,
+                std::ptr::null_mut(),
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_BACKUP_SEMANTICS,
+                std::ptr::null_mut(),
+            );
+            if handle.is_null() || handle as isize == -1 {
+                return None;
+            }
+            // BY_HANDLE_FILE_INFORMATION as 13 DWORDs: attributes,
+            // three FILETIMEs, volume serial (7), size high/low,
+            // link count, file index high (11) / low (12).
+            let mut info = [0u32; 13];
+            let ok = GetFileInformationByHandle(handle, &mut info) != 0;
+            CloseHandle(handle);
+            if !ok {
+                return None;
+            }
+            let index = (u64::from(info[11]) << 32) | u64::from(info[12]);
+            if index == 0 {
+                return None;
+            }
+            Some((u64::from(info[7]), index))
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        None
+    }
 }
 
 fn lexical_recent_key(p: &str) -> RecentPathKey {
@@ -6098,8 +6199,9 @@ const RECENT_CANONICAL_CACHE_MAX: usize = 64;
 
 /// Process-wide canonicalisation state shared by the load at
 /// startup and the record on each file open: which spellings
-/// timed out (skip state), and the canonical path each spelling
-/// last resolved to within budget.
+/// timed out (skip state), and the canonical key (path plus file
+/// identity, so a hard-link pair is recognised too) each
+/// spelling last resolved to within budget.
 ///
 /// The cache exists for the save's preserve/lossy check. That
 /// check shares the record's deadline, so when an earlier phase
@@ -6123,7 +6225,7 @@ const RECENT_CANONICAL_CACHE_MAX: usize = 64;
 #[derive(Default)]
 struct RecentCanonicalizeState {
     timed_out: HashMap<String, RecentCanonicalizeSkip>,
-    canonical: HashMap<String, PathBuf>,
+    canonical: HashMap<String, RecentPathKey>,
 }
 
 type RecentCanonicalizeRegistry = Mutex<Option<RecentCanonicalizeState>>;
@@ -6140,7 +6242,7 @@ fn recent_canonicalize_state(
 
 enum RecentCanonicalizeMsg {
     Started(usize),
-    Done(usize, Option<PathBuf>),
+    Done(usize, Option<(PathBuf, Option<(u64, u64)>)>),
 }
 
 /// The canonicaliser seam: the real filesystem one in production,
@@ -6278,7 +6380,10 @@ fn recent_path_keys_bounded(
                 if tx.send(RecentCanonicalizeMsg::Started(pos)).is_err() {
                     break;
                 }
-                let resolved = canonicalize(spelling);
+                let resolved = canonicalize(spelling).map(|canonical| {
+                    let identity = recent_file_identity(&canonical);
+                    (canonical, identity)
+                });
                 worker_done.store(true, Ordering::Relaxed);
                 if tx.send(RecentCanonicalizeMsg::Done(pos, resolved)).is_err() {
                     break;
@@ -6295,7 +6400,7 @@ fn recent_path_keys_bounded(
     let mut budget_expired = false;
     // Successful resolutions, written to the canonical cache
     // once the batch settles (one lock, not one per spelling).
-    let mut newly_canonical: Vec<(String, PathBuf)> = Vec::new();
+    let mut newly_canonical: Vec<(String, RecentPathKey)> = Vec::new();
     while done < work.len() {
         let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
             budget_expired = true;
@@ -6309,11 +6414,12 @@ fn recent_path_keys_bounded(
                 for &idx in &work[pos].1 {
                     resolved[idx] = true;
                 }
-                if let Some(canonical) = canonical {
+                if let Some((canonical, identity)) = canonical {
+                    let key = RecentPathKey::Canonical(canonical, identity);
                     for &idx in &work[pos].1 {
-                        keys[idx] = RecentPathKey::Canonical(canonical.clone());
+                        keys[idx] = key.clone();
                     }
-                    newly_canonical.push((work[pos].0.clone(), canonical));
+                    newly_canonical.push((work[pos].0.clone(), key));
                 }
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
@@ -6386,8 +6492,8 @@ fn apply_recent_lossy_fallback(
                 .as_ref()
                 .and_then(|state| state.canonical.get(spelling.as_str()).cloned())
         };
-        if let Some(canonical) = cached {
-            keys[idx] = RecentPathKey::Canonical(canonical);
+        if let Some(cached_key) = cached {
+            keys[idx] = cached_key;
             continue;
         }
         let normalised = normalised_recent_components(Path::new(spelling));
@@ -6396,7 +6502,7 @@ fn apply_recent_lossy_fallback(
                 return None;
             }
             let components = match key {
-                RecentPathKey::Canonical(path) => recent_path_components(path),
+                RecentPathKey::Canonical(path, _) => recent_path_components(path),
                 RecentPathKey::Lexical(components) => components.clone(),
             };
             (fold_recent_components(&components) == normalised).then(|| key.clone())
@@ -7976,6 +8082,51 @@ mod tests {
         assert_eq!(files, [via_link_dir, "/macros/x.mcr".to_string()]);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn recent_files_dedupe_hardlink_names() {
+        // Two hard-link names of one macro have different canonical
+        // paths, so canonical-path keying alone let the same file
+        // hold two of the five Recent slots (and evict a distinct
+        // entry). Identity keying must dedupe them on load, swap
+        // on record, and make a stored hard-link pair lossy so a
+        // save preserves it before dropping one name — while a
+        // distinct file keeps its own slot.
+        let store = temp_file("recent-dedupe-hardlink");
+        let dir = store.parent().unwrap().to_path_buf();
+        let real = dir.join("a.mcr");
+        fs::write(&real, "DELAY : 1\n").unwrap();
+        let link = dir.join("b.mcr");
+        fs::hard_link(&real, &link).unwrap();
+        let other = dir.join("other.mcr");
+        fs::write(&other, "DELAY : 2\n").unwrap();
+        let real_s = real.to_string_lossy().into_owned();
+        let link_s = link.to_string_lossy().into_owned();
+        let other_s = other.to_string_lossy().into_owned();
+
+        let json =
+            serde_json::to_string(&vec![link_s.clone(), real_s.clone(), other_s.clone()]).unwrap();
+        fs::write(&store, json).unwrap();
+        assert_eq!(
+            load_recent_files_from(&store),
+            [link_s.clone(), other_s.clone()]
+        );
+
+        // Recording the other name swaps the existing entry to the
+        // front instead of appending a second slot for one file.
+        let mut files = vec![other_s.clone(), link_s.clone()];
+        add_recent_file(&mut files, &real_s);
+        assert_eq!(files, [link_s.clone(), other_s]);
+
+        // The stored pair is lossy: saving the cleaned list first
+        // preserves the original document as `.bak`.
+        let pair = serde_json::to_string(&vec![link_s.clone(), real_s]).unwrap();
+        fs::write(&store, &pair).unwrap();
+        save_recent_files_to(&store, &[link_s]).unwrap();
+        let bak = PathBuf::from(format!("{}.bak", store.display()));
+        assert_eq!(fs::read_to_string(&bak).unwrap(), pair);
+    }
+
     #[test]
     fn add_recent_file_ignores_blank_and_enforces_cap() {
         // A blank path must never become a phantom menu row, and the
@@ -8119,7 +8270,7 @@ mod tests {
         );
         assert_eq!(
             keys[0],
-            RecentPathKey::Canonical(PathBuf::from("/canonical/fast-a"))
+            RecentPathKey::Canonical(PathBuf::from("/canonical/fast-a"), None)
         );
         assert_eq!(keys[1], lexical_recent_key("slow"));
         // Behind the stuck spelling: never attempted, lexical for
@@ -8155,7 +8306,7 @@ mod tests {
         assert_eq!(keys[1], lexical_recent_key("slow"));
         assert_eq!(
             keys[2],
-            RecentPathKey::Canonical(PathBuf::from("/canonical/fast-b"))
+            RecentPathKey::Canonical(PathBuf::from("/canonical/fast-b"), None)
         );
     }
 
@@ -8201,7 +8352,7 @@ mod tests {
         );
         assert_eq!(
             keys[0],
-            RecentPathKey::Canonical(PathBuf::from("/canonical/back"))
+            RecentPathKey::Canonical(PathBuf::from("/canonical/back"), None)
         );
         assert_eq!(keys[1], lexical_recent_key("missing"));
         assert_eq!(keys[1], keys[2]);
@@ -8282,7 +8433,7 @@ mod tests {
         assert_eq!(keys[0], lexical_recent_key("slow"));
         assert_eq!(
             keys[1],
-            RecentPathKey::Canonical(PathBuf::from("/canonical/fast"))
+            RecentPathKey::Canonical(PathBuf::from("/canonical/fast"), None)
         );
 
         // Release the parked call; once it has returned, the
@@ -8306,7 +8457,7 @@ mod tests {
         );
         assert_eq!(
             keys[0],
-            RecentPathKey::Canonical(PathBuf::from("/canonical/slow"))
+            RecentPathKey::Canonical(PathBuf::from("/canonical/slow"), None)
         );
     }
 
