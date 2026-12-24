@@ -750,6 +750,14 @@ impl Default for MouseCommand {
 impl MacroCommand for MouseCommand {
     fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
         const WHEEL_DELTA: i32 = 120;
+        // A stop that landed before this command was dispatched
+        // must not still move the cursor or inject the button
+        // event, like SET/CLEAR CLIPBOARD. A skipped button-up
+        // is safe: the stop cleanup releases anything the
+        // held-input registry still tracks.
+        if ctx.playback.is_stopped() {
+            return None;
+        }
         if !self.use_current_position_ignore_xy {
             let (mut x, mut y) = (self.mouse_x, self.mouse_y);
             if self.randomize_coordinates_by != 0 {
@@ -784,7 +792,11 @@ impl MacroCommand for MouseCommand {
                 CoordinatesMode::RelativeToForegroundWnd => {
                     // `MouseCommand`: no foreground window -> absolute
                     // move; `GetWindowRect` failure -> NO move at all.
+                    // The rect query can block (portal/window-server
+                    // round trip), so a stop landing inside it must
+                    // not still move the cursor afterwards.
                     match ctx.host.foreground_window_rect_strict() {
+                        _ if ctx.playback.is_stopped() => {}
                         None => ctx.host.set_cursor_pos(x, y),
                         Some(None) => {}
                         Some(Some(rect)) => ctx
@@ -797,13 +809,19 @@ impl MacroCommand for MouseCommand {
                         Some(cur) => {
                             // The cursor query works: a later loss
                             // of it warns again instead of staying
-                            // latched for the host's lifetime.
+                            // latched for the host's lifetime. The
+                            // re-arm stands even when a stop landed
+                            // during the query — the cursor was
+                            // observed — but the move itself must
+                            // not run after the abort.
                             ctx.host
                                 .forget_backend_warning_key("relative-mouse-cursor-unknown");
-                            ctx.host
-                                .set_cursor_pos(cur.0.wrapping_add(x), cur.1.wrapping_add(y))
+                            if !ctx.playback.is_stopped() {
+                                ctx.host
+                                    .set_cursor_pos(cur.0.wrapping_add(x), cur.1.wrapping_add(y));
+                            }
                         }
-                        None => {
+                        None if !ctx.playback.is_stopped() => {
                             // The host cannot query the cursor (Wayland
                             // portal before the first injected move,
                             // headless, a failed query). Anchoring the
@@ -814,7 +832,12 @@ impl MacroCommand for MouseCommand {
                             // real cursor, like the foreground-window
                             // arm when its rect query fails — and queue
                             // a one-time warning so the degradation is
-                            // visible in the GUI, not just stderr.
+                            // visible in the GUI, not just stderr. A
+                            // stop landing during the query stays
+                            // silent instead (the arm below): the
+                            // aborted command must not dialog the
+                            // user, nor consume the one-time dedup
+                            // slot a later unstopped run needs.
                             ctx.host.queue_backend_warning(
                                 "relative-mouse-cursor-unknown",
                                 "Mouse move relative to the current cursor \
@@ -824,10 +847,20 @@ impl MacroCommand for MouseCommand {
                                     .to_string(),
                             );
                         }
+                        None => {}
                     }
                 }
                 CoordinatesMode::Absolute => ctx.host.set_cursor_pos(x, y),
             }
+        }
+
+        // The positioning above can block (cursor/rect query,
+        // portal move injection); a stop landing inside it must
+        // not still trail the button/wheel event after the
+        // abort. A skipped button-up is safe for the same
+        // registry-cleanup reason as the entry check.
+        if ctx.playback.is_stopped() {
+            return None;
         }
 
         match self.mouse_event_code {
@@ -1688,14 +1721,28 @@ mod tests {
         /// clipboard that stays contended past the gate, so the
         /// SET CLIPBOARD write is never issued.
         clipboard_gate_free: AtomicBool,
+        /// When set, a cursor/foreground-rect query flips this
+        /// stop flag before answering — an abort landing while
+        /// the query is in flight.
+        stop_on_query: Mutex<Option<Arc<AtomicBool>>>,
+        /// When set, `set_cursor_pos` flips this stop flag after
+        /// logging — an abort landing while the move injection
+        /// is in flight.
+        stop_on_cursor_set: Mutex<Option<Arc<AtomicBool>>>,
     }
 
     impl PlatformHost for MockHost {
         fn set_cursor_pos(&self, x: i32, y: i32) {
             self.events.lock().unwrap().push(format!("cursor:{x},{y}"));
             *self.cursor.lock().unwrap() = Some((x, y));
+            if let Some(flag) = self.stop_on_cursor_set.lock().unwrap().as_ref() {
+                flag.store(true, Ordering::Relaxed);
+            }
         }
         fn get_cursor_pos(&self) -> Option<(i32, i32)> {
+            if let Some(flag) = self.stop_on_query.lock().unwrap().as_ref() {
+                flag.store(true, Ordering::Relaxed);
+            }
             *self.cursor.lock().unwrap()
         }
         fn send_mouse_button(&self, code: MouseEventCodes, delta: i32) {
@@ -1766,6 +1813,9 @@ mod tests {
             self.clipboard_gate_free.load(Ordering::Relaxed)
         }
         fn get_foreground_window_rect(&self) -> Option<Rect> {
+            if let Some(flag) = self.stop_on_query.lock().unwrap().as_ref() {
+                flag.store(true, Ordering::Relaxed);
+            }
             self.fg_rect
         }
         fn queue_backend_warning(&self, key: &str, msg: String) {
@@ -1857,6 +1907,8 @@ mod tests {
             warning_gate: Mutex::new(WarningGate::default()),
             clipboard_clear_fails: AtomicBool::new(false),
             clipboard_gate_free: AtomicBool::new(true),
+            stop_on_query: Mutex::new(None),
+            stop_on_cursor_set: Mutex::new(None),
         }
     }
 
@@ -2665,6 +2717,106 @@ mod tests {
     }
 
     #[test]
+    fn mouse_relative_stop_mid_query_or_inject_stays_silent_and_still() {
+        // A stop landing while the cursor query (or the move
+        // injection) is in flight aborts the command: no warning
+        // dialog for the aborted relative move, no move after
+        // the abort, and no button event trailing the move.
+        // The suppressed warning must not consume the one-time
+        // dedup slot — the next unstopped unknown cursor still
+        // warns, like the clipboard write-failure warnings.
+        let commands = Vec::new();
+        let settings = Settings::default();
+
+        // Unknown cursor, stop flips during the query.
+        let host = mock_host();
+        let mut playback = mock_playback();
+        *host.stop_on_query.lock().unwrap() = Some(Arc::clone(&playback.stopped));
+        let mut m = MouseCommand {
+            mouse_x: 10,
+            mouse_y: 20,
+            mouse_event_code: MouseEventCodes::Click,
+            coordinates_mode: CoordinatesMode::RelativeToCurrentMousePosition,
+            ..Default::default()
+        };
+        run(&mut m, 0, &commands, &host, &mut playback, &settings);
+        assert!(host.events.lock().unwrap().is_empty());
+        assert!(host.warnings.lock().unwrap().is_empty());
+        // Unstopped again: the real warning still surfaces.
+        *host.stop_on_query.lock().unwrap() = None;
+        playback.stopped.store(false, Ordering::Relaxed);
+        run(&mut m, 0, &commands, &host, &mut playback, &settings);
+        assert_eq!(host.warnings.lock().unwrap().len(), 1);
+
+        // Known cursor, stop flips during the query: no move,
+        // no click — but the observed known cursor still
+        // re-arms the warning for a later loss.
+        *host.cursor.lock().unwrap() = Some((100, 100));
+        host.events.lock().unwrap().clear();
+        *host.stop_on_query.lock().unwrap() = Some(Arc::clone(&playback.stopped));
+        run(&mut m, 0, &commands, &host, &mut playback, &settings);
+        assert_eq!(*host.cursor.lock().unwrap(), Some((100, 100)));
+        assert!(
+            !host
+                .events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| e.starts_with("mouse:")),
+            "events: {:?}",
+            host.events.lock().unwrap()
+        );
+        *host.stop_on_query.lock().unwrap() = None;
+        playback.stopped.store(false, Ordering::Relaxed);
+        *host.cursor.lock().unwrap() = None;
+        run(&mut m, 0, &commands, &host, &mut playback, &settings);
+        assert_eq!(host.warnings.lock().unwrap().len(), 2);
+
+        // Stop flips during the move injection itself: the
+        // move already landed, but the click must not follow.
+        let host = mock_host();
+        *host.cursor.lock().unwrap() = Some((100, 100));
+        let mut playback = mock_playback();
+        *host.stop_on_cursor_set.lock().unwrap() = Some(Arc::clone(&playback.stopped));
+        run(&mut m, 0, &commands, &host, &mut playback, &settings);
+        assert_eq!(
+            *host.events.lock().unwrap(),
+            vec!["cursor:110,120".to_string()]
+        );
+
+        // Foreground-relative: stop flips during the rect
+        // query, so neither the move nor the click runs.
+        let mut host = mock_host();
+        host.fg_rect = Some(Rect::new(1000, 500, 1900, 1300));
+        let mut playback = mock_playback();
+        *host.stop_on_query.lock().unwrap() = Some(Arc::clone(&playback.stopped));
+        let mut m = MouseCommand {
+            mouse_x: 10,
+            mouse_y: 20,
+            mouse_event_code: MouseEventCodes::Click,
+            coordinates_mode: CoordinatesMode::RelativeToForegroundWnd,
+            ..Default::default()
+        };
+        run(&mut m, 0, &commands, &host, &mut playback, &settings);
+        assert!(host.events.lock().unwrap().is_empty());
+
+        // Already stopped at dispatch: an absolute click does
+        // nothing at all, like SET/CLEAR CLIPBOARD.
+        let host = mock_host();
+        let mut playback = mock_playback();
+        playback.stopped.store(true, Ordering::Relaxed);
+        let mut m = MouseCommand {
+            mouse_x: 10,
+            mouse_y: 20,
+            mouse_event_code: MouseEventCodes::Click,
+            ..Default::default()
+        };
+        run(&mut m, 0, &commands, &host, &mut playback, &settings);
+        assert!(host.events.lock().unwrap().is_empty());
+        assert!(host.warnings.lock().unwrap().is_empty());
+    }
+
+    #[test]
     fn mouse_boundary_wheel_delta_overflow_wraps() {
         // `wheelDelta * 120` is unchecked C# int math: i32::MAX * 120
         // wraps to -120 and i32::MIN * 120 wraps to 0 — no panic, and
@@ -3317,15 +3469,7 @@ mod tests {
         // warn at all.
         let host2 = mock_host();
         *host2.clipboard.lock().unwrap() = Some("old".to_string());
-        run_mode(
-            &mut e,
-            0,
-            &commands,
-            &host2,
-            &mut playback,
-            &settings,
-            true,
-        );
+        run_mode(&mut e, 0, &commands, &host2, &mut playback, &settings, true);
         {
             let warnings = host2.warnings.lock().unwrap();
             assert_eq!(warnings.len(), 1, "warnings {warnings:?}");
