@@ -1591,7 +1591,9 @@ mod tests {
         // Escape expansion counts toward the cap too: a subject
         // of nothing but newlines cannot expand past it.
         let escapes = bounded_warning_line(&"\n".repeat(100_000));
-        assert_eq!(escapes.chars().count(), MAX_WARNING_LINE_CHARS);
+        // At most the cap: the head cut backs off a whole `\n`
+        // escape rather than splitting one to fill it exactly.
+        assert!(escapes.chars().count() <= MAX_WARNING_LINE_CHARS);
         assert!(!escapes.contains('\n'));
     }
 

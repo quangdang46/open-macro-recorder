@@ -411,13 +411,9 @@ pub(crate) fn display_registered_user(user: &str) -> String {
         }
         out.push(c);
     }
-    if out.chars().count() > MAX_DISPLAY_CHARS {
-        let mut bounded: String = out.chars().take(MAX_DISPLAY_CHARS - 1).collect();
-        bounded.push('\u{2026}');
-        bounded
-    } else {
-        out
-    }
+    // The shared cut rule: grapheme-boundary head, no rendered
+    // escape split, at most the cap.
+    openrecorder_engine::display_text::bounded_rendered_prefix(&out, MAX_DISPLAY_CHARS)
 }
 
 // ===========================================================================
@@ -793,6 +789,16 @@ mod tests {
         let shown = display_registered_user(&long);
         assert_eq!(shown.chars().count(), 256);
         assert!(shown.ends_with('\u{2026}'));
+        // An escape-heavy name backs off a whole escape instead
+        // of splitting one at the cap, and a combining sequence
+        // is never left half-shown.
+        assert_eq!(
+            display_registered_user(&"\u{200b}".repeat(100)),
+            format!("{}\u{2026}", "\\u{200b}".repeat(31))
+        );
+        let combining = display_registered_user(&"e\u{301}".repeat(200));
+        assert!(combining.chars().count() <= 256, "{combining}");
+        assert!(combining.ends_with("e\u{301}\u{2026}"), "{combining}");
         // Every escaped format range, at both ends; a name made
         // only of format characters stays visibly a name, and
         // exactly-at-bound names are not truncated.

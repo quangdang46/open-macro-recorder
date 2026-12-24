@@ -505,7 +505,12 @@ mod tests {
         // Long titles still middle-elide within the cap, and the
         // cap bounds the escaped form of an invisible-only title.
         let shown = bounded_message_title(&"\u{200b}".repeat(256));
-        assert_eq!(shown.chars().count(), MAX_MESSAGE_TITLE_CHARS, "{shown:?}");
+        // At most the cap: the tail cut skips a whole escape
+        // rather than splitting one to fill the cap exactly.
+        assert!(
+            shown.chars().count() <= MAX_MESSAGE_TITLE_CHARS,
+            "{shown:?}"
+        );
         let long = format!("head\u{202e}{}tail", "t".repeat(1000));
         let title = bounded_message_title(&long);
         assert!(

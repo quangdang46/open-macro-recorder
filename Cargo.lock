@@ -4122,6 +4122,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha1",
+ "unicode-segmentation",
  "windows 0.62.2",
  "winreg",
  "x11rb",

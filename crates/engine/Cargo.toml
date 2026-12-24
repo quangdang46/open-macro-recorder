@@ -22,6 +22,11 @@ directories.workspace = true
 # fd-lock works on Unix and Windows (LockFileEx); needed by
 # single_instance.rs on every platform.
 fd-lock = "4"
+# Grapheme-cluster boundaries for display elision (display_text.rs):
+# a cut must not split a combining sequence, ZWJ sequence or
+# regional-indicator pair. Already in the workspace lockfile via
+# the UI stack; pure Rust, no system dependency.
+unicode-segmentation = "1"
 
 # Windows backend (backends/windows). Engine pins `windows` 0.62 — the
 # same major version slint/accesskit/fontique resolve to 0.62.2. The
