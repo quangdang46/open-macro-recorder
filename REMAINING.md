@@ -7,6 +7,40 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Three more audit slices merged 2026-12-24
+  (merged head 28fc96f7, targeted green `-j1`:
+  engine lib clipboard+csharp 194/0, ui
+  modal_suspend 5/0 Xvfb): RUN CSHARP's
+  throwaway nuget.config now also clears
+  inherited audit sources and package-source
+  mapping and re-enables automatic restore
+  (an inherited audit source was still
+  contacted over the network; the project
+  declares no package references), and
+  temp-tree removal clears read-only flags
+  between retries so the in-project package
+  cache no longer strands the project on
+  Windows; recording stop/pause chords keep
+  modal-suspend ownership - a modal opened
+  mid-recording no longer kills the stop
+  chord for good or arms PLAY/STEP over the
+  strip, and recording started under a modal
+  arms nothing until the last resume;
+  TYPE TEXT clipboard restore no longer
+  overwrites a copy the user made during the
+  dance - a determinably changed text channel
+  keeps the newer copy and warns once.
+  Residuals: copy made in the snapshot pause
+  before clear, newer copy identical to the
+  typed text / non-text copy / restore-time
+  read failure still undetectable, text-only
+  backend rich-format fidelity, record-start
+  vs modal-suspend thread race, two ui
+  record tests failing identically on base
+  (pause_toggle_hotkey_trims_key_event,
+  stop_while_paused_keeps_last_recorded_commands),
+  DOC-20, maintainer decisions,
+  glyph/halftone oracle.
+- Three more audit slices merged 2026-12-24
   (merged head aff3a48e, targeted green `-j1`:
   engine lib wait/modal/park/restore 43/0,
   app first_run 14/0, ui modal_suspend 2/0
