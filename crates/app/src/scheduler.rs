@@ -1018,8 +1018,10 @@ fn invalid_hourly_interval_for(
 /// with the day missing, a day-month with the year missing),
 /// a stated date with trailing junk attached, a month
 /// name in another language, and a plainly stated date with
-/// leading junk or a weekday name in any language in front
-/// of it (`junk 2099-06-10`, `Montag, 2099-06-10`).
+/// leading junk (separated, glued to the statement, or a
+/// long stretch of it) or a weekday name in any language
+/// in front of it (`junk 2099-06-10`, `abc20990610`,
+/// `Montag, 2099-06-10`).
 fn invalid_first_run(m: &ScheduledMacro) -> Option<String> {
     if first_run_parsed(m).is_some() || !date_shaped_first_run(m.first_run.trim()) {
         return None;
@@ -1096,9 +1098,261 @@ fn date_shaped_first_run(s: &str) -> bool {
     leading_junk_first_run(s)
 }
 
+/// Month names (English and other languages, full and
+/// abbreviated) that state a textual date, shared by the
+/// textual-date shape check and the leading-junk scan's
+/// anchor filter.
+const MONTH_NAMES: &[&str] = &[
+    "january",
+    "jan",
+    "february",
+    "feb",
+    "march",
+    "mar",
+    "april",
+    "apr",
+    "may",
+    "june",
+    "jun",
+    "july",
+    "jul",
+    "august",
+    "aug",
+    "september",
+    "sep",
+    "sept",
+    "october",
+    "oct",
+    "november",
+    "nov",
+    "december",
+    "dec",
+    // Non-English month names (full and abbreviated,
+    // accented and unaccented spellings) — a stated
+    // date in another language is still a stated
+    // date, and the parser declines it just the same.
+    // German / Dutch.
+    "januar",
+    "januari",
+    "februar",
+    "februari",
+    "märz",
+    "maerz",
+    "mär",
+    "maart",
+    "mrt",
+    "mai",
+    "mei",
+    "juni",
+    "juli",
+    "oktober",
+    "okt",
+    "dezember",
+    "dez",
+    "december",
+    // French.
+    "janvier",
+    "janv",
+    "février",
+    "fevrier",
+    "févr",
+    "fevr",
+    "mars",
+    "avril",
+    "avr",
+    "juin",
+    "juillet",
+    "juil",
+    "août",
+    "aout",
+    "septembre",
+    "octobre",
+    "novembre",
+    "décembre",
+    "decembre",
+    "déc",
+    // Spanish / Portuguese / Italian.
+    "enero",
+    "ene",
+    "janeiro",
+    "gennaio",
+    "gen",
+    "febrero",
+    "fevereiro",
+    "fev",
+    "febbraio",
+    "marzo",
+    "março",
+    "marco",
+    "marz",
+    "abril",
+    "aprile",
+    "mayo",
+    "maio",
+    "maggio",
+    "mag",
+    "junio",
+    "junho",
+    "giugno",
+    "giu",
+    "julio",
+    "julho",
+    "luglio",
+    "lug",
+    "agosto",
+    "ago",
+    "septiembre",
+    "setiembre",
+    "setembro",
+    "settembre",
+    "set",
+    "octubre",
+    "outubro",
+    "out",
+    "ottobre",
+    "ott",
+    "noviembre",
+    "novembro",
+    "diciembre",
+    "dic",
+    "dezembro",
+    "dicembre",
+    // Polish (genitive and nominative).
+    "stycznia",
+    "styczeń",
+    "sty",
+    "lutego",
+    "luty",
+    "lut",
+    "marca",
+    "marzec",
+    "kwietnia",
+    "kwiecień",
+    "kwi",
+    "maja",
+    "czerwca",
+    "czerwiec",
+    "cze",
+    "lipca",
+    "lipiec",
+    "lip",
+    "sierpnia",
+    "sierpień",
+    "sie",
+    "września",
+    "wrzesień",
+    "wrz",
+    "października",
+    "październik",
+    "paź",
+    "listopada",
+    "listopad",
+    "lis",
+    "grudnia",
+    "grudzień",
+    "gru",
+    // Russian / Ukrainian (genitive and nominative).
+    "января",
+    "январь",
+    "янв",
+    "февраля",
+    "февраль",
+    "фев",
+    "марта",
+    "март",
+    "мар",
+    "апреля",
+    "апрель",
+    "апр",
+    "мая",
+    "май",
+    "июня",
+    "июнь",
+    "июн",
+    "июля",
+    "июль",
+    "июл",
+    "августа",
+    "август",
+    "авг",
+    "сентября",
+    "сентябрь",
+    "сен",
+    "октября",
+    "октябрь",
+    "окт",
+    "ноября",
+    "ноябрь",
+    "ноя",
+    "декабря",
+    "декабрь",
+    "дек",
+    "січня",
+    "січень",
+    "січ",
+    "лютого",
+    "лютий",
+    "лют",
+    "березня",
+    "березень",
+    "бер",
+    "квітня",
+    "квітень",
+    "квіт",
+    "травня",
+    "травень",
+    "трав",
+    "червня",
+    "червень",
+    "черв",
+    "липня",
+    "липень",
+    "лип",
+    "серпня",
+    "серпень",
+    "серп",
+    "вересня",
+    "вересень",
+    "вер",
+    "жовтня",
+    "жовтень",
+    "жовт",
+    "листопада",
+    "листопад",
+    "лист",
+    "грудня",
+    "грудень",
+    "груд",
+];
+
+/// English weekday names that may prefix a textual date,
+/// shared the same way.
+const ENGLISH_WEEKDAY_NAMES: &[&str] = &[
+    "monday",
+    "mon",
+    "tuesday",
+    "tue",
+    "tues",
+    "wednesday",
+    "wed",
+    "thursday",
+    "thu",
+    "thur",
+    "thurs",
+    "friday",
+    "fri",
+    "saturday",
+    "sat",
+    "sunday",
+    "sun",
+];
+
 /// A plainly stated date behind leading junk: `junk
 /// 2099-06-10`, `date: 2099-02-30`, `#2099-06-10`,
-/// `x2099-06-10`, `junk 30 Feb 2099`, or a weekday name in
+/// `x2099-06-10`, `junk 30 Feb 2099`, identifier-shaped
+/// junk glued straight to the statement (`abc20990610`,
+/// `task1232099-06-10`, `junkFeb 2099`), a stated date
+/// behind a long stretch of junk, or a weekday name in
 /// any language in front of a numeric date (`Montag,
 /// 2099-06-10`, `lundi 10/06/2099`, `thứ hai, 2099-06-10`,
 /// `月曜日 2099-06-10` — the English weekday prefix was
@@ -1121,28 +1375,30 @@ fn date_shaped_first_run(s: &str) -> bool {
 /// recognised weekday name, which supplies the date
 /// context a bare fragment lacks. Weak fragments behind
 /// generic junk stay garbage (`junk 5 2099`, `junk 2099
-/// 06`, `junk 02.06`, `version 1.2` — as likely a version
-/// or a room number as a date, and `Mayonnaise 5 2099`
-/// must not become one), as do a bare year or time behind
-/// junk or a weekday (`junk 2099`, `Monday 09:15`), and a
-/// compact date fused into an alphanumeric token
-/// (`abc20990610` reads as an identifier; the same digits
-/// as their own token, `junk 20990610`, state the compact
-/// date the standalone form already states). Junk fused
-/// directly to a month name (`junkFeb 2099`) or to the
-/// digits of a date (`1232099-06-10`) is likewise
-/// identifier-shaped and stays garbage. Both scans are
-/// bounded like the trailing one: junk or a statement
-/// past the bound is not scanned.
+/// 06`, `junk 02.06`, `102/06`, `version 1.2` — as
+/// likely a version or a room number as a date, and
+/// `Mayonnaise 5 2099` must not become one), as do a bare
+/// year or time behind junk or a weekday (`junk 2099`,
+/// `Monday 09:15`), a compact month fused to letters
+/// (`abc209906`), and an unknown month word that merely
+/// ends in a short month name (`30 Smarch 2099`, `xFeb
+/// 2099` — one unknown word, not junk glued to a month;
+/// a longer glued prefix or a full-length month name,
+/// `junkFeb 2099` / `xFebruary 30, 2099`, is a stated
+/// date). The scan is bounded so a huge hand-edited value
+/// cannot make validation run without limit: a statement
+/// starting more than 8192 bytes in, or running past 160
+/// bytes itself, is not scanned and keeps the fallback.
+/// Within the bound only plausible statement anchors (a
+/// digit run that could start a numeric/CJK/Vietnamese
+/// statement, a month/weekday word followed by its
+/// number, a sign before such a digit run) try candidate
+/// ends, so long junk with no stated date stays a single
+/// linear sweep.
 fn leading_junk_first_run(s: &str) -> bool {
-    /// A candidate that is only a compact date token
-    /// (`20990610`, `2099060`, optionally `Z`-suffixed):
-    /// clear as its own token, identifier-like when fused
-    /// to leading letters.
-    fn compact_only(candidate: &str) -> bool {
-        let digits = candidate.strip_suffix(['Z', 'z']).unwrap_or(candidate);
-        matches!(digits.len(), 7 | 8) && digits.bytes().all(|c| c.is_ascii_digit())
-    }
+    const LEADING_BYTES: usize = 8192;
+    const STATEMENT_BYTES: usize = 160;
+    const MAX_RUNS: usize = 24;
     /// An incomplete numeric statement strong enough to
     /// state its intent behind generic junk (see above).
     fn strong_incomplete(candidate: &str) -> bool {
@@ -1181,74 +1437,267 @@ fn leading_junk_first_run(s: &str) -> bool {
             && groups.iter().any(|(_, value)| *value > 12)
     }
 
-    for (start, ch) in s.char_indices() {
-        if start == 0 {
-            continue;
+    // Only the bounded window is examined; slicing on a
+    // char boundary keeps multibyte junk safe.
+    let mut slice_end = s.len().min(LEADING_BYTES + STATEMENT_BYTES);
+    while slice_end > 0 && !s.is_char_boundary(slice_end) {
+        slice_end -= 1;
+    }
+    let slice = &s[..slice_end];
+    let positions: Vec<(usize, char)> = slice.char_indices().collect();
+    // `runs_before[i]` counts alphanumeric runs starting in
+    // `positions[..i]`, so a candidate's run count is a
+    // subtraction; a stated date with its time and zone
+    // has far fewer runs than the cap.
+    let mut runs_before: Vec<usize> = Vec::with_capacity(positions.len() + 1);
+    let mut runs = 0_usize;
+    for (i, &(_, ch)) in positions.iter().enumerate() {
+        runs_before.push(runs);
+        if ch.is_alphanumeric() && (i == 0 || !positions[i - 1].1.is_alphanumeric()) {
+            runs += 1;
         }
-        if start > 160 {
+    }
+    runs_before.push(runs);
+
+    let char_at = |i: usize| positions.get(i).map(|&(_, c)| c);
+    // The alphabetic run at `i` as (end index, lowercase
+    // text), when it is short enough to be a month or
+    // weekday name at all.
+    let word_at = |i: usize| -> Option<(usize, String)> {
+        let mut end = i;
+        while end - i <= 16 && char_at(end).is_some_and(|c| c.is_alphabetic()) {
+            end += 1;
+        }
+        if end == i || end - i > 16 {
+            return None;
+        }
+        let start_byte = positions[i].0;
+        let end_byte = positions.get(end).map_or(slice.len(), |&(b, _)| b);
+        Some((end, slice[start_byte..end_byte].to_lowercase()))
+    };
+    // A month (or Vietnamese `tháng`/`ngày`) anchor only
+    // states a date when a number follows it, adjacent or
+    // after separators / the `de` connector; the number's
+    // own length does not matter, since a candidate may
+    // end inside its digit run (`Feb 20999` states
+    // `Feb 2099` with a digit glued on).
+    let followed_by_number = |mut i: usize| -> bool {
+        if char_at(i).is_some_and(|c| c.is_ascii_digit()) {
+            return true;
+        }
+        let skip_separators = |mut j: usize| {
+            while char_at(j)
+                .is_some_and(|c| c.is_whitespace() || matches!(c, ',' | '-' | '/' | '.' | '_'))
+            {
+                j += 1;
+            }
+            j
+        };
+        let after = skip_separators(i);
+        if after == i {
+            return false;
+        }
+        i = after;
+        if let Some((end, word)) = word_at(i) {
+            if word == "de" {
+                i = skip_separators(end);
+            }
+        }
+        char_at(i).is_some_and(|c| c.is_ascii_digit())
+    };
+
+    let mut prefix_has_alnum = false;
+    let mut prefix_has_non_ws = false;
+    let mut digit_run: Option<(usize, usize)> = None;
+    let mut alpha_run: Option<(usize, usize)> = None;
+    for i in 0..positions.len() {
+        let (start, ch) = positions[i];
+        if start > LEADING_BYTES {
             break;
         }
-        if !(ch.is_ascii_digit() || ch.is_alphabetic() || matches!(ch, '+' | '-')) {
-            continue;
-        }
-        let prefix = &s[..start];
-        let suffix = &s[start..];
-        let prev = prefix.chars().last().unwrap_or(' ');
-        let separated = !prev.is_alphanumeric();
-        if !separated {
-            // Fused junk: only a letter/digit boundary (or a
-            // sign) can start the statement, plus a weekday
-            // fused to a month name (`MontagFeb 2099`).
-            let boundary = (prev.is_alphabetic() && ch.is_ascii_digit())
-                || (prev.is_ascii_digit() && ch.is_alphabetic())
-                || matches!(ch, '+' | '-');
-            if !boundary
-                && !(prev.is_alphabetic() && ch.is_alphabetic() && prefix_ends_with_weekday(prefix))
-            {
-                continue;
+        // Punctuation-only junk (`#`, `@`, `(`, `"`) in
+        // front of an incomplete statement is a
+        // quoted/bracketed date, not a word that could
+        // make it a version.
+        let punct_only = !prefix_has_alnum && prefix_has_non_ws;
+        // Run caches are populated at every position, not
+        // only at anchors, so a word or digit run starting
+        // at offset 0 still knows its true start when a
+        // glued anchor is considered inside it (`xFeb`,
+        // `1232099-06-10`).
+        if ch.is_ascii_digit() && !matches!(digit_run, Some((a, b)) if a <= i && i < b) {
+            let mut end = i;
+            while char_at(end).is_some_and(|c| c.is_ascii_digit()) {
+                end += 1;
             }
+            digit_run = Some((i, end));
         }
-        let weekday = prefix_ends_with_weekday(prefix);
-        // Punctuation-only junk (`#`, `@`, `(`, `"`) in front
-        // of an incomplete statement is a quoted/bracketed
-        // date, not a word that could make it a version.
-        let punct_only = {
-            let trimmed = prefix.trim();
-            !trimmed.is_empty() && trimmed.chars().all(|c| !c.is_alphanumeric())
-        };
-        // The statement may itself carry trailing junk
-        // (`junk 2099-06-10 xyz`), so every proper prefix
-        // of the suffix is a candidate too, bounded like
-        // the trailing scan.
-        let mut ends: Vec<usize> = suffix
-            .char_indices()
-            .map(|(end, _)| end)
-            .filter(|end| *end >= 3 && *end <= 160)
-            .collect();
-        if suffix.len() <= 160 {
-            ends.push(suffix.len());
-        }
-        for end in ends {
-            let candidate = suffix[..end].trim_end();
-            if candidate.len() < 3 {
-                continue;
+        if ch.is_alphabetic() && !matches!(alpha_run, Some((a, b)) if a <= i && i < b) {
+            let mut end = i;
+            while char_at(end).is_some_and(|c| c.is_alphabetic()) {
+                end += 1;
             }
-            if date_shaped_exact(candidate) {
-                if compact_only(candidate) && !separated && !weekday {
+            alpha_run = Some((i, end));
+        }
+        let anchor = start > 0
+            && if ch.is_ascii_digit() {
+                let (_, run_end) = digit_run.unwrap();
+                let remaining = run_end - i;
+                let next = char_at(run_end);
+                match remaining {
+                    // Compact `yyyyMMdd` / ordinal `yyyyDDD`,
+                    // fused to junk or not.
+                    7 | 8 => true,
+                    1 | 2 | 4 => match next {
+                        Some(c)
+                            if c.is_whitespace()
+                                || matches!(c, '-' | '/' | '.' | '_')
+                                || c.is_alphabetic() =>
+                        {
+                            true
+                        }
+                        // A colon triple needs the year first
+                        // (`2099:02:30`); `09:15` is a time.
+                        Some(':') => remaining == 4,
+                        // A comma only separates a textual
+                        // statement (`30, Feb 2099`).
+                        Some(',') => {
+                            let mut j = run_end + 1;
+                            while char_at(j).is_some_and(|c| c.is_whitespace()) {
+                                j += 1;
+                            }
+                            word_at(j).is_some_and(|(_, word)| {
+                                word == "de" || MONTH_NAMES.contains(&word.as_str())
+                            })
+                        }
+                        _ => false,
+                    },
+                    // Compact `yyyyMM` only states its month
+                    // behind a weekday or punctuation, or as
+                    // the first component of a dash triple.
+                    6 => next == Some('-') || punct_only || prefix_ends_with_weekday(&s[..start]),
+                    // Any other first-component length only
+                    // states a date as a dash triple
+                    // (`123-45-67`).
+                    _ => {
+                        next == Some('-')
+                            && char_at(run_end + 1).is_some_and(|c| c.is_ascii_digit())
+                    }
+                }
+            } else if ch.is_alphabetic() {
+                let (word_start, word_end) = alpha_run.unwrap();
+                let run_chars = word_end - i;
+                if run_chars > 16 {
+                    false
+                } else {
+                    let end_byte = positions.get(word_end).map_or(slice.len(), |&(b, _)| b);
+                    let word = slice[start..end_byte].to_lowercase();
+                    let is_month = MONTH_NAMES.contains(&word.as_str());
+                    let is_weekday = ENGLISH_WEEKDAY_NAMES.contains(&word.as_str());
+                    let is_viet = matches!(word.as_str(), "tháng" | "ngày");
+                    // A single glued letter before a short
+                    // month name is one unknown word
+                    // (`Smarch`, `xFeb`), not junk glued
+                    // to a month.
+                    let glued_unknown_word = i > word_start && i - word_start < 2 && run_chars < 6;
+                    if !(is_month || is_weekday || is_viet) || glued_unknown_word {
+                        false
+                    } else if is_month || is_viet {
+                        followed_by_number(word_end)
+                    } else {
+                        // An English weekday only anchors a
+                        // textual date (`Monday, 30 Feb
+                        // 2099`); a numeric date behind it
+                        // anchors on its own digits, with
+                        // the weekday as context.
+                        let mut j = word_end;
+                        if !char_at(j).is_some_and(|c| c.is_whitespace() || matches!(c, ',' | '-'))
+                        {
+                            false
+                        } else {
+                            while char_at(j)
+                                .is_some_and(|c| c.is_whitespace() || matches!(c, ',' | '-'))
+                            {
+                                j += 1;
+                            }
+                            if word_at(j)
+                                .is_some_and(|(_, word)| MONTH_NAMES.contains(&word.as_str()))
+                            {
+                                true
+                            } else if char_at(j).is_some_and(|c| c.is_ascii_digit()) {
+                                let mut end = j;
+                                while char_at(end).is_some_and(|c| c.is_ascii_digit()) {
+                                    end += 1;
+                                }
+                                end - j <= 2
+                                    && (char_at(end).is_some_and(|c| c.is_alphabetic()) || {
+                                        let mut k = end;
+                                        while char_at(k).is_some_and(|c| {
+                                            c.is_whitespace()
+                                                || matches!(c, ',' | '-' | '/' | '.' | '_')
+                                        }) {
+                                            k += 1;
+                                        }
+                                        k > end && char_at(k).is_some_and(|c| c.is_alphabetic())
+                                    })
+                            } else {
+                                false
+                            }
+                        }
+                    }
+                }
+            } else if matches!(ch, '+' | '-') {
+                // A signed year/day, or a signed compact or
+                // dash-triple first component.
+                let mut end = i + 1;
+                while char_at(end).is_some_and(|c| c.is_ascii_digit()) {
+                    end += 1;
+                }
+                let digits = end - (i + 1);
+                matches!(digits, 1 | 2 | 4 | 7 | 8) || char_at(end) == Some('-')
+            } else {
+                false
+            };
+        if anchor {
+            // The statement may itself carry trailing junk
+            // (`junk 2099-06-10 xyz`), so every proper
+            // prefix of the suffix is a candidate too,
+            // bounded as above.
+            let mut weekday: Option<bool> = None;
+            let mut last_trimmed_len = 0_usize;
+            for j in i + 1..=positions.len() {
+                let end_byte = positions.get(j).map_or(slice.len(), |&(b, _)| b);
+                if end_byte - start > STATEMENT_BYTES || runs_before[j] - runs_before[i] > MAX_RUNS
+                {
+                    break;
+                }
+                let candidate = slice[start..end_byte].trim_end();
+                if candidate.len() < 3 || candidate.len() == last_trimmed_len {
                     continue;
                 }
-                return true;
-            }
-            if incomplete_numeric_first_run(candidate) {
-                // A compact `yyyyMM` behind punctuation is
-                // as likely a hashtag/room number; behind a
-                // weekday it states its month.
-                let compact_month =
-                    candidate.len() == 6 && candidate.bytes().all(|c| c.is_ascii_digit());
-                if (weekday || (punct_only && !compact_month)) || strong_incomplete(candidate) {
+                last_trimmed_len = candidate.len();
+                if date_shaped_exact(candidate) {
                     return true;
                 }
+                if incomplete_numeric_first_run(candidate) {
+                    // A compact `yyyyMM` behind punctuation
+                    // is as likely a hashtag/room number;
+                    // behind a weekday it states its month.
+                    let compact_month =
+                        candidate.len() == 6 && candidate.bytes().all(|c| c.is_ascii_digit());
+                    let weekday =
+                        *weekday.get_or_insert_with(|| prefix_ends_with_weekday(&s[..start]));
+                    if weekday || (punct_only && !compact_month) || strong_incomplete(candidate) {
+                        return true;
+                    }
+                }
             }
+        }
+        if ch.is_alphanumeric() {
+            prefix_has_alnum = true;
+        }
+        if !ch.is_whitespace() {
+            prefix_has_non_ws = true;
         }
     }
     false
@@ -1473,9 +1922,16 @@ fn prefix_ends_with_weekday(prefix: &str) -> bool {
         "토요일",
         "일요일",
     ];
-    let trimmed = prefix
-        .trim_end_matches(|c: char| c.is_whitespace() || matches!(c, ',' | ':' | ';' | '.' | '-'))
-        .to_lowercase();
+    // Only the tail can end in a weekday name (the longest
+    // is well under 64 bytes, with its preceding char), so
+    // a long junk prefix is not lowercased whole.
+    let trimmed_full = prefix
+        .trim_end_matches(|c: char| c.is_whitespace() || matches!(c, ',' | ':' | ';' | '.' | '-'));
+    let mut tail_start = trimmed_full.len().saturating_sub(64);
+    while tail_start < trimmed_full.len() && !trimmed_full.is_char_boundary(tail_start) {
+        tail_start += 1;
+    }
+    let trimmed = trimmed_full[tail_start..].to_lowercase();
     if trimmed.is_empty() {
         return false;
     }
@@ -1517,7 +1973,13 @@ fn incomplete_numeric_first_run(s: &str) -> bool {
     if first == 0 {
         return false;
     }
-    let first_value: u32 = s[first_start..pos].parse().unwrap_or(0);
+    // Only a short component's value is ever judged; a
+    // huge digit run is not parsed whole.
+    let first_value: u32 = if first <= 2 {
+        s[first_start..pos].parse().unwrap_or(0)
+    } else {
+        0
+    };
     // ISO week, incomplete: `2099W`, `2099-W`, `2099-W06-`.
     if first == 4 {
         let mut p = pos;
@@ -1569,7 +2031,11 @@ fn incomplete_numeric_first_run(s: &str) -> bool {
         // `2099-`: a year and a separator, nothing after.
         return first == 4;
     }
-    let second_value: u32 = s[second_start..pos].parse().unwrap_or(0);
+    let second_value: u32 = if second <= 2 {
+        s[second_start..pos].parse().unwrap_or(0)
+    } else {
+        0
+    };
     if (first == 4 && second <= 2) || (first <= 2 && second == 4) {
         return true;
     }
@@ -1846,257 +2312,30 @@ fn date_shaped_exact(s: &str) -> bool {
     /// word, or a number that is neither day- nor year-shaped,
     /// is not a stated date.
     fn textual_date_end(b: &[u8]) -> Option<usize> {
-        const MONTHS: &[&str] = &[
-            "january",
-            "jan",
-            "february",
-            "feb",
-            "march",
-            "mar",
-            "april",
-            "apr",
-            "may",
-            "june",
-            "jun",
-            "july",
-            "jul",
-            "august",
-            "aug",
-            "september",
-            "sep",
-            "sept",
-            "october",
-            "oct",
-            "november",
-            "nov",
-            "december",
-            "dec",
-            // Non-English month names (full and abbreviated,
-            // accented and unaccented spellings) — a stated
-            // date in another language is still a stated
-            // date, and the parser declines it just the same.
-            // German / Dutch.
-            "januar",
-            "januari",
-            "februar",
-            "februari",
-            "märz",
-            "maerz",
-            "mär",
-            "maart",
-            "mrt",
-            "mai",
-            "mei",
-            "juni",
-            "juli",
-            "oktober",
-            "okt",
-            "dezember",
-            "dez",
-            "december",
-            // French.
-            "janvier",
-            "janv",
-            "février",
-            "fevrier",
-            "févr",
-            "fevr",
-            "mars",
-            "avril",
-            "avr",
-            "juin",
-            "juillet",
-            "juil",
-            "août",
-            "aout",
-            "septembre",
-            "octobre",
-            "novembre",
-            "décembre",
-            "decembre",
-            "déc",
-            // Spanish / Portuguese / Italian.
-            "enero",
-            "ene",
-            "janeiro",
-            "gennaio",
-            "gen",
-            "febrero",
-            "fevereiro",
-            "fev",
-            "febbraio",
-            "marzo",
-            "março",
-            "marco",
-            "marz",
-            "abril",
-            "aprile",
-            "mayo",
-            "maio",
-            "maggio",
-            "mag",
-            "junio",
-            "junho",
-            "giugno",
-            "giu",
-            "julio",
-            "julho",
-            "luglio",
-            "lug",
-            "agosto",
-            "ago",
-            "septiembre",
-            "setiembre",
-            "setembro",
-            "settembre",
-            "set",
-            "octubre",
-            "outubro",
-            "out",
-            "ottobre",
-            "ott",
-            "noviembre",
-            "novembro",
-            "diciembre",
-            "dic",
-            "dezembro",
-            "dicembre",
-            // Polish (genitive and nominative).
-            "stycznia",
-            "styczeń",
-            "sty",
-            "lutego",
-            "luty",
-            "lut",
-            "marca",
-            "marzec",
-            "kwietnia",
-            "kwiecień",
-            "kwi",
-            "maja",
-            "czerwca",
-            "czerwiec",
-            "cze",
-            "lipca",
-            "lipiec",
-            "lip",
-            "sierpnia",
-            "sierpień",
-            "sie",
-            "września",
-            "wrzesień",
-            "wrz",
-            "października",
-            "październik",
-            "paź",
-            "listopada",
-            "listopad",
-            "lis",
-            "grudnia",
-            "grudzień",
-            "gru",
-            // Russian / Ukrainian (genitive and nominative).
-            "января",
-            "январь",
-            "янв",
-            "февраля",
-            "февраль",
-            "фев",
-            "марта",
-            "март",
-            "мар",
-            "апреля",
-            "апрель",
-            "апр",
-            "мая",
-            "май",
-            "июня",
-            "июнь",
-            "июн",
-            "июля",
-            "июль",
-            "июл",
-            "августа",
-            "август",
-            "авг",
-            "сентября",
-            "сентябрь",
-            "сен",
-            "октября",
-            "октябрь",
-            "окт",
-            "ноября",
-            "ноябрь",
-            "ноя",
-            "декабря",
-            "декабрь",
-            "дек",
-            "січня",
-            "січень",
-            "січ",
-            "лютого",
-            "лютий",
-            "лют",
-            "березня",
-            "березень",
-            "бер",
-            "квітня",
-            "квітень",
-            "квіт",
-            "травня",
-            "травень",
-            "трав",
-            "червня",
-            "червень",
-            "черв",
-            "липня",
-            "липень",
-            "лип",
-            "серпня",
-            "серпень",
-            "серп",
-            "вересня",
-            "вересень",
-            "вер",
-            "жовтня",
-            "жовтень",
-            "жовт",
-            "листопада",
-            "листопад",
-            "лист",
-            "грудня",
-            "грудень",
-            "груд",
-        ];
-        const WEEKDAYS: &[&str] = &[
-            "monday",
-            "mon",
-            "tuesday",
-            "tue",
-            "tues",
-            "wednesday",
-            "wed",
-            "thursday",
-            "thu",
-            "thur",
-            "thurs",
-            "friday",
-            "fri",
-            "saturday",
-            "sat",
-            "sunday",
-            "sun",
-        ];
         fn alpha_end(b: &[u8], mut pos: usize) -> usize {
             // Alphabetic in any script (`février`, `февраля`):
             // `b` is the bytes of a `&str`, so a non-ASCII lead
-            // byte starts a decodable char.
+            // byte starts a decodable char. Only that char's
+            // bytes are decoded — validating the whole rest
+            // of a huge garbage word at every char would be
+            // quadratic.
             while let Some(c) = b.get(pos) {
                 if c.is_ascii_alphabetic() {
                     pos += 1;
                 } else if *c >= 0x80 {
-                    let rest = std::str::from_utf8(&b[pos..]).unwrap_or("");
-                    match rest.chars().next() {
+                    let width = match c {
+                        0xC0..=0xDF => 2,
+                        0xE0..=0xEF => 3,
+                        0xF0..=0xF7 => 4,
+                        _ => break,
+                    };
+                    let Some(bytes) = b.get(pos..pos + width) else {
+                        break;
+                    };
+                    match std::str::from_utf8(bytes)
+                        .ok()
+                        .and_then(|s| s.chars().next())
+                    {
                         Some(ch) if ch.is_alphabetic() => pos += ch.len_utf8(),
                         _ => break,
                     }
@@ -2108,8 +2347,15 @@ fn date_shaped_exact(s: &str) -> bool {
         }
         fn word_in(b: &[u8], start: usize, end: usize, words: &[&str]) -> bool {
             let word = std::str::from_utf8(&b[start..end]).unwrap_or("");
-            words.iter().any(|w| word.eq_ignore_ascii_case(w))
-                || words.iter().any(|w| word.to_lowercase() == *w)
+            // No month or weekday name is this long; a huge
+            // garbage word is not lowercased whole. The
+            // listed names are lowercase, so one lowercase
+            // pass decides both ASCII and accented spellings.
+            if word.len() > 24 {
+                return false;
+            }
+            let lower = word.to_lowercase();
+            words.iter().any(|w| lower == *w)
         }
         let mut pos = 0;
         // Optional weekday prefix (`Mon, `, `Monday `).
@@ -2117,7 +2363,7 @@ fn date_shaped_exact(s: &str) -> bool {
             .is_some_and(|c| c.is_ascii_alphabetic() || *c >= 0x80)
         {
             let end = alpha_end(b, 0);
-            if word_in(b, 0, end, WEEKDAYS) {
+            if word_in(b, 0, end, ENGLISH_WEEKDAY_NAMES) {
                 match b.get(end) {
                     Some(c) if c.is_ascii_whitespace() || *c == b',' => {
                         pos = end;
@@ -2182,7 +2428,7 @@ fn date_shaped_exact(s: &str) -> bool {
                 }
                 Some(c) if c.is_ascii_alphabetic() || *c >= 0x80 => {
                     let end = alpha_end(b, pos);
-                    if end == pos || !word_in(b, pos, end, MONTHS) {
+                    if end == pos || !word_in(b, pos, end, MONTH_NAMES) {
                         break;
                     }
                     months += 1;
@@ -2387,12 +2633,20 @@ fn date_shaped_exact(s: &str) -> bool {
                     break;
                 }
             }
-            let text = |i: usize| -> String {
-                tokens
-                    .get(i)
-                    .map(|(a, b, _)| s[*a..*b].to_lowercase())
-                    .unwrap_or_default()
-            };
+            // Lowercased once per token, and only for word
+            // tokens short enough to be `ngày`/`tháng`/`năm`;
+            // a huge garbage token is not copied whole.
+            let texts: Vec<String> = tokens
+                .iter()
+                .map(|(a, b, is_number)| {
+                    if *is_number || b - a > 16 {
+                        String::new()
+                    } else {
+                        s[*a..*b].to_lowercase()
+                    }
+                })
+                .collect();
+            let text = |i: usize| -> &str { texts.get(i).map_or("", String::as_str) };
             let is_num = |i: usize, widths: &[usize]| -> bool {
                 tokens
                     .get(i)
@@ -23356,9 +23610,8 @@ mod tests {
     /// supported forms, empty, and garbage that does not
     /// plainly state a date — a weak fragment behind generic
     /// junk (`junk 5 2099`, `junk 02.06`, `version 1.2`), a
-    /// bare year/time behind junk or a weekday, an unknown
-    /// month word, and a compact date fused into an
-    /// alphanumeric token (`abc20990610`) all still apply.
+    /// bare year/time behind junk or a weekday, and an
+    /// unknown month word all still apply.
     #[test]
     fn crafted_leading_junk_and_non_english_weekday_first_run_is_rejected() {
         let dir = tmpdir("invalid_first_run_leading");
@@ -23487,8 +23740,6 @@ mod tests {
             "junk 02.06",
             "junk 209906",
             "#209906",
-            "abc20990610",
-            "abc2099060",
         ] {
             let mut valid = file_entry(&mcr.to_string_lossy(), Frequency::Daily);
             valid.first_run = first_run.into();
@@ -23512,6 +23763,135 @@ mod tests {
             .apply_all_gate_skip_warning(&invalid, &env, Some(true))
             .expect("recorded registration + weekday-led date warns");
         assert!(warning.contains("FirstRun"), "{warning}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The rejection must not stop at cleanly separated junk
+    /// within a short scan either. A hand-edited `FirstRun`
+    /// whose stated date is glued to identifier-shaped junk
+    /// (`abc20990610`, `task1232099-06-10`, `junkFeb 2099`) or
+    /// sits behind more than 160 bytes of junk took the same
+    /// silent fallback as the separated forms: OneTime ~5
+    /// minutes out or recurring with no start boundary,
+    /// `apply` reporting success. Such entries are rejected
+    /// like the others. The scan stays bounded (a statement
+    /// starting past the leading bound, and very long garbage
+    /// with no stated date, keep the specified fallback
+    /// without panicking), and garbage that does not plainly
+    /// state a date still applies: a weak fragment glued to
+    /// digits (`102/06`), a compact month fused to letters
+    /// (`abc209906`), an unknown month word that merely ends
+    /// in a month name (`30 Smarch 2099`), a bare year/time
+    /// behind long junk, and long junk with no date at all.
+    #[test]
+    fn crafted_glued_identifier_and_long_leading_junk_first_run_is_rejected() {
+        let dir = tmpdir("invalid_first_run_glued_long");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mcr = dir.join("dated.mcr");
+        fs::write(&mcr, "DELAY : 1\n").unwrap();
+        let rec = Rec::default();
+        let env = test_env(rec.clone(), dir.join("LaunchAgents"));
+        let store = ScheduledMacros::at_path(dir.join("scheduled.json"));
+
+        let mut rejected: Vec<String> = [
+            // Identifier-shaped junk glued to a stated date:
+            // compact/ordinal digits fused to letters, a year
+            // or day fused to a longer digit run, and a month
+            // name fused to a preceding word.
+            "abc20990610",
+            "abc2099060",
+            "abc20990610xyz",
+            "task1232099-06-10",
+            "1232099-06-10",
+            "id1232099-W06-1",
+            "id1232099-060",
+            "12330/02/2099",
+            "12330Feb2099",
+            "junkFeb 2099",
+            "junkFeb 30, 2099",
+            "xFebruary 30, 2099",
+            "junkFebruar 30 2099",
+            "junktháng 2 năm 2099",
+            "1232099年2月30日",
+            "task1232099-06",
+            "abc+2099-06-10",
+            "task1_Feb2099",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        // A stated date behind more than 160 bytes of junk,
+        // including multibyte junk and a weak fragment whose
+        // date context is a weekday at the end of long junk.
+        rejected.push(format!("{} 2099-06-10", "x".repeat(161)));
+        rejected.push(format!("{}2099-02-30", "junk ".repeat(100)));
+        rejected.push(format!("{} 30 Feb 2099", "é".repeat(300)));
+        rejected.push(format!("{} 2099-06-10", "月".repeat(200)));
+        rejected.push(format!("{}Montag, 02.06", "x ".repeat(200)));
+        rejected.push(format!("{}Feb 2099", "junk ".repeat(50)));
+        rejected.push(format!("{}20990610", "x".repeat(500)));
+        rejected.push(format!("{}2099-06", "junk ".repeat(100)));
+        rejected.push(format!("{}junkFeb 2099", "junk ".repeat(100)));
+        rejected.push(format!("{}Montag 209906", "junk ".repeat(100)));
+        rejected.push(format!("{}Monday, 30 Feb 2099", "junk ".repeat(100)));
+        for first_run in &rejected {
+            let mut m = file_entry(&mcr.to_string_lossy(), Frequency::OneTime);
+            m.first_run = first_run.clone();
+            match store.apply(&m, &env) {
+                ApplyOutcome::Failed(e) => {
+                    assert!(e.contains("FirstRun"), "{first_run:.80}: {e}")
+                }
+                other => panic!("{first_run:.80} must fail, got {other:?}"),
+            }
+            assert_eq!(
+                first_run_local_date(first_run),
+                None,
+                "{first_run:.80} must not prefill a picked date"
+            );
+        }
+        assert!(rec.calls().is_empty(), "{:?}", rec.calls());
+        assert!(store.all.is_empty(), "{:?}", store.all);
+        assert!(!dir.join("scheduled.json").exists());
+
+        // Supported forms and the specified fallbacks still
+        // apply, including long garbage with no stated date
+        // and a date past the bounded leading scan.
+        let mut applied: Vec<String> = [
+            "2099-06-10T09:15:00",
+            "",
+            "garbage",
+            "abc209906",
+            "102/06",
+            "30 Smarch 2099",
+            "xFeb 2099",
+            "Mayonnaise 5 2099",
+            "version 1.2",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        applied.push("x".repeat(5_000));
+        applied.push("hello world ".repeat(500));
+        applied.push(format!("{}5 2099", "junk ".repeat(100)));
+        applied.push(format!("{}02.06", "junk ".repeat(100)));
+        applied.push(format!("{}2099", "junk ".repeat(100)));
+        applied.push(format!("{}30 Smarch 2099", "junk ".repeat(100)));
+        applied.push("é".repeat(50_000));
+        applied.push("hello ".repeat(20_000));
+        // Past the leading-scan bound the fallback is kept
+        // deliberately, so a huge hand-edited value cannot
+        // make validation scan without limit.
+        applied.push(format!("{} 2099-06-10", "x".repeat(9_000)));
+        for first_run in &applied {
+            let mut valid = file_entry(&mcr.to_string_lossy(), Frequency::Daily);
+            valid.first_run = first_run.clone();
+            assert_eq!(
+                store.apply(&valid, &env),
+                ApplyOutcome::Applied,
+                "{first_run:.80}"
+            );
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 
