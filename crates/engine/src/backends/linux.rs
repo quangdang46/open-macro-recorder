@@ -6314,14 +6314,31 @@ impl PlatformHost for LinuxHost {
 
     // ---- processes / launchers: real already in HeadlessHost ----
     fn process_exists(&self, name: &str, treat_as_regex: bool) -> bool {
+        self.process_exists_stoppable(name, treat_as_regex, &|| false)
+    }
+    fn process_exists_stoppable(
+        &self,
+        name: &str,
+        treat_as_regex: bool,
+        is_stopped: &dyn Fn() -> bool,
+    ) -> bool {
+        if is_stopped() {
+            return false;
+        }
         // Playback (WAIT FOR PROCESS polls this): queue the
         // warn-once GUI warning for an unevaluatable pattern
         // instead of the headless inner host's stderr-only log.
+        // The warning is suppressed when a stop lands during
+        // enumeration/matching, like the window query above.
         crate::backends::process_match::process_name_matches_warned(
             &self.inner.process_names(),
             name,
             treat_as_regex,
-            Some(&|key, msg| self.warn_backend(key, msg)),
+            Some(&|key, msg| {
+                if !is_stopped() {
+                    self.warn_backend(key, msg);
+                }
+            }),
         )
     }
     fn process_exists_checked(&self, name: &str, treat_as_regex: bool) -> Option<bool> {

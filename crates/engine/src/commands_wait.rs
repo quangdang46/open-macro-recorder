@@ -1024,12 +1024,17 @@ impl MacroCommand for WaitForProcessCommand {
         // double-strip "foo.exe.exe" and diverge in regex mode).
         let name = self.process_name.clone();
         let regex = self.treat_as_regex;
+        let playback = &*ctx.playback;
         wait_loop(
             ctx.host,
-            &*ctx.playback,
+            playback,
             self.pause_in_milliseconds,
             self.exists,
-            move |h| h.process_exists(&name, regex),
+            // Stoppable form: a stop landing during a poll's
+            // enumeration suppresses the backend regex warning
+            // instead of queueing it for the aborted wait, like
+            // WAIT FOR WINDOW above.
+            move |h| h.process_exists_stoppable(&name, regex, &|| playback.is_stopped()),
         );
         None
     }
@@ -1211,6 +1216,16 @@ mod tests {
         /// in flight.
         stop_on_clipboard_read: Mutex<Option<Arc<AtomicBool>>>,
         clipboard_reads: AtomicUsize,
+        /// When set, a process poll flips this stop flag before
+        /// matching — an abort landing while enumeration is in
+        /// flight, before the regex warning would queue.
+        stop_on_process_poll: Mutex<Option<Arc<AtomicBool>>>,
+        /// Run the real warned matcher (against a fixed "chrome"
+        /// process) in the stoppable poll instead of returning
+        /// `process_exists_result`, so an unevaluatable pattern
+        /// queues its real warn-once warning through the gated
+        /// sink, like the GUI backends.
+        process_regex_warning: AtomicBool,
     }
 
     impl MockHost {
@@ -1240,6 +1255,8 @@ mod tests {
                 warning_gate: Mutex::new(crate::host::WarningGate::default()),
                 stop_on_clipboard_read: Mutex::new(None),
                 clipboard_reads: AtomicUsize::new(0),
+                stop_on_process_poll: Mutex::new(None),
+                process_regex_warning: AtomicBool::new(false),
             }
         }
     }
@@ -1309,6 +1326,40 @@ mod tests {
             self.last_process_regex
                 .store(treat_as_regex, Ordering::SeqCst);
             self.process_exists_result
+        }
+
+        fn process_exists_stoppable(
+            &self,
+            name: &str,
+            treat_as_regex: bool,
+            is_stopped: &dyn Fn() -> bool,
+        ) -> bool {
+            // Mirror the GUI backends: entry gate, then the
+            // warn-once regex warning queues only if no stop
+            // landed during enumeration/matching.
+            if is_stopped() {
+                return false;
+            }
+            *self.last_process_name.lock().unwrap() = name.to_string();
+            self.last_process_regex
+                .store(treat_as_regex, Ordering::SeqCst);
+            if let Some(flag) = self.stop_on_process_poll.lock().unwrap().as_ref() {
+                flag.store(true, Ordering::SeqCst);
+            }
+            if self.process_regex_warning.load(Ordering::SeqCst) {
+                crate::backends::process_match::process_name_matches_warned(
+                    &["chrome".to_string()],
+                    name,
+                    treat_as_regex,
+                    Some(&|key, msg| {
+                        if !is_stopped() {
+                            self.queue_backend_warning(key, msg);
+                        }
+                    }),
+                )
+            } else {
+                self.process_exists_result
+            }
         }
 
         fn is_wait_cursor(&self) -> bool {
@@ -2835,6 +2886,58 @@ mod tests {
             "note.*.exe"
         );
         assert!(f2.host.last_process_regex.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn wait_for_process_regex_warning_suppressed_when_stop_lands_mid_poll() {
+        // WAIT FOR PROCESS polls the stoppable form like WAIT FOR
+        // WINDOW: a stop landing during a poll's enumeration must
+        // suppress the backend's warn-once regex warning instead
+        // of queueing a dialog for the aborted wait (and burning
+        // its dedup slot). Disappear mode + an unevaluatable
+        // pattern returns after one poll (silent-false == target).
+        let pat = "(?(a|b)c|d)chrome";
+        let make_cmd = || {
+            let mut cmd = WaitForProcessCommand::new();
+            cmd.process_name = pat.to_string();
+            cmd.exists = false;
+            cmd.treat_as_regex = true;
+            cmd
+        };
+
+        // Control: no stop, the warning queues once.
+        let mut f = Fixture::new();
+        f.host.process_regex_warning.store(true, Ordering::SeqCst);
+        make_cmd().process(&mut f.ctx());
+        {
+            let warnings = f.host.backend_warnings.lock().unwrap();
+            assert_eq!(warnings.len(), 1, "warnings: {warnings:?}");
+            assert_eq!(warnings[0].0, format!("unmatchable-process-regex:{pat}"));
+        }
+
+        // Stop lands mid-poll: no warning queues, and the dedup
+        // slot is not burned — a later unstopped run still warns.
+        let mut f = Fixture::new();
+        f.host.process_regex_warning.store(true, Ordering::SeqCst);
+        *f.host.stop_on_process_poll.lock().unwrap() = Some(Arc::clone(&f.playback.stopped_flag));
+        make_cmd().process(&mut f.ctx());
+        assert!(
+            f.host.backend_warnings.lock().unwrap().is_empty(),
+            "warning queued for an aborted wait"
+        );
+        *f.host.stop_on_process_poll.lock().unwrap() = None;
+        f.playback.stopped_flag.store(false, Ordering::SeqCst);
+        make_cmd().process(&mut f.ctx());
+        assert_eq!(f.host.backend_warnings.lock().unwrap().len(), 1);
+
+        // Already stopped at entry: nothing polls, nothing warns.
+        let mut f = Fixture::new();
+        f.host.process_regex_warning.store(true, Ordering::SeqCst);
+        *f.host.last_process_name.lock().unwrap() = "sentinel".to_string();
+        f.playback.stopped.set(true);
+        make_cmd().process(&mut f.ctx());
+        assert_eq!(f.host.last_process_name.lock().unwrap().clone(), "sentinel");
+        assert!(f.host.backend_warnings.lock().unwrap().is_empty());
     }
 
     #[test]
