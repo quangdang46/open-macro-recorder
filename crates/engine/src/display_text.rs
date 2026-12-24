@@ -706,6 +706,32 @@ mod tests {
     }
 
     #[test]
+    fn bounded_renderings_pin_empty_zero_and_exact_cap() {
+        // Empty input stays empty on every surface, a zero cap
+        // renders nothing, and text exactly at a cap is verbatim
+        // (no ellipsis) while one char past it elides to the cap.
+        for mode in [EscapeInvisible, KeepJoining] {
+            assert_eq!(bounded_display_line("", mode), "");
+            let exact = "x".repeat(MAX_DISPLAY_LINE_CHARS);
+            assert_eq!(bounded_display_line(&exact, mode), exact);
+            let over = bounded_display_line(&format!("{exact}y"), mode);
+            assert_eq!(over.chars().count(), MAX_DISPLAY_LINE_CHARS);
+            assert!(over.contains('\u{2026}') && over.ends_with('y'), "{over}");
+        }
+        assert_eq!(bounded_display_text("", 64, true), "");
+        assert_eq!(bounded_display_text("abc", 0, true), "");
+        assert_eq!(bounded_display_text("a", 1, false), "a");
+        assert_eq!(bounded_display_text("ab", 1, false), "\u{2026}");
+        assert_eq!(bounded_title_line("", 96, 64), "");
+        assert_eq!(bounded_title_line("abc", 0, 64), "");
+        assert_eq!(bounded_title_line("abc", 3, 64), "abc");
+        // A head split past the cap clamps instead of overflowing
+        // the tail arithmetic.
+        assert_eq!(bounded_title_line("abcdefgh", 5, 64), "abcd\u{2026}");
+        assert_eq!(bounded_title_line("abcdefgh", 1, 64), "\u{2026}");
+    }
+
+    #[test]
     fn bounded_title_escapes_invisible_and_elides() {
         // Controls flatten to spaces; the shared invisible set
         // escapes, so a caption differing from a plain one only

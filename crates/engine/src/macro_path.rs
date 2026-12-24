@@ -127,7 +127,9 @@ pub(crate) fn resolve_for_write(path: &str) -> Cow<'_, str> {
 /// stripped, silently writing/deleting the stripped name instead
 /// of the spelled one. Every component is checked, so a reserved
 /// or mangled directory component is flagged too; the drive prefix
-/// (`C:`) and the UNC server/share components are not file names
+/// (`C:`), the UNC server/share components and the device /
+/// extended-length namespace prefixes (`\\.\`, `\\?\`, including
+/// their `UNC\server\share` and drive forms) are not file names
 /// and never trip the check, and `.` / `..` stay navigation.
 ///
 /// Pure spelling logic, compiled everywhere so it is unit-testable
@@ -137,32 +139,7 @@ pub(crate) fn resolve_for_write(path: &str) -> Cow<'_, str> {
 /// checked: reading a device or a stream can be exactly what a
 /// macro means, and a missing one errors from the OS on its own.
 pub fn windows_mangled_write_path(path: &str) -> Option<&'static str> {
-    let mut rest = path;
-    // UNC / device-namespace prefix: `\\server\share\...` — the
-    // server and share are not file-name components. For the
-    // `\\.\` device namespace only the `.` is exempt, so an
-    // explicit `\\.\NUL` still flags.
-    if let Some(after) = rest
-        .strip_prefix("\\\\")
-        .or_else(|| rest.strip_prefix("//"))
-    {
-        let mut parts = after.splitn(3, ['\\', '/']);
-        let first = parts.next().unwrap_or("");
-        rest = if first == "." {
-            parts.next().unwrap_or("")
-        } else {
-            // Skip server + share (or `?` + drive for `\\?\C:\...`).
-            let _share = parts.next();
-            parts.next().unwrap_or("")
-        };
-    } else if rest.len() >= 2
-        && rest.as_bytes()[0].is_ascii_alphabetic()
-        && rest.as_bytes()[1] == b':'
-    {
-        // Drive prefix, absolute (`C:\...`) or drive-relative
-        // (`C:...`): its colon is not a stream separator.
-        rest = &rest[2..];
-    }
+    let rest = windows_file_name_components(path);
     for component in rest.split(['\\', '/']) {
         if component.is_empty() || component == "." || component == ".." {
             continue;
@@ -178,6 +155,54 @@ pub fn windows_mangled_write_path(path: &str) -> Option<&'static str> {
         }
     }
     None
+}
+
+/// The part of a Windows path spelling that holds file-name
+/// components, with any drive / UNC / namespace prefix removed
+/// (see [`windows_mangled_write_path`]). Both separators count
+/// everywhere, including a mixed `\/` UNC prefix, as they do in
+/// Win32 path normalisation. In the `\\.\` device and `\\?\`
+/// extended-length namespaces the remainder is itself a drive
+/// spelling (`\\.\C:\...`, whose colon is not a stream
+/// separator), a UNC spelling (`\\?\UNC\server\share\...`, whose
+/// server/share are not file names), or a device/volume name
+/// (`\\.\NUL`, `\\.\Volume{...}\...`), which stays a checked
+/// component so an explicit device target still flags — along
+/// with every component after it.
+fn windows_file_name_components(path: &str) -> &str {
+    fn split_first(s: &str) -> (&str, &str) {
+        match s.find(['\\', '/']) {
+            Some(at) => (&s[..at], &s[at + 1..]),
+            None => (s, ""),
+        }
+    }
+    fn drive_prefix(s: &str) -> bool {
+        s.len() >= 2 && s.as_bytes()[0].is_ascii_alphabetic() && s.as_bytes()[1] == b':'
+    }
+    let bytes = path.as_bytes();
+    if bytes.len() >= 2 && matches!(bytes[0], b'\\' | b'/') && matches!(bytes[1], b'\\' | b'/') {
+        let (first, remainder) = split_first(&path[2..]);
+        if first == "." || first == "?" {
+            let (head, after_head) = split_first(remainder);
+            if head.eq_ignore_ascii_case("UNC") {
+                // Skip server + share.
+                split_first(split_first(after_head).1).1
+            } else if drive_prefix(remainder) {
+                &remainder[2..]
+            } else {
+                remainder
+            }
+        } else {
+            // UNC: skip the share; `first` was the server.
+            split_first(remainder).1
+        }
+    } else if drive_prefix(path) {
+        // Drive prefix, absolute (`C:\...`) or drive-relative
+        // (`C:...`): its colon is not a stream separator.
+        &path[2..]
+    } else {
+        path
+    }
 }
 
 /// Whether one path component is a reserved Windows device name
@@ -1456,6 +1481,14 @@ mod expand_tests {
             "dir \\out.txt",
             "dir.\\out.txt",
             "...",
+            // Device/extended-namespace spellings of the same
+            // targets: the namespace prefix must not hide the
+            // components after the drive/UNC/volume part.
+            "\\\\.\\C:\\NUL",
+            "\\\\.\\UNC\\server\\share\\NUL.txt",
+            "\\\\.\\UNC\\server\\share\\dir \\out.txt",
+            "\\\\.\\Volume{12345678-1234-1234-1234-123456789abc}\\nul",
+            "\\\\?\\UNC\\server\\share\\out.txt:hidden",
         ] {
             assert!(
                 windows_mangled_write_path(bad).is_some(),
@@ -1469,6 +1502,18 @@ mod expand_tests {
             "C:\\data\\out.txt",
             "C:out.txt",
             "\\\\server\\share\\out.txt",
+            // Device/extended-namespace spellings of ordinary
+            // files: the drive colon is not a stream separator,
+            // and a UNC server/share named like a device is not
+            // a file-name component, in any namespace spelling.
+            "\\\\.\\C:\\data\\out.txt",
+            "\\\\.\\C:/data/out.txt",
+            "//./C:/data/out.txt",
+            "\\\\?\\C:\\data\\out.txt",
+            "\\\\?\\UNC\\server\\con\\out.txt",
+            "\\\\?\\UNC\\con\\share\\out.txt",
+            "\\\\.\\UNC\\server\\con\\out.txt",
+            "\\/server\\con\\out.txt",
             "dir\\sub dir\\my file.txt",
             ".\\out.txt",
             "..\\out.txt",
