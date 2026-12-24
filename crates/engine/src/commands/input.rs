@@ -1109,6 +1109,15 @@ impl MacroCommand for KeyboardCommand {
         } else {
             self.key_code
         };
+        // A stop that landed before this command was dispatched
+        // must not still inject a fresh key-down (KeyDown, or
+        // the down half of KeyPress), like MOUSE. A bare KeyUp
+        // is exempt: it only releases a key pressed before the
+        // stop, and skipping it could leave that key stuck if
+        // the stop cleanup already drained the registry.
+        if self.key_event_type != KeyboardEventType::KeyUp && ctx.playback.is_stopped() {
+            return None;
+        }
         // The held-input registry note goes out BEFORE a KeyDown
         // injection: a backend panic after the key physically went
         // down but before the note would leave it held and untracked
@@ -1729,6 +1738,10 @@ mod tests {
         /// logging — an abort landing while the move injection
         /// is in flight.
         stop_on_cursor_set: Mutex<Option<Arc<AtomicBool>>>,
+        /// When set, `send_key` KeyDown flips this stop flag after
+        /// logging — an abort landing while the injection is in
+        /// flight, before the matching release.
+        stop_on_key_down: Mutex<Option<Arc<AtomicBool>>>,
     }
 
     impl PlatformHost for MockHost {
@@ -1776,6 +1789,11 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(format!("key:{vk}:{:?}", event));
+            if event == KeyboardEventType::KeyDown {
+                if let Some(flag) = self.stop_on_key_down.lock().unwrap().as_ref() {
+                    flag.store(true, Ordering::Relaxed);
+                }
+            }
             if event == KeyboardEventType::KeyDown && self.panic_on_key_down.load(Ordering::Relaxed)
             {
                 panic!("backend fault on key down");
@@ -1909,6 +1927,7 @@ mod tests {
             clipboard_gate_free: AtomicBool::new(true),
             stop_on_query: Mutex::new(None),
             stop_on_cursor_set: Mutex::new(None),
+            stop_on_key_down: Mutex::new(None),
         }
     }
 
@@ -3022,6 +3041,74 @@ mod tests {
         assert_eq!(
             &host.events.lock().unwrap()[2..],
             &["key:67:KeyDown", "key:67:KeyUp"]
+        );
+    }
+
+    #[test]
+    fn keyboard_stop_gate_blocks_new_down_but_still_releases() {
+        // A stop that landed before dispatch must not still
+        // inject a fresh KeyDown/KeyPress (or note a phantom
+        // held key), like MOUSE. A bare KeyUp is the opposite:
+        // it only releases a key pressed before the stop, so it
+        // must still go out or the key stays stuck.
+        let commands = Vec::new();
+        let settings = Settings::default();
+
+        for event in [KeyboardEventType::KeyDown, KeyboardEventType::KeyPress] {
+            let host = mock_host();
+            let mut playback = mock_playback();
+            playback.stopped.store(true, Ordering::Relaxed);
+            let mut k = KeyboardCommand {
+                key_code: 65,
+                key_event_type: event,
+            };
+            let start = std::time::Instant::now();
+            run(&mut k, 0, &commands, &host, &mut playback, &settings);
+            assert!(
+                host.events.lock().unwrap().is_empty(),
+                "{event:?} injected after stop: {:?}",
+                host.events.lock().unwrap()
+            );
+            assert!(playback.noted_keys.is_empty(), "{event:?} noted after stop");
+            assert!(
+                start.elapsed() < Duration::from_millis(95),
+                "{event:?} still ran the press pause after stop"
+            );
+        }
+
+        // KeyUp after stop still releases.
+        let host = mock_host();
+        let mut playback = mock_playback();
+        playback.stopped.store(true, Ordering::Relaxed);
+        let mut k = KeyboardCommand {
+            key_code: 65,
+            key_event_type: KeyboardEventType::KeyUp,
+        };
+        run(&mut k, 0, &commands, &host, &mut playback, &settings);
+        assert_eq!(*host.events.lock().unwrap(), vec!["key:65:KeyUp"]);
+        assert_eq!(playback.noted_keys, vec![(65, KeyboardEventType::KeyUp)]);
+
+        // Stop landing during a KeyPress down: the down already
+        // landed, so the matching up must still follow.
+        let host = mock_host();
+        let mut playback = mock_playback();
+        *host.stop_on_key_down.lock().unwrap() = Some(Arc::clone(&playback.stopped));
+        let mut k = KeyboardCommand {
+            key_code: 66,
+            key_event_type: KeyboardEventType::KeyPress,
+        };
+        run(&mut k, 0, &commands, &host, &mut playback, &settings);
+        assert_eq!(
+            *host.events.lock().unwrap(),
+            vec!["key:66:KeyDown", "key:66:KeyUp"]
+        );
+        assert_eq!(
+            playback.noted_keys,
+            vec![
+                (66, KeyboardEventType::KeyDown),
+                (66, KeyboardEventType::KeyDown),
+                (66, KeyboardEventType::KeyUp),
+            ]
         );
     }
 
