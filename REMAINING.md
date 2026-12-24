@@ -7,6 +7,37 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Three more audit slices merged 2026-12-25
+  (merged head 68079a4f, targeted green `-j1`:
+  engine license+commands_wait 93/0, app
+  compile_ 32/0): the compile-output guard in
+  app lib now delegates to the engine's
+  byte-wise namespace-prefix parser, so
+  legitimate output targets under
+  `\\?\GLOBALROOT\...` DosDevices aliases,
+  `\\.\C:\...` and redirector server/share
+  names are no longer refused on Windows
+  while reserved/ADS/trailing names under
+  those prefixes stay refused (closing the
+  residual noted below); stored-credential
+  verification retries a paste-artifact-
+  cleaned username (BOM/zero-width/NBSP in a
+  hand-edited or imported license record no
+  longer locks out a valid serial, and an
+  expired serial reports Expired, not Wrong);
+  WAIT FOR WINDOW/PROCESS blank guards now
+  treat collation-ignorable-only captions
+  and disguised `.exe` spellings (`.e\u{AD}xe`,
+  `..exe`) as blank instead of polling for a
+  name nothing can match or matching every
+  process. Residuals: the WAIT FOR WINDOW
+  edit dialog still uses its own trim check
+  (playback now errors clearly instead of
+  hanging); WAIT FOR PROCESS regex warning
+  lacks the stop-suppression variant; DOC-20,
+  maintainer decisions, glyph/halftone
+  oracle.
+
+- Three more audit slices merged 2026-12-25
   (merged head 121f16a6, targeted green `-j1`:
   engine mangled/reserved/file_exists/
   if_clipboard 19/0, app cron 27/0): the
