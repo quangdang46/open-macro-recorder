@@ -7,6 +7,30 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Three more audit slices merged 2026-12-24
+  (merged head 86b68cc8, targeted green `-j1`:
+  engine lib delete/copy-stop + mouse_relative
+  5/0, ui lib undo/redo 68/0): DELETE/COPY
+  FILE failures after a stop lands mid-command
+  (stat/remove/writer/metadata) stay silent
+  instead of popping the aborted command's
+  error dialog, and the directory-symlink
+  fallback no longer runs after abort; MOUSE
+  gained the missing stop gates — no move,
+  click or unknown-cursor warning (and no
+  burned one-shot dedup slot) after abort;
+  and undo snapshot slots whose line does not
+  parse back (multiline COPY FILE filename)
+  now clone from a fresh row plus the logged
+  field snapshot, with neighbours keeping
+  their own original indices if a slot still
+  cannot clone. Residuals: KeyboardCommand
+  entry stop gate, REPEAT clipboard-count /
+  window-backend warnings after stop, undo
+  slot still lost when field readback
+  mismatches, Windows arms unverified
+  (DOC-20), maintainer decisions,
+  glyph/halftone oracle.
+- Three more audit slices merged 2026-12-24
   (merged head cffe2f37, targeted green `-j1`:
   app lib crafted_hourly 3/0, engine lib
   run_csharp 3/0, ui lib undo/redo/
