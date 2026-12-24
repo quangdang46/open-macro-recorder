@@ -7,6 +7,29 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Three more audit slices merged 2026-12-24
+  (merged head c4b216a3, targeted green `-j1`:
+  engine clipboard 130/0, engine recording
+  83/0, app first_run 18/0): pausing/stopping
+  with only the trigger recorded no longer
+  leaves orphan DELAY rows or a chord modifier
+  stranded behind delay/move rows (synthesized
+  tap / Ctrl+A on resume); scheduler FirstRun
+  dates stated past the 8192-byte/160-byte
+  leading-scan bounds are now rejected by a
+  linear far sweep instead of silently falling
+  back while reporting Applied, legacy garbage
+  still applies; Linux X11 clipboard gained a
+  real change counter (XFixes selection events
+  with clipboard-manager takeover suppression
+  by window/pid) so same-text copies during
+  TYPE TEXT are detected there too, XWayland/
+  Wayland stay counter-less. Residuals:
+  clipboard check-to-act gaps, manager without
+  CLIPBOARD_MANAGER claim, trigger main-key
+  outside the trim window, weakly-incomplete
+  FirstRun glued to junk, DOC-20, maintainer
+  decisions, glyph/halftone oracle.
+- Three more audit slices merged 2026-12-24
   (merged head 8333fa77, targeted green `-j1`:
   engine clipboard 122/0, engine recording
   81/0, app first_run 17/0): pausing/stopping
