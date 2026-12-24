@@ -7,6 +7,34 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Three more audit slices merged 2026-12-24
+  (merged head e6e99e52, targeted green `-j1`:
+  engine lib wait_for_user/cursor/screen-stop
+  41/0, app scheduler 177/0): WAIT FOR USER
+  resume tail no longer re-arms playback chords,
+  calls the host resume callback or flashes
+  "Playing..." when stop landed during the wait
+  (a revived pause chord could restart the
+  aborted macro; Finished handlers own the
+  stopped-strip restore); screen-search cursor
+  restore after capture is no longer
+  unconditional after abort - unparked searches
+  inject no warp back over the user's own move,
+  parked searches restore only while the cursor
+  still sits at the (possibly OS-clamped) park
+  spot; and FirstRun fractions beyond 9 digits
+  are pinned as truncated, not rejected (error
+  <1ns, never rounds across a second or moves
+  the day consumers read; rejecting would break
+  legacy entries that apply on the right day).
+  Residuals: check-then-act race between the
+  resume gate and re-arm, modal-suspend tail
+  re-arm under a modal, portal cursor query
+  cannot see physical moves (parked restore
+  still runs there), park target in a monitor
+  dead zone leaves the cursor at the clamped
+  edge, DOC-20, maintainer decisions,
+  glyph/halftone oracle.
+- Three more audit slices merged 2026-12-24
   (merged head 73601317, targeted green `-j1`:
   engine lib screen/prompt/wait filters 128/0
   +1 ignored, app scheduler 176/0): screen
