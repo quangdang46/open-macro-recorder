@@ -7,6 +7,37 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Three more audit slices merged 2026-12-24
+  (merged head 5c6352a3, targeted green `-j1`:
+  app lib firstrun/pack-name 5/0, ui lib
+  undo 31/0 + dormant-state 4/0 Xvfb; slice
+  Windows cross-check pass): a crafted
+  ISO-shaped FirstRun date that does not exist
+  (30 Feb, month 13, hour 25, offset past
+  ±14:00) is rejected with a clear failure on
+  every scheduler backend instead of silently
+  falling back to now+5min or an unbounded
+  recurrence while reporting Applied (empty and
+  non-date garbage keep the deliberate fallback;
+  a stale registration warns instead of
+  gate-skipping silently); bulk/delete/replace/
+  add undo now restores the exact editor row
+  state from a field snapshot instead of
+  re-parsing the serialized line, so a DELAY
+  row's dormant randomize tail and a non-wheel
+  MOUSE row's wheel delta survive undo/redo;
+  and Windows trailing-dot/space and
+  alternate-stream spellings of `.mcr`/
+  `.mcrpack` names classify like the canonical
+  name on both --play and the runner (verbatim
+  `\\?\` paths and Linux/macOS stay exact).
+  Residuals: nonexistent dates in non-ISO
+  formats keep the garbage fallback, rows
+  without dialog fields still restore by
+  re-parse, `\\.\` device-namespace pack
+  spelling unhandled, Windows paths not yet
+  run on a real machine, DOC-20, maintainer
+  decisions, glyph/halftone oracle.
+- Three more audit slices merged 2026-12-24
   (merged head 62ab258d, targeted green `-j1`:
   engine lib clipboard 18/0, app lib scheduler
   crafted/garbage 3/0, ui lib paste/delete/cut
