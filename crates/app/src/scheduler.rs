@@ -8673,6 +8673,105 @@ fn iso8601_interval_seconds(text: &str) -> Option<i64> {
     (components > 0).then_some(seconds)
 }
 
+/// Classify a Task Scheduler duration (`PnYnMnDTnHnMnS`, or the
+/// week form `PnW`) for the random-delay / execution-limit
+/// checks: `(calendar_nonzero, seconds)`, where the seconds sum
+/// only the fixed-length components (weeks, days, hours,
+/// minutes, seconds — fractions included). A nonzero year or
+/// month component has no fixed length, but it is certainly
+/// nonzero and certainly longer than 72 hours (a month is at
+/// least 28 days), which is all those checks need. `None` for
+/// anything outside that grammar (negative, out-of-order or
+/// repeated components, a week combined with other components,
+/// empty) — unknown, not a mismatch by itself.
+fn xml_duration_value(text: &str) -> Option<(bool, f64)> {
+    let rest = text.trim();
+    let rest = rest.strip_prefix('+').unwrap_or(rest);
+    let rest = rest.strip_prefix('P')?;
+    if rest.is_empty() {
+        return None;
+    }
+    let (date, time) = match rest.split_once('T') {
+        Some((d, t)) => (d, Some(t)),
+        None => (rest, None),
+    };
+    if time == Some("") {
+        return None; // bare `PT` / trailing `T`
+    }
+    // One section (`YMDW` or `HMS`) as `(unit, value)` pairs in
+    // written order; the caller checks the order is canonical.
+    fn components(section: &str) -> Option<Vec<(u8, f64)>> {
+        let mut out = Vec::new();
+        let mut rest = section;
+        while !rest.is_empty() {
+            let digits = rest
+                .bytes()
+                .take_while(|b| b.is_ascii_digit() || *b == b'.')
+                .count();
+            if digits == 0 || digits == rest.len() {
+                return None;
+            }
+            let (num, tail) = rest.split_at(digits);
+            if !tail.as_bytes()[0].is_ascii_alphabetic() {
+                return None;
+            }
+            let value: f64 = num.parse().ok()?;
+            if !value.is_finite() {
+                return None;
+            }
+            out.push((tail.as_bytes()[0], value));
+            rest = &tail[1..];
+        }
+        Some(out)
+    }
+    fn ordered(components: &[(u8, f64)], units: &[u8]) -> bool {
+        let mut last: Option<usize> = None;
+        components
+            .iter()
+            .all(|(unit, _)| match units.iter().position(|u| u == unit) {
+                Some(pos) if last.is_none_or(|l| pos > l) => {
+                    last = Some(pos);
+                    true
+                }
+                _ => false,
+            })
+    }
+    let date = components(date)?;
+    let time = match time {
+        Some(section) => components(section)?,
+        None => Vec::new(),
+    };
+    if date.is_empty() && time.is_empty() {
+        return None;
+    }
+    // The week form stands alone (`P1W`, never `P1WT2H`).
+    if date.iter().any(|(unit, _)| *unit == b'W') && (date.len() > 1 || !time.is_empty()) {
+        return None;
+    }
+    if !ordered(&date, b"YMDW") || !ordered(&time, b"HMS") {
+        return None;
+    }
+    let mut calendar_nonzero = false;
+    let mut seconds = 0.0f64;
+    for (unit, value) in date {
+        match unit {
+            b'Y' | b'M' => calendar_nonzero |= value != 0.0,
+            b'D' => seconds += value * 86_400.0,
+            b'W' => seconds += value * 604_800.0,
+            _ => return None,
+        }
+    }
+    for (unit, value) in time {
+        match unit {
+            b'H' => seconds += value * 3_600.0,
+            b'M' => seconds += value * 60.0,
+            b'S' => seconds += value,
+            _ => return None,
+        }
+    }
+    seconds.is_finite().then_some((calendar_nonzero, seconds))
+}
+
 /// Split a Windows command-line argument string into tokens the
 /// way the receiving process would see them: whitespace
 /// separates, double quotes group (and are removed), and a
@@ -8809,9 +8908,10 @@ fn xml_boundary_instant(text: &str) -> Option<(NaiveDateTime, bool)> {
 /// the trigger kind, the start-boundary wall time (full date for
 /// OneTime, against the recorded boundary when there is one), the
 /// weekly day set and week interval, the monthly day/month sets,
-/// the hourly repetition interval, and the expiry bounds
+/// the hourly repetition interval, the expiry bounds
 /// (`EndBoundary`, repetition `Duration`) registration never
-/// sets. A disabled task is user intent, like a deleted one, and
+/// sets, and the random delay / execution-time limits (see
+/// below). A disabled task is user intent, like a deleted one, and
 /// is never drift — healing it with `/create /f` would silently
 /// re-enable it.
 fn schtasks_xml_mismatch(
@@ -8988,6 +9088,67 @@ fn schtasks_xml_mismatch(
             .iter()
             .flatten()
             .any(|text| !text.is_empty())
+    {
+        return true;
+    }
+
+    // Random delay and execution-time limits. Registration
+    // never asks for either (the create argv carries no delay
+    // option and schtasks has no execution-limit option), so a
+    // trigger this app creates has no `RandomDelay` and no
+    // trigger-level `ExecutionTimeLimit`: a nonzero random
+    // delay fires the macro at a random offset from the picked
+    // time, and a trigger-level limit kills a long macro run,
+    // both while the marker reads applied. As with
+    // `EndBoundary`, the elements themselves are foreign unless
+    // provably zero (`PT0S`, `P0D`, …), so a non-empty value
+    // the duration parser cannot read is drift too; an empty
+    // or unreadable element stays unknown.
+    //
+    // The settings-level `ExecutionTimeLimit` is the opposite
+    // shape and must not be judged by presence: the service
+    // materialises its documented default — stop the task 72
+    // hours after it starts — as `<ExecutionTimeLimit>PT72H`
+    // in the exported XML of a task created without one, and
+    // the description stamp afterwards preserves the settings.
+    // `PT72H` (and equal spellings: `P3D`, `PT4320M`) is
+    // therefore exactly what this app's own tasks carry, and
+    // flagging it would heal on every launch. An absent
+    // element is likewise trusted — a fragment without
+    // `Settings`, or a serialisation that omits the default,
+    // proves nothing foreign. Only a value that parses to
+    // something other than 72 hours is drift: a shorter limit
+    // kills the macro mid-run, and `PT0S` (run indefinitely)
+    // or a longer limit is equally not the registration this
+    // app creates. An unparseable settings value stays
+    // unknown, since the element itself is expected there.
+    let foreign_trigger_duration = |texts: Vec<Option<String>>| {
+        texts.iter().flatten().any(|text| {
+            !text.is_empty()
+                && xml_duration_value(text)
+                    .is_none_or(|(calendar, seconds)| calendar || seconds != 0.0)
+        })
+    };
+    if foreign_trigger_duration(xml_all_element_texts(triggers, "RandomDelay")) {
+        return true;
+    }
+    // Only a real `Triggers` section proves a trigger-level
+    // limit: with no section, the `triggers` fallback is the
+    // whole document and a settings-level `PT72H` would be
+    // mistaken for a foreign trigger element. (The settings
+    // check below still judges that value on its own terms.)
+    if let Some(trigger_scope) = xml_element_inner(xml, "Triggers") {
+        if foreign_trigger_duration(xml_all_element_texts(trigger_scope, "ExecutionTimeLimit")) {
+            return true;
+        }
+    }
+    if xml_all_element_texts(settings, "ExecutionTimeLimit")
+        .iter()
+        .flatten()
+        .any(|text| {
+            xml_duration_value(text)
+                .is_some_and(|(calendar, seconds)| calendar || seconds != 72.0 * 3_600.0)
+        })
     {
         return true;
     }
@@ -22218,6 +22379,172 @@ mod tests {
             "<Settings><Enabled>false</Enabled></Settings></Task>",
         );
         assert!(!schtasks_xml_mismatch(&disabled, &m, exe, None));
+    }
+
+    /// Random delay and execution-time limits registration
+    /// never sets: a foreign trigger `RandomDelay` fires the
+    /// macro at a random offset and a foreign execution limit
+    /// kills it mid-run, both while the marker reads applied.
+    /// The settings-level limit is the trap: the service
+    /// materialises its 72-hour default as `PT72H` in the XML
+    /// of a task created without one, so that value (and equal
+    /// spellings) is this app's own shape and must read
+    /// current, while any other parseable value is drift.
+    #[test]
+    fn schtasks_xml_random_delay_and_execution_limits_are_drift_checked() {
+        let exe = r"C:\Program Files\OpenMacroRecorder\openrecorder.exe";
+        let mut m = entry(Frequency::Daily);
+        m.file = r"C:\macros\test.mcr".into();
+        // The premise, pinned: registration never asks for a
+        // delay, for any frequency (and schtasks has no
+        // execution-limit option to pass at all).
+        for frequency in [
+            Frequency::Daily,
+            Frequency::Weekly,
+            Frequency::Monthly,
+            Frequency::Hourly,
+            Frequency::OneTime,
+        ] {
+            let argv = schtasks_create_argv(&entry(frequency), exe, 14, 30);
+            assert!(
+                !argv.iter().any(|a| a == "/delay"),
+                "{frequency:?} argv must not carry /delay: {argv:?}"
+            );
+        }
+        let doc = |trigger_extra: &str, settings: &str| {
+            format!(
+                "<Task><Triggers><CalendarTrigger>\
+                 <StartBoundary>2099-06-10T14:30:00</StartBoundary>{trigger_extra}\
+                 <ScheduleByDay><DaysInterval>1</DaysInterval></ScheduleByDay>\
+                 </CalendarTrigger></Triggers>\
+                 <Settings><Enabled>true</Enabled>{settings}</Settings>\
+                 <Actions><Exec><Command>{exe}</Command>\
+                 <Arguments>&quot;C:\\macros\\test.mcr&quot; /a /c</Arguments>\
+                 </Exec></Actions></Task>"
+            )
+        };
+        let verdict = |xml: &str, m: &ScheduledMacro| schtasks_xml_mismatch(xml, m, exe, None);
+
+        // Self-created shapes read current: no random delay, no
+        // trigger limit, and the settings limit absent, empty,
+        // or the materialised 72-hour default in any spelling.
+        for settings in [
+            "",
+            "<ExecutionTimeLimit/>",
+            "<ExecutionTimeLimit>PT72H</ExecutionTimeLimit>",
+            "<ExecutionTimeLimit>P3D</ExecutionTimeLimit>",
+            "<ExecutionTimeLimit>PT4320M</ExecutionTimeLimit>",
+            "<ExecutionTimeLimit>P0DT72H0M0S</ExecutionTimeLimit>",
+            "<ExecutionTimeLimit>PT72.0H</ExecutionTimeLimit>",
+            "<t:ExecutionTimeLimit>PT72H</t:ExecutionTimeLimit>",
+            // Unparseable or comment-quoted: the element is
+            // expected in Settings, so neither proves drift.
+            "<ExecutionTimeLimit>garbage</ExecutionTimeLimit>",
+            "<ExecutionTimeLimit>-PT5M</ExecutionTimeLimit>",
+            "<!-- <ExecutionTimeLimit>PT5M</ExecutionTimeLimit> -->",
+        ] {
+            assert!(!verdict(&doc("", settings), &m), "settings {settings}");
+        }
+        // A limit quoted outside Settings/Triggers is not the
+        // task's limit.
+        let outside = doc("", "<ExecutionTimeLimit>PT72H</ExecutionTimeLimit>").replace(
+            "</Task>",
+            "<RegistrationInfo><ExecutionTimeLimit>PT5M</ExecutionTimeLimit>\
+             <RandomDelay>PT1H</RandomDelay></RegistrationInfo></Task>",
+        );
+        assert!(!verdict(&outside, &m), "outside sections");
+
+        // Any other parseable settings limit is foreign,
+        // including PT0S (run indefinitely) and longer limits.
+        for settings in [
+            "<ExecutionTimeLimit>PT5M</ExecutionTimeLimit>",
+            "<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>",
+            "<ExecutionTimeLimit>PT71H59M</ExecutionTimeLimit>",
+            "<ExecutionTimeLimit>PT72H1S</ExecutionTimeLimit>",
+            "<ExecutionTimeLimit>PT96H</ExecutionTimeLimit>",
+            "<ExecutionTimeLimit>P1Y</ExecutionTimeLimit>",
+            "<ExecutionTimeLimit>P1M</ExecutionTimeLimit>",
+            "<ExecutionTimeLimit>PT0.5H</ExecutionTimeLimit>",
+            "<t:ExecutionTimeLimit>PT5M</t:ExecutionTimeLimit>",
+        ] {
+            assert!(verdict(&doc("", settings), &m), "settings {settings}");
+        }
+
+        // Random delay: any nonzero value shifts the fire
+        // time; the element is foreign unless provably zero,
+        // so an unreadable spelling is drift too.
+        for extra in [
+            "<RandomDelay>PT30S</RandomDelay>",
+            "<RandomDelay>PT1H</RandomDelay>",
+            "<RandomDelay>P1D</RandomDelay>",
+            "<RandomDelay>PT0.5S</RandomDelay>",
+            "<RandomDelay>P1Y</RandomDelay>",
+            "<RandomDelay>garbage</RandomDelay>",
+            "<t:RandomDelay>PT1H</t:RandomDelay>",
+            "<RandomDelay>PT0S</RandomDelay><RandomDelay>PT1H</RandomDelay>",
+        ] {
+            assert!(verdict(&doc(extra, ""), &m), "trigger {extra}");
+        }
+        for extra in [
+            "<RandomDelay>PT0S</RandomDelay>",
+            "<RandomDelay>P0D</RandomDelay>",
+            "<RandomDelay>PT0H0M0S</RandomDelay>",
+            "<RandomDelay>PT0.000S</RandomDelay>",
+            "<RandomDelay/>",
+            "<!-- <RandomDelay>PT1H</RandomDelay> -->",
+        ] {
+            assert!(!verdict(&doc(extra, ""), &m), "inert trigger {extra}");
+        }
+        // A RandomDelay inside Settings is not a trigger's.
+        assert!(!verdict(&doc("", "<RandomDelay>PT1H</RandomDelay>"), &m));
+
+        // Trigger-level execution limit: foreign at any nonzero
+        // value — even PT72H, which is only the settings
+        // default, never a trigger element registration
+        // creates — and inert at zero.
+        for extra in [
+            "<ExecutionTimeLimit>PT5M</ExecutionTimeLimit>",
+            "<ExecutionTimeLimit>PT72H</ExecutionTimeLimit>",
+            "<ExecutionTimeLimit>P1Y</ExecutionTimeLimit>",
+            "<ExecutionTimeLimit>garbage</ExecutionTimeLimit>",
+        ] {
+            assert!(verdict(&doc(extra, ""), &m), "trigger {extra}");
+        }
+        for extra in [
+            "<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>",
+            "<ExecutionTimeLimit>P0D</ExecutionTimeLimit>",
+            "<ExecutionTimeLimit/>",
+            "<!-- <ExecutionTimeLimit>PT5M</ExecutionTimeLimit> -->",
+        ] {
+            assert!(!verdict(&doc(extra, ""), &m), "inert trigger {extra}");
+        }
+
+        // The checks are frequency-independent: an hourly
+        // trigger with a random delay drifts the same way.
+        m.frequency = Frequency::Hourly;
+        let hourly = format!(
+            "<Task><Triggers><TimeTrigger>\
+             <StartBoundary>2099-06-10T14:30:00</StartBoundary>\
+             <RandomDelay>PT1H</RandomDelay>\
+             <Repetition><Interval>PT2H30M</Interval></Repetition>\
+             </TimeTrigger></Triggers>\
+             <Settings><ExecutionTimeLimit>PT72H</ExecutionTimeLimit></Settings>\
+             <Actions><Exec><Command>{exe}</Command>\
+             <Arguments>&quot;C:\\macros\\test.mcr&quot; /a /c</Arguments>\
+             </Exec></Actions></Task>"
+        );
+        assert!(schtasks_xml_mismatch(&hourly, &m, exe, None));
+
+        // Disabled is user intent even with every foreign
+        // value set at once.
+        m.frequency = Frequency::Daily;
+        let disabled = doc(
+            "<RandomDelay>PT1H</RandomDelay>\
+             <ExecutionTimeLimit>PT5M</ExecutionTimeLimit>",
+            "<ExecutionTimeLimit>PT5M</ExecutionTimeLimit>",
+        )
+        .replace("<Enabled>true</Enabled>", "<Enabled>false</Enabled>");
+        assert!(!verdict(&disabled, &m), "disabled");
     }
 
     /// Real-world Task Scheduler XML variants (the shapes a
