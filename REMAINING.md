@@ -6,6 +6,39 @@ verified on the target platform.
 
 ## Snapshot (2026-12-17)
 
+- Three more audit slices merged 2026-12-25
+  (merged head 121f16a6, targeted green `-j1`:
+  engine mangled/reserved/file_exists/
+  if_clipboard 19/0, app cron 27/0): the
+  settings-store write guard now shares the
+  byte-wise Windows namespace-prefix parser
+  with the macro-path guard, so legitimate
+  save targets under `\\?\GLOBALROOT\...`,
+  `\\.\C:\...` and `\\.\UNC\...` are no
+  longer refused on Windows (server named
+  `con`, drive colon read as ADS) while
+  reserved/ADS/trailing-dot names under
+  those prefixes stay refused, and the
+  verdict no longer depends on the host OS;
+  a OneTime crontab self-delete now removes
+  the whole marked block including user
+  comment/env lines preserved inside it
+  (an orphaned `DISPLAY=:0` no longer leaks
+  onto later user jobs; fingerprint bumped
+  `cron9:` to `cron10:` so old blocks
+  re-register); the IF FILE EXISTS DOS
+  trailing-dot wildcard `*.` matches only
+  extensionless names again (`archive.tar.`
+  no longer counts). Residuals: the third
+  copy of the mangled guard (compile output
+  in app lib) still over-flags namespace
+  prefixes on Windows; IF clipboard
+  Contains is not canonical-Unicode
+  equivalent (NFC vs NFD, needs an oracle);
+  unterminated crontab block leaks by
+  design; DOC-20, maintainer decisions,
+  glyph/halftone oracle.
+
 - Three more audit slices merged 2026-12-24
   (merged head 0519fb62, targeted green `-j1`:
   engine display_text/macro_path/recent/bounded
