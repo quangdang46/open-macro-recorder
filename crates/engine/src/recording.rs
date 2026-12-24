@@ -482,9 +482,11 @@ pub struct TriggerChord {
 /// (a release skipped after resume, a filtered press): the
 /// feed still saw them. A press whose origin the feed
 /// cannot vouch for — the key was already down when the
-/// gate last closed, so a release and re-press may have
-/// passed unseen — carries no mark at all and keeps the
-/// list-only behaviour.
+/// gate last closed, or this is its first press since the
+/// gate reopened (start/resume), so a press during the
+/// closed gate and its auto-repeat may be what arrived —
+/// carries no mark at all and keeps the list-only
+/// behaviour.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PressOrigin {
     Fresh,
@@ -572,6 +574,19 @@ pub fn remove_last_key_event_for_trigger(
 /// candidate still takes the fresh press its hold began
 /// with, whose mirror (a subset trigger hold completed
 /// mid-hold) must not leak.
+///
+/// Residuals no list-plus-origins rule separates: a fresh
+/// re-press still holding the chord modifier, whose
+/// release has not drained, keeps only its bare press —
+/// identical to the mirror where the modifier released
+/// unseen before a genuine bare re-press, and keeping the
+/// modifier would chord that press and orphan the down;
+/// and the earliest exact press is taken as the one that
+/// fired, so a genuine exact press made while the hotkey
+/// was disarmed mid-session trims ahead of the press that
+/// later fired — identical to the fired-first mirror.
+/// Separating either needs the caller to report the
+/// modifier state or which press fired.
 pub fn remove_last_key_event_for_trigger_with_origins(
     commands: &mut Vec<SharedCommand>,
     enable_keyboard_recording: bool,
@@ -1597,6 +1612,23 @@ pub struct Recorder {
     /// pins, since the keys are still physically held.
     observed_keys_down: Vec<i32>,
     uncertain_keys_down: Vec<i32>,
+    /// The gate has reopened (`start`, or `resume` from a
+    /// pause) since it last closed, and the keys whose
+    /// origin uncertainty that reopening created has been
+    /// resolved by a press or release the feed saw since.
+    /// A key pressed while the gate was closed — during
+    /// the pause, or before `start` — and held into the
+    /// reopened gate arrives first as auto-repeat, which
+    /// neither set above can tell from a fresh press: it
+    /// was never seen down. Its first press since the
+    /// reopen is therefore unmarked, like an uncertain
+    /// key's; a release seen since the reopen resolves
+    /// the key, so the press after it is fresh again.
+    /// Closing the gate clears both: events draining
+    /// after the close predate it, and the sets above
+    /// already vouch for their origins.
+    press_origin_gate_reopened: bool,
+    press_origin_resolved_keys: Vec<i32>,
     /// Origin marks for recorded key presses, by row
     /// identity. Weak so trimmed or cleared rows drop out
     /// instead of pinning commands or aliasing a reused
@@ -1650,6 +1682,8 @@ impl Recorder {
             last_key_press_recorded: None,
             observed_keys_down: Vec::new(),
             uncertain_keys_down: Vec::new(),
+            press_origin_gate_reopened: false,
+            press_origin_resolved_keys: Vec::new(),
             press_origins: Vec::new(),
             macos_scroll_remainder: (0, 0),
             commands_changed: None,
@@ -1683,6 +1717,19 @@ impl Recorder {
                     Some(PressOrigin::Repeat)
                 } else if self.uncertain_keys_down.contains(&vk) {
                     self.uncertain_keys_down.retain(|k| *k != vk);
+                    self.resolve_press_origin_key(vk);
+                    self.observed_keys_down.push(vk);
+                    None
+                } else if self.press_origin_gate_reopened
+                    && !self.press_origin_resolved_keys.contains(&vk)
+                {
+                    // First press since the gate reopened:
+                    // the key may have been pressed while
+                    // the gate was closed and held into the
+                    // reopen, making this auto-repeat the
+                    // feed never saw begin (see
+                    // `press_origin_gate_reopened`).
+                    self.resolve_press_origin_key(vk);
                     self.observed_keys_down.push(vk);
                     None
                 } else {
@@ -1693,10 +1740,31 @@ impl Recorder {
             KeyboardEventType::KeyUp => {
                 self.observed_keys_down.retain(|k| *k != vk);
                 self.uncertain_keys_down.retain(|k| *k != vk);
+                // A release the feed saw since the reopen
+                // resolves the key: the next press really
+                // is fresh.
+                self.resolve_press_origin_key(vk);
                 None
             }
             KeyboardEventType::KeyPress => None,
         }
+    }
+
+    fn resolve_press_origin_key(&mut self, vk: i32) {
+        if self.press_origin_gate_reopened && !self.press_origin_resolved_keys.contains(&vk) {
+            self.press_origin_resolved_keys.push(vk);
+        }
+    }
+
+    /// The gate is reopening (`start`, or `resume` from a
+    /// pause): a key pressed while it was closed may
+    /// arrive first as auto-repeat, so each key's first
+    /// press is unmarked until a press or release the
+    /// feed sees resolves it (see
+    /// `press_origin_gate_reopened`).
+    fn reopen_press_origin_gate(&mut self) {
+        self.press_origin_gate_reopened = true;
+        self.press_origin_resolved_keys.clear();
     }
 
     /// The gate is closing (pause/stop): keys down now may
@@ -1713,6 +1781,10 @@ impl Recorder {
                 self.uncertain_keys_down.push(vk);
             }
         }
+        // Events draining after the close predate it; the
+        // reopen uncertainty starts at the next reopen.
+        self.press_origin_gate_reopened = false;
+        self.press_origin_resolved_keys.clear();
     }
 
     /// Record a key command row, marking a press row with
@@ -3070,6 +3142,7 @@ impl InputRecorder for Recorder {
         self.last_key_press_recorded = None;
         self.observed_keys_down.clear();
         self.uncertain_keys_down.clear();
+        self.reopen_press_origin_gate();
         self.press_origins.clear();
         self.macos_scroll_remainder = (0, 0);
         self.commands.clear();
@@ -3140,6 +3213,7 @@ impl InputRecorder for Recorder {
             // re-pressed.
             self.mark_pause_held_keys();
             self.mark_pause_held_buttons();
+            self.reopen_press_origin_gate();
         }
         self.paused = false;
         self.just_resumed = true;
@@ -4921,6 +4995,223 @@ mod tests {
         rec.on_key_event_at(0x52, KeyDown, 300, &host, &settings);
         rec.trim_last_key_event_for_trigger(&settings, ctrl_r);
         assert_eq!(rec.command_count(), 0);
+    }
+
+    /// Pin the shared-modifier residual: a fresh re-press
+    /// still holding the chord modifier, whose release has
+    /// not drained, keeps only its bare press. The list and
+    /// origins are identical to the mirror — the modifier
+    /// released unseen (its release gated by the pause/stop)
+    /// before a genuine bare re-press — so no rule separates
+    /// them; keeping the modifier would chord the mirror's
+    /// bare press and orphan the modifier down, the error
+    /// the partnerless-modifier trim exists to avoid. Once
+    /// the modifier release drains behind the re-press, the
+    /// chord stays whole (pinned above).
+    #[test]
+    fn trim_for_trigger_shared_modifier_repress_keeps_bare_press() {
+        let down = |vk: i32| {
+            shared_cmd(KeyboardCommand {
+                key_code: vk,
+                key_event_type: KeyboardEventType::KeyDown,
+            })
+        };
+        let up = |vk: i32| {
+            shared_cmd(KeyboardCommand {
+                key_code: vk,
+                key_event_type: KeyboardEventType::KeyUp,
+            })
+        };
+        let keys = |cmds: &[SharedCommand]| -> Vec<(i32, KeyboardEventType)> {
+            cmds.iter().filter_map(keyboard_info).collect()
+        };
+        let ctrl_r = Some(TriggerChord {
+            key: 0x52,
+            modifiers: HotkeyModifiers::CONTROL,
+        });
+        use KeyboardEventType::{KeyDown, KeyUp};
+        use PressOrigin::Fresh;
+
+        // Re-press still held at the trim, modifier release
+        // not drained: only the bare re-press stays.
+        let mut cmds = vec![down(162), down(0x52), up(0x52), down(0x52)];
+        let origins = [(1, Fresh), (3, Fresh)];
+        assert!(remove_last_key_event_for_trigger_with_origins(
+            &mut cmds, true, ctrl_r, &origins
+        ));
+        assert_eq!(keys(&cmds), vec![(0x52, KeyDown)]);
+
+        // Re-press balanced, modifier still held: the bare
+        // tap stays, without its modifier.
+        let mut cmds = vec![down(162), down(0x52), up(0x52), down(0x52), up(0x52)];
+        let origins = [(1, Fresh), (3, Fresh)];
+        assert!(remove_last_key_event_for_trigger_with_origins(
+            &mut cmds, true, ctrl_r, &origins
+        ));
+        assert_eq!(keys(&cmds), vec![(0x52, KeyDown), (0x52, KeyUp)]);
+    }
+
+    /// Pin the disarmed-hotkey residual: the earliest exact
+    /// press is taken as the one that fired. If the hotkey
+    /// was disarmed mid-session, that press was genuine and
+    /// the later exact press fired — but the list and
+    /// origins are identical to the fired-first mirror (a
+    /// genuine re-press queued in the dispatch race), and
+    /// nothing in the feed reports the armed state, so no
+    /// rule separates them. Separating it needs the caller
+    /// to report which press fired, not a list heuristic.
+    #[test]
+    fn trim_for_trigger_disarmed_first_press_mirror_is_pinned() {
+        let down = |vk: i32| {
+            shared_cmd(KeyboardCommand {
+                key_code: vk,
+                key_event_type: KeyboardEventType::KeyDown,
+            })
+        };
+        let up = |vk: i32| {
+            shared_cmd(KeyboardCommand {
+                key_code: vk,
+                key_event_type: KeyboardEventType::KeyUp,
+            })
+        };
+        let keys = |cmds: &[SharedCommand]| -> Vec<(i32, KeyboardEventType)> {
+            cmds.iter().filter_map(keyboard_info).collect()
+        };
+        let ctrl_r = Some(TriggerChord {
+            key: 0x52,
+            modifiers: HotkeyModifiers::CONTROL,
+        });
+        use KeyboardEventType::{KeyDown, KeyUp};
+        use PressOrigin::Fresh;
+
+        // Two exact taps, modifier cycled between them: the
+        // first tap trims, the second stays whole.
+        let mut cmds = vec![
+            down(162),
+            down(0x52),
+            up(0x52),
+            up(162),
+            down(162),
+            down(0x52),
+            up(0x52),
+            up(162),
+        ];
+        let origins = [(1, Fresh), (5, Fresh)];
+        assert!(remove_last_key_event_for_trigger_with_origins(
+            &mut cmds, true, ctrl_r, &origins
+        ));
+        assert_eq!(
+            keys(&cmds),
+            vec![(162, KeyDown), (0x52, KeyDown), (0x52, KeyUp), (162, KeyUp)]
+        );
+    }
+
+    /// A key pressed while the gate was closed (during a
+    /// pause, or before `start`) and held into the reopened
+    /// gate: its first auto-repeat after resume/start is
+    /// not a press the feed saw begin, so it must carry no
+    /// origin mark rather than `Fresh` — the feed cannot
+    /// vouch that a release preceded it. The next repeat
+    /// is `Repeat`, and a release seen after the reopen
+    /// resolves the key so its next press is `Fresh` again.
+    /// The trim shapes that rely on a fresh re-press still
+    /// hold: a trigger press that is the first press after
+    /// resume (now unmarked) still trims ahead of a fresh
+    /// re-press, and a genuine tap recorded before the
+    /// pause still survives that trigger.
+    #[test]
+    fn first_press_after_gate_reopens_is_unmarked_not_fresh() {
+        let keys = |cmds: &[SharedCommand]| -> Vec<(i32, KeyboardEventType)> {
+            cmds.iter().filter_map(keyboard_info).collect()
+        };
+        let marks = |rec: &Recorder| -> Vec<PressOrigin> {
+            rec.press_origins
+                .iter()
+                .map(|(_, origin)| *origin)
+                .collect()
+        };
+        use KeyboardEventType::{KeyDown, KeyUp};
+        let ctrl_r = Some(TriggerChord {
+            key: 0x52,
+            modifiers: HotkeyModifiers::CONTROL,
+        });
+
+        // Pressed unseen during the pause, held into the
+        // resume: first repeat unmarked, second `Repeat`,
+        // then a seen release makes the next press `Fresh`.
+        let (mut rec, mut host, settings) = started_recorder(0);
+        rec.pause();
+        host.tick_ms = 100;
+        rec.resume(&host);
+        for (tick, event) in [(110, KeyDown), (400, KeyDown), (500, KeyUp), (600, KeyDown)] {
+            host.tick_ms = tick;
+            rec.on_key_event(0x52, event, &host, &settings);
+        }
+        assert_eq!(marks(&rec), vec![PressOrigin::Repeat, PressOrigin::Fresh]);
+
+        // Released first after the resume: the release was
+        // seen, so the next press is genuinely `Fresh`.
+        let (mut rec, mut host, settings) = started_recorder(0);
+        rec.pause();
+        host.tick_ms = 100;
+        rec.resume(&host);
+        host.tick_ms = 110;
+        rec.on_key_event(0x52, KeyUp, &host, &settings);
+        host.tick_ms = 200;
+        rec.on_key_event(0x52, KeyDown, &host, &settings);
+        assert_eq!(marks(&rec), vec![PressOrigin::Fresh]);
+
+        // Trigger press is the first press after resume,
+        // genuine fresh re-press queued behind it: only
+        // the trigger press trims, the re-press chord stays
+        // whole once the modifier release drains.
+        let (mut rec, mut host, settings) = started_recorder(0);
+        rec.pause();
+        host.tick_ms = 100;
+        rec.resume(&host);
+        for (tick, vk, event) in [
+            (110, 162, KeyDown),
+            (120, 0x52, KeyDown),
+            (130, 0x52, KeyUp),
+            (140, 0x52, KeyDown),
+            (150, 0x52, KeyUp),
+            (160, 162, KeyUp),
+        ] {
+            host.tick_ms = tick;
+            rec.on_key_event(vk, event, &host, &settings);
+        }
+        rec.pause();
+        rec.trim_last_key_event_for_trigger(&settings, ctrl_r);
+        assert_eq!(
+            keys(rec.commands()),
+            vec![(162, KeyDown), (0x52, KeyDown), (0x52, KeyUp), (162, KeyUp)]
+        );
+
+        // Genuine exact tap before the pause, trigger press
+        // first after resume: the genuine tap survives.
+        let (mut rec, mut host, settings) = started_recorder(0);
+        for (tick, vk, event) in [
+            (0, 162, KeyDown),
+            (10, 0x52, KeyDown),
+            (20, 0x52, KeyUp),
+            (30, 162, KeyUp),
+        ] {
+            host.tick_ms = tick;
+            rec.on_key_event(vk, event, &host, &settings);
+        }
+        rec.pause();
+        host.tick_ms = 100;
+        rec.resume(&host);
+        host.tick_ms = 110;
+        rec.on_key_event(162, KeyDown, &host, &settings);
+        host.tick_ms = 120;
+        rec.on_key_event(0x52, KeyDown, &host, &settings);
+        rec.pause();
+        rec.trim_last_key_event_for_trigger(&settings, ctrl_r);
+        assert_eq!(
+            keys(rec.commands()),
+            vec![(162, KeyDown), (0x52, KeyDown), (0x52, KeyUp), (162, KeyUp)]
+        );
     }
 
     /// End to end: record starts, the pause chord is the first
