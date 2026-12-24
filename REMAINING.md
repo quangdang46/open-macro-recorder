@@ -7,6 +7,43 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Three more audit slices merged 2026-12-24
+  (merged head c635b137, targeted green `-j1`:
+  engine recording 92/0, engine clipboard
+  145/0 +8 X11-ignored, app first_run 23/0):
+  a key pressed unseen during pause (or before
+  start) and held through resume no longer
+  marks its first auto-repeat Fresh — the first
+  press of each key after the gate reopens
+  stays unmarked until the feed resolves it;
+  shared-modifier re-press and disarmed-first-
+  press shapes are proven identical-list
+  mirrors, pinned with doc. Scheduler FirstRun
+  enclosures (bracket/brace/angle/quote) no
+  longer detach weak day-month fragments and
+  bare ordinals from surrounding date context
+  (weekday/label before, weekday/time after),
+  and more date/moment labels (starts/begins/
+  scheduled for/next run/expiry and kin) are
+  recognised; enclosed weak day-month behind
+  generic junk, bare ordinals and generic
+  labels stay applied as version/ranking
+  mirrors. Linux X11 clipboard counter
+  suppresses a slow identical-text takeover
+  stamped with the anchor's exact assertion
+  millisecond (trigger-time TIMESTAMP) and
+  earns it a strike, and a manager takeover
+  now earns a preserver strike so its later
+  identical re-assertion after release is
+  suppressed; fresh-TIMESTAMP strike-free
+  preservers and text-only identical copies
+  in grace/after-death/strike shapes remain
+  verbatim mirrors. Residuals: caller-signal
+  needs for shared-modifier/disarm trim,
+  FirstRun generic-junk mirrors, clipboard
+  fresh-TIMESTAMP/text-only mirrors, DOC-20,
+  maintainer decisions, glyph/halftone
+  oracle.
+- Three more audit slices merged 2026-12-24
   (merged head e3dc2a88, targeted green `-j1`:
   engine recording 89/0, engine clipboard
   143/0 +7 X11-ignored, app first_run 22/0):
