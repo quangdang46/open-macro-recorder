@@ -592,6 +592,31 @@ fn latin1_utf8_len(bytes: &[u8]) -> usize {
 /// last counted assertion, so the identical text is still
 /// the current contents, however old the capture.
 ///
+/// One acquisition-time subset separates the remaining
+/// slow shape — identical text, anchored owner still
+/// alive, asserting process with no strike yet — when the
+/// anchored owner served the ICCCM `TIMESTAMP` target.
+/// That value is when its owner acquired the selection,
+/// and it is fingerprinted beside the text. A candidate
+/// serving identical text and reporting the anchor's
+/// exact acquisition millisecond for a strictly later
+/// assertion preserved the original acquisition time: a
+/// genuine copy acquires at its own copy moment, after
+/// the anchored assertion, and reports that moment, so
+/// the anchor's exact value is not a shape it produces.
+/// Such an assertion is suppressed and earns a preserver
+/// strike, like the strike-plus-text shape. Every other
+/// `TIMESTAMP` outcome is no evidence either way and
+/// leaves the assertion counted exactly as before: the
+/// anchor or the candidate refusing the target (support
+/// is a toolkit trait — a GTK/Qt owner serves it, an
+/// `arboard` owner does not), a zero value, and a
+/// differing value, which is what a preserver asserting
+/// with a fresh takeover time reports, indistinguishably
+/// from a copy. No freshness bound applies, for the same
+/// reason as the strike shape: the anchor is still the
+/// last counted assertion.
+///
 /// One rich-format subset is compared, in the counting
 /// direction only, on the same logic as differing text:
 /// the served contents demonstrably differ from the
@@ -646,12 +671,15 @@ fn latin1_utf8_len(bytes: &[u8]) -> usize {
 /// been superseded at drain time), a preserve of non-text
 /// contents, or a slow immediate takeover while the copied
 /// owner is still alive by a process with no preserver
-/// strike yet, where identical text is in principle
-/// indistinguishable from the genuine same-text re-copy
-/// this counter exists to see — same observable shape
-/// (different process, identical text, no death, outside
-/// the grace window), and no other observable separates
-/// them either — so it counts, as does a slow
+/// strike yet whose `TIMESTAMP` does not prove it
+/// preserved the anchor's acquisition time (the anchor
+/// served none, the candidate refuses it, or it asserted
+/// with a fresh time), where identical text is in
+/// principle indistinguishable from the genuine same-text
+/// re-copy this counter exists to see — same observable
+/// shape (different process, identical text, no death,
+/// outside the grace window), and no other observable
+/// separates them either — so it counts, as does a slow
 /// claim recognised only after the count was
 /// exposed with the takeover already in a baseline
 /// (un-counting then would itself move the count against
@@ -675,22 +703,40 @@ fn latin1_utf8_len(bytes: &[u8]) -> usize {
 /// entry) is suppressed
 /// like its takeovers, likewise leaving differing text to
 /// the text channel. The remaining X11 observables were
-/// audited for a separating subset and none is sound.
+/// audited for a separating subset; the one sound subset
+/// is the preserved `TIMESTAMP` value above. Beyond it,
 /// `TIMESTAMP` reports when its owner acquired the
-/// selection, which for a takeover is the takeover and
-/// for a copy is the copy — the assertion time either
-/// way, with support itself a toolkit trait both classes
-/// show (a GTK/Qt daemon serves it, an `arboard` app does
-/// not). `MULTIPLE` and a `SAVE_TARGETS` entry in
+/// selection, which for a takeover asserting with a fresh
+/// time is the takeover and for a copy is the copy — the
+/// assertion time either way, with support itself a
+/// toolkit trait both classes show (a GTK/Qt daemon
+/// serves it, an `arboard` app does not) — so a differing
+/// or absent value separates nothing. The full `TARGETS`
+/// list and its order separate nothing either: a
+/// preserver serves the fetched formats or a subset in
+/// fetched relative order, and a genuine copy from the
+/// same toolkit serves the same list in the same order —
+/// for text-only contents the two lists are commonly
+/// identical verbatim, order included — while an order
+/// difference is a toolkit trait a daemon on another
+/// toolkit shows just as a genuine copy does. The gap
+/// between an XFixes event's server timestamp and the
+/// poll that drains it is this process's scheduling, not
+/// the asserting client's: a takeover and a copy queued
+/// through the same idle period drain with the same gap.
+/// `MULTIPLE` and a `SAVE_TARGETS` entry in
 /// `TARGETS` are the same toolkit trait (Chromium/Qt list
 /// them, Firefox/GTK owners may not, and a daemon on the
 /// same toolkit lists them too), and the `SAVE_TARGETS`
 /// conversion itself is sent by an exiting owner to the
 /// `CLIPBOARD_MANAGER` owner, so a third party cannot
 /// observe it and a non-claiming daemon never uses it.
-/// The owner window's `WM_CLASS` / `WM_NAME` are usually
-/// absent on the unmapped helper windows both classes
-/// assert from, and where present they only support a
+/// The owner window's `WM_CLASS` / `WM_NAME` /
+/// `_NET_WM_PID` are usually absent on the unmapped
+/// helper windows both classes assert from — and
+/// `_NET_WM_PID` where present only restates, spoofably,
+/// the pid XRes already reports authoritatively — and
+/// where present they only support a
 /// known-daemon denylist: a script preserver runs under
 /// the same `xclip` / interpreter names as a genuine
 /// script copy, names are spoofable, and a genuine
@@ -801,6 +847,15 @@ struct SelectionChange {
     /// [`ClipboardChangeCounter`]). `Unknown` everywhere
     /// else, which keeps the timing rules authoritative.
     content: ContentVerdict,
+    /// The assertion serves text identical to the anchored
+    /// contents and reports the anchored owner's exact
+    /// `TIMESTAMP` acquisition time for a strictly later
+    /// assertion (see [`preserved_acquisition`]): it claims
+    /// to have acquired the selection when the anchor did,
+    /// which a genuine later copy cannot — its acquisition
+    /// is its own copy moment. Only ever set beside
+    /// `TextMatches`.
+    preserved_timestamp: bool,
 }
 
 /// How the contents an assertion serves compare with the
@@ -1254,6 +1309,31 @@ impl CounterState {
                             }
                             return false;
                         }
+                        // Slow takeover by a process with no
+                        // strike yet, separated by the
+                        // acquisition time it reports: identical
+                        // text plus the anchored owner's exact
+                        // `TIMESTAMP` for a strictly later
+                        // assertion is a preserve that kept the
+                        // original acquisition time, where a
+                        // genuine copy acquires at its own
+                        // moment and reports that (or refuses
+                        // `TIMESTAMP`, or reports a fresh
+                        // takeover time — all no evidence, and
+                        // the assertion counts as before).
+                        // Same window / same process re-copying
+                        // its own anchored text stays exempt,
+                        // as above.
+                        if change.preserved_timestamp
+                            && change.content == ContentVerdict::TextMatches
+                            && different_client
+                            && !same_process
+                        {
+                            if let Some(pid) = owner_pid {
+                                self.note_preserver_strike(pid);
+                            }
+                            return false;
+                        }
                     }
                 }
                 // Resolve the pid for the grace anchor /
@@ -1299,6 +1379,12 @@ struct TextFingerprint {
     /// Rich-format fingerprint captured beside the text,
     /// when the anchored owner answered `TARGETS`.
     rich: Option<RichFingerprint>,
+    /// The anchored owner's `TIMESTAMP` acquisition time,
+    /// when it served one (non-zero). A later assertion
+    /// serving identical text and reporting this exact
+    /// value preserved the original acquisition time (see
+    /// [`preserved_acquisition`]).
+    acquired: Option<u32>,
 }
 
 /// The rich formats the anchored owner offered, reduced
@@ -1353,6 +1439,40 @@ fn rich_contents_differ(
             (Some(anchored), Some(candidate)) if anchored != candidate)
 }
 
+/// Whether a candidate reporting `candidate_acquired` as
+/// its `TIMESTAMP` acquisition time, asserted at
+/// `assertion_timestamp`, preserved the anchored owner's
+/// acquisition time `anchor_acquired` rather than acquiring
+/// the selection itself. `TIMESTAMP` is when the owner
+/// acquired the selection: a genuine copy acquires at its
+/// copy moment — strictly after the anchored assertion it
+/// follows — and reports that moment (the triggering
+/// event's time, or the assertion time itself), so it
+/// cannot report the anchor's exact millisecond. A
+/// preserver that keeps the original acquisition time
+/// reports exactly that, for an assertion strictly later.
+/// Everything else is no evidence either way and returns
+/// `false`: either side refusing `TIMESTAMP` (support is a
+/// toolkit trait), a zero value (`CurrentTime`, never a
+/// real acquisition), a differing value (a preserver
+/// asserting with a fresh time is indistinguishable from a
+/// copy), the same millisecond (a copy in the anchor's own
+/// millisecond reports it naturally), and an assertion
+/// more than half the wrapping clock range after the
+/// acquisition, where before/after is ambiguous.
+fn preserved_acquisition(
+    anchor_acquired: Option<u32>,
+    candidate_acquired: Option<u32>,
+    assertion_timestamp: u32,
+) -> bool {
+    let (Some(anchor), Some(candidate)) = (anchor_acquired, candidate_acquired) else {
+        return false;
+    };
+    anchor != 0
+        && candidate == anchor
+        && matches!(assertion_timestamp.wrapping_sub(anchor), 1..0x8000_0000)
+}
+
 struct CounterWatcher {
     conn: RustConnection,
     root: u32,
@@ -1372,6 +1492,7 @@ struct CounterWatcher {
     /// `TARGETS`, `text/html` and the [`RICH_IMAGE_TARGETS`]
     /// atoms, for the rich-format fingerprint.
     targets_atom: u32,
+    timestamp_atom: u32,
     html_atom: u32,
     image_atoms: Vec<u32>,
     /// XFixes observations that arrived while a fingerprint
@@ -1431,6 +1552,7 @@ impl CounterWatcher {
             formats.push((intern(name)?, latin1));
         }
         let targets_atom = intern("TARGETS")?;
+        let timestamp_atom = intern("TIMESTAMP")?;
         let html_atom = intern("text/html")?;
         let mut image_atoms = Vec::new();
         for name in RICH_IMAGE_TARGETS {
@@ -1490,6 +1612,7 @@ impl CounterWatcher {
             incr,
             formats,
             targets_atom,
+            timestamp_atom,
             html_atom,
             image_atoms,
             pending: Vec::new(),
@@ -1581,6 +1704,7 @@ impl CounterWatcher {
             owner: event.owner,
             timestamp: event.timestamp,
             content: ContentVerdict::Unknown,
+            preserved_timestamp: false,
         })
     }
 
@@ -1608,6 +1732,7 @@ impl CounterWatcher {
             return;
         };
         let rich = self.capture_rich_fingerprint();
+        let acquired = self.read_acquisition_timestamp();
         // Ownership moved while the owner was answering:
         // the contents read may not be the anchor's.
         if self.pending[pending_before..]
@@ -1623,6 +1748,7 @@ impl CounterWatcher {
             len,
             captured: Instant::now(),
             rich,
+            acquired,
         });
     }
 
@@ -1643,15 +1769,15 @@ impl CounterWatcher {
         state: &CounterState,
         change: &SelectionChange,
         pid_cache: &mut std::collections::HashMap<u32, Option<u32>>,
-    ) -> ContentVerdict {
+    ) -> (ContentVerdict, bool) {
         let (Some(fp), Some(anchor)) = (self.fingerprint.clone(), state.last_counted) else {
-            return ContentVerdict::Unknown;
+            return (ContentVerdict::Unknown, false);
         };
         if fp.owner != anchor.owner
             || fp.timestamp != anchor.timestamp
             || Some(change.owner) == state.manager_owner
         {
-            return ContentVerdict::Unknown;
+            return (ContentVerdict::Unknown, false);
         }
         let grace_candidate = state
             .owner_gone_at
@@ -1666,8 +1792,15 @@ impl CounterWatcher {
         // timing windows too. No freshness bound — the
         // anchor is still the last counted assertion.
         let strike_candidate = state.preserver_strikes(pid) >= 1;
-        if !grace_candidate && !death_candidate && !strike_candidate {
-            return ContentVerdict::Unknown;
+        // A slow assertion by a strike-free process while
+        // the anchored owner lives earns the read only when
+        // the anchor served a `TIMESTAMP` the candidate
+        // could prove it preserved; without one its shape
+        // is the genuine same-text re-copy and no read can
+        // separate it.
+        let timestamp_candidate = fp.acquired.is_some();
+        if !grace_candidate && !death_candidate && !strike_candidate && !timestamp_candidate {
+            return (ContentVerdict::Unknown, false);
         }
         // The anchored window id reused by a different
         // process is a different owner; the same window
@@ -1676,14 +1809,14 @@ impl CounterWatcher {
         // verdict.
         if change.owner == fp.owner && !(pid.is_some() && anchor.pid.is_some() && pid != anchor.pid)
         {
-            return ContentVerdict::Unknown;
+            return (ContentVerdict::Unknown, false);
         }
         if pid == Some(state.own_pid)
             || (state.manager_owner.is_some() && pid.is_some() && pid == state.manager_pid)
             || state.is_learned_preserver(pid)
             || self.current_owner(self.clipboard) != Some(change.owner)
         {
-            return ContentVerdict::Unknown;
+            return (ContentVerdict::Unknown, false);
         }
         let pending_before = self.pending.len();
         let text = self.read_text_fingerprint();
@@ -1713,15 +1846,64 @@ impl CounterWatcher {
         } else {
             verdict
         };
+        // Identical text plus the anchor's exact acquisition
+        // time is the preserved-timestamp shape; read the
+        // candidate's `TIMESTAMP` only then, so differing
+        // text and anchors without one cost no conversion.
+        let preserved_timestamp = verdict == ContentVerdict::TextMatches
+            && fp.acquired.is_some()
+            && preserved_acquisition(
+                fp.acquired,
+                self.read_acquisition_timestamp(),
+                change.timestamp,
+            );
         // Ownership moved while the candidate was answering:
         // the contents read may be a successor's, not its own.
         if self.pending[pending_before..]
             .iter()
             .any(|change| !change.manager_selection)
         {
-            return ContentVerdict::Unknown;
+            return (ContentVerdict::Unknown, false);
         }
-        verdict
+        (verdict, preserved_timestamp)
+    }
+
+    /// The current owner's `TIMESTAMP` acquisition time,
+    /// bounded like the other fingerprint reads. `None`
+    /// when the owner refuses it (support is optional in
+    /// practice), answers slowly, answers with a type or
+    /// size that is not one 32-bit integer, or reports
+    /// zero (`CurrentTime`, never a real acquisition) —
+    /// all no evidence, never a difference.
+    fn read_acquisition_timestamp(&mut self) -> Option<u32> {
+        let deadline = Instant::now() + FINGERPRINT_READ_TIMEOUT;
+        match self.request_conversion(self.timestamp_atom, deadline) {
+            ConvertOutcome::Ready => {}
+            ConvertOutcome::Refused | ConvertOutcome::Failed => return None,
+        }
+        let peek = self
+            .conn
+            .get_property(false, self.req_win, self.property, AtomEnum::ANY, 0, 1)
+            .ok()?
+            .reply()
+            .ok()?;
+        // ICCCM answers `TIMESTAMP` as `INTEGER`; some
+        // owners type it with the target atom itself. An
+        // `INCR` answer to a four-byte value is not worth a
+        // chunk flow, and retiring the requestor window
+        // aborts it cleanly, as for `TARGETS`.
+        if peek.type_ == self.incr {
+            self.reset_req_win();
+            return None;
+        }
+        if peek.type_ != u32::from(AtomEnum::INTEGER) && peek.type_ != self.timestamp_atom {
+            return None;
+        }
+        let bytes = self.read_fingerprint_property(peek.type_, 4)?;
+        let _ = self.conn.delete_property(self.req_win, self.property);
+        let _ = self.conn.flush();
+        let value = u32::from_ne_bytes(bytes.try_into().ok()?);
+        (value != 0).then_some(value)
     }
 
     /// Rich fingerprint of the current owner: which of
@@ -2127,7 +2309,8 @@ impl CounterWatcher {
                     .iter()
                     .any(|later| !later.manager_selection)
             {
-                change.content = self.content_verdict(state, &change, &mut pid_cache);
+                (change.content, change.preserved_timestamp) =
+                    self.content_verdict(state, &change, &mut pid_cache);
             }
             let mut pid_of = |window: u32| self.cached_pid(&mut pid_cache, window);
             counted |= state.observe(change, !counted, &mut pid_of);
@@ -2317,6 +2500,7 @@ mod tests {
             owner,
             timestamp,
             content: ContentVerdict::Unknown,
+            preserved_timestamp: false,
         }
     }
     fn clip_gone(timestamp: u32) -> SelectionChange {
@@ -2326,6 +2510,7 @@ mod tests {
             owner: 0,
             timestamp,
             content: ContentVerdict::Unknown,
+            preserved_timestamp: false,
         }
     }
     fn manager(owner: u32, timestamp: u32) -> SelectionChange {
@@ -2335,11 +2520,19 @@ mod tests {
             owner,
             timestamp,
             content: ContentVerdict::Unknown,
+            preserved_timestamp: false,
         }
     }
     fn clip_content(owner: u32, timestamp: u32, content: ContentVerdict) -> SelectionChange {
         SelectionChange {
             content,
+            ..clip(owner, timestamp)
+        }
+    }
+    fn clip_preserved(owner: u32, timestamp: u32) -> SelectionChange {
+        SelectionChange {
+            content: ContentVerdict::TextMatches,
+            preserved_timestamp: true,
             ..clip(owner, timestamp)
         }
     }
@@ -2350,6 +2543,7 @@ mod tests {
             owner: 0,
             timestamp,
             content: ContentVerdict::Unknown,
+            preserved_timestamp: false,
         }
     }
 
@@ -2960,6 +3154,87 @@ mod tests {
     }
 
     #[test]
+    fn preserved_acquisition_only_on_exact_value() {
+        // Identical acquisition value, strictly later
+        // assertion: the preserved shape, including across
+        // the wrapping clock.
+        assert!(preserved_acquisition(Some(10_000), Some(10_000), 70_000));
+        assert!(preserved_acquisition(
+            Some(u32::MAX - 10),
+            Some(u32::MAX - 10),
+            5_000
+        ));
+        // Same millisecond: a copy in the anchor's own
+        // millisecond reports it naturally.
+        assert!(!preserved_acquisition(Some(10_000), Some(10_000), 10_000));
+        // Differing value: a fresh takeover time and a
+        // genuine copy are the same shape.
+        assert!(!preserved_acquisition(Some(10_000), Some(70_000), 70_000));
+        // Either side refusing `TIMESTAMP`, and zero
+        // (`CurrentTime`), are no evidence.
+        assert!(!preserved_acquisition(None, Some(10_000), 70_000));
+        assert!(!preserved_acquisition(Some(10_000), None, 70_000));
+        assert!(!preserved_acquisition(Some(0), Some(0), 70_000));
+        // Assertion before the acquisition, and exactly
+        // half the wrapping range after it, are ambiguous
+        // in wrapping server time.
+        assert!(!preserved_acquisition(Some(10_000), Some(10_000), 5_000));
+        assert!(!preserved_acquisition(
+            Some(10_000),
+            Some(10_000),
+            10_000u32.wrapping_add(0x8000_0000)
+        ));
+    }
+
+    #[test]
+    fn counter_suppresses_slow_takeover_preserving_timestamp() {
+        // Strike-free, slow, anchored owner alive: identical
+        // text alone counts (the genuine same-text re-copy,
+        // pinned), but identical text reporting the anchor's
+        // exact acquisition time is a preserve and is
+        // suppressed, earning the strike that then suppresses
+        // its next slow identical-text assertion too. Another
+        // process still counts.
+        assert_eq!(
+            counter_counts(
+                &[
+                    clip(10, 0),
+                    clip_content(70, 60_000, ContentVerdict::TextMatches),
+                    clip(10, 120_000),
+                    clip_preserved(70, 180_000),
+                    clip_content(70, 240_000, ContentVerdict::TextMatches),
+                    clip(20, 300_000),
+                ],
+                &[(10, 100), (70, 700), (20, 200)]
+            ),
+            vec![1, 2, 3, 3, 3, 4]
+        );
+        // The anchored process re-copying its own text is
+        // exempt even in the preserved shape — another
+        // window of it, and the anchored window itself —
+        // and differing text counts whatever acquisition
+        // time was reported (the watcher only sets the flag
+        // beside identical text; the classification does
+        // not trust it alone).
+        assert_eq!(
+            counter_counts(
+                &[
+                    clip(10, 0),
+                    clip_preserved(11, 60_000),
+                    clip_preserved(11, 120_000),
+                    SelectionChange {
+                        content: ContentVerdict::ContentsDiffers,
+                        preserved_timestamp: true,
+                        ..clip(70, 180_000)
+                    },
+                ],
+                &[(10, 100), (11, 100), (70, 700)]
+            ),
+            vec![1, 2, 3, 4]
+        );
+    }
+
+    #[test]
     fn rich_contents_differ_only_on_proof() {
         // Fake atoms: html, two images, text spellings and
         // the synthesisable additions.
@@ -2977,6 +3252,13 @@ mod tests {
         // serves), and added text spellings / uri-list
         // (synthesisable from plain text) prove nothing.
         assert!(!differs(&[html, utf8], Some((42, 10))));
+        // The full list identical, and the same formats in
+        // another order, prove nothing either: a preserver
+        // serves the fetched list in fetched order and a
+        // genuine copy from the same toolkit serves the
+        // same list in the same order.
+        assert!(!differs(&[html], Some((42, 10))));
+        assert!(!differs(&[utf8, html], Some((42, 10))));
         assert!(!differs(&[utf8], None));
         assert!(!differs(&[html, utf8, uri_list], Some((42, 10))));
         // Differing html bytes, and an image the anchor
