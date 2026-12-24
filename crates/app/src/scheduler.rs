@@ -17606,6 +17606,96 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn cron_concurrent_onetime_self_delete_and_upsert_do_not_lose_each_other() {
+        // A OneTime firing's self-deletion (running under cron,
+        // no app process) racing an upsert from the GUI/launcher
+        // heal: the stub's slow `crontab -l` widens the
+        // read-modify-write window so, unlocked, whichever
+        // installs second would resurrect the OneTime block or
+        // discard the new schedule. With the shared flock the
+        // OneTime block stays deleted, the upsert lands, and
+        // the unrelated user job survives. The firing line is
+        // run as cron runs it (`\%` already unescaped to `%`)
+        // with a long-past boundary, so the missed-window
+        // branch self-deletes without running the macro.
+        if !std::process::Command::new("sh")
+            .args(["-c", "command -v flock && command -v id"])
+            .stdout(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+        {
+            return; // no flock on this host: fallback path, nothing to pin
+        }
+        let dir = tmpdir("cron_concurrent_onetime");
+        let _ = fs::remove_dir_all(&dir);
+        let bin = dir.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let cron_file = dir.join("crontab.txt");
+        let stub = bin.join("crontab");
+        fs::write(
+            &stub,
+            "#!/bin/sh\nif [ \"$1\" = \"-l\" ]; then cat \"$CRON_FILE\" 2>/dev/null; sleep 0.3; else cat > \"$CRON_FILE.tmp.$$\" && mv \"$CRON_FILE.tmp.$$\" \"$CRON_FILE\"; fi\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        fs::write(&cron_file, "0 0 * * * /usr/bin/user-backup\n").unwrap();
+        let path = format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let run = |script: String| {
+            let path = path.clone();
+            let cron_file = cron_file.clone();
+            std::thread::spawn(move || {
+                std::process::Command::new("sh")
+                    .args(["-c", &script])
+                    .env("PATH", path)
+                    .env("CRON_FILE", &cron_file)
+                    .status()
+                    .unwrap()
+            })
+        };
+        let onetime = file_entry("/tmp/concurrent-onetime-a.mcr", Frequency::OneTime);
+        assert!(
+            run(cron_upsert_script(&onetime, "/usr/local/bin/openrecorder", 14, 30).unwrap())
+                .join()
+                .unwrap()
+                .success()
+        );
+        let start = NaiveDate::from_ymd_opt(2020, 1, 2)
+            .unwrap()
+            .and_hms_opt(14, 30, 0)
+            .unwrap();
+        let firing = cron_command_at(
+            &onetime,
+            "/usr/local/bin/openrecorder",
+            &cron_marker(&onetime),
+            start,
+        )
+        .replace("\\%", "%");
+        let mut daily = file_entry("/tmp/concurrent-onetime-b.mcr", Frequency::Daily);
+        daily.time = "16:20".into();
+        let h_delete = run(firing);
+        let h_upsert =
+            run(cron_upsert_script(&daily, "/usr/local/bin/openrecorder", 16, 20).unwrap());
+        assert!(h_delete.join().unwrap().success());
+        assert!(h_upsert.join().unwrap().success());
+        let text = fs::read_to_string(&cron_file).unwrap();
+        assert!(text.contains("/usr/bin/user-backup"), "{text}");
+        assert!(!text.contains("concurrent-onetime-a.mcr"), "{text}");
+        assert!(text.contains("'/tmp/concurrent-onetime-b.mcr'"), "{text}");
+        assert_eq!(text.matches("openrecorder-begin").count(), 1, "{text}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn cron_lock_timeout_aborts_without_touching_crontab() {
         // A lock held past the wait must abort the script BEFORE
         // it reads/installs — proceeding unlocked would clobber
