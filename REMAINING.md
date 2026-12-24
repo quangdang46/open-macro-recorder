@@ -7,6 +7,41 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Three more audit slices merged 2026-12-24
+  (merged head 799f03fc, targeted green `-j1`:
+  engine clipboard 137/0, engine recording
+  84/0, app first_run 18/0): pausing/stopping
+  no longer leaves the trigger chord behind
+  when queued delay/mouse-move rows drain in
+  after the trigger main key and push it out
+  of the trim window (buried tap and held
+  auto-repeat presses also trimmed; genuine
+  holder/chord/click/wheel preserved, a
+  non-input command still blocks the scan);
+  scheduler FirstRun weak dates (space
+  year-month, day-month both <=12, compact
+  yyyyMM) behind a full-length weekday name
+  glued to junk are now rejected near and
+  far instead of silently falling back while
+  reporting Applied, short glued weekday
+  names and legacy garbage still apply;
+  Linux X11 clipboard counter suppresses
+  unclaimed clipboard-preserver takeovers
+  (500ms grace after owner-gone/counted
+  assertion, learned preserver pids, slow
+  CLIPBOARD_MANAGER claim un-counts an
+  unexposed takeover) while same-owner
+  same-text re-copies still count. Residuals:
+  genuine key queued after the trigger is
+  eaten as the tail-most key, modifier-only
+  trigger buried behind move rows, weak
+  FirstRun glued to generic junk / invalid
+  space month / label forms still fall back,
+  preserver slower than grace and unlearned
+  still counts and a genuine other-owner
+  copy inside grace is suppressed, DOC-20,
+  maintainer decisions, glyph/halftone
+  oracle.
+- Three more audit slices merged 2026-12-24
   (merged head c4b216a3, targeted green `-j1`:
   engine clipboard 130/0, engine recording
   83/0, app first_run 18/0): pausing/stopping
