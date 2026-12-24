@@ -330,6 +330,7 @@ pub fn find_window_by_title(
     title: &str,
     treat_as_regex: bool,
     warn: crate::dotnet_regex::RegexWarningSink<'_>,
+    is_stopped: &dyn Fn() -> bool,
 ) -> Option<HWND> {
     let mut ctx = EnumCtx {
         matcher: Some(build_matcher(title, treat_as_regex)),
@@ -350,8 +351,15 @@ pub fn find_window_by_title(
     // matcher never hits, and this returns `None` (the Close/Switch/
     // Move command no-ops). The command layer queues the warn-once
     // GUI warning for it — this used to log to stderr on every call.
-    if ctx.invalid_regex_hit {
+    if ctx.invalid_regex_hit && !is_stopped() {
         panic!("parsing \"{title}\": Invalid pattern");
+    }
+    if is_stopped() {
+        // Stop landed during enumeration: no match, so the
+        // caller performs no window op after the abort (and an
+        // invalid pattern stays silent instead of popping the
+        // error dialog for the aborted command).
+        return None;
     }
     if ctx.found.is_invalid() {
         None
@@ -371,8 +379,12 @@ pub fn close_window_by_title(
     title: &str,
     treat_as_regex: bool,
     warn: crate::dotnet_regex::RegexWarningSink<'_>,
+    is_stopped: &dyn Fn() -> bool,
 ) -> Option<String> {
-    let hwnd = find_window_by_title(title, treat_as_regex, warn)?;
+    let hwnd = find_window_by_title(title, treat_as_regex, warn, is_stopped)?;
+    if is_stopped() {
+        return None;
+    }
     // SAFETY: posting to a valid top-level window handle.
     match unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) } {
         Ok(()) => None,
@@ -393,8 +405,12 @@ pub fn switch_to_window_by_title(
     title: &str,
     treat_as_regex: bool,
     warn: crate::dotnet_regex::RegexWarningSink<'_>,
+    is_stopped: &dyn Fn() -> bool,
 ) -> Option<String> {
-    let hwnd = find_window_by_title(title, treat_as_regex, warn)?;
+    let hwnd = find_window_by_title(title, treat_as_regex, warn, is_stopped)?;
+    if is_stopped() {
+        return None;
+    }
     if switch_to_window(hwnd) {
         None
     } else {
@@ -484,13 +500,17 @@ pub fn set_window_rect_by_title(
     state: i32,
     rect: Option<Rect>,
     warn: crate::dotnet_regex::RegexWarningSink<'_>,
+    is_stopped: &dyn Fn() -> bool,
 ) -> Option<String> {
     // Pass 1 (`SetWindowStateWindowByCaption`): a `None` here only skips
     // the `ShowWindow` — C# still falls through to `ResizeWindowByCaption`,
     // whose own `GetHWndByCaption` is pass 2 below (w8-window-ops F1: it
     // runs unconditionally, so a window appearing in the µs-gap between
     // the two enums still gets `SetWindowPos` with no state change).
-    if let Some(hwnd) = find_window_by_title(title, treat_as_regex, warn) {
+    if let Some(hwnd) = find_window_by_title(title, treat_as_regex, warn, is_stopped) {
+        if is_stopped() {
+            return None;
+        }
         // SAFETY: valid window handle.
         unsafe {
             // State codes 2=Maximized / 1=Minimized / else Normal — the
@@ -502,8 +522,14 @@ pub fn set_window_rect_by_title(
         }
     }
     if let Some(r) = rect {
+        if is_stopped() {
+            return None;
+        }
         // Second `EnumDesktopWindows` pass — see the doc comment.
-        let hwnd = find_window_by_title(title, treat_as_regex, warn)?;
+        let hwnd = find_window_by_title(title, treat_as_regex, warn, is_stopped)?;
+        if is_stopped() {
+            return None;
+        }
         // SAFETY: valid window handle.
         if let Err(e) = unsafe {
             SetWindowPos(
@@ -537,7 +563,7 @@ pub fn set_window_rect_by_title(
 /// `GetWndPosition` is `GetWindowRect` as (left, top, right, bottom)
 /// edges. `None` when no window matches or the rect query fails.
 pub fn window_info_by_title(caption: &str) -> Option<(i32, Rect)> {
-    let hwnd = find_window_by_title(caption, false, None)?;
+    let hwnd = find_window_by_title(caption, false, None, &|| false)?;
     // SAFETY: `hwnd` is a live top-level window from EnumDesktopWindows; all
     // three queries are plain Win32 reads.
     unsafe {

@@ -172,26 +172,43 @@ impl MacroCommand for RepeatCommand {
                 self.repeat_count = ctx.playback.prompt_int(&self.prompt_text, 1) as i64;
             }
         } else if self.clipboard_number_repeats {
-            // Capped read: only a counter is wanted, a huge
-            // clipboard must not be materialized to fail the parse.
-            let parsed = crate::clipboard::clipboard_integer(ctx.host);
-            match parsed {
-                Some(v) => self.repeat_count = v,
-                None => {
-                    // Keeping the previous count is the specified
-                    // fallback, but silent it loops 0 (or a stale)
-                    // times with no clue: surface it once, naming
-                    // the count actually used and without carrying
-                    // the clipboard contents.
-                    ctx.host.queue_backend_warning(
-                        crate::clipboard::WARN_REPEAT_NOT_INTEGER,
-                        format!(
-                            "REPEAT count from clipboard skipped: the clipboard \
-                             does not contain an integer, so the previous count \
-                             ({}) was used",
-                            self.repeat_count
-                        ),
-                    );
+            // Entry stop check like the prompt arm above: already
+            // stopped, the (potentially blocking) read is skipped
+            // entirely and the count keeps its previous value.
+            if !ctx.playback.is_stopped() {
+                // Capped read: only a counter is wanted, a huge
+                // clipboard must not be materialized to fail the
+                // parse.
+                let parsed = crate::clipboard::clipboard_integer(ctx.host);
+                // Re-check after the read, like the IF CLIPBOARD /
+                // INCREMENT CLIPBOARD warnings: a stop landing
+                // while the read was in flight must not queue the
+                // not-an-integer warning (dialoguing the user who
+                // just aborted and burning the one-time dedup
+                // slot), nor resolve the count the document then
+                // displays and saves. The next unstopped run
+                // resolves and warns as before.
+                if !ctx.playback.is_stopped() {
+                    match parsed {
+                        Some(v) => self.repeat_count = v,
+                        None => {
+                            // Keeping the previous count is the
+                            // specified fallback, but silent it
+                            // loops 0 (or a stale) times with no
+                            // clue: surface it once, naming the
+                            // count actually used and without
+                            // carrying the clipboard contents.
+                            ctx.host.queue_backend_warning(
+                                crate::clipboard::WARN_REPEAT_NOT_INTEGER,
+                                format!(
+                                    "REPEAT count from clipboard skipped: the clipboard \
+                                     does not contain an integer, so the previous count \
+                                     ({}) was used",
+                                    self.repeat_count
+                                ),
+                            );
+                        }
+                    }
                 }
             }
         } else if self.random_number_repeats {
@@ -821,12 +838,18 @@ impl MacroCommand for WaitForWindowCommand {
         }
         let caption = self.window_caption.clone();
         let regex = self.treat_as_regex;
+        let playback = &*ctx.playback;
         wait_loop(
             ctx.host,
-            &*ctx.playback,
+            playback,
             self.pause_in_milliseconds,
             self.exists,
-            move |h| h.window_exists_for_playback(&caption, regex),
+            // Stoppable form: a stop landing during a poll's
+            // enumeration suppresses the backend warning instead
+            // of queueing it for the aborted wait.
+            move |h| {
+                h.window_exists_for_playback_stoppable(&caption, regex, &|| playback.is_stopped())
+            },
         );
         None
     }
@@ -1123,6 +1146,11 @@ mod tests {
         /// deduplicated by key like the real GUI backends.
         backend_warnings: Mutex<Vec<(String, String)>>,
         warning_gate: Mutex<crate::host::WarningGate>,
+        /// When set, a clipboard text read flips this stop flag
+        /// before answering — an abort landing while the read is
+        /// in flight.
+        stop_on_clipboard_read: Mutex<Option<Arc<AtomicBool>>>,
+        clipboard_reads: AtomicUsize,
     }
 
     impl MockHost {
@@ -1150,12 +1178,18 @@ mod tests {
                 watch_unavailable: AtomicBool::new(false),
                 backend_warnings: Mutex::new(Vec::new()),
                 warning_gate: Mutex::new(crate::host::WarningGate::default()),
+                stop_on_clipboard_read: Mutex::new(None),
+                clipboard_reads: AtomicUsize::new(0),
             }
         }
     }
 
     impl PlatformHost for MockHost {
         fn clipboard_get_text(&self) -> Option<String> {
+            self.clipboard_reads.fetch_add(1, Ordering::SeqCst);
+            if let Some(flag) = self.stop_on_clipboard_read.lock().unwrap().as_ref() {
+                flag.store(true, Ordering::SeqCst);
+            }
             self.clipboard.lock().unwrap().clone()
         }
 
@@ -1670,6 +1704,71 @@ mod tests {
         cmd2.process(&mut f2.ctx());
         assert_eq!(f2.repeaters[0].repeat_count, 7);
         assert!(f2.host.backend_warnings.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn repeat_clipboard_count_stop_stays_silent_and_keeps_count() {
+        // A stop landing while the clipboard read is in flight
+        // must not queue the not-an-integer warning (dialoguing
+        // the user who just aborted, and burning the one-time
+        // dedup slot), and must not resolve the count either —
+        // like the prompt arm, which keeps its setter-written
+        // value when stopped. The next unstopped run still
+        // surfaces the real warning.
+        let mut f = Fixture::new();
+        *f.host.clipboard.lock().unwrap() = Some("not-a-count".to_string());
+        *f.host.stop_on_clipboard_read.lock().unwrap() = Some(Arc::clone(&f.playback.stopped_flag));
+        let mut cmd = RepeatCommand::new();
+        cmd.set_clipboard_number_repeats(true);
+        cmd.repeat_count = 4;
+        assert!(cmd.process(&mut f.ctx()).is_none());
+        assert_eq!(cmd.repeat_count, 4);
+        assert_eq!(f.repeaters[0].repeat_count, 4);
+        assert!(
+            f.host.backend_warnings.lock().unwrap().is_empty(),
+            "warnings: {:?}",
+            f.host.backend_warnings.lock().unwrap()
+        );
+
+        // Unstopped again, the same garbage warns — the aborted
+        // run did not consume the dedup slot.
+        *f.host.stop_on_clipboard_read.lock().unwrap() = None;
+        f.playback.stopped_flag.store(false, Ordering::SeqCst);
+        assert!(cmd.process(&mut f.ctx()).is_none());
+        let warnings = f.host.backend_warnings.lock().unwrap();
+        assert_eq!(warnings.len(), 1, "warnings: {warnings:?}");
+        assert_eq!(warnings[0].0, "repeat-clipboard-count-not-integer");
+        drop(warnings);
+
+        // A parseable count read across a stop is discarded too:
+        // the aborted command must not rewrite the count the
+        // document then displays and saves.
+        let mut f2 = Fixture::new();
+        *f2.host.clipboard.lock().unwrap() = Some("7".to_string());
+        *f2.host.stop_on_clipboard_read.lock().unwrap() =
+            Some(Arc::clone(&f2.playback.stopped_flag));
+        let mut cmd2 = RepeatCommand::new();
+        cmd2.set_clipboard_number_repeats(true);
+        cmd2.repeat_count = 4;
+        assert!(cmd2.process(&mut f2.ctx()).is_none());
+        assert_eq!(cmd2.repeat_count, 4);
+        assert_eq!(f2.repeaters[0].repeat_count, 4);
+        assert!(f2.host.backend_warnings.lock().unwrap().is_empty());
+
+        // Already stopped at entry: the (potentially blocking)
+        // read is skipped entirely, like the prompt arm.
+        let mut f3 = Fixture::new();
+        *f3.host.clipboard.lock().unwrap() = Some("not-a-count".to_string());
+        f3.playback.stopped.set(true);
+        let mut cmd3 = RepeatCommand::new();
+        cmd3.set_clipboard_number_repeats(true);
+        cmd3.repeat_count = 4;
+        assert!(cmd3.process(&mut f3.ctx()).is_none());
+        assert_eq!(f3.host.clipboard_reads.load(Ordering::SeqCst), 0);
+        assert_eq!(cmd3.repeat_count, 4);
+        assert_eq!(f3.repeaters.len(), 1);
+        assert_eq!(f3.repeaters[0].repeat_count, 4);
+        assert!(f3.host.backend_warnings.lock().unwrap().is_empty());
     }
 
     #[test]

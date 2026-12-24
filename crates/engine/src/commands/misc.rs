@@ -710,9 +710,18 @@ impl MacroCommand for CloseWindowCommand {
         reject_blank_window_caption("CLOSE WINDOW", &self.window_caption);
         if self.treat_as_regex {
             crate::commands_if::warn_unsupported_window_regex(ctx.host, &self.window_caption);
+            // Stop landing while the warning queued: the op must
+            // not fire after the abort (the backend re-checks
+            // again after its enumeration).
+            if ctx.playback.is_stopped() {
+                return None;
+            }
         }
-        ctx.host
-            .close_window_by_title(&self.window_caption, self.treat_as_regex);
+        ctx.host.close_window_by_title_stoppable(
+            &self.window_caption,
+            self.treat_as_regex,
+            &|| ctx.playback.is_stopped(),
+        );
         None
     }
     fn command_name(&self) -> &'static str {
@@ -764,9 +773,18 @@ impl MacroCommand for SwitchToWindowCommand {
         reject_blank_window_caption("SWITCH TO WINDOW", &self.window_caption);
         if self.treat_as_regex {
             crate::commands_if::warn_unsupported_window_regex(ctx.host, &self.window_caption);
+            // Stop landing while the warning queued: the op must
+            // not fire after the abort (the backend re-checks
+            // again after its enumeration).
+            if ctx.playback.is_stopped() {
+                return None;
+            }
         }
-        ctx.host
-            .switch_to_window_by_title(&self.window_caption, self.treat_as_regex);
+        ctx.host.switch_to_window_by_title_stoppable(
+            &self.window_caption,
+            self.treat_as_regex,
+            &|| ctx.playback.is_stopped(),
+        );
         None
     }
     fn command_name(&self) -> &'static str {
@@ -879,12 +897,19 @@ impl MacroCommand for MoveWindowCommand {
         };
         if self.treat_as_regex {
             crate::commands_if::warn_unsupported_window_regex(ctx.host, &self.window_caption);
+            // Stop landing while the warning queued: the op must
+            // not fire after the abort (the backend re-checks
+            // again after its enumeration).
+            if ctx.playback.is_stopped() {
+                return None;
+            }
         }
-        ctx.host.set_window_rect_by_title(
+        ctx.host.set_window_rect_by_title_stoppable(
             &self.window_caption,
             self.treat_as_regex,
             self.state,
             rect,
+            &|| ctx.playback.is_stopped(),
         );
         None
     }
@@ -1547,6 +1572,10 @@ mod tests {
         /// launcher then exiting nonzero.
         pub fail_url: AtomicBool,
         pub stop_on_url: Mutex<Option<Arc<AtomicBool>>>,
+        /// When set, `queue_backend_warning` flips this flag —
+        /// simulates stop landing while the unsupported-regex
+        /// warning is being queued, before the window op runs.
+        pub stop_on_warning: Mutex<Option<Arc<AtomicBool>>>,
     }
 
     impl MockHost {
@@ -1669,6 +1698,9 @@ mod tests {
                 .push(format!("move:{title}:state={state}:rect={rect:?}"));
         }
         fn queue_backend_warning(&self, key: &str, msg: String) {
+            if let Some(flag) = self.stop_on_warning.lock().unwrap().as_ref() {
+                flag.store(true, Ordering::SeqCst);
+            }
             self.backend_warnings
                 .lock()
                 .unwrap()
@@ -1695,6 +1727,7 @@ mod tests {
                 stop_on_set_cursor: Mutex::new(None),
                 fail_url: AtomicBool::new(false),
                 stop_on_url: Mutex::new(None),
+                stop_on_warning: Mutex::new(None),
             }
         }
         /// Fill the capture buffer with a solid `0xRRGGBB` color.
@@ -2272,6 +2305,50 @@ mod tests {
         assert!(pb.messages.lock().unwrap().is_empty());
         assert!(host.window_ops.lock().unwrap().is_empty());
         assert!(host.backend_warnings.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn window_ops_do_not_fire_when_stop_lands_during_regex_warning() {
+        // The unsupported-regex warning is queued before the
+        // backend op: a stop landing while it queues (the pattern
+        // compile / warn-once claim in between) must not still
+        // close/switch/move the window after the abort.
+        for make in [
+            (|caption: String| {
+                Box::new(CloseWindowCommand {
+                    window_caption: caption,
+                    treat_as_regex: true,
+                }) as Box<dyn MacroCommand>
+            }) as fn(String) -> Box<dyn MacroCommand>,
+            |caption: String| {
+                Box::new(SwitchToWindowCommand {
+                    window_caption: caption,
+                    treat_as_regex: true,
+                }) as Box<dyn MacroCommand>
+            },
+            |caption: String| {
+                Box::new(MoveWindowCommand {
+                    window_caption: caption,
+                    treat_as_regex: true,
+                    state: 0,
+                    rect: Rect::new(0, 0, 10, 10),
+                }) as Box<dyn MacroCommand>
+            },
+        ] {
+            let host = MockHost::new(10, 10);
+            let mut pb = playback();
+            *host.stop_on_warning.lock().unwrap() = Some(pb.stopped.clone());
+            let mut cmd = make("(?(a|b)c|d)Notepad".into());
+            run(&mut *cmd, &host, &mut pb);
+            assert!(
+                host.window_ops.lock().unwrap().is_empty(),
+                "{} fired after stop",
+                cmd.command_name()
+            );
+            // The warning itself was queued before the stop
+            // landed, so it stands; only the op is suppressed.
+            assert_eq!(host.backend_warnings.lock().unwrap().len(), 1);
+        }
     }
 
     #[test]

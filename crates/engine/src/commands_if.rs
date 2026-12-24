@@ -556,10 +556,20 @@ impl MacroCommand for IfWindowExistsCommand {
         // the silent `false` stops being silent.
         if self.treat_as_regex {
             warn_unmatchable_window_regex(Some(ctx.host), &self.window_name);
+            if ctx.playback.is_stopped() {
+                // Stopped while the warning queued: no enumeration
+                // (or backend warning from it) after the abort.
+                return None;
+            }
         }
-        let ok = ctx
-            .host
-            .window_exists_for_playback(&self.window_name, self.treat_as_regex);
+        // Stoppable form: a stop landing during the backend
+        // enumeration suppresses its warning instead of queueing
+        // it for the aborted run.
+        let ok = ctx.host.window_exists_for_playback_stoppable(
+            &self.window_name,
+            self.treat_as_regex,
+            &|| ctx.playback.is_stopped(),
+        );
         if ctx.playback.is_stopped() {
             // Stopped while enumerating: no branch jump, the
             // playback boundary finishes the run.
