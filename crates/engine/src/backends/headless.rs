@@ -293,10 +293,14 @@ impl PlatformHost for HeadlessHost {
     ) {
         if let Err(e) = self.open_file_checked_stoppable(path, arguments, run_as_admin, is_stopped)
         {
-            crate::err_line!(
-                "openrecorder: warning: {}",
-                bounded_warning_line(&format!("could not open {path}: {e}"))
-            );
+            // Stop landing during the launcher wait, with the
+            // launcher then exiting nonzero, stays silent.
+            if !is_stopped() {
+                crate::err_line!(
+                    "openrecorder: warning: {}",
+                    bounded_warning_line(&format!("could not open {path}: {e}"))
+                );
+            }
         }
     }
     #[cfg(target_os = "linux")]

@@ -738,12 +738,18 @@ impl LinuxHost {
                 SystemCommandOutcome::Done(Ok(())) => {
                     self.forget_warning_keys(&["shutdown-failed"]);
                 }
-                SystemCommandOutcome::Done(Err(e)) => {
+                // Stop landing during the helper wait, with the
+                // helper then exiting nonzero, returns the failure
+                // verdict rather than `Stopped`: stay silent for
+                // the abort the user asked for, like the macOS
+                // arm and the VPN arm below.
+                SystemCommandOutcome::Done(Err(e)) if !is_stopped() => {
                     self.log_and_queue_first_warning(
                         "shutdown-failed",
                         shutdown_failure_warning(code, &e),
                     );
                 }
+                SystemCommandOutcome::Done(Err(_)) => {}
                 SystemCommandOutcome::Stopped => {}
             }
         }
@@ -765,9 +771,11 @@ impl LinuxHost {
             SystemCommandOutcome::Done(Ok(())) => {
                 self.forget_warning_keys(&["lock-failed"]);
             }
-            SystemCommandOutcome::Done(Err(e)) => {
+            // Same post-wait stop silence as shutdown above.
+            SystemCommandOutcome::Done(Err(e)) if !is_stopped() => {
                 self.log_and_queue_first_warning("lock-failed", lock_failure_warning(&e));
             }
+            SystemCommandOutcome::Done(Err(_)) => {}
             SystemCommandOutcome::Stopped => {}
         }
     }
@@ -6263,15 +6271,19 @@ impl PlatformHost for LinuxHost {
         is_stopped: &dyn Fn() -> bool,
     ) {
         // Same reporting as `open_file`, over the stoppable launch.
+        // A stop landing during the launcher wait, with the
+        // launcher then exiting nonzero, stays silent instead of
+        // queueing the failure warning for the abort.
         match self
             .inner
             .open_file_checked_stoppable(path, arguments, run_as_admin, is_stopped)
         {
             Ok(()) => self.forget_warning_keys(&["open-file-failed"]),
-            Err(e) => self.log_and_queue_first_warning(
+            Err(e) if !is_stopped() => self.log_and_queue_first_warning(
                 "open-file-failed",
                 format!("could not open {path}: {e}"),
             ),
+            Err(_) => {}
         }
     }
     fn open_file_checked_stoppable(
@@ -7832,6 +7844,30 @@ mod tests {
             "warnings: {warnings:?}"
         );
         assert!(drain_warnings(&host).is_empty());
+    }
+
+    #[test]
+    fn shutdown_and_lock_failures_after_stop_stay_silent() {
+        // Stop landing while the helper wait is in flight, with
+        // the helper then exiting nonzero (the wait returns the
+        // failure verdict, not `Stopped`), must not queue the
+        // failure warning for an abort the user asked for — the
+        // macOS shutdown/lock arms and the Linux VPN arm already
+        // re-check the flag before surfacing. The runner flips
+        // the flag to simulate that landing.
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let host = LinuxHost::new();
+        let stopped = AtomicBool::new(false);
+        let refuse_after_stop = |_: &[&str], _: std::time::Duration, _: &dyn Fn() -> bool| {
+            stopped.store(true, Ordering::SeqCst);
+            SystemCommandOutcome::Done(Err("denied".to_string()))
+        };
+        host.shutdown_system_with(1, &|| stopped.load(Ordering::SeqCst), refuse_after_stop);
+        host.lock_workstation_with(&|| stopped.load(Ordering::SeqCst), refuse_after_stop);
+        assert!(
+            drain_warnings(&host).is_empty(),
+            "no failure warning after stop"
+        );
     }
 
     #[test]

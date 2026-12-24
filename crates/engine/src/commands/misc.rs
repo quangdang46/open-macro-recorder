@@ -142,7 +142,13 @@ impl MacroCommand for UrlCommand {
             .host
             .open_url_checked_stoppable(&self.url, &|| ctx.playback.is_stopped())
         {
-            panic!("{e}");
+            // Stop landing during the launcher wait, with the
+            // launcher then exiting nonzero, must not pop the
+            // playback error dialog for an abort the user asked
+            // for — like the clipboard/VPN post-wait silence.
+            if !ctx.playback.is_stopped() {
+                panic!("{e}");
+            }
         }
         None
     }
@@ -1475,6 +1481,12 @@ mod tests {
         /// When set, `set_cursor_pos` flips this flag — simulates the
         /// user pressing stop while the cursor-park move lands.
         pub stop_on_set_cursor: Mutex<Option<Arc<AtomicBool>>>,
+        /// When set, the checked URL launch fails; `stop_on_url`
+        /// additionally flips that flag first — simulates stop
+        /// landing while the launcher wait was in flight and the
+        /// launcher then exiting nonzero.
+        pub fail_url: AtomicBool,
+        pub stop_on_url: Mutex<Option<Arc<AtomicBool>>>,
     }
 
     impl MockHost {
@@ -1543,6 +1555,20 @@ mod tests {
         fn open_url(&self, url: &str) {
             self.opened_urls.lock().unwrap().push(url.to_string());
         }
+        fn open_url_checked_stoppable(
+            &self,
+            url: &str,
+            _is_stopped: &dyn Fn() -> bool,
+        ) -> Result<(), String> {
+            if let Some(flag) = self.stop_on_url.lock().unwrap().as_ref() {
+                flag.store(true, Ordering::SeqCst);
+            }
+            if self.fail_url.load(Ordering::SeqCst) {
+                return Err("launcher exited with exit status: 1".to_string());
+            }
+            self.open_url(url);
+            Ok(())
+        }
         fn open_file(&self, path: &str, args: &str, admin: bool) {
             self.opened_files
                 .lock()
@@ -1607,6 +1633,8 @@ mod tests {
                 backend_warnings: Mutex::new(Vec::new()),
                 capture_calls: std::sync::atomic::AtomicUsize::new(0),
                 stop_on_set_cursor: Mutex::new(None),
+                fail_url: AtomicBool::new(false),
+                stop_on_url: Mutex::new(None),
             }
         }
         /// Fill the capture buffer with a solid `0xRRGGBB` color.
@@ -2019,6 +2047,35 @@ mod tests {
         run(&mut f, &host, &mut pb);
         assert!(host.opened_urls.lock().unwrap().is_empty());
         assert!(host.opened_files.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn open_url_launch_failure_after_stop_stays_silent() {
+        // Stop landing during the launcher wait, with the
+        // launcher then exiting nonzero, must not pop the
+        // playback error dialog for an abort the user asked
+        // for — the same post-wait silence the clipboard and
+        // VPN arms already keep. A launch failure with no stop
+        // still surfaces.
+        let host = MockHost::new(10, 10);
+        host.fail_url.store(true, Ordering::SeqCst);
+        let mut pb = playback();
+        *host.stop_on_url.lock().unwrap() = Some(Arc::clone(&pb.stopped));
+        let mut u = UrlCommand {
+            url: "https://x".into(),
+        };
+        run(&mut u, &host, &mut pb);
+
+        let host = MockHost::new(10, 10);
+        host.fail_url.store(true, Ordering::SeqCst);
+        let mut pb = playback();
+        let mut u = UrlCommand {
+            url: "https://x".into(),
+        };
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run(&mut u, &host, &mut pb);
+        }));
+        assert!(result.is_err(), "launch failure without stop must surface");
     }
 
     #[test]
