@@ -897,9 +897,40 @@ enum HealOutcome {
     RemovalUnconfirmed,
 }
 
-/// Why an Hourly entry's interval cannot be scheduled, or `None`
-/// when it can. Only a hand-edited store reaches this — the
-/// dialog rejects a zero total and its spins cannot go negative.
+/// The OS scheduler backend `apply` dispatches to on this
+/// platform, for the per-backend interval ceiling in
+/// [`invalid_hourly_interval_for`]. `None` on a platform with no
+/// backend: nothing installs there, so no ceiling applies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HourlyBackend {
+    Cron,
+    Schtasks,
+    Launchd,
+}
+
+fn current_hourly_backend() -> Option<HourlyBackend> {
+    if cfg!(target_os = "macos") {
+        Some(HourlyBackend::Launchd)
+    } else if cfg!(windows) {
+        Some(HourlyBackend::Schtasks)
+    } else if cfg!(target_os = "linux") {
+        Some(HourlyBackend::Cron)
+    } else {
+        None
+    }
+}
+
+/// Why an Hourly entry's interval cannot be scheduled on this
+/// platform, or `None` when it can — see
+/// [`invalid_hourly_interval_for`].
+fn invalid_hourly_interval(m: &ScheduledMacro) -> Option<String> {
+    invalid_hourly_interval_for(m, current_hourly_backend())
+}
+
+/// Why an Hourly entry's interval cannot be scheduled on
+/// `backend`, or `None` when it can. Only a hand-edited store
+/// reaches this — the dialog rejects a zero total, its spins
+/// cannot go negative, and they cap the total at 23h59m.
 /// Without the check every backend floored the degenerate
 /// interval to its minimum instead of refusing it: cron emitted
 /// `* * * * *`, schtasks `/sc minute /mo 1`, and launchd a 60s
@@ -910,15 +941,52 @@ enum HealOutcome {
 /// silently installing a different cadence than the entry
 /// states. Non-Hourly entries ignore the interval fields, so a
 /// stale zero there is not an error.
-fn invalid_hourly_interval(m: &ScheduledMacro) -> Option<String> {
+///
+/// The same silent substitution happened at the top end, with a
+/// different ceiling per backend: cron clamped the total to
+/// 1439 minutes and then failed on the clamped value, schtasks
+/// clamped `/mo` to 23 hours / 1439 minutes and reported
+/// success at that wrong cadence, and launchd clamped
+/// `StartInterval` to `i32::MAX` seconds (~68 years) and
+/// likewise reported success. An interval past the backend's
+/// exact ceiling is therefore rejected here instead. The
+/// ceilings keep every interval the backend expresses exactly:
+/// 1439 minutes for cron/schtasks (23h59m, the dialog maximum;
+/// cron additionally refuses totals that do not divide the
+/// day), and for launchd any total whose seconds fit the
+/// `i32::MAX` `StartInterval` the plist builder emits — a
+/// crafted 100000h interval stays exact there even though the
+/// other backends refuse it. The pure spec builders keep their
+/// defensive clamps for direct callers; this gate makes them
+/// unreachable through `apply`/`register`/`apply_all`.
+fn invalid_hourly_interval_for(
+    m: &ScheduledMacro,
+    backend: Option<HourlyBackend>,
+) -> Option<String> {
     if m.frequency != Frequency::Hourly {
         return None;
     }
     let total = i64::from(m.interval_hours) * 60 + i64::from(m.interval_minutes);
-    (m.interval_hours < 0 || m.interval_minutes < 0 || total < 1).then(|| {
-        format!(
+    if m.interval_hours < 0 || m.interval_minutes < 0 || total < 1 {
+        return Some(format!(
             "invalid hourly interval {}h {}m: the interval must be at least \
              1 minute and neither part may be negative",
+            m.interval_hours, m.interval_minutes
+        ));
+    }
+    // Exact ceiling in total minutes, and how the message names
+    // it. Launchd's ceiling is a seconds value: the largest
+    // whole-minute total whose seconds fit `i32::MAX`.
+    let (max_total_minutes, ceiling) = match backend {
+        Some(HourlyBackend::Cron) => (1439, "1439 minutes".to_string()),
+        Some(HourlyBackend::Schtasks) => (1439, "1439 minutes".to_string()),
+        Some(HourlyBackend::Launchd) => (i64::from(i32::MAX) / 60, format!("{} seconds", i32::MAX)),
+        None => return None,
+    };
+    (total > max_total_minutes).then(|| {
+        format!(
+            "invalid hourly interval {}h {}m: this platform's scheduler \
+             cannot express an interval over {ceiling} exactly",
             m.interval_hours, m.interval_minutes
         )
     })
@@ -2688,9 +2756,10 @@ impl ScheduledMacros {
         // date with a recorded registration warns even when the
         // file is present: the gate skipped `apply`, so nothing
         // else this startup says the recorded task may be an
-        // every-minute floor / parse-failure fallback installed
-        // by an older build (or a schedule the edited entry no
-        // longer states). The registration is left untouched —
+        // every-minute floor, a clamped-ceiling cadence, or a
+        // parse-failure fallback installed by an older build (or
+        // a schedule the edited entry no longer states). The
+        // registration is left untouched —
         // removing it here would also destroy the previous
         // schedule when the entry was hand-edited into
         // invalidity — but it must not stay silent. Without a
@@ -2986,11 +3055,12 @@ impl ScheduledMacros {
                 return ApplyOutcome::SkippedMissingFile;
             }
         }
-        // A degenerate Hourly interval installs nothing and
+        // An invalid Hourly interval installs nothing and
         // reports `Failed` (so `register` persists no phantom and
         // `apply_all` warns and moves on to the next entry)
-        // instead of flooring to an every-minute task on every
-        // backend — see [`invalid_hourly_interval`]. Any existing
+        // instead of flooring to an every-minute task or clamping
+        // to the backend's ceiling cadence — see
+        // [`invalid_hourly_interval`]. Any existing
         // registration is left untouched, like the missing-file
         // arm above: on a failed re-register it is still the
         // previous schedule, and the gate-skip warning covers a
@@ -6153,12 +6223,14 @@ fn cron_block_filter(m: &ScheduledMacro, preserve: bool) -> String {
 ///   `MM HH DOM * *` (day clamped 1..=31); OneTime: the picked
 ///   date+time from [`onetime_start`] (a past pick rolls forward
 ///   like the other backends' run-ASAP-once).
-/// - Hourly: total minutes `T = hours*60 + minutes`, clamped to
-///   1..=1439 like the schtasks `/mo` domain. The firing set is
-///   anchored at the picked `hh:mm` (the schtasks `StartBoundary`
-///   phase) and repeats daily, which is exact only when `T`
-///   divides the 1440-minute day. Sub-hour divisors of 60 and
-///   whole-hour divisors of 24 collapse to one line with an
+/// - Hourly: total minutes `T = hours*60 + minutes`, floored at
+///   1 and capped at 1439 like the schtasks `/mo` domain (a
+///   total past the cap is an `Err` naming the real total). The
+///   firing set is anchored at the picked `hh:mm` (the schtasks
+///   `StartBoundary` phase) and repeats daily, which is exact
+///   only when `T` divides the 1440-minute day. Sub-hour
+///   divisors of 60 and whole-hour divisors of 24 collapse to
+///   one line with an
 ///   explicit minute/hour list (`15,45 * * * *` for every 30
 ///   minutes from :45; `30 1,3,5,... * * *` for every 2 hours
 ///   from 15:30); other divisors become one line per firing
@@ -6210,13 +6282,25 @@ fn cron_schedule_exprs_at(
             onetime.month()
         )]),
         Frequency::Hourly => {
-            // Same clamps as the schtasks `/mo` arm and the launchd
-            // `StartInterval`: non-negative operands, total minutes
-            // 1..=1439. i64 math keeps a huge crafted hours value
-            // from wrapping negative before the clamp.
-            let total = (i64::from(m.interval_hours.max(0)) * 60
-                + i64::from(m.interval_minutes.max(0)))
-            .clamp(1, 1439);
+            // Non-negative operands, floored at 1 minute like the
+            // schtasks `/mo` arm and the launchd `StartInterval`.
+            // i64 math keeps a huge crafted hours value from
+            // wrapping negative. A total past 1439 minutes is an
+            // error naming the real total — clamping it to 1439
+            // first (the old shape) reported a cadence the entry
+            // never stated; `apply` rejects such entries earlier
+            // via [`invalid_hourly_interval`], this keeps direct
+            // callers honest too.
+            let raw_total =
+                i64::from(m.interval_hours.max(0)) * 60 + i64::from(m.interval_minutes.max(0));
+            if raw_total > 1439 {
+                return Err(format!(
+                    "cron cannot express an every-{raw_total}-minute interval \
+                     exactly (hourly intervals are limited to 1439 minutes \
+                     and must divide the 24-hour day)"
+                ));
+            }
+            let total = raw_total.clamp(1, 1439);
             if 1440 % total != 0 {
                 return Err(format!(
                     "cron cannot express an every-{total}-minute interval \
@@ -21314,6 +21398,123 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// A crafted Hourly interval past the backend's exact ceiling
+    /// (only reachable via a hand-edited store — the dialog caps
+    /// the total at 23h59m) must be rejected loudly instead of
+    /// clamping to a different cadence while reporting success:
+    /// schtasks clamped `/mo` to 23h/1439m, launchd clamped
+    /// `StartInterval` to `i32::MAX` seconds, and cron failed on
+    /// the clamped 1439-minute total it invented. Intervals the
+    /// backend expresses exactly stay valid — including a large
+    /// launchd interval whose seconds fit, which the other
+    /// backends refuse.
+    #[test]
+    fn crafted_hourly_interval_over_backend_ceiling_is_rejected() {
+        let mut m = entry(Frequency::Hourly);
+        // Cron/schtasks ceiling: 1439 total minutes exactly.
+        for backend in [HourlyBackend::Cron, HourlyBackend::Schtasks] {
+            for (hours, minutes, valid) in [
+                (23, 59, true),
+                (0, 1439, true),
+                (24, 0, false),
+                (0, 1440, false),
+                (23, 60, false),
+                (100, 30, false),
+                (i32::MAX, i32::MAX, false),
+            ] {
+                m.interval_hours = hours;
+                m.interval_minutes = minutes;
+                assert_eq!(
+                    invalid_hourly_interval_for(&m, Some(backend)).is_none(),
+                    valid,
+                    "{backend:?} {hours}h{minutes}m"
+                );
+            }
+        }
+        // Launchd ceiling: the largest whole-minute total whose
+        // seconds fit `i32::MAX` (596523h14m = 2147483640s).
+        for (hours, minutes, valid) in [
+            (24, 0, true),
+            (100_000, 0, true),
+            (596_523, 14, true),
+            (596_523, 15, false),
+            (596_524, 0, false),
+            (i32::MAX, i32::MAX, false),
+        ] {
+            m.interval_hours = hours;
+            m.interval_minutes = minutes;
+            assert_eq!(
+                invalid_hourly_interval_for(&m, Some(HourlyBackend::Launchd)).is_none(),
+                valid,
+                "launchd {hours}h{minutes}m"
+            );
+        }
+        // The large launchd interval the gate keeps is emitted
+        // exactly, not approximated.
+        m.interval_hours = 100_000;
+        m.interval_minutes = 0;
+        let plist = launchd_plist(&m, "exe", 14, 30);
+        assert!(
+            plist.contains("<key>StartInterval</key><integer>360000000</integer>"),
+            "{plist}"
+        );
+        // Non-Hourly entries ignore the interval fields entirely.
+        let mut daily = entry(Frequency::Daily);
+        daily.interval_hours = i32::MAX;
+        daily.interval_minutes = i32::MAX;
+        for backend in [
+            HourlyBackend::Cron,
+            HourlyBackend::Schtasks,
+            HourlyBackend::Launchd,
+        ] {
+            assert!(invalid_hourly_interval_for(&daily, Some(backend)).is_none());
+        }
+        // The cron builder names the real total, not the clamped
+        // 1439 it used to invent.
+        m.interval_hours = 24;
+        m.interval_minutes = 0;
+        let err = cron_schedule_exprs(&m, 14, 30).unwrap_err();
+        assert!(err.contains("every-1440-minute"), "{err}");
+
+        // Through `apply`/`register` on this platform: an interval
+        // past every backend's ceiling installs and persists
+        // nothing, and a recorded registration for it warns on
+        // the gate-skip path instead of staying silent.
+        let dir = tmpdir("huge_interval");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mcr = dir.join("hourly.mcr");
+        fs::write(&mcr, "DELAY : 1\n").unwrap();
+        let rec = Rec::default();
+        let env = test_env(rec.clone(), dir.join("LaunchAgents"));
+        let mut store = ScheduledMacros::at_path(dir.join("scheduled.json"));
+        let mut huge = file_entry(&mcr.to_string_lossy(), Frequency::Hourly);
+        huge.interval_hours = i32::MAX;
+        huge.interval_minutes = i32::MAX;
+        match store.apply(&huge, &env) {
+            ApplyOutcome::Failed(e) => assert!(e.contains("interval"), "{e}"),
+            other => panic!("huge interval must fail, got {other:?}"),
+        }
+        let outcome = store.register(&huge, &env);
+        assert!(
+            matches!(outcome.apply, ApplyOutcome::Failed(_)),
+            "huge register: {outcome:?}"
+        );
+        assert!(rec.calls().is_empty(), "{:?}", rec.calls());
+        assert!(store.all.is_empty(), "{:?}", store.all);
+        assert!(!dir.join("scheduled.json").exists());
+
+        let mut valid = file_entry(&mcr.to_string_lossy(), Frequency::Hourly);
+        valid.interval_hours = 0;
+        valid.interval_minutes = 1;
+        assert_eq!(store.apply(&valid, &env), ApplyOutcome::Applied);
+        let warning = store
+            .apply_all_gate_skip_warning(&huge, &env, Some(true))
+            .expect("recorded registration + huge interval warns");
+        assert!(warning.contains("interval"), "{warning}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// A crafted entry whose `FirstRun` is shaped like an ISO date
     /// but names a day/time that does not exist (Feb 30, Apr 31,
     /// month 13, day 0, hour 25, minute 60, an out-of-range year
@@ -21909,8 +22110,9 @@ mod tests {
             .map(|(_, a)| a.as_str())
             .collect::<Vec<_>>()
             .join("\n");
-        // Huge interval: cron cannot express the clamped cadence,
-        // so nothing installs for it (and no marker is recorded).
+        // Huge interval: past cron's exact ceiling, rejected
+        // instead of clamped — nothing installs for it (and no
+        // marker is recorded).
         assert!(!joined.contains("huge.mcr"), "{joined}");
         // A nonexistent FirstRun date is rejected, not silently
         // replaced by the parse-failure fallback — and it does
