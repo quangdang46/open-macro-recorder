@@ -8910,6 +8910,39 @@ fn schtasks_xml_mismatch(
                 if date_time != want {
                     return true;
                 }
+            } else if let Some(got_date) = NaiveDate::from_ymd_opt(
+                boundary[..4].parse().unwrap_or(0),
+                boundary[5..7].parse().unwrap_or(0),
+                boundary[8..10].parse().unwrap_or(0),
+            ) {
+                // The boundary DATE is part of a recurring
+                // schedule too — the cron/launchd guards compare
+                // their start stamp exactly, and registration
+                // stamps `/sd` with the picked date (clamped to
+                // the registration day once the pick has
+                // passed, see [`schtasks_start_at`]). While the
+                // pick is still ahead, any other date provably
+                // moves the first fire: earlier runs before the
+                // user asked, later misses the picked start (a
+                // far-future boundary never fires at all while
+                // the marker reports the entry applied). Once
+                // the pick has passed — or there is none — the
+                // registered boundary simply ages in place, so
+                // a past/today date trusts the marker (judging
+                // it against today would re-register daily and
+                // reset the repetition anchor); only a boundary
+                // dated after today proves an active entry is
+                // still dormant. A nonexistent calendar date
+                // (Feb 31) is not a shape schtasks emits and
+                // stays unknown above.
+                let now = Local::now().naive_local();
+                let drift = match recurring_start_boundary(m, hh, mm) {
+                    Some(picked) if picked > now => got_date != picked.date(),
+                    _ => got_date > now.date(),
+                };
+                if drift {
+                    return true;
+                }
             }
         }
     }
@@ -21737,6 +21770,65 @@ mod tests {
             Some(text.as_str())
         );
         assert_eq!(decode_schtasks_xml(&[0xFF, 0xFE, 0x41]), None);
+    }
+
+    /// The recurring StartBoundary DATE is part of the schedule,
+    /// not just its wall-clock time: cron and launchd compare
+    /// their start guard stamp exactly, so a task whose boundary
+    /// date differs from the picked first run must not read as
+    /// current here either. A boundary after a future pick
+    /// misses the picked start (a far-future one never fires
+    /// while the marker says applied); a boundary before it
+    /// fires before the user asked. Once the pick has passed,
+    /// an aged boundary is the normal registration shape and
+    /// stays trusted — only a boundary still dated after today
+    /// proves the task is dormant while the entry is active.
+    #[test]
+    fn schtasks_xml_recurring_start_boundary_date_is_drift_checked() {
+        let exe = r"C:\Program Files\OpenMacroRecorder\openrecorder.exe";
+        let mut m = entry(Frequency::Daily);
+        m.file = r"C:\macros\test.mcr".into();
+        // entry() picks 2099-06-10 at Time 14:30.
+        let daily_on = |date: &str| {
+            format!(
+                "<Task><Triggers><CalendarTrigger>\
+                 <StartBoundary>{date}T14:30:00</StartBoundary>\
+                 <ScheduleByDay><DaysInterval>1</DaysInterval></ScheduleByDay>\
+                 </CalendarTrigger></Triggers><Actions><Exec>\
+                 <Command>{exe}</Command>\
+                 <Arguments>&quot;C:\\macros\\test.mcr&quot; /a /c</Arguments>\
+                 </Exec></Actions></Task>"
+            )
+        };
+        assert!(!schtasks_xml_mismatch(&daily_on("2099-06-10"), &m, exe, None));
+        assert!(
+            schtasks_xml_mismatch(&daily_on("2099-06-11"), &m, exe, None),
+            "boundary after the picked start misses it"
+        );
+        assert!(
+            schtasks_xml_mismatch(&daily_on("2099-06-09"), &m, exe, None),
+            "boundary before the picked start fires early"
+        );
+        // Pick already past: the registered boundary ages in
+        // place (re-registering would reset the repetition
+        // anchor), so past dates trust the marker; a boundary
+        // dated after today leaves an active entry dormant.
+        m.first_run = "2020-01-01T09:15:00".into();
+        assert!(!schtasks_xml_mismatch(&daily_on("2020-01-01"), &m, exe, None));
+        assert!(!schtasks_xml_mismatch(&daily_on("2020-06-10"), &m, exe, None));
+        assert!(
+            schtasks_xml_mismatch(&daily_on("2099-06-10"), &m, exe, None),
+            "future boundary on an active entry never fires"
+        );
+        // No picked boundary (empty FirstRun): registration
+        // stamps today, so the same dormant-boundary rule holds.
+        m.first_run = String::new();
+        assert!(!schtasks_xml_mismatch(&daily_on("2020-06-10"), &m, exe, None));
+        assert!(schtasks_xml_mismatch(&daily_on("2099-06-10"), &m, exe, None));
+        // A nonexistent calendar date is not a shape schtasks
+        // emits; it stays unknown rather than proving drift.
+        m.first_run = "2099-06-10T09:15:00".into();
+        assert!(!schtasks_xml_mismatch(&daily_on("2099-02-31"), &m, exe, None));
     }
 
     /// Real-world Task Scheduler XML variants (the shapes a
