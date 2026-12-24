@@ -1101,7 +1101,7 @@ fn date_shaped_first_run(s: &str) -> bool {
             return true;
         }
     }
-    leading_junk_first_run(s)
+    leading_junk_first_run(s) || far_leading_junk_first_run(s)
 }
 
 /// Month names (English and other languages, full and
@@ -1392,18 +1392,20 @@ const ENGLISH_WEEKDAY_NAMES: &[&str] = &[
 /// a longer glued prefix or a full-length month name,
 /// `junkFeb 2099` / `xFebruary 30, 2099`, is a stated
 /// date). The scan is bounded so a huge hand-edited value
-/// cannot make validation run without limit: a statement
-/// starting more than 8192 bytes in (byte offset of its
-/// first character; a statement starting exactly at 8192
-/// is still scanned), or whose first plainly-stated core
-/// runs past 160 bytes, is not scanned and keeps the
-/// fallback. That core bound does not lose a real
-/// statement: the picker emits a short ISO value, a
-/// statement at the very start of the string is judged
-/// whole without this bound, and behind junk the core of
-/// even a long-fraction or long-zone statement is a short
-/// prefix of it — only a core padded with well over a
-/// hundred bytes of internal whitespace falls outside.
+/// cannot make validation run without limit: it examines
+/// statements starting up to 8192 bytes in (byte offset
+/// of the first character; a statement starting exactly
+/// at 8192 is still scanned) whose first plainly-stated
+/// core runs to at most 160 bytes. A statement past
+/// either bound — behind a longer stretch of junk, in
+/// the middle of a huge value, or padded with more
+/// internal whitespace than that — is left to the linear
+/// far sweep in [`far_leading_junk_first_run`], which
+/// recognises a plainly stated core wherever it sits
+/// without trying candidate ends at every anchor. The
+/// picker emits a short ISO value that parses before
+/// either scan runs, and a statement at the very start
+/// of the string is judged whole without these bounds.
 /// Within the bound only plausible statement anchors (a
 /// digit run that could start a numeric/CJK/Vietnamese
 /// statement, a month/weekday word followed by its
@@ -1751,6 +1753,1187 @@ fn leading_junk_first_run(s: &str) -> bool {
     false
 }
 
+/// How many `MONTH_NAMES` are short ASCII names, packed
+/// into `MONTH_NAMES_PACKED` below.
+const MONTH_NAMES_PACKED_COUNT: usize = {
+    let mut count = 0;
+    let mut i = 0;
+    while i < MONTH_NAMES.len() {
+        let name = MONTH_NAMES[i];
+        if name.is_ascii() && name.len() <= 8 {
+            count += 1;
+        }
+        i += 1;
+    }
+    count
+};
+
+/// The short ASCII month names packed into integers
+/// (lowercased bytes little-endian, zero-padded, so the
+/// length is implicit), sorted for binary search. The far scan below checks
+/// many words in a huge garbage value; an integer
+/// comparison per step is far cheaper than comparing
+/// name strings, and most junk words are short ASCII.
+const MONTH_NAMES_PACKED: [u64; MONTH_NAMES.len()] = {
+    let mut packed = [u64::MAX; MONTH_NAMES.len()];
+    let mut count = 0;
+    let mut i = 0;
+    while i < MONTH_NAMES.len() {
+        let name = MONTH_NAMES[i].as_bytes();
+        if MONTH_NAMES[i].is_ascii() && name.len() <= 8 {
+            let mut key = 0_u64;
+            let mut j = 0;
+            while j < name.len() {
+                key |= (name[j] as u64) << (8 * j);
+                j += 1;
+            }
+            packed[count] = key;
+            count += 1;
+        }
+        i += 1;
+    }
+    // Bubble sort (const-evaluated once); the `u64::MAX`
+    // padding sorts to the end.
+    let mut i = 0;
+    while i < packed.len() {
+        let mut j = 0;
+        while j + 1 < packed.len() - i {
+            if packed[j] > packed[j + 1] {
+                let tmp = packed[j];
+                packed[j] = packed[j + 1];
+                packed[j + 1] = tmp;
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    packed
+};
+
+/// How many `MONTH_NAMES` are long or non-ASCII names,
+/// kept as strings in `MONTH_NAMES_LONG` below.
+const MONTH_NAMES_LONG_COUNT: usize = MONTH_NAMES.len() - MONTH_NAMES_PACKED_COUNT;
+
+/// The long and non-ASCII month names, sorted by bytes
+/// for binary search.
+const MONTH_NAMES_LONG: [&str; MONTH_NAMES.len()] = {
+    let mut sorted = [""; MONTH_NAMES.len()];
+    let mut count = 0;
+    let mut i = 0;
+    while i < MONTH_NAMES.len() {
+        let name = MONTH_NAMES[i];
+        if !(name.is_ascii() && name.len() <= 8) {
+            sorted[count] = name;
+            count += 1;
+        }
+        i += 1;
+    }
+    // Bubble sort by byte order over the filled prefix
+    // (const-evaluated once).
+    let mut i = 0;
+    while i < count {
+        let mut j = 0;
+        while j + 1 < count - i {
+            let a = sorted[j].as_bytes();
+            let b = sorted[j + 1].as_bytes();
+            let mut k = 0;
+            let mut greater = false;
+            let mut decided = false;
+            while k < a.len() && k < b.len() {
+                if a[k] != b[k] {
+                    greater = a[k] > b[k];
+                    decided = true;
+                    break;
+                }
+                k += 1;
+            }
+            if !decided {
+                greater = a.len() > b.len();
+            }
+            if greater {
+                let tmp = sorted[j];
+                sorted[j] = sorted[j + 1];
+                sorted[j + 1] = tmp;
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    sorted
+};
+
+/// Whether `word` is a month name, case-insensitively.
+/// A short ASCII word is packed and binary-searched
+/// among the packed names; a longer or non-ASCII word
+/// is lowercased into a stack buffer (no month name is
+/// longer than 24 bytes) and binary-searched among the
+/// long names. Either way checking a word in dense junk
+/// costs a handful of comparisons, not a scan of every
+/// name in every language.
+fn is_month_word(word: &str) -> bool {
+    if word.is_ascii() {
+        if word.len() > 10 {
+            return false;
+        }
+        if word.len() <= 8 {
+            let mut key = 0_u64;
+            for (j, byte) in word.bytes().enumerate() {
+                key |= (byte.to_ascii_lowercase() as u64) << (8 * j);
+            }
+            return MONTH_NAMES_PACKED[..MONTH_NAMES_PACKED_COUNT]
+                .binary_search(&key)
+                .is_ok();
+        }
+    } else if word.len() > 24 {
+        return false;
+    }
+    let mut buf = [0_u8; 24];
+    let mut len = 0_usize;
+    for ch in word.chars() {
+        for lower in ch.to_lowercase() {
+            let mut tmp = [0_u8; 4];
+            let encoded = lower.encode_utf8(&mut tmp);
+            if len + encoded.len() > buf.len() {
+                return false;
+            }
+            buf[len..len + encoded.len()].copy_from_slice(encoded.as_bytes());
+            len += encoded.len();
+        }
+    }
+    MONTH_NAMES_LONG[..MONTH_NAMES_LONG_COUNT]
+        .binary_search_by(|name| name.as_bytes().cmp(&buf[..len]))
+        .is_ok()
+}
+
+// The length gates in `is_month_word` rely on these
+// bounds holding for every listed name.
+const _: () = {
+    let mut i = 0;
+    while i < MONTH_NAMES.len() {
+        assert!(MONTH_NAMES[i].len() <= 24);
+        assert!(!MONTH_NAMES[i].is_ascii() || MONTH_NAMES[i].len() <= 10);
+        i += 1;
+    }
+};
+
+/// A plainly stated date core anywhere in a long value:
+/// behind more than the bounded leading scan's 8192 bytes
+/// of junk, in the middle of a huge value with junk after
+/// it too, or padded with more than the 160-byte
+/// statement bound of internal whitespace (`junk 2099 06`
+/// then thousands of spaces then `1`). The bounded scan
+/// deliberately does not reach those, so without this
+/// such an entry still took the silent fallback while
+/// `apply` reported success.
+///
+/// This is a single linear sweep, not a wider version of
+/// the bounded scan: every digit or alphabetic run is
+/// visited once, and only a run that could start a
+/// plainly stated core (a numeric triple or strongly
+/// incomplete numeric statement, a compact or week date,
+/// a month-name statement with its number on either side,
+/// a CJK or Vietnamese statement, or a weakly incomplete
+/// statement behind a weekday name or punctuation-only
+/// junk) gets a bounded lookahead at the next component
+/// or two. The lookahead re-reads at most the following
+/// two runs and the separator whitespace between them, so
+/// dense junk (`123456 `, `1-2 `, `hello 5 ` repeated to
+/// a megabyte) stays linear with a small constant instead
+/// of making every anchor try candidate ends the way the
+/// bounded scan's dense-junk shape does. A core the
+/// lookahead recognises is verified with the same shape
+/// checks the bounded scan uses before it counts, so the
+/// garbage forms that keep the fallback there keep it
+/// here too: weak fragments behind generic junk (`5
+/// 2099`, `02.06`, `version 1.2`), a bare year or time, a
+/// compact month fused to letters (`abc209906`), and an
+/// unknown month word (`30 Smarch 2099`, `xFeb 2099`,
+/// `Mayonnaise 5 2099`). A value the picker emitted
+/// parses before any of this runs, so it is never
+/// refused here.
+///
+/// The sweep is deliberately narrower than the bounded
+/// scan in a few shapes that need context it does not
+/// track: a weakly incomplete statement behind a weekday
+/// name glued to other letters (`junkMonday 5 2099`), a
+/// statement whose components are joined by no-break
+/// spaces, or a month statement separated by more than a
+/// few `de` connectors. Those keep the fallback at any
+/// distance, exactly as a statement past the old bound
+/// did; every plainly stated complete date, strongly
+/// incomplete statement and month-name statement is
+/// recognised wherever it sits.
+fn far_leading_junk_first_run(s: &str) -> bool {
+    // Shorter values are the bounded scan's whole job: a
+    // statement core past its 160-byte bound, or a
+    // statement starting past its 8192-byte bound, makes
+    // the value longer than this by construction.
+    if s.len() <= 160 {
+        return false;
+    }
+    let b = s.as_bytes();
+
+    fn digit_run_end(b: &[u8], mut pos: usize) -> usize {
+        while b.get(pos).is_some_and(u8::is_ascii_digit) {
+            pos += 1;
+        }
+        pos
+    }
+    /// The separator at `pos` as (kind, end): a single
+    /// `-`/`/`/`.`/`_`/`:` byte, or an ASCII whitespace
+    /// run reported as `b' '`. Mirrors the numeric shape
+    /// check's separators, so a core recognised here is
+    /// one that check accepts.
+    fn separator(b: &[u8], pos: usize) -> Option<(u8, usize)> {
+        match b.get(pos) {
+            Some(c @ (b'-' | b'/' | b'.' | b'_' | b':')) => Some((*c, pos + 1)),
+            Some(c) if c.is_ascii_whitespace() => {
+                let mut end = pos;
+                while b.get(end).is_some_and(u8::is_ascii_whitespace) {
+                    end += 1;
+                }
+                Some((b' ', end))
+            }
+            _ => None,
+        }
+    }
+    /// Whether `word` equals `target` case-insensitively,
+    /// without allocating (the targets are short: `de`,
+    /// ordinal suffixes, `tháng`, `năm`).
+    fn word_eq(word: &str, target: &str) -> bool {
+        word.chars().flat_map(char::to_lowercase).eq(target.chars())
+    }
+    /// The digit run after a month word: separators
+    /// (whitespace, `,`, `-`, `/`, `.`, `_`) and up to a
+    /// few `de` connectors may intervene, or the number
+    /// may be glued straight to the word (`Feb2099`).
+    /// Returns the run as (start, end).
+    fn number_after_word(s: &str, mut pos: usize) -> Option<(usize, usize)> {
+        let b = s.as_bytes();
+        let mut connectors = 0;
+        loop {
+            let before = pos;
+            while b.get(pos).is_some_and(|c| {
+                c.is_ascii_whitespace() || matches!(c, b',' | b'-' | b'/' | b'.' | b'_')
+            }) {
+                pos += 1;
+            }
+            // A `de` connector between components; capped
+            // so a value full of `de de de …` cannot make
+            // every word rescan the rest of the string.
+            if connectors < 4
+                && pos > before
+                && b.get(pos..pos + 2)
+                    .is_some_and(|w| w.eq_ignore_ascii_case(b"de"))
+                && b.get(pos + 2).is_some_and(|c| {
+                    c.is_ascii_whitespace() || matches!(c, b',' | b'-' | b'/' | b'.' | b'_')
+                })
+            {
+                pos += 2;
+                connectors += 1;
+                continue;
+            }
+            break;
+        }
+        let end = digit_run_end(b, pos);
+        (end > pos).then_some((pos, end))
+    }
+
+    /// Whether the digit run `run_start..run_end` starts
+    /// a plainly stated numeric/CJK core, at its start or
+    /// glued inside it (`task1232099-06-10`,
+    /// `abc20990610`). `weekday` and `punct_only` are the
+    /// context in front of the run, promoting a weakly
+    /// incomplete statement the way the bounded scan
+    /// promotes one.
+    fn numeric_core(
+        s: &str,
+        run_start: usize,
+        run_end: usize,
+        weekday: bool,
+        punct_only: bool,
+    ) -> bool {
+        let b = s.as_bytes();
+        // What follows the run is parsed once and shared
+        // by every anchor inside it, so dense digit junk
+        // does not rescan the next components per anchor.
+        // A CJK marker after optional spaces.
+        let marker = {
+            let mut pos = run_end;
+            while b.get(pos) == Some(&b' ') {
+                pos += 1;
+            }
+            s[pos..]
+                .chars()
+                .next()
+                .filter(|c| matches!(c, '年' | '月' | '日' | '년' | '월' | '일'))
+                .map(|c| (c, pos + c.len_utf8()))
+        };
+        // An ISO week marker after an optional separator,
+        // as the core end a week statement would have.
+        let week_core_end = {
+            let mut pos = run_end;
+            if matches!(b.get(pos), Some(b'-' | b'/' | b'.' | b'_')) {
+                pos += 1;
+            }
+            if matches!(b.get(pos), Some(b'W' | b'w')) {
+                let week_start = pos + 1;
+                let week_end = digit_run_end(b, week_start);
+                Some(week_start + (week_end - week_start).min(2))
+            } else {
+                None
+            }
+        };
+        // The second and third numeric components and
+        // their separators, when present.
+        let second = separator(b, run_end).map(|(sep1, second_start)| {
+            let second_end = digit_run_end(b, second_start);
+            (sep1, second_start, second_end)
+        });
+        let third = second.and_then(|(_, second_start, second_end)| {
+            if second_end == second_start {
+                return None;
+            }
+            separator(b, second_end).and_then(|(sep2, third_start)| {
+                let third_end = digit_run_end(b, third_start);
+                (third_end > third_start).then_some((sep2, third_start, third_end))
+            })
+        });
+
+        // Anchor offsets: the run start, plus the glued
+        // positions whose remaining length could start a
+        // statement (compact, ordinal, year, day/month).
+        let mut anchors = [usize::MAX; 6];
+        anchors[0] = run_start;
+        let mut anchor_count = 1;
+        for remaining in [8_usize, 7, 4, 2, 1] {
+            if run_end - run_start > remaining {
+                anchors[anchor_count] = run_end - remaining;
+                anchor_count += 1;
+            }
+        }
+        for &start in &anchors[..anchor_count] {
+            let first = run_end - start;
+            // Compact `yyyyMMdd` / ordinal `yyyyDDD`.
+            if matches!(first, 7 | 8) && date_shaped_exact(&s[start..run_end]) {
+                return true;
+            }
+            // Compact `yyyyMM` behind a weekday or
+            // punctuation-only junk; fused to letters or
+            // behind generic junk it stays garbage.
+            if first == 6
+                && start == run_start
+                && (weekday || punct_only)
+                && incomplete_numeric_first_run(&s[start..run_end])
+            {
+                return true;
+            }
+            // CJK: `2099年…`, `2月30日`.
+            if let Some((marker, marker_end)) = marker {
+                if first == 4 && matches!(marker, '年' | '년') {
+                    // Year alone, or year-month: the year
+                    // marker already states it.
+                    if date_shaped_exact(&s[start..marker_end]) {
+                        return true;
+                    }
+                } else if first <= 2 && matches!(marker, '月' | '월') {
+                    let mut p = marker_end;
+                    while b.get(p) == Some(&b' ') {
+                        p += 1;
+                    }
+                    let day_end = digit_run_end(b, p);
+                    if day_end > p && day_end - p <= 2 {
+                        let mut q = day_end;
+                        while b.get(q) == Some(&b' ') {
+                            q += 1;
+                        }
+                        if let Some(day_marker) =
+                            s[q..].chars().next().filter(|c| matches!(c, '日' | '일'))
+                        {
+                            if date_shaped_exact(&s[start..q + day_marker.len_utf8()]) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+            // ISO week: `2099W06`, `2099-W06-1`, and the
+            // incomplete `2099W` / `2099-W`.
+            if first == 4 {
+                if let Some(core_end) = week_core_end {
+                    let core = &s[start..core_end];
+                    if date_shaped_exact(core) || incomplete_numeric_first_run(core) {
+                        return true;
+                    }
+                }
+            }
+            let Some((sep1, second_start, second_end)) = second else {
+                continue;
+            };
+            if second_end == second_start {
+                // `2099-` and its kin: a year and a
+                // separator, nothing after.
+                if first == 4
+                    && matches!(sep1, b'-' | b'/' | b'.' | b'_')
+                    && incomplete_numeric_first_run(&s[start..second_start])
+                {
+                    return true;
+                }
+                continue;
+            }
+            let second_len = second_end - second_start;
+            // A plainly incomplete statement: year-month,
+            // month-year, or a plausible day-month. The
+            // core may end inside the second run (`2099-06`
+            // inside `2099-061`, `06/2099` inside
+            // `06/20999`), as a candidate prefix in the
+            // bounded scan may. It counts when it is strong
+            // enough behind generic junk — a 4-digit year
+            // with a non-space separator, a day-month one
+            // of whose components cannot be a month, or a
+            // minus sign in front of a year statement
+            // (`-2099 06`, whose sign the bounded scan
+            // counts as a separator) — or when a weekday
+            // name or punctuation-only junk promotes it.
+            // The shape check verifies the core only then,
+            // so weak dense junk does not pay for it at
+            // every anchor.
+            let incomplete_core_end = if first == 4 {
+                Some(second_start + second_len.min(2))
+            } else if first <= 2 && second_len >= 4 {
+                Some(second_start + 4)
+            } else if first <= 2 && second_len <= 2 {
+                Some(second_end)
+            } else {
+                None
+            };
+            if let Some(core_end) = incomplete_core_end {
+                let core_second = core_end - second_start;
+                let strong = (matches!(sep1, b'-' | b'/' | b'.' | b'_')
+                    && (first == 4
+                        || core_second == 4
+                        || (first <= 2
+                            && core_second <= 2
+                            && (s[start..run_end].parse::<u32>().unwrap_or(0) > 12
+                                || s[second_start..core_end].parse::<u32>().unwrap_or(0) > 12))))
+                    || (start == run_start
+                        && start > 0
+                        && b[start - 1] == b'-'
+                        && (first == 4 || core_second == 4));
+                if (strong || weekday || punct_only)
+                    && incomplete_numeric_first_run(&s[start..core_end])
+                {
+                    return true;
+                }
+            }
+            // A complete numeric triple. Component lengths
+            // are judged as the shape check judges them,
+            // allowing the core to end inside the third
+            // run where a prefix of it already states the
+            // date (`2099/06/12` inside `2099/06/123`).
+            let Some((sep2, third_start, third_end)) = third else {
+                continue;
+            };
+            let third_len = third_end - third_start;
+            let recognised_end = if sep1 == b'-' && sep2 == b'-' {
+                // Dash triples state a date at any
+                // component lengths.
+                Some(third_start + third_len.min(4))
+            } else if first == 4 && second_len <= 2 {
+                // Year first (the only colon-triple form,
+                // so a bare time stays garbage).
+                Some(third_start + third_len.min(2))
+            } else if first <= 2 && second_len <= 2 && sep1 == b' ' && sep2 == b' ' {
+                // Whitespace triples need a 4-digit year
+                // last; three loose numbers do not count.
+                (third_len >= 4).then_some(third_start + 4)
+            } else if first <= 2 && second_len <= 2 && !(sep1 == b':' && sep2 == b':') {
+                // Year or short year last (`10/06/2099`,
+                // `10/06/99`); a 1-digit third component
+                // is version-like garbage.
+                (third_len >= 2).then_some(third_start + 2)
+            } else {
+                None
+            };
+            if let Some(core_end) = recognised_end {
+                if date_shaped_exact(&s[start..core_end]) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    // Context in front of the current run, mirroring the
+    // bounded scan's promotions.
+    let mut prefix_has_alnum = false;
+    let mut prefix_has_non_ws = false;
+    // The last digit run, while only separators and an
+    // ordinal/`de` word have passed since it: a month
+    // word next to it states a textual date (`30 Feb`,
+    // `30th Feb`, `30 de febrero`, `30 tháng 2`).
+    let mut digit_context: Option<(usize, usize)> = None;
+    // The last alphabetic run ended in a weekday name
+    // and only weekday separators have passed since.
+    let mut weekday_context = false;
+    // One-word cache: dense junk repeats the same word
+    // (`hello 5 hello 5 …`), and a word's month-name
+    // properties do not change between repeats. The
+    // cached range is compared against the current word,
+    // so a different word simply misses.
+    let mut cached_word: Option<(usize, usize)> = None;
+    let mut cached_month_prefix: Option<usize> = None;
+    let mut cached_month_suffix: Option<usize> = None;
+
+    // Whether a word starting with `ch` could be (or end
+    // in, or start with) a month name: the initial
+    // letters of the names in `MONTH_NAMES`. A cheap gate
+    // so most junk words never reach the binary search.
+    fn month_initial(ch: char) -> bool {
+        matches!(
+            ch.to_lowercase().next().unwrap_or(ch),
+            'a' | 'c'
+                | 'd'
+                | 'e'
+                | 'f'
+                | 'g'
+                | 'j'
+                | 'k'
+                | 'l'
+                | 'm'
+                | 'n'
+                | 'o'
+                | 'p'
+                | 's'
+                | 'w'
+                | 'я'
+                | 'ф'
+                | 'м'
+                | 'а'
+                | 'и'
+                | 'с'
+                | 'о'
+                | 'н'
+                | 'д'
+                | 'л'
+                | 'б'
+                | 'к'
+                | 'т'
+                | 'ч'
+                | 'в'
+                | 'ж'
+                | 'г'
+        )
+    }
+    /// The same gate for a word ending a weekday name:
+    /// the initial letters of the names the weekday
+    /// check knows, in every language it lists.
+    fn weekday_initial(ch: char) -> bool {
+        matches!(
+            ch.to_lowercase().next().unwrap_or(ch),
+            'b' | 'c'
+                | 'd'
+                | 'f'
+                | 'g'
+                | 'h'
+                | 'j'
+                | 'l'
+                | 'm'
+                | 'n'
+                | 'p'
+                | 'q'
+                | 's'
+                | 't'
+                | 'v'
+                | 'w'
+                | 'z'
+                | 'ś'
+                | 'я'
+                | 'п'
+                | 'в'
+                | 'с'
+                | 'ч'
+                | 'н'
+                | '月'
+                | '火'
+                | '水'
+                | '木'
+                | '金'
+                | '土'
+                | '日'
+                | '星'
+                | '周'
+                | '礼'
+                | '월'
+                | '화'
+                | '수'
+                | '목'
+                | '금'
+                | '토'
+                | '일'
+        )
+    }
+
+    let mut pos = 0_usize;
+    while pos < s.len() {
+        let byte = b[pos];
+        if byte.is_ascii_digit() {
+            let start = pos;
+            pos = digit_run_end(b, pos);
+            let end = pos;
+            let punct_only = !prefix_has_alnum && prefix_has_non_ws;
+            if numeric_core(s, start, end, weekday_context, punct_only) {
+                return true;
+            }
+            digit_context = Some((start, end));
+            weekday_context = false;
+            prefix_has_alnum = true;
+            prefix_has_non_ws = true;
+        } else if byte.is_ascii_alphabetic()
+            || (byte >= 0x80 && s[pos..].chars().next().is_some_and(|c| c.is_alphabetic()))
+        {
+            // Consume the alphabetic run, remembering its
+            // last few character starts so a month name
+            // glued to the end of the word (`junkFeb`)
+            // can be recognised without rescanning a huge
+            // garbage word. ASCII letters are consumed by
+            // byte; only a non-ASCII byte is decoded.
+            let start = pos;
+            let mut run_chars = 0_usize;
+            let mut tail_starts = [usize::MAX; 17];
+            while pos < s.len() {
+                let byte = b[pos];
+                if byte.is_ascii_alphabetic() {
+                    run_chars += 1;
+                    if run_chars <= tail_starts.len() {
+                        tail_starts[run_chars - 1] = pos;
+                    } else {
+                        tail_starts.rotate_left(1);
+                        tail_starts[16] = pos;
+                    }
+                    pos += 1;
+                } else if byte >= 0x80 {
+                    let ch = s[pos..].chars().next().unwrap();
+                    if !ch.is_alphabetic() {
+                        break;
+                    }
+                    run_chars += 1;
+                    if run_chars <= tail_starts.len() {
+                        tail_starts[run_chars - 1] = pos;
+                    } else {
+                        tail_starts.rotate_left(1);
+                        tail_starts[16] = pos;
+                    }
+                    pos += ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            let end = pos;
+            let word = &s[start..end];
+            // Vietnamese: `tháng M năm YYYY` on its own, or
+            // `D tháng M` with the day in front. Only
+            // spaces join the tokens, as in the shape
+            // check.
+            if word.len() == 6 && word_eq(word, "tháng") {
+                let mut p = end;
+                while b.get(p) == Some(&b' ') {
+                    p += 1;
+                }
+                let month_end = digit_run_end(b, p);
+                if month_end > p {
+                    let core_month_end = p + (month_end - p).min(2);
+                    if let Some((day_start, day_end)) = digit_context {
+                        // The day must sit next to `tháng`
+                        // with only spaces between, as the
+                        // shape check's tokens require.
+                        if s[day_end..start].bytes().all(|c| c == b' ') {
+                            let core_start = day_end - (day_end - day_start).min(2);
+                            if date_shaped_exact(&s[core_start..core_month_end]) {
+                                return true;
+                            }
+                        }
+                    }
+                    let mut p = month_end;
+                    while b.get(p) == Some(&b' ') {
+                        p += 1;
+                    }
+                    // The `năm` word itself, not a longer
+                    // word starting with it; only its three
+                    // characters are examined, however long
+                    // the following garbage word is.
+                    let year_word_end = s[p..]
+                        .char_indices()
+                        .take(3)
+                        .last()
+                        .map(|(i, c)| p + i + c.len_utf8())
+                        .unwrap_or(p);
+                    if year_word_end > p
+                        && word_eq(&s[p..year_word_end], "năm")
+                        && !s[year_word_end..]
+                            .chars()
+                            .next()
+                            .is_some_and(|c| c.is_alphabetic())
+                    {
+                        let mut q = year_word_end;
+                        while b.get(q) == Some(&b' ') {
+                            q += 1;
+                        }
+                        let year_end = digit_run_end(b, q);
+                        if year_end - q >= 4 && date_shaped_exact(&s[start..q + 4]) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            // The word's month-name properties, cached
+            // across repeats: the byte length of a month
+            // name the word starts with (the whole word,
+            // or a prefix of a longer word, `Februaryx`),
+            // and the offset of a month name the word ends
+            // with (the whole word, or glued junk in front
+            // of it, `junkFeb`). A single glued letter
+            // before a short month name is one unknown
+            // word (`Smarch`, `xFeb`), not junk glued to a
+            // month, so such a suffix does not count.
+            if cached_word.is_none_or(|(a, z)| &s[a..z] != word) {
+                cached_word = Some((start, end));
+                cached_month_prefix = None;
+                if word.chars().next().is_some_and(month_initial) {
+                    let mut prefix_end;
+                    let mut prefix_chars = 0_usize;
+                    for (i, c) in word.char_indices() {
+                        prefix_end = i + c.len_utf8();
+                        prefix_chars += 1;
+                        if prefix_chars > 12 {
+                            break;
+                        }
+                        if prefix_chars >= 3 && is_month_word(&word[..prefix_end]) {
+                            cached_month_prefix = Some(prefix_end);
+                            break;
+                        }
+                    }
+                }
+                cached_month_suffix = None;
+                for (index, &suffix_start) in tail_starts.iter().enumerate() {
+                    if suffix_start == usize::MAX || suffix_start < start {
+                        continue;
+                    }
+                    let suffix = &s[suffix_start..end];
+                    // The tail starts are the run's last
+                    // character starts in order, so the
+                    // suffix length follows from the index.
+                    let suffix_chars = if run_chars <= tail_starts.len() {
+                        run_chars - index
+                    } else {
+                        tail_starts.len() - index
+                    };
+                    if !(3..=12).contains(&suffix_chars)
+                        || !suffix.chars().next().is_some_and(month_initial)
+                    {
+                        continue;
+                    }
+                    let glued_prefix = run_chars - suffix_chars;
+                    if glued_prefix > 0 && glued_prefix < 2 && suffix_chars < 6 {
+                        continue;
+                    }
+                    if is_month_word(suffix) {
+                        cached_month_suffix = Some(suffix_start - start);
+                        break;
+                    }
+                }
+            }
+            // A month name with its number on either side.
+            if let Some((day_start, day_end)) = digit_context {
+                if let Some(prefix_len) = cached_month_prefix {
+                    let core_start = day_end - (day_end - day_start).min(2);
+                    if date_shaped_exact(&s[core_start..start + prefix_len]) {
+                        return true;
+                    }
+                }
+            }
+            if let Some(suffix_offset) = cached_month_suffix {
+                if let Some((num_start, num_end)) = number_after_word(s, end) {
+                    let core_end = num_start + (num_end - num_start).min(2);
+                    if date_shaped_exact(&s[start + suffix_offset..core_end]) {
+                        return true;
+                    }
+                }
+            }
+            // Context for the next run. An ordinal suffix
+            // or `de` keeps the digit context (`30th
+            // Feb`, `30 de febrero`); any other word
+            // ends it. The weekday context is only worth
+            // computing when a number actually follows,
+            // and only for a word short enough to end a
+            // weekday name.
+            let keeps_digit = digit_context.is_some()
+                && word.len() <= 2
+                && (word_eq(word, "de")
+                    || ["st", "nd", "rd", "th", "er", "re"]
+                        .iter()
+                        .any(|suffix| word_eq(word, suffix)));
+            if !keeps_digit {
+                digit_context = None;
+            }
+            weekday_context =
+                end - start <= 24 && word.chars().next().is_some_and(weekday_initial) && {
+                    let mut p = end;
+                    while b.get(p).is_some_and(|c| {
+                        c.is_ascii_whitespace() || matches!(c, b',' | b':' | b';' | b'.' | b'-')
+                    }) {
+                        p += 1;
+                    }
+                    b.get(p).is_some_and(u8::is_ascii_digit)
+                        && (is_weekday_word(word)
+                            // The words that can end a
+                            // multi-word or hyphenated
+                            // weekday name (`thứ hai`,
+                            // `segunda-feira`) need the
+                            // prefix check; every other
+                            // word is judged alone, since
+                            // the run boundary in front of
+                            // it is a word boundary.
+                            || ([
+                                "feira", "hai", "ba", "tư", "năm", "sáu", "bảy", "nhật",
+                                "ятниця",
+                            ]
+                            .iter()
+                            .any(|ending| word_eq(word, ending))
+                                && prefix_ends_with_weekday(&s[..end])))
+                };
+            prefix_has_alnum = true;
+            prefix_has_non_ws = true;
+        } else {
+            let ch = if byte < 0x80 {
+                byte as char
+            } else {
+                s[pos..].chars().next().unwrap()
+            };
+            pos += ch.len_utf8();
+            if ch.is_alphanumeric() {
+                prefix_has_alnum = true;
+            }
+            if !ch.is_whitespace() {
+                prefix_has_non_ws = true;
+            }
+            // Punctuation that cannot sit between a
+            // weekday name / day number and its statement
+            // ends that context (`Monday # 5 2099` and
+            // `30 # Feb` state no date).
+            if !(ch.is_whitespace() || matches!(ch, ',' | ':' | ';' | '.' | '-')) {
+                weekday_context = false;
+            }
+            if !(ch.is_whitespace() || matches!(ch, ',' | '-' | '/' | '.' | '_')) {
+                digit_context = None;
+            }
+        }
+    }
+    false
+}
+
+/// Weekday names in every language the shape checks
+/// recognise, full and abbreviated, shared by the
+/// weekday-context check and the far sweep.
+const WEEKDAY_NAMES: &[&str] = &[
+    // English.
+    "monday",
+    "mon",
+    "tuesday",
+    "tue",
+    "tues",
+    "wednesday",
+    "wed",
+    "thursday",
+    "thu",
+    "thur",
+    "thurs",
+    "friday",
+    "fri",
+    "saturday",
+    "sat",
+    "sunday",
+    "sun",
+    // German / Dutch.
+    "montag",
+    "dienstag",
+    "mittwoch",
+    "donnerstag",
+    "freitag",
+    "samstag",
+    "sonnabend",
+    "sonntag",
+    "mo",
+    "di",
+    "mi",
+    "do",
+    "fr",
+    "sa",
+    "so",
+    "maandag",
+    "dinsdag",
+    "woensdag",
+    "donderdag",
+    "vrijdag",
+    "zaterdag",
+    "zondag",
+    "ma",
+    "wo",
+    "vr",
+    "za",
+    "zo",
+    // French.
+    "lundi",
+    "mardi",
+    "mercredi",
+    "jeudi",
+    "vendredi",
+    "samedi",
+    "dimanche",
+    "lun",
+    "mar",
+    "mer",
+    "jeu",
+    "ven",
+    "sam",
+    "dim",
+    // Spanish / Portuguese / Italian.
+    "lunes",
+    "martes",
+    "miércoles",
+    "miercoles",
+    "jueves",
+    "viernes",
+    "sábado",
+    "sabado",
+    "domingo",
+    "mié",
+    "mie",
+    "jue",
+    "vie",
+    "sáb",
+    "sab",
+    "dom",
+    "segunda-feira",
+    "terça-feira",
+    "terca-feira",
+    "quarta-feira",
+    "quinta-feira",
+    "sexta-feira",
+    "segunda",
+    "terça",
+    "terca",
+    "quarta",
+    "quinta",
+    "sexta",
+    "seg",
+    "ter",
+    "qua",
+    "qui",
+    "sex",
+    "lunedì",
+    "lunedi",
+    "martedì",
+    "martedi",
+    "mercoledì",
+    "mercoledi",
+    "giovedì",
+    "giovedi",
+    "venerdì",
+    "venerdi",
+    "domenica",
+    "gio",
+    // Polish.
+    "poniedziałek",
+    "poniedzialek",
+    "wtorek",
+    "środa",
+    "sroda",
+    "czwartek",
+    "piątek",
+    "piatek",
+    "sobota",
+    "niedziela",
+    "pon",
+    "wt",
+    "śr",
+    "sr",
+    "czw",
+    "pt",
+    "sob",
+    "niedz",
+    // Russian / Ukrainian.
+    "понедельник",
+    "вторник",
+    "среда",
+    "четверг",
+    "пятница",
+    "суббота",
+    "воскресенье",
+    "пн",
+    "вт",
+    "ср",
+    "чт",
+    "пт",
+    "сб",
+    "вс",
+    "понеділок",
+    "вівторок",
+    "середа",
+    "четвер",
+    "пʼятниця",
+    "п'ятниця",
+    "субота",
+    "неділя",
+    "нд",
+    // Vietnamese (multi-word and numbered forms).
+    "thứ hai",
+    "thứ ba",
+    "thứ tư",
+    "thứ năm",
+    "thứ sáu",
+    "thứ bảy",
+    "chủ nhật",
+    "thứ 2",
+    "thứ 3",
+    "thứ 4",
+    "thứ 5",
+    "thứ 6",
+    "thứ 7",
+    // CJK.
+    "月曜日",
+    "火曜日",
+    "水曜日",
+    "木曜日",
+    "金曜日",
+    "土曜日",
+    "日曜日",
+    "月曜",
+    "火曜",
+    "水曜",
+    "木曜",
+    "金曜",
+    "土曜",
+    "日曜",
+    "星期一",
+    "星期二",
+    "星期三",
+    "星期四",
+    "星期五",
+    "星期六",
+    "星期日",
+    "星期天",
+    "周一",
+    "周二",
+    "周三",
+    "周四",
+    "周五",
+    "周六",
+    "周日",
+    "周天",
+    "礼拜一",
+    "礼拜二",
+    "礼拜三",
+    "礼拜四",
+    "礼拜五",
+    "礼拜六",
+    "礼拜日",
+    "礼拜天",
+    "월요일",
+    "화요일",
+    "수요일",
+    "목요일",
+    "금요일",
+    "토요일",
+    "일요일",
+];
+
+/// `WEEKDAY_NAMES` sorted by bytes, so a single word
+/// can be recognised as a weekday name by binary search
+/// instead of a scan of the whole list. The far sweep
+/// checks many words in a huge garbage value, where the
+/// scan would dominate its cost.
+const WEEKDAY_NAMES_SORTED: [&str; WEEKDAY_NAMES.len()] = {
+    let mut sorted = [""; WEEKDAY_NAMES.len()];
+    let mut i = 0;
+    while i < WEEKDAY_NAMES.len() {
+        sorted[i] = WEEKDAY_NAMES[i];
+        i += 1;
+    }
+    // Bubble sort by byte order (const-evaluated once).
+    let mut i = 0;
+    while i < sorted.len() {
+        let mut j = 0;
+        while j + 1 < sorted.len() - i {
+            let a = sorted[j].as_bytes();
+            let b = sorted[j + 1].as_bytes();
+            let mut k = 0;
+            let mut greater = false;
+            let mut decided = false;
+            while k < a.len() && k < b.len() {
+                if a[k] != b[k] {
+                    greater = a[k] > b[k];
+                    decided = true;
+                    break;
+                }
+                k += 1;
+            }
+            if !decided {
+                greater = a.len() > b.len();
+            }
+            if greater {
+                let tmp = sorted[j];
+                sorted[j] = sorted[j + 1];
+                sorted[j + 1] = tmp;
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    sorted
+};
+
+/// Whether `word` alone is a weekday name,
+/// case-insensitively. Multi-word and hyphenated names
+/// (`thứ hai`, `segunda-feira`) are not single words;
+/// the far sweep falls back to
+/// [`prefix_ends_with_weekday`] for the words that can
+/// end one. The word is lowercased into a stack buffer
+/// (no weekday name is longer than 24 bytes) and
+/// binary-searched, so checking a word in dense junk
+/// costs a handful of comparisons.
+fn is_weekday_word(word: &str) -> bool {
+    if word.len() > 24 {
+        return false;
+    }
+    let mut buf = [0_u8; 24];
+    let mut len = 0_usize;
+    for ch in word.chars() {
+        for lower in ch.to_lowercase() {
+            let mut tmp = [0_u8; 4];
+            let encoded = lower.encode_utf8(&mut tmp);
+            if len + encoded.len() > buf.len() {
+                return false;
+            }
+            buf[len..len + encoded.len()].copy_from_slice(encoded.as_bytes());
+            len += encoded.len();
+        }
+    }
+    WEEKDAY_NAMES_SORTED
+        .binary_search_by(|name| name.as_bytes().cmp(&buf[..len]))
+        .is_ok()
+}
+
+// The length gate in `is_weekday_word` relies on this
+// bound holding for every listed name.
+const _: () = {
+    let mut i = 0;
+    while i < WEEKDAY_NAMES.len() {
+        assert!(WEEKDAY_NAMES[i].len() <= 24);
+        i += 1;
+    }
+};
+
 /// Whether `prefix` ends with a weekday name — English or
 /// another language, full or abbreviated, optionally behind
 /// an article or other junk (`am Montag, `, `junk Monday
@@ -1758,218 +2941,6 @@ fn leading_junk_first_run(s: &str) -> bool {
 /// date context. The name must start at a word boundary, so
 /// a longer word merely ending in one does not count.
 fn prefix_ends_with_weekday(prefix: &str) -> bool {
-    const WEEKDAYS: &[&str] = &[
-        // English.
-        "monday",
-        "mon",
-        "tuesday",
-        "tue",
-        "tues",
-        "wednesday",
-        "wed",
-        "thursday",
-        "thu",
-        "thur",
-        "thurs",
-        "friday",
-        "fri",
-        "saturday",
-        "sat",
-        "sunday",
-        "sun",
-        // German / Dutch.
-        "montag",
-        "dienstag",
-        "mittwoch",
-        "donnerstag",
-        "freitag",
-        "samstag",
-        "sonnabend",
-        "sonntag",
-        "mo",
-        "di",
-        "mi",
-        "do",
-        "fr",
-        "sa",
-        "so",
-        "maandag",
-        "dinsdag",
-        "woensdag",
-        "donderdag",
-        "vrijdag",
-        "zaterdag",
-        "zondag",
-        "ma",
-        "wo",
-        "vr",
-        "za",
-        "zo",
-        // French.
-        "lundi",
-        "mardi",
-        "mercredi",
-        "jeudi",
-        "vendredi",
-        "samedi",
-        "dimanche",
-        "lun",
-        "mar",
-        "mer",
-        "jeu",
-        "ven",
-        "sam",
-        "dim",
-        // Spanish / Portuguese / Italian.
-        "lunes",
-        "martes",
-        "miércoles",
-        "miercoles",
-        "jueves",
-        "viernes",
-        "sábado",
-        "sabado",
-        "domingo",
-        "mié",
-        "mie",
-        "jue",
-        "vie",
-        "sáb",
-        "sab",
-        "dom",
-        "segunda-feira",
-        "terça-feira",
-        "terca-feira",
-        "quarta-feira",
-        "quinta-feira",
-        "sexta-feira",
-        "segunda",
-        "terça",
-        "terca",
-        "quarta",
-        "quinta",
-        "sexta",
-        "seg",
-        "ter",
-        "qua",
-        "qui",
-        "sex",
-        "lunedì",
-        "lunedi",
-        "martedì",
-        "martedi",
-        "mercoledì",
-        "mercoledi",
-        "giovedì",
-        "giovedi",
-        "venerdì",
-        "venerdi",
-        "domenica",
-        "gio",
-        // Polish.
-        "poniedziałek",
-        "poniedzialek",
-        "wtorek",
-        "środa",
-        "sroda",
-        "czwartek",
-        "piątek",
-        "piatek",
-        "sobota",
-        "niedziela",
-        "pon",
-        "wt",
-        "śr",
-        "sr",
-        "czw",
-        "pt",
-        "sob",
-        "niedz",
-        // Russian / Ukrainian.
-        "понедельник",
-        "вторник",
-        "среда",
-        "четверг",
-        "пятница",
-        "суббота",
-        "воскресенье",
-        "пн",
-        "вт",
-        "ср",
-        "чт",
-        "пт",
-        "сб",
-        "вс",
-        "понеділок",
-        "вівторок",
-        "середа",
-        "четвер",
-        "пʼятниця",
-        "п'ятниця",
-        "субота",
-        "неділя",
-        "нд",
-        // Vietnamese (multi-word and numbered forms).
-        "thứ hai",
-        "thứ ba",
-        "thứ tư",
-        "thứ năm",
-        "thứ sáu",
-        "thứ bảy",
-        "chủ nhật",
-        "thứ 2",
-        "thứ 3",
-        "thứ 4",
-        "thứ 5",
-        "thứ 6",
-        "thứ 7",
-        // CJK.
-        "月曜日",
-        "火曜日",
-        "水曜日",
-        "木曜日",
-        "金曜日",
-        "土曜日",
-        "日曜日",
-        "月曜",
-        "火曜",
-        "水曜",
-        "木曜",
-        "金曜",
-        "土曜",
-        "日曜",
-        "星期一",
-        "星期二",
-        "星期三",
-        "星期四",
-        "星期五",
-        "星期六",
-        "星期日",
-        "星期天",
-        "周一",
-        "周二",
-        "周三",
-        "周四",
-        "周五",
-        "周六",
-        "周日",
-        "周天",
-        "礼拜一",
-        "礼拜二",
-        "礼拜三",
-        "礼拜四",
-        "礼拜五",
-        "礼拜六",
-        "礼拜日",
-        "礼拜天",
-        "월요일",
-        "화요일",
-        "수요일",
-        "목요일",
-        "금요일",
-        "토요일",
-        "일요일",
-    ];
     // Only the tail can end in a weekday name (the longest
     // is well under 64 bytes, with its preceding char), so
     // a long junk prefix is not lowercased whole.
@@ -1990,7 +2961,7 @@ fn prefix_ends_with_weekday(prefix: &str) -> bool {
         // name before any comparison. (This runs per
         // compact-month anchor in dense junk.)
         let last = tail.as_bytes()[tail.len() - 1].to_ascii_lowercase();
-        return WEEKDAYS.iter().any(|weekday| {
+        return WEEKDAY_NAMES.iter().any(|weekday| {
             weekday.as_bytes().last() == Some(&last)
                 && tail.len() >= weekday.len()
                 && tail[tail.len() - weekday.len()..].eq_ignore_ascii_case(weekday)
@@ -2001,7 +2972,7 @@ fn prefix_ends_with_weekday(prefix: &str) -> bool {
         });
     }
     let trimmed = tail.to_lowercase();
-    WEEKDAYS.iter().any(|weekday| {
+    WEEKDAY_NAMES.iter().any(|weekday| {
         trimmed.ends_with(weekday)
             && trimmed[..trimmed.len() - weekday.len()]
                 .chars()
@@ -23987,10 +24958,9 @@ mod tests {
         applied.push(format!("{}30 Smarch 2099", "junk ".repeat(100)));
         applied.push("é".repeat(50_000));
         applied.push("hello ".repeat(20_000));
-        // Past the leading-scan bound the fallback is kept
-        // deliberately, so a huge hand-edited value cannot
-        // make validation scan without limit.
-        applied.push(format!("{} 2099-06-10", "x".repeat(9_000)));
+        // A stated date past the bounded leading scan is
+        // refused by the far sweep instead (pinned in
+        // crafted_first_run_far_and_long_core_is_rejected).
         for first_run in &applied {
             let mut valid = file_entry(&mcr.to_string_lossy(), Frequency::Daily);
             valid.first_run = first_run.clone();
@@ -24004,23 +24974,26 @@ mod tests {
     }
 
     /// The leading-junk scan bounds are deliberate and
-    /// pinned at their exact edges. A statement starting
-    /// exactly 8192 bytes in is still rejected, one
-    /// starting at 8193 keeps the specified garbage
-    /// fallback — including when a multibyte character
-    /// straddles the bound, since the offset is in bytes.
-    /// A plainly-stated core of exactly 160 bytes behind
-    /// junk is rejected; the same core padded to 161
-    /// bytes of internal whitespace keeps the fallback,
-    /// while at the start of the string it is judged
-    /// whole and rejected at either length, and a long
-    /// fraction or zone behind junk is still rejected
-    /// through its short core. Dense junk inside the
-    /// bound (`123456 `, `1 `, `1-2 ` repeated to ~8 KB)
-    /// states no date and applies: it is the shape that
-    /// makes every anchor try candidate ends, so it also
-    /// pins that the bounded scan stays cheap enough to
-    /// run on every apply.
+    /// pinned at their exact edges: they are where the
+    /// bounded scan hands over to the linear far sweep,
+    /// not where a stated date stops counting. A
+    /// statement starting exactly 8192 bytes in is
+    /// rejected by the bounded scan, one starting at
+    /// 8193 by the far sweep — including when a multibyte
+    /// character straddles the bound, since the offset is
+    /// in bytes. A plainly-stated core of exactly 160
+    /// bytes behind junk is rejected by the bounded scan;
+    /// the same core padded to 161 bytes of internal
+    /// whitespace is rejected by the far sweep, while at
+    /// the start of the string it is judged whole and
+    /// rejected at either length, and a long fraction or
+    /// zone behind junk is still rejected through its
+    /// short core. Dense junk inside the bound (`123456 `,
+    /// `1 `, `1-2 ` repeated to ~8 KB) states no date and
+    /// applies: it is the shape that makes every anchor
+    /// try candidate ends, so it also pins that the
+    /// bounded scan stays cheap enough to run on every
+    /// apply.
     #[test]
     fn crafted_first_run_scan_bounds_are_pinned() {
         let dir = tmpdir("invalid_first_run_bounds");
@@ -24047,10 +25020,18 @@ mod tests {
             format!("{}2099-06-10", "x".repeat(8192)),
             format!("{}2099-06-10", "é".repeat(4096)),
             format!("{}é2099-06-10", "x".repeat(8190)),
-            // Core of exactly 160 bytes behind junk, and
-            // the same statement at the start judged whole
-            // at 161 bytes too.
+            // Statement starting one byte past the bound,
+            // including a multibyte character straddling
+            // it, refused by the far sweep.
+            format!("{}2099-06-10", "x".repeat(8193)),
+            format!("{}é2099-06-10", "x".repeat(8191)),
+            format!("{}x2099-06-10", "é".repeat(4096)),
+            // Core of exactly 160 bytes behind junk, the
+            // same core padded one byte past the statement
+            // bound, and the statement at the start judged
+            // whole at either length.
             format!("junk {}", padded(160)),
+            format!("junk {}", padded(161)),
             padded(160),
             padded(161),
             // Long statements behind junk, rejected
@@ -24072,15 +25053,6 @@ mod tests {
         assert!(store.all.is_empty(), "{:?}", store.all);
 
         let applied: Vec<String> = vec![
-            // Statement starting one byte past the bound,
-            // including a multibyte character straddling
-            // it.
-            format!("{}2099-06-10", "x".repeat(8193)),
-            format!("{}é2099-06-10", "x".repeat(8191)),
-            format!("{}x2099-06-10", "é".repeat(4096)),
-            // Core padded one byte past the statement
-            // bound behind junk.
-            format!("junk {}", padded(161)),
             // A long fraction that parses to the stated
             // instant still applies.
             format!("2099-06-10T09:15:00.{}", "0".repeat(500)),
@@ -24098,6 +25070,149 @@ mod tests {
                 "{first_run:.80}"
             );
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A plainly stated date past the bounded leading
+    /// scan — behind a megabyte of junk, in the middle of
+    /// a huge value, or padded with thousands of spaces
+    /// inside its core — is refused by the linear far
+    /// sweep instead of silently taking the fallback
+    /// while `apply` reports success. The garbage forms
+    /// that keep the fallback inside the bound keep it at
+    /// any distance, and dense junk stating no date stays
+    /// cheap: the sweep is linear, so a megabyte of the
+    /// shapes that make the bounded scan try candidate
+    /// ends at every anchor still validates in well under
+    /// the generous bound asserted here (a quadratic sweep
+    /// would take minutes at this size).
+    #[test]
+    fn crafted_first_run_far_and_long_core_is_rejected() {
+        let junk = "junk ".repeat(20_000); // 100 KB
+        let rejected: Vec<String> = vec![
+            // Complete and strongly incomplete numeric
+            // statements, at the end and in the middle.
+            format!("{} 2099-02-30", "x".repeat(1_000_000)),
+            format!("{junk}2099-02-30 {junk}"),
+            format!("{junk}10/06/2099"),
+            format!("{junk}2099 06 10"),
+            format!("{junk}1-2-3"),
+            format!("{junk}2099-02"),
+            format!("{junk}30/02"),
+            format!("{junk}-2099 06"),
+            format!("{junk}abc20990230"),
+            format!("{junk}2099-W06-1"),
+            // Month-name statements, complete, incomplete,
+            // glued to junk, and ending inside a longer
+            // word after a day number.
+            format!("{junk}30 Feb 2099"),
+            format!("{junk}Feb 2099"),
+            format!("{junk}junkFeb 2099"),
+            format!("{junk}30 Februaryx"),
+            // CJK and Vietnamese statements.
+            format!("{junk}2099年2月30日"),
+            format!("{junk}30 tháng 2 năm 2099"),
+            format!("{junk}tháng 2 năm 2099"),
+            // Weakly incomplete statements promoted by a
+            // weekday name in front of them.
+            format!("{junk}Monday 5 2099"),
+            format!("{junk}Montag, 02.06"),
+            format!("{junk}Monday 209906"),
+            format!("{junk}thứ hai 5 2099"),
+            format!("{junk}segunda-feira 5 2099"),
+            format!("{junk}niedziela 5 2099"),
+            // Cores padded far past the 160-byte statement
+            // bound with internal whitespace.
+            format!("junk 2099 06{}1", " ".repeat(5_000)),
+            format!("{junk}2099 06{}1", " ".repeat(5_000)),
+            format!("junk 30{}Feb 2099", " ".repeat(5_000)),
+        ];
+        for (index, first_run) in rejected.iter().enumerate() {
+            let mut m = entry(Frequency::Daily);
+            m.first_run = first_run.clone();
+            assert!(
+                invalid_first_run(&m).is_some(),
+                "must reject case {index}: {:.80}...{:.40}",
+                first_run,
+                &first_run[first_run.len().saturating_sub(40)..]
+            );
+        }
+
+        let applied: Vec<String> = vec![
+            // Weak fragments, a bare year/time and a
+            // version-like number behind generic junk.
+            format!("{junk}5 2099"),
+            format!("{junk}02.06"),
+            format!("{junk}2099"),
+            format!("{junk}09:15"),
+            format!("{junk}version 1.2.3"),
+            // An unknown month word, a compact month fused
+            // to letters, a month or Vietnamese month with
+            // no complete statement, and a weekday with
+            // only a time after it.
+            format!("{junk}30 Smarch 2099"),
+            format!("{junk}xFeb 2099"),
+            format!("{junk}februarq 2099"),
+            format!("{junk}Mayonnaise 5 2099"),
+            format!("{junk}abc209906"),
+            format!("{junk}Feb"),
+            format!("{junk}tháng 2"),
+            format!("{junk}Monday 09:15"),
+            // Documented far-sweep limit: a weakly
+            // incomplete statement behind a weekday name
+            // glued to other letters keeps the fallback.
+            format!("{junk}junkMonday 5 2099"),
+        ];
+        for first_run in &applied {
+            let mut m = entry(Frequency::Daily);
+            m.first_run = first_run.clone();
+            assert_eq!(invalid_first_run(&m), None, "must apply: {:.80}", first_run);
+        }
+
+        // Dense junk stating no date, a megabyte of each
+        // shape: linear cost, still applied.
+        for first_run in [
+            "123456 ".repeat(150_000),
+            "1 ".repeat(500_000),
+            "1-2 ".repeat(262_144),
+            "hello 5 ".repeat(131_072),
+            "February x ".repeat(95_000),
+            "30 Smarch 2099 ".repeat(70_000),
+            "é".repeat(500_000),
+        ] {
+            let mut m = entry(Frequency::Daily);
+            m.first_run = first_run;
+            let started = std::time::Instant::now();
+            assert_eq!(invalid_first_run(&m), None, "{:.80}", m.first_run);
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(5),
+                "dense junk validation must stay linear: {:.80} took {:?}",
+                m.first_run,
+                started.elapsed()
+            );
+        }
+
+        // The same outcomes through `apply`: a stated date
+        // behind a megabyte of junk fails, weak garbage at
+        // the same distance applies.
+        let dir = tmpdir("invalid_first_run_far");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mcr = dir.join("dated.mcr");
+        fs::write(&mcr, "DELAY : 1\n").unwrap();
+        let rec = Rec::default();
+        let env = test_env(rec.clone(), dir.join("LaunchAgents"));
+        let store = ScheduledMacros::at_path(dir.join("scheduled.json"));
+        let mut m = file_entry(&mcr.to_string_lossy(), Frequency::OneTime);
+        m.first_run = format!("{}2099-02-30", "junk ".repeat(200_000));
+        match store.apply(&m, &env) {
+            ApplyOutcome::Failed(e) => assert!(e.contains("FirstRun"), "{e}"),
+            other => panic!("far stated date must fail, got {other:?}"),
+        }
+        assert!(rec.calls().is_empty(), "{:?}", rec.calls());
+        let mut valid = file_entry(&mcr.to_string_lossy(), Frequency::Daily);
+        valid.first_run = format!("{}5 2099", "junk ".repeat(200_000));
+        assert_eq!(store.apply(&valid, &env), ApplyOutcome::Applied);
         let _ = fs::remove_dir_all(&dir);
     }
 
