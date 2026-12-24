@@ -1165,6 +1165,24 @@ pub fn build_window_exists_regex(pattern: &str) -> Option<WindowExistsRegex> {
     })
 }
 
+/// Whether a window caption names nothing: empty, or only
+/// whitespace and collation-ignorable chars (soft hyphen,
+/// zero-width space — paste artefacts `trim` does not remove).
+/// Such a caption is invisible in the command list and no real
+/// window title is named by it, so every window command treats
+/// it as blank: CLOSE/SWITCH/MOVE and WAIT FOR WINDOW error at
+/// playback, the IF window commands match nothing, and every
+/// edit dialog rejects it at save time. Shared by playback, the
+/// backend title matchers and the dialogs so a caption a dialog
+/// accepts never errors — or silently does nothing — at
+/// playback. Explicit match-any spellings (`*`, `.*`) are not
+/// blank and keep working.
+pub fn window_caption_is_blank(caption: &str) -> bool {
+    caption
+        .chars()
+        .all(|c| c.is_whitespace() || is_collation_ignorable(c))
+}
+
 /// One-title predicate of `WinApi.WindowExists` (IF WINDOW EXISTS /
 /// WAIT FOR WINDOW): with a compiled regex (already `IgnoreCase`, `None`
 /// when the pattern was invalid — `catch { match = false }`) it is a
@@ -1194,8 +1212,9 @@ pub fn window_exists_item_match_warned(
     // matches any title containing spaces), so WAIT FOR WINDOW
     // would return at once in appear mode — or wait for every
     // window to close in disappear mode — instead of waiting
-    // for the named window.
-    if title.trim().is_empty() {
+    // for the named window. An ignorable-only caption names
+    // nothing the same way (see [`window_caption_is_blank`]).
+    if window_caption_is_blank(title) {
         return false;
     }
     match regex {
@@ -1876,6 +1895,40 @@ mod tests {
         assert!(!like("", "?"));
         // `?` refuses `\n` even as the sole char.
         assert!(!like("\n", "?"));
+    }
+
+    #[test]
+    fn window_exists_blank_caption_matches_nothing() {
+        // IF WINDOW EXISTS / WAIT FOR WINDOW item match: a blank
+        // caption (hand-edited file; the dialogs reject it) must
+        // match nothing, and so must a caption of only
+        // collation-ignorable chars — invisible in the list, it
+        // names no window, even one whose title literally
+        // contains the soft hyphen. Real captions with ignorables
+        // around them and explicit match-any spellings keep
+        // working.
+        for blank in ["", "   ", "\t", "\u{AD}", " \u{200B} ", "\u{FEFF}\u{2060}"] {
+            assert!(
+                !window_exists_in_titles(["Untitled\u{AD} - Notepad"], blank, false),
+                "caption {blank:?}"
+            );
+            assert!(
+                !window_exists_in_titles(["Untitled\u{AD} - Notepad"], blank, true),
+                "caption {blank:?} regex"
+            );
+        }
+        assert!(window_exists_in_titles(
+            ["Untitled - Notepad"],
+            "Notepad",
+            false
+        ));
+        assert!(window_exists_in_titles(
+            ["x\u{AD}Notepad"],
+            "\u{AD}Notepad",
+            false
+        ));
+        assert!(window_exists_in_titles(["Untitled - Notepad"], "*", false));
+        assert!(window_exists_in_titles(["Untitled - Notepad"], ".*", true));
     }
 
     #[test]
