@@ -507,7 +507,30 @@ pub struct TriggerChord {
 /// ahead of the trigger with its release gated reads as
 /// the trigger's own hold; and a trigger tap that drained
 /// whole ahead of a genuine tap of the same key leaves two
-/// balanced taps, of which the tail-most is taken.
+/// balanced taps, of which the tail-most is taken. No
+/// list-only rule separates these: every such list is
+/// identical to its auto-repeat mirror. Delay magnitude
+/// does not help — the initial repeat delay is user
+/// configuration (accessibility settings stretch it to
+/// seconds), so a long gap with no repeat rows is a slow
+/// repeat setting exactly as plausibly as a release and
+/// re-press whose release the gate dropped, and a short
+/// gap is a fast repeat setting as plausibly as a fast
+/// re-press. Move rows do not help — holding the chord
+/// while moving the mouse records the same rows as
+/// releasing, moving, and re-pressing. Modifier rows do
+/// not help — auto-repeat of the main key continues
+/// across a modifier release or re-press, so a bare or
+/// re-chorded second press is a repeat exactly as
+/// plausibly as a genuine re-press. The trim therefore
+/// errs toward removing the segment: leaving a repeat
+/// behind would play the pause/stop chord itself back
+/// (with pause-held pairing synthesizing its release),
+/// while eating a genuine re-press loses one press made
+/// inside the dispatch race. Separating the two would
+/// need the backend to mark the trigger's exact recorded
+/// row or flag repeat presses, neither of which the
+/// chord identity carries.
 pub fn remove_last_key_event_for_trigger(
     commands: &mut Vec<SharedCommand>,
     enable_keyboard_recording: bool,
@@ -4359,6 +4382,143 @@ mod tests {
         assert_eq!(cmds.len(), 4);
         assert!(remove_last_key_event_for_trigger(&mut cmds, true, None));
         assert_eq!(keys(&cmds), vec![(162, KeyDown), (0x52, KeyDown)]);
+    }
+
+    /// Pin the re-press residual documented on
+    /// [`remove_last_key_event_for_trigger`]: a second press
+    /// of the trigger key separated only by delay, move, or
+    /// modifier rows is trimmed as auto-repeat at every
+    /// delay magnitude and modifier shape, because each
+    /// list is identical to its held-trigger mirror (slow
+    /// repeat settings, holding the chord while moving the
+    /// mouse, repeat continuing across a modifier change).
+    /// Two balanced taps likewise lose the tail-most, and a
+    /// genuine press held into the chord is eaten with it.
+    /// Keeping any of these would risk playing the
+    /// pause/stop chord itself back.
+    #[test]
+    fn trim_for_trigger_repress_shape_reads_as_auto_repeat() {
+        let down = |vk: i32| {
+            shared_cmd(KeyboardCommand {
+                key_code: vk,
+                key_event_type: KeyboardEventType::KeyDown,
+            })
+        };
+        let up = |vk: i32| {
+            shared_cmd(KeyboardCommand {
+                key_code: vk,
+                key_event_type: KeyboardEventType::KeyUp,
+            })
+        };
+        let delay = |ms: i32| {
+            shared_cmd(DelayCommand {
+                pause_in_milliseconds: ms,
+                randomize: false,
+                randomize_milliseconds: 0,
+            })
+        };
+        let mv = || {
+            shared_cmd(MouseCommand {
+                mouse_event_code: MouseEventCodes::Move,
+                ..Default::default()
+            })
+        };
+        let keys = |cmds: &[SharedCommand]| -> Vec<(i32, KeyboardEventType)> {
+            cmds.iter().filter_map(keyboard_info).collect()
+        };
+        let ctrl_r = Some(TriggerChord {
+            key: 0x52,
+            modifiers: HotkeyModifiers::CONTROL,
+        });
+        use KeyboardEventType::{KeyDown, KeyUp};
+
+        // Long delay and move rows between the presses, the
+        // second press balanced: still the repeat segment;
+        // only the delay/move rows survive.
+        let mut cmds = vec![
+            down(162),
+            down(0x52),
+            delay(5_000),
+            mv(),
+            mv(),
+            down(0x52),
+            up(0x52),
+            up(162),
+        ];
+        assert!(remove_last_key_event_for_trigger(&mut cmds, true, ctrl_r));
+        assert_eq!(keys(&cmds), Vec::new());
+        assert_eq!(cmds.len(), 3);
+
+        // The same shape at a short, repeat-like delay trims
+        // identically — magnitude is not consulted.
+        let mut cmds = vec![
+            down(162),
+            down(0x52),
+            delay(250),
+            down(0x52),
+            up(0x52),
+            up(162),
+        ];
+        assert!(remove_last_key_event_for_trigger(&mut cmds, true, ctrl_r));
+        assert!(cmds.is_empty());
+
+        // Modifier released before the second press: a bare
+        // second press is repeat across the release, not a
+        // genuine bare re-press, and goes with the chord.
+        let mut cmds = vec![
+            down(162),
+            down(0x52),
+            up(162),
+            delay(5_000),
+            down(0x52),
+            up(0x52),
+        ];
+        assert!(remove_last_key_event_for_trigger(&mut cmds, true, ctrl_r));
+        assert!(cmds.is_empty());
+
+        // Modifier cycled between the presses: the second
+        // main press still joins the segment; the modifier
+        // re-press itself is a genuine row after the trigger
+        // and stays, to pair or chord after resume.
+        let mut cmds = vec![
+            down(162),
+            down(0x52),
+            up(162),
+            down(162),
+            down(0x52),
+            up(0x52),
+        ];
+        assert!(remove_last_key_event_for_trigger(&mut cmds, true, ctrl_r));
+        assert_eq!(keys(&cmds), vec![(162, KeyDown)]);
+
+        // Two balanced taps a long delay apart: the
+        // tail-most is taken as the trigger, the first tap
+        // and its modifier stay whole.
+        let mut cmds = vec![
+            down(162),
+            down(0x52),
+            up(0x52),
+            delay(5_000),
+            down(0x52),
+            up(0x52),
+            up(162),
+        ];
+        assert!(remove_last_key_event_for_trigger(&mut cmds, true, ctrl_r));
+        assert_eq!(
+            keys(&cmds),
+            vec![(162, KeyDown), (0x52, KeyDown), (0x52, KeyUp), (162, KeyUp)]
+        );
+        assert_eq!(cmds.len(), 5);
+
+        // A genuine press held into the chord (delay/move
+        // rows, then the modifier, then the trigger press)
+        // is eaten with the segment: its mirror is a
+        // subset-matched trigger press whose modifier
+        // completed mid-hold, which must not leak.
+        let mut cmds = vec![down(0x52), delay(5_000), mv(), down(162), down(0x52)];
+        assert!(remove_last_key_event_for_trigger(&mut cmds, true, ctrl_r));
+        assert_eq!(keys(&cmds), Vec::new());
+        assert_eq!(cmds.len(), 2);
     }
 
     /// End to end: record starts, the pause chord is the first
