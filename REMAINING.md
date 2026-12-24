@@ -7,6 +7,35 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Three more audit slices merged 2026-12-24
+  (merged head 1929ce65, targeted green `-j1`:
+  app lib first_run/payload_name_kind 11/0,
+  ui lib undo/redo 63/0 Xvfb; slice Windows
+  cross-check pass): non-ISO and near-ISO
+  date-shaped FirstRun values (slash/dot/
+  compact, lowercase t, comma fraction, AM/PM,
+  malformed zone) are now rejected with a clear
+  failure instead of silently falling back to
+  now+5min or an unbounded recurrence while
+  reporting Applied; add/delete/replace undo
+  restores the exact row objects from a strong
+  snapshot instead of re-parsing the joined
+  payload, so multiline filenames no longer
+  invent rows and guard-skipped dormant fields
+  (WAIT FOR USER chord) survive; and Windows
+  device-namespace spellings classify like the
+  canonical name — only the exact verbatim
+  prefix skips trailing-dot/space folding,
+  while alternate-stream suffixes fold even
+  under verbatim (Linux/macOS stay exact).
+  Residuals: textual/month-name, week/ordinal
+  and mixed-separator FirstRun dates keep the
+  garbage fallback, undo fallback re-parse when
+  the snapshot row is already in the document,
+  8.3 short-name pack spelling needs a
+  filesystem lookup, Windows paths not yet run
+  on a real machine, DOC-20, maintainer
+  decisions, glyph/halftone oracle.
+- Three more audit slices merged 2026-12-24
   (merged head 5c6352a3, targeted green `-j1`:
   app lib firstrun/pack-name 5/0, ui lib
   undo 31/0 + dormant-state 4/0 Xvfb; slice
