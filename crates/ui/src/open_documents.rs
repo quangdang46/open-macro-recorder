@@ -812,4 +812,111 @@ mod tests {
             assert_eq!(file_url_to_path(url), None, "{url}");
         }
     }
+
+    /// Filename identity through the URL spelling: a literal `+`
+    /// is a plus (file URLs are not form-encoded), and encoded
+    /// `?`/`#` are filename characters, not a query/fragment —
+    /// only the literal delimiters rejected above are. Getting
+    /// either wrong opens a different file than the one named.
+    #[test]
+    fn file_url_keeps_plus_and_encoded_delimiters_verbatim() {
+        assert_eq!(
+            file_url_to_path("file:///tmp/a+b.mcr"),
+            Some(PathBuf::from("/tmp/a+b.mcr"))
+        );
+        assert_eq!(
+            file_url_to_path("file://localhost/tmp/what%3F%23.mcr"),
+            Some(PathBuf::from("/tmp/what?#.mcr"))
+        );
+    }
+
+    /// The global queue the shell tick drains: empty batches
+    /// never pend (Welcome must not be suppressed by a no-op
+    /// event), batches drain oldest first, and draining empties
+    /// the queue so a later tick does not reopen the same files.
+    /// No other test touches the global queue.
+    #[test]
+    fn global_queue_pends_and_drains_oldest_first() {
+        let _ = drain_open_documents();
+        queue_open_documents(OpenDocumentsBatch::default());
+        assert!(!has_pending_open_documents());
+        let make_first = || OpenDocumentsBatch {
+            paths: vec![PathBuf::from("/tmp/first.mcr")],
+            skipped: Vec::new(),
+        };
+        let make_second = || OpenDocumentsBatch {
+            paths: vec![PathBuf::from("/tmp/second.mcr")],
+            skipped: vec!["third was not opened.".to_string()],
+        };
+        queue_open_documents(make_first());
+        queue_open_documents(make_second());
+        assert!(has_pending_open_documents());
+        assert_eq!(
+            drain_open_documents(),
+            vec![make_first(), make_second()]
+        );
+        assert!(!has_pending_open_documents());
+        assert!(drain_open_documents().is_empty());
+    }
+
+    /// The path cap is queue-wide, not per batch: paths already
+    /// queued behind a modal count against the room a later
+    /// batch gets, and the excess is counted in that batch's
+    /// summary rather than displacing the earlier documents.
+    #[test]
+    fn queue_path_cap_counts_paths_already_queued() {
+        let mut queue = Vec::new();
+        push_batch(
+            &mut queue,
+            OpenDocumentsBatch {
+                paths: (0..200)
+                    .map(|i| PathBuf::from(format!("/tmp/early{i}.mcr")))
+                    .collect(),
+                skipped: Vec::new(),
+            },
+        );
+        push_batch(
+            &mut queue,
+            OpenDocumentsBatch {
+                paths: (0..100)
+                    .map(|i| PathBuf::from(format!("/tmp/late{i}.mcr")))
+                    .collect(),
+                skipped: Vec::new(),
+            },
+        );
+        let total: usize = queue.iter().map(|b| b.paths.len()).sum();
+        assert_eq!(total, MAX_QUEUED_PATHS);
+        assert_eq!(queue[0].paths.len(), 200);
+        assert_eq!(queue[1].paths.len(), MAX_QUEUED_PATHS - 200);
+        assert_eq!(
+            queue[1].paths[0],
+            PathBuf::from("/tmp/late0.mcr"),
+            "the later batch keeps its earliest paths, in order"
+        );
+        let summary = queue[1].skipped.last().unwrap();
+        assert!(summary.contains("44 more"), "{summary}");
+    }
+
+    /// Duplicate deliveries are kept, not de-duplicated here:
+    /// the drop planner opens the first macro and names every
+    /// other path, so collapsing a repeated path in the queue
+    /// would silently swallow a document the user was promised
+    /// a notice for.
+    #[test]
+    fn classify_keeps_duplicate_paths_for_the_planner_notice() {
+        let batch = classify_open_document_urls([
+            Some("file:///tmp/a.mcr".to_string()),
+            Some("file:///tmp/a.mcr".to_string()),
+            Some("file://localhost/tmp/a.mcr".to_string()),
+        ]);
+        assert_eq!(
+            batch.paths,
+            vec![
+                PathBuf::from("/tmp/a.mcr"),
+                PathBuf::from("/tmp/a.mcr"),
+                PathBuf::from("/tmp/a.mcr"),
+            ]
+        );
+        assert!(batch.skipped.is_empty(), "{:?}", batch.skipped);
+    }
 }

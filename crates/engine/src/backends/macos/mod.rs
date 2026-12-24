@@ -1784,7 +1784,7 @@ impl PlatformHost for MacosHost {
     /// tunnel that might never come up. The Linux `nmcli --wait`
     /// and Windows dial-dialog arms both block until activation
     /// settles; this arm now does too, bounded by the same ~65 s
-    /// (a credential prompt needs longer than `run_tool`'s 5 s).
+    /// (a credential prompt needs longer than `run_tool_stoppable`'s 5 s).
     /// A failure is a playback error: the following commands must
     /// not run believing the VPN is up.
     fn connect_vpn(&self, name: &str) {
@@ -2351,17 +2351,12 @@ fn macos_app_dirs() -> Vec<std::path::PathBuf> {
     crate::backends::macos_pure::bare_name_app_dirs(macos_home_dir().as_deref())
 }
 
-/// `Run` waits `WaitForExit(5000)` — same bounded-wait contract.
-/// Returns the failure message (see
-/// `macos_pure::tool_failure_message`) instead of only logging it,
-/// so the caller can queue it for the GUI: stderr alone is
-/// invisible there.
-fn run_tool(exe: &str, args: &[&str], what: &str) -> Option<String> {
-    run_tool_stoppable(exe, args, what, &|| false)
-}
-
-/// [`run_tool`] polling the playback stop flag — see
-/// [`run_apple_script_stoppable`].
+/// `Run` waits `WaitForExit(5000)` — same bounded-wait contract,
+/// polling the playback stop flag (see
+/// [`run_apple_script_stoppable`]). Returns the failure message
+/// (see `macos_pure::tool_failure_message`) instead of only
+/// logging it, so the caller can queue it for the GUI: stderr
+/// alone is invisible there.
 fn run_tool_stoppable(
     exe: &str,
     args: &[&str],

@@ -14,9 +14,10 @@
 //! `vk_by_key_name` (e.g. `--abortkey Q --abortkeymod 2`). A VK code
 //! is a byte (0..=255): the runner's trailer parser drops anything
 //! above 255 to unbound, so larger values are rejected here instead
-//! of compiling into a hotkey that can never fire; negative values
-//! are legal — the engine's `vk <= 0` guard skips registration,
-//! failing closed. Abort and pause on the same chord (alias
+//! of compiling into a hotkey that can never fire; `0`, `none`/`None`,
+//! `KeyCode0` and negative values are legal explicit unbinds — the
+//! engine's `vk <= 0` guard skips registration, failing closed.
+//! Abort and pause on the same chord (alias
 //! spellings included) are likewise rejected: the runner arms
 //! abort first, so pause would silently never fire.
 //! Long options also accept the `--name=value` form.
@@ -61,19 +62,60 @@ const USAGE: &str = "usage: openrecorder-compile <input.mcr> -o <output.exe> \
      (long options also accept --name=value; use -- before a dash-leading \
      input path; VK codes must be within -65535..=255)";
 
-fn parse_key(value: &str) -> Result<i32> {
+/// Whether `s` is shaped like a decimal integer (optional sign,
+/// then digits) — used to tell an overflowing VK code apart from
+/// an unrecognised key name when `i32` parsing fails.
+fn is_integer_shaped(s: &str) -> bool {
+    let digits = s.strip_prefix(|c| c == '+' || c == '-').unwrap_or(s);
+    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn parse_key(value: &str, flag: &str) -> Result<i32> {
     // `.NET int.TryParse` accepts surrounding whitespace — trim so
     // `--abortkey " 81 "` behaves like the specified behaviour.
     let trimmed = value.trim();
+    if trimmed.is_empty() {
+        bail!("{flag} requires a non-empty value");
+    }
     let vk = if let Ok(vk) = trimmed.parse::<i32>() {
         vk
+    } else if is_integer_shaped(trimmed) {
+        // A plain integer that `i32` cannot hold is an out-of-range
+        // VK code, not an unrecognised key name.
+        bail!(
+            "{flag}: VK code `{}` out of range — expected -65535..=255",
+            app::bounded_display_line(trimmed)
+        );
     } else {
         let vk = eng::vk_by_key_name(trimmed);
         if vk != 0 {
             vk
+        } else if trimmed.eq_ignore_ascii_case("none")
+            || trimmed
+                .strip_prefix("KeyCode")
+                .is_some_and(|tail| tail.trim().parse::<i32>() == Ok(0))
+        {
+            // `vk_by_key_name` returns 0 both for an unknown name
+            // and for the recognised unbound spellings — `none`
+            // (the name shown for VK 0) and the `KeyCode0` escape,
+            // exactly as the edit dialog keeps both valid. They
+            // mean the same explicit unbind as `--abortkey 0`, so
+            // they must not bail as "unrecognised".
+            0
+        } else if trimmed
+            .strip_prefix("KeyCode")
+            .is_some_and(|tail| is_integer_shaped(tail.trim()))
+        {
+            // `KeyCode<digits>` past `i32` range: recognised shape,
+            // out-of-range code (in-range tails returned above via
+            // `vk_by_key_name`, including the range check below).
+            bail!(
+                "{flag}: VK code `{}` out of range — expected -65535..=255",
+                app::bounded_display_line(trimmed)
+            );
         } else {
             bail!(
-                "unrecognised key `{}` — pass a VK code or a key name",
+                "{flag}: unrecognised key `{}` — pass a VK code or a key name",
                 app::bounded_display_line(value)
             )
         }
@@ -86,22 +128,28 @@ fn parse_key(value: &str) -> Result<i32> {
     // `PlaybackEngine` skips `vk <= 0` registration, so `-1` fails
     // closed as an explicit unbind.
     if !(-0xFFFF..=0xFF).contains(&vk) {
-        bail!("VK code {vk} out of range — expected -65535..=255");
+        bail!("{flag}: VK code {vk} out of range — expected -65535..=255");
     }
     Ok(vk)
 }
 
-fn parse_mod(value: &str) -> Result<i32> {
+fn parse_mod(value: &str, flag: &str) -> Result<i32> {
     // Trim like `parse_key`: `.NET int.TryParse` accepts surrounding
     // whitespace, so `--abortkeymod " 2"` works like `--abortkey " 81 "`.
-    let v: i32 = value.trim().parse().with_context(|| {
-        format!(
-            "--*mod expects a HotkeyModifiers bitmask 0-15, got `{}`",
+    if value.trim().is_empty() {
+        bail!("{flag} requires a non-empty value");
+    }
+    // Name the flag the user actually typed (like `parse_bool_flag`
+    // does) instead of a generic `--*mod`, and keep the message to
+    // the expected shape rather than a raw integer-parse error.
+    let v: i32 = value.trim().parse().map_err(|_| {
+        anyhow::anyhow!(
+            "{flag} expects a HotkeyModifiers bitmask 0-15, got `{}`",
             app::bounded_display_line(value)
         )
     })?;
     if !(0..=15).contains(&v) {
-        bail!("--*mod expects a HotkeyModifiers bitmask 0-15, got {v}");
+        bail!("{flag} expects a HotkeyModifiers bitmask 0-15, got {v}");
     }
     Ok(v)
 }
@@ -400,18 +448,20 @@ fn parse_args_from(argv: &[OsString], mut args: Args) -> Result<Parsed> {
                 args.runner = Some(opt_path_value!(name, "--runner"));
             }
             "--abortkey" => {
-                args.settings.abort_play_key = parse_key(&opt_value!(inline_val, name, numeric))?;
+                args.settings.abort_play_key =
+                    parse_key(&opt_value!(inline_val, name, numeric), name)?;
             }
             "--abortkeymod" => {
                 args.settings.abort_play_key_mod =
-                    eng::HotkeyModifiers(parse_mod(&opt_value!(inline_val, name, numeric))?);
+                    eng::HotkeyModifiers(parse_mod(&opt_value!(inline_val, name, numeric), name)?);
             }
             "--pausekey" => {
-                args.settings.pause_play_key = parse_key(&opt_value!(inline_val, name, numeric))?;
+                args.settings.pause_play_key =
+                    parse_key(&opt_value!(inline_val, name, numeric), name)?;
             }
             "--pausekeymod" => {
                 args.settings.pause_play_key_mod =
-                    eng::HotkeyModifiers(parse_mod(&opt_value!(inline_val, name, numeric))?);
+                    eng::HotkeyModifiers(parse_mod(&opt_value!(inline_val, name, numeric), name)?);
             }
             "--hideplaybox" => {
                 saw_bool_flag = true;
@@ -1253,6 +1303,98 @@ mod tests {
         }
         // A genuinely unknown name still bails.
         assert!(parse(&["in.mcr", "-o", "out.exe", "--abortkey", "Bogus"]).is_err());
+    }
+
+    #[test]
+    fn unbound_key_spellings_accepted_and_errors_name_the_flag() {
+        // `vk_by_key_name` returns 0 for an unknown name AND for
+        // the recognised unbound spellings, so `--abortkey
+        // KeyCode0` / `--abortkey none` used to bail as
+        // "unrecognised key" while `--abortkey 0` and
+        // `--abortkey KeyCode-1` compiled as the explicit unbind
+        // they are. Every spelling of unbound must behave alike,
+        // for both hotkeys.
+        for spelling in [
+            "0",
+            "-0",
+            "KeyCode0",
+            "KeyCode-0",
+            "KeyCode+0",
+            "KeyCode00",
+            "KeyCode 0",
+            " KeyCode0 ",
+            "none",
+            "None",
+            "NONE",
+        ] {
+            let a = args_of(
+                parse(&["in.mcr", "-o", "out.exe", "--abortkey", spelling])
+                    .unwrap_or_else(|e| panic!("--abortkey {spelling:?}: {e:#}")),
+            );
+            assert_eq!(a.settings.abort_play_key, 0, "--abortkey {spelling:?}");
+            let a = args_of(
+                parse(&["in.mcr", "-o", "out.exe", "--pausekey", spelling])
+                    .unwrap_or_else(|e| panic!("--pausekey {spelling:?}: {e:#}")),
+            );
+            assert_eq!(a.settings.pause_play_key, 0, "--pausekey {spelling:?}");
+        }
+        // A typo still bails instead of silently unbinding — the
+        // `KeyCode` escape stays case-sensitive — and the error
+        // names the flag that was actually typed.
+        for (flag, bad) in [
+            ("--abortkey", "Bogus"),
+            ("--pausekey", "Bogus"),
+            ("--abortkey", "keycode0"),
+            ("--abortkey", "KeyCode"),
+            ("--abortkey", "KeyCode5x"),
+        ] {
+            let err = parse(&["in.mcr", "-o", "out.exe", flag, bad]).unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains(&format!("{flag}: unrecognised key `{bad}`")),
+                "{flag} {bad}: {msg}"
+            );
+        }
+        // An integer past `i32` range is an out-of-range VK code,
+        // not an unrecognised name, in both spellings.
+        for bad in ["99999999999999999999", "KeyCode99999999999999999999"] {
+            let err = parse(&["in.mcr", "-o", "out.exe", "--abortkey", bad]).unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(msg.contains("--abortkey: VK code"), "{bad}: {msg}");
+            assert!(msg.contains("out of range"), "{bad}: {msg}");
+            assert!(!msg.contains("unrecognised"), "{bad}: {msg}");
+        }
+        // Whitespace-only values are empty values, not a key/mod
+        // named by invisible characters.
+        for flag in ["--abortkey", "--pausekeymod"] {
+            let err = parse(&["in.mcr", "-o", "out.exe", flag, "  "]).unwrap_err();
+            assert!(
+                format!("{err:#}").contains(&format!("{flag} requires a non-empty value")),
+                "{flag}: {err:#}"
+            );
+        }
+        // `--*mod` errors name the typed flag too, without leaking
+        // a raw integer-parse error.
+        for (flag, bad) in [("--pausekeymod", "bogus"), ("--abortkeymod", "16")] {
+            let err = parse(&["in.mcr", "-o", "out.exe", flag, bad]).unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains(&format!(
+                    "{flag} expects a HotkeyModifiers bitmask 0-15, got"
+                )),
+                "{flag} {bad}: {msg}"
+            );
+            assert!(!msg.contains("--*mod"), "{flag} {bad}: {msg}");
+            assert!(!msg.contains("invalid digit"), "{flag} {bad}: {msg}");
+        }
+        // The boolean neighbours already name their flag and the
+        // expected values; pin `--licensed` alongside the existing
+        // `--hideplaybox`/`--blockinput` checks.
+        let err = parse(&["in.mcr", "-o", "out.exe", "--licensed=1"]).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("--licensed expects true or false, got `1`"),
+            "{err:#}"
+        );
     }
 
     #[test]
