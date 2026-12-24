@@ -23802,7 +23802,7 @@ mod tests {
         let owned: Vec<String> = (0..6).map(|i| format!("rot-{i}")).collect();
         let spellings: Vec<&str> = owned.iter().map(String::as_str).collect();
         let probe = |p: &str| {
-            std::thread::sleep(StdDuration::from_millis(20));
+            std::thread::sleep(StdDuration::from_millis(100));
             SchedFileKey {
                 is_file: true,
                 hard: None,
@@ -23816,13 +23816,16 @@ mod tests {
             }
         };
 
-        // Batch 1: ~4 of 6 probes fit the 90ms ceiling.
+        // Batch 1: ~4 of 6 probes fit the 450ms ceiling.
+        // Timings are scaled up (100ms probes) so parallel
+        // test load cannot starve the head past the ceiling
+        // and flake the batch-1 assertions.
         let timed_out: Mutex<Option<HashMap<String, Instant>>> = Mutex::new(None);
         let mut rotation: Vec<String> = Vec::new();
         let keys = sched_file_keys_bounded(
             &spellings,
-            StdDuration::from_millis(500),
-            StdDuration::from_millis(90),
+            StdDuration::from_millis(2500),
+            StdDuration::from_millis(450),
             &timed_out,
             &mut rotation,
             probe,
@@ -23859,8 +23862,8 @@ mod tests {
         let probed_in_worker = Arc::clone(&probed);
         let keys = sched_file_keys_bounded(
             &spellings,
-            StdDuration::from_millis(500),
-            StdDuration::from_millis(90),
+            StdDuration::from_millis(2500),
+            StdDuration::from_millis(450),
             &timed_out,
             &mut rotation,
             move |p| {
