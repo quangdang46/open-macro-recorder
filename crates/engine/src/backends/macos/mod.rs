@@ -1438,8 +1438,12 @@ impl PlatformHost for MacosHost {
     ) {
         match self.open_file_checked_stoppable(path, arguments, run_as_admin, is_stopped) {
             Ok(()) => self.forget_backend_warning_key("open-file-failed"),
-            Err(e) => self
+            // Stop landing during the launcher/prompt wait, with
+            // the launch then failing, stays silent instead of
+            // queueing the failure warning for the abort.
+            Err(e) if !is_stopped() => self
                 .log_and_queue_warning("open-file-failed", format!("could not open {path}: {e}")),
+            Err(_) => {}
         }
     }
 
@@ -1712,7 +1716,12 @@ impl PlatformHost for MacosHost {
             .stderr(Stdio::piped());
         match output_with_timeout_stoppable(cmd, Duration::from_secs(65), is_stopped) {
             Some(out) if out.status.success() => {}
-            Some(out) => panic!("scutil exited with {} connecting to {name:?}", out.status),
+            // A failure verdict arriving as stop lands stays
+            // silent, like the Linux VPN arm.
+            Some(out) if !is_stopped() => {
+                panic!("scutil exited with {} connecting to {name:?}", out.status)
+            }
+            Some(_) => return,
             None if is_stopped() => return,
             None => panic!("scutil did not finish connecting to {name:?}"),
         }
@@ -1740,7 +1749,8 @@ impl PlatformHost for MacosHost {
                             seen_connecting = true;
                         }
                         Some("Disconnected")
-                            if seen_connecting || started.elapsed() > Duration::from_secs(5) =>
+                            if (seen_connecting || started.elapsed() > Duration::from_secs(5))
+                                && !is_stopped() =>
                         {
                             panic!(
                                 "VPN {name:?} disconnected before connecting \
@@ -1750,7 +1760,7 @@ impl PlatformHost for MacosHost {
                         _ => {}
                     }
                 }
-                Some(out) => {
+                Some(out) if !is_stopped() => {
                     let stderr = String::from_utf8_lossy(&out.stderr);
                     let detail = stderr.lines().map(str::trim).find(|l| !l.is_empty());
                     match detail {
@@ -1763,10 +1773,11 @@ impl PlatformHost for MacosHost {
                         }
                     }
                 }
+                Some(_) => return,
                 None if is_stopped() => return,
                 None => panic!("scutil --nc status did not finish for {name:?}"),
             }
-            if std::time::Instant::now() >= deadline {
+            if std::time::Instant::now() >= deadline && !is_stopped() {
                 panic!("VPN {name:?} did not reach Connected within 65s");
             }
             std::thread::sleep(Duration::from_millis(250));
