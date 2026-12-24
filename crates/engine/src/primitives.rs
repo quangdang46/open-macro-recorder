@@ -1057,6 +1057,20 @@ pub fn keycode_escape_tail(key: &str) -> Option<String> {
     culture_contains(key, "KeyCode").then(|| keycode_tail(key))
 }
 
+/// Whether `key` is the recognised unbound spelling: `"none"` (the
+/// name `key_name_by_vk` shows for VK 0; the hotkey surfaces show
+/// `"None"`). [`vk_by_key_name`] returns 0 for it exactly as for an
+/// unknown name, so callers that reject unknown names (the edit
+/// dialog, `--abortkey`/`--pausekey`) use this to tell an explicit
+/// unbind apart from a typo. Recognition matches the lookup's own
+/// name matching — surrounding whitespace (NBSP included) is
+/// trimmed and case is ignored, like every other key name
+/// (`"enter"`, `"f5"`) — while a collation-ignorable inside the
+/// word (`"no\u{AD}ne"`) stays unknown, as in any other name.
+pub fn is_unbound_key_name(key: &str) -> bool {
+    key.trim().eq_ignore_ascii_case("none")
+}
+
 /// Port of `KeyboardCommand.GetCodeByKey` — inverse of `key_name_by_vk`,
 /// including the `"KeyCode<n>"` escape and the Return/Enter,
 /// Prior/PageUP / Next/PageDOWN and Snapshot/PrintScreen aliases
@@ -1679,6 +1693,22 @@ mod tests {
         // stored spelling of key 0 on purpose).
         assert_eq!(vk_by_key_name("ZZZ_UNKNOWN_KEY"), 0);
         assert_eq!(vk_by_key_name("none"), 0);
+    }
+
+    #[test]
+    fn unbound_key_name_recognition_is_case_insensitive() {
+        // VK 0 displays as "none" in the Keyboard table and "None"
+        // on the hotkey surfaces, and every other key name matches
+        // case-insensitively, so the explicit-unbind spelling must
+        // too — callers use this to accept it while still rejecting
+        // unknown names, which also resolve to 0.
+        for name in ["none", "None", "NONE", "nOnE", " None ", "\u{A0}NONE\u{A0}"] {
+            assert!(is_unbound_key_name(name), "{name:?}");
+            assert_eq!(vk_by_key_name(name), 0, "{name:?}");
+        }
+        for name in ["", "  ", "non", "nonee", "no\u{AD}ne", "KeyCode0", "Enter"] {
+            assert!(!is_unbound_key_name(name), "{name:?}");
+        }
     }
 
     #[test]

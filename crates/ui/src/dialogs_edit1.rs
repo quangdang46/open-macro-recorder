@@ -53,9 +53,9 @@ use openrecorder_engine::commands_wait::{
     wait_process_name_is_blank, wait_window_caption_is_blank,
 };
 use openrecorder_engine::primitives::{
-    canonical_hotkey_vk, culture_contains, hotkey_chords_collide, key_name_by_vk,
-    keycode_escape_tail, vk_by_key_name, CoordinatesMode, HotkeyModifiers, KeyboardEventType,
-    MouseEventCodes,
+    canonical_hotkey_vk, culture_contains, hotkey_chords_collide, is_unbound_key_name,
+    key_name_by_vk, keycode_escape_tail, vk_by_key_name, CoordinatesMode, HotkeyModifiers,
+    KeyboardEventType, MouseEventCodes,
 };
 use openrecorder_engine::PlatformHost;
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
@@ -1235,8 +1235,10 @@ impl KeyboardDraft {
         // Both combos are editable: an unknown key name used to store
         // vk 0 and an unknown event silently became KeyUp, so a typo
         // saved a different command than the one on screen. Reject
-        // instead. "none" (the load display for a stored vk 0) and an
-        // explicit in-range "KeyCode<n>" stay valid.
+        // instead. "none" (the load display for a stored vk 0; any
+        // case, like the "None" the hotkey surfaces show and every
+        // other key name here) and an explicit in-range
+        // "KeyCode<n>" stay valid.
         let key_code = vk_by_key_name(&key);
         // Recognition through the lookup's own escape tail, so a
         // spelling it accepts for other codes (`\u{212A}eyCode5`)
@@ -1245,7 +1247,7 @@ impl KeyboardDraft {
         let typed_keycode =
             keycode_escape_tail(key.trim()).and_then(|tail| tail.trim().parse::<i32>().ok());
         if !(0..=1000).contains(&key_code)
-            || (key_code == 0 && key.trim() != "none" && typed_keycode != Some(0))
+            || (key_code == 0 && !is_unbound_key_name(&key) && typed_keycode != Some(0))
         {
             return Err(DialogReject::Message("Enter a valid key please"));
         }
@@ -2842,6 +2844,42 @@ mod tests {
                 .apply(&mut cmd)
                 .unwrap_or_else(|_| panic!("key {good:?} rejected"));
             assert_eq!(cmd.key_code, 0, "key {good:?}");
+        }
+    }
+
+    #[test]
+    fn keyboard_apply_unbound_name_any_case() {
+        // VK 0 loads as "none" here but the hotkey surfaces show
+        // "None", `--abortkey`/`--pausekey` accept any case, and
+        // every other key name in this combo matches
+        // case-insensitively ("enter", "f5") — typing "None" used
+        // to be rejected as an invalid key instead of unbinding.
+        for name in ["none", "None", "NONE", "nOnE", " None ", "\u{A0}NONE\u{A0}"] {
+            let mut cmd = KeyboardCommand {
+                key_code: 65,
+                key_event_type: KeyboardEventType::KeyPress,
+            };
+            let mut draft = KeyboardDraft::load(&cmd).unwrap();
+            draft.key_index = -1;
+            draft.key_text = name.to_string();
+            draft
+                .apply(&mut cmd)
+                .unwrap_or_else(|_| panic!("unbound spelling {name:?} rejected"));
+            assert_eq!(cmd.key_code, 0, "{name:?}");
+            // Reopening shows the canonical load display.
+            assert_eq!(KeyboardDraft::load(&cmd).unwrap().key_text, "none");
+        }
+        // Near-misses stay invalid and do not mutate the command.
+        let mut cmd = KeyboardCommand {
+            key_code: 65,
+            ..Default::default()
+        };
+        let mut draft = KeyboardDraft::load(&cmd).unwrap();
+        draft.key_index = -1;
+        for bad in ["non", "nonee", "no\u{AD}ne"] {
+            draft.key_text = bad.to_string();
+            assert!(draft.apply(&mut cmd).is_err(), "key {bad:?}");
+            assert_eq!(cmd.key_code, 65, "rejected key {bad:?} mutated cmd");
         }
     }
 

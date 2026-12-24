@@ -72,9 +72,9 @@ pub use mcr_write::{
 pub use playback::{PlaybackEngine, PlaybackEvent};
 pub use primitives::{
     canonical_hotkey_vk, effective_hotkey_chord, hotkey_chords_collide, is_armable_hotkey_vk,
-    key_name_by_vk, keycode_escape_tail, keys_representation, vk_by_key_name,
-    ClipboardCompareType, CoordinatesMode,
-    HotkeyModifiers, KeyboardEventType, MouseEventCodes, Rect, ShutdownType,
+    is_unbound_key_name, key_name_by_vk, keycode_escape_tail, keys_representation, vk_by_key_name,
+    ClipboardCompareType, CoordinatesMode, HotkeyModifiers, KeyboardEventType, MouseEventCodes,
+    Rect, ShutdownType,
 };
 pub use recording::{
     merge_recorded, remove_last_key_event, remove_last_key_event_for_trigger,

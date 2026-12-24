@@ -1362,6 +1362,17 @@ mod tests {
         // fixture corpus pins; `none` is that spelling on purpose.
         assert_eq!(key_code_strict("ZZZ_UNKNOWN_KEY"), Ok(0));
         assert_eq!(key_code_strict("none"), Ok(0));
+        // The unbound spelling loads as key 0 in any case (the
+        // hotkey surfaces display "None") and re-saves canonically,
+        // matching the dialog and `--abortkey`/`--pausekey`.
+        for name in ["None", "NONE", "nOnE"] {
+            assert_eq!(key_code_strict(name), Ok(0), "{name}");
+            assert_eq!(
+                round_trip(&format!("Keyboard : {name} : KeyPress")),
+                "Keyboard : none : KeyPress",
+                "{name}"
+            );
+        }
         assert_eq!(key_code_strict("keycode65"), Ok(0));
     }
 }

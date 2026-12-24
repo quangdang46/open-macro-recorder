@@ -90,7 +90,7 @@ fn parse_key(value: &str, flag: &str) -> Result<i32> {
         let vk = eng::vk_by_key_name(trimmed);
         if vk != 0 {
             vk
-        } else if trimmed.eq_ignore_ascii_case("none")
+        } else if eng::is_unbound_key_name(trimmed)
             || eng::keycode_escape_tail(trimmed)
                 .is_some_and(|tail| tail.trim().parse::<i32>() == Ok(0))
         {
@@ -1329,6 +1329,8 @@ mod tests {
             "none",
             "None",
             "NONE",
+            "nOnE",
+            " None ",
         ] {
             let a = args_of(
                 parse(&["in.mcr", "-o", "out.exe", "--abortkey", spelling])
