@@ -1042,6 +1042,21 @@ pub(crate) fn keycode_tail(key: &str) -> String {
     String::from_utf16_lossy(&key.encode_utf16().skip(7).collect::<Vec<u16>>())
 }
 
+/// The tail [`vk_by_key_name`] would parse for the `KeyCode<n>`
+/// escape, or `None` when the culture-sensitive `IndexOf("KeyCode")`
+/// check misses. Callers that must tell a recognised `KeyCode0`
+/// (VK 0) apart from an unknown name (also VK 0) use this instead
+/// of a verbatim `strip_prefix("KeyCode")`, so their recognition
+/// matches the lookup exactly: `"\u{212A}eyCode0"` (Kelvin sign for
+/// `K`, one UTF-16 unit) is recognised, while a collation-ignorable
+/// inserted in the prefix (`"Key\u{AD}Code0"`) shifts the blind
+/// 7-unit slice onto `"e0"` and is not — the same rejection an
+/// ignorable inside an ordinary name (`"Ent\u{AD}er"`) gets, and
+/// the strict `.mcr` path errors on that spelling too.
+pub fn keycode_escape_tail(key: &str) -> Option<String> {
+    culture_contains(key, "KeyCode").then(|| keycode_tail(key))
+}
+
 /// Port of `KeyboardCommand.GetCodeByKey` — inverse of `key_name_by_vk`,
 /// including the `"KeyCode<n>"` escape and the Return/Enter,
 /// Prior/PageUP / Next/PageDOWN and Snapshot/PrintScreen aliases
@@ -1071,8 +1086,7 @@ pub fn vk_by_key_name(key: &str) -> i32 {
     // aborts the .mcr read. This helper is the non-throwing variant used
     // by UI/CLI callers; the strict parse path lives in
     // `command_parsers::key_vk`. Out-of-range/invalid input yields 0.
-    if culture_contains(key, "KeyCode") {
-        let tail = keycode_tail(key);
+    if let Some(tail) = keycode_escape_tail(key) {
         if let Ok(parsed) = tail.trim().parse::<i32>() {
             return parsed;
         }
@@ -1665,6 +1679,59 @@ mod tests {
         // stored spelling of key 0 on purpose).
         assert_eq!(vk_by_key_name("ZZZ_UNKNOWN_KEY"), 0);
         assert_eq!(vk_by_key_name("none"), 0);
+    }
+
+    #[test]
+    fn keycode_escape_recognition_matches_lookup_for_invisible_chars() {
+        // The `KeyCode` contains-check is culture-sensitive, but the
+        // tail is a blind 7-UTF-16-unit slice: a collation-ignorable
+        // inserted anywhere in the prefix (or between prefix and
+        // digits, or after them) leaves a non-numeric tail, so the
+        // spelling is unknown — exactly like an ignorable inside an
+        // ordinary name, which no entry point matches either. The
+        // strict `.mcr` path errors on the same spellings; accepting
+        // only the zero tail here would make `Key\u{AD}Code0` valid
+        // while `Key\u{AD}Code5` stays invalid.
+        for name in [
+            "Key\u{AD}Code0",
+            "Key\u{200B}Code0",
+            "\u{AD}KeyCode0",
+            "KeyCode\u{AD}0",
+            "KeyCode0\u{AD}",
+            "Key\u{AD}Code5",
+            "Ent\u{AD}er",
+            "\u{AD}Enter",
+            "Enter\u{AD}",
+            "no\u{AD}ne",
+            // NBSP is not collation-ignorable: inside the name it
+            // breaks the match just like any other character.
+            "Key\u{A0}Code0",
+        ] {
+            assert_eq!(vk_by_key_name(name), 0, "{name:?} must stay unknown");
+            let tail = keycode_escape_tail(name);
+            assert!(
+                tail.as_deref()
+                    .is_none_or(|t| t.trim().parse::<i32>().is_err()),
+                "{name:?} tail {tail:?} must not parse as a VK"
+            );
+        }
+        // The Kelvin sign is the one prefix variant that stays
+        // aligned with the 7-unit slice, so it is recognised for
+        // every tail — including 0, which callers distinguish from
+        // an unknown name through the tail, not a verbatim prefix.
+        assert_eq!(vk_by_key_name("\u{212A}eyCode5"), 5);
+        assert_eq!(vk_by_key_name("\u{212A}eyCode0"), 0);
+        assert_eq!(
+            keycode_escape_tail("\u{212A}eyCode0").as_deref(),
+            Some("0")
+        );
+        assert_eq!(keycode_escape_tail("KeyCode0").as_deref(), Some("0"));
+        assert_eq!(keycode_escape_tail("Enter"), None);
+        // NBSP padding is ordinary whitespace padding: the lookup
+        // trims it for names, and the CLI/dialog trim before their
+        // `KeyCode0` recognition, so padded spellings stay valid
+        // there even though the untrimmed escape tail misaligns.
+        assert_eq!(vk_by_key_name("\u{A0}Enter\u{A0}"), 13);
     }
 
     #[test]

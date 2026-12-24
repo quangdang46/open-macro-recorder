@@ -53,8 +53,9 @@ use openrecorder_engine::commands_wait::{
     wait_process_name_is_blank, wait_window_caption_is_blank,
 };
 use openrecorder_engine::primitives::{
-    canonical_hotkey_vk, culture_contains, hotkey_chords_collide, key_name_by_vk, vk_by_key_name,
-    CoordinatesMode, HotkeyModifiers, KeyboardEventType, MouseEventCodes,
+    canonical_hotkey_vk, culture_contains, hotkey_chords_collide, key_name_by_vk,
+    keycode_escape_tail, vk_by_key_name, CoordinatesMode, HotkeyModifiers, KeyboardEventType,
+    MouseEventCodes,
 };
 use openrecorder_engine::PlatformHost;
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
@@ -1237,10 +1238,12 @@ impl KeyboardDraft {
         // instead. "none" (the load display for a stored vk 0) and an
         // explicit in-range "KeyCode<n>" stay valid.
         let key_code = vk_by_key_name(&key);
-        let typed_keycode = key
-            .trim()
-            .strip_prefix("KeyCode")
-            .and_then(|tail| tail.trim().parse::<i32>().ok());
+        // Recognition through the lookup's own escape tail, so a
+        // spelling it accepts for other codes (`\u{212A}eyCode5`)
+        // is accepted for 0 too, while a collation-ignorable in
+        // the prefix stays invalid like one in any other name.
+        let typed_keycode =
+            keycode_escape_tail(key.trim()).and_then(|tail| tail.trim().parse::<i32>().ok());
         if !(0..=1000).contains(&key_code)
             || (key_code == 0 && key.trim() != "none" && typed_keycode != Some(0))
         {
@@ -2801,6 +2804,44 @@ mod tests {
             assert_eq!(cmd.key_code, vk, "{name}");
             let reopened = KeyboardDraft::load(&cmd).unwrap();
             assert_eq!(reopened.key_text, canonical, "display for {name}");
+        }
+    }
+
+    #[test]
+    fn keyboard_apply_invisible_char_spellings_match_lookup() {
+        // Same recognition as `--abortkey`/`--pausekey` and the
+        // `.mcr` path: a collation-ignorable inside the name (or
+        // the `KeyCode` prefix) is invalid for the zero tail just
+        // as for any other code, NBSP padding is trimmed like
+        // other whitespace, and the Kelvin-sign prefix the lookup
+        // accepts for `KeyCode5` is accepted for `KeyCode0`.
+        let mut cmd = KeyboardCommand {
+            key_code: 65,
+            key_event_type: KeyboardEventType::KeyDown,
+        };
+        let mut draft = KeyboardDraft::load(&cmd).unwrap();
+        draft.key_index = -1;
+        for bad in [
+            "Key\u{AD}Code0",
+            "Key\u{200B}Code0",
+            "\u{AD}KeyCode0",
+            "KeyCode\u{AD}0",
+            "KeyCode0\u{AD}",
+            "no\u{AD}ne",
+            "Ent\u{AD}er",
+            "Key\u{A0}Code0",
+        ] {
+            draft.key_text = bad.to_string();
+            assert!(draft.apply(&mut cmd).is_err(), "key {bad:?}");
+            assert_eq!(cmd.key_code, 65, "rejected key {bad:?} mutated cmd");
+        }
+        for good in ["\u{212A}eyCode0", "\u{A0}KeyCode0\u{A0}", "\u{A0}none\u{A0}"] {
+            cmd.key_code = 65;
+            draft.key_text = good.to_string();
+            draft
+                .apply(&mut cmd)
+                .unwrap_or_else(|_| panic!("key {good:?} rejected"));
+            assert_eq!(cmd.key_code, 0, "key {good:?}");
         }
     }
 

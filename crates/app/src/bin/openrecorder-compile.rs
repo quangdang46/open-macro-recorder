@@ -91,8 +91,7 @@ fn parse_key(value: &str, flag: &str) -> Result<i32> {
         if vk != 0 {
             vk
         } else if trimmed.eq_ignore_ascii_case("none")
-            || trimmed
-                .strip_prefix("KeyCode")
+            || eng::keycode_escape_tail(trimmed)
                 .is_some_and(|tail| tail.trim().parse::<i32>() == Ok(0))
         {
             // `vk_by_key_name` returns 0 both for an unknown name
@@ -100,10 +99,14 @@ fn parse_key(value: &str, flag: &str) -> Result<i32> {
             // (the name shown for VK 0) and the `KeyCode0` escape,
             // exactly as the edit dialog keeps both valid. They
             // mean the same explicit unbind as `--abortkey 0`, so
-            // they must not bail as "unrecognised".
+            // they must not bail as "unrecognised". Recognition
+            // goes through the lookup's own escape tail, so the
+            // Kelvin-sign spelling it accepts for other codes
+            // (`\u{212A}eyCode5`) is accepted for 0 too, while a
+            // collation-ignorable in the prefix stays unrecognised
+            // like one inside any other key name.
             0
-        } else if trimmed
-            .strip_prefix("KeyCode")
+        } else if eng::keycode_escape_tail(trimmed)
             .is_some_and(|tail| is_integer_shaped(tail.trim()))
         {
             // `KeyCode<digits>` past `i32` range: recognised shape,
@@ -1395,6 +1398,66 @@ mod tests {
             format!("{err:#}").contains("--licensed expects true or false, got `1`"),
             "{err:#}"
         );
+    }
+
+    #[test]
+    fn key_spellings_with_invisible_chars_match_name_lookup() {
+        // A collation-ignorable pasted into a key name is rejected
+        // for ordinary names (`Ent\u{AD}er`) and the strict `.mcr`
+        // path errors on `Key\u{AD}Code5`, so the `KeyCode0`
+        // unbound spelling must not accept it either — that would
+        // make only the zero tail valid. NBSP padding is plain
+        // whitespace padding and stays accepted; NBSP inside the
+        // name is not ignorable and breaks it.
+        for spelling in [
+            "\u{212A}eyCode0",
+            "\u{212A}eyCode00",
+            "\u{A0}KeyCode0\u{A0}",
+            "\u{A0}none\u{A0}",
+        ] {
+            let a = args_of(
+                parse(&["in.mcr", "-o", "out.exe", "--abortkey", spelling])
+                    .unwrap_or_else(|e| panic!("--abortkey {spelling:?}: {e:#}")),
+            );
+            assert_eq!(a.settings.abort_play_key, 0, "--abortkey {spelling:?}");
+            let a = args_of(
+                parse(&["in.mcr", "-o", "out.exe", "--pausekey", spelling])
+                    .unwrap_or_else(|e| panic!("--pausekey {spelling:?}: {e:#}")),
+            );
+            assert_eq!(a.settings.pause_play_key, 0, "--pausekey {spelling:?}");
+        }
+        for bad in [
+            "Key\u{AD}Code0",
+            "Key\u{200B}Code0",
+            "\u{AD}KeyCode0",
+            "KeyCode\u{AD}0",
+            "KeyCode0\u{AD}",
+            "no\u{AD}ne",
+            "Ent\u{AD}er",
+            "Key\u{A0}Code0",
+        ] {
+            for flag in ["--abortkey", "--pausekey"] {
+                let err = parse(&["in.mcr", "-o", "out.exe", flag, bad]).unwrap_err();
+                assert!(
+                    format!("{err:#}").contains(&format!("{flag}: unrecognised key")),
+                    "{flag} {bad:?}: {err:#}"
+                );
+            }
+        }
+        // The Kelvin-sign escape past `i32` range is an
+        // out-of-range code, not an unrecognised name, matching
+        // the verbatim `KeyCode<digits>` spelling.
+        let err = parse(&[
+            "in.mcr",
+            "-o",
+            "out.exe",
+            "--abortkey",
+            "\u{212A}eyCode99999999999999999999",
+        ])
+        .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("out of range"), "{msg}");
+        assert!(!msg.contains("unrecognised"), "{msg}");
     }
 
     #[test]
