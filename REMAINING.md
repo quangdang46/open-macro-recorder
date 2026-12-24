@@ -7,6 +7,41 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Three more audit slices merged 2026-12-24
+  (merged head b531a08d, targeted green `-j1`:
+  engine recording 87/0, engine clipboard
+  141/0, app first_run 21/0): a genuine
+  re-press of the recording trigger separated
+  only by delay/move/modifier rows is proven
+  indistinguishable from auto-repeat (every
+  candidate signal has an identical-list
+  mirror; trim-miss is worse than trim-extra),
+  pinned with doc — separating it needs the
+  backend to mark the trigger's recorded row
+  or flag repeat presses. Scheduler FirstRun
+  now also rejects year-bearing bracketed weak
+  fragments, ordinal date forms and weak dates
+  behind moment labels (when/due/deadline and
+  localized equivalents), near and far;
+  bracketed day-month behind generic junk,
+  bare ordinals and generic/component labels
+  stay applied as indistinguishable from
+  versions/rankings/rooms. Linux X11 clipboard
+  counter counts an identical-text assertion
+  in grace / after owner death / from a
+  strike pid when rich formats prove a real
+  change (text/html bytes differ from the
+  anchor, or an image target the anchor never
+  offered); subset/byte-identical rich formats
+  stay suppressed and a slow identical
+  takeover by a strike-free pid still counts.
+  Residuals: trigger re-press trim (needs
+  backend row marking), FirstRun bracketed
+  day-month / bare ordinal / generic labels /
+  {}<>-quoted forms behind junk, clipboard
+  text-only identical copies suppressed and
+  strike-free slow takeover counted, DOC-20,
+  maintainer decisions, glyph/halftone oracle.
+- Three more audit slices merged 2026-12-24
   (merged head ae0aa2ea, targeted green `-j1`:
   engine recording 86/0, engine clipboard
   140/0, app first_run 20/0): recording trim now
