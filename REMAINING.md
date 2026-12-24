@@ -7,6 +7,27 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Three more audit slices merged 2026-12-25
+  (merged head aa80aa42, targeted green `-j1`:
+  app scheduler 192/0, ui notice 11/0 and
+  autostart 28/0 Xvfb): launcher autostart
+  heal on Linux now matches desktop handling
+  of malformed entries and `TryExec` guards
+  (empty/invalid-escape `TryExec` no longer
+  marks a healthy entry broken, structurally
+  malformed entries never heal into
+  every-desktop entries, and the `TryExec`
+  probe uses the desktop `access(X_OK)`
+  lookup); the crontab OneTime self-delete
+  vs upsert serialisation pairing is pinned
+  functionally; notice lines are pinned
+  against the full invisible-char set.
+  Residuals: `[ Desktop Entry ]` headers
+  still do not heal (conservative); manual
+  `crontab -e` does not take the app lock;
+  DOC-20, maintainer decisions,
+  glyph/halftone oracle.
+
+- Three more audit slices merged 2026-12-25
   (merged head c5f0f267, targeted green `-j1`:
   engine recent/keycode/unbound exit 0, app
   scheduler 191/0, ui keyboard 16/0 Xvfb),
