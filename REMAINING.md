@@ -7,6 +7,32 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Three more audit slices merged 2026-12-24
+  (merged head c19610ab, targeted green `-j1`:
+  engine clipboard 115/0, app first_run 15/0,
+  ui record/modal 7/0 Xvfb): the two ui record
+  tests failing on base were stale, not a bug -
+  pause-held pairing appends synthesized
+  releases so macros no longer end in orphan
+  downs; tests now pin exact sequences and the
+  trim actually runs; TYPE TEXT keeps a copy
+  made during the snapshot pause (baseline text
+  read before the snapshot, re-check before
+  clear, re-snapshot up to 3x on positive
+  evidence of change, stop aborts before
+  clear); scheduler FirstRun rejects complete
+  or strongly-incomplete dates behind leading
+  junk and weekday names in many languages
+  instead of silently falling back while
+  reporting Applied, legacy garbage still
+  applies. Residuals: same-text/rich-format
+  clipboard changes and the final re-read-to-
+  clear gap need a host change-counter;
+  identifier-shaped junk glued to a date and
+  >160-byte junk still fall back; pause with
+  only the trigger chord recorded keeps the
+  chord as a tap; DOC-20, maintainer
+  decisions, glyph/halftone oracle.
+- Three more audit slices merged 2026-12-24
   (merged head 28fc96f7, targeted green `-j1`:
   engine lib clipboard+csharp 194/0, ui
   modal_suspend 5/0 Xvfb): RUN CSHARP's
