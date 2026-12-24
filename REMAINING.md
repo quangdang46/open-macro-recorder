@@ -7,6 +7,41 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Three more audit slices merged 2026-12-24
+  (merged head e3dc2a88, targeted green `-j1`:
+  engine recording 89/0, engine clipboard
+  143/0 +7 X11-ignored, app first_run 22/0):
+  the Recorder now marks each recorded press
+  row Fresh (release seen since the last down)
+  or Repeat (down-on-down) from its own input
+  feed, so a genuine trigger re-press separated
+  only by delay/move/modifier rows survives the
+  pause/stop trim while held auto-repeat still
+  trims; unmarked/identity-unknown keeps the
+  legacy list-only trim and `.mcr` output is
+  unchanged. Scheduler FirstRun also rejects
+  year-bearing weak fragments quoted in matched
+  `{}`/`<>` behind junk, near and far (incl.
+  `Vec<209906>`); quoted day-month, bare year,
+  template, comma-pair and mismatched quotes
+  stay applied. Linux X11 clipboard counter
+  suppresses a slow strike-free identical-text
+  takeover whose TIMESTAMP equals the anchor's
+  acquisition millisecond (preserved acquisition
+  time) and earns it a strike; no-TIMESTAMP,
+  zero, differing or same-ms values stay
+  no-evidence and count. Residuals: shared-
+  modifier re-press keeps only its bare press,
+  a key held through pause can mark its first
+  post-resume repeat Fresh, disarming the
+  hotkey mid-session breaks the first-exact-
+  press assumption; bracketed/quoted day-month
+  behind junk, bare ordinals and generic labels
+  stay indistinguishable; text-only identical
+  copies still suppress in grace/after-death/
+  strike shapes and a fresh-timestamp preserver
+  still counts; DOC-20, maintainer decisions,
+  glyph/halftone oracle.
+- Three more audit slices merged 2026-12-24
   (merged head b531a08d, targeted green `-j1`:
   engine recording 87/0, engine clipboard
   141/0, app first_run 21/0): a genuine
