@@ -22123,10 +22123,13 @@ pub fn capture_with_cursor_park_located(
 /// [`capture_with_cursor_park_located`] that observes playback
 /// stop: no park/capture starts after abort, the 200 ms park wait
 /// breaks on stop instead of holding a parked cursor for the full
-/// delay, and a stop landing in that wait skips the capture (the
-/// cursor is still restored). The capture host call itself is a
-/// single frame grab and cannot be interrupted once started; the
-/// caller suppresses any side effect after it when stopped.
+/// delay, and a stop landing in that wait skips the capture. The
+/// capture host call itself is a single frame grab and cannot be
+/// interrupted once started; the caller suppresses any side effect
+/// after it when stopped. The cursor restore after the capture is
+/// gated the same way (see `restore_cursor_after_capture`): once
+/// stopped it only undoes this search's own park, and only while
+/// the cursor still sits where the park left it.
 pub fn capture_with_cursor_park_located_stoppable(
     region: Rect,
     host: &dyn PlatformHost,
@@ -22142,6 +22145,9 @@ pub fn capture_with_cursor_park_located_stoppable(
         return None;
     }
     let parked = cursor.is_some_and(|(cx, cy)| region.contains(cx, cy));
+    // Park target plus the bounds it was computed against, kept so
+    // the restore can tell "still parked" from "user moved it".
+    let mut parked_to: Option<((i32, i32), Rect)> = None;
     if parked {
         // wrapping like the specified unchecked int math — an unclamped parsed
         // region can carry i32::MIN/huge edges that would overflow-panic
@@ -22164,15 +22170,13 @@ pub fn capture_with_cursor_park_located_stoppable(
             ny = region.bottom / 2;
         }
         host.set_cursor_pos(nx, ny);
+        parked_to = Some(((nx, ny), bounds));
         pause_execution(200, 0, playback);
         if playback_stopped(playback) {
-            // Aborted during the park wait: restore the cursor and
-            // skip the capture entirely.
-            if let Some((cx, cy)) = cursor {
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    host.set_cursor_pos(cx, cy)
-                }));
-            }
+            // Aborted during the park wait: skip the capture
+            // entirely; the restore only undoes the park (and only
+            // if the user has not grabbed the mouse meanwhile).
+            restore_cursor_after_capture(host, cursor, parked_to, playback);
             return None;
         }
     }
@@ -22183,21 +22187,79 @@ pub fn capture_with_cursor_park_located_stoppable(
     let cap = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         host.capture_screen_rgb24_located(region)
     }));
-    // Specified restores unconditionally after the capture. The restore
-    // itself is best-effort: a panicking host `set_cursor_pos` must not
-    // mask the capture result or the capture panic about to be resumed.
-    // Deliberate divergence: when `get_cursor_pos` fails we skip the
-    // restore — the specified `Cursor.Position` round-trip can't express that
-    // failure and its unconditional `SetCursorPos` would warp the cursor
-    // to (0,0); the path is effectively unreachable.
-    if let Some((cx, cy)) = cursor {
-        let _ =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| host.set_cursor_pos(cx, cy)));
-    }
+    // Unstopped, the restore is unconditional (even when the cursor
+    // was never parked). A stop that landed inside the capture
+    // gates it — see `restore_cursor_after_capture`. Either way the
+    // restore is best-effort: a panicking host call must not mask
+    // the capture result or the capture panic about to be resumed.
+    // Deliberate divergence: when the initial `get_cursor_pos`
+    // fails we skip the restore — warping to a guessed position
+    // would be worse; the path is effectively unreachable.
+    restore_cursor_after_capture(host, cursor, parked_to, playback);
     match cap {
         Ok(c) => c,
         Err(p) => std::panic::resume_unwind(p),
     }
+}
+
+/// Restore the cursor to its pre-capture position.
+///
+/// Unstopped (including the no-playback variants) this is the
+/// unconditional warp the capture has always done. Once playback
+/// has stopped it must not inject a fresh mouse move: if this
+/// search never parked the cursor, a restore warp would yank back
+/// a mouse the user moved while the capture was in flight (a
+/// consent prompt or frame grab can block long enough for that),
+/// and is a redundant injection even when they did not move. If
+/// the search did park the cursor, restoring is undoing its own
+/// move — but only while the cursor still sits where the park
+/// left it; a user who grabbed the mouse meanwhile keeps their
+/// position. "Where the park left it" accepts the park target
+/// itself and that target clamped into the screen bounds (the OS
+/// clamps an off-screen warp to the edge pixel), within a couple
+/// of pixels for absolute-move quantization. When the cursor
+/// query fails at restore time the two cases cannot be told
+/// apart, so nothing is injected. The query is read-only and, on
+/// every backend, neither establishes a session nor prompts.
+///
+/// Known limit: a backend that reports the last injected position
+/// instead of the physical one cannot observe the user moving the
+/// mouse, so a parked restore there still runs — the same as
+/// before this gating, and only ever undoing the park.
+fn restore_cursor_after_capture(
+    host: &dyn PlatformHost,
+    cursor: Option<(i32, i32)>,
+    parked_to: Option<((i32, i32), Rect)>,
+    playback: Option<&dyn crate::host::PlaybackHost>,
+) {
+    let Some((cx, cy)) = cursor else {
+        return;
+    };
+    if playback_stopped(playback) {
+        let Some(((px, py), bounds)) = parked_to else {
+            return;
+        };
+        let now = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| host.get_cursor_pos()));
+        let Ok(Some(now)) = now else {
+            return;
+        };
+        let clamped = if bounds.right > bounds.left && bounds.bottom > bounds.top {
+            (
+                px.clamp(bounds.left, bounds.right - 1),
+                py.clamp(bounds.top, bounds.bottom - 1),
+            )
+        } else {
+            (px, py)
+        };
+        let near = |target: (i32, i32)| {
+            (i64::from(now.0) - i64::from(target.0)).abs() <= 2
+                && (i64::from(now.1) - i64::from(target.1)).abs() <= 2
+        };
+        if !near((px, py)) && !near(clamped) {
+            return;
+        }
+    }
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| host.set_cursor_pos(cx, cy)));
 }
 
 /// Port of the UNCLAMPED region `FindImageCommand.ProcessCommand`
@@ -22354,6 +22416,14 @@ mod tests {
         /// before returning — a stop landing while that call (cursor
         /// query, monitor enumeration, capture) was in flight.
         flip_stop_on: Option<(&'static str, std::sync::Arc<std::sync::atomic::AtomicBool>)>,
+        /// When set, the capture call first moves the cursor here —
+        /// the user grabbing the mouse while the capture (consent
+        /// prompt, frame grab) was in flight. Not logged as an
+        /// event: it is the user's move, not an injected one.
+        move_cursor_on_capture: Option<(i32, i32)>,
+        /// When set, the capture call drops the cursor position —
+        /// the restore-time cursor query then fails.
+        clear_cursor_on_capture: bool,
     }
 
     impl MockHost {
@@ -22369,6 +22439,8 @@ mod tests {
                 monitor_calls: std::sync::atomic::AtomicUsize::new(0),
                 pixel_calls: std::sync::atomic::AtomicUsize::new(0),
                 flip_stop_on: None,
+                move_cursor_on_capture: None,
+                clear_cursor_on_capture: false,
             }
         }
 
@@ -22419,6 +22491,12 @@ mod tests {
             })
         }
         fn capture_screen_rgb24(&self, rect: Rect) -> Option<ScreenCaptureRgb24> {
+            if let Some(pos) = self.move_cursor_on_capture {
+                *self.cursor.lock().unwrap() = Some(pos);
+            }
+            if self.clear_cursor_on_capture {
+                *self.cursor.lock().unwrap() = None;
+            }
             self.maybe_flip_stop("capture");
             self.events
                 .lock()
@@ -23310,6 +23388,101 @@ mod tests {
         assert_eq!(
             search_bitmap_in_capture(&needle, &cap, &host, 0, Some(&stop)),
             Some(Rect::new(0, 0, 1, 1))
+        );
+    }
+
+    #[test]
+    fn cursor_restore_after_stop_in_capture() {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Arc;
+        let armed_capture = || {
+            let flag = Arc::new(AtomicBool::new(false));
+            (Some(("capture", flag.clone())), SharedStop(flag))
+        };
+        // Stop lands inside the capture, cursor was OUTSIDE the
+        // region (never parked) and the user moved the mouse while
+        // the capture was in flight: the restore must not yank the
+        // cursor back to its pre-capture position after the abort.
+        let (flip, stop) = armed_capture();
+        let mut host = MockHost::new(100, 100, 0);
+        *host.cursor.lock().unwrap() = Some((5, 5));
+        host.flip_stop_on = flip;
+        host.move_cursor_on_capture = Some((70, 70));
+        let cap = capture_with_cursor_park_located_stoppable(
+            Rect::new(50, 50, 90, 90),
+            &host,
+            Some(&stop),
+        );
+        assert!(cap.is_some(), "capture itself already ran");
+        assert_eq!(*host.events.lock().unwrap(), vec!["capture:50"]);
+        assert_eq!(*host.cursor.lock().unwrap(), Some((70, 70)));
+
+        // Same, but the user did not move: still no restore warp —
+        // this search never moved the cursor, so restoring after
+        // the abort would be a fresh injection to the same spot.
+        let (flip, stop) = armed_capture();
+        let mut host = MockHost::new(100, 100, 0);
+        *host.cursor.lock().unwrap() = Some((5, 5));
+        host.flip_stop_on = flip;
+        capture_with_cursor_park_located_stoppable(Rect::new(50, 50, 90, 90), &host, Some(&stop));
+        assert_eq!(*host.events.lock().unwrap(), vec!["capture:50"]);
+        assert_eq!(*host.cursor.lock().unwrap(), Some((5, 5)));
+
+        // Stop lands inside the capture, cursor WAS parked and the
+        // user left it at the park spot: restoring is undoing this
+        // search's own move, so it still runs.
+        let (flip, stop) = armed_capture();
+        let mut host = MockHost::new(100, 100, 0);
+        *host.cursor.lock().unwrap() = Some((20, 20));
+        host.flip_stop_on = flip;
+        capture_with_cursor_park_located_stoppable(Rect::new(10, 10, 50, 50), &host, Some(&stop));
+        assert_eq!(
+            *host.events.lock().unwrap(),
+            vec!["cursor:150,10", "capture:10", "cursor:20,20"]
+        );
+        assert_eq!(*host.cursor.lock().unwrap(), Some((20, 20)));
+
+        // Parked, but the user grabbed the mouse during the capture
+        // and moved it away from the park spot before/while
+        // stopping: their position wins, no restore warp.
+        let (flip, stop) = armed_capture();
+        let mut host = MockHost::new(100, 100, 0);
+        *host.cursor.lock().unwrap() = Some((20, 20));
+        host.flip_stop_on = flip;
+        host.move_cursor_on_capture = Some((70, 70));
+        capture_with_cursor_park_located_stoppable(Rect::new(10, 10, 50, 50), &host, Some(&stop));
+        assert_eq!(
+            *host.events.lock().unwrap(),
+            vec!["cursor:150,10", "capture:10"]
+        );
+        assert_eq!(*host.cursor.lock().unwrap(), Some((70, 70)));
+
+        // Parked past the screen edge (150 on a 100-wide screen):
+        // the OS clamps the landing spot to the edge pixel, which
+        // still counts as "left where the park put it".
+        let (flip, stop) = armed_capture();
+        let mut host = MockHost::new(100, 100, 0);
+        *host.cursor.lock().unwrap() = Some((20, 20));
+        host.flip_stop_on = flip;
+        host.move_cursor_on_capture = Some((99, 10));
+        capture_with_cursor_park_located_stoppable(Rect::new(10, 10, 50, 50), &host, Some(&stop));
+        assert_eq!(
+            *host.events.lock().unwrap(),
+            vec!["cursor:150,10", "capture:10", "cursor:20,20"]
+        );
+
+        // Parked, stopped, but the restore-time cursor query
+        // fails: cannot tell whether the user moved the mouse, so
+        // no post-abort injection.
+        let (flip, stop) = armed_capture();
+        let mut host = MockHost::new(100, 100, 0);
+        *host.cursor.lock().unwrap() = Some((20, 20));
+        host.flip_stop_on = flip;
+        host.clear_cursor_on_capture = true;
+        capture_with_cursor_park_located_stoppable(Rect::new(10, 10, 50, 50), &host, Some(&stop));
+        assert_eq!(
+            *host.events.lock().unwrap(),
+            vec!["cursor:150,10", "capture:10"]
         );
     }
 
