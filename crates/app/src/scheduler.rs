@@ -8836,9 +8836,10 @@ fn windows_arg_tokens(args: &str) -> Vec<String> {
 /// with an optional `Z` / `±HH:MM` suffix) for instant
 /// comparison. Returns the instant plus whether an offset was
 /// present: an offset-bearing value is normalised to UTC, a
-/// bare value stays local wall time, and the two frames are
-/// only comparable within themselves. `None` for any other
-/// shape — unknown, not a mismatch.
+/// bare value stays local wall time (the caller converts it
+/// through the local zone when the other side bears an
+/// offset). `None` for any other shape — unknown, not a
+/// mismatch.
 fn xml_boundary_instant(text: &str) -> Option<(NaiveDateTime, bool)> {
     let b = text.as_bytes();
     let digits = |range: std::ops::Range<usize>| -> Option<u32> {
@@ -9048,8 +9049,14 @@ fn schtasks_xml_mismatch(
         // a boundary that may already have fired (rolling it
         // forward to run again). Only an end at or before the
         // start — the trigger deactivates before it can fire —
-        // is drift. The comparison needs both instants in the
-        // same frame; an unreadable start or end stays unknown.
+        // is drift. Same-frame values compare directly. Mixed
+        // frames (one offset-bearing, one bare) still compare:
+        // a bare boundary is wall time on this machine — the
+        // same machine the task runs on — so the local zone
+        // converts it to an instant exactly, except inside a
+        // DST gap/overlap, where the wall reading is ambiguous
+        // and stays unknown. An unreadable start or end also
+        // stays unknown.
         let start = match xml_element_text(triggers, "StartBoundary") {
             Some(text) => xml_boundary_instant(&text),
             // No start element at all: judge against the
@@ -9065,10 +9072,31 @@ fn schtasks_xml_mismatch(
             None => None,
         };
         if let Some((start, start_has_offset)) = start {
+            // Offset-bearing values are already normalised to
+            // UTC; a bare wall value converts through the local
+            // zone, with DST gap/overlap readings unknown.
+            let to_instant = |(value, has_offset): (NaiveDateTime, bool)| {
+                if has_offset {
+                    Some(value)
+                } else {
+                    Local
+                        .from_local_datetime(&value)
+                        .single()
+                        .map(|dt| dt.naive_utc())
+                }
+            };
             let expires_first = end_boundaries.iter().flatten().any(|text| {
-                xml_boundary_instant(text).is_some_and(|(end, end_has_offset)| {
-                    end_has_offset == start_has_offset && end <= start
-                })
+                let Some(end) = xml_boundary_instant(text) else {
+                    return false;
+                };
+                if end.1 == start_has_offset {
+                    end.0 <= start
+                } else {
+                    matches!(
+                        (to_instant((start, start_has_offset)), to_instant(end)),
+                        (Some(start), Some(end)) if end <= start
+                    )
+                }
             });
             if expires_first {
                 return true;
@@ -22461,9 +22489,15 @@ mod tests {
             ("2099-06-10T14:30:00", true),
             ("2099-06-10T14:30:01", false),
             ("2099-06-11T00:00:00", false),
-            // A different frame cannot be compared to the
-            // local start, so it stays unknown.
-            ("2099-06-10T00:00:00Z", false),
+            // Mixed frames compare through the local zone: a
+            // bare start is wall time on this machine, so an
+            // offset-bearing end two days either side of it is
+            // decided in every time zone — and 00:00Z is before
+            // a 14:30 wall start even at UTC+14 (00:30Z), the
+            // earliest instant that wall reading can mean.
+            ("2099-06-08T14:30:00Z", true),
+            ("2099-06-12T14:30:00Z", false),
+            ("2099-06-10T00:00:00Z", true),
             ("not-a-date", false),
         ] {
             assert_eq!(
@@ -22487,6 +22521,48 @@ mod tests {
             &m,
             exe,
             Some(boundary)
+        ));
+        // The reverse mixed frame: an offset-bearing start
+        // against a bare wall end, again decided two days
+        // either side in every time zone.
+        assert!(schtasks_xml_mismatch(
+            &once("2099-06-10T14:30:00+01:00", "2099-06-08T14:30:00"),
+            &m,
+            exe,
+            Some(boundary)
+        ));
+        assert!(!schtasks_xml_mismatch(
+            &once("2099-06-10T14:30:00+01:00", "2099-06-12T14:30:00"),
+            &m,
+            exe,
+            Some(boundary)
+        ));
+        // No StartBoundary element at all: the end is judged
+        // against the recorded boundary registration used.
+        let no_start = |end: &str| {
+            doc(&format!(
+                "<TimeTrigger><EndBoundary>{end}</EndBoundary></TimeTrigger>"
+            ))
+        };
+        assert!(schtasks_xml_mismatch(
+            &no_start("2099-06-10T14:29:59"),
+            &m,
+            exe,
+            Some(boundary)
+        ));
+        assert!(!schtasks_xml_mismatch(
+            &no_start("2099-06-10T14:30:01"),
+            &m,
+            exe,
+            Some(boundary)
+        ));
+        // A CDATA-spelled bound is still a stored bound.
+        m.frequency = Frequency::Daily;
+        assert!(schtasks_xml_mismatch(
+            &daily("<EndBoundary><![CDATA[2099-12-31T00:00:00]]></EndBoundary>"),
+            &m,
+            exe,
+            None
         ));
 
         // Disabled is user intent even with both bounds set.
