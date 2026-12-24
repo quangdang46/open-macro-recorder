@@ -7,6 +7,34 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Three more audit slices merged 2026-12-24
+  (merged head 510102b5, targeted green `-j1`:
+  app compile bin 28/0, ui open_documents 18/0
+  Xvfb; slice macOS engine cross-check
+  aarch64-apple-darwin pass incl. tests): the
+  dead macOS `run_tool` wrapper is removed
+  (no caller on any cfg; the bounded-wait
+  contract doc moved to `run_tool_stoppable`,
+  no other dead helper proven in that file);
+  compile CLI `--abortkey`/`--pausekey` now
+  accept `KeyCode0` (every zero tail) and
+  `none` as the unbound spelling instead of
+  reporting them unrecognised, key/mod errors
+  name the actual flag, i32-overflow values
+  read out-of-range, and whitespace-only
+  values ask for a non-empty value; the macOS
+  open-documents queue audited clean (caps,
+  order, duplicate/overflow accounting and
+  URL filename identity pinned by 4 new
+  tests, no behaviour change). Residuals:
+  culture-ignorable `KeyCode0` variants still
+  unrecognised in the CLI (verbatim prefix
+  only, matching the edit dialog); empty
+  bool-flag value wording; open-documents
+  drain-then-handle refusal shape unproven
+  without a real GUI probe; DOC-20,
+  maintainer decisions, glyph/halftone
+  oracle.
+- Three more audit slices merged 2026-12-24
   (merged head ec6de2f1, targeted green `-j1`:
   app scheduler 190/0, app cli 35/0, engine
   backends 307/0 +23 ignored; macOS engine
