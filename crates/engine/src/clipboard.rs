@@ -139,13 +139,35 @@ pub fn snapshot_all(host: &dyn PlatformHost) -> ClipboardSnapshot {
 }
 
 fn snapshot_all_capped(host: &dyn PlatformHost, max_bytes: usize) -> ClipboardSnapshot {
+    snapshot_all_capped_with_baseline(host, max_bytes, None)
+}
+
+/// [`snapshot_all_capped`] with the text channel already read
+/// (`baseline`, capped at `max_bytes`): the read doubles as the
+/// degraded snapshots' fallback and as the text-only snapshot,
+/// so the TYPE TEXT dance can fingerprint the clipboard before
+/// snapshotting without reading the text twice. Reading the
+/// baseline BEFORE the formats snapshot is load-bearing: a copy
+/// landing between the two then differs from the baseline at
+/// the pre-clear re-check and is re-snapshotted, instead of the
+/// baseline matching the newer copy while the snapshot still
+/// holds the older contents.
+fn snapshot_all_capped_with_baseline(
+    host: &dyn PlatformHost,
+    max_bytes: usize,
+    baseline: Option<ClipboardTextRead>,
+) -> ClipboardSnapshot {
     // Text-channel fallback shared by the degraded snapshots:
     // the text alone may fit/read even when the formats together
     // do not (the same text duplicated across formats, a large
     // or uncopyable non-text payload beside a caption).
-    let fallback_text = |host: &dyn PlatformHost| match host.clipboard_get_text_capped(max_bytes) {
-        ClipboardTextRead::Text(text) => text,
-        ClipboardTextRead::TooLarge => None,
+    let fallback_text = |host: &dyn PlatformHost| match &baseline {
+        Some(ClipboardTextRead::Text(text)) => text.clone(),
+        Some(ClipboardTextRead::TooLarge) => None,
+        None => match host.clipboard_get_text_capped(max_bytes) {
+            ClipboardTextRead::Text(text) => text,
+            ClipboardTextRead::TooLarge => None,
+        },
     };
     match host.clipboard_snapshot_formats_capped(max_bytes) {
         ClipboardFormatsSnapshot::Snapshot(snap) => ClipboardSnapshot::Formats(snap),
@@ -155,13 +177,86 @@ fn snapshot_all_capped(host: &dyn PlatformHost, max_bytes: usize) -> ClipboardSn
         ClipboardFormatsSnapshot::Partial => ClipboardSnapshot::Incomplete {
             fallback_text: fallback_text(host),
         },
-        ClipboardFormatsSnapshot::Unsupported => match host.clipboard_get_text_capped(max_bytes) {
-            ClipboardTextRead::Text(text) => ClipboardSnapshot::Text(text),
-            ClipboardTextRead::TooLarge => ClipboardSnapshot::TooLarge {
-                fallback_text: None,
-            },
-        },
+        ClipboardFormatsSnapshot::Unsupported => {
+            match baseline.unwrap_or_else(|| host.clipboard_get_text_capped(max_bytes)) {
+                ClipboardTextRead::Text(text) => ClipboardSnapshot::Text(text),
+                ClipboardTextRead::TooLarge => ClipboardSnapshot::TooLarge {
+                    fallback_text: None,
+                },
+            }
+        }
     }
+}
+
+/// Snapshot for the TYPE TEXT dance plus the text-channel
+/// baseline read just before it, so a copy made during the
+/// 300 ms snapshot pause can be told from the snapshotted
+/// contents at the pre-clear re-check
+/// ([`clipboard_changed_since_snapshot`]).
+fn snapshot_with_baseline(host: &dyn PlatformHost) -> (ClipboardSnapshot, ClipboardTextRead) {
+    let baseline = host.clipboard_get_text_capped(MAX_CLIPBOARD_SNAPSHOT_BYTES);
+    let snapshot = snapshot_all_capped_with_baseline(
+        host,
+        MAX_CLIPBOARD_SNAPSHOT_BYTES,
+        Some(baseline.clone()),
+    );
+    (snapshot, baseline)
+}
+
+/// Whether the text channel positively differs from the
+/// snapshot-time `baseline` — a copy made after the snapshot
+/// (during the snapshot pause, or while the snapshot itself
+/// was being taken) that the dance's clear would otherwise
+/// destroy and its restore would then overwrite with the
+/// older snapshot. Only positive evidence counts, mirroring
+/// [`clipboard_changed_since`]: a failed read on either side
+/// (`Text(None)`) cannot tell a newer copy from a transient
+/// failure, and two oversize reads cannot tell one huge copy
+/// from another, so both keep the original snapshot. A
+/// current text past the baseline's length (`TooLarge` at
+/// that cap) or one that now fits under the snapshot cap
+/// where the baseline did not is provably different.
+///
+/// The text channel is all the dance can compare: the
+/// all-formats snapshot is opaque, so a change that leaves
+/// the text identical (one image copied over another, rich
+/// text re-copied with the same plain text) is undetectable
+/// here and still restores the snapshot over it.
+fn clipboard_changed_since_snapshot(
+    baseline: &ClipboardTextRead,
+    current: &ClipboardTextRead,
+) -> bool {
+    match (baseline, current) {
+        (ClipboardTextRead::Text(Some(old)), ClipboardTextRead::Text(Some(new))) => old != new,
+        (ClipboardTextRead::Text(Some(_)), ClipboardTextRead::TooLarge)
+        | (ClipboardTextRead::TooLarge, ClipboardTextRead::Text(Some(_))) => true,
+        _ => false,
+    }
+}
+
+/// Whether the dance should re-snapshot before clearing: the
+/// clipboard positively changed since the snapshot, or the
+/// snapshot retained nothing faithful (degraded/unreadable)
+/// while the text channel has become readable since — the
+/// re-snapshot then captures the current contents instead of
+/// warning over a loss that has not happened yet. A clean
+/// all-formats snapshot with an unreadable baseline is kept:
+/// there is no positive evidence of a change, and a transient
+/// re-snapshot failure must not downgrade it.
+fn should_resnapshot_before_clear(
+    snapshot: &ClipboardSnapshot,
+    baseline: &ClipboardTextRead,
+    current: &ClipboardTextRead,
+) -> bool {
+    if clipboard_changed_since_snapshot(baseline, current) {
+        return true;
+    }
+    matches!(baseline, ClipboardTextRead::Text(None))
+        && !matches!(current, ClipboardTextRead::Text(None))
+        && !matches!(
+            snapshot,
+            ClipboardSnapshot::Formats(_) | ClipboardSnapshot::Text(Some(_))
+        )
 }
 
 /// Port of `ClipboardHelper.Restore()`: string snapshots go back through
@@ -845,10 +940,56 @@ pub fn type_text_via_clipboard(
     if playback.is_stopped() {
         return;
     }
-    let snapshot = snapshot_all(host);
+    let (mut snapshot, mut baseline) = snapshot_with_baseline(host);
     pause_execution(300, 0, Some(&*playback));
     if playback.is_stopped() {
         return;
+    }
+    // A copy made during the snapshot pause is newer than the
+    // snapshot: clearing now would destroy it and the restore
+    // would put the older snapshot back over it, the same loss
+    // the restore-time check prevents for copies made after
+    // the clear. Re-read the text channel before clearing and,
+    // on positive evidence of a change, adopt a fresh snapshot
+    // of the newer contents as the one to restore — the user
+    // superseded the old contents themselves, so no warning.
+    // Bounded: a clipboard that keeps changing (a sync tool, a
+    // password manager clearing on a timer) must not stall the
+    // typing forever; a copy landing during the last
+    // re-snapshot, or in the re-read-to-clear gap, is the
+    // residual race no check-then-clear sequence can close
+    // without a clipboard change counter. The re-read is
+    // capped at the baseline's length, so it never
+    // materializes more than the snapshot already holds; a
+    // longer current text is provably a change and is then
+    // read in full as the re-snapshot's baseline.
+    for _ in 0..3 {
+        let cap = match &baseline {
+            ClipboardTextRead::Text(Some(text)) => text.len(),
+            _ => MAX_CLIPBOARD_SNAPSHOT_BYTES,
+        };
+        let current = host.clipboard_get_text_capped(cap);
+        if playback.is_stopped() {
+            // Abort before the clear: the clipboard is still
+            // untouched, whatever it now holds.
+            return;
+        }
+        if !should_resnapshot_before_clear(&snapshot, &baseline, &current) {
+            break;
+        }
+        baseline = if current == ClipboardTextRead::TooLarge && cap < MAX_CLIPBOARD_SNAPSHOT_BYTES {
+            host.clipboard_get_text_capped(MAX_CLIPBOARD_SNAPSHOT_BYTES)
+        } else {
+            current
+        };
+        snapshot = snapshot_all_capped_with_baseline(
+            host,
+            MAX_CLIPBOARD_SNAPSHOT_BYTES,
+            Some(baseline.clone()),
+        );
+        if playback.is_stopped() {
+            return;
+        }
     }
     // Fallible clear, failure deliberately not warned about
     // here: a failed clear is moot when the set below lands
@@ -1555,7 +1696,11 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push("snapshot_formats".to_string());
-            Some(Box::new("snap".to_string()) as Box<dyn Any + Send>)
+            // Capture the current text like a real all-formats
+            // snapshot captures the current contents, so a
+            // restore puts back what was there at snapshot
+            // time, not whatever the clipboard holds later.
+            Some(Box::new(self.text.lock().unwrap().clone()) as Box<dyn Any + Send>)
         }
         fn clipboard_restore_formats(&self, snapshot: Box<dyn Any + Send>) {
             self.log.lock().unwrap().push("restore_formats".to_string());
@@ -2587,8 +2732,6 @@ mod tests {
     #[test]
     fn type_text_dance_exact_sequence_and_timings() {
         let host = MockHost::new(true).with_text("old");
-        // Pretend the snapshot captured "old" for restore purposes.
-        // (snapshot_formats is opaque; restore just logs.)
         let mut playback = MockPlayback::running();
 
         let start = Instant::now();
@@ -3318,6 +3461,105 @@ mod tests {
                 "type-text-clipboard-changed-during-type".to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn type_text_copy_during_snapshot_pause_is_kept() {
+        // A copy made during the 300 ms snapshot pause is
+        // newer than the snapshot: the clear must not destroy
+        // it only for the restore to put the older snapshot
+        // back. The pre-clear re-check adopts a fresh snapshot
+        // of the newer contents, so the dance restores those
+        // and stays quiet — the user superseded the old
+        // contents themselves. The copy lands 50 ms into the
+        // pause, like the stop-during-pause tests.
+        fn copy_during_pause(host: &Arc<MockHost>, text: &'static str) {
+            let host = Arc::clone(host);
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(50));
+                *host.text.lock().unwrap() = text.to_string();
+            });
+        }
+
+        // Text-only snapshot; the newer copy is longer than
+        // the baseline, so the capped re-read proves the
+        // change by overflow alone.
+        let host = Arc::new(MockHost::new(false).with_text("keep"));
+        copy_during_pause(&host, "new copy");
+        let mut playback = MockPlayback::running();
+        type_text_via_clipboard(|| "typed".to_string(), &*host, &mut playback);
+        assert_eq!(host.text.lock().unwrap().clone(), "new copy");
+        assert!(host.warnings().is_empty(), "warnings {:?}", host.warnings());
+
+        // All-formats snapshot: the format snapshot is
+        // re-taken over the newer copy, not restored stale.
+        let host = Arc::new(MockHost::new(true).with_text("keep"));
+        copy_during_pause(&host, "new");
+        let mut playback = MockPlayback::running();
+        type_text_via_clipboard(|| "typed".to_string(), &*host, &mut playback);
+        assert_eq!(host.text.lock().unwrap().clone(), "new");
+        assert_eq!(
+            host.entries()
+                .iter()
+                .filter(|e| *e == "snapshot_formats")
+                .count(),
+            2,
+            "entries {:?}",
+            host.entries()
+        );
+        assert!(host.warnings().is_empty(), "warnings {:?}", host.warnings());
+
+        // Degraded (partial) snapshot plus a pause copy: the
+        // re-snapshot's text fallback is the newer copy, so
+        // that is what comes back; only the incomplete-format
+        // loss warns, not a changed-clipboard loss.
+        let host = Arc::new(MockHost::new(true).with_text("keep").formats_partial());
+        copy_during_pause(&host, "new copy");
+        let mut playback = MockPlayback::running();
+        type_text_via_clipboard(|| "typed".to_string(), &*host, &mut playback);
+        assert_eq!(host.text.lock().unwrap().clone(), "new copy");
+        let keys: Vec<String> = host.warnings().into_iter().map(|w| w.0).collect();
+        assert_eq!(
+            keys,
+            vec!["type-text-clipboard-snapshot-incomplete".to_string()]
+        );
+
+        // Unreadable at snapshot time, readable (with a newer
+        // copy) by the pre-clear re-check: the re-snapshot
+        // captures the current contents instead of warning
+        // over a loss that has not happened yet.
+        let host = Arc::new(MockHost::new(false).with_text("keep").snapshot_unreadable());
+        {
+            let host = Arc::clone(&host);
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(50));
+                *host.text.lock().unwrap() = "new copy".to_string();
+                host.snapshot_unreadable.store(false, Ordering::Relaxed);
+            });
+        }
+        let mut playback = MockPlayback::running();
+        type_text_via_clipboard(|| "typed".to_string(), &*host, &mut playback);
+        assert_eq!(host.text.lock().unwrap().clone(), "new copy");
+        assert!(host.warnings().is_empty(), "warnings {:?}", host.warnings());
+    }
+
+    #[test]
+    fn clipboard_changed_since_snapshot_needs_positive_evidence() {
+        use ClipboardTextRead::*;
+        let some = |t: &str| Text(Some(t.to_string()));
+        assert!(clipboard_changed_since_snapshot(&some("a"), &some("b")));
+        assert!(!clipboard_changed_since_snapshot(&some("a"), &some("a")));
+        // Longer than the baseline cap, or now fitting where
+        // the baseline did not: provably different.
+        assert!(clipboard_changed_since_snapshot(&some("a"), &TooLarge));
+        assert!(clipboard_changed_since_snapshot(&TooLarge, &some("a")));
+        // No positive evidence: a failed read on either side,
+        // or two oversize reads that could be the same huge
+        // copy, keep the original snapshot.
+        assert!(!clipboard_changed_since_snapshot(&Text(None), &some("a")));
+        assert!(!clipboard_changed_since_snapshot(&some("a"), &Text(None)));
+        assert!(!clipboard_changed_since_snapshot(&TooLarge, &TooLarge));
+        assert!(!clipboard_changed_since_snapshot(&TooLarge, &Text(None)));
     }
 
     #[test]
