@@ -1014,6 +1014,10 @@ fn invalid_hourly_interval_for(
 /// non-date-shaped garbage string keep that fallback — only a
 /// date the entry plainly tried to state, and got wrong, is
 /// refused instead of being silently replaced by another day.
+/// That includes a plainly incomplete statement (a month-year
+/// with the day missing, a day-month with the year missing),
+/// a stated date with trailing junk attached, and a month
+/// name in another language.
 fn invalid_first_run(m: &ScheduledMacro) -> Option<String> {
     if first_run_parsed(m).is_some() || !date_shaped_first_run(m.first_run.trim()) {
         return None;
@@ -1050,10 +1054,146 @@ fn invalid_first_run(m: &ScheduledMacro) -> Option<String> {
 /// supported year range, or uses a spelling the parser does
 /// not support, which is exactly what [`invalid_first_run`]
 /// refuses rather than silently replacing with the fallback
-/// day. An incomplete statement (a bare month-year, a bare
-/// time, an unknown month word) is not shaped and keeps the
-/// garbage fallback.
+/// day. A plainly incomplete statement (a month-year or
+/// day-month with a component missing), a stated date with
+/// trailing junk attached, and a non-English month-name,
+/// CJK (`2099年2月30日`) or Vietnamese (`30 tháng 2 năm
+/// 2099`) statement are shaped too. A bare year, a bare
+/// time and an unknown month word are not shaped and keep
+/// the garbage fallback.
 fn date_shaped_first_run(s: &str) -> bool {
+    if date_shaped_exact(s) || incomplete_numeric_first_run(s) {
+        return true;
+    }
+    // Trailing junk after a plainly stated date: a proper
+    // prefix that already states a complete (or plainly
+    // incomplete) date, with anything at all after it
+    // (`2099-06-10 junk`, `2099-06-10T09:15:00Zjunk`,
+    // `28 Feb 2099!`, `2099-06-10T` with its time missing),
+    // is the same attempted date with garbage attached, not
+    // a non-date string — the parser declines the whole
+    // string, so without this it took the fallback day.
+    // The scan is bounded: a stated date is short, and a
+    // prefix past the bound is not scanned (a long fraction
+    // that parses never reaches here, since a parseable
+    // `FirstRun` is accepted before this check).
+    for (end, _) in s.char_indices() {
+        if end < 5 || end > 160 {
+            continue;
+        }
+        let prefix = s[..end].trim_end();
+        if prefix.len() >= 5
+            && prefix.len() < s.len()
+            && (date_shaped_exact(prefix) || incomplete_numeric_first_run(prefix))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// A plainly incomplete numeric date statement: a year and
+/// month with the day missing (`2099-06`, `06/2099`,
+/// `2099.06`, compact `209906`), a year with a trailing
+/// separator (`2099-`), an ISO week with the week or weekday
+/// missing (`2099-W`, `2099-W06-`), or a slash/dot day-month
+/// with the year missing (`30/02`). Component ranges are
+/// judged only where the shape is otherwise ambiguous (the
+/// compact and day-month forms). A bare year, a bare time
+/// and two short dash-separated numbers stay garbage.
+fn incomplete_numeric_first_run(s: &str) -> bool {
+    let b = s.as_bytes();
+    // Compact `yyyyMM` with a real month (a bare 6-digit
+    // number is otherwise as likely a compact time).
+    if b.len() == 6 && b.iter().all(u8::is_ascii_digit) {
+        let month = (b[4] - b'0') * 10 + (b[5] - b'0');
+        return (1..=12).contains(&month);
+    }
+    let mut pos = 0;
+    if matches!(b.first(), Some(b'+' | b'-')) && b.get(1).is_some_and(u8::is_ascii_digit) {
+        pos = 1;
+    }
+    let first_start = pos;
+    while b.get(pos).is_some_and(u8::is_ascii_digit) {
+        pos += 1;
+    }
+    let first = pos - first_start;
+    if first == 0 {
+        return false;
+    }
+    let first_value: u32 = s[first_start..pos].parse().unwrap_or(0);
+    // ISO week, incomplete: `2099W`, `2099-W`, `2099-W06-`.
+    if first == 4 {
+        let mut p = pos;
+        if matches!(b.get(p), Some(b'-' | b'/' | b'.' | b'_')) {
+            p += 1;
+        }
+        if matches!(b.get(p), Some(b'W' | b'w')) {
+            p += 1;
+            let week_start = p;
+            while b.get(p).is_some_and(u8::is_ascii_digit) {
+                p += 1;
+            }
+            let week = p - week_start;
+            return (week == 0 && p == b.len())
+                || ((1..=2).contains(&week)
+                    && p + 1 == b.len()
+                    && matches!(b.get(p), Some(b'-' | b'/' | b'.' | b'_')));
+        }
+    }
+    // One separator (or a whitespace run), then the second
+    // component and an optional trailing separator.
+    let sep = match b.get(pos) {
+        Some(c @ (b'-' | b'/' | b'.' | b'_')) => {
+            pos += 1;
+            *c
+        }
+        Some(c) if c.is_ascii_whitespace() => {
+            while b.get(pos).is_some_and(u8::is_ascii_whitespace) {
+                pos += 1;
+            }
+            b' '
+        }
+        _ => return false,
+    };
+    let second_start = pos;
+    while b.get(pos).is_some_and(u8::is_ascii_digit) {
+        pos += 1;
+    }
+    let second = pos - second_start;
+    if pos < b.len() {
+        // One optional trailing separator, then the end.
+        if matches!(b.get(pos), Some(b'-' | b'/' | b'.' | b'_')) && pos + 1 == b.len() {
+            // `2099-06-`: the day is missing, not stated.
+        } else {
+            return false;
+        }
+    }
+    if second == 0 {
+        // `2099-`: a year and a separator, nothing after.
+        return first == 4;
+    }
+    let second_value: u32 = s[second_start..pos].parse().unwrap_or(0);
+    if (first == 4 && second <= 2) || (first <= 2 && second == 4) {
+        return true;
+    }
+    // Day-month with the year missing, ranges plausible in
+    // one order or the other. Slash/dot forms state it even
+    // when both components could be a month; dash-like forms
+    // need one component that cannot be a month, so a range
+    // or version fragment (`06-99`, `02-11`) stays garbage.
+    if first > 2 || second > 2 {
+        return false;
+    }
+    let plausible = (1..=12).contains(&first_value) && (1..=31).contains(&second_value)
+        || (1..=31).contains(&first_value) && (1..=12).contains(&second_value);
+    if matches!(sep, b'/' | b'.') {
+        return plausible;
+    }
+    plausible && (first_value > 12 || second_value > 12)
+}
+
+fn date_shaped_exact(s: &str) -> bool {
     fn digits(b: &[u8], pos: &mut usize) -> usize {
         let start = *pos;
         while b.get(*pos).is_some_and(u8::is_ascii_digit) {
@@ -1298,14 +1438,17 @@ fn date_shaped_first_run(s: &str) -> bool {
 
     /// End of a month-name date at the start of `b`, or `None`
     /// when the string does not state one: an optional weekday
-    /// prefix, then three components in any order — one English
-    /// month name (full or abbreviated) and two numbers (a
-    /// 1-2 digit day, optionally with an ordinal suffix, and a
-    /// 2- or 4-digit year) — joined by whitespace, commas, `-`,
-    /// `/`, `.` or `_` in any mix, or written adjacently
-    /// (`30Feb2099`). An unknown month word, a missing
-    /// component, or a number that is neither day- nor
-    /// year-shaped is not a stated date.
+    /// prefix, then three components in any order — one month
+    /// name (English or another language, full or abbreviated)
+    /// and two numbers (a 1-2 digit day, optionally with an
+    /// ordinal suffix, and a 2- or 4-digit year) — joined by
+    /// whitespace, commas, `-`, `/`, `.` or `_` in any mix (or
+    /// the `de` connector), or written adjacently
+    /// (`30Feb2099`). A month with only the day or only the
+    /// year (`30 Feb`, `Feb 2099`) is a plainly incomplete
+    /// statement and also returns its end. An unknown month
+    /// word, or a number that is neither day- nor year-shaped,
+    /// is not a stated date.
     fn textual_date_end(b: &[u8]) -> Option<usize> {
         const MONTHS: &[&str] = &[
             "january",
@@ -1332,6 +1475,202 @@ fn date_shaped_first_run(s: &str) -> bool {
             "nov",
             "december",
             "dec",
+            // Non-English month names (full and abbreviated,
+            // accented and unaccented spellings) — a stated
+            // date in another language is still a stated
+            // date, and the parser declines it just the same.
+            // German / Dutch.
+            "januar",
+            "januari",
+            "februar",
+            "februari",
+            "märz",
+            "maerz",
+            "mär",
+            "maart",
+            "mrt",
+            "mai",
+            "mei",
+            "juni",
+            "juli",
+            "oktober",
+            "okt",
+            "dezember",
+            "dez",
+            "december",
+            // French.
+            "janvier",
+            "janv",
+            "février",
+            "fevrier",
+            "févr",
+            "fevr",
+            "mars",
+            "avril",
+            "avr",
+            "juin",
+            "juillet",
+            "juil",
+            "août",
+            "aout",
+            "septembre",
+            "octobre",
+            "novembre",
+            "décembre",
+            "decembre",
+            "déc",
+            // Spanish / Portuguese / Italian.
+            "enero",
+            "ene",
+            "janeiro",
+            "gennaio",
+            "gen",
+            "febrero",
+            "fevereiro",
+            "fev",
+            "febbraio",
+            "marzo",
+            "março",
+            "marco",
+            "marz",
+            "abril",
+            "aprile",
+            "mayo",
+            "maio",
+            "maggio",
+            "mag",
+            "junio",
+            "junho",
+            "giugno",
+            "giu",
+            "julio",
+            "julho",
+            "luglio",
+            "lug",
+            "agosto",
+            "ago",
+            "septiembre",
+            "setiembre",
+            "setembro",
+            "settembre",
+            "set",
+            "octubre",
+            "outubro",
+            "out",
+            "ottobre",
+            "ott",
+            "noviembre",
+            "novembro",
+            "diciembre",
+            "dic",
+            "dezembro",
+            "dicembre",
+            // Polish (genitive and nominative).
+            "stycznia",
+            "styczeń",
+            "sty",
+            "lutego",
+            "luty",
+            "lut",
+            "marca",
+            "marzec",
+            "kwietnia",
+            "kwiecień",
+            "kwi",
+            "maja",
+            "czerwca",
+            "czerwiec",
+            "cze",
+            "lipca",
+            "lipiec",
+            "lip",
+            "sierpnia",
+            "sierpień",
+            "sie",
+            "września",
+            "wrzesień",
+            "wrz",
+            "października",
+            "październik",
+            "paź",
+            "listopada",
+            "listopad",
+            "lis",
+            "grudnia",
+            "grudzień",
+            "gru",
+            // Russian / Ukrainian (genitive and nominative).
+            "января",
+            "январь",
+            "янв",
+            "февраля",
+            "февраль",
+            "фев",
+            "марта",
+            "март",
+            "мар",
+            "апреля",
+            "апрель",
+            "апр",
+            "мая",
+            "май",
+            "июня",
+            "июнь",
+            "июн",
+            "июля",
+            "июль",
+            "июл",
+            "августа",
+            "август",
+            "авг",
+            "сентября",
+            "сентябрь",
+            "сен",
+            "октября",
+            "октябрь",
+            "окт",
+            "ноября",
+            "ноябрь",
+            "ноя",
+            "декабря",
+            "декабрь",
+            "дек",
+            "січня",
+            "січень",
+            "січ",
+            "лютого",
+            "лютий",
+            "лют",
+            "березня",
+            "березень",
+            "бер",
+            "квітня",
+            "квітень",
+            "квіт",
+            "травня",
+            "травень",
+            "трав",
+            "червня",
+            "червень",
+            "черв",
+            "липня",
+            "липень",
+            "лип",
+            "серпня",
+            "серпень",
+            "серп",
+            "вересня",
+            "вересень",
+            "вер",
+            "жовтня",
+            "жовтень",
+            "жовт",
+            "листопада",
+            "листопад",
+            "лист",
+            "грудня",
+            "грудень",
+            "груд",
         ];
         const WEEKDAYS: &[&str] = &[
             "monday",
@@ -1353,19 +1692,34 @@ fn date_shaped_first_run(s: &str) -> bool {
             "sun",
         ];
         fn alpha_end(b: &[u8], mut pos: usize) -> usize {
-            while b.get(pos).is_some_and(u8::is_ascii_alphabetic) {
-                pos += 1;
+            // Alphabetic in any script (`février`, `февраля`):
+            // `b` is the bytes of a `&str`, so a non-ASCII lead
+            // byte starts a decodable char.
+            while let Some(c) = b.get(pos) {
+                if c.is_ascii_alphabetic() {
+                    pos += 1;
+                } else if *c >= 0x80 {
+                    let rest = std::str::from_utf8(&b[pos..]).unwrap_or("");
+                    match rest.chars().next() {
+                        Some(ch) if ch.is_alphabetic() => pos += ch.len_utf8(),
+                        _ => break,
+                    }
+                } else {
+                    break;
+                }
             }
             pos
         }
         fn word_in(b: &[u8], start: usize, end: usize, words: &[&str]) -> bool {
-            words
-                .iter()
-                .any(|w| b[start..end].eq_ignore_ascii_case(w.as_bytes()))
+            let word = std::str::from_utf8(&b[start..end]).unwrap_or("");
+            words.iter().any(|w| word.eq_ignore_ascii_case(w))
+                || words.iter().any(|w| word.to_lowercase() == *w)
         }
         let mut pos = 0;
         // Optional weekday prefix (`Mon, `, `Monday `).
-        if b.first().is_some_and(u8::is_ascii_alphabetic) {
+        if b.first()
+            .is_some_and(|c| c.is_ascii_alphabetic() || *c >= 0x80)
+        {
             let end = alpha_end(b, 0);
             if word_in(b, 0, end, WEEKDAYS) {
                 match b.get(end) {
@@ -1386,50 +1740,82 @@ fn date_shaped_first_run(s: &str) -> bool {
         let mut months = 0;
         let mut numbers: Vec<(usize, bool)> = Vec::new();
         let mut last_was_month = false;
+        let mut last_good_end = pos;
         for component in 0..3 {
             if component > 0 {
-                while b.get(pos).is_some_and(|c| {
-                    c.is_ascii_whitespace() || matches!(c, b',' | b'-' | b'/' | b'.' | b'_')
-                }) {
-                    pos += 1;
+                loop {
+                    while b.get(pos).is_some_and(|c| {
+                        c.is_ascii_whitespace() || matches!(c, b',' | b'-' | b'/' | b'.' | b'_')
+                    }) {
+                        pos += 1;
+                    }
+                    // The `de` connector (`30 de febrero de
+                    // 2099`) between components.
+                    let end = alpha_end(b, pos);
+                    if end > pos
+                        && b[pos..end].eq_ignore_ascii_case(b"de")
+                        && b.get(end).is_some_and(|c| {
+                            c.is_ascii_whitespace() || matches!(c, b',' | b'-' | b'/' | b'.' | b'_')
+                        })
+                    {
+                        pos = end;
+                        continue;
+                    }
+                    break;
                 }
             }
             match b.get(pos) {
                 Some(c) if c.is_ascii_digit() => {
                     let n = digits(b, &mut pos);
-                    // Ordinal day suffix (`30th`), not followed
-                    // by another letter (`30thx` is garbage).
+                    // Ordinal day suffix (`30th`, `1er`), not
+                    // followed by another letter (`30thx` is
+                    // garbage).
                     let suffix = b.get(pos..pos + 2);
                     let ordinal = suffix.is_some_and(|sfx| {
-                        ["st", "nd", "rd", "th"]
+                        ["st", "nd", "rd", "th", "er", "re"]
                             .iter()
                             .any(|s| sfx.eq_ignore_ascii_case(s.as_bytes()))
-                    }) && !b.get(pos + 2).is_some_and(u8::is_ascii_alphabetic);
+                    }) && !b
+                        .get(pos + 2)
+                        .is_some_and(|c| c.is_ascii_alphabetic() || *c >= 0x80);
                     if ordinal {
                         pos += 2;
                     }
                     numbers.push((n, ordinal));
                     last_was_month = false;
                 }
-                Some(c) if c.is_ascii_alphabetic() => {
+                Some(c) if c.is_ascii_alphabetic() || *c >= 0x80 => {
                     let end = alpha_end(b, pos);
-                    if !word_in(b, pos, end, MONTHS) {
-                        return None;
+                    if end == pos || !word_in(b, pos, end, MONTHS) {
+                        break;
                     }
                     months += 1;
                     pos = end;
                     last_was_month = true;
                 }
-                _ => return None,
+                _ => break,
             }
+            last_good_end = pos;
         }
         // Abbreviation dot on a trailing month (`2099 30 Feb.`).
-        if last_was_month && b.get(pos) == Some(&b'.') {
-            pos += 1;
+        let mut end = last_good_end;
+        if last_was_month && b.get(end) == Some(&b'.') {
+            end += 1;
+        }
+        if months == 1 && numbers.len() == 1 {
+            // A plainly incomplete month-name statement: a
+            // month with only the day or only the year
+            // (`30 Feb`, `Feb 2099`, `30 de febrero`).
+            let (n, ordinal) = numbers[0];
+            if (n <= 2 || n == 4) && !(ordinal && n > 2) {
+                return Some(end);
+            }
+            return None;
         }
         if months != 1 || numbers.len() != 2 {
             return None;
         }
+        pos = end;
         let (a, a_ordinal) = numbers[0];
         let (c, c_ordinal) = numbers[1];
         if (a_ordinal && a > 2) || (c_ordinal && c > 2) {
@@ -1450,7 +1836,10 @@ fn date_shaped_first_run(s: &str) -> bool {
             return false;
         }
         // Compact ordinal `yyyyDDD`: exactly seven digits.
-        if b[4..7].iter().all(u8::is_ascii_digit) && !b.get(7).is_some_and(u8::is_ascii_digit) {
+        if b.len() >= 7
+            && b[4..7].iter().all(u8::is_ascii_digit)
+            && !b.get(7).is_some_and(u8::is_ascii_digit)
+        {
             return after_date(b, 7);
         }
         let (sep, mut pos) = match b[4] {
@@ -1497,8 +1886,150 @@ fn date_shaped_first_run(s: &str) -> bool {
         false
     }
 
+    /// End of a CJK or Vietnamese date statement at the
+    /// start of `s`: `2099年2月30日` / `2099년 2월 30일`
+    /// (complete, or the incomplete `2099年2月`, `2月30日`,
+    /// `2099年`) and `30 tháng 2 năm 2099` (complete, or the
+    /// incomplete `30 tháng 2`, `tháng 2 năm 2099`), with an
+    /// optional `ngày` prefix. `None` when `s` states
+    /// neither.
+    fn cjk_or_vi_date_end(s: &str) -> Option<usize> {
+        fn number(s: &str, pos: &mut usize) -> usize {
+            let start = *pos;
+            while s[*pos..].starts_with(|c: char| c.is_ascii_digit()) {
+                *pos += 1;
+            }
+            *pos - start
+        }
+        fn skip_spaces(s: &str, pos: &mut usize) {
+            while s[*pos..].starts_with(' ') {
+                *pos += 1;
+            }
+        }
+        fn word(s: &str, pos: &mut usize) -> Option<(usize, usize)> {
+            let start = *pos;
+            while let Some(c) = s[*pos..].chars().next() {
+                if c.is_alphabetic() {
+                    *pos += c.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            (start < *pos).then_some((start, *pos))
+        }
+        // CJK: number/marker groups in year-month-day order,
+        // or a month-day pair with the year missing.
+        {
+            let mut pos = 0;
+            let first = number(s, &mut pos);
+            if first > 0 {
+                let mut groups = Vec::new();
+                let mut p = pos;
+                let mut widths = vec![first];
+                loop {
+                    skip_spaces(s, &mut p);
+                    let Some((ws, we)) = word(s, &mut p) else {
+                        break;
+                    };
+                    let marker = &s[ws..we];
+                    if !matches!(marker, "年" | "月" | "日" | "년" | "월" | "일") {
+                        break;
+                    }
+                    groups.push(marker);
+                    skip_spaces(s, &mut p);
+                    let n = number(s, &mut p);
+                    if n == 0 {
+                        break;
+                    }
+                    widths.push(n);
+                }
+                let complete = groups == ["年", "月", "日"] || groups == ["년", "월", "일"];
+                let year_month =
+                    (groups == ["年", "月"] || groups == ["년", "월"]) && widths.len() == 2;
+                let month_day =
+                    (groups == ["月", "日"] || groups == ["월", "일"]) && widths.len() == 2;
+                let year_only = (groups == ["年"] || groups == ["년"]) && widths.len() == 1;
+                if (complete && widths[0] == 4 && widths[1] <= 2 && widths[2] <= 2)
+                    || (year_month && widths[0] == 4 && widths[1] <= 2)
+                    || (month_day && widths[0] <= 2 && widths[1] <= 2)
+                    || (year_only && widths[0] == 4)
+                {
+                    // End at the last marker/number actually
+                    // consumed: recompute by trimming any
+                    // trailing group the loop read past.
+                    let mut end = p;
+                    if widths.len() > groups.len() {
+                        // A number after the last marker with
+                        // no marker of its own is not part of
+                        // the statement.
+                        while end > 0 && s.as_bytes()[end - 1].is_ascii_digit() {
+                            end -= 1;
+                        }
+                        while end > 0 && s.as_bytes()[end - 1] == b' ' {
+                            end -= 1;
+                        }
+                    }
+                    return Some(end);
+                }
+            }
+        }
+        // Vietnamese: word/number tokens.
+        {
+            let mut tokens: Vec<(usize, usize, bool)> = Vec::new(); // (start, end, is_number)
+            let mut pos = 0;
+            loop {
+                skip_spaces(s, &mut pos);
+                let start = pos;
+                if number(s, &mut pos) > 0 {
+                    tokens.push((start, pos, true));
+                } else if let Some((ws, we)) = word(s, &mut pos) {
+                    tokens.push((ws, we, false));
+                } else {
+                    break;
+                }
+                if tokens.len() >= 8 {
+                    break;
+                }
+            }
+            let text = |i: usize| -> String {
+                tokens
+                    .get(i)
+                    .map(|(a, b, _)| s[*a..*b].to_lowercase())
+                    .unwrap_or_default()
+            };
+            let is_num = |i: usize, widths: &[usize]| -> bool {
+                tokens
+                    .get(i)
+                    .is_some_and(|(a, b, n)| *n && widths.contains(&(b - a)))
+            };
+            let mut i = 0;
+            if text(0) == "ngày" {
+                i = 1;
+            }
+            // `D tháng M năm YYYY` / `D tháng M`.
+            if is_num(i, &[1, 2]) && text(i + 1) == "tháng" && is_num(i + 2, &[1, 2]) {
+                if text(i + 3) == "năm" && is_num(i + 4, &[4]) {
+                    return Some(tokens[i + 4].1);
+                }
+                return Some(tokens[i + 2].1);
+            }
+            // `tháng M năm YYYY`.
+            if text(i) == "tháng"
+                && is_num(i + 1, &[1, 2])
+                && text(i + 2) == "năm"
+                && is_num(i + 3, &[4])
+            {
+                return Some(tokens[i + 3].1);
+            }
+        }
+        None
+    }
+
     let b = s.as_bytes();
     if let Some(end) = textual_date_end(b) {
+        return after_date(b, end);
+    }
+    if let Some(end) = cjk_or_vi_date_end(s) {
         return after_date(b, end);
     }
     if week_or_ordinal_date(b) {
@@ -22003,8 +22534,8 @@ mod tests {
     /// of these unsupported spellings is rejected too rather
     /// than silently replaced by the fallback day. Supported
     /// ISO forms, the empty fallback and non-date-shaped
-    /// garbage (an incomplete month-year, a bare time, an
-    /// unknown month word) keep applying.
+    /// garbage (a bare time, an unknown month word) keep
+    /// applying.
     #[test]
     fn crafted_textual_first_run_date_is_rejected() {
         let dir = tmpdir("invalid_first_run_textual");
@@ -22085,8 +22616,6 @@ mod tests {
             "1.2.3",
             "1 2 3",
             "09:15:00",
-            "Feb 2099",
-            "30 Feb",
             "30 Smarch 2099",
             "Mayonnaise 5 2099",
         ] {
@@ -22254,6 +22783,163 @@ mod tests {
             .apply_all_gate_skip_warning(&invalid, &env, Some(true))
             .expect("recorded registration + compact time warns");
         assert!(warning.contains("FirstRun"), "{warning}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The rejection must not stop at a complete, cleanly
+    /// terminated statement either. A hand-edited `FirstRun`
+    /// that plainly states a date but is incomplete (a
+    /// month-year with the day missing, a day-month with the
+    /// year missing, an ISO week with the weekday missing),
+    /// carries trailing junk after a stated date
+    /// (`2099-06-10 junk`, `...Zjunk`, `28 Feb 2099!`), or
+    /// states the month in another language (`30. Februar
+    /// 2099`, `30 de febrero de 2099`, `2099年2月30日`,
+    /// `30 tháng 2 năm 2099`) took the same silent fallback:
+    /// OneTime ~5 minutes out or recurring with no start
+    /// boundary, `apply` reporting success. Such entries are
+    /// rejected like the nonexistent dates. Supported forms,
+    /// the empty fallback and non-date-shaped garbage (a bare
+    /// year, a bare time, an unknown month word, a version
+    /// number) keep applying, and the dialog prefill keeps
+    /// reading every supported form while declining the
+    /// rejected ones. A short year-first string (`2099-`)
+    /// must be rejected, not panic the shape check.
+    #[test]
+    fn crafted_incomplete_trailing_junk_and_non_english_first_run_is_rejected() {
+        let dir = tmpdir("invalid_first_run_junk");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mcr = dir.join("dated.mcr");
+        fs::write(&mcr, "DELAY : 1\n").unwrap();
+        let rec = Rec::default();
+        let env = test_env(rec.clone(), dir.join("LaunchAgents"));
+        let store = ScheduledMacros::at_path(dir.join("scheduled.json"));
+
+        for first_run in [
+            // Incomplete numeric statements.
+            "2099-06",
+            "2099/06",
+            "06-2099",
+            "06/2099",
+            "2099.06",
+            "2099 06",
+            "2099-06-",
+            "2099-",
+            "2099-6",
+            "209906",
+            "30/02",
+            "02-30",
+            "2099-W",
+            "2099W",
+            "2099-W06-",
+            // Incomplete month-name statements.
+            "Feb 2099",
+            "2099 Feb",
+            "30 Feb",
+            "Feb 30",
+            "February 2099",
+            "30 February",
+            "30 de febrero",
+            // Trailing junk after a stated date, valid or not.
+            "2099-06-10 junk",
+            "2099-06-10xyz",
+            "2099-06-10!",
+            "2099-02-30 junk",
+            "2099-06-10T",
+            "2099-06-10t",
+            "2099-06-10 T",
+            "2099-06-10T09:15:00 junk",
+            "2099-06-10T09:15:00Zjunk",
+            "2099-06-10T09:15:00+07:00junk",
+            "2099-06-10 09:15 PM junk",
+            "2099-06-10 09:15 UTC junk",
+            "2099-06-10T09:15:00.123xyz",
+            "28 Feb 2099 junk",
+            "30 Feb 2099!",
+            "2099-W06-1 junk",
+            "20990610junk",
+            "2099-06 report",
+            // Non-English month names, complete and incomplete.
+            "30. Februar 2099",
+            "30 Februar 2099",
+            "30 février 2099",
+            "1er février 2099",
+            "30 de febrero de 2099",
+            "30 febrero 2099",
+            "30 febbraio 2099",
+            "30 de fevereiro de 2099",
+            "30 februari 2099",
+            "30 lutego 2099",
+            "30 февраля 2099",
+            "30 ene 2099",
+            "30 janv. 2099",
+            "30 dic 2099",
+            "30 dez 2099",
+            "30 okt 2099",
+            "Februar 2099",
+            // CJK and Vietnamese statements.
+            "2099年2月30日",
+            "2099年2月28日",
+            "2099년 2월 30일",
+            "2099年2月",
+            "2月30日",
+            "30 tháng 2 năm 2099",
+            "ngày 30 tháng 2 năm 2099",
+            "30 tháng 2",
+            "tháng 2 năm 2099",
+        ] {
+            let mut m = file_entry(&mcr.to_string_lossy(), Frequency::OneTime);
+            m.first_run = first_run.into();
+            match store.apply(&m, &env) {
+                ApplyOutcome::Failed(e) => {
+                    assert!(e.contains("FirstRun"), "{first_run}: {e}")
+                }
+                other => panic!("{first_run} must fail, got {other:?}"),
+            }
+            assert_eq!(
+                first_run_local_date(first_run),
+                None,
+                "{first_run} must not prefill a picked date"
+            );
+        }
+        assert!(rec.calls().is_empty(), "{:?}", rec.calls());
+        assert!(store.all.is_empty(), "{:?}", store.all);
+        assert!(!dir.join("scheduled.json").exists());
+
+        // Supported forms and the specified fallbacks still
+        // apply, including strings that merely resemble a date
+        // without stating one.
+        for first_run in [
+            "2099-06-10T09:15:00",
+            "2099-06-10T09:15:00+07:00",
+            "2099-06-10",
+            "",
+            "not-a-date",
+            "garbage",
+            "hello world",
+            "1.2.3",
+            "09:15:00",
+            "2099",
+            "12345",
+            "2025 report",
+            "version 2",
+            "30 Smarch 2099",
+            "Mayonnaise 5 2099",
+            "06-99",
+        ] {
+            let mut valid = file_entry(&mcr.to_string_lossy(), Frequency::Daily);
+            valid.first_run = first_run.into();
+            assert_eq!(
+                store.apply(&valid, &env),
+                ApplyOutcome::Applied,
+                "{first_run:?}"
+            );
+        }
+        assert_eq!(
+            first_run_local_date("2099-06-10T09:15:00"),
+            Some((2099, 6, 10))
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
