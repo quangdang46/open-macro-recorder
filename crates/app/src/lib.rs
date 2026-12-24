@@ -2609,45 +2609,45 @@ const APP_BINARY_NAMES: [&str; 4] = [
     "openrecorder-run",
 ];
 
-/// Why a single path component would not survive the Windows
-/// file namespace verbatim, or `None` when it would. A `:` does
-/// not name a file there: `out.exe:hidden` addresses an alternate
-/// data stream of `out.exe`, so a compile rename onto it lands
-/// the exe in an invisible stream while reporting success for a
-/// file the user cannot see or run (and no overwrite prompt ever
-/// fires, because the stream need not exist even when its host
-/// file does). A reserved device name (`nul.exe`, `CON`,
-/// `com1.txt` — see [`eng::windows_reserved_device_component`],
-/// shared with the save/copy/store writers) is
-/// likewise not a file in any directory. A trailing space or
-/// dot is stripped by the Win32 namespace, silently renaming
-/// the output (`out.exe ` becomes `out.exe`, `...` becomes
-/// nothing). Byte-wise is exact: `:`, space and dot are ASCII,
-/// distinct in both UTF-8 and the WTF-8 encoding `OsStr` uses
-/// on Windows. Leading/internal spaces, inner dots and unicode
-/// are all preserved by Windows and pass.
+/// Why a compile output would not survive the Windows file
+/// namespace verbatim, or `None` when it would. A `:` in a
+/// component does not name a file there: `out.exe:hidden`
+/// addresses an alternate data stream of `out.exe`, so a compile
+/// rename onto it lands the exe in an invisible stream while
+/// reporting success for a file the user cannot see or run (and
+/// no overwrite prompt ever fires, because the stream need not
+/// exist even when its host file does). A reserved device name
+/// (`nul.exe`, `CON`, `com1.txt`) is likewise not a file in any
+/// directory. A trailing space or dot is stripped by the Win32
+/// namespace, silently renaming the output (`out.exe ` becomes
+/// `out.exe`, `...` becomes nothing). Every file-name component
+/// is checked, so a mangled or reserved directory component
+/// (`dir /out.exe`, `dir:name/out.exe`, `dir/com1/out.exe`) is
+/// refused too; leading/internal spaces, inner dots and unicode
+/// are preserved by Windows and pass.
+///
+/// The verdict is the engine's shared byte-wise Windows-spelling
+/// parse ([`eng::windows_mangled_write_path_reason`], the same
+/// one the save/copy/store writers use), not a host `Path`
+/// component walk: a walk leaves namespace prefix parts as
+/// ordinary components — the `C:` of `\\.\C:\out.exe` and of a
+/// DosDevices alias, a `GLOBALROOT` redirector server/share
+/// named like a device (`...\\Mup\\con\\share\\out.exe`), a
+/// `;session` selector colon — and refused those legitimate
+/// outputs, while off Windows it treats `\\` as an ordinary
+/// character and cannot judge the spelling at all. Pure and
+/// platform-independent so the logic is pinned by tests
+/// everywhere; only the refusal in
+/// [`ensure_compile_output_name_not_mangled`] is Windows-gated.
 #[cfg(any(windows, test))]
-fn windows_mangled_name_component(name: &std::ffi::OsStr) -> Option<&'static str> {
-    let bytes = name.as_encoded_bytes();
-    if bytes.contains(&b':') {
-        return Some("contains ':' (an alternate-data-stream separator on Windows)");
-    }
-    if eng::windows_reserved_device_component(bytes) {
-        return Some("uses a reserved Windows device name (such as CON, NUL or COM1)");
-    }
-    if matches!(bytes.last(), Some(b' ') | Some(b'.')) {
-        return Some("ends with a space or dot (stripped by Windows)");
-    }
-    None
+fn compile_output_mangled_reason(output: &Path) -> Option<&'static str> {
+    eng::windows_mangled_write_path_reason(output)
 }
 
 /// Reject a compile output whose name Windows would silently
 /// mangle (alternate data streams, stripped trailing space/dot)
 /// or that names a reserved Windows device (`nul.exe`, `CON`,
-/// `dir/com1/out.exe`): every normal component is checked, so a
-/// mangled or reserved directory component (`dir /out.exe`,
-/// `dir:name/out.exe`) is refused too. The drive prefix (`C:`)
-/// is not a normal component and never trips the colon check.
+/// `dir/com1/out.exe`); see [`compile_output_mangled_reason`].
 /// Off Windows these are ordinary file names — colons, trailing
 /// spaces/dots and device-like stems are legal and preserved —
 /// so the guard is a no-op there. [`compile_commands`] applies
@@ -2656,15 +2656,11 @@ fn windows_mangled_name_component(name: &std::ffi::OsStr) -> Option<&'static str
 pub fn ensure_compile_output_name_not_mangled(output: &Path) -> Result<()> {
     #[cfg(windows)]
     {
-        for component in output.components() {
-            if let std::path::Component::Normal(name) = component {
-                if let Some(reason) = windows_mangled_name_component(name) {
-                    bail!(
-                        "output path {} {reason} — choose a different output path",
-                        bounded_path_line(output)
-                    );
-                }
-            }
+        if let Some(reason) = compile_output_mangled_reason(output) {
+            bail!(
+                "output path {} {reason} — choose a different output path",
+                bounded_path_line(output)
+            );
         }
     }
     #[cfg(not(windows))]
@@ -4797,10 +4793,7 @@ mod tests {
             ". ",
         ] {
             assert!(
-                Path::new(bad).components().any(|c| {
-                    matches!(c, std::path::Component::Normal(_))
-                        && windows_mangled_name_component(c.as_os_str()).is_some()
-                }),
+                compile_output_mangled_reason(Path::new(bad)).is_some(),
                 "{bad:?} has no mangled component"
             );
             #[cfg(windows)]
@@ -4818,7 +4811,7 @@ mod tests {
         // inside the name — are never mangled.
         for good in ["out.exe", " out ü.exe", "my macro.v2.exe", ".hidden.exe"] {
             assert_eq!(
-                windows_mangled_name_component(std::ffi::OsStr::new(good)),
+                compile_output_mangled_reason(Path::new(good)),
                 None,
                 "{good:?}"
             );
@@ -4869,10 +4862,7 @@ mod tests {
         }
         for bad in &bad {
             assert!(
-                Path::new(bad).components().any(|c| {
-                    matches!(c, std::path::Component::Normal(_))
-                        && windows_mangled_name_component(c.as_os_str()).is_some()
-                }),
+                compile_output_mangled_reason(Path::new(bad)).is_some(),
                 "{bad:?} has no reserved component"
             );
             #[cfg(windows)]
@@ -4913,14 +4903,80 @@ mod tests {
             "COM¹0.exe",
             "dir/out.exe",
         ] {
-            for component in Path::new(good).components() {
-                assert_eq!(
-                    windows_mangled_name_component(component.as_os_str()),
-                    None,
-                    "{good:?}"
-                );
-            }
+            assert_eq!(
+                compile_output_mangled_reason(Path::new(good)),
+                None,
+                "{good:?}"
+            );
             assert!(ensure_compile_output_name_not_mangled(Path::new(good)).is_ok());
+        }
+    }
+
+    /// A compile output under a Windows namespace prefix must be
+    /// judged by its file-name components, not its prefix parts:
+    /// a redirector server/share named like a device, a
+    /// DosDevices drive colon and a `;session` selector colon are
+    /// prefix, so an ordinary `out.exe` under them is not refused
+    /// — while a reserved, stream or trailing-dot/space component
+    /// after the prefix still flags. The verdict is a pure
+    /// Windows-spelling check (the same byte-wise parse the
+    /// save/copy/store writers use), so it is pinned here on
+    /// every host; only the refusal is Windows-gated.
+    #[test]
+    fn compile_output_windows_namespace_prefixes_not_overflagged() {
+        for good in [
+            r"\\?\GLOBALROOT\Device\Mup\con\share\out.exe",
+            r"\\?\GLOBALROOT\Device\Mup\server\con\out.exe",
+            r"\\.\GLOBALROOT\Device\LanmanRedirector\con\aux\out.exe",
+            r"\\?\GLOBALROOT\Device\LanmanRedirector\;Z:0000000000012345\con\share\out.exe",
+            r"\\?\GLOBALROOT\DosDevices\C:\data\out.exe",
+            r"\\?\GLOBALROOT\??\C:\data\out.exe",
+            r"\\?\GLOBALROOT\Global??\C:\data\out.exe",
+            r"\\?\GLOBALROOT\DosDevices\UNC\con\share\out.exe",
+            r"\\?\GLOBALROOT\Sessions\0\DosDevices\00000000-1234\C:\data\out.exe",
+            r"\\?\DosDevices\C:\data\out.exe",
+            r"\\.\C:\data\out.exe",
+            r"\\.\UNC\con\share\out.exe",
+            r"\\?\UNC\con\share\out.exe",
+            r"\\?\C:\data\out.exe",
+            r"C:\data\out.exe",
+            r"\\con\share\out.exe",
+        ] {
+            assert_eq!(
+                compile_output_mangled_reason(Path::new(good)),
+                None,
+                "{good:?} must pass"
+            );
+            assert!(ensure_compile_output_name_not_mangled(Path::new(good)).is_ok());
+        }
+        for bad in [
+            r"\\?\GLOBALROOT\Device\Mup\server\share\NUL.exe",
+            r"\\?\GLOBALROOT\Device\Mup\server\share\out.exe:hidden",
+            r"\\?\GLOBALROOT\Device\Mup\server\share\out.exe.",
+            r"\\?\GLOBALROOT\Device\Mup\server\share\dir \out.exe",
+            r"\\?\GLOBALROOT\DosDevices\C:\NUL.exe",
+            r"\\?\GLOBALROOT\??\con.exe",
+            r"\\?\GLOBALROOT\Device\HarddiskVolume1\nul.exe",
+            // A trailing dot on a prefix component is not the
+            // exact prefix spelling, so it stays checked.
+            r"\\?\GLOBALROOT.\Device\Mup\con\share\out.exe",
+            r"\\.\C:\NUL.exe",
+            r"\\.\NUL",
+        ] {
+            assert!(
+                compile_output_mangled_reason(Path::new(bad)).is_some(),
+                "{bad:?} must be flagged"
+            );
+            #[cfg(windows)]
+            assert!(
+                ensure_compile_output_name_not_mangled(Path::new(bad)).is_err(),
+                "{bad:?} must be rejected on Windows"
+            );
+            #[cfg(not(windows))]
+            assert!(
+                ensure_compile_output_name_not_mangled(Path::new(bad)).is_ok(),
+                "{bad:?} is a legal name off Windows"
+            );
         }
     }
 
