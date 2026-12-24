@@ -388,8 +388,12 @@ fn grapheme_boundaries(text: &str) -> Vec<usize> {
 /// string) so a cluster straddling the budget is seen whole and
 /// dropped whole — a combining sequence, ZWJ sequence,
 /// regional-indicator pair or flag tag sequence never leaves
-/// half of itself before the ellipsis. A trailing joiner is
-/// stripped for the same reason.
+/// half of itself before the ellipsis. A head ending in a
+/// joiner (a non-emoji ZWJ/ZWNJ cluster such as a Persian
+/// syllable plus ZWNJ, whose boundary falls right after the
+/// joiner) drops that cluster whole too: stripping only the
+/// joiner would leave its base behind as half a cluster, and
+/// keeping it would dangle the joiner against the ellipsis.
 fn head_char_count(text: &str, budget: usize) -> usize {
     let chars: Vec<char> = text.chars().collect();
     let boundaries = grapheme_boundaries(text);
@@ -405,7 +409,14 @@ fn head_char_count(text: &str, budget: usize) -> usize {
             continue;
         }
         if cut > 0 && matches!(chars[cut - 1], '\u{200c}' | '\u{200d}') {
-            cut -= 1;
+            // Back off to the start of the joiner's cluster,
+            // not just past the joiner itself.
+            cut = boundaries
+                .iter()
+                .copied()
+                .filter(|&b| b < cut)
+                .last()
+                .unwrap_or(0);
             continue;
         }
         // A flag base plus tag chars with no cancel tag is an
@@ -1120,6 +1131,113 @@ mod tests {
         assert_eq!(
             bounded_title_line(&title, 96, 64),
             format!("{}\u{2026}{}", "a".repeat(64), "b".repeat(30))
+        );
+    }
+
+    #[test]
+    fn verbatim_elision_never_splits_grapheme_cluster() {
+        // Verbatim (non-escape) clusters at a prefix cut drop
+        // whole: a combining sequence, a variation-selector
+        // sequence and an emoji-modifier sequence never leave
+        // their base before the ellipsis (the regional-indicator
+        // pair, emoji ZWJ sequence and flag tag sequence are
+        // pinned by the escape/cluster test above).
+        for cluster in ["e\u{301}", "\u{2764}\u{fe0f}", "\u{1f44b}\u{1f3fd}"] {
+            assert_eq!(
+                bounded_display_text(&format!("ab{cluster}cd"), 4, true),
+                "ab\u{2026}",
+                "{cluster:?}"
+            );
+            assert_eq!(
+                bounded_rendered_prefix(&format!("ab{cluster}cd"), 4),
+                "ab\u{2026}",
+                "{cluster:?}"
+            );
+        }
+        // A non-emoji ZWJ/ZWNJ cluster ends right after the
+        // joiner, so a head budget landing there must drop the
+        // cluster whole instead of stripping only the joiner and
+        // leaving its base as half a cluster before the ellipsis.
+        assert_eq!(
+            bounded_display_text("xa\u{200d}bcdef", 4, true),
+            "x\u{2026}"
+        );
+        assert_eq!(
+            bounded_display_text("x\u{6cc}\u{200c}\u{62e}yzw", 4, true),
+            "x\u{2026}"
+        );
+        // Middle elision, head side: the same joiner cluster
+        // straddling the title/line head budget drops whole,
+        // and a two-char verbatim cluster straddling it does
+        // too; the result stays within the cap.
+        let title = format!("{}a\u{200d}b{}", "x".repeat(62), "y".repeat(50));
+        assert_eq!(
+            bounded_title_line(&title, 96, 64),
+            format!("{}\u{2026}{}", "x".repeat(62), "y".repeat(31))
+        );
+        let line = format!("{}a\u{200d}b{}", "x".repeat(253), "y".repeat(200));
+        assert_eq!(
+            bounded_display_line(&line, KeepJoining),
+            format!("{}\u{2026}{}", "x".repeat(253), "y".repeat(128))
+        );
+        for cluster in [
+            "e\u{301}",
+            "\u{2764}\u{fe0f}",
+            "\u{1f44b}\u{1f3fd}",
+            "\u{1f1fb}\u{1f1f3}",
+        ] {
+            let title = format!("{}{cluster}{}", "x".repeat(63), "y".repeat(50));
+            assert_eq!(
+                bounded_title_line(&title, 96, 64),
+                format!("{}\u{2026}{}", "x".repeat(63), "y".repeat(31)),
+                "{cluster:?}"
+            );
+        }
+        // Middle elision, tail side: a tail budget landing
+        // inside a verbatim cluster starts after it, so the
+        // tail never opens with an orphan combining mark,
+        // variation selector, emoji modifier, the second half
+        // of a regional-indicator pair, or the remainder of an
+        // emoji ZWJ sequence.
+        for (cluster, tail_len) in [
+            ("e\u{301}", 30),
+            ("\u{2764}\u{fe0f}", 30),
+            ("\u{1f44b}\u{1f3fd}", 30),
+            ("\u{1f1fb}\u{1f1f3}", 30),
+            ("\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}", 28),
+        ] {
+            let title = format!("{}{cluster}{}", "a".repeat(100), "b".repeat(tail_len));
+            assert_eq!(
+                bounded_title_line(&title, 96, 64),
+                format!("{}\u{2026}{}", "a".repeat(64), "b".repeat(tail_len)),
+                "{cluster:?}"
+            );
+            let line = format!("{}{cluster}{}", "a".repeat(300), "b".repeat(127));
+            let shown = bounded_display_line(&line, KeepJoining);
+            assert!(
+                shown.chars().count() <= MAX_DISPLAY_LINE_CHARS
+                    && shown.ends_with(&"b".repeat(127))
+                    && !shown.contains(cluster),
+                "{cluster:?}: {shown:?}"
+            );
+        }
+        // A cluster far longer than the cut slack (a ZWJ chain,
+        // a combining run) at the tail cut drops whole instead
+        // of leaving its remainder against the ellipsis.
+        let zwj_chain = format!("\u{1f468}{}", "\u{200d}\u{1f469}".repeat(100));
+        let title = format!("{}{zwj_chain}{}", "a".repeat(100), "b".repeat(20));
+        assert_eq!(
+            bounded_title_line(&title, 96, 64),
+            format!("{}\u{2026}{}", "a".repeat(64), "b".repeat(20))
+        );
+        let combining_run = format!("e{}", "\u{301}".repeat(200));
+        let line = format!("{}{combining_run}{}", "a".repeat(300), "b".repeat(100));
+        let shown = bounded_display_line(&line, KeepJoining);
+        assert!(
+            shown.chars().count() <= MAX_DISPLAY_LINE_CHARS
+                && shown.ends_with(&"b".repeat(100))
+                && !shown.contains('\u{301}'),
+            "{shown:?}"
         );
     }
 
