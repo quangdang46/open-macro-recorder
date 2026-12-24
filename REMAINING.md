@@ -7,6 +7,26 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Three more audit slices merged 2026-12-25
+  (merged head e51ee971, targeted green `-j1`:
+  engine grapheme/window-blank 6/0, app
+  grapheme/bounded 9/0, ui grapheme/
+  window_caption/dialog_text 16/0 Xvfb),
+  closing the previous batch's residuals:
+  CLOSE/SWITCH/MOVE WINDOW and IF WINDOW
+  EXISTS/IN FOCUS dialogs and playback now
+  reject ignorable-only captions via the
+  shared `window_caption_is_blank` check
+  instead of trim-only; `truncate_error_text`
+  and `crash_detail` cut on grapheme
+  boundaries; app/ui bounded message, prompt
+  and label text keeps grapheme clusters
+  whole at verbatim head/tail cuts.
+  Residuals: Windows/macOS title-matcher
+  overrides mirror-verified only; DOC-20,
+  maintainer decisions, glyph/halftone
+  oracle.
+
+- Three more audit slices merged 2026-12-25
   (merged head 56346eb4, targeted green `-j1`:
   engine wait_+display_text 72/0, ui
   wait_window 4/0 Xvfb): the WAIT FOR WINDOW
