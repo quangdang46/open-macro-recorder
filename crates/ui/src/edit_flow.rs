@@ -46,7 +46,9 @@ use std::sync::{Arc, Mutex, Weak};
 
 use openrecorder_engine::clipboard;
 use openrecorder_engine::collection::{FileMacroParser, MacroCommandsCollection};
-use openrecorder_engine::command::{simple_fold_char, CommandKind, MacroCommand, SharedCommand};
+use openrecorder_engine::command::{
+    simple_fold_char, CommandKind, EditDialogFields, MacroCommand, SharedCommand,
+};
 use openrecorder_engine::commands::flow::{
     CommentCommand, GotoCommand, LabelCommand, PlayMacroCommand,
 };
@@ -398,6 +400,9 @@ pub struct ReplacedRows {
     /// Identity of the deleted rows — after an undo, the fresh
     /// rows it restored (redo removes exactly those).
     pub rows: Vec<Weak<Mutex<dyn MacroCommand>>>,
+    /// Edit-dialog field snapshot of each deleted row, parallel
+    /// to the payload lines — see [`UndoAction::row_fields`].
+    pub fields: Vec<Option<EditDialogFields>>,
 }
 
 /// Stored indent of one row a reorder affected, before and after
@@ -458,6 +463,26 @@ pub struct UndoAction {
     /// side) — [`UndoActionKind::EditCommands`] only, empty
     /// otherwise.
     pub edit_after: String,
+    /// Edit-dialog field snapshot of each payload row, parallel
+    /// to `rows` — add/delete/replace entries. The serialized
+    /// payload alone does not round-trip every editor state:
+    /// `to_line()` omits a DELAY's dormant randomize tail when
+    /// randomize is off, and the parser normalizes a non-wheel
+    /// MOUSE row's wheel delta to 0, so restoring by re-parse
+    /// alone silently rewrote those rows. Wherever a payload is
+    /// re-parsed to bring rows back, the snapshot is applied
+    /// over the fresh rows so they return exactly as logged.
+    /// `None` for rows with no edit-dialog fields.
+    pub row_fields: Vec<Option<EditDialogFields>>,
+    /// Pre/post-edit field snapshots of the edited rows,
+    /// parallel to `rows` — [`UndoActionKind::EditCommands`]
+    /// only, empty otherwise. Bulk edits only touch DELAY/MOUSE
+    /// rows, whose dialog fields are their complete state, so
+    /// undo/redo apply the snapshot to the live row in place
+    /// instead of swapping in a re-parsed row (which lost the
+    /// dormant fields above).
+    pub edit_before_fields: Vec<Option<EditDialogFields>>,
+    pub edit_after_fields: Vec<Option<EditDialogFields>>,
 }
 
 /// History caps for `UndoEngine`. Entries are fine-grained (only the
@@ -520,10 +545,24 @@ impl UndoEngine {
                     .len()
                     .saturating_mul(size_of::<MoveIndent>()),
             )
+            .saturating_add(
+                action
+                    .row_fields
+                    .len()
+                    .saturating_add(action.edit_before_fields.len())
+                    .saturating_add(action.edit_after_fields.len())
+                    .saturating_mul(size_of::<Option<EditDialogFields>>()),
+            )
             .saturating_add(std::mem::size_of::<UndoAction>());
         if let Some(replaced) = &action.replaced {
             bytes = bytes
                 .saturating_add(replaced.commands_str.len())
+                .saturating_add(
+                    replaced
+                        .fields
+                        .len()
+                        .saturating_mul(size_of::<Option<EditDialogFields>>()),
+                )
                 .saturating_add(
                     replaced
                         .rows
@@ -534,6 +573,18 @@ impl UndoEngine {
                 .saturating_add(std::mem::size_of::<ReplacedRows>());
         }
         bytes
+    }
+
+    /// Edit-dialog field snapshot of each row, parallel to `rows`
+    /// (see [`UndoAction::row_fields`]).
+    pub fn snapshot_fields(rows: &[SharedCommand]) -> Vec<Option<EditDialogFields>> {
+        rows.iter()
+            .map(|cmd| {
+                cmd.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .edit_dialog_fields()
+            })
+            .collect()
     }
 
     /// `LogAction` — drops the redo tail, appends, moves the cursor,
@@ -556,6 +607,9 @@ impl UndoEngine {
             move_to: Vec::new(),
             move_indents: Vec::new(),
             edit_after: String::new(),
+            row_fields: Self::snapshot_fields(rows),
+            edit_before_fields: Vec::new(),
+            edit_after_fields: Vec::new(),
         });
     }
 
@@ -578,6 +632,9 @@ impl UndoEngine {
             move_to: Vec::new(),
             move_indents: Vec::new(),
             edit_after: String::new(),
+            row_fields: Self::snapshot_fields(rows),
+            edit_before_fields: Vec::new(),
+            edit_after_fields: Vec::new(),
         });
     }
 
@@ -600,6 +657,9 @@ impl UndoEngine {
             move_to: Vec::new(),
             move_indents: Vec::new(),
             edit_after: String::new(),
+            row_fields: Self::snapshot_fields(rows),
+            edit_before_fields: Vec::new(),
+            edit_after_fields: Vec::new(),
         });
     }
 
@@ -625,13 +685,24 @@ impl UndoEngine {
             move_to: to,
             move_indents: indents,
             edit_after: String::new(),
+            row_fields: Vec::new(),
+            edit_before_fields: Vec::new(),
+            edit_after_fields: Vec::new(),
         });
     }
 
     /// Log an in-place bulk edit: the changed rows with their
     /// pre-edit (`before`) and post-edit (`after`) serializations,
-    /// both `"\n"`-joined and parallel to `rows`.
-    pub fn log_edit(&mut self, rows: &[SharedCommand], before: String, after: String) {
+    /// both `"\n"`-joined and parallel to `rows`, plus the
+    /// matching field snapshots undo/redo apply in place.
+    pub fn log_edit(
+        &mut self,
+        rows: &[SharedCommand],
+        before: String,
+        after: String,
+        before_fields: Vec<Option<EditDialogFields>>,
+        after_fields: Vec<Option<EditDialogFields>>,
+    ) {
         self.log_action(UndoAction {
             kind: UndoActionKind::EditCommands,
             index: 0,
@@ -642,6 +713,9 @@ impl UndoEngine {
             move_to: Vec::new(),
             move_indents: Vec::new(),
             edit_after: after,
+            row_fields: Vec::new(),
+            edit_before_fields: before_fields,
+            edit_after_fields: after_fields,
         });
     }
 
@@ -2764,26 +2838,49 @@ impl AppState {
         indent_note_set_many(&self.collection, &values);
     }
 
-    /// Undo/redo of a bulk in-place edit: swap each edited row
-    /// (by identity, wherever it now sits) for a fresh row parsed
-    /// from the recorded pre/post-edit serialization. Rows that
-    /// left the document are skipped rather than disturbing a
-    /// neighbour; the swapped rows become the selection, like a
-    /// restore. `replace_row` re-points every entry (this one
-    /// included) at the fresh rows, so the inverse step finds
-    /// them and an earlier add/delete entry still tracks its row.
-    fn apply_logged_edit(&mut self, action: &UndoAction, payload: &str) {
+    /// Undo/redo of a bulk in-place edit: restore each edited row
+    /// (by identity, wherever it now sits) to its recorded
+    /// pre/post-edit state. The field snapshot is applied to the
+    /// live row in place — bulk edits only touch DELAY/MOUSE
+    /// rows, whose dialog fields are their complete state, and
+    /// the serialized line alone loses dormant fields (a DELAY's
+    /// randomize tail while randomize is off, a non-wheel MOUSE
+    /// row's wheel delta). A row whose snapshot is missing or no
+    /// longer matches its type (edit-dialog swap to another
+    /// command) falls back to swapping in a fresh row parsed
+    /// from the recorded serialization, re-pointing every entry
+    /// at it via `replace_row`. Rows that left the document are
+    /// skipped rather than disturbing a neighbour; the restored
+    /// rows become the selection, like a restore.
+    fn apply_logged_edit(
+        &mut self,
+        action: &UndoAction,
+        payload: &str,
+        fields: &[Option<EditDialogFields>],
+    ) {
+        let lines: Vec<&str> = payload.split('\n').collect();
         let cmds = Self::deserialize_commands(payload);
         let mut positions = Vec::new();
-        for (row, new) in action.rows.iter().zip(&cmds) {
+        for (slot, row) in action.rows.iter().enumerate() {
             let Some(old) = row.upgrade() else { continue };
             let Some(pos) = self.collection.position_of(&old) else {
                 continue;
             };
-            indent_note_replace(&self.collection, &old, new);
-            self.collection.remove_at(pos);
-            self.collection.insert_at(pos, new.clone());
-            self.undo.replace_row(&old, new);
+            let applied = fields.get(slot).and_then(|f| f.as_ref()).is_some_and(|f| {
+                let mut c = old.lock().unwrap_or_else(|e| e.into_inner());
+                c.apply_edit_dialog_fields(f);
+                // A mismatched variant applies as a no-op; the line
+                // check catches that (and any partial apply) so the
+                // re-parse fallback below still runs.
+                lines.get(slot).is_some_and(|line| c.to_line() == *line)
+            });
+            if !applied {
+                let Some(new) = cmds.get(slot) else { continue };
+                indent_note_replace(&self.collection, &old, new);
+                self.collection.remove_at(pos);
+                self.collection.insert_at(pos, new.clone());
+                self.undo.replace_row(&old, new);
+            }
             positions.push(pos);
         }
         if !positions.is_empty() {
@@ -2795,15 +2892,19 @@ impl AppState {
         }
     }
 
-    /// Capture the selected rows' serializations before a bulk
-    /// in-place edit, for [`Self::log_bulk_edit`].
-    fn bulk_edit_before(&self) -> Vec<(SharedCommand, String)> {
+    /// Capture the selected rows' serializations and field
+    /// snapshots before a bulk in-place edit, for
+    /// [`Self::log_bulk_edit`].
+    fn bulk_edit_before(&self) -> Vec<(SharedCommand, String, Option<EditDialogFields>)> {
         self.selection
             .iter()
             .filter_map(|&i| self.collection.get(i).cloned())
             .map(|cmd| {
-                let line = cmd.lock().unwrap_or_else(|e| e.into_inner()).to_line();
-                (cmd, line)
+                let c = cmd.lock().unwrap_or_else(|e| e.into_inner());
+                let line = c.to_line();
+                let fields = c.edit_dialog_fields();
+                drop(c);
+                (cmd, line, fields)
             })
             .collect()
     }
@@ -2813,21 +2914,52 @@ impl AppState {
     /// changed nothing (same value, every row skipped) logs
     /// nothing, so it neither enables a phantom Ctrl+Z nor
     /// truncates a pending redo tail.
-    fn log_bulk_edit(&mut self, before: Vec<(SharedCommand, String)>) {
+    fn log_bulk_edit(&mut self, before: Vec<(SharedCommand, String, Option<EditDialogFields>)>) {
         let mut rows = Vec::new();
         let mut before_lines = Vec::new();
         let mut after_lines = Vec::new();
-        for (cmd, before_line) in before {
-            let after_line = cmd.lock().unwrap_or_else(|e| e.into_inner()).to_line();
+        let mut before_fields = Vec::new();
+        let mut after_fields = Vec::new();
+        for (cmd, before_line, fields) in before {
+            let (after_line, after_field) = {
+                let c = cmd.lock().unwrap_or_else(|e| e.into_inner());
+                (c.to_line(), c.edit_dialog_fields())
+            };
             if after_line != before_line {
                 rows.push(cmd);
                 before_lines.push(before_line);
                 after_lines.push(after_line);
+                before_fields.push(fields);
+                after_fields.push(after_field);
             }
         }
         if !rows.is_empty() {
-            self.undo
-                .log_edit(&rows, before_lines.join("\n"), after_lines.join("\n"));
+            self.undo.log_edit(
+                &rows,
+                before_lines.join("\n"),
+                after_lines.join("\n"),
+                before_fields,
+                after_fields,
+            );
+        }
+    }
+
+    /// Apply logged field snapshots over rows just re-parsed from
+    /// a payload, slot-for-slot (see [`UndoAction::row_fields`]).
+    /// A count mismatch means a payload line dropped out of the
+    /// re-parse and slot alignment is unknown — leave the
+    /// re-parsed rows as they are rather than stamping one row's
+    /// fields onto its neighbour.
+    fn apply_row_fields(cmds: &[SharedCommand], fields: &[Option<EditDialogFields>]) {
+        if cmds.len() != fields.len() {
+            return;
+        }
+        for (cmd, field) in cmds.iter().zip(fields) {
+            if let Some(field) = field {
+                cmd.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .apply_edit_dialog_fields(field);
+            }
         }
     }
 
@@ -2861,6 +2993,7 @@ impl AppState {
             // first index would reorder the document).
             UndoActionKind::DeleteCommands => {
                 let cmds = Self::deserialize_commands(&action.commands_str);
+                Self::apply_row_fields(&cmds, &action.row_fields);
                 // `BulkAddCommands` builds fresh `ListViewItem`s
                 // (`IndentCount` = 0) then `RedrawListViewIndent(index)`;
                 // surviving selection/focus shift past each insert,
@@ -2907,6 +3040,7 @@ impl AppState {
                 }
                 if let Some(replaced) = &action.replaced {
                     let cmds = Self::deserialize_commands(&replaced.commands_str);
+                    Self::apply_row_fields(&cmds, &replaced.fields);
                     let (first, restored) =
                         self.restore_deleted_rows(&cmds, &replaced.indices, action.index);
                     if !cmds.is_empty() {
@@ -2950,7 +3084,8 @@ impl AppState {
             // serialization.
             UndoActionKind::EditCommands => {
                 let payload = action.commands_str.clone();
-                self.apply_logged_edit(&action, &payload);
+                let fields = action.edit_before_fields.clone();
+                self.apply_logged_edit(&action, &payload, &fields);
             }
         }
         self.refresh_dirty_from_saved();
@@ -2997,6 +3132,7 @@ impl AppState {
             }
             UndoActionKind::AddCommands => {
                 let cmds = Self::deserialize_commands(&action.commands_str);
+                Self::apply_row_fields(&cmds, &action.row_fields);
                 let at = action.index.min(self.collection.len());
                 let n = cmds.len();
                 indent_note_insert(&self.collection, at, &cmds);
@@ -3036,6 +3172,7 @@ impl AppState {
                     }
                 }
                 let cmds = Self::deserialize_commands(&action.commands_str);
+                Self::apply_row_fields(&cmds, &action.row_fields);
                 let at = action.index.min(self.collection.len());
                 let n = cmds.len();
                 indent_note_insert(&self.collection, at, &cmds);
@@ -3076,7 +3213,8 @@ impl AppState {
             // serialization.
             UndoActionKind::EditCommands => {
                 let payload = action.edit_after.clone();
-                self.apply_logged_edit(&action, &payload);
+                let fields = action.edit_after_fields.clone();
+                self.apply_logged_edit(&action, &payload, &fields);
             }
         }
         self.refresh_dirty_from_saved();
@@ -4455,6 +4593,7 @@ impl AppState {
                 indices,
                 commands_str: Self::serialize_joined(&deleted),
                 rows: deleted.iter().map(Arc::downgrade).collect(),
+                fields: UndoEngine::snapshot_fields(&deleted),
             };
             self.delete_selected(true);
             at = at.saturating_sub(1);
@@ -9498,6 +9637,136 @@ mod tests {
         assert!(state.redo());
         assert_eq!(delay_values(&state), vec![50, 5]);
         assert_eq!(state.collection().len(), 2);
+    }
+
+    /// `(pause, randomize, randomize_ms)` of the DELAY row at `index`,
+    /// via its edit-dialog fields — the only view that shows the
+    /// dormant randomize tail `to_line()` omits when randomize is off.
+    fn delay_fields_of(state: &AppState, index: usize) -> (i32, bool, i32) {
+        use openrecorder_engine::command::EditDialogFields;
+        match state
+            .collection()
+            .get(index)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .edit_dialog_fields()
+        {
+            Some(EditDialogFields::Delay(f)) => (
+                f.pause_in_milliseconds,
+                f.randomize,
+                f.randomize_milliseconds,
+            ),
+            other => panic!("row {index} is not a DELAY: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn bulk_delay_undo_redo_restore_dormant_randomize_ms() {
+        // `DELAY : 5 : 0 : 999` carries a dormant randomize tail the
+        // serialized line drops. Undoing a bulk edit must restore
+        // the row as it was in the editor, not as its line re-parses.
+        let mut state = state_with_commands(&["DELAY : 5 : 0 : 999", "DELAY : 7 : 1 : 42"]);
+        mark_saved(&mut state);
+        state.set_selection(&[0, 1]);
+        state.bulk_set_delays(DelayResetMode::All, 50);
+        assert_eq!(delay_fields_of(&state, 0), (50, false, 999));
+        assert!(state.undo(), "undo bulk edit");
+        assert_eq!(delay_fields_of(&state, 0), (5, false, 999));
+        assert_eq!(delay_fields_of(&state, 1), (7, true, 42));
+        assert!(!state.dirty(), "undo back to the saved content is clean");
+        assert!(state.redo(), "redo bulk edit");
+        assert_eq!(delay_fields_of(&state, 0), (50, false, 999));
+        assert_eq!(delay_fields_of(&state, 1), (50, true, 42));
+        assert!(state.undo(), "undo again");
+        assert_eq!(delay_fields_of(&state, 0), (5, false, 999));
+    }
+
+    #[test]
+    fn bulk_shift_coords_undo_redo_restore_exact_mouse_fields() {
+        // Dormant mouse fields (wheel delta on a Click, ignore-XY)
+        // survive a coordinate shift + undo/redo round-trip exactly.
+        // The parser normalizes a non-wheel row's wheel delta to 0,
+        // but the edit dialog can carry a stale one into the row
+        // (event switched away from Wheel), and `to_line()` emits
+        // it — so a re-parsed undo payload silently zeroes it.
+        let mut state = state_with_commands(&["Mouse : R10 : R20 : Click : 0 : 1 : 3"]);
+        {
+            use openrecorder_engine::command::{EditDialogFields, MouseDialogFields};
+            use openrecorder_engine::primitives::CoordinatesMode;
+            let cmd = state.collection().get(0).cloned().unwrap();
+            cmd.lock()
+                .unwrap()
+                .apply_edit_dialog_fields(&EditDialogFields::Mouse(MouseDialogFields {
+                    mouse_x: 10,
+                    mouse_y: 20,
+                    mouse_event_code: MouseEventCodes::Click,
+                    wheel_delta: 5,
+                    use_current_position_ignore_xy: true,
+                    coordinates_mode: CoordinatesMode::RelativeToForegroundWnd,
+                    randomize_coordinates_by: 3,
+                }));
+        }
+        mark_saved(&mut state);
+        state.set_selection(&[0]);
+        state.bulk_shift_coords(true, 7);
+        assert_eq!(
+            state.collection().get(0).unwrap().lock().unwrap().to_line(),
+            "Mouse : R17 : R20 : Click : 5 : 1 : 3"
+        );
+        assert!(state.undo());
+        assert_eq!(
+            state.collection().get(0).unwrap().lock().unwrap().to_line(),
+            "Mouse : R10 : R20 : Click : 5 : 1 : 3"
+        );
+        assert!(!state.dirty());
+        assert!(state.redo());
+        assert_eq!(
+            state.collection().get(0).unwrap().lock().unwrap().to_line(),
+            "Mouse : R17 : R20 : Click : 5 : 1 : 3"
+        );
+    }
+
+    #[test]
+    fn delete_undo_restores_dormant_randomize_ms() {
+        // Same re-parse loss as the bulk edit: the delete payload is
+        // the serialized line, which omits the dormant tail.
+        let mut state = state_with_commands(&["DELAY : 5 : 0 : 999", "COMMENT : x"]);
+        mark_saved(&mut state);
+        state.set_selection(&[0]);
+        state.delete_selected(false);
+        assert_eq!(state.collection().len(), 1);
+        assert!(state.undo(), "undo delete");
+        assert_eq!(delay_fields_of(&state, 0), (5, false, 999));
+        assert!(!state.dirty(), "undo back to the saved content is clean");
+        assert!(state.redo(), "redo delete");
+        assert_eq!(state.collection().len(), 1);
+        assert!(state.undo(), "undo delete again");
+        assert_eq!(delay_fields_of(&state, 0), (5, false, 999));
+    }
+
+    #[test]
+    fn paste_replace_and_add_redo_restore_dormant_randomize_ms() {
+        // Paste over a multi-selection (replace entry): undo must
+        // bring back the replaced row with its dormant tail.
+        let mut state = state_with_commands(&["DELAY : 5 : 0 : 999", "COMMENT : x"]);
+        state.set_selection(&[0, 1]);
+        state.set_clipboard_text("DELAY : 1\n");
+        state.paste();
+        assert_eq!(delay_values(&state), vec![1]);
+        assert!(state.undo(), "undo replace");
+        assert_eq!(delay_fields_of(&state, 0), (5, false, 999));
+        assert_eq!(state.collection().len(), 2);
+        // Plain paste (add entry): redo re-inserts the pasted row —
+        // its dormant tail must survive that re-insert too.
+        let mut state = state_with_commands(&["COMMENT : x"]);
+        state.set_clipboard_text("DELAY : 5 : 0 : 999\n");
+        state.paste();
+        assert_eq!(delay_fields_of(&state, 1), (5, false, 999));
+        assert!(state.undo(), "undo paste");
+        assert_eq!(state.collection().len(), 1);
+        assert!(state.redo(), "redo paste");
+        assert_eq!(delay_fields_of(&state, 1), (5, false, 999));
     }
 
     #[test]
