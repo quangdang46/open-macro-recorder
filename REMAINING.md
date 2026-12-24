@@ -7,6 +7,39 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Three more audit slices merged 2026-12-24
+  (merged head ae0aa2ea, targeted green `-j1`:
+  engine recording 86/0, engine clipboard
+  140/0, app first_run 20/0): recording trim now
+  receives the identified pause/stop chord from
+  settings, so genuine keys queued after the
+  trigger are kept and only the exact chord
+  (auto-repeat, drained release, partnerless
+  chord modifiers) is trimmed; identity known but
+  unmatched trims nothing, unknown identity keeps
+  the legacy list-only behaviour. Scheduler
+  FirstRun weak/invalid fragments detached from
+  junk with trailing date context (weekday, clear
+  time, zone for compact/year forms) are now
+  rejected near and far instead of silently
+  falling back while reporting Applied; bare
+  invalid compact forms and weak dates behind
+  generic junk stay applied as indistinguishable
+  from identifiers/versions. Linux X11 clipboard
+  counter suppresses a slow identical-text
+  takeover by a pid already carrying a preserver
+  strike (and earns the next strike), while
+  identical text from a strike-free pid still
+  counts. Residuals: genuine re-press of the
+  trigger key separated only by delay/move rows
+  reads as auto-repeat, FirstRun label words
+  outside the known list / ordinal / bracketed
+  weak fragments still fall back, slow identical
+  takeover by a strike-free pid still counts and
+  genuine identical copies in grace / after owner
+  death / from a strike pid stay suppressed,
+  DOC-20, maintainer decisions, glyph/halftone
+  oracle.
+- Three more audit slices merged 2026-12-24
   (merged head 43314ae0, targeted green `-j1`:
   engine clipboard 139/0, engine recording
   85/0, app first_run 19/0): a modifier-only
