@@ -378,7 +378,8 @@ impl MacroCommand for WaitForUserCommand {
         // WAIT commands: otherwise the timeout expires behind the
         // "Paused" status and the click that resumes playback is
         // itself consumed as the any-input resume signal. Stop
-        // breaks the freeze and the tail below still runs once.
+        // breaks the freeze and the command returns before
+        // claiming/arming anything (below).
         // The freeze check alone leaves a race: a pause landing
         // between it and the wait claim (strip click /
         // pause-on-mouse in that window) set `is_paused` underneath
@@ -400,17 +401,21 @@ impl MacroCommand for WaitForUserCommand {
             // registration made a short timeout last setup + timeout.
             let start = ctx.host.tick_count();
             if ctx.playback.is_stopped() {
-                // Stopped while (or before) the freeze ran: the
-                // claim below can never succeed while the pause
-                // flag is still set — the freeze loop above exits
-                // on stop, so retrying it would spin until some
-                // other path happened to clear the pause. Claim
-                // unconditionally instead, exactly like a stop
-                // that arrived while unpaused: the wait loop is
-                // skipped on the stop flag and the resume tail
-                // below still runs once.
-                ctx.playback.pause_play_wait_for_user();
-                break start;
+                // Stopped before the claim (at entry, or while the
+                // freeze ran): nothing is claimed or armed yet, so
+                // return without the bracket/arm/tail — claiming
+                // unconditionally here flipped the strip to
+                // "Waiting for user...", armed the watch/chords and
+                // ran the 100 ms resume tail for a wait that never
+                // ran, after the user already aborted (the MESSAGE
+                // BOX entry-check rule). Returning also ends the
+                // paused+stopped spin: the claim can never succeed
+                // while the pause flag is still set, so retrying
+                // the freeze would loop until some other path
+                // happened to clear it. Playback chords stay armed
+                // exactly as a plain stop leaves them.
+                crate::command::clear_wait_user_pending_unregisters();
+                return None;
             }
             if ctx.playback.try_pause_play_wait_for_user() {
                 break start;
@@ -425,7 +430,14 @@ impl MacroCommand for WaitForUserCommand {
         // non-WaitForAnything branch — C# guards each tail unregister
         // with the Hotkey's own `Registered` flag.
         let mut registered = None;
-        if self.wait_for_anything {
+        // A stop landing after the claim but before arming: arm
+        // nothing (the watch spawn can block for seconds and a
+        // chord press in that window would act on a stopped run),
+        // but still run the resume tail below so the claimed
+        // bracket — playback chords unregistered, waiting status —
+        // is restored exactly once.
+        let arm = !ctx.playback.is_stopped();
+        if arm && self.wait_for_anything {
             let flag = return_flow.clone();
             watch = ctx.host.watch_any_input(Box::new(move || {
                 flag.store(true, Ordering::SeqCst);
@@ -457,7 +469,7 @@ impl MacroCommand for WaitForUserCommand {
                         .to_string(),
                 );
             }
-        } else {
+        } else if arm {
             // The wait is skipped entirely when the hotkey can't
             // register. An unarmable `key` (unbound, negative, or
             // past the byte range — a hand-edited macro file can
@@ -617,7 +629,10 @@ impl MacroCommand for WaitForUserCommand {
         // `PlaybackHost`s (unit-test mocks only — the engine always
         // wraps commands in `PlaybackProxy`) the tail sleep is skipped.
         ctx.playback.resume_play_wait_for_user();
-        if abort_macro.load(Ordering::SeqCst) {
+        if abort_macro.load(Ordering::SeqCst) && !ctx.playback.is_stopped() {
+            // The wait's own abort chord is the stop request (it
+            // only set flags); when another stop already landed,
+            // re-dispatching the host stop path adds nothing.
             ctx.playback.stop_playback();
         }
         None
@@ -1408,6 +1423,10 @@ mod tests {
         pause_wait_calls: Cell<usize>,
         resume_wait_calls: Cell<usize>,
         stop_calls: Cell<usize>,
+        /// Flip the stop flag inside the wait claim — an abort
+        /// landing after the bracket is claimed but before the
+        /// watch/chords arm.
+        stop_on_claim: Cell<bool>,
     }
 
     impl MockPlayback {
@@ -1421,6 +1440,7 @@ mod tests {
                 pause_wait_calls: Cell::new(0),
                 resume_wait_calls: Cell::new(0),
                 stop_calls: Cell::new(0),
+                stop_on_claim: Cell::new(false),
             }
         }
     }
@@ -1451,6 +1471,9 @@ mod tests {
                 return false;
             }
             self.pause_wait_calls.set(self.pause_wait_calls.get() + 1);
+            if self.stop_on_claim.get() {
+                self.stopped_flag.store(true, Ordering::SeqCst);
+            }
             true
         }
         fn resume_play_wait_for_user(&mut self) {
@@ -2152,8 +2175,9 @@ mod tests {
     #[test]
     fn wait_for_user_stop_breaks_entry_pause_freeze() {
         // The entry freeze must not wedge stop: aborting while
-        // paused at entry exits promptly and still runs the
-        // pause/resume bracket exactly once.
+        // paused at entry exits promptly. Nothing was claimed or
+        // armed yet, so no bracket/arm/tail runs for a wait that
+        // never started (the MESSAGE BOX entry-check rule).
         let mut f = Fixture::new();
         *f.host.poll_events.lock().unwrap() = vec![(60_000, PollEvent::KeyDown(0x41))];
         f.playback.paused.store(true, Ordering::SeqCst);
@@ -2168,8 +2192,9 @@ mod tests {
         let elapsed = start.elapsed();
         flipper.join().unwrap();
         assert!(elapsed < Duration::from_millis(1000), "elapsed {elapsed:?}");
-        assert_eq!(f.playback.pause_wait_calls.get(), 1);
-        assert_eq!(f.playback.resume_wait_calls.get(), 1);
+        assert_eq!(f.playback.pause_wait_calls.get(), 0);
+        assert_eq!(f.playback.resume_wait_calls.get(), 0);
+        assert_eq!(f.host.watch_any_input_calls.load(Ordering::SeqCst), 0);
     }
 
     #[test]
@@ -2178,12 +2203,11 @@ mod tests {
         // clear the pause flag first): the freeze loop exits on
         // stop, but the claim keeps failing on the still-set
         // pause, so retrying it spun forever at full CPU and the
-        // worker never finished. The command must claim
-        // unconditionally once stopped — the wait loop is then
-        // skipped and the resume tail runs once, exactly like a
-        // stop that arrived while unpaused. Run on a thread with
-        // a receive timeout so a regression fails instead of
-        // hanging the suite.
+        // worker never finished. Once stopped the command must
+        // return before claiming/arming anything — no bracket,
+        // no chords, no tail for a wait that never ran. Run on a
+        // thread with a receive timeout so a regression fails
+        // instead of hanging the suite.
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let mut f = Fixture::new();
@@ -2197,14 +2221,49 @@ mod tests {
                 f.playback.pause_wait_calls.get(),
                 f.playback.resume_wait_calls.get(),
                 pending,
+                f.host.registered.lock().unwrap().len(),
             ));
         });
-        let (pause_calls, resume_calls, pending) = rx
+        let (pause_calls, resume_calls, pending, registered) = rx
             .recv_timeout(Duration::from_secs(5))
             .expect("WAIT FOR USER spun on paused+stopped at entry");
-        assert_eq!(pause_calls, 1);
-        assert_eq!(resume_calls, 1);
-        assert_eq!(pending, 2, "both chords still unregistered");
+        assert_eq!(pause_calls, 0, "stopped wait claimed the bracket");
+        assert_eq!(resume_calls, 0, "stopped wait ran the resume tail");
+        assert_eq!(pending, 0, "stopped wait deferred unregisters");
+        assert_eq!(registered, 0, "stopped wait armed chords");
+    }
+
+    #[test]
+    fn wait_for_user_stop_after_claim_arms_nothing_but_resumes_bracket() {
+        // Stop landing after the bracket claim but before arming:
+        // the watch/chords must not arm for a wait that will never
+        // poll (arming can block on a first-use event-tap spawn and
+        // a chord press in that window would act on a stopped run),
+        // but the claimed bracket still resumes exactly once so the
+        // playback chords/status the claim tore down are restored.
+        for wait_for_anything in [true, false] {
+            let mut f = Fixture::new();
+            f.playback.stop_on_claim.set(true);
+            let mut cmd = WaitForUserCommand::new();
+            cmd.wait_for_anything = wait_for_anything;
+            cmd.process(&mut f.ctx());
+            assert_eq!(f.playback.pause_wait_calls.get(), 1);
+            assert_eq!(f.playback.resume_wait_calls.get(), 1);
+            assert_eq!(
+                f.host.watch_any_input_calls.load(Ordering::SeqCst),
+                0,
+                "wait_for_anything={wait_for_anything}: watch armed after stop"
+            );
+            assert!(
+                f.host.registered.lock().unwrap().is_empty(),
+                "wait_for_anything={wait_for_anything}: chords armed after stop"
+            );
+            assert_eq!(
+                crate::command::take_wait_user_pending_unregisters().len(),
+                0
+            );
+            assert_eq!(f.playback.stop_calls.get(), 0);
+        }
     }
 
     #[test]
@@ -2237,6 +2296,13 @@ mod tests {
             f.host.backend_warnings.lock().unwrap().is_empty(),
             "stopped WAIT FOR USER (any-input) warned"
         );
+        assert_eq!(
+            f.host.watch_any_input_calls.load(Ordering::SeqCst),
+            0,
+            "stopped WAIT FOR USER armed the input watch"
+        );
+        assert_eq!(f.playback.pause_wait_calls.get(), 0);
+        assert_eq!(f.playback.resume_wait_calls.get(), 0);
 
         let mut f = Fixture::new();
         f.playback.stopped.set(true);
@@ -2249,6 +2315,12 @@ mod tests {
             f.host.backend_warnings.lock().unwrap().is_empty(),
             "stopped WAIT FOR USER (abort-chord conflict) warned"
         );
+        assert!(
+            f.host.registered.lock().unwrap().is_empty(),
+            "stopped WAIT FOR USER armed chords"
+        );
+        assert_eq!(f.playback.pause_wait_calls.get(), 0);
+        assert_eq!(f.playback.resume_wait_calls.get(), 0);
         let _ = crate::command::take_wait_user_pending_unregisters();
     }
 
@@ -3024,10 +3096,13 @@ mod tests {
         let start = Instant::now();
         cmd.process(&mut f.ctx());
         assert!(start.elapsed() < Duration::from_millis(200), "user/any");
-        assert_eq!(f.playback.resume_wait_calls.get(), 1);
+        // Stopped before the claim: no bracket, watch or tail.
+        assert_eq!(f.playback.pause_wait_calls.get(), 0);
+        assert_eq!(f.playback.resume_wait_calls.get(), 0);
+        assert_eq!(f.host.watch_any_input_calls.load(Ordering::SeqCst), 0);
 
-        // Hotkey mode: chords register, the loop is skipped, and both
-        // unregisters are still deferred (no chord left armed).
+        // Hotkey mode, stopped before the claim: no chords arm, so
+        // nothing needs unregistering either.
         let mut f = Fixture::new();
         f.playback.stopped.set(true);
         let mut cmd = WaitForUserCommand::new();
@@ -3035,11 +3110,13 @@ mod tests {
         let start = Instant::now();
         cmd.process(&mut f.ctx());
         assert!(start.elapsed() < Duration::from_millis(200), "user/hotkey");
-        assert_eq!(f.host.registered.lock().unwrap().len(), 2);
+        assert_eq!(f.host.registered.lock().unwrap().len(), 0);
         assert_eq!(
             crate::command::take_wait_user_pending_unregisters().len(),
-            2
+            0
         );
+        assert_eq!(f.playback.pause_wait_calls.get(), 0);
+        assert_eq!(f.playback.resume_wait_calls.get(), 0);
         assert_eq!(f.playback.stop_calls.get(), 0);
     }
 
