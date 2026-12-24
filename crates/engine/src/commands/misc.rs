@@ -289,7 +289,12 @@ impl MacroCommand for DeleteFileCommand {
         // it. Off Windows these are ordinary names and stay legal.
         #[cfg(windows)]
         if let Some(reason) = crate::macro_path::windows_mangled_write_path(resolved.as_ref()) {
-            panic!("{} {reason}", path.display());
+            // Stop landing during the path resolution above must
+            // not surface this for a delete that never ran.
+            if !ctx.playback.is_stopped() {
+                panic!("{} {reason}", path.display());
+            }
+            return None;
         }
         // Judge the entry itself, not its target: `is_file` follows
         // links, so a dangling symlink or a symlink to a directory
@@ -317,7 +322,7 @@ impl MacroCommand for DeleteFileCommand {
                 // entry itself: a symlink TO a read-only file is not
                 // a regular file here, so removing the link (which
                 // leaves the target untouched) still proceeds.
-                if md.is_file() && md.permissions().readonly() {
+                if md.is_file() && md.permissions().readonly() && !ctx.playback.is_stopped() {
                     panic!("{} is read-only", path.display());
                 }
                 if !md.is_dir() && !ctx.playback.is_stopped() {
@@ -325,8 +330,13 @@ impl MacroCommand for DeleteFileCommand {
                         // A directory symlink on Windows needs the
                         // directory removal call; Unix unlinks it above.
                         // NotFound is the entry vanishing between the
-                        // stat and the removal — already deleted.
+                        // stat and the removal — already deleted. A
+                        // stop landing during the removal attempt
+                        // must neither retry through the fallback
+                        // (deleting after the abort) nor surface the
+                        // failure for the abort the user asked for.
                         if e.kind() != std::io::ErrorKind::NotFound
+                            && !ctx.playback.is_stopped()
                             && !(md.file_type().is_symlink() && std::fs::remove_dir(path).is_ok())
                         {
                             panic!("{e}");
@@ -335,7 +345,13 @@ impl MacroCommand for DeleteFileCommand {
                 }
             }
             Err(e) if is_missing_path_error(&e) => {}
-            Err(e) => panic!("{e}"),
+            // Stop landing during the stat stays silent, like
+            // the read-only gate above.
+            Err(e) => {
+                if !ctx.playback.is_stopped() {
+                    panic!("{e}");
+                }
+            }
         }
         None
     }
@@ -456,7 +472,12 @@ impl MacroCommand for CopyFileCommand {
                     if let Some(reason) =
                         crate::macro_path::windows_mangled_write_path(to_resolved.as_ref())
                     {
-                        panic!("{} {reason}", to.display());
+                        // Stop landing during the source stat must
+                        // not surface this for a copy that never ran.
+                        if !ctx.playback.is_stopped() {
+                            panic!("{} {reason}", to.display());
+                        }
+                        return None;
                     }
                     if same_existing_file(from, to) {
                         return None;
@@ -469,14 +490,33 @@ impl MacroCommand for CopyFileCommand {
                     // between chunks — a stop aborts it with the old
                     // destination intact (never a partial file counted
                     // as copied) instead of overwriting after the abort.
-                    crate::settings_store::copy_file_atomic_stoppable(from, to, &|| {
-                        ctx.playback.is_stopped()
-                    })
-                    .unwrap_or_else(|e| panic!("{e}"));
+                    if let Err(e) =
+                        crate::settings_store::copy_file_atomic_stoppable(from, to, &|| {
+                            ctx.playback.is_stopped()
+                        })
+                    {
+                        // A real IO failure racing a stop that
+                        // landed while the writer was opening /
+                        // streaming / syncing still returns `Err`
+                        // (only the writer's own stop check turns
+                        // into a silent abort); surfacing it would
+                        // pop the error dialog for an abort the
+                        // user asked for. Without a stop it
+                        // surfaces exactly as before.
+                        if !ctx.playback.is_stopped() {
+                            panic!("{e}");
+                        }
+                    }
                 }
                 Ok(_) => {}
                 Err(e) if is_missing_path_error(&e) => {}
-                Err(e) => panic!("{e}"),
+                // Stop landing during the source stat stays
+                // silent, like the entry gate.
+                Err(e) => {
+                    if !ctx.playback.is_stopped() {
+                        panic!("{e}");
+                    }
+                }
             }
         }
         None
@@ -2301,6 +2341,124 @@ mod tests {
             &mut pb,
         );
         assert_eq!(std::fs::read(&victim).unwrap(), b"keep me");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Playback host whose stop flag flips after a fixed number
+    /// of `is_stopped` polls, so a test can land the stop between
+    /// a file command's entry gate and the syscall whose failure
+    /// it would otherwise surface.
+    struct StopAfterPolls {
+        polls: std::sync::atomic::AtomicUsize,
+        false_polls: usize,
+    }
+    impl PlaybackHost for StopAfterPolls {
+        fn is_stopped(&self) -> bool {
+            self.polls.fetch_add(1, Ordering::SeqCst) >= self.false_polls
+        }
+        fn pause_playback(&mut self) {}
+        fn resume_playback(&mut self) {}
+        fn stop_playback(&mut self) {}
+        fn pause_play_wait_for_user(&mut self) {}
+        fn resume_play_wait_for_user(&mut self) {}
+        fn show_message(&self, _text: &str) {}
+    }
+    fn stop_after(false_polls: usize) -> StopAfterPolls {
+        StopAfterPolls {
+            polls: std::sync::atomic::AtomicUsize::new(0),
+            false_polls,
+        }
+    }
+
+    /// A stop landing *during* DELETE FILE / COPY FILE — after
+    /// the entry gate, while the stat / removal / writer is in
+    /// flight — must not pop the playback error dialog when that
+    /// step then fails, and must not retry the delete through
+    /// its fallback. The entry gate alone left every one of
+    /// these panic paths ungated. Failures with no stop still
+    /// surface (pinned by the unstatable-path and read-only
+    /// tests, and the copy-onto-a-directory case below).
+    #[cfg(unix)]
+    #[test]
+    fn delete_and_copy_file_errors_after_mid_command_stop_stay_silent() {
+        let dir = std::env::temp_dir().join(format!("misc-file-midstop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::os::unix::fs::symlink("loop", dir.join("loop")).unwrap();
+        let looped = dir.join("loop").join("file.txt");
+        let host = MockHost::new(10, 10);
+
+        // Stop lands during the stat (only the entry poll reads
+        // false): the unstatable-path error stays silent for
+        // both commands.
+        run(
+            &mut DeleteFileCommand {
+                filename: looped.to_string_lossy().into_owned(),
+            },
+            &host,
+            &mut stop_after(1),
+        );
+        let dst = dir.join("dst.txt");
+        run(
+            &mut CopyFileCommand {
+                from_filename: looped.to_string_lossy().into_owned(),
+                to_filename: dst.to_string_lossy().into_owned(),
+            },
+            &host,
+            &mut stop_after(1),
+        );
+        assert!(!dst.exists());
+
+        // Stop lands while the copy writer is in flight (entry
+        // poll and the writer's own entry poll read false): a
+        // writer failure — here the destination is an existing
+        // directory — stays silent instead of surfacing.
+        let src = dir.join("src.txt");
+        std::fs::write(&src, b"data").unwrap();
+        let dst_dir = dir.join("dst-dir");
+        std::fs::create_dir_all(&dst_dir).unwrap();
+        run(
+            &mut CopyFileCommand {
+                from_filename: src.to_string_lossy().into_owned(),
+                to_filename: dst_dir.to_string_lossy().into_owned(),
+            },
+            &host,
+            &mut stop_after(2),
+        );
+        assert!(dst_dir.is_dir(), "destination directory untouched");
+        assert_eq!(std::fs::read(&src).unwrap(), b"data");
+
+        // The same writer failure with no stop still surfaces.
+        let mut pb = playback();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run(
+                &mut CopyFileCommand {
+                    from_filename: src.to_string_lossy().into_owned(),
+                    to_filename: dst_dir.to_string_lossy().into_owned(),
+                },
+                &host,
+                &mut pb,
+            );
+        }));
+        assert!(
+            result.is_err(),
+            "COPY FILE onto a directory must error without a stop"
+        );
+
+        // Stop lands during the removal attempt (entry, post-stat
+        // and pre-remove polls read false): the removal failure
+        // stays silent. `/proc/self/mem` stats as a writable
+        // regular file whose unlink the kernel refuses, even as
+        // root, so the failure is deterministic on Linux.
+        #[cfg(target_os = "linux")]
+        run(
+            &mut DeleteFileCommand {
+                filename: "/proc/self/mem".to_string(),
+            },
+            &host,
+            &mut stop_after(3),
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
