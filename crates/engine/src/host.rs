@@ -375,6 +375,30 @@ pub trait PlatformHost: Send + Sync {
         self.clipboard_restore_formats(snapshot);
         true
     }
+    /// Opaque clipboard change counter: a value that changes
+    /// whenever the clipboard contents are replaced — by any
+    /// app, in any format, including a re-copy whose plain text
+    /// is identical to what was there (rich text over the same
+    /// text, one image over another) and including this
+    /// process's own writes and clears. Only equality is
+    /// meaningful; the magnitude and step are the platform's
+    /// (Windows `GetClipboardSequenceNumber`, macOS
+    /// `NSPasteboard.changeCount`). The TYPE TEXT dance
+    /// baselines it beside its snapshot and re-baselines after
+    /// its own clear/write, so a later difference is positive
+    /// evidence of a copy the text channel alone cannot see.
+    ///
+    /// `None` = no counter on this backend (Linux: an X11
+    /// selection-owner id misses a same-owner re-copy and a
+    /// clipboard manager seizing ownership of unchanged
+    /// contents would read as a change, and the Wayland portal
+    /// exposes no counter) or the counter could not be read.
+    /// `None` on either side of a comparison is no evidence of
+    /// a change, never evidence of one, so counter-less
+    /// backends keep the text-only checks exactly.
+    fn clipboard_change_counter(&self) -> Option<u64> {
+        None
+    }
 
     // ---- screen ----
     /// Absolute right/bottom clamp bound. On Windows this is the PRIMARY

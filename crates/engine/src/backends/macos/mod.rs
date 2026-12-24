@@ -908,6 +908,20 @@ impl PlatformHost for MacosHost {
     fn clipboard_try_restore_text(&self, text: &str) -> bool {
         self.clipboard_try_set_text(text)
     }
+
+    /// `NSPasteboard.changeCount`: the pasteboard server bumps
+    /// it on every contents change, whoever made it and
+    /// whatever the types, so the TYPE TEXT dance can tell a
+    /// same-text or rich-format re-copy from its own writes
+    /// (it re-baselines after those). A negative count is not
+    /// a real counter value, so it maps to `None` — no
+    /// evidence — like the trait's unsupported backends.
+    fn clipboard_change_counter(&self) -> Option<u64> {
+        use objc2_app_kit::NSPasteboard;
+        objc2::rc::autoreleasepool(|_| {
+            u64::try_from(NSPasteboard::generalPasteboard().changeCount()).ok()
+        })
+    }
     // clipboard_snapshot_formats / restore stay `None` — text-only, like
     // the specified backend (pbcopy/pbpaste can't round-trip arbitrary types).
 

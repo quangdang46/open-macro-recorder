@@ -11,8 +11,9 @@ use windows::Win32::Foundation::{
     GetLastError, GlobalFree, SetLastError, HANDLE, HGLOBAL, WIN32_ERROR,
 };
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData, GetOpenClipboardWindow,
-    IsClipboardFormatAvailable, OpenClipboard, SetClipboardData,
+    CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData,
+    GetClipboardSequenceNumber, GetOpenClipboardWindow, IsClipboardFormatAvailable,
+    OpenClipboard, SetClipboardData,
 };
 use windows::Win32::System::Memory::{
     GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GLOBAL_ALLOC_FLAGS,
@@ -344,6 +345,23 @@ pub fn clipboard_try_clear() -> bool {
 /// failure already warns).
 pub fn clipboard_clear() {
     let _ = clipboard_try_clear();
+}
+
+/// `GetClipboardSequenceNumber` for
+/// `PlatformHost::clipboard_change_counter`: the system bumps
+/// it on every clipboard contents change, whoever made it and
+/// whatever the formats, so the TYPE TEXT dance can tell a
+/// same-text or rich-format re-copy from its own writes (it
+/// re-baselines after those). No clipboard open is needed.
+/// Zero is the failure return (no window-station access), so
+/// it maps to `None` — no evidence — rather than a counter
+/// value a later real sequence number would differ from.
+pub fn clipboard_change_counter() -> Option<u64> {
+    // SAFETY: plain user32 query, no pointers.
+    match unsafe { GetClipboardSequenceNumber() } {
+        0 => None,
+        sequence => Some(u64::from(sequence)),
+    }
 }
 
 /// One clipboard format payload — `(format, raw bytes)` pairs, the Rust
