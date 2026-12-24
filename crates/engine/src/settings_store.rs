@@ -5914,7 +5914,9 @@ fn load_recent_files_within(
                     false,
                 );
                 if !files.is_empty() {
-                    let _ = save_recent_files_to_within(
+                    // Already cleaned above; write directly so the
+                    // shared deadline is not spent re-keying them.
+                    let _ = write_recent_files_to_within(
                         &path,
                         &files,
                         deadline,
@@ -5997,33 +5999,14 @@ fn heal_recent_spelling(entry: &str) -> &str {
     healed
 }
 
-/// [`heal_recent_spelling`] over a whole list, borrowing when
-/// every entry is already healed (the common case: load/record
-/// healed them) so a save allocates only for a direct caller
-/// handing in an unhealed spelling.
-fn healed_recent_entries(files: &[String]) -> std::borrow::Cow<'_, [String]> {
-    if files
-        .iter()
-        .all(|entry| heal_recent_spelling(entry).len() == entry.len())
-    {
-        std::borrow::Cow::Borrowed(files)
-    } else {
-        std::borrow::Cow::Owned(
-            files
-                .iter()
-                .map(|entry| heal_recent_spelling(entry).to_string())
-                .collect(),
-        )
-    }
-}
-
-/// Drop blank entries, dedupe (equivalent spellings count as
-/// repeats), cap at [`MAX_RECENT_FILES`] — shared by the JSON load
-/// and the Windows registry import so neither store can surface
-/// phantom/duplicate menu rows. `cached_fallback` is the
-/// preserve/lossy check's alone (see
-/// [`RecentCanonicalizeState`]): load dedupe must never drop an
-/// entry on a cached identity.
+/// Drop blank entries, heal trailing-separator spellings, dedupe
+/// (equivalent spellings count as repeats, first occurrence
+/// kept), cap at [`MAX_RECENT_FILES`] — shared by the JSON load,
+/// the Windows registry import, and the save boundary so neither
+/// store can surface or persist phantom/duplicate menu rows.
+/// `cached_fallback` is the preserve/lossy check's alone (see
+/// [`RecentCanonicalizeState`]): load/save dedupe must never drop
+/// an entry on a cached identity.
 fn clean_recent_files_within(
     mut files: Vec<String>,
     deadline: Instant,
@@ -6108,20 +6091,26 @@ fn save_recent_files_within(
     registry: &RecentCanonicalizeRegistry,
     canonicalize: &RecentCanonicalizer,
 ) -> io::Result<()> {
-    // Heal before either store is written: every in-tree caller
-    // already healed on load/record, but a direct save must not
-    // persist an unopenable trailing-separator spelling to the
-    // JSON or the registry peer for another reader to surface.
-    let files = healed_recent_entries(files);
+    // Clean before either store is written, with the same
+    // keep-first semantics as load/record: every in-tree caller
+    // already cleaned on load/record, but a direct save must not
+    // persist a duplicate (healing `a.mcr/` next to `a.mcr`
+    // would otherwise manufacture one), a blank phantom, or an
+    // over-cap tail to the JSON or the registry peer for another
+    // reader to surface. The prune-on-missing save can also hand
+    // in an alias pair that keyed lexically apart while the file
+    // was missing at load. Cleaning shares the caller's
+    // deadline, so a combined record still blocks for at most
+    // one canonicalisation budget in total; past it, exact and
+    // healed duplicates still collapse lexically.
+    let files = clean_recent_files_within(files.to_vec(), deadline, registry, canonicalize, false);
     // `RecentFiles.SaveToRegistry` runs on EVERY Add/Clear in C# — the
     // HKCU write-through is unconditional like the hotkeys/license
     // exports, independent of the JSON write's outcome (the two stores
     // are peers, not layers).
     export_windows_recent_files(&files);
     match recent_path() {
-        Some(path) => {
-            save_recent_files_to_within(&path, &files, deadline, registry, canonicalize)
-        }
+        Some(path) => write_recent_files_to_within(&path, &files, deadline, registry, canonicalize),
         None => Err(io::Error::new(
             io::ErrorKind::NotFound,
             "no platform config directory",
@@ -6140,6 +6129,23 @@ pub fn save_recent_files_to(path: &Path, files: &[String]) -> io::Result<()> {
 }
 
 fn save_recent_files_to_within(
+    path: &Path,
+    files: &[String],
+    deadline: Instant,
+    registry: &RecentCanonicalizeRegistry,
+    canonicalize: &RecentCanonicalizer,
+) -> io::Result<()> {
+    // Clean at the write boundary too (see
+    // [`save_recent_files_within`]): this entry point is public
+    // and bypasses that wrapper.
+    let files = clean_recent_files_within(files.to_vec(), deadline, registry, canonicalize, false);
+    write_recent_files_to_within(path, &files, deadline, registry, canonicalize)
+}
+
+/// Persist an already-cleaned list (see
+/// [`clean_recent_files_within`]) to the JSON store, preserving
+/// a lossy/corrupt on-disk document first.
+fn write_recent_files_to_within(
     path: &Path,
     files: &[String],
     deadline: Instant,
@@ -6165,12 +6171,8 @@ fn save_recent_files_to_within(
     } else {
         preserve_corrupt_store(path, StoreShape::Array);
     }
-    // Heal at the write boundary too (see
-    // [`save_recent_files_within`]): this entry point is public
-    // and bypasses that wrapper.
-    let files = healed_recent_entries(files);
-    let json = serde_json::to_string(&*files)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let json =
+        serde_json::to_string(files).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     write_json_atomic_within(
         path,
         &json,
@@ -8472,12 +8474,78 @@ mod tests {
             ],
         )
         .unwrap();
-        let raw: Vec<String> =
-            serde_json::from_str(&fs::read_to_string(&store).unwrap()).unwrap();
+        let raw: Vec<String> = serde_json::from_str(&fs::read_to_string(&store).unwrap()).unwrap();
         assert_eq!(
             raw,
-            ["/macros/a.mcr", "/macros/b.mcr", "/macros/c.mcr", "/", "C:\\"]
+            [
+                "/macros/a.mcr",
+                "/macros/b.mcr",
+                "/macros/c.mcr",
+                "/",
+                "C:\\"
+            ]
         );
+    }
+
+    #[test]
+    fn recent_files_save_dedupes_direct_caller_duplicates() {
+        // Healing at the save boundary must not manufacture a
+        // duplicate slot: `a.mcr/` next to `a.mcr` (or an exact
+        // repeat handed in by a direct caller) collapses to the
+        // first occurrence, order preserved, exactly as load and
+        // record keep the first spelling. Blank phantoms and the
+        // over-cap tail go with it — the persisted list is the
+        // list the next load would surface. Assert the raw
+        // stored JSON: load cleaning would mask a verbatim write.
+        let store = temp_file("recent-save-dedupe");
+        save_recent_files_to(
+            &store,
+            &[
+                "/macros/a.mcr/".to_string(),
+                "/macros/b.mcr".to_string(),
+                "/macros/a.mcr".to_string(),
+                "   ".to_string(),
+                "/macros/b.mcr/.".to_string(),
+                "/macros/c.mcr".to_string(),
+                "/macros/d.mcr".to_string(),
+                "/macros/e.mcr".to_string(),
+                "/macros/f.mcr".to_string(),
+            ],
+        )
+        .unwrap();
+        let raw: Vec<String> = serde_json::from_str(&fs::read_to_string(&store).unwrap()).unwrap();
+        assert_eq!(
+            raw,
+            [
+                "/macros/a.mcr",
+                "/macros/b.mcr",
+                "/macros/c.mcr",
+                "/macros/d.mcr",
+                "/macros/e.mcr",
+            ]
+        );
+
+        // Equivalent spellings of an existing file count as
+        // repeats at save too, not only exact/healed ones: an
+        // alias pair that keyed lexically apart while the file
+        // was missing at load (and reaches save via the
+        // prune-on-missing path) must not persist as two slots
+        // once the file exists.
+        let store = temp_file("recent-save-dedupe-alias");
+        let dir = store.parent().unwrap().to_path_buf();
+        let real = dir.join("a.mcr");
+        fs::write(&real, "DELAY : 1\n").unwrap();
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        let real_s = real.to_string_lossy().into_owned();
+        let alias_s = dir
+            .join("sub")
+            .join("..")
+            .join("a.mcr")
+            .to_string_lossy()
+            .into_owned();
+        save_recent_files_to(&store, &[alias_s.clone(), real_s]).unwrap();
+        let raw: Vec<String> = serde_json::from_str(&fs::read_to_string(&store).unwrap()).unwrap();
+        assert_eq!(raw, [alias_s]);
     }
 
     #[test]
