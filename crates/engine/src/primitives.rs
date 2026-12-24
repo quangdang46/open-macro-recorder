@@ -1054,6 +1054,13 @@ pub(crate) fn keycode_tail(key: &str) -> String {
 /// shows for the D0–D9 row, so `Keyboard : 5 : …` is the `5` key, not
 /// key 0) and to padded / differently-cased spellings of a known name
 /// (`" enter "`, `"f5"`): all resolve to the same VK instead of 0.
+/// Spellings neither name table carries but other surfaces show or
+/// users commonly type — menu labels `PgUp`/`PgDn`/`Ins`/`Del`,
+/// hotkey-capture names `Backspace`/`CapsLock`/`ScrollLock`, `Esc`,
+/// `Spacebar` and the bare modifiers `Shift`/`Control`/`Ctrl`/`Alt` —
+/// resolve here too, so every entry point (`.mcr` lines, the edit
+/// dialog, `--abortkey`/`--pausekey`) accepts the same names; saving
+/// and display keep the canonical table spelling.
 /// The `KeyCode<n>` escape keeps its exact, case-sensitive semantics.
 /// Unknown names return 0.
 pub fn vk_by_key_name(key: &str) -> i32 {
@@ -1207,6 +1214,29 @@ pub fn vk_by_key_name(key: &str) -> i32 {
     }
     if key.eq_ignore_ascii_case("Prior") {
         return 33;
+    }
+    // Spellings neither name table carries (see the doc comment):
+    // menu labels, hotkey-capture names and common/bare-modifier
+    // spellings. This is the single alias table every entry point
+    // shares; none of these collide with a table name, so checking
+    // them before the scan changes nothing for canonical spellings.
+    let alias = match key.to_ascii_lowercase().as_str() {
+        "pgup" => 33,
+        "pgdn" => 34,
+        "ins" => 45,
+        "del" => 46,
+        "backspace" => 8,
+        "capslock" => 20,
+        "scrolllock" => 145,
+        "esc" => 27,
+        "spacebar" => 32,
+        "shift" => 16,
+        "control" | "ctrl" => 17,
+        "alt" => 18,
+        _ => 0,
+    };
+    if alias != 0 {
+        return alias;
     }
     for vk in 0..=255 {
         let canonical = key_name_by_vk(vk);
@@ -1592,6 +1622,49 @@ mod tests {
         assert_eq!(vk_by_key_name(""), 0);
         assert_eq!(vk_by_key_name("keycode5"), 0);
         assert_eq!(vk_by_key_name("KeyCode5"), 5);
+    }
+
+    #[test]
+    fn vk_by_key_name_accepts_menu_capture_and_common_aliases() {
+        // Spellings neither name table carries: menu labels
+        // (`PgUp`/`PgDn`/`Ins`/`Del`), hotkey-capture names
+        // (`Backspace`/`CapsLock`/`ScrollLock`) and common spellings
+        // (`Esc`, `Spacebar`, bare modifiers). `.mcr` Keyboard lines
+        // already accepted these; the edit dialog and
+        // `--abortkey`/`--pausekey` go through this lookup and used
+        // to reject them (key 0) for the same typed name.
+        for (name, vk, canonical) in [
+            ("PgUp", 33, "PageUP"),
+            ("PgDn", 34, "PageDOWN"),
+            ("Ins", 45, "Insert"),
+            ("Del", 46, "Delete"),
+            ("Backspace", 8, "Back"),
+            ("CapsLock", 20, "Capital"),
+            ("ScrollLock", 145, "Scroll"),
+            ("Esc", 27, "Escape"),
+            ("Spacebar", 32, "Space"),
+            ("Shift", 16, "KeyCode16"),
+            ("Control", 17, "KeyCode17"),
+            ("Ctrl", 17, "KeyCode17"),
+            ("Alt", 18, "Menu"),
+        ] {
+            assert_eq!(vk_by_key_name(name), vk, "{name}");
+            // Case and padding are tolerated, as with table names.
+            assert_eq!(
+                vk_by_key_name(&format!(" {} ", name.to_ascii_uppercase())),
+                vk,
+                "padded/upper {name}"
+            );
+            // Accepting an alias must not move the canonical
+            // save/display spelling, and the canonical spelling is
+            // a fixed point of the lookup.
+            assert_eq!(key_name_by_vk(vk), canonical, "canonical for {name}");
+            assert_eq!(vk_by_key_name(canonical), vk, "canonical {canonical}");
+        }
+        // Genuinely unknown names still return 0 (`none` is the
+        // stored spelling of key 0 on purpose).
+        assert_eq!(vk_by_key_name("ZZZ_UNKNOWN_KEY"), 0);
+        assert_eq!(vk_by_key_name("none"), 0);
     }
 
     #[test]

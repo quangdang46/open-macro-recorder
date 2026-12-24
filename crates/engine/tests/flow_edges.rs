@@ -1703,10 +1703,18 @@ Keyboard : D : KeyDown
     );
     start_and_wait(&f);
     assert_eq!(f.rig.send_keys(), with_stop_cleanup(vec![key(65)]));
+    assert_eq!(f.rig.call_count("pb:stop_playback"), 1);
     assert!(f.rig.messages().is_empty());
 
     // Restart: A runs once more and the breakpoint stops it again —
     // B/C/D still never run, so no stale repeater state leaked.
+    // The rig's `stopped` latch models a host-side stop flag, but
+    // every real host delegates `is_stopped()` to the engine, whose
+    // flag `start()` resets for the new run — clear the latch here
+    // to model that fresh run. Without this the latch stays set
+    // forever and every KeyDown (A included) is suppressed, which
+    // would make the B/C/D absence below vacuous.
+    f.rig.stopped.store(false, Ordering::SeqCst);
     f.engine.start();
     assert!(
         wait_for(|| finished_count(&f.events) == 2, 5000),
@@ -1714,6 +1722,9 @@ Keyboard : D : KeyDown
     );
     let a_downs = f.rig.send_keys().iter().filter(|k| **k == key(65)).count();
     assert_eq!(a_downs, 2);
+    // The breakpoint dispatched again on the restarted run (its
+    // entry stop check did not early-return on a stale latch).
+    assert_eq!(f.rig.call_count("pb:stop_playback"), 2);
     for vk in [66, 67, 68] {
         assert!(
             !f.rig.send_keys().contains(&key(vk)),

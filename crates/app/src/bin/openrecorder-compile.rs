@@ -1219,6 +1219,43 @@ mod tests {
     }
 
     #[test]
+    fn abort_and_pause_key_accept_displayed_and_common_aliases() {
+        // The same spellings `.mcr` Keyboard lines and the edit
+        // dialog accept — menu labels, hotkey-capture names, common
+        // spellings and bare modifiers — must work for
+        // `--abortkey`/`--pausekey` instead of bailing as
+        // unrecognised.
+        for (name, vk) in [
+            ("PgUp", 33),
+            ("PgDn", 34),
+            ("Ins", 45),
+            ("Del", 46),
+            ("Backspace", 8),
+            ("CapsLock", 20),
+            ("ScrollLock", 145),
+            ("Esc", 27),
+            ("Spacebar", 32),
+            ("Shift", 16),
+            ("Control", 17),
+            ("Ctrl", 17),
+            ("Alt", 18),
+        ] {
+            let a = args_of(
+                parse(&["in.mcr", "-o", "out.exe", "--abortkey", name])
+                    .unwrap_or_else(|e| panic!("--abortkey {name}: {e:#}")),
+            );
+            assert_eq!(a.settings.abort_play_key, vk, "--abortkey {name}");
+            let a = args_of(
+                parse(&["in.mcr", "-o", "out.exe", "--pausekey", name])
+                    .unwrap_or_else(|e| panic!("--pausekey {name}: {e:#}")),
+            );
+            assert_eq!(a.settings.pause_play_key, vk, "--pausekey {name}");
+        }
+        // A genuinely unknown name still bails.
+        assert!(parse(&["in.mcr", "-o", "out.exe", "--abortkey", "Bogus"]).is_err());
+    }
+
+    #[test]
     fn pause_key_accepted_for_compiled_pause_hotkey() {
         // The Settings dialog refuses the Pause key (VK 19) for
         // Play/Pause because the settings-store load migration

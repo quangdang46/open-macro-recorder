@@ -2757,6 +2757,46 @@ mod tests {
     }
 
     #[test]
+    fn keyboard_apply_accepts_displayed_and_common_aliases() {
+        // Menu labels (`PgUp`/`PgDn`/`Ins`/`Del`), hotkey-capture
+        // names (`Backspace`/`CapsLock`/`ScrollLock`) and common
+        // spellings (`Esc`, `Spacebar`, bare modifiers) load from
+        // `.mcr` Keyboard lines, so typing the same name into the
+        // dialog must not be rejected as an invalid key. The stored
+        // code is the intended VK and reopening the dialog shows
+        // the canonical spelling, unchanged.
+        for (name, vk, canonical) in [
+            ("PgUp", 33, "PageUP"),
+            ("PgDn", 34, "PageDOWN"),
+            ("Ins", 45, "Insert"),
+            ("Del", 46, "Delete"),
+            ("Backspace", 8, "Back"),
+            ("CapsLock", 20, "Capital"),
+            ("ScrollLock", 145, "Scroll"),
+            ("Esc", 27, "Escape"),
+            ("Spacebar", 32, "Space"),
+            ("Shift", 16, "key by keycode..."),
+            ("Control", 17, "key by keycode..."),
+            ("Ctrl", 17, "key by keycode..."),
+            ("Alt", 18, "Menu"),
+        ] {
+            let mut cmd = KeyboardCommand {
+                key_code: 65,
+                key_event_type: KeyboardEventType::KeyPress,
+            };
+            let mut draft = KeyboardDraft::load(&cmd).unwrap();
+            draft.key_index = -1;
+            draft.key_text = name.to_string();
+            draft
+                .apply(&mut cmd)
+                .unwrap_or_else(|_| panic!("alias {name} rejected"));
+            assert_eq!(cmd.key_code, vk, "{name}");
+            let reopened = KeyboardDraft::load(&cmd).unwrap();
+            assert_eq!(reopened.key_text, canonical, "display for {name}");
+        }
+    }
+
+    #[test]
     fn mouse_keyboard_apply_reject_unknown_combo_text() {
         // Editable combos: a typo must not silently store a different
         // action (mouse LeftButtonDown / keyboard vk 0 / KeyUp).

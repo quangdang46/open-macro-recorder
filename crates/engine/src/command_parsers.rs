@@ -66,34 +66,13 @@ fn key_code_strict(key: &str) -> Result<i32, String> {
             .map(|v| v as i32)
             .ok_or_else(|| format!("invalid key code `{key}`"));
     }
-    let vk = vk_by_key_name(key);
-    if vk != 0 {
-        return Ok(vk);
-    }
-    // Spellings the app itself shows or accepts elsewhere but the
-    // key-name table lacks: menu labels use `PgUp`/`PgDn`/`Ins`/
-    // `Del`, and hotkey capture accepts `Backspace`/`CapsLock`/
-    // `ScrollLock`. A hand-authored line using any of these (or the
-    // common `Esc`/`Spacebar` and bare modifier names) used to load
-    // as key 0, play back as a no-op, and re-save with the intent
-    // destroyed. Resolve them here; genuinely unknown names keep
-    // the table's 0, as the fixture corpus pins.
-    let alias = match key.trim().to_ascii_lowercase().as_str() {
-        "pgup" => 33,
-        "pgdn" => 34,
-        "ins" => 45,
-        "del" => 46,
-        "backspace" => 8,
-        "capslock" => 20,
-        "scrolllock" => 145,
-        "esc" => 27,
-        "spacebar" => 32,
-        "shift" => 16,
-        "control" | "ctrl" => 17,
-        "alt" => 18,
-        _ => 0,
-    };
-    Ok(alias)
+    // The shared name lookup also resolves the displayed/common
+    // aliases (`PgUp`, `Backspace`, `Esc`, bare modifiers, …) the
+    // edit dialog and `--abortkey` accept, so a hand-authored line
+    // using one loads as the intended key instead of key 0 and
+    // re-saves in the canonical spelling. Genuinely unknown names
+    // keep 0, as the fixture corpus pins.
+    Ok(vk_by_key_name(key))
 }
 
 /// `WAIT FOR`/`WAIT FOR PROCESS` shared tail: `<appear|disappear> : <ms> : <regex>`.
