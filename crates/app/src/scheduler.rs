@@ -1084,7 +1084,13 @@ fn date_shaped_first_run(s: &str) -> bool {
     // that parses never reaches here, since a parseable
     // `FirstRun` is accepted before this check).
     for (end, _) in s.char_indices() {
-        if end < 5 || end > 160 {
+        if end > 160 {
+            // `char_indices` is increasing, so no later end
+            // can be in bound either; a huge garbage value
+            // is not walked whole just to skip it.
+            break;
+        }
+        if end < 5 {
             continue;
         }
         let prefix = s[..end].trim_end();
@@ -1387,54 +1393,78 @@ const ENGLISH_WEEKDAY_NAMES: &[&str] = &[
 /// `junkFeb 2099` / `xFebruary 30, 2099`, is a stated
 /// date). The scan is bounded so a huge hand-edited value
 /// cannot make validation run without limit: a statement
-/// starting more than 8192 bytes in, or running past 160
-/// bytes itself, is not scanned and keeps the fallback.
+/// starting more than 8192 bytes in (byte offset of its
+/// first character; a statement starting exactly at 8192
+/// is still scanned), or whose first plainly-stated core
+/// runs past 160 bytes, is not scanned and keeps the
+/// fallback. That core bound does not lose a real
+/// statement: the picker emits a short ISO value, a
+/// statement at the very start of the string is judged
+/// whole without this bound, and behind junk the core of
+/// even a long-fraction or long-zone statement is a short
+/// prefix of it — only a core padded with well over a
+/// hundred bytes of internal whitespace falls outside.
 /// Within the bound only plausible statement anchors (a
 /// digit run that could start a numeric/CJK/Vietnamese
 /// statement, a month/weekday word followed by its
 /// number, a sign before such a digit run) try candidate
-/// ends, so long junk with no stated date stays a single
-/// linear sweep.
+/// ends. A candidate needs at most eight alphanumeric
+/// runs: the longest plainly-stated core (a weekday or
+/// `ngày` prefix, three date components and the two `de`
+/// connectors, or a spaced CJK statement) has six, and a
+/// complete date core is already shaped without its time
+/// or zone, so denser junk cannot make each anchor try
+/// ends without limit either.
 fn leading_junk_first_run(s: &str) -> bool {
     const LEADING_BYTES: usize = 8192;
     const STATEMENT_BYTES: usize = 160;
-    const MAX_RUNS: usize = 24;
+    const MAX_RUNS: usize = 8;
     /// An incomplete numeric statement strong enough to
     /// state its intent behind generic junk (see above).
     fn strong_incomplete(candidate: &str) -> bool {
-        let mut groups: Vec<(usize, u32)> = Vec::new();
+        // Only these summaries of the digit groups are
+        // judged, so no group list is allocated per
+        // candidate (dense junk tries many candidates).
+        let mut group_count = 0_usize;
+        let mut any_len_4 = false;
+        let mut all_len_le_2 = true;
+        let mut any_value_gt_12 = false;
         let mut current: Option<(usize, u32)> = None;
-        for c in candidate.chars() {
-            if let Some(d) = c.to_digit(10) {
+        let mut finish = |group: (usize, u32)| {
+            group_count += 1;
+            any_len_4 |= group.0 == 4;
+            all_len_le_2 &= group.0 <= 2;
+            any_value_gt_12 |= group.1 > 12;
+        };
+        // Byte-based: only ASCII bytes are digits, and a
+        // multibyte character breaks a group at its first
+        // byte exactly as it does as a character.
+        for &c in candidate.as_bytes() {
+            if c.is_ascii_digit() {
                 let (len, value) = current.get_or_insert((0, 0));
                 *len += 1;
-                *value = value.saturating_mul(10).saturating_add(d);
+                *value = value.saturating_mul(10).saturating_add(u32::from(c - b'0'));
             } else if let Some(group) = current.take() {
-                groups.push(group);
+                finish(group);
             }
         }
         if let Some(group) = current {
-            groups.push(group);
+            finish(group);
         }
         let separated = candidate
-            .chars()
-            .any(|c| matches!(c, '-' | '/' | '.' | '_'));
+            .bytes()
+            .any(|c| matches!(c, b'-' | b'/' | b'.' | b'_'));
         // A 4-digit year with a non-space separator or an
         // ISO week marker (`2099-06`, `06/2099`, `2099-`,
         // `2099W`); the space-separated spellings (`2099
         // 06`, `5 2099`) are the weak forms kept as garbage.
-        if groups.iter().any(|(len, _)| *len == 4)
-            && (separated || candidate.chars().any(|c| matches!(c, 'W' | 'w')))
-        {
+        if any_len_4 && (separated || candidate.bytes().any(|c| matches!(c, b'W' | b'w'))) {
             return true;
         }
         // A day-month one of whose components cannot be a
         // month (`30/02`, `02-30`); both-short forms
         // (`02.06`, `1.2`) stay version-like garbage.
-        separated
-            && groups.len() == 2
-            && groups.iter().all(|(len, _)| *len <= 2)
-            && groups.iter().any(|(_, value)| *value > 12)
+        separated && group_count == 2 && all_len_le_2 && any_value_gt_12
     }
 
     // Only the bounded window is examined; slicing on a
@@ -1591,10 +1621,28 @@ fn leading_junk_first_run(s: &str) -> bool {
                     false
                 } else {
                     let end_byte = positions.get(word_end).map_or(slice.len(), |&(b, _)| b);
-                    let word = slice[start..end_byte].to_lowercase();
-                    let is_month = MONTH_NAMES.contains(&word.as_str());
-                    let is_weekday = ENGLISH_WEEKDAY_NAMES.contains(&word.as_str());
-                    let is_viet = matches!(word.as_str(), "tháng" | "ngày");
+                    // Every alphabetic position is checked,
+                    // so an ASCII word is matched without
+                    // allocating its lowercase form; a
+                    // non-ASCII word keeps the exact
+                    // lowercase comparison.
+                    let raw = &slice[start..end_byte];
+                    let (is_month, is_weekday, is_viet) = if raw.is_ascii() {
+                        (
+                            MONTH_NAMES.iter().any(|w| raw.eq_ignore_ascii_case(w)),
+                            ENGLISH_WEEKDAY_NAMES
+                                .iter()
+                                .any(|w| raw.eq_ignore_ascii_case(w)),
+                            false,
+                        )
+                    } else {
+                        let word = raw.to_lowercase();
+                        (
+                            MONTH_NAMES.contains(&word.as_str()),
+                            ENGLISH_WEEKDAY_NAMES.contains(&word.as_str()),
+                            matches!(word.as_str(), "tháng" | "ngày"),
+                        )
+                    };
                     // A single glued letter before a short
                     // month name is one unknown word
                     // (`Smarch`, `xFeb`), not junk glued
@@ -1931,10 +1979,28 @@ fn prefix_ends_with_weekday(prefix: &str) -> bool {
     while tail_start < trimmed_full.len() && !trimmed_full.is_char_boundary(tail_start) {
         tail_start += 1;
     }
-    let trimmed = trimmed_full[tail_start..].to_lowercase();
-    if trimmed.is_empty() {
+    let tail = &trimmed_full[tail_start..];
+    if tail.is_empty() {
         return false;
     }
+    if tail.is_ascii() {
+        // ASCII lowercasing is byte-preserving, so the
+        // suffix and preceding-char checks can run on the
+        // tail itself; the last byte rejects almost every
+        // name before any comparison. (This runs per
+        // compact-month anchor in dense junk.)
+        let last = tail.as_bytes()[tail.len() - 1].to_ascii_lowercase();
+        return WEEKDAYS.iter().any(|weekday| {
+            weekday.as_bytes().last() == Some(&last)
+                && tail.len() >= weekday.len()
+                && tail[tail.len() - weekday.len()..].eq_ignore_ascii_case(weekday)
+                && tail[..tail.len() - weekday.len()]
+                    .chars()
+                    .last()
+                    .is_none_or(|c| !c.is_alphabetic())
+        });
+    }
+    let trimmed = tail.to_lowercase();
     WEEKDAYS.iter().any(|weekday| {
         trimmed.ends_with(weekday)
             && trimmed[..trimmed.len() - weekday.len()]
@@ -2354,6 +2420,13 @@ fn date_shaped_exact(s: &str) -> bool {
             if word.len() > 24 {
                 return false;
             }
+            // This runs per candidate in the leading-junk
+            // scan, so an ASCII word is matched without
+            // allocating; a non-ASCII word keeps the exact
+            // lowercase comparison.
+            if word.is_ascii() {
+                return words.iter().any(|w| word.eq_ignore_ascii_case(w));
+            }
             let lower = word.to_lowercase();
             words.iter().any(|w| lower == *w)
         }
@@ -2380,7 +2453,11 @@ fn date_shaped_exact(s: &str) -> bool {
             }
         }
         let mut months = 0;
-        let mut numbers: Vec<(usize, bool)> = Vec::new();
+        // At most three components are read, so the
+        // numbers fit a fixed array (no allocation per
+        // candidate in the leading-junk scan).
+        let mut numbers = [(0_usize, false); 3];
+        let mut number_count = 0_usize;
         let mut last_was_month = false;
         let mut last_good_end = pos;
         for component in 0..3 {
@@ -2423,7 +2500,8 @@ fn date_shaped_exact(s: &str) -> bool {
                     if ordinal {
                         pos += 2;
                     }
-                    numbers.push((n, ordinal));
+                    numbers[number_count] = (n, ordinal);
+                    number_count += 1;
                     last_was_month = false;
                 }
                 Some(c) if c.is_ascii_alphabetic() || *c >= 0x80 => {
@@ -2444,7 +2522,7 @@ fn date_shaped_exact(s: &str) -> bool {
         if last_was_month && b.get(end) == Some(&b'.') {
             end += 1;
         }
-        if months == 1 && numbers.len() == 1 {
+        if months == 1 && number_count == 1 {
             // A plainly incomplete month-name statement: a
             // month with only the day or only the year
             // (`30 Feb`, `Feb 2099`, `30 de febrero`).
@@ -2454,7 +2532,7 @@ fn date_shaped_exact(s: &str) -> bool {
             }
             return None;
         }
-        if months != 1 || numbers.len() != 2 {
+        if months != 1 || number_count != 2 {
             return None;
         }
         pos = end;
@@ -2536,15 +2614,18 @@ fn date_shaped_exact(s: &str) -> bool {
     /// optional `ngày` prefix. `None` when `s` states
     /// neither.
     fn cjk_or_vi_date_end(s: &str) -> Option<usize> {
+        // Byte-based where the matched characters are
+        // ASCII (digits, space, ASCII letters): this runs
+        // per candidate in the leading-junk scan.
         fn number(s: &str, pos: &mut usize) -> usize {
             let start = *pos;
-            while s[*pos..].starts_with(|c: char| c.is_ascii_digit()) {
+            while s.as_bytes().get(*pos).is_some_and(u8::is_ascii_digit) {
                 *pos += 1;
             }
             *pos - start
         }
         fn skip_spaces(s: &str, pos: &mut usize) {
-            while s[*pos..].starts_with(' ') {
+            while s.as_bytes().get(*pos) == Some(&b' ') {
                 *pos += 1;
             }
         }
@@ -2565,9 +2646,20 @@ fn date_shaped_exact(s: &str) -> bool {
             let mut pos = 0;
             let first = number(s, &mut pos);
             if first > 0 {
-                let mut groups = Vec::new();
+                // No recognised statement has more than
+                // three markers (plus a trailing number
+                // the loop read past), so fixed arrays
+                // suffice; a longer marker chain is not a
+                // statement and is not collected whole.
+                // This runs per candidate in the
+                // leading-junk scan, so it must not
+                // allocate either.
+                let mut groups = [""; 3];
+                let mut group_count = 0_usize;
+                let mut widths = [0_usize; 4];
+                widths[0] = first;
+                let mut width_count = 1_usize;
                 let mut p = pos;
-                let mut widths = vec![first];
                 loop {
                     skip_spaces(s, &mut p);
                     let Some((ws, we)) = word(s, &mut p) else {
@@ -2577,20 +2669,33 @@ fn date_shaped_exact(s: &str) -> bool {
                     if !matches!(marker, "年" | "月" | "日" | "년" | "월" | "일") {
                         break;
                     }
-                    groups.push(marker);
+                    if group_count < groups.len() {
+                        groups[group_count] = marker;
+                    }
+                    group_count += 1;
                     skip_spaces(s, &mut p);
                     let n = number(s, &mut p);
                     if n == 0 {
                         break;
                     }
-                    widths.push(n);
+                    if width_count < widths.len() {
+                        widths[width_count] = n;
+                    }
+                    width_count += 1;
+                    if group_count > 3 {
+                        break;
+                    }
                 }
-                let complete = groups == ["年", "月", "日"] || groups == ["년", "월", "일"];
-                let year_month =
-                    (groups == ["年", "月"] || groups == ["년", "월"]) && widths.len() == 2;
-                let month_day =
-                    (groups == ["月", "日"] || groups == ["월", "일"]) && widths.len() == 2;
-                let year_only = (groups == ["年"] || groups == ["년"]) && widths.len() == 1;
+                let complete = group_count == 3
+                    && (groups == ["年", "月", "日"] || groups == ["년", "월", "일"]);
+                let year_month = group_count == 2
+                    && (groups[..2] == ["年", "月"] || groups[..2] == ["년", "월"])
+                    && width_count == 2;
+                let month_day = group_count == 2
+                    && (groups[..2] == ["月", "日"] || groups[..2] == ["월", "일"])
+                    && width_count == 2;
+                let year_only =
+                    group_count == 1 && matches!(groups[0], "年" | "년") && width_count == 1;
                 if (complete && widths[0] == 4 && widths[1] <= 2 && widths[2] <= 2)
                     || (year_month && widths[0] == 4 && widths[1] <= 2)
                     || (month_day && widths[0] <= 2 && widths[1] <= 2)
@@ -2600,7 +2705,7 @@ fn date_shaped_exact(s: &str) -> bool {
                     // consumed: recompute by trimming any
                     // trailing group the loop read past.
                     let mut end = p;
-                    if widths.len() > groups.len() {
+                    if width_count > group_count {
                         // A number after the last marker with
                         // no marker of its own is not part of
                         // the statement.
@@ -2615,58 +2720,61 @@ fn date_shaped_exact(s: &str) -> bool {
                 }
             }
         }
-        // Vietnamese: word/number tokens.
+        // Vietnamese: word/number tokens. At most eight
+        // are read and only the first six can take part,
+        // so a fixed array suffices; word tokens are
+        // compared lowercased char by char, and only when
+        // short enough to be `ngày`/`tháng`/`năm`, so a
+        // huge garbage token is not copied whole and no
+        // candidate in the leading-junk scan allocates.
         {
-            let mut tokens: Vec<(usize, usize, bool)> = Vec::new(); // (start, end, is_number)
+            let mut tokens = [(0_usize, 0_usize, false); 8]; // (start, end, is_number)
+            let mut token_count = 0_usize;
             let mut pos = 0;
-            loop {
+            while token_count < tokens.len() {
                 skip_spaces(s, &mut pos);
                 let start = pos;
                 if number(s, &mut pos) > 0 {
-                    tokens.push((start, pos, true));
+                    tokens[token_count] = (start, pos, true);
                 } else if let Some((ws, we)) = word(s, &mut pos) {
-                    tokens.push((ws, we, false));
+                    tokens[token_count] = (ws, we, false);
                 } else {
                     break;
                 }
-                if tokens.len() >= 8 {
-                    break;
-                }
+                token_count += 1;
             }
-            // Lowercased once per token, and only for word
-            // tokens short enough to be `ngày`/`tháng`/`năm`;
-            // a huge garbage token is not copied whole.
-            let texts: Vec<String> = tokens
-                .iter()
-                .map(|(a, b, is_number)| {
-                    if *is_number || b - a > 16 {
-                        String::new()
-                    } else {
-                        s[*a..*b].to_lowercase()
-                    }
-                })
-                .collect();
-            let text = |i: usize| -> &str { texts.get(i).map_or("", String::as_str) };
+            let is_word = |i: usize, target: &str| -> bool {
+                i < token_count && {
+                    let (a, b, is_number) = tokens[i];
+                    !is_number
+                        && b - a <= 16
+                        && s[a..b]
+                            .chars()
+                            .flat_map(char::to_lowercase)
+                            .eq(target.chars())
+                }
+            };
             let is_num = |i: usize, widths: &[usize]| -> bool {
-                tokens
-                    .get(i)
-                    .is_some_and(|(a, b, n)| *n && widths.contains(&(b - a)))
+                i < token_count && {
+                    let (a, b, is_number) = tokens[i];
+                    is_number && widths.contains(&(b - a))
+                }
             };
             let mut i = 0;
-            if text(0) == "ngày" {
+            if is_word(0, "ngày") {
                 i = 1;
             }
             // `D tháng M năm YYYY` / `D tháng M`.
-            if is_num(i, &[1, 2]) && text(i + 1) == "tháng" && is_num(i + 2, &[1, 2]) {
-                if text(i + 3) == "năm" && is_num(i + 4, &[4]) {
+            if is_num(i, &[1, 2]) && is_word(i + 1, "tháng") && is_num(i + 2, &[1, 2]) {
+                if is_word(i + 3, "năm") && is_num(i + 4, &[4]) {
                     return Some(tokens[i + 4].1);
                 }
                 return Some(tokens[i + 2].1);
             }
             // `tháng M năm YYYY`.
-            if text(i) == "tháng"
+            if is_word(i, "tháng")
                 && is_num(i + 1, &[1, 2])
-                && text(i + 2) == "năm"
+                && is_word(i + 2, "năm")
                 && is_num(i + 3, &[4])
             {
                 return Some(tokens[i + 3].1);
@@ -23883,6 +23991,104 @@ mod tests {
         // deliberately, so a huge hand-edited value cannot
         // make validation scan without limit.
         applied.push(format!("{} 2099-06-10", "x".repeat(9_000)));
+        for first_run in &applied {
+            let mut valid = file_entry(&mcr.to_string_lossy(), Frequency::Daily);
+            valid.first_run = first_run.clone();
+            assert_eq!(
+                store.apply(&valid, &env),
+                ApplyOutcome::Applied,
+                "{first_run:.80}"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The leading-junk scan bounds are deliberate and
+    /// pinned at their exact edges. A statement starting
+    /// exactly 8192 bytes in is still rejected, one
+    /// starting at 8193 keeps the specified garbage
+    /// fallback — including when a multibyte character
+    /// straddles the bound, since the offset is in bytes.
+    /// A plainly-stated core of exactly 160 bytes behind
+    /// junk is rejected; the same core padded to 161
+    /// bytes of internal whitespace keeps the fallback,
+    /// while at the start of the string it is judged
+    /// whole and rejected at either length, and a long
+    /// fraction or zone behind junk is still rejected
+    /// through its short core. Dense junk inside the
+    /// bound (`123456 `, `1 `, `1-2 ` repeated to ~8 KB)
+    /// states no date and applies: it is the shape that
+    /// makes every anchor try candidate ends, so it also
+    /// pins that the bounded scan stays cheap enough to
+    /// run on every apply.
+    #[test]
+    fn crafted_first_run_scan_bounds_are_pinned() {
+        let dir = tmpdir("invalid_first_run_bounds");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mcr = dir.join("dated.mcr");
+        fs::write(&mcr, "DELAY : 1\n").unwrap();
+        let rec = Rec::default();
+        let env = test_env(rec.clone(), dir.join("LaunchAgents"));
+        let store = ScheduledMacros::at_path(dir.join("scheduled.json"));
+
+        // Whitespace-padded statement whose last component
+        // is a single digit, so its plainly-stated core is
+        // exactly `total` bytes with no shorter shaped
+        // prefix (the year-month prefix is the weak
+        // space-separated form generic junk does not
+        // promote).
+        let padded = |total: usize| format!("2099 06{}1", " ".repeat(total - 8));
+        assert_eq!(padded(160).len(), 160);
+        assert_eq!(padded(161).len(), 161);
+
+        let rejected: Vec<String> = vec![
+            // Statement starting exactly at the bound.
+            format!("{}2099-06-10", "x".repeat(8192)),
+            format!("{}2099-06-10", "é".repeat(4096)),
+            format!("{}é2099-06-10", "x".repeat(8190)),
+            // Core of exactly 160 bytes behind junk, and
+            // the same statement at the start judged whole
+            // at 161 bytes too.
+            format!("junk {}", padded(160)),
+            padded(160),
+            padded(161),
+            // Long statements behind junk, rejected
+            // through their short core.
+            format!("junk 2099-02-30T09:15:00.{}", "0".repeat(300)),
+            format!("junk 2099-06-10T09:15:00[{}]", "A/".repeat(200)),
+        ];
+        for first_run in &rejected {
+            let mut m = file_entry(&mcr.to_string_lossy(), Frequency::OneTime);
+            m.first_run = first_run.clone();
+            match store.apply(&m, &env) {
+                ApplyOutcome::Failed(e) => {
+                    assert!(e.contains("FirstRun"), "{first_run:.80}: {e}")
+                }
+                other => panic!("{first_run:.80} must fail, got {other:?}"),
+            }
+        }
+        assert!(rec.calls().is_empty(), "{:?}", rec.calls());
+        assert!(store.all.is_empty(), "{:?}", store.all);
+
+        let applied: Vec<String> = vec![
+            // Statement starting one byte past the bound,
+            // including a multibyte character straddling
+            // it.
+            format!("{}2099-06-10", "x".repeat(8193)),
+            format!("{}é2099-06-10", "x".repeat(8191)),
+            format!("{}x2099-06-10", "é".repeat(4096)),
+            // Core padded one byte past the statement
+            // bound behind junk.
+            format!("junk {}", padded(161)),
+            // A long fraction that parses to the stated
+            // instant still applies.
+            format!("2099-06-10T09:15:00.{}", "0".repeat(500)),
+            // Dense junk inside the bound stating no date.
+            "123456 ".repeat(1170),
+            "1 ".repeat(4096),
+            "1-2 ".repeat(2048),
+        ];
         for first_run in &applied {
             let mut valid = file_entry(&mcr.to_string_lossy(), Frequency::Daily);
             valid.first_run = first_run.clone();
