@@ -66,7 +66,34 @@ fn key_code_strict(key: &str) -> Result<i32, String> {
             .map(|v| v as i32)
             .ok_or_else(|| format!("invalid key code `{key}`"));
     }
-    Ok(vk_by_key_name(key))
+    let vk = vk_by_key_name(key);
+    if vk != 0 {
+        return Ok(vk);
+    }
+    // Spellings the app itself shows or accepts elsewhere but the
+    // key-name table lacks: menu labels use `PgUp`/`PgDn`/`Ins`/
+    // `Del`, and hotkey capture accepts `Backspace`/`CapsLock`/
+    // `ScrollLock`. A hand-authored line using any of these (or the
+    // common `Esc`/`Spacebar` and bare modifier names) used to load
+    // as key 0, play back as a no-op, and re-save with the intent
+    // destroyed. Resolve them here; genuinely unknown names keep
+    // the table's 0, as the fixture corpus pins.
+    let alias = match key.trim().to_ascii_lowercase().as_str() {
+        "pgup" => 33,
+        "pgdn" => 34,
+        "ins" => 45,
+        "del" => 46,
+        "backspace" => 8,
+        "capslock" => 20,
+        "scrolllock" => 145,
+        "esc" => 27,
+        "spacebar" => 32,
+        "shift" => 16,
+        "control" | "ctrl" => 17,
+        "alt" => 18,
+        _ => 0,
+    };
+    Ok(alias)
 }
 
 /// `WAIT FOR`/`WAIT FOR PROCESS` shared tail: `<appear|disappear> : <ms> : <regex>`.
@@ -1299,5 +1326,63 @@ mod tests {
         ] {
             assert_eq!(round_trip(line), line, "`{line}`");
         }
+    }
+
+    #[test]
+    fn keyboard_displayed_and_common_key_aliases_round_trip() {
+        // Menu labels (`PgUp`/`PgDn`/`Ins`/`Del`), hotkey-capture
+        // names (`Backspace`/`CapsLock`/`ScrollLock`) and common
+        // spellings (`Esc`, `Spacebar`, bare modifiers) used to load
+        // as key 0 and re-save with the intent destroyed. They now
+        // parse to the intended key and serialize in the canonical
+        // spelling, which is a fixed point.
+        for (name, vk) in [
+            ("PgUp", 33),
+            ("PgDn", 34),
+            ("Ins", 45),
+            ("Del", 46),
+            ("Backspace", 8),
+            ("CapsLock", 20),
+            ("ScrollLock", 145),
+            ("Esc", 27),
+            ("Spacebar", 32),
+            ("Shift", 16),
+            ("Control", 17),
+            ("Ctrl", 17),
+            ("Alt", 18),
+            // Case and padding around the field are tolerated, as
+            // with the table names.
+            (" pgup ", 33),
+            ("BACKSPACE", 8),
+        ] {
+            assert_eq!(key_code_strict(name), Ok(vk), "{name}");
+        }
+        let round_trip = |line: &str| -> String {
+            let cmds = crate::mcr::parse_commands(line).unwrap();
+            assert_eq!(cmds.len(), 1, "`{line}`");
+            let line = cmds[0].lock().unwrap().to_line();
+            line
+        };
+        assert_eq!(
+            round_trip("Keyboard : PgUp : KeyPress"),
+            "Keyboard : PageUP : KeyPress"
+        );
+        assert_eq!(
+            round_trip("Keyboard : Del : KeyDown"),
+            "Keyboard : Delete : KeyDown"
+        );
+        assert_eq!(
+            round_trip("Keyboard : Backspace : KeyPress"),
+            "Keyboard : Back : KeyPress"
+        );
+        assert_eq!(
+            round_trip("Keyboard : CapsLock : KeyPress"),
+            "Keyboard : Capital : KeyPress"
+        );
+        // Genuinely unknown names still load as key 0, as the
+        // fixture corpus pins; `none` is that spelling on purpose.
+        assert_eq!(key_code_strict("ZZZ_UNKNOWN_KEY"), Ok(0));
+        assert_eq!(key_code_strict("none"), Ok(0));
+        assert_eq!(key_code_strict("keycode65"), Ok(0));
     }
 }
