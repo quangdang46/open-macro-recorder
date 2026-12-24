@@ -1410,7 +1410,13 @@ const ENGLISH_WEEKDAY_NAMES: &[&str] = &[
 /// follows it (`junk 2099 06 Monday`, `junk 02.06, 09:15`,
 /// `junk 209913T09:15`): the trailing context states the
 /// date the fragment alone does not, exactly as a leading
-/// weekday or label does. A fragment glued to generic
+/// weekday or label does. A bracket pair enclosing a
+/// year-bearing fragment (`junk [2099 06]`, `[209913]`)
+/// and an ordinal day stating the missing component
+/// (`1st 2099`, `06 1st 2099`, `209913 1st`) are the
+/// same kind of context; a bracketed day-month behind
+/// generic junk (`version [02.06]`) and a bare ordinal
+/// (`1st`) are not. A fragment glued to generic
 /// letters stays identifier-like even then (`abc209906
 /// Monday`, `room209906 Monday`). Weak fragments behind generic junk
 /// stay garbage (`junk 5 2099`, `junk 2099 06`, `junk
@@ -1688,6 +1694,16 @@ fn leading_junk_first_run(s: &str) -> bool {
                         next == Some('-')
                             || punct_only
                             || prefix_has_date_context(&s[..start])
+                            // A bracketed compact month
+                            // (`[209906]`, `junk [209913]`);
+                            // the candidate check verifies
+                            // the closing bracket.
+                            || s[..start]
+                                .chars()
+                                .rev()
+                                .take(9)
+                                .find(|c| !c.is_whitespace())
+                                .is_some_and(|c| matches!(c, '[' | '('))
                             || (s[..start]
                                 .chars()
                                 .last()
@@ -1831,6 +1847,7 @@ fn leading_junk_first_run(s: &str) -> bool {
                     if context
                         || (punct_only && !compact_month)
                         || strong_incomplete(candidate)
+                        || bracketed_year_fragment(s, start, start + candidate.len(), candidate)
                         || trailing_promotes(s, slice, start, candidate)
                     {
                         return true;
@@ -1862,10 +1879,15 @@ fn leading_junk_first_run(s: &str) -> bool {
                     // the identifier/time fallback, unless
                     // trailing date context follows a
                     // separated fragment (`junk 209913
-                    // Monday`, `junk 209913T09:15`).
+                    // Monday`, `junk 209913T09:15`), or a
+                    // bracket pair encloses it
+                    // (`[209913]`, `junk [209913]`).
                     let context =
                         *context.get_or_insert_with(|| prefix_has_date_context(&s[..start]));
-                    if context || trailing_promotes(s, slice, start, candidate) {
+                    if context
+                        || bracketed_year_fragment(s, start, start + candidate.len(), candidate)
+                        || trailing_promotes(s, slice, start, candidate)
+                    {
                         return true;
                     }
                 }
@@ -2275,6 +2297,8 @@ fn far_leading_junk_first_run(s: &str) -> bool {
                 let invalid = !incomplete && invalid_compact_month(fragment);
                 if (context || punct_only) && incomplete
                     || context && invalid
+                    || (incomplete || invalid)
+                        && bracketed_year_fragment(s, start, run_end, fragment)
                     || run_separated
                         && (incomplete || invalid)
                         && trailing_date_context(&s[run_end..], true)
@@ -2382,6 +2406,7 @@ fn far_leading_junk_first_run(s: &str) -> bool {
                     && (strong
                         || context
                         || punct_only
+                        || bracketed_year_fragment(s, start, core_end, &s[start..core_end])
                         || (start == run_start
                             && run_separated
                             && trailing_date_context(
@@ -2761,6 +2786,94 @@ fn far_leading_junk_first_run(s: &str) -> bool {
                     }
                 }
             }
+            // A numeric date with an ordinal day/year
+            // (`1st 2099`, `06 1st 2099`, `2099 06 1st`),
+            // mirroring the bounded scan's exact shape
+            // check: the ordinal component is the digit
+            // run glued to this suffix word, with up to
+            // two plain components on either side. Every
+            // candidate core is verified by that same
+            // check, and the lookaround is bounded to
+            // those components, so dense ordinal junk
+            // (`1st 2 ` repeated) stays linear.
+            if word.len() == 2
+                && ["st", "nd", "rd", "th", "er", "re"]
+                    .iter()
+                    .any(|suffix| word_eq(word, suffix))
+            {
+                if let Some((day_start, day_end)) = digit_context {
+                    if day_end == start {
+                        // Plain components after the ordinal.
+                        let mut after = [end; 2];
+                        let mut after_count = 0_usize;
+                        let mut p = end;
+                        while after_count < 2 {
+                            let sep_start = p;
+                            while b.get(p).is_some_and(|c| {
+                                c.is_ascii_whitespace()
+                                    || matches!(c, b',' | b'-' | b'/' | b'.' | b'_')
+                            }) {
+                                p += 1;
+                            }
+                            if p == sep_start {
+                                break;
+                            }
+                            let comp_end = digit_run_end(b, p);
+                            if comp_end == p {
+                                break;
+                            }
+                            after[after_count] = comp_end;
+                            after_count += 1;
+                            p = comp_end;
+                        }
+                        for ord_len in [1_usize, 2, 4] {
+                            if day_end - day_start < ord_len {
+                                continue;
+                            }
+                            let ord_start = day_end - ord_len;
+                            // Plain components before the
+                            // ordinal, nearest first; a
+                            // sub-run ordinal (`31st` inside
+                            // `1231st`) has a digit before
+                            // it, not a separator, so it
+                            // gets no lookback.
+                            let mut before = [ord_start; 2];
+                            let mut before_count = 0_usize;
+                            let mut q = ord_start;
+                            while before_count < 2 {
+                                let sep_end = q;
+                                while q > 0
+                                    && (b[q - 1].is_ascii_whitespace()
+                                        || matches!(b[q - 1], b',' | b'-' | b'/' | b'.' | b'_'))
+                                {
+                                    q -= 1;
+                                }
+                                if q == sep_end || q == 0 || !b[q - 1].is_ascii_digit() {
+                                    break;
+                                }
+                                while q > 0 && b[q - 1].is_ascii_digit() {
+                                    q -= 1;
+                                }
+                                before[before_count] = q;
+                                before_count += 1;
+                            }
+                            for core_start in std::iter::once(ord_start)
+                                .chain(before[..before_count].iter().copied())
+                            {
+                                for core_end in
+                                    std::iter::once(end).chain(after[..after_count].iter().copied())
+                                {
+                                    if core_start < ord_start || core_end > end {
+                                        if date_shaped_exact(&s[core_start..core_end]) {
+                                            return true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             // Context for the next run. An ordinal suffix
             // or `de` keeps the digit context (`30th
             // Feb`, `30 de febrero`); any other word
@@ -2771,6 +2884,10 @@ fn far_leading_junk_first_run(s: &str) -> bool {
             let keeps_digit = digit_context.is_some()
                 && word.len() <= 2
                 && (word_eq(word, "de")
+                    || word_eq(word, "of")
+                    || word_eq(word, "e")
+                    || word_eq(word, "º")
+                    || word_eq(word, "ª")
                     || ["st", "nd", "rd", "th", "er", "re"]
                         .iter()
                         .any(|suffix| word_eq(word, suffix)));
@@ -2800,7 +2917,7 @@ fn far_leading_junk_first_run(s: &str) -> bool {
                                 .next_back()
                                 .is_none_or(|c| !c.is_alphanumeric())
                             && (is_date_label_word(word)
-                                || (["run", "đầu"]
+                                || (["run", "đầu", "time"]
                                     .iter()
                                     .any(|ending| word_eq(word, ending))
                                     && prefix_ends_with_date_label(&s[..end]))))
@@ -3223,7 +3340,15 @@ fn prefix_ends_with_weekday(prefix: &str) -> bool {
 /// the statement (`date209906`, `start02.06`) — the
 /// whole word is still plainly a label, unlike a
 /// generic identifier glued to the same fragment
-/// (`abc209906`), which stays garbage.
+/// (`abc209906`), which stays garbage. Only labels whose
+/// meaning is a date or a starting moment are listed —
+/// a generic or component label (`room: 2099 06`,
+/// `version: 02.06`, `build: 209906`, `id: 209913`,
+/// `launch: 2099 06`, `run: 02.06`, `first: 2099 06`,
+/// `time: 2099 06`, `runtime: 02.06`, `day: 02.06`,
+/// `month: 2099 06`) cannot be told apart from a room,
+/// version, build, identifier, duration or count, so a
+/// weak fragment behind one keeps the garbage fallback.
 const DATE_LABELS: &[&str] = &[
     "date",
     "datum",
@@ -3232,16 +3357,40 @@ const DATE_LABELS: &[&str] = &[
     "début",
     "inizio",
     "início",
+    "inicio",
+    "começo",
+    "beginn",
+    "anfang",
+    "początek",
+    "начало",
+    "початок",
+    "дата",
+    "tarih",
+    "tanggal",
+    "日付",
+    "날짜",
+    "日期",
+    "开始",
+    "開始",
+    "시작",
     "start",
     "begin",
     "scheduled",
     "schedule",
+    "when",
+    "due",
+    "deadline",
+    "datetime",
+    "timestamp",
     "firstrun",
     "first run",
     "first-run",
     "bắt đầu",
     "startdate",
     "rundate",
+    "starttime",
+    "start time",
+    "begin time",
 ];
 
 /// Whether `prefix` ends with a whole-word date label
@@ -3293,6 +3442,49 @@ fn prefix_has_date_context(prefix: &str) -> bool {
 /// (the phrase labels are recognised there through
 /// [`prefix_ends_with_date_label`] on their last word).
 fn is_date_label_word(word: &str) -> bool {
+    // A cheap gate so most junk words in the far sweep
+    // never reach the label list: the first two letters
+    // of the listed single-word labels.
+    let mut chars = word.chars();
+    let prefix = match (chars.next(), chars.next()) {
+        (Some(a), Some(b)) => (
+            a.to_lowercase().next().unwrap_or(a),
+            b.to_lowercase().next().unwrap_or(b),
+        ),
+        _ => return false,
+    };
+    if !matches!(
+        prefix,
+        ('a', 'n')
+            | ('b', 'e')
+            | ('c', 'o')
+            | ('d', 'a')
+            | ('d', 'e')
+            | ('d', 'u')
+            | ('d', 'é')
+            | ('f', 'e')
+            | ('f', 'i')
+            | ('i', 'n')
+            | ('n', 'g')
+            | ('p', 'o')
+            | ('r', 'u')
+            | ('s', 'c')
+            | ('s', 't')
+            | ('t', 'a')
+            | ('t', 'i')
+            | ('w', 'h')
+            | ('д', 'а')
+            | ('н', 'а')
+            | ('п', 'о')
+            | ('日', '付')
+            | ('日', '期')
+            | ('날', '짜')
+            | ('开', '始')
+            | ('開', '始')
+            | ('시', '작')
+    ) {
+        return false;
+    }
     DATE_LABELS.iter().any(|label| {
         !label.contains([' ', '-'])
             && if label.is_ascii() {
@@ -3307,7 +3499,8 @@ fn is_date_label_word(word: &str) -> bool {
 /// stated-but-invalid fragment, supplies trailing date
 /// context: a weekday name (`2099 06 Monday`, glued
 /// `209906Monday`, a phrase name like `segunda-feira`),
-/// a plainly stated time (`02.06, 09:15`, `02.06 9am`,
+/// an ordinal day (`209913 1st`), a plainly stated time
+/// (`02.06, 09:15`, `02.06 9am`,
 /// glued `209913T09:15` or compact `209913T0915`), or,
 /// when `allow_zone`, a zone (`209906Z`, `209906 UTC`,
 /// `209906+07:00`). This is the context that separates
@@ -3423,7 +3616,32 @@ fn trailing_date_context(suffix: &str, allow_zone: bool) -> bool {
         return true;
     }
     if rest.as_bytes()[0].is_ascii_digit() {
-        return pos > 0 && time_at(rest, false);
+        if pos == 0 {
+            return false;
+        }
+        if time_at(rest, false) {
+            return true;
+        }
+        // An ordinal day after the fragment (`209913
+        // 1st`, `junk 00.06 1st`) states the day the
+        // fragment is missing, exactly as a weekday
+        // does; a plain number after it (`209913 12345`)
+        // does not.
+        let rb = rest.as_bytes();
+        let mut digits = 0;
+        while rb.get(digits).is_some_and(u8::is_ascii_digit) {
+            digits += 1;
+        }
+        return (1..=2).contains(&digits)
+            && rb.get(digits..digits + 2).is_some_and(|sfx| {
+                ["st", "nd", "rd", "th", "er", "re"]
+                    .iter()
+                    .any(|s| sfx.eq_ignore_ascii_case(s.as_bytes()))
+            })
+            && !rest[digits + 2..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_alphanumeric());
     }
     let word_end = rest
         .char_indices()
@@ -3459,6 +3677,45 @@ fn trailing_date_context(suffix: &str, allow_zone: bool) -> bool {
         });
     }
     false
+}
+
+/// Whether the fragment `s[start..end]` is enclosed in a
+/// bracket pair (`[2099 06]`, `(2099 13)`, `[209913]`,
+/// behind junk or not) and bears a year — a 4-digit
+/// component or the compact `yyyyMM` form. The pair is
+/// the date context a bare fragment lacks: a hashtag or
+/// room number (`#209913`, `room209906`) has no closing
+/// bracket stating where the fragment ends, and a
+/// bracketed day-month behind generic junk
+/// (`version [02.06]`) stays version-like, so only the
+/// year-bearing forms count. A few spaces may sit inside
+/// the pair (`[ 2099 06 ]`); more padding than that is
+/// not an enclosure this recognises, which also bounds
+/// the lookback in dense junk.
+fn bracketed_year_fragment(s: &str, start: usize, end: usize, candidate: &str) -> bool {
+    let mut run = 0_usize;
+    let mut year_bearing = candidate.len() == 6 && candidate.bytes().all(|c| c.is_ascii_digit());
+    for c in candidate.bytes() {
+        if c.is_ascii_digit() {
+            run += 1;
+            year_bearing |= run == 4;
+        } else {
+            run = 0;
+        }
+    }
+    if !year_bearing {
+        return false;
+    }
+    let open = s[..start]
+        .chars()
+        .rev()
+        .take(9)
+        .find(|c| !c.is_whitespace());
+    let close = s[end..].chars().take(9).find(|c| !c.is_whitespace());
+    matches!(
+        (open, close),
+        (Some('['), Some(']')) | (Some('('), Some(')'))
+    )
 }
 
 /// A compact `yyyyMM` whose month does not exist
@@ -3971,11 +4228,13 @@ fn date_shaped_exact(s: &str) -> bool {
                     }) {
                         pos += 1;
                     }
-                    // The `de` connector (`30 de febrero de
-                    // 2099`) between components.
+                    // The `de`/`of` connector (`30 de
+                    // febrero de 2099`, `1st of June`)
+                    // between components.
                     let end = alpha_end(b, pos);
                     if end > pos
-                        && b[pos..end].eq_ignore_ascii_case(b"de")
+                        && (b[pos..end].eq_ignore_ascii_case(b"de")
+                            || b[pos..end].eq_ignore_ascii_case(b"of"))
                         && b.get(end).is_some_and(|c| {
                             c.is_ascii_whitespace() || matches!(c, b',' | b'-' | b'/' | b'.' | b'_')
                         })
@@ -3989,20 +4248,34 @@ fn date_shaped_exact(s: &str) -> bool {
             match b.get(pos) {
                 Some(c) if c.is_ascii_digit() => {
                     let n = digits(b, &mut pos);
-                    // Ordinal day suffix (`30th`, `1er`), not
-                    // followed by another letter (`30thx` is
-                    // garbage).
+                    // Ordinal day suffix (`30th`, `1er`,
+                    // French `2e`, `1º`), not followed by
+                    // another letter (`30thx` is garbage).
                     let suffix = b.get(pos..pos + 2);
-                    let ordinal = suffix.is_some_and(|sfx| {
+                    let ordinal_len = if suffix.is_some_and(|sfx| {
                         ["st", "nd", "rd", "th", "er", "re"]
                             .iter()
                             .any(|s| sfx.eq_ignore_ascii_case(s.as_bytes()))
                     }) && !b
                         .get(pos + 2)
-                        .is_some_and(|c| c.is_ascii_alphabetic() || *c >= 0x80);
-                    if ordinal {
-                        pos += 2;
-                    }
+                        .is_some_and(|c| c.is_ascii_alphabetic() || *c >= 0x80)
+                    {
+                        2
+                    } else if matches!(b.get(pos), Some(b'e' | b'E'))
+                        && !b
+                            .get(pos + 1)
+                            .is_some_and(|c| c.is_ascii_alphabetic() || *c >= 0x80)
+                    {
+                        1
+                    } else if suffix
+                        .is_some_and(|sfx| sfx == "º".as_bytes() || sfx == "ª".as_bytes())
+                    {
+                        2
+                    } else {
+                        0
+                    };
+                    let ordinal = ordinal_len > 0;
+                    pos += ordinal_len;
                     numbers[number_count] = (n, ordinal);
                     number_count += 1;
                     last_was_month = false;
@@ -4295,6 +4568,87 @@ fn date_shaped_exact(s: &str) -> bool {
     }
     if week_or_ordinal_date(b) {
         return true;
+    }
+    // A numeric date whose day (or, wrongly, year) carries
+    // an ordinal suffix: complete (`1st 06 2099`,
+    // `06 1st 2099`, `2099 06 1st`) or plainly incomplete
+    // (`1st 2099`, `1st 06`, `2099th 06`, `1st 209913`).
+    // The suffix is the date context a bare weak fragment
+    // lacks — a version or identifier does not carry one
+    // (`02.06`, `209913` stay garbage) — while a bare
+    // ordinal (`1st`, `32nd`) is as likely a ranking and
+    // keeps the fallback. Component ranges are
+    // not judged, as elsewhere: `32nd 13 2099` states a
+    // day and month that do not exist.
+    {
+        let mut components = [(0_usize, false); 3];
+        let mut count = 0_usize;
+        let mut p = 0_usize;
+        let mut end = 0_usize;
+        while count < 3 {
+            if count > 0 {
+                let sep_start = p;
+                while b.get(p).is_some_and(|c| {
+                    c.is_ascii_whitespace() || matches!(c, b',' | b'-' | b'/' | b'.' | b'_')
+                }) {
+                    p += 1;
+                }
+                if p == sep_start {
+                    break;
+                }
+            }
+            let n = digits(b, &mut p);
+            if n == 0 {
+                break;
+            }
+            let ordinal = b.get(p..p + 2).is_some_and(|sfx| {
+                ["st", "nd", "rd", "th", "er", "re"]
+                    .iter()
+                    .any(|s| sfx.eq_ignore_ascii_case(s.as_bytes()))
+            }) && !b
+                .get(p + 2)
+                .is_some_and(|c| c.is_ascii_alphabetic() || *c >= 0x80);
+            if ordinal {
+                p += 2;
+            }
+            components[count] = (n, ordinal);
+            count += 1;
+            end = p;
+        }
+        let ordinals = components[..count].iter().filter(|(_, o)| *o).count();
+        if (2..=3).contains(&count) && ordinals == 1 {
+            let (ord_len, _) = components[..count].iter().find(|(_, o)| *o).unwrap();
+            let plains: [(usize, bool); 2] = {
+                let mut plains = [(0, false); 2];
+                let mut i = 0;
+                for component in &components[..count] {
+                    if !component.1 {
+                        plains[i] = *component;
+                        i += 1;
+                    }
+                }
+                plains
+            };
+            let plain_ok = |len: usize| (1..=2).contains(&len) || len == 4;
+            let shaped = if *ord_len <= 2 {
+                // An ordinal day with a month and/or year
+                // (a 2-digit plain component is either), or
+                // with a compact `yyyyMM` — valid or not,
+                // as `209906 1st` already stated its date.
+                plains[..count - 1]
+                    .iter()
+                    .all(|(len, _)| plain_ok(*len) || (count == 2 && *len == 6))
+            } else if *ord_len == 4 {
+                // An ordinal year needs short plain
+                // components beside it (`2099th 06`).
+                plains[..count - 1].iter().all(|(len, _)| *len <= 2)
+            } else {
+                false
+            };
+            if shaped && after_date(b, end) {
+                return true;
+            }
+        }
     }
     let mut pos = 0;
     // A signed year (`+2099-…`, `-2099-…`) is still a stated date.
@@ -26158,6 +26512,208 @@ mod tests {
             "dense weak junk validation must stay linear: took {:?}",
             started.elapsed()
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Three weak-fragment contexts the label/trailing
+    /// slices left behind. A bracket pair enclosing a
+    /// year-bearing fragment (`[209906]`, `junk (2099
+    /// 13)`) states where the fragment ends, which a
+    /// hashtag/room form (`#209913`, `room209906`) does
+    /// not; an ordinal day states the missing component
+    /// (`1st 2099`, `06 1st 2099`, `209913 1st`, `1st of
+    /// June`, `2e juin`), which a bare ordinal (`1st`)
+    /// does not; and a
+    /// label whose meaning is a date or starting moment
+    /// (`when:`, `due:`, `дата:`, `日付:`) supplies the
+    /// same context as `date:`. Those took the silent
+    /// fallback while `apply` reported success and are
+    /// rejected, near and far. The indistinguishable
+    /// forms keep the fallback: a bracketed day-month
+    /// behind generic junk (`version [02.06]`), a bare
+    /// ordinal, and a generic or component label
+    /// (`room: 2099 06`, `version: 02.06`, `build:
+    /// 209906`, `launch: 2099 06`, `time: 2099 06`).
+    #[test]
+    fn crafted_weak_first_run_bracket_ordinal_label_is_rejected() {
+        let dir = tmpdir("invalid_first_run_bracket_ordinal_label");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mcr = dir.join("dated.mcr");
+        fs::write(&mcr, "DELAY : 1\n").unwrap();
+        let rec = Rec::default();
+        let env = test_env(rec.clone(), dir.join("LaunchAgents"));
+        let store = ScheduledMacros::at_path(dir.join("scheduled.json"));
+
+        for first_run in [
+            // A bracket pair enclosing a year-bearing
+            // weak or stated-but-invalid fragment, whole
+            // or behind generic junk.
+            "[209906]",
+            "[209913]",
+            "(209906)",
+            "(209913)",
+            "[ 2099 06 ]",
+            "junk [2099 06]",
+            "junk (2099 13)",
+            "junk [209906]",
+            "junk [209913]",
+            "junk [5 2099]",
+            "junk [13 2099]",
+            // An ordinal day/year in a numeric statement,
+            // complete or plainly incomplete, and as
+            // trailing context after an invalid fragment.
+            "1st 2099",
+            "32nd 2099",
+            "1st 06",
+            "1st 13",
+            "32nd 06",
+            "06 1st",
+            "1st 06 2099",
+            "06 1st 2099",
+            "06/1st/2099",
+            "1st 2099 06",
+            "2099th 06",
+            "209913 1st",
+            "junk 00.06 1st",
+            "junk 1st 2099",
+            "1st of June",
+            "1st of June 2099",
+            "2e juin",
+            "1º junho",
+            // A date/start-moment label outside the
+            // original list, separated or glued.
+            "when: 2099 06",
+            "due: 02.06",
+            "deadline: 209906",
+            "datetime: 2099 06",
+            "timestamp: 209913",
+            "start time: 2099 06",
+            "begin time: 02.06",
+            "starttime: 2099 06",
+            "when209906",
+            "due02.06",
+            "inicio: 2099 06",
+            "beginn: 02.06",
+            "дата: 2099 06",
+            "日付: 2099 06",
+            "날짜: 02.06",
+            "日期: 209906",
+            "开始: 2099 06",
+        ] {
+            let mut m = file_entry(&mcr.to_string_lossy(), Frequency::OneTime);
+            m.first_run = first_run.into();
+            match store.apply(&m, &env) {
+                ApplyOutcome::Failed(e) => {
+                    assert!(e.contains("FirstRun"), "{first_run}: {e}")
+                }
+                other => panic!("{first_run} must fail, got {other:?}"),
+            }
+            assert_eq!(
+                first_run_local_date(first_run),
+                None,
+                "{first_run} must not prefill a picked date"
+            );
+        }
+        assert!(rec.calls().is_empty(), "{:?}", rec.calls());
+        assert!(store.all.is_empty(), "{:?}", store.all);
+        assert!(!dir.join("scheduled.json").exists());
+
+        // The indistinguishable forms keep the specified
+        // fallback.
+        for first_run in [
+            "2099-06-10T09:15:00",
+            "",
+            "garbage",
+            "version [02.06]",
+            "junk [02.06]",
+            "junk [00.06]",
+            "#209913",
+            "room209906",
+            "1st",
+            "32nd",
+            "room: 2099 06",
+            "version: 02.06",
+            "build: 209906",
+            "id: 209913",
+            "launch: 2099 06",
+            "run: 02.06",
+            "first: 2099 06",
+            "on 2099 06",
+            "at 02.06",
+            "time: 2099 06",
+            "runtime: 02.06",
+            "day: 02.06",
+            "month: 2099 06",
+            "data: 209906",
+        ] {
+            let mut valid = file_entry(&mcr.to_string_lossy(), Frequency::Daily);
+            valid.first_run = first_run.into();
+            assert_eq!(
+                store.apply(&valid, &env),
+                ApplyOutcome::Applied,
+                "{first_run:?}"
+            );
+        }
+
+        // The same outcomes at far distance, through the
+        // linear sweep.
+        let junk = "junk ".repeat(20_000);
+        for first_run in [
+            format!("{junk}[2099 06]"),
+            format!("{junk}[209913]"),
+            format!("{junk}(2099 13)"),
+            format!("{junk}1st 2099"),
+            format!("{junk}06 1st 2099"),
+            format!("{junk}1st 06 2099"),
+            format!("{junk}209913 1st"),
+            format!("{junk}1st of June"),
+            format!("{junk}2e juin"),
+            format!("{junk}when: 2099 06"),
+            format!("{junk}start time: 2099 06"),
+            format!("{junk}дата: 2099 06"),
+            format!("{junk}日付: 2099 06"),
+        ] {
+            let mut m = entry(Frequency::Daily);
+            m.first_run = first_run.clone();
+            assert!(
+                invalid_first_run(&m).is_some(),
+                "must reject far: ...{}",
+                &first_run[first_run.len() - 20..]
+            );
+        }
+        for first_run in [
+            format!("{junk}version [02.06]"),
+            format!("{junk}room: 2099 06"),
+            format!("{junk}launch: 2099 06"),
+        ] {
+            let mut m = entry(Frequency::Daily);
+            m.first_run = first_run.clone();
+            assert_eq!(
+                invalid_first_run(&m),
+                None,
+                "must apply far: ...{}",
+                &first_run[first_run.len() - 20..]
+            );
+        }
+
+        // Dense bracket/ordinal/label junk stating no
+        // date stays linear and applies.
+        for dense in [
+            "junk [02.06] ".repeat(50_000),
+            "1st xyz ".repeat(50_000),
+            "when 5 ".repeat(50_000),
+        ] {
+            let mut m = entry(Frequency::Daily);
+            m.first_run = dense;
+            let started = std::time::Instant::now();
+            assert_eq!(invalid_first_run(&m), None);
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(5),
+                "dense bracket/ordinal/label junk validation must stay linear: took {:?}",
+                started.elapsed()
+            );
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 
