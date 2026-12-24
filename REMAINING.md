@@ -7,6 +7,34 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Three more audit slices merged 2026-12-24
+  (merged head ec6de2f1, targeted green `-j1`:
+  app scheduler 190/0, app cli 35/0, engine
+  backends 307/0 +23 ignored; macOS engine
+  cross-check pass): the schtasks drift probe
+  now flags a foreign trigger RandomDelay and
+  trigger ExecutionTimeLimit, and a settings
+  ExecutionTimeLimit other than the documented
+  72h default (equivalent spellings read
+  current, disabled still wins); the dead
+  MacOsPlaybackHost latch factory is removed
+  (no production caller on any target, latch
+  unreachable through the trait object, every
+  real playback path builds its own host); GUI
+  entry no longer silently swallows
+  -h/--help/-V/--version after a switch with
+  no macro file (usage error instead of an
+  empty GUI), while info flags after a .mcr
+  stay ignored as pinned. The probe-rotation
+  ceiling test timings were scaled up after
+  parallel test load flaked it twice in-suite
+  (rig margin, not product). Residuals:
+  schtasks PT72H materialisation and settings
+  limit absence trusted per docs, not real
+  Windows (DOC-20); dead run_tool wrapper in
+  the macOS backend; --abortkey KeyCode0
+  message wording; maintainer decisions,
+  glyph/halftone oracle.
+- Three more audit slices merged 2026-12-24
   (merged head 8fb7804a, targeted green `-j1`:
   engine flow_edges 59/0, engine vk_by_key_name
   2/0, app scheduler 189/0): the red flow_edges
