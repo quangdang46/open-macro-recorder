@@ -622,7 +622,23 @@ struct Shared {
     /// state survives the process. Set once in `build`.
     interrupt_cleanup: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     settings: Mutex<Settings>,
+    /// Command snapshot of the CURRENT run — what the worker and
+    /// `finish()` read. Only `start_inner` replaces it (promoting
+    /// `pending_loaded`), so loading the next macro can never
+    /// disturb a live or paused run.
     loaded: Mutex<Option<LoadedCommands>>,
+    /// Snapshot recorded by the latest `load_*` call, promoted to
+    /// `loaded` by the next `start_inner` that actually begins a
+    /// run. Loading used to swap `loaded` and clear the repeater
+    /// stack immediately: with a worker paused inside a DELAY the
+    /// clear blocked forever (the worker holds the repeaters lock
+    /// for the whole `process()` call and the delay freezes while
+    /// paused, so the loading thread never returned and resume
+    /// was never reached), and with a worker paused at a boundary
+    /// it wiped the live REPEAT counters and left `curr` pointing
+    /// into the new list, so resume truncated the loop or
+    /// silently finished without running the new macro.
+    pending_loaded: Mutex<Option<LoadedCommands>>,
 
     is_stopped: AtomicBool,
     is_paused: AtomicBool,
@@ -1227,7 +1243,13 @@ impl Shared {
         // thread starts, skips the inner loop and `StopPlayback` fires
         // `PlaybackFinished(0)` — reachable via Current mode with an
         // empty selection. Only a never-loaded engine is a no-op.
-        if this.loaded_lock().is_none() {
+        if this.loaded_lock().is_none()
+            && this
+                .pending_loaded
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_none()
+        {
             return false;
         }
         if this.in_finished_emit() {
@@ -1288,6 +1310,18 @@ impl Shared {
         let worker_gen = {
             let _lc = this.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
             let gen = this.worker_gen.fetch_add(1, Ordering::SeqCst) + 1;
+            // Promote the latest `load_*` snapshot now that a new
+            // run is actually beginning — loading alone never swaps
+            // the current run's commands or touches its repeaters
+            // (see `pending_loaded`).
+            if let Some(pending) = this
+                .pending_loaded
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+            {
+                *this.loaded_lock() = Some(pending);
+            }
             this.repeaters_lock().clear();
             this.curr_cmd_number.store(0, Ordering::SeqCst);
             this.count_playbacks.store(0, Ordering::SeqCst);
@@ -3026,6 +3060,7 @@ impl PlaybackEngine {
             interrupt_cleanup: Mutex::new(None),
             settings: Mutex::new(settings),
             loaded: Mutex::new(None),
+            pending_loaded: Mutex::new(None),
             is_stopped: AtomicBool::new(false),
             is_paused: AtomicBool::new(false),
             abandoned: AtomicBool::new(false),
@@ -3090,23 +3125,33 @@ impl PlaybackEngine {
     /// Port of setting `PlaybackEngine.Commands` from a
     /// `MacroCommandsCollection`: snapshots the command list, the LABEL map
     /// and `ImportedCommandsCounter` (used for `last_cmd_played`).
+    ///
+    /// The snapshot takes effect at the next `start()`: loading
+    /// while a run is live or paused neither blocks on nor
+    /// disturbs that run (its commands, position and REPEAT
+    /// counters stay intact for resume), and the new source
+    /// starts with an empty repeater stack because `start()`
+    /// clears it — see `pending_loaded`.
     pub fn load_collection(&self, collection: &MacroCommandsCollection) {
         let commands = collection.commands().to_vec();
         let structure = Arc::new(StructureIndex::build(&commands));
-        *self.shared.loaded_lock() = Some(LoadedCommands {
+        *self
+            .shared
+            .pending_loaded
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(LoadedCommands {
             commands,
             structure,
             label_commands: collection.label_commands().clone(),
             imported_commands_counter: collection.imported_commands_counter(),
         });
-        // `RepeatersStack` belongs to the collection — a new command
-        // source starts with an empty stack.
-        self.shared.repeaters_lock().clear();
     }
 
     /// Load a raw command slice (selection / from-cursor / to-cursor play).
     /// The LABEL map is rebuilt from the commands' `label_name()`s with
     /// first-wins semantics, matching `MacroCommandsCollection.Add`.
+    /// Like [`Self::load_collection`], the snapshot takes effect
+    /// at the next `start()`.
     pub fn load_commands(&self, commands: Vec<SharedCommand>) {
         let mut label_commands = HashMap::new();
         for (index, command) in commands.iter().enumerate() {
@@ -3120,13 +3165,16 @@ impl PlaybackEngine {
             }
         }
         let structure = Arc::new(StructureIndex::build(&commands));
-        *self.shared.loaded_lock() = Some(LoadedCommands {
+        *self
+            .shared
+            .pending_loaded
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(LoadedCommands {
             commands,
             structure,
             label_commands,
             imported_commands_counter: 0,
         });
-        self.shared.repeaters_lock().clear();
     }
 
     /// Mark this engine as playing a compiled exe's payload — the
@@ -4400,6 +4448,90 @@ mod tests {
                 "send_key:65:KeyUp",
             ]
         );
+    }
+
+    #[test]
+    fn load_while_paused_inside_repeat_does_not_block_or_disturb_resume() {
+        // Loading the next macro while paused inside a REPEAT
+        // used to hang forever: the worker holds the repeaters
+        // lock for the whole DELAY `process()` call, the delay
+        // freezes while paused, and `load_commands` clearing the
+        // repeater stack blocked on that lock — resume was never
+        // reached. The load must return promptly, resume must
+        // finish the OLD macro with its loop counter intact, and
+        // the loaded macro runs at the next start.
+        let mut s = settings();
+        s.number_of_playbacks = 1;
+        let mut repeat = RepeatCommand::new();
+        repeat.repeat_count = 3;
+        let f = fixture(
+            s,
+            vec![sc(repeat), delay(400), kb(65), sc(EndRepeatCommand), kb(66)],
+        );
+        f.engine.start();
+        std::thread::sleep(Duration::from_millis(100));
+        f.engine.pause();
+        assert!(wait_for(|| f.engine.is_paused(), 3000));
+        f.engine.load_commands(vec![kb(90)]);
+        f.engine.resume();
+        assert!(wait_for(
+            || f.engine.is_stopped() && !f.engine.worker_alive(),
+            5000
+        ));
+        let keys = send_keys(&f.host);
+        assert_eq!(
+            keys.iter()
+                .filter(|k| k.as_str() == "send_key:65:KeyDown")
+                .count(),
+            3,
+            "paused REPEAT lost iterations across load+resume: {keys:?}"
+        );
+        assert!(keys.contains(&"send_key:66:KeyDown".to_string()));
+        assert!(!f.host.has_call("send_key:90:"));
+        // The loaded macro takes effect at the next start.
+        f.engine.start();
+        assert!(wait_for(
+            || f.engine.is_stopped() && !f.engine.worker_alive(),
+            3000
+        ));
+        assert!(f.host.has_call("send_key:90:KeyDown"));
+    }
+
+    #[test]
+    fn load_while_running_inside_repeat_keeps_loop_and_applies_next_start() {
+        // Same disturbance without the pause: loading mid-REPEAT
+        // cleared the live repeater stack, so ENDREPEAT became a
+        // no-op and the body ran once instead of three times.
+        let mut s = settings();
+        s.number_of_playbacks = 1;
+        let mut repeat = RepeatCommand::new();
+        repeat.repeat_count = 3;
+        let f = fixture(
+            s,
+            vec![sc(repeat), delay(300), kb(65), sc(EndRepeatCommand), kb(66)],
+        );
+        f.engine.start();
+        std::thread::sleep(Duration::from_millis(100));
+        f.engine.load_commands(vec![kb(90)]);
+        assert!(wait_for(
+            || f.engine.is_stopped() && !f.engine.worker_alive(),
+            5000
+        ));
+        let keys = send_keys(&f.host);
+        assert_eq!(
+            keys.iter()
+                .filter(|k| k.as_str() == "send_key:65:KeyDown")
+                .count(),
+            3,
+            "running REPEAT truncated by load: {keys:?}"
+        );
+        assert!(!f.host.has_call("send_key:90:"));
+        f.engine.start();
+        assert!(wait_for(
+            || f.engine.is_stopped() && !f.engine.worker_alive(),
+            3000
+        ));
+        assert!(f.host.has_call("send_key:90:KeyDown"));
     }
 
     #[test]
