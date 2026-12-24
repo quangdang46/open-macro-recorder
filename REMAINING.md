@@ -7,6 +7,36 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Three more audit slices merged 2026-12-24
+  (merged head 43314ae0, targeted green `-j1`:
+  engine clipboard 139/0, engine recording
+  85/0, app first_run 19/0): a modifier-only
+  pause/stop trigger buried behind drained
+  delay/mouse-move rows is now trimmed (unmatched
+  downs, balanced taps, interleaved two-modifier
+  and auto-repeat cases) instead of stranding a
+  modifier that chords the next genuine input;
+  scheduler FirstRun weak dates behind a whole-word
+  date label (incl. glued labels, near and far) and
+  stated-but-invalid dates under a date context are
+  now rejected instead of silently falling back
+  while reporting Applied, weak dates behind
+  generic junk stay applied as indistinguishable
+  from identifiers/versions; Linux X11 clipboard
+  counter fingerprints the anchored owner's text so
+  a slow identical-text preserve after owner death
+  is suppressed past the grace window and a
+  different-text copy inside grace counts.
+  Residuals: genuine key queued after the trigger
+  still eaten as the tail-most key (list-only trim
+  cannot distinguish; needs trigger-chord identity
+  plumbed from settings), weak FirstRun behind
+  generic junk / bare invalid compact forms still
+  fall back, slow immediate identical-text takeover
+  while the owner lives still counts and genuine
+  identical-text copies inside grace / after owner
+  death stay suppressed, DOC-20, maintainer
+  decisions, glyph/halftone oracle.
+- Three more audit slices merged 2026-12-24
   (merged head 799f03fc, targeted green `-j1`:
   engine clipboard 137/0, engine recording
   84/0, app first_run 18/0): pausing/stopping
