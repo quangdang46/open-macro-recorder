@@ -4090,6 +4090,7 @@ dependencies = [
  "serde_json",
  "slint",
  "slint-build",
+ "unicode-segmentation",
  "windows-sys 0.61.2",
  "winreg",
  "winresource",

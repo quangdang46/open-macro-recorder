@@ -179,21 +179,34 @@ fn portal_error_text(status: &openrecorder_engine::PortalCaptureStatus) -> Optio
 #[cfg(target_os = "linux")]
 fn bounded_reason(raw: Option<&str>) -> String {
     const MAX_CHARS: usize = 512;
-    let mut out = String::new();
-    let mut chars = 0usize;
     // Trim first so leading blank/control padding cannot consume the
     // whole cap and hide the printable reason behind it.
     let raw = raw
         .unwrap_or_default()
         .trim_matches(|c: char| c.is_whitespace() || c.is_control());
+    // Flatten controls, retaining a little context past the cap
+    // so the cut can land on a grapheme boundary: a cluster
+    // straddling the cap drops whole instead of leaving half of
+    // itself before the ellipsis.
+    let mut flattened = String::new();
+    let mut flattened_chars = 0usize;
+    let mut truncated = false;
     for ch in raw.chars() {
-        if chars == MAX_CHARS {
-            out.push('…');
+        if flattened_chars == MAX_CHARS + 64 {
+            truncated = true;
             break;
         }
-        out.push(if ch.is_control() { ' ' } else { ch });
-        chars += 1;
+        flattened.push(if ch.is_control() { ' ' } else { ch });
+        flattened_chars += 1;
     }
+    let out = if truncated || flattened_chars > MAX_CHARS {
+        format!(
+            "{}…",
+            openrecorder_app::grapheme_safe_head(&flattened, MAX_CHARS)
+        )
+    } else {
+        flattened
+    };
     let out = out.trim();
     if out.is_empty() {
         "capture session ended".to_string()
@@ -412,6 +425,15 @@ mod tests {
         let padded = format!("{}\u{0}real reason", " ".repeat(600));
         let text = portal_error_text(&status(S::Failed, Some(&padded))).unwrap();
         assert!(text.contains("(real reason)"), "{text}");
+        // A cap landing inside a grapheme cluster drops it whole
+        // instead of leaving half a flag pair before the ellipsis.
+        let split = format!("{}\u{1f1fb}\u{1f1f3}tail", "a".repeat(511));
+        let text = portal_error_text(&status(S::Failed, Some(&split))).unwrap();
+        assert!(
+            text.contains(&format!("({}\u{2026})", "a".repeat(511))),
+            "{text}"
+        );
+        assert!(!text.contains('\u{1f1fb}') && !text.contains('\u{1f1f3}'));
         // Exactly at the cap: no truncation marker.
         let exact = "a".repeat(512);
         let text = portal_error_text(&status(S::Failed, Some(&exact))).unwrap();

@@ -1007,8 +1007,16 @@ fn bounded_prompt_label(text: &str) -> String {
     if prompt_wrapped_lines_capped(text, MAX_PROMPT_LABEL_LINES) <= MAX_PROMPT_LABEL_LINES {
         return text.to_string();
     }
-    let head = prompt_take_prefix_lines(text, 3).trim_end_matches(['\r', '\n']);
-    let tail = prompt_take_suffix_lines(text, 2).trim_start_matches(['\r', '\n']);
+    // The line-budget cuts land on char counts, so either can
+    // split a grapheme cluster; pull the head back / push the
+    // tail forward to a cluster boundary (budgets unchanged —
+    // the partial cluster drops whole).
+    let head_slice = prompt_take_prefix_lines(text, 3);
+    let head = openrecorder_app::grapheme_safe_head(text, head_slice.chars().count())
+        .trim_end_matches(['\r', '\n']);
+    let tail_slice = prompt_take_suffix_lines(text, 2);
+    let tail = openrecorder_app::grapheme_safe_tail(text, text.len() - tail_slice.len())
+        .trim_start_matches(['\r', '\n']);
     match (head.is_empty(), tail.is_empty()) {
         (false, false) => format!("{head}\n\u{2026}\n{tail}"),
         (false, true) => format!("{head}\n\u{2026}"),
@@ -3006,6 +3014,44 @@ mod tests {
         assert!(label.starts_with("line 0"), "{label:.40}");
         assert!(label.ends_with("line 49"), "{label:.40}");
         assert!(prompt_label_height_px(&label) <= 90);
+    }
+
+    #[test]
+    fn prompt_label_elision_never_splits_grapheme_cluster() {
+        // Head cut (3 lines x 42 chars) inside a flag pair drops
+        // it whole; tail cut (2 lines x 42 chars) inside a
+        // cluster starts after it, never with an orphan mark,
+        // half a flag pair or a joiner-sequence remainder.
+        let label = bounded_prompt_label(&format!(
+            "{}\u{1f1fb}\u{1f1f3}{}",
+            "x".repeat(125),
+            "y".repeat(500)
+        ));
+        assert!(
+            label.starts_with(&format!("{}\n\u{2026}\n", "x".repeat(125))),
+            "{label:?}"
+        );
+        assert!(!label.contains('\u{1f1fb}') && !label.contains('\u{1f1f3}'));
+        for (cluster, tail_fill) in [
+            ("e\u{301}", 83),
+            ("\u{1f1fb}\u{1f1f3}", 83),
+            ("\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}", 82),
+            (
+                "\u{1f3f4}\u{e0067}\u{e0062}\u{e0065}\u{e006e}\u{e0067}\u{e007f}",
+                78,
+            ),
+        ] {
+            let label = bounded_prompt_label(&format!(
+                "{}{cluster}{}",
+                "x".repeat(500),
+                "b".repeat(tail_fill)
+            ));
+            assert!(
+                label.ends_with(&format!("\n\u{2026}\n{}", "b".repeat(tail_fill))),
+                "{cluster:?}: {label:?}"
+            );
+            assert!(!label.contains(cluster), "{cluster:?}: {label:?}");
+        }
     }
 
     #[test]

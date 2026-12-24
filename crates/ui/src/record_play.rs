@@ -302,7 +302,10 @@ fn bounded_dialog_text(text: &str, max_chars: usize) -> String {
     if total <= max_chars {
         return text.to_string();
     }
-    let head: String = text.chars().take(max_chars).collect();
+    // Grapheme-safe head within the same char budget: a cluster
+    // straddling the cap drops whole instead of leaving half of
+    // itself against the ellipsis.
+    let head = openrecorder_app::grapheme_safe_head(text, max_chars);
     format!("{head}… ({total} chars total)")
 }
 
@@ -4950,6 +4953,21 @@ mod tests {
         let bounded = bounded_dialog_text(&huge, 4096);
         assert!(bounded.chars().count() < 4200, "{}", bounded.len());
         assert!(bounded.contains("100000 chars total"), "{bounded:.80}");
+        // A cut inside a grapheme cluster drops it whole rather
+        // than leaving half of it against the ellipsis.
+        for cluster in [
+            "e\u{301}",
+            "\u{1f1fb}\u{1f1f3}",
+            "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}",
+            "\u{1f3f4}\u{e0067}\u{e0062}\u{e0065}\u{e006e}\u{e0067}\u{e007f}",
+        ] {
+            let text = format!("ab{cluster}cd");
+            assert_eq!(
+                bounded_dialog_text(&text, 3),
+                format!("ab\u{2026} ({} chars total)", text.chars().count()),
+                "{cluster:?}"
+            );
+        }
         // Through the host queue, not just the helper.
         let (app, _host) = test_app();
         let host_impl = AppPlaybackHost {

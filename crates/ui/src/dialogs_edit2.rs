@@ -272,7 +272,9 @@ pub fn notify_if_test(hooks: &Edit2DialogHooks, result: Option<bool>) {
 /// `btnGetWndPos.Text` rebuild on `cmbWindows_SelectedIndexChanged`:
 /// `Get current size from "<first 45 chars of the title>"`.
 pub fn move_wnd_get_size_text(title: &str) -> String {
-    let head: String = title.chars().take(45).collect();
+    // First 45 chars, grapheme-safe: a cluster straddling the
+    // cut drops whole instead of showing half of it.
+    let head = openrecorder_app::grapheme_safe_head(title, 45);
     format!("Get current size from \"{head}\"")
 }
 
@@ -3851,6 +3853,13 @@ mod tests {
         let long = "a".repeat(60);
         let t = move_wnd_get_size_text(&long);
         assert_eq!(t, format!("Get current size from \"{}\"", "a".repeat(45)));
+        // A 45-char cut inside a grapheme cluster drops it whole
+        // instead of showing half a flag pair on the button.
+        let split = format!("{}\u{1f1fb}\u{1f1f3}tail", "a".repeat(44));
+        assert_eq!(
+            move_wnd_get_size_text(&split),
+            format!("Get current size from \"{}\"", "a".repeat(44))
+        );
     }
 
     #[test]

@@ -721,8 +721,9 @@ fn run_helper_inner(req: &HelperRequest) -> Result<String, String> {
             format!("fallback prompt helper exited with {}", output.status)
         } else {
             // Bound the record: the helper's note is one line, but
-            // a backend dump must not bloat the log.
-            let detail: String = detail.chars().take(500).collect();
+            // a backend dump must not bloat the log. Grapheme-safe
+            // head: a cluster straddling the cap drops whole.
+            let detail = openrecorder_app::grapheme_safe_head(detail, 500);
             format!(
                 "fallback prompt helper exited with {}: {detail}",
                 output.status

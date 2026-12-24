@@ -545,8 +545,16 @@ fn bounded_prompt_label(text: &str) -> String {
     if wrapped_lines_capped(text, MAX_PROMPT_LABEL_LINES) <= MAX_PROMPT_LABEL_LINES {
         return text.to_string();
     }
-    let head = take_prefix_wrapped_lines(text, 3).trim_end_matches(['\r', '\n']);
-    let tail = take_suffix_wrapped_lines(text, 2).trim_start_matches(['\r', '\n']);
+    // The line-budget cuts land on char counts, so either can
+    // split a grapheme cluster; pull the head back / push the
+    // tail forward to a cluster boundary (budgets unchanged —
+    // the partial cluster drops whole).
+    let head_slice = take_prefix_wrapped_lines(text, 3);
+    let head =
+        crate::grapheme_safe_head(text, head_slice.chars().count()).trim_end_matches(['\r', '\n']);
+    let tail_slice = take_suffix_wrapped_lines(text, 2);
+    let tail = crate::grapheme_safe_tail(text, text.len() - tail_slice.len())
+        .trim_start_matches(['\r', '\n']);
     match (head.is_empty(), tail.is_empty()) {
         (false, false) => format!("{head}\n\u{2026}\n{tail}"),
         (false, true) => format!("{head}\n\u{2026}"),
@@ -562,9 +570,13 @@ fn bounded_prompt_label(text: &str) -> String {
 fn bounded_message_text(text: &str) -> String {
     match text.char_indices().nth(MAX_MESSAGE_DISPLAY_CHARS) {
         None => text.to_string(),
-        Some((idx, _)) => format!(
+        // Grapheme-safe head within the same char budget: a
+        // cluster straddling the cap drops whole instead of
+        // leaving half of itself against the marker.
+        Some(_) => format!(
             "{}\n\u{2026} (truncated)",
-            text[..idx].trim_end_matches(['\r', '\n'])
+            crate::grapheme_safe_head(text, MAX_MESSAGE_DISPLAY_CHARS)
+                .trim_end_matches(['\r', '\n'])
         ),
     }
 }
@@ -1503,6 +1515,68 @@ mod tests {
             );
         }
         assert_eq!(slint.matches("wrap: word-wrap;").count(), 2);
+    }
+
+    /// A verbatim cut must not split a grapheme cluster: the
+    /// partial cluster drops whole instead of leaving half a
+    /// flag / family / accented letter against the marker, and
+    /// a prompt-label tail must not open with the orphan half.
+    #[test]
+    fn bounded_message_and_label_never_split_grapheme_cluster() {
+        // (cluster, chars of it the naive head cut would keep)
+        for (cluster, kept) in [
+            ("e\u{301}", 1),
+            ("\u{1f1fb}\u{1f1f3}", 1),
+            ("\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}", 2),
+            (
+                "\u{1f3f4}\u{e0067}\u{e0062}\u{e0065}\u{e006e}\u{e0067}\u{e007f}",
+                3,
+            ),
+        ] {
+            let prefix = "x".repeat(MAX_MESSAGE_DISPLAY_CHARS - kept);
+            let shown = bounded_message_text(&format!("{prefix}{cluster}TAIL"));
+            assert_eq!(
+                shown,
+                format!("{prefix}\n\u{2026} (truncated)"),
+                "{cluster:?}"
+            );
+        }
+        // Prompt label head (3 lines x 42 chars): a flag pair
+        // straddling the head budget drops whole.
+        let shown = bounded_prompt_label(&format!(
+            "{}\u{1f1fb}\u{1f1f3}{}",
+            "x".repeat(125),
+            "y".repeat(500)
+        ));
+        assert!(
+            shown.starts_with(&format!("{}\n\u{2026}\n", "x".repeat(125))),
+            "{shown:?}"
+        );
+        assert!(!shown.contains('\u{1f1fb}') && !shown.contains('\u{1f1f3}'));
+        // Prompt label tail (2 lines x 42 chars): a tail cut
+        // inside a cluster starts after it, never with an orphan
+        // combining mark, half a flag pair, the remainder of a
+        // joiner sequence or stray tag chars.
+        for (cluster, tail_fill) in [
+            ("e\u{301}", 83),
+            ("\u{1f1fb}\u{1f1f3}", 83),
+            ("\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}", 82),
+            (
+                "\u{1f3f4}\u{e0067}\u{e0062}\u{e0065}\u{e006e}\u{e0067}\u{e007f}",
+                78,
+            ),
+        ] {
+            let shown = bounded_prompt_label(&format!(
+                "{}{cluster}{}",
+                "x".repeat(500),
+                "b".repeat(tail_fill)
+            ));
+            assert!(
+                shown.ends_with(&format!("\n\u{2026}\n{}", "b".repeat(tail_fill))),
+                "{cluster:?}: {shown:?}"
+            );
+            assert!(!shown.contains(cluster), "{cluster:?}: {shown:?}");
+        }
     }
 
     /// Regression: message/title text reached Slint unbounded — a

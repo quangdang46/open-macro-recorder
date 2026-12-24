@@ -74,9 +74,13 @@ const MAX_MESSAGE_TITLE_CHARS: usize = 256;
 pub(crate) fn bounded_message_body(text: &str) -> String {
     match text.char_indices().nth(MAX_MESSAGE_BODY_CHARS) {
         None => text.to_string(),
-        Some((idx, _)) => format!(
+        // Grapheme-safe head within the same char budget: a
+        // cluster straddling the cap drops whole instead of
+        // leaving half of itself against the marker.
+        Some(_) => format!(
             "{}\n\u{2026} (truncated)",
-            text[..idx].trim_end_matches(['\r', '\n'])
+            openrecorder_app::grapheme_safe_head(text, MAX_MESSAGE_BODY_CHARS)
+                .trim_end_matches(['\r', '\n'])
         ),
     }
 }
@@ -296,6 +300,29 @@ mod tests {
         assert!(title.ends_with(" tail"), "{title:?}");
         assert!(title.contains('\u{2026}'), "{title:?}");
         assert!(!title.chars().any(|c| c.is_control()), "{title:?}");
+    }
+
+    #[test]
+    fn bounded_message_body_never_splits_grapheme_cluster() {
+        // A verbatim body cut drops a straddling cluster whole:
+        // no half flag pair, dangling joiner sequence, stray tag
+        // chars or bare base letter against the marker.
+        for (cluster, kept) in [
+            ("e\u{301}", 1),
+            ("\u{1f1fb}\u{1f1f3}", 1),
+            ("\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}", 2),
+            (
+                "\u{1f3f4}\u{e0067}\u{e0062}\u{e0065}\u{e006e}\u{e0067}\u{e007f}",
+                3,
+            ),
+        ] {
+            let prefix = "x".repeat(MAX_MESSAGE_BODY_CHARS - kept);
+            assert_eq!(
+                bounded_message_body(&format!("{prefix}{cluster}TAIL")),
+                format!("{prefix}\n\u{2026} (truncated)"),
+                "{cluster:?}"
+            );
+        }
     }
 
     #[test]

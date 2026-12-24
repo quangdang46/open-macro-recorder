@@ -88,6 +88,159 @@ pub(crate) fn bounded_error_line(error: &dyn std::fmt::Display) -> String {
     bounded_display_line(&error.to_string())
 }
 
+/// Context chars examined past a verbatim display cut so a
+/// grapheme cluster straddling it is seen whole (or known to run
+/// past the slack, which drops it whole just the same). Matches
+/// the engine rendered-line cut slack.
+const GRAPHEME_CUT_SLACK_CHARS: usize = 64;
+
+/// Longest prefix of `text` within `max_chars` chars that does
+/// not split a grapheme cluster, for the verbatim message /
+/// prompt / label surfaces that cap macro-authored text but keep
+/// it as written (unlike [`bounded_display_line`], nothing is
+/// escaped or folded, and the caller keeps its own budget and
+/// truncation marker). Text that fits returns whole. A cluster
+/// straddling the budget — a combining sequence, a
+/// regional-indicator pair, an emoji joiner sequence, a flag tag
+/// sequence — drops whole instead of leaving half of itself
+/// against the caller's marker; a head ending in a joiner drops
+/// that cluster whole too (the joiner would dangle against the
+/// marker), as does a flag base plus tag chars with no cancel
+/// tag (an invisible partial flag). Only the head window plus
+/// [`GRAPHEME_CUT_SLACK_CHARS`] context chars is segmented,
+/// however long `text` is.
+pub fn grapheme_safe_head(text: &str, max_chars: usize) -> &str {
+    use unicode_segmentation::UnicodeSegmentation;
+    if max_chars == 0 {
+        return "";
+    }
+    // Whole text fits: verbatim, joiner-ending cluster included.
+    if text.char_indices().nth(max_chars).is_none() {
+        return text;
+    }
+    let window_end = text
+        .char_indices()
+        .nth(max_chars + GRAPHEME_CUT_SLACK_CHARS)
+        .map(|(idx, _)| idx)
+        .unwrap_or(text.len());
+    // Cluster boundary byte offsets in the window, ascending.
+    let mut boundaries = vec![0usize];
+    let mut boundary_chars = vec![0usize];
+    let mut chars = 0usize;
+    for (byte, cluster) in text[..window_end].grapheme_indices(true) {
+        chars += cluster.chars().count();
+        boundaries.push(byte + cluster.len());
+        boundary_chars.push(chars);
+    }
+    let mut cut = boundaries
+        .iter()
+        .zip(&boundary_chars)
+        .filter(|&(_, &count)| count <= max_chars)
+        .map(|(&byte, _)| byte)
+        .last()
+        .unwrap_or(0);
+    loop {
+        let head = &text[..cut];
+        let Some(last) = head.chars().next_back() else {
+            return head;
+        };
+        if matches!(last, '\u{200c}' | '\u{200d}') {
+            // Back off to the start of the joiner's cluster, not
+            // just past the joiner itself.
+            cut = boundaries
+                .iter()
+                .copied()
+                .filter(|&byte| byte < cut)
+                .last()
+                .unwrap_or(0);
+            continue;
+        }
+        if ('\u{e0020}'..='\u{e007e}').contains(&last) {
+            // Tag chars after a flag base with no cancel tag in
+            // the head: a partial flag, dropped whole. (A
+            // complete sequence ends in the cancel tag and
+            // stays; stray tags with no flag base stay verbatim.)
+            let mut i = cut;
+            while let Some(c) = text[..i].chars().next_back() {
+                if ('\u{e0020}'..='\u{e007e}').contains(&c) {
+                    i -= c.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            if i < cut && text[..i].chars().next_back() == Some('\u{1f3f4}') {
+                cut = i - '\u{1f3f4}'.len_utf8();
+                continue;
+            }
+        }
+        return head;
+    }
+}
+
+/// Suffix of `text` starting at or after byte offset `start`
+/// (a char boundary) that does not split a grapheme cluster:
+/// when `start` lands inside a cluster, the suffix starts after
+/// it, so a middle-elided tail never opens with an orphan
+/// combining mark, half a regional-indicator pair, the remainder
+/// of an emoji joiner sequence or stray flag tag chars. A
+/// `start` already on a boundary returns `&text[start..]`
+/// verbatim. Only [`GRAPHEME_CUT_SLACK_CHARS`] chars before
+/// `start` are segmented for context (the caller passes an
+/// already-bounded suffix); a regional-indicator run reaching
+/// past that slack has unknown pairing parity, so the tail's
+/// leading indicators drop rather than risk a boxed orphan.
+pub fn grapheme_safe_tail(text: &str, start: usize) -> &str {
+    use unicode_segmentation::UnicodeSegmentation;
+    let mut start = start.min(text.len());
+    while start > 0 && !text.is_char_boundary(start) {
+        start -= 1;
+    }
+    if start == 0 {
+        return text;
+    }
+    let slack_start = text[..start]
+        .char_indices()
+        .rev()
+        .nth(GRAPHEME_CUT_SLACK_CHARS - 1)
+        .map(|(idx, _)| idx)
+        .unwrap_or(0);
+    let offset = start - slack_start;
+    let window = &text[slack_start..];
+    // Smallest cluster boundary at or after the naive start.
+    let mut cut = window.len();
+    for (byte, cluster) in window.grapheme_indices(true) {
+        if byte >= offset {
+            cut = byte;
+            break;
+        }
+        if byte + cluster.len() >= offset {
+            cut = byte + cluster.len();
+            break;
+        }
+    }
+    let mut tail_start = slack_start + cut;
+    let is_indicator = |c: char| ('\u{1f1e6}'..='\u{1f1ff}').contains(&c);
+    if text[tail_start..].chars().next().is_some_and(is_indicator) {
+        // Pairing parity is only known when the indicator run
+        // before the naive start ends within the slack.
+        let run_before = text[..start]
+            .chars()
+            .rev()
+            .take_while(|&c| is_indicator(c))
+            .take(GRAPHEME_CUT_SLACK_CHARS + 1)
+            .count();
+        if run_before > GRAPHEME_CUT_SLACK_CHARS {
+            while let Some(c) = text[tail_start..].chars().next() {
+                if !is_indicator(c) {
+                    break;
+                }
+                tail_start += c.len_utf8();
+            }
+        }
+    }
+    &text[tail_start..]
+}
+
 /// Separator between the runner template bytes and the appended payload.
 /// Chosen to be vanishingly unlikely inside a binary or `.mcr` text; the
 /// extractor validates the length trailer and requires the payload to end
@@ -2914,6 +3067,45 @@ mod tests {
             parsed.malformed[0].len()
         );
         assert!(parsed.malformed[0].starts_with("line 1:"));
+    }
+
+    #[test]
+    fn grapheme_safe_head_and_tail_keep_whole_clusters() {
+        // Fits: verbatim, even ending in a joiner cluster.
+        assert_eq!(grapheme_safe_head("ab", 2), "ab");
+        assert_eq!(grapheme_safe_head("a\u{200d}", 2), "a\u{200d}");
+        assert_eq!(grapheme_safe_head("abc", 0), "");
+        // Exact boundary: the whole cluster within budget stays.
+        assert_eq!(grapheme_safe_head("abe\u{301}cd", 4), "abe\u{301}");
+        // Straddling cluster drops whole; a head landing right
+        // after a joiner drops that cluster too.
+        assert_eq!(grapheme_safe_head("abe\u{301}cd", 3), "ab");
+        assert_eq!(grapheme_safe_head("xa\u{200d}bcdef", 3), "x");
+        assert_eq!(
+            grapheme_safe_head(
+                "x\u{1f3f4}\u{e0067}\u{e0062}\u{e0065}\u{e006e}\u{e0067}\u{e007f}y",
+                8
+            ),
+            "x\u{1f3f4}\u{e0067}\u{e0062}\u{e0065}\u{e006e}\u{e0067}\u{e007f}"
+        );
+        assert_eq!(
+            grapheme_safe_head(
+                "x\u{1f3f4}\u{e0067}\u{e0062}\u{e0065}\u{e006e}\u{e0067}\u{e007f}y",
+                7
+            ),
+            "x"
+        );
+        // Tail on a boundary is verbatim; inside a cluster it
+        // starts after it.
+        let text = "ab\u{1f1fb}\u{1f1f3}cd";
+        assert_eq!(grapheme_safe_tail(text, 2), "\u{1f1fb}\u{1f1f3}cd");
+        assert_eq!(grapheme_safe_tail(text, 2 + '\u{1f1fb}'.len_utf8()), "cd");
+        assert_eq!(grapheme_safe_tail("abe\u{301}cd", 3), "cd");
+        // An indicator run reaching past the context slack has
+        // unknown pairing parity: leading indicators drop.
+        let run = format!("{}\u{1f1fb}\u{1f1f3}tail", "\u{1f1fb}".repeat(100));
+        let start = run.len() - "\u{1f1f3}tail".len();
+        assert_eq!(grapheme_safe_tail(&run, start), "tail");
     }
 
     #[test]

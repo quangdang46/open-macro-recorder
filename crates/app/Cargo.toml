@@ -24,6 +24,11 @@ serde_json.workspace = true
 chrono.workspace = true
 directories.workspace = true
 memchr.workspace = true
+# Grapheme-cluster boundaries for the verbatim display cuts in
+# lib.rs (bounded message/prompt text must not split a cluster).
+# Already in the workspace lockfile via the engine, so no new
+# crates enter the tree.
+unicode-segmentation = "1"
 # PlaybackForm strip for the compiled runner (W2-M1) — the same
 # `playback_strip.slint` component crates/ui uses, compiled here because
 # crates/app cannot depend on crates/ui (the dependency runs the other
