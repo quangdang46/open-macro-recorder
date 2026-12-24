@@ -211,7 +211,17 @@ impl MacroCommand for RepeatCommand {
                     }
                 }
             }
-        } else if self.random_number_repeats {
+        } else if self.random_number_repeats && !ctx.playback.is_stopped() {
+            // Entry stop check like the prompt/clipboard arms
+            // above: already stopped, the invalid-limit error
+            // dialog must not pop for the user who just aborted
+            // to dismiss, and the draw must not rewrite the count
+            // the document then displays and saves. The arm does
+            // no waiting, so no re-check is needed; the stack
+            // entry above is still pushed (and mirrored below)
+            // with the count at its previous value, and the next
+            // unstopped run errors/draws as before.
+            //
             // `new Random().Next(0, RandomRepeatsUpperLimit + 1)` —
             // `RandomRepeatsUpperLimit` is an `int`, so `upper + 1` is
             // unchecked int math: `upper == i32::MAX` wraps to
@@ -1394,6 +1404,7 @@ mod tests {
         stopped_flag: Arc<AtomicBool>,
         paused: Arc<AtomicBool>,
         prompt_value: i32,
+        messages: Mutex<Vec<String>>,
         pause_wait_calls: Cell<usize>,
         resume_wait_calls: Cell<usize>,
         stop_calls: Cell<usize>,
@@ -1406,6 +1417,7 @@ mod tests {
                 stopped_flag: Arc::new(AtomicBool::new(false)),
                 paused: Arc::new(AtomicBool::new(false)),
                 prompt_value: 0,
+                messages: Mutex::new(Vec::new()),
                 pause_wait_calls: Cell::new(0),
                 resume_wait_calls: Cell::new(0),
                 stop_calls: Cell::new(0),
@@ -1446,6 +1458,9 @@ mod tests {
         }
         fn prompt_int(&self, _text: &str, default_value: i32) -> i32 {
             self.prompt_value.max(default_value)
+        }
+        fn show_message(&self, text: &str) {
+            self.messages.lock().unwrap().push(text.to_string());
         }
     }
 
@@ -1780,6 +1795,62 @@ mod tests {
         cmd.process(&mut f.ctx());
         let n = f.repeaters[0].repeat_count;
         assert!((0..=5).contains(&n), "count {n} out of range");
+    }
+
+    #[test]
+    fn repeat_random_count_stop_stays_silent_and_keeps_count() {
+        // Entry stop check like the prompt/clipboard arms: a stop
+        // landing after the worker's boundary check must not pop
+        // the invalid-upper-limit error dialog the user then has
+        // to dismiss before the abort takes effect, nor draw and
+        // rewrite the count the document then displays and saves.
+        // The stack entry is still pushed so the loop structure
+        // stays consistent. The next unstopped run still surfaces
+        // the real error.
+        let mut f = Fixture::new();
+        f.playback.stopped.set(true);
+        let mut cmd = RepeatCommand::new();
+        cmd.set_random_number_repeats(true);
+        cmd.repeat_count = 4;
+        cmd.random_repeats_upper_limit = -2;
+        assert!(cmd.process(&mut f.ctx()).is_none());
+        assert_eq!(cmd.repeat_count, 4);
+        assert_eq!(f.repeaters.len(), 1);
+        assert_eq!(f.repeaters[0].repeat_count, 4);
+        assert!(
+            f.playback.messages.lock().unwrap().is_empty(),
+            "messages: {:?}",
+            f.playback.messages.lock().unwrap()
+        );
+
+        // Unstopped again, the same invalid limit surfaces.
+        f.playback.stopped.set(false);
+        assert!(cmd.process(&mut f.ctx()).is_none());
+        let messages = f.playback.messages.lock().unwrap();
+        assert_eq!(messages.len(), 1, "messages: {messages:?}");
+        assert!(
+            messages[0].contains("random upper limit"),
+            "messages: {messages:?}"
+        );
+        drop(messages);
+
+        // A valid draw across a stop is discarded too: upper 0
+        // would deterministically resolve to 0.
+        let mut f2 = Fixture::new();
+        f2.playback.stopped.set(true);
+        let mut cmd2 = RepeatCommand::new();
+        cmd2.set_random_number_repeats(true);
+        cmd2.repeat_count = 4;
+        cmd2.random_repeats_upper_limit = 0;
+        assert!(cmd2.process(&mut f2.ctx()).is_none());
+        assert_eq!(cmd2.repeat_count, 4);
+        assert_eq!(f2.repeaters[0].repeat_count, 4);
+        assert!(f2.playback.messages.lock().unwrap().is_empty());
+
+        // Unstopped, the same draw resolves as before.
+        f2.playback.stopped.set(false);
+        assert!(cmd2.process(&mut f2.ctx()).is_none());
+        assert_eq!(cmd2.repeat_count, 0);
     }
 
     #[test]
