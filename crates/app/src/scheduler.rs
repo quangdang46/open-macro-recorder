@@ -8732,15 +8732,88 @@ fn windows_arg_tokens(args: &str) -> Vec<String> {
     tokens
 }
 
+/// Parse a trigger boundary (`YYYY-MM-DDTHH:MM[:SS[.fff…]]`
+/// with an optional `Z` / `±HH:MM` suffix) for instant
+/// comparison. Returns the instant plus whether an offset was
+/// present: an offset-bearing value is normalised to UTC, a
+/// bare value stays local wall time, and the two frames are
+/// only comparable within themselves. `None` for any other
+/// shape — unknown, not a mismatch.
+fn xml_boundary_instant(text: &str) -> Option<(NaiveDateTime, bool)> {
+    let b = text.as_bytes();
+    let digits = |range: std::ops::Range<usize>| -> Option<u32> {
+        let part = text.get(range)?;
+        part.bytes()
+            .all(|c| c.is_ascii_digit())
+            .then(|| part.parse().ok())
+            .flatten()
+    };
+    if b.len() < 16 || b[4] != b'-' || b[7] != b'-' || b[10] != b'T' || b[13] != b':' {
+        return None;
+    }
+    let date = NaiveDate::from_ymd_opt(
+        i32::try_from(digits(0..4)?).ok()?,
+        digits(5..7)?,
+        digits(8..10)?,
+    )?;
+    let (hour, minute) = (digits(11..13)?, digits(14..16)?);
+    let mut rest = &text[16..];
+    let mut second = 0u32;
+    let mut nanos = 0u32;
+    if let Some(tail) = rest.strip_prefix(':') {
+        second = tail
+            .get(..2)
+            .filter(|s| s.bytes().all(|c| c.is_ascii_digit()))
+            .and_then(|s| s.parse().ok())?;
+        rest = &tail[2..];
+        if let Some(frac) = rest.strip_prefix('.') {
+            let len = frac.bytes().take_while(u8::is_ascii_digit).count();
+            if len == 0 {
+                return None;
+            }
+            let mut padded = frac[..len.min(9)].to_string();
+            while padded.len() < 9 {
+                padded.push('0');
+            }
+            nanos = padded.parse().ok()?;
+            rest = &frac[len..];
+        }
+    }
+    let wall = date.and_hms_nano_opt(hour, minute, second, nanos)?;
+    match rest {
+        "" => Some((wall, false)),
+        "Z" | "z" => Some((wall, true)),
+        _ => {
+            let sign = match rest.as_bytes().first() {
+                Some(b'+') => 1i64,
+                Some(b'-') => -1,
+                _ => return None,
+            };
+            if rest.len() != 6 || rest.as_bytes()[3] != b':' {
+                return None;
+            }
+            let offset_hours: i64 = rest[1..3].parse().ok()?;
+            let offset_minutes: i64 = rest[4..6].parse().ok()?;
+            if offset_hours > 14 || offset_minutes > 59 {
+                return None;
+            }
+            let offset = sign * (offset_hours * 60 + offset_minutes);
+            Some((wall - Duration::minutes(offset), true))
+        }
+    }
+}
+
 /// Whether the installed task's XML provably differs from `m`'s
 /// current spec (see the section comment). Only fields that parse
 /// cleanly can prove a difference: the action command/arguments,
 /// the trigger kind, the start-boundary wall time (full date for
 /// OneTime, against the recorded boundary when there is one), the
 /// weekly day set and week interval, the monthly day/month sets,
-/// and the hourly repetition interval. A disabled task is user
-/// intent, like a deleted one, and is never drift — healing it
-/// with `/create /f` would silently re-enable it.
+/// the hourly repetition interval, and the expiry bounds
+/// (`EndBoundary`, repetition `Duration`) registration never
+/// sets. A disabled task is user intent, like a deleted one, and
+/// is never drift — healing it with `/create /f` would silently
+/// re-enable it.
 fn schtasks_xml_mismatch(
     xml: &str,
     m: &ScheduledMacro,
@@ -8850,6 +8923,72 @@ fn schtasks_xml_mismatch(
     // A repetition on a frequency that registers none fires the
     // macro extra times a day.
     if m.frequency != Frequency::Hourly && xml_has_element(triggers, "Repetition") {
+        return true;
+    }
+
+    // Expiry bounds. Registration never passes `/ed`, `/et` or
+    // `/du` (see `schtasks_create_argv_at`), and omitting them
+    // means no end date and an indefinite repetition: the XML
+    // this app creates carries neither `EndBoundary` nor a
+    // repetition `Duration` (only `Interval` plus
+    // `StopAtDurationEnd=false`). A present, non-empty bound is
+    // therefore foreign — a recurring schedule with one stops
+    // firing at the bound while the marker still reads applied,
+    // and no heal ever re-registers it. Presence alone proves
+    // it, whatever the spelling: indefinite is the element's
+    // absence, so even a duration shape the interval parser
+    // does not know (`P1Y`) is a finite bound someone set. An
+    // empty element is not a shape Task Scheduler stores and
+    // stays unknown, as does text that cannot be read at all.
+    let end_boundaries = xml_all_element_texts(triggers, "EndBoundary");
+    if m.frequency == Frequency::OneTime {
+        // The one exception: an end boundary AFTER the single
+        // fire changes nothing, and healing it would re-register
+        // a boundary that may already have fired (rolling it
+        // forward to run again). Only an end at or before the
+        // start — the trigger deactivates before it can fire —
+        // is drift. The comparison needs both instants in the
+        // same frame; an unreadable start or end stays unknown.
+        let start = match xml_element_text(triggers, "StartBoundary") {
+            Some(text) => xml_boundary_instant(&text),
+            // No start element at all: judge against the
+            // boundary registration used (recorded, else the
+            // candidate), which is local wall time.
+            None if !xml_has_element(triggers, "StartBoundary") => {
+                let (hh, mm) = parse_time(&m.time);
+                Some((
+                    onetime.unwrap_or_else(|| onetime_candidate(m, hh, mm)),
+                    false,
+                ))
+            }
+            None => None,
+        };
+        if let Some((start, start_has_offset)) = start {
+            let expires_first = end_boundaries.iter().flatten().any(|text| {
+                xml_boundary_instant(text).is_some_and(|(end, end_has_offset)| {
+                    end_has_offset == start_has_offset && end <= start
+                })
+            });
+            if expires_first {
+                return true;
+            }
+        }
+    } else if end_boundaries.iter().flatten().any(|text| !text.is_empty()) {
+        return true;
+    }
+    // A finite repetition duration on the hourly trigger stops
+    // the repetition that long after the start boundary (on a
+    // daily calendar trigger it also resets the interval phase
+    // every day, which is not the registered cadence either).
+    // `StopAtDurationEnd` without a duration is inert and is
+    // not judged. Non-hourly frequencies are covered above:
+    // any repetition at all is already drift there.
+    if m.frequency == Frequency::Hourly
+        && xml_all_element_texts(triggers, "Duration")
+            .iter()
+            .flatten()
+            .any(|text| !text.is_empty())
+    {
         return true;
     }
 
@@ -21829,6 +21968,256 @@ mod tests {
         // emits; it stays unknown rather than proving drift.
         m.first_run = "2099-06-10T09:15:00".into();
         assert!(!schtasks_xml_mismatch(&daily_on("2099-02-31"), &m, exe, None));
+    }
+
+    /// Expiry bounds registration never sets: the create argv
+    /// carries no `/ed`, `/et`, `/du` or `/ri` for any frequency,
+    /// so the XML this app creates has no `EndBoundary` and no
+    /// repetition `Duration` — those shapes must read current
+    /// (a false positive would heal on every launch), while a
+    /// foreign task carrying either bound stops firing early
+    /// and must read as drift. The OneTime exception is an end
+    /// boundary after the single fire, which changes nothing.
+    #[test]
+    fn schtasks_xml_end_boundary_and_repetition_duration_are_drift_checked() {
+        let exe = r"C:\Program Files\OpenMacroRecorder\openrecorder.exe";
+        let good_args = r#"<Arguments>&quot;C:\macros\test.mcr&quot; /a /c</Arguments>"#;
+        let doc = |trigger: &str| {
+            format!(
+                "<Task><Triggers>{trigger}</Triggers><Actions><Exec>\
+                 <Command>{exe}</Command>{good_args}</Exec></Actions></Task>"
+            )
+        };
+        let start = "<StartBoundary>2099-06-10T14:30:00</StartBoundary>";
+        // The premise, pinned: no expiry/repetition bound is
+        // ever passed to schtasks, for any frequency.
+        for frequency in [
+            Frequency::Daily,
+            Frequency::Weekly,
+            Frequency::Monthly,
+            Frequency::Hourly,
+            Frequency::OneTime,
+        ] {
+            let argv = schtasks_create_argv(&entry(frequency), exe, 14, 30);
+            for flag in ["/ed", "/et", "/du", "/ri"] {
+                assert!(
+                    !argv.iter().any(|a| a == flag),
+                    "{frequency:?} argv must not carry {flag}: {argv:?}"
+                );
+            }
+        }
+        // Self-created shapes read current, per frequency —
+        // including the hourly repetition exactly as schtasks
+        // serialises an indefinite one, on either trigger kind.
+        let self_created = [
+            (
+                Frequency::Daily,
+                format!(
+                    "<CalendarTrigger>{start}<Enabled>true</Enabled>\
+                     <ScheduleByDay><DaysInterval>1</DaysInterval></ScheduleByDay>\
+                     </CalendarTrigger>"
+                ),
+            ),
+            (
+                Frequency::Weekly,
+                format!(
+                    "<CalendarTrigger>{start}<Enabled>true</Enabled>\
+                     <ScheduleByWeek><DaysOfWeek><Wednesday/></DaysOfWeek>\
+                     </ScheduleByWeek></CalendarTrigger>"
+                ),
+            ),
+            (
+                Frequency::Monthly,
+                format!(
+                    "<CalendarTrigger>{start}<Enabled>true</Enabled>\
+                     <ScheduleByMonth><DaysOfMonth><Day>15</Day></DaysOfMonth>\
+                     </ScheduleByMonth></CalendarTrigger>"
+                ),
+            ),
+            (
+                Frequency::Hourly,
+                format!(
+                    "<TimeTrigger><Repetition><Interval>PT2H30M</Interval>\
+                     <StopAtDurationEnd>false</StopAtDurationEnd></Repetition>\
+                     {start}<Enabled>true</Enabled></TimeTrigger>"
+                ),
+            ),
+            (
+                Frequency::Hourly,
+                format!(
+                    "<CalendarTrigger><Repetition><Interval>PT2H30M</Interval>\
+                     <StopAtDurationEnd>false</StopAtDurationEnd></Repetition>\
+                     {start}<Enabled>true</Enabled>\
+                     <ScheduleByDay><DaysInterval>1</DaysInterval></ScheduleByDay>\
+                     </CalendarTrigger>"
+                ),
+            ),
+            (
+                Frequency::OneTime,
+                format!("<TimeTrigger>{start}<Enabled>true</Enabled></TimeTrigger>"),
+            ),
+        ];
+        for (frequency, trigger) in &self_created {
+            let mut m = entry(*frequency);
+            m.file = r"C:\macros\test.mcr".into();
+            assert!(
+                !schtasks_xml_mismatch(&doc(trigger), &m, exe, None),
+                "self-created {frequency:?} XML must not read as drift"
+            );
+        }
+
+        // A recurring task with an end boundary expires while
+        // the marker reads applied: future, past, and even a
+        // spelling this probe cannot parse all prove the bound.
+        let mut m = entry(Frequency::Daily);
+        m.file = r"C:\macros\test.mcr".into();
+        let daily = |extra: &str| {
+            doc(&format!(
+                "<CalendarTrigger>{start}{extra}\
+                 <ScheduleByDay><DaysInterval>1</DaysInterval></ScheduleByDay>\
+                 </CalendarTrigger>"
+            ))
+        };
+        for end in [
+            "<EndBoundary>2099-12-31T00:00:00</EndBoundary>",
+            "<EndBoundary>2020-01-01T00:00:00</EndBoundary>",
+            "<EndBoundary>2099-12-31</EndBoundary>",
+            "<t:EndBoundary>2099-12-31T00:00:00</t:EndBoundary>",
+        ] {
+            assert!(
+                schtasks_xml_mismatch(&daily(end), &m, exe, None),
+                "daily end boundary {end}"
+            );
+        }
+        // Empty, comment-quoted and out-of-Triggers shapes are
+        // not a stored bound and stay trusted.
+        for extra in [
+            "<EndBoundary/>",
+            "<EndBoundary>  </EndBoundary>",
+            "<!-- <EndBoundary>2099-12-31T00:00:00</EndBoundary> -->",
+        ] {
+            assert!(
+                !schtasks_xml_mismatch(&daily(extra), &m, exe, None),
+                "inert end boundary {extra}"
+            );
+        }
+        let outside = daily("").replace(
+            "</Task>",
+            "<Settings><EndBoundary>2099-12-31T00:00:00</EndBoundary></Settings></Task>",
+        );
+        assert!(!schtasks_xml_mismatch(&outside, &m, exe, None));
+        // Weekly/monthly/hourly expire the same way.
+        for (frequency, trigger) in &self_created[1..5] {
+            let mut m = entry(*frequency);
+            m.file = r"C:\macros\test.mcr".into();
+            let bounded = trigger.replace(
+                start,
+                &format!("{start}<EndBoundary>2099-12-31T00:00:00</EndBoundary>"),
+            );
+            assert!(
+                schtasks_xml_mismatch(&doc(&bounded), &m, exe, None),
+                "{frequency:?} end boundary"
+            );
+        }
+
+        // Hourly repetition duration: any finite bound stops
+        // the repetition (a daily calendar trigger would also
+        // reset the phase), whatever its spelling; an empty
+        // element and a bare StopAtDurationEnd are inert.
+        m.frequency = Frequency::Hourly;
+        let hourly = |repetition: &str| {
+            doc(&format!(
+                "<TimeTrigger><Repetition><Interval>PT2H30M</Interval>{repetition}\
+                 </Repetition>{start}</TimeTrigger>"
+            ))
+        };
+        for duration in [
+            "<Duration>PT23H</Duration>",
+            "<Duration>P1D</Duration>",
+            "<Duration>PT0S</Duration>",
+            "<Duration>P1Y</Duration>",
+            "<Duration>garbage</Duration>",
+            "<Duration>P1D</Duration><StopAtDurationEnd>true</StopAtDurationEnd>",
+        ] {
+            assert!(
+                schtasks_xml_mismatch(&hourly(duration), &m, exe, None),
+                "hourly duration {duration}"
+            );
+        }
+        for inert in [
+            "<Duration/>",
+            "<StopAtDurationEnd>true</StopAtDurationEnd>",
+            "<!-- <Duration>P1D</Duration> -->",
+        ] {
+            assert!(
+                !schtasks_xml_mismatch(&hourly(inert), &m, exe, None),
+                "inert hourly repetition {inert}"
+            );
+        }
+        let calendar_bounded = self_created[4].1.replace(
+            "<StopAtDurationEnd>",
+            "<Duration>P1D</Duration><StopAtDurationEnd>",
+        );
+        assert!(schtasks_xml_mismatch(
+            &doc(&calendar_bounded),
+            &m,
+            exe,
+            None
+        ));
+
+        // OneTime: only an end at or before the start proves
+        // the macro never fires; after it, the bound is moot.
+        m.frequency = Frequency::OneTime;
+        let boundary = NaiveDate::from_ymd_opt(2099, 6, 10)
+            .unwrap()
+            .and_hms_opt(14, 30, 0)
+            .unwrap();
+        let once = |start: &str, end: &str| {
+            doc(&format!(
+                "<TimeTrigger><StartBoundary>{start}</StartBoundary>\
+                 <EndBoundary>{end}</EndBoundary></TimeTrigger>"
+            ))
+        };
+        for (end, want) in [
+            ("2099-06-10T14:29:59", true),
+            ("2099-06-10T14:30:00", true),
+            ("2099-06-10T14:30:01", false),
+            ("2099-06-11T00:00:00", false),
+            // A different frame cannot be compared to the
+            // local start, so it stays unknown.
+            ("2099-06-10T00:00:00Z", false),
+            ("not-a-date", false),
+        ] {
+            assert_eq!(
+                schtasks_xml_mismatch(&once("2099-06-10T14:30:00", end), &m, exe, Some(boundary)),
+                want,
+                "one-time end {end}"
+            );
+        }
+        // Same-frame offsets compare as instants, not wall
+        // clocks: 15:30+02:00 is 13:30Z, before a 14:30+01:00
+        // (13:30Z) start only by equality — and 15:29+02:00 is
+        // strictly before it.
+        assert!(schtasks_xml_mismatch(
+            &once("2099-06-10T14:30:00+01:00", "2099-06-10T15:29:00+02:00"),
+            &m,
+            exe,
+            Some(boundary)
+        ));
+        assert!(!schtasks_xml_mismatch(
+            &once("2099-06-10T14:30:00+01:00", "2099-06-10T15:31:00+02:00"),
+            &m,
+            exe,
+            Some(boundary)
+        ));
+
+        // Disabled is user intent even with both bounds set.
+        m.frequency = Frequency::Hourly;
+        let disabled = hourly("<Duration>P1D</Duration>").replace(
+            "</Task>",
+            "<Settings><Enabled>false</Enabled></Settings></Task>",
+        );
+        assert!(!schtasks_xml_mismatch(&disabled, &m, exe, None));
     }
 
     /// Real-world Task Scheduler XML variants (the shapes a
