@@ -136,14 +136,17 @@ impl ParseError {
 /// and line each echoing the whole field); the raw values stay
 /// available in [`ParseError::message`] / [`ParseError::line_text`]
 /// for programmatic consumers, only the human-facing rendering is
-/// truncated, with the true length noted.
+/// truncated, with the true length noted. The head backs off
+/// to a grapheme boundary, so a cluster straddling the cap
+/// drops whole instead of leaving half of itself against the
+/// ellipsis.
 pub fn truncate_error_text(s: &str) -> String {
     const MAX_CHARS: usize = 160;
     let total = s.chars().count();
     if total <= MAX_CHARS {
         return s.to_string();
     }
-    let head: String = s.chars().take(MAX_CHARS).collect();
+    let head = crate::display_text::grapheme_safe_prefix(s, MAX_CHARS);
     format!("{head}… ({total} chars total)")
 }
 
@@ -1983,5 +1986,57 @@ mod tests {
         assert!(err.to_string().contains("too large"), "{err}");
         assert!(read_text_csharp_capped(std::path::Path::new(&path_str), 1_000).is_ok());
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn truncate_error_text_never_splits_grapheme_cluster() {
+        // The 160-char head budget must back off to a grapheme
+        // boundary: a cluster straddling the cut drops whole
+        // instead of leaving half of it against the ellipsis.
+        // Combining sequence: base at char 160, mark at 161.
+        let s = format!("{}e\u{301}{}", "a".repeat(159), "b".repeat(10));
+        assert_eq!(
+            truncate_error_text(&s),
+            format!("{}… (171 chars total)", "a".repeat(159))
+        );
+        // Regional-indicator pair: first indicator at char 160.
+        let s = format!("{}\u{1f1fb}\u{1f1f3}{}", "a".repeat(159), "b".repeat(10));
+        assert_eq!(
+            truncate_error_text(&s),
+            format!("{}… (171 chars total)", "a".repeat(159))
+        );
+        // ZWJ sequence: the cut would land right after the joiner.
+        let s = format!(
+            "{}\u{1f468}\u{200d}\u{1f469}{}",
+            "a".repeat(158),
+            "b".repeat(10)
+        );
+        assert_eq!(
+            truncate_error_text(&s),
+            format!("{}… (171 chars total)", "a".repeat(158))
+        );
+        // Flag tag sequence: the cut would keep the base plus one
+        // invisible tag char and drop the rest.
+        let s = format!(
+            "{}\u{1f3f4}\u{e0067}\u{e0062}\u{e0065}\u{e006e}\u{e0067}\u{e007f}{}",
+            "a".repeat(158),
+            "b".repeat(10)
+        );
+        assert_eq!(
+            truncate_error_text(&s),
+            format!("{}… (175 chars total)", "a".repeat(158))
+        );
+        // A cluster ending exactly at the budget is kept whole,
+        // and plain text keeps the exact 160-char head.
+        let s = format!("{}e\u{301}{}", "a".repeat(158), "b".repeat(10));
+        assert_eq!(
+            truncate_error_text(&s),
+            format!("{}e\u{301}… (170 chars total)", "a".repeat(158))
+        );
+        assert_eq!(
+            truncate_error_text(&"a".repeat(200)),
+            format!("{}… (200 chars total)", "a".repeat(160))
+        );
+        assert_eq!(truncate_error_text("short"), "short");
     }
 }

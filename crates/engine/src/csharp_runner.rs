@@ -2695,8 +2695,12 @@ fn probe_dotnet_list(
 /// Condense a crashed script's stderr for the `ShowMessage` channel:
 /// start at the `Unhandled exception.` line when present (earlier
 /// stderr is the script's own logging), keep at most 6 lines /
-/// 1000 chars so a spewing script cannot flood the message dialog.
+/// 1000 bytes so a spewing script cannot flood the message
+/// dialog. The byte cap backs off to a grapheme boundary, so a
+/// cluster straddling it drops whole instead of leaving half
+/// of itself at the end of the detail.
 fn crash_detail(stderr_text: &str) -> String {
+    const MAX_DETAIL_BYTES: usize = 1000;
     let start = stderr_text
         .find("Unhandled exception")
         .map(|i| stderr_text[..i].rfind('\n').map(|n| n + 1).unwrap_or(0))
@@ -2707,16 +2711,13 @@ fn crash_detail(stderr_text: &str) -> String {
             detail.push('\n');
         }
         detail.push_str(line.trim_end());
-        if detail.len() >= 1000 {
+        if detail.len() >= MAX_DETAIL_BYTES {
             break;
         }
     }
-    let mut cap = detail.len().min(1000);
-    while cap > 0 && !detail.is_char_boundary(cap) {
-        cap -= 1;
-    }
-    detail.truncate(cap);
-    detail.trim().to_string()
+    crate::display_text::grapheme_safe_prefix_bytes(&detail, MAX_DETAIL_BYTES)
+        .trim()
+        .to_string()
 }
 
 /// Which of our own streams a drain thread tees the child's output to.
@@ -3185,6 +3186,46 @@ mod tests {
             msg.len() < 8 * 1024 + 64,
             "log message unbounded: {}",
             msg.len()
+        );
+    }
+
+    #[test]
+    fn crash_detail_never_splits_grapheme_cluster() {
+        // The 1000-byte cap must back off to a grapheme boundary:
+        // a cluster straddling the cut drops whole instead of
+        // leaving half of it at the end of the detail.
+        // Combining sequence: base ends at byte 1000, mark past it.
+        let s = format!("{}e\u{301}{}", "a".repeat(999), "b".repeat(10));
+        assert_eq!(crash_detail(&s), "a".repeat(999));
+        // Regional-indicator pair: first indicator ends at 1000.
+        let s = format!("{}\u{1f1fb}\u{1f1f3}{}", "a".repeat(996), "b".repeat(10));
+        assert_eq!(crash_detail(&s), "a".repeat(996));
+        // ZWJ sequence: the cut would land right after the joiner.
+        let s = format!(
+            "{}\u{1f468}\u{200d}\u{1f469}{}",
+            "a".repeat(993),
+            "b".repeat(10)
+        );
+        assert_eq!(crash_detail(&s), "a".repeat(993));
+        // Flag tag sequence: the cut would keep the base plus one
+        // invisible tag char and drop the rest.
+        let s = format!(
+            "{}\u{1f3f4}\u{e0067}\u{e0062}\u{e0065}\u{e006e}\u{e0067}\u{e007f}{}",
+            "a".repeat(992),
+            "b".repeat(10)
+        );
+        assert_eq!(crash_detail(&s), "a".repeat(992));
+        // A cluster ending exactly at the cap is kept whole, and
+        // plain text keeps the exact 1000-byte head.
+        let s = format!("{}e\u{301}{}", "a".repeat(997), "b".repeat(10));
+        assert_eq!(crash_detail(&s), format!("{}e\u{301}", "a".repeat(997)));
+        assert_eq!(crash_detail(&"a".repeat(1500)), "a".repeat(1000));
+        // Line selection is unchanged: start at the unhandled-
+        // exception line, at most six lines.
+        let s = "own log\nUnhandled exception. boom\n  at X()\n".to_string() + &"tail\n".repeat(10);
+        assert_eq!(
+            crash_detail(&s),
+            "Unhandled exception. boom\n  at X()\ntail\ntail\ntail\ntail"
         );
     }
 

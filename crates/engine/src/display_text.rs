@@ -395,6 +395,14 @@ fn grapheme_boundaries(text: &str) -> Vec<usize> {
 /// joiner would leave its base behind as half a cluster, and
 /// keeping it would dangle the joiner against the ellipsis.
 fn head_char_count(text: &str, budget: usize) -> usize {
+    head_char_count_inner(text, budget, true)
+}
+
+/// [`head_char_count`] with the rendered-escape rule switchable:
+/// verbatim text (an error line, captured stderr) carries no
+/// rendered escapes, so a literal backslash sequence in it is
+/// plain text and only the grapheme rules apply.
+fn head_char_count_inner(text: &str, budget: usize, escape_aware: bool) -> usize {
     let chars: Vec<char> = text.chars().collect();
     let boundaries = grapheme_boundaries(text);
     let mut cut = boundaries
@@ -404,9 +412,11 @@ fn head_char_count(text: &str, budget: usize) -> usize {
         .last()
         .unwrap_or(0);
     loop {
-        if let Some(start) = escape_start_before_cut(&chars, cut) {
-            cut = start;
-            continue;
+        if escape_aware {
+            if let Some(start) = escape_start_before_cut(&chars, cut) {
+                cut = start;
+                continue;
+            }
         }
         if cut > 0 && matches!(chars[cut - 1], '\u{200c}' | '\u{200d}') {
             // Back off to the start of the joiner's cluster,
@@ -544,6 +554,66 @@ pub fn bounded_rendered_prefix(text: &str, max_chars: usize) -> String {
     let mut out: String = window.chars().take(head).collect();
     out.push('\u{2026}');
     out
+}
+
+/// Longest verbatim prefix of `text` within `max_chars` chars
+/// that ends on a grapheme boundary: a cluster straddling the
+/// budget (a combining sequence, ZWJ sequence,
+/// regional-indicator pair or flag tag sequence) drops whole
+/// instead of leaving half of itself at the cut, and a head
+/// ending in a joiner or a partial flag sequence drops that
+/// cluster whole too. Text that fits is returned whole. Only
+/// the head window plus cut slack is segmented, however long
+/// `text` is.
+pub(crate) fn grapheme_safe_prefix(text: &str, max_chars: usize) -> &str {
+    let window_end = text
+        .char_indices()
+        .nth(max_chars.saturating_add(64))
+        .map(|(idx, _)| idx)
+        .unwrap_or(text.len());
+    let window = &text[..window_end];
+    if window.len() == text.len() && window.chars().count() <= max_chars {
+        return text;
+    }
+    let head = head_char_count_inner(window, max_chars, false);
+    let end = text
+        .char_indices()
+        .nth(head)
+        .map(|(idx, _)| idx)
+        .unwrap_or(text.len());
+    &text[..end]
+}
+
+/// Byte-budget form of [`grapheme_safe_prefix`]: the longest
+/// verbatim prefix within `max_bytes` bytes that ends on a
+/// grapheme boundary. Text that fits is returned whole.
+pub(crate) fn grapheme_safe_prefix_bytes(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    // Char budget fitting the byte cap, plus cut slack past it
+    // so a cluster straddling the cap is segmented whole.
+    let mut budget_chars = 0;
+    let mut window_end = text.len();
+    let mut slack = 0;
+    for (idx, c) in text.char_indices() {
+        if idx + c.len_utf8() <= max_bytes {
+            budget_chars += 1;
+        } else {
+            slack += 1;
+            if slack > 64 {
+                window_end = idx;
+                break;
+            }
+        }
+    }
+    let head = head_char_count_inner(&text[..window_end], budget_chars, false);
+    let end = text
+        .char_indices()
+        .nth(head)
+        .map(|(idx, _)| idx)
+        .unwrap_or(text.len());
+    &text[..end]
 }
 
 /// Render untrusted display text (a stored macro path, a dropped
