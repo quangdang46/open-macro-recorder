@@ -1921,7 +1921,14 @@ fn auto_start_probe() -> Option<bool> {
 //   back (it may be a disabled entry in a form we cannot parse, and
 //   rewriting it would re-enable what the user turned off) —
 //   including one with no recognisable `[Desktop Entry]` group
-//   header, whose restriction keys no reader here can see. A
+//   header, whose restriction keys no reader here can see, and
+//   one whose structure the desktop's keyfile parser rejects
+//   whole (a key before the first header, a non-`key=value`
+//   line, a malformed header), which autostarts nothing and
+//   may carry a restriction no reader here can place. An
+//   empty/invalid-escape `TryExec` guard is the opposite: the
+//   desktop ignores it and launches the entry, so it never
+//   makes the entry broken. A
 //   Linux entry that is not `Type=Application`, or whose
 //   `OnlyShowIn`/`NotShowIn` excludes the current desktop (or
 //   restricts desktops while the current one is unknown), is a
@@ -3187,9 +3194,9 @@ fn push_last_key(keys: &mut Vec<(String, String)>, key: String, value: String) {
 /// `DBusActivatable` (activation would bypass the
 /// healed `Exec` entirely), the restriction/gating keys
 /// handled above, a `TryExec` guard that does not parse to a
-/// program (it is part of what makes the entry broken; a
-/// parseable guard is carried and dropped at heal time only
-/// if it proves stale), canonical-identical
+/// program (the desktop ignores such a guard, so dropping
+/// it widens nothing; a parseable guard is carried and
+/// dropped at heal time only if it proves stale), canonical-identical
 /// `Name`/`Comment`/`Terminal=false` and our own installed
 /// `Icon` path (the rewrite re-emits them, refreshed), empty
 /// `Name`/`Comment`/`GenericName`/`Icon` (the canonical /
@@ -3202,9 +3209,11 @@ fn push_last_key(keys: &mut Vec<(String, String)>, key: String, value: String) {
 /// from generating a unit for the entry (the user may launch
 /// it another way, or not at all on a systemd session), and
 /// dropping it on heal would silently re-enable that path.
-/// Malformed lines (no `=`, implausible key, invalid
-/// escape) are dropped rather than carried: the desktop
-/// rejects the entry over them, so they configure nothing.
+/// Lines with an implausible key or an invalid escape are
+/// dropped rather than carried: the desktop cannot read a
+/// value from them, so they configure nothing. (A line that
+/// is not `key=value` at all declines the heal before this
+/// runs — see `autostart_entry_structure_recognisable`.)
 /// `#` comment lines are the opposite: they configure nothing
 /// either, but they are the user's own notes (and often
 /// commented-out configuration they may re-enable), so they
@@ -3406,8 +3415,9 @@ fn autostart_desktop_restriction(text: &str) -> Option<Option<AutostartDesktopRe
                 _ if AUTOSTART_PRESERVED_KEYS.contains(&key) => continue,
                 "TryExec" => {
                     // Only a guard naming a program is carried;
-                    // an empty/unparseable one is part of the
-                    // breakage being healed.
+                    // an empty/unparseable one is ignored by
+                    // the desktop, so dropping it widens
+                    // nothing.
                     match desktop_string_unescape(value) {
                         Some(path) if !path.is_empty() => {}
                         _ => continue,
@@ -3477,6 +3487,55 @@ fn autostart_desktop_restriction(text: &str) -> Option<Option<AutostartDesktopRe
     }
 }
 
+/// Whether every line of an XDG autostart entry is a shape the
+/// desktop's keyfile parser accepts: blank, a `#` comment, a
+/// well-formed `[group]` header, or a `key=value` line inside a
+/// group. Anything else — a key before the first header, a
+/// line with no `=` (a `;` comment included), an empty key, a
+/// header with trailing junk or brackets in its name — makes
+/// the parser reject the whole file (verified against GLib),
+/// so the entry autostarts nothing and keys sitting where no
+/// reader here can place them (an `OnlyShowIn` before the
+/// header above all) may scope it. Such an entry is never
+/// healed, exactly like one with no recognisable
+/// `[Desktop Entry]` header. Key names are not restricted
+/// beyond non-empty: the parser accepts dotted/spaced custom
+/// keys, and those configure nothing the heal must decline
+/// over (they are simply not carried, see
+/// `autostart_desktop_restriction`).
+#[cfg(any(target_os = "linux", test))]
+fn autostart_entry_structure_recognisable(text: &str) -> bool {
+    let mut in_group = false;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') {
+            let Some(name) = line
+                .strip_prefix('[')
+                .and_then(|rest| rest.strip_suffix(']'))
+                .map(str::trim)
+            else {
+                return false;
+            };
+            if name.is_empty() || name.contains(['[', ']']) {
+                return false;
+            }
+            in_group = true;
+            continue;
+        }
+        if !in_group {
+            return false;
+        }
+        match line.split_once('=') {
+            Some((key, _)) if !key.trim().is_empty() => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
 /// Registration an XDG autostart entry describes. A user-disabled
 /// entry (`Hidden=true` / `X-GNOME-Autostart-enabled=false`) is
 /// never broken for heal purposes, whatever its `Exec` looks
@@ -3508,6 +3567,14 @@ fn linux_autostart_registration_at(
     if !text.lines().any(|line| line.trim() == "[Desktop Entry]") {
         return AutostartRegistration::default();
     }
+    // Structurally malformed (see
+    // `autostart_entry_structure_recognisable`): the desktop
+    // rejects the whole file, so it autostarts nothing and an
+    // unplaceable restriction may scope it. Never heal it into
+    // an every-desktop entry that suddenly runs.
+    if !autostart_entry_structure_recognisable(text) {
+        return AutostartRegistration::default();
+    }
     if !autostart_entry_enabled(text) {
         return AutostartRegistration::default();
     }
@@ -3534,20 +3601,19 @@ fn linux_autostart_registration_at(
         return AutostartRegistration::default();
     };
     // `TryExec` guard: a plain path string. An empty or
-    // invalid-escape guard makes the desktop reject/skip the
-    // entry outright, like a broken `Exec`.
+    // invalid-escape guard is ignored by the desktop (verified
+    // against GLib: the entry still shows and launches), so it
+    // is no guard at all here — classifying it broken would
+    // heal-steal a healthy entry naming another live copy.
+    // The unread guard is likewise not carried across a heal
+    // triggered by the `Exec` (see
+    // `autostart_desktop_restriction`), which widens nothing:
+    // the desktop never read it.
     let try_exec = match autostart_entry_value(text, "TryExec") {
         None => None,
         Some(raw) => match desktop_string_unescape(&raw) {
             Some(path) if !path.is_empty() => Some(PathBuf::from(path)),
-            _ => {
-                return AutostartRegistration {
-                    target: None,
-                    exec_broken: true,
-                    try_exec: None,
-                    desktop_restriction,
-                }
-            }
+            _ => None,
         },
     };
     match autostart_entry_exec_value(text) {
@@ -3721,6 +3787,44 @@ fn autostart_target_executable(path: &Path) -> bool {
     path.exists()
 }
 
+/// Whether the desktop counts a `TryExec` guard candidate as
+/// found: execute access for this user on a non-directory
+/// (GLib's program lookup, verified against the system GLib —
+/// an executable FIFO counts, a directory does not, and a
+/// file only another user may execute does not). Deliberately
+/// not [`autostart_target_executable`]: that one asks whether
+/// an `Exec` target can be launched (a regular file), this
+/// one mirrors the guard check that decides whether the
+/// desktop skips the entry at all. Probing a guard the
+/// desktop finds as stale would heal away a live entry, and
+/// probing one it cannot execute as found would leave a
+/// skipped entry unhealed while it probes registered.
+#[cfg(any(target_os = "linux", test))]
+fn autostart_try_exec_executable(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        extern "C" {
+            fn access(path: *const std::ffi::c_char, mode: std::ffi::c_int) -> std::ffi::c_int;
+        }
+        // X_OK; a path with an interior NUL names nothing the
+        // desktop could find either.
+        let Ok(c_path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+            return false;
+        };
+        // SAFETY: `c_path` is a valid NUL-terminated string for
+        // the duration of the call; `access` only reads it.
+        if unsafe { access(c_path.as_ptr(), 1) } != 0 {
+            return false;
+        }
+        !fs::metadata(path).map(|m| m.is_dir()).unwrap_or(true)
+    }
+    #[cfg(not(unix))]
+    {
+        autostart_target_executable(path)
+    }
+}
+
 /// Places the desktop resolves a `TryExec` guard program, as
 /// candidate paths to probe for an executable file. The
 /// desktop-entry spec: a non-absolute guard is looked up in
@@ -3843,7 +3947,7 @@ fn autostart_try_exec_found(guard: &Path) -> Option<bool> {
     let home = directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf());
     let candidates =
         autostart_try_exec_candidates(guard, path_var.as_deref(), cwd.as_deref(), home.as_deref())?;
-    let answers = probe_paths_bounded(&candidates, |p| autostart_target_executable(p));
+    let answers = probe_paths_bounded(&candidates, |p| autostart_try_exec_executable(p));
     autostart_try_exec_probe_combine(&answers)
 }
 
@@ -6485,8 +6589,10 @@ mod tests {
 
         // TryExec guard is carried through a healthy Exec (own
         // written form included); empty/invalid guards are
-        // broken; spaces and keyfile escapes in the plain path
-        // string survive.
+        // ignored by the desktop and classify as no guard (see
+        // `linux_autostart_unparseable_try_exec_guard_is_ignored`);
+        // spaces and keyfile escapes in the plain path string
+        // survive.
         let own = autostart_desktop_entry_text(current, None);
         let r = linux_autostart_registration(
             &format!("{own}TryExec=/nonexistent-old/guard\n"),
@@ -6503,7 +6609,10 @@ mod tests {
             "Type=Application\nExec=/opt/launcher\nTryExec=\n",
             "Type=Application\nExec=/opt/launcher\nTryExec=/opt/a\\$b/guard\n",
         ] {
-            assert!(reg(body, gnome).exec_broken, "{body:?}");
+            let r = reg(body, gnome);
+            assert!(!r.exec_broken, "{body:?}");
+            assert_eq!(r.target.as_deref(), Some(Path::new("/opt/launcher")));
+            assert_eq!(r.try_exec, None, "{body:?}");
         }
         let r = reg(
             "Type=Application\nExec=/opt/launcher\nTryExec=/opt/My Apps/guard\n",
@@ -7854,7 +7963,7 @@ mod tests {
             )?;
             let answers: Vec<Option<bool>> = candidates
                 .iter()
-                .map(|c| Some(autostart_target_executable(c)))
+                .map(|c| Some(autostart_try_exec_executable(c)))
                 .collect();
             autostart_try_exec_probe_combine(&answers)
         };
@@ -8032,6 +8141,117 @@ mod tests {
         }
     }
 
+    /// An empty or invalid-escape `TryExec` guard is ignored by
+    /// the desktop (verified against GLib: the entry still
+    /// shows and launches), so it must not classify the entry
+    /// broken — that heal would steal a healthy entry naming
+    /// another live copy and repoint it at this exe. The `Exec`
+    /// classification proceeds as if no guard were present, and
+    /// a heal triggered by the `Exec` itself still preserves
+    /// the included-here restriction, dropping only the guard
+    /// the desktop never read.
+    #[test]
+    fn linux_autostart_unparseable_try_exec_guard_is_ignored() {
+        let current = Path::new("/opt/new/openrecorder-launcher");
+        for guard in ["TryExec=\n", "TryExec=  \n", "TryExec=/opt/a\\$b/guard\n"] {
+            let entry = format!(
+                "[Desktop Entry]\nType=Application\nOnlyShowIn=GNOME;\n\
+                 Exec=/opt/other/launcher\n{guard}"
+            );
+            let reg = linux_autostart_registration(&entry, current, &["GNOME"]);
+            assert!(!reg.exec_broken, "{entry:?}");
+            assert_eq!(
+                reg.target.as_deref(),
+                Some(Path::new("/opt/other/launcher"))
+            );
+            assert_eq!(reg.try_exec, None, "{entry:?}");
+            // A broken Exec behind the same guard still heals,
+            // scope preserved, unread guard not carried.
+            let entry =
+                format!("[Desktop Entry]\nType=Application\nOnlyShowIn=GNOME;\nExec=\n{guard}");
+            let reg = linux_autostart_registration(&entry, current, &["GNOME"]);
+            assert!(reg.exec_broken, "{entry:?}");
+            let restriction = reg.desktop_restriction.as_ref().expect("restriction");
+            assert_eq!(restriction.only_show_in.as_deref(), Some("GNOME;"));
+            assert!(
+                restriction.user_keys.iter().all(|(k, _)| k != "TryExec"),
+                "{restriction:?}"
+            );
+        }
+    }
+
+    /// A structurally malformed entry — a key before the first
+    /// group header, a line that is neither comment, header nor
+    /// `key=value`, an empty key, a malformed header — is
+    /// rejected whole by the desktop's keyfile parser (verified
+    /// against GLib), so it autostarts nothing and keys this
+    /// reader cannot place (an `OnlyShowIn` before the header
+    /// above all) may scope it. Healing it would enable an
+    /// entry that never ran, widened past that invisible
+    /// restriction; like an unreadable entry it stays exactly
+    /// as found. Shapes the parser accepts (comments, blank
+    /// lines, dotted/spaced custom keys) still classify.
+    #[test]
+    fn linux_autostart_malformed_entry_never_heals() {
+        let current = Path::new("/opt/new/openrecorder-launcher");
+        for entry in [
+            "OnlyShowIn=KDE;\n[Desktop Entry]\nType=Application\nExec=/nonexistent-old/launcher\n",
+            "[Desktop Entry]\nType=Application\nOnlyShowIn=GNOME;\nnot a key line\nExec=/nonexistent-old/launcher\n",
+            "[Desktop Entry]\nType=Application\nOnlyShowIn=GNOME;\n; a comment\nExec=/nonexistent-old/launcher\n",
+            "[Desktop Entry]\nType=Application\n=value\nExec=/nonexistent-old/launcher\n",
+            "[Desktop Entry]\nType=Application\nExec=/nonexistent-old/launcher\n[Desktop Action x] junk\nName=Y\n",
+            "[Desktop Entry]\nType=Application\nExec=/nonexistent-old/launcher\n[Desktop Action x]\ngarbage\n",
+            "[Desktop Entry] junk\n[Desktop Entry]\nType=Application\nOnlyShowIn=GNOME;\nExec=/nonexistent-old/launcher\n",
+        ] {
+            assert_eq!(
+                linux_autostart_registration(entry, current, &["GNOME"]),
+                AutostartRegistration::default(),
+                "{entry:?}"
+            );
+        }
+        let entry = "# note\n\n[Desktop Entry]\nType=Application\n\
+                     OnlyShowIn=GNOME;\nX.Custom Key=value\n\
+                     Exec=/nonexistent-old/launcher\n";
+        let reg = linux_autostart_registration(entry, current, &["GNOME"]);
+        assert_eq!(
+            reg.target.as_deref(),
+            Some(Path::new("/nonexistent-old/launcher"))
+        );
+        assert!(reg.desktop_restriction.is_some(), "{reg:?}");
+    }
+
+    /// The desktop resolves a `TryExec` guard by execute access
+    /// on a non-directory (GLib's program lookup), not by
+    /// regular-file-plus-any-execute-bit: an executable FIFO
+    /// guard counts as found there, so probing it as stale
+    /// would heal away a live entry; a directory never counts.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn autostart_try_exec_probe_matches_desktop_access_check() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("autostart-tryexec-access");
+        fs::create_dir_all(&dir).unwrap();
+        let fifo = dir.join("guard-fifo");
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success());
+        fs::set_permissions(&fifo, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(autostart_try_exec_executable(&fifo));
+        let subdir = dir.join("guard-dir");
+        fs::create_dir_all(&subdir).unwrap();
+        fs::set_permissions(&subdir, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(!autostart_try_exec_executable(&subdir));
+        let plain = dir.join("guard-plain");
+        fs::write(&plain, b"#!/bin/sh\n").unwrap();
+        fs::set_permissions(&plain, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(!autostart_try_exec_executable(&plain));
+        fs::set_permissions(&plain, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(autostart_try_exec_executable(&plain));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// The two heal triggers compose: a healthy `Exec` behind a
     /// relative `TryExec` guard that resolves nowhere the
     /// desktop looks heals (the desktop skips the entry), the
@@ -8080,7 +8300,7 @@ mod tests {
             .expect("probeable PATH");
             let answers: Vec<Option<bool>> = candidates
                 .iter()
-                .map(|c| Some(autostart_target_executable(c)))
+                .map(|c| Some(autostart_try_exec_executable(c)))
                 .collect();
             autostart_try_exec_probe_combine(&answers)
         };
@@ -8222,8 +8442,8 @@ mod tests {
     /// values, never duplicating them), a parseable `TryExec`
     /// guard and `Actions` with their `[Desktop Action …]`
     /// groups. Keys that would disable the healed entry or
-    /// bypass its `Exec`, an unparseable guard, and malformed
-    /// lines are not resurrected; duplicates keep the last
+    /// bypass its `Exec` and an unparseable guard are not
+    /// resurrected; duplicates keep the last
     /// value, once.
     #[test]
     fn linux_autostart_heal_preserves_user_keys() {
@@ -8247,7 +8467,6 @@ mod tests {
                      DBusActivatable=true\n\
                      X-systemd-skip=true\n\
                      X-Bad-Escape=bad\\qvalue\n\
-                     not a key line\n\
                      Exec=/nonexistent-old/launcher\n\
                      [Desktop Action quit]\n\
                      Name=Quit\n\
@@ -8302,7 +8521,6 @@ mod tests {
             "Hidden=",
             "DBusActivatable",
             "X-Bad-Escape",
-            "not a key line",
         ] {
             assert!(!text.contains(dropped), "{dropped:?} in {text}");
         }
@@ -8332,8 +8550,9 @@ mod tests {
         assert_eq!(reg.target.as_deref(), Some(current));
         assert_eq!(reg.desktop_restriction.as_ref(), Some(restriction));
 
-        // An unparseable/empty guard is part of the breakage,
-        // never carried; a plain entry of our own writing
+        // An unparseable/empty guard is ignored by the desktop
+        // and never carried (the broken `Exec` is what heals
+        // here); a plain entry of our own writing
         // (canonical name/comment/terminal, managed icon path)
         // carries nothing at all.
         for guard in ["TryExec=\n", "TryExec=/opt/a\\$b/guard\n"] {
@@ -8558,12 +8777,12 @@ mod tests {
         assert_eq!(reg.desktop_restriction.as_ref(), Some(restriction));
 
         // Comments alone (no user keys at all) are still
-        // carried, and a comment inside a group whose header
-        // cannot be carried moves to the preamble instead of
-        // being lost.
+        // carried. A comment inside a group whose header the
+        // desktop's parser rejects is not: that entry is
+        // malformed whole and never heals (see
+        // `linux_autostart_malformed_entry_never_heals`).
         let reg = linux_autostart_registration(
-            "[Bad [Group]]\n# note in a bad group\n\
-             [Desktop Entry]\nType=Application\n# only a note\nExec=\n",
+            "[Desktop Entry]\nType=Application\n# only a note\nExec=\n",
             current,
             &["GNOME"],
         );
@@ -8571,8 +8790,17 @@ mod tests {
         let restriction = reg.desktop_restriction.as_ref().expect("comments only");
         let text = autostart_desktop_entry_text_with_restriction(current, None, Some(restriction));
         assert!(
-            text.starts_with("# note in a bad group\n[Desktop Entry]\n# only a note\n"),
+            text.starts_with("[Desktop Entry]\n# only a note\n"),
             "{text}"
+        );
+        assert_eq!(
+            linux_autostart_registration(
+                "[Bad [Group]]\n# note in a bad group\n\
+                 [Desktop Entry]\nType=Application\nExec=\n",
+                current,
+                &["GNOME"],
+            ),
+            AutostartRegistration::default()
         );
 
         // A comment at the length cap is carried; one past
