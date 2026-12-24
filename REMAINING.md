@@ -7,6 +7,39 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Three more audit slices merged 2026-12-24
+  (merged head f03366e9, targeted green `-j1`:
+  engine clipboard 119/0, engine recording
+  79/0, app first_run 16/0; slice cross-checks
+  windows/macos engine pass): pausing/stopping
+  when only the trigger chord has been recorded
+  no longer leaves the chord in the macro as a
+  synthesized tap - the trim reaches index 0 on
+  short lists and drops an index-0 modifier only
+  when no genuine content survives; TYPE TEXT
+  detects a same-text or rich-format copy made
+  during the clipboard dance via a host change
+  counter (Windows sequence number, macOS
+  pasteboard change count; own clear/write
+  re-baseline so they never false-positive,
+  counter-less backends keep the text-only
+  checks); scheduler FirstRun rejects dates
+  glued to identifier junk or behind up to
+  8192 bytes of leading junk instead of silently
+  falling back while reporting Applied, legacy
+  garbage still applies. Residuals: mouse
+  analogue of the chord-only pause (strip Pause
+  click as the only command), chord modifier
+  outside the trim scan window behind many
+  delay/move rows, Linux clipboard has no safe
+  change counter (X11 owner-id false-positives
+  under clipboard managers, Wayland portal has
+  none) so same-text copies stay undetected
+  there, copy between clipboard clear and write
+  still overwritten, FirstRun statement after
+  8192 bytes of junk or over 160 bytes itself
+  still falls back (anti-DoS bound), DOC-20,
+  maintainer decisions, glyph/halftone oracle.
+- Three more audit slices merged 2026-12-24
   (merged head c19610ab, targeted green `-j1`:
   engine clipboard 115/0, app first_run 15/0,
   ui record/modal 7/0 Xvfb): the two ui record
