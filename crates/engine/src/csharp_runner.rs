@@ -52,7 +52,11 @@
 //! and a `global.json` pinning the probed SDK close those searches.
 //! NuGet restore searches the same way for `nuget.config`, so the
 //! project also carries its own config clearing inherited package
-//! sources and fallback folders, with the package/http caches
+//! sources, fallback folders, audit sources (restore's
+//! vulnerability audit contacts those even when package sources
+//! are cleared) and package source mapping (which names sources
+//! the clear removed), re-enabling automatic restore a parent
+//! config may have disabled, with the package/http caches
 //! redirected into the throwaway folder: a parent folder's config
 //! must not redirect restore to another source (network traffic, a
 //! substituted reference pack, a poisoned shared cache) or break it
@@ -397,16 +401,57 @@ fn remove_dir_all_with_retry(
     sleep: &mut dyn FnMut(Duration),
 ) -> bool {
     let mut delay = initial_delay;
+    let mut cleared_readonly = false;
     for attempt in 0..attempts.max(1) {
         if remove(dir).is_ok() || !dir.exists() {
             return true;
         }
         if attempt + 1 < attempts {
+            if !cleared_readonly {
+                // The package cache lives inside the throwaway
+                // project and extracted package files are
+                // read-only; on Windows deleting a read-only file
+                // fails outright, so retrying alone never removes
+                // the project. Clear the flag through the tree
+                // once — later failures are the lock race above,
+                // and re-walking a package cache per attempt would
+                // only slow the bounded retry down.
+                cleared_readonly = true;
+                clear_readonly_recursive(dir);
+            }
             sleep(delay);
             delay = (delay * 2).min(max_delay);
         }
     }
     !dir.exists()
+}
+
+/// Best-effort clear of the read-only flag on `dir` and everything
+/// under it, so removal can delete read-only files (see
+/// `remove_dir_all_with_retry`). Symlinks are not followed: a
+/// script can leave a link to a file outside the throwaway
+/// project, and cleanup must not chmod a file it does not own —
+/// removing the link itself needs no permission change.
+fn clear_readonly_recursive(dir: &Path) {
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(path) = stack.pop() {
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        let mut perms = meta.permissions();
+        if perms.readonly() {
+            perms.set_readonly(false);
+            let _ = std::fs::set_permissions(&path, perms);
+        }
+        if meta.is_dir() {
+            if let Ok(entries) = std::fs::read_dir(&path) {
+                stack.extend(entries.flatten().map(|entry| entry.path()));
+            }
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -2152,9 +2197,14 @@ fn csproj(tfm: &str, use_windows_forms: bool) -> String {
 /// folder, which could select a different (or missing) SDK than
 /// the one the probe just measured the target framework against.
 /// The project's own `nuget.config` likewise closes NuGet's
-/// upward search: `<clear />` drops package sources and fallback
-/// folders inherited from parent folders (and the user profile),
-/// and the global packages folder is pinned inside the throwaway
+/// upward search: `<clear />` drops package sources, fallback
+/// folders, audit sources and package source mapping inherited
+/// from parent folders (and the user profile) — clearing package
+/// sources alone left an inherited audit source for restore's
+/// vulnerability audit to contact, and inherited mapping naming
+/// sources that no longer exist — automatic restore is
+/// re-enabled in case an inherited config disabled it, and the
+/// global packages folder is pinned inside the throwaway
 /// project so restore neither reads a cache another config
 /// redirected it to nor writes into a shared one. Safe because
 /// the project declares no package references (see the module
@@ -2185,6 +2235,12 @@ fn write_throwaway_project(
          <configuration>\n  \
            <packageSources>\n    <clear />\n  </packageSources>\n  \
            <fallbackPackageFolders>\n    <clear />\n  </fallbackPackageFolders>\n  \
+           <auditSources>\n    <clear />\n  </auditSources>\n  \
+           <packageSourceMapping>\n    <clear />\n  </packageSourceMapping>\n  \
+           <packageRestore>\n    \
+             <add key=\"enabled\" value=\"True\" />\n    \
+             <add key=\"automatic\" value=\"True\" />\n  \
+           </packageRestore>\n  \
            <config>\n    \
              <add key=\"globalPackagesFolder\" value=\".nuget-packages\" />\n  \
            </config>\n\
@@ -3606,8 +3662,22 @@ mod tests {
         for needle in [
             "<packageSources>",
             "<fallbackPackageFolders>",
+            // Audit sources are a separate section: clearing
+            // package sources alone left a parent/profile audit
+            // source in force, and restore's vulnerability audit
+            // would still contact it over the network for a
+            // script that needs no packages at all.
+            "<auditSources>",
+            // Inherited source mapping names sources the clear
+            // above removed; restore validation/matching against
+            // it can fail a build that fetches nothing.
+            "<packageSourceMapping>",
             "globalPackagesFolder",
             ".nuget-packages",
+            // A parent/profile config disabling automatic restore
+            // must not leave the throwaway project unrestored.
+            "<add key=\"enabled\" value=\"True\" />",
+            "<add key=\"automatic\" value=\"True\" />",
         ] {
             assert!(
                 nuget.contains(needle),
@@ -3616,8 +3686,8 @@ mod tests {
         }
         assert_eq!(
             nuget.matches("<clear />").count(),
-            2,
-            "inherited sources/fallback folders not both cleared: {nuget}"
+            4,
+            "inherited sources/fallback/audit/mapping not all cleared: {nuget}"
         );
         let project = std::fs::read_to_string(dir.join("run.csproj")).unwrap();
         assert!(
@@ -3717,6 +3787,97 @@ mod tests {
         );
         assert!(gone, "already-removed dir must count as gone");
         assert!(sleeps.is_empty(), "already-removed dir retried: {sleeps:?}");
+    }
+
+    #[test]
+    fn temp_dir_removal_clears_readonly_files_between_retries() {
+        // The package cache lives inside the throwaway project
+        // now, and extracted package files are read-only — on
+        // Windows deleting a read-only file fails outright, so
+        // every retry failed the same way and the project (script
+        // source included) was left behind permanently. Removal
+        // must clear the read-only flag through the tree between
+        // attempts. The injected remover simulates the Windows
+        // refusal so this is testable on any platform (and as
+        // root, where permission bits do not block deletion).
+        let dir = fresh_temp_dir().expect("temp dir");
+        let nested = dir.join(".nuget-packages").join("pkg").join("1.0.0");
+        std::fs::create_dir_all(&nested).unwrap();
+        let locked = nested.join("pkg.dll");
+        std::fs::write(&locked, "x").unwrap();
+        let mut perms = std::fs::metadata(&locked).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&locked, perms).unwrap();
+        assert!(std::fs::metadata(&locked).unwrap().permissions().readonly());
+
+        let mut calls = 0;
+        let mut still_readonly_on_retry = true;
+        let gone = remove_dir_all_with_retry(
+            &dir,
+            3,
+            Duration::from_millis(1),
+            Duration::from_millis(1),
+            &mut |path| {
+                calls += 1;
+                if calls == 1 {
+                    Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+                } else {
+                    still_readonly_on_retry =
+                        std::fs::metadata(&locked).unwrap().permissions().readonly();
+                    std::fs::remove_dir_all(path)
+                }
+            },
+            &mut |_| {},
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(gone, "read-only tree not removed");
+        assert!(
+            !still_readonly_on_retry,
+            "read-only flag not cleared before the retry"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn temp_dir_removal_readonly_clear_does_not_follow_symlinks() {
+        // Clearing read-only flags must stay inside the throwaway
+        // project: a script can leave a symlink to a file outside
+        // it, and following the link would chmod a file the
+        // cleanup does not own.
+        let dir = fresh_temp_dir().expect("temp dir");
+        let outside = fresh_temp_dir().expect("temp dir");
+        let target = outside.join("keep.txt");
+        std::fs::write(&target, "x").unwrap();
+        let mut perms = std::fs::metadata(&target).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&target, perms).unwrap();
+        std::os::unix::fs::symlink(&target, dir.join("link.txt")).unwrap();
+        std::fs::write(dir.join("run.dll"), "x").unwrap();
+
+        let mut calls = 0;
+        let gone = remove_dir_all_with_retry(
+            &dir,
+            3,
+            Duration::from_millis(1),
+            Duration::from_millis(1),
+            &mut |path| {
+                calls += 1;
+                if calls == 1 {
+                    Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+                } else {
+                    std::fs::remove_dir_all(path)
+                }
+            },
+            &mut |_| {},
+        );
+        let target_still_readonly = std::fs::metadata(&target).unwrap().permissions().readonly();
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&outside);
+        assert!(gone, "project with symlink not removed");
+        assert!(
+            target_still_readonly,
+            "read-only clear followed a symlink out of the project"
+        );
     }
 
     #[test]
@@ -5221,7 +5382,9 @@ esac
             assert!(
                 build.contains("nugetconfig=")
                     && build.contains("<packageSources><clear/></packageSources>")
-                    && build.contains("<fallbackPackageFolders><clear/></fallbackPackageFolders>"),
+                    && build.contains("<fallbackPackageFolders><clear/></fallbackPackageFolders>")
+                    && build.contains("<auditSources><clear/></auditSources>")
+                    && build.contains("<packageSourceMapping><clear/></packageSourceMapping>"),
                 "nuget.config does not clear inherited sources: {build}"
             );
             assert!(
