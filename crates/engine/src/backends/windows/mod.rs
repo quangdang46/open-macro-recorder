@@ -588,6 +588,11 @@ impl PlatformHost for WindowsHost {
             Err(_) => false,
         }
     }
+    /// `GetClipboardSequenceNumber` — see
+    /// `clipboard::clipboard_change_counter`.
+    fn clipboard_change_counter(&self) -> Option<u64> {
+        clipboard::clipboard_change_counter()
+    }
 
     // ---- screen ----
 
