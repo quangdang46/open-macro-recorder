@@ -31,10 +31,10 @@ pub use backends::{
     classify_linux_session, linux_session, linux_session_diagnostic, LinuxHost, LinuxInputRecorder,
     LinuxRecordedEvent, LinuxSession, PortalCaptureState, PortalCaptureStatus,
 };
-pub use backends::{create_host, create_playback_host, HeadlessHost, MockHost, RecordedCall};
+pub use backends::{create_host, HeadlessHost, MockHost, RecordedCall};
 #[cfg(target_os = "macos")]
 pub use backends::{
-    MacInputRecorder, MacOsPlaybackHost, MacosHost, RecordedInputEvent, RecordedMouseButton,
+    MacInputRecorder, MacosHost, RecordedInputEvent, RecordedMouseButton,
 };
 pub use clipboard::{
     clipboard_matches, clipboard_text, empty_clipboard, increment_clipboard, paste, restore,

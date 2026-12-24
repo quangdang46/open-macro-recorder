@@ -87,14 +87,14 @@ pub use linux_wayland_clipboard::PortalClipboardStatus;
 pub use linux_wayland_input_capture::{PortalCaptureState, PortalCaptureStatus};
 #[cfg(target_os = "macos")]
 pub use macos::{
-    MacInputRecorder, MacOsPlaybackHost, MacosHost, RecordedInputEvent, RecordedMouseButton,
+    MacInputRecorder, MacosHost, RecordedInputEvent, RecordedMouseButton,
     MACOS_SCROLL_UNITS_PER_NOTCH,
 };
 pub use mock::{MockHost, RecordedCall};
 #[cfg(windows)]
 pub use windows::{InputHook, RecordedInput, WinInputRecorder, WindowsHost};
 
-use crate::host::{PlatformHost, PlaybackHost, ScreenCapture};
+use crate::host::{PlatformHost, ScreenCapture};
 
 /// Factory for the platform backend used by the recorder UI and `--play`.
 ///
@@ -131,28 +131,6 @@ pub fn create_host() -> Box<dyn PlatformHost> {
 #[cfg(windows)]
 pub fn create_host() -> Box<dyn PlatformHost> {
     Box::new(WindowsHost::new())
-}
-
-/// Playback-side host for runs without the recorder UI (`--play`, scheduled
-/// tasks). The UI shell supplies its own `PlaybackHost` implementation;
-/// this is the platform default. (`MacOsPlaybackHost::is_stopped` reads its
-/// own `stopped` atomic which defaults to false — no func install needed.)
-#[cfg(target_os = "macos")]
-pub fn create_playback_host() -> Box<dyn PlaybackHost> {
-    Box::new(MacOsPlaybackHost::new())
-}
-
-/// Playback-side host for non-macOS platforms (headless default).
-#[cfg(not(target_os = "macos"))]
-pub fn create_playback_host() -> Box<dyn PlaybackHost> {
-    // `HeadlessHost::is_stopped` defaults to TRUE (`IsStoppedFunc?.Invoke()
-    // ?? true`) — every DELAY/WAIT would return instantly for any consumer
-    // that doesn't install a func. The engine's PlaybackProxy ORs the
-    // engine stop flag, so `false` is the correct default here; cli.rs and
-    // app/lib.rs already install the same func as a workaround.
-    let mut host = HeadlessHost::new_without_backend_warning();
-    host.set_is_stopped_func(|| false);
-    Box::new(host)
 }
 
 /// Split an `OPEN FILE` arguments string the way the Windows
@@ -658,16 +636,6 @@ pub(crate) fn pixel_rgb_from_located_capture(cap: &ScreenCapture, x: i32, y: i32
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Regression: a fresh `create_playback_host` must NOT report stopped —
-    /// the bare `HeadlessHost` default (`IsStoppedFunc ?? true`) would make
-    /// every DELAY/WAIT return instantly for consumers that don't install
-    /// their own func.
-    #[test]
-    fn playback_host_is_not_stopped_by_default() {
-        let host = create_playback_host();
-        assert!(!host.is_stopped());
-    }
 
     /// Regression: macOS `get_pixel_rgb` read the clamped 1x1
     /// capture unconditionally, so a point just outside the
