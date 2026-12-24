@@ -3168,6 +3168,10 @@ impl AppState {
     /// every editable field, dormant ones included — accepted
     /// only when the clone reads the same fields back, so a
     /// mismatched snapshot can never fabricate a default row.
+    /// A logged snapshot that does not read back (a mismatched
+    /// variant) retries with the snapshot row's own fields
+    /// before giving up: dropping the slot would lose the row
+    /// outright, while its own fields still clone it exactly.
     /// `None` only when neither path reproduces the row; the
     /// caller then skips that slot rather than re-parsing the
     /// joined payload.
@@ -3180,8 +3184,10 @@ impl AppState {
             (c.command_name(), c.to_line(), c.edit_dialog_fields())
         };
         // The logged snapshot is the authority; the row's own
-        // fields only fill in when the logged slot is missing.
-        let field = field.cloned().or(own_fields);
+        // fields fill in when the logged slot is missing, and
+        // again below when the logged snapshot cannot read
+        // back on a default clone.
+        let field = field.cloned().or_else(|| own_fields.clone());
         let seed_wait_chord = |clone: &SharedCommand, field: &Option<EditDialogFields>| {
             if let Some(EditDialogFields::WaitForUser(f)) = field {
                 if f.wait_for_anything {
@@ -3205,23 +3211,34 @@ impl AppState {
                 return Some(clone);
             }
         }
-        let clone = default_command_for_name(name)?;
-        {
-            let c = clone.lock().unwrap_or_else(|e| e.into_inner());
-            if c.command_name() != name {
+        // Logged snapshot first, then the row's own fields if
+        // they differ and the logged one did not read back.
+        let mut candidates = vec![field];
+        if own_fields.is_some() && format!("{:?}", candidates[0]) != format!("{own_fields:?}") {
+            candidates.push(own_fields);
+        }
+        for candidate in candidates.into_iter().flatten() {
+            let clone = default_command_for_name(name)?;
+            if clone
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .command_name()
+                != name
+            {
                 return None;
             }
-            drop(c);
-            seed_wait_chord(&clone, &field);
-            let field = field?;
+            seed_wait_chord(&clone, &Some(candidate.clone()));
             let mut c = clone.lock().unwrap_or_else(|e| e.into_inner());
-            c.apply_edit_dialog_fields(&field);
-            let read_back = c.edit_dialog_fields()?;
-            if format!("{read_back:?}") != format!("{field:?}") {
-                return None;
+            c.apply_edit_dialog_fields(&candidate);
+            let read_back = c.edit_dialog_fields();
+            drop(c);
+            if read_back
+                .is_some_and(|read_back| format!("{read_back:?}") == format!("{candidate:?}"))
+            {
+                return Some(clone);
             }
         }
-        Some(clone)
+        None
     }
 
     /// Port of `UndoEngine.Undo` + `MainForm.UndoBulkAdd`/`UndoDeleteAt`.
@@ -10461,6 +10478,81 @@ mod tests {
         assert!(state.undo(), "undo delete again");
         assert_eq!(state.collection().len(), 6);
         assert_eq!(state.selection(), &[0, 2, 4]);
+    }
+
+    #[test]
+    fn restore_payload_rows_readback_mismatch_clones_from_own_fields() {
+        // A logged field snapshot that does not read back on the
+        // clone (here a mismatched variant — no constructor
+        // produces one, both snapshots derive from the same
+        // rows, but the restore must fail safe) must not drop
+        // the slot when the snapshot row's own fields clone it
+        // exactly. The COPY FILE source spans lines, so its
+        // line does not parse back and the clone goes through
+        // the default-row path whose read-back check rejected
+        // the mismatched snapshot; the row was lost while its
+        // non-contiguous neighbours restored around the hole.
+        // The exact row must come back at its own index, with
+        // the neighbours keeping theirs.
+        use openrecorder_engine::command::{
+            CommentDialogFields, CopyFileDialogFields, EditDialogFields, PlayMacroDialogFields,
+        };
+        let snapshot =
+            mcr::parse_multiline("COMMENT : a\nCOPY FILE : a.mcr : dest.mcr\nCOMMENT : c").unwrap();
+        snapshot[1]
+            .lock()
+            .unwrap()
+            .apply_edit_dialog_fields(&EditDialogFields::CopyFile(CopyFileDialogFields {
+                from_filename: "a\nBREAKPOINT".to_string(),
+                to_filename: "dest.mcr".to_string(),
+            }));
+        // Survivors plus the snapshot COPY row still live, so
+        // that slot must clone rather than restore exact.
+        let mut state = state_with_commands(&["COMMENT : s1", "COMMENT : s2"]);
+        state.collection_mut().add(snapshot[1].clone());
+        let fields = vec![
+            Some(EditDialogFields::Comment(CommentDialogFields {
+                text: "a".to_string(),
+            })),
+            Some(EditDialogFields::PlayMacro(PlayMacroDialogFields {
+                filename: "other.mcr".to_string(),
+            })),
+            Some(EditDialogFields::Comment(CommentDialogFields {
+                text: "c".to_string(),
+            })),
+        ];
+        let payload = AppState::serialize_joined(&snapshot);
+        let restored = state.restore_payload_rows(&payload, &fields, &snapshot);
+        assert_eq!(
+            restored.iter().map(|(slot, _)| *slot).collect::<Vec<_>>(),
+            vec![0, 1, 2],
+            "no slot may drop out of the restore"
+        );
+        let (cmds, indices) = AppState::split_restored_rows(restored, &[0, 2, 4]);
+        assert_eq!(indices, vec![0, 2, 4]);
+        let (_, positions) = state.restore_deleted_rows(&cmds, &indices, 0);
+        assert_eq!(positions, vec![0, 2, 4]);
+        let lines: Vec<String> = state
+            .collection()
+            .commands()
+            .iter()
+            .map(|c| c.lock().unwrap().to_line())
+            .collect();
+        assert_eq!(
+            lines,
+            vec![
+                "COMMENT : a".to_string(),
+                "COMMENT : s1".to_string(),
+                "COPY FILE : a\nBREAKPOINT : dest.mcr".to_string(),
+                "COMMENT : s2".to_string(),
+                "COMMENT : c".to_string(),
+                "COPY FILE : a\nBREAKPOINT : dest.mcr".to_string(),
+            ]
+        );
+        assert!(
+            !Arc::ptr_eq(&cmds[1], &snapshot[1]),
+            "the restored slot must be a clone, not the live row object"
+        );
     }
 
     #[test]
