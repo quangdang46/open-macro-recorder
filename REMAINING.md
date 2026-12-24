@@ -7,6 +7,32 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Three more audit slices merged 2026-12-24
+  (merged head a4cdfb0d, targeted green `-j1`:
+  app lib first_run 11/0, engine lib
+  stays_silent 2/0, ui lib undo 57/0 Xvfb):
+  textual/month-name, ISO week/ordinal and
+  mixed-separator FirstRun dates are rejected
+  with a clear failure instead of falling back
+  to now+5min or an unbounded recurrence while
+  reporting Applied (empty/non-date garbage
+  keep the fallback); a stop landing during
+  OPEN URL / OPEN FILE / Linux shutdown/lock /
+  macOS VPN waits no longer surfaces an error
+  dialog or warning for the aborted command
+  (real failures without stop still surface);
+  and undo snapshot slots that cannot restore
+  as the exact object are cloned per-row with
+  their field snapshot instead of re-parsing
+  the joined payload, so multiline filenames
+  no longer invent rows and dormant chords
+  survive. Residuals: non-English month names
+  and incomplete/trailing-junk FirstRun keep
+  the garbage fallback, Windows modal-backend
+  warnings after stop, macOS arms not run on
+  a real Mac, empty/mismatched undo snapshots
+  keep the joined re-parse, DOC-20, maintainer
+  decisions, glyph/halftone oracle.
+- Three more audit slices merged 2026-12-24
   (merged head 1929ce65, targeted green `-j1`:
   app lib first_run/payload_name_kind 11/0,
   ui lib undo/redo 63/0 Xvfb; slice Windows
