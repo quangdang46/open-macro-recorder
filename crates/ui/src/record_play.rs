@@ -375,6 +375,16 @@ impl PlaybackHost for AppPlaybackHost {
     fn resume_play_wait_for_user(&mut self) {
         if let Some(inner) = self.upgrade() {
             if let Some(engine) = inner.engine() {
+                // A stop that landed after the engine tail's stop
+                // gate must not flash the strip back to running or
+                // re-arm the chords here — the `Finished` handlers
+                // own the stopped strip's state. (A modal suspend
+                // needs no check here: the engine refuses the
+                // register while suspended, and the strip status
+                // restore is truthful either way.)
+                if engine.is_stopped() {
+                    return;
+                }
                 engine.register_playback_hotkeys();
                 // `PlaybackProxy::resume_play_wait_for_user` already
                 // restarts the mouse poll engine-side — a second call
@@ -628,6 +638,9 @@ pub(crate) struct Inner {
     /// depth > 0, so the unconditional re-arms on the
     /// playback/recording finish paths can't resurrect the chords
     /// mid-dialog (the specified owner is disabled for the whole `ShowDialog`).
+    /// The depth is mirrored into the playback engine, whose
+    /// abort/pause re-arms refuse while it is up for the same
+    /// reason.
     main_hotkey_suspend: AtomicU64,
     /// Invoked after every state mutation — the Slint glue hooks this to a
     /// timer/`invoke_from_event_loop` refresh. Replaces `Dispatcher.Post`.
@@ -982,16 +995,25 @@ impl Inner {
 
     /// `UnregisterHotKeys()` for a modal suspend — depth-counted so
     /// nested dialogs each need their own [`Inner::resume_main_hotkeys`]
-    /// before the mains come back.
+    /// before the mains come back. The depth is mirrored into the
+    /// playback engine BEFORE `clear_armed_hotkeys` drops every OS
+    /// chord: while it is up the engine refuses every playback
+    /// re-arm (WAIT FOR USER resume tail, playback start,
+    /// stopped-strip restore), so the abort/pause chords cannot
+    /// resurrect under the dialog the way the mains already could
+    /// not.
     fn suspend_main_hotkeys(&self) {
         self.main_hotkey_suspend.fetch_add(1, Ordering::SeqCst);
+        if let Some(engine) = self.engine() {
+            engine.suspend_playback_hotkeys();
+        }
         self.clear_armed_hotkeys();
     }
 
     /// `RegisterHotKeys()` counterpart — decrements the suspend depth
-    /// and re-arms the mains only when the LAST suspend resolves.
-    /// Returns `true` when a suspend was outstanding (safe no-op on
-    /// paths that never suspended, e.g. insert dialogs).
+    /// and re-arms only when the LAST suspend resolves. Returns
+    /// `true` when a suspend was outstanding (safe no-op on paths
+    /// that never suspended, e.g. insert dialogs).
     fn resume_main_hotkeys(&self) -> bool {
         let prev =
             match self
@@ -1002,8 +1024,35 @@ impl Inner {
                 Ok(prev) => prev,
                 Err(_) => return false,
             };
+        // Mirror the decrement into the engine on EVERY resume so
+        // its depth tracks this one exactly (a playback started
+        // under nested modals seeds the full depth — see
+        // `start_playback_inner`).
+        let engine = self.engine();
+        if let Some(engine) = &engine {
+            engine.resume_playback_hotkeys_suspend();
+        }
         if prev == 1 {
-            self.register_main_hotkeys();
+            if self.playback_blocks_recording()
+                && !self.playback_tail_done.load(Ordering::SeqCst)
+            {
+                // Playback owns the chord slots (live run, or the
+                // stopped strip's restart chords): the mains stay
+                // down — arming PLAY here would squat the pause
+                // chord's slot and leave pause dead — and the
+                // playback chords the modal held down come back
+                // instead. The finish tail re-arms the mains when
+                // the strip closes.
+                if let Some(engine) = &engine {
+                    engine.register_playback_hotkeys();
+                }
+            } else {
+                // No live playback ownership — including a finish
+                // tail that already ran under the modal (strip
+                // closed while suspended), whose own main re-arm
+                // the suspend refused: this resume owes the mains.
+                self.register_main_hotkeys();
+            }
         }
         true
     }
@@ -1013,6 +1062,11 @@ impl Inner {
     /// suspend at that point, so any stale depth is dropped.
     fn reset_main_hotkey_suspend(&self) {
         self.main_hotkey_suspend.store(0, Ordering::SeqCst);
+        if let Some(engine) = self.engine() {
+            while engine.playback_hotkeys_suspended() {
+                engine.resume_playback_hotkeys_suspend();
+            }
+        }
         self.register_main_hotkeys();
     }
 
@@ -2254,6 +2308,16 @@ impl Inner {
         });
 
         *lock(&self.engine) = Some(Arc::clone(&engine));
+        // A playback started while a modal suspend is up (queued
+        // request / external start behind a Settings or edit dialog)
+        // inherits the full suspend depth: the fresh engine must not
+        // arm abort/pause under the dialog at `start()` or in a WAIT
+        // FOR USER resume tail. Each modal resume mirrors one
+        // decrement, so seeding the whole depth keeps the counts in
+        // lockstep.
+        for _ in 0..self.main_hotkey_suspend.load(Ordering::SeqCst) {
+            engine.suspend_playback_hotkeys();
+        }
         self.close_playback_strip.store(false, Ordering::SeqCst);
         self.playback_strip_dismissed.store(false, Ordering::SeqCst);
         self.pending_playback_finish.store(false, Ordering::SeqCst);
@@ -3377,6 +3441,63 @@ mod tests {
         app.suspend_main_hotkeys_pub();
         assert!(app.resume_main_hotkeys_pub());
         assert!(!app.main_hotkeys_suspended_pub());
+    }
+
+    #[test]
+    fn modal_suspend_during_wait_blocks_tail_rearm_until_resume() {
+        // A modal dialog (Settings / edit form) suspends every chord
+        // while WAIT FOR USER holds playback: the wait bracket already
+        // dropped the playback chords, and the modal suspend owns the
+        // slots until it closes. The wait ending under the modal must
+        // not re-arm the abort/pause chords in its resume tail — a
+        // press there would pause/abort (or restart a stopped run)
+        // from behind the modal, and the chord the dialog is capturing
+        // would never reach it. The last modal resume re-arms the
+        // playback chords for the still-live run (the mains stay down
+        // while playback owns the slots; the finish tail restores
+        // them).
+        let (app, host) = test_app();
+        let abort_vk = Settings::default().abort_play_key;
+        app.with_collection_mut(|c| {
+            // Hotkey-mode wait with a 1.5 s timeout: the modal suspend
+            // drops the wait's own resume chord along with every other
+            // OS chord, so the timeout is what ends the wait under it.
+            for cmd in mcr::parse_commands("WAIT FOR USER : 88 : 3 : 0 : 1500\n").unwrap() {
+                c.add(cmd);
+            }
+            c.add(delay_cmd(4000));
+        });
+        app.play_all();
+        assert!(wait_for(|| {
+            app.inner.engine().is_some_and(|e| e.waiting_for_user())
+        }));
+        // Modal opens mid-wait; the wait then times out under it
+        // (the mock clock only moves when advanced).
+        app.suspend_main_hotkeys_pub();
+        host.advance_tick_ms(2000);
+        assert!(wait_for(|| {
+            app.inner
+                .engine()
+                .is_some_and(|e| !e.waiting_for_user() && !e.is_stopped())
+        }));
+        // Give the resume tail its chance to (wrongly) re-arm, then
+        // prove the abort chord is still dead under the modal.
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(
+            !host.press_registered_hotkey(abort_vk),
+            "playback abort chord re-armed under a modal suspend"
+        );
+        assert!(app.is_playing(), "run must survive the modal suspend");
+        // Last modal resume: playback chords come back for the live
+        // run — the abort chord now stops it.
+        assert!(app.resume_main_hotkeys_pub());
+        assert!(
+            host.press_registered_hotkey(abort_vk),
+            "playback abort chord not re-armed on modal resume"
+        );
+        assert!(wait_for(|| app.playback_state().finished));
+        app.playback_strip_close();
+        assert!(wait_for(|| app.main_window_visible()));
     }
 
     #[test]

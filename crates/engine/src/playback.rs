@@ -378,6 +378,26 @@ impl PlaybackHost for PlaybackProxy<'_> {
                 .unwrap_or_else(|e| e.into_inner())
                 .resume_play_wait_for_user();
         }
+        // The gate above is check-then-act: a stop can land inside
+        // the host callback (the strip abort while a UI host
+        // re-registers the chords there) or inside the engine re-arm
+        // below. Re-check after the callback and again after the
+        // re-arm, tearing down whatever the restore armed when a
+        // stop slipped in — otherwise the pause chord stays live
+        // over the aborted run until `Finished` is handled, the
+        // exact resurrection the gate exists to prevent. A stop
+        // landing after the final re-check is indistinguishable
+        // from one landing on normally-armed chords: the
+        // `Finished` handlers own the strip's fate from there. No
+        // successor run can be hurt by the teardown — a restart
+        // cannot begin while this worker is still in the tail
+        // (the liveness guard vetoes it), so the chords torn down
+        // here are always this run's.
+        let mut stopped = stopped;
+        if !stopped && (self.shared.is_stopped.load(Ordering::SeqCst) || self.is_stopped()) {
+            stopped = true;
+            self.shared.unregister_playback_chords();
+        }
         // `ResumePlayWaitForUser` re-registers `_hkAbort`/`_hkPause`
         // after the wait. UI hosts do this via
         // `engine.register_playback_hotkeys()`; doing it engine-side too
@@ -388,12 +408,19 @@ impl PlaybackHost for PlaybackProxy<'_> {
         // inside the same `hotkey_ops` section as the re-arm. Same for
         // the PauseOnMouse poll `ResumePlayWaitForUser` restarts via
         // `RestartMousePausePolling`. Both stay gated on the stop
-        // check above (the poll restart re-checks `is_stopped`
+        // checks (the poll restart re-checks `is_stopped`
         // itself; the re-arm must not resurrect chords a strip
-        // close already unregistered while the wait ran).
+        // close already unregistered while the wait ran, and a modal
+        // suspend holding the chords down gates the re-arm inside
+        // `register_playback_hotkeys_locked`).
         if !stopped {
             self.shared.resume_play_wait_for_user_hotkeys();
-            Shared::restart_mouse_pause_polling(self.shared);
+            if self.shared.is_stopped.load(Ordering::SeqCst) || self.is_stopped() {
+                stopped = true;
+                self.shared.unregister_playback_chords();
+            } else {
+                Shared::restart_mouse_pause_polling(self.shared);
+            }
         }
         // `tbtnPlayPause.Enabled = true` again — drop the wait
         // shadow BEFORE the status emit so a pause landing between the
@@ -726,6 +753,22 @@ struct Shared {
     /// USER) can interleave between a chord's read→unregister→register
     /// steps and orphan a fresh registration the slot no longer tracks.
     hotkey_ops: Mutex<()>,
+    /// Modal-dialog suspend DEPTH for the playback chords — the UI's
+    /// modal suspend (Settings / edit dialog) drops every OS chord,
+    /// playback abort/pause included, and owns the slots until the
+    /// last modal closes. While depth > 0
+    /// [`Shared::register_playback_hotkeys_locked`] refuses to arm,
+    /// so no re-arm site (WAIT FOR USER resume tail, playback start,
+    /// stopped-strip `Finished` handler) can resurrect the chords
+    /// under a modal — a press there would pause/abort/restart from
+    /// behind the dialog and steal the chord it is capturing. The
+    /// suspend increments BEFORE taking `hotkey_ops` to unregister,
+    /// and the register check runs inside `hotkey_ops`, so the two
+    /// serialize: either the register arms first and the suspend's
+    /// unregister drops it, or the suspend's increment lands first
+    /// and the register refuses. Depth-counted for nested modals;
+    /// the UI mirrors its own modal depth into this counter.
+    playback_hotkey_suspend: AtomicU64,
     /// Serializes `Shared::start`'s run-state reset section (worker_gen
     /// bump + `is_stopped`/`finished`/`is_paused` stores) against the
     /// pause-teardown worker epilogue's `finish_if_current_gen` claim —
@@ -1571,6 +1614,17 @@ impl Shared {
     /// concurrent `register_playback_hotkeys`/`unregister_playback_hotkeys`
     /// can't interleave between them.
     fn register_playback_hotkeys_locked(&self) -> bool {
+        // A modal suspend owns the chord slots until its last
+        // resume (see `playback_hotkey_suspend`): arming here would
+        // resurrect abort/pause under the dialog. Checked inside
+        // `hotkey_ops` — every caller holds it — against the
+        // suspend's increment-then-unregister, so a suspend racing
+        // this re-arm either lands first (refused here) or
+        // unregisters what this call armed. The modal resume
+        // re-arms for a still-live run / stopped strip.
+        if self.playback_hotkey_suspend.load(Ordering::SeqCst) > 0 {
+            return false;
+        }
         let (abort_vk, abort_mods, pause_vk, pause_mods) = {
             let s = self.settings_lock();
             (
@@ -1890,12 +1944,14 @@ impl Shared {
         }
     }
 
-    /// Guarded unregister of the tracked playback chords — the
-    /// `PlaybackForm_FormClosing` `_hkAbort`/`_hkPause` `Registered`-flag
-    /// cleanup. `None` slots (failed registration or already-unregistered
-    /// WAIT FOR USER chords) are skipped, so a foreign hotkey squatting
-    /// the settings chord is never touched.
-    fn unregister_playback_hotkeys(&self) {
+    /// Guarded unregister of the tracked playback chords WITHOUT
+    /// ending the timer resolution — the chord-only half of
+    /// [`Shared::unregister_playback_hotkeys`], for the modal
+    /// suspend and the WAIT FOR USER tail teardown, where the strip
+    /// (and its 2 ms resolution) outlives the chord drop. `None`
+    /// slots are skipped, so a foreign hotkey squatting the
+    /// settings chord is never touched.
+    fn unregister_playback_chords(&self) {
         let _ops = self.hotkey_ops.lock().unwrap_or_else(|e| e.into_inner());
         for slot in [&self.playback_abort_chord, &self.playback_pause_chord] {
             let chord = self.playback_lock_chord(slot).take();
@@ -1903,6 +1959,42 @@ impl Shared {
                 self.host.unregister_hotkey(vk, mods);
             }
         }
+    }
+
+    /// Modal-dialog suspend of the playback chords — depth-counted
+    /// (see `playback_hotkey_suspend`). The increment lands BEFORE
+    /// the unregister so a re-arm racing the suspend either arms
+    /// first (and is dropped by the unregister below) or observes
+    /// the depth inside `hotkey_ops` and refuses.
+    fn suspend_playback_hotkeys(&self) {
+        self.playback_hotkey_suspend.fetch_add(1, Ordering::SeqCst);
+        self.unregister_playback_chords();
+    }
+
+    /// Modal-suspend counterpart: decrement the depth, returning
+    /// `true` when the LAST suspend resolved. Does not re-arm by
+    /// itself — the caller knows whether a live run / stopped strip
+    /// still wants the chords and calls
+    /// [`Shared::register_playback_hotkeys`] then. Safe no-op at
+    /// depth 0.
+    fn resume_playback_hotkeys_suspend(&self) -> bool {
+        match self
+            .playback_hotkey_suspend
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |depth| {
+                depth.checked_sub(1)
+            }) {
+            Ok(prev) => prev == 1,
+            Err(_) => false,
+        }
+    }
+
+    /// Guarded unregister of the tracked playback chords — the
+    /// `PlaybackForm_FormClosing` `_hkAbort`/`_hkPause` `Registered`-flag
+    /// cleanup. `None` slots (failed registration or already-unregistered
+    /// WAIT FOR USER chords) are skipped, so a foreign hotkey squatting
+    /// the settings chord is never touched.
+    fn unregister_playback_hotkeys(&self) {
+        self.unregister_playback_chords();
         // FormClosing also ends the 2 ms timer resolution — the only
         // place a UI run releases it (`finish()` is `StopPlayback`,
         // which keeps the resolution while the stopped strip stays
@@ -2958,6 +3050,7 @@ impl PlaybackEngine {
             playback_abort_chord: Mutex::new(None),
             playback_pause_chord: Mutex::new(None),
             hotkey_ops: Mutex::new(()),
+            playback_hotkey_suspend: AtomicU64::new(0),
             lifecycle: Mutex::new(()),
             worker_spawning: AtomicBool::new(false),
             worker: Mutex::new(None),
@@ -3078,6 +3171,27 @@ impl PlaybackEngine {
     /// ends it in `finish()` instead, so this is a no-op there.
     pub fn unregister_playback_hotkeys(&self) {
         self.shared.unregister_playback_hotkeys();
+    }
+    /// Modal-dialog suspend of the playback abort/pause chords —
+    /// depth-counted; while suspended every
+    /// [`PlaybackEngine::register_playback_hotkeys`] (WAIT FOR USER
+    /// resume tail, playback start, stopped-strip restore) refuses
+    /// to arm, so the chords cannot resurrect under the dialog.
+    /// Pair each call with
+    /// [`PlaybackEngine::resume_playback_hotkeys_suspend`].
+    pub fn suspend_playback_hotkeys(&self) {
+        self.shared.suspend_playback_hotkeys();
+    }
+    /// Decrement the modal suspend depth; `true` when the last
+    /// suspend resolved. Does not re-arm by itself — call
+    /// [`PlaybackEngine::register_playback_hotkeys`] after a `true`
+    /// when a live run / stopped strip still wants the chords.
+    pub fn resume_playback_hotkeys_suspend(&self) -> bool {
+        self.shared.resume_playback_hotkeys_suspend()
+    }
+    /// `true` while a modal suspend holds the playback chords down.
+    pub fn playback_hotkeys_suspended(&self) -> bool {
+        self.shared.playback_hotkey_suspend.load(Ordering::SeqCst) > 0
     }
     /// Port of `PlaybackEngine.StopMousePausePolling` — the UI calls this
     /// from its `PlaybackHost::pause_play_wait_for_user` implementation.
@@ -3251,6 +3365,10 @@ mod tests {
         /// call — lets a test land a pause inside WAIT FOR USER's
         /// arming bracket deterministically.
         unregister_hook: Arc<Mutex<Option<Box<dyn FnMut() + Send>>>>,
+        /// One-shot hook run inside the next `resume_play_wait_for_user`
+        /// host callback — lets a test land a stop between the resume
+        /// tail's stop gate and its chord re-arm deterministically.
+        resume_hook: Arc<Mutex<Option<Box<dyn FnMut() + Send>>>>,
         /// One-shot hook run inside the next `tick_count` call — the
         /// WAIT FOR USER deadline anchor is the first tick of a run
         /// whose first command is the wait, so this lands a pause
@@ -3305,6 +3423,7 @@ mod tests {
                 messages: Arc::new(Mutex::new(Vec::new())),
                 ui_hook: Arc::new(Mutex::new(None)),
                 unregister_hook: Arc::new(Mutex::new(None)),
+                resume_hook: Arc::new(Mutex::new(None)),
                 tick_hook: Arc::new(Mutex::new(None)),
                 inject_hook: Arc::new(Mutex::new(None)),
                 block_input_ok: Arc::new(AtomicBool::new(true)),
@@ -3628,6 +3747,10 @@ mod tests {
         }
         fn resume_play_wait_for_user(&mut self) {
             self.rec("pb:resume_play_wait_for_user".into());
+            let hook = self.resume_hook.lock().unwrap().take();
+            if let Some(mut hook) = hook {
+                hook();
+            }
         }
         fn show_message(&self, text: &str) {
             self.rec(format!("show_message:{text:?}"));
@@ -6240,6 +6363,172 @@ mod tests {
             armed.is_empty(),
             "chords re-armed after stop during the wait: {armed:?}"
         );
+    }
+
+    /// The resume tail's stop gate is check-then-act: the gate reads
+    /// not-stopped, then the host resume callback runs (UI hosts
+    /// re-register the playback chords inside it), then the engine
+    /// re-arms. A stop landing inside that callback — the user
+    /// hitting the strip abort while the callback registers — must
+    /// not leave the tail's re-arm standing: the pause chord would
+    /// stay live over the aborted run until `Finished` is handled,
+    /// and a press there restarts the macro just aborted. The tail
+    /// must re-check after the callback (and after its own re-arm)
+    /// and tear down anything the restore armed.
+    #[test]
+    fn wait_for_user_stop_inside_resume_callback_tears_down_rearm() {
+        let mut s = settings();
+        s.number_of_playbacks = 1;
+        let f = fixture(
+            s,
+            vec![
+                sc(WaitForUserCommand {
+                    wait_for_anything: false,
+                    key: 88,
+                    modifiers: HotkeyModifiers::ALT | HotkeyModifiers::CONTROL,
+                    pause_in_milliseconds: 0,
+                }),
+                delay(200),
+            ],
+        );
+        // The stop lands inside the host resume callback, after the
+        // tail's stop gate already read not-stopped.
+        let stopped = f.host.stopped.clone();
+        *f.host.resume_hook.lock().unwrap() = Some(Box::new(move || {
+            stopped.store(true, Ordering::SeqCst);
+        }));
+        f.engine.start();
+        assert!(wait_for(
+            || f.host
+                .hotkeys
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(vk, _, _)| *vk == 88),
+            3000
+        ));
+        // End the wait via its resume chord; the tail runs the
+        // callback (stop lands) and must not re-arm 80/81.
+        assert!(f.host.press_hotkey(88));
+        assert!(wait_for(|| !f.engine.worker_alive(), 5000));
+        assert!(
+            !f.engine.waiting_for_user(),
+            "waiting shadow must clear on the torn-down restore"
+        );
+        let armed: Vec<i32> = f
+            .host
+            .hotkeys
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(vk, _, _)| *vk)
+            .collect();
+        assert!(
+            armed.is_empty(),
+            "playback chords re-armed after stop inside the resume callback: {armed:?}"
+        );
+        let statuses: Vec<String> = f
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|e| match e {
+                PlaybackEvent::StatusChanged(t) => Some(t.clone()),
+                _ => None,
+            })
+            .collect();
+        let waiting = statuses
+            .iter()
+            .position(|t| t == "Waiting for user...")
+            .unwrap_or_else(|| panic!("wait never engaged: {statuses:?}"));
+        assert!(
+            !statuses[waiting + 1..]
+                .iter()
+                .any(|t| t.starts_with("Playing...")),
+            "Playing status flashed after stop inside the resume callback: {statuses:?}"
+        );
+    }
+
+    /// A modal dialog suspending every chord while WAIT FOR USER
+    /// holds playback owns the playback chord slots until it
+    /// closes: the wait ending under the modal must not re-arm
+    /// abort/pause in its resume tail (a press there would
+    /// pause/abort/restart from behind the dialog and steal the
+    /// chord it is capturing), and neither may a bare
+    /// `register_playback_hotkeys`. Nested suspends stack; the
+    /// last resume plus an explicit register restores the chords
+    /// for the still-live run.
+    #[test]
+    fn modal_suspend_blocks_wait_tail_rearm_until_last_resume() {
+        let mut s = settings();
+        s.number_of_playbacks = 1;
+        let f = fixture(
+            s,
+            vec![
+                sc(WaitForUserCommand {
+                    wait_for_anything: false,
+                    key: 88,
+                    modifiers: HotkeyModifiers::ALT | HotkeyModifiers::CONTROL,
+                    pause_in_milliseconds: 0,
+                }),
+                delay(4000),
+            ],
+        );
+        f.engine.start();
+        assert!(wait_for(
+            || f.host
+                .hotkeys
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(vk, _, _)| *vk == 88),
+            3000
+        ));
+        // Nested modal suspends land mid-wait; the wait then ends.
+        f.engine.suspend_playback_hotkeys();
+        f.engine.suspend_playback_hotkeys();
+        assert!(f.engine.playback_hotkeys_suspended());
+        assert!(f.host.press_hotkey(88));
+        assert!(wait_for(|| !f.engine.waiting_for_user(), 3000));
+        // The tail ran (callback logged) but armed nothing, and a
+        // bare register under the suspend is refused too.
+        assert!(f.host.has_call("pb:resume_play_wait_for_user"));
+        f.engine.register_playback_hotkeys();
+        let armed: Vec<i32> = f
+            .host
+            .hotkeys
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(vk, _, _)| *vk)
+            .collect();
+        assert!(
+            armed.is_empty(),
+            "playback chords re-armed under a modal suspend: {armed:?}"
+        );
+        assert!(!f.engine.is_stopped(), "run must survive the suspend");
+        // First resume: one suspend still outstanding, still dead.
+        assert!(!f.engine.resume_playback_hotkeys_suspend());
+        f.engine.register_playback_hotkeys();
+        assert!(f.host.hotkeys.lock().unwrap().is_empty());
+        // Last resume + register: chords back for the live run.
+        assert!(f.engine.resume_playback_hotkeys_suspend());
+        assert!(!f.engine.playback_hotkeys_suspended());
+        f.engine.register_playback_hotkeys();
+        let mut armed: Vec<i32> = f
+            .host
+            .hotkeys
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(vk, _, _)| *vk)
+            .collect();
+        armed.sort_unstable();
+        assert_eq!(armed, vec![80, 81], "chords not restored on modal resume");
+        // A stray resume at depth 0 is a no-op.
+        assert!(!f.engine.resume_playback_hotkeys_suspend());
+        f.engine.stop();
+        assert!(wait_for(|| !f.engine.worker_alive(), 5000));
     }
 
     /// A pause landing after the WAIT FOR USER entry freeze check
