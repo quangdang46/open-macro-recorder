@@ -30,7 +30,8 @@
 //! synchronously on each poll, with clipboard-manager takeovers
 //! of unchanged contents suppressed by manager identity and,
 //! for managers that never claim `CLIPBOARD_MANAGER`, by the
-//! takeover timing pattern (see the counter's own docs for why
+//! takeover timing pattern plus a bounded text fingerprint
+//! (see the counter's own docs for why
 //! owner id / `TIMESTAMP` polling cannot do this).
 //!
 //! Format order and decoding mirror the `arboard` read this
@@ -552,11 +553,35 @@ fn latin1_utf8_len(bytes: &[u8]) -> usize {
 /// process whose assertion is the only counted one since
 /// the count was last exposed un-counts that assertion —
 /// the slow-claim takeover, recognised before any baseline
-/// could include it. Contents/targets comparison was
-/// rejected for this: reading the selection at drain time
-/// can stall on a slow owner and, after an idle queue,
-/// reads whatever is current rather than what the assertion
-/// in question served.
+/// could include it.
+///
+/// A bounded text fingerprint narrows both timing errors
+/// where it can be attributed soundly. At a poll where the
+/// last counted assertion is still the current owner, the
+/// watcher hashes the text it serves (decoded, capped,
+/// short deadline; the text itself is never stored). A
+/// later assertion by a different owner is read the same
+/// way only while it is still the current owner and is the
+/// last `CLIPBOARD` assertion in the drain, so the text
+/// read is the text that assertion serves — never whatever
+/// a later assertion replaced it with, which is why a
+/// plain drain-time contents comparison was rejected. The
+/// verdict is deliberately asymmetric. Different non-empty
+/// text inside the grace window is not a preserve of the
+/// anchored contents (a preserver serves the text it took
+/// over; serving other text means the contents changed,
+/// including a stale daemon rolling the clipboard back),
+/// so it counts like any copy and earns no preserver
+/// strike. Identical non-empty text asserted after the
+/// anchored owner died counts as a preserve however slow
+/// it was, provided the fingerprint is fresh
+/// ([`FINGERPRINT_FRESH`]): the contents would otherwise
+/// be gone, and restoring the snapshot over text-identical
+/// contents loses no text. Targets are not compared: a
+/// preserver commonly serves a subset of the original
+/// formats, so a targets mismatch is no evidence of a
+/// copy. Any unreadable, oversize, stale or unattributable
+/// fingerprint falls back to the timing rules alone.
 ///
 /// Draining synchronously on poll, rather than from a watcher
 /// thread, keeps the dance's own clear/write ordered: the
@@ -575,20 +600,27 @@ fn latin1_utf8_len(bytes: &[u8]) -> usize {
 /// Residuals, all false-negative or narrowly scoped rather
 /// than the old blanket `None`: a non-claiming preserver
 /// that reacts slower than the grace window and has not yet
-/// been learned (a polling sync tool, a heavily loaded
-/// daemon preserving a large image) still reads as a copy
-/// on those assertions — in principle indistinguishable
-/// from a genuine copy by that process without reading the
-/// contents — as does a slow claim recognised only after
-/// the count was exposed with the takeover already in a
-/// baseline (un-counting then would itself move the count
-/// against that baseline); conversely a genuine copy by a
-/// different owner within the grace window after a counted
-/// assertion or an owner death is suppressed like a
-/// takeover, which only matters when its text is identical
-/// (differing text is the text channel's evidence) and
-/// requires a sub-grace copy the user cannot make by hand
-/// after the dance's own write, though a script can; a
+/// been learned still reads as a copy when the fingerprint
+/// cannot vouch for it — no fresh fingerprint (the anchored
+/// owner was never polled while alive, its text was empty,
+/// oversize or unreadable, or the candidate had already
+/// been superseded at drain time), a preserve of non-text
+/// contents, or a slow immediate takeover while the copied
+/// owner is still alive, where identical text is in
+/// principle indistinguishable from the genuine same-text
+/// re-copy this counter exists to see, so it counts — as
+/// does a slow claim recognised only after the count was
+/// exposed with the takeover already in a baseline
+/// (un-counting then would itself move the count against
+/// that baseline); conversely a genuine copy by a different
+/// owner within the grace window whose text is identical
+/// to the anchored contents (or unreadable) is suppressed
+/// like a takeover, which requires a sub-grace copy the
+/// user cannot make by hand after the dance's own write,
+/// though a script can, and a genuine re-copy of identical
+/// text after the previous owner died is suppressed like
+/// the preserve it resembles (restoring over it loses no
+/// text, though richer formats may differ); a
 /// genuine copy made from the manager or learned-preserver
 /// process itself (picking a history entry) is suppressed
 /// like its takeovers, likewise leaving differing text to
@@ -640,7 +672,7 @@ impl ClipboardChangeCounter {
         if self.watcher.is_none() {
             self.watcher = CounterWatcher::new(&mut self.state);
         }
-        let watcher = self.watcher.as_ref()?;
+        let watcher = self.watcher.as_mut()?;
         if watcher.drain(&mut self.state).is_err() {
             // Connection died mid-drain: this poll is no
             // evidence either way. The count already folded in
@@ -649,6 +681,13 @@ impl ClipboardChangeCounter {
             // was among the events drained.
             self.watcher = None;
             return None;
+        }
+        // Fingerprint the anchored contents while their owner
+        // is still current, so a later takeover/copy can be
+        // told apart by the text it serves. Best-effort and
+        // bounded; failure only loses that refinement.
+        if let Some(watcher) = self.watcher.as_mut() {
+            watcher.capture_fingerprint(&self.state);
         }
         // The count is about to be exposed as a baseline or
         // compared against one: a slow `CLIPBOARD_MANAGER`
@@ -674,6 +713,28 @@ struct SelectionChange {
     /// event: what makes the takeover timing pattern visible
     /// at drain time, however long the queue sat idle.
     timestamp: u32,
+    /// Text-fingerprint verdict for a `CLIPBOARD` assertion,
+    /// computed by the watcher only when the assertion was
+    /// still the current owner at drain time and a fresh
+    /// fingerprint of the anchored contents exists (see
+    /// [`ClipboardChangeCounter`]). `Unknown` everywhere
+    /// else, which keeps the timing rules authoritative.
+    content: ContentVerdict,
+}
+
+/// How the text an assertion serves compares with the
+/// fingerprint of the anchored contents it might be
+/// preserving. Asymmetric by design: `TextDiffers` is
+/// positive evidence the contents changed, `TextMatches`
+/// is only ever used after the anchored owner died, where
+/// identical text reappearing is a preserve rather than
+/// the same-text re-copy the counter exists to see.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ContentVerdict {
+    #[default]
+    Unknown,
+    TextMatches,
+    TextDiffers,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -714,6 +775,29 @@ const PRESERVER_STRIKES: u32 = 3;
 /// by an unrelated process, whose copies would then be
 /// suppressed until eviction).
 const MAX_PRESERVERS: usize = 8;
+
+/// Largest text the fingerprint reads, decoded. Past it the
+/// fingerprint is simply absent and the timing rules alone
+/// classify the assertion; the cap keeps a poll from
+/// materializing a huge selection just to hash it.
+const FINGERPRINT_MAX_BYTES: usize = 1024 * 1024;
+
+/// Total budget for one fingerprint read (anchor capture or
+/// candidate verdict). Owners answer a conversion from
+/// memory; one that cannot answer inside this is treated
+/// as unreadable rather than stalling the poll — the
+/// dance's own text reads keep their far larger budget.
+const FINGERPRINT_READ_TIMEOUT: Duration = Duration::from_millis(200);
+
+/// How old an anchor fingerprint may be for an identical-
+/// text assertion after the owner's death to read as a
+/// preserve. The bound is what separates a preserve during
+/// the dance that captured the fingerprint from a daemon
+/// restoring long-dead contents during a later dance,
+/// whose snapshot never held them and must not overwrite
+/// them uncounted. It only ever withholds the suppression:
+/// a stale fingerprint counts the assertion, as before.
+const FINGERPRINT_FRESH: Duration = Duration::from_secs(30);
 
 /// One counted `CLIPBOARD` assertion, remembered as the
 /// takeover-grace anchor and, while it is the only counted
@@ -939,17 +1023,38 @@ impl CounterState {
                 // last counted assertion by a different
                 // owner. The same owner re-asserting is the
                 // same-text re-copy and always counts.
-                let grace_candidate = self
+                let within_death_grace = self
                     .owner_gone_at
-                    .is_some_and(|gone| within_grace(change.timestamp, gone, TAKEOVER_GRACE_MS))
-                    || self.last_counted.is_some_and(|last| {
-                        change.owner != last.owner
-                            && within_grace(change.timestamp, last.timestamp, TAKEOVER_GRACE_MS)
-                    });
+                    .is_some_and(|gone| within_grace(change.timestamp, gone, TAKEOVER_GRACE_MS));
+                let within_anchor_grace = self.last_counted.is_some_and(|last| {
+                    within_grace(change.timestamp, last.timestamp, TAKEOVER_GRACE_MS)
+                });
+                let grace_candidate = within_death_grace
+                    || self
+                        .last_counted
+                        .is_some_and(|last| change.owner != last.owner && within_anchor_grace);
+                // Identical text reappearing after the
+                // anchored owner died, with no counted
+                // assertion since (a counted one clears the
+                // death anchor): a preserve however slow,
+                // when the watcher could attribute the text
+                // to this assertion. Without the death, the
+                // same shape is the genuine same-text
+                // re-copy and must count. A reused window id
+                // (a preserver starting after the death can
+                // inherit the dead owner's id) is separated
+                // from a same-owner re-copy by pid below, so
+                // the shape alone does not require a
+                // different window.
+                let death_preserve = change.content == ContentVerdict::TextMatches
+                    && self.owner_gone_at.is_some()
+                    && self.last_counted.is_some();
                 let mut resolved: Option<Option<u32>> = None;
                 if classify
                     && (self.manager_owner.is_some()
                         || grace_candidate
+                        || death_preserve
+                        || change.content != ContentVerdict::Unknown
                         || !self.preservers.is_empty())
                 {
                     let owner_pid = pid_of(change.owner);
@@ -992,19 +1097,40 @@ impl CounterState {
                         if self.is_learned_preserver(owner_pid) {
                             return false;
                         }
-                        if grace_candidate {
-                            // Another window of the counted
-                            // assertion's process is that
-                            // process copying again, not a
-                            // daemon preserving its contents.
-                            let same_process = owner_pid.is_some()
-                                && owner_pid == self.last_counted.and_then(|last| last.pid);
-                            if !same_process {
-                                if let Some(pid) = owner_pid {
-                                    self.note_preserver_strike(pid);
-                                }
-                                return false;
+                        // Another window of the counted
+                        // assertion's process is that process
+                        // copying again, not a daemon
+                        // preserving its contents.
+                        let same_process = owner_pid.is_some()
+                            && owner_pid == self.last_counted.and_then(|last| last.pid);
+                        // The anchored window id itself,
+                        // reused by a positively different
+                        // process, is a different owner for
+                        // the timing pattern too; the same
+                        // window and process re-asserting is
+                        // the same-text re-copy and counts.
+                        let different_client = self.last_counted.is_some_and(|last| {
+                            change.owner != last.owner
+                                || (owner_pid.is_some()
+                                    && last.pid.is_some()
+                                    && owner_pid != last.pid)
+                        });
+                        let grace_effective =
+                            within_death_grace || (different_client && within_anchor_grace);
+                        if grace_effective
+                            && change.content != ContentVerdict::TextDiffers
+                            && !same_process
+                        {
+                            if let Some(pid) = owner_pid {
+                                self.note_preserver_strike(pid);
                             }
+                            return false;
+                        }
+                        if death_preserve && different_client && !same_process {
+                            if let Some(pid) = owner_pid {
+                                self.note_preserver_strike(pid);
+                            }
+                            return false;
                         }
                     }
                 }
@@ -1037,10 +1163,44 @@ impl CounterState {
 /// detection, never an invented one.
 const MAX_COUNTER_EVENTS_PER_DRAIN: usize = 100_000;
 
+/// Hash of the text the last counted assertion served,
+/// captured at a poll while it was still the current
+/// owner and tagged with that assertion so a later anchor
+/// never inherits it. The text itself is never stored.
+#[derive(Clone, Copy)]
+struct TextFingerprint {
+    owner: u32,
+    timestamp: u32,
+    hash: u64,
+    len: usize,
+    captured: Instant,
+}
+
 struct CounterWatcher {
     conn: RustConnection,
+    root: u32,
     clipboard: u32,
     manager_selection: u32,
+    /// Requestor window for fingerprint conversions, kept
+    /// apart from the XFixes subscription window so an
+    /// aborted `INCR` transfer can destroy it (the abort
+    /// signal) without losing the subscription.
+    req_win: u32,
+    property: u32,
+    incr: u32,
+    /// `(atom, latin1)` text formats tried for a
+    /// fingerprint, in the capped reader's order, trimmed
+    /// to the spellings owners actually serve.
+    formats: Vec<(u32, bool)>,
+    /// XFixes observations that arrived while a fingerprint
+    /// conversion was waiting on its owner; folded in at
+    /// the next drain, in order, rather than dropped.
+    pending: Vec<SelectionChange>,
+    fingerprint: Option<TextFingerprint>,
+    /// Assertion `(owner, timestamp)` whose fingerprint
+    /// capture was already attempted, so a slow or
+    /// non-text owner is not re-asked at every poll.
+    capture_attempted: Option<(u32, u32)>,
 }
 
 impl CounterWatcher {
@@ -1078,6 +1238,33 @@ impl CounterWatcher {
         };
         let clipboard = intern("CLIPBOARD")?;
         let manager_selection = intern("CLIPBOARD_MANAGER")?;
+        let property = intern("OPENRECORDER_CLIPBOARD_FINGERPRINT")?;
+        let incr = intern("INCR")?;
+        let mut formats = Vec::new();
+        for (name, latin1) in [
+            ("UTF8_STRING", false),
+            ("text/plain;charset=utf-8", false),
+            ("STRING", true),
+        ] {
+            formats.push((intern(name)?, latin1));
+        }
+        let req_win = conn.generate_id().ok()?;
+        conn.create_window(
+            x11rb::COPY_DEPTH_FROM_PARENT,
+            req_win,
+            root,
+            0,
+            0,
+            1,
+            1,
+            0,
+            WindowClass::COPY_FROM_PARENT,
+            x11rb::COPY_FROM_PARENT,
+            // PropertyChange is how INCR chunks announce
+            // themselves on this window.
+            &CreateWindowAux::new().event_mask(EventMask::PROPERTY_CHANGE),
+        )
+        .ok()?;
         // Selection-owner notify needs XFixes 3+; the reply is
         // the server's version, so ask for the newest known
         // and check what came back.
@@ -1107,8 +1294,16 @@ impl CounterWatcher {
         conn.flush().ok()?;
         let watcher = Self {
             conn,
+            root,
             clipboard,
             manager_selection,
+            req_win,
+            property,
+            incr,
+            formats,
+            pending: Vec::new(),
+            fingerprint: None,
+            capture_attempted: None,
         };
         let manager_owner = watcher
             .conn
@@ -1149,12 +1344,445 @@ impl CounterWatcher {
             .filter(|&pid| pid != 0)
     }
 
+    fn current_owner(&self, selection: u32) -> Option<u32> {
+        self.conn
+            .get_selection_owner(selection)
+            .ok()?
+            .reply()
+            .ok()
+            .map(|reply| reply.owner)
+    }
+
+    fn cached_pid(
+        &self,
+        cache: &mut std::collections::HashMap<u32, Option<u32>>,
+        window: u32,
+    ) -> Option<u32> {
+        if let Some(&pid) = cache.get(&window) {
+            return pid;
+        }
+        let pid = self.pid_of(window);
+        cache.insert(window, pid);
+        pid
+    }
+
+    /// Reduce an XFixes event to an observation, or `None`
+    /// for a selection this watcher does not follow.
+    fn observe_event(
+        &self,
+        event: &x11rb::protocol::xfixes::SelectionNotifyEvent,
+    ) -> Option<SelectionChange> {
+        use x11rb::protocol::xfixes::SelectionEvent;
+        let manager_selection = if event.selection == self.manager_selection {
+            true
+        } else if event.selection == self.clipboard {
+            false
+        } else {
+            return None;
+        };
+        Some(SelectionChange {
+            manager_selection,
+            kind: if event.subtype == SelectionEvent::SET_SELECTION_OWNER {
+                SelectionChangeKind::SetOwner
+            } else {
+                SelectionChangeKind::OwnerGone
+            },
+            owner: event.owner,
+            timestamp: event.timestamp,
+            content: ContentVerdict::Unknown,
+        })
+    }
+
+    /// Capture the anchored contents' text fingerprint
+    /// while the anchored owner is still current. One
+    /// attempt per assertion: a slow, oversize or non-text
+    /// owner simply leaves the timing rules in charge.
+    fn capture_fingerprint(&mut self, state: &CounterState) {
+        let Some(anchor) = state.last_counted else {
+            return;
+        };
+        if anchor.owner == 0
+            || self
+                .fingerprint
+                .is_some_and(|fp| fp.owner == anchor.owner && fp.timestamp == anchor.timestamp)
+            || self.capture_attempted == Some((anchor.owner, anchor.timestamp))
+            || self.current_owner(self.clipboard) != Some(anchor.owner)
+        {
+            return;
+        }
+        self.capture_attempted = Some((anchor.owner, anchor.timestamp));
+        let pending_before = self.pending.len();
+        let Some((hash, len)) = self.read_text_fingerprint() else {
+            return;
+        };
+        // Ownership moved while the owner was answering:
+        // the text read may not be the anchor's.
+        if self.pending[pending_before..]
+            .iter()
+            .any(|change| !change.manager_selection)
+        {
+            return;
+        }
+        self.fingerprint = Some(TextFingerprint {
+            owner: anchor.owner,
+            timestamp: anchor.timestamp,
+            hash,
+            len,
+            captured: Instant::now(),
+        });
+    }
+
+    /// Fingerprint verdict for one assertion, when it can
+    /// be attributed soundly: a fingerprint of the anchored
+    /// contents exists, the assertion is a timing candidate
+    /// (inside the grace window, or after the anchored
+    /// owner's death with a fresh fingerprint), it is not
+    /// the manager's / a learned preserver's / this
+    /// process's own assertion, and it is still the current
+    /// owner, so the text read is the text it serves.
+    /// Anything else is `Unknown` and the timing rules
+    /// classify it exactly as before.
+    fn content_verdict(
+        &mut self,
+        state: &CounterState,
+        change: &SelectionChange,
+        pid_cache: &mut std::collections::HashMap<u32, Option<u32>>,
+    ) -> ContentVerdict {
+        let (Some(fp), Some(anchor)) = (self.fingerprint, state.last_counted) else {
+            return ContentVerdict::Unknown;
+        };
+        if fp.owner != anchor.owner
+            || fp.timestamp != anchor.timestamp
+            || Some(change.owner) == state.manager_owner
+        {
+            return ContentVerdict::Unknown;
+        }
+        let grace_candidate = state
+            .owner_gone_at
+            .is_some_and(|gone| within_grace(change.timestamp, gone, TAKEOVER_GRACE_MS))
+            || within_grace(change.timestamp, anchor.timestamp, TAKEOVER_GRACE_MS);
+        let death_candidate =
+            state.owner_gone_at.is_some() && fp.captured.elapsed() <= FINGERPRINT_FRESH;
+        if !grace_candidate && !death_candidate {
+            return ContentVerdict::Unknown;
+        }
+        let pid = self.cached_pid(pid_cache, change.owner);
+        // The anchored window id reused by a different
+        // process is a different owner; the same window
+        // without positive pid evidence of that is the
+        // anchored owner re-copying, whose text needs no
+        // verdict.
+        if change.owner == fp.owner && !(pid.is_some() && anchor.pid.is_some() && pid != anchor.pid)
+        {
+            return ContentVerdict::Unknown;
+        }
+        if pid == Some(state.own_pid)
+            || (state.manager_owner.is_some() && pid.is_some() && pid == state.manager_pid)
+            || state.is_learned_preserver(pid)
+            || self.current_owner(self.clipboard) != Some(change.owner)
+        {
+            return ContentVerdict::Unknown;
+        }
+        let pending_before = self.pending.len();
+        let Some((hash, len)) = self.read_text_fingerprint() else {
+            return ContentVerdict::Unknown;
+        };
+        // Ownership moved while the candidate was answering:
+        // the text read may be a successor's, not its own.
+        if self.pending[pending_before..]
+            .iter()
+            .any(|change| !change.manager_selection)
+        {
+            return ContentVerdict::Unknown;
+        }
+        if len == 0 {
+            // An empty text is weak evidence either way: a
+            // preserver may have dropped the text format, and
+            // empty contents match everything empty.
+            ContentVerdict::Unknown
+        } else if hash == fp.hash && len == fp.len && fp.len > 0 {
+            ContentVerdict::TextMatches
+        } else {
+            ContentVerdict::TextDiffers
+        }
+    }
+
+    /// Hash of the current owner's served text, decoded,
+    /// under [`FINGERPRINT_MAX_BYTES`] and
+    /// [`FINGERPRINT_READ_TIMEOUT`] in total. `None` for a
+    /// non-text, oversize, slow or failed owner — the
+    /// caller falls back to the timing rules.
+    fn read_text_fingerprint(&mut self) -> Option<(u64, usize)> {
+        let deadline = Instant::now() + FINGERPRINT_READ_TIMEOUT;
+        for (format, latin1) in self.formats.clone() {
+            match self.read_format_fingerprint(format, latin1, deadline) {
+                FingerprintRead::Text(text) => {
+                    return Some((fingerprint_hash(text.as_bytes()), text.len()));
+                }
+                FingerprintRead::Refused => continue,
+                FingerprintRead::Failed => return None,
+            }
+        }
+        None
+    }
+
+    fn read_format_fingerprint(
+        &mut self,
+        format: u32,
+        latin1: bool,
+        deadline: Instant,
+    ) -> FingerprintRead {
+        let _ = self.conn.delete_property(self.req_win, self.property);
+        if self
+            .conn
+            .convert_selection(
+                self.req_win,
+                self.clipboard,
+                format,
+                self.property,
+                Time::CURRENT_TIME,
+            )
+            .is_err()
+            || self.conn.flush().is_err()
+        {
+            return FingerprintRead::Failed;
+        }
+        loop {
+            let Some(event) = self.next_reply_event(deadline) else {
+                // A late answer would land on the requestor
+                // window and could be mistaken for the next
+                // read's; retire the window with it.
+                self.reset_req_win();
+                return FingerprintRead::Failed;
+            };
+            let Event::SelectionNotify(event) = event else {
+                continue;
+            };
+            if event.requestor != self.req_win || event.selection != self.clipboard {
+                continue;
+            }
+            if event.property == u32::from(AtomEnum::NONE) || event.target != format {
+                return FingerprintRead::Refused;
+            }
+            return match self.read_fingerprint_value(format, latin1, deadline) {
+                Some(text) => FingerprintRead::Text(text),
+                None => FingerprintRead::Failed,
+            };
+        }
+    }
+
+    /// The owner answered a fingerprint conversion: drain
+    /// the property, or the `INCR` chunk flow, under the
+    /// cap and deadline.
+    fn read_fingerprint_value(
+        &mut self,
+        format: u32,
+        latin1: bool,
+        deadline: Instant,
+    ) -> Option<String> {
+        let peek = self
+            .conn
+            .get_property(false, self.req_win, self.property, AtomEnum::ANY, 0, 1)
+            .ok()?
+            .reply()
+            .ok()?;
+        if peek.type_ == self.incr {
+            return self.read_fingerprint_incr(format, latin1, deadline, &peek.value);
+        }
+        if peek.type_ != format {
+            return None;
+        }
+        let bytes = self.read_fingerprint_property(format, FINGERPRINT_MAX_BYTES)?;
+        let _ = self.conn.delete_property(self.req_win, self.property);
+        let _ = self.conn.flush();
+        decode_fingerprint(bytes, latin1)
+    }
+
+    fn read_fingerprint_incr(
+        &mut self,
+        format: u32,
+        latin1: bool,
+        deadline: Instant,
+        head: &[u8],
+    ) -> Option<String> {
+        if incr_lower_bound(head).is_some_and(|bound| bound as usize > FINGERPRINT_MAX_BYTES) {
+            // Refused from the declared size; destroying the
+            // requestor window aborts the transfer.
+            self.reset_req_win();
+            return None;
+        }
+        if self
+            .conn
+            .delete_property(self.req_win, self.property)
+            .is_err()
+            || self.conn.flush().is_err()
+        {
+            return None;
+        }
+        let mut bytes: Vec<u8> = Vec::new();
+        loop {
+            let event = self.next_reply_event(deadline)?;
+            let Event::PropertyNotify(event) = event else {
+                continue;
+            };
+            if event.window != self.req_win
+                || event.atom != self.property
+                || event.state != Property::NEW_VALUE
+            {
+                continue;
+            }
+            let limit = FINGERPRINT_MAX_BYTES.saturating_sub(bytes.len());
+            let chunk = match self.read_fingerprint_property(format, limit) {
+                Some(chunk) => chunk,
+                None => {
+                    self.reset_req_win();
+                    return None;
+                }
+            };
+            let done = chunk.is_empty();
+            bytes.extend_from_slice(&chunk);
+            if self
+                .conn
+                .delete_property(self.req_win, self.property)
+                .is_err()
+                || self.conn.flush().is_err()
+            {
+                return None;
+            }
+            if done {
+                return decode_fingerprint(bytes, latin1);
+            }
+        }
+    }
+
+    /// Drain the requestor property, at most `limit` bytes:
+    /// a one-unit peek learns the total first, so an
+    /// oversize value is refused without draining it.
+    fn read_fingerprint_property(&self, format: u32, limit: usize) -> Option<Vec<u8>> {
+        let peek = self
+            .conn
+            .get_property(false, self.req_win, self.property, AtomEnum::ANY, 0, 1)
+            .ok()?
+            .reply()
+            .ok()?;
+        if peek.type_ != format {
+            return None;
+        }
+        let total = peek.value.len().saturating_add(peek.bytes_after as usize);
+        if total > limit {
+            return None;
+        }
+        let mut bytes: Vec<u8> = Vec::with_capacity(total);
+        let mut offset_units: u32 = 0;
+        loop {
+            let want = CHUNK_BYTES.min(limit.saturating_sub(bytes.len()).saturating_add(1));
+            let want_units = (want.div_ceil(4).max(1)) as u32;
+            let reply = self
+                .conn
+                .get_property(
+                    false,
+                    self.req_win,
+                    self.property,
+                    format,
+                    offset_units,
+                    want_units,
+                )
+                .ok()?
+                .reply()
+                .ok()?;
+            if reply.type_ != format || (reply.value.is_empty() && reply.bytes_after > 0) {
+                return None;
+            }
+            bytes.extend_from_slice(&reply.value);
+            if bytes.len() > limit {
+                return None;
+            }
+            if reply.bytes_after == 0 {
+                return Some(bytes);
+            }
+            if reply.value.len() % 4 != 0 {
+                return None;
+            }
+            offset_units = offset_units.checked_add((reply.value.len() / 4) as u32)?;
+        }
+    }
+
+    /// Next conversion reply event before `deadline`,
+    /// queueing XFixes observations that arrive meanwhile
+    /// for the next drain instead of dropping them.
+    fn next_reply_event(&mut self, deadline: Instant) -> Option<Event> {
+        loop {
+            if Instant::now() >= deadline {
+                return None;
+            }
+            match self.conn.poll_for_event() {
+                Ok(Some(Event::XfixesSelectionNotify(event))) => {
+                    if let Some(change) = self.observe_event(&event) {
+                        self.pending.push(change);
+                    }
+                }
+                Ok(Some(event)) => return Some(event),
+                Ok(None) => std::thread::sleep(Duration::from_millis(1)),
+                Err(_) => return None,
+            }
+        }
+    }
+
+    /// Destroy and recreate the fingerprint requestor
+    /// window: aborts an `INCR` transfer and discards any
+    /// late conversion answer addressed to the old window.
+    fn reset_req_win(&mut self) {
+        let _ = self.conn.destroy_window(self.req_win);
+        if let Ok(win) = self.conn.generate_id() {
+            if self
+                .conn
+                .create_window(
+                    x11rb::COPY_DEPTH_FROM_PARENT,
+                    win,
+                    self.root,
+                    0,
+                    0,
+                    1,
+                    1,
+                    0,
+                    WindowClass::COPY_FROM_PARENT,
+                    x11rb::COPY_FROM_PARENT,
+                    &CreateWindowAux::new().event_mask(EventMask::PROPERTY_CHANGE),
+                )
+                .is_ok()
+            {
+                self.req_win = win;
+            }
+        }
+        let _ = self.conn.flush();
+    }
+
     /// Fold every queued selection event into `state`.
     /// `Err` = the connection died; events already folded in
     /// stay folded.
-    fn drain(&self, state: &mut CounterState) -> Result<(), ()> {
+    fn drain(&mut self, state: &mut CounterState) -> Result<(), ()> {
         use std::collections::HashMap;
-        use x11rb::protocol::xfixes::SelectionEvent;
+        // Collect first: a fingerprint verdict is only sound
+        // for the last CLIPBOARD assertion in the drain (an
+        // earlier one's contents have been replaced), which
+        // is known only once the queue is read.
+        let mut changes: Vec<SelectionChange> = std::mem::take(&mut self.pending);
+        let mut collect_failed = false;
+        while changes.len() < MAX_COUNTER_EVENTS_PER_DRAIN {
+            match self.conn.poll_for_event() {
+                Ok(Some(Event::XfixesSelectionNotify(event))) => {
+                    if let Some(change) = self.observe_event(&event) {
+                        changes.push(change);
+                    }
+                }
+                Ok(Some(_)) => continue,
+                Ok(None) => break,
+                Err(_) => {
+                    collect_failed = true;
+                    break;
+                }
+            }
+        }
         // Per-drain pid cache only: window ids are reused
         // after a client disconnects and the destroy events
         // carry no owner window to invalidate by, so a cache
@@ -1162,48 +1790,63 @@ impl CounterWatcher {
         // the previous client's pid.
         let mut pid_cache: HashMap<u32, Option<u32>> = HashMap::new();
         let mut counted = false;
-        for _ in 0..MAX_COUNTER_EVENTS_PER_DRAIN {
-            let event = match self.conn.poll_for_event() {
-                Ok(Some(event)) => event,
-                Ok(None) => return Ok(()),
-                Err(_) => return Err(()),
-            };
-            let Event::XfixesSelectionNotify(event) = event else {
-                continue;
-            };
-            let manager_selection = if event.selection == self.manager_selection {
-                true
-            } else if event.selection == self.clipboard {
-                false
-            } else {
-                continue;
-            };
-            let kind = if event.subtype == SelectionEvent::SET_SELECTION_OWNER {
-                SelectionChangeKind::SetOwner
-            } else {
-                SelectionChangeKind::OwnerGone
-            };
-            let mut pid_of = |window: u32| -> Option<u32> {
-                if let Some(&pid) = pid_cache.get(&window) {
-                    return pid;
-                }
-                let pid = self.pid_of(window);
-                pid_cache.insert(window, pid);
-                pid
-            };
-            counted |= state.observe(
-                SelectionChange {
-                    manager_selection,
-                    kind,
-                    owner: event.owner,
-                    timestamp: event.timestamp,
-                },
-                !counted,
-                &mut pid_of,
-            );
+        for index in 0..changes.len() {
+            let mut change = changes[index];
+            if !counted
+                && !change.manager_selection
+                && change.kind == SelectionChangeKind::SetOwner
+                && change.owner != 0
+                && !changes[index + 1..]
+                    .iter()
+                    .any(|later| !later.manager_selection)
+            {
+                change.content = self.content_verdict(state, &change, &mut pid_cache);
+            }
+            let mut pid_of = |window: u32| self.cached_pid(&mut pid_cache, window);
+            counted |= state.observe(change, !counted, &mut pid_of);
         }
-        Ok(())
+        if collect_failed {
+            Err(())
+        } else {
+            Ok(())
+        }
     }
+}
+
+/// Outcome of asking the current owner for one fingerprint
+/// format.
+enum FingerprintRead {
+    Text(String),
+    /// Owner refused this format; try the next.
+    Refused,
+    /// Slow, oversize, wrong-typed or failed: no
+    /// fingerprint, timing rules alone.
+    Failed,
+}
+
+/// Decode fingerprint bytes as the capped reader does, so
+/// the same text served as UTF-8 by one owner and Latin-1
+/// by a preserver hashes identically. Invalid UTF-8 in an
+/// advertised format is no fingerprint, not empty text.
+fn decode_fingerprint(bytes: Vec<u8>, latin1: bool) -> Option<String> {
+    if latin1 {
+        Some(bytes.into_iter().map(|b| b as char).collect())
+    } else {
+        String::from_utf8(bytes).ok()
+    }
+}
+
+/// FNV-1a over the decoded text. Only equality within this
+/// process is meaningful, beside the length; an owner
+/// crafting a collision can only make its own assertion
+/// read as a preserve of contents it already controls.
+fn fingerprint_hash(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
 }
 
 #[cfg(test)]
@@ -1334,6 +1977,7 @@ mod tests {
             kind: SelectionChangeKind::SetOwner,
             owner,
             timestamp,
+            content: ContentVerdict::Unknown,
         }
     }
     fn clip_gone(timestamp: u32) -> SelectionChange {
@@ -1342,6 +1986,7 @@ mod tests {
             kind: SelectionChangeKind::OwnerGone,
             owner: 0,
             timestamp,
+            content: ContentVerdict::Unknown,
         }
     }
     fn manager(owner: u32, timestamp: u32) -> SelectionChange {
@@ -1350,6 +1995,13 @@ mod tests {
             kind: SelectionChangeKind::SetOwner,
             owner,
             timestamp,
+            content: ContentVerdict::Unknown,
+        }
+    }
+    fn clip_content(owner: u32, timestamp: u32, content: ContentVerdict) -> SelectionChange {
+        SelectionChange {
+            content,
+            ..clip(owner, timestamp)
         }
     }
     fn manager_gone(timestamp: u32) -> SelectionChange {
@@ -1358,6 +2010,7 @@ mod tests {
             kind: SelectionChangeKind::OwnerGone,
             owner: 0,
             timestamp,
+            content: ContentVerdict::Unknown,
         }
     }
 
@@ -1521,7 +2174,8 @@ mod tests {
             vec![1, 1, 1, 1, 2]
         );
         // Boundary: at the grace bound suppressed, past it
-        // counted — the slow preserver residual, pinned.
+        // counted when no fingerprint vouches for the text
+        // — the slow preserver residual, pinned.
         assert_eq!(
             counter_counts(
                 &[clip(10, 0), clip_gone(10_000), clip(70, 10_500)],
@@ -1719,6 +2373,179 @@ mod tests {
             ),
             vec![0, 1, 1]
         );
+    }
+
+    #[test]
+    fn counter_grace_different_text_counts() {
+        // A different owner asserting different text inside
+        // the grace window is not preserving the anchored
+        // contents: it counts, earns no preserver strike
+        // (the same process doing it again counts again,
+        // never learned), and anchors the window itself, so
+        // a preserving takeover of the new contents right
+        // after it is still suppressed.
+        assert_eq!(
+            counter_counts(
+                &[
+                    clip(10, 0),
+                    clip_content(20, 100, ContentVerdict::TextDiffers),
+                    clip(70, 200),
+                    clip_content(20, 10_000, ContentVerdict::TextDiffers),
+                    clip_content(20, 20_000, ContentVerdict::TextDiffers),
+                    clip_content(20, 30_000, ContentVerdict::TextDiffers),
+                ],
+                &[(10, 100), (20, 200), (70, 700)]
+            ),
+            vec![1, 2, 2, 3, 4, 5]
+        );
+        // Identical text inside the window stays suppressed
+        // like a takeover — the same-text false negative no
+        // signal separates from a preserve.
+        assert_eq!(
+            counter_counts(
+                &[
+                    clip(10, 0),
+                    clip_content(20, 100, ContentVerdict::TextMatches)
+                ],
+                &[(10, 100), (20, 200)]
+            ),
+            vec![1, 1]
+        );
+        // Different text after an owner death inside the
+        // window counts too: the contents changed, they
+        // were not preserved.
+        assert_eq!(
+            counter_counts(
+                &[
+                    clip(10, 0),
+                    clip_gone(10_000),
+                    clip_content(20, 10_100, ContentVerdict::TextDiffers)
+                ],
+                &[(10, 100), (20, 200)]
+            ),
+            vec![1, 1, 2]
+        );
+    }
+
+    #[test]
+    fn counter_slow_death_preserve_with_matching_text_suppressed() {
+        // The anchored owner dies and a preserver re-owns
+        // identical text well past the grace window: with a
+        // fingerprint verdict it is suppressed and earns a
+        // strike, so three such preserves learn the process
+        // and its later slow assertion is suppressed even
+        // with no death anchor. Another process still counts.
+        assert_eq!(
+            counter_counts(
+                &[
+                    clip(10, 0),
+                    clip_gone(10_000),
+                    clip_content(70, 60_000, ContentVerdict::TextMatches),
+                    clip(10, 100_000),
+                    clip_gone(110_000),
+                    clip_content(70, 160_000, ContentVerdict::TextMatches),
+                    clip(10, 200_000),
+                    clip_gone(210_000),
+                    clip_content(70, 260_000, ContentVerdict::TextMatches),
+                    clip(70, 300_000),
+                    clip(20, 310_000),
+                ],
+                &[(10, 100), (70, 700), (20, 200)]
+            ),
+            vec![1, 1, 1, 2, 2, 2, 3, 3, 3, 3, 4]
+        );
+        // Different text after the death, however slow, is
+        // a copy; unknown text keeps the old timing rule.
+        assert_eq!(
+            counter_counts(
+                &[
+                    clip(10, 0),
+                    clip_gone(10_000),
+                    clip_content(20, 60_000, ContentVerdict::TextDiffers)
+                ],
+                &[(10, 100), (20, 200)]
+            ),
+            vec![1, 1, 2]
+        );
+        // Identical text with no death — a slow immediate
+        // takeover while the copied owner is still alive —
+        // counts: in principle indistinguishable from the
+        // genuine same-text re-copy, pinned.
+        assert_eq!(
+            counter_counts(
+                &[
+                    clip(10, 0),
+                    clip_content(70, 60_000, ContentVerdict::TextMatches)
+                ],
+                &[(10, 100), (70, 700)]
+            ),
+            vec![1, 2]
+        );
+        // A counted assertion after the death clears the
+        // death anchor: a later identical-text assertion
+        // is the alive-owner shape again and counts.
+        assert_eq!(
+            counter_counts(
+                &[
+                    clip(10, 0),
+                    clip_gone(10_000),
+                    clip(20, 60_000),
+                    clip_content(70, 120_000, ContentVerdict::TextMatches)
+                ],
+                &[(10, 100), (20, 200), (70, 700)]
+            ),
+            vec![1, 1, 2, 3]
+        );
+        // Exemptions: another window of the dead owner's
+        // process re-copying identical text counts, as does
+        // this process's own assertion (the dance restore).
+        assert_eq!(
+            counter_counts(
+                &[
+                    clip(10, 0),
+                    clip_gone(10_000),
+                    clip_content(11, 60_000, ContentVerdict::TextMatches)
+                ],
+                &[(10, 100), (11, 100)]
+            ),
+            vec![1, 1, 2]
+        );
+        assert_eq!(
+            counter_counts_own(
+                &[
+                    clip(10, 0),
+                    clip_gone(10_000),
+                    clip_content(12, 60_000, ContentVerdict::TextMatches)
+                ],
+                &[(10, 100), (12, 900)],
+                900,
+                true,
+            ),
+            vec![1, 1, 2]
+        );
+        // The dead owner's window id reused by a different
+        // process is still the preserve; the same window
+        // and process re-asserting identical text is the
+        // same-text re-copy and counts. The pid map is
+        // per-change in reality (the watcher resolves it at
+        // drain time), so the reused id maps to the new
+        // process here and the anchor's pid is the one
+        // recorded when it was counted.
+        let mut state = CounterState {
+            own_pid: u32::MAX,
+            ..CounterState::default()
+        };
+        let mut pid_of = |_: u32| Some(100);
+        state.observe(clip(10, 0), true, &mut pid_of);
+        state.observe(clip_gone(10_000), true, &mut pid_of);
+        // Same window id, now owned by another process.
+        let mut pid_of = |_: u32| Some(700);
+        state.observe(
+            clip_content(10, 60_000, ContentVerdict::TextMatches),
+            true,
+            &mut pid_of,
+        );
+        assert_eq!(state.count, 1);
     }
 
     /// Real X11 round-trip for the change counter — run alone
@@ -2020,6 +2847,158 @@ mod tests {
         let preserver = spawn_preserver();
         assert_ne!(counter.counter(), Some(after_copy2));
         kill_preserver(preserver);
+    }
+
+    /// Fingerprint verdicts against real serving owners in
+    /// second processes — run alone under a virtual display:
+    /// `xvfb-run -a cargo test -p openrecorder-engine --lib --
+    /// --ignored --exact
+    /// backends::linux_x11_clipboard::tests::x11_clipboard_counter_fingerprint_verdicts`
+    ///
+    /// A preserver re-owning identical text well past the
+    /// grace window after the owner's death is suppressed by
+    /// the fingerprint (timing alone counted it, as the
+    /// unclaimed-preserver test above pins for a non-serving
+    /// owner); a genuine different-text assertion inside the
+    /// grace window counts despite the timing pattern.
+    #[test]
+    #[ignore = "needs an X11 DISPLAY (xvfb-run); owns CLIPBOARD, run alone"]
+    fn x11_clipboard_counter_fingerprint_verdicts() {
+        assert!(std::env::var_os("DISPLAY").is_some(), "DISPLAY required");
+        // Fork an owner serving `text` as UTF8_STRING and
+        // holding CLIPBOARD until killed; returns its pid
+        // once the assertion is visible on the server.
+        fn spawn_owner(text: &'static str) -> i32 {
+            use x11rb::protocol::xproto::{PropMode, SelectionNotifyEvent, SELECTION_NOTIFY_EVENT};
+            use x11rb::wrapper::ConnectionExt as _;
+            let mut fds = [0i32; 2];
+            assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+            let pid = unsafe { libc::fork() };
+            assert!(pid >= 0, "fork failed");
+            if pid == 0 {
+                unsafe { libc::close(fds[0]) };
+                let (conn, screen) = x11rb::connect(None).unwrap();
+                let root = conn.setup().roots[screen].root;
+                let intern = |name: &str| {
+                    conn.intern_atom(false, name.as_bytes())
+                        .unwrap()
+                        .reply()
+                        .unwrap()
+                        .atom
+                };
+                let clipboard = intern("CLIPBOARD");
+                let utf8 = intern("UTF8_STRING");
+                let win = conn.generate_id().unwrap();
+                conn.create_window(
+                    x11rb::COPY_DEPTH_FROM_PARENT,
+                    win,
+                    root,
+                    0,
+                    0,
+                    1,
+                    1,
+                    0,
+                    WindowClass::COPY_FROM_PARENT,
+                    x11rb::COPY_FROM_PARENT,
+                    &CreateWindowAux::new(),
+                )
+                .unwrap();
+                conn.set_selection_owner(win, clipboard, Time::CURRENT_TIME)
+                    .unwrap();
+                conn.flush().unwrap();
+                assert_eq!(
+                    conn.get_selection_owner(clipboard)
+                        .unwrap()
+                        .reply()
+                        .unwrap()
+                        .owner,
+                    win
+                );
+                let byte = [1u8; 1];
+                unsafe { libc::write(fds[1], byte.as_ptr().cast(), 1) };
+                let deadline = Instant::now() + Duration::from_secs(30);
+                while Instant::now() < deadline {
+                    match conn.poll_for_event() {
+                        Ok(Some(Event::SelectionRequest(event))) => {
+                            let mut property = u32::from(AtomEnum::NONE);
+                            if event.target == utf8 {
+                                let _ = conn.change_property8(
+                                    PropMode::REPLACE,
+                                    event.requestor,
+                                    event.property,
+                                    event.target,
+                                    text.as_bytes(),
+                                );
+                                property = event.property;
+                            }
+                            let _ = conn.send_event(
+                                false,
+                                event.requestor,
+                                EventMask::NO_EVENT,
+                                SelectionNotifyEvent {
+                                    response_type: SELECTION_NOTIFY_EVENT,
+                                    sequence: event.sequence,
+                                    time: event.time,
+                                    requestor: event.requestor,
+                                    selection: event.selection,
+                                    target: event.target,
+                                    property,
+                                },
+                            );
+                            let _ = conn.flush();
+                        }
+                        Ok(_) => std::thread::sleep(Duration::from_millis(1)),
+                        Err(_) => break,
+                    }
+                }
+                unsafe { libc::_exit(0) };
+            }
+            unsafe { libc::close(fds[1]) };
+            let mut byte = [0u8; 1];
+            let read = unsafe { libc::read(fds[0], byte.as_mut_ptr().cast(), 1) };
+            unsafe { libc::close(fds[0]) };
+            assert_eq!(read, 1, "owner child did not assert");
+            pid
+        }
+        fn kill_owner(pid: i32) {
+            unsafe {
+                libc::kill(pid, libc::SIGKILL);
+                let mut status = 0;
+                libc::waitpid(pid, &mut status, 0);
+            }
+        }
+
+        let mut counter = ClipboardChangeCounter::new();
+        let baseline = counter
+            .counter()
+            .expect("Xvfb provides XFixes + XRes, counter must be offered");
+        // Owner copies; the poll that counts it also captures
+        // its text fingerprint while it is still current.
+        let owner = spawn_owner("hello-preserve");
+        let after_copy = counter.counter().unwrap();
+        assert_ne!(after_copy, baseline);
+        // Owner dies; the death alone does not count.
+        kill_owner(owner);
+        assert_eq!(counter.counter(), Some(after_copy));
+        // Slow preserver, well past the grace window, serving
+        // identical text: suppressed by the fingerprint.
+        std::thread::sleep(Duration::from_millis(700));
+        let preserver = spawn_owner("hello-preserve");
+        assert_eq!(counter.counter(), Some(after_copy));
+        kill_owner(preserver);
+        assert_eq!(counter.counter(), Some(after_copy));
+        // A genuine copy of different text counts, and its
+        // fingerprint is captured at that poll...
+        let copy = spawn_owner("world-copy");
+        let after_world = counter.counter().unwrap();
+        assert_ne!(after_world, after_copy);
+        // ...so a different owner asserting different text
+        // inside the grace window counts too, where timing
+        // alone suppressed it.
+        let other = spawn_owner("other-copy");
+        assert_ne!(counter.counter(), Some(after_world));
+        kill_owner(copy);
+        kill_owner(other);
     }
 
     /// A fake selection owner for the Xvfb round-trip below:
