@@ -969,7 +969,10 @@ impl Inner {
         // slots until its LAST `resume_main_hotkeys` — the playback and
         // recording finish paths call this unconditionally and must not
         // re-arm early while a `ShowDialog` still holds the owner.
-        if self.main_hotkeys_suspended() {
+        // A live recording owns the slots too (stop/pause chords): the
+        // mains must never arm over it, whatever path asks — the
+        // finish tail calls this only after the recorder is taken.
+        if self.main_hotkeys_suspended() || self.is_recording() {
             return;
         }
         let s = self.settings();
@@ -995,13 +998,16 @@ impl Inner {
 
     /// `UnregisterHotKeys()` for a modal suspend — depth-counted so
     /// nested dialogs each need their own [`Inner::resume_main_hotkeys`]
-    /// before the mains come back. The depth is mirrored into the
+    /// before any chord comes back. The depth is mirrored into the
     /// playback engine BEFORE `clear_armed_hotkeys` drops every OS
     /// chord: while it is up the engine refuses every playback
     /// re-arm (WAIT FOR USER resume tail, playback start,
     /// stopped-strip restore), so the abort/pause chords cannot
     /// resurrect under the dialog the way the mains already could
-    /// not.
+    /// not. The recording stop/pause pair refuses the same way
+    /// ([`Inner::register_recording_hotkeys`]); whichever owner is
+    /// live at the last resume — recording, playback, or idle —
+    /// gets its own chords back, never another owner's.
     fn suspend_main_hotkeys(&self) {
         self.main_hotkey_suspend.fetch_add(1, Ordering::SeqCst);
         if let Some(engine) = self.engine() {
@@ -1033,7 +1039,17 @@ impl Inner {
             engine.resume_playback_hotkeys_suspend();
         }
         if prev == 1 {
-            if self.playback_blocks_recording()
+            if self.is_recording() {
+                // A live recording owns the chord slots: the modal
+                // held its stop/pause chords down (or the session
+                // started under the modal and never armed them), so
+                // this resume owes those back — arming the mains
+                // instead would leave the stop chord dead for the
+                // rest of the session with PLAY / STEP live over the
+                // recording strip. The finish tail re-arms the mains
+                // when the session ends.
+                self.register_recording_hotkeys();
+            } else if self.playback_blocks_recording()
                 && !self.playback_tail_done.load(Ordering::SeqCst)
             {
                 // Playback owns the chord slots (live run, or the
@@ -1067,7 +1083,14 @@ impl Inner {
                 engine.resume_playback_hotkeys_suspend();
             }
         }
-        self.register_main_hotkeys();
+        // Unreachable at the startup gate, but keep the slot-owner
+        // rule total: a live session gets its recording chords back,
+        // never the mains over it.
+        if self.is_recording() {
+            self.register_recording_hotkeys();
+        } else {
+            self.register_main_hotkeys();
+        }
     }
 
     /// `true` while a modal suspend holds the main hotkeys down.
@@ -1075,15 +1098,35 @@ impl Inner {
         self.main_hotkey_suspend.load(Ordering::SeqCst) > 0
     }
 
-    /// `RegisterRecordingHotkeys` — AbortRecKey only; RecordKey stays
-    /// registered (it is the pause/resume hotkey while recording).
+    /// The recording session's chord pair: AbortRecKey (stop) first,
+    /// then RecordKey re-armed as the pause/resume hotkey — the
+    /// specified `RecordForm_Load` order, so a chord collision keeps
+    /// the STOP hotkey and drops pause, never the inverse. The pause
+    /// arm is silent (a lost chord race drops pause, never warns).
+    ///
+    /// Refuses while a modal suspend is up, mirroring
+    /// [`Inner::register_main_hotkeys`] and the playback engine's
+    /// suspend: a session started under a dialog must not arm
+    /// stop/pause behind it (a press there would stop/pause from
+    /// behind the modal and steal the chord it is capturing). The
+    /// last modal resume arms the pair for the still-live session.
     fn register_recording_hotkeys(&self) {
+        if self.main_hotkeys_suspended() {
+            return;
+        }
         let s = self.settings();
         self.register_hotkey(
             s.abort_rec_key,
             s.abort_rec_key_mod,
             "STOP RECORDING",
             HotkeyAction::AbortRecording,
+        );
+        self.register_hotkey_inner(
+            s.record_key,
+            s.record_key_mod,
+            "RECORD",
+            HotkeyAction::RecordToggle,
+            false,
         );
     }
 
@@ -1694,13 +1737,11 @@ impl Inner {
         // `note_input_source_ready` samples at 2 ms resolution.
         self.host.time_begin_period(2);
 
-        // Specified RecordForm_Load: `_hkAbort` registers BEFORE `_hkPause`
-        // on RecordKey — a chord collision keeps the ABORT hotkey and
-        // drops pause, the inverse of keeping the idle RECORD binding.
-        // Re-arming RecordToggle after abort also restores the pause
-        // hotkey when RecordKey lost idle registration to PLAY.
-        // `_hkPause` registers silently after `_hkAbort` — a lost
-        // chord race drops pause, never abort (and never warns).
+        // The stop/pause pair arms abort-first, pause silently after
+        // (see `register_recording_hotkeys`) — re-arming RecordToggle
+        // after abort also restores the pause hotkey when RecordKey
+        // lost idle registration to PLAY. Under a modal suspend the
+        // pair stays down until the last resume arms it.
         //
         // macOS ordering constraint: the hotkey `CGEventTap` is created
         // lazily on first registration and `HeadInsertEventTap` makes
@@ -1712,13 +1753,6 @@ impl Inner {
         // hooks. With the tap created second it would swallow the
         // keyDown first and the trim would delete an unrelated command.
         self.register_recording_hotkeys();
-        self.register_hotkey_inner(
-            s.record_key,
-            s.record_key_mod,
-            "RECORD",
-            HotkeyAction::RecordToggle,
-            false,
-        );
 
         // Install the platform input tap (CGEventTap on macOS, LL hooks on
         // Windows) that feeds the recorder. A refusal rolls the session
@@ -2850,8 +2884,9 @@ impl RecorderApp {
         self.inner.clear_armed_hotkeys();
     }
 
-    /// `RegisterHotKeys()` — re-arms the main hotkeys after a modal
-    /// suspend (recording hotkeys re-arm via `finish_recording` like the specified).
+    /// `RegisterHotKeys()` — re-arms the main hotkeys (refused under
+    /// a modal suspend or over a live recording, whose stop/pause
+    /// pair owns the slots until the finish tail).
     pub fn register_main_hotkeys_pub(&self) {
         self.inner.register_main_hotkeys();
     }
@@ -3498,6 +3533,138 @@ mod tests {
         assert!(wait_for(|| app.playback_state().finished));
         app.playback_strip_close();
         assert!(wait_for(|| app.main_window_visible()));
+    }
+
+    #[test]
+    fn modal_suspend_during_recording_restores_record_chords_on_resume() {
+        // A modal dialog suspending every chord mid-recording owns
+        // the chord slots until it closes: the stop/pause chords stay
+        // dead under it, and the LAST resume owes the RECORDING chords
+        // back — not the mains. Arming the mains there would leave
+        // the stop chord dead for the rest of the session while PLAY
+        // / STEP sit live over the recording strip.
+        let (app, host) = test_app();
+        let s = Settings::default();
+        assert_eq!(app.record_start_replace(), RecordStartOutcome::Started);
+        // Nested modals open mid-recording.
+        app.suspend_main_hotkeys_pub();
+        app.suspend_main_hotkeys_pub();
+        for vk in [
+            s.abort_rec_key,
+            s.record_key,
+            s.pause_play_key,
+            s.step_by_step_play_key,
+        ] {
+            assert!(
+                !host.press_registered_hotkey(vk),
+                "chord {vk:#x} live under a modal suspend during recording"
+            );
+        }
+        assert!(app.is_recording(), "session must survive the suspend");
+        // First resume: one suspend still outstanding, still dead.
+        assert!(app.resume_main_hotkeys_pub());
+        assert!(!host.press_registered_hotkey(s.abort_rec_key));
+        assert!(!host.press_registered_hotkey(s.record_key));
+        // Last resume: recording chords back, mains stay down.
+        assert!(app.resume_main_hotkeys_pub());
+        assert!(
+            !host.press_registered_hotkey(s.pause_play_key),
+            "PLAY armed mid-recording on modal resume"
+        );
+        assert!(
+            !host.press_registered_hotkey(s.step_by_step_play_key),
+            "STEP armed mid-recording on modal resume"
+        );
+        assert!(
+            host.press_registered_hotkey(s.record_key),
+            "pause chord not re-armed on modal resume"
+        );
+        assert!(app.record_state().paused);
+        assert!(host.press_registered_hotkey(s.record_key));
+        assert!(!app.record_state().paused);
+        assert!(
+            host.press_registered_hotkey(s.abort_rec_key),
+            "stop chord not re-armed on modal resume"
+        );
+        assert!(!app.is_recording());
+        // Finish tail restored the mains (empty collection: PLAY is
+        // armed but starts nothing).
+        assert!(host.press_registered_hotkey(s.pause_play_key));
+        assert!(!app.is_playing());
+    }
+
+    #[test]
+    fn recording_started_under_modal_suspend_arms_no_chords_until_resume() {
+        // A recording started while a modal suspend is up (queued
+        // request / confirmed overwrite behind a dialog) must not arm
+        // its stop/pause chords under the dialog — a press there
+        // would stop/pause from behind the modal and steal the chord
+        // it is capturing. The last resume arms the recording chords
+        // for the still-live session instead of the mains.
+        let (app, host) = test_app();
+        let s = Settings::default();
+        app.suspend_main_hotkeys_pub();
+        assert_eq!(app.record_start_replace(), RecordStartOutcome::Started);
+        for vk in [
+            s.abort_rec_key,
+            s.record_key,
+            s.pause_play_key,
+            s.step_by_step_play_key,
+        ] {
+            assert!(
+                !host.press_registered_hotkey(vk),
+                "chord {vk:#x} armed under a modal suspend at record start"
+            );
+        }
+        assert!(app.is_recording());
+        assert!(app.resume_main_hotkeys_pub());
+        assert!(
+            !host.press_registered_hotkey(s.pause_play_key),
+            "PLAY armed mid-recording on modal resume"
+        );
+        assert!(
+            !host.press_registered_hotkey(s.step_by_step_play_key),
+            "STEP armed mid-recording on modal resume"
+        );
+        assert!(
+            host.press_registered_hotkey(s.abort_rec_key),
+            "stop chord not armed on modal resume"
+        );
+        assert!(!app.is_recording());
+        assert!(host.press_registered_hotkey(s.pause_play_key));
+        assert!(!app.is_playing());
+    }
+
+    #[test]
+    fn recording_stopped_under_modal_suspend_leaves_mains_to_resume() {
+        // Pin: a session that ends under a modal suspend must not
+        // resurrect anything — the finish tail's main re-arm is
+        // refused, the stop chord stays dead after the resume (no
+        // session to stop), and the last resume owes the mains.
+        let (app, host) = test_app();
+        let s = Settings::default();
+        assert_eq!(app.record_start_replace(), RecordStartOutcome::Started);
+        app.suspend_main_hotkeys_pub();
+        app.record_stop_from_strip();
+        assert!(!app.is_recording());
+        for vk in [
+            s.abort_rec_key,
+            s.record_key,
+            s.pause_play_key,
+            s.step_by_step_play_key,
+        ] {
+            assert!(
+                !host.press_registered_hotkey(vk),
+                "chord {vk:#x} resurrected by a finish under a modal suspend"
+            );
+        }
+        assert!(app.resume_main_hotkeys_pub());
+        assert!(
+            !host.press_registered_hotkey(s.abort_rec_key),
+            "stop chord resurrected after the session already ended"
+        );
+        assert!(host.press_registered_hotkey(s.pause_play_key));
+        assert!(!app.is_playing());
     }
 
     #[test]
