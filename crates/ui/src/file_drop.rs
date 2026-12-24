@@ -1141,6 +1141,59 @@ mod tests {
         }
     }
 
+    #[test]
+    fn path_notice_line_escapes_the_full_invisible_set() {
+        // Beyond zero-width/soft-hyphen: the Arabic letter mark,
+        // combining grapheme joiner, line/paragraph separators,
+        // bidi isolates, an unassigned invisible-operator slot,
+        // interlinear annotation anchors, the language tag, a tag
+        // char outside a flag sequence, the Mongolian vowel
+        // separator and a Khmer inherent vowel all escape, so a
+        // crafted name cannot hide inside or reorder its notice.
+        let evil = Path::new(
+            "/tmp/a\u{61c}b\u{34f}c\u{2028}d\u{2029}e\u{2066}f\u{2069}g\u{2065}h\
+             \u{fff9}i\u{e0001}j\u{e0067}k\u{180e}l\u{17b4}m.mcr",
+        );
+        let line = path_notice_line(evil);
+        assert_eq!(
+            line,
+            "/tmp/a\\u{61c}b\\u{34f}c\\u{2028}d\\u{2029}e\\u{2066}f\\u{2069}g\\u{2065}h\
+             \\u{fff9}i\\u{e0001}j\\u{e0067}k\\u{180e}l\\u{17b4}m.mcr"
+        );
+        assert_eq!(line.lines().count(), 1, "{line:?}");
+        // Re-rendering through `notices_text` stays idempotent.
+        assert_eq!(notices_text(std::slice::from_ref(&line)), line);
+        // Blank placeholders outside their script escape too: a
+        // Hangul filler and the braille blank between Latin
+        // letters, a stray variation selector and a Mongolian
+        // free variation selector after a Latin letter.
+        let stray = Path::new("/tmp/a\u{3164}b\u{2800}c \u{fe0f}d\u{180b}e.mcr");
+        assert_eq!(
+            path_notice_line(stray),
+            "/tmp/a\\u{3164}b\\u{2800}c \\u{fe0f}d\\u{180b}e.mcr"
+        );
+        // The same chars inside their script spelling render as
+        // written: a subdivision-flag tag sequence, a Hangul
+        // filler beside Hangul, the braille blank between cells
+        // and a Mongolian selector after a Mongolian letter.
+        for name in [
+            "/tmp/\u{1f3f4}\u{e0067}\u{e0062}\u{e0065}\u{e006e}\u{e0067}\u{e007f}.mcr",
+            "/tmp/\u{ac00}\u{3164}\u{ac00}.mcr",
+            "/tmp/\u{2801}\u{2800}\u{2801}.mcr",
+            "/tmp/\u{1820}\u{180b}.mcr",
+        ] {
+            assert_eq!(path_notice_line(Path::new(name)), name, "{name:?}");
+        }
+        // Notice mode escapes even a joining ZWJ (unlike the
+        // title/label rendering): names differing only by one
+        // stay visibly distinct in the dialog/log.
+        let joined = Path::new("/tmp/\u{1f468}\u{200d}\u{1f469}.mcr");
+        assert_eq!(
+            path_notice_line(joined),
+            "/tmp/\u{1f468}\\u{200d}\u{1f469}.mcr"
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn dropped_name_with_zero_width_cannot_impersonate_a_plain_name() {
