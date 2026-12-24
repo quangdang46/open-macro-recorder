@@ -7,6 +7,29 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Three more audit slices merged 2026-12-24
+  (merged head 64f2e1e1, targeted green `-j1`:
+  engine lib keyboard/repeat-clipboard/window
+  stop 7/0; window slice cross-check Windows +
+  macOS pass): KEYBOARD gained the missing entry
+  stop gate — no fresh KeyDown/KeyPress injection,
+  phantom held-input entry or pause after abort,
+  while KeyUp still releases a key pressed before
+  the stop; REPEAT clipboard-count now skips the
+  read when already stopped and re-checks after a
+  blocking read, so an aborted command queues no
+  warning, burns no one-shot dedup slot and does
+  not rewrite the repeat count; and window
+  commands (CLOSE/SWITCH/MOVE, IF/WAIT FOR WINDOW)
+  re-check stop after regex warnings and backend
+  enumeration/legs, suppressing backend warnings
+  and invalid-pattern dialogs after abort with
+  dedup slots kept. Residuals: REPEAT random
+  upper-limit dialog has no entry stop check,
+  undo slot still lost when field readback
+  mismatches, Windows/macOS window arms
+  cross-checked only (DOC-20), maintainer
+  decisions, glyph/halftone oracle.
+- Three more audit slices merged 2026-12-24
   (merged head 86b68cc8, targeted green `-j1`:
   engine lib delete/copy-stop + mouse_relative
   5/0, ui lib undo/redo 68/0): DELETE/COPY
