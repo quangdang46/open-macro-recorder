@@ -928,11 +928,13 @@ fn invalid_hourly_interval(m: &ScheduledMacro) -> Option<String> {
 /// it can. Only a hand-edited store reaches this — the dialog
 /// picker yields real dates, and [`ScheduledMacro::at_first_run`]
 /// emits empty rather than an unparseable string. The check is
-/// deliberately narrow: a string that plainly states a numeric
-/// date — the ISO forms [`first_run_parsed`] accepts, a near-ISO
-/// variant of one, or another numeric spelling (slash/dot
-/// separated in any component order, compact `yyyyMMdd`) — that
-/// the parser still declines, because a component names a
+/// deliberately narrow: a string that plainly states a date —
+/// the ISO forms [`first_run_parsed`] accepts, a near-ISO
+/// variant of one, another numeric spelling (slash/dot
+/// separated in any component order, compact `yyyyMMdd`,
+/// mixed separators), a month-name spelling (`30 Feb 2099`),
+/// or an ISO week/ordinal date (`2099-W06-1`, `2099-060`) —
+/// that the parser still declines, because a component names a
 /// date/time that does not exist (Feb 30, Apr 31, month 13,
 /// day 0, hour 25, minute 60, a year outside 1..=9999, a zone
 /// offset beyond ±14:00) or because the spelling itself is
@@ -955,22 +957,30 @@ fn invalid_first_run(m: &ScheduledMacro) -> Option<String> {
     ))
 }
 
-/// Whether `s` plainly states a numeric date, in any spelling a
+/// Whether `s` plainly states a date, in any spelling a
 /// hand-edited store might use: three numeric components joined
-/// by `-`, `/` or `.` (the slash/dot forms need a 4-digit year
-/// component, or a 2-digit year last, so a version-like `1.2.3`
-/// stays garbage), or a compact 8-digit `yyyyMMdd`; optionally
-/// followed by a `T`/`t`/whitespace-separated numeric time
-/// (seconds and a `.`/`,` fraction optional, AM/PM allowed, a
-/// compact `HHmm`/`HHmmss` time after a compact date) and/or a
-/// zone (`Z`/`z`, `±H`, `±HH`, `±HHMM`, `±HHMMSS`, `±H:MM`,
-/// `±HH:MM`, `±HH:MM:SS`). Component RANGES and component ORDER
-/// are not judged here — a shaped string that
-/// [`first_run_parsed`] still declines names a date/time that
-/// does not exist, converts out of the supported year range,
-/// or uses a spelling the parser does not support, which is
-/// exactly what [`invalid_first_run`] refuses rather than
-/// silently replacing with the fallback day.
+/// by `-`, `/`, `.`, `_`, whitespace or (year-first) `:` —
+/// separators may mix, and the non-dash forms need a 4-digit
+/// year component, or a 2-digit year last, so a version-like
+/// `1.2.3` stays garbage — a compact 8-digit `yyyyMMdd`, a
+/// month-name date in any component order (`30 Feb 2099`,
+/// `Feb 30, 2099`, ordinal day suffixes, an optional weekday
+/// prefix), or an ISO week/ordinal date (`2099-W06-1`,
+/// `2099W061`, `2099-060`, `2099060`); optionally followed by
+/// a `T`/`t`/whitespace-separated numeric time (seconds and a
+/// `.`/`,` fraction optional, AM/PM allowed, a compact
+/// `HHmm`/`HHmmss` time after a compact date) and/or a zone
+/// (`Z`/`z`, `±H`, `±HH`, `±HHMM`, `±HHMMSS`, `±H:MM`,
+/// `±HH:MM`, `±HH:MM:SS`, or a zone abbreviation like `UTC`).
+/// Component RANGES and component ORDER are not judged here —
+/// a shaped string that [`first_run_parsed`] still declines
+/// names a date/time that does not exist, converts out of the
+/// supported year range, or uses a spelling the parser does
+/// not support, which is exactly what [`invalid_first_run`]
+/// refuses rather than silently replacing with the fallback
+/// day. An incomplete statement (a bare month-year, a bare
+/// time, an unknown month word) is not shaped and keeps the
+/// garbage fallback.
 fn date_shaped_first_run(s: &str) -> bool {
     fn digits(b: &[u8], pos: &mut usize) -> usize {
         let start = *pos;
@@ -1002,6 +1012,28 @@ fn date_shaped_first_run(s: &str) -> bool {
             _ => false,
         }
     }
+    /// A zone abbreviation (`UTC`, `ICT`, `EST`, …) at `pos`,
+    /// optionally followed by a numeric offset (`UTC+07:00`),
+    /// ending the string. A known list, so a trailing garbage
+    /// word after a date does not count as a zone.
+    fn zone_abbrev(b: &[u8], pos: usize) -> bool {
+        const ZONES: &[&str] = &[
+            "UT", "UTC", "GMT", "EST", "EDT", "CST", "CDT", "MST", "MDT", "PST", "PDT", "AKST",
+            "AKDT", "HST", "HAST", "HADT", "CET", "CEST", "EET", "EEST", "BST", "IST", "JST",
+            "KST", "AEST", "AEDT", "ACST", "ACDT", "AWST", "NZST", "NZDT", "MSK", "SAST", "ICT",
+            "WIB", "WITA", "WIT", "SST", "CHST",
+        ];
+        let start = pos;
+        let mut end = pos;
+        while b.get(end).is_some_and(u8::is_ascii_alphabetic) {
+            end += 1;
+        }
+        end > start
+            && ZONES
+                .iter()
+                .any(|z| b[start..end].eq_ignore_ascii_case(z.as_bytes()))
+            && zone(b, end)
+    }
     /// After a time: optional whitespace, an optional AM/PM
     /// marker, optional whitespace, then a zone or the end.
     fn tail(b: &[u8], mut pos: usize) -> bool {
@@ -1018,7 +1050,7 @@ fn date_shaped_first_run(s: &str) -> bool {
                 pos += 1;
             }
         }
-        zone(b, pos)
+        zone(b, pos) || zone_abbrev(b, pos)
     }
     /// A colon time at `pos` (`HH:MM`, seconds and fraction
     /// optional) plus its [`tail`].
@@ -1061,21 +1093,231 @@ fn date_shaped_first_run(s: &str) -> bool {
                 }
                 time(b, start)
             }
-            Some(c) if c.is_ascii_whitespace() => {
+            Some(c) if c.is_ascii_whitespace() || *c == b',' => {
                 let mut start = pos;
-                while b.get(start).is_some_and(u8::is_ascii_whitespace) {
+                while b
+                    .get(start)
+                    .is_some_and(|c| c.is_ascii_whitespace() || *c == b',')
+                {
                     start += 1;
                 }
                 match b.get(start) {
                     Some(c) if c.is_ascii_digit() => time(b, start),
-                    _ => zone(b, start),
+                    _ => zone(b, start) || zone_abbrev(b, start),
                 }
             }
-            _ => zone(b, pos),
+            _ => zone(b, pos) || zone_abbrev(b, pos),
         }
     }
 
+    /// End of a month-name date at the start of `b`, or `None`
+    /// when the string does not state one: an optional weekday
+    /// prefix, then three components in any order — one English
+    /// month name (full or abbreviated) and two numbers (a
+    /// 1-2 digit day, optionally with an ordinal suffix, and a
+    /// 2- or 4-digit year) — joined by whitespace, commas, `-`,
+    /// `/`, `.` or `_` in any mix, or written adjacently
+    /// (`30Feb2099`). An unknown month word, a missing
+    /// component, or a number that is neither day- nor
+    /// year-shaped is not a stated date.
+    fn textual_date_end(b: &[u8]) -> Option<usize> {
+        const MONTHS: &[&str] = &[
+            "january",
+            "jan",
+            "february",
+            "feb",
+            "march",
+            "mar",
+            "april",
+            "apr",
+            "may",
+            "june",
+            "jun",
+            "july",
+            "jul",
+            "august",
+            "aug",
+            "september",
+            "sep",
+            "sept",
+            "october",
+            "oct",
+            "november",
+            "nov",
+            "december",
+            "dec",
+        ];
+        const WEEKDAYS: &[&str] = &[
+            "monday",
+            "mon",
+            "tuesday",
+            "tue",
+            "tues",
+            "wednesday",
+            "wed",
+            "thursday",
+            "thu",
+            "thur",
+            "thurs",
+            "friday",
+            "fri",
+            "saturday",
+            "sat",
+            "sunday",
+            "sun",
+        ];
+        fn alpha_end(b: &[u8], mut pos: usize) -> usize {
+            while b.get(pos).is_some_and(u8::is_ascii_alphabetic) {
+                pos += 1;
+            }
+            pos
+        }
+        fn word_in(b: &[u8], start: usize, end: usize, words: &[&str]) -> bool {
+            words
+                .iter()
+                .any(|w| b[start..end].eq_ignore_ascii_case(w.as_bytes()))
+        }
+        let mut pos = 0;
+        // Optional weekday prefix (`Mon, `, `Monday `).
+        if b.first().is_some_and(u8::is_ascii_alphabetic) {
+            let end = alpha_end(b, 0);
+            if word_in(b, 0, end, WEEKDAYS) {
+                match b.get(end) {
+                    Some(c) if c.is_ascii_whitespace() || *c == b',' => {
+                        pos = end;
+                        while b
+                            .get(pos)
+                            .is_some_and(|c| c.is_ascii_whitespace() || *c == b',')
+                        {
+                            pos += 1;
+                        }
+                    }
+                    Some(b'-') => pos = end + 1,
+                    _ => return None,
+                }
+            }
+        }
+        let mut months = 0;
+        let mut numbers: Vec<(usize, bool)> = Vec::new();
+        let mut last_was_month = false;
+        for component in 0..3 {
+            if component > 0 {
+                while b.get(pos).is_some_and(|c| {
+                    c.is_ascii_whitespace() || matches!(c, b',' | b'-' | b'/' | b'.' | b'_')
+                }) {
+                    pos += 1;
+                }
+            }
+            match b.get(pos) {
+                Some(c) if c.is_ascii_digit() => {
+                    let n = digits(b, &mut pos);
+                    // Ordinal day suffix (`30th`), not followed
+                    // by another letter (`30thx` is garbage).
+                    let suffix = b.get(pos..pos + 2);
+                    let ordinal = suffix.is_some_and(|sfx| {
+                        ["st", "nd", "rd", "th"]
+                            .iter()
+                            .any(|s| sfx.eq_ignore_ascii_case(s.as_bytes()))
+                    }) && !b.get(pos + 2).is_some_and(u8::is_ascii_alphabetic);
+                    if ordinal {
+                        pos += 2;
+                    }
+                    numbers.push((n, ordinal));
+                    last_was_month = false;
+                }
+                Some(c) if c.is_ascii_alphabetic() => {
+                    let end = alpha_end(b, pos);
+                    if !word_in(b, pos, end, MONTHS) {
+                        return None;
+                    }
+                    months += 1;
+                    pos = end;
+                    last_was_month = true;
+                }
+                _ => return None,
+            }
+        }
+        // Abbreviation dot on a trailing month (`2099 30 Feb.`).
+        if last_was_month && b.get(pos) == Some(&b'.') {
+            pos += 1;
+        }
+        if months != 1 || numbers.len() != 2 {
+            return None;
+        }
+        let (a, a_ordinal) = numbers[0];
+        let (c, c_ordinal) = numbers[1];
+        if (a_ordinal && a > 2) || (c_ordinal && c > 2) {
+            return None;
+        }
+        // One number is the day (1-2 digits), the other the
+        // year (2 or 4 digits); two short numbers are a day
+        // and a short year in some order.
+        let day_and_year = (a <= 2 && matches!(c, 2 | 4)) || (c <= 2 && matches!(a, 2 | 4));
+        day_and_year.then_some(pos)
+    }
+    /// Whether `b` states an ISO week date (`2099-W06-1`,
+    /// `2099W061`, separators may mix) or ordinal date
+    /// (`2099-060`, compact `2099060`), with the usual optional
+    /// time/zone after it.
+    fn week_or_ordinal_date(b: &[u8]) -> bool {
+        if b.len() < 5 || !b[..4].iter().all(u8::is_ascii_digit) {
+            return false;
+        }
+        // Compact ordinal `yyyyDDD`: exactly seven digits.
+        if b[4..7].iter().all(u8::is_ascii_digit) && !b.get(7).is_some_and(u8::is_ascii_digit) {
+            return after_date(b, 7, true);
+        }
+        let (sep, mut pos) = match b[4] {
+            b'-' | b'/' | b'.' | b'_' => (true, 5),
+            _ => (false, 4),
+        };
+        if matches!(b.get(pos), Some(b'W' | b'w')) {
+            pos += 1;
+            if sep {
+                let week = digits(b, &mut pos);
+                if !(1..=2).contains(&week) {
+                    return false;
+                }
+                if matches!(b.get(pos), Some(b'-' | b'/' | b'.' | b'_')) {
+                    pos += 1;
+                    let weekday = digits(b, &mut pos);
+                    if !(1..=2).contains(&weekday) {
+                        return false;
+                    }
+                }
+            } else {
+                // Compact: exactly two week digits, then an
+                // optional one-digit weekday.
+                if !b
+                    .get(pos..pos + 2)
+                    .is_some_and(|w| w.iter().all(u8::is_ascii_digit))
+                {
+                    return false;
+                }
+                pos += 2;
+                if b.get(pos).is_some_and(u8::is_ascii_digit) {
+                    pos += 1;
+                }
+            }
+            return after_date(b, pos, false);
+        }
+        // Extended ordinal `yyyy-DDD` (separator may vary).
+        if sep {
+            let start = pos;
+            if digits(b, &mut pos) == 3 {
+                return after_date(b, start + 3, false);
+            }
+        }
+        false
+    }
+
     let b = s.as_bytes();
+    if let Some(end) = textual_date_end(b) {
+        return after_date(b, end, false);
+    }
+    if week_or_ordinal_date(b) {
+        return true;
+    }
     let mut pos = 0;
     // A signed year (`+2099-…`, `-2099-…`) is still a stated date.
     if matches!(b.first(), Some(b'+' | b'-')) && b.get(1).is_some_and(u8::is_ascii_digit) {
@@ -1092,27 +1334,57 @@ fn date_shaped_first_run(s: &str) -> bool {
     if first == 8 && !matches!(b.get(pos), Some(b'-' | b'/' | b'.')) {
         return after_date(b, pos, true);
     }
-    let Some(&sep @ (b'-' | b'/' | b'.')) = b.get(pos) else {
+    // Three numeric components; the two separators may differ
+    // (`2099/02-30` states a date just as plainly).
+    fn separator(b: &[u8], pos: usize) -> Option<(u8, usize)> {
+        match b.get(pos) {
+            Some(c @ (b'-' | b'/' | b'.' | b'_' | b':')) => Some((*c, pos + 1)),
+            Some(c) if c.is_ascii_whitespace() => {
+                let mut end = pos;
+                while b.get(end).is_some_and(u8::is_ascii_whitespace) {
+                    end += 1;
+                }
+                Some((b' ', end))
+            }
+            _ => None,
+        }
+    }
+    let Some((sep1, next)) = separator(b, pos) else {
         return false;
     };
-    pos += 1;
+    pos = next;
     let second = digits(b, &mut pos);
-    if second == 0 || b.get(pos) != Some(&sep) {
+    let Some((sep2, next)) = separator(b, pos) else {
+        return false;
+    };
+    if second == 0 {
         return false;
     }
-    pos += 1;
+    pos = next;
     let third = digits(b, &mut pos);
     if third == 0 {
         return false;
     }
-    if sep != b'-' {
-        // Slash/dot: require a recognisable year component and
+    if sep1 != b'-' || sep2 != b'-' {
+        // Non-dash: require a recognisable year component and
         // 1-2 digit day/month components, so `1.2.3` and other
-        // dotted numbers stay non-date garbage.
+        // dotted numbers stay non-date garbage. A purely
+        // colon-separated triple needs the year first, so a
+        // bare time (`09:15:00`) stays garbage; a purely
+        // whitespace-separated triple needs a 4-digit year, so
+        // three loose numbers with a short last component do
+        // not count either.
         let year_first = first == 4 && second <= 2 && third <= 2;
         let year_last = third == 4 && first <= 2 && second <= 2;
         let short_year_last = third == 2 && first <= 2 && second <= 2;
-        if !(year_first || year_last || short_year_last) {
+        let recognised = if sep1 == b':' && sep2 == b':' {
+            year_first
+        } else if sep1 == b' ' && sep2 == b' ' {
+            year_first || year_last
+        } else {
+            year_first || year_last || short_year_last
+        };
+        if !recognised {
             return false;
         }
     }
@@ -21231,6 +21503,117 @@ mod tests {
             assert!(
                 first_run_parsed(&m).is_some() || invalid_first_run(&m).is_some(),
                 "{first_run} must parse or be rejected, not fall back"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The rejection must not stop at purely numeric spellings
+    /// either. A hand-edited `FirstRun` that plainly states a
+    /// date with a month name (`30 Feb 2099`, `Feb 30, 2099`,
+    /// ordinal day suffixes, a weekday prefix), an ISO week or
+    /// ordinal date (`2099-W99-1`, `2099-366`), or mixed
+    /// separators (`2099/02-30`) naming a day that does not
+    /// exist took the same silent fallback as the numeric
+    /// spellings: OneTime ~5 minutes out or recurring with no
+    /// start boundary, `apply` reporting success. Such entries
+    /// are rejected like the numeric ones; a real date in one
+    /// of these unsupported spellings is rejected too rather
+    /// than silently replaced by the fallback day. Supported
+    /// ISO forms, the empty fallback and non-date-shaped
+    /// garbage (an incomplete month-year, a bare time, an
+    /// unknown month word) keep applying.
+    #[test]
+    fn crafted_textual_first_run_date_is_rejected() {
+        let dir = tmpdir("invalid_first_run_textual");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mcr = dir.join("dated.mcr");
+        fs::write(&mcr, "DELAY : 1\n").unwrap();
+        let rec = Rec::default();
+        let env = test_env(rec.clone(), dir.join("LaunchAgents"));
+        let store = ScheduledMacros::at_path(dir.join("scheduled.json"));
+
+        for first_run in [
+            // Month-name spellings, every component order.
+            "30 Feb 2099",
+            "Feb 30, 2099",
+            "30 February 2099 09:15",
+            "February 30th, 2099",
+            "30th February 2099",
+            "2099-Feb-30",
+            "2099 Feb 30T09:15",
+            "30/Feb/2099",
+            "Feb/30/2099",
+            "30.Feb.2099",
+            "30Feb2099",
+            "30 Feb 99",
+            "Mon, 30 Feb 2099 09:15:00 +0700",
+            "Monday, February 30, 2099",
+            "30 Feb 2099 09:15 ICT",
+            // ISO week dates, extended and compact.
+            "2099-W99-1",
+            "2099-W06-8",
+            "2099-w06-1T09:15",
+            "2099W061",
+            // ISO ordinal dates, extended and compact.
+            "2099-366",
+            "2099-000",
+            "2099060",
+            // Mixed separators.
+            "2099/02-30",
+            "30/02.2099",
+            "2099.02/30 09:15",
+            "30-02/2099",
+            "2099_02_30",
+            "2099 02 30",
+            "2099:02:30",
+            // A zone abbreviation after a numeric date/time.
+            "2099-02-30T09:15 UTC",
+            // Real dates in unsupported spellings: rejected
+            // loudly, not silently moved to the fallback day.
+            "28 Feb 2099",
+            "Feb 28, 2099 9:15 PM",
+            "2099-W06",
+            "2099-060",
+            "2099/02-28",
+        ] {
+            let mut m = file_entry(&mcr.to_string_lossy(), Frequency::OneTime);
+            m.first_run = first_run.into();
+            match store.apply(&m, &env) {
+                ApplyOutcome::Failed(e) => {
+                    assert!(e.contains("FirstRun"), "{first_run}: {e}")
+                }
+                other => panic!("{first_run} must fail, got {other:?}"),
+            }
+        }
+        assert!(rec.calls().is_empty(), "{:?}", rec.calls());
+        assert!(store.all.is_empty(), "{:?}", store.all);
+        assert!(!dir.join("scheduled.json").exists());
+
+        // Supported forms and the specified fallbacks still
+        // apply, including strings that merely resemble a date
+        // without stating one.
+        for first_run in [
+            "2096-02-29T09:15:00",
+            "2099-06-10",
+            "",
+            "not-a-date",
+            "garbage",
+            "1.2.3",
+            "1 2 3",
+            "09:15:00",
+            "Feb 2099",
+            "30 Feb",
+            "30 Smarch 2099",
+            "Mayonnaise 5 2099",
+        ] {
+            let mut valid = file_entry(&mcr.to_string_lossy(), Frequency::Daily);
+            valid.first_run = first_run.into();
+            assert_eq!(
+                store.apply(&valid, &env),
+                ApplyOutcome::Applied,
+                "{first_run:?}"
             );
         }
         let _ = fs::remove_dir_all(&dir);
