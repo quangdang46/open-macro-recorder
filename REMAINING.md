@@ -7,6 +7,31 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Three more audit slices merged 2026-12-24
+  (merged head 8fb7804a, targeted green `-j1`:
+  engine flow_edges 59/0, engine vk_by_key_name
+  2/0, app scheduler 189/0): the red flow_edges
+  breakpoint pin was a rig latch, not product —
+  the test host's stop flag never reset on
+  restart, suppressing the second run; the pin
+  now clears it and counts stop dispatches in
+  both runs. Key aliases (PgUp/PgDn/Ins/Del/
+  Backspace/CapsLock/ScrollLock/Esc/Spacebar/
+  bare modifiers) now live in the shared
+  `vk_by_key_name` table, so the edit dialog
+  and `--abortkey`/`--pausekey` accept what
+  `.mcr` loading already accepted, canonical
+  save/display unchanged. The schtasks drift
+  probe now flags a foreign EndBoundary on
+  recurring tasks and a repetition Duration on
+  hourly ones (the app never writes either, so
+  presence is foreign and self-created XML
+  cannot false-drift); a OneTime end at/before
+  its start is drift, a later end is left alone
+  so a fired task never re-registers. Residuals:
+  schtasks RandomDelay/ExecutionTimeLimit probe,
+  dead MacOsPlaybackHost latch factory, DOC-20,
+  maintainer decisions, glyph/halftone oracle.
+- Three more audit slices merged 2026-12-24
   (merged head 0636e7b1, targeted green `-j1`:
   engine playback 88/0, engine command_parsers
   15/0, app schtasks 17/0), rotating to less-mined
