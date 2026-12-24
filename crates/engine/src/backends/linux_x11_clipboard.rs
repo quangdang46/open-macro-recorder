@@ -617,6 +617,48 @@ fn latin1_utf8_len(bytes: &[u8]) -> usize {
 /// reason as the strike shape: the anchor is still the
 /// last counted assertion.
 ///
+/// A second acquisition-time subset needs no `TIMESTAMP`
+/// from the anchor at all. A preserver reacting to the
+/// anchored assertion commonly reports that event's own
+/// timestamp as its acquisition time — toolkits stamp a
+/// selection assertion made while handling an event with
+/// the event's time — even when fetching the contents
+/// delays its assertion well past the grace window. So a
+/// candidate serving identical text, asserting more than
+/// the grace window after the anchored assertion while
+/// that owner is still alive, and reporting the anchored
+/// assertion's exact event millisecond as its `TIMESTAMP`
+/// is suppressed and earns a strike, like the
+/// preserved-acquisition shape. Exactness is the whole
+/// signal: a neighbouring value is no evidence (a genuine
+/// copy triggered a millisecond either side of the anchor
+/// and asserted late is the same shape as a preserver
+/// stamping its fetch start), a fresh value at the
+/// assertion is the copy shape verbatim, and an old,
+/// future or bogus value is a broken `TIMESTAMP` owner,
+/// not a preserve. The accepted mirror is narrow: a
+/// genuine copy whose triggering event landed in the
+/// anchor's exact millisecond and whose assertion was
+/// then delayed past the grace window. The death event's
+/// exact millisecond is not used this way past the fresh
+/// fingerprint bound: identical text after the death is
+/// already suppressed while the fingerprint is fresh,
+/// and past that bound a daemon restoring long-dead
+/// contents must count however it stamps the assertion.
+///
+/// A manager takeover also earns its process a preserver
+/// strike, although the manager rule already suppresses
+/// it: the identity is positively resolved, so when the
+/// manager later releases `CLIPBOARD_MANAGER` (replaced,
+/// or its manager window dies while the process lives on
+/// preserving) the strike plus identical text suppresses
+/// its slow re-assertion exactly as for a non-claiming
+/// daemon, where before it counted as a fresh copy.
+/// Differing text from that process still counts below
+/// the learned threshold, and a same-text history pick
+/// from it is the manager residual already accepted
+/// while it held the manager selection.
+///
 /// One rich-format subset is compared, in the counting
 /// direction only, on the same logic as differing text:
 /// the served contents demonstrably differ from the
@@ -703,8 +745,8 @@ fn latin1_utf8_len(bytes: &[u8]) -> usize {
 /// entry) is suppressed
 /// like its takeovers, likewise leaving differing text to
 /// the text channel. The remaining X11 observables were
-/// audited for a separating subset; the one sound subset
-/// is the preserved `TIMESTAMP` value above. Beyond it,
+/// audited for a separating subset; the sound subsets
+/// are the two `TIMESTAMP` values above. Beyond them,
 /// `TIMESTAMP` reports when its owner acquired the
 /// selection, which for a takeover asserting with a fresh
 /// time is the takeover and for a copy is the copy — the
@@ -741,7 +783,40 @@ fn latin1_utf8_len(bytes: &[u8]) -> usize {
 /// the same `xclip` / interpreter names as a genuine
 /// script copy, names are spoofable, and a genuine
 /// history pick from a named daemon would be suppressed
-/// on its name alone. Time since the owner's death has
+/// on its name alone. The rest of the owner window's
+/// state is the same trait one level down: map state,
+/// geometry, parent, window type and the property list
+/// itself are unmapped-helper shapes both classes assert
+/// from, and where they differ they only fingerprint a
+/// toolkit. Process identity past the pid — executable,
+/// command line, start time, parent, XRes resource
+/// counts, other selections owned, a `PRIMARY`
+/// co-assertion beside `CLIPBOARD` — is a denylist or a
+/// heuristic with the same mirror: a script preserver
+/// and a script copy run under the same interpreter, a
+/// long-running editor and a long-running daemon have
+/// the same age, and terminals set both selections on a
+/// genuine copy just as sync daemons do. Conversion
+/// behaviour separates nothing either: answer latency,
+/// `INCR` chunking, `MULTIPLE` support and refusal
+/// patterns are toolkit traits, and an owner advertising
+/// a rich format it then refuses is an inconsistent
+/// owner, which a genuine copy with a failing format
+/// generator produces too. Rich bytes past `text/html`
+/// cannot extend the differing-bytes proof: an image
+/// preserver commonly re-encodes the pixels it fetched,
+/// and a `text/uri-list` can be re-synthesised from the
+/// text with different escaping, so differing bytes
+/// there are a transformation shape, while byte-identical
+/// rich formats are a genuine re-copy of the same source
+/// selection verbatim. The fetch a preserver makes from
+/// the anchored owner before asserting is not observable
+/// by a third party short of recording other clients'
+/// protocol traffic, which is disproportionate here and
+/// still mirrored by a paste followed by a re-copy of
+/// the pasted text; and a periodic re-assertion's
+/// regularity is a script copy's shape as much as a
+/// daemon's. Time since the owner's death has
 /// no safe bound past the grace window: a loaded daemon
 /// asserting seconds later and a user or script copying
 /// seconds after the death are the same shape, so any
@@ -848,13 +923,16 @@ struct SelectionChange {
     /// else, which keeps the timing rules authoritative.
     content: ContentVerdict,
     /// The assertion serves text identical to the anchored
-    /// contents and reports the anchored owner's exact
-    /// `TIMESTAMP` acquisition time for a strictly later
-    /// assertion (see [`preserved_acquisition`]): it claims
-    /// to have acquired the selection when the anchor did,
-    /// which a genuine later copy cannot — its acquisition
-    /// is its own copy moment. Only ever set beside
-    /// `TextMatches`.
+    /// contents and its reported `TIMESTAMP` acquisition
+    /// time proves a preserve (see [`preserved_acquisition`]
+    /// and [`preserved_trigger_time`]): either the anchored
+    /// owner's exact acquisition time for a strictly later
+    /// assertion, which a genuine later copy cannot report
+    /// — its acquisition is its own copy moment — or the
+    /// anchored assertion's exact event millisecond for an
+    /// assertion past the grace window, the stamp of a
+    /// preserver reacting to that event. Only ever set
+    /// beside `TextMatches`.
     preserved_timestamp: bool,
 }
 
@@ -1166,6 +1244,16 @@ impl CounterState {
             }
             SelectionChangeKind::SetOwner => {
                 if Some(change.owner) == self.manager_owner {
+                    // The claiming window itself serving the
+                    // contents: a manager takeover, and a
+                    // preserver strike for its process, so a
+                    // slow identical-text re-assertion after
+                    // it releases the manager selection is
+                    // suppressed by pattern history instead
+                    // of counting as a fresh copy.
+                    if let Some(pid) = self.manager_pid {
+                        self.note_preserver_strike(pid);
+                    }
                     return false;
                 }
                 // Takeover timing pattern: within the grace
@@ -1237,6 +1325,19 @@ impl CounterState {
                         // skipping the dance's paste/restore.
                         match (self.manager_pid, owner_pid) {
                             (Some(manager_pid), Some(pid)) if pid != manager_pid => {}
+                            (Some(manager_pid), Some(pid)) if pid == manager_pid => {
+                                // Positively the manager process
+                                // taking over from another of its
+                                // windows: suppressed, and a
+                                // preserver strike for when it
+                                // no longer holds the manager
+                                // selection (see the same-window
+                                // takeover above). An unresolvable
+                                // pid earns none: it cannot be
+                                // attributed.
+                                self.note_preserver_strike(pid);
+                                return false;
+                            }
                             _ => return false,
                         }
                     }
@@ -1471,6 +1572,40 @@ fn preserved_acquisition(
     anchor != 0
         && candidate == anchor
         && matches!(assertion_timestamp.wrapping_sub(anchor), 1..0x8000_0000)
+}
+
+/// Whether a candidate reporting `candidate_acquired` as
+/// its `TIMESTAMP` acquisition time, asserted at
+/// `assertion_timestamp`, stamped its assertion with the
+/// anchored assertion's own event time
+/// `anchor_assertion` — the shape of a preserver reacting
+/// to that event (toolkits stamp an assertion made while
+/// handling an event with the event's time) whose fetch
+/// delayed the assertion past the grace window. Only the
+/// exact millisecond separates: a neighbouring value is
+/// a genuine copy triggered beside the anchor, or a
+/// preserver stamping its fetch start, and both count; a
+/// fresh value at the assertion is the copy shape
+/// verbatim; an old, future or zero value is a broken
+/// `TIMESTAMP` owner. Inside the grace window the timing
+/// rule already suppresses, so this proof is only claimed
+/// past it, where a genuine mirror needs its triggering
+/// event in the anchor's exact millisecond and its
+/// assertion then delayed past the window. The caller
+/// additionally requires identical text and the anchored
+/// owner still alive: past a death, the fresh-fingerprint
+/// death rule governs and a stale restore must count.
+fn preserved_trigger_time(
+    candidate_acquired: Option<u32>,
+    anchor_assertion: u32,
+    assertion_timestamp: u32,
+) -> bool {
+    candidate_acquired == Some(anchor_assertion)
+        && anchor_assertion != 0
+        && matches!(
+            assertion_timestamp.wrapping_sub(anchor_assertion),
+            delta if delta > TAKEOVER_GRACE_MS && delta < 0x8000_0000
+        )
 }
 
 struct CounterWatcher {
@@ -1793,12 +1928,16 @@ impl CounterWatcher {
         // anchor is still the last counted assertion.
         let strike_candidate = state.preserver_strikes(pid) >= 1;
         // A slow assertion by a strike-free process while
-        // the anchored owner lives earns the read only when
-        // the anchor served a `TIMESTAMP` the candidate
-        // could prove it preserved; without one its shape
-        // is the genuine same-text re-copy and no read can
-        // separate it.
-        let timestamp_candidate = fp.acquired.is_some();
+        // the anchored owner lives earns the read for the
+        // acquisition-time proofs: the anchor's exact
+        // `TIMESTAMP` value when it served one, and the
+        // anchored assertion's exact event millisecond,
+        // which needs no `TIMESTAMP` from the anchor. Past
+        // a death with no anchored value and a stale
+        // fingerprint no read can separate it — a restore
+        // of long-dead contents must count — so it earns
+        // none there.
+        let timestamp_candidate = fp.acquired.is_some() || state.owner_gone_at.is_none();
         if !grace_candidate && !death_candidate && !strike_candidate && !timestamp_candidate {
             return (ContentVerdict::Unknown, false);
         }
@@ -1846,17 +1985,23 @@ impl CounterWatcher {
         } else {
             verdict
         };
-        // Identical text plus the anchor's exact acquisition
-        // time is the preserved-timestamp shape; read the
-        // candidate's `TIMESTAMP` only then, so differing
-        // text and anchors without one cost no conversion.
-        let preserved_timestamp = verdict == ContentVerdict::TextMatches
-            && fp.acquired.is_some()
-            && preserved_acquisition(
-                fp.acquired,
-                self.read_acquisition_timestamp(),
-                change.timestamp,
-            );
+        // Identical text plus an acquisition time that
+        // proves a preserve — the anchor's exact value, or
+        // the anchored assertion's exact event millisecond
+        // while its owner still lives — is the
+        // preserved-timestamp shape; read the candidate's
+        // `TIMESTAMP` only beside identical text, so
+        // differing text costs no conversion.
+        let preserved_timestamp = verdict == ContentVerdict::TextMatches && {
+            let candidate_acquired = self.read_acquisition_timestamp();
+            preserved_acquisition(fp.acquired, candidate_acquired, change.timestamp)
+                || (state.owner_gone_at.is_none()
+                    && preserved_trigger_time(
+                        candidate_acquired,
+                        anchor.timestamp,
+                        change.timestamp,
+                    ))
+        };
         // Ownership moved while the candidate was answering:
         // the contents read may be a successor's, not its own.
         if self.pending[pending_before..]
@@ -3187,6 +3332,108 @@ mod tests {
     }
 
     #[test]
+    fn preserved_trigger_time_only_on_exact_anchor_event() {
+        // The anchored assertion's exact event millisecond,
+        // asserted past the grace window: the preserver
+        // reacting to that event, including across the
+        // wrapping clock.
+        assert!(preserved_trigger_time(Some(10_000), 10_000, 70_000));
+        assert!(preserved_trigger_time(
+            Some(u32::MAX - 10),
+            u32::MAX - 10,
+            5_000
+        ));
+        // Inside the grace window the timing rule already
+        // suppresses; this proof is not claimed there,
+        // where a genuine copy triggered in the anchor's
+        // millisecond and asserted promptly is the same
+        // shape.
+        assert!(!preserved_trigger_time(Some(10_000), 10_000, 10_000));
+        assert!(!preserved_trigger_time(
+            Some(10_000),
+            10_000,
+            10_000 + TAKEOVER_GRACE_MS
+        ));
+        assert!(preserved_trigger_time(
+            Some(10_000),
+            10_000,
+            10_001 + TAKEOVER_GRACE_MS
+        ));
+        // Neighbouring values are no evidence: a genuine
+        // copy triggered a millisecond either side of the
+        // anchor and asserted late, and a preserver
+        // stamping its fetch start, are the same shape and
+        // count.
+        assert!(!preserved_trigger_time(Some(9_999), 10_000, 70_000));
+        assert!(!preserved_trigger_time(Some(10_001), 10_000, 70_000));
+        // A fresh value at the assertion is the copy shape
+        // verbatim; absent, zero, old and future values are
+        // a broken `TIMESTAMP` owner, not a preserve.
+        assert!(!preserved_trigger_time(Some(70_000), 10_000, 70_000));
+        assert!(!preserved_trigger_time(None, 10_000, 70_000));
+        assert!(!preserved_trigger_time(Some(0), 0, 70_000));
+        assert!(!preserved_trigger_time(Some(1_000), 10_000, 70_000));
+        assert!(!preserved_trigger_time(Some(80_000), 10_000, 70_000));
+    }
+
+    #[test]
+    fn counter_manager_takeover_earns_strike_for_after_release() {
+        // A manager takeover is suppressed by identity and
+        // earns its process a preserver strike: after it
+        // releases `CLIPBOARD_MANAGER`, its slow
+        // identical-text re-assertion while the anchored
+        // owner lives is suppressed by pattern history
+        // instead of counting as a fresh copy, while
+        // differing text from it still counts below the
+        // learned threshold. Both serving shapes earn the
+        // strike: another window of the manager process,
+        // and the claiming window itself.
+        assert_eq!(
+            counter_counts(
+                &[
+                    clip(10, 0),
+                    manager(80, 1_000),
+                    clip(81, 2_000),
+                    manager_gone(3_000),
+                    clip_content(81, 60_000, ContentVerdict::TextMatches),
+                    clip_content(81, 120_000, ContentVerdict::ContentsDiffers),
+                ],
+                &[(10, 100), (80, 800), (81, 800)]
+            ),
+            vec![1, 1, 1, 1, 1, 2]
+        );
+        assert_eq!(
+            counter_counts(
+                &[
+                    clip(10, 0),
+                    manager(80, 1_000),
+                    clip(80, 2_000),
+                    manager_gone(3_000),
+                    clip_content(80, 60_000, ContentVerdict::TextMatches),
+                    clip(20, 120_000),
+                ],
+                &[(10, 100), (80, 800), (20, 200)]
+            ),
+            vec![1, 1, 1, 1, 1, 2]
+        );
+        // A manager that never took over earns no strike:
+        // after its release its slow identical-text
+        // assertion is an ordinary same-text copy again.
+        assert_eq!(
+            counter_counts(
+                &[
+                    clip(10, 0),
+                    manager(80, 1_000),
+                    manager_gone(2_000),
+                    clip_content(81, 60_000, ContentVerdict::TextMatches),
+                ],
+                &[(10, 100), (80, 800), (81, 800)]
+            ),
+            vec![1, 1, 1, 2]
+        );
+    }
+
+    #[test]
     fn counter_suppresses_slow_takeover_preserving_timestamp() {
         // Strike-free, slow, anchored owner alive: identical
         // text alone counts (the genuine same-text re-copy,
@@ -4025,6 +4272,226 @@ mod tests {
         assert_ne!(counter.counter(), Some(after_rich));
         kill_owner(preserver);
         kill_owner(image_copy);
+    }
+
+    /// Trigger-time `TIMESTAMP` verdicts against real
+    /// serving owners in second processes — run alone
+    /// under a virtual display:
+    /// `xvfb-run -a cargo test -p openrecorder-engine --lib --
+    /// --ignored --exact
+    /// backends::linux_x11_clipboard::tests::x11_clipboard_counter_trigger_timestamp`
+    ///
+    /// The anchor serves no `TIMESTAMP` at all. A slow
+    /// identical-text assertion reporting the anchored
+    /// assertion's exact event millisecond as its
+    /// acquisition time is suppressed as a preserver
+    /// reacting to that event; the neighbouring value
+    /// counts, as a genuine copy triggered beside the
+    /// anchor does.
+    #[test]
+    #[ignore = "needs an X11 DISPLAY (xvfb-run); owns CLIPBOARD, run alone"]
+    fn x11_clipboard_counter_trigger_timestamp() {
+        assert!(std::env::var_os("DISPLAY").is_some(), "DISPLAY required");
+        // Fork an owner serving `text` as UTF8_STRING and,
+        // when `acquired` is set, that value as its
+        // `TIMESTAMP`; refusing `TIMESTAMP` otherwise.
+        // Returns its pid once the assertion is visible and,
+        // when `report_assertion` is set, the server
+        // timestamp of its own assertion event — the value
+        // a preserver reacting to that event would stamp.
+        fn spawn_owner(
+            text: &'static str,
+            acquired: Option<u32>,
+            report_assertion: bool,
+        ) -> (i32, Option<u32>) {
+            use x11rb::protocol::xfixes::{ConnectionExt as _, SelectionEventMask};
+            use x11rb::protocol::xproto::{PropMode, SelectionNotifyEvent, SELECTION_NOTIFY_EVENT};
+            use x11rb::wrapper::ConnectionExt as _;
+            let mut fds = [0i32; 2];
+            assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+            let pid = unsafe { libc::fork() };
+            assert!(pid >= 0, "fork failed");
+            if pid == 0 {
+                unsafe { libc::close(fds[0]) };
+                let (conn, screen) = x11rb::connect(None).unwrap();
+                let root = conn.setup().roots[screen].root;
+                let intern = |name: &str| {
+                    conn.intern_atom(false, name.as_bytes())
+                        .unwrap()
+                        .reply()
+                        .unwrap()
+                        .atom
+                };
+                let clipboard = intern("CLIPBOARD");
+                let utf8 = intern("UTF8_STRING");
+                let timestamp = intern("TIMESTAMP");
+                let win = conn.generate_id().unwrap();
+                conn.create_window(
+                    x11rb::COPY_DEPTH_FROM_PARENT,
+                    win,
+                    root,
+                    0,
+                    0,
+                    1,
+                    1,
+                    0,
+                    WindowClass::COPY_FROM_PARENT,
+                    x11rb::COPY_FROM_PARENT,
+                    &CreateWindowAux::new(),
+                )
+                .unwrap();
+                if report_assertion {
+                    conn.xfixes_query_version(6, 0).unwrap().reply().unwrap();
+                    conn.xfixes_select_selection_input(
+                        win,
+                        clipboard,
+                        SelectionEventMask::SET_SELECTION_OWNER,
+                    )
+                    .unwrap()
+                    .check()
+                    .unwrap();
+                }
+                conn.set_selection_owner(win, clipboard, Time::CURRENT_TIME)
+                    .unwrap();
+                conn.flush().unwrap();
+                assert_eq!(
+                    conn.get_selection_owner(clipboard)
+                        .unwrap()
+                        .reply()
+                        .unwrap()
+                        .owner,
+                    win
+                );
+                if report_assertion {
+                    // The assertion event for this window,
+                    // as a preserver watching the selection
+                    // would receive it.
+                    let deadline = Instant::now() + Duration::from_secs(10);
+                    let mut assertion = None;
+                    while Instant::now() < deadline && assertion.is_none() {
+                        match conn.poll_for_event() {
+                            Ok(Some(Event::XfixesSelectionNotify(event))) if event.owner == win => {
+                                assertion = Some(event.timestamp);
+                            }
+                            Ok(_) => std::thread::sleep(Duration::from_millis(1)),
+                            Err(_) => break,
+                        }
+                    }
+                    let assertion = assertion.expect("own assertion event");
+                    unsafe { libc::write(fds[1], assertion.to_ne_bytes().as_ptr().cast(), 4) };
+                } else {
+                    let byte = [1u8; 1];
+                    unsafe { libc::write(fds[1], byte.as_ptr().cast(), 1) };
+                }
+                let deadline = Instant::now() + Duration::from_secs(30);
+                while Instant::now() < deadline {
+                    match conn.poll_for_event() {
+                        Ok(Some(Event::SelectionRequest(event))) => {
+                            let mut property = u32::from(AtomEnum::NONE);
+                            if event.target == utf8 {
+                                let _ = conn.change_property8(
+                                    PropMode::REPLACE,
+                                    event.requestor,
+                                    event.property,
+                                    event.target,
+                                    text.as_bytes(),
+                                );
+                                property = event.property;
+                            } else if event.target == timestamp {
+                                if let Some(acquired) = acquired {
+                                    let _ = conn.change_property32(
+                                        PropMode::REPLACE,
+                                        event.requestor,
+                                        event.property,
+                                        AtomEnum::INTEGER,
+                                        &[acquired],
+                                    );
+                                    property = event.property;
+                                }
+                            }
+                            let _ = conn.send_event(
+                                false,
+                                event.requestor,
+                                EventMask::NO_EVENT,
+                                SelectionNotifyEvent {
+                                    response_type: SELECTION_NOTIFY_EVENT,
+                                    sequence: event.sequence,
+                                    time: event.time,
+                                    requestor: event.requestor,
+                                    selection: event.selection,
+                                    target: event.target,
+                                    property,
+                                },
+                            );
+                            let _ = conn.flush();
+                        }
+                        Ok(_) => std::thread::sleep(Duration::from_millis(1)),
+                        Err(_) => break,
+                    }
+                }
+                unsafe { libc::_exit(0) };
+            }
+            unsafe { libc::close(fds[1]) };
+            let assertion = if report_assertion {
+                let mut bytes = [0u8; 4];
+                let mut read = 0;
+                while read < 4 {
+                    let n =
+                        unsafe { libc::read(fds[0], bytes[read..].as_mut_ptr().cast(), 4 - read) };
+                    assert!(n > 0, "owner child did not report its assertion");
+                    read += n as usize;
+                }
+                Some(u32::from_ne_bytes(bytes))
+            } else {
+                let mut byte = [0u8; 1];
+                assert_eq!(
+                    unsafe { libc::read(fds[0], byte.as_mut_ptr().cast(), 1) },
+                    1
+                );
+                None
+            };
+            unsafe { libc::close(fds[0]) };
+            (pid, assertion)
+        }
+        fn kill_owner(pid: i32) {
+            unsafe {
+                libc::kill(pid, libc::SIGKILL);
+                let mut status = 0;
+                libc::waitpid(pid, &mut status, 0);
+            }
+        }
+
+        let mut counter = ClipboardChangeCounter::new();
+        let baseline = counter
+            .counter()
+            .expect("Xvfb provides XFixes + XRes, counter must be offered");
+        // Anchor copy serving no `TIMESTAMP`; the counting
+        // poll captures its text fingerprint.
+        let (anchor, assertion) = spawn_owner("trigger-text", None, true);
+        let assertion = assertion.expect("anchor assertion timestamp");
+        let after_anchor = counter.counter().unwrap();
+        assert_ne!(after_anchor, baseline);
+        // Slow identical-text assertion stamped with the
+        // anchored assertion's exact event millisecond,
+        // anchored owner still alive: suppressed.
+        std::thread::sleep(Duration::from_millis(700));
+        let (preserver, _) = spawn_owner("trigger-text", Some(assertion), false);
+        assert_eq!(counter.counter(), Some(after_anchor));
+        // A genuine copy of different text anchors next...
+        let (copy, copy_assertion) = spawn_owner("other-text", None, true);
+        let copy_assertion = copy_assertion.expect("copy assertion timestamp");
+        let after_copy = counter.counter().unwrap();
+        assert_ne!(after_copy, after_anchor);
+        // ...and a slow identical-text assertion stamped a
+        // millisecond after that anchor's event counts:
+        // exactness is the whole signal.
+        std::thread::sleep(Duration::from_millis(700));
+        let (neighbour, _) = spawn_owner("other-text", Some(copy_assertion.wrapping_add(1)), false);
+        assert_ne!(counter.counter(), Some(after_copy));
+        kill_owner(anchor);
+        kill_owner(preserver);
+        kill_owner(copy);
+        kill_owner(neighbour);
     }
 
     /// A fake selection owner for the Xvfb round-trip below:
