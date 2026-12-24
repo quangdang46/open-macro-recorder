@@ -577,10 +577,29 @@ fn latin1_utf8_len(bytes: &[u8]) -> usize {
 /// it was, provided the fingerprint is fresh
 /// ([`FINGERPRINT_FRESH`]): the contents would otherwise
 /// be gone, and restoring the snapshot over text-identical
-/// contents loses no text. Targets are not compared: a
-/// preserver commonly serves a subset of the original
-/// formats, so a targets mismatch is no evidence of a
-/// copy. Any unreadable, oversize, stale or unattributable
+/// contents loses no text. Identical text also suppresses
+/// a slow immediate takeover while the anchored owner is
+/// still alive when the asserting process already carries
+/// a preserver strike — it has previously asserted in
+/// takeover pattern (inside the grace window after a
+/// counted assertion or a death, text not differing), so
+/// pattern history plus identical text is two independent
+/// signals, where either alone is ambiguous: identical
+/// text alone is the genuine same-text re-copy, and one
+/// strike alone never suppresses (learning takes
+/// [`PRESERVER_STRIKES`] for text-blind suppression). No
+/// freshness bound applies there: the anchor is still the
+/// last counted assertion, so the identical text is still
+/// the current contents, however old the capture. Targets
+/// are not compared: a preserver commonly serves a subset
+/// of the original formats, so a targets mismatch is no
+/// evidence of a copy, and the converse is unsound too —
+/// a preserver may serve the full target set it fetched
+/// (text-spelling variants are routinely synthesised from
+/// one fetched format), while a genuine plain-text copy
+/// may offer only text targets, so no targets shape
+/// separates a preserve from an identical-text copy. Any
+/// unreadable, oversize, stale or unattributable
 /// fingerprint falls back to the timing rules alone.
 ///
 /// Draining synchronously on poll, rather than from a watcher
@@ -606,10 +625,14 @@ fn latin1_utf8_len(bytes: &[u8]) -> usize {
 /// oversize or unreadable, or the candidate had already
 /// been superseded at drain time), a preserve of non-text
 /// contents, or a slow immediate takeover while the copied
-/// owner is still alive, where identical text is in
-/// principle indistinguishable from the genuine same-text
-/// re-copy this counter exists to see, so it counts — as
-/// does a slow claim recognised only after the count was
+/// owner is still alive by a process with no preserver
+/// strike yet, where identical text is in principle
+/// indistinguishable from the genuine same-text re-copy
+/// this counter exists to see — same observable shape
+/// (different process, identical text, no death, outside
+/// the grace window), and targets cannot separate them
+/// either (see above) — so it counts, as does a slow
+/// claim recognised only after the count was
 /// exposed with the takeover already in a baseline
 /// (un-counting then would itself move the count against
 /// that baseline); conversely a genuine copy by a different
@@ -617,11 +640,17 @@ fn latin1_utf8_len(bytes: &[u8]) -> usize {
 /// to the anchored contents (or unreadable) is suppressed
 /// like a takeover, which requires a sub-grace copy the
 /// user cannot make by hand after the dance's own write,
-/// though a script can, and a genuine re-copy of identical
+/// though a script can, a genuine re-copy of identical
 /// text after the previous owner died is suppressed like
 /// the preserve it resembles (restoring over it loses no
-/// text, though richer formats may differ); a
-/// genuine copy made from the manager or learned-preserver
+/// text, though richer formats may differ), and a genuine
+/// identical-text copy by a process carrying a preserver
+/// strike is suppressed like the slow takeover it
+/// resembles — in each case the observable shape (pid,
+/// timing, identical text, targets) is one a preserve
+/// produces verbatim, so counting it would count the
+/// preserve too; a genuine copy made from the manager or
+/// learned-preserver
 /// process itself (picking a history entry) is suppressed
 /// like its takeovers, likewise leaving differing text to
 /// the text channel; an assertion whose pid cannot be
@@ -728,7 +757,10 @@ struct SelectionChange {
 /// positive evidence the contents changed, `TextMatches`
 /// is only ever used after the anchored owner died, where
 /// identical text reappearing is a preserve rather than
-/// the same-text re-copy the counter exists to see.
+/// the same-text re-copy the counter exists to see, or
+/// from a process already carrying a preserver strike,
+/// whose pattern history separates its slow identical-
+/// text takeover from that re-copy.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum ContentVerdict {
     #[default]
@@ -765,8 +797,10 @@ const TAKEOVER_GRACE_MS: u32 = 500;
 /// within the grace window of a death or a counted
 /// assertion by another owner) is not a shape genuine
 /// copying produces; below it, a slow re-assertion still
-/// counts, so learning never suppresses a process on the
-/// strength of one ambiguous assertion.
+/// counts unless its text is identical to the anchored
+/// contents, so learning never suppresses a process on
+/// the strength of one ambiguous assertion alone — the
+/// strike plus the identical text is the second signal.
 const PRESERVER_STRIKES: u32 = 3;
 
 /// Learned/learning preserver pids retained. A desktop has
@@ -917,14 +951,21 @@ impl CounterState {
         self.preservers.push((pid, 1));
     }
 
-    fn is_learned_preserver(&self, pid: Option<u32>) -> bool {
-        pid.is_some_and(|pid| {
-            pid != self.own_pid
-                && self
-                    .preservers
+    /// Grace/death-suppressed assertions recorded for
+    /// `pid`: pattern history, short of learned.
+    fn preserver_strikes(&self, pid: Option<u32>) -> u32 {
+        pid.filter(|&pid| pid != self.own_pid)
+            .and_then(|pid| {
+                self.preservers
                     .iter()
-                    .any(|&(p, strikes)| p == pid && strikes >= PRESERVER_STRIKES)
-        })
+                    .find(|&&(p, _)| p == pid)
+                    .map(|&(_, strikes)| strikes)
+            })
+            .unwrap_or(0)
+    }
+
+    fn is_learned_preserver(&self, pid: Option<u32>) -> bool {
+        self.preserver_strikes(pid) >= PRESERVER_STRIKES
     }
 
     /// The manager identity was just learned (claim event,
@@ -1127,6 +1168,33 @@ impl CounterState {
                             return false;
                         }
                         if death_preserve && different_client && !same_process {
+                            if let Some(pid) = owner_pid {
+                                self.note_preserver_strike(pid);
+                            }
+                            return false;
+                        }
+                        // Slow immediate takeover while the
+                        // anchored owner is still alive:
+                        // identical text from a process with
+                        // preserver pattern history. Without
+                        // the strike this shape is the
+                        // genuine same-text re-copy and
+                        // counts (pinned); with it, pattern
+                        // plus identical text suppresses and
+                        // earns the next strike toward
+                        // learned. Different text from the
+                        // same process still counts above
+                        // this rule's reach, and the anchored
+                        // process re-copying its own text
+                        // (same window or same process) is
+                        // exempt, so the same-text signal
+                        // survives for the process that
+                        // asserted the anchored contents.
+                        if change.content == ContentVerdict::TextMatches
+                            && different_client
+                            && !same_process
+                            && self.preserver_strikes(owner_pid) >= 1
+                        {
                             if let Some(pid) = owner_pid {
                                 self.note_preserver_strike(pid);
                             }
@@ -1434,9 +1502,11 @@ impl CounterWatcher {
 
     /// Fingerprint verdict for one assertion, when it can
     /// be attributed soundly: a fingerprint of the anchored
-    /// contents exists, the assertion is a timing candidate
-    /// (inside the grace window, or after the anchored
-    /// owner's death with a fresh fingerprint), it is not
+    /// contents exists, the assertion is a candidate
+    /// (inside the grace window, after the anchored owner's
+    /// death with a fresh fingerprint, or from a process
+    /// carrying a preserver strike, whose slow identical-
+    /// text takeover the verdict can suppress), it is not
     /// the manager's / a learned preserver's / this
     /// process's own assertion, and it is still the current
     /// owner, so the text read is the text it serves.
@@ -1463,10 +1533,16 @@ impl CounterWatcher {
             || within_grace(change.timestamp, anchor.timestamp, TAKEOVER_GRACE_MS);
         let death_candidate =
             state.owner_gone_at.is_some() && fp.captured.elapsed() <= FINGERPRINT_FRESH;
-        if !grace_candidate && !death_candidate {
+        let pid = self.cached_pid(pid_cache, change.owner);
+        // A strike-carrying process asserting slowly while
+        // the anchored owner lives: only the text verdict
+        // can suppress it, so it earns the read outside the
+        // timing windows too. No freshness bound — the
+        // anchor is still the last counted assertion.
+        let strike_candidate = state.preserver_strikes(pid) >= 1;
+        if !grace_candidate && !death_candidate && !strike_candidate {
             return ContentVerdict::Unknown;
         }
-        let pid = self.cached_pid(pid_cache, change.owner);
         // The anchored window id reused by a different
         // process is a different owner; the same window
         // without positive pid evidence of that is the
@@ -2548,6 +2624,78 @@ mod tests {
         assert_eq!(state.count, 1);
     }
 
+    #[test]
+    fn counter_slow_identical_takeover_by_strike_pid_suppressed() {
+        // One grace-suppressed takeover earns the daemon a
+        // strike; its slow identical-text takeover while
+        // the anchored owner is still alive is then
+        // suppressed by pattern history plus identical
+        // text, earning further strikes until learned,
+        // after which even a text-blind slow assertion is
+        // suppressed. Another process still counts.
+        assert_eq!(
+            counter_counts(
+                &[
+                    clip(10, 0),
+                    clip(70, 100),
+                    clip_content(70, 60_000, ContentVerdict::TextMatches),
+                    clip_content(70, 120_000, ContentVerdict::TextMatches),
+                    clip(70, 180_000),
+                    clip(20, 240_000),
+                ],
+                &[(10, 100), (70, 700), (20, 200)]
+            ),
+            vec![1, 1, 1, 1, 1, 2]
+        );
+        // A strike earned by a death preserve counts the
+        // same: the next anchor's slow identical-text
+        // takeover by that process is suppressed while the
+        // new owner lives.
+        assert_eq!(
+            counter_counts(
+                &[
+                    clip(10, 0),
+                    clip_gone(10_000),
+                    clip_content(70, 60_000, ContentVerdict::TextMatches),
+                    clip(20, 100_000),
+                    clip_content(70, 160_000, ContentVerdict::TextMatches),
+                ],
+                &[(10, 100), (70, 700), (20, 200)]
+            ),
+            vec![1, 1, 1, 2, 2]
+        );
+        // The strike alone does not suppress: slow
+        // different text from the strike-carrying process
+        // counts and anchors itself, and that process then
+        // re-copying its own anchored text — another window
+        // of it, identical text — counts too, as does the
+        // anchored window itself re-asserting.
+        assert_eq!(
+            counter_counts(
+                &[
+                    clip(10, 0),
+                    clip(70, 100),
+                    clip_content(70, 60_000, ContentVerdict::TextDiffers),
+                    clip_content(71, 120_000, ContentVerdict::TextMatches),
+                    clip_content(71, 180_000, ContentVerdict::TextMatches),
+                ],
+                &[(10, 100), (70, 700), (71, 700)]
+            ),
+            vec![1, 1, 2, 3, 4]
+        );
+        // Slow identical text with unknown verdict from a
+        // strike-carrying process still counts: the strike
+        // is one signal, not suppression by itself, until
+        // learned at three.
+        assert_eq!(
+            counter_counts(
+                &[clip(10, 0), clip(70, 100), clip(70, 60_000)],
+                &[(10, 100), (70, 700)]
+            ),
+            vec![1, 1, 2]
+        );
+    }
+
     /// Real X11 round-trip for the change counter — run alone
     /// under a virtual display (it asserts CLIPBOARD /
     /// CLIPBOARD_MANAGER ownership):
@@ -2869,6 +3017,25 @@ mod tests {
         // holding CLIPBOARD until killed; returns its pid
         // once the assertion is visible on the server.
         fn spawn_owner(text: &'static str) -> i32 {
+            spawn_owner_script(text, None).0
+        }
+        // Owner that, `delay` after asserting, switches the
+        // text it serves and re-asserts ownership from the
+        // same window, signalling again on the returned fd:
+        // a preserver whose slow takeover lands while the
+        // copied owner is still alive.
+        fn spawn_preserver(
+            text: &'static str,
+            then_text: &'static str,
+            delay: Duration,
+        ) -> (i32, i32) {
+            let (pid, fd) = spawn_owner_script(text, Some((then_text, delay)));
+            (pid, fd.expect("scripted owner signals twice"))
+        }
+        fn spawn_owner_script(
+            text: &'static str,
+            then: Option<(&'static str, Duration)>,
+        ) -> (i32, Option<i32>) {
             use x11rb::protocol::xproto::{PropMode, SelectionNotifyEvent, SELECTION_NOTIFY_EVENT};
             use x11rb::wrapper::ConnectionExt as _;
             let mut fds = [0i32; 2];
@@ -2916,8 +3083,17 @@ mod tests {
                 );
                 let byte = [1u8; 1];
                 unsafe { libc::write(fds[1], byte.as_ptr().cast(), 1) };
+                let mut text = text;
+                let mut switch_at = then.map(|(_, delay)| Instant::now() + delay);
                 let deadline = Instant::now() + Duration::from_secs(30);
                 while Instant::now() < deadline {
+                    if switch_at.is_some_and(|at| Instant::now() >= at) {
+                        text = then.expect("switch scheduled").0;
+                        switch_at = None;
+                        let _ = conn.set_selection_owner(win, clipboard, Time::CURRENT_TIME);
+                        let _ = conn.flush();
+                        unsafe { libc::write(fds[1], byte.as_ptr().cast(), 1) };
+                    }
                     match conn.poll_for_event() {
                         Ok(Some(Event::SelectionRequest(event))) => {
                             let mut property = u32::from(AtomEnum::NONE);
@@ -2956,9 +3132,13 @@ mod tests {
             unsafe { libc::close(fds[1]) };
             let mut byte = [0u8; 1];
             let read = unsafe { libc::read(fds[0], byte.as_mut_ptr().cast(), 1) };
-            unsafe { libc::close(fds[0]) };
             assert_eq!(read, 1, "owner child did not assert");
-            pid
+            if then.is_some() {
+                (pid, Some(fds[0]))
+            } else {
+                unsafe { libc::close(fds[0]) };
+                (pid, None)
+            }
         }
         fn kill_owner(pid: i32) {
             unsafe {
@@ -2981,11 +3161,13 @@ mod tests {
         kill_owner(owner);
         assert_eq!(counter.counter(), Some(after_copy));
         // Slow preserver, well past the grace window, serving
-        // identical text: suppressed by the fingerprint.
+        // identical text: suppressed by the fingerprint,
+        // earning its process a preserver strike. It stays
+        // alive and re-asserts below, serving the next
+        // copy's text.
         std::thread::sleep(Duration::from_millis(700));
-        let preserver = spawn_owner("hello-preserve");
-        assert_eq!(counter.counter(), Some(after_copy));
-        kill_owner(preserver);
+        let (preserver, preserver_fd) =
+            spawn_preserver("hello-preserve", "other-copy", Duration::from_secs(4));
         assert_eq!(counter.counter(), Some(after_copy));
         // A genuine copy of different text counts, and its
         // fingerprint is captured at that poll...
@@ -2996,9 +3178,22 @@ mod tests {
         // inside the grace window counts too, where timing
         // alone suppressed it.
         let other = spawn_owner("other-copy");
-        assert_ne!(counter.counter(), Some(after_world));
+        let after_other = counter.counter().unwrap();
+        assert_ne!(after_other, after_world);
+        // The strike-carrying preserver now re-asserts
+        // slowly, serving text identical to the anchored
+        // contents while their owner is still alive:
+        // suppressed by pattern history plus identical
+        // text, where a process with no strike would count
+        // as a same-text re-copy.
+        let mut byte = [0u8; 1];
+        let read = unsafe { libc::read(preserver_fd, byte.as_mut_ptr().cast(), 1) };
+        assert_eq!(read, 1, "preserver child did not re-assert");
+        unsafe { libc::close(preserver_fd) };
+        assert_eq!(counter.counter(), Some(after_other));
         kill_owner(copy);
         kill_owner(other);
+        kill_owner(preserver);
     }
 
     /// A fake selection owner for the Xvfb round-trip below:

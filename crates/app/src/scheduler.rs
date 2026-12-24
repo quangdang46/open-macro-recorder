@@ -1096,7 +1096,20 @@ fn date_shaped_first_run(s: &str) -> bool {
         let prefix = s[..end].trim_end();
         if prefix.len() >= 5
             && prefix.len() < s.len()
-            && (date_shaped_exact(prefix) || incomplete_numeric_first_run(prefix))
+            && (date_shaped_exact(prefix)
+                || incomplete_numeric_first_run(prefix)
+                // A bare stated-but-invalid fragment (`209913`,
+                // `32.06`) is indistinguishable from an
+                // identifier, a compact time or a version on
+                // its own and keeps the garbage fallback; the
+                // same fragment followed by a weekday, a time
+                // or (for the compact form) a zone plainly
+                // states its date (`209913 Monday`,
+                // `209913T09:15`, `32.06 Monday`).
+                || (invalid_compact_month(prefix)
+                    && trailing_date_context(&s[prefix.len()..], true))
+                || (invalid_day_month(prefix)
+                    && trailing_date_context(&s[prefix.len()..], false)))
         {
             return true;
         }
@@ -1391,7 +1404,15 @@ const ENGLISH_WEEKDAY_NAMES: &[&str] = &[
 /// `Monday 209913`, an invalid day-month, `Monday
 /// 32.06`), as does a strong invalid day-month behind
 /// generic junk (`junk 32.06`, like the plausible
-/// `junk 30/02`). Weak fragments behind generic junk
+/// `junk 30/02`). A weak or stated-but-invalid fragment
+/// separated from the junk also counts when a weekday, a
+/// time or (for a compact or year-bearing fragment) a zone
+/// follows it (`junk 2099 06 Monday`, `junk 02.06, 09:15`,
+/// `junk 209913T09:15`): the trailing context states the
+/// date the fragment alone does not, exactly as a leading
+/// weekday or label does. A fragment glued to generic
+/// letters stays identifier-like even then (`abc209906
+/// Monday`, `room209906 Monday`). Weak fragments behind generic junk
 /// stay garbage (`junk 5 2099`, `junk 2099 06`, `junk
 /// 02.06`, `102/06`, `version 1.2` — as likely a
 /// version or a room number as a date, and
@@ -1488,6 +1509,36 @@ fn leading_junk_first_run(s: &str) -> bool {
         // month (`30/02`, `02-30`); both-short forms
         // (`02.06`, `1.2`) stay version-like garbage.
         separated && group_count == 2 && all_len_le_2 && any_value_gt_12
+    }
+
+    /// Whether trailing date context after `candidate`
+    /// promotes a weak or stated-but-invalid fragment
+    /// behind generic junk. The fragment must be
+    /// separated from what precedes it: glued to generic
+    /// letters or digits it stays identifier-like even
+    /// with a weekday after it (`abc209906 Monday`).
+    /// A zone only promotes a compact or year-bearing
+    /// fragment; after a day-month it is as likely a
+    /// version suffix (`02.06 UTC` stays garbage).
+    fn trailing_promotes(s: &str, slice: &str, start: usize, candidate: &str) -> bool {
+        if s[..start]
+            .chars()
+            .last()
+            .is_some_and(|c| c.is_alphanumeric())
+        {
+            return false;
+        }
+        let mut run = 0_usize;
+        let mut has_year = candidate.len() == 6 && candidate.bytes().all(|c| c.is_ascii_digit());
+        for c in candidate.bytes() {
+            if c.is_ascii_digit() {
+                run += 1;
+                has_year |= run == 4;
+            } else {
+                run = 0;
+            }
+        }
+        trailing_date_context(&slice[start + candidate.len()..], has_year)
     }
 
     // Only the bounded window is examined; slicing on a
@@ -1627,8 +1678,26 @@ fn leading_junk_first_run(s: &str) -> bool {
                     },
                     // Compact `yyyyMM` only states its month
                     // behind date context or punctuation, or
-                    // as the first component of a dash triple.
-                    6 => next == Some('-') || punct_only || prefix_has_date_context(&s[..start]),
+                    // as the first component of a dash triple,
+                    // or separated from the junk with trailing
+                    // date context after it (`junk 209906
+                    // Monday`, `junk 209913T09:15`); glued to
+                    // generic letters it stays an identifier
+                    // (`abc209906 Monday`).
+                    6 => {
+                        next == Some('-')
+                            || punct_only
+                            || prefix_has_date_context(&s[..start])
+                            || (s[..start]
+                                .chars()
+                                .last()
+                                .is_none_or(|c| !c.is_alphanumeric())
+                                && trailing_date_context(
+                                    &slice
+                                        [positions.get(run_end).map_or(slice.len(), |&(b, _)| b)..],
+                                    true,
+                                ))
+                    }
                     // Any other first-component length only
                     // states a date as a dash triple
                     // (`123-45-67`).
@@ -1759,7 +1828,11 @@ fn leading_junk_first_run(s: &str) -> bool {
                         candidate.len() == 6 && candidate.bytes().all(|c| c.is_ascii_digit());
                     let context =
                         *context.get_or_insert_with(|| prefix_has_date_context(&s[..start]));
-                    if context || (punct_only && !compact_month) || strong_incomplete(candidate) {
+                    if context
+                        || (punct_only && !compact_month)
+                        || strong_incomplete(candidate)
+                        || trailing_promotes(s, slice, start, candidate)
+                    {
                         return true;
                     }
                 } else if invalid_day_month(candidate) {
@@ -1773,7 +1846,11 @@ fn leading_junk_first_run(s: &str) -> bool {
                     // generic junk stays garbage.
                     let context =
                         *context.get_or_insert_with(|| prefix_has_date_context(&s[..start]));
-                    if context || punct_only || strong_incomplete(candidate) {
+                    if context
+                        || punct_only
+                        || strong_incomplete(candidate)
+                        || trailing_promotes(s, slice, start, candidate)
+                    {
                         return true;
                     }
                 } else if invalid_compact_month(candidate) {
@@ -1782,10 +1859,13 @@ fn leading_junk_first_run(s: &str) -> bool {
                     // only date context makes a 6-digit
                     // number a compact month at all, so
                     // punctuation and generic junk keep
-                    // the identifier/time fallback.
+                    // the identifier/time fallback, unless
+                    // trailing date context follows a
+                    // separated fragment (`junk 209913
+                    // Monday`, `junk 209913T09:15`).
                     let context =
                         *context.get_or_insert_with(|| prefix_has_date_context(&s[..start]));
-                    if context {
+                    if context || trailing_promotes(s, slice, start, candidate) {
                         return true;
                     }
                 }
@@ -2012,7 +2092,10 @@ const _: () = {
 /// date context (a weekday name separated, or a
 /// full-length name glued to other letters,
 /// `junkMonday 5 2099`, or a whole-word date label,
-/// `date: 2099 06`) is recognised wherever it sits.
+/// `date: 2099 06`) is recognised wherever it sits, as
+/// is a separated weak or stated-but-invalid fragment
+/// with trailing date context (`junk 2099 06 Monday`,
+/// `junk 209913T09:15`).
 fn far_leading_junk_first_run(s: &str) -> bool {
     // Shorter values are the bounded scan's whole job: a
     // statement core past its 160-byte bound, or a
@@ -2150,6 +2233,15 @@ fn far_leading_junk_first_run(s: &str) -> bool {
             })
         });
 
+        // Whether the run is separated from what precedes
+        // it, so trailing date context can promote a weak
+        // or invalid fragment in it; a fragment glued to
+        // generic letters stays identifier-like (`abc209906
+        // Monday`), mirroring the bounded scan.
+        let run_separated = s[..run_start]
+            .chars()
+            .last()
+            .is_none_or(|c| !c.is_alphanumeric());
         // Anchor offsets: the run start, plus the glued
         // positions whose remaining length could start a
         // statement (compact, ordinal, year, day/month).
@@ -2173,13 +2265,22 @@ fn far_leading_junk_first_run(s: &str) -> bool {
             // behind generic junk it stays garbage. An
             // invalid compact month (`209913`) counts
             // only behind date context, mirroring the
-            // bounded scan.
-            if first == 6
-                && start == run_start
-                && ((context || punct_only) && incomplete_numeric_first_run(&s[start..run_end])
-                    || context && invalid_compact_month(&s[start..run_end]))
-            {
-                return true;
+            // bounded scan. Either form separated from
+            // generic junk counts with trailing date
+            // context after it (`junk 209906 Monday`,
+            // `junk 209913T09:15`), also mirroring it.
+            if first == 6 && start == run_start {
+                let fragment = &s[start..run_end];
+                let incomplete = incomplete_numeric_first_run(fragment);
+                let invalid = !incomplete && invalid_compact_month(fragment);
+                if (context || punct_only) && incomplete
+                    || context && invalid
+                    || run_separated
+                        && (incomplete || invalid)
+                        && trailing_date_context(&s[run_end..], true)
+                {
+                    return true;
+                }
             }
             // CJK: `2099年…`, `2月30日`.
             if let Some((marker, marker_end)) = marker {
@@ -2276,9 +2377,17 @@ fn far_leading_junk_first_run(s: &str) -> bool {
                         && start > 0
                         && b[start - 1] == b'-'
                         && (first == 4 || core_second == 4));
-                if (strong || context || punct_only)
-                    && (incomplete_numeric_first_run(&s[start..core_end])
-                        || invalid_day_month(&s[start..core_end]))
+                if (incomplete_numeric_first_run(&s[start..core_end])
+                    || invalid_day_month(&s[start..core_end]))
+                    && (strong
+                        || context
+                        || punct_only
+                        || (start == run_start
+                            && run_separated
+                            && trailing_date_context(
+                                &s[core_end..],
+                                first == 4 || core_second == 4,
+                            )))
                 {
                     return true;
                 }
@@ -3194,6 +3303,164 @@ fn is_date_label_word(word: &str) -> bool {
     })
 }
 
+/// Whether `suffix`, immediately after a weak or
+/// stated-but-invalid fragment, supplies trailing date
+/// context: a weekday name (`2099 06 Monday`, glued
+/// `209906Monday`, a phrase name like `segunda-feira`),
+/// a plainly stated time (`02.06, 09:15`, `02.06 9am`,
+/// glued `209913T09:15` or compact `209913T0915`), or,
+/// when `allow_zone`, a zone (`209906Z`, `209906 UTC`,
+/// `209906+07:00`). This is the context that separates
+/// a stated incomplete date from the identifier,
+/// compact-time and version forms a bare fragment
+/// (`209913`, `32.06`) or a weak fragment behind
+/// generic junk (`junk 2099 06`, `version 02.06`)
+/// cannot be told apart from, so those pure forms keep
+/// the garbage fallback. A zone does not promote a
+/// day-month fragment (`02.06 UTC` stays version-like);
+/// the caller passes `allow_zone` only for compact or
+/// year-bearing fragments. Only the first token of the
+/// suffix is examined, so dense junk stays linear.
+fn trailing_date_context(suffix: &str, allow_zone: bool) -> bool {
+    /// A plainly stated time at the start of `s`:
+    /// `HH:MM` (seconds and further junk may follow), an
+    /// hour with AM/PM (`9am`, `9 AM`), or, after a `T`
+    /// separator, a compact `HHmm`/`HHmmss`. Component
+    /// ranges are not judged: `25:99` states a time that
+    /// does not exist, which is still a stated time.
+    fn time_at(s: &str, compact_ok: bool) -> bool {
+        let b = s.as_bytes();
+        let mut pos = 0;
+        while b.get(pos).is_some_and(u8::is_ascii_digit) {
+            pos += 1;
+        }
+        if pos == 0 {
+            return false;
+        }
+        if compact_ok && matches!(pos, 4 | 6) {
+            return true;
+        }
+        if pos > 2 {
+            return false;
+        }
+        if b.get(pos) == Some(&b':') {
+            let minute_start = pos + 1;
+            let mut end = minute_start;
+            while b.get(end).is_some_and(u8::is_ascii_digit) {
+                end += 1;
+            }
+            return end - minute_start == 2;
+        }
+        // An hour with AM/PM, glued or spaced.
+        let mut p = pos;
+        while b.get(p).is_some_and(u8::is_ascii_whitespace) {
+            p += 1;
+        }
+        b.get(p..p + 2)
+            .is_some_and(|w| w.eq_ignore_ascii_case(b"am") || w.eq_ignore_ascii_case(b"pm"))
+            && s[p + 2..]
+                .chars()
+                .next()
+                .is_none_or(|c| !c.is_alphanumeric())
+    }
+    /// A numeric zone offset at the start of `s`
+    /// (`+07:00`, `+0700`); an hour-only offset (`+07`)
+    /// is as likely a signed number, so it does not count.
+    fn offset_at(s: &str) -> bool {
+        let b = s.as_bytes();
+        if !matches!(b.first(), Some(b'+' | b'-'))
+            || !b.get(1).is_some_and(u8::is_ascii_digit)
+            || !b.get(2).is_some_and(u8::is_ascii_digit)
+        {
+            return false;
+        }
+        if b.get(3) == Some(&b':') {
+            b.get(4).is_some_and(u8::is_ascii_digit)
+                && b.get(5).is_some_and(u8::is_ascii_digit)
+                && !b.get(6).is_some_and(u8::is_ascii_digit)
+        } else {
+            b.get(3).is_some_and(u8::is_ascii_digit)
+                && b.get(4).is_some_and(u8::is_ascii_digit)
+                && !b.get(5).is_some_and(u8::is_ascii_digit)
+        }
+    }
+
+    let b = suffix.as_bytes();
+    // A glued `T` time or `Z` zone (`209913T09:15`,
+    // `209906Z`); the `Z` must end the token, so an
+    // identifier suffix (`209913Zjunk`) does not count.
+    if matches!(b.first(), Some(b'T' | b't')) && time_at(&suffix[1..], true) {
+        return true;
+    }
+    if allow_zone
+        && matches!(b.first(), Some(b'Z' | b'z'))
+        && suffix[1..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_alphanumeric())
+    {
+        return true;
+    }
+    if allow_zone && offset_at(suffix) {
+        return true;
+    }
+    // Separated context: whitespace, comma, semicolon or
+    // hyphen, then a time, a weekday name or a zone word.
+    // No separator at all is the glued weekday/zone-word
+    // form (`209906Monday`, `209906UTC`).
+    let mut pos = 0;
+    while b
+        .get(pos)
+        .is_some_and(|c| c.is_ascii_whitespace() || matches!(c, b',' | b';' | b'-'))
+    {
+        pos += 1;
+    }
+    let rest = &suffix[pos..];
+    if rest.is_empty() {
+        return false;
+    }
+    if allow_zone && pos > 0 && offset_at(rest) {
+        return true;
+    }
+    if rest.as_bytes()[0].is_ascii_digit() {
+        return pos > 0 && time_at(rest, false);
+    }
+    let word_end = rest
+        .char_indices()
+        .take_while(|(_, c)| c.is_alphabetic())
+        .last()
+        .map_or(0, |(i, c)| i + c.len_utf8());
+    if word_end == 0 {
+        return false;
+    }
+    let word = &rest[..word_end];
+    if allow_zone && (word.eq_ignore_ascii_case("utc") || word.eq_ignore_ascii_case("gmt")) {
+        return true;
+    }
+    if is_weekday_word(word) {
+        return true;
+    }
+    // Weekday phrases (`segunda-feira`, `thứ hai`,
+    // `thứ 2`): only a first word that can start one
+    // pays for the phrase check.
+    let first = word.to_lowercase();
+    if matches!(
+        first.as_str(),
+        "thứ" | "chủ" | "segunda" | "terça" | "terca" | "quarta" | "quinta" | "sexta"
+    ) {
+        let head: String = rest.chars().take(24).collect::<String>().to_lowercase();
+        return WEEKDAY_NAMES.iter().any(|name| {
+            (name.contains(' ') || name.contains('-'))
+                && head.starts_with(name)
+                && head[name.len()..]
+                    .chars()
+                    .next()
+                    .is_none_or(|c| !c.is_alphanumeric())
+        });
+    }
+    false
+}
+
 /// A compact `yyyyMM` whose month does not exist
 /// (`209913`, `209900`). Behind date context this is a
 /// stated-but-invalid month, exactly like the space
@@ -3201,7 +3468,9 @@ fn is_date_label_word(word: &str) -> bool {
 /// shape check already accepts at any month value);
 /// bare or behind generic junk it stays garbage, since
 /// a bare 6-digit number is as likely an identifier or
-/// a compact time (`123456`) as a compact month.
+/// a compact time (`123456`) as a compact month, unless
+/// trailing date context follows it (`209913 Monday`,
+/// `junk 209913T09:15`; see [`trailing_date_context`]).
 fn invalid_compact_month(s: &str) -> bool {
     let b = s.as_bytes();
     b.len() == 6
@@ -3217,7 +3486,9 @@ fn invalid_compact_month(s: &str) -> bool {
 /// plausible `30/02` already refused there), this is a
 /// stated-but-invalid day-month; a weak pair behind
 /// generic junk (`junk 00.06`) and a bare pair stay
-/// version-like garbage.
+/// version-like garbage, unless trailing date context
+/// follows (`32.06 Monday`, `junk 00.06, 09:15`; see
+/// [`trailing_date_context`]).
 fn invalid_day_month(s: &str) -> bool {
     let b = s.as_bytes();
     let mut pos = 0;
@@ -25706,6 +25977,185 @@ mod tests {
         assert!(
             started.elapsed() < std::time::Duration::from_secs(5),
             "dense label junk validation must stay linear: took {:?}",
+            started.elapsed()
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A weak fragment behind generic junk (`junk 2099
+    /// 06`, `version 02.06`) and a bare invalid compact
+    /// or day-month (`209913`, `123456`, `32.06`) cannot
+    /// be told apart from a version, a room number, an
+    /// identifier or a compact time, so those pure forms
+    /// keep the specified fallback and stay pinned
+    /// applying. The same fragment separated from the
+    /// junk with trailing date context after it — a
+    /// weekday name, a plainly stated time, or (for a
+    /// compact or year-bearing fragment) a zone — plainly
+    /// states its incomplete date, exactly as a leading
+    /// weekday or date label makes it do, and took the
+    /// silent fallback while `apply` reported success.
+    /// Those are rejected, near and far; a fragment glued
+    /// to generic letters stays identifier-like even with
+    /// a weekday after it (`abc209906 Monday`), and a
+    /// zone after a day-month stays version-like
+    /// (`junk 02.06 UTC`).
+    #[test]
+    fn crafted_weak_first_run_trailing_context_is_rejected() {
+        let dir = tmpdir("invalid_first_run_weak_trailing");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mcr = dir.join("dated.mcr");
+        fs::write(&mcr, "DELAY : 1\n").unwrap();
+        let rec = Rec::default();
+        let env = test_env(rec.clone(), dir.join("LaunchAgents"));
+        let store = ScheduledMacros::at_path(dir.join("scheduled.json"));
+
+        for first_run in [
+            // A bare invalid fragment with trailing
+            // context: weekday, separated or glued time,
+            // zone.
+            "209913 Monday",
+            "209913, Monday",
+            "209900 Monday",
+            "209913T09:15",
+            "209913T0915",
+            "209913, 09:15",
+            "209913Z",
+            "209913 UTC",
+            "209913+07:00",
+            "32.06 Monday",
+            "00.06 Monday",
+            "32.06T09:15",
+            "32.06, 09:15",
+            // A weak or invalid fragment behind generic
+            // junk with trailing context.
+            "junk 2099 06 Monday",
+            "junk 2099 06 Mon",
+            "junk 2099 06, Monday",
+            "junk 2099 06, 09:15",
+            "junk 5 2099 Monday",
+            "junk 02.06 Monday",
+            "junk 02.06, 09:15",
+            "junk 02.06 9am",
+            "junk 209906 Monday",
+            "junk 209906Monday",
+            "junk 209906T09:15",
+            "junk 209906Z",
+            "junk 209906 UTC",
+            "junk 209913 Monday",
+            "junk 209913T09:15",
+            "junk 00.06 Monday",
+            "junk 2099 13 Monday",
+            "junk 13 2099 Monday",
+            "#209913 Monday",
+            "junk 2099 06 segunda-feira",
+            "junk 2099 06 thứ hai",
+        ] {
+            let mut m = file_entry(&mcr.to_string_lossy(), Frequency::OneTime);
+            m.first_run = first_run.into();
+            match store.apply(&m, &env) {
+                ApplyOutcome::Failed(e) => {
+                    assert!(e.contains("FirstRun"), "{first_run}: {e}")
+                }
+                other => panic!("{first_run} must fail, got {other:?}"),
+            }
+            assert_eq!(
+                first_run_local_date(first_run),
+                None,
+                "{first_run} must not prefill a picked date"
+            );
+        }
+        assert!(rec.calls().is_empty(), "{:?}", rec.calls());
+        assert!(store.all.is_empty(), "{:?}", store.all);
+        assert!(!dir.join("scheduled.json").exists());
+
+        // The indistinguishable pure forms and the
+        // glued/zone boundaries keep the fallback.
+        for first_run in [
+            "2099-06-10T09:15:00",
+            "",
+            "garbage",
+            "209913",
+            "123456",
+            "201913",
+            "32.06",
+            "00.06",
+            "junk 2099 06",
+            "junk 02.06",
+            "junk 209906",
+            "junk 2099 13",
+            "version 1.2",
+            "Mayonnaise 5 2099",
+            "209913 xyz",
+            "32.06 xyz",
+            "209913 sunny",
+            "209913 12345",
+            "junk 2099 06 xyz",
+            "junk 2099 06 sunny",
+            "junk 02.06 UTC",
+            "32.06Z",
+            "abc209906 Monday",
+            "abc209913 Monday",
+            "room209906 Monday",
+            "junk2099 06 Monday",
+            "junk02.06 Monday",
+        ] {
+            let mut valid = file_entry(&mcr.to_string_lossy(), Frequency::Daily);
+            valid.first_run = first_run.into();
+            assert_eq!(
+                store.apply(&valid, &env),
+                ApplyOutcome::Applied,
+                "{first_run:?}"
+            );
+        }
+
+        // The same outcomes at far distance, through the
+        // linear sweep (and, for a bare fragment in
+        // front, the bounded prefix scan).
+        let junk = "junk ".repeat(20_000);
+        for first_run in [
+            format!("{junk}2099 06 Monday"),
+            format!("{junk}02.06, 09:15"),
+            format!("{junk}209906 Monday"),
+            format!("{junk}209913T09:15"),
+            format!("{junk}00.06 Monday"),
+            format!("209913 Monday {junk}"),
+            format!("32.06 Monday {junk}"),
+        ] {
+            let mut m = entry(Frequency::Daily);
+            m.first_run = first_run.clone();
+            assert!(
+                invalid_first_run(&m).is_some(),
+                "must reject far: ...{}",
+                &first_run[first_run.len() - 20..]
+            );
+        }
+        for first_run in [
+            format!("{junk}2099 06 xyz"),
+            format!("{junk}abc209906 Monday"),
+            format!("{junk}209913 xyz"),
+            format!("{junk}02.06 UTC"),
+        ] {
+            let mut m = entry(Frequency::Daily);
+            m.first_run = first_run.clone();
+            assert_eq!(
+                invalid_first_run(&m),
+                None,
+                "must apply far: ...{}",
+                &first_run[first_run.len() - 20..]
+            );
+        }
+
+        // Dense weak junk with no trailing context stays
+        // linear and applies.
+        let mut m = entry(Frequency::Daily);
+        m.first_run = "xyz 2099 06 ".repeat(50_000);
+        let started = std::time::Instant::now();
+        assert_eq!(invalid_first_run(&m), None);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "dense weak junk validation must stay linear: took {:?}",
             started.elapsed()
         );
         let _ = fs::remove_dir_all(&dir);
