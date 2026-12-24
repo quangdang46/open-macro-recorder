@@ -1004,8 +1004,8 @@ fn invalid_hourly_interval_for(
 /// or an ISO week/ordinal date (`2099-W06-1`, `2099-060`) —
 /// that the parser still declines, because a component names a
 /// date/time that does not exist (Feb 30, Apr 31, month 13,
-/// day 0, hour 25, minute 60, a year outside 1..=9999, a zone
-/// offset beyond ±14:00) or because the spelling itself is
+/// day 0, hour 25, minute or second 60, a year outside
+/// 1..=9999, a zone offset beyond ±14:00) or because the spelling itself is
 /// unsupported. Without it such an entry silently took the
 /// parse-failure fallback on every backend: a OneTime task
 /// firing ~5 minutes after registration, or a recurring task
@@ -1035,11 +1035,15 @@ fn invalid_first_run(m: &ScheduledMacro) -> Option<String> {
 /// `Feb 30, 2099`, ordinal day suffixes, an optional weekday
 /// prefix), or an ISO week/ordinal date (`2099-W06-1`,
 /// `2099W061`, `2099-060`, `2099060`); optionally followed by
-/// a `T`/`t`/whitespace-separated numeric time (seconds and a
-/// `.`/`,` fraction optional, AM/PM allowed, a compact
-/// `HHmm`/`HHmmss` time after a compact date) and/or a zone
-/// (`Z`/`z`, `±H`, `±HH`, `±HHMM`, `±HHMMSS`, `±H:MM`,
-/// `±HH:MM`, `±HH:MM:SS`, or a zone abbreviation like `UTC`).
+/// a numeric time in any plainly-stated spelling
+/// (`T`/`t`/whitespace/comma/`_`/`@`-separated, signed
+/// components, whitespace inside the time, `.`/`h`/`-`/`_`/`/`
+/// component separators, compact `HHmm`/`HHmmss` and hour-only
+/// forms, seconds and a `.`/`,` fraction optional, extra or
+/// empty components, AM/PM in plain or dotted spelling) and/or
+/// a zone (`Z`/`z`, a numeric offset in any digit-group
+/// spelling, a zone abbreviation like `UTC`, a bracketed zone
+/// name, or a parenthesised zone).
 /// Component RANGES and component ORDER are not judged here —
 /// a shaped string that [`first_run_parsed`] still declines
 /// names a date/time that does not exist, converts out of the
@@ -1057,33 +1061,92 @@ fn date_shaped_first_run(s: &str) -> bool {
         }
         *pos - start
     }
+    /// Length of the whitespace at `pos`: ASCII whitespace, or
+    /// a no-break space (the parser's space literal matches it,
+    /// so an invalid time after one must still be recognised).
+    fn ws_len(b: &[u8], pos: usize) -> usize {
+        match b.get(pos) {
+            Some(c) if c.is_ascii_whitespace() => 1,
+            Some(0xC2) if b.get(pos + 1) == Some(&0xA0) => 2,
+            _ => 0,
+        }
+    }
+    fn skip_ws(b: &[u8], mut pos: usize) -> usize {
+        loop {
+            let n = ws_len(b, pos);
+            if n == 0 {
+                return pos;
+            }
+            pos += n;
+        }
+    }
+    /// A bracketed zone name (`[Asia/Saigon]`, `[UTC]`) or a
+    /// parenthesised zone (`(UTC+07:00)`, `(ICT)`) at `pos`,
+    /// ending the string.
+    fn bracket_zone(b: &[u8], pos: usize) -> bool {
+        let (open, close) = match b.get(pos) {
+            Some(b'[') => (b'[', b']'),
+            Some(b'(') => (b'(', b')'),
+            _ => return false,
+        };
+        if b.last() != Some(&close) || pos + 2 >= b.len() {
+            return false;
+        }
+        let inner = &b[pos + 1..b.len() - 1];
+        if open == b'[' {
+            // A zone id: letters, digits and `+-_/. :` separators.
+            inner.iter().all(|c| {
+                c.is_ascii_alphanumeric() || matches!(c, b'+' | b'-' | b'_' | b'/' | b'.' | b':')
+            }) && inner.iter().any(u8::is_ascii_alphanumeric)
+        } else {
+            zone(inner, 0) || zone_abbrev(inner, 0)
+        }
+    }
     fn zone(b: &[u8], pos: usize) -> bool {
         match b.get(pos) {
             None => true,
-            Some(b'Z' | b'z') => pos + 1 == b.len(),
+            Some(b'Z' | b'z') => {
+                let end = pos + 1;
+                end == b.len() || bracket_zone(b, skip_ws(b, end))
+            }
+            Some(b'[' | b'(') => bracket_zone(b, pos),
             Some(b'+' | b'-') => {
-                // Digit groups joined by `:` — one group of
-                // 1/2/4/6 digits (`±H`, `±HH`, `±HHMM`,
-                // `±HHMMSS`) or two/three groups of 1-2 digits
-                // (`±H:MM`, `±HH:MM`, `±HH:MM:SS`).
-                let rest = &b[pos + 1..];
-                if rest.is_empty() || !rest.iter().all(|c| c.is_ascii_digit() || *c == b':') {
-                    return false;
+                // Digit groups joined by `:` or `.`, whitespace
+                // allowed around the joins and after the sign —
+                // one group of any length (`±H`, `±HH`, `±HHMM`,
+                // `±HHMMSS`, and the in-between lengths a
+                // hand edit produces) or several groups of 1-2
+                // digits (`±H:MM`, `±HH:MM:SS`, a signed minute
+                // group, an extra group). After the offset an
+                // abbreviation or bracketed zone may follow.
+                let mut pos = skip_ws(b, pos + 1);
+                let mut groups = 0;
+                loop {
+                    if groups > 0 && matches!(b.get(pos), Some(b'+' | b'-')) {
+                        pos += 1;
+                    }
+                    // Digits may be empty: an empty group
+                    // (`+:07`) or a trailing join (`+07:`).
+                    digits(b, &mut pos);
+                    groups += 1;
+                    let after_ws = skip_ws(b, pos);
+                    if matches!(b.get(after_ws), Some(b':' | b'.')) {
+                        pos = skip_ws(b, after_ws + 1);
+                        continue;
+                    }
+                    pos = after_ws;
+                    break;
                 }
-                let groups: Vec<&[u8]> = rest.split(|c| *c == b':').collect();
-                match groups.len() {
-                    1 => matches!(groups[0].len(), 1 | 2 | 4 | 6),
-                    2 | 3 => groups.iter().all(|g| (1..=2).contains(&g.len())),
-                    _ => false,
-                }
+                pos == b.len() || bracket_zone(b, pos) || zone_abbrev(b, pos)
             }
             _ => false,
         }
     }
     /// A zone abbreviation (`UTC`, `ICT`, `EST`, …) at `pos`,
-    /// optionally followed by a numeric offset (`UTC+07:00`),
-    /// ending the string. A known list, so a trailing garbage
-    /// word after a date does not count as a zone.
+    /// optionally followed by a numeric offset (`UTC+07:00`,
+    /// `UTC +07:00`) or a bracketed zone, ending the string.
+    /// A known list, so a trailing garbage word after a date
+    /// does not count as a zone.
     fn zone_abbrev(b: &[u8], pos: usize) -> bool {
         const ZONES: &[&str] = &[
             "UT", "UTC", "GMT", "EST", "EDT", "CST", "CDT", "MST", "MDT", "PST", "PDT", "AKST",
@@ -1100,77 +1163,132 @@ fn date_shaped_first_run(s: &str) -> bool {
             && ZONES
                 .iter()
                 .any(|z| b[start..end].eq_ignore_ascii_case(z.as_bytes()))
-            && zone(b, end)
+            && (zone(b, end) || zone(b, skip_ws(b, end)))
     }
     /// After a time: optional whitespace, an optional AM/PM
-    /// marker, optional whitespace, then a zone or the end.
-    fn tail(b: &[u8], mut pos: usize) -> bool {
-        while b.get(pos).is_some_and(u8::is_ascii_whitespace) {
-            pos += 1;
-        }
-        let marker = b.get(pos..pos + 2);
-        if marker.is_some_and(|m| {
-            m[1].eq_ignore_ascii_case(&b'M')
-                && (m[0].eq_ignore_ascii_case(&b'A') || m[0].eq_ignore_ascii_case(&b'P'))
-        }) {
-            pos += 2;
-            while b.get(pos).is_some_and(u8::is_ascii_whitespace) {
-                pos += 1;
+    /// marker (dotted spellings included), optional whitespace,
+    /// then a zone or the end.
+    fn tail(b: &[u8], pos: usize) -> bool {
+        let mut pos = skip_ws(b, pos);
+        // `AM`, `am.`, `a.m.`, `a.m` and the `P` forms, not
+        // followed by another letter (`amps` is not a marker).
+        let marker = |b: &[u8], pos: usize| -> Option<usize> {
+            let first = *b.get(pos)?;
+            if !matches!(first, b'A' | b'a' | b'P' | b'p') {
+                return None;
             }
+            let mut end = pos + 1;
+            if b.get(end) == Some(&b'.') {
+                end += 1;
+            }
+            if !b.get(end).is_some_and(|c| c.eq_ignore_ascii_case(&b'M')) {
+                return None;
+            }
+            end += 1;
+            if b.get(end) == Some(&b'.') {
+                end += 1;
+            }
+            (!b.get(end).is_some_and(u8::is_ascii_alphabetic)).then_some(end)
+        };
+        if let Some(end) = marker(b, pos) {
+            pos = skip_ws(b, end);
         }
         zone(b, pos) || zone_abbrev(b, pos)
     }
-    /// A colon time at `pos` (`HH:MM`, seconds and fraction
-    /// optional) plus its [`tail`].
-    fn time(b: &[u8], mut pos: usize) -> bool {
-        if digits(b, &mut pos) == 0 || b.get(pos) != Some(&b':') {
-            return false;
+    /// A time at `pos` plus its [`tail`]: colon-separated
+    /// (`HH:MM`, seconds and fraction optional) or any other
+    /// plainly-stated spelling a hand-edited store might use —
+    /// a signed component, whitespace around a separator or
+    /// between components, another separator (`.`, `h`, `-`,
+    /// `_`, `/`, `,`), an `m`/`s` component suffix, an extra,
+    /// empty or trailing component, or a compact/hour-only
+    /// form (`0915`, `091500`, `09`). Component ranges are not
+    /// judged here, exactly as for the date part.
+    fn time(b: &[u8], pos: usize) -> bool {
+        let mut pos = skip_ws(b, pos);
+        if matches!(b.get(pos), Some(b'+' | b'-')) {
+            pos += 1;
         }
-        pos += 1;
         if digits(b, &mut pos) == 0 {
             return false;
         }
-        if b.get(pos) == Some(&b':') {
-            pos += 1;
-            if digits(b, &mut pos) == 0 {
-                return false;
+        let mut components = 1;
+        loop {
+            let save = pos;
+            let after_ws = skip_ws(b, pos);
+            let separated = match b.get(after_ws) {
+                Some(c) if matches!(c, b':' | b'.' | b',' | b'-' | b'_' | b'/' | b'h' | b'H') => {
+                    pos = skip_ws(b, after_ws + 1);
+                    true
+                }
+                // Whitespace itself separates the components
+                // (`09 15`); the tail attempt below still gets
+                // its chance when what follows is not a number.
+                Some(c) if after_ws > save && c.is_ascii_digit() => {
+                    pos = after_ws;
+                    true
+                }
+                _ => false,
+            };
+            if !separated {
+                pos = save;
+                break;
+            }
+            if matches!(b.get(pos), Some(b'+' | b'-')) {
+                pos += 1;
+            }
+            // Digits may be empty: an empty component (`09::15`)
+            // or a trailing separator (`09:15:`, `09:15.`).
+            digits(b, &mut pos);
+            components += 1;
+            // An `m`/`s` suffix on the minute/second component
+            // (`09h15m`, `09:15:30s`); digits straight after it
+            // are the next component (`09h15m30`).
+            let suffix = match components {
+                2 => Some(b'M'),
+                _ => Some(b'S'),
+            };
+            if suffix.is_some_and(|sfx| b.get(pos).is_some_and(|c| c.eq_ignore_ascii_case(&sfx))) {
+                pos += 1;
+                if b.get(pos).is_some_and(u8::is_ascii_digit) {
+                    digits(b, &mut pos);
+                    components += 1;
+                }
             }
         }
-        if matches!(b.get(pos), Some(b'.' | b',')) {
+        if components >= 3 && b.get(pos).is_some_and(|c| c.eq_ignore_ascii_case(&b'S')) {
+            // Trailing second unit after `09h15m30`.
             pos += 1;
-            if digits(b, &mut pos) == 0 {
-                return false;
-            }
+        }
+        if components == 1 && matches!(b.get(pos), Some(b'h' | b'H')) {
+            // Hour-only with its unit (`9h`).
+            pos += 1;
         }
         tail(b, pos)
     }
     /// What may follow the date part: the end, a zone, or a
-    /// `T`/`t`/whitespace separator and a time. `compact` also
-    /// allows a colon-less `HHmm`/`HHmmss` time.
-    fn after_date(b: &[u8], pos: usize, compact: bool) -> bool {
+    /// `T`/`t`/whitespace/comma/`_`/`@`-separated time (the
+    /// separator may itself be surrounded by whitespace, and
+    /// the time may be compact or hour-only after any date).
+    fn after_date(b: &[u8], pos: usize) -> bool {
         match b.get(pos) {
             None => true,
-            Some(b'T' | b't') => {
-                let start = pos + 1;
-                if compact {
-                    let mut end = start;
-                    let n = digits(b, &mut end);
-                    if matches!(n, 4 | 6) && tail(b, end) {
-                        return true;
+            Some(b'T' | b't') => time(b, pos + 1),
+            Some(c) if ws_len(b, pos) > 0 || matches!(c, b',' | b'_' | b'@') => {
+                let mut start = pos;
+                loop {
+                    let n = ws_len(b, start);
+                    if n > 0 {
+                        start += n;
+                    } else if matches!(b.get(start), Some(b',' | b'_' | b'@')) {
+                        start += 1;
+                    } else {
+                        break;
                     }
                 }
-                time(b, start)
-            }
-            Some(c) if c.is_ascii_whitespace() || *c == b',' => {
-                let mut start = pos;
-                while b
-                    .get(start)
-                    .is_some_and(|c| c.is_ascii_whitespace() || *c == b',')
-                {
-                    start += 1;
-                }
                 match b.get(start) {
-                    Some(c) if c.is_ascii_digit() => time(b, start),
+                    Some(b'T' | b't') => time(b, start + 1),
+                    Some(c) if c.is_ascii_digit() || matches!(c, b'+' | b'-') => time(b, start),
                     _ => zone(b, start) || zone_abbrev(b, start),
                 }
             }
@@ -1333,7 +1451,7 @@ fn date_shaped_first_run(s: &str) -> bool {
         }
         // Compact ordinal `yyyyDDD`: exactly seven digits.
         if b[4..7].iter().all(u8::is_ascii_digit) && !b.get(7).is_some_and(u8::is_ascii_digit) {
-            return after_date(b, 7, true);
+            return after_date(b, 7);
         }
         let (sep, mut pos) = match b[4] {
             b'-' | b'/' | b'.' | b'_' => (true, 5),
@@ -1367,13 +1485,13 @@ fn date_shaped_first_run(s: &str) -> bool {
                     pos += 1;
                 }
             }
-            return after_date(b, pos, false);
+            return after_date(b, pos);
         }
         // Extended ordinal `yyyy-DDD` (separator may vary).
         if sep {
             let start = pos;
             if digits(b, &mut pos) == 3 {
-                return after_date(b, start + 3, false);
+                return after_date(b, start + 3);
             }
         }
         false
@@ -1381,7 +1499,7 @@ fn date_shaped_first_run(s: &str) -> bool {
 
     let b = s.as_bytes();
     if let Some(end) = textual_date_end(b) {
-        return after_date(b, end, false);
+        return after_date(b, end);
     }
     if week_or_ordinal_date(b) {
         return true;
@@ -1400,7 +1518,7 @@ fn date_shaped_first_run(s: &str) -> bool {
         return true;
     }
     if first == 8 && !matches!(b.get(pos), Some(b'-' | b'/' | b'.')) {
-        return after_date(b, pos, true);
+        return after_date(b, pos);
     }
     // Three numeric components; the two separators may differ
     // (`2099/02-30` states a date just as plainly).
@@ -1456,7 +1574,7 @@ fn date_shaped_first_run(s: &str) -> bool {
             return false;
         }
     }
-    after_date(b, pos, false)
+    after_date(b, pos)
 }
 impl ScheduledMacros {
     /// Platform store: `<config>/OpenMacroRecorder/scheduled.json`.
@@ -10244,8 +10362,11 @@ fn first_run_parsed(m: &ScheduledMacro) -> Option<NaiveDateTime> {
         // accepts a wider range (year 0, negatives, >9999), so a crafted
         // `scheduled.json` could otherwise emit invalid native scheduler
         // data (launchd `<integer>` year / schtasks `/sd yyyy/MM/dd`).
-        // Treat an out-of-range year like a `TryParse` failure.
-        Some(dt) if (1..=9999).contains(&dt.year()) => Some(dt),
+        // Chrono likewise accepts a second of 60 as a leap second on
+        // any date (stored as 59 plus a whole extra second of
+        // nanoseconds), where `TryParse` rejects it. Treat both
+        // like a `TryParse` failure.
+        Some(dt) if (1..=9999).contains(&dt.year()) && dt.nanosecond() < 1_000_000_000 => Some(dt),
         _ => None,
     }
 }
@@ -21817,6 +21938,162 @@ mod tests {
                 "{first_run:?}"
             );
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The date rejection must not stop at the canonical time
+    /// spelling either. A hand-edited `FirstRun` whose date is
+    /// plain but whose time is stated in another spelling — a
+    /// signed component (`T-1:00`), a compact or hour-only time
+    /// (`T0915`, `T09`), whitespace inside the time or around
+    /// the `T`, another component separator (`09.15`, `09h15`),
+    /// a dotted AM/PM marker, an extra or empty component
+    /// (`09:15:00:00`, `09::15`), a trailing separator or empty
+    /// fraction, or a zone spelling the parser declines
+    /// (`[Asia/Saigon]`, `(UTC+07:00)`, `UTC +07:00`, `+070`,
+    /// `+07.00`) — took the same silent fallback as a
+    /// nonexistent date: OneTime ~5 minutes out or recurring
+    /// with no start boundary, `apply` reporting success. A
+    /// second of 60 was worse: the parser accepted it as a
+    /// leap second on any date. Such entries are rejected like
+    /// the nonexistent dates; supported forms (including the
+    /// whitespace spellings the parser does accept), the empty
+    /// fallback and non-date-shaped garbage keep applying, and
+    /// the dialog prefill keeps reading every supported form
+    /// while declining the rejected ones.
+    #[test]
+    fn crafted_first_run_time_spelling_is_rejected() {
+        let dir = tmpdir("invalid_first_run_time");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mcr = dir.join("dated.mcr");
+        fs::write(&mcr, "DELAY : 1\n").unwrap();
+        let rec = Rec::default();
+        let env = test_env(rec.clone(), dir.join("LaunchAgents"));
+        let store = ScheduledMacros::at_path(dir.join("scheduled.json"));
+
+        for first_run in [
+            // Nonexistent components in canonical spelling.
+            "2099-06-10T24:00:00",
+            "2099-06-10T09:15:60",
+            "2099-06-10T23:59:60",
+            // Signed components.
+            "2099-06-10T-1:00",
+            "2099-06-10T09:-5",
+            "2099-06-10T09:15:-1",
+            "2099-06-10T+9:15",
+            // Compact and hour-only times.
+            "2099-06-10T0915",
+            "2099-06-10T091500",
+            "2099-06-10T09",
+            "2099-06-10T09Z",
+            "2099-06-10 0915",
+            "30 Feb 2099 0915",
+            "2099-W06-1T0915",
+            // Whitespace inside the time / around the separator,
+            // naming a time that does not exist.
+            "2099-06-10T 25:15",
+            "2099-06-10 T25:15",
+            "2099-06-10T09 :60",
+            "2099-06-10T09: 60",
+            "2099-06-10\u{a0}25:15",
+            "2099-06-10T09:15\u{a0}PM",
+            // Other component separators.
+            "2099-06-10T09.15",
+            "2099-06-10T09.15.00",
+            "2099-06-10T09h15",
+            "2099-06-10T09h15m30s",
+            "2099-06-10T9h",
+            "2099-06-10T09-15",
+            "2099-06-10T09_15",
+            "2099-06-10T09 15",
+            "2099-06-10_09:15",
+            "2099-06-10@09:15",
+            // Dotted AM/PM markers.
+            "2099-06-10 9:15 a.m.",
+            "2099-06-10 9:15 p.m.",
+            "2099-06-10 9:15 AM.",
+            // Extra, empty or trailing components.
+            "2099-06-10T09:15:00:00",
+            "2099-06-10T09:15:",
+            "2099-06-10T09:15.",
+            "2099-06-10T09:15:00.",
+            "2099-06-10T09::15",
+            "2099-06-10T09:15:00.123.456",
+            // Zone spellings the parser declines.
+            "2099-06-10T09:15:00+07:00[Asia/Saigon]",
+            "2099-06-10T09:15:00Z[UTC]",
+            "2099-06-10T09:15:00 (UTC+07:00)",
+            "2099-06-10T09:15 UTC +07:00",
+            "2099-06-10T09:15:00+07:00 ICT",
+            "2099-06-10T09:15:00+070",
+            "2099-06-10T09:15:00+07.00",
+            "2099-06-10T09:15:00+07:-30",
+            "2099-06-10T09:15:00+ 07:00",
+            "2099-06-10T09:15:00+07:00:00:00",
+            "2099-06-10T09:15:00+07:",
+            "2099-06-10T09:15:00[+07:00]",
+        ] {
+            let mut m = file_entry(&mcr.to_string_lossy(), Frequency::OneTime);
+            m.first_run = first_run.into();
+            match store.apply(&m, &env) {
+                ApplyOutcome::Failed(e) => {
+                    assert!(e.contains("FirstRun"), "{first_run}: {e}")
+                }
+                other => panic!("{first_run} must fail, got {other:?}"),
+            }
+            assert_eq!(
+                first_run_local_date(first_run),
+                None,
+                "{first_run} must not prefill a picked date"
+            );
+        }
+        assert!(rec.calls().is_empty(), "{:?}", rec.calls());
+        assert!(store.all.is_empty(), "{:?}", store.all);
+        assert!(!dir.join("scheduled.json").exists());
+
+        // Supported forms and the specified fallbacks still
+        // apply, including single-digit components, a missing
+        // seconds part, fractions, zone offsets, and the
+        // whitespace spellings the parser accepts.
+        for first_run in [
+            "2099-06-10T09:15:00",
+            "2099-06-10T9:5:3",
+            "2099-06-10T09:15",
+            "2099-06-10",
+            "2099-06-10T09:15:00.1234567+07:00",
+            "2099-06-10T09:15:00Z",
+            "2099-06-10 09:15:00+0700",
+            "2099-06-10T 09:15",
+            "2099-06-10T09: 15",
+            "2099-06-10\u{a0}09:15",
+            "",
+            "not-a-date",
+            "09:15:00",
+            "1.2.3",
+        ] {
+            let mut valid = file_entry(&mcr.to_string_lossy(), Frequency::Daily);
+            valid.first_run = first_run.into();
+            assert_eq!(
+                store.apply(&valid, &env),
+                ApplyOutcome::Applied,
+                "{first_run:?}"
+            );
+        }
+        assert_eq!(
+            first_run_local_date("2099-06-10T09:15:00"),
+            Some((2099, 6, 10))
+        );
+
+        // A recorded registration for an entry hand-edited into
+        // one of these spellings warns on the gate-skip path
+        // instead of staying silent.
+        let mut invalid = file_entry(&mcr.to_string_lossy(), Frequency::Daily);
+        invalid.first_run = "2099-06-10T0915".into();
+        let warning = store
+            .apply_all_gate_skip_warning(&invalid, &env, Some(true))
+            .expect("recorded registration + compact time warns");
+        assert!(warning.contains("FirstRun"), "{warning}");
         let _ = fs::remove_dir_all(&dir);
     }
 

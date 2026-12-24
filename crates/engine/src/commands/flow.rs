@@ -277,6 +277,12 @@ pub struct BreakpointCommand;
 
 impl MacroCommand for BreakpointCommand {
     fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
+        // Entry stop check like MESSAGE BOX: a stop landing after
+        // the worker's boundary check already stopped the run —
+        // dispatching again only re-runs the host stop path.
+        if ctx.playback.is_stopped() {
+            return None;
+        }
         ctx.playback.stop_playback();
         None
     }
@@ -619,6 +625,14 @@ pub struct PausePlaybackCommand;
 
 impl MacroCommand for PausePlaybackCommand {
     fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
+        // Entry stop check like MESSAGE BOX: the engine's
+        // stale-pause guard only runs after the host callback, and
+        // a terminal host satisfies the pause by blocking on its
+        // Enter prompt there — a stop that already landed must not
+        // wait for that dismissal, nor flip a finished run paused.
+        if ctx.playback.is_stopped() {
+            return None;
+        }
         ctx.playback.pause_playback();
         None
     }
@@ -1572,6 +1586,9 @@ mod tests {
         assert_eq!(b.process(&mut cx), None);
         assert!(playback.stopped.load(Ordering::Relaxed));
 
+        // Fresh run for the pause half: PAUSE PLAYBACK dispatched
+        // after a stop must not pause (pinned separately below).
+        playback.stopped.store(false, Ordering::Relaxed);
         let mut p = PausePlaybackCommand;
         let mut cx = ctx(
             0,
@@ -1584,6 +1601,66 @@ mod tests {
         );
         assert_eq!(p.process(&mut cx), None);
         assert!(playback.paused.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn breakpoint_and_pause_do_not_dispatch_after_stop() {
+        // A stop landing after the worker's boundary check must not
+        // re-dispatch either command: BREAKPOINT would call
+        // stop_playback again on an already-stopped run, and PAUSE
+        // PLAYBACK reaches the host before the engine's stale-pause
+        // guard — a terminal host blocks on its Enter prompt there,
+        // so the abort would wait for a dismissal it never asked
+        // for (the MESSAGE BOX entry-check rule).
+        struct CountingPlayback {
+            stop_calls: usize,
+            pause_calls: usize,
+        }
+        impl PlaybackHost for CountingPlayback {
+            fn is_stopped(&self) -> bool {
+                true
+            }
+            fn pause_playback(&mut self) {
+                self.pause_calls += 1;
+            }
+            fn resume_playback(&mut self) {}
+            fn stop_playback(&mut self) {
+                self.stop_calls += 1;
+            }
+            fn pause_play_wait_for_user(&mut self) {}
+            fn resume_play_wait_for_user(&mut self) {}
+        }
+        let commands = Vec::new();
+        let labels = HashMap::new();
+        let mut repeaters = Vec::new();
+        let host = MockHost;
+        let mut playback = CountingPlayback {
+            stop_calls: 0,
+            pause_calls: 0,
+        };
+        let settings = Settings::default();
+        let mut cx = ctx(
+            0,
+            &commands,
+            &labels,
+            &mut repeaters,
+            &host,
+            &mut playback,
+            &settings,
+        );
+        assert_eq!(BreakpointCommand.process(&mut cx), None);
+        let mut cx = ctx(
+            0,
+            &commands,
+            &labels,
+            &mut repeaters,
+            &host,
+            &mut playback,
+            &settings,
+        );
+        assert_eq!(PausePlaybackCommand.process(&mut cx), None);
+        assert_eq!(playback.stop_calls, 0, "stopped BREAKPOINT re-stopped");
+        assert_eq!(playback.pause_calls, 0, "stopped PAUSE PLAYBACK paused");
     }
 
     #[test]

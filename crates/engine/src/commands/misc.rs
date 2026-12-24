@@ -2095,6 +2095,20 @@ mod tests {
     }
 
     #[test]
+    fn message_box_does_not_prompt_after_stop() {
+        // Entry stop check: a stop landing after the worker's
+        // boundary check must not pop the blocking modal.
+        let host = MockHost::new(10, 10);
+        let mut pb = playback();
+        pb.stopped.store(true, Ordering::SeqCst);
+        let mut c = MessageBoxCommand {
+            message_text: "hi".into(),
+        };
+        run(&mut c, &host, &mut pb);
+        assert!(pb.messages.lock().unwrap().is_empty());
+    }
+
+    #[test]
     fn url_and_file_and_vpn_dispatch_to_host() {
         let host = MockHost::new(10, 10);
         let mut pb = playback();

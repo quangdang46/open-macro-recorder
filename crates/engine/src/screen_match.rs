@@ -21318,6 +21318,12 @@ pub(crate) fn decode_needle_cached_stoppable(
     // pure cache — its contents stay valid across a poisoned lock.
     let mut map = needle_cache().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(hit) = map.get(encoded) {
+        // Discard like a decode that completed over the stop: a
+        // stop landing while waiting on the cache lock must not
+        // send the caller on to its capture/branch.
+        if playback_stopped(playback) {
+            return None;
+        }
         return hit.clone();
     }
     let decoded = decode_to_rgb24_stoppable(encoded, playback).map(Arc::new);
@@ -21484,6 +21490,12 @@ pub fn get_pixel_color_stoppable(
         if !monitors.is_empty() && !point_on_monitors(&monitors, x, y) {
             return None;
         }
+    }
+    if playback_stopped(playback) {
+        // Stop landed inside the monitor enumeration: the pixel
+        // read (a 1x1 capture on some backends, consent and all)
+        // must not start after the abort.
+        return None;
     }
     if let Some(c) = host.get_pixel_rgb(x, y) {
         return Some(c);
@@ -21674,6 +21686,11 @@ pub fn find_pixel_stoppable(
         return None;
     }
 
+    if playback_stopped(playback) {
+        // Stop landed inside the capture: skip the monitor
+        // enumeration and scan entirely.
+        return None;
+    }
     // Dead-zone mask: capture pixels between offset monitors are
     // fabricated black, so a black search would "find" a point no
     // display shows (and FIND PIXEL would park the cursor there).
@@ -21775,6 +21792,11 @@ pub fn search_bitmap_in_capture(
     similarity: i32,
     playback: Option<&dyn crate::host::PlaybackHost>,
 ) -> Option<Rect> {
+    if playback_stopped(playback) {
+        // Stop landed during the capture/decode before this
+        // search: skip the monitor enumeration and scan entirely.
+        return None;
+    }
     let area = Rect::new(
         cap.origin_x,
         cap.origin_y,
@@ -22114,6 +22136,11 @@ pub fn capture_with_cursor_park_located_stoppable(
         return None;
     }
     let cursor = host.get_cursor_pos();
+    if playback_stopped(playback) {
+        // Stop landed inside the cursor query: neither park the
+        // cursor nor start the capture after the abort.
+        return None;
+    }
     let parked = cursor.is_some_and(|(cx, cy)| region.contains(cx, cy));
     if parked {
         // wrapping like the specified unchecked int math — an unclamped parsed
@@ -22321,6 +22348,12 @@ mod tests {
         pixel_rgb: Option<u32>,
         monitors: Option<Vec<Rect>>,
         events: Mutex<Vec<String>>,
+        monitor_calls: std::sync::atomic::AtomicUsize,
+        pixel_calls: std::sync::atomic::AtomicUsize,
+        /// When set, the named host call flips the shared stop flag
+        /// before returning — a stop landing while that call (cursor
+        /// query, monitor enumeration, capture) was in flight.
+        flip_stop_on: Option<(&'static str, std::sync::Arc<std::sync::atomic::AtomicBool>)>,
     }
 
     impl MockHost {
@@ -22333,6 +22366,17 @@ mod tests {
                 pixel_rgb: None,
                 monitors: None,
                 events: Mutex::new(Vec::new()),
+                monitor_calls: std::sync::atomic::AtomicUsize::new(0),
+                pixel_calls: std::sync::atomic::AtomicUsize::new(0),
+                flip_stop_on: None,
+            }
+        }
+
+        fn maybe_flip_stop(&self, call: &'static str) {
+            if let Some((on, flag)) = &self.flip_stop_on {
+                if *on == call {
+                    flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
             }
         }
 
@@ -22350,7 +22394,9 @@ mod tests {
             self.events.lock().unwrap().push(format!("cursor:{x},{y}"));
         }
         fn get_cursor_pos(&self) -> Option<(i32, i32)> {
-            *self.cursor.lock().unwrap()
+            let pos = *self.cursor.lock().unwrap();
+            self.maybe_flip_stop("cursor");
+            pos
         }
         fn screen_width(&self) -> i32 {
             self.width
@@ -22359,14 +22405,21 @@ mod tests {
             self.height
         }
         fn monitor_rects(&self) -> Option<Vec<Rect>> {
-            self.monitors.clone()
+            self.monitor_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let rects = self.monitors.clone();
+            self.maybe_flip_stop("monitors");
+            rects
         }
         fn get_pixel_rgb(&self, x: i32, y: i32) -> Option<u32> {
+            self.pixel_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             self.pixel_rgb.inspect(|_| {
                 let _ = (x, y);
             })
         }
         fn capture_screen_rgb24(&self, rect: Rect) -> Option<ScreenCaptureRgb24> {
+            self.maybe_flip_stop("capture");
             self.events
                 .lock()
                 .unwrap()
@@ -23127,11 +23180,12 @@ mod tests {
         // Stop landing during the 200 ms park wait: the wait breaks
         // instead of holding the parked cursor for the full delay,
         // the capture is skipped, and the cursor is restored.
+        // Polls: entry, after the cursor query, then the park wait.
         let host = MockHost::new(100, 100, 0);
         *host.cursor.lock().unwrap() = Some((20, 20));
         let stop = StopFromPoll {
             polls: std::sync::atomic::AtomicUsize::new(0),
-            from: 1,
+            from: 2,
         };
         let start = std::time::Instant::now();
         let cap = capture_with_cursor_park_located_stoppable(
@@ -23147,6 +23201,116 @@ mod tests {
         );
         let events = host.events.lock().unwrap();
         assert_eq!(*events, vec!["cursor:150,10", "cursor:20,20"]);
+    }
+
+    /// Playback stub sharing its stop flag with the mock host, so a
+    /// host call can flip it mid-flight.
+    struct SharedStop(std::sync::Arc<std::sync::atomic::AtomicBool>);
+    impl crate::host::PlaybackHost for SharedStop {
+        fn is_stopped(&self) -> bool {
+            self.0.load(std::sync::atomic::Ordering::SeqCst)
+        }
+        fn pause_playback(&mut self) {}
+        fn resume_playback(&mut self) {}
+        fn stop_playback(&mut self) {}
+        fn pause_play_wait_for_user(&mut self) {}
+        fn resume_play_wait_for_user(&mut self) {}
+    }
+
+    #[test]
+    fn screen_search_stop_in_host_query_blocks_next_host_call() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        let armed = |call: &'static str| {
+            let flag = Arc::new(AtomicBool::new(false));
+            (Some((call, flag.clone())), SharedStop(flag))
+        };
+
+        // Stop landing inside the cursor query, cursor INSIDE the
+        // region: no park move, no capture, no restore afterwards.
+        let (flip, stop) = armed("cursor");
+        let mut host = MockHost::new(100, 100, 0);
+        *host.cursor.lock().unwrap() = Some((20, 20));
+        host.flip_stop_on = flip;
+        let cap = capture_with_cursor_park_located_stoppable(
+            Rect::new(10, 10, 50, 50),
+            &host,
+            Some(&stop),
+        );
+        assert!(cap.is_none());
+        assert!(host.events.lock().unwrap().is_empty());
+
+        // Same, cursor OUTSIDE the region: the capture itself must
+        // not start after the abort (first capture on a lazy
+        // backend can pop consent and block for a frame).
+        let (flip, stop) = armed("cursor");
+        let mut host = MockHost::new(100, 100, 0);
+        *host.cursor.lock().unwrap() = Some((5, 5));
+        host.flip_stop_on = flip;
+        let cap = capture_with_cursor_park_located_stoppable(
+            Rect::new(50, 50, 90, 90),
+            &host,
+            Some(&stop),
+        );
+        assert!(cap.is_none());
+        assert!(host.events.lock().unwrap().is_empty());
+
+        // Stop landing inside the monitor enumeration of a pixel
+        // read: the read (a 1x1 capture on some backends) must not
+        // start after the abort.
+        let (flip, stop) = armed("monitors");
+        let mut host = MockHost::new(10, 10, 0);
+        host.monitors = Some(vec![Rect::new(0, 0, 10, 10)]);
+        host.pixel_rgb = Some(0xAABBCC);
+        host.flip_stop_on = flip;
+        assert_eq!(get_pixel_color_stoppable(1, 1, &host, Some(&stop)), None);
+        assert_eq!(host.pixel_calls.load(Ordering::SeqCst), 0);
+
+        // Stop landing inside the FIND PIXEL capture: the dead-zone
+        // monitor enumeration after it must not run.
+        let (flip, stop) = armed("capture");
+        let mut host = MockHost::new(4, 4, 0);
+        host.set_pixel(3, 3, 0x12, 0x34, 0x56);
+        host.flip_stop_on = flip;
+        assert_eq!(
+            find_pixel_stoppable(0x123456, false, false, Rect::EMPTY, &host, Some(&stop)),
+            None
+        );
+        assert_eq!(host.monitor_calls.load(Ordering::SeqCst), 0);
+
+        // Already stopped at the image search: no monitor
+        // enumeration before the (aborting) scan.
+        let host = MockHost::new(4, 4, 0);
+        let needle = img(1, 1, vec![0, 0, 0]);
+        let cap = ScreenCapture {
+            origin_x: 0,
+            origin_y: 0,
+            image: ScreenCaptureRgb24 {
+                width: 4,
+                height: 4,
+                rgb24: vec![0; 4 * 4 * 3],
+            },
+        };
+        let stop = SharedStop(Arc::new(AtomicBool::new(true)));
+        assert_eq!(
+            search_bitmap_in_capture(&needle, &cap, &host, 0, Some(&stop)),
+            None
+        );
+        assert_eq!(host.monitor_calls.load(Ordering::SeqCst), 0);
+
+        // Unstopped behaviour is unchanged.
+        let mut host = MockHost::new(10, 10, 0);
+        host.monitors = Some(vec![Rect::new(0, 0, 10, 10)]);
+        host.pixel_rgb = Some(0xAABBCC);
+        let stop = SharedStop(Arc::new(AtomicBool::new(false)));
+        assert_eq!(
+            get_pixel_color_stoppable(1, 1, &host, Some(&stop)),
+            Some(0xAABBCC)
+        );
+        assert_eq!(
+            search_bitmap_in_capture(&needle, &cap, &host, 0, Some(&stop)),
+            Some(Rect::new(0, 0, 1, 1))
+        );
     }
 
     #[test]
