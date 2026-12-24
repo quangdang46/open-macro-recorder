@@ -12,8 +12,8 @@
 use std::path::Path;
 
 use crate::command::{
-    escape_text, escape_text_last_field, like, raw_last_field, CommandContext, CommandKind,
-    MacroCommand,
+    escape_text, escape_text_last_field, like, raw_last_field, window_caption_is_blank,
+    CommandContext, CommandKind, MacroCommand,
 };
 use crate::commands::flow::skip_to_else_or_endif;
 use crate::dotnet_regex::{compile_user_regex, fancy_is_match_warned, UserRegex};
@@ -644,9 +644,10 @@ impl IfWindowInFocusCommand {
         // unanchored `Like`/regex match against EVERY foreground
         // title (and a spaces-only one matches any title containing
         // spaces), so the gated body would run no matter which
-        // window is focused. Explicit match-any spellings (`*`,
-        // `.*`) keep working.
-        if self.window_name.trim().is_empty() {
+        // window is focused. An ignorable-only caption names
+        // nothing the same way (see `window_caption_is_blank`).
+        // Explicit match-any spellings (`*`, `.*`) keep working.
+        if window_caption_is_blank(&self.window_name) {
             return false;
         }
         let Some(title) = host.foreground_window_title() else {
@@ -697,7 +698,7 @@ impl IfWindowInFocusCommand {
     pub fn eval_condition_checked(&self, host: &dyn crate::host::PlatformHost) -> Option<bool> {
         // Blank caption (hand-edited file; the dialog rejects it):
         // no match, never an error — see `evaluate`.
-        if self.window_name.trim().is_empty() {
+        if window_caption_is_blank(&self.window_name) {
             return Some(false);
         }
         let Some(title) = host.foreground_window_title() else {
@@ -735,7 +736,7 @@ impl IfWindowInFocusCommand {
         // match nothing and take the ELSE branch in either mode,
         // like IF WINDOW EXISTS — see `evaluate`. The regex arm
         // below bypasses `evaluate`, so the gate lives here too.
-        if self.window_name.trim().is_empty() {
+        if window_caption_is_blank(&self.window_name) {
             return Some(skip_to_else_or_endif(ctx));
         }
         if self.treat_as_regex {
@@ -2686,21 +2687,25 @@ mod tests {
         // focused. Blank now matches nothing in either mode —
         // playback takes the ELSE branch and the Test button
         // reports Some(false), like IF WINDOW EXISTS. Explicit
-        // match-any spellings keep working.
+        // match-any spellings keep working. A caption of only
+        // collation-ignorable chars names nothing too: invisible
+        // in the list, it must not match even a foreground title
+        // literally containing the soft hyphen.
         let commands = if_layout(); // [IF, ELSE, ENDIF]; else = Some(1)
         let labels = HashMap::new();
         let settings = Settings::default();
         // Triple spaces in the title: a spaces-only caption would
-        // have matched it before the gate.
+        // have matched it before the gate; the soft hyphen is the
+        // literal an ignorable-only caption would have matched.
         let host = MockHost {
-            fg_title: Some("Untitled   -   Editor".into()),
+            fg_title: Some("Untitled\u{AD}   -   Editor".into()),
             ..Default::default()
         };
         let mut playback = MockPlayback {
             stopped: AtomicBool::new(false),
             confirm: false,
         };
-        for blank in ["", "   ", "\t"] {
+        for blank in ["", "   ", "\t", "\u{AD}", " \u{200B} ", "\u{FEFF}\u{2060}"] {
             for regex in [false, true] {
                 let mut c = IfWindowInFocusCommand {
                     window_name: blank.into(),

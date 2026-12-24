@@ -9,13 +9,14 @@ use std::sync::Arc;
 use rand::Rng;
 
 use crate::command::{
-    pause_execution, CommandContext, CommandKind, ItemColor, MacroCommand, RepeatState,
+    pause_execution, window_caption_is_blank, CommandContext, CommandKind, ItemColor, MacroCommand,
+    RepeatState,
 };
 use crate::host::{PlatformHost, PlaybackHost};
 use crate::primitives::keys_representation;
 use crate::primitives::{
-    canonical_hotkey_vk, culture_ends_with, is_armable_hotkey_vk, is_collation_ignorable,
-    utf16_units_prefix_len, HotkeyModifiers,
+    canonical_hotkey_vk, culture_ends_with, is_armable_hotkey_vk, utf16_units_prefix_len,
+    HotkeyModifiers,
 };
 
 /// Port of `RepeatCommand`. Runtime loop state lives in `RepeatState` on
@@ -937,8 +938,7 @@ impl MacroCommand for WaitForWindowCommand {
 /// full timeout (forever at 0) and a disappear wait would return
 /// at once, both indistinguishable from a real result.
 fn is_blank_wait_target(s: &str) -> bool {
-    s.chars()
-        .all(|c| c.is_whitespace() || is_collation_ignorable(c))
+    window_caption_is_blank(s)
 }
 
 /// Whether a WAIT FOR WINDOW caption names nothing (see

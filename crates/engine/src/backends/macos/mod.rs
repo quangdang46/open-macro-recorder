@@ -2015,7 +2015,9 @@ fn window_title_matches_warned(
     // from a hand-edited file): match nothing — the empty
     // pattern `Like`/regex-matches every titled window, so
     // CLOSE/SWITCH/MOVE WINDOW would act on an arbitrary one.
-    if title.trim().is_empty() {
+    // An ignorable-only caption names nothing the same way
+    // (see `window_caption_is_blank`).
+    if crate::command::window_caption_is_blank(title) {
         return false;
     }
     if treat_as_regex {

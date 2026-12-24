@@ -12,7 +12,8 @@ use std::path::Path;
 
 use crate::command::{
     escape_text_last_field, parse_integer, parse_integer_saturating, parse_unsigned_integer,
-    raw_last_field, CommandContext, CommandKind, MacroCommand, SharedCommand,
+    raw_last_field, window_caption_is_blank, CommandContext, CommandKind, MacroCommand,
+    SharedCommand,
 };
 use crate::mcr::{self, CommandParser, MatchedLine};
 use crate::primitives::{Rect, ShutdownType};
@@ -35,9 +36,13 @@ fn escape_caption(s: &str) -> String {
 /// never right — the blank pattern matches an arbitrary titled
 /// window (see the matcher guards), so CLOSE would close a
 /// window the macro never named. Fail clearly before any
-/// backend is touched, like the dial-up/VPN name gate.
+/// backend is touched, like the dial-up/VPN name gate. An
+/// ignorable-only caption names nothing the same way (see
+/// [`window_caption_is_blank`]): invisible in the list, it
+/// matched no real title and the command silently did nothing
+/// instead of erroring like the blank it looks like.
 fn reject_blank_window_caption(command: &str, caption: &str) {
-    if caption.trim().is_empty() {
+    if window_caption_is_blank(caption) {
         panic!("{command}: window caption is empty");
     }
 }
@@ -2600,10 +2605,15 @@ mod tests {
         // spaces-only caption). The blank pattern matches an
         // arbitrary titled window, so playback must fail clearly
         // and touch no window — in both regex modes, for all
-        // three commands. A stop already set stays silent.
+        // three commands. A stop already set stays silent. A
+        // caption of only collation-ignorable chars (soft hyphen,
+        // zero-width space — paste artefacts) names nothing the
+        // same way: invisible in the list, it matched no real
+        // title and the command silently did nothing instead of
+        // erroring like the blank it looks like.
         let host = MockHost::new(10, 10);
         let mut pb = playback();
-        for caption in ["", "   ", "\t"] {
+        for caption in ["", "   ", "\t", "\u{AD}", " \u{200B} ", "\u{FEFF}\u{2060}"] {
             for regex in [false, true] {
                 for result in [
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

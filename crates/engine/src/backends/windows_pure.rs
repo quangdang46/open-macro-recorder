@@ -6,7 +6,7 @@
 
 use regex::Regex;
 
-use crate::command::{fold_case_simple, like};
+use crate::command::{fold_case_simple, like, window_caption_is_blank};
 use crate::primitives::{canonical_hotkey_vk, HotkeyModifiers, KeyboardEventType, MouseEventCodes};
 
 // ---- Win32 constant values (kept as plain ints so this file needs no
@@ -610,8 +610,10 @@ impl TitleMatcher {
         // pattern `Like`/regex-matches every titled window and a
         // spaces-only one matches any title containing spaces, so
         // CLOSE/SWITCH/MOVE WINDOW — and the MOVE dialog's
-        // get-size probe — would act on an arbitrary window.
-        if self.pattern.trim().is_empty() {
+        // get-size probe — would act on an arbitrary window. An
+        // ignorable-only caption names nothing the same way (see
+        // `window_caption_is_blank`).
+        if window_caption_is_blank(&self.pattern) {
             return false;
         }
         if self.unsupported_dotnet {
@@ -1028,12 +1030,19 @@ mod tests {
         // window and a spaces-only one any title containing
         // spaces, so CLOSE/SWITCH/MOVE (and the get-size probe)
         // acted on an arbitrary window. Explicit match-any
-        // spellings keep working.
-        for blank in ["", "   ", "\t"] {
+        // spellings keep working. A caption of only
+        // collation-ignorable chars names nothing too: it must
+        // not match even a title literally containing the soft
+        // hyphen, or the invisible caption acts on that window.
+        for blank in ["", "   ", "\t", "\u{AD}", " \u{200B} ", "\u{FEFF}\u{2060}"] {
             for regex in [false, true] {
                 let m = build_matcher(blank, regex);
                 assert!(!m.invalid_regex);
                 assert!(!m.is_match("Untitled - Notepad"), "{blank:?} regex={regex}");
+                assert!(
+                    !m.is_match("Untitled\u{AD} - Notepad"),
+                    "{blank:?} regex={regex}"
+                );
             }
         }
         assert!(build_matcher("*", false).is_match("Untitled - Notepad"));

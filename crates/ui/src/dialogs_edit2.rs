@@ -81,7 +81,9 @@ use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::{Arc, MutexGuard};
 
-use openrecorder_engine::command::{EditDialogFields, MacroCommand, SharedCommand};
+use openrecorder_engine::command::{
+    window_caption_is_blank, EditDialogFields, MacroCommand, SharedCommand,
+};
 use openrecorder_engine::commands_if::{
     IfFileExistsCommand, IfProcessExistsCommand, IfWindowExistsCommand, IfWindowInFocusCommand,
 };
@@ -771,8 +773,8 @@ impl IfFileExistsDraft {
 // ===========================================================================
 //
 // All four specified forms are identical in shape (editable caption combo +
-// regex checkbox + refresh) and store `Text` verbatim after a trim
-// check; they share the `WindowCaption` field payload. The draft keeps
+// regex checkbox + refresh) and store `Text` verbatim after the
+// blank check; they share the `WindowCaption` field payload. The draft keeps
 // per-command `load`/`apply`/`test` entry points named after each form.
 
 /// Shared field state of the four window-title dialogs.
@@ -795,18 +797,25 @@ impl WindowTitleDraft {
     }
 
     /// `SaveCommand` — blank title rejected; caption stored verbatim.
+    /// Blank is the engine playback guard's definition, not a plain
+    /// trim: a caption of only collation-ignorable chars (soft
+    /// hyphen, zero-width space — paste artefacts `Trim` does not
+    /// remove) is invisible in the list and names no window, so
+    /// saving it would store a command playback errors on
+    /// (CLOSE/SWITCH) or that never matches (IF WINDOW EXISTS /
+    /// IN FOCUS) instead of acting on the named window.
     pub fn apply(&self, cmd: &mut dyn MacroCommand) -> Result<(), DialogReject> {
         let prev = match cmd.edit_dialog_fields() {
             Some(EditDialogFields::WindowCaption(f)) => f,
             _ => return Err(DialogReject::WrongCommand),
         };
-        if self.window_title_text.trim().is_empty() {
+        let caption = preserved_text_field(&prev.window_caption, &self.window_title_text);
+        if window_caption_is_blank(&caption.normalized) {
             return Err(DialogReject::MessageFocused {
                 text: INVALID_WINDOW_TITLE_MESSAGE,
                 focus: "windows",
             });
         }
-        let caption = preserved_text_field(&prev.window_caption, &self.window_title_text);
         if caption.needs_representability_check() {
             reject_caption_line_break(&self.window_title_text)?;
             reject_caption_unrepresentable(&caption.stored)?;
@@ -1015,12 +1024,17 @@ impl MoveWndDraft {
     /// `SaveCommand` — title check, then (Normal only) non-zero
     /// width/height; numbers are truncated/clamped like the
     /// NumericUpDowns; `Rect.FromSize(x, y, w, h)` becomes edges.
+    /// The title check is the engine playback guard's blank
+    /// definition, not a plain trim (see
+    /// [`WindowTitleDraft::apply`]): an ignorable-only caption
+    /// names no window and playback errors on it.
     pub fn apply(&self, cmd: &mut dyn MacroCommand) -> Result<(), DialogReject> {
         let prev = match cmd.edit_dialog_fields() {
             Some(EditDialogFields::MoveWindow(f)) => f,
             _ => return Err(DialogReject::WrongCommand),
         };
-        if self.window_title_text.trim().is_empty() {
+        let caption = preserved_text_field(&prev.window_caption, &self.window_title_text);
+        if window_caption_is_blank(&caption.normalized) {
             return Err(DialogReject::MessageFocused {
                 text: INVALID_WINDOW_TITLE_MESSAGE,
                 focus: "windows",
@@ -1071,7 +1085,6 @@ impl MoveWndDraft {
         if self.window_state == SLINT_STATE_NORMAL && (w == 0 || h == 0) {
             return Err(DialogReject::Message(INVALID_SIZE_MESSAGE));
         }
-        let caption = preserved_text_field(&prev.window_caption, &self.window_title_text);
         if caption.needs_representability_check() {
             reject_caption_line_break(&self.window_title_text)?;
             reject_caption_unrepresentable(&caption.stored)?;
@@ -3494,6 +3507,85 @@ mod tests {
         }
         .commit(&cmd)
         .unwrap();
+    }
+
+    #[test]
+    fn window_caption_drafts_reject_ignorable_only_titles() {
+        // Playback treats a caption of only collation-ignorable
+        // chars (soft hyphen, zero-width space, BOM/word joiner —
+        // paste artefacts) as blank: CLOSE/SWITCH/MOVE error and
+        // the IF commands match nothing, like the WAIT FOR WINDOW
+        // dialog already rejects. The trim check let it save, so
+        // the macro carried an invisible caption that never acts
+        // on the named window. Reject it at edit time in both
+        // caption drafts, leaving the command untouched —
+        // including when a pasted CR rides along (normalisation
+        // strips it). Real captions with ignorables around them
+        // stay saveable.
+        for blank in ["\u{AD}", " \u{200B} ", "\u{FEFF}\u{2060}", "\u{AD}\r"] {
+            for cmd in [
+                shared(CloseWindowCommand {
+                    window_caption: "orig".into(),
+                    treat_as_regex: false,
+                }),
+                shared(SwitchToWindowCommand {
+                    window_caption: "orig".into(),
+                    treat_as_regex: false,
+                }),
+                shared(IfWindowExistsCommand {
+                    window_name: "orig".into(),
+                    treat_as_regex: false,
+                }),
+                shared(IfWindowInFocusCommand {
+                    window_name: "orig".into(),
+                    treat_as_regex: false,
+                }),
+            ] {
+                assert_eq!(
+                    WindowTitleDraft {
+                        window_title_text: blank.into(),
+                        treat_as_regex: true,
+                    }
+                    .commit(&cmd),
+                    Err(DialogReject::MessageFocused {
+                        text: INVALID_WINDOW_TITLE_MESSAGE,
+                        focus: "windows",
+                    }),
+                    "caption {blank:?}"
+                );
+                assert!(lock_command(&cmd).unwrap().to_line().contains(" : orig : "));
+            }
+
+            let cmd = shared(MoveWindowCommand {
+                window_caption: "orig".into(),
+                treat_as_regex: false,
+                state: 0,
+                rect: Rect::new(0, 0, 10, 10),
+            });
+            let mut d = MoveWndDraft::load(&*lock_command(&cmd).unwrap()).unwrap();
+            d.window_title_text = blank.into();
+            assert_eq!(
+                d.commit(&cmd),
+                Err(DialogReject::MessageFocused {
+                    text: INVALID_WINDOW_TITLE_MESSAGE,
+                    focus: "windows",
+                }),
+                "move caption {blank:?}"
+            );
+            assert!(lock_command(&cmd).unwrap().to_line().contains(" : orig : "));
+        }
+        for ok in ["Notepad", " \u{AD}Notepad\u{200B} ", "*", ".*"] {
+            let cmd = shared(CloseWindowCommand {
+                window_caption: "orig".into(),
+                treat_as_regex: false,
+            });
+            WindowTitleDraft {
+                window_title_text: ok.into(),
+                treat_as_regex: false,
+            }
+            .commit(&cmd)
+            .unwrap();
+        }
     }
 
     #[test]
