@@ -301,11 +301,19 @@ fn strip_ascii_prefix_os(value: &OsStr, prefix: &str) -> Option<OsString> {
 
 fn parse_args_from(argv: &[OsString], mut args: Args) -> Result<Parsed> {
     let mut positional: Vec<OsString> = Vec::new();
-    // Whether a `--flag[=true|false]` option appeared: a stray
-    // `true`/`false` positional then almost certainly came from
-    // the space form (`--hideplaybox false`), which the extra-
-    // positional error points at the `=false` spelling for.
-    let mut saw_bool_flag = false;
+    // A `true`/`false` token immediately after a BARE
+    // `--flag[=true|false]` option almost certainly came from
+    // the space form (`--hideplaybox false`), which only the
+    // `=false` spelling accepts. Remember it so the error can
+    // name that token: with another input present it is the
+    // extra argument (not the real input after it), and as the
+    // ONLY positional it must not silently become the input —
+    // `--hideplaybox false -o out.exe` in a directory holding a
+    // file named `false` would compile that file with the flag
+    // set, the opposite of what was asked. An input genuinely
+    // named `true`/`false` still parses before the flag, after
+    // `--`, or after the `=value` spelling.
+    let mut stray_bool_value: Option<String> = None;
     let mut i = 0;
     // Option values must not swallow a following flag (`-o --runner x`
     // used to treat `--runner` as the output path). `inline_val`
@@ -443,6 +451,17 @@ fn parse_args_from(argv: &[OsString], mut args: Args) -> Result<Parsed> {
             Some((n, v)) if n.starts_with("--") => (n, Some(v)),
             _ => (arg, None),
         };
+        if inline_val.is_none()
+            && matches!(name, "--hideplaybox" | "--blockinput" | "--licensed")
+            && stray_bool_value.is_none()
+        {
+            if let Some(next) = argv.get(i + 1).and_then(|v| v.to_str()) {
+                let next = next.trim();
+                if next.eq_ignore_ascii_case("true") || next.eq_ignore_ascii_case("false") {
+                    stray_bool_value = Some(next.to_string());
+                }
+            }
+        }
         match name {
             "-o" | "--output" => {
                 args.output = Some(opt_path_value!(name, "--output"));
@@ -467,7 +486,6 @@ fn parse_args_from(argv: &[OsString], mut args: Args) -> Result<Parsed> {
                     eng::HotkeyModifiers(parse_mod(&opt_value!(inline_val, name, numeric), name)?);
             }
             "--hideplaybox" => {
-                saw_bool_flag = true;
                 // Bare flag sets; `=false` unsets a value seeded from
                 // settings.json (a bare flag could never unset it).
                 args.settings.hide_play_wnd = match inline_val {
@@ -476,14 +494,12 @@ fn parse_args_from(argv: &[OsString], mut args: Args) -> Result<Parsed> {
                 };
             }
             "--blockinput" => {
-                saw_bool_flag = true;
                 args.settings.block_input_on_playback = match inline_val {
                     Some(v) => parse_bool_flag(v, name)?,
                     None => true,
                 };
             }
             "--licensed" => {
-                saw_bool_flag = true;
                 // Bare flag forces licensed; `=false` forces the trial
                 // cap even when the store holds a valid licence.
                 args.licensed_override = Some(match inline_val {
@@ -563,22 +579,34 @@ fn parse_args_from(argv: &[OsString], mut args: Args) -> Result<Parsed> {
     }
     match positional.len() {
         0 => bail!("missing <input.mcr>\n{USAGE}"),
-        1 => {}
+        1 => {
+            // The sole positional is the stray space-form value:
+            // the user named no input, so say that instead of
+            // compiling a same-named file (see `stray_bool_value`).
+            if let Some(stray) = &stray_bool_value {
+                bail!(
+                    "unexpected argument `{0}` after a boolean option \
+                     (boolean options take =true/=false, not a separate \
+                     value); missing <input.mcr> (use `-- {0}` for an \
+                     input file named `{0}`)\n{USAGE}",
+                    app::bounded_display_line(stray)
+                );
+            }
+        }
         _ => {
+            // `--hideplaybox false in.mcr` leaves `false`
+            // positional BEFORE the real input: name `false` as
+            // the extra argument, not `in.mcr`.
+            if let Some(stray) = &stray_bool_value {
+                bail!(
+                    "unexpected extra argument `{}` (boolean options \
+                     take =true/=false, not a separate value)\n{USAGE}",
+                    app::bounded_display_line(stray)
+                );
+            }
             let extra = positional[1].to_string_lossy();
-            // `--hideplaybox false` leaves `false` positional: the
-            // boolean options only take the `=true`/`=false` form.
-            let bool_hint = if saw_bool_flag
-                && positional
-                    .iter()
-                    .any(|p| matches!(p.to_str(), Some("true" | "false")))
-            {
-                " (boolean options take =true/=false, not a separate value)"
-            } else {
-                ""
-            };
             bail!(
-                "unexpected extra argument `{}`{bool_hint}\n{USAGE}",
+                "unexpected extra argument `{}`\n{USAGE}",
                 app::bounded_display_line(&extra)
             );
         }
@@ -1630,6 +1658,41 @@ mod tests {
         let msg = format!("{err:#}");
         assert!(msg.contains("unexpected extra argument `false`"), "{msg}");
         assert!(msg.contains("=false"), "{msg}");
+    }
+
+    #[test]
+    fn bare_bool_flag_space_value_is_not_the_input() {
+        // `--hideplaybox false -o out.exe` names no input: the
+        // space-form value must not silently become the input
+        // (compiling a same-named file with the flag SET, the
+        // opposite of what was asked). Any case `=value` accepts
+        // counts, for every boolean option.
+        for parts in [
+            vec!["--hideplaybox", "false", "-o", "out.exe"],
+            vec!["--licensed", "False", "-o", "out.exe"],
+            vec!["--blockinput", " TRUE ", "-o", "out.exe"],
+        ] {
+            let err = parse(&parts).unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(msg.contains("=true/=false"), "{parts:?}: {msg}");
+            assert!(msg.contains("missing <input.mcr>"), "{parts:?}: {msg}");
+        }
+        // With the real input after it, the stray value — not
+        // the input — is the extra argument named.
+        let err = parse(&["--hideplaybox", "false", "in.mcr", "-o", "out.exe"]).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("unexpected extra argument `false`"), "{msg}");
+        assert!(msg.contains("=false"), "{msg}");
+        // An input genuinely named `false` still parses before
+        // the flag, after `--`, and after the `=value` spelling.
+        for parts in [
+            vec!["false", "--hideplaybox", "-o", "out.exe"],
+            vec!["--hideplaybox", "-o", "out.exe", "--", "false"],
+            vec!["--hideplaybox=false", "false", "-o", "out.exe"],
+        ] {
+            let a = args_of(parse(&parts).unwrap());
+            assert_eq!(a.input, PathBuf::from("false"), "{parts:?}");
+        }
     }
 
     #[test]
