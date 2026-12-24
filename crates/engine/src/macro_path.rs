@@ -139,18 +139,18 @@ pub(crate) fn resolve_for_write(path: &str) -> Cow<'_, str> {
 /// checked: reading a device or a stream can be exactly what a
 /// macro means, and a missing one errors from the OS on its own.
 pub fn windows_mangled_write_path(path: &str) -> Option<&'static str> {
-    let rest = windows_file_name_components(path);
-    for component in rest.split(['\\', '/']) {
-        if component.is_empty() || component == "." || component == ".." {
+    let rest = windows_file_name_components(path.as_bytes());
+    for component in rest.split(|b| matches!(b, b'\\' | b'/')) {
+        if component.is_empty() || component == b"." || component == b".." {
             continue;
         }
-        if component.contains(':') {
+        if component.contains(&b':') {
             return Some("contains ':' (an alternate-data-stream separator on Windows)");
         }
         if windows_reserved_device_component(component) {
             return Some("uses a reserved Windows device name (such as CON, NUL or COM1)");
         }
-        if component.ends_with(' ') || component.ends_with('.') {
+        if matches!(component.last(), Some(b' ') | Some(b'.')) {
             return Some("ends with a space or dot (stripped by Windows)");
         }
     }
@@ -188,17 +188,26 @@ pub fn windows_mangled_write_path(path: &str) -> Option<&'static str> {
 /// aside) are skipped: `GLOBALROOT.`, `Device.` or `Mup.` stays
 /// a checked component and flags for its trailing dot instead
 /// of opening the server/share skip.
-fn windows_file_name_components(path: &str) -> &str {
-    fn split_first(s: &str) -> (&str, &str) {
-        match s.find(['\\', '/']) {
+///
+/// Byte-wise and host-independent (the prefix spellings are
+/// ASCII, distinct in UTF-8 and in the WTF-8 encoding `OsStr`
+/// uses on Windows), so the store writers' `&Path` guard in
+/// `settings_store` shares this parse instead of a host `Path`
+/// component walk — which treats `\` as an ordinary character
+/// off Windows and leaves namespace prefix parts (`GLOBALROOT`,
+/// a redirector server/share, a DosDevices drive) as ordinary
+/// components on Windows.
+pub(crate) fn windows_file_name_components(path: &[u8]) -> &[u8] {
+    fn split_first(s: &[u8]) -> (&[u8], &[u8]) {
+        match s.iter().position(|b| matches!(b, b'\\' | b'/')) {
             Some(at) => (&s[..at], &s[at + 1..]),
-            None => (s, ""),
+            None => (s, b""),
         }
     }
-    fn drive_prefix(s: &str) -> bool {
-        s.len() >= 2 && s.as_bytes()[0].is_ascii_alphabetic() && s.as_bytes()[1] == b':'
+    fn drive_prefix(s: &[u8]) -> bool {
+        s.len() >= 2 && s[0].is_ascii_alphabetic() && s[1] == b':'
     }
-    fn skip_server_share(s: &str) -> &str {
+    fn skip_server_share(s: &[u8]) -> &[u8] {
         split_first(split_first(s).1).1
     }
     /// Remainder inside the DosDevices directory (the `\\.\` /
@@ -207,19 +216,19 @@ fn windows_file_name_components(path: &str) -> &str {
     /// component (`??`, `DosDevices`, `Global??`, `Global`,
     /// `GLOBALROOT`) is followed, and anything else is a
     /// device/volume name that stays checked.
-    fn dos_devices_components(s: &str) -> &str {
+    fn dos_devices_components(s: &[u8]) -> &[u8] {
         if drive_prefix(s) {
             return &s[2..];
         }
         let (head, after_head) = split_first(s);
-        if head.eq_ignore_ascii_case("UNC") {
+        if head.eq_ignore_ascii_case(b"UNC") {
             skip_server_share(after_head)
-        } else if head.eq_ignore_ascii_case("GLOBALROOT") {
+        } else if head.eq_ignore_ascii_case(b"GLOBALROOT") {
             globalroot_components(after_head)
-        } else if head == "??"
-            || head.eq_ignore_ascii_case("DosDevices")
-            || head.eq_ignore_ascii_case("Global??")
-            || head.eq_ignore_ascii_case("Global")
+        } else if head == b"??"
+            || head.eq_ignore_ascii_case(b"DosDevices")
+            || head.eq_ignore_ascii_case(b"Global??")
+            || head.eq_ignore_ascii_case(b"Global")
         {
             dos_devices_components(after_head)
         } else {
@@ -229,19 +238,19 @@ fn windows_file_name_components(path: &str) -> &str {
     /// Remainder under `GLOBALROOT\` (the NT object root): only
     /// the redirector devices and the DosDevices aliases shed a
     /// prefix; everything else stays checked whole.
-    fn globalroot_components(s: &str) -> &str {
+    fn globalroot_components(s: &[u8]) -> &[u8] {
         let (head, after_head) = split_first(s);
-        if head.eq_ignore_ascii_case("Device") {
+        if head.eq_ignore_ascii_case(b"Device") {
             let (device, after_device) = split_first(after_head);
-            if device.eq_ignore_ascii_case("Mup")
-                || device.eq_ignore_ascii_case("LanmanRedirector")
-                || device.eq_ignore_ascii_case("WebDavRedirector")
+            if device.eq_ignore_ascii_case(b"Mup")
+                || device.eq_ignore_ascii_case(b"LanmanRedirector")
+                || device.eq_ignore_ascii_case(b"WebDavRedirector")
             {
                 // An optional `;provider` / `;session` selector
                 // sits between the redirector and the
                 // server/share it then names.
                 let (selector, after_selector) = split_first(after_device);
-                let server_share = if selector.starts_with(';') {
+                let server_share = if selector.starts_with(b";") {
                     after_selector
                 } else {
                     after_device
@@ -250,30 +259,29 @@ fn windows_file_name_components(path: &str) -> &str {
             }
             return s;
         }
-        if head.eq_ignore_ascii_case("Sessions") {
+        if head.eq_ignore_ascii_case(b"Sessions") {
             // `Sessions\<session>\DosDevices\<logon>\...` is
             // that logon session's DosDevices directory.
             let (_session, after_session) = split_first(after_head);
             let (dos_devices, after_dos_devices) = split_first(after_session);
-            if dos_devices.eq_ignore_ascii_case("DosDevices") {
+            if dos_devices.eq_ignore_ascii_case(b"DosDevices") {
                 let (_logon, after_logon) = split_first(after_dos_devices);
                 return dos_devices_components(after_logon);
             }
             return s;
         }
-        if head == "??"
-            || head.eq_ignore_ascii_case("DosDevices")
-            || head.eq_ignore_ascii_case("Global??")
-            || head.eq_ignore_ascii_case("Global")
+        if head == b"??"
+            || head.eq_ignore_ascii_case(b"DosDevices")
+            || head.eq_ignore_ascii_case(b"Global??")
+            || head.eq_ignore_ascii_case(b"Global")
         {
             return dos_devices_components(after_head);
         }
         s
     }
-    let bytes = path.as_bytes();
-    if bytes.len() >= 2 && matches!(bytes[0], b'\\' | b'/') && matches!(bytes[1], b'\\' | b'/') {
+    if path.len() >= 2 && matches!(path[0], b'\\' | b'/') && matches!(path[1], b'\\' | b'/') {
         let (first, remainder) = split_first(&path[2..]);
-        if first == "." || first == "?" {
+        if first == b"." || first == b"?" {
             dos_devices_components(remainder)
         } else {
             // UNC: skip the share; `first` was the server.
@@ -294,8 +302,8 @@ fn windows_file_name_components(path: &str) -> &str {
 /// encoding (`C2 B9`/`B2`/`B3`) is also their WTF-8 encoding in a
 /// Windows `OsStr`. `COM0`/`LPT0` and two-digit ports (`COM10`)
 /// are not reserved and pass, as do longer stems (`CONSOLE`).
-fn windows_reserved_device_component(component: &str) -> bool {
-    let bytes = component.as_bytes();
+fn windows_reserved_device_component(component: &[u8]) -> bool {
+    let bytes = component;
     let stem_end = bytes.iter().position(|&b| b == b'.').unwrap_or(bytes.len());
     let mut stem = &bytes[..stem_end];
     while matches!(stem.last(), Some(b' ')) {

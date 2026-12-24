@@ -4140,16 +4140,27 @@ pub fn windows_reserved_device_component(bytes: &[u8]) -> bool {
 }
 
 /// Why `path` names a reserved Windows device, or `None` when
-/// every normal component is an ordinary file name (see
+/// every file-name component is an ordinary file name (see
 /// [`windows_reserved_device_component`]). A reserved directory
 /// component (`dir/CON/out.mcr`) counts too: no file can exist
-/// under it on Windows. The drive prefix (`C:`) is not a normal
-/// component and never trips the check.
+/// under it on Windows. The drive prefix (`C:`), the UNC
+/// server/share and the device / extended-length namespace
+/// prefixes (`\\.\`, `\\?\`, including their `GLOBALROOT`
+/// redirector and DosDevices spellings) are not file names and
+/// never trip the check — a redirector server named `con` is a
+/// server, not the console device. The prefix parse is the
+/// shared byte-wise Windows-spelling one
+/// (`macro_path::windows_file_name_components`), not a host
+/// `Path` component walk, so the verdict is the same on every
+/// platform and for non-UTF-8 names.
 pub fn windows_reserved_device_path_reason(path: &Path) -> Option<&'static str> {
-    path.components()
+    crate::macro_path::windows_file_name_components(path.as_os_str().as_encoded_bytes())
+        .split(|b| matches!(b, b'\\' | b'/'))
         .any(|component| {
-            matches!(component, std::path::Component::Normal(name)
-            if windows_reserved_device_component(name.as_encoded_bytes()))
+            !component.is_empty()
+                && component != b"."
+                && component != b".."
+                && windows_reserved_device_component(component)
         })
         .then_some("uses a reserved Windows device name (such as CON, NUL or COM1)")
 }
@@ -4202,23 +4213,30 @@ fn windows_mangled_write_component(bytes: &[u8]) -> Option<&'static str> {
 }
 
 /// Why `path` would not survive the Windows file namespace
-/// verbatim, or `None` when every normal component would (see
-/// [`windows_mangled_write_component`]). A mangled directory
-/// component (`dir /out.mcr`, `dir:name/out.mcr`) counts too:
-/// the write lands in the stripped directory or a stream of
-/// it, not where spelled. The drive prefix (`C:`) and the UNC
-/// server/share are not normal components and never trip the
-/// check; `.` / `..` stay navigation. Pure and
+/// verbatim, or `None` when every file-name component would
+/// (see [`windows_mangled_write_component`]). A mangled
+/// directory component (`dir /out.mcr`, `dir:name/out.mcr`)
+/// counts too: the write lands in the stripped directory or a
+/// stream of it, not where spelled. The drive prefix (`C:`),
+/// the UNC server/share and the device / extended-length
+/// namespace prefixes (`\\.\`, `\\?\`, including their
+/// `GLOBALROOT` redirector and DosDevices spellings, whose
+/// server/share, `;session` selector and drive colon are
+/// prefix, not file names) never trip the check; `.` / `..`
+/// stay navigation, while a mangled component after any of
+/// those prefixes still flags. The prefix parse is the shared
+/// byte-wise Windows-spelling one
+/// (`macro_path::windows_file_name_components`), not a host
+/// `Path` component walk, so the verdict is the same on every
+/// platform and for non-UTF-8 names. Pure and
 /// platform-independent so the logic is testable everywhere;
 /// only the refusal built on it is Windows-gated (see
 /// [`ensure_not_mangled_windows_write_path`]).
 pub fn windows_mangled_write_path_reason(path: &Path) -> Option<&'static str> {
-    path.components().find_map(|component| match component {
-        std::path::Component::Normal(name) => {
-            windows_mangled_write_component(name.as_encoded_bytes())
-        }
-        _ => None,
-    })
+    crate::macro_path::windows_file_name_components(path.as_os_str().as_encoded_bytes())
+        .split(|b| matches!(b, b'\\' | b'/'))
+        .filter(|component| !component.is_empty() && *component != b"." && *component != b"..")
+        .find_map(windows_mangled_write_component)
 }
 
 /// Refuse a write whose destination Windows would silently
@@ -10614,6 +10632,72 @@ mod tests {
             write_json_atomic(&store, "{}").unwrap();
             assert_eq!(fs::read_to_string(&store).unwrap(), "{}");
         }
+    }
+
+    /// The store writers' path guard must parse Windows
+    /// namespace prefixes the same way the macro write guard
+    /// does: a `GLOBALROOT` redirector server/share, a
+    /// DosDevices drive colon, a `;session` selector colon and
+    /// a device-namespace drive colon are prefix, not file
+    /// names, so an ordinary file under them is not refused —
+    /// while a reserved, stream or trailing-dot/space component
+    /// after the prefix still flags. The check is a pure
+    /// Windows-spelling check, so it must give the same verdict
+    /// on every host (a host `Path` parse treats `\` as an
+    /// ordinary character off Windows and would flag the whole
+    /// spelling as one colon-bearing component).
+    #[test]
+    fn mangled_windows_namespace_prefixes_not_overflagged() {
+        for good in [
+            r"\\?\GLOBALROOT\Device\Mup\con\share\out.txt",
+            r"\\?\GLOBALROOT\Device\Mup\server\con\out.txt",
+            r"\\.\GLOBALROOT\Device\LanmanRedirector\con\aux\out.txt",
+            r"\\?\GLOBALROOT\DosDevices\C:\data\out.txt",
+            r"\\?\GLOBALROOT\??\C:\data\out.txt",
+            r"\\?\GLOBALROOT\DosDevices\UNC\con\share\out.txt",
+            r"\\?\GLOBALROOT\Sessions\0\DosDevices\00000000-1234\C:\data\out.txt",
+            r"\\?\GLOBALROOT\Device\LanmanRedirector\;Z:0000000000012345\con\share\out.txt",
+            r"\\.\C:\data\out.txt",
+            r"\\.\UNC\con\share\out.txt",
+            r"\\?\UNC\con\share\out.txt",
+            r"C:\data\out.txt",
+        ] {
+            assert_eq!(
+                windows_mangled_write_path_reason(Path::new(good)),
+                None,
+                "{good:?} must pass"
+            );
+            assert_eq!(
+                windows_reserved_device_path_reason(Path::new(good)),
+                None,
+                "{good:?} must pass the reserved-only check"
+            );
+        }
+        for bad in [
+            r"\\?\GLOBALROOT\Device\Mup\server\share\NUL.txt",
+            r"\\?\GLOBALROOT\Device\Mup\server\share\out.txt:hidden",
+            r"\\?\GLOBALROOT\Device\Mup\server\share\out.txt.",
+            r"\\?\GLOBALROOT\DosDevices\C:\NUL",
+            r"\\?\GLOBALROOT\??\con.txt",
+            r"\\?\GLOBALROOT\Device\HarddiskVolume1\nul",
+            // A trailing dot on a prefix component is not the
+            // exact prefix spelling, so it stays checked.
+            r"\\?\GLOBALROOT.\Device\Mup\con\share\out.txt",
+            r"\\.\C:\NUL",
+        ] {
+            assert!(
+                windows_mangled_write_path_reason(Path::new(bad)).is_some(),
+                "{bad:?} must be flagged"
+            );
+        }
+        // The reserved-only form flags the device after the
+        // prefix, not the prefix itself.
+        assert!(
+            windows_reserved_device_path_reason(Path::new(
+                r"\\?\GLOBALROOT\Device\Mup\server\share\NUL.txt"
+            ))
+            .is_some()
+        );
     }
 
     /// A destination name near the 255-byte component limit is
