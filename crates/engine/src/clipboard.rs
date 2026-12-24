@@ -491,6 +491,14 @@ impl PasteChordGuard<'_> {
         let mut restored_any = false;
         let mut failed_any = false;
         while let Some(&vk) = self.suspended.first() {
+            // An abort landing while an earlier key was being
+            // re-pressed must not still press the remaining keys
+            // (fresh key-downs after the stop); they stay
+            // released, like the stop-in-gap path.
+            if self.playback.is_stopped() {
+                self.abandon_suspended();
+                break;
+            }
             self.playback
                 .note_injected_key(vk, KeyboardEventType::KeyDown);
             if !self.host.send_key_checked(vk, KeyboardEventType::KeyDown) {
@@ -502,12 +510,19 @@ impl PasteChordGuard<'_> {
                     .note_injected_key(vk, KeyboardEventType::KeyUp);
                 self.suspended.remove(0);
                 failed_any = true;
-                self.host.queue_backend_warning(
-                    WARN_PASTE_HELD_KEY_RESTORE_FAILED,
-                    "PASTE/TYPE TEXT could not re-press a key the macro \
-                     was holding, so it is no longer held"
-                        .to_string(),
-                );
+                // Silent when the abort landed inside the failed
+                // re-press: the macro is not continuing, so the
+                // lost chord state needs no dialog, and the
+                // one-time dedup slot stays for a later unstopped
+                // failure.
+                if !self.playback.is_stopped() {
+                    self.host.queue_backend_warning(
+                        WARN_PASTE_HELD_KEY_RESTORE_FAILED,
+                        "PASTE/TYPE TEXT could not re-press a key the macro \
+                         was holding, so it is no longer held"
+                            .to_string(),
+                    );
+                }
                 continue;
             }
             // Re-note after the injection, like `press`: a stop
@@ -575,28 +590,34 @@ impl Drop for PasteChordGuard<'_> {
         // error keeps the macro's chord state — unless playback
         // has stopped, where they stay released like the
         // stop-in-gap path.
-        if !self.playback.is_stopped() {
-            for vk in std::mem::take(&mut self.suspended) {
-                let host = self.host;
-                let playback = &mut *self.playback;
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        for vk in std::mem::take(&mut self.suspended) {
+            // Re-check per key: an abort landing while an
+            // earlier key was being re-pressed must not still
+            // press the remaining ones.
+            if self.playback.is_stopped() {
+                break;
+            }
+            let host = self.host;
+            let playback = &mut *self.playback;
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                playback.note_injected_key(vk, KeyboardEventType::KeyDown);
+                if host.send_key_checked(vk, KeyboardEventType::KeyDown) {
+                    // Re-note after the injection (stop-race, as
+                    // in `press`/`restore_suspended`).
                     playback.note_injected_key(vk, KeyboardEventType::KeyDown);
-                    if host.send_key_checked(vk, KeyboardEventType::KeyDown) {
-                        // Re-note after the injection (stop-race, as
-                        // in `press`/`restore_suspended`).
-                        playback.note_injected_key(vk, KeyboardEventType::KeyDown);
-                        host.forget_backend_warning_key(WARN_PASTE_HELD_KEY_RESTORE_FAILED);
-                    } else {
-                        playback.note_injected_key(vk, KeyboardEventType::KeyUp);
+                    host.forget_backend_warning_key(WARN_PASTE_HELD_KEY_RESTORE_FAILED);
+                } else {
+                    playback.note_injected_key(vk, KeyboardEventType::KeyUp);
+                    if !playback.is_stopped() {
                         host.queue_backend_warning(
                             WARN_PASTE_HELD_KEY_RESTORE_FAILED,
                             "PASTE/TYPE TEXT could not re-press a key the macro \
-                             was holding, so it is no longer held"
+                                 was holding, so it is no longer held"
                                 .to_string(),
                         );
                     }
-                }));
-            }
+                }
+            }));
         }
     }
 }
@@ -660,6 +681,15 @@ fn send_control_v(host: &dyn PlatformHost, playback: &mut dyn PlaybackHost) {
     };
     if !chord.suspend(&suspended_keys) {
         chord_failed(&mut chord);
+        return;
+    }
+    // The suspend releases can block (backend round trips), so a
+    // stop landing inside them must not still press the paste
+    // modifier afterwards — a fresh key-down after the abort.
+    // The suspended keys stay released, like the stop-in-gap
+    // path below.
+    if chord.playback.is_stopped() {
+        chord.abandon_suspended();
         return;
     }
     // Track both keys in the held-input registry like the KEYBOARD
@@ -768,6 +798,15 @@ pub fn type_text_via_clipboard(
     // fails — the same split CLEAR CLIPBOARD uses.
     if host.clipboard_try_clear() {
         host.forget_backend_warning_key(WARN_CLEAR_FAILED);
+    }
+    if playback.is_stopped() {
+        // The abort landed inside the clear: restore the
+        // snapshot without evaluating the text producer (a date
+        // format for TYPE DATE / compiled TYPE ENVIRONMENT can
+        // fail, and that failure must not surface for a command
+        // the user already stopped).
+        restore_or_warn(snapshot, host);
+        return;
     }
     let text = text();
     if playback.is_stopped() {
@@ -1118,6 +1157,13 @@ mod tests {
         /// flag before answering — an abort landing while the
         /// read is in flight.
         stop_on_read: Mutex<Option<Arc<AtomicBool>>>,
+        /// When set, a checked `send_key` for this `(vk, event)`
+        /// flips the stop flag — an abort landing inside the
+        /// suspend/restore of a macro-held key.
+        stop_on_send_key: Mutex<Option<(i32, KeyboardEventType, Arc<AtomicBool>)>>,
+        /// When set, `clipboard_try_clear` flips this stop flag —
+        /// an abort landing inside the dance's clear.
+        stop_on_clear: Mutex<Option<Arc<AtomicBool>>>,
         /// When set, injecting 'V' KeyDown panics — a backend fault
         /// mid-chord.
         panic_on_v_down: AtomicBool,
@@ -1170,6 +1216,8 @@ mod tests {
                 reads: AtomicU64::new(0),
                 stop_on_modifier_down: Mutex::new(None),
                 stop_on_read: Mutex::new(None),
+                stop_on_send_key: Mutex::new(None),
+                stop_on_clear: Mutex::new(None),
                 panic_on_v_down: AtomicBool::new(false),
                 fail_keybd_up_checked: Mutex::new(Vec::new()),
                 fail_keybd_down_checked: Mutex::new(Vec::new()),
@@ -1202,6 +1250,19 @@ mod tests {
         }
         fn stop_on_read(self, flag: Arc<AtomicBool>) -> Self {
             *self.stop_on_read.lock().unwrap() = Some(flag);
+            self
+        }
+        fn stop_on_send_key(
+            self,
+            vk: i32,
+            event: KeyboardEventType,
+            flag: Arc<AtomicBool>,
+        ) -> Self {
+            *self.stop_on_send_key.lock().unwrap() = Some((vk, event, flag));
+            self
+        }
+        fn stop_on_clear(self, flag: Arc<AtomicBool>) -> Self {
+            *self.stop_on_clear.lock().unwrap() = Some(flag);
             self
         }
         fn clear_fails(self) -> Self {
@@ -1370,6 +1431,9 @@ mod tests {
         }
         fn clipboard_try_clear(&self) -> bool {
             self.log.lock().unwrap().push("clear".to_string());
+            if let Some(flag) = self.stop_on_clear.lock().unwrap().as_ref() {
+                flag.store(true, Ordering::Relaxed);
+            }
             if self.clear_fails.load(Ordering::Relaxed) {
                 return false;
             }
@@ -1434,6 +1498,13 @@ mod tests {
             }
         }
         fn send_key_checked(&self, vk: i32, event: KeyboardEventType) -> bool {
+            if let Some((want_vk, want_event, flag)) =
+                self.stop_on_send_key.lock().unwrap().as_ref()
+            {
+                if *want_vk == vk && *want_event == event {
+                    flag.store(true, Ordering::Relaxed);
+                }
+            }
             {
                 let mut slot = self.fail_send_key_checked.lock().unwrap();
                 if let Some(pos) = slot.iter().position(|&v| v == (vk, event)) {
@@ -2248,6 +2319,129 @@ mod tests {
                 "keybd_event(162,KeyUp)".to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn paste_stop_during_suspend_does_not_press_modifier() {
+        // Abort lands inside the suspend release of a macro-held
+        // Shift: the paste modifier must not still go down after
+        // the stop (a fresh key-down, like KEYBOARD/MOUSE block),
+        // and the suspended Shift stays released.
+        let mut playback = MockPlayback::running();
+        let host = MockHost::new(false).stop_on_send_key(
+            161,
+            KeyboardEventType::KeyUp,
+            playback.stop_flag(),
+        );
+        playback.note_injected_key(161, KeyboardEventType::KeyDown);
+        paste(&host, &mut playback);
+        assert_eq!(host.entries(), vec!["key(161,KeyUp)".to_string()]);
+        assert!(playback.held_injected_keys().is_empty());
+        assert!(host.warnings().is_empty(), "warnings {:?}", host.warnings());
+    }
+
+    #[test]
+    fn paste_stop_during_restore_suspended_presses_nothing_further() {
+        // Abort lands while the first suspended key is being
+        // re-pressed after the chord: the remaining suspended
+        // keys must not still go down after the stop.
+        let mut playback = MockPlayback::running();
+        let host = MockHost::new(false).stop_on_send_key(
+            164,
+            KeyboardEventType::KeyDown,
+            playback.stop_flag(),
+        );
+        playback.note_injected_key(164, KeyboardEventType::KeyDown);
+        playback.note_injected_key(86, KeyboardEventType::KeyDown);
+        paste(&host, &mut playback);
+        let mut expected = vec!["key(86,KeyUp)".to_string(), "key(164,KeyUp)".to_string()];
+        expected.extend(ctrl_v_keys());
+        expected.push("key(164,KeyDown)".to_string());
+        assert_eq!(host.entries(), expected);
+        assert_eq!(playback.held_injected_keys(), vec![164]);
+        assert!(host.warnings().is_empty(), "warnings {:?}", host.warnings());
+    }
+
+    #[test]
+    fn paste_restore_failure_after_stop_stays_silent_and_keeps_dedup() {
+        // The re-press reports failure and the abort lands inside
+        // that same call: no dialog for the aborted command, and
+        // the one-time dedup slot survives for the next unstopped
+        // failure, which still surfaces.
+        let mut playback = MockPlayback::running();
+        let host = MockHost::new(false)
+            .fail_send_key_checked(161, KeyboardEventType::KeyDown)
+            .stop_on_send_key(161, KeyboardEventType::KeyDown, playback.stop_flag());
+        playback.note_injected_key(161, KeyboardEventType::KeyDown);
+        paste(&host, &mut playback);
+        assert!(host.warnings().is_empty(), "warnings {:?}", host.warnings());
+
+        playback.stopped.store(false, Ordering::Relaxed);
+        *host.stop_on_send_key.lock().unwrap() = None;
+        host.fail_send_key_checked
+            .lock()
+            .unwrap()
+            .push((161, KeyboardEventType::KeyDown));
+        playback.note_injected_key(161, KeyboardEventType::KeyDown);
+        paste(&host, &mut playback);
+        let warnings = host.warnings();
+        assert_eq!(warnings.len(), 1, "warnings {warnings:?}");
+        assert_eq!(warnings[0].0, "paste-chord-held-key-restore-failed");
+    }
+
+    #[test]
+    fn paste_panic_stop_during_drop_restore_presses_nothing_further() {
+        // Same stop-during-restore on the unwind path: a backend
+        // fault mid-chord restores suspended keys from Drop, but
+        // an abort landing inside that restore must not still
+        // press the remaining keys.
+        let mut playback = MockPlayback::running();
+        let host = MockHost::new(false).panic_on_v_down().stop_on_send_key(
+            164,
+            KeyboardEventType::KeyDown,
+            playback.stop_flag(),
+        );
+        playback.note_injected_key(164, KeyboardEventType::KeyDown);
+        playback.note_injected_key(86, KeyboardEventType::KeyDown);
+        let r =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| paste(&host, &mut playback)));
+        assert!(r.is_err());
+        assert_eq!(
+            host.entries(),
+            vec![
+                "key(86,KeyUp)".to_string(),
+                "key(164,KeyUp)".to_string(),
+                "keybd_event(162,KeyDown)".to_string(),
+                "keybd_event(86,KeyDown)".to_string(),
+                "keybd_event(86,KeyUp)".to_string(),
+                "keybd_event(162,KeyUp)".to_string(),
+                "key(164,KeyDown)".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn type_text_stop_during_clear_skips_producer_and_restores() {
+        // Abort lands inside the clear: the text producer (a date
+        // format for TYPE DATE / compiled TYPE ENVIRONMENT, which
+        // can fail) must not still run for the aborted command,
+        // and the snapshot goes back with nothing pasted.
+        let mut playback = MockPlayback::running();
+        let host = MockHost::new(false)
+            .with_text("keep")
+            .stop_on_clear(playback.stop_flag());
+        type_text_via_clipboard(
+            || panic!("text producer must not run after stop"),
+            &host,
+            &mut playback,
+        );
+        assert_eq!(
+            host.entries(),
+            vec!["clear".to_string(), "set_text(keep)".to_string()]
+        );
+        assert_eq!(host.text.lock().unwrap().clone(), "keep");
+        assert!(playback.noted_keys.is_empty());
+        assert!(host.warnings().is_empty(), "warnings {:?}", host.warnings());
     }
 
     #[test]
