@@ -7,6 +7,34 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Three more audit slices merged 2026-12-24
+  (merged head 73601317, targeted green `-j1`:
+  engine lib screen/prompt/wait filters 128/0
+  +1 ignored, app scheduler 176/0): screen
+  search re-checks stop after each blocking
+  host query (cursor pos, monitor rects,
+  capture, needle cache hit), so an abort
+  mid-query starts no park/capture/portal
+  consent or dead-zone enumeration; prompt/wait
+  commands gained entry stop gates — PAUSE
+  PLAYBACK no longer blocks on a terminal Enter
+  prompt after abort, BREAKPOINT does not
+  re-run the host stop path, WAIT FOR USER
+  claims no bracket and arms no watch/chords
+  when already stopped (MESSAGE BOX/IF MESSAGE
+  were already gated, now pinned); and
+  scheduler FirstRun time-of-day spellings that
+  plainly state a time (signed/compact/
+  separator-variant/AM-PM-dotted/zone forms,
+  leap-second 60) are rejected instead of
+  silently falling back to a wrong start, with
+  valid legacy entries still applying/prefilling.
+  Residuals: WAIT resume tail still re-arms
+  chords + flashes "Playing..." when the bracket
+  was claimed before stop, cursor restore after
+  capture stays unconditional, fraction >9
+  digits truncates, DOC-20, maintainer
+  decisions, glyph/halftone oracle.
+- Three more audit slices merged 2026-12-24
   (merged head 6bb0c40d, targeted green `-j1`:
   engine lib repeat+clipboard 111/0, ui
   restore_payload_rows/delete_undo_clones 6/0
