@@ -164,11 +164,30 @@ pub fn windows_mangled_write_path(path: &str) -> Option<&'static str> {
 /// Win32 path normalisation. In the `\\.\` device and `\\?\`
 /// extended-length namespaces the remainder is itself a drive
 /// spelling (`\\.\C:\...`, whose colon is not a stream
-/// separator), a UNC spelling (`\\?\UNC\server\share\...`, whose
-/// server/share are not file names), or a device/volume name
-/// (`\\.\NUL`, `\\.\Volume{...}\...`), which stays a checked
-/// component so an explicit device target still flags — along
-/// with every component after it.
+/// separator), a UNC spelling (`\\?\UNC\server\share\...`,
+/// whose server/share are not file names), or a device/volume
+/// name (`\\.\NUL`, `\\.\Volume{...}\...`), which stays a
+/// checked component so an explicit device target still flags —
+/// along with every component after it.
+///
+/// The `GLOBALROOT` spelling of the NT object root is parsed the
+/// same way, so its file spellings are not refused for their
+/// prefix parts: `GLOBALROOT\Device\Mup\server\share\...`
+/// (likewise the `LanmanRedirector` / `WebDavRedirector` devices,
+/// with an optional `;provider` / `;session` component) skips
+/// the server/share like a UNC path, and the DosDevices aliases
+/// (`GLOBALROOT\??\...`, `GLOBALROOT\DosDevices\...`,
+/// `GLOBALROOT\Global??\...`, a per-session
+/// `GLOBALROOT\Sessions\0\DosDevices\<logon>\...`, and the
+/// bare `Global\...` alias) hand their remainder back to the
+/// drive/UNC/device rules above. Every other `GLOBALROOT\...`
+/// remainder — a volume device (`Device\HarddiskVolume1\...`),
+/// `SystemRoot\...`, an unknown root object — stays checked
+/// whole, so a reserved, stream or trailing-dot/space component
+/// under it still flags. Only the exact prefix spellings (case
+/// aside) are skipped: `GLOBALROOT.`, `Device.` or `Mup.` stays
+/// a checked component and flags for its trailing dot instead
+/// of opening the server/share skip.
 fn windows_file_name_components(path: &str) -> &str {
     fn split_first(s: &str) -> (&str, &str) {
         match s.find(['\\', '/']) {
@@ -179,19 +198,83 @@ fn windows_file_name_components(path: &str) -> &str {
     fn drive_prefix(s: &str) -> bool {
         s.len() >= 2 && s.as_bytes()[0].is_ascii_alphabetic() && s.as_bytes()[1] == b':'
     }
+    fn skip_server_share(s: &str) -> &str {
+        split_first(split_first(s).1).1
+    }
+    /// Remainder inside the DosDevices directory (the `\\.\` /
+    /// `\\?\` namespace itself, or a `GLOBALROOT` alias of it):
+    /// a drive or UNC spelling sheds its prefix, an alias
+    /// component (`??`, `DosDevices`, `Global??`, `Global`,
+    /// `GLOBALROOT`) is followed, and anything else is a
+    /// device/volume name that stays checked.
+    fn dos_devices_components(s: &str) -> &str {
+        if drive_prefix(s) {
+            return &s[2..];
+        }
+        let (head, after_head) = split_first(s);
+        if head.eq_ignore_ascii_case("UNC") {
+            skip_server_share(after_head)
+        } else if head.eq_ignore_ascii_case("GLOBALROOT") {
+            globalroot_components(after_head)
+        } else if head == "??"
+            || head.eq_ignore_ascii_case("DosDevices")
+            || head.eq_ignore_ascii_case("Global??")
+            || head.eq_ignore_ascii_case("Global")
+        {
+            dos_devices_components(after_head)
+        } else {
+            s
+        }
+    }
+    /// Remainder under `GLOBALROOT\` (the NT object root): only
+    /// the redirector devices and the DosDevices aliases shed a
+    /// prefix; everything else stays checked whole.
+    fn globalroot_components(s: &str) -> &str {
+        let (head, after_head) = split_first(s);
+        if head.eq_ignore_ascii_case("Device") {
+            let (device, after_device) = split_first(after_head);
+            if device.eq_ignore_ascii_case("Mup")
+                || device.eq_ignore_ascii_case("LanmanRedirector")
+                || device.eq_ignore_ascii_case("WebDavRedirector")
+            {
+                // An optional `;provider` / `;session` selector
+                // sits between the redirector and the
+                // server/share it then names.
+                let (selector, after_selector) = split_first(after_device);
+                let server_share = if selector.starts_with(';') {
+                    after_selector
+                } else {
+                    after_device
+                };
+                return skip_server_share(server_share);
+            }
+            return s;
+        }
+        if head.eq_ignore_ascii_case("Sessions") {
+            // `Sessions\<session>\DosDevices\<logon>\...` is
+            // that logon session's DosDevices directory.
+            let (_session, after_session) = split_first(after_head);
+            let (dos_devices, after_dos_devices) = split_first(after_session);
+            if dos_devices.eq_ignore_ascii_case("DosDevices") {
+                let (_logon, after_logon) = split_first(after_dos_devices);
+                return dos_devices_components(after_logon);
+            }
+            return s;
+        }
+        if head == "??"
+            || head.eq_ignore_ascii_case("DosDevices")
+            || head.eq_ignore_ascii_case("Global??")
+            || head.eq_ignore_ascii_case("Global")
+        {
+            return dos_devices_components(after_head);
+        }
+        s
+    }
     let bytes = path.as_bytes();
     if bytes.len() >= 2 && matches!(bytes[0], b'\\' | b'/') && matches!(bytes[1], b'\\' | b'/') {
         let (first, remainder) = split_first(&path[2..]);
         if first == "." || first == "?" {
-            let (head, after_head) = split_first(remainder);
-            if head.eq_ignore_ascii_case("UNC") {
-                // Skip server + share.
-                split_first(split_first(after_head).1).1
-            } else if drive_prefix(remainder) {
-                &remainder[2..]
-            } else {
-                remainder
-            }
+            dos_devices_components(remainder)
         } else {
             // UNC: skip the share; `first` was the server.
             split_first(remainder).1
@@ -1489,6 +1572,31 @@ mod expand_tests {
             "\\\\.\\UNC\\server\\share\\dir \\out.txt",
             "\\\\.\\Volume{12345678-1234-1234-1234-123456789abc}\\nul",
             "\\\\?\\UNC\\server\\share\\out.txt:hidden",
+            // GLOBALROOT spellings of the same targets: the
+            // redirector server/share and the DosDevices drive
+            // are prefix, but every file component after them
+            // still flags, in either separator/case spelling.
+            "\\\\?\\GLOBALROOT\\Device\\Mup\\server\\share\\NUL.txt",
+            "\\\\?\\GLOBALROOT\\Device\\Mup\\server\\share\\out.txt:hidden",
+            "\\\\?\\GLOBALROOT\\Device\\Mup\\server\\share\\out.txt.",
+            "\\\\?\\GLOBALROOT\\Device\\Mup\\server\\share\\dir \\out.txt",
+            "\\\\.\\GLOBALROOT\\Device\\LanmanRedirector\\server\\share\\com1",
+            "\\\\?\\GLOBALROOT\\??\\NUL",
+            "\\\\?\\GLOBALROOT\\DosDevices\\con.txt",
+            "\\\\?\\GLOBALROOT\\Global??\\aux",
+            "\\\\?\\GLOBALROOT\\??\\C:\\NUL",
+            "\\\\?\\GLOBALROOT\\DosDevices\\UNC\\server\\share\\prn.txt",
+            "//./globalroot/device/mup/server/share/NuL",
+            "\\\\?\\GLOBALROOT\\Device\\HarddiskVolume1\\nul",
+            "\\\\?\\GLOBALROOT\\Sessions\\0\\DosDevices\\00000000-1234\\C:\\nul",
+            // A trailing dot on a prefix component is not the
+            // exact prefix spelling, so it stays checked (and
+            // flags) instead of opening the server/share skip.
+            "\\\\?\\GLOBALROOT.\\Device\\Mup\\con\\share\\out.txt",
+            "\\\\?\\GLOBALROOT\\Device.\\Mup\\con\\share\\out.txt",
+            "\\\\?\\GLOBALROOT\\Device\\Mup.\\con\\share\\out.txt",
+            "\\\\?\\Global\\NUL",
+            "\\\\?\\GLOBALROOT\\Device\\LanmanRedirector\\;Z:0000000000012345\\server\\share\\nul",
         ] {
             assert!(
                 windows_mangled_write_path(bad).is_some(),
@@ -1514,6 +1622,28 @@ mod expand_tests {
             "\\\\?\\UNC\\con\\share\\out.txt",
             "\\\\.\\UNC\\server\\con\\out.txt",
             "\\/server\\con\\out.txt",
+            // GLOBALROOT spellings of ordinary files: a
+            // redirector server/share named like a device and
+            // a DosDevices drive colon are prefix, not file
+            // names, in any case/separator spelling.
+            "\\\\?\\GLOBALROOT\\Device\\Mup\\con\\share\\out.txt",
+            "\\\\?\\GLOBALROOT\\Device\\Mup\\server\\con\\out.txt",
+            "\\\\.\\GLOBALROOT\\Device\\LanmanRedirector\\con\\aux\\out.txt",
+            "\\\\?\\GLOBALROOT\\Device\\WebDavRedirector\\con\\share\\out.txt",
+            "\\\\?\\GLOBALROOT\\Device\\Mup\\;LanmanRedirector\\con\\share\\out.txt",
+            "\\\\?\\GlObAlRoOt\\DeViCe\\MuP\\con\\share\\out.txt",
+            "//?/GLOBALROOT/Device/Mup/con/share/out.txt",
+            "\\\\?\\GLOBALROOT/Device\\Mup/con\\share/out.txt",
+            "\\\\?\\GLOBALROOT\\??\\C:\\data\\out.txt",
+            "\\\\?\\GLOBALROOT\\DosDevices\\C:\\data\\out.txt",
+            "\\\\.\\GLOBALROOT\\Global??\\C:\\data\\out.txt",
+            "\\\\?\\GLOBALROOT\\??\\UNC\\con\\share\\out.txt",
+            "\\\\?\\GLOBALROOT\\DosDevices\\UNC\\server\\con\\out.txt",
+            "\\\\?\\GLOBALROOT\\Sessions\\0\\DosDevices\\00000000-1234\\C:\\data\\out.txt",
+            "\\\\?\\GLOBALROOT\\Device\\HarddiskVolume1\\data\\out.txt",
+            "\\\\?\\GLOBALROOT\\??\\Volume{12345678-1234-1234-1234-123456789abc}\\out.txt",
+            "\\\\?\\Global\\C:\\data\\out.txt",
+            "\\\\?\\GLOBALROOT\\Device\\LanmanRedirector\\;Z:0000000000012345\\con\\share\\out.txt",
             "dir\\sub dir\\my file.txt",
             ".\\out.txt",
             "..\\out.txt",
