@@ -352,10 +352,32 @@ impl PlaybackHost for PlaybackProxy<'_> {
         // non-proxy `PlaybackHost`s (unit-test mocks) simply skip the
         // tail sleep.
         pause_execution(100, 0, None);
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .resume_play_wait_for_user();
+        // A stop that landed while the wait was running (or inside
+        // the tail sleep above) ends the run: the restore half of
+        // the tail must not run for it. Re-arming the playback
+        // chords after the abort leaves the pause chord live until
+        // the `Finished` handlers run — a press in that window
+        // restarts the macro the user just aborted (`pause_resume`
+        // on a stopped engine starts it), and a registration
+        // failure would queue its warning dialog after the abort.
+        // The host resume callback and the "Playing..." status
+        // below likewise flash a running state (re-showing a
+        // hidden strip, re-enabling its pause button) for a run
+        // that is already over. The wait's own chords already
+        // drained above and the waiting shadow still clears below;
+        // chord/status restore for the stopped strip belongs to
+        // the `Finished` handlers, which re-register or clear
+        // exactly as the strip's fate requires. The wait's own
+        // abort chord is unaffected: it only sets flags, so this
+        // tail still restores before the command dispatches
+        // `stop_playback`, like the specified order.
+        let stopped = self.shared.is_stopped.load(Ordering::SeqCst) || self.is_stopped();
+        if !stopped {
+            self.inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .resume_play_wait_for_user();
+        }
         // `ResumePlayWaitForUser` re-registers `_hkAbort`/`_hkPause`
         // after the wait. UI hosts do this via
         // `engine.register_playback_hotkeys()`; doing it engine-side too
@@ -365,20 +387,32 @@ impl PlaybackHost for PlaybackProxy<'_> {
         // WAIT FOR USER chord unregisters the early drain didn't reach
         // inside the same `hotkey_ops` section as the re-arm. Same for
         // the PauseOnMouse poll `ResumePlayWaitForUser` restarts via
-        // `RestartMousePausePolling`.
-        self.shared.resume_play_wait_for_user_hotkeys();
-        Shared::restart_mouse_pause_polling(self.shared);
+        // `RestartMousePausePolling`. Both stay gated on the stop
+        // check above (the poll restart re-checks `is_stopped`
+        // itself; the re-arm must not resurrect chords a strip
+        // close already unregistered while the wait ran).
+        if !stopped {
+            self.shared.resume_play_wait_for_user_hotkeys();
+            Shared::restart_mouse_pause_polling(self.shared);
+        }
         // `tbtnPlayPause.Enabled = true` again — drop the wait
         // shadow BEFORE the status emit so a pause landing between the
-        // two is honored like a click on the re-enabled button.
+        // two is honored like a click on the re-enabled button. The
+        // shadow clears even on the stopped path: `finish()` also
+        // clears it, but a restart queued from a `Finished` handler
+        // must not inherit a stale waiting flag either way.
         self.shared.waiting_for_user.store(false, Ordering::SeqCst);
         // `PlaybackForm.ResumePlayWaitForUser` restores
         // `StatusText = _playStatus` in the same Invoke
         //. Same engine-side emit rationale as
         // `pause_play_wait_for_user` — the compiled-runner strip only
-        // sees `PlaybackEvent`s.
-        let status = self.shared.play_status();
-        self.shared.emit(PlaybackEvent::StatusChanged(status));
+        // sees `PlaybackEvent`s. Re-check the stop here: one landing
+        // inside the host callback above must not flash "Playing..."
+        // over the abort either.
+        if !stopped && !self.shared.is_stopped.load(Ordering::SeqCst) && !self.is_stopped() {
+            let status = self.shared.play_status();
+            self.shared.emit(PlaybackEvent::StatusChanged(status));
+        }
     }
     fn show_message(&self, text: &str) {
         self.inner
@@ -6112,6 +6146,99 @@ mod tests {
         assert!(
             !statuses.iter().any(|t| t.starts_with("Paused")),
             "dropped pause must not emit a Paused status, got {statuses:?}"
+        );
+    }
+
+    /// A stop landing while WAIT FOR USER is actually waiting (the
+    /// bracket claimed, the wait chords armed) must not run the
+    /// resume tail's restore half: re-arming the playback chords
+    /// after the abort leaves the pause chord live in the window
+    /// before `Finished` is handled — a press there restarts the
+    /// macro the user just aborted (`pause_resume` on a stopped
+    /// engine starts it) — and the host resume callback + the
+    /// "Playing..." status flash a running state (re-showing a
+    /// hidden strip, re-enabling its pause button) for a run that
+    /// is already over. The wait's own chords must still drain and
+    /// the waiting shadow must still clear; chord/status restore
+    /// for the stopped strip belongs to the `Finished` handlers,
+    /// which re-register or clear exactly as the strip's fate
+    /// requires. A wait that ends without a stop keeps the full
+    /// restore (pinned by the sibling tests above).
+    #[test]
+    fn wait_for_user_stop_during_wait_skips_resume_restore() {
+        let mut s = settings();
+        s.number_of_playbacks = 1;
+        let f = fixture(
+            s,
+            vec![sc(WaitForUserCommand {
+                wait_for_anything: false,
+                key: 88,
+                modifiers: HotkeyModifiers::ALT | HotkeyModifiers::CONTROL,
+                pause_in_milliseconds: 0,
+            })],
+        );
+        f.engine.start();
+        // Wait until the bracket is claimed and the wait's resume
+        // chord (88) is armed — the stop must land inside the wait,
+        // not before the claim (the entry gate covers that side).
+        assert!(wait_for(
+            || f.host
+                .hotkeys
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(vk, _, _)| *vk == 88),
+            3000
+        ));
+        f.engine.stop();
+        assert!(wait_for(
+            || f.engine.is_stopped() && !f.engine.worker_alive(),
+            5000
+        ));
+        assert_eq!(finished_events(&f.events).len(), 1);
+        assert!(
+            !f.engine.waiting_for_user(),
+            "waiting shadow must clear even when the restore is skipped"
+        );
+        let log = f.host.log.lock().unwrap().clone();
+        assert!(
+            !log.iter().any(|e| e == "pb:resume_play_wait_for_user"),
+            "resume host callback ran after stop during the wait: {log:?}"
+        );
+        let statuses: Vec<String> = f
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|e| match e {
+                PlaybackEvent::StatusChanged(t) => Some(t.clone()),
+                _ => None,
+            })
+            .collect();
+        let waiting = statuses
+            .iter()
+            .position(|t| t == "Waiting for user...")
+            .unwrap_or_else(|| panic!("wait never engaged: {statuses:?}"));
+        assert!(
+            !statuses[waiting + 1..]
+                .iter()
+                .any(|t| t.starts_with("Playing...")),
+            "Playing status flashed after stop during the wait: {statuses:?}"
+        );
+        // Neither the wait chords (88 resume / 81 abort) nor the
+        // playback chords (80 pause / 81 abort) stay armed: the
+        // drain still ran, the re-arm did not.
+        let armed: Vec<i32> = f
+            .host
+            .hotkeys
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(vk, _, _)| *vk)
+            .collect();
+        assert!(
+            armed.is_empty(),
+            "chords re-armed after stop during the wait: {armed:?}"
         );
     }
 

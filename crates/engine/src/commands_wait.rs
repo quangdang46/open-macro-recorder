@@ -434,8 +434,10 @@ impl MacroCommand for WaitForUserCommand {
         // nothing (the watch spawn can block for seconds and a
         // chord press in that window would act on a stopped run),
         // but still run the resume tail below so the claimed
-        // bracket — playback chords unregistered, waiting status —
-        // is restored exactly once.
+        // bracket is closed exactly once — the tail drains any
+        // deferred unregisters and clears the waiting shadow, and
+        // (only when no stop landed) restores the playback
+        // chords/status the claim tore down.
         let arm = !ctx.playback.is_stopped();
         if arm && self.wait_for_anything {
             let flag = return_flow.clone();
