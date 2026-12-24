@@ -1888,14 +1888,22 @@ impl X11Capture {
         title: &str,
         treat_as_regex: bool,
         warn: crate::dotnet_regex::RegexWarningSink<'_>,
+        is_stopped: &dyn Fn() -> bool,
     ) -> Option<u32> {
         let matcher = super::windows_pure::build_matcher(title, treat_as_regex);
         let windows = self.list_windows();
-        if matcher.invalid_regex && !windows.is_empty() {
+        if matcher.invalid_regex && !windows.is_empty() && !is_stopped() {
             // `Regex.IsMatch` throws on the first titled window;
             // surface it for the playback engine's `catch_unwind`,
             // exactly like the Windows backend.
             panic!("parsing \"{title}\": Invalid pattern");
+        }
+        if is_stopped() {
+            // Stop landed during enumeration: no match, so the
+            // caller performs no window op after the abort (and
+            // an invalid pattern stays silent instead of popping
+            // the error dialog for the aborted command).
+            return None;
         }
         if matcher.unsupported_dotnet {
             // No match; the command layer queues the warn-once GUI
@@ -5297,6 +5305,7 @@ impl LinuxHost {
         title: &str,
         treat_as_regex: bool,
         warn: crate::dotnet_regex::RegexWarningSink<'_>,
+        is_stopped: &dyn Fn() -> bool,
     ) -> bool {
         // Windows `WindowExists` semantics exactly: match against
         // the titles list, invalid regex = false (never a panic
@@ -5313,15 +5322,17 @@ impl LinuxHost {
             // timeout 0 hangs until stop while the strip just says
             // "Playing...". Queue a GUI warning once per kind; the
             // wait polls this every 500 ms, dedup keeps it to one.
-            self.warn_backend(
-                "window-lookup-unavailable",
-                "window title lookup is unavailable in this session \
+            if !is_stopped() {
+                self.warn_backend(
+                    "window-lookup-unavailable",
+                    "window title lookup is unavailable in this session \
                  (Wayland-native/headless) — IF WINDOW EXISTS always \
                  reports false and WAIT FOR WINDOW (appear) can only \
                  end via its timeout or playback stop; enable \
-                 XWayland or use an X11 session"
-                    .to_string(),
-            );
+                     XWayland or use an X11 session"
+                        .to_string(),
+                );
+            }
             return false;
         };
         crate::command::window_exists_in_titles_warned(
@@ -6111,43 +6122,89 @@ impl PlatformHost for LinuxHost {
         // Edit-dialog Test surface: step-limit abort keeps the
         // deduplicated stderr line, no dialog stacked on the
         // edit dialog.
-        self.window_exists_warned(title, treat_as_regex, None)
+        self.window_exists_warned(title, treat_as_regex, None, &|| false)
     }
     fn window_exists_for_playback(&self, title: &str, treat_as_regex: bool) -> bool {
-        self.window_exists_warned(
-            title,
-            treat_as_regex,
-            Some(&|key, msg| self.warn_backend(key, msg)),
-        )
+        self.window_exists_for_playback_stoppable(title, treat_as_regex, &|| false)
+    }
+    fn window_exists_for_playback_stoppable(
+        &self,
+        title: &str,
+        treat_as_regex: bool,
+        is_stopped: &dyn Fn() -> bool,
+    ) -> bool {
+        if is_stopped() {
+            return false;
+        }
+        // The step-limit warning is suppressed when a stop lands
+        // during enumeration/matching, like the unavailable
+        // warning inside `window_exists_warned`.
+        let warn = |key: &str, msg: String| {
+            if !is_stopped() {
+                self.warn_backend(key, msg);
+            }
+        };
+        self.window_exists_warned(title, treat_as_regex, Some(&warn), is_stopped)
     }
     fn close_window_by_title(&self, title: &str, treat_as_regex: bool) {
+        self.close_window_by_title_stoppable(title, treat_as_regex, &|| false);
+    }
+    fn close_window_by_title_stoppable(
+        &self,
+        title: &str,
+        treat_as_regex: bool,
+        is_stopped: &dyn Fn() -> bool,
+    ) {
+        if is_stopped() {
+            return;
+        }
+        let warn = |key: &str, msg: String| {
+            if !is_stopped() {
+                self.warn_backend(key, msg);
+            }
+        };
         if self
             .with_x11(|x| {
-                if let Some(w) = x.find_window(
-                    title,
-                    treat_as_regex,
-                    Some(&|key, msg| self.warn_backend(key, msg)),
-                ) {
-                    x.close_window(w);
+                if let Some(w) = x.find_window(title, treat_as_regex, Some(&warn), is_stopped) {
+                    // Re-check after enumeration: no close after abort.
+                    if !is_stopped() {
+                        x.close_window(w);
+                    }
                 }
             })
             .is_none()
+            && !is_stopped()
         {
             self.warn_window_ops_unavailable();
         }
     }
     fn switch_to_window_by_title(&self, title: &str, treat_as_regex: bool) {
+        self.switch_to_window_by_title_stoppable(title, treat_as_regex, &|| false);
+    }
+    fn switch_to_window_by_title_stoppable(
+        &self,
+        title: &str,
+        treat_as_regex: bool,
+        is_stopped: &dyn Fn() -> bool,
+    ) {
+        if is_stopped() {
+            return;
+        }
+        let warn = |key: &str, msg: String| {
+            if !is_stopped() {
+                self.warn_backend(key, msg);
+            }
+        };
         if self
             .with_x11(|x| {
-                if let Some(w) = x.find_window(
-                    title,
-                    treat_as_regex,
-                    Some(&|key, msg| self.warn_backend(key, msg)),
-                ) {
-                    x.switch_to_window(w);
+                if let Some(w) = x.find_window(title, treat_as_regex, Some(&warn), is_stopped) {
+                    if !is_stopped() {
+                        x.switch_to_window(w);
+                    }
                 }
             })
             .is_none()
+            && !is_stopped()
         {
             self.warn_window_ops_unavailable();
         }
@@ -6159,37 +6216,59 @@ impl PlatformHost for LinuxHost {
         state: i32,
         rect: Option<Rect>,
     ) {
+        self.set_window_rect_by_title_stoppable(title, treat_as_regex, state, rect, &|| false);
+    }
+    fn set_window_rect_by_title_stoppable(
+        &self,
+        title: &str,
+        treat_as_regex: bool,
+        state: i32,
+        rect: Option<Rect>,
+        is_stopped: &dyn Fn() -> bool,
+    ) {
+        if is_stopped() {
+            return;
+        }
+        let warn = |key: &str, msg: String| {
+            if !is_stopped() {
+                self.warn_backend(key, msg);
+            }
+        };
         // Two enumeration passes like the Windows backend / C#
         // (`SetWindowStateWindowByCaption` then
         // `ResizeWindowByCaption`): the state change can alter
-        // stacking, so the rect leg re-finds its window.
+        // stacking, so the rect leg re-finds its window. Each leg
+        // re-checks the stop flag after its enumeration, so a
+        // stop during either pass suppresses that leg (and the
+        // rect leg entirely) instead of moving after the abort.
         if self
             .with_x11(|x| {
-                if let Some(w) = x.find_window(
-                    title,
-                    treat_as_regex,
-                    Some(&|key, msg| self.warn_backend(key, msg)),
-                ) {
-                    x.set_window_state(w, state);
+                if let Some(w) = x.find_window(title, treat_as_regex, Some(&warn), is_stopped) {
+                    if !is_stopped() {
+                        x.set_window_state(w, state);
+                    }
                 }
                 if let Some(r) = rect {
-                    if let Some(w) = x.find_window(
-                        title,
-                        treat_as_regex,
-                        Some(&|key, msg| self.warn_backend(key, msg)),
-                    ) {
-                        x.move_resize(w, r);
+                    if !is_stopped() {
+                        if let Some(w) =
+                            x.find_window(title, treat_as_regex, Some(&warn), is_stopped)
+                        {
+                            if !is_stopped() {
+                                x.move_resize(w, r);
+                            }
+                        }
                     }
                 }
             })
             .is_none()
+            && !is_stopped()
         {
             self.warn_window_ops_unavailable();
         }
     }
     fn window_info_by_title(&self, caption: &str) -> Option<(i32, Rect)> {
         self.with_x11(|x| {
-            let w = x.find_window(caption, false, None)?;
+            let w = x.find_window(caption, false, None, &|| false)?;
             Some((x.state_of(w), x.rect_of(w).unwrap_or(Rect::EMPTY)))
         })
         .flatten()

@@ -554,6 +554,59 @@ pub trait PlatformHost: Send + Sync {
         _rect: Option<Rect>,
     ) {
     }
+    /// Playback window query/op forms with the stop flag — see
+    /// [`open_url_checked_stoppable`](Self::open_url_checked_stoppable).
+    /// Enumeration (and, on some backends, the activate/raise legs
+    /// before the op itself) can block long enough for a stop to
+    /// land mid-command: backends override these to re-check
+    /// `is_stopped` after enumerating and between legs, so the
+    /// close/switch/move never fires after the abort and no
+    /// backend warning (unavailable session, refused op, regex
+    /// step-limit) queues for it — a queued warning would dialog
+    /// the user for a command they just aborted and burn its
+    /// one-time dedup slot. The defaults keep the plain forms for
+    /// hosts whose query/op cannot be split, with the entry gate:
+    /// a stop already set queries/operates on nothing.
+    fn window_exists_for_playback_stoppable(
+        &self,
+        title: &str,
+        treat_as_regex: bool,
+        is_stopped: &dyn Fn() -> bool,
+    ) -> bool {
+        !is_stopped() && self.window_exists_for_playback(title, treat_as_regex)
+    }
+    fn close_window_by_title_stoppable(
+        &self,
+        title: &str,
+        treat_as_regex: bool,
+        is_stopped: &dyn Fn() -> bool,
+    ) {
+        if !is_stopped() {
+            self.close_window_by_title(title, treat_as_regex);
+        }
+    }
+    fn switch_to_window_by_title_stoppable(
+        &self,
+        title: &str,
+        treat_as_regex: bool,
+        is_stopped: &dyn Fn() -> bool,
+    ) {
+        if !is_stopped() {
+            self.switch_to_window_by_title(title, treat_as_regex);
+        }
+    }
+    fn set_window_rect_by_title_stoppable(
+        &self,
+        title: &str,
+        treat_as_regex: bool,
+        state: i32,
+        rect: Option<Rect>,
+        is_stopped: &dyn Fn() -> bool,
+    ) {
+        if !is_stopped() {
+            self.set_window_rect_by_title(title, treat_as_regex, state, rect);
+        }
+    }
     /// `WinApi.GetHWndByCaption` + `GetWindowState` + `GetWndPosition` —
     /// the `EditMoveWndForm.btnGetWndPos` probe. `caption` uses the
     /// button's hardcoded non-regex match (OrdinalIgnoreCase equality or
@@ -1582,6 +1635,7 @@ mod tests {
         struct RecordingHost {
             urls: AtomicUsize,
             files: AtomicUsize,
+            window_ops: AtomicUsize,
         }
         impl PlatformHost for RecordingHost {
             fn open_url(&self, _url: &str) {
@@ -1589,6 +1643,25 @@ mod tests {
             }
             fn open_file(&self, _path: &str, _arguments: &str, _run_as_admin: bool) {
                 self.files.fetch_add(1, Ordering::Relaxed);
+            }
+            fn window_exists(&self, _title: &str, _treat_as_regex: bool) -> bool {
+                self.window_ops.fetch_add(1, Ordering::Relaxed);
+                true
+            }
+            fn close_window_by_title(&self, _title: &str, _treat_as_regex: bool) {
+                self.window_ops.fetch_add(1, Ordering::Relaxed);
+            }
+            fn switch_to_window_by_title(&self, _title: &str, _treat_as_regex: bool) {
+                self.window_ops.fetch_add(1, Ordering::Relaxed);
+            }
+            fn set_window_rect_by_title(
+                &self,
+                _title: &str,
+                _treat_as_regex: bool,
+                _state: i32,
+                _rect: Option<crate::primitives::Rect>,
+            ) {
+                self.window_ops.fetch_add(1, Ordering::Relaxed);
             }
         }
 
@@ -1605,6 +1678,13 @@ mod tests {
         );
         assert_eq!(host.urls.load(Ordering::Relaxed), 0);
         assert_eq!(host.files.load(Ordering::Relaxed), 0);
+        // Window query/op defaults gate the same way: a stopped
+        // entry enumerates and operates on nothing.
+        assert!(!host.window_exists_for_playback_stoppable("x", false, &|| true));
+        host.close_window_by_title_stoppable("x", false, &|| true);
+        host.switch_to_window_by_title_stoppable("x", false, &|| true);
+        host.set_window_rect_by_title_stoppable("x", false, 0, None, &|| true);
+        assert_eq!(host.window_ops.load(Ordering::Relaxed), 0);
 
         // Not stopped: each form reaches the plain launch once
         // (the checked defaults route through the unchecked
@@ -1620,5 +1700,10 @@ mod tests {
         );
         assert_eq!(host.urls.load(Ordering::Relaxed), 1);
         assert_eq!(host.files.load(Ordering::Relaxed), 2);
+        assert!(host.window_exists_for_playback_stoppable("x", false, &|| false));
+        host.close_window_by_title_stoppable("x", false, &|| false);
+        host.switch_to_window_by_title_stoppable("x", false, &|| false);
+        host.set_window_rect_by_title_stoppable("x", false, 0, None, &|| false);
+        assert_eq!(host.window_ops.load(Ordering::Relaxed), 4);
     }
 }

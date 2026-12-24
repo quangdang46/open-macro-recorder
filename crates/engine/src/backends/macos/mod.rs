@@ -1176,33 +1176,70 @@ impl PlatformHost for MacosHost {
     }
 
     fn window_exists_for_playback(&self, title: &str, treat_as_regex: bool) -> bool {
+        self.window_exists_for_playback_stoppable(title, treat_as_regex, &|| false)
+    }
+
+    fn window_exists_for_playback_stoppable(
+        &self,
+        title: &str,
+        treat_as_regex: bool,
+        is_stopped: &dyn Fn() -> bool,
+    ) -> bool {
+        if is_stopped() {
+            return false;
+        }
         let titles = window_list::window_titles();
         window_exists_in_titles_warned(
             titles.iter().map(String::as_str),
             title,
             treat_as_regex,
-            Some(&|key, msg| self.queue_backend_warning(key, msg)),
+            // Step-limit warning suppressed when a stop lands
+            // during enumeration/matching.
+            Some(&|key, msg| {
+                if !is_stopped() {
+                    self.queue_backend_warning(key, msg);
+                }
+            }),
         )
     }
 
     fn close_window_by_title(&self, title: &str, treat_as_regex: bool) {
-        self.warn_invalid_window_pattern(title, treat_as_regex);
+        self.close_window_by_title_stoppable(title, treat_as_regex, &|| false);
+    }
+
+    fn close_window_by_title_stoppable(
+        &self,
+        title: &str,
+        treat_as_regex: bool,
+        is_stopped: &dyn Fn() -> bool,
+    ) {
+        if is_stopped() {
+            return;
+        }
+        self.warn_invalid_window_pattern(title, treat_as_regex, is_stopped);
         // Port of MacOSBackend.CloseWindow: activate owner, Cmd+W.
+        // Each leg re-checks the stop flag (the script waits can
+        // block for seconds): a stop during enumeration or an
+        // earlier leg must not still close the window.
         let Some(w) = find_window(
             title,
             treat_as_regex,
-            Some(&|key, msg| self.queue_backend_warning(key, msg)),
+            Some(&|key, msg| {
+                if !is_stopped() {
+                    self.queue_backend_warning(key, msg);
+                }
+            }),
         ) else {
             return;
         };
-        if w.owner.is_empty() {
+        if w.owner.is_empty() || is_stopped() {
             return;
         }
         // `PostMessage(WM_CLOSE)` reaches iconic windows on Windows; a
         // Dock-minimized window is not key, so the app's Cmd+W would
         // miss it — restore it first (W4-M3).
-        self.deminiaturize_window(&w);
-        self.activate_app(&w.owner);
+        self.deminiaturize_window(&w, is_stopped);
+        self.activate_app(&w.owner, is_stopped);
         // Activating the app alone surfaces its key window, which is
         // not necessarily the matched one: with several windows open,
         // Cmd+W would close whichever document was key instead of
@@ -1211,36 +1248,54 @@ impl PlatformHost for MacosHost {
         // raise fails (AX title differs from the window-list name),
         // Cmd+W still runs, preserving the previous behaviour for
         // the already-key case.
-        self.raise_window(&w);
-        self.apple_script(
+        self.raise_window(&w, is_stopped);
+        self.apple_script_stoppable(
             &format!(
             "tell application \"System Events\" to tell (first process whose name is {}) to keystroke \"w\" using command down",
                 quote(&w.owner)
             ),
             "close window",
+            is_stopped,
         );
     }
 
     fn switch_to_window_by_title(&self, title: &str, treat_as_regex: bool) {
-        self.warn_invalid_window_pattern(title, treat_as_regex);
-        // Port of MacOSBackend.SwitchToWindow.
+        self.switch_to_window_by_title_stoppable(title, treat_as_regex, &|| false);
+    }
+
+    fn switch_to_window_by_title_stoppable(
+        &self,
+        title: &str,
+        treat_as_regex: bool,
+        is_stopped: &dyn Fn() -> bool,
+    ) {
+        if is_stopped() {
+            return;
+        }
+        self.warn_invalid_window_pattern(title, treat_as_regex, is_stopped);
+        // Port of MacOSBackend.SwitchToWindow. Legs re-check the
+        // stop flag like CLOSE: no switch after the abort.
         if let Some(w) = find_window(
             title,
             treat_as_regex,
-            Some(&|key, msg| self.queue_backend_warning(key, msg)),
+            Some(&|key, msg| {
+                if !is_stopped() {
+                    self.queue_backend_warning(key, msg);
+                }
+            }),
         ) {
-            if !w.owner.is_empty() {
+            if !w.owner.is_empty() && !is_stopped() {
                 // Win32 `SwitchToWindow` runs `SW_RESTORE` when the
                 // target `IsIconic` — a Dock-minimized window must be
                 // deminiaturized before app activation can surface it
                 // (W4-M3). Maximize is left alone, like the specified behaviour.
-                self.deminiaturize_window(&w);
-                self.activate_app(&w.owner);
+                self.deminiaturize_window(&w, is_stopped);
+                self.activate_app(&w.owner, is_stopped);
                 // App activation alone surfaces the app's key window,
                 // not necessarily the matched one — raise the titled
                 // window so SWITCH lands on it when the app has
                 // several windows open.
-                self.raise_window(&w);
+                self.raise_window(&w, is_stopped);
             }
         }
     }
@@ -1263,24 +1318,45 @@ impl PlatformHost for MacosHost {
         state: i32,
         rect: Option<Rect>,
     ) {
-        self.warn_invalid_window_pattern(title, treat_as_regex);
+        self.set_window_rect_by_title_stoppable(title, treat_as_regex, state, rect, &|| false);
+    }
+
+    fn set_window_rect_by_title_stoppable(
+        &self,
+        title: &str,
+        treat_as_regex: bool,
+        state: i32,
+        rect: Option<Rect>,
+        is_stopped: &dyn Fn() -> bool,
+    ) {
+        if is_stopped() {
+            return;
+        }
+        self.warn_invalid_window_pattern(title, treat_as_regex, is_stopped);
         let Some(w) = find_window(
             title,
             treat_as_regex,
-            Some(&|key, msg| self.queue_backend_warning(key, msg)),
+            Some(&|key, msg| {
+                if !is_stopped() {
+                    self.queue_backend_warning(key, msg);
+                }
+            }),
         ) else {
             return;
         };
-        if w.owner.is_empty() || w.name.is_empty() {
+        if w.owner.is_empty() || w.name.is_empty() || is_stopped() {
             return;
         }
-        self.activate_app(&w.owner);
-        self.apple_script(
+        // Legs re-check the stop flag like CLOSE: no state/rect
+        // change after the abort.
+        self.activate_app(&w.owner, is_stopped);
+        self.apple_script_stoppable(
             &window_state_script(&w.owner, &w.name, state),
             "move window",
+            is_stopped,
         );
         let Some(r) = rect else { return };
-        self.apple_script(
+        self.apple_script_stoppable(
             &format!(
                 "tell application \"System Events\" to tell (first process whose name is {}) \
                  to tell window {} to set {{position, size}} to {{{{{}, {}}}, {{{}, {}}}}}",
@@ -1292,6 +1368,7 @@ impl PlatformHost for MacosHost {
                 r.height(),
             ),
             "move window",
+            is_stopped,
         );
     }
 
@@ -1651,6 +1728,7 @@ impl PlatformHost for MacosHost {
                     ),
                 );
             }
+            Some(_) => {}
         }
     }
 
@@ -2014,11 +2092,7 @@ fn quote(s: &str) -> String {
 /// caller at most 3 s — same as the specified behaviour. Stdout
 /// is piped (and discarded) so a script result cannot leak onto
 /// the app's stdout; stderr is piped for the failure detail.
-fn run_apple_script(script: &str, what: &str) -> Option<String> {
-    run_apple_script_stoppable(script, what, &|| false)
-}
-
-/// [`run_apple_script`] polling the playback stop flag: a stop at
+/// Run one `osascript -e` script polling the playback stop flag: a stop at
 /// entry spawns nothing, and a stop mid-wait abandons it. Both
 /// read as the `None`-output failure message, so callers passing
 /// a real stop flag must re-check it before warning.
@@ -2089,11 +2163,20 @@ impl MacosHost {
     /// indistinguishable from "window not open" on this backend.
     /// The unevaluatable-syntax case is already warned by the
     /// command layer and is not repeated here.
-    fn warn_invalid_window_pattern(&self, title: &str, treat_as_regex: bool) {
+    fn warn_invalid_window_pattern(
+        &self,
+        title: &str,
+        treat_as_regex: bool,
+        is_stopped: &dyn Fn() -> bool,
+    ) {
         if let Some((key, msg)) =
             crate::backends::macos_pure::invalid_window_pattern_warning(title, treat_as_regex)
         {
-            self.queue_backend_warning(&key, msg);
+            // Re-check after the pattern compile: no warning for
+            // a command the user just aborted.
+            if !is_stopped() {
+                self.queue_backend_warning(&key, msg);
+            }
         }
     }
 
@@ -2106,10 +2189,20 @@ impl MacosHost {
     /// key so a single permission denial warns once, not once per
     /// leg. The `try`-guarded legs still exit 0 when an attribute
     /// is merely unsupported, so this fires only on real failures.
-    fn apple_script(&self, script: &str, what: &str) {
-        match run_apple_script(script, what) {
+    /// The above with the stop flag: a
+    /// stop at entry spawns nothing, a stop mid-wait abandons the
+    /// script wait, and a failure racing the stop queues no
+    /// warning (the dedup slot survives for the next unstopped
+    /// failure). A script that still completed re-arms the
+    /// warning even if the stop landed during it — the success
+    /// is real either way.
+    fn apple_script_stoppable(&self, script: &str, what: &str, is_stopped: &dyn Fn() -> bool) {
+        if is_stopped() {
+            return;
+        }
+        match run_apple_script_stoppable(script, what, is_stopped) {
             None => self.forget_backend_warning_key("macos-window-ops"),
-            Some(msg) => {
+            Some(msg) if !is_stopped() => {
                 self.queue_backend_warning(
                     "macos-window-ops",
                     format!(
@@ -2119,16 +2212,18 @@ impl MacosHost {
                     ),
                 );
             }
+            Some(_) => {}
         }
     }
 
-    fn activate_app(&self, owner: &str) {
-        self.apple_script(
+    fn activate_app(&self, owner: &str, is_stopped: &dyn Fn() -> bool) {
+        self.apple_script_stoppable(
             &format!(
                 "tell application \"System Events\" to set frontmost of (first process whose name is {}) to true",
                 quote(owner)
             ),
             "activate window owner",
+            is_stopped,
         );
     }
 
@@ -2139,8 +2234,8 @@ impl MacosHost {
     /// and SWITCH TO WINDOW (`SwitchToWindow` restores iconic targets
     /// before foregrounding). `try`-guarded: windows without the attribute
     /// must not abort the script.
-    fn deminiaturize_window(&self, w: &window_list::WindowEntry) {
-        self.apple_script(
+    fn deminiaturize_window(&self, w: &window_list::WindowEntry, is_stopped: &dyn Fn() -> bool) {
+        self.apple_script_stoppable(
             &format!(
                 "tell application \"System Events\" to tell (first process whose name is {}) \
                  to tell window {}\n\
@@ -2152,6 +2247,7 @@ impl MacosHost {
                 quote(&w.name),
             ),
             "restore window",
+            is_stopped,
         );
     }
 
@@ -2163,8 +2259,12 @@ impl MacosHost {
     /// window of a multi-window app. `try`-guarded: a window without
     /// the action (or whose AX title differs from the window-list
     /// name) must not abort anything.
-    fn raise_window(&self, w: &window_list::WindowEntry) {
-        self.apple_script(&raise_window_script(&w.owner, &w.name), "raise window");
+    fn raise_window(&self, w: &window_list::WindowEntry, is_stopped: &dyn Fn() -> bool) {
+        self.apple_script_stoppable(
+            &raise_window_script(&w.owner, &w.name),
+            "raise window",
+            is_stopped,
+        );
     }
 }
 

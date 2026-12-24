@@ -821,12 +821,18 @@ impl MacroCommand for WaitForWindowCommand {
         }
         let caption = self.window_caption.clone();
         let regex = self.treat_as_regex;
+        let playback = &*ctx.playback;
         wait_loop(
             ctx.host,
-            &*ctx.playback,
+            playback,
             self.pause_in_milliseconds,
             self.exists,
-            move |h| h.window_exists_for_playback(&caption, regex),
+            // Stoppable form: a stop landing during a poll's
+            // enumeration suppresses the backend warning instead
+            // of queueing it for the aborted wait.
+            move |h| {
+                h.window_exists_for_playback_stoppable(&caption, regex, &|| playback.is_stopped())
+            },
         );
         None
     }

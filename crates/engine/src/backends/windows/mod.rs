@@ -239,13 +239,16 @@ impl WindowsHost {
     /// across the three ops so one elevation mismatch warns once —
     /// the macOS arm's `macos-window-ops` pattern. A merely
     /// not-found title stays a silent no-op, like every backend.
-    fn warn_window_op_failure(&self, failure: Option<String>) {
+    fn warn_window_op_failure(&self, failure: Option<String>, is_stopped: &dyn Fn() -> bool) {
         if failure.is_none() {
             // The op landed: a later refusal warns again instead
             // of staying latched for the host's lifetime.
             self.forget_backend_warning_key("windows-window-ops");
         }
-        if let Some(msg) = failure {
+        // A refusal racing a stop stays silent: no warning dialog
+        // for the aborted command, and the dedup slot survives
+        // for the next unstopped refusal.
+        if let Some(msg) = failure.filter(|_| !is_stopped()) {
             self.queue_backend_warning(
                 "windows-window-ops",
                 format!(
@@ -644,25 +647,80 @@ impl PlatformHost for WindowsHost {
         window::window_exists(title, treat_as_regex, None)
     }
     fn window_exists_for_playback(&self, title: &str, treat_as_regex: bool) -> bool {
+        self.window_exists_for_playback_stoppable(title, treat_as_regex, &|| false)
+    }
+    fn window_exists_for_playback_stoppable(
+        &self,
+        title: &str,
+        treat_as_regex: bool,
+        is_stopped: &dyn Fn() -> bool,
+    ) -> bool {
+        if is_stopped() {
+            return false;
+        }
         window::window_exists(
             title,
             treat_as_regex,
-            Some(&|key, msg| self.queue_backend_warning(key, msg)),
+            // Step-limit warning suppressed when a stop lands
+            // during enumeration/matching.
+            Some(&|key, msg| {
+                if !is_stopped() {
+                    self.queue_backend_warning(key, msg);
+                }
+            }),
         )
     }
     fn close_window_by_title(&self, title: &str, treat_as_regex: bool) {
-        self.warn_window_op_failure(window::close_window_by_title(
-            title,
-            treat_as_regex,
-            Some(&|key, msg| self.queue_backend_warning(key, msg)),
-        ));
+        self.close_window_by_title_stoppable(title, treat_as_regex, &|| false);
+    }
+    fn close_window_by_title_stoppable(
+        &self,
+        title: &str,
+        treat_as_regex: bool,
+        is_stopped: &dyn Fn() -> bool,
+    ) {
+        if is_stopped() {
+            return;
+        }
+        self.warn_window_op_failure(
+            window::close_window_by_title(
+                title,
+                treat_as_regex,
+                Some(&|key, msg| {
+                    if !is_stopped() {
+                        self.queue_backend_warning(key, msg);
+                    }
+                }),
+                is_stopped,
+            ),
+            is_stopped,
+        );
     }
     fn switch_to_window_by_title(&self, title: &str, treat_as_regex: bool) {
-        self.warn_window_op_failure(window::switch_to_window_by_title(
-            title,
-            treat_as_regex,
-            Some(&|key, msg| self.queue_backend_warning(key, msg)),
-        ));
+        self.switch_to_window_by_title_stoppable(title, treat_as_regex, &|| false);
+    }
+    fn switch_to_window_by_title_stoppable(
+        &self,
+        title: &str,
+        treat_as_regex: bool,
+        is_stopped: &dyn Fn() -> bool,
+    ) {
+        if is_stopped() {
+            return;
+        }
+        self.warn_window_op_failure(
+            window::switch_to_window_by_title(
+                title,
+                treat_as_regex,
+                Some(&|key, msg| {
+                    if !is_stopped() {
+                        self.queue_backend_warning(key, msg);
+                    }
+                }),
+                is_stopped,
+            ),
+            is_stopped,
+        );
     }
     fn set_window_rect_by_title(
         &self,
@@ -671,13 +729,34 @@ impl PlatformHost for WindowsHost {
         state: i32,
         rect: Option<Rect>,
     ) {
-        self.warn_window_op_failure(window::set_window_rect_by_title(
-            title,
-            treat_as_regex,
-            state,
-            rect,
-            Some(&|key, msg| self.queue_backend_warning(key, msg)),
-        ));
+        self.set_window_rect_by_title_stoppable(title, treat_as_regex, state, rect, &|| false);
+    }
+    fn set_window_rect_by_title_stoppable(
+        &self,
+        title: &str,
+        treat_as_regex: bool,
+        state: i32,
+        rect: Option<Rect>,
+        is_stopped: &dyn Fn() -> bool,
+    ) {
+        if is_stopped() {
+            return;
+        }
+        self.warn_window_op_failure(
+            window::set_window_rect_by_title(
+                title,
+                treat_as_regex,
+                state,
+                rect,
+                Some(&|key, msg| {
+                    if !is_stopped() {
+                        self.queue_backend_warning(key, msg);
+                    }
+                }),
+                is_stopped,
+            ),
+            is_stopped,
+        );
     }
     /// `WinApi.GetHWndByCaption` + `GetWindowState` + `GetWndPosition`.
     fn window_info_by_title(&self, caption: &str) -> Option<(i32, Rect)> {
