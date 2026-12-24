@@ -1377,21 +1377,36 @@ const ENGLISH_WEEKDAY_NAMES: &[&str] = &[
 /// makes the intent plain), a strongly incomplete numeric
 /// statement (a 4-digit year with its month, an ISO week,
 /// or a day-month one of whose components cannot be a
-/// month), or any plainly incomplete statement behind a
-/// recognised weekday name, which supplies the date
-/// context a bare fragment lacks — including a full-length
+/// month), or any plainly incomplete statement behind
+/// date context — a recognised weekday name or a
+/// whole-word date label, which supplies the context a
+/// bare fragment lacks — including a full-length
 /// weekday name glued to other letters (`junkMonday
 /// 5 2099`, `junkMontag 02.06`), as a glued full-length
-/// month name already counted. Weak fragments behind
-/// generic junk stay garbage (`junk 5 2099`, `junk 2099
-/// 06`, `junk 02.06`, `102/06`, `version 1.2` — as
-/// likely a version or a room number as a date, and
-/// `Mayonnaise 5 2099` must not become one), as do a bare
+/// month name already counted, and a label separated
+/// from or glued to the fragment (`date: 2099 06`,
+/// `start=02.06`, `date209906`). A stated-but-invalid
+/// fragment counts under the same context (an invalid
+/// space or compact month, `date: 2099 13` /
+/// `Monday 209913`, an invalid day-month, `Monday
+/// 32.06`), as does a strong invalid day-month behind
+/// generic junk (`junk 32.06`, like the plausible
+/// `junk 30/02`). Weak fragments behind generic junk
+/// stay garbage (`junk 5 2099`, `junk 2099 06`, `junk
+/// 02.06`, `102/06`, `version 1.2` — as likely a
+/// version or a room number as a date, and
+/// `Mayonnaise 5 2099` must not become one), as do an
+/// invalid space month behind generic junk (`junk
+/// 2099 13` — two loose numbers, no plainer a date
+/// than the valid spelling), a weak fragment glued to
+/// generic junk (`junk2099 06`, `junk02.06`), a bare
 /// year or time behind junk or a weekday (`junk 2099`,
-/// `Monday 09:15`), a compact month fused to letters
-/// (`abc209906`), and an unknown month word that merely
-/// ends in a short month name (`30 Smarch 2099`, `xFeb
-/// 2099` — one unknown word, not junk glued to a month;
+/// `Monday 09:15`), a compact month fused to generic
+/// letters (`abc209906`), a word merely ending in a
+/// date label (`update: 2099 06`), and an unknown
+/// month word that merely ends in a short month name
+/// (`30 Smarch 2099`, `xFeb 2099` — one unknown word,
+/// not junk glued to a month;
 /// a longer glued prefix or a full-length month name,
 /// `junkFeb 2099` / `xFebruary 30, 2099`, is a stated
 /// date), and a word merely ending in a short weekday
@@ -1611,9 +1626,9 @@ fn leading_junk_first_run(s: &str) -> bool {
                         _ => false,
                     },
                     // Compact `yyyyMM` only states its month
-                    // behind a weekday or punctuation, or as
-                    // the first component of a dash triple.
-                    6 => next == Some('-') || punct_only || prefix_ends_with_weekday(&s[..start]),
+                    // behind date context or punctuation, or
+                    // as the first component of a dash triple.
+                    6 => next == Some('-') || punct_only || prefix_has_date_context(&s[..start]),
                     // Any other first-component length only
                     // states a date as a dash triple
                     // (`123-45-67`).
@@ -1719,7 +1734,7 @@ fn leading_junk_first_run(s: &str) -> bool {
             // (`junk 2099-06-10 xyz`), so every proper
             // prefix of the suffix is a candidate too,
             // bounded as above.
-            let mut weekday: Option<bool> = None;
+            let mut context: Option<bool> = None;
             let mut last_trimmed_len = 0_usize;
             for j in i + 1..=positions.len() {
                 let end_byte = positions.get(j).map_or(slice.len(), |&(b, _)| b);
@@ -1738,12 +1753,39 @@ fn leading_junk_first_run(s: &str) -> bool {
                 if incomplete_numeric_first_run(candidate) {
                     // A compact `yyyyMM` behind punctuation
                     // is as likely a hashtag/room number;
-                    // behind a weekday it states its month.
+                    // behind date context it states its
+                    // month.
                     let compact_month =
                         candidate.len() == 6 && candidate.bytes().all(|c| c.is_ascii_digit());
-                    let weekday =
-                        *weekday.get_or_insert_with(|| prefix_ends_with_weekday(&s[..start]));
-                    if weekday || (punct_only && !compact_month) || strong_incomplete(candidate) {
+                    let context =
+                        *context.get_or_insert_with(|| prefix_has_date_context(&s[..start]));
+                    if context || (punct_only && !compact_month) || strong_incomplete(candidate) {
+                        return true;
+                    }
+                } else if invalid_day_month(candidate) {
+                    // A stated-but-invalid day-month
+                    // (`32.06`): date context or
+                    // punctuation-only junk promotes it
+                    // like a weak fragment, and a strong
+                    // pair states its intent behind
+                    // generic junk like the plausible
+                    // `30/02` does. A weak pair behind
+                    // generic junk stays garbage.
+                    let context =
+                        *context.get_or_insert_with(|| prefix_has_date_context(&s[..start]));
+                    if context || punct_only || strong_incomplete(candidate) {
+                        return true;
+                    }
+                } else if invalid_compact_month(candidate) {
+                    // A stated-but-invalid compact month
+                    // (`date: 209913`, `Monday 209913`):
+                    // only date context makes a 6-digit
+                    // number a compact month at all, so
+                    // punctuation and generic junk keep
+                    // the identifier/time fallback.
+                    let context =
+                        *context.get_or_insert_with(|| prefix_has_date_context(&s[..start]));
+                    if context {
                         return true;
                     }
                 }
@@ -1939,7 +1981,7 @@ const _: () = {
 /// incomplete numeric statement, a compact or week date,
 /// a month-name statement with its number on either side,
 /// a CJK or Vietnamese statement, or a weakly incomplete
-/// statement behind a weekday name or punctuation-only
+/// statement behind date context or punctuation-only
 /// junk) gets a bounded lookahead at the next component
 /// or two. The lookahead re-reads at most the following
 /// two runs and the separator whitespace between them, so
@@ -1966,10 +2008,11 @@ const _: () = {
 /// fallback at any distance, exactly as a statement past
 /// the old bound did; every plainly stated complete
 /// date, strongly incomplete statement, month-name
-/// statement and weakly incomplete statement behind a
-/// weekday name (separated, or a full-length name glued
-/// to other letters, `junkMonday 5 2099`) is recognised
-/// wherever it sits.
+/// statement and weakly incomplete statement behind
+/// date context (a weekday name separated, or a
+/// full-length name glued to other letters,
+/// `junkMonday 5 2099`, or a whole-word date label,
+/// `date: 2099 06`) is recognised wherever it sits.
 fn far_leading_junk_first_run(s: &str) -> bool {
     // Shorter values are the bounded scan's whole job: a
     // statement core past its 160-byte bound, or a
@@ -2049,15 +2092,15 @@ fn far_leading_junk_first_run(s: &str) -> bool {
     /// Whether the digit run `run_start..run_end` starts
     /// a plainly stated numeric/CJK core, at its start or
     /// glued inside it (`task1232099-06-10`,
-    /// `abc20990610`). `weekday` and `punct_only` are the
-    /// context in front of the run, promoting a weakly
-    /// incomplete statement the way the bounded scan
-    /// promotes one.
+    /// `abc20990610`). `context` (a weekday name or a
+    /// date label) and `punct_only` are the context in
+    /// front of the run, promoting a weakly incomplete
+    /// statement the way the bounded scan promotes one.
     fn numeric_core(
         s: &str,
         run_start: usize,
         run_end: usize,
-        weekday: bool,
+        context: bool,
         punct_only: bool,
     ) -> bool {
         let b = s.as_bytes();
@@ -2125,13 +2168,16 @@ fn far_leading_junk_first_run(s: &str) -> bool {
             if matches!(first, 7 | 8) && date_shaped_exact(&s[start..run_end]) {
                 return true;
             }
-            // Compact `yyyyMM` behind a weekday or
+            // Compact `yyyyMM` behind date context or
             // punctuation-only junk; fused to letters or
-            // behind generic junk it stays garbage.
+            // behind generic junk it stays garbage. An
+            // invalid compact month (`209913`) counts
+            // only behind date context, mirroring the
+            // bounded scan.
             if first == 6
                 && start == run_start
-                && (weekday || punct_only)
-                && incomplete_numeric_first_run(&s[start..run_end])
+                && ((context || punct_only) && incomplete_numeric_first_run(&s[start..run_end])
+                    || context && invalid_compact_month(&s[start..run_end]))
             {
                 return true;
             }
@@ -2200,11 +2246,14 @@ fn far_leading_junk_first_run(s: &str) -> bool {
             // of whose components cannot be a month, or a
             // minus sign in front of a year statement
             // (`-2099 06`, whose sign the bounded scan
-            // counts as a separator) — or when a weekday
-            // name or punctuation-only junk promotes it.
-            // The shape check verifies the core only then,
-            // so weak dense junk does not pay for it at
-            // every anchor.
+            // counts as a separator) — or when date
+            // context or punctuation-only junk promotes
+            // it. A stated-but-invalid day-month
+            // (`32.06`) counts under the same gate,
+            // mirroring the bounded scan. The shape
+            // check verifies the core only then, so weak
+            // dense junk does not pay for it at every
+            // anchor.
             let incomplete_core_end = if first == 4 {
                 Some(second_start + second_len.min(2))
             } else if first <= 2 && second_len >= 4 {
@@ -2227,8 +2276,9 @@ fn far_leading_junk_first_run(s: &str) -> bool {
                         && start > 0
                         && b[start - 1] == b'-'
                         && (first == 4 || core_second == 4));
-                if (strong || weekday || punct_only)
-                    && incomplete_numeric_first_run(&s[start..core_end])
+                if (strong || context || punct_only)
+                    && (incomplete_numeric_first_run(&s[start..core_end])
+                        || invalid_day_month(&s[start..core_end]))
                 {
                     return true;
                 }
@@ -2281,8 +2331,9 @@ fn far_leading_junk_first_run(s: &str) -> bool {
     // `30th Feb`, `30 de febrero`, `30 tháng 2`).
     let mut digit_context: Option<(usize, usize)> = None;
     // The last alphabetic run ended in a weekday name
-    // and only weekday separators have passed since.
-    let mut weekday_context = false;
+    // or a date label and only context separators have
+    // passed since.
+    let mut date_context = false;
     // One-word cache: dense junk repeats the same word
     // (`hello 5 hello 5 …`), and a word's month-name
     // properties do not change between repeats. The
@@ -2390,11 +2441,11 @@ fn far_leading_junk_first_run(s: &str) -> bool {
             pos = digit_run_end(b, pos);
             let end = pos;
             let punct_only = !prefix_has_alnum && prefix_has_non_ws;
-            if numeric_core(s, start, end, weekday_context, punct_only) {
+            if numeric_core(s, start, end, date_context, punct_only) {
                 return true;
             }
             digit_context = Some((start, end));
-            weekday_context = false;
+            date_context = false;
             prefix_has_alnum = true;
             prefix_has_non_ws = true;
         } else if byte.is_ascii_alphabetic()
@@ -2604,10 +2655,10 @@ fn far_leading_junk_first_run(s: &str) -> bool {
             // Context for the next run. An ordinal suffix
             // or `de` keeps the digit context (`30th
             // Feb`, `30 de febrero`); any other word
-            // ends it. The weekday context is only worth
+            // ends it. The date context is only worth
             // computing when a number actually follows,
             // and only for a word short enough to end a
-            // weekday name.
+            // weekday name or be a date label.
             let keeps_digit = digit_context.is_some()
                 && word.len() <= 2
                 && (word_eq(word, "de")
@@ -2617,15 +2668,33 @@ fn far_leading_junk_first_run(s: &str) -> bool {
             if !keeps_digit {
                 digit_context = None;
             }
-            weekday_context = {
+            date_context = {
                 let mut p = end;
                 while b.get(p).is_some_and(|c| {
-                    c.is_ascii_whitespace() || matches!(c, b',' | b':' | b';' | b'.' | b'-')
+                    c.is_ascii_whitespace() || matches!(c, b',' | b':' | b';' | b'.' | b'-' | b'=')
                 }) {
                     p += 1;
                 }
                 b.get(p).is_some_and(u8::is_ascii_digit)
                     && (cached_weekday_glued
+                        // A whole-word date label (`date:
+                        // 2099 06`, glued `date209906`),
+                        // or the last word of a phrase
+                        // label (`first run: 02.06`),
+                        // supplies the same context. A
+                        // longer word ending in a label
+                        // (`update: 2099 06`) is a
+                        // different run and does not.
+                        || (end - start <= 24
+                            && s[..start]
+                                .chars()
+                                .next_back()
+                                .is_none_or(|c| !c.is_alphanumeric())
+                            && (is_date_label_word(word)
+                                || (["run", "đầu"]
+                                    .iter()
+                                    .any(|ending| word_eq(word, ending))
+                                    && prefix_ends_with_date_label(&s[..end]))))
                         || (end - start <= 24
                             && word.chars().next().is_some_and(weekday_initial)
                             && (is_weekday_word(word)
@@ -2661,11 +2730,11 @@ fn far_leading_junk_first_run(s: &str) -> bool {
                 prefix_has_non_ws = true;
             }
             // Punctuation that cannot sit between a
-            // weekday name / day number and its statement
-            // ends that context (`Monday # 5 2099` and
-            // `30 # Feb` state no date).
-            if !(ch.is_whitespace() || matches!(ch, ',' | ':' | ';' | '.' | '-')) {
-                weekday_context = false;
+            // weekday name / date label / day number and
+            // its statement ends that context (`Monday
+            // # 5 2099` and `30 # Feb` state no date).
+            if !(ch.is_whitespace() || matches!(ch, ',' | ':' | ';' | '.' | '-' | '=')) {
+                date_context = false;
             }
             if !(ch.is_whitespace() || matches!(ch, ',' | '-' | '/' | '.' | '_')) {
                 digit_context = None;
@@ -2992,8 +3061,9 @@ fn prefix_ends_with_weekday(prefix: &str) -> bool {
     // Only the tail can end in a weekday name (the longest
     // is well under 64 bytes, with its preceding char), so
     // a long junk prefix is not lowercased whole.
-    let trimmed_full = prefix
-        .trim_end_matches(|c: char| c.is_whitespace() || matches!(c, ',' | ':' | ';' | '.' | '-'));
+    let trimmed_full = prefix.trim_end_matches(|c: char| {
+        c.is_whitespace() || matches!(c, ',' | ':' | ';' | '.' | '-' | '=')
+    });
     let mut tail_start = trimmed_full.len().saturating_sub(64);
     while tail_start < trimmed_full.len() && !trimmed_full.is_char_boundary(tail_start) {
         tail_start += 1;
@@ -3030,6 +3100,146 @@ fn prefix_ends_with_weekday(prefix: &str) -> bool {
                     .last()
                     .is_none_or(|c| !c.is_alphabetic()))
     })
+}
+
+/// Labels that state the value after them is a date
+/// (`date: 2099 06`, `start=02.06`, `FirstRun: 209906`),
+/// supplying the same date context for a weakly
+/// incomplete statement as a weekday name does. A label
+/// must be a whole word: a longer word merely ending in
+/// one (`update: 2099 06`, `candidate: 02.06`,
+/// `junkdate209906`) is generic junk, and a weak
+/// fragment behind generic junk keeps the garbage
+/// fallback. The label itself may be glued straight to
+/// the statement (`date209906`, `start02.06`) — the
+/// whole word is still plainly a label, unlike a
+/// generic identifier glued to the same fragment
+/// (`abc209906`), which stays garbage.
+const DATE_LABELS: &[&str] = &[
+    "date",
+    "datum",
+    "fecha",
+    "ngày",
+    "début",
+    "inizio",
+    "início",
+    "start",
+    "begin",
+    "scheduled",
+    "schedule",
+    "firstrun",
+    "first run",
+    "first-run",
+    "bắt đầu",
+    "startdate",
+    "rundate",
+];
+
+/// Whether `prefix` ends with a whole-word date label
+/// (see [`DATE_LABELS`]), optionally behind other junk
+/// (`junk date: `) and followed by label separators
+/// (`:`, `=`, whitespace) or glued straight to the
+/// statement that follows the prefix.
+fn prefix_ends_with_date_label(prefix: &str) -> bool {
+    let trimmed_full = prefix.trim_end_matches(|c: char| {
+        c.is_whitespace() || matches!(c, ',' | ':' | ';' | '.' | '-' | '=')
+    });
+    let mut tail_start = trimmed_full.len().saturating_sub(64);
+    while tail_start < trimmed_full.len() && !trimmed_full.is_char_boundary(tail_start) {
+        tail_start += 1;
+    }
+    let tail = &trimmed_full[tail_start..];
+    if tail.is_empty() {
+        return false;
+    }
+    // The character before the label must not be
+    // alphanumeric, so a longer word or identifier
+    // ending in a label (`update`, `1date`) does not
+    // count; the start of the string and punctuation
+    // or whitespace before it do.
+    let boundary = |before: &str| before.chars().last().is_none_or(|c| !c.is_alphanumeric());
+    if tail.is_ascii() {
+        return DATE_LABELS.iter().any(|label| {
+            label.is_ascii()
+                && tail.len() >= label.len()
+                && tail[tail.len() - label.len()..].eq_ignore_ascii_case(label)
+                && boundary(&tail[..tail.len() - label.len()])
+        });
+    }
+    let trimmed = tail.to_lowercase();
+    DATE_LABELS
+        .iter()
+        .any(|label| trimmed.ends_with(label) && boundary(&trimmed[..trimmed.len() - label.len()]))
+}
+
+/// Whether `prefix` supplies date context for a weakly
+/// incomplete statement after it: a weekday name or a
+/// whole-word date label.
+fn prefix_has_date_context(prefix: &str) -> bool {
+    prefix_ends_with_weekday(prefix) || prefix_ends_with_date_label(prefix)
+}
+
+/// Whether `word` is a single-word date label, for the
+/// far sweep, which judges one alphabetic run at a time
+/// (the phrase labels are recognised there through
+/// [`prefix_ends_with_date_label`] on their last word).
+fn is_date_label_word(word: &str) -> bool {
+    DATE_LABELS.iter().any(|label| {
+        !label.contains([' ', '-'])
+            && if label.is_ascii() {
+                word.eq_ignore_ascii_case(label)
+            } else {
+                word.chars().flat_map(char::to_lowercase).eq(label.chars())
+            }
+    })
+}
+
+/// A compact `yyyyMM` whose month does not exist
+/// (`209913`, `209900`). Behind date context this is a
+/// stated-but-invalid month, exactly like the space
+/// spelling (`date: 2099 13`, which the incomplete
+/// shape check already accepts at any month value);
+/// bare or behind generic junk it stays garbage, since
+/// a bare 6-digit number is as likely an identifier or
+/// a compact time (`123456`) as a compact month.
+fn invalid_compact_month(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 6
+        && b.iter().all(u8::is_ascii_digit)
+        && !(1..=12).contains(&((b[4] - b'0') * 10 + (b[5] - b'0')))
+}
+
+/// A slash/dot day-month pair whose components cannot
+/// be a day and month in either order (`32.06`,
+/// `00.06`, `02.00`, `99.99`). Behind date context, or
+/// strong enough to state its intent behind generic
+/// junk (a component that cannot be a month, like the
+/// plausible `30/02` already refused there), this is a
+/// stated-but-invalid day-month; a weak pair behind
+/// generic junk (`junk 00.06`) and a bare pair stay
+/// version-like garbage.
+fn invalid_day_month(s: &str) -> bool {
+    let b = s.as_bytes();
+    let mut pos = 0;
+    while b.get(pos).is_some_and(u8::is_ascii_digit) {
+        pos += 1;
+    }
+    let first = pos;
+    if !(1..=2).contains(&first) || !matches!(b.get(pos), Some(b'/' | b'.')) {
+        return false;
+    }
+    let second_start = pos + 1;
+    let mut end = second_start;
+    while b.get(end).is_some_and(u8::is_ascii_digit) {
+        end += 1;
+    }
+    if end != b.len() || !(1..=2).contains(&(end - second_start)) {
+        return false;
+    }
+    let first_value: u32 = s[..first].parse().unwrap_or(0);
+    let second_value: u32 = s[second_start..end].parse().unwrap_or(0);
+    !((1..=12).contains(&first_value) && (1..=31).contains(&second_value)
+        || (1..=31).contains(&first_value) && (1..=12).contains(&second_value))
 }
 
 /// A plainly incomplete numeric date statement: a year and
@@ -25303,6 +25513,203 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// A weakly incomplete statement (space year-month,
+    /// day-month both components <= 12, compact `yyyyMM`)
+    /// behind generic junk keeps the garbage fallback —
+    /// it is as likely a version, a room number or two
+    /// loose numbers as a date, separated or glued to
+    /// the junk (`junk 2099 06`, `abc209906`), and an
+    /// invalid space month behind generic junk (`junk
+    /// 2099 13`) is no plainer a date than the valid
+    /// spelling. But the same fragment behind a
+    /// whole-word date label plainly states its date
+    /// (`date: 2099 06`, `start=02.06`, `date209906`),
+    /// exactly as behind a weekday name, and a
+    /// stated-but-invalid fragment under date context
+    /// (invalid space/compact month, invalid day-month)
+    /// or a strong invalid day-month behind generic
+    /// junk (`junk 32.06`, like the plausible `junk
+    /// 30/02`) took the silent fallback while `apply`
+    /// reported success. Those are rejected, near and
+    /// far; the generic, glued-generic, invalid-space,
+    /// label-lookalike (`update: 2099 06`) and
+    /// short-glued-weekday (`junkMon 5 2099`) forms keep
+    /// applying, as do supported forms and garbage.
+    #[test]
+    fn crafted_weak_first_run_label_and_invalid_context_is_rejected() {
+        let dir = tmpdir("invalid_first_run_weak_label");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mcr = dir.join("dated.mcr");
+        fs::write(&mcr, "DELAY : 1\n").unwrap();
+        let rec = Rec::default();
+        let env = test_env(rec.clone(), dir.join("LaunchAgents"));
+        let store = ScheduledMacros::at_path(dir.join("scheduled.json"));
+
+        for first_run in [
+            // A weak fragment behind a whole-word date
+            // label, separated, `=`-joined, spaced, or
+            // glued straight to the fragment.
+            "date: 5 2099",
+            "date: 2099 06",
+            "date: 02.06",
+            "date: 209906",
+            "date=02.06",
+            "date 2099 06",
+            "start: 02.06",
+            "scheduled: 5 2099",
+            "begin: 02.06",
+            "FirstRun: 2099 06",
+            "firstrun=209906",
+            "start date: 2099 06",
+            "first run: 02.06",
+            "first-run: 209906",
+            "junk date: 2099 06",
+            "ngày: 02.06",
+            "datum: 2099 06",
+            "date209906",
+            "date2099 06",
+            "start02.06",
+            "date5 2099",
+            // A stated-but-invalid fragment under date
+            // context: invalid space month, invalid
+            // compact month, invalid day-month.
+            "date: 2099 13",
+            "date: 13 2099",
+            "date: 209913",
+            "Monday 209913",
+            "Monday=5 2099",
+            "Monday 32.06",
+            "Monday 00.06",
+            "date: 32.06",
+            "date: 02.00",
+            // A strong invalid day-month behind generic
+            // or punctuation-only junk, separated or
+            // glued, like the plausible strong form.
+            "junk 32.06",
+            "junk32.06",
+            "junk 99.99",
+            "#32.06",
+        ] {
+            let mut m = file_entry(&mcr.to_string_lossy(), Frequency::OneTime);
+            m.first_run = first_run.into();
+            match store.apply(&m, &env) {
+                ApplyOutcome::Failed(e) => {
+                    assert!(e.contains("FirstRun"), "{first_run}: {e}")
+                }
+                other => panic!("{first_run} must fail, got {other:?}"),
+            }
+            assert_eq!(
+                first_run_local_date(first_run),
+                None,
+                "{first_run} must not prefill a picked date"
+            );
+        }
+        assert!(rec.calls().is_empty(), "{:?}", rec.calls());
+        assert!(store.all.is_empty(), "{:?}", store.all);
+        assert!(!dir.join("scheduled.json").exists());
+
+        // The indistinguishable forms keep the specified
+        // fallback: weak or invalid-space fragments
+        // behind generic junk, glued to generic junk, a
+        // bare invalid compact/day-month (identifier,
+        // compact time or version), a word merely
+        // ending in a label, and a short glued weekday.
+        for first_run in [
+            "2099-06-10T09:15:00",
+            "",
+            "garbage",
+            "junk 5 2099",
+            "junk 2099 06",
+            "junk 02.06",
+            "junk 209906",
+            "abc209906",
+            "junk209906",
+            "junk2099 06",
+            "junk5 2099",
+            "junk02.06",
+            "room209906",
+            "v02.06",
+            "junk 2099 13",
+            "junk 13 2099",
+            "209913",
+            "123456",
+            "201913",
+            "junk 209913",
+            "abc209913",
+            "32.06",
+            "00.06",
+            "junk 00.06",
+            "junk 02.00",
+            "#209913",
+            "update: 2099 06",
+            "candidate: 02.06",
+            "xdate: 2099 06",
+            "junkdate209906",
+            "update209906",
+            "dates: 2099 06",
+            "junkMon 5 2099",
+            "salmon 5 2099",
+        ] {
+            let mut valid = file_entry(&mcr.to_string_lossy(), Frequency::Daily);
+            valid.first_run = first_run.into();
+            assert_eq!(
+                store.apply(&valid, &env),
+                ApplyOutcome::Applied,
+                "{first_run:?}"
+            );
+        }
+
+        // The same outcomes at far distance, through the
+        // linear sweep.
+        let junk = "junk ".repeat(20_000);
+        for first_run in [
+            format!("{junk}date: 2099 06"),
+            format!("{junk}date: 209913"),
+            format!("{junk}date209906"),
+            format!("{junk}first run: 02.06"),
+            format!("{junk}Monday 209913"),
+            format!("{junk}Monday 32.06"),
+            format!("{junk}junk 32.06"),
+        ] {
+            let mut m = entry(Frequency::Daily);
+            m.first_run = first_run.clone();
+            assert!(
+                invalid_first_run(&m).is_some(),
+                "must reject far: ...{}",
+                &first_run[first_run.len() - 20..]
+            );
+        }
+        for first_run in [
+            format!("{junk}abc209906"),
+            format!("{junk}2099 13"),
+            format!("{junk}update: 2099 06"),
+            format!("{junk}junkMon 5 2099"),
+            format!("{junk}00.06"),
+        ] {
+            let mut m = entry(Frequency::Daily);
+            m.first_run = first_run.clone();
+            assert_eq!(
+                invalid_first_run(&m),
+                None,
+                "must apply far: ...{}",
+                &first_run[first_run.len() - 20..]
+            );
+        }
+
+        // Dense label junk stating no date stays linear
+        // and applies.
+        let mut m = entry(Frequency::Daily);
+        m.first_run = "date 5 ".repeat(150_000);
+        let started = std::time::Instant::now();
+        assert_eq!(invalid_first_run(&m), None);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "dense label junk validation must stay linear: took {:?}",
+            started.elapsed()
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     /// F13 (bug NOT fixed, pinned): the specified behaviour has ONE
     /// `dateTimePicker1` value feeding date AND time;
