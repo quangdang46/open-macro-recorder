@@ -49,7 +49,9 @@ use openrecorder_engine::command::{
     MacroCommand, MouseDialogFields, SharedCommand, WaitForProcessDialogFields,
     WaitForUserDialogFields, WaitForWindowDialogFields,
 };
-use openrecorder_engine::commands_wait::wait_process_name_is_blank;
+use openrecorder_engine::commands_wait::{
+    wait_process_name_is_blank, wait_window_caption_is_blank,
+};
 use openrecorder_engine::primitives::{
     canonical_hotkey_vk, culture_contains, hotkey_chords_collide, key_name_by_vk, vk_by_key_name,
     CoordinatesMode, HotkeyModifiers, KeyboardEventType, MouseEventCodes,
@@ -1605,21 +1607,27 @@ impl WaitForWindowDraft {
         })
     }
 
-    /// `SaveCommand`: blank (after `Trim`) title -> MessageBox +
+    /// `SaveCommand`: blank title -> MessageBox +
     /// `PreventFormClose`; otherwise the text is saved verbatim.
+    /// Blank is the engine playback guard's definition, not a
+    /// plain trim: a caption of only collation-ignorable chars
+    /// (soft hyphen, zero-width space — paste artefacts `Trim`
+    /// does not remove) is invisible in the list and matches no
+    /// real title, so saving it would store a wait playback
+    /// errors on instead of running.
     pub fn apply(&self, cmd: &mut dyn MacroCommand) -> Result<(), DialogReject> {
         let prev = match cmd.edit_dialog_fields() {
             Some(EditDialogFields::WaitForWindow(f)) => f,
             _ => return Err(DialogReject::WrongCommand),
         };
-        if self.window_title_text.trim().is_empty() {
+        let caption = preserved_text_field(&prev.window_caption, &self.window_title_text);
+        if wait_window_caption_is_blank(&caption.normalized) {
             return Err(DialogReject::MessageFocused {
                 text: "Enter a window title please",
                 focus: "windows",
             });
         }
         let timeout = parse_clamped(&self.timeout_text, 0, WAIT_TIMEOUT_MAX, "Wait timeout")?;
-        let caption = preserved_text_field(&prev.window_caption, &self.window_title_text);
         if caption.needs_representability_check() {
             reject_caption_unrepresentable(&caption.stored)?;
         }
@@ -3045,6 +3053,40 @@ mod tests {
         assert!(!cmd.exists);
         assert_eq!(cmd.pause_in_milliseconds, 5000);
         assert!(cmd.treat_as_regex);
+    }
+
+    #[test]
+    fn wait_window_ignorable_only_caption_rejected() {
+        // Playback treats a caption of only collation-ignorable
+        // chars (soft hyphen, zero-width space, BOM/word joiner)
+        // as blank and errors; the dialog's old trim check let
+        // it save. Reject it at edit time like a blank title,
+        // leaving the command untouched — including when a
+        // pasted CR rides along (normalisation strips it).
+        let mut cmd = WaitForWindowCommand::new();
+        cmd.window_caption = "Notepad".to_string();
+        let draft = WaitForWindowDraft::load(&cmd).unwrap();
+        for title in ["\u{AD}", " \u{200B} ", "\u{FEFF}\u{2060}", "\u{AD}\r"] {
+            let mut blank = draft.clone();
+            blank.window_title_text = title.to_string();
+            assert_eq!(
+                blank.apply(&mut cmd),
+                Err(DialogReject::MessageFocused {
+                    text: "Enter a window title please",
+                    focus: "windows",
+                }),
+                "title {title:?} must be rejected"
+            );
+            assert_eq!(cmd.window_caption, "Notepad");
+        }
+        // Ignorables around a real title, and an explicit
+        // match-any spelling, stay saveable verbatim.
+        for title in [" \u{AD}Notepad\u{200B} ", ".*"] {
+            let mut ok = draft.clone();
+            ok.window_title_text = title.to_string();
+            ok.apply(&mut cmd).unwrap();
+            assert_eq!(cmd.window_caption, title);
+        }
     }
 
     #[test]

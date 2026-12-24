@@ -845,7 +845,7 @@ impl MacroCommand for WaitForWindowCommand {
         // to close (forever at timeout 0). Fail clearly before
         // polling; a stop already set stays silent, like the
         // warning gate below.
-        if is_blank_wait_target(&self.window_caption) {
+        if wait_window_caption_is_blank(&self.window_caption) {
             if ctx.playback.is_stopped() {
                 return None;
             }
@@ -939,6 +939,15 @@ impl MacroCommand for WaitForWindowCommand {
 fn is_blank_wait_target(s: &str) -> bool {
     s.chars()
         .all(|c| c.is_whitespace() || is_collation_ignorable(c))
+}
+
+/// Whether a WAIT FOR WINDOW caption names nothing (see
+/// [`is_blank_wait_target`]). Shared by playback and the edit
+/// dialog so a caption the dialog accepts never errors at
+/// playback: an ignorable-only caption the dialog's old trim
+/// check let through is rejected at edit time instead.
+pub fn wait_window_caption_is_blank(caption: &str) -> bool {
+    is_blank_wait_target(caption)
 }
 
 /// Whether a WAIT FOR PROCESS name names nothing: blank (see
@@ -2630,6 +2639,24 @@ mod tests {
             "foo", "foo.exe", "FOO.EXE", "*", ".*", ".foo.exe", "a b.exe",
         ] {
             assert!(!wait_process_name_is_blank(name), "name {name:?}");
+        }
+    }
+
+    #[test]
+    fn wait_window_caption_blank_check_matches_playback_guard() {
+        // The edit dialog shares this check with playback, so
+        // ignorable-only captions are rejected at edit time
+        // instead of erroring (or hanging) at playback, while
+        // real captions — ignorables around a real title and
+        // explicit match-any spellings included — stay saveable.
+        for caption in ["", "   ", "\u{AD}", " \u{200B} ", "\u{FEFF}\u{2060}"] {
+            assert!(wait_window_caption_is_blank(caption), "caption {caption:?}");
+        }
+        for caption in ["Notepad", " \u{AD}Notepad\u{200B} ", "*", ".*"] {
+            assert!(
+                !wait_window_caption_is_blank(caption),
+                "caption {caption:?}"
+            );
         }
     }
 
