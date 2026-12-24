@@ -276,9 +276,10 @@ pub fn mime_package_text() -> String {
 
 /// Whether a `mimeapps.list` key is one GKeyFile accepts. A key
 /// containing `[`/`]` is rejected ("Invalid key name") unless it is
-/// a localised key (`name[locale]`), and an empty key is rejected;
-/// either makes GKeyFile refuse the WHOLE file (see
-/// [`merge_mimeapps`]).
+/// a localised key (`name[locale]`, locale drawn from
+/// `[A-Za-z0-9_@.-]` — a space or slash in it is rejected too),
+/// and an empty key is rejected; either makes GKeyFile refuse the
+/// WHOLE file (see [`merge_mimeapps`]).
 #[cfg(target_os = "linux")]
 fn mimeapps_key_valid(key: &str) -> bool {
     if key.is_empty() {
@@ -290,8 +291,10 @@ fn mimeapps_key_valid(key: &str) -> bool {
             i > 0
                 && !key[..i].contains(']')
                 && key.ends_with(']')
-                && !key[i + 1..key.len() - 1].is_empty()
-                && !key[i + 1..key.len() - 1].contains(['[', ']'])
+                && key[i + 1..key.len() - 1]
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'@' | b'.' | b'-'))
+                && i + 1 < key.len() - 1
         }
     }
 }
@@ -316,8 +319,10 @@ fn mimeapps_key_valid(key: &str) -> bool {
 ///   keeping the removal would only leave the file self-contradictory.
 /// - Lines GKeyFile rejects are dropped instead of preserved. One
 ///   garbage line, a key before the first group, an empty/invalid
-///   key, a malformed group header, a BOM or CR-only line endings
-///   make GKeyFile refuse the WHOLE file, so GIO ignored every
+///   key, a malformed group header, a BOM, CR-only line endings,
+///   or blank/comment/group lines padded with whitespace GKeyFile
+///   does not skip (NBSP, vertical tab, ...) make GKeyFile refuse
+///   the WHOLE file, so GIO ignored every
 ///   default in it — including the fresh line written here, on
 ///   every launch, while registration reported success. Those
 ///   lines were already having no effect; dropping them lets the
@@ -339,25 +344,46 @@ pub fn merge_mimeapps(existing: &str) -> String {
     let mut in_invalid_group = false;
     for raw0 in normalized.lines() {
         let raw = raw0.trim_start_matches('\u{feff}');
-        let trimmed = raw.trim();
+        // Classify with the whitespace GKeyFile actually skips
+        // (space/tab/form-feed), NOT Rust's Unicode `trim`: a
+        // blank/comment/group line padded with NBSP, em-space,
+        // U+2028 or vertical tab looks blank/comment/group after
+        // `trim` and used to be preserved verbatim, and GKeyFile
+        // then refused the whole file over it.
+        let trimmed = raw.trim_matches([' ', '\t', '\u{c}']);
         if trimmed.is_empty() || trimmed.starts_with('#') {
             out.push(raw.to_string());
             continue;
         }
-        if trimmed.starts_with('[') {
-            let inner = trimmed
+        // A line that only looks like a group header after
+        // trimming whitespace GKeyFile does not skip (NBSP
+        // padding, a form-feed after the `]`, ...) is a malformed
+        // header below, not a key line to preserve.
+        if trimmed.starts_with('[') || raw.trim().starts_with('[') {
+            // Leading space/tab/form-feed is skipped by GKeyFile;
+            // only space/tab may follow the `]`. A group name
+            // containing an ASCII control (tab included) or a
+            // bracket is invalid there too.
+            let group_line = raw
+                .trim_start_matches([' ', '\t', '\u{c}'])
+                .trim_end_matches([' ', '\t']);
+            let inner = group_line
                 .strip_prefix('[')
                 .and_then(|t| t.strip_suffix(']'))
-                .filter(|inner| !inner.is_empty() && !inner.contains(['[', ']']));
-            if inner.is_some() {
+                .filter(|inner| {
+                    !inner.is_empty()
+                        && !inner.contains(['[', ']'])
+                        && !inner.chars().any(|c| c.is_ascii_control())
+                });
+            if let Some(inner) = inner {
                 seen_group = true;
                 in_invalid_group = false;
-                section = match trimmed {
-                    "[Default Applications]" => {
+                section = match inner {
+                    "Default Applications" => {
                         section_found = true;
                         "default"
                     }
-                    "[Removed Associations]" => "removed",
+                    "Removed Associations" => "removed",
                     _ => "",
                 };
                 out.push(raw.to_string());
@@ -1231,6 +1257,96 @@ mod tests {
             let merged = merge_mimeapps("[Default Applications]\r\ntext/plain=gedit.desktop\r\n");
             assert!(merged.contains("text/plain=gedit.desktop\n"), "{merged}");
             assert!(!merged.contains('\r'), "{merged}");
+        }
+
+        #[test]
+        fn mimeapps_merge_heals_whitespace_gkeyfile_rejects() {
+            // GKeyFile only skips space/tab/form-feed before a
+            // blank, comment or group line (and only space/tab
+            // after a group header). Rust's Unicode `trim` also
+            // strips NBSP, em-space, U+2028 and vertical tab, so
+            // lines padded with those classified as blank /
+            // comment / group here and were preserved verbatim —
+            // and GKeyFile then refused the WHOLE file over them,
+            // silently ignoring the default just written, on
+            // every launch. Same for a group name containing an
+            // ASCII control (tab included) and a localised key
+            // whose locale contains characters outside
+            // `[A-Za-z0-9_@.-]`: preserved here, invalid there.
+            let existing = "[Default Applications]\n\
+                            \u{a0}\n\
+                            \u{a0}# a comment\n\
+                            \u{b}\n\
+                            \u{2028}\n\
+                            text/plain=gedit.desktop\n\
+                            foo[en US]=invalid-locale.desktop\n\
+                            foo[en_US]=valid-locale.desktop\n";
+            let merged = merge_mimeapps(existing);
+            assert!(merged.contains("text/plain=gedit.desktop\n"), "{merged}");
+            assert!(
+                merged.contains("foo[en_US]=valid-locale.desktop\n"),
+                "{merged}"
+            );
+            assert!(
+                merged.contains(&format!("{MCR_MIME_TYPE}={MCR_DESKTOP_FILE}\n")),
+                "{merged}"
+            );
+            for dropped in ["\u{a0}", "\u{b}", "\u{2028}", "invalid-locale"] {
+                assert!(!merged.contains(dropped), "{dropped:?} survived: {merged}");
+            }
+            assert_eq!(merge_mimeapps(&merged), merged);
+
+            // A group header padded with whitespace GKeyFile does
+            // not skip is a malformed header: drop it and the keys
+            // under it (their section is unknowable), like other
+            // malformed headers. Sections before it survive.
+            let existing = "[Added Associations]\n\
+                            image/png=eog.desktop;\n\
+                            \u{a0}[Default Applications]\u{a0}\n\
+                            text/plain=gedit.desktop\n";
+            let merged = merge_mimeapps(existing);
+            assert!(merged.contains("image/png=eog.desktop;\n"), "{merged}");
+            assert!(!merged.contains("gedit"), "{merged}");
+            assert!(
+                merged.contains(&format!(
+                    "[Default Applications]\n{MCR_MIME_TYPE}={MCR_DESKTOP_FILE}\n"
+                )),
+                "{merged}"
+            );
+            assert_eq!(merge_mimeapps(&merged), merged);
+
+            // Form-feed before a group/comment/blank line is
+            // whitespace GKeyFile does skip, and the group is
+            // recognised: those lines and their defaults stay.
+            // A form-feed AFTER the group header is rejected.
+            let existing = "\u{c}[Default Applications]\n\
+                            \u{c}# a comment\n\
+                            \u{c}\n\
+                            text/plain=gedit.desktop\n";
+            let merged = merge_mimeapps(existing);
+            assert!(merged.contains("text/plain=gedit.desktop\n"), "{merged}");
+            assert!(
+                merged.contains(&format!("{MCR_MIME_TYPE}={MCR_DESKTOP_FILE}\n")),
+                "{merged}"
+            );
+            assert_eq!(merge_mimeapps(&merged), merged);
+            let merged = merge_mimeapps("[Default Applications]\u{c}\ntext/plain=gedit.desktop\n");
+            assert!(!merged.contains("gedit"), "{merged}");
+            assert!(
+                merged.contains(&format!("{MCR_MIME_TYPE}={MCR_DESKTOP_FILE}\n")),
+                "{merged}"
+            );
+
+            // An ASCII control inside a group name (tab here)
+            // invalidates the header the same way.
+            let existing = "[Foo\tBar]\n\
+                            text/plain=gedit.desktop\n\
+                            [Default Applications]\n\
+                            image/png=eog.desktop\n";
+            let merged = merge_mimeapps(existing);
+            assert!(!merged.contains("gedit"), "{merged}");
+            assert!(merged.contains("image/png=eog.desktop\n"), "{merged}");
+            assert_eq!(merge_mimeapps(&merged), merged);
         }
 
         #[test]

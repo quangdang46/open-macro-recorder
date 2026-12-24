@@ -114,6 +114,13 @@ struct DropQueueInner {
     /// [`MAX_PATHS_PER_DROP`] (plus any the Windows query itself had
     /// to truncate). Reset by [`drain_drops`].
     overflow: usize,
+    /// The refused paths themselves (up to
+    /// [`MAX_REMEMBERED_OVERFLOW_PATHS`]), so a gesture delivered
+    /// through both routes does not count its turned-away paths
+    /// twice — they are not in `batches`, so the queued-path
+    /// de-duplication alone cannot recognise the re-delivery.
+    /// Reset by [`drain_drops`].
+    overflowed: Vec<PathBuf>,
 }
 
 pub fn new_drop_queue() -> DropQueue {
@@ -126,6 +133,16 @@ pub fn new_drop_queue() -> DropQueue {
 /// and surfaced by [`overflow_notice`] — never silently dropped.
 const MAX_PATHS_PER_DROP: usize = 256;
 
+/// Bound on remembered turned-away paths (see
+/// [`DropQueueInner::overflowed`]): far past any real gesture, and
+/// it keeps the queue's memory bounded while a drain is deferred
+/// (a modal dialog holds the main window's drain, so repeated
+/// drops could otherwise accumulate paths without limit). A
+/// re-delivered path past this bound can still be counted twice —
+/// that needs a single gesture of thousands of files delivered
+/// through both routes at once.
+const MAX_REMEMBERED_OVERFLOW_PATHS: usize = 4096;
+
 /// Queue one dropped path as its own batch (the winit delivery shape:
 /// one `DroppedFile` event per path, no end-of-gesture signal).
 /// Bounded by total queued paths, not batch count.
@@ -136,18 +153,26 @@ fn queue_dropped_path(queue: &DropQueue, path: PathBuf) {
 /// Queue one gesture's paths under the total-path bound.
 /// `already_overflow` counts paths the delivery route itself could
 /// not even hand over (the Windows `HDROP` query cap). A path that
-/// is already queued is a double delivery of one dropped file (see
-/// [`drain_drops`]), not a new file: it neither consumes queue room
-/// nor counts as overflow, so the duplicate route cannot inflate
-/// the notice or crowd out real paths behind it.
+/// is already queued — or already turned away at the bound — is a
+/// double delivery of one dropped file (see [`drain_drops`]), not
+/// a new file: it neither consumes queue room nor counts as
+/// overflow, so the duplicate route cannot inflate the notice or
+/// crowd out real paths behind it. The comparison is
+/// [`same_path_spelling`], so a `./a.mcr` re-delivery of `a.mcr`
+/// (or a case variant on Windows) is the same dropped file too.
 fn queue_dropped_batch(queue: &DropQueue, paths: Vec<PathBuf>, already_overflow: usize) {
     let mut q = queue.inner.lock().unwrap_or_else(|e| e.into_inner());
     q.overflow = q.overflow.saturating_add(already_overflow);
     let mut accepted: Vec<PathBuf> = Vec::new();
     for path in paths {
-        let already_queued =
-            q.batches.iter().flatten().any(|p| p == &path) || accepted.contains(&path);
-        if already_queued {
+        let already_seen = q
+            .batches
+            .iter()
+            .flatten()
+            .chain(q.overflowed.iter())
+            .any(|p| same_path_spelling(p, &path))
+            || accepted.iter().any(|p| same_path_spelling(p, &path));
+        if already_seen {
             continue;
         }
         let queued: usize = q.batches.iter().map(Vec::len).sum::<usize>() + accepted.len();
@@ -155,6 +180,9 @@ fn queue_dropped_batch(queue: &DropQueue, paths: Vec<PathBuf>, already_overflow:
             accepted.push(path);
         } else {
             q.overflow = q.overflow.saturating_add(1);
+            if q.overflowed.len() < MAX_REMEMBERED_OVERFLOW_PATHS {
+                q.overflowed.push(path);
+            }
         }
     }
     if !accepted.is_empty() {
@@ -192,8 +220,9 @@ pub struct DrainedDrop {
 /// opens and the rest are named in a notice, instead of a second
 /// batch silently opening over the first.
 ///
-/// Identical paths are de-duplicated (first occurrence wins, order
-/// preserved): on Windows one gesture can in principle arrive
+/// Paths with the same spelling ([`same_path_spelling`]) are
+/// de-duplicated (first occurrence wins, order preserved): on
+/// Windows one gesture can in principle arrive
 /// through both the winit OLE target and the `WM_DROPFILES`
 /// subclass, and the same file listed twice in one gesture is one
 /// dropped file, not two — without this the duplicate would draw a
@@ -203,9 +232,10 @@ pub fn drain_drops(queue: &DropQueue) -> Vec<DrainedDrop> {
     let mut q = queue.inner.lock().unwrap_or_else(|e| e.into_inner());
     let batches = std::mem::take(&mut q.batches);
     let overflow = std::mem::take(&mut q.overflow);
+    q.overflowed.clear();
     let mut paths: Vec<PathBuf> = Vec::new();
     for path in batches.into_iter().flatten() {
-        if !paths.contains(&path) {
+        if !paths.iter().any(|p| same_path_spelling(p, &path)) {
             paths.push(path);
         }
     }
@@ -1361,6 +1391,94 @@ mod tests {
                 overflow: 0,
             }]
         );
+    }
+
+    #[test]
+    fn double_delivered_overflow_is_not_counted_twice() {
+        // One gesture past the queue bound arriving through BOTH
+        // delivery routes (per-path batches and one batch, either
+        // order) is still one gesture: the paths the bound turned
+        // away must not be counted again when the second route
+        // re-delivers them, or the notice claims twice as many
+        // unacted items as were dropped.
+        let batch: Vec<PathBuf> = (0..MAX_PATHS_PER_DROP + 10)
+            .map(|i| PathBuf::from(format!("f{i}.mcr")))
+            .collect();
+        let queue = new_drop_queue();
+        queue_dropped_batch(&queue, batch.clone(), 0);
+        // Second route re-delivers the whole gesture.
+        queue_dropped_batch(&queue, batch.clone(), 0);
+        for path in &batch {
+            queue_dropped_path(&queue, path.clone());
+        }
+        let drained = drain_drops(&queue);
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].paths.len(), MAX_PATHS_PER_DROP);
+        assert_eq!(drained[0].overflow, 10, "{:?}", drained[0].overflow);
+        // The drain forgets the turned-away paths too: the same
+        // files dropped in a later gesture count afresh.
+        queue_dropped_batch(&queue, batch, 0);
+        let drained = drain_drops(&queue);
+        assert_eq!(drained[0].overflow, 10);
+    }
+
+    #[test]
+    fn queued_drop_deduplicates_dot_spelling() {
+        // `./a.mcr` and `a.mcr` are one dropped file (the launcher
+        // duplicate check already treats them so); queueing both
+        // spellings must not draw a spurious "only the first
+        // dropped macro opens" notice for the file that opened.
+        let queue = new_drop_queue();
+        queue_dropped_path(&queue, PathBuf::from("./a.mcr"));
+        queue_dropped_path(&queue, PathBuf::from("a.mcr"));
+        queue_dropped_batch(&queue, vec![PathBuf::from("a.mcr")], 0);
+        assert_eq!(
+            drain_drops(&queue),
+            vec![DrainedDrop {
+                paths: vec![PathBuf::from("./a.mcr")],
+                overflow: 0,
+            }]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn folder_named_mcr_and_broken_symlink_do_not_block_a_later_real_one() {
+        // A folder whose name ends in `.mcr` is a folder, not a
+        // macro, and a dangling `.mcr` symlink is not found; neither
+        // may claim the single open slot ahead of a real macro.
+        let dir = temp_dir("folder-symlink");
+        let folder = dir.join("folder.mcr");
+        fs::create_dir(&folder).unwrap();
+        let broken = dir.join("broken.mcr");
+        std::os::unix::fs::symlink(dir.join("gone.mcr"), &broken).unwrap();
+        let real = dir.join("real.mcr");
+        fs::write(&real, "COMMENT : x\n").unwrap();
+        let plan = plan_main_drop(&[folder, broken, real.clone()]);
+        assert_eq!(plan.open, Some(real));
+        assert_eq!(plan.notices.len(), 2, "{:?}", plan.notices);
+        assert!(plan.notices[0].contains("folder"), "{:?}", plan.notices);
+        assert!(
+            plan.notices[1].contains("could not be found"),
+            "{:?}",
+            plan.notices
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn percent_and_unicode_names_open_verbatim_not_uri_decoded() {
+        // Delivery hands over real paths (the toolkit parses any
+        // `file://` URI list itself), so planning must never
+        // percent-decode: a file literally named with `%20`, spaces
+        // and Unicode opens under exactly that name.
+        let dir = temp_dir("verbatim-name");
+        let real = dir.join("my macro %20 caf\u{e9} \u{5b8f}.mcr");
+        fs::write(&real, "COMMENT : x\n").unwrap();
+        let plan = plan_main_drop(std::slice::from_ref(&real));
+        assert_eq!(plan.open, Some(real));
+        assert!(plan.notices.is_empty(), "{:?}", plan.notices);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
