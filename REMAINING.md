@@ -7,6 +7,31 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Three more audit slices merged 2026-12-25
+  (merged head 56346eb4, targeted green `-j1`:
+  engine wait_+display_text 72/0, ui
+  wait_window 4/0 Xvfb): the WAIT FOR WINDOW
+  edit dialog now rejects ignorable-only
+  captions via the shared engine blank check
+  instead of its own trim check; WAIT FOR
+  PROCESS polls through a stoppable query so
+  its regex warning is suppressed (and the
+  dedup slot unburned) when stop lands
+  mid-poll, matching WAIT FOR WINDOW;
+  verbatim display elision drops a joiner
+  cluster whole at the head cut instead of
+  stripping only the ZWJ/ZWNJ and splitting
+  the grapheme. Residuals: CLOSE/SWITCH/IF
+  WINDOW EXISTS and MOVE WINDOW dialogs
+  still trim-only (playback blank semantics
+  unchecked); other verbatim cuts
+  (truncate_error_text, crash_detail, app/ui
+  bounded message text) still cut by
+  char/byte; Windows/macOS stoppable
+  overrides mirror-verified only; DOC-20,
+  maintainer decisions, glyph/halftone
+  oracle.
+
+- Three more audit slices merged 2026-12-25
   (merged head 68079a4f, targeted green `-j1`:
   engine license+commands_wait 93/0, app
   compile_ 32/0): the compile-output guard in
