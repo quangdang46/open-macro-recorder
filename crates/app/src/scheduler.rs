@@ -924,6 +924,110 @@ fn invalid_hourly_interval(m: &ScheduledMacro) -> Option<String> {
     })
 }
 
+/// Why an entry's `FirstRun` cannot be scheduled, or `None` when
+/// it can. Only a hand-edited store reaches this — the dialog
+/// picker yields real dates, and [`ScheduledMacro::at_first_run`]
+/// emits empty rather than an unparseable string. The check is
+/// deliberately narrow: a string shaped like the ISO forms
+/// [`first_run_parsed`] accepts (numeric `yyyy-MM-dd`, optional
+/// `T`/space time, optional zone) whose components name a
+/// date/time that does not exist — Feb 30, Apr 31, month 13,
+/// day 0, hour 25, minute 60, a year outside 1..=9999, a zone
+/// offset beyond ±14:00. Without it such an entry silently took
+/// the parse-failure fallback on every backend: a OneTime task
+/// firing ~5 minutes after registration, or a recurring task
+/// with no start boundary, while `apply` reported success. An
+/// empty `FirstRun` (the specified now+5min fallback) and a
+/// non-date-shaped garbage string keep that fallback — only a
+/// date the entry plainly tried to state, and got wrong, is
+/// refused instead of being silently replaced by another day.
+fn invalid_first_run(m: &ScheduledMacro) -> Option<String> {
+    if first_run_parsed(m).is_some() || !iso_first_run_shaped(m.first_run.trim()) {
+        return None;
+    }
+    Some(format!(
+        "invalid FirstRun date {}: that date/time does not exist",
+        crate::bounded_display_line(m.first_run.trim())
+    ))
+}
+
+/// Whether `s` is shaped like an ISO `FirstRun` the parser
+/// attempts: digits-digits-digits, optionally followed by a
+/// `T`/space-separated numeric time (seconds and fraction
+/// optional) and/or a zone (`Z`/`z`, `±HH`, `±HHMM`, `±HH:MM`).
+/// Component RANGES are not judged here — a shaped string that
+/// [`first_run_parsed`] still declines has an out-of-range
+/// component (or converts out of the supported year range),
+/// which is exactly what [`invalid_first_run`] refuses.
+fn iso_first_run_shaped(s: &str) -> bool {
+    fn digits(b: &[u8], pos: &mut usize) -> bool {
+        let start = *pos;
+        while b.get(*pos).is_some_and(u8::is_ascii_digit) {
+            *pos += 1;
+        }
+        *pos > start
+    }
+    fn zone(b: &[u8], pos: &mut usize) -> bool {
+        match b.get(*pos) {
+            None => true,
+            Some(b'Z' | b'z') => *pos + 1 == b.len(),
+            Some(b'+' | b'-') => {
+                // `±HH`, `±HHMM` or `±HH:MM`, exactly — the forms
+                // the offset parser accepts.
+                let rest = &b[*pos + 1..];
+                let two = |r: &[u8]| r.len() == 2 && r.iter().all(u8::is_ascii_digit);
+                two(rest)
+                    || (rest.len() == 4 && rest.iter().all(u8::is_ascii_digit))
+                    || (rest.len() == 5 && rest[2] == b':' && two(&rest[..2]) && two(&rest[3..]))
+            }
+            _ => false,
+        }
+    }
+    let b = s.as_bytes();
+    let mut pos = 0;
+    if !(digits(b, &mut pos)
+        && b.get(pos) == Some(&b'-')
+        && {
+            pos += 1;
+            digits(b, &mut pos)
+        }
+        && b.get(pos) == Some(&b'-')
+        && {
+            pos += 1;
+            digits(b, &mut pos)
+        })
+    {
+        return false;
+    }
+    match b.get(pos) {
+        None => true,
+        Some(b'T' | b' ') => {
+            pos += 1;
+            if !(digits(b, &mut pos) && b.get(pos) == Some(&b':') && {
+                pos += 1;
+                digits(b, &mut pos)
+            }) {
+                return false;
+            }
+            if b.get(pos) == Some(&b':') {
+                pos += 1;
+                if !digits(b, &mut pos) {
+                    return false;
+                }
+                if b.get(pos) == Some(&b'.') {
+                    pos += 1;
+                    let start = pos;
+                    if !digits(b, &mut pos) || pos - start > 9 {
+                        return false;
+                    }
+                }
+            }
+            zone(b, &mut pos)
+        }
+        _ => zone(b, &mut pos),
+    }
+}
+
 impl ScheduledMacros {
     /// Platform store: `<config>/OpenMacroRecorder/scheduled.json`.
     /// `None` when the platform has no config dir (`StorePath` would
@@ -2218,23 +2322,28 @@ impl ScheduledMacros {
         env: &SchedulerEnv,
         presence: Option<bool>,
     ) -> Option<String> {
-        // An invalid Hourly interval with a recorded registration
-        // warns even when the file is present: the gate skipped
-        // `apply`, so nothing else this startup says the recorded
-        // task may be an every-minute floor installed by an older
-        // build (or a cadence the edited entry no longer states).
-        // The registration is left untouched — removing it here
-        // would also destroy the previous schedule when the entry
-        // was hand-edited into invalidity — but it must not stay
-        // silent. Without a recorded registration nothing fires,
-        // so there is nothing to warn about.
-        if let Some(error) = invalid_hourly_interval(m) {
+        // An invalid Hourly interval or a nonexistent `FirstRun`
+        // date with a recorded registration warns even when the
+        // file is present: the gate skipped `apply`, so nothing
+        // else this startup says the recorded task may be an
+        // every-minute floor / parse-failure fallback installed
+        // by an older build (or a schedule the edited entry no
+        // longer states). The registration is left untouched —
+        // removing it here would also destroy the previous
+        // schedule when the entry was hand-edited into
+        // invalidity — but it must not stay silent. Without a
+        // recorded registration nothing fires, so there is
+        // nothing to warn about.
+        let invalid = invalid_hourly_interval(m)
+            .map(|e| (e, "a valid interval"))
+            .or_else(|| invalid_first_run(m).map(|e| (e, "a real date")));
+        if let Some((error, remedy)) = invalid {
             if !self.os_registration_recorded(m, env) {
                 return None;
             }
             return Some(crate::bounded_display_line(&format!(
                 "openrecorder: scheduled macro {} has an {error}; its existing \
-                 scheduled task is unchanged — schedule it again with a valid interval",
+                 scheduled task is unchanged — schedule it again with {remedy}",
                 m.file
             )));
         }
@@ -2525,6 +2634,16 @@ impl ScheduledMacros {
         // previous schedule, and the gate-skip warning covers a
         // recorded registration for the invalid entry itself.
         if let Some(error) = invalid_hourly_interval(m) {
+            return ApplyOutcome::Failed(error);
+        }
+        // A `FirstRun` naming a date/time that does not exist
+        // installs nothing and reports `Failed` for the same
+        // reason instead of silently taking the parse-failure
+        // fallback (OneTime ~5 minutes out, recurring with no
+        // start boundary) on every backend — see
+        // [`invalid_first_run`]. Existing registrations and the
+        // gate-skip warning follow the interval arm above.
+        if let Some(error) = invalid_first_run(m) {
             return ApplyOutcome::Failed(error);
         }
         let (hh, mm) = parse_time(&m.time);
@@ -20835,6 +20954,93 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// A crafted entry whose `FirstRun` is shaped like an ISO date
+    /// but names a day/time that does not exist (Feb 30, Apr 31,
+    /// month 13, day 0, hour 25, minute 60, an out-of-range year
+    /// or zone offset — only reachable via a hand-edited store;
+    /// the dialog picker yields real dates or empty) must be
+    /// rejected loudly instead of falling back silently: the
+    /// fallback installed a OneTime task ~5 minutes out or a
+    /// recurring task with no start boundary while `apply`
+    /// reported success. `apply`/`register` report `Failed`,
+    /// install nothing, and persist nothing. The specified
+    /// fallbacks stay: an empty `FirstRun` and a non-date-shaped
+    /// garbage string still apply (now+5min / no boundary), as
+    /// does a real leap day. A registration recorded by an older
+    /// build for such an entry is left in place, but the
+    /// gate-skip path must warn instead of staying silent.
+    #[test]
+    fn crafted_nonexistent_first_run_date_is_rejected() {
+        let dir = tmpdir("invalid_first_run");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mcr = dir.join("dated.mcr");
+        fs::write(&mcr, "DELAY : 1\n").unwrap();
+        let rec = Rec::default();
+        let env = test_env(rec.clone(), dir.join("LaunchAgents"));
+        let mut store = ScheduledMacros::at_path(dir.join("scheduled.json"));
+
+        for (frequency, first_run) in [
+            (Frequency::OneTime, "2099-02-30T09:15:00"),
+            (Frequency::Daily, "2099-04-31"),
+            (Frequency::Weekly, "2099-13-01T09:15:00"),
+            (Frequency::Monthly, "2099-06-00T09:15:00"),
+            (Frequency::Daily, "2099-06-10T25:15:00"),
+            (Frequency::Daily, "2099-06-10T09:60:00"),
+            (Frequency::OneTime, "2099-02-29T09:15:00+07:00"),
+            (Frequency::Daily, "0000-01-01T00:00:00"),
+            (Frequency::Daily, "2099-06-10T09:15:00+15:00"),
+        ] {
+            let mut m = file_entry(&mcr.to_string_lossy(), frequency);
+            m.first_run = first_run.into();
+            match store.apply(&m, &env) {
+                ApplyOutcome::Failed(e) => {
+                    assert!(e.contains("FirstRun"), "{first_run}: {e}")
+                }
+                other => panic!("{first_run} must fail, got {other:?}"),
+            }
+            let outcome = store.register(&m, &env);
+            assert!(
+                matches!(outcome.apply, ApplyOutcome::Failed(_)),
+                "{first_run} register: {outcome:?}"
+            );
+            assert!(outcome.save_error.is_none(), "{outcome:?}");
+        }
+        // Nothing was installed or persisted for any of them.
+        assert!(rec.calls().is_empty(), "{:?}", rec.calls());
+        assert!(store.all.is_empty(), "{:?}", store.all);
+        assert!(!dir.join("scheduled.json").exists());
+
+        // A real leap day, the empty fallback and the garbage
+        // fallback all still apply.
+        for first_run in ["2096-02-29T09:15:00", "", "not-a-date"] {
+            let mut valid = file_entry(&mcr.to_string_lossy(), Frequency::Daily);
+            valid.first_run = first_run.into();
+            assert_eq!(
+                store.apply(&valid, &env),
+                ApplyOutcome::Applied,
+                "{first_run:?}"
+            );
+        }
+
+        // The same slot now holding a nonexistent date (hand-edited
+        // after that registration, or recorded by an older build
+        // that installed the fallback): the gate-skip warning
+        // names the invalid date instead of staying silent.
+        let mut invalid = file_entry(&mcr.to_string_lossy(), Frequency::Daily);
+        invalid.first_run = "2099-02-30T09:15:00".into();
+        let warning = store
+            .apply_all_gate_skip_warning(&invalid, &env, Some(true))
+            .expect("recorded registration + nonexistent date warns");
+        assert!(warning.contains("FirstRun"), "{warning}");
+        // No recorded registration: nothing fires, quiet.
+        let unregistered = ScheduledMacros::at_path(dir.join("other.json"));
+        assert!(unregistered
+            .apply_all_gate_skip_warning(&invalid, &env, Some(true))
+            .is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// F13 (bug NOT fixed, pinned): the specified behaviour has ONE
     /// `dateTimePicker1` value feeding date AND time;
     /// `scheduled.json` splits them into `FirstRun` (date) and `Time`
@@ -21128,8 +21334,13 @@ mod tests {
         // Huge interval: cron cannot express the clamped cadence,
         // so nothing installs for it (and no marker is recorded).
         assert!(!joined.contains("huge.mcr"), "{joined}");
-        // Invalid clock/date clamps to 23:59 and still installs.
-        assert!(joined.contains("59 23 * * *"), "{joined}");
+        // A nonexistent FirstRun date is rejected, not silently
+        // replaced by the parse-failure fallback — and it does
+        // not block the valid entries behind it (asserted below).
+        // (`Time` 25:99 still clamps to 23:59; see
+        // `parse_time_clamps_and_defaults`.)
+        assert!(!joined.contains("clock.mcr"), "{joined}");
+        assert!(!joined.contains("59 23 * * *"), "{joined}");
         // Zero/negative interval is rejected, not floored to an
         // every-minute task — and it does not block the valid
         // entries behind it (asserted below).
