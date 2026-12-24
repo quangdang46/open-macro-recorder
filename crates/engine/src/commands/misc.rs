@@ -1182,38 +1182,58 @@ impl Default for RunCSharpCommand {
     }
 }
 
+/// The dialog text for one `RUN CSHARP` outcome, or `None` when
+/// nothing surfaces. A stop that has already landed suppresses
+/// every failure dialog: `run_csharp` reports `Stopped` when its
+/// own poll observes the stop, but a failure verdict can still
+/// arrive as the stop lands — the probe/build/run child exits
+/// nonzero inside the poll interval, a ready output tail is
+/// collected during the post-exit drain, or a timeout kill
+/// finishes after the user pressed stop — and popping the error
+/// dialog then reports an abort the user asked for, like the
+/// OPEN URL / clipboard post-wait silence. Failures with no stop
+/// surface exactly as before.
+fn run_csharp_dialog_message(
+    outcome: crate::csharp_runner::RunCSharpOutcome,
+    is_stopped: bool,
+) -> Option<String> {
+    use crate::csharp_runner::RunCSharpOutcome;
+    if is_stopped {
+        return None;
+    }
+    match outcome {
+        RunCSharpOutcome::Executed | RunCSharpOutcome::Stopped => None,
+        RunCSharpOutcome::CompileError(msg) | RunCSharpOutcome::Error(msg) => Some(msg),
+        RunCSharpOutcome::DotnetMissing => Some(RUN_CSHARP_UNSUPPORTED_MESSAGE.to_string()),
+        RunCSharpOutcome::NonZeroExit(code, detail) => {
+            // Include the stderr tail (unhandled exception) —
+            // a bare exit code tells the user nothing about
+            // what their script threw.
+            Some(if detail.is_empty() {
+                format!("RUN CSHARP exited with code {code}")
+            } else {
+                format!("RUN CSHARP exited with code {code}\n{detail}")
+            })
+        }
+    }
+}
+
 impl MacroCommand for RunCSharpCommand {
     fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
         // `RUN CSHARP` executes via a `dotnet` subprocess when an SDK is
         // present (internal notes A1); every failure mode reports through
         // `ShowMessage` — the specified own compile-failure channel —
         // and playback continues at the next command.
-        use crate::csharp_runner::RunCSharpOutcome;
-        match crate::csharp_runner::run_csharp(&self.csharp_code, &|| ctx.playback.is_stopped()) {
-            RunCSharpOutcome::Executed | RunCSharpOutcome::Stopped => None,
-            RunCSharpOutcome::CompileError(msg) | RunCSharpOutcome::Error(msg) => {
-                // `MessageBox.Show(text)` — single-arg overload, app caption.
-                ctx.playback.show_message_captioned(&msg, "Macro Recorder");
-                None
-            }
-            RunCSharpOutcome::DotnetMissing => {
-                ctx.playback
-                    .show_message_captioned(RUN_CSHARP_UNSUPPORTED_MESSAGE, "Macro Recorder");
-                None
-            }
-            RunCSharpOutcome::NonZeroExit(code, detail) => {
-                // Include the stderr tail (unhandled exception) —
-                // a bare exit code tells the user nothing about
-                // what their script threw.
-                let msg = if detail.is_empty() {
-                    format!("RUN CSHARP exited with code {code}")
-                } else {
-                    format!("RUN CSHARP exited with code {code}\n{detail}")
-                };
-                ctx.playback.show_message_captioned(&msg, "Macro Recorder");
-                None
-            }
+        let outcome =
+            crate::csharp_runner::run_csharp(&self.csharp_code, &|| ctx.playback.is_stopped());
+        // Re-check the stop flag after the (potentially minutes
+        // long) probe/build/run waits, not just inside them: see
+        // `run_csharp_dialog_message`.
+        if let Some(msg) = run_csharp_dialog_message(outcome, ctx.playback.is_stopped()) {
+            // `MessageBox.Show(text)` — single-arg overload, app caption.
+            ctx.playback.show_message_captioned(&msg, "Macro Recorder");
         }
+        None
     }
     fn command_name(&self) -> &'static str {
         "RUN CSHARP"
@@ -3211,6 +3231,63 @@ mod tests {
         assert_eq!(
             pb.messages.lock().unwrap().as_slice(),
             [RUN_CSHARP_UNSUPPORTED_MESSAGE]
+        );
+    }
+
+    #[test]
+    fn run_csharp_failure_after_stop_stays_silent() {
+        // A failure verdict arriving as stop lands during the
+        // probe/build/run waits (child exits nonzero inside the
+        // poll interval, ready drain tail, timeout kill) must not
+        // pop the error dialog for an abort the user asked for.
+        // Every failure outcome is suppressed once stopped, and
+        // surfaces verbatim when playback is still running.
+        use crate::csharp_runner::RunCSharpOutcome;
+        let failures = [
+            (
+                RunCSharpOutcome::CompileError("Line 3: bad".to_string()),
+                "Line 3: bad",
+            ),
+            (
+                RunCSharpOutcome::Error("RUN CSHARP: build timed out".to_string()),
+                "RUN CSHARP: build timed out",
+            ),
+            (
+                RunCSharpOutcome::DotnetMissing,
+                RUN_CSHARP_UNSUPPORTED_MESSAGE,
+            ),
+            (
+                RunCSharpOutcome::NonZeroExit(3, "Unhandled exception.".to_string()),
+                "RUN CSHARP exited with code 3\nUnhandled exception.",
+            ),
+            (
+                RunCSharpOutcome::NonZeroExit(-1, String::new()),
+                "RUN CSHARP exited with code -1",
+            ),
+        ];
+        for (outcome, expected) in failures {
+            assert_eq!(
+                run_csharp_dialog_message(outcome, false).as_deref(),
+                Some(expected)
+            );
+        }
+        for outcome in [
+            RunCSharpOutcome::CompileError("Line 3: bad".to_string()),
+            RunCSharpOutcome::Error("RUN CSHARP: build timed out".to_string()),
+            RunCSharpOutcome::DotnetMissing,
+            RunCSharpOutcome::NonZeroExit(3, "Unhandled exception.".to_string()),
+            RunCSharpOutcome::Executed,
+            RunCSharpOutcome::Stopped,
+        ] {
+            assert_eq!(run_csharp_dialog_message(outcome, true), None);
+        }
+        assert_eq!(
+            run_csharp_dialog_message(RunCSharpOutcome::Executed, false),
+            None
+        );
+        assert_eq!(
+            run_csharp_dialog_message(RunCSharpOutcome::Stopped, false),
+            None
         );
     }
 
