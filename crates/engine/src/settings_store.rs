@@ -5946,6 +5946,39 @@ fn load_recent_files_from_within(
     clean_recent_files_within(files, deadline, registry, canonicalize, false)
 }
 
+/// Heal a trailing-separator spelling (`a.mcr/`, `a.mcr/.`,
+/// `a.mcr//`) to the openable form. The trailing form names the
+/// same file, but opening it fails with ENOTDIR where the file
+/// exists — a permanently dead menu row the missing-file prune
+/// (NotFound only) never drops — and it canonicalises to nothing,
+/// so it keyed lexically while the clean spelling keyed
+/// canonically and the pair held two slots. Roots keep their
+/// separator (`/`, `C:\`, a bare `//`): there it is the path.
+/// Purely lexical, probes nothing.
+fn heal_recent_spelling(entry: &str) -> &str {
+    let mut healed = entry;
+    loop {
+        if healed.len() > 1 && (healed.ends_with('/') || healed.ends_with('\\')) {
+            let trimmed = &healed[..healed.len() - 1];
+            // Keep a root's separator: all-separator (`//`), or a
+            // drive root (`C:` left behind by `C:\`).
+            if trimmed.chars().all(|c| c == '/' || c == '\\')
+                || (trimmed.len() == 2 && trimmed.as_bytes()[1] == b':')
+            {
+                break;
+            }
+            healed = trimmed;
+            continue;
+        }
+        if healed.len() > 2 && (healed.ends_with("/.") || healed.ends_with("\\.")) {
+            healed = &healed[..healed.len() - 2];
+            continue;
+        }
+        break;
+    }
+    healed
+}
+
 /// Drop blank entries, dedupe (equivalent spellings count as
 /// repeats), cap at [`MAX_RECENT_FILES`] — shared by the JSON load
 /// and the Windows registry import so neither store can surface
@@ -5965,6 +5998,16 @@ fn clean_recent_files_within(
     // entries are the same phantom (blank row, dead click): stored
     // entries are absolute paths, never whitespace-only.
     files.retain(|f| !f.trim().is_empty());
+    // Heal trailing-separator spellings before keying (see
+    // [`heal_recent_spelling`]): the healed form canonicalises
+    // onto its clean sibling instead of holding a second,
+    // unopenable slot.
+    for entry in &mut files {
+        let healed = heal_recent_spelling(entry);
+        if healed.len() != entry.len() {
+            *entry = healed.to_string();
+        }
+    }
     // A hand-edited list can repeat a path; duplicates waste menu
     // slots and break `add_recent_file`'s uniqueness assumption.
     // Keep the first (most recent) occurrence. Equivalent spellings
@@ -6715,6 +6758,17 @@ fn add_recent_file_within(
     // surface a phantom blank menu row until the next load cleans it.
     if path.trim().is_empty() {
         return;
+    }
+    // Heal trailing-separator spellings (see
+    // [`heal_recent_spelling`]) on the recorded path and the
+    // handed-in list alike, so neither stores an unopenable row
+    // nor keys apart from its clean sibling.
+    let path = heal_recent_spelling(path);
+    for entry in files.iter_mut() {
+        let healed = heal_recent_spelling(entry);
+        if healed.len() != entry.len() {
+            *entry = healed.to_string();
+        }
     }
     // One bounded batch for the new spelling plus every stored
     // one: a dead-share entry already in the list must not hang
@@ -8306,6 +8360,50 @@ mod tests {
     }
 
     #[test]
+    fn recent_files_heal_trailing_separator_spellings() {
+        // A stored `a.mcr/` (or `a.mcr/.`) spelling names the same
+        // file, but opening it fails with ENOTDIR where the file
+        // exists — a permanently dead Recent row that the missing-
+        // file prune (NotFound only) never drops. It also keyed
+        // lexically (canonicalise fails on the trailing separator)
+        // while the clean spelling keyed canonically, so the pair
+        // held two slots. Load/record must heal the spelling to
+        // the openable form and dedupe the pair.
+        let store = temp_file("recent-heal-trailing-sep");
+        let dir = store.parent().unwrap().to_path_buf();
+        let real = dir.join("a.mcr");
+        fs::write(&real, "DELAY : 1\n").unwrap();
+        let other = dir.join("other.mcr");
+        fs::write(&other, "DELAY : 2\n").unwrap();
+        let real_s = real.to_string_lossy().into_owned();
+        let other_s = other.to_string_lossy().into_owned();
+
+        let json = serde_json::to_string(&vec![
+            format!("{real_s}/"),
+            real_s.clone(),
+            format!("{other_s}/."),
+        ])
+        .unwrap();
+        fs::write(&store, json).unwrap();
+        assert_eq!(
+            load_recent_files_from(&store),
+            [real_s.clone(), other_s.clone()]
+        );
+
+        // Recording the clean spelling swaps the healed entry to
+        // the front instead of appending a duplicate slot.
+        let mut files = vec![other_s.clone(), format!("{real_s}//")];
+        add_recent_file(&mut files, &real_s);
+        assert_eq!(files, [real_s.clone(), other_s]);
+
+        // Recording a trailing-separator spelling stores the
+        // healed, openable form.
+        let mut files: Vec<String> = Vec::new();
+        add_recent_file(&mut files, &format!("{real_s}/"));
+        assert_eq!(files, [real_s]);
+    }
+
+    #[test]
     fn add_recent_file_ignores_blank_and_enforces_cap() {
         // A blank path must never become a phantom menu row, and the
         // list invariant (at most MAX_RECENT_FILES entries) holds
@@ -8362,10 +8460,11 @@ mod tests {
         assert_eq!(files, ["/macros/b.mcr", "/macros/a.mcr"]);
 
         // A trailing separator is the same spelling, not a second
-        // entry; recording an unrelated file still cleans up.
+        // entry; recording an unrelated file still cleans up, and
+        // the kept entry is healed to the openable form.
         let mut files = vec!["/macros/a.mcr/".to_string(), "/macros/a.mcr".to_string()];
         add_recent_file(&mut files, "/macros/c.mcr");
-        assert_eq!(files, ["/macros/a.mcr/", "/macros/c.mcr"]);
+        assert_eq!(files, ["/macros/a.mcr", "/macros/c.mcr"]);
     }
 
     #[cfg(unix)]
