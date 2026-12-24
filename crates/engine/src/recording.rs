@@ -229,6 +229,12 @@ fn is_mouse_click_code(code: MouseEventCodes, swapped: bool) -> bool {
     match code {
         MouseEventCodes::LeftButtonDown | MouseEventCodes::LeftButtonUp => !swapped,
         MouseEventCodes::RightButtonDown | MouseEventCodes::RightButtonUp => swapped,
+        // The primary button's double-click press form is stored
+        // verbatim under either swap (only its release is
+        // re-sided), so it qualifies either way; leaving it
+        // behind would keep the strip press and let the scan
+        // eat a genuine release ahead of it instead.
+        MouseEventCodes::Other(515) => true,
         _ => false,
     }
 }
@@ -307,37 +313,71 @@ fn has_genuine_content(commands: &[SharedCommand]) -> bool {
     })
 }
 
-/// Port of `RecordingTrimmer.RemoveLastMouseClicks` — drops up to 2 click
-/// down/up events so the button that triggered pause/stop isn't captured.
-/// POLISH FIX preserved: scans the ENTIRE tail down to index 1 and does NOT
-/// stop at the first non-matching command. Qualifying codes are Left* when
-/// buttons are not swapped and Right* when `mouse_buttons_swapped` — matching
-/// the swap `RecordingMouse.Create` already applied to stored commands.
-/// Middle button, move and wheel codes never qualify. Returns the number of
-/// commands removed. Gated on `Settings.EnableMouseRecording`.
+/// Drops up to 2 click down/up events so the strip button
+/// that triggered pause/stop isn't captured. Scans the whole
+/// list and does not stop at the first non-matching command,
+/// so a delay, move, or wheel event between the press and
+/// its release does not shield either half. Qualifying codes
+/// are Left* when buttons are not swapped and Right* when
+/// `mouse_buttons_swapped` — matching the swap already
+/// applied to stored commands — plus the double-click press
+/// form (see `is_mouse_click_code`). Middle button, move,
+/// and wheel codes never qualify. Returns the number of
+/// commands removed.
+///
+/// The scan reaches index 0: pausing or stopping before
+/// anything genuine was recorded leaves only the strip click
+/// (the pair, the pair split by its delay/move/wheel, the
+/// double-click press form, or a lone press), and leaving
+/// its press in place would orphan a mouse-down that the
+/// resume click's release — or pause-held pairing at `stop`
+/// — completes into a recorded click on the strip. Callers
+/// only trim on the strip pause/stop path with the gate
+/// pinned at the trigger press, so the qualifying tail
+/// events are the trigger's; with both halves present the
+/// cap of 2 keeps an earlier genuine click, drag,
+/// double-click, or wheel event intact, and a lone trigger
+/// press (its release never reached the list) removes only
+/// itself instead of eating a genuine release ahead of it.
+///
+/// Gated on `Settings.EnableMouseRecording`.
 pub fn remove_last_mouse_clicks(
     commands: &mut Vec<SharedCommand>,
     mouse_buttons_swapped: bool,
     enable_mouse_recording: bool,
 ) -> usize {
-    // Specified guard: `num2 <= 0` (fewer than 2 commands) -> nothing to trim.
-    if commands.len() <= 1 || !enable_mouse_recording {
+    if commands.is_empty() || !enable_mouse_recording {
         return 0;
     }
     let mut removed = 0usize;
-    let mut num2 = commands.len() - 1;
-    while removed < 2 && num2 > 0 {
+    for num2 in (0..commands.len()).rev() {
+        if removed >= 2 {
+            break;
+        }
         let code = commands[num2]
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .mouse_event_code();
         if let Some(code) = code {
             if is_mouse_click_code(code, mouse_buttons_swapped) {
+                // A press as the first qualifying event from the
+                // tail is a lone trigger press: its release is
+                // not in the list, so nothing ahead of it is
+                // the trigger's to remove.
+                let lone_press = removed == 0
+                    && matches!(
+                        code,
+                        MouseEventCodes::LeftButtonDown
+                            | MouseEventCodes::RightButtonDown
+                            | MouseEventCodes::Other(515)
+                    );
                 removed += 1;
                 commands.remove(num2);
+                if lone_press {
+                    break;
+                }
             }
         }
-        num2 -= 1;
     }
     removed
 }
@@ -3311,19 +3351,17 @@ mod tests {
                 ..Default::default()
             })
         };
-        // Click down, unrelated move, click up — up removed at idx2, move
-        // skipped (scan continues!), down at idx0 survives because the loop
-        // stops at index 1 boundary... verify exact C# semantics:
-        // len=3: num2=2 -> up removed; num2=1 -> move skipped; num2=0 -> stop.
+        // Click down, unrelated move, click up — the scan skips
+        // the move and reaches index 0, so both halves of a
+        // strip click split by a move are removed.
         let mut cmds = vec![
             mk(MouseEventCodes::LeftButtonDown),
             mk(MouseEventCodes::Move),
             mk(MouseEventCodes::LeftButtonUp),
         ];
-        assert_eq!(remove_last_mouse_clicks(&mut cmds, false, true), 1);
-        assert_eq!(cmds.len(), 2);
-        assert_eq!(mouse_code(&cmds[0]), Some(MouseEventCodes::LeftButtonDown));
-        assert_eq!(mouse_code(&cmds[1]), Some(MouseEventCodes::Move));
+        assert_eq!(remove_last_mouse_clicks(&mut cmds, false, true), 2);
+        assert_eq!(cmds.len(), 1);
+        assert_eq!(mouse_code(&cmds[0]), Some(MouseEventCodes::Move));
 
         // Non-trailing removal: click pair separated by other commands.
         let mut cmds = vec![
@@ -3373,7 +3411,8 @@ mod tests {
             }),
             mk(MouseEventCodes::LeftButtonUp),
         ];
-        assert_eq!(remove_last_mouse_clicks(&mut cmds, false, true), 1);
+        assert_eq!(remove_last_mouse_clicks(&mut cmds, false, true), 2);
+        assert_eq!(cmds.len(), 1);
         let mut cmds = vec![
             mk(MouseEventCodes::LeftButtonDown),
             shared_cmd(KeyboardCommand {
@@ -3529,6 +3568,306 @@ mod tests {
         settings.enable_mouse_recording = true;
         rec.trim_last_mouse_clicks(&host, &settings);
         assert_eq!(codes(&rec), genuine_pair);
+    }
+
+    /// Pausing or stopping via the record strip before anything
+    /// genuine was recorded leaves only the strip click in the
+    /// list: the trim must still remove it whole, or the press
+    /// survives as an orphan down that the resume click's
+    /// release (or pause-held pairing at `stop`) completes into
+    /// a recorded click on the strip. The press may sit at
+    /// index 0 split from its release by a delay, a move, or a
+    /// wheel event, arrive in double-click form (raw 515, stored
+    /// verbatim under either button swap), or stand alone when
+    /// activation beat the release into the list. Genuine
+    /// content ahead of the strip click — a click, a drag, a
+    /// double-click, a wheel event — must survive untouched.
+    #[test]
+    fn trim_last_mouse_clicks_whole_list_strip_click() {
+        use MouseEventCodes as M;
+        let mk = |code: MouseEventCodes| {
+            shared_cmd(MouseCommand {
+                mouse_event_code: code,
+                ..Default::default()
+            })
+        };
+        let delay = || {
+            shared_cmd(DelayCommand {
+                pause_in_milliseconds: 5,
+                randomize: false,
+                randomize_milliseconds: 0,
+            })
+        };
+        let codes = |cmds: &[SharedCommand]| -> Vec<MouseEventCodes> {
+            cmds.iter().filter_map(mouse_code).collect()
+        };
+
+        // Strip click alone in its recorded shapes: nothing
+        // mouse-like remains (a split delay may stay, like the
+        // keyboard trim leaves its delay).
+        for (mut cmds, swapped, want_len, want_removed) in [
+            (
+                vec![mk(M::LeftButtonDown), mk(M::LeftButtonUp)],
+                false,
+                0,
+                2,
+            ),
+            (vec![mk(M::LeftButtonDown)], false, 0, 1),
+            (
+                vec![mk(M::LeftButtonDown), delay(), mk(M::LeftButtonUp)],
+                false,
+                1,
+                2,
+            ),
+            (
+                vec![delay(), mk(M::LeftButtonDown), mk(M::LeftButtonUp)],
+                false,
+                1,
+                2,
+            ),
+            (
+                vec![mk(M::LeftButtonDown), mk(M::Move), mk(M::LeftButtonUp)],
+                false,
+                1,
+                2,
+            ),
+            (
+                vec![mk(M::LeftButtonDown), mk(M::Wheel), mk(M::LeftButtonUp)],
+                false,
+                1,
+                2,
+            ),
+            (vec![mk(M::Other(515)), mk(M::LeftButtonUp)], false, 0, 2),
+            (vec![mk(M::Other(515)), mk(M::RightButtonUp)], true, 0, 2),
+            (
+                vec![mk(M::RightButtonDown), mk(M::RightButtonUp)],
+                true,
+                0,
+                2,
+            ),
+        ] {
+            assert_eq!(
+                remove_last_mouse_clicks(&mut cmds, swapped, true),
+                want_removed
+            );
+            assert_eq!(cmds.len(), want_len);
+            assert!(codes(&cmds).iter().all(|c| matches!(c, M::Move | M::Wheel)));
+        }
+
+        // Genuine content ahead of the strip click survives: a
+        // plain click, a drag, a double-click, and a wheel event,
+        // with the strip click in plain and double-click form.
+        for (mut cmds, want) in [
+            (
+                vec![
+                    mk(M::LeftButtonDown),
+                    mk(M::LeftButtonUp),
+                    mk(M::LeftButtonDown),
+                    mk(M::LeftButtonUp),
+                ],
+                vec![M::LeftButtonDown, M::LeftButtonUp],
+            ),
+            (
+                vec![
+                    mk(M::LeftButtonDown),
+                    mk(M::LeftButtonUp),
+                    mk(M::Other(515)),
+                    mk(M::LeftButtonUp),
+                ],
+                vec![M::LeftButtonDown, M::LeftButtonUp],
+            ),
+            (
+                vec![
+                    mk(M::LeftButtonDown),
+                    mk(M::Move),
+                    mk(M::LeftButtonUp),
+                    mk(M::LeftButtonDown),
+                    mk(M::LeftButtonUp),
+                ],
+                vec![M::LeftButtonDown, M::Move, M::LeftButtonUp],
+            ),
+            (
+                vec![
+                    mk(M::LeftButtonDown),
+                    mk(M::LeftButtonUp),
+                    mk(M::Other(515)),
+                    mk(M::LeftButtonUp),
+                    mk(M::LeftButtonDown),
+                    mk(M::LeftButtonUp),
+                ],
+                vec![
+                    M::LeftButtonDown,
+                    M::LeftButtonUp,
+                    M::Other(515),
+                    M::LeftButtonUp,
+                ],
+            ),
+            (
+                vec![mk(M::Wheel), mk(M::LeftButtonDown), mk(M::LeftButtonUp)],
+                vec![M::Wheel],
+            ),
+        ] {
+            assert_eq!(remove_last_mouse_clicks(&mut cmds, false, true), 2);
+            assert_eq!(codes(&cmds), want);
+        }
+
+        // Lone strip press after genuine content (its release
+        // never reached the list): only the press goes, the
+        // genuine release ahead of it is not eaten.
+        for (mut cmds, want) in [
+            (
+                vec![
+                    mk(M::LeftButtonDown),
+                    mk(M::LeftButtonUp),
+                    mk(M::LeftButtonDown),
+                ],
+                vec![M::LeftButtonDown, M::LeftButtonUp],
+            ),
+            (
+                vec![
+                    mk(M::LeftButtonDown),
+                    mk(M::LeftButtonUp),
+                    mk(M::Other(515)),
+                ],
+                vec![M::LeftButtonDown, M::LeftButtonUp],
+            ),
+            (
+                vec![
+                    mk(M::LeftButtonDown),
+                    mk(M::LeftButtonUp),
+                    mk(M::LeftButtonDown),
+                    mk(M::Wheel),
+                ],
+                vec![M::LeftButtonDown, M::LeftButtonUp, M::Wheel],
+            ),
+        ] {
+            assert_eq!(remove_last_mouse_clicks(&mut cmds, false, true), 1);
+            assert_eq!(codes(&cmds), want);
+        }
+
+        // Disabled gate / wrong swap side: a strip-click-only
+        // list is untouched.
+        let mut cmds = vec![mk(M::LeftButtonDown), mk(M::LeftButtonUp)];
+        assert_eq!(remove_last_mouse_clicks(&mut cmds, false, false), 0);
+        assert_eq!(cmds.len(), 2);
+        let mut cmds = vec![mk(M::RightButtonDown), mk(M::RightButtonUp)];
+        assert_eq!(remove_last_mouse_clicks(&mut cmds, false, true), 0);
+        assert_eq!(cmds.len(), 2);
+    }
+
+    /// End to end: record starts, the strip Pause click is the
+    /// first thing recorded, pause + trim, then resume — the
+    /// resume click's release must not pair with a leftover
+    /// press, and the finished macro is the genuine click after
+    /// resume only. Stopping while still paused, stopping on
+    /// the strip click alone, and a press whose release never
+    /// reached the list likewise keep no strip click, while a
+    /// genuine click or wheel event ahead of the strip click
+    /// survives the pause.
+    #[test]
+    fn pause_strip_click_only_recorded_keeps_no_click() {
+        use MouseEventCodes as M;
+        let codes = |cmds: &[SharedCommand]| -> Vec<MouseEventCodes> {
+            cmds.iter().filter_map(mouse_code).collect()
+        };
+        let click =
+            |rec: &mut Recorder, host: &mut MockHost, settings: &Settings, x: i32, down_ms: i64| {
+                host.tick_ms = down_ms;
+                rec.on_mouse_button(x, 10, M::LeftButtonDown, host, settings);
+                host.tick_ms = down_ms + 1;
+                rec.on_mouse_button(x, 10, M::LeftButtonUp, host, settings);
+            };
+
+        // Pause on the only click, resume (its release lands
+        // after resume), record a genuine click: genuine only.
+        let (mut rec, mut host, settings) = started_recorder(0);
+        click(&mut rec, &mut host, &settings, 20, 0);
+        rec.pause();
+        rec.trim_last_mouse_clicks(&host, &settings);
+        assert_eq!(rec.command_count(), 0);
+        host.tick_ms = 100;
+        rec.resume(&host);
+        host.tick_ms = 101;
+        rec.on_mouse_button(20, 10, M::LeftButtonUp, &host, &settings);
+        click(&mut rec, &mut host, &settings, 50, 110);
+        assert_eq!(codes(&rec.stop()), vec![M::LeftButtonDown, M::LeftButtonUp]);
+
+        // Stop while still paused: no strip click is synthesized
+        // or left orphaned.
+        let (mut rec, mut host, settings) = started_recorder(0);
+        click(&mut rec, &mut host, &settings, 20, 0);
+        rec.pause();
+        rec.trim_last_mouse_clicks(&host, &settings);
+        assert_eq!(codes(&rec.stop()), Vec::new());
+        assert_eq!(rec.command_count(), 0);
+
+        // Press alone at pause (activation beat the release):
+        // pause-held pairing must not complete it into a click.
+        let (mut rec, host, settings) = started_recorder(0);
+        rec.on_mouse_button(20, 10, M::LeftButtonDown, &host, &settings);
+        rec.pause();
+        rec.trim_last_mouse_clicks(&host, &settings);
+        assert_eq!(codes(&rec.stop()), Vec::new());
+
+        // Strip Stop click alone, and a lone press at stop.
+        let (mut rec, mut host, settings) = started_recorder(0);
+        click(&mut rec, &mut host, &settings, 20, 0);
+        rec.trim_last_mouse_clicks(&host, &settings);
+        assert_eq!(codes(&rec.stop()), Vec::new());
+        let (mut rec, host, settings) = started_recorder(0);
+        rec.on_mouse_button(20, 10, M::LeftButtonDown, &host, &settings);
+        rec.trim_last_mouse_clicks(&host, &settings);
+        assert_eq!(codes(&rec.stop()), Vec::new());
+
+        // Genuine click first, then the strip pause click:
+        // the genuine click survives, and a second genuine
+        // click after resume joins it — no strip click between.
+        let (mut rec, mut host, settings) = started_recorder(0);
+        click(&mut rec, &mut host, &settings, 5, 0);
+        click(&mut rec, &mut host, &settings, 20, 10);
+        rec.pause();
+        rec.trim_last_mouse_clicks(&host, &settings);
+        host.tick_ms = 100;
+        rec.resume(&host);
+        click(&mut rec, &mut host, &settings, 50, 110);
+        let stopped = rec.stop();
+        assert_eq!(
+            codes(&stopped),
+            vec![
+                M::LeftButtonDown,
+                M::LeftButtonUp,
+                M::LeftButtonDown,
+                M::LeftButtonUp,
+            ]
+        );
+        let xs: Vec<String> = stopped
+            .iter()
+            .filter(|cmd| mouse_code(cmd).is_some())
+            .map(|cmd| cmd.lock().unwrap().describe()[2].clone())
+            .collect();
+        assert_eq!(xs, vec!["X = 5", "X = 5", "X = 50", "X = 50"]);
+
+        // Wheel event first, then the strip pause click: the
+        // wheel survives alone.
+        let (mut rec, mut host, settings) = started_recorder(0);
+        rec.on_mouse_wheel(
+            5,
+            5,
+            WheelScroll {
+                code: M::Wheel,
+                raw_delta: 120,
+                units_per_notch: WINDOWS_WHEEL_DELTA,
+                use_current_position: false,
+            },
+            &host,
+            &settings,
+        );
+        click(&mut rec, &mut host, &settings, 20, 10);
+        rec.pause();
+        rec.trim_last_mouse_clicks(&host, &settings);
+        host.tick_ms = 100;
+        rec.resume(&host);
+        assert_eq!(codes(&rec.stop()), vec![M::Wheel]);
     }
 
     /// Keyboard analogue of the mouse trim gate: the pause/stop
