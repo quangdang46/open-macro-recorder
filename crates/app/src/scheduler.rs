@@ -1016,8 +1016,10 @@ fn invalid_hourly_interval_for(
 /// refused instead of being silently replaced by another day.
 /// That includes a plainly incomplete statement (a month-year
 /// with the day missing, a day-month with the year missing),
-/// a stated date with trailing junk attached, and a month
-/// name in another language.
+/// a stated date with trailing junk attached, a month
+/// name in another language, and a plainly stated date with
+/// leading junk or a weekday name in any language in front
+/// of it (`junk 2099-06-10`, `Montag, 2099-06-10`).
 fn invalid_first_run(m: &ScheduledMacro) -> Option<String> {
     if first_run_parsed(m).is_some() || !date_shaped_first_run(m.first_run.trim()) {
         return None;
@@ -1058,9 +1060,11 @@ fn invalid_first_run(m: &ScheduledMacro) -> Option<String> {
 /// day-month with a component missing), a stated date with
 /// trailing junk attached, and a non-English month-name,
 /// CJK (`2099年2月30日`) or Vietnamese (`30 tháng 2 năm
-/// 2099`) statement are shaped too. A bare year, a bare
-/// time and an unknown month word are not shaped and keep
-/// the garbage fallback.
+/// 2099`) statement are shaped too, as is a plainly stated
+/// date behind leading junk or a weekday name in any
+/// language (see [`leading_junk_first_run`]). A bare year, a
+/// bare time and an unknown month word are not shaped and
+/// keep the garbage fallback.
 fn date_shaped_first_run(s: &str) -> bool {
     if date_shaped_exact(s) || incomplete_numeric_first_run(s) {
         return true;
@@ -1089,7 +1093,399 @@ fn date_shaped_first_run(s: &str) -> bool {
             return true;
         }
     }
+    leading_junk_first_run(s)
+}
+
+/// A plainly stated date behind leading junk: `junk
+/// 2099-06-10`, `date: 2099-02-30`, `#2099-06-10`,
+/// `x2099-06-10`, `junk 30 Feb 2099`, or a weekday name in
+/// any language in front of a numeric date (`Montag,
+/// 2099-06-10`, `lundi 10/06/2099`, `thứ hai, 2099-06-10`,
+/// `月曜日 2099-06-10` — the English weekday prefix was
+/// already recognised before a month-name date, but not
+/// before a numeric one, and no other language's weekday
+/// was recognised at all). The parser declines the whole
+/// string, so without this such an entry took the fallback
+/// day while `apply` reported success, exactly like the
+/// trailing-junk forms above.
+///
+/// The leading scan is deliberately narrower than the
+/// trailing one, so harmless garbage keeps the specified
+/// fallback: the statement behind the junk must be a
+/// complete date (or a month-name/CJK/Vietnamese statement,
+/// complete or plainly incomplete — the month word is what
+/// makes the intent plain), a strongly incomplete numeric
+/// statement (a 4-digit year with its month, an ISO week,
+/// or a day-month one of whose components cannot be a
+/// month), or any plainly incomplete statement behind a
+/// recognised weekday name, which supplies the date
+/// context a bare fragment lacks. Weak fragments behind
+/// generic junk stay garbage (`junk 5 2099`, `junk 2099
+/// 06`, `junk 02.06`, `version 1.2` — as likely a version
+/// or a room number as a date, and `Mayonnaise 5 2099`
+/// must not become one), as do a bare year or time behind
+/// junk or a weekday (`junk 2099`, `Monday 09:15`), and a
+/// compact date fused into an alphanumeric token
+/// (`abc20990610` reads as an identifier; the same digits
+/// as their own token, `junk 20990610`, state the compact
+/// date the standalone form already states). Junk fused
+/// directly to a month name (`junkFeb 2099`) or to the
+/// digits of a date (`1232099-06-10`) is likewise
+/// identifier-shaped and stays garbage. Both scans are
+/// bounded like the trailing one: junk or a statement
+/// past the bound is not scanned.
+fn leading_junk_first_run(s: &str) -> bool {
+    /// A candidate that is only a compact date token
+    /// (`20990610`, `2099060`, optionally `Z`-suffixed):
+    /// clear as its own token, identifier-like when fused
+    /// to leading letters.
+    fn compact_only(candidate: &str) -> bool {
+        let digits = candidate.strip_suffix(['Z', 'z']).unwrap_or(candidate);
+        matches!(digits.len(), 7 | 8) && digits.bytes().all(|c| c.is_ascii_digit())
+    }
+    /// An incomplete numeric statement strong enough to
+    /// state its intent behind generic junk (see above).
+    fn strong_incomplete(candidate: &str) -> bool {
+        let mut groups: Vec<(usize, u32)> = Vec::new();
+        let mut current: Option<(usize, u32)> = None;
+        for c in candidate.chars() {
+            if let Some(d) = c.to_digit(10) {
+                let (len, value) = current.get_or_insert((0, 0));
+                *len += 1;
+                *value = value.saturating_mul(10).saturating_add(d);
+            } else if let Some(group) = current.take() {
+                groups.push(group);
+            }
+        }
+        if let Some(group) = current {
+            groups.push(group);
+        }
+        let separated = candidate
+            .chars()
+            .any(|c| matches!(c, '-' | '/' | '.' | '_'));
+        // A 4-digit year with a non-space separator or an
+        // ISO week marker (`2099-06`, `06/2099`, `2099-`,
+        // `2099W`); the space-separated spellings (`2099
+        // 06`, `5 2099`) are the weak forms kept as garbage.
+        if groups.iter().any(|(len, _)| *len == 4)
+            && (separated || candidate.chars().any(|c| matches!(c, 'W' | 'w')))
+        {
+            return true;
+        }
+        // A day-month one of whose components cannot be a
+        // month (`30/02`, `02-30`); both-short forms
+        // (`02.06`, `1.2`) stay version-like garbage.
+        separated
+            && groups.len() == 2
+            && groups.iter().all(|(len, _)| *len <= 2)
+            && groups.iter().any(|(_, value)| *value > 12)
+    }
+
+    for (start, ch) in s.char_indices() {
+        if start == 0 {
+            continue;
+        }
+        if start > 160 {
+            break;
+        }
+        if !(ch.is_ascii_digit() || ch.is_alphabetic() || matches!(ch, '+' | '-')) {
+            continue;
+        }
+        let prefix = &s[..start];
+        let suffix = &s[start..];
+        let prev = prefix.chars().last().unwrap_or(' ');
+        let separated = !prev.is_alphanumeric();
+        if !separated {
+            // Fused junk: only a letter/digit boundary (or a
+            // sign) can start the statement, plus a weekday
+            // fused to a month name (`MontagFeb 2099`).
+            let boundary = (prev.is_alphabetic() && ch.is_ascii_digit())
+                || (prev.is_ascii_digit() && ch.is_alphabetic())
+                || matches!(ch, '+' | '-');
+            if !boundary
+                && !(prev.is_alphabetic() && ch.is_alphabetic() && prefix_ends_with_weekday(prefix))
+            {
+                continue;
+            }
+        }
+        let weekday = prefix_ends_with_weekday(prefix);
+        // Punctuation-only junk (`#`, `@`, `(`, `"`) in front
+        // of an incomplete statement is a quoted/bracketed
+        // date, not a word that could make it a version.
+        let punct_only = {
+            let trimmed = prefix.trim();
+            !trimmed.is_empty() && trimmed.chars().all(|c| !c.is_alphanumeric())
+        };
+        // The statement may itself carry trailing junk
+        // (`junk 2099-06-10 xyz`), so every proper prefix
+        // of the suffix is a candidate too, bounded like
+        // the trailing scan.
+        let mut ends: Vec<usize> = suffix
+            .char_indices()
+            .map(|(end, _)| end)
+            .filter(|end| *end >= 3 && *end <= 160)
+            .collect();
+        if suffix.len() <= 160 {
+            ends.push(suffix.len());
+        }
+        for end in ends {
+            let candidate = suffix[..end].trim_end();
+            if candidate.len() < 3 {
+                continue;
+            }
+            if date_shaped_exact(candidate) {
+                if compact_only(candidate) && !separated && !weekday {
+                    continue;
+                }
+                return true;
+            }
+            if incomplete_numeric_first_run(candidate) {
+                // A compact `yyyyMM` behind punctuation is
+                // as likely a hashtag/room number; behind a
+                // weekday it states its month.
+                let compact_month =
+                    candidate.len() == 6 && candidate.bytes().all(|c| c.is_ascii_digit());
+                if (weekday || (punct_only && !compact_month)) || strong_incomplete(candidate) {
+                    return true;
+                }
+            }
+        }
+    }
     false
+}
+
+/// Whether `prefix` ends with a weekday name — English or
+/// another language, full or abbreviated, optionally behind
+/// an article or other junk (`am Montag, `, `junk Monday
+/// `) — so an incomplete statement behind it still has its
+/// date context. The name must start at a word boundary, so
+/// a longer word merely ending in one does not count.
+fn prefix_ends_with_weekday(prefix: &str) -> bool {
+    const WEEKDAYS: &[&str] = &[
+        // English.
+        "monday",
+        "mon",
+        "tuesday",
+        "tue",
+        "tues",
+        "wednesday",
+        "wed",
+        "thursday",
+        "thu",
+        "thur",
+        "thurs",
+        "friday",
+        "fri",
+        "saturday",
+        "sat",
+        "sunday",
+        "sun",
+        // German / Dutch.
+        "montag",
+        "dienstag",
+        "mittwoch",
+        "donnerstag",
+        "freitag",
+        "samstag",
+        "sonnabend",
+        "sonntag",
+        "mo",
+        "di",
+        "mi",
+        "do",
+        "fr",
+        "sa",
+        "so",
+        "maandag",
+        "dinsdag",
+        "woensdag",
+        "donderdag",
+        "vrijdag",
+        "zaterdag",
+        "zondag",
+        "ma",
+        "wo",
+        "vr",
+        "za",
+        "zo",
+        // French.
+        "lundi",
+        "mardi",
+        "mercredi",
+        "jeudi",
+        "vendredi",
+        "samedi",
+        "dimanche",
+        "lun",
+        "mar",
+        "mer",
+        "jeu",
+        "ven",
+        "sam",
+        "dim",
+        // Spanish / Portuguese / Italian.
+        "lunes",
+        "martes",
+        "miércoles",
+        "miercoles",
+        "jueves",
+        "viernes",
+        "sábado",
+        "sabado",
+        "domingo",
+        "mié",
+        "mie",
+        "jue",
+        "vie",
+        "sáb",
+        "sab",
+        "dom",
+        "segunda-feira",
+        "terça-feira",
+        "terca-feira",
+        "quarta-feira",
+        "quinta-feira",
+        "sexta-feira",
+        "segunda",
+        "terça",
+        "terca",
+        "quarta",
+        "quinta",
+        "sexta",
+        "seg",
+        "ter",
+        "qua",
+        "qui",
+        "sex",
+        "lunedì",
+        "lunedi",
+        "martedì",
+        "martedi",
+        "mercoledì",
+        "mercoledi",
+        "giovedì",
+        "giovedi",
+        "venerdì",
+        "venerdi",
+        "domenica",
+        "gio",
+        // Polish.
+        "poniedziałek",
+        "poniedzialek",
+        "wtorek",
+        "środa",
+        "sroda",
+        "czwartek",
+        "piątek",
+        "piatek",
+        "sobota",
+        "niedziela",
+        "pon",
+        "wt",
+        "śr",
+        "sr",
+        "czw",
+        "pt",
+        "sob",
+        "niedz",
+        // Russian / Ukrainian.
+        "понедельник",
+        "вторник",
+        "среда",
+        "четверг",
+        "пятница",
+        "суббота",
+        "воскресенье",
+        "пн",
+        "вт",
+        "ср",
+        "чт",
+        "пт",
+        "сб",
+        "вс",
+        "понеділок",
+        "вівторок",
+        "середа",
+        "четвер",
+        "пʼятниця",
+        "п'ятниця",
+        "субота",
+        "неділя",
+        "нд",
+        // Vietnamese (multi-word and numbered forms).
+        "thứ hai",
+        "thứ ba",
+        "thứ tư",
+        "thứ năm",
+        "thứ sáu",
+        "thứ bảy",
+        "chủ nhật",
+        "thứ 2",
+        "thứ 3",
+        "thứ 4",
+        "thứ 5",
+        "thứ 6",
+        "thứ 7",
+        // CJK.
+        "月曜日",
+        "火曜日",
+        "水曜日",
+        "木曜日",
+        "金曜日",
+        "土曜日",
+        "日曜日",
+        "月曜",
+        "火曜",
+        "水曜",
+        "木曜",
+        "金曜",
+        "土曜",
+        "日曜",
+        "星期一",
+        "星期二",
+        "星期三",
+        "星期四",
+        "星期五",
+        "星期六",
+        "星期日",
+        "星期天",
+        "周一",
+        "周二",
+        "周三",
+        "周四",
+        "周五",
+        "周六",
+        "周日",
+        "周天",
+        "礼拜一",
+        "礼拜二",
+        "礼拜三",
+        "礼拜四",
+        "礼拜五",
+        "礼拜六",
+        "礼拜日",
+        "礼拜天",
+        "월요일",
+        "화요일",
+        "수요일",
+        "목요일",
+        "금요일",
+        "토요일",
+        "일요일",
+    ];
+    let trimmed = prefix
+        .trim_end_matches(|c: char| c.is_whitespace() || matches!(c, ',' | ':' | ';' | '.' | '-'))
+        .to_lowercase();
+    if trimmed.is_empty() {
+        return false;
+    }
+    WEEKDAYS.iter().any(|weekday| {
+        trimmed.ends_with(weekday)
+            && trimmed[..trimmed.len() - weekday.len()]
+                .chars()
+                .last()
+                .is_none_or(|c| !c.is_alphabetic())
+    })
 }
 
 /// A plainly incomplete numeric date statement: a year and
@@ -22940,6 +23336,182 @@ mod tests {
             first_run_local_date("2099-06-10T09:15:00"),
             Some((2099, 6, 10))
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The rejection must not stop at a statement that starts
+    /// the string either. A hand-edited `FirstRun` with
+    /// leading junk in front of a plainly stated date (`junk
+    /// 2099-06-10`, `date: 2099-02-30`, `#2099-06-10`,
+    /// `x2099-06-10`), or a weekday name in another language
+    /// in front of a numeric date (`Montag, 2099-06-10`,
+    /// `lundi 10/06/2099`, `thứ hai, 2099-06-10`) — and the
+    /// English weekday before a numeric date, which was
+    /// likewise unrecognised — took the same silent fallback
+    /// as the trailing-junk forms: OneTime ~5 minutes out or
+    /// recurring with no start boundary, `apply` reporting
+    /// success. Such entries are rejected like the others,
+    /// including a plainly incomplete statement behind a
+    /// recognised weekday. The specified fallbacks stay:
+    /// supported forms, empty, and garbage that does not
+    /// plainly state a date — a weak fragment behind generic
+    /// junk (`junk 5 2099`, `junk 02.06`, `version 1.2`), a
+    /// bare year/time behind junk or a weekday, an unknown
+    /// month word, and a compact date fused into an
+    /// alphanumeric token (`abc20990610`) all still apply.
+    #[test]
+    fn crafted_leading_junk_and_non_english_weekday_first_run_is_rejected() {
+        let dir = tmpdir("invalid_first_run_leading");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mcr = dir.join("dated.mcr");
+        fs::write(&mcr, "DELAY : 1\n").unwrap();
+        let rec = Rec::default();
+        let env = test_env(rec.clone(), dir.join("LaunchAgents"));
+        let store = ScheduledMacros::at_path(dir.join("scheduled.json"));
+
+        for first_run in [
+            // Leading junk before a plainly stated date,
+            // valid or not, separated or fused.
+            "junk 2099-06-10",
+            "junk 2099-06-10T09:15:00",
+            "junk: 2099-02-30",
+            "date: 2099-06-10",
+            "start=2099-06-10",
+            "on 2099-06-10",
+            "at 2099-06-10 09:15",
+            "123 2099-06-10",
+            "#2099-06-10",
+            "@2099-06-10T09:15:00",
+            "(2099-06-10)",
+            "[2099-06-10]",
+            "\"2099-06-10\"",
+            "x2099-06-10",
+            "junk2099-06-10",
+            "junk 30 Feb 2099",
+            "junk Feb 30, 2099",
+            "junk 30. Februar 2099",
+            "junk Feb 2099",
+            "junk 2099-W06-1",
+            "junk 2099-060",
+            "junk 2099/06/10",
+            "junk 30/02/2099",
+            "junk 20990610",
+            "junk 2099060",
+            "junk 2099-06-10 xyz",
+            // Leading junk before a strongly incomplete
+            // statement.
+            "junk 2099-06",
+            "junk 06/2099",
+            "junk 2099-W06-",
+            "junk 30/02",
+            // Weekday names in other languages (and English
+            // before a numeric date) before a stated date.
+            "Monday, 2099-06-10",
+            "Mon 2099-06-10",
+            "Montag, 2099-06-10",
+            "maandag 2099-06-10",
+            "lundi 10/06/2099",
+            "lunes, 2099-06-10",
+            "segunda-feira, 2099-06-10",
+            "lunedì 2099-06-10",
+            "poniedziałek, 2099-06-10",
+            "понедельник, 2099-06-10",
+            "понеділок, 2099-06-10",
+            "thứ hai, 2099-06-10",
+            "Chủ nhật, 30 tháng 2 năm 2099",
+            "月曜日 2099-06-10",
+            "星期一 2099-06-10",
+            "월요일 2099-06-10",
+            "Montag, 30. Februar 2099",
+            "lundi 30 juin 2099",
+            "понедельник, 30 февраля 2099",
+            // A plainly incomplete statement behind a
+            // recognised weekday, including weak fragments
+            // generic junk does not make into a date.
+            "Montag, 2099-06",
+            "Montag, 02.06",
+            "am Montag, 02.06",
+            "Montag2099-06",
+            "lundi, juin 2099",
+            "thứ hai, 02.06",
+            "thứ 2, 2099-06",
+        ] {
+            let mut m = file_entry(&mcr.to_string_lossy(), Frequency::OneTime);
+            m.first_run = first_run.into();
+            match store.apply(&m, &env) {
+                ApplyOutcome::Failed(e) => {
+                    assert!(e.contains("FirstRun"), "{first_run}: {e}")
+                }
+                other => panic!("{first_run} must fail, got {other:?}"),
+            }
+            assert_eq!(
+                first_run_local_date(first_run),
+                None,
+                "{first_run} must not prefill a picked date"
+            );
+        }
+        assert!(rec.calls().is_empty(), "{:?}", rec.calls());
+        assert!(store.all.is_empty(), "{:?}", store.all);
+        assert!(!dir.join("scheduled.json").exists());
+
+        // Supported forms and the specified fallbacks still
+        // apply, including garbage that merely resembles a
+        // date without plainly stating one.
+        for first_run in [
+            "2099-06-10T09:15:00",
+            "2099-06-10T09:15:00+07:00",
+            "2099-06-10",
+            "",
+            "not-a-date",
+            "garbage",
+            "hello world",
+            "1.2.3",
+            "version 1.2.3",
+            "version 1.2",
+            "09:15:00",
+            "junk 09:15",
+            "Monday 09:15",
+            "Monday",
+            "Montag",
+            "2099",
+            "junk 2099",
+            "2025 report",
+            "version 2",
+            "30 Smarch 2099",
+            "junk 30 Smarch 2099",
+            "Mayonnaise 5 2099",
+            "06-99",
+            "junk 5 2099",
+            "junk 2099 06",
+            "junk 02.06",
+            "junk 209906",
+            "#209906",
+            "abc20990610",
+            "abc2099060",
+        ] {
+            let mut valid = file_entry(&mcr.to_string_lossy(), Frequency::Daily);
+            valid.first_run = first_run.into();
+            assert_eq!(
+                store.apply(&valid, &env),
+                ApplyOutcome::Applied,
+                "{first_run:?}"
+            );
+        }
+        assert_eq!(
+            first_run_local_date("2099-06-10T09:15:00"),
+            Some((2099, 6, 10))
+        );
+
+        // A recorded registration for an entry hand-edited
+        // into one of these forms warns on the gate-skip path
+        // instead of staying silent.
+        let mut invalid = file_entry(&mcr.to_string_lossy(), Frequency::Daily);
+        invalid.first_run = "Montag, 2099-06-10".into();
+        let warning = store
+            .apply_all_gate_skip_warning(&invalid, &env, Some(true))
+            .expect("recorded registration + weekday-led date warns");
+        assert!(warning.contains("FirstRun"), "{warning}");
         let _ = fs::remove_dir_all(&dir);
     }
 

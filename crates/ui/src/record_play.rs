@@ -3952,19 +3952,39 @@ mod tests {
     fn pause_toggle_hotkey_trims_key_event() {
         let (app, _host) = test_app();
         app.record_start_replace();
+        // Genuine pair first: with only the trigger chord in the
+        // list the trimmer's specified `len <= 2` guard leaves it
+        // whole, so the chord alone never exercised the trim.
+        app.record_key_event(0x41, KeyboardEventType::KeyDown);
+        app.record_key_event(0x41, KeyboardEventType::KeyUp);
         app.record_key_event(0x11, KeyboardEventType::KeyDown); // Ctrl-ish
         app.record_key_event(0x52, KeyboardEventType::KeyDown); // R-ish
         app.record_pause_toggle_hotkey();
         assert!(app.record_state().paused);
         assert_eq!(app.record_state().pause_button_text(), "Resume recording");
         // Events while paused are dropped.
-        app.record_key_event(0x41, KeyboardEventType::KeyDown);
+        app.record_key_event(0x42, KeyboardEventType::KeyDown);
         app.record_pause_toggle_hotkey();
         assert!(!app.record_state().paused);
         app.record_stop_from_strip();
-        // The pause hotkey's own key events were trimmed; remaining are
-        // at most stray delays — small list either way.
-        assert!(app.command_count() <= 3);
+        // The pause hotkey's own chord was trimmed whole (key and
+        // modifier down), the paused event never landed, and no
+        // holder was left unmatched for stop to pair: exactly the
+        // genuine pair remains.
+        let keys = app.with_collection(|c| {
+            c.commands()
+                .iter()
+                .filter_map(|cmd| cmd.lock().unwrap().keyboard_key_info())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(
+            keys,
+            vec![
+                (0x41, KeyboardEventType::KeyDown),
+                (0x41, KeyboardEventType::KeyUp),
+            ]
+        );
+        assert_eq!(app.command_count(), 2);
     }
 
     #[test]
@@ -4022,7 +4042,10 @@ mod tests {
     fn stop_while_paused_keeps_last_recorded_commands() {
         // Abort hotkey while paused: the gate is closed, so the abort
         // chord never entered the list — the finish trim must not eat
-        // the last genuine key event instead.
+        // the last genuine key event instead. The 0x41 holder was
+        // still down when the pause landed, so stop pairs it with a
+        // synthesized release rather than ending the macro on an
+        // orphan down; nothing genuine is removed.
         let (app, _host) = test_app();
         app.record_start_replace();
         app.record_key_event(0x41, KeyboardEventType::KeyDown);
@@ -4032,10 +4055,26 @@ mod tests {
         assert!(app.record_state().paused);
         app.record_stop_from_hotkey();
         assert!(!app.is_recording());
-        assert_eq!(app.command_count(), 3);
+        let keys = app.with_collection(|c| {
+            c.commands()
+                .iter()
+                .filter_map(|cmd| cmd.lock().unwrap().keyboard_key_info())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(
+            keys,
+            vec![
+                (0x41, KeyboardEventType::KeyDown),
+                (0x42, KeyboardEventType::KeyDown),
+                (0x42, KeyboardEventType::KeyUp),
+                (0x41, KeyboardEventType::KeyUp),
+            ]
+        );
+        assert_eq!(app.command_count(), 4);
 
         // Strip Stop while paused: same for the mouse-click trim —
-        // the stop click was gated off, the recorded click pair stays.
+        // the stop click was gated off, the recorded click pair
+        // stays, and the pause-held 0x41 pairs at stop as above.
         let (app, _host) = test_app();
         app.record_start_replace();
         app.record_key_event(0x41, KeyboardEventType::KeyDown);
@@ -4045,7 +4084,35 @@ mod tests {
         assert!(app.record_state().paused);
         app.record_stop_from_strip();
         assert!(!app.is_recording());
-        assert_eq!(app.command_count(), 3);
+        let (keys, codes) = app.with_collection(|c| {
+            let mut keys = Vec::new();
+            let mut codes = Vec::new();
+            for cmd in c.commands() {
+                let g = cmd.lock().unwrap();
+                if let Some(k) = g.keyboard_key_info() {
+                    keys.push(k);
+                }
+                if let Some(code) = g.mouse_event_code() {
+                    codes.push(code);
+                }
+            }
+            (keys, codes)
+        });
+        assert_eq!(
+            keys,
+            vec![
+                (0x41, KeyboardEventType::KeyDown),
+                (0x41, KeyboardEventType::KeyUp),
+            ]
+        );
+        assert_eq!(
+            codes,
+            vec![
+                MouseEventCodes::LeftButtonDown,
+                MouseEventCodes::LeftButtonUp,
+            ]
+        );
+        assert_eq!(app.command_count(), 4);
     }
 
     #[test]
