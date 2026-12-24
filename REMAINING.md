@@ -7,6 +7,32 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Three more audit slices merged 2026-12-24
+  (merged head 8333fa77, targeted green `-j1`:
+  engine clipboard 122/0, engine recording
+  81/0, app first_run 17/0): pausing/stopping
+  when the strip click is the only recorded
+  command no longer leaves an orphan mouse-down
+  (or a synthesized click on resume/stop) - the
+  mouse trim reaches index 0 and recognises a
+  raw double-click press; TYPE TEXT adopts a
+  copy landing between its clipboard clear,
+  write and paste as the new snapshot instead
+  of overwriting it or pasting it into the
+  target, and pastes nothing (with a warning)
+  if the clipboard keeps changing; scheduler
+  FirstRun scan bounds (8192-byte junk window,
+  160-byte statement) are pinned as deliberate
+  and dense junk inside the bound no longer
+  costs seconds per validate. Residuals:
+  check-to-act clipboard gaps without an atomic
+  conditional clear/write, same-text copy on
+  counter-less backends (Linux), DELAY left by
+  a strip-click-only pause, chord modifier
+  outside the trim scan window, FirstRun date
+  after 8192 bytes of junk still falls back,
+  DOC-20, maintainer decisions,
+  glyph/halftone oracle.
+- Three more audit slices merged 2026-12-24
   (merged head f03366e9, targeted green `-j1`:
   engine clipboard 119/0, engine recording
   79/0, app first_run 16/0; slice cross-checks
