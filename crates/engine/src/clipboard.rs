@@ -192,13 +192,15 @@ pub fn restore(snapshot: ClipboardSnapshot, host: &dyn PlatformHost) -> bool {
     }
 }
 
-/// The four lost-clipboard warnings, one per cause: an
+/// The five lost-clipboard warnings, one per cause: an
 /// unreadable snapshot, an incomplete all-formats snapshot, an
-/// oversize snapshot, and a restore write that did not land.
-/// Distinct keys (and messages), so one cause never latches
-/// another's first warning; the shared list is also what a
-/// successful restore re-arms (see [`restore_or_warn`]).
-fn clipboard_loss_warnings() -> [(&'static str, String); 4] {
+/// oversize snapshot, a restore write that did not land, and
+/// a clipboard that changed under the dance so the restore
+/// was skipped to keep the newer contents. Distinct keys (and
+/// messages), so one cause never latches another's first
+/// warning; the shared list is also what a successful restore
+/// re-arms (see [`restore_or_warn`]).
+fn clipboard_loss_warnings() -> [(&'static str, String); 5] {
     [
         (
             "type-text-clipboard-snapshot-unreadable",
@@ -229,7 +231,45 @@ fn clipboard_loss_warnings() -> [(&'static str, String); 4] {
              contents, so the clipboard may no longer hold them"
                 .to_string(),
         ),
+        (
+            "type-text-clipboard-changed-during-type",
+            "TYPE TEXT did not restore the previous clipboard \
+             contents because the clipboard changed while it \
+             was typing, so the newer contents were kept"
+                .to_string(),
+        ),
     ]
+}
+
+/// Whether the clipboard's text channel positively differs
+/// from `expected` — what the dance itself last left there
+/// (the cleared state, or the typed text). The dance holds
+/// the clipboard for over a second after its write, longer
+/// while the write retries, and a copy made in that window
+/// is newer than the snapshot: restoring over it would
+/// silently destroy a deliberate copy to put back older
+/// contents. Only positive evidence counts: a read that
+/// produces no text (`Text(None)` — no backend, or the read
+/// failed) cannot tell a newer copy from a transient
+/// failure, so the restore proceeds as before rather than
+/// sacrificing the snapshot to every unreadable moment; a
+/// current text longer than `expected` (`TooLarge` at that
+/// cap) is provably not what the dance left. The read is
+/// capped at `expected`'s length, so checking never
+/// materializes a newer copy larger than the typed text.
+/// A NUL in `expected` truncates the text channel on some
+/// backends, so its pre-NUL prefix also counts as unchanged.
+fn clipboard_changed_since(host: &dyn PlatformHost, expected: &str) -> bool {
+    match host.clipboard_get_text_capped(expected.len()) {
+        ClipboardTextRead::TooLarge => true,
+        ClipboardTextRead::Text(Some(current)) => {
+            current != expected
+                && expected
+                    .split_once('\0')
+                    .is_none_or(|(prefix, _)| current != prefix)
+        }
+        ClipboardTextRead::Text(None) => false,
+    }
 }
 
 /// Restore the dance's snapshot, warning when the restore
@@ -257,13 +297,35 @@ fn clipboard_loss_warnings() -> [(&'static str, String); 4] {
 /// warns again (as a distinct occurrence line, within the
 /// warning gate's dialog caps) instead of staying silent for
 /// the host's whole lifetime.
-fn restore_or_warn(snapshot: ClipboardSnapshot, host: &dyn PlatformHost) {
+///
+/// `expected` is what the dance itself last left on the
+/// clipboard's text channel, when it knows (`None` when its
+/// clear never landed, so the pre-dance contents may still
+/// be in place and putting the snapshot back over them is
+/// the intended restore). When the text channel positively
+/// differs from `expected`, something newer was copied
+/// while the dance ran: the restore — fallback text
+/// included — is skipped so the newer copy survives, and
+/// the un-restored snapshot warns under its own key, in
+/// addition to any snapshot-time loss, since they report
+/// different losses.
+fn restore_or_warn(snapshot: ClipboardSnapshot, host: &dyn PlatformHost, expected: Option<&str>) {
     let loss = match &snapshot {
         ClipboardSnapshot::Text(None) => Some(0),
         ClipboardSnapshot::Incomplete { .. } => Some(1),
         ClipboardSnapshot::TooLarge { .. } => Some(2),
         _ => None,
     };
+    if expected.is_some_and(|expected| clipboard_changed_since(host, expected)) {
+        let warnings = clipboard_loss_warnings();
+        if let Some(loss) = loss {
+            let (key, msg) = warnings[loss].clone();
+            host.queue_backend_warning(key, msg);
+        }
+        let (key, msg) = warnings[4].clone();
+        host.queue_backend_warning(key, msg);
+        return;
+    }
     if restore(snapshot, host) {
         for (key, msg) in clipboard_loss_warnings() {
             host.forget_backend_warning(key, &msg);
@@ -788,16 +850,23 @@ pub fn type_text_via_clipboard(
     if playback.is_stopped() {
         return;
     }
-    // Fallible clear, result deliberately ignored: a failed clear
-    // is moot when the set below lands (the write replaces the
-    // clipboard contents either way, so the paste still gets the
-    // typed text), and when the set also fails that failure warns
-    // once and the snapshot restore runs. The plain clear would
-    // additionally self-report on some backends — a spurious
-    // warning when the set then succeeds, a duplicate when it
-    // fails — the same split CLEAR CLIPBOARD uses.
+    // Fallible clear, failure deliberately not warned about
+    // here: a failed clear is moot when the set below lands
+    // (the write replaces the clipboard contents either way,
+    // so the paste still gets the typed text), and when the
+    // set also fails that failure warns once and the snapshot
+    // restore runs. The plain clear would additionally
+    // self-report on some backends — a spurious warning when
+    // the set then succeeds, a duplicate when it fails — the
+    // same split CLEAR CLIPBOARD uses. The result still
+    // matters for the restore: it says whether the cleared
+    // state is what the dance left on the clipboard, which
+    // is how a newer copy made during the dance is told from
+    // the dance's own contents at restore time.
+    let mut expected: Option<String> = None;
     if host.clipboard_try_clear() {
         host.forget_backend_warning_key(WARN_CLEAR_FAILED);
+        expected = Some(String::new());
     }
     if playback.is_stopped() {
         // The abort landed inside the clear: restore the
@@ -805,17 +874,20 @@ pub fn type_text_via_clipboard(
         // format for TYPE DATE / compiled TYPE ENVIRONMENT can
         // fail, and that failure must not surface for a command
         // the user already stopped).
-        restore_or_warn(snapshot, host);
+        restore_or_warn(snapshot, host, expected.as_deref());
         return;
     }
     let text = text();
     if playback.is_stopped() {
-        restore_or_warn(snapshot, host);
+        restore_or_warn(snapshot, host, expected.as_deref());
         return;
     }
     let written = set_clipboard_value_stoppable(&text, host, Some(&*playback));
+    if written {
+        expected = Some(text.clone());
+    }
     if playback.is_stopped() {
-        restore_or_warn(snapshot, host);
+        restore_or_warn(snapshot, host, expected.as_deref());
         return;
     }
     if !written {
@@ -832,17 +904,17 @@ pub fn type_text_via_clipboard(
              nothing was pasted"
                 .to_string(),
         );
-        restore_or_warn(snapshot, host);
+        restore_or_warn(snapshot, host, expected.as_deref());
         return;
     }
     pause_execution(100, 0, Some(&*playback));
     if playback.is_stopped() {
-        restore_or_warn(snapshot, host);
+        restore_or_warn(snapshot, host, expected.as_deref());
         return;
     }
     send_control_v(host, playback);
     pause_execution(1000, 0, None);
-    restore_or_warn(snapshot, host);
+    restore_or_warn(snapshot, host, expected.as_deref());
 }
 
 /// Port of `PasteCommand.ProcessCommand` — just the Ctrl+V sequence.
@@ -1148,6 +1220,11 @@ mod tests {
         /// overwriting the clipboard between our write and any
         /// (nonexistent) read-back.
         concurrent_overwrite: Mutex<Option<String>>,
+        /// When set, `clipboard_try_clear` leaves this text in
+        /// place instead of the cleared state — models the user
+        /// copying something new while the dance is between its
+        /// clear and its write/restore.
+        copy_after_clear: Mutex<Option<String>>,
         reads: AtomicU64,
         /// When set, injecting the paste modifier's KeyDown flips
         /// this stop flag — an abort landing in the first 100 ms
@@ -1191,7 +1268,9 @@ mod tests {
         /// `Partial` (a format could not be copied).
         formats_partial: AtomicBool,
         /// When set, every capped text read reports `TooLarge`
-        /// (a clipboard past any cap the caller passes).
+        /// (a clipboard past any cap the caller passes). A
+        /// successful clear/write replaces those contents, so
+        /// it clears the flag like a real clipboard would.
         text_too_large: AtomicBool,
         /// When set, every capped text read produces no text
         /// (`Text(None)` — no backend / the read failed), whatever
@@ -1213,6 +1292,7 @@ mod tests {
                 try_fails: AtomicUsize::new(0),
                 gate_free: AtomicBool::new(true),
                 concurrent_overwrite: Mutex::new(None),
+                copy_after_clear: Mutex::new(None),
                 reads: AtomicU64::new(0),
                 stop_on_modifier_down: Mutex::new(None),
                 stop_on_read: Mutex::new(None),
@@ -1309,6 +1389,10 @@ mod tests {
             *self.concurrent_overwrite.lock().unwrap() = Some(text.to_string());
             self
         }
+        fn copy_after_clear(self, text: &str) -> Self {
+            *self.copy_after_clear.lock().unwrap() = Some(text.to_string());
+            self
+        }
         fn entries(&self) -> Vec<String> {
             self.log.lock().unwrap().clone()
         }
@@ -1380,6 +1464,7 @@ mod tests {
                 self.try_fails.fetch_sub(1, Ordering::Relaxed);
                 return false;
             }
+            self.text_too_large.store(false, Ordering::Relaxed);
             *self.text.lock().unwrap() = text.to_string();
             if let Some(other) = self.concurrent_overwrite.lock().unwrap().clone() {
                 *self.text.lock().unwrap() = other;
@@ -1437,7 +1522,11 @@ mod tests {
             if self.clear_fails.load(Ordering::Relaxed) {
                 return false;
             }
+            self.text_too_large.store(false, Ordering::Relaxed);
             self.text.lock().unwrap().clear();
+            if let Some(other) = self.copy_after_clear.lock().unwrap().clone() {
+                *self.text.lock().unwrap() = other;
+            }
             true
         }
         fn clipboard_try_restore_text(&self, text: &str) -> bool {
@@ -1917,12 +2006,12 @@ mod tests {
         // from the first, or the GUI's seen-warning set would
         // swallow the re-queued identical text.
         let host = MockHost::new(false).with_text("keep").restore_fails();
-        restore_or_warn(ClipboardSnapshot::Text(Some("keep".into())), &host);
-        restore_or_warn(ClipboardSnapshot::Text(Some("keep".into())), &host);
+        restore_or_warn(ClipboardSnapshot::Text(Some("keep".into())), &host, None);
+        restore_or_warn(ClipboardSnapshot::Text(Some("keep".into())), &host, None);
         assert_eq!(host.warnings().len(), 1, "warnings {:?}", host.warnings());
         // Recovery: a restore that lands re-arms the warning.
         host.restore_fails.store(false, Ordering::Relaxed);
-        restore_or_warn(ClipboardSnapshot::Text(Some("keep".into())), &host);
+        restore_or_warn(ClipboardSnapshot::Text(Some("keep".into())), &host, None);
         assert_eq!(host.warnings().len(), 1, "warnings {:?}", host.warnings());
         // A different cause is not latched by the restore-failed
         // warning: each loss kind warns on its own first time.
@@ -1931,14 +2020,16 @@ mod tests {
                 fallback_text: None,
             },
             &host,
+            None,
         );
         restore_or_warn(
             ClipboardSnapshot::Incomplete {
                 fallback_text: None,
             },
             &host,
+            None,
         );
-        restore_or_warn(ClipboardSnapshot::Text(None), &host);
+        restore_or_warn(ClipboardSnapshot::Text(None), &host, None);
         let keys: Vec<String> = host.warnings().into_iter().map(|w| w.0).collect();
         assert_eq!(
             keys,
@@ -1952,15 +2043,16 @@ mod tests {
         // The next successful restore re-arms every loss kind:
         // a second too-large loss and a second failed restore
         // both warn again, as distinct occurrence lines.
-        restore_or_warn(ClipboardSnapshot::Text(Some("keep".into())), &host);
+        restore_or_warn(ClipboardSnapshot::Text(Some("keep".into())), &host, None);
         restore_or_warn(
             ClipboardSnapshot::TooLarge {
                 fallback_text: None,
             },
             &host,
+            None,
         );
         host.restore_fails.store(true, Ordering::Relaxed);
-        restore_or_warn(ClipboardSnapshot::Text(Some("keep".into())), &host);
+        restore_or_warn(ClipboardSnapshot::Text(Some("keep".into())), &host, None);
         let warnings = host.warnings();
         assert_eq!(warnings.len(), 6, "warnings {warnings:?}");
         assert_eq!(warnings[4].0, "type-text-clipboard-snapshot-too-large");
@@ -3124,6 +3216,107 @@ mod tests {
         assert_eq!(
             keys,
             vec!["type-text-clipboard-snapshot-incomplete".to_string()]
+        );
+    }
+
+    #[test]
+    fn type_text_restore_keeps_newer_clipboard_copy_and_warns() {
+        // The dance holds the clipboard for ~1.1 s after its
+        // write (100 ms + chord + 1000 ms), longer when the
+        // write retries. A copy the user makes in that window
+        // is newer than the snapshot: restoring over it would
+        // silently destroy the deliberate copy to put back
+        // older contents. The restore must be skipped, the
+        // newer copy kept, and the un-restored snapshot
+        // surfaced once — without carrying either contents.
+        let host = MockHost::new(false)
+            .with_text("keep")
+            .overwrite_after_write("new copy");
+        let mut playback = MockPlayback::running();
+        type_text_via_clipboard(|| "typed".to_string(), &host, &mut playback);
+        assert_eq!(host.text.lock().unwrap().clone(), "new copy");
+        let warnings = host.warnings();
+        assert_eq!(warnings.len(), 1, "warnings {warnings:?}");
+        assert_eq!(warnings[0].0, "type-text-clipboard-changed-during-type");
+        assert!(!warnings[0].1.contains("keep"));
+        assert!(!warnings[0].1.contains("new copy"));
+
+        // A clean dance afterwards re-arms the warning, so a
+        // later newer copy warns again instead of the loss
+        // staying latched for the host's lifetime.
+        *host.concurrent_overwrite.lock().unwrap() = None;
+        type_text_via_clipboard(|| "typed".to_string(), &host, &mut playback);
+        assert_eq!(host.text.lock().unwrap().clone(), "new copy");
+        *host.concurrent_overwrite.lock().unwrap() = Some("newer copy".to_string());
+        type_text_via_clipboard(|| "typed".to_string(), &host, &mut playback);
+        assert_eq!(host.text.lock().unwrap().clone(), "newer copy");
+        let keys: Vec<String> = host.warnings().into_iter().map(|w| w.0).collect();
+        assert_eq!(
+            keys,
+            vec![
+                "type-text-clipboard-changed-during-type".to_string(),
+                "type-text-clipboard-changed-during-type".to_string(),
+            ]
+        );
+
+        // All-formats snapshot: the format restore is skipped
+        // the same way, not just the text fallback.
+        let host = MockHost::new(true)
+            .with_text("keep")
+            .overwrite_after_write("new copy");
+        let mut playback = MockPlayback::running();
+        type_text_via_clipboard(|| "typed".to_string(), &host, &mut playback);
+        assert_eq!(host.text.lock().unwrap().clone(), "new copy");
+        assert!(
+            !host.entries().iter().any(|e| e == "restore_formats"),
+            "entries {:?}",
+            host.entries()
+        );
+        let keys: Vec<String> = host.warnings().into_iter().map(|w| w.0).collect();
+        assert_eq!(
+            keys,
+            vec!["type-text-clipboard-changed-during-type".to_string()]
+        );
+
+        // Write never lands (contention gate) after the clear,
+        // and the user copies during that window: the cleared
+        // state is what the dance left, so the copy is newer
+        // and the snapshot restore must not overwrite it
+        // either. Both losses queue, like write+restore.
+        let host = MockHost::new(false)
+            .with_text("keep")
+            .copy_after_clear("new copy")
+            .contended();
+        let mut playback = MockPlayback::running();
+        type_text_via_clipboard(|| "typed".to_string(), &host, &mut playback);
+        assert_eq!(host.text.lock().unwrap().clone(), "new copy");
+        let keys: Vec<String> = host.warnings().into_iter().map(|w| w.0).collect();
+        assert_eq!(
+            keys,
+            vec![
+                "type-text-clipboard-write-failed".to_string(),
+                "type-text-clipboard-changed-during-type".to_string(),
+            ]
+        );
+
+        // Degraded (partial) snapshot plus a newer copy: the
+        // text fallback is not put back over the copy, and
+        // both the incomplete snapshot and the skipped
+        // restore surface — neither loss is silent.
+        let host = MockHost::new(true)
+            .with_text("keep")
+            .formats_partial()
+            .overwrite_after_write("new copy");
+        let mut playback = MockPlayback::running();
+        type_text_via_clipboard(|| "typed".to_string(), &host, &mut playback);
+        assert_eq!(host.text.lock().unwrap().clone(), "new copy");
+        let keys: Vec<String> = host.warnings().into_iter().map(|w| w.0).collect();
+        assert_eq!(
+            keys,
+            vec![
+                "type-text-clipboard-snapshot-incomplete".to_string(),
+                "type-text-clipboard-changed-during-type".to_string(),
+            ]
         );
     }
 
