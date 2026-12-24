@@ -334,6 +334,58 @@ fn default_command(action_id: &str) -> Option<SharedCommand> {
     })
 }
 
+/// Fresh default row for a command name — the insert factories
+/// above keyed by the name a row reports instead of the insert
+/// action id. Used to clone a snapshot row whose own line does
+/// not parse back (see `AppState::clone_snapshot_row`): the
+/// logged field snapshot is applied over the default, so only
+/// types with an edit-dialog field snapshot need an entry; the
+/// fieldless types parse back from their bare keyword line.
+fn default_command_for_name(command_name: &str) -> Option<SharedCommand> {
+    default_command(match command_name {
+        "MOUSE" => "MouseCommand",
+        "KEYBOARD" => "KeyboardCommand",
+        "DELAY" => "DelayCommand",
+        "WAIT FOR WINDOW" => "WaitForWindowCommand",
+        "WAIT FOR USER" => "WaitForUserCommand",
+        "WAIT FOR PROCESS" => "WaitForProcessCommand",
+        "OPEN FILE" => "FileOpenCommand",
+        "COPY FILE" => "CopyFileCommand",
+        "DELETE FILE" => "DeleteFileCommand",
+        "IF FILE EXISTS" => "IfFileExistsCommand",
+        "CLOSE WINDOW" => "CloseWindowCommand",
+        "SWITCH TO WINDOW" => "SwitchToWindowCommand",
+        "MOVE WINDOW" => "MoveWindowCommand",
+        "IF WINDOW EXISTS" => "IfWindowExistsCommand",
+        "IF WINDOW IN FOCUS" => "IfWindowInFocusCommand",
+        "IF PROCESS EXISTS" => "IfProcessExistsCommand",
+        "SET CLIPBOARD" => "SetClipboardCommand",
+        "INCREMENT CLIPBOARD" => "IncrementClpbrdCommand",
+        "TYPE TEXT" => "TypeTextCommand",
+        "TYPE DATE" => "TypeDateCommand",
+        "TYPE ENVIRONMENT" => "TypeEnvirVar",
+        "FIND PIXEL" => "FindPixelCommand",
+        "IF PIXEL COLOR EQUALS" => "IfPixelColorCommand",
+        "IF PIXEL FOUND" => "IfPixelFoundCommand",
+        "FIND IMAGE" => "FindImageCommand",
+        "IF IMAGE" => "IfImageCommand",
+        "IF MESSAGE" => "IfMessageCommand",
+        "IF CLIPBOARD EQUALS" => "IfClipboardCommand",
+        "IF ITERATION EQUALS" => "IfCurIterCommand",
+        "REPEAT" => "RepeatCommand",
+        "GOTO" => "GotoCommand",
+        "LABEL" => "LabelCommand",
+        "COMMENT" => "CommentCommand",
+        "SHUTDOWN" => "ShutdownCommand",
+        "DIAL-UP/VPN" => "RASCommand",
+        "MESSAGE BOX" => "MessageBoxCommand",
+        "OPEN URL" => "URLCommand",
+        "PLAY MACRO" => "PlayMacroCommand",
+        "RUN CSHARP" => "RunCSharpCommand",
+        _ => return None,
+    })
+}
+
 /// Action ids that are verbatim `.mcr` command strings rather than class
 /// names — `MacroCommand.CreateFromCommandString("ENDIF")` etc.
 fn verbatim_command(action_id: &str) -> Option<SharedCommand> {
@@ -3027,15 +3079,18 @@ impl AppState {
     /// re-parsing it would invent rows, truncate that operand
     /// and lose dormant fields — restoring nothing is the
     /// fail-safe. A slot that can neither restore as the exact
-    /// object nor clone (its line does not parse back to the
-    /// same command type) is skipped for the same reason; its
-    /// neighbours still restore exactly.
+    /// object nor clone is skipped for the same reason; its
+    /// neighbours still restore exactly. Each restored row
+    /// carries its snapshot slot, so callers pair it with its
+    /// own original index — pairing the surviving rows with
+    /// the first indices instead would land a neighbour in a
+    /// skipped slot's place and shift the selection with it.
     fn restore_payload_rows(
         &self,
         payload: &str,
         fields: &[Option<EditDialogFields>],
         snapshot: &[SharedCommand],
-    ) -> Vec<SharedCommand> {
+    ) -> Vec<(usize, SharedCommand)> {
         let _ = payload;
         if snapshot.is_empty() {
             return Vec::new();
@@ -3063,9 +3118,26 @@ impl AppState {
                     .unwrap_or_else(|e| e.into_inner())
                     .apply_edit_dialog_fields(field);
             }
-            rows.push(row);
+            rows.push((slot, row));
         }
         rows
+    }
+
+    /// Split a restore into the rows and the original index of
+    /// each, aligned slot-for-slot (see
+    /// [`Self::restore_payload_rows`]). Slots past the recorded
+    /// indices keep no index; `restore_deleted_rows` puts such
+    /// surplus rows in as one block, as before.
+    fn split_restored_rows(
+        restored: Vec<(usize, SharedCommand)>,
+        indices: &[usize],
+    ) -> (Vec<SharedCommand>, Vec<usize>) {
+        let aligned: Vec<usize> = restored
+            .iter()
+            .filter_map(|(slot, _)| indices.get(*slot).copied())
+            .collect();
+        let rows: Vec<SharedCommand> = restored.into_iter().map(|(_, row)| row).collect();
+        (rows, aligned)
     }
 
     /// Clone one snapshot row into a fresh object carrying the
@@ -3083,34 +3155,70 @@ impl AppState {
     /// skips it in that mode, so apply the snapshot in hotkey
     /// mode first (writing the chord), then let the caller's
     /// apply flip it back to wait-for-anything, which leaves
-    /// the chord in place. `None` when the line does not parse
-    /// back to the same command type — the caller then skips
-    /// that slot rather than re-parsing the joined payload.
+    /// the chord in place.
+    ///
+    /// Some lines do not parse back at all: a raw operand
+    /// containing a newline ahead of required trailing fields
+    /// (a COPY FILE source filename, a MOVE WINDOW caption)
+    /// leaves the first line short of those fields, and an
+    /// image payload the parser rejects never re-reads. Those
+    /// slots used to be skipped, losing the row. They clone
+    /// from a fresh default row of the same type with the
+    /// field snapshot applied instead — the snapshot carries
+    /// every editable field, dormant ones included — accepted
+    /// only when the clone reads the same fields back, so a
+    /// mismatched snapshot can never fabricate a default row.
+    /// `None` only when neither path reproduces the row; the
+    /// caller then skips that slot rather than re-parsing the
+    /// joined payload.
     fn clone_snapshot_row(
         cmd: &SharedCommand,
         field: Option<&EditDialogFields>,
     ) -> Option<SharedCommand> {
-        let (name, line) = {
+        let (name, line, own_fields) = {
             let c = cmd.lock().unwrap_or_else(|e| e.into_inner());
-            (c.command_name(), c.to_line())
+            (c.command_name(), c.to_line(), c.edit_dialog_fields())
         };
-        let clone = Self::deserialize_commands(&line).into_iter().next()?;
-        if clone
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .command_name()
-            != name
-        {
-            return None;
+        // The logged snapshot is the authority; the row's own
+        // fields only fill in when the logged slot is missing.
+        let field = field.cloned().or(own_fields);
+        let seed_wait_chord = |clone: &SharedCommand, field: &Option<EditDialogFields>| {
+            if let Some(EditDialogFields::WaitForUser(f)) = field {
+                if f.wait_for_anything {
+                    let mut hotkey_mode = *f;
+                    hotkey_mode.wait_for_anything = false;
+                    clone
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .apply_edit_dialog_fields(&EditDialogFields::WaitForUser(hotkey_mode));
+                }
+            }
+        };
+        if let Some(clone) = Self::deserialize_commands(&line).into_iter().next() {
+            if clone
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .command_name()
+                == name
+            {
+                seed_wait_chord(&clone, &field);
+                return Some(clone);
+            }
         }
-        if let Some(EditDialogFields::WaitForUser(f)) = field {
-            if f.wait_for_anything {
-                let mut hotkey_mode = *f;
-                hotkey_mode.wait_for_anything = false;
-                clone
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .apply_edit_dialog_fields(&EditDialogFields::WaitForUser(hotkey_mode));
+        let clone = default_command_for_name(name)?;
+        {
+            let c = clone.lock().unwrap_or_else(|e| e.into_inner());
+            if c.command_name() != name {
+                return None;
+            }
+            drop(c);
+            seed_wait_chord(&clone, &field);
+            let field = field?;
+            let mut c = clone.lock().unwrap_or_else(|e| e.into_inner());
+            c.apply_edit_dialog_fields(&field);
+            let read_back = c.edit_dialog_fields()?;
+            if format!("{read_back:?}") != format!("{field:?}") {
+                return None;
             }
         }
         Some(clone)
@@ -3145,17 +3253,17 @@ impl AppState {
             // have been non-contiguous — a block insert at the
             // first index would reorder the document).
             UndoActionKind::DeleteCommands => {
-                let cmds = self.restore_payload_rows(
+                let restored_rows = self.restore_payload_rows(
                     &action.commands_str,
                     &action.row_fields,
                     &action.row_snapshot,
                 );
+                let (cmds, indices) = Self::split_restored_rows(restored_rows, &action.indices);
                 // `BulkAddCommands` builds fresh `ListViewItem`s
                 // (`IndentCount` = 0) then `RedrawListViewIndent(index)`;
                 // surviving selection/focus shift past each insert,
                 // then the restored rows become the selection.
-                let (at, restored) =
-                    self.restore_deleted_rows(&cmds, &action.indices, action.index);
+                let (at, restored) = self.restore_deleted_rows(&cmds, &indices, action.index);
                 self.undo.set_rows(action_pos, &cmds);
                 // Earlier entries logged against the originals
                 // (e.g. the paste that
@@ -3195,13 +3303,15 @@ impl AppState {
                     self.dirty = true;
                 }
                 if let Some(replaced) = &action.replaced {
-                    let cmds = self.restore_payload_rows(
+                    let restored_rows = self.restore_payload_rows(
                         &replaced.commands_str,
                         &replaced.fields,
                         &replaced.snapshot,
                     );
+                    let (cmds, indices) =
+                        Self::split_restored_rows(restored_rows, &replaced.indices);
                     let (first, restored) =
-                        self.restore_deleted_rows(&cmds, &replaced.indices, action.index);
+                        self.restore_deleted_rows(&cmds, &indices, action.index);
                     if !cmds.is_empty() {
                         self.dirty = true;
                     }
@@ -3289,11 +3399,15 @@ impl AppState {
                 }
             }
             UndoActionKind::AddCommands => {
-                let cmds = self.restore_payload_rows(
-                    &action.commands_str,
-                    &action.row_fields,
-                    &action.row_snapshot,
-                );
+                let cmds: Vec<SharedCommand> = self
+                    .restore_payload_rows(
+                        &action.commands_str,
+                        &action.row_fields,
+                        &action.row_snapshot,
+                    )
+                    .into_iter()
+                    .map(|(_, row)| row)
+                    .collect();
                 let at = action.index.min(self.collection.len());
                 let n = cmds.len();
                 indent_note_insert(&self.collection, at, &cmds);
@@ -3332,11 +3446,15 @@ impl AppState {
                         self.dirty = true;
                     }
                 }
-                let cmds = self.restore_payload_rows(
-                    &action.commands_str,
-                    &action.row_fields,
-                    &action.row_snapshot,
-                );
+                let cmds: Vec<SharedCommand> = self
+                    .restore_payload_rows(
+                        &action.commands_str,
+                        &action.row_fields,
+                        &action.row_snapshot,
+                    )
+                    .into_iter()
+                    .map(|(_, row)| row)
+                    .collect();
                 let at = action.index.min(self.collection.len());
                 let n = cmds.len();
                 indent_note_insert(&self.collection, at, &cmds);
@@ -10251,10 +10369,12 @@ mod tests {
         for fields in [Vec::new(), vec![None], vec![None, None, None]] {
             let rows = state.restore_payload_rows(&payload, &fields, &snapshot);
             assert_eq!(rows.len(), 2, "fields len {}", fields.len());
-            assert!(Arc::ptr_eq(&rows[0], &snapshot[0]));
-            assert!(Arc::ptr_eq(&rows[1], &snapshot[1]));
+            assert_eq!(rows[0].0, 0);
+            assert_eq!(rows[1].0, 1);
+            assert!(Arc::ptr_eq(&rows[0].1, &snapshot[0]));
+            assert!(Arc::ptr_eq(&rows[1].1, &snapshot[1]));
             assert_eq!(
-                rows[1].lock().unwrap().to_line(),
+                rows[1].1.lock().unwrap().to_line(),
                 "PLAY MACRO : a\nBREAKPOINT"
             );
         }
@@ -10273,6 +10393,127 @@ mod tests {
         let rows = state.restore_payload_rows("PLAY MACRO : a\nBREAKPOINT\nELSE", &[], &[]);
         assert!(rows.is_empty());
         assert!(state.restore_payload_rows("", &[], &[]).is_empty());
+    }
+
+    #[test]
+    fn delete_undo_clones_copy_file_row_whose_source_spans_lines() {
+        // A COPY FILE source filename may contain a newline (a
+        // legal filename picked from disk); its `to_line()` writes
+        // it raw before the destination field, so the first line
+        // alone ("COPY FILE : a") does not parse back — the
+        // destination field is missing — and the continuation is
+        // not a command either. When that slot cannot restore as
+        // the exact object (the same object is still live at the
+        // end of the document), cloning by line alone fails and
+        // the slot used to be skipped: the row was lost and its
+        // non-contiguous neighbours were paired with the wrong
+        // original indices, landing the last neighbour in the
+        // skipped row's place. The clone must come back exact
+        // from the logged field snapshot instead.
+        use openrecorder_engine::command::{CopyFileDialogFields, EditDialogFields};
+        let mut state = state_with_commands(&[
+            "COMMENT : a",
+            "COMMENT : s1",
+            "COPY FILE : a.mcr : dest.mcr",
+            "COMMENT : s2",
+            "COMMENT : c",
+        ]);
+        let copy = state.collection().get(2).cloned().unwrap();
+        copy.lock()
+            .unwrap()
+            .apply_edit_dialog_fields(&EditDialogFields::CopyFile(CopyFileDialogFields {
+                from_filename: "a\nBREAKPOINT".to_string(),
+                to_filename: "dest.mcr".to_string(),
+            }));
+        // The same object stays live past the deleted selection.
+        state.collection_mut().add(copy.clone());
+        state.set_selection(&[0, 2, 4]);
+        state.delete_selected(false);
+        assert_eq!(state.collection().len(), 3);
+        assert!(state.undo(), "undo delete");
+        let lines: Vec<String> = state
+            .collection()
+            .commands()
+            .iter()
+            .map(|c| c.lock().unwrap().to_line())
+            .collect();
+        assert_eq!(
+            lines,
+            vec![
+                "COMMENT : a".to_string(),
+                "COMMENT : s1".to_string(),
+                "COPY FILE : a\nBREAKPOINT : dest.mcr".to_string(),
+                "COMMENT : s2".to_string(),
+                "COMMENT : c".to_string(),
+                "COPY FILE : a\nBREAKPOINT : dest.mcr".to_string(),
+            ]
+        );
+        assert_eq!(state.selection(), &[0, 2, 4]);
+        let restored = state.collection().get(2).cloned().unwrap();
+        assert!(
+            !Arc::ptr_eq(&restored, &copy),
+            "the restored slot must be a clone, not the live row object"
+        );
+        // Redo removes exactly the restored rows; a second undo
+        // brings the same three back at the same indices.
+        assert!(state.redo(), "redo delete");
+        assert_eq!(state.collection().len(), 3);
+        assert!(state.undo(), "undo delete again");
+        assert_eq!(state.collection().len(), 6);
+        assert_eq!(state.selection(), &[0, 2, 4]);
+    }
+
+    #[test]
+    fn edit_replace_then_undo_redo_delete_restores_row_once() {
+        // Insert a FIND IMAGE row (its edit dialog replaces the
+        // row object on OK), delete it together with two
+        // non-contiguous neighbours, undo the delete, then edit
+        // the restored row so its object is swapped. Walking the
+        // insert entries back and forth must keep every entry
+        // pointing at the live object: redoing the delete removes
+        // the row (not just its neighbours), and undoing it again
+        // restores each row once at its original index — never a
+        // duplicate clone of a row that is still live, and never
+        // a neighbour shifted into the edited row's place.
+        let mut state = state_with_commands(&["COMMENT : a", "COMMENT : s1"]);
+        state.set_current_index(Some(1));
+        let _ = state.insert_command("FindImageCommand");
+        state.confirm_dialog();
+        state.set_clipboard_text("COMMENT : s2\r\nCOMMENT : c\r\n");
+        state.paste();
+        assert_eq!(
+            names(&state),
+            vec!["COMMENT", "COMMENT", "FIND IMAGE", "COMMENT", "COMMENT"]
+        );
+        state.set_selection(&[0, 2, 4]);
+        state.delete_selected(false);
+        assert_eq!(names(&state), vec!["COMMENT", "COMMENT"]);
+        assert!(state.undo(), "undo delete");
+        assert_eq!(state.collection().len(), 5);
+        // Edit the restored FIND IMAGE row: the dialog swaps in a
+        // fresh row object.
+        let _ = state.edit_command(2);
+        let edited = mcr::parse_multiline("FIND IMAGE :  : 0 : 7 : ")
+            .unwrap()
+            .remove(0);
+        state.replace_command(2, edited);
+        state.confirm_dialog();
+        assert!(state.undo(), "undo paste");
+        assert!(state.undo(), "undo insert");
+        assert_eq!(names(&state), vec!["COMMENT", "COMMENT"]);
+        assert!(state.redo(), "redo insert");
+        assert!(state.redo(), "redo paste");
+        assert_eq!(state.collection().len(), 5);
+        assert!(state.redo(), "redo delete");
+        assert_eq!(
+            state.collection().to_lines(),
+            "COMMENT : s1\nCOMMENT : s2\n",
+            "redo delete must remove the edited row too"
+        );
+        assert!(state.undo(), "undo delete again");
+        assert_eq!(state.collection().len(), 5);
+        assert_eq!(names(&state)[2], "FIND IMAGE");
+        assert_eq!(state.selection(), &[0, 2, 4]);
     }
 
     #[test]
