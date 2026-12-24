@@ -7,6 +7,33 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Three more audit slices merged 2026-12-24
+  (merged head 0519fb62, targeted green `-j1`:
+  engine display_text/macro_path/recent/bounded
+  61/0, ui dialog_text/display_name 14/0 Xvfb):
+  display elision (`bounded_display_line/text`,
+  `bounded_title_line`, licensing display name)
+  never splits a grapheme cluster or a rendered
+  escape at the cut (regional-indicator pairs,
+  ZWJ/tag sequences, orphan combining marks at
+  a middle-elision tail, truncated `\u{...}`);
+  the Windows mangled-write guard parses
+  `GLOBALROOT` prefixes (Mup/Lanman/WebDav
+  server/share skipped like UNC, DosDevices
+  aliases return to drive/UNC/device rules)
+  without letting reserved/ADS/trailing-dot
+  names through under them; Recent entries
+  with trailing-separator spellings (`a.mcr/`,
+  `a.mcr/.`) heal on load and record instead
+  of holding a dead slot and defeating dedup.
+  Residuals: verbatim (non-escape) cuts can
+  still split a grapheme; the Path-based
+  settings-store guard still over-flags exotic
+  GLOBALROOT save targets on Windows;
+  `save_recent_files` direct calls write
+  verbatim (healed on next load); DOC-20,
+  maintainer decisions, glyph/halftone oracle.
+
+- Three more audit slices merged 2026-12-24
   (merged head d6b1337f, targeted green `-j1`:
   engine macro_path/display_text 28/0, app
   file_assoc 26/0, ui file_drop 27/0 Xvfb):
