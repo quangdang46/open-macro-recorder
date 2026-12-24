@@ -7,6 +7,36 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Three more audit slices merged 2026-12-24
+  (merged head d6b1337f, targeted green `-j1`:
+  engine macro_path/display_text 28/0, app
+  file_assoc 26/0, ui file_drop 27/0 Xvfb):
+  the Windows mangled-write guard now parses
+  device/extended namespace prefixes
+  (`\\.\`, `\\?\`, UNC server/share inside
+  them, mixed separators) so ordinary targets
+  under `\\.\C:\...` are no longer refused
+  while device names under `\\.\UNC\...` and
+  `\\.\Volume{...}\` no longer slip through;
+  double-delivered file-drop gestures no
+  longer double-count overflow past the queue
+  bound and `./a.mcr` vs `a.mcr` de-duplicates
+  in the drop queue; `mimeapps.list` merging
+  drops lines GKeyFile would reject wholesale
+  (NBSP/em-space/U+2028/VT padding, ASCII
+  control in group names, invalid locale
+  charset in localised keys) instead of
+  preserving them verbatim and silently
+  losing the registered default. Residuals:
+  display elide can split an escape/combining
+  sequence at the cut (cosmetic); exotic
+  `\\?\GLOBALROOT\...` server/share may be
+  over-flagged; file-drop overflow memory is
+  capped at 4096 rejected paths; no
+  unregister API for the Linux association;
+  DOC-20, maintainer decisions,
+  glyph/halftone oracle.
+
+- Three more audit slices merged 2026-12-24
   (merged head 510102b5, targeted green `-j1`:
   app compile bin 28/0, ui open_documents 18/0
   Xvfb; slice macOS engine cross-check
