@@ -10347,6 +10347,21 @@ fn first_run_parsed(m: &ScheduledMacro) -> Option<NaiveDateTime> {
     // covers the `T`-separated `±HH:MM`/`Z` forms; the suffix parser
     // below adds the compact `±HHMM`/`±HH`/`Z` and space-separated
     // variants .NET also accepts.
+    //
+    // A fraction longer than 9 digits (`.1234567890`) is truncated
+    // to nanoseconds by every path here, and that is deliberately
+    // kept rather than rejected like the spellings
+    // [`invalid_first_run`] refuses: those are declined by the
+    // parser, so accepting them would mean the fallback day,
+    // whereas a long fraction parses to the stated instant within
+    // a nanosecond. Truncation never rounds, so it stays inside
+    // the stated second (`.9999999999` does not become the next
+    // day, `.0000000001` does not leave its second), whole-minute
+    // zone offsets preserve that under local conversion, and every
+    // consumer derives only the calendar date from `FirstRun` —
+    // the wall clock comes from `Time` — so the firing minute
+    // cannot move. Rejecting would instead break entries that
+    // currently apply on the correct day.
     let parsed = DateTime::parse_from_rfc3339(m.first_run.trim())
         .ok()
         // .NET offsets are bounded to ±14:00 (`DateTimeOffset`
@@ -12138,6 +12153,151 @@ mod tests {
         assert!(parse_naive_first_run("2024-02-29T09:15:00").is_some());
         assert!(parse_naive_first_run("2025-13-01T09:15:00").is_none());
         assert!(parse_naive_first_run("2025-06-10T25:15:00").is_none());
+    }
+
+    /// A `FirstRun` fraction longer than 9 digits is truncated
+    /// to nanoseconds on every parse path (naive, space-separated,
+    /// `Z`, colon/compact/bare offsets), not rejected like the
+    /// spellings the parser declines. That is the correct side of
+    /// the rejection policy: the stated instant is represented
+    /// within a nanosecond, truncation never rounds into the next
+    /// second, and consumers take only the calendar date from
+    /// `FirstRun` (the wall clock is `Time`), so no firing minute
+    /// or day can move — while rejecting would break entries that
+    /// currently apply on the correct day. The neighbouring
+    /// spellings that do state a different or nonexistent time
+    /// (a fraction of a minute, a comma fraction, a leap second,
+    /// Feb 30, an extra component) stay rejected even with a
+    /// long fraction attached.
+    #[test]
+    fn first_run_fraction_beyond_nanoseconds_truncates_without_moving_day() {
+        // Each long fraction parses exactly like its 9-digit
+        // truncation, with the same prefill date and the same
+        // OneTime/recurring boundaries.
+        let long_zero = format!("2099-06-10T09:15:00.{}", "0".repeat(5000));
+        let long_nine = format!("2099-06-10T09:15:00.{}", "9".repeat(5000));
+        for (long, truncated) in [
+            (
+                "2099-06-10T09:15:00.1234567890",
+                "2099-06-10T09:15:00.123456789",
+            ),
+            (
+                "2099-06-10T09:15:00.1234567899",
+                "2099-06-10T09:15:00.123456789",
+            ),
+            ("2099-06-10T09:15:00.0000000001", "2099-06-10T09:15:00"),
+            ("2099-06-10T09:15:00.0000000000", "2099-06-10T09:15:00"),
+            // No rounding up across the day boundary.
+            (
+                "2099-06-10T23:59:59.9999999999",
+                "2099-06-10T23:59:59.999999999",
+            ),
+            (
+                "2099-06-10 09:15:00.1234567890",
+                "2099-06-10 09:15:00.123456789",
+            ),
+            (
+                "2099-06-10T09:15:00.1234567890Z",
+                "2099-06-10T09:15:00.123456789Z",
+            ),
+            (
+                "2099-06-10T09:15:00.1234567890+07:00",
+                "2099-06-10T09:15:00.123456789+07:00",
+            ),
+            (
+                "2099-06-10T09:15:00.1234567890+0700",
+                "2099-06-10T09:15:00.123456789+0700",
+            ),
+            (
+                "2099-06-10T09:15:00.1234567890+07",
+                "2099-06-10T09:15:00.123456789+07",
+            ),
+            (
+                "2099-06-10 09:15:00.1234567890+07:00",
+                "2099-06-10 09:15:00.123456789+07:00",
+            ),
+            ("2099-06-10T9:5:3.1234567890", "2099-06-10T9:5:3.123456789"),
+            // A sub-nanosecond past midnight at the largest offset
+            // keeps the local date of the truncated instant.
+            (
+                "2099-06-10T00:00:00.0000000001+14:00",
+                "2099-06-10T00:00:00+14:00",
+            ),
+            (long_zero.as_str(), "2099-06-10T09:15:00"),
+            (long_nine.as_str(), "2099-06-10T09:15:00.999999999"),
+        ] {
+            let mut m = entry(Frequency::Daily);
+            m.first_run = long.into();
+            let mut want = entry(Frequency::Daily);
+            want.first_run = truncated.into();
+            assert_eq!(first_run_parsed(&m), first_run_parsed(&want), "{long:.60}");
+            assert!(first_run_parsed(&m).is_some(), "{long:.60}");
+            assert_eq!(invalid_first_run(&m), None, "{long:.60}");
+            assert_eq!(
+                first_run_local_date(long),
+                first_run_local_date(truncated),
+                "{long:.60}"
+            );
+            assert_eq!(
+                onetime_candidate(&m, 14, 30),
+                onetime_candidate(&want, 14, 30),
+                "{long:.60}"
+            );
+            assert_eq!(
+                recurring_start_boundary(&m, 14, 30),
+                recurring_start_boundary(&want, 14, 30),
+                "{long:.60}"
+            );
+        }
+        // The truncation itself, stated plainly.
+        let mut m = entry(Frequency::OneTime);
+        m.first_run = "2099-06-10T09:15:00.1234567899".into();
+        assert_eq!(
+            first_run_parsed(&m).unwrap().to_string(),
+            "2099-06-10 09:15:00.123456789"
+        );
+        m.first_run = "2099-06-10T09:15:00.0000000001".into();
+        assert_eq!(
+            first_run_parsed(&m).unwrap().to_string(),
+            "2099-06-10 09:15:00"
+        );
+        assert_eq!(
+            first_run_local_date("2099-06-10T23:59:59.9999999999"),
+            Some((2099, 6, 10))
+        );
+
+        // Such an entry still applies, on both a recurring and a
+        // OneTime registration.
+        let dir = tmpdir("first_run_long_fraction");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mcr = dir.join("dated.mcr");
+        fs::write(&mcr, "DELAY : 1\n").unwrap();
+        let rec = Rec::default();
+        let env = test_env(rec.clone(), dir.join("LaunchAgents"));
+        let store = ScheduledMacros::at_path(dir.join("scheduled.json"));
+        for frequency in [Frequency::Daily, Frequency::OneTime] {
+            let mut valid = file_entry(&mcr.to_string_lossy(), frequency);
+            valid.first_run = "2099-06-10T09:15:00.1234567890".into();
+            assert_eq!(store.apply(&valid, &env), ApplyOutcome::Applied);
+        }
+        let _ = fs::remove_dir_all(&dir);
+
+        // A long fraction does not rescue a spelling that states
+        // a different or nonexistent time.
+        for first_run in [
+            "2099-06-10T09:15.1234567890",
+            "2099-06-10T09:15:00,1234567890",
+            "2099-06-10T09:15:60.1234567890",
+            "2099-02-30T09:15:00.1234567890",
+            "2099-06-10T09:15:00.1234567890.456",
+        ] {
+            let mut m = entry(Frequency::OneTime);
+            m.first_run = first_run.into();
+            assert_eq!(first_run_parsed(&m), None, "{first_run}");
+            assert!(invalid_first_run(&m).is_some(), "{first_run}");
+            assert_eq!(first_run_local_date(first_run), None, "{first_run}");
+        }
     }
 
     #[test]
