@@ -14,7 +14,7 @@
 //! spec-faithful quirks preserved:
 //! - Undo is fine-grained add/delete tracking via serialized `.mcr` text
 //!, NOT whole-document snapshots. Undo of an add
-//!   deletes the commands; undo of a delete re-parses and re-inserts them.
+//!   deletes the commands; undo of a delete re-inserts the logged rows.
 //!   Every content mutator recomputes `dirty` against the last
 //!   saved/loaded content (the specified asymmetries — undo-of-add and
 //!   bulk delay/coordinate edits never marking dirty — silently
@@ -472,17 +472,17 @@ pub struct UndoAction {
     /// payload alone does not round-trip every editor state:
     /// `to_line()` omits a DELAY's dormant randomize tail when
     /// randomize is off, and the parser normalizes a non-wheel
-    /// MOUSE row's wheel delta to 0, so restoring by re-parse
-    /// alone silently rewrote those rows. Wherever a payload is
-    /// re-parsed to bring rows back, the snapshot is applied
-    /// over the fresh rows so they return exactly as logged.
+    /// MOUSE row's wheel delta to 0, so restoring from the
+    /// payload text alone silently rewrote those rows. The
+    /// snapshot is applied over the restored rows so they
+    /// return exactly as logged.
     /// `None` for rows with no edit-dialog fields.
     pub row_fields: Vec<Option<EditDialogFields>>,
     /// Strong snapshot of the payload row objects themselves,
     /// parallel to `rows` — add/delete/replace entries. Neither
     /// the serialized payload nor the field snapshot above
     /// round-trips every row: rows with no edit-dialog fields
-    /// (ELSE, ENDIF, BREAKPOINT, ...) restore by re-parse alone,
+    /// (ELSE, ENDIF, BREAKPOINT, ...) have no field snapshot,
     /// so a neighbouring payload line that spans lines (a raw
     /// filename containing a newline) shifts their slots and
     /// invents rows; and a dormant field the dialog apply guard
@@ -497,8 +497,14 @@ pub struct UndoAction {
     /// document (the entry no longer describes it), or repeated
     /// inside the snapshot itself, is cloned slot-for-slot
     /// instead of restored as the exact object, so two rows
-    /// never alias one command; only an empty/mismatched
-    /// snapshot falls back to re-parsing the payload.
+    /// never alias one command. The snapshot is the row-count
+    /// authority at restore time: a field snapshot of a
+    /// different length (no constructor produces one — both are
+    /// derived from the same rows) applies only to the slots it
+    /// covers, and an empty snapshot restores nothing rather
+    /// than re-parsing the payload, whose joined lines cannot
+    /// distinguish a raw operand spanning lines from extra
+    /// rows.
     pub row_snapshot: Vec<SharedCommand>,
     /// Pre/post-edit field snapshots of the edited rows,
     /// parallel to `rows` — [`UndoActionKind::EditCommands`]
@@ -2670,8 +2676,8 @@ impl AppState {
     /// Contiguous runs go in as one block so undoing a large
     /// contiguous delete stays a single splice, not a per-row
     /// memmove. With no recorded indices the payload goes in as
-    /// one block at `fallback`. Payload lines that failed to
-    /// re-parse drop out of `cmds`; any surplus restored rows go
+    /// one block at `fallback`. Restored rows that could not
+    /// come back drop out of `cmds`; any surplus restored rows go
     /// in as one block at the first deleted index. Returns the
     /// first restored index (for indent redraw / ensure-visible)
     /// plus the actual index of every restored row — logged
@@ -2736,7 +2742,7 @@ impl AppState {
     /// one. Without this the selection stayed empty (or on a
     /// survivor clicked after the delete), so the next
     /// edit/copy/delete silently acted on the wrong row or
-    /// nothing. An empty restore (payload re-parsed to nothing)
+    /// nothing. An empty restore (no rows came back)
     /// leaves the surviving selection untouched.
     fn select_restored_rows(&mut self, positions: &[usize]) {
         let len = self.collection.len();
@@ -2987,29 +2993,10 @@ impl AppState {
         }
     }
 
-    /// Apply logged field snapshots over rows just re-parsed from
-    /// a payload, slot-for-slot (see [`UndoAction::row_fields`]).
-    /// A count mismatch means a payload line dropped out of the
-    /// re-parse and slot alignment is unknown — leave the
-    /// re-parsed rows as they are rather than stamping one row's
-    /// fields onto its neighbour.
-    fn apply_row_fields(cmds: &[SharedCommand], fields: &[Option<EditDialogFields>]) {
-        if cmds.len() != fields.len() {
-            return;
-        }
-        for (cmd, field) in cmds.iter().zip(fields) {
-            if let Some(field) = field {
-                cmd.lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .apply_edit_dialog_fields(field);
-            }
-        }
-    }
-
     /// Rows to bring back for an add/delete/replace entry: the
-    /// exact logged objects when the snapshot is usable (see
-    /// [`UndoAction::row_snapshot`]), else the payload re-parsed
-    /// with the field snapshot applied, as before. A snapshot
+    /// exact logged objects from the snapshot (see
+    /// [`UndoAction::row_snapshot`]), with the logged field
+    /// snapshot applied over each slot it covers. A snapshot
     /// row already in the document means the entry no longer
     /// describes it (document replaced under the entry, the
     /// inverse removal found nothing) — inserting the same
@@ -3023,41 +3010,62 @@ impl AppState {
     /// apply guard skips. Slots that can come back as the exact
     /// object still do, so identity continuity with other
     /// entries is preserved wherever it is safe.
+    ///
+    /// The payload text is never re-parsed here. Every
+    /// constructor derives the snapshot and the field snapshot
+    /// from the same rows, so a length mismatch between them
+    /// cannot occur in practice; if one ever did, the snapshot
+    /// still defines the rows and a missing field slot simply
+    /// leaves that exact object's state as logged, instead of
+    /// discarding the whole snapshot for a joined re-parse. An
+    /// empty snapshot likewise restores nothing: with no exact
+    /// rows logged (an empty recording, a delete whose
+    /// selection had gone stale, a recording adopt whose
+    /// recorded rows were no longer in the merged document)
+    /// the joined payload cannot tell a raw operand spanning
+    /// lines (a multiline filename) from extra rows, so
+    /// re-parsing it would invent rows, truncate that operand
+    /// and lose dormant fields — restoring nothing is the
+    /// fail-safe. A slot that can neither restore as the exact
+    /// object nor clone (its line does not parse back to the
+    /// same command type) is skipped for the same reason; its
+    /// neighbours still restore exactly.
     fn restore_payload_rows(
         &self,
         payload: &str,
         fields: &[Option<EditDialogFields>],
         snapshot: &[SharedCommand],
     ) -> Vec<SharedCommand> {
-        if !snapshot.is_empty() && snapshot.len() == fields.len() {
-            let live: std::collections::HashSet<usize> = self
-                .collection
-                .commands()
-                .iter()
-                .map(|cmd| Arc::as_ptr(cmd) as *const () as usize)
-                .collect();
-            let mut seen = std::collections::HashSet::with_capacity(snapshot.len());
-            let mut rows = Vec::with_capacity(snapshot.len());
-            let mut cloned_all = true;
-            for (cmd, field) in snapshot.iter().zip(fields) {
-                let ptr = Arc::as_ptr(cmd) as *const () as usize;
-                if seen.insert(ptr) && !live.contains(&ptr) {
-                    rows.push(cmd.clone());
-                } else if let Some(clone) = Self::clone_snapshot_row(cmd, field.as_ref()) {
-                    rows.push(clone);
-                } else {
-                    cloned_all = false;
-                    break;
-                }
-            }
-            if cloned_all {
-                Self::apply_row_fields(&rows, fields);
-                return rows;
-            }
+        let _ = payload;
+        if snapshot.is_empty() {
+            return Vec::new();
         }
-        let cmds = Self::deserialize_commands(payload);
-        Self::apply_row_fields(&cmds, fields);
-        cmds
+        let live: std::collections::HashSet<usize> = self
+            .collection
+            .commands()
+            .iter()
+            .map(|cmd| Arc::as_ptr(cmd) as *const () as usize)
+            .collect();
+        let mut seen = std::collections::HashSet::with_capacity(snapshot.len());
+        let mut rows = Vec::with_capacity(snapshot.len());
+        for (slot, cmd) in snapshot.iter().enumerate() {
+            let field = fields.get(slot).and_then(|field| field.as_ref());
+            let ptr = Arc::as_ptr(cmd) as *const () as usize;
+            let row = if seen.insert(ptr) && !live.contains(&ptr) {
+                cmd.clone()
+            } else if let Some(clone) = Self::clone_snapshot_row(cmd, field) {
+                clone
+            } else {
+                continue;
+            };
+            if let Some(field) = field {
+                row.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .apply_edit_dialog_fields(field);
+            }
+            rows.push(row);
+        }
+        rows
     }
 
     /// Clone one snapshot row into a fresh object carrying the
@@ -3076,8 +3084,8 @@ impl AppState {
     /// mode first (writing the chord), then let the caller's
     /// apply flip it back to wait-for-anything, which leaves
     /// the chord in place. `None` when the line does not parse
-    /// back to the same command type — the caller then keeps
-    /// the previous joined-payload behaviour for the entry.
+    /// back to the same command type — the caller then skips
+    /// that slot rather than re-parsing the joined payload.
     fn clone_snapshot_row(
         cmd: &SharedCommand,
         field: Option<&EditDialogFields>,
@@ -3206,8 +3214,7 @@ impl AppState {
                     );
                     self.select_restored_rows(&restored);
                     if self.selection.is_empty() {
-                        // Nothing came back to re-select (payload
-                        // re-parsed to nothing): fall back to the
+                        // Nothing came back to re-select: fall back to the
                         // removal neighbour instead of no selection.
                         if let Some(at) = removed_at {
                             self.select_neighbour_after_removal(at);
@@ -3308,7 +3315,7 @@ impl AppState {
                 indent_redraw_from(&self.collection, at);
                 // Reveal the re-added selection even at the end
                 // of the list (see undo-of-delete); an empty
-                // re-parse restored nothing to reveal.
+                // restore has nothing to reveal.
                 if n > 0 {
                     self.pending_ensure_visible = Some(at);
                 }
@@ -6098,6 +6105,81 @@ impl AppState {
         }
     }
 
+    /// The recorded rows inside an adopted merge, for the undo
+    /// entry's identity/snapshot. Normally they are exactly
+    /// `merged[undo_index..undo_index + recorded_count]`, but
+    /// `undo_index` was resolved against the document as it was
+    /// when the recording finished merging, and that document
+    /// can change before the adopt runs (a load landing
+    /// mid-recording, a second session finishing first): the
+    /// slice can then fall outside `merged` or cover surviving
+    /// rows instead of the recorded ones. Logging an empty or
+    /// wrong snapshot left redo to re-parse the joined payload,
+    /// which invents rows from a raw operand spanning payload
+    /// lines and loses dormant fields. Recover the exact rows
+    /// instead: a contiguous run of `recorded_count` rows whose
+    /// serialization is exactly the recorded payload, closest
+    /// to the logged index. A valid slice is kept when no exact
+    /// run exists (the rows may have been mutated in place
+    /// since the payload was taken, so identity beats text);
+    /// no valid slice and no exact run means the recorded rows
+    /// are no longer in the merged document, and the entry
+    /// logs no rows rather than guessing.
+    fn recorded_rows_in_merged(
+        merged: &[SharedCommand],
+        undo_index: usize,
+        recorded_count: usize,
+        undo_payload: &str,
+    ) -> Vec<SharedCommand> {
+        if recorded_count == 0 {
+            return Vec::new();
+        }
+        let slice = undo_index
+            .checked_add(recorded_count)
+            .and_then(|end| merged.get(undo_index..end));
+        if let Some(slice) = slice {
+            if undo_payload.is_empty() || Self::serialize_commands(slice) == undo_payload {
+                return slice.to_vec();
+            }
+        }
+        if !undo_payload.is_empty() && recorded_count <= merged.len() {
+            // Row-boundary offsets into the serialized merged
+            // document, so a payload occurrence only counts when
+            // it starts and ends on row boundaries spanning
+            // exactly `recorded_count` rows — a raw operand
+            // containing a newline cannot fake a shorter run.
+            let mut offsets = Vec::with_capacity(merged.len() + 1);
+            let mut merged_text = String::new();
+            for cmd in merged {
+                offsets.push(merged_text.len());
+                merged_text.push_str(&cmd.lock().unwrap_or_else(|e| e.into_inner()).to_line());
+                merged_text.push('\n');
+            }
+            offsets.push(merged_text.len());
+            let mut best: Option<usize> = None;
+            for (pos, _) in merged_text.match_indices(undo_payload) {
+                let Ok(start) = offsets.binary_search(&pos) else {
+                    continue;
+                };
+                if start + recorded_count > merged.len()
+                    || offsets[start + recorded_count] != pos + undo_payload.len()
+                {
+                    continue;
+                }
+                let closer = best.is_none_or(|current| {
+                    start.abs_diff(undo_index) < current.abs_diff(undo_index)
+                });
+                if closer {
+                    best = Some(start);
+                }
+            }
+            if let Some(start) = best {
+                return merged[start..start + recorded_count].to_vec();
+            }
+        }
+        slice.map(<[SharedCommand]>::to_vec).unwrap_or_default()
+    }
+
     /// Recording-finished edge — the [`RecorderApp`] already merged the
     /// recorded commands into its own collection (the specified `BulkAddCommands`
     /// ran inside `RecordForm`); adopt the result verbatim: replace the
@@ -6151,10 +6233,8 @@ impl AppState {
             indent_note_insert(&self.collection, at, added);
             adopt_redraw = Some(at);
         }
-        let recorded_rows: Vec<SharedCommand> = merged
-            .get(undo_index..undo_index + recorded_count)
-            .unwrap_or(&[])
-            .to_vec();
+        let recorded_rows =
+            Self::recorded_rows_in_merged(&merged, undo_index, recorded_count, &undo_payload);
         self.collection.clear();
         for cmd in merged {
             self.collection.add(cmd);
@@ -10148,6 +10228,54 @@ mod tests {
     }
 
     #[test]
+    fn restore_payload_rows_mismatched_fields_restores_exact_snapshot() {
+        // No constructor produces a field snapshot whose length
+        // differs from the row snapshot (both derive from the
+        // same rows), but the restore must not discard exact
+        // rows for a joined re-parse if one ever did: the
+        // snapshot defines the rows, and a missing field slot
+        // leaves that exact object's state as logged. The
+        // joined payload here spans an extra line (multiline
+        // filename), so re-parsing it would invent a
+        // BREAKPOINT row and truncate the filename.
+        use openrecorder_engine::command::{EditDialogFields, PlayMacroDialogFields};
+        let state = state_with_commands(&["COMMENT : live"]);
+        let snapshot = mcr::parse_multiline("ELSE\nPLAY MACRO : a.mcr").unwrap();
+        snapshot[1]
+            .lock()
+            .unwrap()
+            .apply_edit_dialog_fields(&EditDialogFields::PlayMacro(PlayMacroDialogFields {
+                filename: "a\nBREAKPOINT".to_string(),
+            }));
+        let payload = AppState::serialize_joined(&snapshot);
+        for fields in [Vec::new(), vec![None], vec![None, None, None]] {
+            let rows = state.restore_payload_rows(&payload, &fields, &snapshot);
+            assert_eq!(rows.len(), 2, "fields len {}", fields.len());
+            assert!(Arc::ptr_eq(&rows[0], &snapshot[0]));
+            assert!(Arc::ptr_eq(&rows[1], &snapshot[1]));
+            assert_eq!(
+                rows[1].lock().unwrap().to_line(),
+                "PLAY MACRO : a\nBREAKPOINT"
+            );
+        }
+    }
+
+    #[test]
+    fn restore_payload_rows_empty_snapshot_restores_nothing() {
+        // An empty snapshot with a non-empty payload (a recording
+        // adopt whose recorded rows left the merged document)
+        // must not re-parse the joined payload: its lines cannot
+        // distinguish the multiline filename below from an extra
+        // BREAKPOINT row, so restoring from text would invent a
+        // row and truncate the filename. Restoring nothing is
+        // the fail-safe; an empty payload restores nothing too.
+        let state = state_with_commands(&["COMMENT : live"]);
+        let rows = state.restore_payload_rows("PLAY MACRO : a\nBREAKPOINT\nELSE", &[], &[]);
+        assert!(rows.is_empty());
+        assert!(state.restore_payload_rows("", &[], &[]).is_empty());
+    }
+
+    #[test]
     fn calc_duration_sums_selected_delays() {
         let mut state = state_with_commands(&["DELAY : 100", "COMMENT : x", "DELAY : 250"]);
         state.set_selection(&[0, 2]);
@@ -12409,6 +12537,59 @@ mod tests {
         // Undo removes the appended tail at the recorded index.
         state.undo();
         assert_eq!(names(&state), vec!["DELAY", "DELAY"]);
+    }
+
+    #[test]
+    fn adopt_recording_stale_undo_index_still_captures_recorded_rows() {
+        // `undo_index` was resolved against the document at
+        // merge time; if that document shrank before the adopt
+        // (a load landing mid-recording), the recorded slice
+        // falls outside `merged`. The entry must still capture
+        // the exact recorded rows — an empty snapshot left redo
+        // to re-parse the joined payload, inventing a
+        // BREAKPOINT row from the multiline filename below and
+        // truncating it, while undo's payload-text removal
+        // could not even find the rows to remove.
+        use openrecorder_engine::command::{EditDialogFields, PlayMacroDialogFields};
+        let mut state = state_with_commands(&["DELAY : 1"]);
+        let recorded = mcr::parse_multiline("PLAY MACRO : a.mcr\nELSE").unwrap();
+        recorded[0]
+            .lock()
+            .unwrap()
+            .apply_edit_dialog_fields(&EditDialogFields::PlayMacro(PlayMacroDialogFields {
+                filename: "a\nBREAKPOINT".to_string(),
+            }));
+        let payload = AppState::serialize_commands(&recorded);
+        let mut merged = state.collection().commands().to_vec();
+        merged.extend(recorded);
+        state.adopt_recording(merged, 9, payload, RecordMergeMode::Append, 2);
+        let lines = |state: &AppState| {
+            state
+                .collection()
+                .commands()
+                .iter()
+                .map(|c| c.lock().unwrap().to_line())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            lines(&state),
+            vec![
+                "DELAY : 1".to_string(),
+                "PLAY MACRO : a\nBREAKPOINT".to_string(),
+                "ELSE".to_string(),
+            ]
+        );
+        assert!(state.undo(), "undo removes the recorded rows");
+        assert_eq!(lines(&state), vec!["DELAY : 1".to_string()]);
+        assert!(state.redo(), "redo restores the exact recorded rows");
+        assert_eq!(
+            lines(&state),
+            vec![
+                "DELAY : 1".to_string(),
+                "PLAY MACRO : a\nBREAKPOINT".to_string(),
+                "ELSE".to_string(),
+            ]
+        );
     }
 
     #[test]
