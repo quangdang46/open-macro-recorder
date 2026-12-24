@@ -2180,44 +2180,55 @@ pub(crate) fn payload_name_kind(path: &Path) -> PayloadNameKind {
     let Some(name) = path.file_name() else {
         return PayloadNameKind::Other;
     };
-    payload_name_kind_for(name, cfg!(windows) && !has_windows_verbatim_prefix(path))
+    payload_name_kind_for(name, cfg!(windows), has_windows_verbatim_prefix(path))
 }
 
-/// Whether `path` carries the Windows verbatim (`\\?\`) prefix,
-/// which disables Win32 name normalization: a trailing dot or
-/// space is then part of the literal file name, exactly as on
-/// Linux/macOS. Forward slashes are accepted by Windows too.
+/// Whether `path` carries the Windows verbatim prefix, which
+/// disables Win32 name normalization: a trailing dot or space
+/// is then part of the literal file name, exactly as on
+/// Linux/macOS. Only the exact canonical backslash spelling
+/// skips normalization. Every other device-namespace spelling
+/// (`\\.\C:\...`, `\\.\UNC\...`, `//?/C:/...`, `//./C:/...`,
+/// mixed-separator `\\?/...` or `//?\...`) is normalized like
+/// an ordinary DOS/UNC path before the file is opened, so a
+/// trailing-dot spelling there still opens the canonical name.
 fn has_windows_verbatim_prefix(path: &Path) -> bool {
-    let bytes = path.as_os_str().as_encoded_bytes();
-    bytes.starts_with(br"\\?\") || bytes.starts_with(b"//?/")
+    path.as_os_str().as_encoded_bytes().starts_with(br"\\?\")
 }
 
-/// Classify one file-name component. With `windows_namespace`,
-/// the name is first reduced the way the Win32 namespace reduces
-/// it before opening the file, so a spelling Windows resolves to
-/// `x.mcrpack` / `x.mcr` classifies like that canonical name:
-/// an alternate-data-stream suffix (`x.mcr:stream`, `x.mcr:` and
-/// `x.mcr::$DATA` all address streams of `x.mcr`) is dropped,
-/// and trailing dots/spaces are stripped (`x.mcrpack.`,
-/// `x.mcrpack `, `x.mcr. .` open `x.mcrpack` / `x.mcr`).
-/// Without it the name is verbatim: on Linux/macOS `x.mcrpack.`
-/// is a different file from `x.mcrpack` and must not be folded
-/// into pack semantics (likewise `x.mcr:` is a literal name).
+/// Classify one file-name component. On Windows the name is
+/// first reduced the way Windows reduces it before opening the
+/// file, so a spelling Windows resolves to `x.mcrpack` /
+/// `x.mcr` classifies like that canonical name: an
+/// alternate-data-stream suffix (`x.mcr:stream`, `x.mcr:` and
+/// `x.mcr::$DATA` all address streams of `x.mcr`) is dropped —
+/// stream syntax is filesystem-level and applies under the
+/// verbatim prefix too, where a colon is still never a literal
+/// file-name character — and, unless `verbatim`, trailing
+/// dots/spaces are stripped (`x.mcrpack.`, `x.mcrpack `,
+/// `x.mcr. .` open `x.mcrpack` / `x.mcr`). A verbatim trailing
+/// dot/space stays literal (`x.mcrpack.` is then a different
+/// file from `x.mcrpack`, and `x.mcrpack.:stream` streams from
+/// that dotted host). Off Windows the name is literal
+/// throughout: `x.mcrpack.` is a different file and `x.mcr:` a
+/// literal name, neither folded into the canonical kind.
 /// Byte-wise ASCII matching is exact: `.`, `:` space and the
 /// extension letters are ASCII, distinct in both UTF-8 and the
 /// WTF-8 encoding `OsStr` uses on Windows.
-fn payload_name_kind_for(name: &std::ffi::OsStr, windows_namespace: bool) -> PayloadNameKind {
+fn payload_name_kind_for(name: &std::ffi::OsStr, windows: bool, verbatim: bool) -> PayloadNameKind {
     let mut bytes = name.as_encoded_bytes();
-    if windows_namespace {
+    if windows {
         // Drop the stream suffix first (`x.mcr:stream` hosts on
         // `x.mcr`), then strip the trailing dots/spaces Win32
-        // removes from the host name itself (`x.mcrpack.`,
-        // `x.mcrpack `, `x.mcr .`).
+        // normalization removes from the host name itself
+        // (`x.mcrpack.`, `x.mcrpack `, `x.mcr .`).
         if let Some(colon) = bytes.iter().position(|&b| b == b':') {
             bytes = &bytes[..colon];
         }
-        while matches!(bytes.last(), Some(b' ') | Some(b'.')) {
-            bytes = &bytes[..bytes.len() - 1];
+        if !verbatim {
+            while matches!(bytes.last(), Some(b' ') | Some(b'.')) {
+                bytes = &bytes[..bytes.len() - 1];
+            }
         }
     }
     // A leading-dot `.mcr` / `.mcrpack` name has NO
@@ -3464,7 +3475,7 @@ mod tests {
                 ("x.", Other),
             ] {
                 assert_eq!(
-                    payload_name_kind_for(std::ffi::OsStr::new(name), windows),
+                    payload_name_kind_for(std::ffi::OsStr::new(name), windows, false),
                     kind,
                     "{name:?} windows={windows}"
                 );
@@ -3506,16 +3517,15 @@ mod tests {
             ("   ", Other),
         ] {
             assert_eq!(
-                payload_name_kind_for(std::ffi::OsStr::new(name), true),
+                payload_name_kind_for(std::ffi::OsStr::new(name), true, false),
                 kind,
                 "{name:?} windows=true"
             );
         }
-        // Verbatim namespace (Linux/macOS, and `\\?\` paths on
-        // Windows): trailing dots/spaces and colons are literal
-        // name characters — `x.mcrpack.` is a different file
-        // from `x.mcrpack` and keeps plain-text semantics under
-        // `--play`; nothing is folded.
+        // Off Windows trailing dots/spaces and colons are
+        // literal name characters — `x.mcrpack.` is a different
+        // file from `x.mcrpack` and keeps plain-text semantics
+        // under `--play`; nothing is folded.
         for name in [
             "x.mcrpack.",
             "x.mcrpack ",
@@ -3526,25 +3536,78 @@ mod tests {
             "x.mcrpack:stream",
         ] {
             assert_eq!(
-                payload_name_kind_for(std::ffi::OsStr::new(name), false),
+                payload_name_kind_for(std::ffi::OsStr::new(name), false, false),
                 Other,
                 "{name:?} windows=false"
             );
         }
-        // The verbatim prefix itself is recognised in both slash
-        // spellings, and only at the very start.
+        // Windows verbatim (`\\?\C:\...`, `\\?\UNC\...`):
+        // trailing dots/spaces stay literal, so the dotted host
+        // is a different file — but stream syntax still applies,
+        // so a stream spelling classifies by its host. Before
+        // this split, `--play \\?\C:\x.mcrpack:$DATA` played
+        // the pack as plain text and the runner played
+        // `\\?\C:\x.mcr:stream` as a pack.
+        for (name, kind) in [
+            ("x.mcrpack.", Other),
+            ("x.mcrpack ", Other),
+            (".mcrpack.", Other),
+            ("x.mcr.", Other),
+            ("x.mcrpack:stream", McrPack),
+            ("x.mcrpack:", McrPack),
+            ("x.mcrpack::$DATA", McrPack),
+            (".mcrpack:stream", McrPack),
+            ("x.mcr:stream", Mcr),
+            ("x.mcr::$DATA", Mcr),
+            // The host keeps its literal trailing dot: a stream
+            // of the dotted file is not a stream of the pack.
+            ("x.mcrpack.:stream", Other),
+            ("x.mcr.:stream", Other),
+            ("x.txt:mcrpack", Other),
+        ] {
+            assert_eq!(
+                payload_name_kind_for(std::ffi::OsStr::new(name), true, true),
+                kind,
+                "{name:?} windows verbatim"
+            );
+        }
+        // Only the exact canonical `\\?\` prefix skips Win32
+        // normalization. Every other device-namespace spelling
+        // is normalized before the file is opened (separators
+        // canonicalised, trailing dots/spaces stripped), so it
+        // must classify like the canonical name: `\\.\C:\...`,
+        // `\\.\UNC\...`, `//?/C:/...`, `//./C:/...` and mixed
+        // `\\?/...` / `//?\...` all open `x.mcrpack` for a
+        // trailing-dot spelling, while `\\?\C:\x.mcrpack.` and
+        // `\\?\UNC\...\x.mcrpack.` name a literal trailing-dot
+        // file. Treating `//?/` as verbatim made `--play
+        // //?/C:/dir/x.mcrpack.` play the pack as plain text
+        // (trailer ignored) and the runner play `//?/C:/dir/x.mcr.`
+        // as a pack (trailer extracted, exit-0-on-empty).
         assert!(has_windows_verbatim_prefix(Path::new(
             r"\\?\C:\dir\x.mcrpack."
         )));
         assert!(has_windows_verbatim_prefix(Path::new(
-            "//?/C:/dir/x.mcrpack."
+            r"\\?\UNC\server\share\x.mcrpack."
         )));
-        assert!(!has_windows_verbatim_prefix(Path::new(
-            r"C:\dir\x.mcrpack."
-        )));
-        assert!(!has_windows_verbatim_prefix(Path::new(
-            r"dir\\?\x.mcrpack."
-        )));
+        for normalized in [
+            "//?/C:/dir/x.mcrpack.",
+            r"\\?/C:\dir\x.mcrpack.",
+            r"//?\C:\dir\x.mcrpack.",
+            r"\\.\C:\dir\x.mcrpack.",
+            "//./C:/dir/x.mcrpack.",
+            r"\\.\UNC\server\share\x.mcrpack.",
+            "//server/share/x.mcrpack.",
+            r"C:/dir/x.mcrpack.",
+            r"C:\dir/x.mcrpack.",
+            r"C:\dir\x.mcrpack.",
+            r"dir\\?\x.mcrpack.",
+        ] {
+            assert!(
+                !has_windows_verbatim_prefix(Path::new(normalized)),
+                "{normalized:?} is normalized by Windows, not verbatim"
+            );
+        }
     }
 
     #[cfg(not(windows))]

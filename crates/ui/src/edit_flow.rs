@@ -403,6 +403,10 @@ pub struct ReplacedRows {
     /// Edit-dialog field snapshot of each deleted row, parallel
     /// to the payload lines — see [`UndoAction::row_fields`].
     pub fields: Vec<Option<EditDialogFields>>,
+    /// Strong snapshot of the deleted row objects themselves,
+    /// parallel to the payload lines — see
+    /// [`UndoAction::row_snapshot`].
+    pub snapshot: Vec<SharedCommand>,
 }
 
 /// Stored indent of one row a reorder affected, before and after
@@ -474,6 +478,25 @@ pub struct UndoAction {
     /// over the fresh rows so they return exactly as logged.
     /// `None` for rows with no edit-dialog fields.
     pub row_fields: Vec<Option<EditDialogFields>>,
+    /// Strong snapshot of the payload row objects themselves,
+    /// parallel to `rows` — add/delete/replace entries. Neither
+    /// the serialized payload nor the field snapshot above
+    /// round-trips every row: rows with no edit-dialog fields
+    /// (ELSE, ENDIF, BREAKPOINT, ...) restore by re-parse alone,
+    /// so a neighbouring payload line that spans lines (a raw
+    /// filename containing a newline) shifts their slots and
+    /// invents rows; and a dormant field the dialog apply guard
+    /// skips (a WAIT FOR USER chord kept while waiting for any
+    /// input — the parser does not read it back either) is lost
+    /// even though the snapshot carries it. Restoring the exact
+    /// objects closes both: the field snapshot is still applied
+    /// over them first, so a mutation while the row was out of
+    /// the document (playback writing a prompted clipboard
+    /// value) does not ride back in, while guard-skipped dormant
+    /// state stays as logged. Falls back to re-parse when a
+    /// snapshot row is already in the document (the entry no
+    /// longer describes it) or the snapshot is empty.
+    pub row_snapshot: Vec<SharedCommand>,
     /// Pre/post-edit field snapshots of the edited rows,
     /// parallel to `rows` — [`UndoActionKind::EditCommands`]
     /// only, empty otherwise. Bulk edits only touch DELAY/MOUSE
@@ -547,6 +570,12 @@ impl UndoEngine {
             )
             .saturating_add(
                 action
+                    .row_snapshot
+                    .len()
+                    .saturating_mul(std::mem::size_of::<SharedCommand>()),
+            )
+            .saturating_add(
+                action
                     .row_fields
                     .len()
                     .saturating_add(action.edit_before_fields.len())
@@ -557,6 +586,12 @@ impl UndoEngine {
         if let Some(replaced) = &action.replaced {
             bytes = bytes
                 .saturating_add(replaced.commands_str.len())
+                .saturating_add(
+                    replaced
+                        .snapshot
+                        .len()
+                        .saturating_mul(std::mem::size_of::<SharedCommand>()),
+                )
                 .saturating_add(
                     replaced
                         .fields
@@ -608,6 +643,7 @@ impl UndoEngine {
             move_indents: Vec::new(),
             edit_after: String::new(),
             row_fields: Self::snapshot_fields(rows),
+            row_snapshot: rows.to_vec(),
             edit_before_fields: Vec::new(),
             edit_after_fields: Vec::new(),
         });
@@ -633,6 +669,7 @@ impl UndoEngine {
             move_indents: Vec::new(),
             edit_after: String::new(),
             row_fields: Self::snapshot_fields(rows),
+            row_snapshot: rows.to_vec(),
             edit_before_fields: Vec::new(),
             edit_after_fields: Vec::new(),
         });
@@ -658,6 +695,7 @@ impl UndoEngine {
             move_indents: Vec::new(),
             edit_after: String::new(),
             row_fields: Self::snapshot_fields(rows),
+            row_snapshot: rows.to_vec(),
             edit_before_fields: Vec::new(),
             edit_after_fields: Vec::new(),
         });
@@ -686,6 +724,7 @@ impl UndoEngine {
             move_indents: indents,
             edit_after: String::new(),
             row_fields: Vec::new(),
+            row_snapshot: Vec::new(),
             edit_before_fields: Vec::new(),
             edit_after_fields: Vec::new(),
         });
@@ -714,6 +753,7 @@ impl UndoEngine {
             move_indents: Vec::new(),
             edit_after: after,
             row_fields: Vec::new(),
+            row_snapshot: Vec::new(),
             edit_before_fields: before_fields,
             edit_after_fields: after_fields,
         });
@@ -2963,6 +3003,46 @@ impl AppState {
         }
     }
 
+    /// Rows to bring back for an add/delete/replace entry: the
+    /// exact logged objects when the snapshot is usable (see
+    /// [`UndoAction::row_snapshot`]), else the payload re-parsed
+    /// with the field snapshot applied, as before. A snapshot
+    /// row already in the document means the entry no longer
+    /// describes it (document replaced under the entry, the
+    /// inverse removal found nothing) — inserting the same
+    /// object twice would alias two rows to one command, so
+    /// that case keeps the re-parse behaviour. Duplicate
+    /// objects inside the snapshot itself fall back likewise.
+    fn restore_payload_rows(
+        &self,
+        payload: &str,
+        fields: &[Option<EditDialogFields>],
+        snapshot: &[SharedCommand],
+    ) -> Vec<SharedCommand> {
+        let usable = !snapshot.is_empty() && snapshot.len() == fields.len() && {
+            let live: std::collections::HashSet<usize> = self
+                .collection
+                .commands()
+                .iter()
+                .map(|cmd| Arc::as_ptr(cmd) as *const () as usize)
+                .collect();
+            let mut seen = std::collections::HashSet::with_capacity(snapshot.len());
+            snapshot.iter().all(|cmd| {
+                let ptr = Arc::as_ptr(cmd) as *const () as usize;
+                seen.insert(ptr) && !live.contains(&ptr)
+            })
+        };
+        if usable {
+            let rows = snapshot.to_vec();
+            Self::apply_row_fields(&rows, fields);
+            rows
+        } else {
+            let cmds = Self::deserialize_commands(payload);
+            Self::apply_row_fields(&cmds, fields);
+            cmds
+        }
+    }
+
     /// Port of `UndoEngine.Undo` + `MainForm.UndoBulkAdd`/`UndoDeleteAt`.
     /// Returns true when an action was applied.
     pub fn undo(&mut self) -> bool {
@@ -2987,13 +3067,16 @@ impl AppState {
                     self.select_neighbour_after_removal(at);
                 }
             }
-            // Undo of a delete = UndoBulkAdd: re-parse + restore
-            // each row at its original index (the selection may
+            // Undo of a delete = UndoBulkAdd: restore the logged
+            // rows, each at its original index (the selection may
             // have been non-contiguous — a block insert at the
             // first index would reorder the document).
             UndoActionKind::DeleteCommands => {
-                let cmds = Self::deserialize_commands(&action.commands_str);
-                Self::apply_row_fields(&cmds, &action.row_fields);
+                let cmds = self.restore_payload_rows(
+                    &action.commands_str,
+                    &action.row_fields,
+                    &action.row_snapshot,
+                );
                 // `BulkAddCommands` builds fresh `ListViewItem`s
                 // (`IndentCount` = 0) then `RedrawListViewIndent(index)`;
                 // surviving selection/focus shift past each insert,
@@ -3001,8 +3084,8 @@ impl AppState {
                 let (at, restored) =
                     self.restore_deleted_rows(&cmds, &action.indices, action.index);
                 self.undo.set_rows(action_pos, &cmds);
-                // The restored rows are fresh Arcs — earlier entries
-                // logged against the originals (e.g. the paste that
+                // Earlier entries logged against the originals
+                // (e.g. the paste that
                 // added a since-deleted row) must follow them, or
                 // undoing that entry leaves the restored row behind
                 // and its redo duplicates it.
@@ -3039,8 +3122,11 @@ impl AppState {
                     self.dirty = true;
                 }
                 if let Some(replaced) = &action.replaced {
-                    let cmds = Self::deserialize_commands(&replaced.commands_str);
-                    Self::apply_row_fields(&cmds, &replaced.fields);
+                    let cmds = self.restore_payload_rows(
+                        &replaced.commands_str,
+                        &replaced.fields,
+                        &replaced.snapshot,
+                    );
                     let (first, restored) =
                         self.restore_deleted_rows(&cmds, &replaced.indices, action.index);
                     if !cmds.is_empty() {
@@ -3131,14 +3217,17 @@ impl AppState {
                 }
             }
             UndoActionKind::AddCommands => {
-                let cmds = Self::deserialize_commands(&action.commands_str);
-                Self::apply_row_fields(&cmds, &action.row_fields);
+                let cmds = self.restore_payload_rows(
+                    &action.commands_str,
+                    &action.row_fields,
+                    &action.row_snapshot,
+                );
                 let at = action.index.min(self.collection.len());
                 let n = cmds.len();
                 indent_note_insert(&self.collection, at, &cmds);
                 self.collection.insert_range_at(at, cmds.iter().cloned());
                 self.undo.set_rows(action_pos, &cmds);
-                // Same fresh-Arc re-pointing as undo-of-delete: a
+                // Same re-pointing as undo-of-delete: a
                 // later Delete entry for these rows must follow the
                 // re-added objects, not the originals.
                 self.undo.repoint_restored_rows(
@@ -3171,8 +3260,11 @@ impl AppState {
                         self.dirty = true;
                     }
                 }
-                let cmds = Self::deserialize_commands(&action.commands_str);
-                Self::apply_row_fields(&cmds, &action.row_fields);
+                let cmds = self.restore_payload_rows(
+                    &action.commands_str,
+                    &action.row_fields,
+                    &action.row_snapshot,
+                );
                 let at = action.index.min(self.collection.len());
                 let n = cmds.len();
                 indent_note_insert(&self.collection, at, &cmds);
@@ -4594,6 +4686,7 @@ impl AppState {
                 commands_str: Self::serialize_joined(&deleted),
                 rows: deleted.iter().map(Arc::downgrade).collect(),
                 fields: UndoEngine::snapshot_fields(&deleted),
+                snapshot: deleted.clone(),
             };
             self.delete_selected(true);
             at = at.saturating_sub(1);
@@ -9767,6 +9860,94 @@ mod tests {
         assert_eq!(state.collection().len(), 1);
         assert!(state.redo(), "redo paste");
         assert_eq!(delay_fields_of(&state, 1), (5, false, 999));
+    }
+
+    #[test]
+    fn delete_undo_restores_dormant_wait_for_user_hotkey() {
+        // Editing a WAIT FOR USER row from hotkey mode to
+        // wait-for-anything keeps the chosen chord dormant in the
+        // row (the dialog apply guard writes key/modifiers only in
+        // hotkey mode) and `to_line()` still emits it — but the
+        // parser does not read the chord back when anything=1, and
+        // applying the field snapshot skips it for the same reason.
+        // Restoring a delete by re-parse therefore reset the chord
+        // to the parser defaults; undo must bring back the exact
+        // row, dormant chord included.
+        use openrecorder_engine::command::{EditDialogFields, WaitForUserDialogFields};
+        let mut state = state_with_commands(&["WAIT FOR USER : 120 : 2 : 0 : 0", "COMMENT : x"]);
+        let cmd = state.collection().get(0).cloned().unwrap();
+        cmd.lock()
+            .unwrap()
+            .apply_edit_dialog_fields(&EditDialogFields::WaitForUser(WaitForUserDialogFields {
+                wait_for_anything: true,
+                key: 120,
+                modifiers: HotkeyModifiers(2),
+                pause_in_milliseconds: 0,
+            }));
+        let wait_fields = |state: &AppState| match state
+            .collection()
+            .get(0)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .edit_dialog_fields()
+        {
+            Some(EditDialogFields::WaitForUser(f)) => (f.wait_for_anything, f.key, f.modifiers.0),
+            other => panic!("row 0 is not WAIT FOR USER: {other:?}"),
+        };
+        assert_eq!(wait_fields(&state), (true, 120, 2));
+        mark_saved(&mut state);
+        state.set_selection(&[0]);
+        state.delete_selected(false);
+        assert_eq!(state.collection().len(), 1);
+        assert!(state.undo(), "undo delete");
+        assert_eq!(wait_fields(&state), (true, 120, 2));
+        assert!(!state.dirty(), "undo back to the saved content is clean");
+        assert!(state.redo(), "redo delete");
+        assert_eq!(state.collection().len(), 1);
+        assert!(state.undo(), "undo delete again");
+        assert_eq!(wait_fields(&state), (true, 120, 2));
+    }
+
+    #[test]
+    fn delete_undo_restores_rows_whose_line_spans_payload_lines() {
+        // A PLAY MACRO filename may contain a newline (a legal
+        // filename picked from disk); its `to_line()` writes it
+        // raw, so the joined delete payload gains a line and
+        // re-parsing invents an extra BREAKPOINT row while
+        // truncating the filename — shifting even the fieldless
+        // ELSE row's slot. Undo must restore the exact rows.
+        use openrecorder_engine::command::{EditDialogFields, PlayMacroDialogFields};
+        let mut state = state_with_commands(&["ELSE", "PLAY MACRO : a.mcr", "COMMENT : x"]);
+        let cmd = state.collection().get(1).cloned().unwrap();
+        cmd.lock()
+            .unwrap()
+            .apply_edit_dialog_fields(&EditDialogFields::PlayMacro(PlayMacroDialogFields {
+                filename: "a\nBREAKPOINT".to_string(),
+            }));
+        state.set_selection(&[0, 1]);
+        state.delete_selected(false);
+        assert_eq!(state.collection().len(), 1);
+        assert!(state.undo(), "undo delete");
+        assert_eq!(state.collection().len(), 3);
+        let lines: Vec<String> = state
+            .collection()
+            .commands()
+            .iter()
+            .map(|c| c.lock().unwrap().to_line())
+            .collect();
+        assert_eq!(
+            lines,
+            vec![
+                "ELSE".to_string(),
+                "PLAY MACRO : a\nBREAKPOINT".to_string(),
+                "COMMENT : x".to_string(),
+            ]
+        );
+        assert!(state.redo(), "redo delete");
+        assert_eq!(state.collection().len(), 1);
+        assert!(state.undo(), "undo delete again");
+        assert_eq!(state.collection().len(), 3);
     }
 
     #[test]
