@@ -23,6 +23,15 @@
 //!   window — the `INCR` abort signal) as soon as the accumulated
 //!   bytes pass the cap, so the owner is never asked for the rest.
 //!
+//! This module also owns the X11 clipboard change counter
+//! ([`ClipboardChangeCounter`]) behind
+//! `PlatformHost::clipboard_change_counter` on Linux: an XFixes
+//! selection-owner event stream for `CLIPBOARD`, drained
+//! synchronously on each poll, with clipboard-manager takeovers
+//! of unchanged contents suppressed by manager identity (see
+//! the counter's own docs for why owner id / `TIMESTAMP`
+//! polling cannot do this).
+//!
 //! Format order and decoding mirror the `arboard` read this
 //! replaces on the capped path: `UTF8_STRING`, the two
 //! `text/plain;charset=…` spellings, `STRING` (ISO Latin-1, where
@@ -475,6 +484,410 @@ fn latin1_utf8_len(bytes: &[u8]) -> usize {
     bytes.iter().map(|b| if *b < 0x80 { 1 } else { 2 }).sum()
 }
 
+/// Clipboard change counter for X11 sessions, behind
+/// `PlatformHost::clipboard_change_counter`: a count of
+/// `CLIPBOARD` ownership assertions that are not a clipboard
+/// manager preserving the current contents, fed by XFixes
+/// selection-owner notifications drained synchronously on each
+/// poll. Only equality is meaningful (see the trait docs).
+///
+/// Why an event stream, and not a polled fingerprint:
+///
+/// - The selection-owner window id misses a same-owner re-copy
+///   (the common same-text case: copying the same text again
+///   in the same app) and moves when a clipboard manager
+///   seizes ownership of unchanged contents, which would read
+///   as a newer copy and block the TYPE TEXT dance's paste /
+///   restore for no reason.
+/// - The ICCCM `TIMESTAMP` target (when the selection was
+///   acquired) has both problems in mirror image: support is
+///   optional in practice — `arboard`, which owns the
+///   selection after this process's own clear/write, does not
+///   serve it at all, so the dance's post-write re-baseline
+///   would read `None` and disable every later check — and a
+///   manager takeover acquires the selection at a new time,
+///   so it moves exactly like a genuine copy. Owner +
+///   timestamp combined still cannot tell a takeover from a
+///   copy, because in the final state they are identical:
+///   same contents, new owner, new acquisition time.
+/// - XFixes `SelectSelectionInput` reports every ownership
+///   assertion as it happens, including a same-owner re-copy
+///   (verified under Xvfb: re-asserting ownership from the
+///   same window fires `SetSelectionOwner`), and the event
+///   order is what separates the two cases a fingerprint
+///   cannot: a genuine copy followed by a manager takeover is
+///   two assertions, a takeover preserving the contents is
+///   one, by the manager. So the counter also watches the
+///   `CLIPBOARD_MANAGER` selection and suppresses a `CLIPBOARD`
+///   assertion by the manager — the same window that owns
+///   `CLIPBOARD_MANAGER`, or any window of the same process
+///   (XRes local-client pid: managers commonly claim
+///   `CLIPBOARD_MANAGER` from one window and serve `CLIPBOARD`
+///   from a toolkit clipboard window of the same process).
+///
+/// Draining synchronously on poll, rather than from a watcher
+/// thread, keeps the dance's own clear/write ordered: the
+/// helper reports `ready` only after taking ownership, by
+/// which time the server has already queued the assertion
+/// event on this connection, so the re-baseline poll that
+/// follows the write always includes it instead of racing a
+/// thread and then reading the dance's own write as a newer
+/// copy. Events queued while the host is idle are folded in
+/// at the next poll; once one genuine assertion has moved the
+/// count in a drain, later assertions in the same drain need
+/// no pid classification (the count already differs from any
+/// earlier baseline, and the next baseline is taken after the
+/// drain), so a long idle queue costs no round-trips.
+///
+/// Residuals, all false-negative or narrowly scoped rather
+/// than the old blanket `None`: a manager that never claims
+/// `CLIPBOARD_MANAGER` (selection-sync tools) still reads as
+/// a copy when it re-asserts unchanged contents; a genuine
+/// copy made from the manager process itself (picking a
+/// history entry) is suppressed like its takeovers, leaving
+/// the text channel to catch it when the text differs; an
+/// assertion whose pid cannot be resolved while a manager is
+/// present (owner already exited, remote client) is likewise
+/// suppressed rather than counted, since only a positively
+/// different pid is proof of a copy; pid identity is resolved
+/// at drain time, so a manager that claimed, took over,
+/// exited and had its window id reused by a different process
+/// before the next poll can misclassify that one takeover;
+/// and an owner dying with no manager to preserve the
+/// contents does not move the count (counting the destroy
+/// would false-positive the preserve sequence, where the
+/// manager asserts after the owner exits — the empty
+/// clipboard is visible on the text channel instead).
+///
+/// Degrades to `None` — the text-only checks, exactly as
+/// before — when the server lacks XFixes selection notify or
+/// XRes 1.2 client pids (without pids a multi-window manager
+/// cannot be told from a copy, so the counter is not offered
+/// at all rather than offered unsafely), when the connection
+/// fails, and (gated by the caller) outside a real X11
+/// session: on Wayland the portal exposes no counter, and
+/// under XWayland the bridge window's assertions cannot be
+/// told from a compositor-side persist takeover. The count
+/// survives a watcher reconnect, so a recreated watcher can
+/// only miss assertions from the gap, never invent one.
+pub(crate) struct ClipboardChangeCounter {
+    state: CounterState,
+    watcher: Option<CounterWatcher>,
+}
+
+impl ClipboardChangeCounter {
+    pub(crate) fn new() -> Self {
+        Self {
+            state: CounterState::default(),
+            watcher: None,
+        }
+    }
+
+    /// Drain queued selection events and return the count, or
+    /// `None` when no watcher could be established / the
+    /// connection died (the next poll retries; failures are
+    /// not cached, matching the clipboard itself).
+    pub(crate) fn counter(&mut self) -> Option<u64> {
+        if self.watcher.is_none() {
+            self.watcher = CounterWatcher::new(&mut self.state);
+        }
+        let watcher = self.watcher.as_ref()?;
+        if watcher.drain(&mut self.state).is_err() {
+            // Connection died mid-drain: this poll is no
+            // evidence either way. The count already folded in
+            // is kept, so the next poll's value still differs
+            // from a pre-death baseline if a genuine assertion
+            // was among the events drained.
+            self.watcher = None;
+            return None;
+        }
+        Some(self.state.count)
+    }
+}
+
+/// One selection-owner observation, reduced from an XFixes
+/// `SelectionNotify` event for the pure classification below.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SelectionChange {
+    /// The `CLIPBOARD_MANAGER` selection, not `CLIPBOARD`.
+    manager_selection: bool,
+    kind: SelectionChangeKind,
+    /// Asserting owner window for `SetOwner` (`0` = cleared);
+    /// always `0` for `OwnerGone` (the server reports no owner
+    /// there, verified under Xvfb).
+    owner: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SelectionChangeKind {
+    SetOwner,
+    /// Owner window destroyed or owner client closed.
+    OwnerGone,
+}
+
+/// The counter's classification state: the count plus who the
+/// clipboard manager currently is, learned from the
+/// `CLIPBOARD_MANAGER` event stream in assertion order.
+#[derive(Default)]
+struct CounterState {
+    count: u64,
+    manager_owner: Option<u32>,
+    manager_pid: Option<u32>,
+}
+
+impl CounterState {
+    /// Fold one observation in; returns whether it moved the
+    /// count. `classify` gates the pid lookups: once a drain
+    /// has counted one genuine assertion the rest need no
+    /// classification (see [`ClipboardChangeCounter`]), so
+    /// the caller passes `false` and takeover assertions then
+    /// merely add to a magnitude nobody reads.
+    fn observe(
+        &mut self,
+        change: SelectionChange,
+        classify: bool,
+        pid_of: &mut impl FnMut(u32) -> Option<u32>,
+    ) -> bool {
+        if change.manager_selection {
+            match change.kind {
+                SelectionChangeKind::SetOwner if change.owner != 0 => {
+                    self.manager_owner = Some(change.owner);
+                    self.manager_pid = pid_of(change.owner);
+                }
+                // Cleared, or the manager's window/client died:
+                // no manager to suppress takeovers for until
+                // one claims the selection again.
+                _ => {
+                    self.manager_owner = None;
+                    self.manager_pid = None;
+                }
+            }
+            return false;
+        }
+        match change.kind {
+            // Owner died: not counted. With a manager, the
+            // preserving assertion follows and is suppressed;
+            // without one the clipboard is empty, which the
+            // text channel already sees. Counting the death
+            // would false-positive every preserve sequence
+            // where the manager asserts after the exit.
+            SelectionChangeKind::OwnerGone => false,
+            // Cleared to no owner: a replacement (a manager
+            // takeover never asserts `None`); the dance's own
+            // clear lands here and is re-baselined after.
+            SelectionChangeKind::SetOwner if change.owner == 0 => {
+                self.count += 1;
+                true
+            }
+            SelectionChangeKind::SetOwner => {
+                if Some(change.owner) == self.manager_owner {
+                    return false;
+                }
+                if classify {
+                    if let Some(manager_owner) = self.manager_owner {
+                        // The claim-time pid lookup may have
+                        // failed transiently; retry it here,
+                        // while the manager is by construction
+                        // still the manager.
+                        if self.manager_pid.is_none() {
+                            self.manager_pid = pid_of(manager_owner);
+                        }
+                        // Only a positively different pid is a
+                        // copy. An unresolvable pid on either
+                        // side (owner already exited, remote
+                        // client, manager in another pid
+                        // namespace) cannot be told from the
+                        // manager's other window, and a missed
+                        // same-text copy — the old text-only
+                        // behaviour — is safer than reading a
+                        // preserving takeover as a copy and
+                        // skipping the dance's paste/restore.
+                        match (self.manager_pid, pid_of(change.owner)) {
+                            (Some(manager_pid), Some(owner_pid))
+                                if owner_pid != manager_pid => {}
+                            _ => return false,
+                        }
+                    }
+                }
+                self.count += 1;
+                true
+            }
+        }
+    }
+}
+
+/// Cap on events folded in per poll: a selection-sync tool
+/// re-asserting in a loop while the host idles must not make
+/// the next poll drain an unbounded queue. Past the cap the
+/// remainder folds in at the next poll; a genuine assertion
+/// left queued past a baseline taken at the cap is a missed
+/// detection, never an invented one.
+const MAX_COUNTER_EVENTS_PER_DRAIN: usize = 100_000;
+
+struct CounterWatcher {
+    conn: RustConnection,
+    clipboard: u32,
+    manager_selection: u32,
+}
+
+impl CounterWatcher {
+    /// Connect and subscribe to both selections, seeding the
+    /// manager identity from the current `CLIPBOARD_MANAGER`
+    /// owner. `None` when XFixes selection notify or XRes 1.2
+    /// pids are unavailable, or any setup step fails — the
+    /// counter is simply not offered then.
+    fn new(state: &mut CounterState) -> Option<Self> {
+        use x11rb::protocol::res::ConnectionExt as _;
+        use x11rb::protocol::xfixes::{ConnectionExt as _, SelectionEventMask};
+        let (conn, screen_num) = x11rb::connect(None).ok()?;
+        let root = conn.setup().roots.get(screen_num)?.root;
+        let win = conn.generate_id().ok()?;
+        conn.create_window(
+            x11rb::COPY_DEPTH_FROM_PARENT,
+            win,
+            root,
+            0,
+            0,
+            1,
+            1,
+            0,
+            WindowClass::COPY_FROM_PARENT,
+            x11rb::COPY_FROM_PARENT,
+            &CreateWindowAux::new(),
+        )
+        .ok()?;
+        let intern = |name: &str| -> Option<u32> {
+            conn.intern_atom(false, name.as_bytes())
+                .ok()?
+                .reply()
+                .ok()
+                .map(|reply| reply.atom)
+        };
+        let clipboard = intern("CLIPBOARD")?;
+        let manager_selection = intern("CLIPBOARD_MANAGER")?;
+        // Selection-owner notify needs XFixes 3+; the reply is
+        // the server's version, so ask for the newest known
+        // and check what came back.
+        let xfixes = conn.xfixes_query_version(6, 0).ok()?.reply().ok()?;
+        if xfixes.major_version < 3 {
+            return None;
+        }
+        // Client pids need XRes 1.2 (`QueryClientIds`).
+        let res = conn.res_query_version(1, 2).ok()?.reply().ok()?;
+        if res.server_major < 1 || (res.server_major == 1 && res.server_minor < 2) {
+            return None;
+        }
+        let mask = SelectionEventMask::SET_SELECTION_OWNER
+            | SelectionEventMask::SELECTION_WINDOW_DESTROY
+            | SelectionEventMask::SELECTION_CLIENT_CLOSE;
+        // Subscribe before seeding the manager identity, so a
+        // claim landing during setup is queued and replayed
+        // in order at the first drain rather than missed.
+        conn.xfixes_select_selection_input(win, clipboard, mask)
+            .ok()?
+            .check()
+            .ok()?;
+        conn.xfixes_select_selection_input(win, manager_selection, mask)
+            .ok()?
+            .check()
+            .ok()?;
+        conn.flush().ok()?;
+        let watcher = Self {
+            conn,
+            clipboard,
+            manager_selection,
+        };
+        let manager_owner = watcher
+            .conn
+            .get_selection_owner(manager_selection)
+            .ok()?
+            .reply()
+            .ok()?
+            .owner;
+        state.manager_owner = (manager_owner != 0).then_some(manager_owner);
+        state.manager_pid = state.manager_owner.and_then(|owner| watcher.pid_of(owner));
+        Some(watcher)
+    }
+
+    /// Local-client pid owning `window`, via XRes. `None` for
+    /// a dead/reused window, a remote client, or a failed
+    /// query — with a manager present that suppresses the
+    /// assertion rather than counting it (see
+    /// [`CounterState::observe`]).
+    fn pid_of(&self, window: u32) -> Option<u32> {
+        use x11rb::protocol::res::{ClientIdMask, ClientIdSpec, ConnectionExt as _};
+        let reply = self
+            .conn
+            .res_query_client_ids(&[ClientIdSpec {
+                client: window,
+                mask: ClientIdMask::LOCAL_CLIENT_PID,
+            }])
+            .ok()?
+            .reply()
+            .ok()?;
+        reply
+            .ids
+            .first()
+            .and_then(|value| value.value.first().copied())
+            .filter(|&pid| pid != 0)
+    }
+
+    /// Fold every queued selection event into `state`.
+    /// `Err` = the connection died; events already folded in
+    /// stay folded.
+    fn drain(&self, state: &mut CounterState) -> Result<(), ()> {
+        use std::collections::HashMap;
+        use x11rb::protocol::xfixes::SelectionEvent;
+        // Per-drain pid cache only: window ids are reused
+        // after a client disconnects and the destroy events
+        // carry no owner window to invalidate by, so a cache
+        // kept across drains could attribute a reused id to
+        // the previous client's pid.
+        let mut pid_cache: HashMap<u32, Option<u32>> = HashMap::new();
+        let mut counted = false;
+        for _ in 0..MAX_COUNTER_EVENTS_PER_DRAIN {
+            let event = match self.conn.poll_for_event() {
+                Ok(Some(event)) => event,
+                Ok(None) => return Ok(()),
+                Err(_) => return Err(()),
+            };
+            let Event::XfixesSelectionNotify(event) = event else {
+                continue;
+            };
+            let manager_selection = if event.selection == self.manager_selection {
+                true
+            } else if event.selection == self.clipboard {
+                false
+            } else {
+                continue;
+            };
+            let kind = if event.subtype == SelectionEvent::SET_SELECTION_OWNER {
+                SelectionChangeKind::SetOwner
+            } else {
+                SelectionChangeKind::OwnerGone
+            };
+            let mut pid_of = |window: u32| -> Option<u32> {
+                if let Some(&pid) = pid_cache.get(&window) {
+                    return pid;
+                }
+                let pid = self.pid_of(window);
+                pid_cache.insert(window, pid);
+                pid
+            };
+            counted |= state.observe(
+                SelectionChange {
+                    manager_selection,
+                    kind,
+                    owner: event.owner,
+                },
+                !counted,
+                &mut pid_of,
+            );
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -552,6 +965,307 @@ mod tests {
             resolve_format_outcomes([FormatOutcome::TooLarge].into_iter()),
             ClipboardTextRead::TooLarge
         );
+    }
+
+    /// Feed `changes` through a fresh counter state with a
+    /// fixed window->pid map, returning the count after each.
+    fn counter_counts(changes: &[SelectionChange], pids: &[(u32, u32)]) -> Vec<u64> {
+        let mut state = CounterState::default();
+        let mut counts = Vec::new();
+        for &change in changes {
+            let mut pid_of = |window: u32| {
+                pids.iter()
+                    .find(|&&(w, _)| w == window)
+                    .map(|&(_, pid)| pid)
+            };
+            state.observe(change, true, &mut pid_of);
+            counts.push(state.count);
+        }
+        counts
+    }
+
+    fn clip(owner: u32) -> SelectionChange {
+        SelectionChange {
+            manager_selection: false,
+            kind: SelectionChangeKind::SetOwner,
+            owner,
+        }
+    }
+    fn clip_gone() -> SelectionChange {
+        SelectionChange {
+            manager_selection: false,
+            kind: SelectionChangeKind::OwnerGone,
+            owner: 0,
+        }
+    }
+    fn manager(owner: u32) -> SelectionChange {
+        SelectionChange {
+            manager_selection: true,
+            kind: SelectionChangeKind::SetOwner,
+            owner,
+        }
+    }
+    fn manager_gone() -> SelectionChange {
+        SelectionChange {
+            manager_selection: true,
+            kind: SelectionChangeKind::OwnerGone,
+            owner: 0,
+        }
+    }
+
+    #[test]
+    fn counter_counts_copies_and_same_owner_recopy() {
+        // No manager: every assertion counts, including the
+        // same window re-asserting (the same-text re-copy an
+        // owner-id fingerprint cannot see) and a clear.
+        assert_eq!(
+            counter_counts(&[clip(10), clip(10), clip(20), clip(0)], &[]),
+            vec![1, 2, 3, 4]
+        );
+    }
+
+    #[test]
+    fn counter_suppresses_manager_takeover_same_window() {
+        // Manager claims CLIPBOARD_MANAGER, app copies, app
+        // exits, manager preserves by asserting CLIPBOARD
+        // itself: only the app copy counts.
+        assert_eq!(
+            counter_counts(
+                &[manager(50), clip(10), clip_gone(), clip(50)],
+                &[(50, 500), (10, 100)]
+            ),
+            vec![0, 1, 1, 1]
+        );
+    }
+
+    #[test]
+    fn counter_suppresses_manager_takeover_other_window_same_pid() {
+        // The manager serves CLIPBOARD from a different window
+        // of its process than the one claiming
+        // CLIPBOARD_MANAGER: pid identity suppresses it, while
+        // another process's copy still counts.
+        assert_eq!(
+            counter_counts(
+                &[manager(50), clip(10), clip(51), clip(20)],
+                &[(50, 500), (51, 500), (10, 100), (20, 200)]
+            ),
+            vec![0, 1, 1, 2]
+        );
+    }
+
+    #[test]
+    fn counter_copy_then_immediate_takeover_still_counts() {
+        // An immediate-takeover manager asserts right after
+        // each copy: the copy assertion precedes the takeover
+        // in the stream, so the pair still moves the count —
+        // including a same-text re-copy by the same app.
+        assert_eq!(
+            counter_counts(
+                &[manager(50), clip(10), clip(51), clip(10), clip(51)],
+                &[(50, 500), (51, 500), (10, 100)]
+            ),
+            vec![0, 1, 1, 2, 2]
+        );
+    }
+
+    #[test]
+    fn counter_manager_release_and_reclaim() {
+        // After the manager dies its old window asserting
+        // CLIPBOARD is an ordinary copy again; a new manager
+        // is then suppressed by its own identity.
+        assert_eq!(
+            counter_counts(
+                &[
+                    manager(50),
+                    manager_gone(),
+                    clip(51),
+                    manager(60),
+                    clip(61),
+                    clip(0),
+                ],
+                &[(50, 500), (51, 500), (60, 600), (61, 600)]
+            ),
+            vec![0, 0, 1, 1, 1, 2]
+        );
+    }
+
+    #[test]
+    fn counter_owner_death_without_manager_does_not_count() {
+        // Pinned: counting the destroy would false-positive
+        // the manager-preserve sequence; the empty clipboard
+        // is the text channel's evidence, not the counter's.
+        assert_eq!(counter_counts(&[clip(10), clip_gone()], &[]), vec![1, 1]);
+    }
+
+    #[test]
+    fn counter_unknown_pid_is_suppressed_not_counted() {
+        // With a manager present, an assertion whose pid
+        // cannot be resolved (owner already exited, remote
+        // client) cannot be told from the manager's other
+        // window: suppressed, never counted — a missed
+        // same-text copy is the old text-only behaviour, a
+        // counted takeover would skip the dance's
+        // paste/restore. Same when the manager's own pid is
+        // unresolvable.
+        assert_eq!(
+            counter_counts(&[manager(50), clip(99)], &[(50, 500)]),
+            vec![0, 0]
+        );
+        assert_eq!(
+            counter_counts(&[manager(50), clip(10)], &[(10, 100)]),
+            vec![0, 0]
+        );
+        // And a copy from the manager process itself (history
+        // pick) is suppressed — the pinned false-negative the
+        // text channel covers when the text differs.
+        assert_eq!(
+            counter_counts(&[manager(50), clip(52)], &[(50, 500), (52, 500)]),
+            vec![0, 0]
+        );
+    }
+
+    /// Real X11 round-trip for the change counter — run alone
+    /// under a virtual display (it asserts CLIPBOARD /
+    /// CLIPBOARD_MANAGER ownership):
+    /// `xvfb-run -a cargo test -p openrecorder-engine --lib --
+    /// --ignored --exact
+    /// backends::linux_x11_clipboard::tests::x11_clipboard_counter_round_trip`
+    ///
+    /// Every fake owner here is this same process, so the
+    /// manager's pid is also the app's pid: the sequence
+    /// therefore claims the manager only after the genuine
+    /// copies, and the takeover assertion is suppressed by
+    /// pid despite using a different window — the multi-window
+    /// manager shape. Distinct-process copies are covered by
+    /// the pure classification tests above.
+    #[test]
+    #[ignore = "needs an X11 DISPLAY (xvfb-run); owns CLIPBOARD, run alone"]
+    fn x11_clipboard_counter_round_trip() {
+        assert!(std::env::var_os("DISPLAY").is_some(), "DISPLAY required");
+        let mk = || {
+            let (conn, screen) = x11rb::connect(None).unwrap();
+            let root = conn.setup().roots[screen].root;
+            let win = conn.generate_id().unwrap();
+            conn.create_window(
+                x11rb::COPY_DEPTH_FROM_PARENT,
+                win,
+                root,
+                0,
+                0,
+                1,
+                1,
+                0,
+                WindowClass::COPY_FROM_PARENT,
+                x11rb::COPY_FROM_PARENT,
+                &CreateWindowAux::new(),
+            )
+            .unwrap();
+            conn.flush().unwrap();
+            (conn, win)
+        };
+        let intern = |conn: &RustConnection, name: &str| {
+            conn.intern_atom(false, name.as_bytes())
+                .unwrap()
+                .reply()
+                .unwrap()
+                .atom
+        };
+        let mut counter = ClipboardChangeCounter::new();
+        let baseline = counter
+            .counter()
+            .expect("Xvfb provides XFixes + XRes, counter must be offered");
+        // No assertion since the baseline: stable.
+        assert_eq!(counter.counter(), Some(baseline));
+
+        let (app, app_win) = mk();
+        let clipboard = intern(&app, "CLIPBOARD");
+        let manager_selection = intern(&app, "CLIPBOARD_MANAGER");
+        let assert_owner = |conn: &RustConnection, win: u32, selection: u32| {
+            conn.set_selection_owner(win, selection, Time::CURRENT_TIME)
+                .unwrap();
+            conn.flush().unwrap();
+            // Sync round-trip: the assertion (and the XFixes
+            // event queued for the watcher) is visible before
+            // the counter poll, like the helper's `ready`.
+            assert_eq!(
+                conn.get_selection_owner(selection)
+                    .unwrap()
+                    .reply()
+                    .unwrap()
+                    .owner,
+                win
+            );
+        };
+        // First copy, then a same-owner re-copy: both move it.
+        assert_owner(&app, app_win, clipboard);
+        let after_copy = counter.counter().unwrap();
+        assert_ne!(after_copy, baseline);
+        assert_owner(&app, app_win, clipboard);
+        let after_recopy = counter.counter().unwrap();
+        assert_ne!(after_recopy, after_copy);
+        // Clear counts; owner death does not.
+        assert_owner(&app, u32::from(AtomEnum::NONE), clipboard);
+        let after_clear = counter.counter().unwrap();
+        assert_ne!(after_clear, after_recopy);
+        assert_owner(&app, app_win, clipboard);
+        let after_copy2 = counter.counter().unwrap();
+        assert_ne!(after_copy2, after_clear);
+        app.destroy_window(app_win).unwrap();
+        app.flush().unwrap();
+        let _ = app.get_selection_owner(clipboard).unwrap().reply().unwrap();
+        assert_eq!(counter.counter(), Some(after_copy2));
+        // Manager claims CLIPBOARD_MANAGER from one window and
+        // preserves the contents from another window of the
+        // same process: suppressed.
+        let (mgr, mgr_win) = mk();
+        let mgr_clip_win = mgr.generate_id().unwrap();
+        let root = mgr.setup().roots[0].root;
+        mgr.create_window(
+            x11rb::COPY_DEPTH_FROM_PARENT,
+            mgr_clip_win,
+            root,
+            0,
+            0,
+            1,
+            1,
+            0,
+            WindowClass::COPY_FROM_PARENT,
+            x11rb::COPY_FROM_PARENT,
+            &CreateWindowAux::new(),
+        )
+        .unwrap();
+        mgr.flush().unwrap();
+        assert_owner(&mgr, mgr_win, manager_selection);
+        assert_eq!(counter.counter(), Some(after_copy2));
+        assert_owner(&mgr, mgr_clip_win, clipboard);
+        assert_eq!(counter.counter(), Some(after_copy2));
+        // The pid the suppression relied on is this process's.
+        let watcher = counter.watcher.as_ref().unwrap();
+        assert_eq!(watcher.pid_of(mgr_clip_win), Some(std::process::id()));
+        // TIMESTAMP is refused by an arboard owner — the
+        // empirical half of why timestamp polling cannot
+        // re-baseline after this process's own write.
+        let mut clip = arboard::Clipboard::new().unwrap();
+        clip.set_text("counter-probe".to_owned()).unwrap();
+        let (req, req_win) = mk();
+        let timestamp = intern(&req, "TIMESTAMP");
+        let property = intern(&req, "OPENRECORDER_COUNTER_PROBE");
+        req.convert_selection(req_win, clipboard, timestamp, property, Time::CURRENT_TIME)
+            .unwrap();
+        req.flush().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut refused = false;
+        while Instant::now() < deadline {
+            match req.poll_for_event() {
+                Ok(Some(Event::SelectionNotify(event))) => {
+                    refused = event.property == u32::from(AtomEnum::NONE);
+                    break;
+                }
+                Ok(_) => std::thread::sleep(Duration::from_millis(1)),
+                Err(_) => break,
+            }
+        }
+        assert!(refused, "arboard owner must refuse TIMESTAMP");
     }
 
     /// A fake selection owner for the Xvfb round-trip below:

@@ -263,6 +263,20 @@ fn is_mouse_click_code(code: MouseEventCodes, swapped: bool) -> bool {
 /// content (a kept key, click, wheel, or other command; delays
 /// and bare mouse moves do not count) would lose its modifier.
 ///
+/// The chord's modifier can also fall outside the window when
+/// delay/move rows land between its press and the trigger
+/// press (holding the modifier while the mouse moves): once
+/// the trigger is removed, a still-unmatched modifier down
+/// with no genuine partner after it (a kept key press, click,
+/// or wheel event; delays and bare moves do not count) is
+/// the chord's and goes too, wherever it sits — leaving it
+/// would let pause-held pairing synthesize its release at
+/// `stop` and chord genuine commands recorded after resume.
+/// A modifier genuinely chorded with kept content survives.
+/// If nothing but delays remains, they timed only the
+/// trigger and are dropped as well, so a stop records no
+/// lone delay and a resume starts fresh.
+///
 /// Gated on `Settings.EnableKeyboardRecording`.
 pub fn remove_last_key_event(
     commands: &mut Vec<SharedCommand>,
@@ -296,6 +310,13 @@ pub fn remove_last_key_event(
             }
         }
     }
+    if removed {
+        // The trigger is gone; its modifier may sit outside
+        // the window behind delay/move rows, and its delays
+        // may be all that is left (see the doc comment).
+        any_removed |= remove_partnerless_modifier_downs(commands);
+        drop_delays_left_alone(commands);
+    }
     any_removed
 }
 
@@ -311,6 +332,84 @@ fn has_genuine_content(commands: &[SharedCommand]) -> bool {
         let cmd = cmd.lock().unwrap_or_else(|e| e.into_inner());
         !cmd.is_delay_command() && cmd.mouse_event_code() != Some(MouseEventCodes::Move)
     })
+}
+
+/// Drops a remainder of nothing but delays, returning how
+/// many went. After a pause/stop trim removes the trigger
+/// click or chord, delays left alone timed only that
+/// trigger — the wait before its press and the hold between
+/// its halves — so keeping them would record a lone delay
+/// at stop or a spurious leading wait after resume. A delay
+/// alongside any kept command is genuine timing and stays.
+fn drop_delays_left_alone(commands: &mut Vec<SharedCommand>) -> usize {
+    let all_delays = !commands.is_empty()
+        && commands.iter().all(|cmd| {
+            cmd.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_delay_command()
+        });
+    if all_delays {
+        let removed = commands.len();
+        commands.clear();
+        removed
+    } else {
+        0
+    }
+}
+
+/// Removes still-unmatched modifier downs that have no
+/// genuine partner after them — see [`remove_last_key_event`].
+/// The unmatched segment of each modifier starts after its
+/// latest recorded release, so a completed earlier tap is
+/// untouched; auto-repeat downs in the segment all go. A
+/// partner is a non-modifier key press, a mouse button
+/// press, or a wheel tick: delays, bare mouse moves,
+/// modifier events, and releases do not give the modifier a
+/// genuine chord to belong to.
+fn remove_partnerless_modifier_downs(commands: &mut Vec<SharedCommand>) -> bool {
+    let mut doomed: Vec<usize> = Vec::new();
+    for vk in [16, 17, 18, 91, 92, 160, 161, 162, 163, 164, 165] {
+        let segment_start = commands
+            .iter()
+            .rposition(|cmd| keyboard_info(cmd) == Some((vk, KeyboardEventType::KeyUp)))
+            .map_or(0, |index| index + 1);
+        let downs: Vec<usize> = commands[segment_start..]
+            .iter()
+            .enumerate()
+            .filter(|(_, cmd)| keyboard_info(cmd) == Some((vk, KeyboardEventType::KeyDown)))
+            .map(|(index, _)| segment_start + index)
+            .collect();
+        let Some(&first_down) = downs.first() else {
+            continue;
+        };
+        let partner = commands[first_down + 1..].iter().any(|cmd| {
+            if let Some((code, event)) = keyboard_info(cmd) {
+                event == KeyboardEventType::KeyDown && !Recorder::is_modifier_vk(code)
+            } else {
+                matches!(
+                    cmd.lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .mouse_event_code(),
+                    Some(
+                        MouseEventCodes::LeftButtonDown
+                            | MouseEventCodes::RightButtonDown
+                            | MouseEventCodes::MiddleButtonDown
+                            | MouseEventCodes::Wheel
+                            | MouseEventCodes::HorizontalWheel
+                            | MouseEventCodes::Other(515 | 518 | 521 | 523 | 525)
+                    )
+                )
+            }
+        });
+        if !partner {
+            doomed.extend(downs);
+        }
+    }
+    doomed.sort_unstable();
+    for index in doomed.iter().rev() {
+        commands.remove(*index);
+    }
+    !doomed.is_empty()
 }
 
 /// Drops up to 2 click down/up events so the strip button
@@ -339,6 +438,10 @@ fn has_genuine_content(commands: &[SharedCommand]) -> bool {
 /// double-click, or wheel event intact, and a lone trigger
 /// press (its release never reached the list) removes only
 /// itself instead of eating a genuine release ahead of it.
+/// If nothing but delays remains, they timed only the strip
+/// click and are dropped as well (counted in the return), so
+/// a stop records no lone delay and a resume starts fresh;
+/// a delay alongside kept content is genuine timing.
 ///
 /// Gated on `Settings.EnableMouseRecording`.
 pub fn remove_last_mouse_clicks(
@@ -378,6 +481,9 @@ pub fn remove_last_mouse_clicks(
                 }
             }
         }
+    }
+    if removed > 0 {
+        removed += drop_delays_left_alone(commands);
     }
     removed
 }
@@ -3153,9 +3259,11 @@ mod tests {
 
     #[test]
     fn stop_keeps_index_zero_delay_like_csharp() {
-        // `RemoveLastDelays` stops at `num == 0` — a recording reduced
-        // to a lone leading DELAY keeps it (e.g. record -> wait -> click,
-        // then the stop click is trimmed leaving `[DELAY]`).
+        // The trailing-delay trim in `stop` itself never removes
+        // index 0, so a lone delay already in the list at stop
+        // is kept. The pause/stop trims no longer leave such a
+        // remainder behind a trimmed trigger click or chord
+        // (see `pause_trigger_only_delays_do_not_survive_trim`).
         let (mut rec, _host, _settings) = started_recorder(0);
         rec.commands.push(shared_cmd(DelayCommand {
             pause_in_milliseconds: 500,
@@ -3227,13 +3335,13 @@ mod tests {
 
         // Chord alone, bare trigger alone, delay + trigger,
         // modifier split from the trigger by its delay, and a
-        // two-modifier chord: nothing but the trigger (and any
-        // delay) is in the list, so nothing key-like remains.
+        // two-modifier chord: nothing but the trigger and its
+        // delays is in the list, so nothing remains at all.
         for (mut cmds, want_len) in [
             (vec![mk(162), mk(0x52)], 0),
             (vec![mk(0x52)], 0),
-            (vec![delay(), mk(0x52)], 1),
-            (vec![mk(162), delay(), mk(0x52)], 1),
+            (vec![delay(), mk(0x52)], 0),
+            (vec![mk(162), delay(), mk(0x52)], 0),
             (vec![mk(160), mk(162), mk(0x52)], 0),
         ] {
             assert!(remove_last_key_event(&mut cmds, true));
@@ -3603,8 +3711,8 @@ mod tests {
         };
 
         // Strip click alone in its recorded shapes: nothing
-        // mouse-like remains (a split delay may stay, like the
-        // keyboard trim leaves its delay).
+        // remains but a split move/wheel — a split or leading
+        // delay timed only the strip click and goes with it.
         for (mut cmds, swapped, want_len, want_removed) in [
             (
                 vec![mk(M::LeftButtonDown), mk(M::LeftButtonUp)],
@@ -3616,14 +3724,14 @@ mod tests {
             (
                 vec![mk(M::LeftButtonDown), delay(), mk(M::LeftButtonUp)],
                 false,
-                1,
-                2,
+                0,
+                3,
             ),
             (
                 vec![delay(), mk(M::LeftButtonDown), mk(M::LeftButtonUp)],
                 false,
-                1,
-                2,
+                0,
+                3,
             ),
             (
                 vec![mk(M::LeftButtonDown), mk(M::Move), mk(M::LeftButtonUp)],
@@ -3868,6 +3976,326 @@ mod tests {
         host.tick_ms = 100;
         rec.resume(&host);
         assert_eq!(codes(&rec.stop()), vec![M::Wheel]);
+    }
+
+    /// Pausing or stopping before anything genuine was recorded
+    /// can leave only the trigger's own delays behind once the
+    /// strip click or hotkey chord is trimmed: the wait before
+    /// the trigger press and the hold between its halves. Those
+    /// delays timed nothing genuine, so keeping them turns a
+    /// stop into a lone-delay macro and a resume into a macro
+    /// with a spurious leading wait. A delay ahead of genuine
+    /// content (a kept key, click, wheel, or move) is real
+    /// timing and stays.
+    #[test]
+    fn pause_trigger_only_delays_do_not_survive_trim() {
+        use MouseEventCodes as M;
+        let delay = || {
+            shared_cmd(DelayCommand {
+                pause_in_milliseconds: 5,
+                randomize: false,
+                randomize_milliseconds: 0,
+            })
+        };
+        let mouse = |code: MouseEventCodes| {
+            shared_cmd(MouseCommand {
+                mouse_event_code: code,
+                ..Default::default()
+            })
+        };
+        let kb = |vk: i32, event: KeyboardEventType| {
+            shared_cmd(KeyboardCommand {
+                key_code: vk,
+                key_event_type: event,
+            })
+        };
+        let names = |cmds: &[SharedCommand]| -> Vec<&'static str> {
+            cmds.iter()
+                .map(|cmd| cmd.lock().unwrap().command_name())
+                .collect()
+        };
+
+        // Strip click split by, and preceded by, its delays:
+        // nothing at all remains.
+        for (mut cmds, want_removed) in [
+            (
+                vec![delay(), mouse(M::LeftButtonDown), mouse(M::LeftButtonUp)],
+                3,
+            ),
+            (
+                vec![
+                    delay(),
+                    mouse(M::LeftButtonDown),
+                    delay(),
+                    mouse(M::LeftButtonUp),
+                ],
+                4,
+            ),
+            (vec![delay(), mouse(M::LeftButtonDown)], 2),
+        ] {
+            assert_eq!(
+                remove_last_mouse_clicks(&mut cmds, false, true),
+                want_removed
+            );
+            assert!(cmds.is_empty());
+        }
+        // A delay ahead of a kept wheel or move is genuine timing.
+        for mut cmds in [
+            vec![
+                mouse(M::Wheel),
+                delay(),
+                mouse(M::LeftButtonDown),
+                mouse(M::LeftButtonUp),
+            ],
+            vec![
+                mouse(M::Move),
+                delay(),
+                mouse(M::LeftButtonDown),
+                mouse(M::LeftButtonUp),
+            ],
+        ] {
+            assert_eq!(remove_last_mouse_clicks(&mut cmds, false, true), 2);
+            assert_eq!(cmds.len(), 2);
+        }
+        // Disabled gate: the click and its delay are untouched.
+        let mut cmds = vec![delay(), mouse(M::LeftButtonDown), mouse(M::LeftButtonUp)];
+        assert_eq!(remove_last_mouse_clicks(&mut cmds, false, false), 0);
+        assert_eq!(cmds.len(), 3);
+
+        // Hotkey chord split by, and preceded by, its delays.
+        let mut cmds = vec![
+            delay(),
+            kb(162, KeyboardEventType::KeyDown),
+            delay(),
+            kb(0x52, KeyboardEventType::KeyDown),
+        ];
+        assert!(remove_last_key_event(&mut cmds, true));
+        assert!(cmds.is_empty());
+        // A delay ahead of a genuine key pair stays with it.
+        let mut cmds = vec![
+            delay(),
+            kb(0x41, KeyboardEventType::KeyDown),
+            kb(0x41, KeyboardEventType::KeyUp),
+            kb(162, KeyboardEventType::KeyDown),
+            kb(0x52, KeyboardEventType::KeyDown),
+        ];
+        assert!(remove_last_key_event(&mut cmds, true));
+        assert_eq!(names(&cmds), vec!["DELAY", "KEYBOARD", "KEYBOARD"]);
+
+        // End to end, strip Pause after a long wait: resume and
+        // record a genuine click — its leading delay measures
+        // from the resume, not from the pre-pause wait.
+        let (mut rec, mut host, settings) = started_recorder(0);
+        host.tick_ms = 5_000;
+        rec.on_mouse_button(20, 10, M::LeftButtonDown, &host, &settings);
+        host.tick_ms = 5_100;
+        rec.on_mouse_button(20, 10, M::LeftButtonUp, &host, &settings);
+        rec.pause();
+        rec.trim_last_mouse_clicks(&host, &settings);
+        assert_eq!(rec.command_count(), 0);
+        host.tick_ms = 10_000;
+        rec.resume(&host);
+        host.tick_ms = 10_010;
+        rec.on_mouse_button(50, 10, M::LeftButtonDown, &host, &settings);
+        host.tick_ms = 10_011;
+        rec.on_mouse_button(50, 10, M::LeftButtonUp, &host, &settings);
+        let stopped = rec.stop();
+        assert_eq!(names(&stopped), vec!["DELAY", "MOUSE", "MOUSE"]);
+        assert_eq!(delay_values(&rec), vec![10]);
+
+        // Stopping while paused, or on the strip Stop click
+        // alone after a wait, records no lone delay.
+        let (mut rec, mut host, settings) = started_recorder(0);
+        host.tick_ms = 5_000;
+        rec.on_mouse_button(20, 10, M::LeftButtonDown, &host, &settings);
+        host.tick_ms = 5_100;
+        rec.on_mouse_button(20, 10, M::LeftButtonUp, &host, &settings);
+        rec.pause();
+        rec.trim_last_mouse_clicks(&host, &settings);
+        assert!(rec.stop().is_empty());
+        let (mut rec, mut host, settings) = started_recorder(0);
+        host.tick_ms = 5_000;
+        rec.on_mouse_button(20, 10, M::LeftButtonDown, &host, &settings);
+        host.tick_ms = 5_100;
+        rec.on_mouse_button(20, 10, M::LeftButtonUp, &host, &settings);
+        rec.trim_last_mouse_clicks(&host, &settings);
+        assert!(rec.stop().is_empty());
+
+        // End to end, hotkey Pause after a long wait: same
+        // fresh start on resume, and no lone delay at stop.
+        let (mut rec, mut host, settings) = started_recorder(0);
+        host.tick_ms = 5_000;
+        rec.on_key_event(162, KeyboardEventType::KeyDown, &host, &settings);
+        host.tick_ms = 5_100;
+        rec.on_key_event(0x52, KeyboardEventType::KeyDown, &host, &settings);
+        rec.pause();
+        rec.trim_last_key_event(&settings);
+        assert_eq!(rec.command_count(), 0);
+        host.tick_ms = 10_000;
+        rec.resume(&host);
+        host.tick_ms = 10_010;
+        rec.on_key_event(0x41, KeyboardEventType::KeyDown, &host, &settings);
+        host.tick_ms = 10_020;
+        rec.on_key_event(0x41, KeyboardEventType::KeyUp, &host, &settings);
+        let stopped = rec.stop();
+        assert_eq!(
+            names(&stopped),
+            vec!["DELAY", "KEYBOARD", "DELAY", "KEYBOARD"]
+        );
+        assert_eq!(delay_values(&rec), vec![10, 10]);
+    }
+
+    /// The hotkey chord's modifier can fall outside the key
+    /// trim's tail window when delay/move rows land between
+    /// the modifier press and the trigger press (holding the
+    /// modifier while the mouse moves). Leaving that modifier
+    /// down behind lets pause-held pairing synthesize its
+    /// release at stop — and chord every genuine command
+    /// recorded after resume in between. A modifier that was
+    /// genuinely chorded with a kept key, click, or wheel
+    /// event before the trigger must survive, as must a
+    /// genuine holder ahead of the chord.
+    #[test]
+    fn trim_last_key_event_modifier_behind_move_rows() {
+        use MouseEventCodes as M;
+        let delay = || {
+            shared_cmd(DelayCommand {
+                pause_in_milliseconds: 5,
+                randomize: false,
+                randomize_milliseconds: 0,
+            })
+        };
+        let mouse = |code: MouseEventCodes| {
+            shared_cmd(MouseCommand {
+                mouse_event_code: code,
+                ..Default::default()
+            })
+        };
+        let kb = |vk: i32, event: KeyboardEventType| {
+            shared_cmd(KeyboardCommand {
+                key_code: vk,
+                key_event_type: event,
+            })
+        };
+        let down = KeyboardEventType::KeyDown;
+        let up = KeyboardEventType::KeyUp;
+        // Six delay/move pairs: enough rows to push anything
+        // ahead of them out of the trim's tail window.
+        let moves =
+            || -> Vec<SharedCommand> { (0..6).flat_map(|_| [delay(), mouse(M::Move)]).collect() };
+        let keys = |cmds: &[SharedCommand]| -> Vec<(i32, KeyboardEventType)> {
+            cmds.iter().filter_map(keyboard_info).collect()
+        };
+
+        // Chord modifier behind the move rows: both halves of
+        // the chord go, the moves and their delays stay.
+        let mut cmds = vec![kb(162, down)];
+        cmds.extend(moves());
+        cmds.push(delay());
+        cmds.push(kb(0x52, down));
+        assert!(remove_last_key_event(&mut cmds, true));
+        assert_eq!(keys(&cmds), Vec::new());
+        assert_eq!(cmds.len(), 13);
+
+        // Two modifiers, one auto-repeated, behind the rows.
+        let mut cmds = vec![kb(160, down), kb(162, down), kb(162, down)];
+        cmds.extend(moves());
+        cmds.push(kb(0x52, down));
+        assert!(remove_last_key_event(&mut cmds, true));
+        assert_eq!(keys(&cmds), Vec::new());
+
+        // A completed modifier tap whose release falls inside
+        // the window is eaten whole, like a tap fully inside
+        // it — never left as an orphan down.
+        let mut cmds = vec![kb(162, down)];
+        cmds.extend(moves());
+        cmds.push(kb(162, up));
+        cmds.push(kb(0x52, down));
+        assert!(remove_last_key_event(&mut cmds, true));
+        assert_eq!(keys(&cmds), Vec::new());
+
+        // Genuine modifier chorded with a kept key, click, or
+        // wheel event ahead of the trigger: the modifier and
+        // its partner survive, only the trigger goes.
+        let mut cmds = vec![kb(162, down)];
+        cmds.extend(moves());
+        cmds.extend([kb(0x41, down), kb(0x41, up), kb(0x52, down)]);
+        assert!(remove_last_key_event(&mut cmds, true));
+        assert_eq!(keys(&cmds), vec![(162, down), (0x41, down), (0x41, up)]);
+
+        let mut cmds = vec![
+            kb(162, down),
+            mouse(M::LeftButtonDown),
+            mouse(M::LeftButtonUp),
+        ];
+        cmds.extend(moves());
+        cmds.push(kb(0x52, down));
+        assert!(remove_last_key_event(&mut cmds, true));
+        assert_eq!(keys(&cmds), vec![(162, down)]);
+
+        let mut cmds = vec![kb(162, down), mouse(M::Wheel)];
+        cmds.extend(moves());
+        cmds.push(kb(0x52, down));
+        assert!(remove_last_key_event(&mut cmds, true));
+        assert_eq!(keys(&cmds), vec![(162, down)]);
+
+        // Genuine holder ahead of the chord still stands (and
+        // pairs at stop); only the chord modifier goes.
+        let mut cmds = vec![kb(0x41, down), kb(162, down)];
+        cmds.extend(moves());
+        cmds.push(kb(0x52, down));
+        assert!(remove_last_key_event(&mut cmds, true));
+        assert_eq!(keys(&cmds), vec![(0x41, down)]);
+
+        // Disabled gate: chord and modifier are untouched.
+        let mut cmds = vec![kb(162, down)];
+        cmds.extend(moves());
+        cmds.push(kb(0x52, down));
+        assert!(!remove_last_key_event(&mut cmds, false));
+        assert_eq!(keys(&cmds), vec![(162, down), (0x52, down)]);
+
+        // End to end: hold the chord modifier while the mouse
+        // moves, pause, resume, record a genuine key — the
+        // genuine key must not play back chorded with the
+        // leftover modifier, and no release is synthesized.
+        let (mut rec, mut host, settings) = started_recorder(0);
+        rec.on_key_event(162, down, &host, &settings);
+        for i in 1..=6 {
+            host.tick_ms = i * 10;
+            rec.on_mouse_move(10 + i as i32, 10, &host, &settings);
+        }
+        host.tick_ms = 70;
+        rec.on_key_event(0x52, down, &host, &settings);
+        rec.pause();
+        rec.trim_last_key_event(&settings);
+        assert_eq!(keys(rec.commands()), Vec::new());
+        host.tick_ms = 1_000;
+        rec.resume(&host);
+        host.tick_ms = 1_010;
+        rec.on_key_event(0x41, down, &host, &settings);
+        host.tick_ms = 1_020;
+        rec.on_key_event(0x41, up, &host, &settings);
+        assert_eq!(keys(&rec.stop()), vec![(0x41, down), (0x41, up)]);
+
+        // Stopping while still paused synthesizes no modifier
+        // release; the recorded moves remain.
+        let (mut rec, mut host, settings) = started_recorder(0);
+        rec.on_key_event(162, down, &host, &settings);
+        for i in 1..=6 {
+            host.tick_ms = i * 10;
+            rec.on_mouse_move(10 + i as i32, 10, &host, &settings);
+        }
+        host.tick_ms = 70;
+        rec.on_key_event(0x52, down, &host, &settings);
+        rec.pause();
+        rec.trim_last_key_event(&settings);
+        let stopped = rec.stop();
+        assert_eq!(keys(&stopped), Vec::new());
+        assert_eq!(
+            stopped.iter().filter_map(mouse_code).count(),
+            6,
+            "the genuine moves survive"
+        );
     }
 
     /// Keyboard analogue of the mouse trim gate: the pause/stop

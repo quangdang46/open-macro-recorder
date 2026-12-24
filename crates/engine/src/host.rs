@@ -388,11 +388,16 @@ pub trait PlatformHost: Send + Sync {
     /// its own clear/write, so a later difference is positive
     /// evidence of a copy the text channel alone cannot see.
     ///
-    /// `None` = no counter on this backend (Linux: an X11
-    /// selection-owner id misses a same-owner re-copy and a
-    /// clipboard manager seizing ownership of unchanged
-    /// contents would read as a change, and the Wayland portal
-    /// exposes no counter) or the counter could not be read.
+    /// `None` = no counter on this backend (Linux outside a
+    /// real X11 session: the Wayland portal exposes no
+    /// counter, and under XWayland a native copy and a
+    /// compositor-side persist takeover both arrive as
+    /// bridge-window assertions; a polled X11 owner id or
+    /// `TIMESTAMP` target cannot separate a manager takeover
+    /// of unchanged contents from a copy either, so the X11
+    /// counter is an XFixes assertion stream with manager
+    /// takeovers suppressed by identity) or the counter could
+    /// not be read.
     /// `None` on either side of a comparison is no evidence of
     /// a change, never evidence of one, so counter-less
     /// backends keep the text-only checks exactly.
