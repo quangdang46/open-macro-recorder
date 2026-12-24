@@ -12,8 +12,8 @@
 use std::path::Path;
 
 use crate::command::{
-    escape_text, escape_text_last_field, like, raw_last_field, window_caption_is_blank,
-    CommandContext, CommandKind, MacroCommand,
+    escape_text, escape_text_last_field, fold_case_simple, like, raw_last_field,
+    window_caption_is_blank, CommandContext, CommandKind, MacroCommand,
 };
 use crate::commands::flow::skip_to_else_or_endif;
 use crate::dotnet_regex::{compile_user_regex, fancy_is_match_warned, UserRegex};
@@ -124,10 +124,18 @@ pub struct IfFileExistsCommand {
 /// `foo.???` match the extensionless `foo`), and a trailing `*.`
 /// is a DOS_STAR (`*.` matches only names without an extension).
 /// `"*.*"` matches everything, extensionless files included.
+/// Only `*` and `?` are special: character classes are not part of
+/// this filter, so `[...]` matches those brackets literally.
+/// Matching runs over UTF-16 units with simple (1:1) case folding,
+/// like the underlying name filter: a `?` spans exactly one unit
+/// (an astral character needs two), and a character with no simple
+/// fold (U+0130) stays one unit instead of expanding the way full
+/// lowercasing would, which made `?.txt` miss a one-character name
+/// spelled with it and let its spelling match a two-character name.
 fn wildcard_match(pattern: &str, name: &str) -> bool {
     #[derive(Clone, Copy, PartialEq)]
     enum Tok {
-        Lit(char),
+        Lit(u16),
         Star,
         /// Trailing `*.`: the rest of the name, provided it carries
         /// no extension dot (a final dot is consumed).
@@ -136,22 +144,25 @@ fn wildcard_match(pattern: &str, name: &str) -> bool {
         DosDot,
     }
 
-    let p: Vec<char> = pattern.to_lowercase().chars().collect();
-    let n: Vec<char> = name.to_lowercase().chars().collect();
+    let p: Vec<u16> = fold_case_simple(pattern).encode_utf16().collect();
+    let n: Vec<u16> = fold_case_simple(name).encode_utf16().collect();
+    let (qm, star, dot) = (u16::from(b'?'), u16::from(b'*'), u16::from(b'.'));
     let mut toks: Vec<Tok> = Vec::with_capacity(p.len());
     let mut i = 0;
     while i < p.len() {
         match p[i] {
-            '?' => toks.push(Tok::DosQm),
-            '*' if i + 2 == p.len() && p[i + 1] == '.' => {
+            c if c == qm => toks.push(Tok::DosQm),
+            c if c == star && i + 2 == p.len() && p[i + 1] == dot => {
                 toks.push(Tok::DosStar);
                 i += 1;
             }
-            '*' => toks.push(Tok::Star),
-            '.' if matches!(p.get(i + 1), Some('?' | '*')) => toks.push(Tok::DosDot),
+            c if c == star => toks.push(Tok::Star),
+            c if c == dot && matches!(p.get(i + 1), Some(&next) if next == qm || next == star) => {
+                toks.push(Tok::DosDot)
+            }
             // Path normalisation eats one trailing period:
             // `foo?.` filters like `foo?`.
-            '.' if i + 1 == p.len() && i > 0 && p[i - 1] != '.' => {}
+            c if c == dot && i + 1 == p.len() && i > 0 && p[i - 1] != dot => {}
             c => toks.push(Tok::Lit(c)),
         }
         i += 1;
@@ -172,15 +183,15 @@ fn wildcard_match(pattern: &str, name: &str) -> bool {
                     // final dot is consumed, but a dot before it
                     // (`archive.tar.`) is still an extension dot.
                     let rest = &n[ni..];
-                    let rest = rest.strip_suffix(&['.']).unwrap_or(rest);
-                    dp[pi + 1][nn] && !rest.contains(&'.')
+                    let rest = rest.strip_suffix(&[dot]).unwrap_or(rest);
+                    dp[pi + 1][nn] && !rest.contains(&dot)
                 }
                 Tok::DosQm => {
-                    ((ni == nn || n[ni] == '.') && dp[pi + 1][ni])
-                        || (ni < nn && n[ni] != '.' && dp[pi + 1][ni + 1])
+                    ((ni == nn || n[ni] == dot) && dp[pi + 1][ni])
+                        || (ni < nn && n[ni] != dot && dp[pi + 1][ni + 1])
                 }
                 Tok::DosDot => {
-                    (ni == nn && dp[pi + 1][ni]) || (ni < nn && n[ni] == '.' && dp[pi + 1][ni + 1])
+                    (ni == nn && dp[pi + 1][ni]) || (ni < nn && n[ni] == dot && dp[pi + 1][ni + 1])
                 }
             };
         }
@@ -4007,6 +4018,81 @@ mod tests {
                 filename: format!("{}\\\\{pattern}", dir.display()),
             };
             assert_eq!(c.evaluate_result(), Ok(true), "{}", c.filename);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Case folding and unit pins for the wildcard filter: simple
+    /// (1:1) folding, so a character with no simple fold stays one
+    /// unit a `?` can span and variant letters fold to their
+    /// regular forms; `?` spans one UTF-16 unit, so an astral
+    /// character needs two. Full lowercasing got both wrong:
+    /// `?.txt` missed the one-character name below and the U+0130
+    /// spelling matched a two-character name. Character classes
+    /// are not part of this filter (`[...]` is literal), `*` and
+    /// `*.*` reach dotfiles and extensionless names, and an empty,
+    /// whitespace-only or ignorable-only filename names nothing.
+    #[test]
+    fn file_exists_wildcard_case_fold_units_and_literal_brackets() {
+        for (pattern, name) in [
+            ("?.txt", "\u{130}.txt"),
+            ("\u{3a3}*.txt", "\u{3c2}a.txt"),
+            ("\u{17f}*.txt", "s.txt"),
+            ("\u{b5}*.txt", "\u{3bc}.txt"),
+            ("ALPHA.*", "alpha.txt"),
+            ("??.txt", "\u{1f600}.txt"),
+            ("[abc].txt", "[abc].txt"),
+            ("*", ".hidden"),
+            ("*.*", ".hidden"),
+            (".*", ".hidden"),
+            ("*.txt", ".txt"),
+        ] {
+            assert!(
+                wildcard_match(pattern, name),
+                "{pattern} should match {name}"
+            );
+        }
+        for (pattern, name) in [
+            ("\u{130}.txt", "i\u{307}.txt"),
+            ("?.txt", "\u{1f600}.txt"),
+            ("[abc].txt", "a.txt"),
+            ("[!a]*.txt", "b.txt"),
+            ("*.", ".hidden"),
+            ("", "a.txt"),
+            (" *.txt", "a.txt"),
+            ("\u{ad}*.txt", "a.txt"),
+        ] {
+            assert!(
+                !wildcard_match(pattern, name),
+                "{pattern} should not match {name}"
+            );
+        }
+
+        for filename in ["", "   ", "\u{ad}"] {
+            let c = IfFileExistsCommand {
+                filename: filename.to_string(),
+            };
+            assert_eq!(c.evaluate_result(), Ok(false), "{filename:?}");
+        }
+
+        // Same through the filesystem: the wildcard spelling is
+        // case-insensitive even where the filesystem is not, and a
+        // bracketed pattern does not act as a character class.
+        let dir = std::env::temp_dir().join(format!("or-if-fold-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("ALPHA.txt"), b"x").unwrap();
+        std::fs::write(dir.join(".hidden"), b"x").unwrap();
+        for (pattern, expected) in [
+            ("alpha.*", true),
+            ("[a]lpha.*", false),
+            ("*", true),
+            ("*.*", true),
+        ] {
+            let c = IfFileExistsCommand {
+                filename: format!("{}\\{pattern}", dir.display()),
+            };
+            assert_eq!(c.evaluate_result(), Ok(expected), "{}", c.filename);
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
