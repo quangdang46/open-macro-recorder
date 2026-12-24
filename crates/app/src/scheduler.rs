@@ -1379,7 +1379,10 @@ const ENGLISH_WEEKDAY_NAMES: &[&str] = &[
 /// or a day-month one of whose components cannot be a
 /// month), or any plainly incomplete statement behind a
 /// recognised weekday name, which supplies the date
-/// context a bare fragment lacks. Weak fragments behind
+/// context a bare fragment lacks — including a full-length
+/// weekday name glued to other letters (`junkMonday
+/// 5 2099`, `junkMontag 02.06`), as a glued full-length
+/// month name already counted. Weak fragments behind
 /// generic junk stay garbage (`junk 5 2099`, `junk 2099
 /// 06`, `junk 02.06`, `102/06`, `version 1.2` — as
 /// likely a version or a room number as a date, and
@@ -1391,7 +1394,10 @@ const ENGLISH_WEEKDAY_NAMES: &[&str] = &[
 /// 2099` — one unknown word, not junk glued to a month;
 /// a longer glued prefix or a full-length month name,
 /// `junkFeb 2099` / `xFebruary 30, 2099`, is a stated
-/// date). The scan is bounded so a huge hand-edited value
+/// date), and a word merely ending in a short weekday
+/// name (`salmon 5 2099`, `junkMon 02.06` — short names
+/// sit inside ordinary words, full-length ones do not).
+/// The scan is bounded so a huge hand-edited value
 /// cannot make validation run without limit: it examines
 /// statements starting up to 8192 bytes in (byte offset
 /// of the first character; a statement starting exactly
@@ -1954,15 +1960,16 @@ const _: () = {
 ///
 /// The sweep is deliberately narrower than the bounded
 /// scan in a few shapes that need context it does not
-/// track: a weakly incomplete statement behind a weekday
-/// name glued to other letters (`junkMonday 5 2099`), a
-/// statement whose components are joined by no-break
-/// spaces, or a month statement separated by more than a
-/// few `de` connectors. Those keep the fallback at any
-/// distance, exactly as a statement past the old bound
-/// did; every plainly stated complete date, strongly
-/// incomplete statement and month-name statement is
-/// recognised wherever it sits.
+/// track: a statement whose components are joined by
+/// no-break spaces, or a month statement separated by
+/// more than a few `de` connectors. Those keep the
+/// fallback at any distance, exactly as a statement past
+/// the old bound did; every plainly stated complete
+/// date, strongly incomplete statement, month-name
+/// statement and weakly incomplete statement behind a
+/// weekday name (separated, or a full-length name glued
+/// to other letters, `junkMonday 5 2099`) is recognised
+/// wherever it sits.
 fn far_leading_junk_first_run(s: &str) -> bool {
     // Shorter values are the bounded scan's whole job: a
     // statement core past its 160-byte bound, or a
@@ -2284,6 +2291,7 @@ fn far_leading_junk_first_run(s: &str) -> bool {
     let mut cached_word: Option<(usize, usize)> = None;
     let mut cached_month_prefix: Option<usize> = None;
     let mut cached_month_suffix: Option<usize> = None;
+    let mut cached_weekday_glued = false;
 
     // Whether a word starting with `ch` could be (or end
     // in, or start with) a month name: the initial
@@ -2542,6 +2550,39 @@ fn far_leading_junk_first_run(s: &str) -> bool {
                         break;
                     }
                 }
+                // A full-length weekday name glued to the
+                // end of the word (`junkMonday`) supplies
+                // the same date context for a weakly
+                // incomplete statement after it as a
+                // separated weekday name does, mirroring
+                // the glued month name above. A short name
+                // does not: it sits inside ordinary words
+                // (`salmon`, `junkMon`), so those stay
+                // garbage. A non-ASCII name needs only
+                // three characters (`junk月曜日`): no
+                // ordinary word ends in one either.
+                cached_weekday_glued = false;
+                for (index, &suffix_start) in tail_starts.iter().enumerate() {
+                    if suffix_start == usize::MAX || suffix_start <= start {
+                        continue;
+                    }
+                    let suffix = &s[suffix_start..end];
+                    let suffix_chars = if run_chars <= tail_starts.len() {
+                        run_chars - index
+                    } else {
+                        tail_starts.len() - index
+                    };
+                    if suffix_chars > 13
+                        || !(suffix_chars >= 5 || (!suffix.is_ascii() && suffix_chars >= 3))
+                        || !suffix.chars().next().is_some_and(weekday_initial)
+                    {
+                        continue;
+                    }
+                    if is_weekday_word(suffix) {
+                        cached_weekday_glued = true;
+                        break;
+                    }
+                }
             }
             // A month name with its number on either side.
             if let Some((day_start, day_end)) = digit_context {
@@ -2576,16 +2617,18 @@ fn far_leading_junk_first_run(s: &str) -> bool {
             if !keeps_digit {
                 digit_context = None;
             }
-            weekday_context =
-                end - start <= 24 && word.chars().next().is_some_and(weekday_initial) && {
-                    let mut p = end;
-                    while b.get(p).is_some_and(|c| {
-                        c.is_ascii_whitespace() || matches!(c, b',' | b':' | b';' | b'.' | b'-')
-                    }) {
-                        p += 1;
-                    }
-                    b.get(p).is_some_and(u8::is_ascii_digit)
-                        && (is_weekday_word(word)
+            weekday_context = {
+                let mut p = end;
+                while b.get(p).is_some_and(|c| {
+                    c.is_ascii_whitespace() || matches!(c, b',' | b':' | b';' | b'.' | b'-')
+                }) {
+                    p += 1;
+                }
+                b.get(p).is_some_and(u8::is_ascii_digit)
+                    && (cached_weekday_glued
+                        || (end - start <= 24
+                            && word.chars().next().is_some_and(weekday_initial)
+                            && (is_weekday_word(word)
                             // The words that can end a
                             // multi-word or hyphenated
                             // weekday name (`thứ hai`,
@@ -2600,8 +2643,8 @@ fn far_leading_junk_first_run(s: &str) -> bool {
                             ]
                             .iter()
                             .any(|ending| word_eq(word, ending))
-                                && prefix_ends_with_weekday(&s[..end])))
-                };
+                                && prefix_ends_with_weekday(&s[..end])))))
+            };
             prefix_has_alnum = true;
             prefix_has_non_ws = true;
         } else {
@@ -2938,8 +2981,13 @@ const _: () = {
 /// another language, full or abbreviated, optionally behind
 /// an article or other junk (`am Montag, `, `junk Monday
 /// `) — so an incomplete statement behind it still has its
-/// date context. The name must start at a word boundary, so
-/// a longer word merely ending in one does not count.
+/// date context. A short name must start at a word
+/// boundary, so a longer word merely ending in one
+/// (`salmon`, `junkMon`) does not count; a full-length
+/// name glued to other letters (`junkMonday`,
+/// `junksegunda-feira`, `junk月曜日`) counts, as a glued
+/// full-length month name does — no ordinary word ends
+/// in one.
 fn prefix_ends_with_weekday(prefix: &str) -> bool {
     // Only the tail can end in a weekday name (the longest
     // is well under 64 bytes, with its preceding char), so
@@ -2965,19 +3013,22 @@ fn prefix_ends_with_weekday(prefix: &str) -> bool {
             weekday.as_bytes().last() == Some(&last)
                 && tail.len() >= weekday.len()
                 && tail[tail.len() - weekday.len()..].eq_ignore_ascii_case(weekday)
-                && tail[..tail.len() - weekday.len()]
-                    .chars()
-                    .last()
-                    .is_none_or(|c| !c.is_alphabetic())
+                && (weekday.len() >= 5
+                    || tail[..tail.len() - weekday.len()]
+                        .chars()
+                        .last()
+                        .is_none_or(|c| !c.is_alphabetic()))
         });
     }
     let trimmed = tail.to_lowercase();
     WEEKDAY_NAMES.iter().any(|weekday| {
         trimmed.ends_with(weekday)
-            && trimmed[..trimmed.len() - weekday.len()]
-                .chars()
-                .last()
-                .is_none_or(|c| !c.is_alphabetic())
+            && (weekday.chars().count() >= 5
+                || (!weekday.is_ascii() && weekday.chars().count() >= 3)
+                || trimmed[..trimmed.len() - weekday.len()]
+                    .chars()
+                    .last()
+                    .is_none_or(|c| !c.is_alphabetic()))
     })
 }
 
@@ -24765,6 +24816,20 @@ mod tests {
             "Montag, 02.06",
             "am Montag, 02.06",
             "Montag2099-06",
+            // A full-length weekday name glued to other
+            // letters supplies the same context as a
+            // separated one for a weakly incomplete
+            // statement, in any language, hyphenated or
+            // multi-word names included.
+            "junkMonday 5 2099",
+            "xMonday 02.06",
+            "junkTuesday 2099 06",
+            "junkMontag 02.06",
+            "junklundi 5 2099",
+            "junkMonday209906",
+            "junksegunda-feira 5 2099",
+            "junkthứ hai 5 2099",
+            "junk月曜日 5 2099",
             "lundi, juin 2099",
             "thứ hai, 02.06",
             "thứ 2, 2099-06",
@@ -24819,6 +24884,12 @@ mod tests {
             "junk 02.06",
             "junk 209906",
             "#209906",
+            // A word merely ending in a short weekday
+            // name states no date context.
+            "junkMon 5 2099",
+            "xMon 02.06",
+            "salmon 5 2099",
+            "lemon 02.06",
         ] {
             let mut valid = file_entry(&mcr.to_string_lossy(), Frequency::Daily);
             valid.first_run = first_run.into();
@@ -25121,6 +25192,20 @@ mod tests {
             format!("{junk}thứ hai 5 2099"),
             format!("{junk}segunda-feira 5 2099"),
             format!("{junk}niedziela 5 2099"),
+            // The same behind a full-length weekday name
+            // glued to other letters, however long the
+            // glued prefix, hyphenated/multi-word/CJK
+            // names included.
+            format!("{junk}junkMonday 5 2099"),
+            format!("{junk}xMonday 02.06"),
+            format!("{junk}aaMonday 5 2099"),
+            format!("{junk}verylongjunkprefixMonday 5 2099"),
+            format!("{junk}junkMontag 02.06"),
+            format!("{junk}junksegunda-feira 5 2099"),
+            format!("{junk}junkthứ hai 5 2099"),
+            format!("{junk}junk月曜日 5 2099"),
+            format!("{junk}junkMonday209906"),
+            format!("{}Monday 5 2099", "x".repeat(5_000)),
             // Cores padded far past the 160-byte statement
             // bound with internal whitespace.
             format!("junk 2099 06{}1", " ".repeat(5_000)),
@@ -25158,10 +25243,10 @@ mod tests {
             format!("{junk}Feb"),
             format!("{junk}tháng 2"),
             format!("{junk}Monday 09:15"),
-            // Documented far-sweep limit: a weakly
-            // incomplete statement behind a weekday name
-            // glued to other letters keeps the fallback.
-            format!("{junk}junkMonday 5 2099"),
+            // A word merely ending in a short weekday
+            // name keeps the fallback at any distance.
+            format!("{junk}junkMon 5 2099"),
+            format!("{junk}salmon 5 2099"),
         ];
         for first_run in &applied {
             let mut m = entry(Frequency::Daily);
@@ -25177,6 +25262,8 @@ mod tests {
             "1-2 ".repeat(262_144),
             "hello 5 ".repeat(131_072),
             "February x ".repeat(95_000),
+            "junkMonday x ".repeat(80_000),
+            "salmon 5 ".repeat(130_000),
             "30 Smarch 2099 ".repeat(70_000),
             "é".repeat(500_000),
         ] {
@@ -25215,6 +25302,7 @@ mod tests {
         assert_eq!(store.apply(&valid, &env), ApplyOutcome::Applied);
         let _ = fs::remove_dir_all(&dir);
     }
+
 
     /// F13 (bug NOT fixed, pinned): the specified behaviour has ONE
     /// `dateTimePicker1` value feeding date AND time;

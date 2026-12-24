@@ -28,9 +28,10 @@
 //! `PlatformHost::clipboard_change_counter` on Linux: an XFixes
 //! selection-owner event stream for `CLIPBOARD`, drained
 //! synchronously on each poll, with clipboard-manager takeovers
-//! of unchanged contents suppressed by manager identity (see
-//! the counter's own docs for why owner id / `TIMESTAMP`
-//! polling cannot do this).
+//! of unchanged contents suppressed by manager identity and,
+//! for managers that never claim `CLIPBOARD_MANAGER`, by the
+//! takeover timing pattern (see the counter's own docs for why
+//! owner id / `TIMESTAMP` polling cannot do this).
 //!
 //! Format order and decoding mirror the `arboard` read this
 //! replaces on the capped path: `UTF8_STRING`, the two
@@ -525,6 +526,38 @@ fn latin1_utf8_len(bytes: &[u8]) -> usize {
 ///   `CLIPBOARD_MANAGER` from one window and serve `CLIPBOARD`
 ///   from a toolkit clipboard window of the same process).
 ///
+/// A manager that never claims `CLIPBOARD_MANAGER`
+/// (selection-sync and persistence daemons) or claims it
+/// only after taking over is separated by timing instead,
+/// from the XFixes event timestamps (server milliseconds,
+/// so the pattern is visible even when the queue is drained
+/// long after the fact). A preserving takeover is an
+/// assertion by a different owner within
+/// [`TAKEOVER_GRACE_MS`] of the event that triggered it:
+/// the previous owner dying (the daemon already holds the
+/// contents and only has to assert), or the counted
+/// assertion whose contents it read and re-owns — including
+/// this process's own clear/write during the TYPE TEXT
+/// dance, which is exactly where a counted takeover would
+/// otherwise read as the user copying over the dance. Such
+/// an assertion is suppressed, with three exemptions that
+/// keep genuine copies counted: the same owner window
+/// re-asserting (the same-text re-copy this counter exists
+/// to see), another window of the same process as the
+/// counted assertion, and this process itself. A process
+/// suppressed this way [`PRESERVER_STRIKES`] times is
+/// learned as a preserver and suppressed thereafter even
+/// outside the grace window (its slow or periodic
+/// re-assertions); and a `CLIPBOARD_MANAGER` claim by the
+/// process whose assertion is the only counted one since
+/// the count was last exposed un-counts that assertion —
+/// the slow-claim takeover, recognised before any baseline
+/// could include it. Contents/targets comparison was
+/// rejected for this: reading the selection at drain time
+/// can stall on a slow owner and, after an idle queue,
+/// reads whatever is current rather than what the assertion
+/// in question served.
+///
 /// Draining synchronously on poll, rather than from a watcher
 /// thread, keeps the dance's own clear/write ordered: the
 /// helper reports `ready` only after taking ownership, by
@@ -540,24 +573,40 @@ fn latin1_utf8_len(bytes: &[u8]) -> usize {
 /// drain), so a long idle queue costs no round-trips.
 ///
 /// Residuals, all false-negative or narrowly scoped rather
-/// than the old blanket `None`: a manager that never claims
-/// `CLIPBOARD_MANAGER` (selection-sync tools) still reads as
-/// a copy when it re-asserts unchanged contents; a genuine
-/// copy made from the manager process itself (picking a
-/// history entry) is suppressed like its takeovers, leaving
-/// the text channel to catch it when the text differs; an
-/// assertion whose pid cannot be resolved while a manager is
-/// present (owner already exited, remote client) is likewise
-/// suppressed rather than counted, since only a positively
-/// different pid is proof of a copy; pid identity is resolved
-/// at drain time, so a manager that claimed, took over,
-/// exited and had its window id reused by a different process
-/// before the next poll can misclassify that one takeover;
-/// and an owner dying with no manager to preserve the
-/// contents does not move the count (counting the destroy
-/// would false-positive the preserve sequence, where the
-/// manager asserts after the owner exits — the empty
-/// clipboard is visible on the text channel instead).
+/// than the old blanket `None`: a non-claiming preserver
+/// that reacts slower than the grace window and has not yet
+/// been learned (a polling sync tool, a heavily loaded
+/// daemon preserving a large image) still reads as a copy
+/// on those assertions — in principle indistinguishable
+/// from a genuine copy by that process without reading the
+/// contents — as does a slow claim recognised only after
+/// the count was exposed with the takeover already in a
+/// baseline (un-counting then would itself move the count
+/// against that baseline); conversely a genuine copy by a
+/// different owner within the grace window after a counted
+/// assertion or an owner death is suppressed like a
+/// takeover, which only matters when its text is identical
+/// (differing text is the text channel's evidence) and
+/// requires a sub-grace copy the user cannot make by hand
+/// after the dance's own write, though a script can; a
+/// genuine copy made from the manager or learned-preserver
+/// process itself (picking a history entry) is suppressed
+/// like its takeovers, likewise leaving differing text to
+/// the text channel; an assertion whose pid cannot be
+/// resolved while a manager is present (owner already
+/// exited, remote client) is likewise suppressed rather
+/// than counted, since only a positively different pid is
+/// proof of a copy; pid identity is resolved at drain time,
+/// so a manager that claimed, took over, exited and had its
+/// window id reused by a different process before the next
+/// poll can misclassify that one takeover, and a learned
+/// preserver pid later reused by another process suppresses
+/// that process's copies until evicted; and an owner dying
+/// with no manager to preserve the contents does not move
+/// the count (counting the destroy would false-positive
+/// the preserve sequence, where the manager asserts after
+/// the owner exits — the empty clipboard is visible on the
+/// text channel instead).
 ///
 /// Degrades to `None` — the text-only checks, exactly as
 /// before — when the server lacks XFixes selection notify or
@@ -601,6 +650,11 @@ impl ClipboardChangeCounter {
             self.watcher = None;
             return None;
         }
+        // The count is about to be exposed as a baseline or
+        // compared against one: a slow `CLIPBOARD_MANAGER`
+        // claim recognised after this point must not
+        // un-count an assertion already included in it.
+        self.state.expose();
         Some(self.state.count)
     }
 }
@@ -616,6 +670,10 @@ struct SelectionChange {
     /// always `0` for `OwnerGone` (the server reports no owner
     /// there, verified under Xvfb).
     owner: u32,
+    /// Server timestamp (milliseconds, wrapping) of the
+    /// event: what makes the takeover timing pattern visible
+    /// at drain time, however long the queue sat idle.
+    timestamp: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -625,17 +683,200 @@ enum SelectionChangeKind {
     OwnerGone,
 }
 
-/// The counter's classification state: the count plus who the
-/// clipboard manager currently is, learned from the
-/// `CLIPBOARD_MANAGER` event stream in assertion order.
-#[derive(Default)]
+/// Grace window (server milliseconds) in which an assertion
+/// by a different owner after an owner death or a counted
+/// assertion is read as a preserving takeover rather than a
+/// copy. A daemon preserving contents it already holds only
+/// has to react to the XFixes event and assert; one taking
+/// over immediately must first read the contents, which for
+/// text is a few local round-trips. Half a second covers
+/// both with wide margin on a loaded desktop, while a
+/// genuine different-owner copy inside it — the false
+/// negative this buys — needs a sub-half-second copy after
+/// the triggering assertion, which a user cannot make by
+/// hand after the dance's own write and which the text
+/// channel still catches whenever the text differs.
+const TAKEOVER_GRACE_MS: u32 = 500;
+
+/// Grace-suppressed assertions after which a process is
+/// learned as a preserver and suppressed even outside the
+/// grace window. Three daemon-pattern assertions (each
+/// within the grace window of a death or a counted
+/// assertion by another owner) is not a shape genuine
+/// copying produces; below it, a slow re-assertion still
+/// counts, so learning never suppresses a process on the
+/// strength of one ambiguous assertion.
+const PRESERVER_STRIKES: u32 = 3;
+
+/// Learned/learning preserver pids retained. A desktop has
+/// at most a couple of clipboard daemons; the cap only
+/// bounds stale pids (a dead preserver's pid can be reused
+/// by an unrelated process, whose copies would then be
+/// suppressed until eviction).
+const MAX_PRESERVERS: usize = 8;
+
+/// One counted `CLIPBOARD` assertion, remembered as the
+/// takeover-grace anchor and, while it is the only counted
+/// assertion since the count was last exposed, as the
+/// slow-claim un-count candidate.
+#[derive(Clone, Copy)]
+struct CountedAssertion {
+    owner: u32,
+    /// Resolved at classification time when the drain
+    /// classified it; `None` for a clear, an unresolvable
+    /// owner, or an assertion counted without classification
+    /// after an earlier counted assertion in the same drain.
+    pid: Option<u32>,
+    timestamp: u32,
+}
+
+/// Counted assertions since the count was last exposed.
+#[derive(Clone, Copy)]
+enum Unexposed {
+    None,
+    Sole(CountedAssertion),
+    /// More than one: a slow claim can no longer restore
+    /// the exposed value by un-counting one takeover, since
+    /// the count differs from every earlier baseline either
+    /// way.
+    Multiple,
+}
+
+/// The counter's classification state: the count, who the
+/// clipboard manager currently is (learned from the
+/// `CLIPBOARD_MANAGER` event stream in assertion order),
+/// the takeover-grace anchors, and the preserver processes
+/// learned from grace-suppressed assertions.
 struct CounterState {
     count: u64,
     manager_owner: Option<u32>,
     manager_pid: Option<u32>,
+    /// Last counted assertion: an assertion by a different
+    /// owner within the grace window after it is a takeover
+    /// of the contents it asserted. Suppressed assertions
+    /// never move this anchor, so a preserver re-asserting
+    /// in a chain cannot extend the window past the grace
+    /// bound from the counted assertion.
+    last_counted: Option<CountedAssertion>,
+    /// When the owner last died. Retained across suppressed
+    /// assertions (a preserver may assert more than once
+    /// while preserving) but only ever suppresses inside
+    /// the grace window from the death itself; a counted
+    /// assertion supersedes it.
+    owner_gone_at: Option<u32>,
+    unexposed: Unexposed,
+    /// `(pid, grace-suppressed assertions)`, oldest first.
+    preservers: Vec<(u32, u32)>,
+    /// This process: its assertions (the dance's clear /
+    /// write / restore, an editor copy) are never a
+    /// takeover, and anchoring the grace window on them is
+    /// what suppresses a daemon re-owning the dance's own
+    /// contents.
+    own_pid: u32,
+}
+
+impl Default for CounterState {
+    fn default() -> Self {
+        Self {
+            count: 0,
+            manager_owner: None,
+            manager_pid: None,
+            last_counted: None,
+            owner_gone_at: None,
+            unexposed: Unexposed::None,
+            preservers: Vec::new(),
+            own_pid: std::process::id(),
+        }
+    }
+}
+
+/// Whether `timestamp` is within `grace_ms` after `anchor`
+/// in wrapping server time. An out-of-order timestamp reads
+/// as a near-full wrap and is never within grace.
+fn within_grace(timestamp: u32, anchor: u32, grace_ms: u32) -> bool {
+    timestamp.wrapping_sub(anchor) <= grace_ms
 }
 
 impl CounterState {
+    /// The count is being exposed to a caller: a slow
+    /// `CLIPBOARD_MANAGER` claim recognised later must not
+    /// un-count an assertion a baseline may now include.
+    fn expose(&mut self) {
+        self.unexposed = Unexposed::None;
+    }
+
+    /// Record a counted assertion and its anchors.
+    fn record_counted(&mut self, assertion: CountedAssertion) {
+        self.count += 1;
+        self.last_counted = Some(assertion);
+        self.owner_gone_at = None;
+        self.unexposed = match self.unexposed {
+            Unexposed::None => Unexposed::Sole(assertion),
+            _ => Unexposed::Multiple,
+        };
+    }
+
+    /// A grace-suppressed assertion by `pid`: evidence the
+    /// process preserves contents, counted toward learning
+    /// it as a preserver.
+    fn note_preserver_strike(&mut self, pid: u32) {
+        if pid == self.own_pid {
+            return;
+        }
+        if let Some(entry) = self.preservers.iter_mut().find(|(p, _)| *p == pid) {
+            entry.1 = entry.1.saturating_add(1);
+            return;
+        }
+        if self.preservers.len() >= MAX_PRESERVERS {
+            self.preservers.remove(0);
+        }
+        self.preservers.push((pid, 1));
+    }
+
+    fn is_learned_preserver(&self, pid: Option<u32>) -> bool {
+        pid.is_some_and(|pid| {
+            pid != self.own_pid
+                && self
+                    .preservers
+                    .iter()
+                    .any(|&(p, strikes)| p == pid && strikes >= PRESERVER_STRIKES)
+        })
+    }
+
+    /// The manager identity was just learned (claim event,
+    /// or seeded from the current owner on watcher
+    /// reconnect). If the only counted assertion since the
+    /// count was last exposed was by the manager process,
+    /// it was a takeover that preceded the claim — the
+    /// slow-claim shape — and un-counting it restores the
+    /// exposed value before any baseline can include it.
+    /// Pid identity is required, not the window: window ids
+    /// are reused, and the serving window commonly differs
+    /// from the claiming one anyway.
+    fn note_manager_claimed(&mut self) {
+        let Unexposed::Sole(assertion) = self.unexposed else {
+            return;
+        };
+        if assertion.pid.is_none()
+            || assertion.pid != self.manager_pid
+            || assertion.pid == Some(self.own_pid)
+        {
+            return;
+        }
+        self.count -= 1;
+        self.unexposed = Unexposed::None;
+        if self.last_counted.is_some_and(|last| {
+            last.owner == assertion.owner && last.timestamp == assertion.timestamp
+        }) {
+            // The grace anchor was the takeover itself; the
+            // assertion it preserved is no longer known.
+            self.last_counted = None;
+        }
+        if let Some(pid) = assertion.pid {
+            self.note_preserver_strike(pid);
+        }
+    }
+
     /// Fold one observation in; returns whether it moved the
     /// count. `classify` gates the pid lookups: once a drain
     /// has counted one genuine assertion the rest need no
@@ -653,6 +894,7 @@ impl CounterState {
                 SelectionChangeKind::SetOwner if change.owner != 0 => {
                     self.manager_owner = Some(change.owner);
                     self.manager_pid = pid_of(change.owner);
+                    self.note_manager_claimed();
                 }
                 // Cleared, or the manager's window/client died:
                 // no manager to suppress takeovers for until
@@ -670,20 +912,56 @@ impl CounterState {
             // without one the clipboard is empty, which the
             // text channel already sees. Counting the death
             // would false-positive every preserve sequence
-            // where the manager asserts after the exit.
-            SelectionChangeKind::OwnerGone => false,
+            // where the manager asserts after the exit. The
+            // timestamp anchors the preserve grace window
+            // for a manager that never claims.
+            SelectionChangeKind::OwnerGone => {
+                self.owner_gone_at = Some(change.timestamp);
+                false
+            }
             // Cleared to no owner: a replacement (a manager
             // takeover never asserts `None`); the dance's own
             // clear lands here and is re-baselined after.
             SelectionChangeKind::SetOwner if change.owner == 0 => {
-                self.count += 1;
+                self.record_counted(CountedAssertion {
+                    owner: 0,
+                    pid: None,
+                    timestamp: change.timestamp,
+                });
                 true
             }
             SelectionChangeKind::SetOwner => {
                 if Some(change.owner) == self.manager_owner {
                     return false;
                 }
-                if classify {
+                // Takeover timing pattern: within the grace
+                // window after the owner died, or after the
+                // last counted assertion by a different
+                // owner. The same owner re-asserting is the
+                // same-text re-copy and always counts.
+                let grace_candidate = self
+                    .owner_gone_at
+                    .is_some_and(|gone| within_grace(change.timestamp, gone, TAKEOVER_GRACE_MS))
+                    || self.last_counted.is_some_and(|last| {
+                        change.owner != last.owner
+                            && within_grace(change.timestamp, last.timestamp, TAKEOVER_GRACE_MS)
+                    });
+                let mut resolved: Option<Option<u32>> = None;
+                if classify
+                    && (self.manager_owner.is_some()
+                        || grace_candidate
+                        || !self.preservers.is_empty())
+                {
+                    let owner_pid = pid_of(change.owner);
+                    resolved = Some(owner_pid);
+                    // Manager identity first: it suppresses
+                    // even this process's assertion when this
+                    // process is the manager, and an own
+                    // assertion beside a manager whose pid
+                    // cannot be resolved stays suppressed as
+                    // before (the manager's takeover is
+                    // suppressed by the same rule, so the
+                    // dance needs no grace anchor then).
                     if let Some(manager_owner) = self.manager_owner {
                         // The claim-time pid lookup may have
                         // failed transiently; retry it here,
@@ -702,14 +980,49 @@ impl CounterState {
                         // behaviour — is safer than reading a
                         // preserving takeover as a copy and
                         // skipping the dance's paste/restore.
-                        match (self.manager_pid, pid_of(change.owner)) {
-                            (Some(manager_pid), Some(owner_pid))
-                                if owner_pid != manager_pid => {}
+                        match (self.manager_pid, owner_pid) {
+                            (Some(manager_pid), Some(pid)) if pid != manager_pid => {}
                             _ => return false,
                         }
                     }
+                    // This process's own assertion is never a
+                    // takeover; counting it anchors the grace
+                    // window on the dance's clear/write.
+                    if owner_pid != Some(self.own_pid) {
+                        if self.is_learned_preserver(owner_pid) {
+                            return false;
+                        }
+                        if grace_candidate {
+                            // Another window of the counted
+                            // assertion's process is that
+                            // process copying again, not a
+                            // daemon preserving its contents.
+                            let same_process = owner_pid.is_some()
+                                && owner_pid == self.last_counted.and_then(|last| last.pid);
+                            if !same_process {
+                                if let Some(pid) = owner_pid {
+                                    self.note_preserver_strike(pid);
+                                }
+                                return false;
+                            }
+                        }
+                    }
                 }
-                self.count += 1;
+                // Resolve the pid for the grace anchor /
+                // slow-claim candidate when classification
+                // did not already: at most one lookup per
+                // drain, since a counted assertion ends
+                // classification for the rest of it.
+                let pid = match resolved {
+                    Some(pid) => pid,
+                    None if classify => pid_of(change.owner),
+                    None => None,
+                };
+                self.record_counted(CountedAssertion {
+                    owner: change.owner,
+                    pid,
+                    timestamp: change.timestamp,
+                });
                 true
             }
         }
@@ -806,6 +1119,10 @@ impl CounterWatcher {
             .owner;
         state.manager_owner = (manager_owner != 0).then_some(manager_owner);
         state.manager_pid = state.manager_owner.and_then(|owner| watcher.pid_of(owner));
+        // A manager that claimed during a watcher gap is a
+        // slow claim like any other: un-count its takeover
+        // if the count was never exposed with it included.
+        state.note_manager_claimed();
         Some(watcher)
     }
 
@@ -879,6 +1196,7 @@ impl CounterWatcher {
                     manager_selection,
                     kind,
                     owner: event.owner,
+                    timestamp: event.timestamp,
                 },
                 !counted,
                 &mut pid_of,
@@ -968,9 +1286,32 @@ mod tests {
     }
 
     /// Feed `changes` through a fresh counter state with a
-    /// fixed window->pid map, returning the count after each.
+    /// fixed window->pid map, returning the count after
+    /// each, exposing the count after every change (a poll
+    /// between events, as the dance's baselines do). The
+    /// state's own pid is pinned out of the fake pid range.
     fn counter_counts(changes: &[SelectionChange], pids: &[(u32, u32)]) -> Vec<u64> {
-        let mut state = CounterState::default();
+        counter_counts_own(changes, pids, u32::MAX, true)
+    }
+
+    /// Like [`counter_counts`] but with no exposure between
+    /// changes: one idle queue drained at the end, which is
+    /// where a slow `CLIPBOARD_MANAGER` claim can still
+    /// un-count its takeover.
+    fn counter_counts_one_drain(changes: &[SelectionChange], pids: &[(u32, u32)]) -> Vec<u64> {
+        counter_counts_own(changes, pids, u32::MAX, false)
+    }
+
+    fn counter_counts_own(
+        changes: &[SelectionChange],
+        pids: &[(u32, u32)],
+        own_pid: u32,
+        expose_each: bool,
+    ) -> Vec<u64> {
+        let mut state = CounterState {
+            own_pid,
+            ..CounterState::default()
+        };
         let mut counts = Vec::new();
         for &change in changes {
             let mut pid_of = |window: u32| {
@@ -980,36 +1321,43 @@ mod tests {
             };
             state.observe(change, true, &mut pid_of);
             counts.push(state.count);
+            if expose_each {
+                state.expose();
+            }
         }
         counts
     }
 
-    fn clip(owner: u32) -> SelectionChange {
+    fn clip(owner: u32, timestamp: u32) -> SelectionChange {
         SelectionChange {
             manager_selection: false,
             kind: SelectionChangeKind::SetOwner,
             owner,
+            timestamp,
         }
     }
-    fn clip_gone() -> SelectionChange {
+    fn clip_gone(timestamp: u32) -> SelectionChange {
         SelectionChange {
             manager_selection: false,
             kind: SelectionChangeKind::OwnerGone,
             owner: 0,
+            timestamp,
         }
     }
-    fn manager(owner: u32) -> SelectionChange {
+    fn manager(owner: u32, timestamp: u32) -> SelectionChange {
         SelectionChange {
             manager_selection: true,
             kind: SelectionChangeKind::SetOwner,
             owner,
+            timestamp,
         }
     }
-    fn manager_gone() -> SelectionChange {
+    fn manager_gone(timestamp: u32) -> SelectionChange {
         SelectionChange {
             manager_selection: true,
             kind: SelectionChangeKind::OwnerGone,
             owner: 0,
+            timestamp,
         }
     }
 
@@ -1019,7 +1367,15 @@ mod tests {
         // same window re-asserting (the same-text re-copy an
         // owner-id fingerprint cannot see) and a clear.
         assert_eq!(
-            counter_counts(&[clip(10), clip(10), clip(20), clip(0)], &[]),
+            counter_counts(
+                &[
+                    clip(10, 0),
+                    clip(10, 10_000),
+                    clip(20, 20_000),
+                    clip(0, 30_000)
+                ],
+                &[]
+            ),
             vec![1, 2, 3, 4]
         );
     }
@@ -1031,7 +1387,12 @@ mod tests {
         // itself: only the app copy counts.
         assert_eq!(
             counter_counts(
-                &[manager(50), clip(10), clip_gone(), clip(50)],
+                &[
+                    manager(50, 0),
+                    clip(10, 10_000),
+                    clip_gone(20_000),
+                    clip(50, 30_000)
+                ],
                 &[(50, 500), (10, 100)]
             ),
             vec![0, 1, 1, 1]
@@ -1046,7 +1407,12 @@ mod tests {
         // another process's copy still counts.
         assert_eq!(
             counter_counts(
-                &[manager(50), clip(10), clip(51), clip(20)],
+                &[
+                    manager(50, 0),
+                    clip(10, 10_000),
+                    clip(51, 20_000),
+                    clip(20, 30_000)
+                ],
                 &[(50, 500), (51, 500), (10, 100), (20, 200)]
             ),
             vec![0, 1, 1, 2]
@@ -1061,7 +1427,13 @@ mod tests {
         // including a same-text re-copy by the same app.
         assert_eq!(
             counter_counts(
-                &[manager(50), clip(10), clip(51), clip(10), clip(51)],
+                &[
+                    manager(50, 0),
+                    clip(10, 10_000),
+                    clip(51, 20_000),
+                    clip(10, 30_000),
+                    clip(51, 40_000)
+                ],
                 &[(50, 500), (51, 500), (10, 100)]
             ),
             vec![0, 1, 1, 2, 2]
@@ -1076,12 +1448,12 @@ mod tests {
         assert_eq!(
             counter_counts(
                 &[
-                    manager(50),
-                    manager_gone(),
-                    clip(51),
-                    manager(60),
-                    clip(61),
-                    clip(0),
+                    manager(50, 0),
+                    manager_gone(10_000),
+                    clip(51, 20_000),
+                    manager(60, 30_000),
+                    clip(61, 40_000),
+                    clip(0, 50_000),
                 ],
                 &[(50, 500), (51, 500), (60, 600), (61, 600)]
             ),
@@ -1094,7 +1466,10 @@ mod tests {
         // Pinned: counting the destroy would false-positive
         // the manager-preserve sequence; the empty clipboard
         // is the text channel's evidence, not the counter's.
-        assert_eq!(counter_counts(&[clip(10), clip_gone()], &[]), vec![1, 1]);
+        assert_eq!(
+            counter_counts(&[clip(10, 0), clip_gone(10_000)], &[]),
+            vec![1, 1]
+        );
     }
 
     #[test]
@@ -1108,19 +1483,241 @@ mod tests {
         // paste/restore. Same when the manager's own pid is
         // unresolvable.
         assert_eq!(
-            counter_counts(&[manager(50), clip(99)], &[(50, 500)]),
+            counter_counts(&[manager(50, 0), clip(99, 10_000)], &[(50, 500)]),
             vec![0, 0]
         );
         assert_eq!(
-            counter_counts(&[manager(50), clip(10)], &[(10, 100)]),
+            counter_counts(&[manager(50, 0), clip(10, 10_000)], &[(10, 100)]),
             vec![0, 0]
         );
         // And a copy from the manager process itself (history
         // pick) is suppressed — the pinned false-negative the
         // text channel covers when the text differs.
         assert_eq!(
-            counter_counts(&[manager(50), clip(52)], &[(50, 500), (52, 500)]),
+            counter_counts(&[manager(50, 0), clip(52, 10_000)], &[(50, 500), (52, 500)]),
             vec![0, 0]
+        );
+    }
+
+    #[test]
+    fn counter_suppresses_unclaimed_preserve_after_owner_death() {
+        // A persistence daemon that never claims
+        // CLIPBOARD_MANAGER re-owns the contents right after
+        // the owner exits: suppressed by the death-anchored
+        // grace window, including a second preserving
+        // assertion inside the same window. A later copy
+        // still counts.
+        assert_eq!(
+            counter_counts(
+                &[
+                    clip(10, 0),
+                    clip_gone(10_000),
+                    clip(70, 10_100),
+                    clip(71, 10_400),
+                    clip(20, 11_000),
+                ],
+                &[(10, 100), (70, 700), (71, 700), (20, 200)]
+            ),
+            vec![1, 1, 1, 1, 2]
+        );
+        // Boundary: at the grace bound suppressed, past it
+        // counted — the slow preserver residual, pinned.
+        assert_eq!(
+            counter_counts(
+                &[clip(10, 0), clip_gone(10_000), clip(70, 10_500)],
+                &[(10, 100), (70, 700)]
+            ),
+            vec![1, 1, 1]
+        );
+        assert_eq!(
+            counter_counts(
+                &[clip(10, 0), clip_gone(10_000), clip(70, 10_501)],
+                &[(10, 100), (70, 700)]
+            ),
+            vec![1, 1, 2]
+        );
+    }
+
+    #[test]
+    fn counter_suppresses_unclaimed_immediate_takeover() {
+        // A sync daemon re-owns the contents right after
+        // each counted assertion — the dance's own write
+        // included, since the anchor is the counted
+        // assertion, whoever made it. The same owner
+        // re-copying inside the window still counts (the
+        // same-text signal), as does a copy after it.
+        assert_eq!(
+            counter_counts(
+                &[
+                    clip(10, 0),
+                    clip(70, 100),
+                    clip(10, 200),
+                    clip(70, 300),
+                    clip(20, 10_000),
+                ],
+                &[(10, 100), (70, 700), (20, 200)]
+            ),
+            vec![1, 1, 2, 2, 3]
+        );
+        // Takeover of the cleared state is suppressed too:
+        // the clear is a counted assertion with no owner.
+        assert_eq!(
+            counter_counts(&[clip(0, 0), clip(70, 100)], &[(70, 700)]),
+            vec![1, 1]
+        );
+        // Boundary past the grace window counts.
+        assert_eq!(
+            counter_counts(&[clip(10, 0), clip(70, 501)], &[(10, 100), (70, 700)]),
+            vec![1, 2]
+        );
+    }
+
+    #[test]
+    fn counter_grace_exemptions_keep_genuine_copies() {
+        // Another window of the counted assertion's process
+        // inside the grace window is that process copying
+        // again, not a daemon preserving its contents.
+        assert_eq!(
+            counter_counts(&[clip(10, 0), clip(11, 100)], &[(10, 100), (11, 100)]),
+            vec![1, 2]
+        );
+        // This process's own assertion inside the window
+        // counts and re-anchors the window, so the daemon
+        // re-owning the dance's write after it is still
+        // suppressed.
+        assert_eq!(
+            counter_counts_own(
+                &[clip(10, 0), clip(12, 100), clip(70, 400), clip(20, 10_000)],
+                &[(10, 100), (12, 900), (70, 700), (20, 200)],
+                900,
+                true,
+            ),
+            vec![1, 2, 2, 3]
+        );
+        // Manager identity outranks the own-process
+        // exemption: when this process is the manager its
+        // preserving assertion is suppressed, while beside
+        // another manager its assertion counts as before.
+        assert_eq!(
+            counter_counts_own(
+                &[manager(50, 0), clip(51, 10_000)],
+                &[(50, 900), (51, 900)],
+                900,
+                true,
+            ),
+            vec![0, 0]
+        );
+        assert_eq!(
+            counter_counts_own(
+                &[manager(50, 0), clip(12, 10_000)],
+                &[(50, 500), (12, 900)],
+                900,
+                true,
+            ),
+            vec![0, 1]
+        );
+        // Pinned false negative: a genuine different-owner
+        // copy inside the grace window is suppressed like a
+        // takeover (only same-text matters; differing text
+        // is the text channel's evidence). The window is
+        // anchored on the counted assertion and does not
+        // chain through the suppressed one, so the same
+        // owner copying again past the bound counts.
+        assert_eq!(
+            counter_counts(
+                &[clip(10, 0), clip(20, 100), clip(20, 600)],
+                &[(10, 100), (20, 200)]
+            ),
+            vec![1, 1, 2]
+        );
+    }
+
+    #[test]
+    fn counter_learns_preserver_after_repeated_takeovers() {
+        // Three grace-suppressed takeovers learn the daemon
+        // process; its slow re-assertion afterwards is
+        // suppressed outside the grace window, while another
+        // process's copy still counts.
+        assert_eq!(
+            counter_counts(
+                &[
+                    clip(10, 0),
+                    clip(70, 100),
+                    clip(10, 10_000),
+                    clip(70, 10_100),
+                    clip(10, 20_000),
+                    clip(70, 20_100),
+                    clip(70, 30_000),
+                    clip(20, 40_000),
+                ],
+                &[(10, 100), (70, 700), (20, 200)]
+            ),
+            vec![1, 1, 2, 2, 3, 3, 3, 4]
+        );
+    }
+
+    #[test]
+    fn counter_slow_claim_uncounts_takeover_before_exposure() {
+        // The manager takes over before claiming
+        // CLIPBOARD_MANAGER, and both events sit in one idle
+        // queue: the claim un-counts the takeover, restoring
+        // the exposed value, and later assertions by the
+        // manager stay suppressed by identity.
+        assert_eq!(
+            counter_counts_one_drain(
+                &[clip(70, 0), manager(71, 60_000), clip(71, 61_000)],
+                &[(70, 700), (71, 700)]
+            ),
+            vec![1, 0, 0]
+        );
+        // Once the count was exposed with the takeover
+        // included, the claim must not un-count it:
+        // baselines taken since would break.
+        assert_eq!(
+            counter_counts(&[clip(70, 0), manager(71, 60_000)], &[(70, 700), (71, 700)]),
+            vec![1, 1]
+        );
+        // A claim by a different process, or after another
+        // counted assertion, un-counts nothing.
+        assert_eq!(
+            counter_counts_one_drain(&[clip(10, 0), manager(50, 10_000)], &[(10, 100), (50, 500)]),
+            vec![1, 1]
+        );
+        assert_eq!(
+            counter_counts_one_drain(
+                &[clip(70, 0), clip(10, 10_000), manager(71, 20_000)],
+                &[(70, 700), (10, 100), (71, 700)]
+            ),
+            vec![1, 2, 2]
+        );
+    }
+
+    #[test]
+    fn counter_grace_window_wraps_server_time() {
+        // Server timestamps wrap: a takeover just after the
+        // wrap is still inside the grace window of a counted
+        // assertion just before it.
+        assert_eq!(
+            counter_counts(
+                &[clip(10, u32::MAX - 100), clip(70, 200), clip(20, 1_000)],
+                &[(10, 100), (70, 700), (20, 200)]
+            ),
+            vec![1, 1, 2]
+        );
+    }
+
+    #[test]
+    fn counter_unclaimed_takeover_beside_claiming_manager() {
+        // A second, non-claiming daemon beside a claiming
+        // manager: its assertion is positively not the
+        // manager's pid, but the takeover timing still
+        // suppresses it.
+        assert_eq!(
+            counter_counts(
+                &[manager(50, 0), clip(10, 10_000), clip(70, 10_100)],
+                &[(50, 500), (10, 100), (70, 700)]
+            ),
+            vec![0, 1, 1]
         );
     }
 
@@ -1266,6 +1863,163 @@ mod tests {
             }
         }
         assert!(refused, "arboard owner must refuse TIMESTAMP");
+    }
+
+    /// A non-claiming preserver in a real second process —
+    /// run alone under a virtual display:
+    /// `xvfb-run -a cargo test -p openrecorder-engine --lib --
+    /// --ignored --exact
+    /// backends::linux_x11_clipboard::tests::x11_clipboard_counter_unclaimed_preserver`
+    ///
+    /// The forked child asserts `CLIPBOARD` without ever
+    /// claiming `CLIPBOARD_MANAGER`, first inside the grace
+    /// window after this process's assertion and after the
+    /// owner death (both suppressed), then slowly after a
+    /// death (counted: the pinned residual). A pipe tells
+    /// the parent the child's assertion is on the server
+    /// before the counter poll, like the helper's `ready`.
+    #[test]
+    #[ignore = "needs an X11 DISPLAY (xvfb-run); owns CLIPBOARD, run alone"]
+    fn x11_clipboard_counter_unclaimed_preserver() {
+        assert!(std::env::var_os("DISPLAY").is_some(), "DISPLAY required");
+        // Fork a preserver child that asserts CLIPBOARD and
+        // holds it until killed; returns its pid once the
+        // assertion is visible on the server.
+        fn spawn_preserver() -> i32 {
+            let mut fds = [0i32; 2];
+            assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+            let pid = unsafe { libc::fork() };
+            assert!(pid >= 0, "fork failed");
+            if pid == 0 {
+                // Child: only X11 calls, a pipe write, sleep,
+                // and _exit — never back into the test harness.
+                unsafe { libc::close(fds[0]) };
+                let (conn, screen) = x11rb::connect(None).unwrap();
+                let root = conn.setup().roots[screen].root;
+                let clipboard = conn
+                    .intern_atom(false, b"CLIPBOARD")
+                    .unwrap()
+                    .reply()
+                    .unwrap()
+                    .atom;
+                let win = conn.generate_id().unwrap();
+                conn.create_window(
+                    x11rb::COPY_DEPTH_FROM_PARENT,
+                    win,
+                    root,
+                    0,
+                    0,
+                    1,
+                    1,
+                    0,
+                    WindowClass::COPY_FROM_PARENT,
+                    x11rb::COPY_FROM_PARENT,
+                    &CreateWindowAux::new(),
+                )
+                .unwrap();
+                conn.set_selection_owner(win, clipboard, Time::CURRENT_TIME)
+                    .unwrap();
+                conn.flush().unwrap();
+                assert_eq!(
+                    conn.get_selection_owner(clipboard)
+                        .unwrap()
+                        .reply()
+                        .unwrap()
+                        .owner,
+                    win
+                );
+                let byte = [1u8; 1];
+                unsafe {
+                    libc::write(fds[1], byte.as_ptr().cast(), 1);
+                    libc::sleep(30);
+                    libc::_exit(0);
+                }
+            }
+            unsafe { libc::close(fds[1]) };
+            let mut byte = [0u8; 1];
+            let read = unsafe { libc::read(fds[0], byte.as_mut_ptr().cast(), 1) };
+            unsafe { libc::close(fds[0]) };
+            assert_eq!(read, 1, "preserver child did not assert");
+            pid
+        }
+        fn kill_preserver(pid: i32) {
+            unsafe {
+                libc::kill(pid, libc::SIGKILL);
+                let mut status = 0;
+                libc::waitpid(pid, &mut status, 0);
+            }
+        }
+
+        let mut counter = ClipboardChangeCounter::new();
+        let baseline = counter
+            .counter()
+            .expect("Xvfb provides XFixes + XRes, counter must be offered");
+        // This process copies: counted.
+        let (app, screen) = x11rb::connect(None).unwrap();
+        let root = app.setup().roots[screen].root;
+        let clipboard = app
+            .intern_atom(false, b"CLIPBOARD")
+            .unwrap()
+            .reply()
+            .unwrap()
+            .atom;
+        let app_win = app.generate_id().unwrap();
+        app.create_window(
+            x11rb::COPY_DEPTH_FROM_PARENT,
+            app_win,
+            root,
+            0,
+            0,
+            1,
+            1,
+            0,
+            WindowClass::COPY_FROM_PARENT,
+            x11rb::COPY_FROM_PARENT,
+            &CreateWindowAux::new(),
+        )
+        .unwrap();
+        let assert_app = |app: &RustConnection| {
+            app.set_selection_owner(app_win, clipboard, Time::CURRENT_TIME)
+                .unwrap();
+            app.flush().unwrap();
+            assert_eq!(
+                app.get_selection_owner(clipboard)
+                    .unwrap()
+                    .reply()
+                    .unwrap()
+                    .owner,
+                app_win
+            );
+        };
+        assert_app(&app);
+        let after_copy = counter.counter().unwrap();
+        assert_ne!(after_copy, baseline);
+        // Immediate takeover by the unclaimed preserver,
+        // inside the grace window: suppressed.
+        let preserver = spawn_preserver();
+        assert_eq!(counter.counter(), Some(after_copy));
+        kill_preserver(preserver);
+        // Owner death, then the preserver re-owns inside the
+        // grace window: suppressed. (The death itself is
+        // drained first so its timestamp is the anchor.)
+        assert_app(&app);
+        let after_copy2 = counter.counter().unwrap();
+        assert_ne!(after_copy2, after_copy);
+        app.destroy_window(app_win).unwrap();
+        app.flush().unwrap();
+        let _ = app.get_selection_owner(clipboard).unwrap().reply().unwrap();
+        assert_eq!(counter.counter(), Some(after_copy2));
+        let preserver = spawn_preserver();
+        assert_eq!(counter.counter(), Some(after_copy2));
+        kill_preserver(preserver);
+        // Slow preserver: asserting well past the grace
+        // window after the death counts — the residual no
+        // timing heuristic can separate from a genuine copy
+        // by that process.
+        std::thread::sleep(Duration::from_millis(700));
+        let preserver = spawn_preserver();
+        assert_ne!(counter.counter(), Some(after_copy2));
+        kill_preserver(preserver);
     }
 
     /// A fake selection owner for the Xvfb round-trip below:
