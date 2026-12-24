@@ -590,17 +590,37 @@ fn latin1_utf8_len(bytes: &[u8]) -> usize {
 /// [`PRESERVER_STRIKES`] for text-blind suppression). No
 /// freshness bound applies there: the anchor is still the
 /// last counted assertion, so the identical text is still
-/// the current contents, however old the capture. Targets
-/// are not compared: a preserver commonly serves a subset
-/// of the original formats, so a targets mismatch is no
-/// evidence of a copy, and the converse is unsound too —
-/// a preserver may serve the full target set it fetched
-/// (text-spelling variants are routinely synthesised from
-/// one fetched format), while a genuine plain-text copy
-/// may offer only text targets, so no targets shape
-/// separates a preserve from an identical-text copy. Any
-/// unreadable, oversize, stale or unattributable
-/// fingerprint falls back to the timing rules alone.
+/// the current contents, however old the capture.
+///
+/// One rich-format subset is compared, in the counting
+/// direction only, on the same logic as differing text:
+/// the served contents demonstrably differ from the
+/// anchored ones. When the anchored owner offered
+/// `text/html`, its bytes are fingerprinted beside the
+/// text; a candidate offering `text/html` whose bytes
+/// differ is not serving the anchored contents verbatim
+/// (a preserver serves what it fetched, or a subset of
+/// it), so it counts in the grace window, after the
+/// death, and from a strike-carrying process alike —
+/// restoring the snapshot over it would clobber rich
+/// contents the snapshot never held. Likewise a candidate
+/// offering an `image/*` format the anchored owner never
+/// offered: an image cannot be synthesised from the
+/// anchored text, so the contents gained a format the
+/// anchor did not have, however it got there. Everything
+/// else about targets is not evidence either way. A
+/// preserver commonly serves a subset of the original
+/// formats, so missing formats prove nothing — a genuine
+/// plain-text copy from a terminal or editor is the same
+/// subset shape. Text-spelling variants are routinely
+/// synthesised from one fetched format, and `text/html` /
+/// `text/uri-list` can be synthesised from plain text (a
+/// URL especially), so a candidate merely *adding* those
+/// proves nothing either; only differing bytes of a
+/// format the anchor itself offered, or an added image,
+/// count. Any unreadable, oversize, stale or
+/// unattributable fingerprint falls back to the timing
+/// rules alone.
 ///
 /// Draining synchronously on poll, rather than from a watcher
 /// thread, keeps the dance's own clear/write ordered: the
@@ -630,8 +650,8 @@ fn latin1_utf8_len(bytes: &[u8]) -> usize {
 /// indistinguishable from the genuine same-text re-copy
 /// this counter exists to see — same observable shape
 /// (different process, identical text, no death, outside
-/// the grace window), and targets cannot separate them
-/// either (see above) — so it counts, as does a slow
+/// the grace window), and no other observable separates
+/// them either — so it counts, as does a slow
 /// claim recognised only after the count was
 /// exposed with the takeover already in a baseline
 /// (un-counting then would itself move the count against
@@ -641,21 +661,53 @@ fn latin1_utf8_len(bytes: &[u8]) -> usize {
 /// like a takeover, which requires a sub-grace copy the
 /// user cannot make by hand after the dance's own write,
 /// though a script can, a genuine re-copy of identical
-/// text after the previous owner died is suppressed like
-/// the preserve it resembles (restoring over it loses no
-/// text, though richer formats may differ), and a genuine
-/// identical-text copy by a process carrying a preserver
+/// text after the previous owner died, whose rich
+/// formats are a subset of or byte-identical to the
+/// anchored ones, is suppressed like the preserve it
+/// resembles (restoring over it loses no text), and a
+/// genuine identical-text copy by a process carrying a preserver
 /// strike is suppressed like the slow takeover it
 /// resembles — in each case the observable shape (pid,
 /// timing, identical text, targets) is one a preserve
 /// produces verbatim, so counting it would count the
 /// preserve too; a genuine copy made from the manager or
-/// learned-preserver
-/// process itself (picking a history entry) is suppressed
+/// learned-preserver process itself (picking a history
+/// entry) is suppressed
 /// like its takeovers, likewise leaving differing text to
-/// the text channel; an assertion whose pid cannot be
-/// resolved while a manager is present (owner already
-/// exited, remote client) is likewise suppressed rather
+/// the text channel. The remaining X11 observables were
+/// audited for a separating subset and none is sound.
+/// `TIMESTAMP` reports when its owner acquired the
+/// selection, which for a takeover is the takeover and
+/// for a copy is the copy — the assertion time either
+/// way, with support itself a toolkit trait both classes
+/// show (a GTK/Qt daemon serves it, an `arboard` app does
+/// not). `MULTIPLE` and a `SAVE_TARGETS` entry in
+/// `TARGETS` are the same toolkit trait (Chromium/Qt list
+/// them, Firefox/GTK owners may not, and a daemon on the
+/// same toolkit lists them too), and the `SAVE_TARGETS`
+/// conversion itself is sent by an exiting owner to the
+/// `CLIPBOARD_MANAGER` owner, so a third party cannot
+/// observe it and a non-claiming daemon never uses it.
+/// The owner window's `WM_CLASS` / `WM_NAME` are usually
+/// absent on the unmapped helper windows both classes
+/// assert from, and where present they only support a
+/// known-daemon denylist: a script preserver runs under
+/// the same `xclip` / interpreter names as a genuine
+/// script copy, names are spoofable, and a genuine
+/// history pick from a named daemon would be suppressed
+/// on its name alone. Time since the owner's death has
+/// no safe bound past the grace window: a loaded daemon
+/// asserting seconds later and a user or script copying
+/// seconds after the death are the same shape, so any
+/// longer window trades one residual for the other
+/// one-for-one. What remains after the rich subset is
+/// the identical shape itself: text-only contents (or a
+/// rich subset, or byte-identical rich formats) asserted
+/// with identical text — a terminal re-copy and a
+/// text-only preserver produce it verbatim; an assertion
+/// whose pid cannot be resolved while a manager is present
+/// (owner already exited, remote client) is likewise
+/// suppressed rather
 /// than counted, since only a positively different pid is
 /// proof of a copy; pid identity is resolved at drain time,
 /// so a manager that claimed, took over, exited and had its
@@ -751,11 +803,13 @@ struct SelectionChange {
     content: ContentVerdict,
 }
 
-/// How the text an assertion serves compares with the
+/// How the contents an assertion serves compare with the
 /// fingerprint of the anchored contents it might be
-/// preserving. Asymmetric by design: `TextDiffers` is
-/// positive evidence the contents changed, `TextMatches`
-/// is only ever used after the anchored owner died, where
+/// preserving. Asymmetric by design: `ContentsDiffers`
+/// (different text, different `text/html` bytes, or an
+/// added `image/*` format) is positive evidence the
+/// contents changed, `TextMatches` is only ever used
+/// after the anchored owner died, where
 /// identical text reappearing is a preserve rather than
 /// the same-text re-copy the counter exists to see, or
 /// from a process already carrying a preserver strike,
@@ -766,7 +820,7 @@ enum ContentVerdict {
     #[default]
     Unknown,
     TextMatches,
-    TextDiffers,
+    ContentsDiffers,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1159,7 +1213,7 @@ impl CounterState {
                         let grace_effective =
                             within_death_grace || (different_client && within_anchor_grace);
                         if grace_effective
-                            && change.content != ContentVerdict::TextDiffers
+                            && change.content != ContentVerdict::ContentsDiffers
                             && !same_process
                         {
                             if let Some(pid) = owner_pid {
@@ -1235,13 +1289,68 @@ const MAX_COUNTER_EVENTS_PER_DRAIN: usize = 100_000;
 /// captured at a poll while it was still the current
 /// owner and tagged with that assertion so a later anchor
 /// never inherits it. The text itself is never stored.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct TextFingerprint {
     owner: u32,
     timestamp: u32,
     hash: u64,
     len: usize,
     captured: Instant,
+    /// Rich-format fingerprint captured beside the text,
+    /// when the anchored owner answered `TARGETS`.
+    rich: Option<RichFingerprint>,
+}
+
+/// The rich formats the anchored owner offered, reduced
+/// to the subset a candidate can prove a contents change
+/// against (see [`ClipboardChangeCounter`]): which of
+/// `text/html` / `image/*` were offered, and the hash of
+/// the `text/html` bytes when they could be read.
+#[derive(Clone)]
+struct RichFingerprint {
+    offered: Vec<u32>,
+    html: Option<(u64, usize)>,
+}
+
+/// Image formats whose addition to the anchored contents
+/// proves a change: unlike text spellings, `text/html`
+/// or `text/uri-list`, an image cannot be synthesised
+/// from the anchored text by a preserver serving what it
+/// fetched.
+const RICH_IMAGE_TARGETS: &[&str] = &[
+    "image/png",
+    "image/jpeg",
+    "image/bmp",
+    "image/tiff",
+    "image/gif",
+    "image/webp",
+];
+
+/// Whether a candidate's rich formats prove its contents
+/// differ from the anchored ones: an `image/*` format the
+/// anchor never offered, or `text/html` bytes differing
+/// from the anchor's own. A subset (missing formats), an
+/// added text spelling / `text/html` / `text/uri-list`
+/// (synthesisable from plain text), and byte-identical
+/// `text/html` prove nothing — a preserver and a genuine
+/// plain-text copy both produce those shapes.
+fn rich_contents_differ(
+    anchor: &RichFingerprint,
+    candidate_targets: &[u32],
+    candidate_html: Option<(u64, usize)>,
+    html_atom: u32,
+    image_atoms: &[u32],
+) -> bool {
+    if candidate_targets
+        .iter()
+        .any(|target| image_atoms.contains(target) && !anchor.offered.contains(target))
+    {
+        return true;
+    }
+    candidate_targets.contains(&html_atom)
+        && anchor.offered.contains(&html_atom)
+        && matches!((anchor.html, candidate_html),
+            (Some(anchored), Some(candidate)) if anchored != candidate)
 }
 
 struct CounterWatcher {
@@ -1260,6 +1369,11 @@ struct CounterWatcher {
     /// fingerprint, in the capped reader's order, trimmed
     /// to the spellings owners actually serve.
     formats: Vec<(u32, bool)>,
+    /// `TARGETS`, `text/html` and the [`RICH_IMAGE_TARGETS`]
+    /// atoms, for the rich-format fingerprint.
+    targets_atom: u32,
+    html_atom: u32,
+    image_atoms: Vec<u32>,
     /// XFixes observations that arrived while a fingerprint
     /// conversion was waiting on its owner; folded in at
     /// the next drain, in order, rather than dropped.
@@ -1316,6 +1430,12 @@ impl CounterWatcher {
         ] {
             formats.push((intern(name)?, latin1));
         }
+        let targets_atom = intern("TARGETS")?;
+        let html_atom = intern("text/html")?;
+        let mut image_atoms = Vec::new();
+        for name in RICH_IMAGE_TARGETS {
+            image_atoms.push(intern(name)?);
+        }
         let req_win = conn.generate_id().ok()?;
         conn.create_window(
             x11rb::COPY_DEPTH_FROM_PARENT,
@@ -1369,6 +1489,9 @@ impl CounterWatcher {
             property,
             incr,
             formats,
+            targets_atom,
+            html_atom,
+            image_atoms,
             pending: Vec::new(),
             fingerprint: None,
             capture_attempted: None,
@@ -1472,6 +1595,7 @@ impl CounterWatcher {
         if anchor.owner == 0
             || self
                 .fingerprint
+                .as_ref()
                 .is_some_and(|fp| fp.owner == anchor.owner && fp.timestamp == anchor.timestamp)
             || self.capture_attempted == Some((anchor.owner, anchor.timestamp))
             || self.current_owner(self.clipboard) != Some(anchor.owner)
@@ -1483,8 +1607,9 @@ impl CounterWatcher {
         let Some((hash, len)) = self.read_text_fingerprint() else {
             return;
         };
+        let rich = self.capture_rich_fingerprint();
         // Ownership moved while the owner was answering:
-        // the text read may not be the anchor's.
+        // the contents read may not be the anchor's.
         if self.pending[pending_before..]
             .iter()
             .any(|change| !change.manager_selection)
@@ -1497,6 +1622,7 @@ impl CounterWatcher {
             hash,
             len,
             captured: Instant::now(),
+            rich,
         });
     }
 
@@ -1518,7 +1644,7 @@ impl CounterWatcher {
         change: &SelectionChange,
         pid_cache: &mut std::collections::HashMap<u32, Option<u32>>,
     ) -> ContentVerdict {
-        let (Some(fp), Some(anchor)) = (self.fingerprint, state.last_counted) else {
+        let (Some(fp), Some(anchor)) = (self.fingerprint.clone(), state.last_counted) else {
             return ContentVerdict::Unknown;
         };
         if fp.owner != anchor.owner
@@ -1560,27 +1686,141 @@ impl CounterWatcher {
             return ContentVerdict::Unknown;
         }
         let pending_before = self.pending.len();
-        let Some((hash, len)) = self.read_text_fingerprint() else {
-            return ContentVerdict::Unknown;
+        let text = self.read_text_fingerprint();
+        let verdict = match text {
+            // An empty text is weak evidence either way: a
+            // preserver may have dropped the text format, and
+            // empty contents match everything empty.
+            Some((_, 0)) | None => ContentVerdict::Unknown,
+            Some((hash, len)) if hash == fp.hash && len == fp.len && fp.len > 0 => {
+                ContentVerdict::TextMatches
+            }
+            Some(_) => ContentVerdict::ContentsDiffers,
+        };
+        // Identical (or unreadable) text can still prove a
+        // contents change through the rich formats: added
+        // image, or `text/html` bytes differing from the
+        // anchor's own. Only the counting direction — a
+        // rich subset or byte-identical rich formats leave
+        // the text verdict exactly as it was.
+        let verdict = if verdict != ContentVerdict::ContentsDiffers
+            && fp
+                .rich
+                .as_ref()
+                .is_some_and(|rich| self.candidate_rich_differs(rich))
+        {
+            ContentVerdict::ContentsDiffers
+        } else {
+            verdict
         };
         // Ownership moved while the candidate was answering:
-        // the text read may be a successor's, not its own.
+        // the contents read may be a successor's, not its own.
         if self.pending[pending_before..]
             .iter()
             .any(|change| !change.manager_selection)
         {
             return ContentVerdict::Unknown;
         }
-        if len == 0 {
-            // An empty text is weak evidence either way: a
-            // preserver may have dropped the text format, and
-            // empty contents match everything empty.
-            ContentVerdict::Unknown
-        } else if hash == fp.hash && len == fp.len && fp.len > 0 {
-            ContentVerdict::TextMatches
+        verdict
+    }
+
+    /// Rich fingerprint of the current owner: which of
+    /// `text/html` / `image/*` it offers, and the hash of
+    /// its `text/html` bytes when offered and readable.
+    /// `None` when `TARGETS` itself is refused, slow or
+    /// malformed — the text fingerprint alone then rules.
+    fn capture_rich_fingerprint(&mut self) -> Option<RichFingerprint> {
+        let deadline = Instant::now() + FINGERPRINT_READ_TIMEOUT;
+        let targets = self.read_targets(deadline)?;
+        let offered: Vec<u32> = targets
+            .into_iter()
+            .filter(|target| *target == self.html_atom || self.image_atoms.contains(target))
+            .collect();
+        let html = if offered.contains(&self.html_atom) {
+            match self.read_format_fingerprint(self.html_atom, false, deadline) {
+                FingerprintRead::Text(html) => {
+                    Some((fingerprint_hash(html.as_bytes()), html.len()))
+                }
+                _ => None,
+            }
         } else {
-            ContentVerdict::TextDiffers
+            None
+        };
+        Some(RichFingerprint { offered, html })
+    }
+
+    /// Whether the current owner's rich formats prove its
+    /// contents differ from the anchored ones (see
+    /// [`rich_contents_differ`]). Any unreadable piece is
+    /// no evidence, never a difference.
+    fn candidate_rich_differs(&mut self, anchor: &RichFingerprint) -> bool {
+        let deadline = Instant::now() + FINGERPRINT_READ_TIMEOUT;
+        let Some(targets) = self.read_targets(deadline) else {
+            return false;
+        };
+        // Read the candidate's `text/html` only when the
+        // comparison can use it: both sides offer it and
+        // the anchor's bytes were captured.
+        let candidate_html = if targets.contains(&self.html_atom)
+            && anchor.offered.contains(&self.html_atom)
+            && anchor.html.is_some()
+        {
+            match self.read_format_fingerprint(self.html_atom, false, deadline) {
+                FingerprintRead::Text(html) => {
+                    Some((fingerprint_hash(html.as_bytes()), html.len()))
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        rich_contents_differ(
+            anchor,
+            &targets,
+            candidate_html,
+            self.html_atom,
+            &self.image_atoms,
+        )
+    }
+
+    /// The current owner's `TARGETS` list, bounded: a
+    /// well-formed list is a handful of atoms, so an
+    /// oversize, `INCR`, wrong-typed or refused answer is
+    /// simply no rich evidence.
+    fn read_targets(&mut self, deadline: Instant) -> Option<Vec<u32>> {
+        match self.request_conversion(self.targets_atom, deadline) {
+            ConvertOutcome::Ready => {}
+            ConvertOutcome::Refused | ConvertOutcome::Failed => return None,
         }
+        let atom_type = u32::from(AtomEnum::ATOM);
+        let peek = self
+            .conn
+            .get_property(false, self.req_win, self.property, AtomEnum::ANY, 0, 1)
+            .ok()?
+            .reply()
+            .ok()?;
+        if peek.type_ != atom_type {
+            // Includes `INCR`: not worth a chunk flow for a
+            // list this small, and retiring the requestor
+            // window aborts the transfer cleanly.
+            self.reset_req_win();
+            return None;
+        }
+        // At most 256 target atoms; past that the list is
+        // not one this comparison can trust to be complete
+        // within the bound, so it is no evidence.
+        let bytes = self.read_fingerprint_property(atom_type, 256 * 4)?;
+        let _ = self.conn.delete_property(self.req_win, self.property);
+        let _ = self.conn.flush();
+        if bytes.len() % 4 != 0 {
+            return None;
+        }
+        Some(
+            bytes
+                .chunks_exact(4)
+                .map(|chunk| u32::from_ne_bytes(chunk.try_into().expect("4-byte chunk")))
+                .collect(),
+        )
     }
 
     /// Hash of the current owner's served text, decoded,
@@ -1608,20 +1848,34 @@ impl CounterWatcher {
         latin1: bool,
         deadline: Instant,
     ) -> FingerprintRead {
+        match self.request_conversion(format, deadline) {
+            ConvertOutcome::Ready => match self.read_fingerprint_value(format, latin1, deadline) {
+                Some(text) => FingerprintRead::Text(text),
+                None => FingerprintRead::Failed,
+            },
+            ConvertOutcome::Refused => FingerprintRead::Refused,
+            ConvertOutcome::Failed => FingerprintRead::Failed,
+        }
+    }
+
+    /// Ask the current owner to convert the selection to
+    /// `target` onto the requestor property and wait for
+    /// its answer, queueing XFixes observations meanwhile.
+    fn request_conversion(&mut self, target: u32, deadline: Instant) -> ConvertOutcome {
         let _ = self.conn.delete_property(self.req_win, self.property);
         if self
             .conn
             .convert_selection(
                 self.req_win,
                 self.clipboard,
-                format,
+                target,
                 self.property,
                 Time::CURRENT_TIME,
             )
             .is_err()
             || self.conn.flush().is_err()
         {
-            return FingerprintRead::Failed;
+            return ConvertOutcome::Failed;
         }
         loop {
             let Some(event) = self.next_reply_event(deadline) else {
@@ -1629,7 +1883,7 @@ impl CounterWatcher {
                 // window and could be mistaken for the next
                 // read's; retire the window with it.
                 self.reset_req_win();
-                return FingerprintRead::Failed;
+                return ConvertOutcome::Failed;
             };
             let Event::SelectionNotify(event) = event else {
                 continue;
@@ -1637,13 +1891,10 @@ impl CounterWatcher {
             if event.requestor != self.req_win || event.selection != self.clipboard {
                 continue;
             }
-            if event.property == u32::from(AtomEnum::NONE) || event.target != format {
-                return FingerprintRead::Refused;
+            if event.property == u32::from(AtomEnum::NONE) || event.target != target {
+                return ConvertOutcome::Refused;
             }
-            return match self.read_fingerprint_value(format, latin1, deadline) {
-                Some(text) => FingerprintRead::Text(text),
-                None => FingerprintRead::Failed,
-            };
+            return ConvertOutcome::Ready;
         }
     }
 
@@ -1887,6 +2138,18 @@ impl CounterWatcher {
             Ok(())
         }
     }
+}
+
+/// Outcome of one conversion request to the current
+/// owner.
+enum ConvertOutcome {
+    /// Answered onto the requestor property.
+    Ready,
+    /// Owner refused this target.
+    Refused,
+    /// Slow or failed; the requestor window was retired
+    /// with any late answer.
+    Failed,
 }
 
 /// Outcome of asking the current owner for one fingerprint
@@ -2464,11 +2727,11 @@ mod tests {
             counter_counts(
                 &[
                     clip(10, 0),
-                    clip_content(20, 100, ContentVerdict::TextDiffers),
+                    clip_content(20, 100, ContentVerdict::ContentsDiffers),
                     clip(70, 200),
-                    clip_content(20, 10_000, ContentVerdict::TextDiffers),
-                    clip_content(20, 20_000, ContentVerdict::TextDiffers),
-                    clip_content(20, 30_000, ContentVerdict::TextDiffers),
+                    clip_content(20, 10_000, ContentVerdict::ContentsDiffers),
+                    clip_content(20, 20_000, ContentVerdict::ContentsDiffers),
+                    clip_content(20, 30_000, ContentVerdict::ContentsDiffers),
                 ],
                 &[(10, 100), (20, 200), (70, 700)]
             ),
@@ -2495,7 +2758,7 @@ mod tests {
                 &[
                     clip(10, 0),
                     clip_gone(10_000),
-                    clip_content(20, 10_100, ContentVerdict::TextDiffers)
+                    clip_content(20, 10_100, ContentVerdict::ContentsDiffers)
                 ],
                 &[(10, 100), (20, 200)]
             ),
@@ -2537,7 +2800,7 @@ mod tests {
                 &[
                     clip(10, 0),
                     clip_gone(10_000),
-                    clip_content(20, 60_000, ContentVerdict::TextDiffers)
+                    clip_content(20, 60_000, ContentVerdict::ContentsDiffers)
                 ],
                 &[(10, 100), (20, 200)]
             ),
@@ -2675,7 +2938,7 @@ mod tests {
                 &[
                     clip(10, 0),
                     clip(70, 100),
-                    clip_content(70, 60_000, ContentVerdict::TextDiffers),
+                    clip_content(70, 60_000, ContentVerdict::ContentsDiffers),
                     clip_content(71, 120_000, ContentVerdict::TextMatches),
                     clip_content(71, 180_000, ContentVerdict::TextMatches),
                 ],
@@ -2693,6 +2956,98 @@ mod tests {
                 &[(10, 100), (70, 700)]
             ),
             vec![1, 1, 2]
+        );
+    }
+
+    #[test]
+    fn rich_contents_differ_only_on_proof() {
+        // Fake atoms: html, two images, text spellings and
+        // the synthesisable additions.
+        let (html, png, jpeg, utf8, uri_list) = (1, 2, 3, 4, 5);
+        let images = [png, jpeg];
+        let anchor = RichFingerprint {
+            offered: vec![html],
+            html: Some((42, 10)),
+        };
+        let differs = |candidate: &[u32], candidate_html| {
+            rich_contents_differ(&anchor, candidate, candidate_html, html, &images)
+        };
+        // Byte-identical html, a rich subset (html dropped,
+        // as a text-only preserver or a plain-text copy
+        // serves), and added text spellings / uri-list
+        // (synthesisable from plain text) prove nothing.
+        assert!(!differs(&[html, utf8], Some((42, 10))));
+        assert!(!differs(&[utf8], None));
+        assert!(!differs(&[html, utf8, uri_list], Some((42, 10))));
+        // Differing html bytes, and an image the anchor
+        // never offered, prove the contents changed.
+        assert!(differs(&[html, utf8], Some((43, 10))));
+        assert!(differs(&[html, utf8], Some((42, 11))));
+        assert!(differs(&[utf8, png], None));
+        // Unreadable candidate html is no evidence.
+        assert!(!differs(&[html, utf8], None));
+        // Anchor offered no html: candidate html alone is
+        // synthesisable from the text, so it proves
+        // nothing; an added image still does. An image the
+        // anchor itself offered proves nothing either.
+        let text_only = RichFingerprint {
+            offered: vec![],
+            html: None,
+        };
+        assert!(!rich_contents_differ(
+            &text_only,
+            &[utf8, html],
+            Some((42, 10)),
+            html,
+            &images
+        ));
+        assert!(rich_contents_differ(
+            &text_only,
+            &[utf8, png],
+            None,
+            html,
+            &images
+        ));
+        let image_anchor = RichFingerprint {
+            offered: vec![png],
+            html: None,
+        };
+        assert!(!rich_contents_differ(
+            &image_anchor,
+            &[utf8, png],
+            None,
+            html,
+            &images
+        ));
+        assert!(rich_contents_differ(
+            &image_anchor,
+            &[utf8, png, jpeg],
+            None,
+            html,
+            &images
+        ));
+        // The verdict this feeds counts in every shape the
+        // text verdict does — grace, after the death, and
+        // from a strike-carrying process — where identical
+        // text alone was suppressed (pinned above). The
+        // shape no rich signal separates stays suppressed:
+        // identical text with a rich subset after the
+        // death, which is TextMatches here.
+        assert_eq!(
+            counter_counts(
+                &[
+                    clip(10, 0),
+                    clip_content(70, 100, ContentVerdict::ContentsDiffers),
+                    clip(10, 10_000),
+                    clip_gone(20_000),
+                    clip_content(70, 80_000, ContentVerdict::ContentsDiffers),
+                    clip(10, 100_000),
+                    clip_content(70, 100_100, ContentVerdict::TextMatches),
+                    clip_content(70, 160_000, ContentVerdict::ContentsDiffers),
+                ],
+                &[(10, 100), (70, 700)]
+            ),
+            vec![1, 2, 3, 3, 4, 5, 5, 6]
         );
     }
 
@@ -3194,6 +3549,200 @@ mod tests {
         kill_owner(copy);
         kill_owner(other);
         kill_owner(preserver);
+    }
+
+    /// Rich-format fingerprint verdicts against real
+    /// serving owners in second processes — run alone under
+    /// a virtual display:
+    /// `xvfb-run -a cargo test -p openrecorder-engine --lib --
+    /// --ignored --exact
+    /// backends::linux_x11_clipboard::tests::x11_clipboard_counter_rich_verdicts`
+    ///
+    /// Identical text after the anchored owner's death is
+    /// suppressed as a preserve when the rich formats are
+    /// byte-identical, but counts when `text/html` bytes
+    /// differ from the anchor's own or an `image/png` the
+    /// anchor never offered appears — contents the snapshot
+    /// never held.
+    #[test]
+    #[ignore = "needs an X11 DISPLAY (xvfb-run); owns CLIPBOARD, run alone"]
+    fn x11_clipboard_counter_rich_verdicts() {
+        assert!(std::env::var_os("DISPLAY").is_some(), "DISPLAY required");
+        // Fork an owner serving `text`, optionally `html`
+        // and an `image/png`, with a truthful TARGETS list;
+        // returns its pid once the assertion is visible.
+        fn spawn_rich_owner(text: &'static str, html: Option<&'static str>, image: bool) -> i32 {
+            use x11rb::protocol::xproto::{PropMode, SelectionNotifyEvent, SELECTION_NOTIFY_EVENT};
+            use x11rb::wrapper::ConnectionExt as _;
+            let mut fds = [0i32; 2];
+            assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+            let pid = unsafe { libc::fork() };
+            assert!(pid >= 0, "fork failed");
+            if pid == 0 {
+                unsafe { libc::close(fds[0]) };
+                let (conn, screen) = x11rb::connect(None).unwrap();
+                let root = conn.setup().roots[screen].root;
+                let intern = |name: &str| {
+                    conn.intern_atom(false, name.as_bytes())
+                        .unwrap()
+                        .reply()
+                        .unwrap()
+                        .atom
+                };
+                let clipboard = intern("CLIPBOARD");
+                let targets = intern("TARGETS");
+                let utf8 = intern("UTF8_STRING");
+                let html_atom = intern("text/html");
+                let png = intern("image/png");
+                let mut offered = vec![targets, utf8];
+                if html.is_some() {
+                    offered.push(html_atom);
+                }
+                if image {
+                    offered.push(png);
+                }
+                let win = conn.generate_id().unwrap();
+                conn.create_window(
+                    x11rb::COPY_DEPTH_FROM_PARENT,
+                    win,
+                    root,
+                    0,
+                    0,
+                    1,
+                    1,
+                    0,
+                    WindowClass::COPY_FROM_PARENT,
+                    x11rb::COPY_FROM_PARENT,
+                    &CreateWindowAux::new(),
+                )
+                .unwrap();
+                conn.set_selection_owner(win, clipboard, Time::CURRENT_TIME)
+                    .unwrap();
+                conn.flush().unwrap();
+                assert_eq!(
+                    conn.get_selection_owner(clipboard)
+                        .unwrap()
+                        .reply()
+                        .unwrap()
+                        .owner,
+                    win
+                );
+                let byte = [1u8; 1];
+                unsafe { libc::write(fds[1], byte.as_ptr().cast(), 1) };
+                let deadline = Instant::now() + Duration::from_secs(30);
+                while Instant::now() < deadline {
+                    match conn.poll_for_event() {
+                        Ok(Some(Event::SelectionRequest(event))) => {
+                            let mut property = u32::from(AtomEnum::NONE);
+                            if event.target == targets {
+                                let _ = conn.change_property32(
+                                    PropMode::REPLACE,
+                                    event.requestor,
+                                    event.property,
+                                    AtomEnum::ATOM,
+                                    &offered,
+                                );
+                                property = event.property;
+                            } else if event.target == utf8 {
+                                let _ = conn.change_property8(
+                                    PropMode::REPLACE,
+                                    event.requestor,
+                                    event.property,
+                                    event.target,
+                                    text.as_bytes(),
+                                );
+                                property = event.property;
+                            } else if event.target == html_atom {
+                                if let Some(html) = html {
+                                    let _ = conn.change_property8(
+                                        PropMode::REPLACE,
+                                        event.requestor,
+                                        event.property,
+                                        event.target,
+                                        html.as_bytes(),
+                                    );
+                                    property = event.property;
+                                }
+                            } else if event.target == png && image {
+                                let _ = conn.change_property8(
+                                    PropMode::REPLACE,
+                                    event.requestor,
+                                    event.property,
+                                    event.target,
+                                    b"\x89PNG-fake",
+                                );
+                                property = event.property;
+                            }
+                            let _ = conn.send_event(
+                                false,
+                                event.requestor,
+                                EventMask::NO_EVENT,
+                                SelectionNotifyEvent {
+                                    response_type: SELECTION_NOTIFY_EVENT,
+                                    sequence: event.sequence,
+                                    time: event.time,
+                                    requestor: event.requestor,
+                                    selection: event.selection,
+                                    target: event.target,
+                                    property,
+                                },
+                            );
+                            let _ = conn.flush();
+                        }
+                        Ok(_) => std::thread::sleep(Duration::from_millis(1)),
+                        Err(_) => break,
+                    }
+                }
+                unsafe { libc::_exit(0) };
+            }
+            unsafe { libc::close(fds[1]) };
+            let mut byte = [0u8; 1];
+            let read = unsafe { libc::read(fds[0], byte.as_mut_ptr().cast(), 1) };
+            unsafe { libc::close(fds[0]) };
+            assert_eq!(read, 1, "rich owner child did not assert");
+            pid
+        }
+        fn kill_owner(pid: i32) {
+            unsafe {
+                libc::kill(pid, libc::SIGKILL);
+                let mut status = 0;
+                libc::waitpid(pid, &mut status, 0);
+            }
+        }
+
+        let mut counter = ClipboardChangeCounter::new();
+        let baseline = counter
+            .counter()
+            .expect("Xvfb provides XFixes + XRes, counter must be offered");
+        // Anchor copy with rich formats; the counting poll
+        // captures text + rich fingerprints.
+        let anchor = spawn_rich_owner("same-text", Some("<b>same-text</b>"), false);
+        let after_anchor = counter.counter().unwrap();
+        assert_ne!(after_anchor, baseline);
+        // Owner dies; a slow identical-text assertion whose
+        // html bytes differ counts, where text alone read
+        // it as a preserve.
+        kill_owner(anchor);
+        assert_eq!(counter.counter(), Some(after_anchor));
+        std::thread::sleep(Duration::from_millis(700));
+        let rich_copy = spawn_rich_owner("same-text", Some("<i>same-text</i>"), false);
+        let after_rich = counter.counter().unwrap();
+        assert_ne!(after_rich, after_anchor);
+        // That copy anchors now; after its death, identical
+        // text with byte-identical html is the preserve
+        // shape and stays suppressed.
+        kill_owner(rich_copy);
+        assert_eq!(counter.counter(), Some(after_rich));
+        std::thread::sleep(Duration::from_millis(700));
+        let preserver = spawn_rich_owner("same-text", Some("<i>same-text</i>"), false);
+        assert_eq!(counter.counter(), Some(after_rich));
+        // Still the death shape against the same anchor,
+        // but now an image the anchor never offered
+        // appears beside the identical text: counts.
+        let image_copy = spawn_rich_owner("same-text", Some("<i>same-text</i>"), true);
+        assert_ne!(counter.counter(), Some(after_rich));
+        kill_owner(preserver);
+        kill_owner(image_copy);
     }
 
     /// A fake selection owner for the Xvfb round-trip below:
