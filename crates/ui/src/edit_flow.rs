@@ -493,9 +493,12 @@ pub struct UndoAction {
     /// over them first, so a mutation while the row was out of
     /// the document (playback writing a prompted clipboard
     /// value) does not ride back in, while guard-skipped dormant
-    /// state stays as logged. Falls back to re-parse when a
-    /// snapshot row is already in the document (the entry no
-    /// longer describes it) or the snapshot is empty.
+    /// state stays as logged. A snapshot row already in the
+    /// document (the entry no longer describes it), or repeated
+    /// inside the snapshot itself, is cloned slot-for-slot
+    /// instead of restored as the exact object, so two rows
+    /// never alias one command; only an empty/mismatched
+    /// snapshot falls back to re-parsing the payload.
     pub row_snapshot: Vec<SharedCommand>,
     /// Pre/post-edit field snapshots of the edited rows,
     /// parallel to `rows` — [`UndoActionKind::EditCommands`]
@@ -3010,16 +3013,23 @@ impl AppState {
     /// row already in the document means the entry no longer
     /// describes it (document replaced under the entry, the
     /// inverse removal found nothing) — inserting the same
-    /// object twice would alias two rows to one command, so
-    /// that case keeps the re-parse behaviour. Duplicate
-    /// objects inside the snapshot itself fall back likewise.
+    /// object twice would alias two rows to one command, and a
+    /// duplicate object inside the snapshot itself would do the
+    /// same. Those slots are cloned from the snapshot row alone
+    /// (see [`Self::clone_snapshot_row`]) instead of re-parsing
+    /// the joined payload, which invented rows from a raw line
+    /// spanning payload lines, shifted fieldless neighbours'
+    /// slots, and reset dormant state the field snapshot's
+    /// apply guard skips. Slots that can come back as the exact
+    /// object still do, so identity continuity with other
+    /// entries is preserved wherever it is safe.
     fn restore_payload_rows(
         &self,
         payload: &str,
         fields: &[Option<EditDialogFields>],
         snapshot: &[SharedCommand],
     ) -> Vec<SharedCommand> {
-        let usable = !snapshot.is_empty() && snapshot.len() == fields.len() && {
+        if !snapshot.is_empty() && snapshot.len() == fields.len() {
             let live: std::collections::HashSet<usize> = self
                 .collection
                 .commands()
@@ -3027,20 +3037,75 @@ impl AppState {
                 .map(|cmd| Arc::as_ptr(cmd) as *const () as usize)
                 .collect();
             let mut seen = std::collections::HashSet::with_capacity(snapshot.len());
-            snapshot.iter().all(|cmd| {
+            let mut rows = Vec::with_capacity(snapshot.len());
+            let mut cloned_all = true;
+            for (cmd, field) in snapshot.iter().zip(fields) {
                 let ptr = Arc::as_ptr(cmd) as *const () as usize;
-                seen.insert(ptr) && !live.contains(&ptr)
-            })
-        };
-        if usable {
-            let rows = snapshot.to_vec();
-            Self::apply_row_fields(&rows, fields);
-            rows
-        } else {
-            let cmds = Self::deserialize_commands(payload);
-            Self::apply_row_fields(&cmds, fields);
-            cmds
+                if seen.insert(ptr) && !live.contains(&ptr) {
+                    rows.push(cmd.clone());
+                } else if let Some(clone) = Self::clone_snapshot_row(cmd, field.as_ref()) {
+                    rows.push(clone);
+                } else {
+                    cloned_all = false;
+                    break;
+                }
+            }
+            if cloned_all {
+                Self::apply_row_fields(&rows, fields);
+                return rows;
+            }
         }
+        let cmds = Self::deserialize_commands(payload);
+        Self::apply_row_fields(&cmds, fields);
+        cmds
+    }
+
+    /// Clone one snapshot row into a fresh object carrying the
+    /// logged state exactly, for a slot that cannot restore the
+    /// exact object (see [`Self::restore_payload_rows`]). The
+    /// row's own line is parsed on its own — never as part of
+    /// the joined payload, where a raw operand containing a
+    /// newline (a filename, a comment) would invent extra rows
+    /// and shift its neighbours — and only the first parsed row
+    /// is kept, with the logged field snapshot applied over it
+    /// by the caller, which restores any operand the line
+    /// itself truncated. A WAIT FOR USER chord kept dormant
+    /// while waiting for any input needs one extra step: the
+    /// parser does not read it back and the field apply guard
+    /// skips it in that mode, so apply the snapshot in hotkey
+    /// mode first (writing the chord), then let the caller's
+    /// apply flip it back to wait-for-anything, which leaves
+    /// the chord in place. `None` when the line does not parse
+    /// back to the same command type — the caller then keeps
+    /// the previous joined-payload behaviour for the entry.
+    fn clone_snapshot_row(
+        cmd: &SharedCommand,
+        field: Option<&EditDialogFields>,
+    ) -> Option<SharedCommand> {
+        let (name, line) = {
+            let c = cmd.lock().unwrap_or_else(|e| e.into_inner());
+            (c.command_name(), c.to_line())
+        };
+        let clone = Self::deserialize_commands(&line).into_iter().next()?;
+        if clone
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .command_name()
+            != name
+        {
+            return None;
+        }
+        if let Some(EditDialogFields::WaitForUser(f)) = field {
+            if f.wait_for_anything {
+                let mut hotkey_mode = *f;
+                hotkey_mode.wait_for_anything = false;
+                clone
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .apply_edit_dialog_fields(&EditDialogFields::WaitForUser(hotkey_mode));
+            }
+        }
+        Some(clone)
     }
 
     /// Port of `UndoEngine.Undo` + `MainForm.UndoBulkAdd`/`UndoDeleteAt`.
@@ -9948,6 +10013,138 @@ mod tests {
         assert_eq!(state.collection().len(), 1);
         assert!(state.undo(), "undo delete again");
         assert_eq!(state.collection().len(), 3);
+    }
+
+    #[test]
+    fn delete_undo_clones_duplicated_snapshot_row_instead_of_reparsing() {
+        // The same row object twice in the document (however it got
+        // there) makes the delete entry's snapshot hold one object
+        // in two slots, so restoring the exact objects would alias
+        // two rows to one command. The restore must clone each
+        // slot instead: re-parsing the joined payload invents a
+        // BREAKPOINT row from the multiline filename and truncates
+        // both filenames.
+        use openrecorder_engine::command::{EditDialogFields, PlayMacroDialogFields};
+        let mut state = state_with_commands(&["PLAY MACRO : a.mcr", "COMMENT : x"]);
+        let play = state.collection().get(0).cloned().unwrap();
+        play.lock()
+            .unwrap()
+            .apply_edit_dialog_fields(&EditDialogFields::PlayMacro(PlayMacroDialogFields {
+                filename: "a\nBREAKPOINT".to_string(),
+            }));
+        state.collection_mut().add(play);
+        state.set_selection(&[0, 2]);
+        state.delete_selected(false);
+        assert_eq!(state.collection().len(), 1);
+        assert!(state.undo(), "undo delete");
+        assert_eq!(state.collection().len(), 3);
+        let lines: Vec<String> = state
+            .collection()
+            .commands()
+            .iter()
+            .map(|c| c.lock().unwrap().to_line())
+            .collect();
+        assert_eq!(
+            lines,
+            vec![
+                "PLAY MACRO : a\nBREAKPOINT".to_string(),
+                "COMMENT : x".to_string(),
+                "PLAY MACRO : a\nBREAKPOINT".to_string(),
+            ]
+        );
+        let first = state.collection().get(0).cloned().unwrap();
+        let second = state.collection().get(2).cloned().unwrap();
+        assert!(
+            !Arc::ptr_eq(&first, &second),
+            "restored slots must not alias one row object"
+        );
+        first
+            .lock()
+            .unwrap()
+            .apply_edit_dialog_fields(&EditDialogFields::PlayMacro(PlayMacroDialogFields {
+                filename: "b.mcr".to_string(),
+            }));
+        assert_eq!(
+            second.lock().unwrap().to_line(),
+            "PLAY MACRO : a\nBREAKPOINT",
+            "editing one restored slot must not rewrite the other"
+        );
+    }
+
+    #[test]
+    fn delete_undo_clones_snapshot_row_already_back_in_document() {
+        // A snapshot row already back in the document when its
+        // delete is undone (the document was replaced under the
+        // entry, or the inverse removal found nothing) cannot be
+        // restored as the exact object without aliasing. That slot
+        // must be cloned exactly — dormant WAIT FOR USER chord
+        // included — and its neighbours restored as themselves,
+        // not by re-parsing the joined payload (which invents a
+        // BREAKPOINT from the multiline filename, shifts the
+        // fieldless ELSE slot, and resets the dormant chord).
+        use openrecorder_engine::command::{
+            EditDialogFields, PlayMacroDialogFields, WaitForUserDialogFields,
+        };
+        let mut state = state_with_commands(&[
+            "WAIT FOR USER : 120 : 2 : 0 : 0",
+            "PLAY MACRO : a.mcr",
+            "ELSE",
+            "COMMENT : x",
+        ]);
+        let wait = state.collection().get(0).cloned().unwrap();
+        wait.lock()
+            .unwrap()
+            .apply_edit_dialog_fields(&EditDialogFields::WaitForUser(WaitForUserDialogFields {
+                wait_for_anything: true,
+                key: 120,
+                modifiers: HotkeyModifiers(2),
+                pause_in_milliseconds: 0,
+            }));
+        state
+            .collection()
+            .get(1)
+            .cloned()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .apply_edit_dialog_fields(&EditDialogFields::PlayMacro(PlayMacroDialogFields {
+                filename: "a\nBREAKPOINT".to_string(),
+            }));
+        state.set_selection(&[0, 1, 2]);
+        state.delete_selected(false);
+        assert_eq!(state.collection().len(), 1);
+        // The deleted WAIT row is back in the document before the
+        // undo runs.
+        state.collection_mut().add(wait.clone());
+        assert!(state.undo(), "undo delete");
+        assert_eq!(state.collection().len(), 5);
+        let lines: Vec<String> = state
+            .collection()
+            .commands()
+            .iter()
+            .map(|c| c.lock().unwrap().to_line())
+            .collect();
+        assert_eq!(
+            lines,
+            vec![
+                "WAIT FOR USER : 120 : 2 : 1 : 0".to_string(),
+                "PLAY MACRO : a\nBREAKPOINT".to_string(),
+                "ELSE".to_string(),
+                "COMMENT : x".to_string(),
+                "WAIT FOR USER : 120 : 2 : 1 : 0".to_string(),
+            ]
+        );
+        let restored = state.collection().get(0).cloned().unwrap();
+        assert!(
+            !Arc::ptr_eq(&restored, &wait),
+            "the restored slot must be a clone, not the live row object"
+        );
+        let wait_fields = |cmd: &SharedCommand| match cmd.lock().unwrap().edit_dialog_fields() {
+            Some(EditDialogFields::WaitForUser(f)) => (f.wait_for_anything, f.key, f.modifiers.0),
+            other => panic!("row is not WAIT FOR USER: {other:?}"),
+        };
+        assert_eq!(wait_fields(&restored), (true, 120, 2));
+        assert_eq!(wait_fields(&wait), (true, 120, 2));
     }
 
     #[test]
