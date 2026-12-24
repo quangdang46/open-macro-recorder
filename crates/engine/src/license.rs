@@ -333,19 +333,33 @@ pub fn verify_key(username: &str, serial: &str) -> VerifyResult {
 /// ZWNJ/ZWJ) counts as content, so a name spelled with those is
 /// never gated away.
 fn username_is_effectively_empty(email: &str) -> bool {
+    cleaned_username(email).is_empty()
+}
+
+/// Username with paste artifacts removed — whitespace, controls and
+/// invisible/blank-placeholder chars outside their script context
+/// (the same set [`username_is_effectively_empty`] discounts, and
+/// the register form's cleaned retry form). Script-context spelling
+/// stays, so cleaning never decomposes a name spelled with it.
+fn cleaned_username(email: &str) -> String {
     let chars: Vec<char> = email.chars().collect();
     let keep_tag = crate::display_text::flag_tag_keep_mask(&chars);
-    chars.iter().enumerate().all(|(i, c)| {
-        c.is_whitespace()
-            || c.is_control()
-            || (!keep_tag[i]
-                && crate::display_text::escapes_in_context(
-                    *c,
-                    i.checked_sub(1).map(|j| chars[j]),
-                    chars.get(i + 1).copied(),
-                    true,
-                ))
-    })
+    chars
+        .iter()
+        .enumerate()
+        .filter(|(i, c)| {
+            !c.is_whitespace()
+                && !c.is_control()
+                && (keep_tag[*i]
+                    || !crate::display_text::escapes_in_context(
+                        **c,
+                        i.checked_sub(1).map(|j| chars[j]),
+                        chars.get(i + 1).copied(),
+                        true,
+                    ))
+        })
+        .map(|(_, c)| *c)
+        .collect()
 }
 
 /// `LicenseChecker.VerifySerialNumber`: empty credentials are `Wrong`
@@ -353,13 +367,17 @@ fn username_is_effectively_empty(email: &str) -> bool {
 /// a stored/imported record can still carry surrounding whitespace
 /// (hand-edited license file, imported registry value) while the
 /// signature is over the bare username — so a trimmed retry keeps
-/// that user from being locked out. The exact form is tried first,
-/// making this a strict superset of the untrimmed check. The
-/// register form already retries a username with paste artifacts
-/// removed and persists the form that verifies, so the stored
-/// record this reads is artifact-free; what remains here is the
-/// empty gate, which counts an artifacts-only username or serial
-/// as empty instead of letting the bypass pattern answer for it.
+/// that user from being locked out. The same record can carry paste
+/// artifacts in the username (a BOM or zero-width char copied into
+/// the file/value) exactly as it can in the serial, which
+/// [`compact_serial`] already strips — so the register form's
+/// cleaned-username retry applies here too instead of reporting
+/// `Wrong` for a serial that verifies under the bare name. The
+/// exact form is tried first, then trimmed, then cleaned, and the
+/// first non-`Wrong` verdict stands (only one form can carry the
+/// signature), making this a strict superset of the exact check.
+/// The empty gate counts an artifacts-only username or serial as
+/// empty instead of letting the bypass pattern answer for it.
 pub fn verify_credentials(email: &str, code: &str) -> VerifyResult {
     // Over-cap first: the empty checks below allocate per char,
     // which is exactly the work the cap exists to avoid on a
@@ -367,14 +385,25 @@ pub fn verify_credentials(email: &str, code: &str) -> VerifyResult {
     if credential_over_cap(email) || credential_over_cap(code) {
         return VerifyResult::Wrong;
     }
-    let trimmed = email.trim();
     if username_is_effectively_empty(email) || compact_serial(code).is_empty() {
         return VerifyResult::Wrong;
     }
-    match verify_key(email, code) {
-        VerifyResult::Wrong if trimmed != email => verify_key(trimmed, code),
-        result => result,
+    let exact = verify_key(email, code);
+    if exact != VerifyResult::Wrong {
+        return exact;
     }
+    let trimmed = email.trim();
+    if trimmed != email {
+        let result = verify_key(trimmed, code);
+        if result != VerifyResult::Wrong {
+            return result;
+        }
+    }
+    let cleaned = cleaned_username(email);
+    if cleaned != email && cleaned != trimmed {
+        return verify_key(&cleaned, code);
+    }
+    VerifyResult::Wrong
 }
 
 /// `LicenseChecker.GetSerialExpirationDate()` — `None` mirrors C#
@@ -1520,6 +1549,48 @@ mod tests {
         assert_eq!(
             serial_expiration_date("stored@example.com", " \u{a0}"),
             None
+        );
+    }
+
+    #[test]
+    fn stored_username_with_paste_artifacts_still_verifies() {
+        // The serial side of a stored record already drops paste
+        // artifacts (BOM, zero-width, NBSP, controls), and the
+        // register form retries a cleaned username — but a stored
+        // username carrying the same artifacts (hand-edited license
+        // file, imported value) only got a whitespace trim, so the
+        // signature over the bare name failed as `Wrong` and locked
+        // the user out. The cleaned retry must apply here too,
+        // exact form first so a name legitimately containing spaces
+        // is unaffected.
+        let serial = mint_serial("stored@example.com", 2400, false);
+        for stored in [
+            "\u{feff}stored@example.com",
+            "stored\u{200b}@example.com",
+            "stored\u{a0}@example.com",
+            "\u{feff} stored@example.com \u{202e}",
+        ] {
+            assert_eq!(
+                verify_credentials(stored, &serial),
+                VerifyResult::Ok,
+                "stored username {stored:?}"
+            );
+        }
+        // An expired serial under an artifact-carrying stored name
+        // reports Expired, not Wrong.
+        let expired = mint_serial("exp@example.com", 270, true);
+        assert_eq!(
+            verify_credentials("\u{feff}exp@example.com", &expired),
+            VerifyResult::Expired
+        );
+        // Exact form wins: a serial signed for a name with a real
+        // space still verifies, and cleaning cannot rescue a
+        // different name into it.
+        let spaced = mint_serial("Jane Smith", 2400, false);
+        assert_eq!(verify_credentials("Jane Smith", &spaced), VerifyResult::Ok);
+        assert_eq!(
+            verify_credentials("Jane\u{200b}Smith", &spaced),
+            VerifyResult::Wrong
         );
     }
 
