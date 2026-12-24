@@ -5997,6 +5997,26 @@ fn heal_recent_spelling(entry: &str) -> &str {
     healed
 }
 
+/// [`heal_recent_spelling`] over a whole list, borrowing when
+/// every entry is already healed (the common case: load/record
+/// healed them) so a save allocates only for a direct caller
+/// handing in an unhealed spelling.
+fn healed_recent_entries(files: &[String]) -> std::borrow::Cow<'_, [String]> {
+    if files
+        .iter()
+        .all(|entry| heal_recent_spelling(entry).len() == entry.len())
+    {
+        std::borrow::Cow::Borrowed(files)
+    } else {
+        std::borrow::Cow::Owned(
+            files
+                .iter()
+                .map(|entry| heal_recent_spelling(entry).to_string())
+                .collect(),
+        )
+    }
+}
+
 /// Drop blank entries, dedupe (equivalent spellings count as
 /// repeats), cap at [`MAX_RECENT_FILES`] — shared by the JSON load
 /// and the Windows registry import so neither store can surface
@@ -6088,13 +6108,20 @@ fn save_recent_files_within(
     registry: &RecentCanonicalizeRegistry,
     canonicalize: &RecentCanonicalizer,
 ) -> io::Result<()> {
+    // Heal before either store is written: every in-tree caller
+    // already healed on load/record, but a direct save must not
+    // persist an unopenable trailing-separator spelling to the
+    // JSON or the registry peer for another reader to surface.
+    let files = healed_recent_entries(files);
     // `RecentFiles.SaveToRegistry` runs on EVERY Add/Clear in C# — the
     // HKCU write-through is unconditional like the hotkeys/license
     // exports, independent of the JSON write's outcome (the two stores
     // are peers, not layers).
-    export_windows_recent_files(files);
+    export_windows_recent_files(&files);
     match recent_path() {
-        Some(path) => save_recent_files_to_within(&path, files, deadline, registry, canonicalize),
+        Some(path) => {
+            save_recent_files_to_within(&path, &files, deadline, registry, canonicalize)
+        }
         None => Err(io::Error::new(
             io::ErrorKind::NotFound,
             "no platform config directory",
@@ -6138,8 +6165,12 @@ fn save_recent_files_to_within(
     } else {
         preserve_corrupt_store(path, StoreShape::Array);
     }
-    let json =
-        serde_json::to_string(files).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    // Heal at the write boundary too (see
+    // [`save_recent_files_within`]): this entry point is public
+    // and bypasses that wrapper.
+    let files = healed_recent_entries(files);
+    let json = serde_json::to_string(&*files)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     write_json_atomic_within(
         path,
         &json,
@@ -8419,6 +8450,34 @@ mod tests {
         let mut files: Vec<String> = Vec::new();
         add_recent_file(&mut files, &format!("{real_s}/"));
         assert_eq!(files, [real_s]);
+    }
+
+    #[test]
+    fn recent_files_save_heals_trailing_separator_spellings() {
+        // A direct save bypassing load/record must not persist an
+        // unopenable trailing-separator spelling verbatim for the
+        // next reader (another process, the registry peer) to
+        // surface as a dead row. Assert the raw stored JSON, not
+        // just the load result — load healing would mask a
+        // verbatim write. Roots keep their separator.
+        let store = temp_file("recent-save-heal-trailing-sep");
+        save_recent_files_to(
+            &store,
+            &[
+                "/macros/a.mcr/".to_string(),
+                "/macros/b.mcr/.".to_string(),
+                "/macros/c.mcr//".to_string(),
+                "/".to_string(),
+                "C:\\".to_string(),
+            ],
+        )
+        .unwrap();
+        let raw: Vec<String> =
+            serde_json::from_str(&fs::read_to_string(&store).unwrap()).unwrap();
+        assert_eq!(
+            raw,
+            ["/macros/a.mcr", "/macros/b.mcr", "/macros/c.mcr", "/", "C:\\"]
+        );
     }
 
     #[test]
