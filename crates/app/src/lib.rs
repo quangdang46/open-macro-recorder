@@ -2160,6 +2160,84 @@ fn play_payload_impl(
     0
 }
 
+/// Which macro-file kind a path's NAME claims, for the surfaces
+/// that pick playback semantics by name (`--play` in
+/// [`crate::cli`], `openrecorder-run <file>` via
+/// [`read_payload_file`]). Both surfaces must classify the same
+/// spelling the same way, so they share this one check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PayloadNameKind {
+    /// Plain `.mcr` macro text (no trailer extraction).
+    Mcr,
+    /// `.mcrpack` pack text (trailer consumed as settings).
+    McrPack,
+    /// Anything else.
+    Other,
+}
+
+/// [`PayloadNameKind`] for `path`'s file name on this platform.
+pub(crate) fn payload_name_kind(path: &Path) -> PayloadNameKind {
+    let Some(name) = path.file_name() else {
+        return PayloadNameKind::Other;
+    };
+    payload_name_kind_for(name, cfg!(windows) && !has_windows_verbatim_prefix(path))
+}
+
+/// Whether `path` carries the Windows verbatim (`\\?\`) prefix,
+/// which disables Win32 name normalization: a trailing dot or
+/// space is then part of the literal file name, exactly as on
+/// Linux/macOS. Forward slashes are accepted by Windows too.
+fn has_windows_verbatim_prefix(path: &Path) -> bool {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    bytes.starts_with(br"\\?\") || bytes.starts_with(b"//?/")
+}
+
+/// Classify one file-name component. With `windows_namespace`,
+/// the name is first reduced the way the Win32 namespace reduces
+/// it before opening the file, so a spelling Windows resolves to
+/// `x.mcrpack` / `x.mcr` classifies like that canonical name:
+/// an alternate-data-stream suffix (`x.mcr:stream`, `x.mcr:` and
+/// `x.mcr::$DATA` all address streams of `x.mcr`) is dropped,
+/// and trailing dots/spaces are stripped (`x.mcrpack.`,
+/// `x.mcrpack `, `x.mcr. .` open `x.mcrpack` / `x.mcr`).
+/// Without it the name is verbatim: on Linux/macOS `x.mcrpack.`
+/// is a different file from `x.mcrpack` and must not be folded
+/// into pack semantics (likewise `x.mcr:` is a literal name).
+/// Byte-wise ASCII matching is exact: `.`, `:` space and the
+/// extension letters are ASCII, distinct in both UTF-8 and the
+/// WTF-8 encoding `OsStr` uses on Windows.
+fn payload_name_kind_for(name: &std::ffi::OsStr, windows_namespace: bool) -> PayloadNameKind {
+    let mut bytes = name.as_encoded_bytes();
+    if windows_namespace {
+        // Drop the stream suffix first (`x.mcr:stream` hosts on
+        // `x.mcr`), then strip the trailing dots/spaces Win32
+        // removes from the host name itself (`x.mcrpack.`,
+        // `x.mcrpack `, `x.mcr .`).
+        if let Some(colon) = bytes.iter().position(|&b| b == b':') {
+            bytes = &bytes[..colon];
+        }
+        while matches!(bytes.last(), Some(b' ') | Some(b'.')) {
+            bytes = &bytes[..bytes.len() - 1];
+        }
+    }
+    // A leading-dot `.mcr` / `.mcrpack` name has NO
+    // `Path::extension()` in Rust, but it is still that kind of
+    // file — check the whole name as well as the extension.
+    if bytes.eq_ignore_ascii_case(b".mcr") {
+        return PayloadNameKind::Mcr;
+    }
+    if bytes.eq_ignore_ascii_case(b".mcrpack") {
+        return PayloadNameKind::McrPack;
+    }
+    match bytes.iter().rposition(|&b| b == b'.') {
+        Some(i) if i > 0 && bytes[i + 1..].eq_ignore_ascii_case(b"mcr") => PayloadNameKind::Mcr,
+        Some(i) if i > 0 && bytes[i + 1..].eq_ignore_ascii_case(b"mcrpack") => {
+            PayloadNameKind::McrPack
+        }
+        _ => PayloadNameKind::Other,
+    }
+}
+
 /// Read `path` and return the runnable payload text plus its
 /// [`PayloadSource`] — used by `openrecorder-run <file>` for `.mcrpack`
 /// payloads and for inspecting a compiled exe's embedded section. A `.mcr`
@@ -2170,16 +2248,13 @@ pub fn read_payload_file(path: &Path) -> Result<(String, PayloadSource)> {
         .with_context(|| format!("cannot read {}", bounded_path_line(path)))?;
     let (text, source) =
         payload_from_bytes(&bytes).with_context(|| format!("{}", bounded_path_line(path)))?;
-    // A leading-dot `.mcr` file name has NO `Path::extension()` in
-    // Rust, but it is still a plain macro file — check the whole file
-    // name as well so it doesn't fall into the `.mcrpack` semantics
-    // (trailer extraction, extp settings isolation, exit-0-on-empty).
-    let is_mcr_name = path
-        .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("mcr"))
-        || path
-            .file_name()
-            .is_some_and(|n| n.eq_ignore_ascii_case(".mcr"));
+    // Classify by the shared name check so the runner and
+    // `--play` agree on every spelling (leading-dot names, and
+    // on Windows trailing-dot/space and stream spellings that
+    // resolve to the canonical name): a plain `.mcr` must not
+    // fall into the `.mcrpack` semantics (trailer extraction,
+    // extp settings isolation, exit-0-on-empty).
+    let is_mcr_name = payload_name_kind(path) == PayloadNameKind::Mcr;
     let source = match source {
         PayloadSource::RawMcrPack if is_mcr_name => PayloadSource::RawMcr,
         s => s,
@@ -3367,6 +3442,126 @@ mod tests {
         let msg = format!("{err:#}");
         assert!(msg.contains("foreign.exe"), "{msg}");
         assert!(msg.contains("No embedded macro found."), "{msg}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn payload_name_kind_windows_spellings_match_canonical() {
+        use PayloadNameKind::{Mcr, McrPack, Other};
+        // Canonical and leading-dot names classify the same in
+        // both namespaces.
+        for windows in [false, true] {
+            for (name, kind) in [
+                ("x.mcr", Mcr),
+                ("X.MCR", Mcr),
+                (".mcr", Mcr),
+                ("x.mcrpack", McrPack),
+                ("X.MCRPACK", McrPack),
+                (".mcrpack", McrPack),
+                ("x.txt", Other),
+                ("x.mcrpack.txt", Other),
+                ("mcrpack", Other),
+                ("x.", Other),
+            ] {
+                assert_eq!(
+                    payload_name_kind_for(std::ffi::OsStr::new(name), windows),
+                    kind,
+                    "{name:?} windows={windows}"
+                );
+            }
+        }
+        // Windows: trailing dots/spaces are stripped before the
+        // file is opened, so these spellings resolve to (and
+        // must classify as) the canonical name. Before the fix
+        // `--play x.mcrpack.` treated the pack as plain text
+        // (trailer ignored) while the runner treated `x.mcr.`
+        // as a pack (trailer extracted, exit-0-on-empty).
+        for (name, kind) in [
+            ("x.mcrpack.", McrPack),
+            ("x.mcrpack ", McrPack),
+            ("x.mcrpack. . ", McrPack),
+            ("x.MCRPACK.", McrPack),
+            (".mcrpack.", McrPack),
+            (".mcrpack ", McrPack),
+            ("x.mcr.", Mcr),
+            ("x.mcr ", Mcr),
+            ("x.mcr .", Mcr),
+            (".mcr.", Mcr),
+            // Alternate data streams address the host file: the
+            // host name decides the kind, whatever the stream.
+            ("x.mcrpack:stream", McrPack),
+            ("x.mcrpack:", McrPack),
+            ("x.mcrpack::$DATA", McrPack),
+            (".mcrpack:stream", McrPack),
+            ("x.mcr:stream", Mcr),
+            ("x.mcr:", Mcr),
+            ("x.mcr::$DATA", Mcr),
+            // A stream NAMED like a pack does not make its host
+            // one, and stripping never invents an extension.
+            ("x.txt:mcrpack", Other),
+            ("x.txt.", Other),
+            ("mcrpack.", Other),
+            ("x.mcrpack .txt", Other),
+            ("...", Other),
+            ("   ", Other),
+        ] {
+            assert_eq!(
+                payload_name_kind_for(std::ffi::OsStr::new(name), true),
+                kind,
+                "{name:?} windows=true"
+            );
+        }
+        // Verbatim namespace (Linux/macOS, and `\\?\` paths on
+        // Windows): trailing dots/spaces and colons are literal
+        // name characters — `x.mcrpack.` is a different file
+        // from `x.mcrpack` and keeps plain-text semantics under
+        // `--play`; nothing is folded.
+        for name in [
+            "x.mcrpack.",
+            "x.mcrpack ",
+            ".mcrpack.",
+            "x.mcr.",
+            "x.mcr ",
+            "x.mcr:stream",
+            "x.mcrpack:stream",
+        ] {
+            assert_eq!(
+                payload_name_kind_for(std::ffi::OsStr::new(name), false),
+                Other,
+                "{name:?} windows=false"
+            );
+        }
+        // The verbatim prefix itself is recognised in both slash
+        // spellings, and only at the very start.
+        assert!(has_windows_verbatim_prefix(Path::new(
+            r"\\?\C:\dir\x.mcrpack."
+        )));
+        assert!(has_windows_verbatim_prefix(Path::new(
+            "//?/C:/dir/x.mcrpack."
+        )));
+        assert!(!has_windows_verbatim_prefix(Path::new(
+            r"C:\dir\x.mcrpack."
+        )));
+        assert!(!has_windows_verbatim_prefix(Path::new(
+            r"dir\\?\x.mcrpack."
+        )));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn read_payload_file_keeps_trailing_dot_name_verbatim() {
+        // Off Windows a trailing-dot name is a literal, distinct
+        // file: `t.mcr.` is NOT the plain macro `t.mcr`, so the
+        // runner keeps its default pack semantics for it (no
+        // stripping outside the Windows namespace).
+        let dir = std::env::temp_dir().join(format!("or_payload_dot_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dotted = dir.join("t.mcr.");
+        std::fs::write(&dotted, "DELAY : 5\n").unwrap();
+        assert_eq!(
+            read_payload_file(&dotted).unwrap().1,
+            PayloadSource::RawMcrPack
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

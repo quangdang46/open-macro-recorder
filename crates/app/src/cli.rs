@@ -788,18 +788,15 @@ fn play_file_headless_platform(
     // binary text. A foreign executable (no embedded payload) fails
     // loudly, like the runner. Plain `.mcr` and any other text file
     // keep the recorder contract below.
-    // A leading-dot `.mcrpack` file name has NO `Path::extension()`
-    // in Rust, but it is still a pack — check the whole file name
-    // as well, or `--play .mcrpack` falls into the plain-text
+    // Classify by the shared name check so `--play` and the
+    // runner agree on every spelling: a leading-dot `.mcrpack`
+    // (no `Path::extension()` in Rust), and on Windows a
+    // trailing-dot/space or stream spelling that resolves to
+    // the canonical pack name, must not fall into the plain-text
     // contract (full recorder settings, exit-1-on-empty) while
-    // `openrecorder-run .mcrpack` plays the same file as a pack
-    // (trailer settings, exit-0-on-empty).
-    let is_pack = path
-        .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("mcrpack"))
-        || path
-            .file_name()
-            .is_some_and(|n| n.eq_ignore_ascii_case(".mcrpack"));
+    // `openrecorder-run` plays the same file as a pack (trailer
+    // settings, exit-0-on-empty).
+    let is_pack = crate::payload_name_kind(path) == crate::PayloadNameKind::McrPack;
     match crate::payload_from_bytes(&bytes) {
         Ok((text, crate::PayloadSource::CompiledExe)) => crate::play_payload_source_headless_with(
             &text,
@@ -1635,6 +1632,19 @@ mod tests {
                 play_file_headless_with(&f, Box::new(eng::HeadlessHost::new())),
                 1,
                 "{name}"
+            );
+        }
+        // Off Windows the trailing dot is literal: `empty.mcrpack.`
+        // is a different file from the pack `empty.mcrpack` and
+        // keeps the plain-text exit-1-on-empty contract (only the
+        // Windows namespace strips it to the canonical name).
+        #[cfg(not(windows))]
+        {
+            let f = dir.join("empty.mcrpack.");
+            std::fs::write(&f, "").unwrap();
+            assert_eq!(
+                play_file_headless_with(&f, Box::new(eng::HeadlessHost::new())),
+                1
             );
         }
         let _ = std::fs::remove_dir_all(&dir);
