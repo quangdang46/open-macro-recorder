@@ -293,6 +293,31 @@ fn is_mouse_click_code(code: MouseEventCodes, swapped: bool) -> bool {
 /// the trigger, separated from it by the chord modifier or
 /// its own release, survives.
 ///
+/// A modifier-only trigger (the chord's main key is itself
+/// a modifier, or there is none) has no main key to find:
+/// when its press or its whole tap is buried behind the
+/// delay/move rows, the modifier segment at the tail goes
+/// instead — an unmatched press with no genuine partner
+/// after it, or a balanced tap with no genuine partner
+/// content in it — wherever it sits past delay, mouse, and
+/// modifier rows. A non-input command shields a modifier
+/// segment ahead of it, as it shields a main key, and a
+/// modifier genuinely chorded with a kept click, wheel
+/// tick, or key press survives.
+///
+/// Residual, indistinguishable from the command list alone:
+/// a genuine key event queued after the trigger press
+/// drains into the tail-most key slot this trim attributes
+/// to the trigger, and a genuine key ahead of a
+/// modifier-only trigger is read as that trigger's main
+/// key. Both histories produce the identical list and gate
+/// as their mirror images (genuine chord ahead of a bare
+/// trigger; bare trigger ahead of a genuine modifier), so
+/// no list-only rule separates them — that would need the
+/// trigger chord's identity, which this trim does not
+/// receive. The main-key reading is kept, matching the
+/// window scan's long-standing semantics.
+///
 /// Gated on `Settings.EnableKeyboardRecording`.
 pub fn remove_last_key_event(
     commands: &mut Vec<SharedCommand>,
@@ -405,6 +430,18 @@ pub fn remove_last_key_event(
             }
         }
     }
+    if !removed {
+        // No main key anywhere reachable: a modifier-only
+        // trigger's press or tap may still be buried behind
+        // the delay/move rows (see the doc comment). The
+        // window scan may already have taken part of that
+        // segment; either way, delays left alone timed only
+        // the trigger.
+        any_removed |= remove_buried_modifier_only_trigger(commands);
+        if any_removed {
+            drop_delays_left_alone(commands);
+        }
+    }
     if removed {
         // A drained trigger tap or a held trigger's repeats
         // leave press rows behind the removed event; they go
@@ -440,6 +477,187 @@ fn buried_trigger_key(commands: &[SharedCommand]) -> Option<usize> {
         }
     }
     None
+}
+
+/// Index of the earliest modifier key event in the tail
+/// segment reachable past delay, mouse, and modifier rows —
+/// the segment a modifier-only trigger's press or tap sits
+/// in (see [`remove_last_key_event`]). A non-modifier key
+/// event or a non-input command shields whatever sits ahead
+/// of it and ends the scan.
+fn tail_modifier_segment_start(commands: &[SharedCommand]) -> Option<usize> {
+    let mut start = None;
+    for (index, cmd) in commands.iter().enumerate().rev() {
+        if let Some((key_code, _event)) = keyboard_info(cmd) {
+            if !Recorder::is_modifier_vk(key_code) {
+                break;
+            }
+            start = Some(index);
+            continue;
+        }
+        let cmd = cmd.lock().unwrap_or_else(|e| e.into_inner());
+        if !cmd.is_delay_command() && cmd.mouse_event_code().is_none() {
+            break;
+        }
+    }
+    start
+}
+
+/// Whether a genuine partner for a modifier press sits
+/// after `index`: a non-modifier key press, a mouse button
+/// press, or a wheel tick. Delays, bare mouse moves,
+/// modifier events, and releases do not give the modifier a
+/// genuine chord to belong to.
+fn has_genuine_partner_after(commands: &[SharedCommand], index: usize) -> bool {
+    commands[index + 1..].iter().any(|cmd| {
+        if let Some((code, event)) = keyboard_info(cmd) {
+            event == KeyboardEventType::KeyDown && !Recorder::is_modifier_vk(code)
+        } else {
+            matches!(
+                cmd.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .mouse_event_code(),
+                Some(
+                    MouseEventCodes::LeftButtonDown
+                        | MouseEventCodes::RightButtonDown
+                        | MouseEventCodes::MiddleButtonDown
+                        | MouseEventCodes::Wheel
+                        | MouseEventCodes::HorizontalWheel
+                        | MouseEventCodes::Other(515 | 518 | 521 | 523 | 525)
+                )
+            )
+        }
+    })
+}
+
+/// Removes the modifier segment of a modifier-only trigger
+/// buried behind delay/move rows — see
+/// [`remove_last_key_event`]. The tail-most key event
+/// decides the shape: a press is the trigger's unmatched
+/// down (auto-repeats included), a release is its drained
+/// tap. A modifier genuinely chorded with kept content
+/// survives either way.
+fn remove_buried_modifier_only_trigger(commands: &mut Vec<SharedCommand>) -> bool {
+    let Some(segment_start) = tail_modifier_segment_start(commands) else {
+        return false;
+    };
+    let tail_event = commands[segment_start..]
+        .iter()
+        .filter_map(keyboard_info)
+        .last()
+        .map(|(_key_code, event)| event);
+    match tail_event {
+        Some(KeyboardEventType::KeyUp) => {
+            // The tap first, then any still-unmatched press
+            // ahead of it (the chord's other modifier, or an
+            // auto-repeat press the balanced tap left behind):
+            // an orphan down chords whatever records after
+            // resume, while a press with a genuine partner
+            // after it is protected by the partner check.
+            let tap_removed = remove_buried_modifier_tap(commands);
+            let press_removed = remove_partnerless_modifier_downs_in_tail_segment(commands);
+            tap_removed || press_removed
+        }
+        Some(KeyboardEventType::KeyDown) => {
+            remove_partnerless_modifier_downs_in_tail_segment(commands)
+        }
+        _ => false,
+    }
+}
+
+/// Removes a balanced modifier tap at the tail — the
+/// modifier-only trigger's press and release, both drained
+/// and buried behind delay/move rows. Only the last
+/// balanced group goes: a completed genuine tap ahead of
+/// it survives, and a tap with genuine partner content in
+/// it (a kept click or wheel tick between its halves) is
+/// a genuine chord, not the trigger's.
+fn remove_buried_modifier_tap(commands: &mut Vec<SharedCommand>) -> bool {
+    let Some(segment_start) = tail_modifier_segment_start(commands) else {
+        return false;
+    };
+    let key_indices: Vec<usize> = (segment_start..commands.len())
+        .filter(|&index| keyboard_info(&commands[index]).is_some())
+        .collect();
+    // Walk back from the tail release, balancing releases
+    // against presses per modifier, until the group closes.
+    // An unmatched press first means the tail release pairs
+    // with nothing in the segment — not a tap to remove.
+    let mut needs: Vec<(i32, usize)> = Vec::new();
+    let mut group_start = None;
+    for (position, &index) in key_indices.iter().enumerate().rev() {
+        let Some((key_code, event)) = keyboard_info(&commands[index]) else {
+            continue;
+        };
+        match event {
+            KeyboardEventType::KeyUp => {
+                match needs.iter_mut().find(|(vk, _count)| *vk == key_code) {
+                    Some((_vk, count)) => *count += 1,
+                    None => needs.push((key_code, 1)),
+                }
+            }
+            KeyboardEventType::KeyDown => {
+                let Some((_vk, count)) = needs.iter_mut().find(|(vk, _count)| *vk == key_code)
+                else {
+                    break;
+                };
+                if *count == 0 {
+                    break;
+                }
+                *count -= 1;
+                if needs.iter().all(|(_vk, count)| *count == 0) {
+                    group_start = Some(position);
+                    break;
+                }
+            }
+            KeyboardEventType::KeyPress => break,
+        }
+    }
+    let Some(group_start) = group_start else {
+        return false;
+    };
+    if has_genuine_partner_after(commands, key_indices[group_start]) {
+        return false;
+    }
+    for &index in key_indices[group_start..].iter().rev() {
+        commands.remove(index);
+    }
+    true
+}
+
+/// [`remove_partnerless_modifier_downs`] restricted to the
+/// tail segment: a modifier press shielded by a non-input
+/// command or a non-modifier key event is not the buried
+/// trigger's to remove.
+fn remove_partnerless_modifier_downs_in_tail_segment(commands: &mut Vec<SharedCommand>) -> bool {
+    let Some(segment_start) = tail_modifier_segment_start(commands) else {
+        return false;
+    };
+    let mut doomed: Vec<usize> = Vec::new();
+    for vk in [16, 17, 18, 91, 92, 160, 161, 162, 163, 164, 165] {
+        let segment_after_release = commands
+            .iter()
+            .rposition(|cmd| keyboard_info(cmd) == Some((vk, KeyboardEventType::KeyUp)))
+            .map_or(0, |index| index + 1);
+        let downs: Vec<usize> = commands[segment_after_release..]
+            .iter()
+            .enumerate()
+            .filter(|(_, cmd)| keyboard_info(cmd) == Some((vk, KeyboardEventType::KeyDown)))
+            .map(|(index, _)| segment_after_release + index)
+            .filter(|&index| index >= segment_start)
+            .collect();
+        let Some(&first_down) = downs.first() else {
+            continue;
+        };
+        if !has_genuine_partner_after(commands, first_down) {
+            doomed.extend(downs);
+        }
+    }
+    doomed.sort_unstable();
+    for index in doomed.iter().rev() {
+        commands.remove(*index);
+    }
+    !doomed.is_empty()
 }
 
 /// Removes the press rows belonging to the trigger event
@@ -572,26 +790,7 @@ fn remove_partnerless_modifier_downs(commands: &mut Vec<SharedCommand>) -> bool 
         let Some(&first_down) = downs.first() else {
             continue;
         };
-        let partner = commands[first_down + 1..].iter().any(|cmd| {
-            if let Some((code, event)) = keyboard_info(cmd) {
-                event == KeyboardEventType::KeyDown && !Recorder::is_modifier_vk(code)
-            } else {
-                matches!(
-                    cmd.lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .mouse_event_code(),
-                    Some(
-                        MouseEventCodes::LeftButtonDown
-                            | MouseEventCodes::RightButtonDown
-                            | MouseEventCodes::MiddleButtonDown
-                            | MouseEventCodes::Wheel
-                            | MouseEventCodes::HorizontalWheel
-                            | MouseEventCodes::Other(515 | 518 | 521 | 523 | 525)
-                    )
-                )
-            }
-        });
-        if !partner {
+        if !has_genuine_partner_after(commands, first_down) {
             doomed.extend(downs);
         }
     }
@@ -4680,6 +4879,183 @@ mod tests {
             6,
             "the genuine moves survive"
         );
+    }
+
+    /// A modifier-only pause/stop trigger (the chord's main
+    /// key is itself a modifier, or there is none) has no
+    /// main key for the trim to find. When delay/move rows
+    /// queued after its press drain ahead of the trim, the
+    /// press falls outside the tail window and the buried
+    /// main-key scan finds nothing — the modifier down must
+    /// still go, or pause-held pairing synthesizes its
+    /// release at stop and chords genuine commands recorded
+    /// after resume. The same holds for a modifier-only tap
+    /// that drained whole. Genuine content survives: a
+    /// modifier chorded with a kept click/wheel, a completed
+    /// genuine modifier tap ahead of the trigger, and a
+    /// modifier shielded by a non-input command.
+    #[test]
+    fn trim_last_key_event_modifier_only_trigger_behind_move_rows() {
+        use MouseEventCodes as M;
+        let delay = || {
+            shared_cmd(DelayCommand {
+                pause_in_milliseconds: 5,
+                randomize: false,
+                randomize_milliseconds: 0,
+            })
+        };
+        let mouse = |code: MouseEventCodes| {
+            shared_cmd(MouseCommand {
+                mouse_event_code: code,
+                ..Default::default()
+            })
+        };
+        let kb = |vk: i32, event: KeyboardEventType| {
+            shared_cmd(KeyboardCommand {
+                key_code: vk,
+                key_event_type: event,
+            })
+        };
+        let down = KeyboardEventType::KeyDown;
+        let up = KeyboardEventType::KeyUp;
+        // Six delay/move pairs: enough rows to push anything
+        // ahead of them out of the trim's tail window.
+        let moves =
+            || -> Vec<SharedCommand> { (0..6).flat_map(|_| [delay(), mouse(M::Move)]).collect() };
+        let keys = |cmds: &[SharedCommand]| -> Vec<(i32, KeyboardEventType)> {
+            cmds.iter().filter_map(keyboard_info).collect()
+        };
+
+        // Modifier-only press buried behind the move rows,
+        // genuine click ahead of it: the press goes, the
+        // click and the moves stay.
+        let mut cmds = vec![
+            mouse(M::LeftButtonDown),
+            mouse(M::LeftButtonUp),
+            kb(162, down),
+        ];
+        cmds.extend(moves());
+        assert!(remove_last_key_event(&mut cmds, true));
+        assert_eq!(keys(&cmds), Vec::new());
+        assert_eq!(cmds.len(), 14);
+
+        // Two-modifier chord buried, genuine wheel tick ahead
+        // of it: both presses go, the wheel stays.
+        let mut cmds = vec![mouse(M::Wheel), kb(162, down), kb(160, down)];
+        cmds.extend(moves());
+        assert!(remove_last_key_event(&mut cmds, true));
+        assert_eq!(keys(&cmds), Vec::new());
+        assert_eq!(cmds.len(), 13);
+
+        // Genuine modifier chorded with a kept click or wheel
+        // tick ahead of the buried trigger press: the genuine
+        // modifier and its partner survive, only the trigger
+        // press goes.
+        let mut cmds = vec![
+            kb(162, down),
+            mouse(M::LeftButtonDown),
+            mouse(M::LeftButtonUp),
+            kb(160, down),
+        ];
+        cmds.extend(moves());
+        assert!(remove_last_key_event(&mut cmds, true));
+        assert_eq!(keys(&cmds), vec![(162, down)]);
+        assert_eq!(cmds.len(), 15);
+
+        let mut cmds = vec![kb(162, down), mouse(M::Wheel), kb(160, down)];
+        cmds.extend(moves());
+        assert!(remove_last_key_event(&mut cmds, true));
+        assert_eq!(keys(&cmds), vec![(162, down)]);
+
+        // Modifier-only tap drained whole and buried: neither
+        // half survives as a recorded tap. Interleaved
+        // two-modifier and auto-repeat taps go whole too.
+        let mut cmds = vec![
+            mouse(M::LeftButtonDown),
+            mouse(M::LeftButtonUp),
+            kb(162, down),
+        ];
+        cmds.extend(moves());
+        cmds.push(kb(162, up));
+        cmds.extend(moves());
+        assert!(remove_last_key_event(&mut cmds, true));
+        assert_eq!(keys(&cmds), Vec::new());
+
+        let mut cmds = vec![kb(162, down), kb(160, down), kb(160, up), kb(162, up)];
+        cmds.extend(moves());
+        assert!(remove_last_key_event(&mut cmds, true));
+        assert_eq!(keys(&cmds), Vec::new());
+
+        let mut cmds = vec![kb(162, down), kb(162, down), kb(162, up)];
+        cmds.extend(moves());
+        assert!(remove_last_key_event(&mut cmds, true));
+        assert_eq!(keys(&cmds), Vec::new());
+
+        // Completed genuine modifier tap ahead of the buried
+        // trigger tap: the genuine tap survives whole.
+        let mut cmds = vec![kb(160, down), kb(160, up), kb(162, down), kb(162, up)];
+        cmds.extend(moves());
+        assert!(remove_last_key_event(&mut cmds, true));
+        assert_eq!(keys(&cmds), vec![(160, down), (160, up)]);
+
+        // Genuine modifier tap chorded with a kept click is
+        // not a trigger tap: it survives whole and the trim
+        // removes nothing.
+        let mut cmds = vec![
+            kb(162, down),
+            mouse(M::LeftButtonDown),
+            mouse(M::LeftButtonUp),
+            kb(162, up),
+        ];
+        cmds.extend(moves());
+        assert!(!remove_last_key_event(&mut cmds, true));
+        assert_eq!(keys(&cmds), vec![(162, down), (162, up)]);
+
+        // A non-input command shields a modifier press ahead
+        // of it, exactly as it shields a main key: the buried
+        // scan stops there.
+        let mut cmds = vec![
+            kb(162, down),
+            shared_cmd(crate::commands::misc::MessageBoxCommand {
+                message_text: String::new(),
+            }),
+        ];
+        cmds.extend(moves());
+        assert!(!remove_last_key_event(&mut cmds, true));
+        assert_eq!(keys(&cmds), vec![(162, down)]);
+
+        // Disabled gate: buried modifier-only trigger is
+        // untouched.
+        let mut cmds = vec![kb(162, down)];
+        cmds.extend(moves());
+        assert!(!remove_last_key_event(&mut cmds, false));
+        assert_eq!(keys(&cmds), vec![(162, down)]);
+
+        // End to end: genuine click, modifier-only pause
+        // press, mouse keeps moving while the pause
+        // dispatches, pause + trim, resume, record a genuine
+        // pair — the pair is not chorded with a leftover
+        // modifier and no release is synthesized.
+        let (mut rec, mut host, settings) = started_recorder(0);
+        rec.on_mouse_button(5, 5, M::LeftButtonDown, &host, &settings);
+        host.tick_ms = 10;
+        rec.on_mouse_button(5, 5, M::LeftButtonUp, &host, &settings);
+        host.tick_ms = 20;
+        rec.on_key_event(162, down, &host, &settings);
+        for i in 1..=6 {
+            host.tick_ms = 20 + i * 10;
+            rec.on_mouse_move(10 + i as i32, 10, &host, &settings);
+        }
+        rec.pause();
+        rec.trim_last_key_event(&settings);
+        assert_eq!(keys(rec.commands()), Vec::new());
+        host.tick_ms = 1_000;
+        rec.resume(&host);
+        host.tick_ms = 1_010;
+        rec.on_key_event(0x41, down, &host, &settings);
+        host.tick_ms = 1_020;
+        rec.on_key_event(0x41, up, &host, &settings);
+        assert_eq!(keys(&rec.stop()), vec![(0x41, down), (0x41, up)]);
     }
 
     /// Keyboard analogue of the mouse trim gate: the pause/stop
