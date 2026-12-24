@@ -56,7 +56,10 @@ use std::sync::{Arc, Mutex};
 use crate::command::{MacroCommand, SharedCommand};
 use crate::commands::input::{DelayCommand, KeyboardCommand, MouseCommand};
 use crate::host::PlatformHost;
-use crate::primitives::{CoordinatesMode, KeyboardEventType, MouseEventCodes};
+use crate::primitives::{
+    canonical_hotkey_vk, is_armable_hotkey_vk, CoordinatesMode, HotkeyModifiers, KeyboardEventType,
+    MouseEventCodes,
+};
 use crate::settings::Settings;
 
 /// Windows `WHEEL_DELTA` — one wheel notch. Other platforms pass their own
@@ -313,10 +316,12 @@ fn is_mouse_click_code(code: MouseEventCodes, swapped: bool) -> bool {
 /// key. Both histories produce the identical list and gate
 /// as their mirror images (genuine chord ahead of a bare
 /// trigger; bare trigger ahead of a genuine modifier), so
-/// no list-only rule separates them — that would need the
-/// trigger chord's identity, which this trim does not
-/// receive. The main-key reading is kept, matching the
-/// window scan's long-standing semantics.
+/// no list-only rule separates them. Callers that know
+/// which chord fired use
+/// [`remove_last_key_event_for_trigger`] instead, which
+/// trims exactly that chord and leaves a genuine key
+/// queued after it in place; this list-only form remains
+/// for callers that do not know the trigger.
 ///
 /// Gated on `Settings.EnableKeyboardRecording`.
 pub fn remove_last_key_event(
@@ -458,6 +463,372 @@ pub fn remove_last_key_event(
     any_removed
 }
 
+/// The configured chord that fired a pause/stop trim: the
+/// main key's VK plus its modifier mask, exactly as stored
+/// in settings (`record_key`/`record_key_mod` for pause,
+/// `abort_rec_key`/`abort_rec_key_mod` for stop).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TriggerChord {
+    pub key: i32,
+    pub modifiers: HotkeyModifiers,
+}
+
+/// [`remove_last_key_event`] with the trigger chord's
+/// identity known. A genuine key event queued after the
+/// trigger press drains into the tail-most key slot, where
+/// the list-only trim attributes it to the trigger and eats
+/// it; with the identity, only the chord itself goes — its
+/// main-key press segment (auto-repeats included, plus its
+/// release when that drained too) and its partnerless
+/// modifier downs — and genuine rows queued after it,
+/// modifier taps of families outside the chord included,
+/// stay. A modifier genuinely chorded with kept content
+/// between its press and release also stays.
+///
+/// Candidate presses of the main key are ranked by how
+/// exactly the modifier families held at the press match
+/// the chord (exact, then a superset — subset-matching
+/// backends fire with extra modifiers held — then a
+/// non-empty subset, then a bare press as the tail-most key
+/// event, whose modifier press predates the session), then
+/// by still being unmatched (the trigger release is gated
+/// by the pause/stop, a genuine tap queued after it is
+/// balanced), then tail-most. `None`, or a chord whose main
+/// key cannot arm, keeps the list-only behaviour; a known
+/// chord with no matching press in the reachable tail
+/// removes nothing rather than eat a genuine key in its
+/// place. A non-input command shields whatever sits ahead
+/// of it, as in the list-only scan.
+///
+/// Residuals the identity cannot separate: a genuine
+/// re-press of the trigger key itself with only
+/// delay/move/modifier rows between it and the trigger
+/// press reads as auto-repeat; a genuine hold of that key
+/// ahead of the trigger with its release gated reads as
+/// the trigger's own hold; and a trigger tap that drained
+/// whole ahead of a genuine tap of the same key leaves two
+/// balanced taps, of which the tail-most is taken.
+pub fn remove_last_key_event_for_trigger(
+    commands: &mut Vec<SharedCommand>,
+    enable_keyboard_recording: bool,
+    trigger: Option<TriggerChord>,
+) -> bool {
+    let Some(trigger) = trigger.filter(|chord| is_armable_hotkey_vk(chord.key)) else {
+        return remove_last_key_event(commands, enable_keyboard_recording);
+    };
+    if commands.is_empty() || !enable_keyboard_recording {
+        return false;
+    }
+    // Reachable tail: past delay, mouse, and keyboard rows;
+    // a non-input command shields whatever sits ahead of it.
+    let mut region_start = 0;
+    for (index, cmd) in commands.iter().enumerate().rev() {
+        if keyboard_info(cmd).is_some() {
+            continue;
+        }
+        let locked = cmd.lock().unwrap_or_else(|e| e.into_inner());
+        if !locked.is_delay_command() && locked.mouse_event_code().is_none() {
+            region_start = index + 1;
+            break;
+        }
+    }
+    let own_family = modifier_family(trigger.key);
+    let expected: Vec<HotkeyModifiers> = [
+        HotkeyModifiers::ALT,
+        HotkeyModifiers::CONTROL,
+        HotkeyModifiers::SHIFT,
+        HotkeyModifiers::WIN,
+    ]
+    .into_iter()
+    .filter(|flag| trigger.modifiers.canonical().contains(*flag))
+    .filter(|flag| Some(*flag) != own_family)
+    .collect();
+    let last_key_index = (region_start..commands.len())
+        .rev()
+        .find(|&index| keyboard_info(&commands[index]).is_some());
+    // Rank candidate main-key presses: (tier, matched,
+    // tail-most). See the doc comment for the tiers.
+    let mut best: Option<(u8, bool, std::cmp::Reverse<usize>, usize)> = None;
+    for index in region_start..commands.len() {
+        let Some((vk, KeyboardEventType::KeyDown)) = keyboard_info(&commands[index]) else {
+            continue;
+        };
+        if !trigger_key_matches(vk, trigger.key) {
+            continue;
+        }
+        let held: Vec<HotkeyModifiers> = held_modifier_families(commands, index)
+            .into_iter()
+            .filter(|flag| Some(*flag) != own_family)
+            .collect();
+        let tier = if held == expected {
+            0
+        } else if expected.iter().all(|flag| held.contains(flag)) {
+            1
+        } else if !held.is_empty() && held.iter().all(|flag| expected.contains(flag)) {
+            2
+        } else if held.is_empty() && last_key_index == Some(index) {
+            3
+        } else {
+            continue;
+        };
+        let downs_from = (index..commands.len())
+            .filter(|&i| {
+                matches!(keyboard_info(&commands[i]), Some((code, KeyboardEventType::KeyDown)) if trigger_key_matches(code, trigger.key))
+            })
+            .count();
+        let ups_after = (index + 1..commands.len())
+            .filter(|&i| {
+                matches!(keyboard_info(&commands[i]), Some((code, KeyboardEventType::KeyUp)) if trigger_key_matches(code, trigger.key))
+            })
+            .count();
+        let ranked = (
+            tier,
+            ups_after >= downs_from,
+            std::cmp::Reverse(index),
+            index,
+        );
+        if best.is_none_or(|current| ranked < current) {
+            best = Some(ranked);
+        }
+    }
+    let Some((_, _, _, candidate)) = best else {
+        return false;
+    };
+    let mut doomed: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
+    // The press segment: every main-key press of this hold —
+    // back to the previous release (auto-repeats and presses
+    // split by genuine rows queued mid-hold), and forward
+    // over delay/mouse/modifier rows only, so a genuine
+    // re-press behind a genuine key survives. A neighbouring
+    // press joins the segment only while the families held
+    // at it fit the chord (a subset, for a modifier released
+    // mid-hold, or the candidate's own held set, for a
+    // superset trigger): a genuine re-press with an extra
+    // modifier held is a different chord and stays.
+    let candidate_held: Vec<HotkeyModifiers> = held_modifier_families(commands, candidate)
+        .into_iter()
+        .filter(|flag| Some(*flag) != own_family)
+        .collect();
+    let joins_segment = |index: usize| {
+        let held: Vec<HotkeyModifiers> = held_modifier_families(commands, index)
+            .into_iter()
+            .filter(|flag| Some(*flag) != own_family)
+            .collect();
+        held == candidate_held || held.iter().all(|flag| expected.contains(flag))
+    };
+    let mut index = candidate;
+    loop {
+        if let Some((vk, event)) = keyboard_info(&commands[index]) {
+            if trigger_key_matches(vk, trigger.key) {
+                if event == KeyboardEventType::KeyUp && index != candidate {
+                    break;
+                }
+                if event == KeyboardEventType::KeyDown
+                    && (index == candidate || joins_segment(index))
+                {
+                    doomed.insert(index);
+                }
+            }
+        }
+        if index == region_start {
+            break;
+        }
+        index -= 1;
+    }
+    let mut index = candidate + 1;
+    while index < commands.len() {
+        match keyboard_info(&commands[index]) {
+            Some((vk, KeyboardEventType::KeyDown)) if trigger_key_matches(vk, trigger.key) => {
+                if !joins_segment(index) {
+                    break;
+                }
+                doomed.insert(index);
+            }
+            Some((vk, KeyboardEventType::KeyUp)) if trigger_key_matches(vk, trigger.key) => {
+                break;
+            }
+            Some((vk, _)) if Recorder::is_modifier_vk(vk) => {}
+            Some(_) => break,
+            None => {
+                let locked = commands[index].lock().unwrap_or_else(|e| e.into_inner());
+                if !locked.is_delay_command() && locked.mouse_event_code().is_none() {
+                    break;
+                }
+            }
+        }
+        index += 1;
+    }
+    // The hold's release, when it drained too — even behind
+    // a genuine key queued while the trigger was still
+    // held. A genuine re-press of the key first means the
+    // release behind it is that press's, not the trigger's.
+    for index in candidate + 1..commands.len() {
+        match keyboard_info(&commands[index]) {
+            Some((vk, KeyboardEventType::KeyUp)) if trigger_key_matches(vk, trigger.key) => {
+                doomed.insert(index);
+                break;
+            }
+            Some((vk, KeyboardEventType::KeyDown))
+                if trigger_key_matches(vk, trigger.key) && !doomed.contains(&index) =>
+            {
+                break;
+            }
+            _ => {}
+        }
+    }
+    // The chord's modifier families: partnerless downs of
+    // the still-open segment at the candidate press go,
+    // with their release when it drained; a modifier
+    // genuinely chorded with kept content between its press
+    // and release stays, as do repeat downs queued after
+    // the candidate while the family was still held.
+    let mut families = expected.clone();
+    if let Some(family) = own_family {
+        if !families.contains(&family) {
+            families.push(family);
+        }
+    }
+    for family in families {
+        if Some(family) == own_family {
+            continue; // the main-key segment above owns it
+        }
+        let segment_start = (0..=candidate)
+            .rev()
+            .find(|&i| {
+                matches!(keyboard_info(&commands[i]), Some((vk, KeyboardEventType::KeyUp)) if modifier_family(vk) == Some(family))
+            })
+            .map_or(0, |i| i + 1);
+        let downs: Vec<usize> = (segment_start..=candidate)
+            .filter(|&i| {
+                matches!(keyboard_info(&commands[i]), Some((vk, KeyboardEventType::KeyDown)) if modifier_family(vk) == Some(family))
+            })
+            .collect();
+        if downs.is_empty() {
+            continue;
+        }
+        let release = (candidate + 1..commands.len()).find(|&i| {
+            matches!(keyboard_info(&commands[i]), Some((vk, KeyboardEventType::KeyUp)) if modifier_family(vk) == Some(family))
+        });
+        // Partner content after the candidate press counts
+        // only when the family's release drained behind it,
+        // proving the modifier was still held over that
+        // content; without a release, the modifier may have
+        // been let go (its release gated by the pause/stop)
+        // before the genuine rows queued, and keeping its
+        // press would chord them at playback.
+        let partner_end = release.unwrap_or(candidate);
+        let has_partner = (downs[0] + 1..partner_end)
+            .any(|i| !doomed.contains(&i) && is_genuine_partner_row(&commands[i]));
+        if has_partner {
+            continue;
+        }
+        doomed.extend(downs);
+        if let Some(release) = release {
+            doomed.insert(release);
+        }
+        // Repeat downs of the still-held family queued after
+        // the candidate, before any release of it.
+        for i in candidate + 1..release.unwrap_or(commands.len()) {
+            if matches!(keyboard_info(&commands[i]), Some((vk, KeyboardEventType::KeyDown)) if modifier_family(vk) == Some(family))
+            {
+                doomed.insert(i);
+            }
+        }
+    }
+    if doomed.is_empty() {
+        return false;
+    }
+    for index in doomed.iter().rev() {
+        commands.remove(*index);
+    }
+    drop_delays_left_alone(commands);
+    true
+}
+
+/// The modifier family a VK belongs to, as its
+/// [`HotkeyModifiers`] flag — generic and sided spellings
+/// of Shift/Ctrl/Alt and Win/Command alike.
+fn modifier_family(vk: i32) -> Option<HotkeyModifiers> {
+    match vk {
+        16 | 160 | 161 => Some(HotkeyModifiers::SHIFT),
+        17 | 162 | 163 => Some(HotkeyModifiers::CONTROL),
+        18 | 164 | 165 => Some(HotkeyModifiers::ALT),
+        91 | 92 => Some(HotkeyModifiers::WIN),
+        _ => None,
+    }
+}
+
+/// Whether a recorded key event is the trigger's main key:
+/// exact VK, or the canonical spelling of the same physical
+/// key (generic modifier vs its left-hand variant, Print
+/// vs Snapshot).
+fn trigger_key_matches(recorded_vk: i32, trigger_key: i32) -> bool {
+    canonical_hotkey_vk(recorded_vk) == canonical_hotkey_vk(trigger_key)
+}
+
+/// Modifier families held just before `index`: a family
+/// with more recorded presses than releases ahead of it.
+fn held_modifier_families(commands: &[SharedCommand], index: usize) -> Vec<HotkeyModifiers> {
+    let mut counts: Vec<(HotkeyModifiers, i32)> = Vec::new();
+    for cmd in &commands[..index] {
+        let Some((vk, event)) = keyboard_info(cmd) else {
+            continue;
+        };
+        let Some(family) = modifier_family(vk) else {
+            continue;
+        };
+        let entry = match counts.iter_mut().find(|(flag, _)| *flag == family) {
+            Some(entry) => entry,
+            None => {
+                counts.push((family, 0));
+                counts.last_mut().expect("just pushed")
+            }
+        };
+        match event {
+            KeyboardEventType::KeyDown => entry.1 += 1,
+            KeyboardEventType::KeyUp => entry.1 = (entry.1 - 1).max(0),
+            KeyboardEventType::KeyPress => {}
+        }
+    }
+    // Fixed family order so set comparison is plain equality.
+    [
+        HotkeyModifiers::ALT,
+        HotkeyModifiers::CONTROL,
+        HotkeyModifiers::SHIFT,
+        HotkeyModifiers::WIN,
+    ]
+    .into_iter()
+    .filter(|flag| {
+        counts
+            .iter()
+            .any(|(family, count)| family == flag && *count > 0)
+    })
+    .collect()
+}
+
+/// Whether a row is genuine partner content for a modifier
+/// press — the [`has_genuine_partner_after`] row test,
+/// shared with the identity trim's bounded scan.
+fn is_genuine_partner_row(cmd: &SharedCommand) -> bool {
+    if let Some((code, event)) = keyboard_info(cmd) {
+        event == KeyboardEventType::KeyDown && !Recorder::is_modifier_vk(code)
+    } else {
+        matches!(
+            cmd.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .mouse_event_code(),
+            Some(
+                MouseEventCodes::LeftButtonDown
+                    | MouseEventCodes::RightButtonDown
+                    | MouseEventCodes::MiddleButtonDown
+                    | MouseEventCodes::Wheel
+                    | MouseEventCodes::HorizontalWheel
+                    | MouseEventCodes::Other(515 | 518 | 521 | 523 | 525)
+            )
+        )
+    }
+}
+
 /// Index of the tail-most non-modifier key event reachable
 /// past delay, mouse, and modifier rows — the trigger main
 /// key buried behind rows queued after its press (see
@@ -509,25 +880,7 @@ fn tail_modifier_segment_start(commands: &[SharedCommand]) -> Option<usize> {
 /// modifier events, and releases do not give the modifier a
 /// genuine chord to belong to.
 fn has_genuine_partner_after(commands: &[SharedCommand], index: usize) -> bool {
-    commands[index + 1..].iter().any(|cmd| {
-        if let Some((code, event)) = keyboard_info(cmd) {
-            event == KeyboardEventType::KeyDown && !Recorder::is_modifier_vk(code)
-        } else {
-            matches!(
-                cmd.lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .mouse_event_code(),
-                Some(
-                    MouseEventCodes::LeftButtonDown
-                        | MouseEventCodes::RightButtonDown
-                        | MouseEventCodes::MiddleButtonDown
-                        | MouseEventCodes::Wheel
-                        | MouseEventCodes::HorizontalWheel
-                        | MouseEventCodes::Other(515 | 518 | 521 | 523 | 525)
-                )
-            )
-        }
-    })
+    commands[index + 1..].iter().any(is_genuine_partner_row)
 }
 
 /// Removes the modifier segment of a modifier-only trigger
@@ -920,6 +1273,19 @@ pub trait InputRecorder {
     fn clear(&mut self);
     /// Drop the hotkey's own key event (`_hkPause_Pressed`).
     fn trim_last_key_event(&mut self, settings: &Settings);
+    /// [`InputRecorder::trim_last_key_event`] with the chord
+    /// that fired known, so a genuine key queued after the
+    /// trigger press is not eaten in its place — see
+    /// [`remove_last_key_event_for_trigger`]. Backends that
+    /// only wrap a [`Recorder`] forward this; the default
+    /// keeps the list-only trim.
+    fn trim_last_key_event_for_trigger(
+        &mut self,
+        settings: &Settings,
+        _trigger: Option<TriggerChord>,
+    ) {
+        self.trim_last_key_event(settings);
+    }
     /// Drop trailing click down/up events (pause/stop buttons).
     fn trim_last_mouse_clicks(&mut self, host: &dyn PlatformHost, settings: &Settings);
     /// Stop recording; trailing `DELAY` commands are trimmed (RemoveLastDelays).
@@ -2590,6 +2956,14 @@ impl InputRecorder for Recorder {
     }
 
     fn trim_last_key_event(&mut self, settings: &Settings) {
+        self.trim_last_key_event_for_trigger(settings, None);
+    }
+
+    fn trim_last_key_event_for_trigger(
+        &mut self,
+        settings: &Settings,
+        trigger: Option<TriggerChord>,
+    ) {
         // The `enable_keyboard_recording` gate pins at the most
         // recent key press — the trigger chord's last press,
         // drained to the command-list tail before this trim —
@@ -2602,7 +2976,7 @@ impl InputRecorder for Recorder {
         let enable_keyboard_recording = self
             .last_key_press_recorded
             .unwrap_or(settings.enable_keyboard_recording);
-        remove_last_key_event(&mut self.commands, enable_keyboard_recording);
+        remove_last_key_event_for_trigger(&mut self.commands, enable_keyboard_recording, trigger);
     }
 
     fn trim_last_mouse_clicks(&mut self, host: &dyn PlatformHost, settings: &Settings) {
@@ -3779,6 +4153,212 @@ mod tests {
         let mut cmds = vec![mk(162), mk(0x52)];
         assert!(!remove_last_key_event(&mut cmds, false));
         assert_eq!(vks(&cmds), vec![162, 0x52]);
+    }
+
+    /// With the trigger chord identified, a genuine key
+    /// queued after the trigger press survives the trim —
+    /// the list-only trim eats it as the tail-most key —
+    /// while the chord itself, its auto-repeats, its drained
+    /// release, and its partnerless modifiers still go. A
+    /// known chord with no matching press removes nothing.
+    #[test]
+    fn trim_for_trigger_keeps_genuine_key_queued_after_trigger() {
+        let down = |vk: i32| {
+            shared_cmd(KeyboardCommand {
+                key_code: vk,
+                key_event_type: KeyboardEventType::KeyDown,
+            })
+        };
+        let up = |vk: i32| {
+            shared_cmd(KeyboardCommand {
+                key_code: vk,
+                key_event_type: KeyboardEventType::KeyUp,
+            })
+        };
+        let keys = |cmds: &[SharedCommand]| -> Vec<(i32, KeyboardEventType)> {
+            cmds.iter().filter_map(keyboard_info).collect()
+        };
+        let ctrl_r = Some(TriggerChord {
+            key: 0x52,
+            modifiers: HotkeyModifiers::CONTROL,
+        });
+        use KeyboardEventType::{KeyDown, KeyUp};
+
+        // Genuine tap queued after the trigger press: the
+        // chord goes, the tap stays whole.
+        let mut cmds = vec![down(162), down(0x52), down(0x41), up(0x41)];
+        assert!(remove_last_key_event_for_trigger(&mut cmds, true, ctrl_r));
+        assert_eq!(keys(&cmds), vec![(0x41, KeyDown), (0x41, KeyUp)]);
+
+        // Trigger tap drained whole, modifier release and a
+        // genuine non-chord modifier tap behind it: only the
+        // chord goes.
+        let mut cmds = vec![
+            down(162),
+            down(0x52),
+            up(0x52),
+            up(162),
+            down(160),
+            up(160),
+            down(0x41),
+        ];
+        assert!(remove_last_key_event_for_trigger(&mut cmds, true, ctrl_r));
+        assert_eq!(
+            keys(&cmds),
+            vec![(160, KeyDown), (160, KeyUp), (0x41, KeyDown)]
+        );
+
+        // Auto-repeat presses of the held trigger, split by
+        // a genuine click queued mid-hold, all go; the click
+        // and the genuine key behind stay.
+        let click = |code: MouseEventCodes| {
+            shared_cmd(MouseCommand {
+                mouse_event_code: code,
+                ..Default::default()
+            })
+        };
+        let mut cmds = vec![
+            down(162),
+            down(0x52),
+            click(MouseEventCodes::LeftButtonDown),
+            click(MouseEventCodes::LeftButtonUp),
+            down(0x52),
+            down(0x41),
+            up(0x41),
+        ];
+        assert!(remove_last_key_event_for_trigger(&mut cmds, true, ctrl_r));
+        // The click was genuinely chorded with the held
+        // modifier, so its press stays; both trigger
+        // presses go.
+        assert_eq!(
+            keys(&cmds),
+            vec![(162, KeyDown), (0x41, KeyDown), (0x41, KeyUp)]
+        );
+        assert_eq!(cmds.len(), 5);
+
+        // A genuine re-press of the trigger key behind a
+        // genuine key (the trigger release was gated) and a
+        // genuine superset chord behind the trigger both
+        // stay; only the trigger press goes.
+        let mut cmds = vec![
+            down(162),
+            down(0x52),
+            down(0x41),
+            down(0x52),
+            up(0x52),
+            up(0x41),
+            up(162),
+        ];
+        assert!(remove_last_key_event_for_trigger(&mut cmds, true, ctrl_r));
+        assert_eq!(
+            keys(&cmds),
+            vec![
+                (162, KeyDown),
+                (0x41, KeyDown),
+                (0x52, KeyDown),
+                (0x52, KeyUp),
+                (0x41, KeyUp),
+                (162, KeyUp),
+            ]
+        );
+        let mut cmds = vec![
+            down(162),
+            down(0x52),
+            down(160),
+            down(0x52),
+            up(0x52),
+            up(160),
+            up(162),
+        ];
+        assert!(remove_last_key_event_for_trigger(&mut cmds, true, ctrl_r));
+        assert_eq!(
+            keys(&cmds),
+            vec![
+                (162, KeyDown),
+                (160, KeyDown),
+                (0x52, KeyDown),
+                (0x52, KeyUp),
+                (160, KeyUp),
+                (162, KeyUp),
+            ]
+        );
+
+        // The chord modifier genuinely chorded with kept
+        // content — a click ahead of the trigger, or the
+        // genuine key behind it before its release — stays
+        // with its release; only the main key goes.
+        let mut cmds = vec![
+            down(162),
+            click(MouseEventCodes::LeftButtonDown),
+            click(MouseEventCodes::LeftButtonUp),
+            down(0x52),
+            down(0x41),
+            up(0x41),
+            up(162),
+        ];
+        assert!(remove_last_key_event_for_trigger(&mut cmds, true, ctrl_r));
+        assert_eq!(
+            keys(&cmds),
+            vec![(162, KeyDown), (0x41, KeyDown), (0x41, KeyUp), (162, KeyUp)]
+        );
+        let mut cmds = vec![down(162), down(0x52), down(0x41), up(162), up(0x41)];
+        assert!(remove_last_key_event_for_trigger(&mut cmds, true, ctrl_r));
+        assert_eq!(
+            keys(&cmds),
+            vec![(162, KeyDown), (0x41, KeyDown), (162, KeyUp), (0x41, KeyUp)]
+        );
+
+        // Modifier-only trigger: its press goes, the genuine
+        // key ahead of it and queued after it both stay.
+        let ctrl_only = Some(TriggerChord {
+            key: 162,
+            modifiers: HotkeyModifiers::NONE,
+        });
+        let mut cmds = vec![down(0x41), up(0x41), down(162), down(0x42), up(0x42)];
+        assert!(remove_last_key_event_for_trigger(
+            &mut cmds, true, ctrl_only
+        ));
+        assert_eq!(
+            keys(&cmds),
+            vec![
+                (0x41, KeyDown),
+                (0x41, KeyUp),
+                (0x42, KeyDown),
+                (0x42, KeyUp),
+            ]
+        );
+        // Its drained tap behind a genuine key likewise.
+        let mut cmds = vec![down(0x41), up(0x41), down(162), up(162), down(0x42)];
+        assert!(remove_last_key_event_for_trigger(
+            &mut cmds, true, ctrl_only
+        ));
+        assert_eq!(
+            keys(&cmds),
+            vec![(0x41, KeyDown), (0x41, KeyUp), (0x42, KeyDown)]
+        );
+
+        // Identity mismatch: no press of the chord in the
+        // list, so nothing is eaten in its place — neither a
+        // genuine tap of another key nor a bare tap of the
+        // main key without the chord modifiers.
+        let mut cmds = vec![down(0x41), up(0x41)];
+        assert!(!remove_last_key_event_for_trigger(&mut cmds, true, ctrl_r));
+        assert_eq!(keys(&cmds), vec![(0x41, KeyDown), (0x41, KeyUp)]);
+        let mut cmds = vec![down(0x52), up(0x52), down(0x41)];
+        assert!(!remove_last_key_event_for_trigger(&mut cmds, true, ctrl_r));
+        assert_eq!(
+            keys(&cmds),
+            vec![(0x52, KeyDown), (0x52, KeyUp), (0x41, KeyDown)]
+        );
+
+        // Disabled gate and unknown identity keep the old
+        // behaviour: the gate trims nothing, and `None`
+        // falls back to the list-only trim.
+        let mut cmds = vec![down(162), down(0x52), down(0x41), up(0x41)];
+        assert!(!remove_last_key_event_for_trigger(&mut cmds, false, ctrl_r));
+        assert_eq!(cmds.len(), 4);
+        assert!(remove_last_key_event_for_trigger(&mut cmds, true, None));
+        assert_eq!(keys(&cmds), vec![(162, KeyDown), (0x52, KeyDown)]);
     }
 
     /// End to end: record starts, the pause chord is the first

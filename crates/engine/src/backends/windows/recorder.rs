@@ -161,6 +161,14 @@ impl InputRecorder for WinInputRecorder {
         lock(&self.shared.recorder).trim_last_key_event(settings);
     }
 
+    fn trim_last_key_event_for_trigger(
+        &mut self,
+        settings: &Settings,
+        trigger: Option<crate::recording::TriggerChord>,
+    ) {
+        lock(&self.shared.recorder).trim_last_key_event_for_trigger(settings, trigger);
+    }
+
     fn trim_last_mouse_clicks(&mut self, host: &dyn PlatformHost, settings: &Settings) {
         lock(&self.shared.recorder).trim_last_mouse_clicks(host, settings);
     }

@@ -76,9 +76,10 @@ pub use primitives::{
     HotkeyModifiers, KeyboardEventType, MouseEventCodes, Rect, ShutdownType,
 };
 pub use recording::{
-    merge_recorded, remove_last_key_event, remove_last_mouse_clicks, wheel_delta_units,
-    InputRecorder, MergeOutcome, RecordMergeMode, Recorder, RecordingMouse, WheelScroll,
-    MACOS_SCROLL_UNITS_PER_NOTCH, WINDOWS_WHEEL_DELTA,
+    merge_recorded, remove_last_key_event, remove_last_key_event_for_trigger,
+    remove_last_mouse_clicks, wheel_delta_units, InputRecorder, MergeOutcome, RecordMergeMode,
+    Recorder, RecordingMouse, TriggerChord, WheelScroll, MACOS_SCROLL_UNITS_PER_NOTCH,
+    WINDOWS_WHEEL_DELTA,
 };
 pub use screen_match::{
     capture_with_cursor_park, capture_with_cursor_park_located, decode_base64_image,

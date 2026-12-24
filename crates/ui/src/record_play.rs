@@ -67,7 +67,7 @@ use openrecorder_engine::{
     create_host, effective_hotkey_chord, hotkey_chords_collide, merge_recorded, HotkeyModifiers,
     InputRecorder, KeyboardEventType, MacroCommandsCollection, MouseEventCodes, PlatformHost,
     PlaybackEngine, PlaybackEvent, PlaybackHost, RecordMergeMode, Recorder, Settings,
-    SharedCommand, WheelScroll,
+    SharedCommand, TriggerChord, WheelScroll,
 };
 #[cfg(target_os = "macos")]
 use openrecorder_engine::RecordedInputEvent;
@@ -1173,9 +1173,17 @@ impl Inner {
         slot.as_mut().map(f)
     }
 
+    /// Trim the abort chord (`abort_rec_key`) that fired —
+    /// identified, so a genuine key queued after its press
+    /// is not eaten in its place.
     fn trim_last_key_event(&self) {
         let settings = self.settings();
-        let _ = self.with_recorder(|rec| rec.trim_last_key_event(&settings));
+        let trigger = TriggerChord {
+            key: settings.abort_rec_key,
+            modifiers: settings.abort_rec_key_mod,
+        };
+        let _ = self
+            .with_recorder(|rec| rec.trim_last_key_event_for_trigger(&settings, Some(trigger)));
     }
 
     fn trim_last_mouse_clicks(&self) {
@@ -2083,8 +2091,14 @@ impl Inner {
         let _ = self.with_recorder(|rec| {
             if hotkey_path {
                 // `_hkPause_Pressed`: PauseRecording FIRST (bPause +
-                // unhook), THEN RemoveLastKeyEvent.
-                rec.trim_last_key_event(&settings);
+                // unhook), THEN RemoveLastKeyEvent — with the
+                // record chord that fired identified, so a
+                // genuine key queued after its press survives.
+                let trigger = TriggerChord {
+                    key: settings.record_key,
+                    modifiers: settings.record_key_mod,
+                };
+                rec.trim_last_key_event_for_trigger(&settings, Some(trigger));
             } else {
                 // `RecordForm.TogglePause` (button): PauseRecording,
                 // then RemoveLastMouseClicks.
