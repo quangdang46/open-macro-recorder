@@ -3017,6 +3017,25 @@ mod tests {
         // holding CLIPBOARD until killed; returns its pid
         // once the assertion is visible on the server.
         fn spawn_owner(text: &'static str) -> i32 {
+            spawn_owner_script(text, None).0
+        }
+        // Owner that, `delay` after asserting, switches the
+        // text it serves and re-asserts ownership from the
+        // same window, signalling again on the returned fd:
+        // a preserver whose slow takeover lands while the
+        // copied owner is still alive.
+        fn spawn_preserver(
+            text: &'static str,
+            then_text: &'static str,
+            delay: Duration,
+        ) -> (i32, i32) {
+            let (pid, fd) = spawn_owner_script(text, Some((then_text, delay)));
+            (pid, fd.expect("scripted owner signals twice"))
+        }
+        fn spawn_owner_script(
+            text: &'static str,
+            then: Option<(&'static str, Duration)>,
+        ) -> (i32, Option<i32>) {
             use x11rb::protocol::xproto::{PropMode, SelectionNotifyEvent, SELECTION_NOTIFY_EVENT};
             use x11rb::wrapper::ConnectionExt as _;
             let mut fds = [0i32; 2];
@@ -3064,8 +3083,17 @@ mod tests {
                 );
                 let byte = [1u8; 1];
                 unsafe { libc::write(fds[1], byte.as_ptr().cast(), 1) };
+                let mut text = text;
+                let mut switch_at = then.map(|(_, delay)| Instant::now() + delay);
                 let deadline = Instant::now() + Duration::from_secs(30);
                 while Instant::now() < deadline {
+                    if switch_at.is_some_and(|at| Instant::now() >= at) {
+                        text = then.expect("switch scheduled").0;
+                        switch_at = None;
+                        let _ = conn.set_selection_owner(win, clipboard, Time::CURRENT_TIME);
+                        let _ = conn.flush();
+                        unsafe { libc::write(fds[1], byte.as_ptr().cast(), 1) };
+                    }
                     match conn.poll_for_event() {
                         Ok(Some(Event::SelectionRequest(event))) => {
                             let mut property = u32::from(AtomEnum::NONE);
@@ -3104,9 +3132,13 @@ mod tests {
             unsafe { libc::close(fds[1]) };
             let mut byte = [0u8; 1];
             let read = unsafe { libc::read(fds[0], byte.as_mut_ptr().cast(), 1) };
-            unsafe { libc::close(fds[0]) };
             assert_eq!(read, 1, "owner child did not assert");
-            pid
+            if then.is_some() {
+                (pid, Some(fds[0]))
+            } else {
+                unsafe { libc::close(fds[0]) };
+                (pid, None)
+            }
         }
         fn kill_owner(pid: i32) {
             unsafe {
@@ -3129,11 +3161,13 @@ mod tests {
         kill_owner(owner);
         assert_eq!(counter.counter(), Some(after_copy));
         // Slow preserver, well past the grace window, serving
-        // identical text: suppressed by the fingerprint.
+        // identical text: suppressed by the fingerprint,
+        // earning its process a preserver strike. It stays
+        // alive and re-asserts below, serving the next
+        // copy's text.
         std::thread::sleep(Duration::from_millis(700));
-        let preserver = spawn_owner("hello-preserve");
-        assert_eq!(counter.counter(), Some(after_copy));
-        kill_owner(preserver);
+        let (preserver, preserver_fd) =
+            spawn_preserver("hello-preserve", "other-copy", Duration::from_secs(4));
         assert_eq!(counter.counter(), Some(after_copy));
         // A genuine copy of different text counts, and its
         // fingerprint is captured at that poll...
@@ -3144,9 +3178,22 @@ mod tests {
         // inside the grace window counts too, where timing
         // alone suppressed it.
         let other = spawn_owner("other-copy");
-        assert_ne!(counter.counter(), Some(after_world));
+        let after_other = counter.counter().unwrap();
+        assert_ne!(after_other, after_world);
+        // The strike-carrying preserver now re-asserts
+        // slowly, serving text identical to the anchored
+        // contents while their owner is still alive:
+        // suppressed by pattern history plus identical
+        // text, where a process with no strike would count
+        // as a same-text re-copy.
+        let mut byte = [0u8; 1];
+        let read = unsafe { libc::read(preserver_fd, byte.as_mut_ptr().cast(), 1) };
+        assert_eq!(read, 1, "preserver child did not re-assert");
+        unsafe { libc::close(preserver_fd) };
+        assert_eq!(counter.counter(), Some(after_other));
         kill_owner(copy);
         kill_owner(other);
+        kill_owner(preserver);
     }
 
     /// A fake selection owner for the Xvfb round-trip below:
