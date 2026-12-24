@@ -7,6 +7,43 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Three more audit slices merged 2026-12-24
+  (merged head aff3a48e, targeted green `-j1`:
+  engine lib wait/modal/park/restore 43/0,
+  app first_run 14/0, ui modal_suspend 2/0
+  Xvfb): playback chords stay down under modal
+  suspend (depth-counted engine gate mirrored
+  from the UI; WAIT FOR USER tail, start and
+  stopped-strip restore no longer re-arm
+  abort/pause under a dialog) and a stop
+  landing inside the resume callback or the
+  re-arm itself tears the chords back down
+  instead of reviving the aborted macro;
+  screen-search cursor park now lands on a
+  real monitor - a park target in a
+  multi-monitor dead zone moves to the nearest
+  on-monitor point outside the region, so the
+  OS no longer clamps it to an edge the
+  restore gate mistakes for a user move (stop
+  during monitor enumeration parks/captures
+  nothing); and scheduler FirstRun rejects
+  incomplete, trailing-junk and non-English
+  month-name date spellings (incl. CJK and
+  Vietnamese forms) instead of silently
+  falling back while reporting Applied, with
+  a length guard fixing a panic on 5-6 char
+  digit-led values in the apply path.
+  Residuals: stop after the tail's final
+  re-check is Finished-handler territory,
+  modal suspend still ends the 2ms timer
+  resolution until next start and drops the
+  WAIT resume chord, backends that cannot
+  enumerate monitors keep the old park,
+  full-cover regions park in-region,
+  FirstRun month names beyond the listed
+  languages / non-English weekdays / leading
+  junk keep the garbage fallback, DOC-20,
+  maintainer decisions, glyph/halftone oracle.
+- Three more audit slices merged 2026-12-24
   (merged head e6e99e52, targeted green `-j1`:
   engine lib wait_for_user/cursor/screen-stop
   41/0, app scheduler 177/0): WAIT FOR USER
