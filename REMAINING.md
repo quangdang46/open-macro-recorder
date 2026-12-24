@@ -7,6 +7,33 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Three more audit slices merged 2026-12-24
+  (merged head cffe2f37, targeted green `-j1`:
+  app lib crafted_hourly 3/0, engine lib
+  run_csharp 3/0, ui lib undo/redo/
+  restore/adopt 70/0 Xvfb): crafted hourly
+  intervals past each backend's exact ceiling
+  (cron/schtasks >1439 minutes, launchd past
+  i32::MAX seconds) are rejected with a clear
+  failure instead of clamping/approximating
+  while reporting Applied (exact large launchd
+  intervals still install); a stop landing
+  during RUN CSHARP probe/build/run waits no
+  longer surfaces the aborted command's
+  failure dialog (real failures without stop
+  still surface); and undo restore never
+  re-parses the joined payload — empty or
+  field-mismatched snapshots restore exact
+  cloned rows or nothing, and a stale
+  recording-adopt index recovers the exact
+  recorded rows instead of inventing rows from
+  multiline operands. Residuals: DELETE FILE /
+  REPEAT clipboard-count / mouse-cursor /
+  window-backend warnings after stop, launchd
+  near-max StartInterval unverified on a real
+  Mac, clone-fail undo slots are skipped,
+  DOC-20, maintainer decisions, glyph/halftone
+  oracle.
+- Three more audit slices merged 2026-12-24
   (merged head a4cdfb0d, targeted green `-j1`:
   app lib first_run 11/0, engine lib
   stays_silent 2/0, ui lib undo 57/0 Xvfb):
