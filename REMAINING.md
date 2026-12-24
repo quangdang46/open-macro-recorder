@@ -7,6 +7,32 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Three more audit slices merged 2026-12-25
+  (merged head e3be1637, targeted green `-j1`:
+  engine recent_files/keycode 14/0, app
+  file_assoc/compile-key 30/0, ui
+  keyboard_apply 3/0 Xvfb): `KeyCode0` (and
+  Kelvin-overflow wording) is now recognised
+  in the compile CLI and edit dialog through
+  the same escape-tail helper the key lookup
+  uses, so a Kelvin-sign spelling the lookup
+  accepts is no longer refused as unbound;
+  ignorable-insensitive key names remain
+  deliberately absent at every entry point,
+  now pinned. Recent trailing-separator
+  spellings heal at the save boundary too,
+  not only on load/record. Linux file
+  association has no unregister by design
+  (no UI toggle; registration re-asserts at
+  startup and a moved binary self-heals,
+  pinned); a real opt-out would be a new
+  settings feature. Residuals: dialog
+  accepts only lowercase `none` (CLI is
+  case-insensitive); save does not dedupe
+  direct-caller duplicates; DOC-20,
+  maintainer decisions, glyph/halftone
+  oracle.
+
+- Three more audit slices merged 2026-12-25
   (merged head e51ee971, targeted green `-j1`:
   engine grapheme/window-blank 6/0, app
   grapheme/bounded 9/0, ui grapheme/
