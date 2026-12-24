@@ -7,6 +7,31 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Three more audit slices merged 2026-12-24
+  (merged head 6bb0c40d, targeted green `-j1`:
+  engine lib repeat+clipboard 111/0, ui
+  restore_payload_rows/delete_undo_clones 6/0
+  Xvfb): REPEAT random count gained the entry
+  stop gate its prompt/clipboard siblings had —
+  an aborted command shows no invalid-upper-limit
+  dialog and does not draw/rewrite the count;
+  TYPE TEXT/DATE/ENVIRONMENT + PASTE re-check
+  stop after the blocking suspend/clear host
+  calls and per key during suspended-key restore
+  (incl. Drop), so no paste modifier or restored
+  key is pressed fresh after abort, restore-fail
+  warnings keep their dedup slot, and a stopped
+  clear restores the clipboard snapshot instead
+  of running the text producer; and undo clone
+  fallback retries with the snapshot row's own
+  fields when the logged field snapshot does not
+  read back, keeping the exact row at its index
+  instead of dropping the slot. Residuals: slot
+  still drops if neither field set reads back,
+  transforming fields (resolved REPEAT count,
+  prompted SET CLIPBOARD text) normalize on
+  restore, DOC-20, maintainer decisions,
+  glyph/halftone oracle.
+- Three more audit slices merged 2026-12-24
   (merged head 64f2e1e1, targeted green `-j1`:
   engine lib keyboard/repeat-clipboard/window
   stop 7/0; window slice cross-check Windows +
