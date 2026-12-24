@@ -76,14 +76,17 @@ objc2-foundation = { version = "0.3", features = ["NSArray", "NSData", "NSString
 # enigo's pure-Rust x11rb transport (no libxdo), X11 clipboard via
 # arboard, and screen capture/pixel reads via a direct x11rb
 # GetImage on the root window, XInput2 raw events for recording /
-# watch_any_input. All three already in the workspace
+# watch_any_input, and the clipboard change counter's XFixes
+# selection-owner stream + XRes client pids (the `res` feature is
+# protocol code in the same crate, no new dependency). All three
+# already in the workspace
 # lockfile (spike-screen / macOS backend). Screen capture via xcap
 # is deliberately NOT pulled in: its Linux build needs
 # pipewire/zbus system libs.
 [target.'cfg(target_os = "linux")'.dependencies]
 enigo = "0.6"
 arboard = { version = "3.7", default-features = false }
-x11rb = { version = "0.13", features = ["randr", "xfixes", "xinput", "xtest"] }
+x11rb = { version = "0.13", features = ["randr", "res", "xfixes", "xinput", "xtest"] }
 # Wayland-native input injection via the xdg-desktop-portal
 # RemoteDesktop interface (backends/linux_wayland.rs). Pure-Rust
 # D-Bus; already in the workspace lockfile via the UI's rfd/accesskit.

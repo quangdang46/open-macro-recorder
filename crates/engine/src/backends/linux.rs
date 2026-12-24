@@ -277,6 +277,12 @@ pub struct LinuxHost {
     /// write to in-process ownership (which vanishes on exit) for
     /// the host's whole lifetime.
     clipboard_helper_failed_at: Mutex<Option<std::time::Instant>>,
+    /// X11 clipboard change counter (XFixes selection-owner
+    /// stream, manager takeovers suppressed), established
+    /// lazily on the first counter poll — hosts that never run
+    /// the TYPE TEXT dance never subscribe. The count inside
+    /// survives watcher reconnects.
+    clipboard_counter: Mutex<super::linux_x11_clipboard::ClipboardChangeCounter>,
     /// Lazily-connected x11rb connection for screen capture, cached
     /// like `enigo` (outer `None` = not connected yet or last
     /// connect failed and will be retried, `Some(Some(_))` =
@@ -474,6 +480,7 @@ impl LinuxHost {
             clipboard: Mutex::new(None),
             clipboard_helper_pids: Arc::new(Mutex::new(Vec::new())),
             clipboard_helper_failed_at: Mutex::new(None),
+            clipboard_counter: Mutex::new(super::linux_x11_clipboard::ClipboardChangeCounter::new()),
             x11: Mutex::new(None),
             wheel_residual: Mutex::new((0, 0)),
             hotkeys: Mutex::new(None),
@@ -1416,6 +1423,17 @@ fn portal_enabled() -> bool {
         std::env::var("OPENRECORDER_WAYLAND_PORTAL").ok().as_deref(),
         linux_session(),
     )
+}
+
+/// Whether the X11 clipboard change counter may be offered:
+/// only when the clipboard itself is the X11 selection in a
+/// real X11 session. The portal clipboard exposes no counter,
+/// and under XWayland a native copy and a compositor-side
+/// persist takeover both arrive as assertions by the bridge
+/// window, so counting them would false-positive the TYPE
+/// TEXT dance; those sessions keep the text-only checks.
+fn clipboard_counter_enabled(portal: bool, session: LinuxSession) -> bool {
+    !portal && session == LinuxSession::X11
 }
 
 fn portal_decision(env: Option<&str>, session: LinuxSession) -> bool {
@@ -5908,6 +5926,26 @@ impl PlatformHost for LinuxHost {
     fn clipboard_try_restore_text(&self, text: &str) -> bool {
         self.clipboard_set_text_inner(text, false)
     }
+    /// X11 change counter (see
+    /// `linux_x11_clipboard::ClipboardChangeCounter`): XFixes
+    /// ownership assertions with clipboard-manager takeovers
+    /// of unchanged contents suppressed, so a same-text
+    /// re-copy during the TYPE TEXT dance is positive evidence
+    /// here like on Windows/macOS. `None` — text-only checks,
+    /// as before — on the portal clipboard (no counter
+    /// exposed), under XWayland (the bridge window's
+    /// assertions cannot be told from a compositor-side
+    /// persist takeover), and when the server lacks XFixes
+    /// selection notify or XRes client pids.
+    fn clipboard_change_counter(&self) -> Option<u64> {
+        if !clipboard_counter_enabled(portal_enabled(), linux_session()) {
+            return None;
+        }
+        self.clipboard_counter
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .counter()
+    }
 
     // ---- screen geometry + capture ----
     fn screen_coords_physical(&self) -> bool {
@@ -7297,6 +7335,23 @@ mod tests {
         // Garbage falls back to the session default.
         assert!(portal_decision(Some("banana"), WaylandNative));
         assert!(!portal_decision(Some(""), X11));
+    }
+
+    #[test]
+    fn clipboard_counter_only_on_real_x11_clipboard() {
+        use LinuxSession::*;
+        // The counter watches the X11 selection, so it is
+        // offered exactly when that selection is the clipboard
+        // in a real X11 session: never for the portal
+        // clipboard, and never under XWayland, where a native
+        // copy and a persist takeover are both bridge-window
+        // assertions.
+        assert!(clipboard_counter_enabled(false, X11));
+        assert!(!clipboard_counter_enabled(true, X11));
+        assert!(!clipboard_counter_enabled(false, WaylandXWayland));
+        assert!(!clipboard_counter_enabled(false, WaylandNative));
+        assert!(!clipboard_counter_enabled(false, Headless));
+        assert!(!clipboard_counter_enabled(true, WaylandNative));
     }
 
     #[test]
