@@ -35,7 +35,7 @@ impl HeadlessHost {
     /// `LinuxHost` wraps a `HeadlessHost` for its process/launcher ops
     /// but has its own (accurate) X11 availability warning, and the
     /// prompt-role hosts (`RunnerPlaybackHost`, `--play`'s playback
-    /// host, `create_playback_host`) delegate prompts while a real
+    /// host) delegate prompts while a real
     /// platform host does the OS work — the generic "no OS backend"
     /// notice would be a false alarm there (it fired on every Linux
     /// compiled-exe/`--play` run, working backend or not).

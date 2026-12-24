@@ -160,11 +160,15 @@ impl CliArgs {
     /// a second positional (`a.mcr b.mcr`, `/a x.mcr`), and an empty
     /// argument (a shell variable that expanded away). The known
     /// switches (`/a`, `/c`, `/sched`, `/restart-admin`) may appear
-    /// in any position, as may `-h`/`--help`/`-V`/`--version` after
-    /// the file (only the first argument triggers them — see
-    /// [`info_flag`]); after a `--` separator only the `.mcr` file
-    /// itself is allowed. `--play` forms return `None` here — the
-    /// headless checks above own those errors.
+    /// in any position. `-h`/`--help`/`-V`/`--version` are allowed
+    /// only as the first argument (where [`info_flag`] honours
+    /// them) or after the file (where they stay ignored — only
+    /// the first argument triggers them); after a switch or the
+    /// `-psn_…` prefix with no file (`/a --help`) they are a
+    /// usage error instead of being silently dropped while the
+    /// GUI opens empty. After a `--` separator only the `.mcr`
+    /// file itself is allowed. `--play` forms return `None`
+    /// here — the headless checks above own those errors.
     pub fn unknown_arg(&self) -> Option<&OsStr> {
         if self.headless_play.is_some() || self.headless_play_missing_file() {
             return None;
@@ -179,16 +183,14 @@ impl CliArgs {
             if !after_separator
                 && matches!(
                     a.to_str(),
-                    Some(
-                        "/a" | "/c"
-                            | "/sched"
-                            | "/restart-admin"
-                            | "-h"
-                            | "--help"
-                            | "-V"
-                            | "--version"
-                    )
+                    Some("/a" | "/c" | "/sched" | "/restart-admin")
                 )
+            {
+                continue;
+            }
+            if !after_separator
+                && (i == 0 || self.file.is_some())
+                && matches!(a.to_str(), Some("-h" | "--help" | "-V" | "--version"))
             {
                 continue;
             }
@@ -1305,6 +1307,14 @@ mod tests {
             (vec!["--", "--help"], "--help"),
             (vec!["--", "x.mcr", "/a"], "/a"),
             (vec!["--", "notes.txt"], "notes.txt"),
+            // Help/version are only honoured as the first argument
+            // and only ignored after a file: after a switch (or the
+            // LaunchServices prefix) with no file they used to be
+            // silently dropped while the GUI opened empty.
+            (vec!["/a", "--help"], "--help"),
+            (vec!["/c", "--version"], "--version"),
+            (vec!["/sched", "-V"], "-V"),
+            (vec!["-psn_0_12345", "--help"], "--help"),
         ] {
             assert_eq!(
                 parse_cli_args(args.clone()).unknown_arg(),
@@ -1327,6 +1337,8 @@ mod tests {
             // Only the first argument triggers help/version; after
             // the file they stay ignored (specified behaviour).
             vec!["x.mcr", "--help"],
+            vec!["x.mcr", "/a", "-V"],
+            vec!["-psn_0_12345", "x.mcr", "--help"],
             vec!["--help"],
             vec!["--version"],
             // macOS LaunchServices injects -psn_… into bundled apps.

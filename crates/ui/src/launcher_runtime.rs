@@ -16,12 +16,10 @@
 //!   hotkey, exactly like `frmPlay_PlaybackFinished`.
 //!
 //! Playback host: the specified `PlaybackForm` supplies `IPlaybackHost` UI
-//! callbacks (message boxes, prompts, the playback window itself). That
-//! form is a separate bead (`open-recorder-rs-launcher-dialogs-*` /
-//! playback-form work), so this runtime uses
-//! [`backends::create_playback_host`] — `MacOsPlaybackHost` on macOS,
-//! `HeadlessHost` elsewhere — and loads commands straight into
-//! `PlaybackEngine` — the visible `PlaybackForm` strip is driven by the
+//! callbacks (message boxes, prompts, the playback window itself).
+//! [`LauncherPlaybackHost`] below is that implementation: it loads
+//! commands straight into `PlaybackEngine` — the visible
+//! `PlaybackForm` strip is driven by the
 //! launcher binary from [`LauncherRuntime::drain_playback_events`] /
 //! [`playback_env`] / [`playback_strip_visible`] (same
 //! `PlaybackStripState` glue as the recorder's `main.rs`).
@@ -363,10 +361,10 @@ struct PlaybackLink {
 /// and UI-bound prompts/messages are queued as [`UiRequest`]s for the
 /// launcher binary to service with real dialogs.
 ///
-/// This replaces `backends::create_playback_host()` (`HeadlessHost` /
-/// `MacOsPlaybackHost`), whose `is_stopped()` defaulted to `true` on
-/// non-macOS — silently skipping every DELAY/WAIT — and whose prompt
-/// callbacks returned empty defaults instead of showing dialogs.
+/// This replaces the generic headless playback host, whose
+/// `is_stopped()` defaulted to `true` — silently skipping every
+/// DELAY/WAIT — and whose prompt callbacks returned empty defaults
+/// instead of showing dialogs.
 struct LauncherPlaybackHost {
     link: Arc<PlaybackLink>,
 }
