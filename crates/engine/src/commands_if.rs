@@ -167,7 +167,14 @@ fn wildcard_match(pattern: &str, name: &str) -> bool {
             dp[pi][ni] = match toks[pi] {
                 Tok::Lit(c) => ni < nn && n[ni] == c && dp[pi + 1][ni + 1],
                 Tok::Star => dp[pi + 1][ni] || (ni < nn && dp[pi][ni + 1]),
-                Tok::DosStar => dp[pi + 1][nn] && (!n[ni..].contains(&'.') || n[nn - 1] == '.'),
+                Tok::DosStar => {
+                    // No extension dot in the rest of the name; one
+                    // final dot is consumed, but a dot before it
+                    // (`archive.tar.`) is still an extension dot.
+                    let rest = &n[ni..];
+                    let rest = rest.strip_suffix(&['.']).unwrap_or(rest);
+                    dp[pi + 1][nn] && !rest.contains(&'.')
+                }
                 Tok::DosQm => {
                     ((ni == nn || n[ni] == '.') && dp[pi + 1][ni])
                         || (ni < nn && n[ni] != '.' && dp[pi + 1][ni + 1])
@@ -3941,6 +3948,8 @@ mod tests {
     fn file_exists_wildcard_dos_question_and_trailing_dot() {
         for (pattern, name) in [
             ("*.", "noext"),
+            // A single final dot is consumed: still extensionless.
+            ("*.", "noext."),
             ("foo*.", "foobar"),
             ("report?.csv", "report.csv"),
             ("report?.csv", "report1.csv"),
@@ -3964,6 +3973,12 @@ mod tests {
         }
         for (pattern, name) in [
             ("*.", "a.txt"),
+            // The final dot is consumed, but the extension dot
+            // before it remains: `*.` is extensionless-only, so a
+            // name carrying an extension plus a trailing dot (legal
+            // on Linux/macOS) must not match.
+            ("*.", "archive.tar."),
+            ("foo*.", "foo.bar."),
             ("report?.csv", "report12.csv"),
             ("foo.???", "foo.abcd"),
             ("a?b", "ab"),
