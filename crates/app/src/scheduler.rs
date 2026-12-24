@@ -1410,12 +1410,17 @@ const ENGLISH_WEEKDAY_NAMES: &[&str] = &[
 /// follows it (`junk 2099 06 Monday`, `junk 02.06, 09:15`,
 /// `junk 209913T09:15`): the trailing context states the
 /// date the fragment alone does not, exactly as a leading
-/// weekday or label does. A bracket pair enclosing a
-/// year-bearing fragment (`junk [2099 06]`, `[209913]`)
-/// and an ordinal day stating the missing component
+/// weekday or label does. A bracket or brace/angle pair
+/// enclosing a year-bearing fragment (`junk [2099 06]`,
+/// `[209913]`, `junk {2099 13}`, `junk <209906>`) and an
+/// ordinal day stating the missing component
 /// (`1st 2099`, `06 1st 2099`, `209913 1st`) are the
-/// same kind of context; a bracketed day-month behind
-/// generic junk (`version [02.06]`) and a bare ordinal
+/// same kind of context; a bracketed, braced or
+/// angle-quoted day-month behind generic junk
+/// (`version [02.06]`, `junk {02.06}`), a bare year in
+/// such a pair (`Vec<2099>`, `{2099}` — a generic
+/// parameter or placeholder, not a year-month), a
+/// mismatched pair (`junk {2099 06]`) and a bare ordinal
 /// (`1st`) are not. A fragment glued to generic
 /// letters stays identifier-like even then (`abc209906
 /// Monday`, `room209906 Monday`). Weak fragments behind generic junk
@@ -1694,16 +1699,19 @@ fn leading_junk_first_run(s: &str) -> bool {
                         next == Some('-')
                             || punct_only
                             || prefix_has_date_context(&s[..start])
-                            // A bracketed compact month
-                            // (`[209906]`, `junk [209913]`);
-                            // the candidate check verifies
-                            // the closing bracket.
+                            // A bracketed, braced or
+                            // angle-quoted compact month
+                            // (`[209906]`, `junk [209913]`,
+                            // `junk {209906}`, `junk
+                            // <209913>`); the candidate
+                            // check verifies the matching
+                            // closing delimiter.
                             || s[..start]
                                 .chars()
                                 .rev()
                                 .take(9)
                                 .find(|c| !c.is_whitespace())
-                                .is_some_and(|c| matches!(c, '[' | '('))
+                                .is_some_and(|c| matches!(c, '[' | '(' | '{' | '<'))
                             || (s[..start]
                                 .chars()
                                 .last()
@@ -1880,8 +1888,9 @@ fn leading_junk_first_run(s: &str) -> bool {
                     // trailing date context follows a
                     // separated fragment (`junk 209913
                     // Monday`, `junk 209913T09:15`), or a
-                    // bracket pair encloses it
-                    // (`[209913]`, `junk [209913]`).
+                    // bracket, brace or angle pair
+                    // encloses it (`[209913]`, `junk
+                    // {209913}`, `junk <209913>`).
                     let context =
                         *context.get_or_insert_with(|| prefix_has_date_context(&s[..start]));
                     if context
@@ -3680,18 +3689,25 @@ fn trailing_date_context(suffix: &str, allow_zone: bool) -> bool {
 }
 
 /// Whether the fragment `s[start..end]` is enclosed in a
-/// bracket pair (`[2099 06]`, `(2099 13)`, `[209913]`,
+/// bracket, brace or angle pair (`[2099 06]`, `(2099
+/// 13)`, `[209913]`, `junk {2099 06}`, `junk <209913>`,
 /// behind junk or not) and bears a year — a 4-digit
-/// component or the compact `yyyyMM` form. The pair is
-/// the date context a bare fragment lacks: a hashtag or
-/// room number (`#209913`, `room209906`) has no closing
-/// bracket stating where the fragment ends, and a
-/// bracketed day-month behind generic junk
-/// (`version [02.06]`) stays version-like, so only the
-/// year-bearing forms count. A few spaces may sit inside
-/// the pair (`[ 2099 06 ]`); more padding than that is
-/// not an enclosure this recognises, which also bounds
-/// the lookback in dense junk.
+/// component or the compact `yyyyMM` form. The matching
+/// pair is the date context a bare fragment lacks: a
+/// hashtag or room number (`#209913`, `room209906`) has
+/// no closing delimiter stating where the fragment ends,
+/// and a quoted day-month behind generic junk
+/// (`version [02.06]`, `junk {02.06}`) stays
+/// version-like, so only the year-bearing forms count.
+/// A bare year in a pair (`Vec<2099>`, `{2099}`,
+/// `<2099>`) is a generic parameter, placeholder or tag
+/// name rather than a year-month and does not count, nor
+/// does a template placeholder with no year digits
+/// (`{yyyy-MM}`) or a mismatched pair (`{2099 06]`). A
+/// few spaces may sit inside the pair (`[ 2099 06 ]`,
+/// `{ 2099 06 }`); more padding than that is not an
+/// enclosure this recognises, which also bounds the
+/// lookback in dense junk.
 fn bracketed_year_fragment(s: &str, start: usize, end: usize, candidate: &str) -> bool {
     let mut run = 0_usize;
     let mut year_bearing = candidate.len() == 6 && candidate.bytes().all(|c| c.is_ascii_digit());
@@ -3714,7 +3730,10 @@ fn bracketed_year_fragment(s: &str, start: usize, end: usize, candidate: &str) -
     let close = s[end..].chars().take(9).find(|c| !c.is_whitespace());
     matches!(
         (open, close),
-        (Some('['), Some(']')) | (Some('('), Some(')'))
+        (Some('['), Some(']'))
+            | (Some('('), Some(')'))
+            | (Some('{'), Some('}'))
+            | (Some('<'), Some('>'))
     )
 }
 
@@ -26711,6 +26730,169 @@ mod tests {
             assert!(
                 started.elapsed() < std::time::Duration::from_secs(5),
                 "dense bracket/ordinal/label junk validation must stay linear: took {:?}",
+                started.elapsed()
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A brace or angle pair enclosing a year-bearing
+    /// weak or stated-but-invalid fragment (`junk {2099
+    /// 06}`, `junk <209913>`) states where the fragment
+    /// ends, exactly as a bracket pair does, so it is
+    /// rejected instead of silently taking the fallback
+    /// day, near and far. The indistinguishable forms
+    /// keep the fallback: a quoted day-month behind
+    /// generic junk (`junk {02.06}`, version-like), a
+    /// bare year in a pair (`Vec<2099>`, `{2099}` — a
+    /// generic parameter or placeholder, not a
+    /// year-month), a template placeholder with no year
+    /// digits (`{yyyy-MM}`), a comma pair (`{2099, 06}`,
+    /// a set or generic argument list), and a mismatched
+    /// pair (`junk {2099 06]`).
+    #[test]
+    fn crafted_weak_first_run_brace_angle_quote_is_rejected() {
+        let dir = tmpdir("invalid_first_run_brace_angle_quote");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mcr = dir.join("dated.mcr");
+        fs::write(&mcr, "DELAY : 1\n").unwrap();
+        let rec = Rec::default();
+        let env = test_env(rec.clone(), dir.join("LaunchAgents"));
+        let store = ScheduledMacros::at_path(dir.join("scheduled.json"));
+
+        for first_run in [
+            // A brace/angle pair enclosing a year-bearing
+            // weak or stated-but-invalid fragment, whole
+            // or behind generic junk.
+            "{209906}",
+            "{209913}",
+            "<209906>",
+            "<209913>",
+            "junk {2099 06}",
+            "junk <2099 06>",
+            "junk {2099 13}",
+            "junk <2099 13>",
+            "junk {209906}",
+            "junk <209906>",
+            "junk {209913}",
+            "junk <209913>",
+            "junk {5 2099}",
+            "junk <13 2099>",
+            "junk { 2099 06 }",
+            "junk < 2099 06 >",
+            "junk{2099 06}",
+            "junk<2099 06>",
+            "junk {2099 06} tail",
+            "junk <2099 06> tail",
+            // A numeric generic argument is not the bare
+            // year below: the compact form states its
+            // month, valid or not.
+            "Vec<209906>",
+            "Vec<209913>",
+        ] {
+            let mut m = file_entry(&mcr.to_string_lossy(), Frequency::OneTime);
+            m.first_run = first_run.into();
+            match store.apply(&m, &env) {
+                ApplyOutcome::Failed(e) => {
+                    assert!(e.contains("FirstRun"), "{first_run}: {e}")
+                }
+                other => panic!("{first_run} must fail, got {other:?}"),
+            }
+            assert_eq!(
+                first_run_local_date(first_run),
+                None,
+                "{first_run} must not prefill a picked date"
+            );
+        }
+        assert!(rec.calls().is_empty(), "{:?}", rec.calls());
+        assert!(store.all.is_empty(), "{:?}", store.all);
+        assert!(!dir.join("scheduled.json").exists());
+
+        // The indistinguishable forms keep the specified
+        // fallback.
+        for first_run in [
+            "2099-06-10T09:15:00",
+            "",
+            "garbage",
+            "junk {02.06}",
+            "junk <02.06>",
+            "junk {00.06}",
+            "junk <00.06>",
+            "{yyyy-MM}",
+            "junk {yyyy-MM}",
+            "Vec<2099>",
+            "<2099>",
+            "{2099}",
+            "junk <2099>",
+            "junk {2099}",
+            "junk {2099, 06}",
+            "junk <2099, 06>",
+            "junk {2099 06>",
+            "junk <2099 06}",
+            "junk {2099 06]",
+            "junk [2099 06}",
+            "junk {June}",
+            "junk <June>",
+        ] {
+            let mut valid = file_entry(&mcr.to_string_lossy(), Frequency::Daily);
+            valid.first_run = first_run.into();
+            assert_eq!(
+                store.apply(&valid, &env),
+                ApplyOutcome::Applied,
+                "{first_run:?}"
+            );
+        }
+
+        // The same outcomes at far distance, through the
+        // linear sweep.
+        let junk = "junk ".repeat(20_000);
+        for first_run in [
+            format!("{junk}{{2099 06}}"),
+            format!("{junk}<2099 13>"),
+            format!("{junk}{{209906}}"),
+            format!("{junk}<209913>"),
+            format!("{junk}<5 2099>"),
+            format!("{junk}{{ 2099 06 }}"),
+        ] {
+            let mut m = entry(Frequency::Daily);
+            m.first_run = first_run.clone();
+            assert!(
+                invalid_first_run(&m).is_some(),
+                "must reject far: ...{}",
+                &first_run[first_run.len() - 20..]
+            );
+        }
+        for first_run in [
+            format!("{junk}version {{02.06}}"),
+            format!("{junk}Vec<2099>"),
+            format!("{junk}{{yyyy-MM}}"),
+            format!("{junk}{{2099 06]"),
+        ] {
+            let mut m = entry(Frequency::Daily);
+            m.first_run = first_run.clone();
+            assert_eq!(
+                invalid_first_run(&m),
+                None,
+                "must apply far: ...{}",
+                &first_run[first_run.len() - 20..]
+            );
+        }
+
+        // Dense brace/angle junk stating no date stays
+        // linear and applies.
+        for dense in [
+            "junk {02.06} ".repeat(50_000),
+            "Vec<2099> ".repeat(50_000),
+            "junk {yyyy-MM} ".repeat(50_000),
+        ] {
+            let mut m = entry(Frequency::Daily);
+            m.first_run = dense;
+            let started = std::time::Instant::now();
+            assert_eq!(invalid_first_run(&m), None);
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(5),
+                "dense brace/angle junk validation must stay linear: took {:?}",
                 started.elapsed()
             );
         }
