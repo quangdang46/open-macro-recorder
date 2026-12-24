@@ -25,6 +25,17 @@
 //! `Exec` opens the file with this exe, and a `mimeapps.list` default
 //! handler entry; `update-mime-database` / `update-desktop-database`
 //! are run best-effort afterwards (missing helpers are ignored).
+//!
+//! There is deliberately no unregister counterpart and no settings
+//! toggle: registration is unconditional on every first-instance
+//! start, so an in-app "remove association" action would be undone
+//! by the next launch anyway. A moved or reinstalled binary heals
+//! the stale `Exec` on its next launch (the desktop entry is
+//! rewritten with the new exe path); only deleting the binary
+//! without ever launching a replacement leaves the per-user files
+//! behind, which the user removes by deleting the desktop entry /
+//! mime package or picking another default in their desktop
+//! environment — the same residue the Windows HKCU keys leave.
 
 use std::io;
 use std::path::Path;
@@ -1666,6 +1677,59 @@ mod tests {
                     .collect();
                 assert!(litter.is_empty(), "tmp litter in {sub}: {litter:?}");
             }
+        }
+
+        #[test]
+        fn linux_reregister_from_moved_binary_heals_stale_exec() {
+            // No unregister API exists (see module docs): the heal
+            // path for a moved/reinstalled binary is the next
+            // launch re-registering. Pin that the desktop entry
+            // then points at the NEW exe (not the deleted old one),
+            // while other apps' defaults and comments in the
+            // shared mimeapps.list survive both registrations.
+            let (dir, _guard) = tmp_dir("register-moved");
+            let data_home = dir.join("data");
+            let config_home = dir.join("config");
+            std::fs::create_dir_all(&config_home).unwrap();
+            std::fs::write(
+                config_home.join("mimeapps.list"),
+                "# keep me\n[Default Applications]\ntext/plain=Editor.desktop\n",
+            )
+            .unwrap();
+            let old_exe = dir.join("old").join("openrecorder");
+            std::fs::create_dir_all(old_exe.parent().unwrap()).unwrap();
+            std::fs::write(&old_exe, b"fake exe").unwrap();
+            register_linux_association(&old_exe, &data_home, &config_home).unwrap();
+
+            // Binary moved: old path deleted, launched from new one.
+            std::fs::remove_file(&old_exe).unwrap();
+            let new_exe = dir.join("new home").join("openrecorder");
+            std::fs::create_dir_all(new_exe.parent().unwrap()).unwrap();
+            std::fs::write(&new_exe, b"fake exe").unwrap();
+            register_linux_association(&new_exe, &data_home, &config_home).unwrap();
+
+            let desktop =
+                std::fs::read_to_string(data_home.join("applications").join(MCR_DESKTOP_FILE))
+                    .unwrap();
+            assert!(
+                desktop.contains(&format!("Exec={}\n", desktop_exec_value(&new_exe))),
+                "Exec must point at the new exe: {desktop}"
+            );
+            assert!(
+                !desktop.contains(&old_exe.display().to_string()),
+                "stale Exec survived re-register: {desktop}"
+            );
+            let mimeapps = std::fs::read_to_string(config_home.join("mimeapps.list")).unwrap();
+            assert_eq!(
+                mimeapps.matches(&format!("{MCR_MIME_TYPE}={MCR_DESKTOP_FILE}")).count(),
+                1,
+                "exactly one default entry: {mimeapps}"
+            );
+            assert!(mimeapps.contains("# keep me\n"), "comment lost: {mimeapps}");
+            assert!(
+                mimeapps.contains("text/plain=Editor.desktop\n"),
+                "other app's default lost: {mimeapps}"
+            );
         }
     }
 }
