@@ -7,6 +7,21 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Three more audit slices merged 2026-12-25
+  (merged head c5f0f267, targeted green `-j1`:
+  engine recent/keycode/unbound exit 0, app
+  scheduler 191/0, ui keyboard 16/0 Xvfb),
+  closing the previous batch's residuals: the
+  Keyboard edit dialog (and compile CLI) accept
+  the unbound key name `none` in any case, not
+  only lowercase; Recent dedupes at the save
+  boundary too, so direct-caller duplicates no
+  longer persist; the schtasks drift probe
+  compares mixed-frame OneTime end boundaries
+  instead of misreading them as drift.
+  Residuals: DOC-20, maintainer decisions,
+  glyph/halftone oracle.
+
+- Three more audit slices merged 2026-12-25
   (merged head e3be1637, targeted green `-j1`:
   engine recent_files/keycode 14/0, app
   file_assoc/compile-key 30/0, ui
