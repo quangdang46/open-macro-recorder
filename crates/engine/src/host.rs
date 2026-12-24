@@ -684,6 +684,23 @@ pub trait PlatformHost: Send + Sync {
     ) -> Option<bool> {
         self.process_exists_checked(name, treat_as_regex)
     }
+    /// Playback process query with the stop flag — see
+    /// [`window_exists_for_playback_stoppable`](Self::window_exists_for_playback_stoppable).
+    /// WAIT FOR PROCESS polls this: enumeration can block long
+    /// enough for a stop to land mid-poll, and the GUI backends'
+    /// warn-once regex warning (unevaluatable pattern / step-limit
+    /// abort) must not queue for the aborted wait or burn its
+    /// one-time dedup slot. Backends override to gate the warning
+    /// sink on `is_stopped`; the default keeps the plain form with
+    /// the entry gate: a stop already set enumerates nothing.
+    fn process_exists_stoppable(
+        &self,
+        name: &str,
+        treat_as_regex: bool,
+        is_stopped: &dyn Fn() -> bool,
+    ) -> bool {
+        !is_stopped() && self.process_exists(name, treat_as_regex)
+    }
     /// Running process names without the ".exe" suffix — feeds the
     /// EditWaitProcessForm dropdown (`Process.GetProcesses().Select(
     /// p => p.ProcessName)`). Default empty like the other unsupported ops.
@@ -1667,6 +1684,7 @@ mod tests {
             urls: AtomicUsize,
             files: AtomicUsize,
             window_ops: AtomicUsize,
+            process_ops: AtomicUsize,
         }
         impl PlatformHost for RecordingHost {
             fn open_url(&self, _url: &str) {
@@ -1694,6 +1712,10 @@ mod tests {
             ) {
                 self.window_ops.fetch_add(1, Ordering::Relaxed);
             }
+            fn process_exists(&self, _name: &str, _treat_as_regex: bool) -> bool {
+                self.process_ops.fetch_add(1, Ordering::Relaxed);
+                true
+            }
         }
 
         let host = RecordingHost::default();
@@ -1716,6 +1738,10 @@ mod tests {
         host.switch_to_window_by_title_stoppable("x", false, &|| true);
         host.set_window_rect_by_title_stoppable("x", false, 0, None, &|| true);
         assert_eq!(host.window_ops.load(Ordering::Relaxed), 0);
+        // The process query default gates the same way (WAIT FOR
+        // PROCESS): a stopped entry enumerates nothing.
+        assert!(!host.process_exists_stoppable("x", false, &|| true));
+        assert_eq!(host.process_ops.load(Ordering::Relaxed), 0);
 
         // Not stopped: each form reaches the plain launch once
         // (the checked defaults route through the unchecked
@@ -1736,5 +1762,7 @@ mod tests {
         host.switch_to_window_by_title_stoppable("x", false, &|| false);
         host.set_window_rect_by_title_stoppable("x", false, 0, None, &|| false);
         assert_eq!(host.window_ops.load(Ordering::Relaxed), 4);
+        assert!(host.process_exists_stoppable("x", false, &|| false));
+        assert_eq!(host.process_ops.load(Ordering::Relaxed), 1);
     }
 }

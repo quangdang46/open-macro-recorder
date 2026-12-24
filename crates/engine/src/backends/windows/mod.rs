@@ -772,11 +772,26 @@ impl PlatformHost for WindowsHost {
 
     /// `IfProcessExistsCommand.FindProcessByName` via Toolhelp32 snapshot.
     fn process_exists(&self, name: &str, treat_as_regex: bool) -> bool {
+        self.process_exists_stoppable(name, treat_as_regex, &|| false)
+    }
+    fn process_exists_stoppable(
+        &self,
+        name: &str,
+        treat_as_regex: bool,
+        is_stopped: &dyn Fn() -> bool,
+    ) -> bool {
+        if is_stopped() {
+            return false;
+        }
         // Playback (WAIT FOR PROCESS polls this): queue the
         // warn-once GUI warning for an unevaluatable pattern
-        // instead of the stderr-only log.
+        // instead of the stderr-only log. The warning is
+        // suppressed when a stop lands during
+        // enumeration/matching, like the window query above.
         process::process_exists_warned(name, treat_as_regex, &|key, msg| {
-            self.queue_backend_warning(key, msg)
+            if !is_stopped() {
+                self.queue_backend_warning(key, msg);
+            }
         })
     }
     /// `btnTest_Click` variant — `None` on the specified throw paths.
