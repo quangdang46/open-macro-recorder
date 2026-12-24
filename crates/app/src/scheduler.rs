@@ -928,13 +928,16 @@ fn invalid_hourly_interval(m: &ScheduledMacro) -> Option<String> {
 /// it can. Only a hand-edited store reaches this — the dialog
 /// picker yields real dates, and [`ScheduledMacro::at_first_run`]
 /// emits empty rather than an unparseable string. The check is
-/// deliberately narrow: a string shaped like the ISO forms
-/// [`first_run_parsed`] accepts (numeric `yyyy-MM-dd`, optional
-/// `T`/space time, optional zone) whose components name a
-/// date/time that does not exist — Feb 30, Apr 31, month 13,
+/// deliberately narrow: a string that plainly states a numeric
+/// date — the ISO forms [`first_run_parsed`] accepts, a near-ISO
+/// variant of one, or another numeric spelling (slash/dot
+/// separated in any component order, compact `yyyyMMdd`) — that
+/// the parser still declines, because a component names a
+/// date/time that does not exist (Feb 30, Apr 31, month 13,
 /// day 0, hour 25, minute 60, a year outside 1..=9999, a zone
-/// offset beyond ±14:00. Without it such an entry silently took
-/// the parse-failure fallback on every backend: a OneTime task
+/// offset beyond ±14:00) or because the spelling itself is
+/// unsupported. Without it such an entry silently took the
+/// parse-failure fallback on every backend: a OneTime task
 /// firing ~5 minutes after registration, or a recurring task
 /// with no start boundary, while `apply` reported success. An
 /// empty `FirstRun` (the specified now+5min fallback) and a
@@ -942,92 +945,179 @@ fn invalid_hourly_interval(m: &ScheduledMacro) -> Option<String> {
 /// date the entry plainly tried to state, and got wrong, is
 /// refused instead of being silently replaced by another day.
 fn invalid_first_run(m: &ScheduledMacro) -> Option<String> {
-    if first_run_parsed(m).is_some() || !iso_first_run_shaped(m.first_run.trim()) {
+    if first_run_parsed(m).is_some() || !date_shaped_first_run(m.first_run.trim()) {
         return None;
     }
     Some(format!(
-        "invalid FirstRun date {}: that date/time does not exist",
+        "invalid FirstRun date {}: use a real ISO date/time \
+         (yyyy-MM-ddTHH:mm:ss)",
         crate::bounded_display_line(m.first_run.trim())
     ))
 }
 
-/// Whether `s` is shaped like an ISO `FirstRun` the parser
-/// attempts: digits-digits-digits, optionally followed by a
-/// `T`/space-separated numeric time (seconds and fraction
-/// optional) and/or a zone (`Z`/`z`, `±HH`, `±HHMM`, `±HH:MM`).
-/// Component RANGES are not judged here — a shaped string that
-/// [`first_run_parsed`] still declines has an out-of-range
-/// component (or converts out of the supported year range),
-/// which is exactly what [`invalid_first_run`] refuses.
-fn iso_first_run_shaped(s: &str) -> bool {
-    fn digits(b: &[u8], pos: &mut usize) -> bool {
+/// Whether `s` plainly states a numeric date, in any spelling a
+/// hand-edited store might use: three numeric components joined
+/// by `-`, `/` or `.` (the slash/dot forms need a 4-digit year
+/// component, or a 2-digit year last, so a version-like `1.2.3`
+/// stays garbage), or a compact 8-digit `yyyyMMdd`; optionally
+/// followed by a `T`/`t`/whitespace-separated numeric time
+/// (seconds and a `.`/`,` fraction optional, AM/PM allowed, a
+/// compact `HHmm`/`HHmmss` time after a compact date) and/or a
+/// zone (`Z`/`z`, `±H`, `±HH`, `±HHMM`, `±HHMMSS`, `±H:MM`,
+/// `±HH:MM`, `±HH:MM:SS`). Component RANGES and component ORDER
+/// are not judged here — a shaped string that
+/// [`first_run_parsed`] still declines names a date/time that
+/// does not exist, converts out of the supported year range,
+/// or uses a spelling the parser does not support, which is
+/// exactly what [`invalid_first_run`] refuses rather than
+/// silently replacing with the fallback day.
+fn date_shaped_first_run(s: &str) -> bool {
+    fn digits(b: &[u8], pos: &mut usize) -> usize {
         let start = *pos;
         while b.get(*pos).is_some_and(u8::is_ascii_digit) {
             *pos += 1;
         }
-        *pos > start
+        *pos - start
     }
-    fn zone(b: &[u8], pos: &mut usize) -> bool {
-        match b.get(*pos) {
+    fn zone(b: &[u8], pos: usize) -> bool {
+        match b.get(pos) {
             None => true,
-            Some(b'Z' | b'z') => *pos + 1 == b.len(),
+            Some(b'Z' | b'z') => pos + 1 == b.len(),
             Some(b'+' | b'-') => {
-                // `±HH`, `±HHMM` or `±HH:MM`, exactly — the forms
-                // the offset parser accepts.
-                let rest = &b[*pos + 1..];
-                let two = |r: &[u8]| r.len() == 2 && r.iter().all(u8::is_ascii_digit);
-                two(rest)
-                    || (rest.len() == 4 && rest.iter().all(u8::is_ascii_digit))
-                    || (rest.len() == 5 && rest[2] == b':' && two(&rest[..2]) && two(&rest[3..]))
+                // Digit groups joined by `:` — one group of
+                // 1/2/4/6 digits (`±H`, `±HH`, `±HHMM`,
+                // `±HHMMSS`) or two/three groups of 1-2 digits
+                // (`±H:MM`, `±HH:MM`, `±HH:MM:SS`).
+                let rest = &b[pos + 1..];
+                if rest.is_empty() || !rest.iter().all(|c| c.is_ascii_digit() || *c == b':') {
+                    return false;
+                }
+                let groups: Vec<&[u8]> = rest.split(|c| *c == b':').collect();
+                match groups.len() {
+                    1 => matches!(groups[0].len(), 1 | 2 | 4 | 6),
+                    2 | 3 => groups.iter().all(|g| (1..=2).contains(&g.len())),
+                    _ => false,
+                }
             }
             _ => false,
         }
     }
-    let b = s.as_bytes();
-    let mut pos = 0;
-    if !(digits(b, &mut pos)
-        && b.get(pos) == Some(&b'-')
-        && {
+    /// After a time: optional whitespace, an optional AM/PM
+    /// marker, optional whitespace, then a zone or the end.
+    fn tail(b: &[u8], mut pos: usize) -> bool {
+        while b.get(pos).is_some_and(u8::is_ascii_whitespace) {
             pos += 1;
-            digits(b, &mut pos)
         }
-        && b.get(pos) == Some(&b'-')
-        && {
-            pos += 1;
-            digits(b, &mut pos)
-        })
-    {
-        return false;
-    }
-    match b.get(pos) {
-        None => true,
-        Some(b'T' | b' ') => {
-            pos += 1;
-            if !(digits(b, &mut pos) && b.get(pos) == Some(&b':') && {
+        let marker = b.get(pos..pos + 2);
+        if marker.is_some_and(|m| {
+            m[1].eq_ignore_ascii_case(&b'M')
+                && (m[0].eq_ignore_ascii_case(&b'A') || m[0].eq_ignore_ascii_case(&b'P'))
+        }) {
+            pos += 2;
+            while b.get(pos).is_some_and(u8::is_ascii_whitespace) {
                 pos += 1;
-                digits(b, &mut pos)
-            }) {
+            }
+        }
+        zone(b, pos)
+    }
+    /// A colon time at `pos` (`HH:MM`, seconds and fraction
+    /// optional) plus its [`tail`].
+    fn time(b: &[u8], mut pos: usize) -> bool {
+        if digits(b, &mut pos) == 0 || b.get(pos) != Some(&b':') {
+            return false;
+        }
+        pos += 1;
+        if digits(b, &mut pos) == 0 {
+            return false;
+        }
+        if b.get(pos) == Some(&b':') {
+            pos += 1;
+            if digits(b, &mut pos) == 0 {
                 return false;
             }
-            if b.get(pos) == Some(&b':') {
-                pos += 1;
-                if !digits(b, &mut pos) {
-                    return false;
-                }
-                if b.get(pos) == Some(&b'.') {
-                    pos += 1;
-                    let start = pos;
-                    if !digits(b, &mut pos) || pos - start > 9 {
-                        return false;
+        }
+        if matches!(b.get(pos), Some(b'.' | b',')) {
+            pos += 1;
+            if digits(b, &mut pos) == 0 {
+                return false;
+            }
+        }
+        tail(b, pos)
+    }
+    /// What may follow the date part: the end, a zone, or a
+    /// `T`/`t`/whitespace separator and a time. `compact` also
+    /// allows a colon-less `HHmm`/`HHmmss` time.
+    fn after_date(b: &[u8], pos: usize, compact: bool) -> bool {
+        match b.get(pos) {
+            None => true,
+            Some(b'T' | b't') => {
+                let start = pos + 1;
+                if compact {
+                    let mut end = start;
+                    let n = digits(b, &mut end);
+                    if matches!(n, 4 | 6) && tail(b, end) {
+                        return true;
                     }
                 }
+                time(b, start)
             }
-            zone(b, &mut pos)
+            Some(c) if c.is_ascii_whitespace() => {
+                let mut start = pos;
+                while b.get(start).is_some_and(u8::is_ascii_whitespace) {
+                    start += 1;
+                }
+                match b.get(start) {
+                    Some(c) if c.is_ascii_digit() => time(b, start),
+                    _ => zone(b, start),
+                }
+            }
+            _ => zone(b, pos),
         }
-        _ => zone(b, &mut pos),
     }
-}
 
+    let b = s.as_bytes();
+    let mut pos = 0;
+    // A signed year (`+2099-…`, `-2099-…`) is still a stated date.
+    if matches!(b.first(), Some(b'+' | b'-')) && b.get(1).is_some_and(u8::is_ascii_digit) {
+        pos = 1;
+    }
+    let first = digits(b, &mut pos);
+    if first == 0 {
+        return false;
+    }
+    // Compact `yyyyMMdd`, alone or with a time/zone after it.
+    if first == 8 && pos == s.len() {
+        return true;
+    }
+    if first == 8 && !matches!(b.get(pos), Some(b'-' | b'/' | b'.')) {
+        return after_date(b, pos, true);
+    }
+    let Some(&sep @ (b'-' | b'/' | b'.')) = b.get(pos) else {
+        return false;
+    };
+    pos += 1;
+    let second = digits(b, &mut pos);
+    if second == 0 || b.get(pos) != Some(&sep) {
+        return false;
+    }
+    pos += 1;
+    let third = digits(b, &mut pos);
+    if third == 0 {
+        return false;
+    }
+    if sep != b'-' {
+        // Slash/dot: require a recognisable year component and
+        // 1-2 digit day/month components, so `1.2.3` and other
+        // dotted numbers stay non-date garbage.
+        let year_first = first == 4 && second <= 2 && third <= 2;
+        let year_last = third == 4 && first <= 2 && second <= 2;
+        let short_year_last = third == 2 && first <= 2 && second <= 2;
+        if !(year_first || year_last || short_year_last) {
+            return false;
+        }
+    }
+    after_date(b, pos, false)
+}
 impl ScheduledMacros {
     /// Platform store: `<config>/OpenMacroRecorder/scheduled.json`.
     /// `None` when the platform has no config dir (`StorePath` would
@@ -12652,9 +12742,7 @@ mod tests {
                 "{script}"
             );
             assert!(
-                script.contains(
-                    "updating the crontab without the cross-process lock"
-                ),
+                script.contains("updating the crontab without the cross-process lock"),
                 "{script}"
             );
             // Read-write open, never append: a FIFO swapped in
@@ -21038,6 +21126,113 @@ mod tests {
         assert!(unregistered
             .apply_all_gate_skip_warning(&invalid, &env, Some(true))
             .is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The nonexistent-date rejection must not stop at the
+    /// canonical ISO spelling. A hand-edited `FirstRun` that
+    /// plainly states a date in another numeric spelling —
+    /// slash/dot-separated in any component order, compact
+    /// `yyyyMMdd`, or a near-ISO variant (lowercase `t`, doubled
+    /// whitespace, comma fraction, AM/PM, a zone spelling the
+    /// parser declines) — naming a day/time that does not exist
+    /// took the same silent fallback: OneTime ~5 minutes out or
+    /// recurring with no start boundary, `apply` reporting
+    /// success. Such entries are rejected like the ISO ones;
+    /// a real date in an unsupported spelling is rejected too
+    /// rather than silently replaced by the fallback day (the
+    /// dash-separated day-first spelling already behaved that
+    /// way). Supported ISO forms, the empty fallback and
+    /// non-date-shaped garbage keep applying, and a near-ISO
+    /// spelling of a real date must never fall back silently —
+    /// it either parses or is rejected.
+    #[test]
+    fn crafted_non_iso_first_run_date_is_rejected() {
+        let dir = tmpdir("invalid_first_run_non_iso");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mcr = dir.join("dated.mcr");
+        fs::write(&mcr, "DELAY : 1\n").unwrap();
+        let rec = Rec::default();
+        let env = test_env(rec.clone(), dir.join("LaunchAgents"));
+        let store = ScheduledMacros::at_path(dir.join("scheduled.json"));
+
+        for first_run in [
+            // Slash/dot spellings, every component order.
+            "30/02/2099",
+            "02/30/2099",
+            "2099/02/30T09:15:00",
+            "31.04.2099",
+            "2099.13.01 09:15",
+            "30/02/99",
+            "00/06/2099",
+            "2099/06/10 25:15",
+            // Compact spellings.
+            "20990230",
+            "20990230T091500",
+            // Near-ISO spellings of a nonexistent date/time.
+            "2099-02-30t09:15:00",
+            "2099-02-30  09:15",
+            "2099-02-30\t09:15:00",
+            "2099-02-30T09:15:00,5",
+            "2099-02-30T09:15:00.1234567890",
+            "2099-02-30T09:15.5",
+            "2099-06-10T09:15:00+15",
+            "2099-02-30T09:15:00+07:00:00",
+            "2099-02-30T09:15:00 +07:00",
+            "2099-02-30 09:15 PM",
+            // Real dates in unsupported spellings: rejected
+            // loudly, not silently moved to the fallback day.
+            "28/02/2099",
+            "20990228",
+        ] {
+            let mut m = file_entry(&mcr.to_string_lossy(), Frequency::OneTime);
+            m.first_run = first_run.into();
+            match store.apply(&m, &env) {
+                ApplyOutcome::Failed(e) => {
+                    assert!(e.contains("FirstRun"), "{first_run}: {e}")
+                }
+                other => panic!("{first_run} must fail, got {other:?}"),
+            }
+        }
+        assert!(rec.calls().is_empty(), "{:?}", rec.calls());
+        assert!(store.all.is_empty(), "{:?}", store.all);
+        assert!(!dir.join("scheduled.json").exists());
+
+        // Supported forms and the specified fallbacks still apply.
+        for first_run in [
+            "2096-02-29T09:15:00",
+            "2099-06-10 09:15",
+            "2099-06-10",
+            "2099-06-10T09:15:00+07:00",
+            "",
+            "not-a-date",
+            "1.2.3",
+        ] {
+            let mut valid = file_entry(&mcr.to_string_lossy(), Frequency::Daily);
+            valid.first_run = first_run.into();
+            assert_eq!(
+                store.apply(&valid, &env),
+                ApplyOutcome::Applied,
+                "{first_run:?}"
+            );
+        }
+
+        // A near-ISO spelling of a real date never falls back
+        // silently: it parses, or it is rejected above.
+        for first_run in [
+            "2099-06-10t09:15:00",
+            "2099-06-10  09:15",
+            "2099-06-10T09:15:00,5",
+            "2099-06-10 09:15 PM",
+        ] {
+            let mut m = file_entry(&mcr.to_string_lossy(), Frequency::Daily);
+            m.first_run = first_run.into();
+            assert!(
+                first_run_parsed(&m).is_some() || invalid_first_run(&m).is_some(),
+                "{first_run} must parse or be rejected, not fall back"
+            );
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 
