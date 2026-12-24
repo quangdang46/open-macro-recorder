@@ -22084,10 +22084,103 @@ fn search_bitmap_masked(
     }
     None
 }
+
+/// Park spot for a cursor inside `region`: the specified target
+/// (left edge -100, or right edge +100 when that would go past the
+/// bounds' left edge; vertically `region.top` unless that is above
+/// the bounds' top, then `region.bottom / 2`), adjusted onto a real
+/// monitor when the backend can enumerate them.
+///
+/// The bounds are only the bounding box of the monitor union: with
+/// offset monitors that box includes dead zones no display covers,
+/// and the plain target can land in one (or past the right/bottom
+/// edge, which the formula never checks). The OS then clamps the
+/// warp to some monitor edge — possibly back inside `region`, so
+/// the capture still contains the cursor — and the clamped landing
+/// is neither the target nor its bounding-box clamp, so the
+/// stop-time restore cannot recognise it as the park spot and
+/// leaves the cursor at that edge. When monitor rects are known
+/// and the plain target is not already on a monitor outside
+/// `region`, the nearest on-monitor point outside `region` is used
+/// instead; when `region` covers every monitor no such point
+/// exists, so the nearest on-monitor point is used and the landing
+/// at least matches the target the restore checks against.
+/// Unknown monitor rects keep the plain target unchanged.
+fn cursor_park_target(region: Rect, bounds: Rect, monitors: Option<&[Rect]>) -> (i32, i32) {
+    // Wrapping like the specified unchecked int math — an
+    // unclamped parsed region can carry i32::MIN/huge edges that
+    // would overflow-panic in debug builds. The off-screen tests
+    // generalise the specified `< 0` checks to the bounds origin,
+    // so on a negative-origin union a target inside the union but
+    // left of x=0 is still on screen; for 0-origin bounds this is
+    // identical to the specified formula.
+    let mut nx = region.left.wrapping_sub(100);
+    let mut ny = region.top;
+    if nx < bounds.left {
+        nx = region.right.wrapping_add(100);
+    }
+    if ny < bounds.top {
+        ny = region.bottom / 2;
+    }
+    let Some(monitors) = monitors else {
+        return (nx, ny);
+    };
+    let monitors: Vec<Rect> = monitors
+        .iter()
+        .copied()
+        .filter(|m| m.right > m.left && m.bottom > m.top)
+        .collect();
+    if monitors.is_empty() || (point_on_monitors(&monitors, nx, ny) && !region.contains(nx, ny)) {
+        return (nx, ny);
+    }
+    // Nearest candidate wins; the clamped plain target per monitor
+    // is the nearest on-monitor point, and the points just outside
+    // each region edge (and its corners) cover the nearest
+    // on-monitor point outside the region whenever one exists.
+    let mut best_outside: Option<(i128, (i32, i32))> = None;
+    let mut best_on: Option<(i128, (i32, i32))> = None;
+    for m in &monitors {
+        let clamp_x = |x: i32| x.clamp(m.left, m.right - 1);
+        let clamp_y = |y: i32| y.clamp(m.top, m.bottom - 1);
+        let candidates = [
+            (nx, ny),
+            (region.left.wrapping_sub(1), ny),
+            (region.right.wrapping_add(1), ny),
+            (nx, region.top.wrapping_sub(1)),
+            (nx, region.bottom.wrapping_add(1)),
+            (region.left.wrapping_sub(1), region.top.wrapping_sub(1)),
+            (region.right.wrapping_add(1), region.top.wrapping_sub(1)),
+            (region.left.wrapping_sub(1), region.bottom.wrapping_add(1)),
+            (region.right.wrapping_add(1), region.bottom.wrapping_add(1)),
+            (m.left, m.top),
+            (m.right - 1, m.top),
+            (m.left, m.bottom - 1),
+            (m.right - 1, m.bottom - 1),
+        ];
+        for (x, y) in candidates {
+            let p = (clamp_x(x), clamp_y(y));
+            // i128: a wrapped region edge can put the plain target
+            // ~2^32 from a monitor, whose square overflows i64.
+            let dx = i128::from(p.0) - i128::from(nx);
+            let dy = i128::from(p.1) - i128::from(ny);
+            let dist = dx * dx + dy * dy;
+            if best_on.is_none_or(|(d, _)| dist < d) {
+                best_on = Some((dist, p));
+            }
+            if !region.contains(p.0, p.1) && best_outside.is_none_or(|(d, _)| dist < d) {
+                best_outside = Some((dist, p));
+            }
+        }
+    }
+    best_outside.or(best_on).map(|(_, p)| p).unwrap_or((nx, ny))
+}
+
 /// Port of `ScreenCapture.CaptureWithCursorPark`: when the cursor is inside
 /// `region` it is parked out of the way (left edge -100, or right edge +100
 /// when that would go off-screen; vertically it stays at `region.top` unless
-/// that is off-screen, then `region.bottom / 2`), the engine pauses 200ms,
+/// that is off-screen, then `region.bottom / 2`; a target landing in a
+/// monitor dead zone moves to the nearest on-monitor point outside the
+/// region — see `cursor_park_target`), the engine pauses 200ms,
 /// the region is captured, and the cursor is ALWAYS restored afterwards —
 /// even when it was never parked, matching the specified `finally`.
 ///
@@ -22149,26 +22242,15 @@ pub fn capture_with_cursor_park_located_stoppable(
     // the restore can tell "still parked" from "user moved it".
     let mut parked_to: Option<((i32, i32), Rect)> = None;
     if parked {
-        // wrapping like the specified unchecked int math — an unclamped parsed
-        // region can carry i32::MIN/huge edges that would overflow-panic
-        // in debug builds.
-        //
-        // The C# off-screen tests are `num < 0` / `num2 < 0` against the
-        // primary display's 0 origin. This implementation generalizes them to
-        // `screen_bounds().left`/`.top` (bead open-recorder-rs-0uv): on a
-        // negative-origin monitor union a park target inside the union
-        // but left of x=0 is still ON screen, so `region.left - 100`
-        // should not trigger the `right + 100` fallback there. For
-        // 0-origin bounds this is byte-identical to the specified.
         let bounds = host.screen_bounds();
-        let mut nx = region.left.wrapping_sub(100);
-        let mut ny = region.top;
-        if nx < bounds.left {
-            nx = region.right.wrapping_add(100);
+        let monitors = host.monitor_rects();
+        if playback_stopped(playback) {
+            // Stop landed inside the monitor enumeration: the
+            // cursor has not moved yet, so neither park nor
+            // capture may start after the abort.
+            return None;
         }
-        if ny < bounds.top {
-            ny = region.bottom / 2;
-        }
+        let (nx, ny) = cursor_park_target(region, bounds, monitors.as_deref());
         host.set_cursor_pos(nx, ny);
         parked_to = Some(((nx, ny), bounds));
         pause_execution(200, 0, playback);
@@ -23258,12 +23340,13 @@ mod tests {
         // Stop landing during the 200 ms park wait: the wait breaks
         // instead of holding the parked cursor for the full delay,
         // the capture is skipped, and the cursor is restored.
-        // Polls: entry, after the cursor query, then the park wait.
+        // Polls: entry, after the cursor query, after the monitor
+        // enumeration, then the park wait.
         let host = MockHost::new(100, 100, 0);
         *host.cursor.lock().unwrap() = Some((20, 20));
         let stop = StopFromPoll {
             polls: std::sync::atomic::AtomicUsize::new(0),
-            from: 2,
+            from: 3,
         };
         let start = std::time::Instant::now();
         let cap = capture_with_cursor_park_located_stoppable(
@@ -23483,6 +23566,145 @@ mod tests {
         assert_eq!(
             *host.events.lock().unwrap(),
             vec!["cursor:150,10", "capture:10"]
+        );
+    }
+
+    #[test]
+    fn cursor_park_target_avoids_monitor_dead_zone() {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Arc;
+        // Diagonal layout: upper-left + lower-right monitors in a
+        // 2000x1000 bounding box; the other two quadrants are dead
+        // zones no display covers.
+        let monitors = || {
+            Some(vec![
+                Rect::new(0, 0, 1000, 500),
+                Rect::new(1000, 500, 2000, 1000),
+            ])
+        };
+
+        // Region on the lower-right monitor near its left edge:
+        // the plain park formula lands at (950, 600) — left of that
+        // monitor and below the other, i.e. in the dead zone, where
+        // the OS clamps the cursor to an edge the restore gating
+        // cannot recognise as the park spot. The park must instead
+        // use the nearest on-monitor point outside the region,
+        // (1000, 600).
+        let mut host = MockHost::new(2000, 1000, 0);
+        host.monitors = monitors();
+        *host.cursor.lock().unwrap() = Some((1100, 700));
+        capture_with_cursor_park(Rect::new(1050, 600, 1400, 900), &host).unwrap();
+        assert_eq!(
+            *host.events.lock().unwrap(),
+            vec!["cursor:1000,600", "capture:1050", "cursor:1100,700"]
+        );
+
+        // Region at the upper-left monitor's left edge: the
+        // right+100 fallback lands at (1050, 100), the dead zone
+        // above the lower-right monitor. Nearest on-monitor point
+        // outside the region is that monitor's right edge pixel
+        // (999, 100).
+        let mut host = MockHost::new(2000, 1000, 0);
+        host.monitors = monitors();
+        *host.cursor.lock().unwrap() = Some((100, 200));
+        capture_with_cursor_park(Rect::new(0, 100, 950, 400), &host).unwrap();
+        assert_eq!(
+            *host.events.lock().unwrap(),
+            vec!["cursor:999,100", "capture:0", "cursor:100,200"]
+        );
+
+        // Stop lands inside the capture and the cursor sits at the
+        // (on-monitor) park spot: the restore still undoes the
+        // park. With a dead-zone park target the OS-clamped
+        // landing (1000, 600) is neither the target nor its
+        // bounding-box clamp, so the restore was skipped and the
+        // cursor left at the clamped edge.
+        let flag = Arc::new(AtomicBool::new(false));
+        let stop = SharedStop(flag.clone());
+        let mut host = MockHost::new(2000, 1000, 0);
+        host.monitors = monitors();
+        *host.cursor.lock().unwrap() = Some((1100, 700));
+        host.flip_stop_on = Some(("capture", flag));
+        host.move_cursor_on_capture = Some((1000, 600));
+        capture_with_cursor_park_located_stoppable(
+            Rect::new(1050, 600, 1400, 900),
+            &host,
+            Some(&stop),
+        );
+        assert_eq!(
+            *host.events.lock().unwrap(),
+            vec!["cursor:1000,600", "capture:1050", "cursor:1100,700"]
+        );
+        assert_eq!(*host.cursor.lock().unwrap(), Some((1100, 700)));
+
+        // Stop landing inside the monitor enumeration that picks
+        // the park spot: neither park nor capture may start after
+        // the abort, and the unmoved cursor needs no restore.
+        let flag = Arc::new(AtomicBool::new(false));
+        let stop = SharedStop(flag.clone());
+        let mut host = MockHost::new(2000, 1000, 0);
+        host.monitors = monitors();
+        *host.cursor.lock().unwrap() = Some((1100, 700));
+        host.flip_stop_on = Some(("monitors", flag));
+        let cap = capture_with_cursor_park_located_stoppable(
+            Rect::new(1050, 600, 1400, 900),
+            &host,
+            Some(&stop),
+        );
+        assert!(cap.is_none());
+        assert!(host.events.lock().unwrap().is_empty());
+        assert_eq!(*host.cursor.lock().unwrap(), Some((1100, 700)));
+    }
+
+    #[test]
+    fn cursor_park_target_monitor_union_cases() {
+        let bounds = Rect::new(0, 0, 2000, 1000);
+        let region = Rect::new(1050, 600, 1400, 900);
+        let diagonal = [Rect::new(0, 0, 1000, 500), Rect::new(1000, 500, 2000, 1000)];
+        // Plain target (950, 600) is in the dead zone; nearest
+        // on-monitor point outside the region wins.
+        assert_eq!(
+            cursor_park_target(region, bounds, Some(&diagonal)),
+            (1000, 600)
+        );
+        // Unknown or unusable monitor rects keep the plain target.
+        assert_eq!(cursor_park_target(region, bounds, None), (950, 600));
+        assert_eq!(cursor_park_target(region, bounds, Some(&[])), (950, 600));
+        assert_eq!(
+            cursor_park_target(region, bounds, Some(&[Rect::new(5, 5, 5, 9)])),
+            (950, 600)
+        );
+        // A plain target already on a monitor outside the region
+        // is unchanged.
+        assert_eq!(
+            cursor_park_target(
+                Rect::new(150, 10, 250, 60),
+                Rect::new(0, 0, 300, 100),
+                Some(&[Rect::new(0, 0, 300, 100)]),
+            ),
+            (50, 10)
+        );
+        // Region covering every monitor: no on-monitor point
+        // outside it exists, so the nearest on-monitor point to
+        // the plain target (300, 0) is used.
+        assert_eq!(
+            cursor_park_target(
+                Rect::new(0, 0, 200, 100),
+                Rect::new(0, 0, 200, 100),
+                Some(&[Rect::new(0, 0, 100, 50), Rect::new(100, 50, 200, 100)]),
+            ),
+            (199, 50)
+        );
+        // Negative-origin union: plain target (-50, 600) is below
+        // the left monitor and left of the right one (dead zone);
+        // nearest valid point is the right monitor's left edge.
+        assert_eq!(
+            cursor_park_target(
+                Rect::new(50, 600, 400, 900),
+                Rect::new(-1000, -500, 1000, 1000),
+                Some(&[Rect::new(-1000, -500, 0, 500), Rect::new(0, 0, 1000, 1000),]),
+            ),
+            (0, 600)
         );
     }
 
