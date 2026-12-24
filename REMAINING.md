@@ -7,6 +7,28 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Three more audit slices merged 2026-12-24
+  (merged head 0636e7b1, targeted green `-j1`:
+  engine playback 88/0, engine command_parsers
+  15/0, app schtasks 17/0), rotating to less-mined
+  areas: loading the next macro no longer blocks
+  forever on a run paused inside REPEAT or wipes
+  its live loop counter — the snapshot is pending
+  until the next start promotes it, and resume
+  finishes the old macro intact; Keyboard lines
+  accept the key names the app itself displays
+  (PgUp/PgDn/Ins/Del) plus Backspace/CapsLock/
+  ScrollLock/Esc/Spacebar/bare modifiers instead
+  of silently loading key 0 and losing intent on
+  save; the Windows schtasks drift probe now
+  date-checks a recurring StartBoundary, so a
+  dormant future-dated task no longer reads
+  Applied and an early boundary heals. Residuals:
+  flow_edges breakpoint rig test red on base
+  (test latch, not product), key aliases not yet
+  in the edit-dialog/abortkey name path, schtasks
+  EndBoundary/Duration probe, DOC-20, maintainer
+  decisions, glyph/halftone oracle.
+- Three more audit slices merged 2026-12-24
   (merged head c635b137, targeted green `-j1`:
   engine recording 92/0, engine clipboard
   145/0 +8 X11-ignored, app first_run 23/0):
