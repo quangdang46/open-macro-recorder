@@ -233,45 +233,78 @@ fn is_mouse_click_code(code: MouseEventCodes, swapped: bool) -> bool {
     }
 }
 
-/// Port of `RecordingTrimmer.RemoveLastKeyEvent` — drops the hotkey's own
-/// key event when pausing/aborting. Scans only the last ~10 commands,
-/// removes modifier key events unconditionally and the FIRST
-/// non-modifier keyboard event found. Modifiers are the sided
-/// VK 160-165 plus generic Shift/Ctrl/Alt (VK 16/17/18) and
-/// Win/Command (VK 91/92): injected input can feed a synthetic
-/// generic trigger chord to the hook verbatim, and treating its
-/// modifier as the first non-modifier (or leaving it behind
-/// once the trigger key consumed that slot) would orphan the
-/// modifier down. Returns whether a key event was
-/// removed (the specified returns void; callers/UI may want the flag).
+/// Drops the hotkey's own key event when pausing/aborting. Scans
+/// only the last ~10 commands, removes modifier key events and
+/// the FIRST non-modifier keyboard event found. Modifiers are
+/// the sided VK 160-165 plus generic Shift/Ctrl/Alt (VK 16/17/18)
+/// and Win/Command (VK 91/92): injected input can feed a
+/// synthetic generic trigger chord to the hook verbatim, and
+/// treating its modifier as the first non-modifier (or leaving
+/// it behind once the trigger key consumed that slot) would
+/// orphan the modifier down. Returns whether a key event was
+/// removed.
 ///
-/// Gated on `Settings.EnableKeyboardRecording` like the specified behaviour.
+/// The scan reaches index 0 on a short list: pausing before
+/// anything genuine was recorded leaves
+/// only the trigger chord (a bare trigger, modifier + trigger,
+/// or the chord split by its delay), and leaving it in place
+/// would let pause-held pairing synthesize its releases into a
+/// recorded tap. Callers only trim on the pause/stop hotkey
+/// path with the gate pinned at the trigger press, so the tail
+/// non-modifier is the trigger, never a genuine key; a modifier
+/// at index 0 is the one ambiguous case — it also starts a
+/// genuine chord — so it is removed only when no genuine
+/// content (a kept key, click, wheel, or other command; delays
+/// and bare mouse moves do not count) would lose its modifier.
+///
+/// Gated on `Settings.EnableKeyboardRecording`.
 pub fn remove_last_key_event(
     commands: &mut Vec<SharedCommand>,
     enable_keyboard_recording: bool,
 ) -> bool {
-    // Specified guard: `num <= 1` (i.e. fewer than 3 commands) -> nothing to trim.
-    if commands.len() <= 2 || !enable_keyboard_recording {
+    if commands.is_empty() || !enable_keyboard_recording {
         return false;
     }
     let count = commands.len();
-    let mut num = count - 1;
     let mut removed = false;
-    // `num > count - 10` in C# int arithmetic; `num + 10 > count` is the
-    // underflow-free usize equivalent (also true for all num when count < 10).
-    while num > 0 && num + 10 > count {
+    let mut any_removed = false;
+    // Last ~10 commands: `num + 10 > count` is the
+    // underflow-free usize form of the window bound, and it
+    // admits index 0 when the list is short enough that the
+    // chord-only cases above fall inside the window.
+    for num in (0..count).rev() {
+        if num + 10 <= count {
+            break;
+        }
         if let Some((key_code, _event)) = keyboard_info(&commands[num]) {
-            let is_modifier = Recorder::is_modifier_vk(key_code);
-            if is_modifier {
+            if Recorder::is_modifier_vk(key_code) {
+                if num == 0 && has_genuine_content(&commands[1..]) {
+                    continue;
+                }
+                any_removed = true;
                 commands.remove(num);
             } else if !removed {
                 removed = true;
+                any_removed = true;
                 commands.remove(num);
             }
         }
-        num -= 1;
     }
-    removed
+    any_removed
+}
+
+/// Whether any command is genuine recorded content a leading
+/// modifier could belong to — see [`remove_last_key_event`].
+/// Delays, bare mouse moves, and modifier key events alone do
+/// not make the leading modifier a genuine chord.
+fn has_genuine_content(commands: &[SharedCommand]) -> bool {
+    commands.iter().any(|cmd| {
+        if let Some((key_code, _event)) = keyboard_info(cmd) {
+            return !Recorder::is_modifier_vk(key_code);
+        }
+        let cmd = cmd.lock().unwrap_or_else(|e| e.into_inner());
+        !cmd.is_delay_command() && cmd.mouse_event_code() != Some(MouseEventCodes::Move)
+    })
 }
 
 /// Port of `RecordingTrimmer.RemoveLastMouseClicks` — drops up to 2 click
@@ -3121,6 +3154,153 @@ mod tests {
         let mut cmds2 = vec![mk(0x41), mk(0x42), mk(0x43)];
         assert!(!remove_last_key_event(&mut cmds2, false));
         assert_eq!(cmds2.len(), 3);
+    }
+
+    /// Pausing (or stopping) before anything genuine was recorded
+    /// leaves only the trigger chord in the list: the trim must
+    /// still remove it whole, or pause-held pairing later
+    /// synthesizes its releases and the macro gains a trigger
+    /// tap the user never meant to record. A genuine event ahead
+    /// of the chord — including a genuine modifier chorded with
+    /// a kept key/click — must survive.
+    #[test]
+    fn trim_last_key_event_trims_chord_that_is_whole_list() {
+        let mk = |vk: i32| {
+            shared_cmd(KeyboardCommand {
+                key_code: vk,
+                key_event_type: KeyboardEventType::KeyDown,
+            })
+        };
+        let delay = || {
+            shared_cmd(DelayCommand {
+                pause_in_milliseconds: 5,
+                randomize: false,
+                randomize_milliseconds: 0,
+            })
+        };
+        let vks = |cmds: &[SharedCommand]| -> Vec<i32> {
+            cmds.iter()
+                .filter_map(keyboard_info)
+                .map(|(c, _)| c)
+                .collect()
+        };
+
+        // Chord alone, bare trigger alone, delay + trigger,
+        // modifier split from the trigger by its delay, and a
+        // two-modifier chord: nothing but the trigger (and any
+        // delay) is in the list, so nothing key-like remains.
+        for (mut cmds, want_len) in [
+            (vec![mk(162), mk(0x52)], 0),
+            (vec![mk(0x52)], 0),
+            (vec![delay(), mk(0x52)], 1),
+            (vec![mk(162), delay(), mk(0x52)], 1),
+            (vec![mk(160), mk(162), mk(0x52)], 0),
+        ] {
+            assert!(remove_last_key_event(&mut cmds, true));
+            assert_eq!(cmds.len(), want_len);
+            assert_eq!(vks(&cmds), Vec::<i32>::new());
+        }
+
+        // Genuine key ahead of a bare trigger: only the trigger goes.
+        let mut cmds = vec![mk(0x41), mk(0x52)];
+        assert!(remove_last_key_event(&mut cmds, true));
+        assert_eq!(vks(&cmds), vec![0x41]);
+
+        // Genuine modifier chorded with a kept key: the modifier
+        // at index 0 belongs to the genuine chord, not the
+        // trigger, and stays.
+        let mut cmds = vec![
+            mk(162),
+            mk(0x41),
+            shared_cmd(KeyboardCommand {
+                key_code: 0x41,
+                key_event_type: KeyboardEventType::KeyUp,
+            }),
+            mk(0x52),
+        ];
+        assert!(remove_last_key_event(&mut cmds, true));
+        assert_eq!(vks(&cmds), vec![162, 0x41, 0x41]);
+
+        // Same for a genuine modifier held over a kept click.
+        let click = |code: MouseEventCodes| {
+            shared_cmd(MouseCommand {
+                mouse_event_code: code,
+                ..Default::default()
+            })
+        };
+        let mut cmds = vec![
+            mk(162),
+            click(MouseEventCodes::LeftButtonDown),
+            click(MouseEventCodes::LeftButtonUp),
+            mk(0x52),
+        ];
+        assert!(remove_last_key_event(&mut cmds, true));
+        assert_eq!(vks(&cmds), vec![162]);
+        assert_eq!(cmds.len(), 3);
+
+        // Disabled gate: even a chord-only list is untouched.
+        let mut cmds = vec![mk(162), mk(0x52)];
+        assert!(!remove_last_key_event(&mut cmds, false));
+        assert_eq!(vks(&cmds), vec![162, 0x52]);
+    }
+
+    /// End to end: record starts, the pause chord is the first
+    /// thing recorded, pause + trim, then resume and record a
+    /// genuine pair — the finished macro is the genuine pair
+    /// only, with no synthesized trigger tap. Stopping while
+    /// still paused likewise pairs nothing, while a genuine
+    /// holder ahead of the chord still pairs at stop.
+    #[test]
+    fn pause_with_only_trigger_chord_recorded_keeps_no_tap() {
+        let keys = |cmds: &[SharedCommand]| -> Vec<(i32, KeyboardEventType)> {
+            cmds.iter().filter_map(keyboard_info).collect()
+        };
+
+        let (mut rec, mut host, settings) = started_recorder(0);
+        rec.on_key_event(162, KeyboardEventType::KeyDown, &host, &settings);
+        host.tick_ms = 1;
+        rec.on_key_event(0x52, KeyboardEventType::KeyDown, &host, &settings);
+        rec.pause();
+        rec.trim_last_key_event(&settings);
+        assert_eq!(rec.command_count(), 0);
+        host.tick_ms = 100;
+        rec.resume(&host);
+        host.tick_ms = 110;
+        rec.on_key_event(0x41, KeyboardEventType::KeyDown, &host, &settings);
+        host.tick_ms = 120;
+        rec.on_key_event(0x41, KeyboardEventType::KeyUp, &host, &settings);
+        assert_eq!(
+            keys(&rec.stop()),
+            vec![
+                (0x41, KeyboardEventType::KeyDown),
+                (0x41, KeyboardEventType::KeyUp),
+            ]
+        );
+
+        // Stop while still paused: no trigger tap is synthesized.
+        let (mut rec, mut host, settings) = started_recorder(0);
+        rec.on_key_event(162, KeyboardEventType::KeyDown, &host, &settings);
+        host.tick_ms = 1;
+        rec.on_key_event(0x52, KeyboardEventType::KeyDown, &host, &settings);
+        rec.pause();
+        rec.trim_last_key_event(&settings);
+        assert_eq!(keys(&rec.stop()), Vec::new());
+
+        // Genuine holder ahead of the chord: it alone pairs.
+        let (mut rec, mut host, settings) = started_recorder(0);
+        rec.on_key_event(0x41, KeyboardEventType::KeyDown, &host, &settings);
+        rec.on_key_event(162, KeyboardEventType::KeyDown, &host, &settings);
+        host.tick_ms = 1;
+        rec.on_key_event(0x52, KeyboardEventType::KeyDown, &host, &settings);
+        rec.pause();
+        rec.trim_last_key_event(&settings);
+        assert_eq!(
+            keys(&rec.stop()),
+            vec![
+                (0x41, KeyboardEventType::KeyDown),
+                (0x41, KeyboardEventType::KeyUp),
+            ]
+        );
     }
 
     #[test]
