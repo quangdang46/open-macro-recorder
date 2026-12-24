@@ -13,7 +13,10 @@ use crate::command::{
 };
 use crate::host::{PlatformHost, PlaybackHost};
 use crate::primitives::keys_representation;
-use crate::primitives::{canonical_hotkey_vk, is_armable_hotkey_vk, HotkeyModifiers};
+use crate::primitives::{
+    canonical_hotkey_vk, culture_ends_with, is_armable_hotkey_vk, is_collation_ignorable,
+    utf16_units_prefix_len, HotkeyModifiers,
+};
 
 /// Port of `RepeatCommand`. Runtime loop state lives in `RepeatState` on
 /// `CommandContext::repeaters` (the specified keeps it on the command object).
@@ -842,7 +845,7 @@ impl MacroCommand for WaitForWindowCommand {
         // to close (forever at timeout 0). Fail clearly before
         // polling; a stop already set stays silent, like the
         // warning gate below.
-        if self.window_caption.trim().is_empty() {
+        if is_blank_wait_target(&self.window_caption) {
             if ctx.playback.is_stopped() {
                 return None;
             }
@@ -926,17 +929,38 @@ impl MacroCommand for WaitForWindowCommand {
     }
 }
 
-/// Whether a WAIT FOR PROCESS name names nothing: blank, or only
-/// whitespace around the trailing ".exe" the matcher strips before
-/// matching (so ".exe" alone strips to the empty pattern, which
-/// matches every running process). Shared by playback and the edit
+/// Whether a WAIT target names nothing: empty, or only whitespace
+/// and collation-ignorable chars (soft hyphen, zero-width space —
+/// paste artefacts `trim` does not remove). Such a caption/name is
+/// invisible in the command list and no real window title or
+/// process name contains it, so an appear wait would hang for the
+/// full timeout (forever at 0) and a disappear wait would return
+/// at once, both indistinguishable from a real result.
+fn is_blank_wait_target(s: &str) -> bool {
+    s.chars()
+        .all(|c| c.is_whitespace() || is_collation_ignorable(c))
+}
+
+/// Whether a WAIT FOR PROCESS name names nothing: blank (see
+/// [`is_blank_wait_target`]), or only blank around the trailing
+/// ".exe" the matcher strips before matching (so ".exe" alone
+/// strips to the empty pattern, which matches every running
+/// process). The strip mirrors the matcher's exactly —
+/// culture-sensitive ends-with (ignorables inside/after the
+/// suffix are skipped) cutting the last four UTF-16 units — so
+/// ".e\u{AD}xe" and ".exe\u{AD}" are caught too: both strip to a
+/// lone ".", match-all as a regex and any dotted process as a
+/// wildcard, as does "..exe". Shared by playback and the edit
 /// dialog so a name the dialog accepts never errors at playback.
 pub fn wait_process_name_is_blank(name: &str) -> bool {
-    let stripped = match name.get(name.len().saturating_sub(4)..) {
-        Some(suffix) if suffix.eq_ignore_ascii_case(".exe") => &name[..name.len() - 4],
-        _ => name,
-    };
-    stripped.trim().is_empty()
+    if culture_ends_with(&name.to_lowercase(), ".exe") {
+        let total_units: usize = name.chars().map(char::len_utf16).sum();
+        let keep = utf16_units_prefix_len(name, total_units.saturating_sub(4));
+        let stripped = &name[..keep];
+        stripped == "." || is_blank_wait_target(stripped)
+    } else {
+        is_blank_wait_target(name)
+    }
 }
 
 /// Port of `WaitForProcessCommand` (`WAIT FOR PROCESS : ...`).
@@ -2513,8 +2537,14 @@ mod tests {
         // blank pattern matches an arbitrary titled window, so
         // appear returned at once and disappear waited for every
         // window to close. Fail clearly before polling, in both
-        // modes; a stop already set stays silent.
-        for caption in ["", "   "] {
+        // modes; a stop already set stays silent. A caption of
+        // only collation-ignorable chars (soft hyphen, zero-width
+        // space — paste artefacts the dialog's trim does not
+        // remove) is blank too: it is invisible in the list and
+        // no real title contains it, so appear would hang for
+        // the full timeout (forever at 0) and disappear would
+        // return at once.
+        for caption in ["", "   ", "\u{AD}", " \u{200B} "] {
             for exists in [true, false] {
                 for regex in [false, true] {
                     let mut f = Fixture::new();
@@ -2544,8 +2574,26 @@ mod tests {
         // pattern that matches every running process: appear
         // returned at once and disappear waited for every process
         // to exit. Fail clearly before polling, in both modes; a
-        // stop already set stays silent.
-        for name in ["", "   ", "\t", ".exe", ".EXE", " .exe"] {
+        // stop already set stays silent. The matcher's suffix
+        // strip is culture-sensitive and cuts the last four
+        // UTF-16 units, so an ignorable inside/after ".exe"
+        // (".e\u{AD}xe", ".exe\u{AD}") and "..exe" all strip to
+        // a lone "." — match-all as a regex, any dotted process
+        // as a wildcard — and an ignorable-only name is invisible
+        // and matches nothing; all are blank here too.
+        for name in [
+            "",
+            "   ",
+            "\t",
+            ".exe",
+            ".EXE",
+            " .exe",
+            "\u{AD}",
+            "\u{AD}.exe",
+            ".e\u{AD}xe",
+            ".exe\u{AD}",
+            "..exe",
+        ] {
             for exists in [true, false] {
                 for regex in [false, true] {
                     let mut f = Fixture::new();
@@ -2571,6 +2619,18 @@ mod tests {
         f.playback.stopped.set(true);
         WaitForProcessCommand::new().process(&mut f.ctx());
         assert!(f.host.last_process_name.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn wait_process_name_blank_check_keeps_real_names() {
+        // Controls for the blank guard above: real names, explicit
+        // match-any spellings and a dotted name whose strip leaves
+        // more than the lone dot all stay saveable/runnable.
+        for name in [
+            "foo", "foo.exe", "FOO.EXE", "*", ".*", ".foo.exe", "a b.exe",
+        ] {
+            assert!(!wait_process_name_is_blank(name), "name {name:?}");
+        }
     }
 
     #[test]
