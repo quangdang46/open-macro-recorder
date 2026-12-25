@@ -7,6 +7,23 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-25 (merged head
+  debedec0, targeted green `-j1`: engine caption/wait/window
+  NUL 4/0, app compile bin 31/0): compile CLI now rejects
+  an explicit Win-key --abortkey/--pausekey (vk 91/92, any
+  spelling) with a clear error instead of compiling an exe
+  whose trailer silently has no hotkey; title/process
+  regex captions with a grouped, optional or classed
+  literal NUL are accepted when a NUL-free witness string
+  is generated and verified against the playback regex
+  engine, while every unverifiable or NUL-only spelling
+  still refuses. Residuals: in-memory Settings pushed
+  directly to registration still arm vk 91/92; regex
+  spellings without a generatable witness (backreference,
+  most \p{...}, huge repetition, deep nesting) still
+  refuse conservatively; DOC-20, maintainer decisions,
+  glyph/halftone oracle.
+
+- Two more audit slices merged 2026-12-25 (merged head
   8931155f, targeted green `-j1` under Xvfb: engine
   trailer_ 12/0 + caption/wait/window NUL 5/0, ui nul
   13/0): a hand-edited compiled-EXE trailer binding
