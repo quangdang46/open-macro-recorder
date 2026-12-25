@@ -250,10 +250,15 @@ enum StopTrim {
     KeyEvent,
     /// `tbtnStop_MouseUp` — `RemoveLastMouseClicks` before stop.
     MouseClicks,
-    /// OS close of the strip window merges directly; the trims live
-    /// in the button/hotkey handlers that precede it, so a bare
-    /// close trims nothing.
-    None,
+    /// OS close of the strip window. A bare close (taskbar menu)
+    /// trims nothing, but the keyboard close chord (Alt+F4) was
+    /// itself recorded before the close request arrived — leaving
+    /// it would end the macro with an unmatched Alt+F4 press that
+    /// closes the foreground window at playback. Trim that
+    /// identified chord, and only while its F4 press is still the
+    /// tail key event with no release drained: a balanced Alt+F4
+    /// tap ahead of a mouse close is genuine recorded content.
+    WindowClose,
 }
 
 /// Which configured hotkey fired — keeps `register_hotkey` callbacks small
@@ -1189,6 +1194,41 @@ impl Inner {
             .with_recorder(|rec| rec.trim_last_key_event_for_trigger(&settings, Some(trigger)));
     }
 
+    /// Trim the Alt+F4 chord that closed the record strip (see
+    /// `StopTrim::WindowClose`). The close request fires on the F4
+    /// press, so the chord's signature in the recorded list is an
+    /// F4 `KeyDown` as the tail key event, still unmatched — the
+    /// releases are gated by the stop itself. Anything else (a
+    /// balanced Alt+F4 tap, another key last) means the close came
+    /// from elsewhere and the tail is genuine content.
+    fn trim_window_close_chord(&self) {
+        const VK_F4: i32 = 0x73;
+        let tail_is_f4_press = lock(&self.recorder)
+            .as_ref()
+            .map(|rec| {
+                rec.commands()
+                    .iter()
+                    .rev()
+                    .find_map(|cmd| {
+                        cmd.lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .keyboard_key_info()
+                    })
+                    .is_some_and(|(vk, event)| vk == VK_F4 && event == KeyboardEventType::KeyDown)
+            })
+            .unwrap_or(false);
+        if !tail_is_f4_press {
+            return;
+        }
+        let settings = self.settings();
+        let trigger = TriggerChord {
+            key: VK_F4,
+            modifiers: HotkeyModifiers::ALT,
+        };
+        let _ = self
+            .with_recorder(|rec| rec.trim_last_key_event_for_trigger(&settings, Some(trigger)));
+    }
+
     fn trim_last_mouse_clicks(&self) {
         let settings = self.settings();
         let host = self.host.clone();
@@ -1921,7 +1961,7 @@ impl Inner {
             match trim {
                 StopTrim::KeyEvent => self.trim_last_key_event(),
                 StopTrim::MouseClicks => self.trim_last_mouse_clicks(),
-                StopTrim::None => {}
+                StopTrim::WindowClose => self.trim_window_close_chord(),
             }
         }
         let recorded = {
@@ -3288,7 +3328,7 @@ impl RecorderApp {
     /// recorder slot is not stored yet at that point, so
     /// `is_recording` alone would wrongly allow the hide).
     pub fn record_strip_close_requested(&self) -> bool {
-        self.inner.finish_recording_trimmed_pub(StopTrim::None);
+        self.inner.finish_recording_trimmed_pub(StopTrim::WindowClose);
         !self.inner.is_recording() && !self.inner.record_start_in_progress()
     }
 
@@ -3711,7 +3751,7 @@ mod tests {
         // with the main window hidden and no stop control left —
         // the shell tick's shown-latch never re-showed the strip.
         // Closing the strip must finish the session exactly like
-        // Stop, minus the button/hotkey trims.
+        // Stop; a bare close keeps the recorded tail as-is.
         let (app, _host) = test_app();
         // A close landing while a start is still in flight (recorder
         // slot not stored yet) must keep the window shown.
@@ -3743,6 +3783,40 @@ mod tests {
         assert!(app.record_strip_close_requested());
         assert!(!app.is_recording());
         assert!(app.main_window_visible());
+    }
+
+    #[test]
+    fn record_strip_alt_f4_close_trims_the_close_chord() {
+        // Alt+F4 on the focused strip is recorded before the close
+        // request arrives (the input tap sees it like any other
+        // key). Merging it verbatim would end the macro with an
+        // unmatched Alt+F4 press, closing the foreground window
+        // at playback — the close path trims that identified
+        // chord. A balanced Alt+F4 tap recorded earlier is
+        // genuine content and survives a later bare close.
+        let (app, _host) = test_app();
+        assert_eq!(app.record_start_replace(), RecordStartOutcome::Started);
+        app.record_key_event(0x41, KeyboardEventType::KeyDown);
+        app.record_key_event(0x41, KeyboardEventType::KeyUp);
+        // The close chord: presses recorded, releases gated by
+        // the stop the close request triggers.
+        app.record_key_event(0xA4, KeyboardEventType::KeyDown);
+        app.record_key_event(0x73, KeyboardEventType::KeyDown);
+        assert!(app.record_strip_close_requested());
+        assert!(!app.is_recording());
+        assert_eq!(app.command_count(), 2, "only the genuine A tap remains");
+        let merges = app.take_record_merges();
+        assert_eq!(merges.len(), 1);
+        assert_eq!(merges[0].recorded_count, 2);
+
+        // Balanced genuine Alt+F4 tap, then a bare close: kept.
+        assert_eq!(app.record_append(), RecordStartOutcome::Started);
+        app.record_key_event(0xA4, KeyboardEventType::KeyDown);
+        app.record_key_event(0x73, KeyboardEventType::KeyDown);
+        app.record_key_event(0x73, KeyboardEventType::KeyUp);
+        app.record_key_event(0xA4, KeyboardEventType::KeyUp);
+        assert!(app.record_strip_close_requested());
+        assert_eq!(app.command_count(), 6, "balanced Alt+F4 tap is genuine");
     }
 
     #[test]
