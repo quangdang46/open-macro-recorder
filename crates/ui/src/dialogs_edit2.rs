@@ -102,7 +102,7 @@ use crate::dialogs_edit1::impl_focus_field;
 use crate::dialogs_edit1::{
     multiline_text, notify_reject_focus, preserved_path_field, preserved_single_line_field,
     preserved_text_field, preserved_trimmed_field, process_names_for_dialog,
-    reject_caption_unrepresentable, reject_escaped_field_unrepresentable,
+    reject_caption_nul, reject_caption_unrepresentable, reject_escaped_field_unrepresentable,
     reject_escaped_last_field_unrepresentable, reject_field_separator, reject_last_field_separator,
     reject_trailing_nul, reject_unmatchable_regex, single_line_text, window_titles_for_dialog,
     DialogReject, EditDialogHooks, FocusField, NotifyRequest,
@@ -905,6 +905,7 @@ impl WindowTitleDraft {
                 focus: "windows",
             });
         }
+        reject_caption_nul(&caption.stored)?;
         if caption.needs_representability_check() {
             reject_caption_line_break(&self.window_title_text)?;
             reject_caption_unrepresentable(&caption.stored)?;
@@ -1200,6 +1201,7 @@ impl MoveWndDraft {
         if normal && ((w == 0 && !keep_w) || (h == 0 && !keep_h)) {
             return Err(DialogReject::Message(INVALID_SIZE_MESSAGE));
         }
+        reject_caption_nul(&caption.stored)?;
         if caption.needs_representability_check() {
             reject_caption_line_break(&self.window_title_text)?;
             reject_caption_unrepresentable(&caption.stored)?;
@@ -1312,6 +1314,7 @@ impl IfProcessDraft {
             });
         }
         let name = preserved_text_field(&prev.process_name, &self.process_name_text);
+        reject_caption_nul(&name.stored)?;
         if name.needs_representability_check() {
             reject_caption_unrepresentable(&name.stored)?;
         }
@@ -3678,6 +3681,72 @@ mod tests {
                     "IF PROCESS EXISTS : orig : 0"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn caption_drafts_reject_stored_nul_on_untouched_ok() {
+        // A stored NUL caption/name (hand-edited file) must not
+        // survive an untouched OK silently: it can never match
+        // at playback. The line-break spelling matters: a
+        // stored value carrying both CRLF and a NUL normalises
+        // differently from its stored form, so it counted as
+        // "preserved" and skipped the gated representability
+        // check that carried the NUL refusal (and the
+        // line-break refusal with it).
+        for (stored, field) in [
+            ("My App\0", "My App\0"),
+            ("My\r\nApp\0", "My App\0"),
+            ("My\nApp\0", "My App\0"),
+        ] {
+            let cmd = shared(CloseWindowCommand {
+                window_caption: stored.into(),
+                treat_as_regex: false,
+            });
+            assert!(
+                matches!(
+                    WindowTitleDraft {
+                        window_title_text: field.into(),
+                        treat_as_regex: false,
+                    }
+                    .commit(&cmd),
+                    Err(DialogReject::Message(_))
+                ),
+                "stored caption {stored:?} must be rejected"
+            );
+            assert!(lock_command(&cmd).unwrap().to_line().contains(stored));
+
+            let cmd = shared(MoveWindowCommand {
+                window_caption: stored.into(),
+                treat_as_regex: false,
+                state: 0,
+                rect: Rect::new(0, 0, 10, 10),
+            });
+            let mut d = MoveWndDraft::load(&*lock_command(&cmd).unwrap()).unwrap();
+            d.window_title_text = field.into();
+            d.x_text = "5".into(); // other-field edit
+            assert!(
+                matches!(d.commit(&cmd), Err(DialogReject::Message(_))),
+                "stored move caption {stored:?} must be rejected"
+            );
+            assert!(lock_command(&cmd).unwrap().to_line().contains(stored));
+
+            let cmd = shared(IfProcessExistsCommand {
+                process_name: stored.into(),
+                treat_as_regex: false,
+            });
+            assert!(
+                matches!(
+                    IfProcessDraft {
+                        process_name_text: field.into(),
+                        treat_as_regex: false,
+                    }
+                    .commit(&cmd),
+                    Err(DialogReject::Message(_))
+                ),
+                "stored process {stored:?} must be rejected"
+            );
+            assert!(lock_command(&cmd).unwrap().to_line().contains(stored));
         }
     }
 

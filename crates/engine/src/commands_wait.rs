@@ -852,6 +852,17 @@ impl MacroCommand for WaitForWindowCommand {
             }
             panic!("WAIT FOR WINDOW: window caption is empty");
         }
+        // A NUL-bearing caption (hand-edited file; the dialog
+        // rejects it) names no real title either: appear mode
+        // would wait out the full timeout — forever at 0 — and
+        // disappear mode would return at once. Fail clearly
+        // before polling, like the blank caption above.
+        if self.window_caption.contains('\0') {
+            if ctx.playback.is_stopped() {
+                return None;
+            }
+            panic!("WAIT FOR WINDOW: window caption contains a NUL character");
+        }
         // An invalid / .NET-only regex makes every backend poll
         // silent-false: appear mode then waits out the full timeout
         // (forever at timeout 0) and disappear mode returns
@@ -1016,6 +1027,17 @@ impl MacroCommand for WaitForProcessCommand {
                 return None;
             }
             panic!("WAIT FOR PROCESS: process name is empty");
+        }
+        // A NUL-bearing name (hand-edited file; the dialog
+        // rejects it) names no real process either: appear mode
+        // would wait out the full timeout — forever at 0 — and
+        // disappear mode would return at once. Fail clearly
+        // before polling, like the blank name above.
+        if self.process_name.contains('\0') {
+            if ctx.playback.is_stopped() {
+                return None;
+            }
+            panic!("WAIT FOR PROCESS: process name contains a NUL character");
         }
         // C# calls `IfProcessExistsCommand.FindProcessByName(ProcessName,
         // TreatAsRegex)` directly — the shared matcher strips ONE
@@ -2678,6 +2700,61 @@ mod tests {
         let mut f = Fixture::new();
         f.playback.stopped.set(true);
         WaitForProcessCommand::new().process(&mut f.ctx());
+        assert!(f.host.last_process_name.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn wait_nul_caption_and_process_error_without_polling() {
+        // Hand-edited NUL caption/name (the dialogs reject it;
+        // a middle field, so it round-trips save/reload): no
+        // window title or process name contains a NUL, so
+        // appear mode waited out the full timeout — forever at
+        // 0 — and disappear mode returned at once. Fail clearly
+        // before polling, in both modes; a stop already set
+        // stays silent.
+        for bad in ["\0orig", "or\0ig", "orig\0"] {
+            for exists in [true, false] {
+                for regex in [false, true] {
+                    let mut f = Fixture::new();
+                    f.host.window_exists_result = true;
+                    let mut cmd = WaitForWindowCommand::new();
+                    cmd.window_caption = bad.to_string();
+                    cmd.exists = exists;
+                    cmd.treat_as_regex = regex;
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        cmd.process(&mut f.ctx());
+                    }));
+                    assert!(result.is_err(), "caption {bad:?} exists={exists}");
+                    assert_eq!(f.host.window_exists_calls.load(Ordering::SeqCst), 0);
+
+                    let mut f = Fixture::new();
+                    f.host.process_exists_result = true;
+                    *f.host.last_process_name.lock().unwrap() = "sentinel".to_string();
+                    let mut cmd = WaitForProcessCommand::new();
+                    cmd.process_name = bad.to_string();
+                    cmd.exists = exists;
+                    cmd.treat_as_regex = regex;
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        cmd.process(&mut f.ctx());
+                    }));
+                    assert!(result.is_err(), "process {bad:?} exists={exists}");
+                    assert_eq!(
+                        f.host.last_process_name.lock().unwrap().clone(),
+                        "sentinel",
+                        "process {bad:?} was polled"
+                    );
+                }
+            }
+        }
+        let mut f = Fixture::new();
+        f.playback.stopped.set(true);
+        let mut cmd = WaitForWindowCommand::new();
+        cmd.window_caption = "or\0ig".to_string();
+        cmd.process(&mut f.ctx());
+        assert_eq!(f.host.window_exists_calls.load(Ordering::SeqCst), 0);
+        let mut cmd = WaitForProcessCommand::new();
+        cmd.process_name = "or\0ig".to_string();
+        cmd.process(&mut f.ctx());
         assert!(f.host.last_process_name.lock().unwrap().is_empty());
     }
 
