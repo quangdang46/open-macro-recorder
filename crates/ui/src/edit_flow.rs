@@ -14370,4 +14370,122 @@ mod tests {
             MenuOutcome::Handled
         ));
     }
+    #[test]
+    fn command_list_ops_keep_selection_dirty_and_undo_invariants() {
+        // Deterministic xorshift walk over list ops: selection stays
+        // sorted/in-range, dirty tracks saved content, and undo/redo
+        // round-trips restore the exact lines.
+        let mut seed: u64 = 0x9e3779b97f4a7c15;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for trial in 0..60 {
+            let mut state = state_with_commands(&[
+                "IF MESSAGE : q",
+                "COMMENT : a",
+                "DELAY : 10",
+                "ELSE",
+                "COMMENT : b",
+                "ENDIF",
+                "REPEAT : 2",
+                "DELAY : 20",
+                "ENDREPEAT",
+                "COMMENT : tail",
+                "Mouse : 10 : 20 : Move : 0 : 0 : 0",
+            ]);
+            let mut history: Vec<String> = Vec::new();
+            for step in 0..120 {
+                let len = state.collection().len();
+                let op = rnd() % 20;
+                history.push(format!("t{trial} s{step} op{op} len{len} sel{:?} cur{:?} lines{:?}",
+                    state.selection(), state.current_index(), state.collection().to_lines()));
+                match op {
+                    0 => { // random selection
+                        let mut sel = Vec::new();
+                        for i in 0..len { if rnd() % 3 == 0 { sel.push(i); } }
+                        state.set_selection(&sel);
+                        state.selection_anchor = sel.first().copied();
+                        state.set_current_index(sel.first().copied());
+                    }
+                    1 => state.delete_selected(false),
+                    2 => state.cut(),
+                    3 => { state.copy(); }
+                    4 => { state.paste(); }
+                    5 => { let _ = state.move_selected(if rnd() % 2 == 0 { -1 } else { 1 }); }
+                    6 => {
+                        let row = (rnd() % (len as u64 + 2)) as i32 - 1;
+                        state.reorder_drag(row, rnd() % 2 == 0);
+                    }
+                    7 => { state.undo(); }
+                    8 => { state.redo(); }
+                    9 => { let _ = state.insert_command(if rnd() % 2 == 0 { "ELSE" } else { "BREAKPOINT" }); }
+                    10 => state.select_all(),
+                    11 => state.invert_selection(),
+                    12 => state.bulk_set_delays(DelayResetMode::All, (rnd() % 50) as i32),
+                    13 => state.select_none(),
+                    14 => {
+                        state.set_clipboard_text("COMMENT : pasted\nDELAY : 7\nENDIF\n");
+                        state.paste();
+                    }
+                    15 => {
+                        if len > 0 {
+                            let i = (rnd() % len as u64) as usize;
+                            state.on_selection_changed(i, rnd() % 2 == 0, rnd() % 2 == 0);
+                        }
+                    }
+                    16 => state.navigate_key((rnd() % 6) as i32, (rnd() % 4) as i32, 5.0, 0),
+                    17 => state.space_key((rnd() % 4) as i32),
+                    18 => state.bulk_shift_coords(rnd() % 2 == 0, (rnd() % 21) as i32 - 10),
+                    _ => {
+                        state.on_marquee_started();
+                        let a = (rnd() % (len as u64 + 2)) as i32 - 1;
+                        let b = (rnd() % (len as u64 + 2)) as i32 - 1;
+                        state.on_marquee_changed(a.min(b), a.max(b), rnd() % 2 == 0);
+                        if rnd() % 2 == 0 { state.on_marquee_finished(); } else { state.on_marquee_cancelled(); }
+                    }
+                }
+                // Invariants.
+                let len = state.collection().len();
+                let sel = state.selection();
+                assert!(sel.windows(2).all(|w| w[0] < w[1]), "sel sorted dedup {sel:?}\n{}", history.join("\n"));
+                assert!(sel.iter().all(|&i| i < len), "sel in range {sel:?} len {len}\n{}", history.join("\n"));
+                if let Some(a) = state.selection_anchor {
+                    assert!(a < len, "anchor {a} len {len}\n{}", history.join("\n"));
+                }
+                if let Some(c) = state.current_index() {
+                    assert!(c < len, "current {c} len {len}\n{}", history.join("\n"));
+                }
+                // Dirty tracks saved content (no pending dialog here).
+                let expect_dirty = state.saved_text.as_deref()
+                    != Some(AppState::serialize_commands(state.collection().commands()).as_str());
+                assert_eq!(state.dirty(), expect_dirty, "dirty\n{}", history.join("\n"));
+                // Undo then redo must restore the exact lines.
+                let before = state.collection().to_lines();
+                if state.undo() {
+                    assert!(state.redo(), "redo after undo\n{}", history.join("\n"));
+                    assert_eq!(state.collection().to_lines(), before,
+                        "undo+redo lines\n{}", history.join("\n"));
+                }
+                // Redo then undo must restore the exact lines.
+                let before = state.collection().to_lines();
+                if state.redo() {
+                    assert!(state.undo(), "undo after redo\n{}", history.join("\n"));
+                    assert_eq!(state.collection().to_lines(), before,
+                        "redo+undo lines\n{}", history.join("\n"));
+                }
+            }
+            // Undo-all / redo-all roundtrip from the redo tip.
+            while state.redo() {}
+            let tip = state.collection().to_lines();
+            let mut n = 0;
+            while state.undo() { n += 1; assert!(n < 500); }
+            let mut m = 0;
+            while state.redo() { m += 1; assert!(m < 500); }
+            assert_eq!(state.collection().to_lines(), tip,
+                "undo-all/redo-all trial {trial}\n{}", history.join("\n"));
+        }
+    }
 }
