@@ -6,6 +6,24 @@ verified on the target platform.
 
 ## Snapshot (2026-12-17)
 
+- Four more audit slices merged 2026-12-26 (merged head
+  ce82e98c, targeted green `-j1` under Xvfb: ui
+  file_watch_symlink 2/0, url/set_clip 5/0, engine
+  type_text_overlapping 1/0): declining a symlink-retarget
+  file-watch prompt is now noted (no duplicate re-prompt)
+  and the save guard follows retargets; the OPEN URL
+  dialog rejects host-less/bad-port web addresses instead
+  of storing them to fail at playback (untouched stored
+  targets still survive OK); SET CLIPBOARD dialog OK no
+  longer trims padded stored text or traps whitespace-only
+  text; stored TYPE TEXT with overlapping " : "/" :: "
+  separators now writes an encoding that reloads exact
+  instead of corrupting on save (shared last-field writer,
+  so MESSAGE BOX/IF MESSAGE too; texts with no exact
+  encoding keep the standard spelling and dialog refusal).
+  Residuals: DOC-20, maintainer decisions, glyph/halftone
+  oracle.
+
 - Two more audit slices merged 2026-12-26 (merged head
   3636ad03, targeted green `-j1` under Xvfb: app
   playback_strip 12/0, ui file_watch_rearm 1/0): the
