@@ -6,6 +6,35 @@ verified on the target platform.
 
 ## Snapshot (2026-12-17)
 
+- Two more audit slices merged 2026-12-26 (merged head
+  227b6e2a, targeted green `-j1` under Xvfb: engine
+  string-spelling/hotkey-lock/queued 3/0, ui launcher
+  spelling/queued-pause-after-finish 2/0): playback
+  chords now invalidate at natural finish/autoclose
+  (recorder, launcher, headless --play; stopped-strip
+  Play-again re-arms for a fresh press) and dispatch
+  serializes check+action under a reentrant hotkey lock,
+  so a queued press can no longer restart a finished
+  macro or slip past teardown; recording teardown/start
+  and shutdown disarm before the session slot moves.
+  Settings, launcher entries and launcher settings now
+  load one consistent set of unambiguous spellings
+  (decimal/integral-float strings, "true"/"false"/"1"/"0"
+  bools, integral floats, oversize clamped into each
+  field's own rule) instead of defaulting — a disabled
+  launcher entry no longer arms from `Enabled:0.0`/`"0"`,
+  `EnableKeyboardRecording:"false"` no longer records,
+  `AutoStart:1` registers; ambiguous spellings keep
+  per-field fallback, value-preserving heals skip `.bak`,
+  clamped/sanitized originals stay `.bak`-preserved.
+  Residuals: launcher entry/ghost hotkeys have no arming
+  generation (press past the revalidation check can replay
+  after disable/delete/edit); STEP UiRequest can drain
+  behind a modal that opened after the press; padded
+  store keys left foreign; app playback_strip tests flaky
+  pre-existing in this environment; DOC-20, maintainer
+  decisions, glyph/halftone oracle.
+
 - Two more audit slices merged 2026-12-25 (merged head
   ddf31f8b, targeted green `-j1` under Xvfb: engine
   hotkey 37/0, app scheduler spelling 1/0, ui queued
