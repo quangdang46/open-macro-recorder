@@ -1944,10 +1944,15 @@ fn launcher_coerce_bool(value: &serde_json::Value) -> Option<bool> {
 /// platform: the plain string form, or this platform's tagged
 /// unit array (`{"unix": [<bytes>]}` / `{"windows": [<UTF-16
 /// units>]}`) within the load's unit cap. A foreign tag or a
-/// garbage unit array loads as the empty path.
+/// garbage unit array loads as the empty path. A NUL-bearing
+/// spelling (embedded `\u0000` in the string, a 0 unit in the
+/// array) also loads as the empty path — no filesystem allows
+/// NUL in a path, so it can never replay — and counts as not
+/// decodable here so the healing save `.bak`-preserves the
+/// original store.
 fn launcher_entry_path_decodable(value: &serde_json::Value) -> bool {
-    if value.is_string() {
-        return true;
+    if let Some(text) = value.as_str() {
+        return !text.contains('\0');
     }
     let Some(map) = value.as_object() else {
         return false;
@@ -1962,9 +1967,10 @@ fn launcher_entry_path_decodable(value: &serde_json::Value) -> bool {
             return false;
         };
         units.len() <= MAX_ENTRY_PATH_UNITS
-            && units
-                .iter()
-                .all(|u| u.as_u64().is_some_and(|n| u8::try_from(n).is_ok()))
+            && units.iter().all(|u| {
+                u.as_u64()
+                    .is_some_and(|n| n != 0 && u8::try_from(n).is_ok())
+            })
     }
     #[cfg(windows)]
     {
@@ -1972,9 +1978,10 @@ fn launcher_entry_path_decodable(value: &serde_json::Value) -> bool {
             return false;
         };
         units.len() <= MAX_ENTRY_PATH_UNITS
-            && units
-                .iter()
-                .all(|u| u.as_u64().is_some_and(|n| u16::try_from(n).is_ok()))
+            && units.iter().all(|u| {
+                u.as_u64()
+                    .is_some_and(|n| n != 0 && u16::try_from(n).is_ok())
+            })
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -1992,7 +1999,8 @@ fn launcher_entry_path_decodable(value: &serde_json::Value) -> bool {
 /// modifier bits the load masks away, out-of-byte VKs (and the
 /// LWin/RWin codes 91/92, which render as "None" in the capture
 /// control) the load drops to unbound, and entry paths that do
-/// not decode on this platform. Genuinely unknown/future keys
+/// not decode on this platform or bear an embedded NUL (healed
+/// to the empty path). Genuinely unknown/future keys
 /// are NOT lossy: the
 /// ui save keeps top-level ones verbatim from the current
 /// document and per-entry ones ride along with their entry.
@@ -8347,6 +8355,37 @@ mod tests {
         assert_eq!(files, ["/macros/a\0b.mcr", "/a.mcr"]);
         add_recent_file(&mut files, "/b.mcr");
         assert_eq!(files, ["/a.mcr", "/b.mcr"]);
+    }
+
+    #[test]
+    fn launcher_nul_path_document_is_lossy() {
+        // The ui load heals a NUL-bearing entry path to empty
+        // (no filesystem allows NUL in a path, so the row could
+        // never replay); the document must count as lossy so the
+        // healing save `.bak`-preserves the original store,
+        // exactly like an undecodable path. Both spellings: the
+        // plain string and this platform's tagged unit array
+        // with a 0 unit. A clean entry is not lossy.
+        let doc = |path: &str| {
+            format!(
+                "{{\"Hotkeys\":[{{\"Key\":88,\"Modifier\":2,\"Path\":{path},\
+                 \"Enabled\":true}}],\"StartLauncherMinimized\":false}}"
+            )
+        };
+        assert!(!launcher_document_is_lossy(&doc("\"/a.mcr\"")));
+        assert!(!launcher_document_is_lossy(&doc("\"\"")));
+        assert!(launcher_document_is_lossy(&doc("\"/a\\u0000b.mcr\"")));
+        assert!(launcher_document_is_lossy(&doc("\"\\u0000\"")));
+        #[cfg(unix)]
+        {
+            assert!(!launcher_document_is_lossy(&doc("{\"unix\":[47,97]}")));
+            assert!(launcher_document_is_lossy(&doc("{\"unix\":[47,0,97]}")));
+        }
+        #[cfg(windows)]
+        {
+            assert!(!launcher_document_is_lossy(&doc("{\"windows\":[47,97]}")));
+            assert!(launcher_document_is_lossy(&doc("{\"windows\":[47,0,97]}")));
+        }
     }
 
     #[test]
