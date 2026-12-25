@@ -1434,19 +1434,43 @@ impl SetClipDraft {
             Some(EditDialogFields::SetClipboard(f)) => f,
             _ => return Err(DialogReject::WrongCommand),
         };
-        if self.clip_text.trim().is_empty() && !self.prompt_for_value {
-            return Err(DialogReject::MessageFocused {
-                text: INVALID_CLIP_TEXT_MESSAGE,
-                focus: "clip",
-            });
-        }
         // The clip text itself is escaped on write, but the prompt
         // text after it is a raw trailing field whose loader
         // re-joins the split tail, so an interior " : " in the
         // prompt round-trips. Prompting clears the stored text,
         // so only check it when it will be kept.
-        let text = multiline_text(self.clip_text.trim());
-        if !self.prompt_for_value {
+        //
+        // Stored padding / blank lines round-trip through the macro
+        // file and playback puts them on the clipboard verbatim, but
+        // saving trims, so a plain OK (or editing only the prompt)
+        // used to silently rewrite the stored text trimmed — and a
+        // whitespace-only stored text was rejected as blank outright,
+        // trapping the dialog. Judging "untouched" by the trimmed,
+        // CRLF-normalised spelling (the form returns LF for a stored
+        // CRLF) keeps the stored text verbatim on such an OK; a
+        // whitespace-only text counts as untouched only while the
+        // field still holds that exact whitespace, so newly entered
+        // blank text still rejects.
+        let normalized = multiline_text(self.clip_text.trim());
+        let text = if self.prompt_for_value {
+            normalized.clone()
+        } else if normalized.is_empty() {
+            let untouched_whitespace = !prev.text.is_empty()
+                && prev.text.trim().is_empty()
+                && multiline_text(&self.clip_text) == multiline_text(&prev.text);
+            if !untouched_whitespace {
+                return Err(DialogReject::MessageFocused {
+                    text: INVALID_CLIP_TEXT_MESSAGE,
+                    focus: "clip",
+                });
+            }
+            prev.text.clone()
+        } else if normalized == multiline_text(prev.text.trim()) {
+            prev.text.clone()
+        } else {
+            normalized.clone()
+        };
+        if !self.prompt_for_value && text == normalized {
             reject_escaped_field_unrepresentable(&text)?;
         }
         // Raw last field, loader re-joins the tail and the writer
@@ -4614,6 +4638,41 @@ mod tests {
             fields(&cmd),
             EditDialogFields::SetClipboard(ref f)
                 if f.text.is_empty() && f.prompt_for_value && f.prompt_text == "Enter:"
+        ));
+    }
+
+    #[test]
+    fn set_clip_untouched_ok_preserves_padded_and_whitespace_text() {
+        // Stored padding / blank lines round-trip through the macro
+        // file and playback puts them on the clipboard verbatim, so
+        // an OK that only edits the prompt must not trim them away;
+        // a whitespace-only stored text (e.g. a lone line break) is
+        // real payload, not the blank this dialog rejects.
+        for stored in ["  hello\r\n\r\n", "\r\n", "   "] {
+            let cmd = shared(SetClipboardCommand::new(stored));
+            let mut draft = SetClipDraft::load(&*lock_command(&cmd).unwrap()).unwrap();
+            draft.prompt_text = "Enter:".into();
+            draft.commit(&cmd).unwrap();
+            assert!(
+                matches!(
+                    fields(&cmd),
+                    EditDialogFields::SetClipboard(ref f)
+                        if f.text == stored && f.prompt_text == "Enter:"
+                ),
+                "stored {stored:?} must survive an untouched OK"
+            );
+        }
+        // Editing a whitespace-only text into different whitespace
+        // is newly entered blank text and still rejects.
+        let cmd = shared(SetClipboardCommand::new("   "));
+        assert!(matches!(
+            SetClipDraft {
+                clip_text: "  ".into(),
+                prompt_for_value: false,
+                prompt_text: String::new(),
+            }
+            .commit(&cmd),
+            Err(DialogReject::MessageFocused { .. })
         ));
     }
 
