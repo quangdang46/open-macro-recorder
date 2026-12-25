@@ -1650,23 +1650,58 @@ impl RepeatDraft {
         // disabled in the form, and rejecting on its text would wedge
         // OK on a field the user can't edit (E4 principle). Inactive
         // values keep the widget-synced int.
+        //
+        // A stored count/limit outside the spin range loads clamped
+        // for display, but the loader accepts such values and
+        // playback honours them as stored (a random upper of -1
+        // draws 0). While the field still holds exactly that
+        // clamped display, OK keeps the stored value instead of
+        // silently rewriting it to the bound — the inactive limit
+        // included, so editing only the prompt text cannot clamp
+        // it either, like the IF ITERATION / WAIT timeout
+        // preservation. Edited text parses and clamps as before.
         let repeat_count = if self.repeat_mode == 0 {
-            crate::dialogs_edit1::parse_clamped(
-                &self.repeat_count_text,
-                0,
-                REPEAT_COUNT_MAX,
-                "Number of times to repeat",
-            )?
+            if !(0..=REPEAT_COUNT_MAX).contains(&prev.repeat_count)
+                && self.repeat_count_text
+                    == prev.repeat_count.clamp(0, REPEAT_COUNT_MAX).to_string()
+            {
+                prev.repeat_count
+            } else {
+                crate::dialogs_edit1::parse_clamped(
+                    &self.repeat_count_text,
+                    0,
+                    REPEAT_COUNT_MAX,
+                    "Number of times to repeat",
+                )?
+            }
+        } else if !(0..=REPEAT_COUNT_MAX).contains(&prev.repeat_count)
+            && self.repeat_count == prev.repeat_count.clamp(0, REPEAT_COUNT_MAX)
+        {
+            prev.repeat_count
         } else {
             self.repeat_count
         };
         let random_upper_limit = if self.repeat_mode == 3 {
-            crate::dialogs_edit1::parse_clamped(
-                &self.random_upper_limit_text,
-                0,
-                REPEAT_UPPER_MAX,
-                "Random repeat upper limit",
-            )?
+            if !(0..=REPEAT_UPPER_MAX).contains(&prev.random_repeats_upper_limit)
+                && self.random_upper_limit_text
+                    == prev
+                        .random_repeats_upper_limit
+                        .clamp(0, REPEAT_UPPER_MAX)
+                        .to_string()
+            {
+                prev.random_repeats_upper_limit
+            } else {
+                crate::dialogs_edit1::parse_clamped(
+                    &self.random_upper_limit_text,
+                    0,
+                    REPEAT_UPPER_MAX,
+                    "Random repeat upper limit",
+                )?
+            }
+        } else if !(0..=REPEAT_UPPER_MAX).contains(&prev.random_repeats_upper_limit)
+            && self.random_upper_limit == prev.random_repeats_upper_limit.clamp(0, REPEAT_UPPER_MAX)
+        {
+            prev.random_repeats_upper_limit
         } else {
             self.random_upper_limit
         };
@@ -5489,47 +5524,98 @@ mod tests {
     }
 
     #[test]
-    fn repeat_load_clamps_and_ok_writes_back() {
-        // T4 clamp sweep (audit w4 §4.4 / w3-edit-flow-e2e F1):
-        // `txtRepeatCount` designer range is 0..=100000 and
-        // `txtRandomRepeatNumberUpperLimit` 0..=100 (NumericUpDown
-        // default Maximum). `*.Value = <stored>` THROWS on out-of-
-        // range `.mcr` values and the dialog fails to open; this implementation
-        // clamps on load and a later OK writes the CLAMPED values back —
-        // a silent .mcr rewrite (`apply` itself stores the draft
-        // verbatim; the draft is already the clamped control value).
+    fn repeat_out_of_range_stored_kept_on_untouched_ok() {
+        // `txtRepeatCount` range is 0..=100000 and
+        // `txtRandomRepeatNumberUpperLimit` 0..=100, but the loader
+        // accepts counts/limits past those bounds and playback
+        // honours the stored values themselves (a random upper of
+        // -1 is even legal: it draws 0). Load clamps for display;
+        // an untouched OK must not silently rewrite the stored
+        // value to the bound, like the IF ITERATION / WAIT timeout
+        // preservation. Edited text parses and clamps as before.
 
-        // Fixed-count mode: stored 200000 -> 100000.
+        // Fixed-count mode: stored 200000 displays 100000, OK keeps
+        // 200000; a negative stored count likewise survives instead
+        // of wedging OK on the zero gate via the clamped "0".
+        for stored in [200_000_i64, -5] {
+            let mut cmd = RepeatCommand::new();
+            cmd.repeat_count = stored;
+            let shared_cmd = shared(cmd);
+            let d = RepeatDraft::load(&*lock_command(&shared_cmd).unwrap()).unwrap();
+            assert_eq!(d.repeat_mode, 0);
+            assert_eq!(d.repeat_count, stored.clamp(0, REPEAT_COUNT_MAX));
+            d.commit(&shared_cmd).unwrap();
+            assert!(matches!(
+                fields(&shared_cmd),
+                EditDialogFields::Repeat(ref f) if f.repeat_count == stored
+            ));
+            assert_eq!(
+                lock_command(&shared_cmd).unwrap().to_line(),
+                format!("REPEAT : {stored} : 0 : 0 : Enter the number of iterations: : 0 : 0")
+            );
+        }
+
+        // Random mode: stored upper 500 / -1 displays clamped, OK
+        // keeps the stored limit (repeat_count stays 0 — the mode
+        // setter zeroes it).
+        for stored in [500_i64, -1] {
+            let mut cmd = RepeatCommand::new();
+            cmd.set_random_number_repeats(true);
+            cmd.random_repeats_upper_limit = stored;
+            let shared_cmd = shared(cmd);
+            let d = RepeatDraft::load(&*lock_command(&shared_cmd).unwrap()).unwrap();
+            assert_eq!(d.repeat_mode, 3);
+            assert_eq!(d.random_upper_limit, stored.clamp(0, REPEAT_UPPER_MAX));
+            d.commit(&shared_cmd).unwrap();
+            assert!(matches!(
+                fields(&shared_cmd),
+                EditDialogFields::Repeat(ref f)
+                    if f.random_number_repeats
+                        && f.random_repeats_upper_limit == stored
+            ));
+        }
+
+        // The inactive upper limit is preserved too: editing only
+        // the prompt text in prompt mode must not clamp a stored
+        // upper limit the user never touched.
+        let mut cmd = RepeatCommand::new();
+        cmd.set_prompt_number_repeats(true);
+        cmd.random_repeats_upper_limit = 500;
+        let shared_cmd = shared(cmd);
+        let mut d = RepeatDraft::load(&*lock_command(&shared_cmd).unwrap()).unwrap();
+        d.prompt_text = "How many?".into();
+        d.commit(&shared_cmd).unwrap();
+        assert!(matches!(
+            fields(&shared_cmd),
+            EditDialogFields::Repeat(ref f)
+                if f.prompt_number_repeats
+                    && f.prompt_text == "How many?"
+                    && f.random_repeats_upper_limit == 500
+        ));
+
+        // Editing the numeric text opts back into parse-and-clamp.
         let mut cmd = RepeatCommand::new();
         cmd.repeat_count = 200_000;
         let shared_cmd = shared(cmd);
-        let d = RepeatDraft::load(&*lock_command(&shared_cmd).unwrap()).unwrap();
-        assert_eq!(d.repeat_mode, 0);
-        assert_eq!(d.repeat_count, REPEAT_COUNT_MAX);
+        let mut d = RepeatDraft::load(&*lock_command(&shared_cmd).unwrap()).unwrap();
+        d.repeat_count_text = "200001".into();
         d.commit(&shared_cmd).unwrap();
         assert!(matches!(
             fields(&shared_cmd),
             EditDialogFields::Repeat(ref f) if f.repeat_count == REPEAT_COUNT_MAX
         ));
-        assert_eq!(
-            lock_command(&shared_cmd).unwrap().to_line(),
-            "REPEAT : 100000 : 0 : 0 : Enter the number of iterations: : 0 : 0"
-        );
 
-        // Random mode: stored upper 500 -> 100 (repeat_count stays 0 —
-        // the mode setter zeroes it like the specified).
         let mut cmd = RepeatCommand::new();
         cmd.set_random_number_repeats(true);
         cmd.random_repeats_upper_limit = 500;
         let shared_cmd = shared(cmd);
-        let d = RepeatDraft::load(&*lock_command(&shared_cmd).unwrap()).unwrap();
-        assert_eq!(d.repeat_mode, 3);
-        assert_eq!(d.random_upper_limit, REPEAT_UPPER_MAX);
+        let mut d = RepeatDraft::load(&*lock_command(&shared_cmd).unwrap()).unwrap();
+        d.random_upper_limit_text = "501".into();
         d.commit(&shared_cmd).unwrap();
         assert!(matches!(
             fields(&shared_cmd),
             EditDialogFields::Repeat(ref f)
-                if f.random_number_repeats && f.random_repeats_upper_limit == REPEAT_UPPER_MAX
+                if f.random_repeats_upper_limit == REPEAT_UPPER_MAX
         ));
     }
 
