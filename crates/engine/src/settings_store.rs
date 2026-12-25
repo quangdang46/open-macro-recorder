@@ -2084,9 +2084,13 @@ pub fn launcher_document_is_lossy(text: &str) -> bool {
 /// the five stored spellings (a case-variant loads as that
 /// frequency and heals; anything else loads as `Daily`), a
 /// `null`/wrong-typed `File`/`Time`/`FirstRun` (loads as the
-/// empty/`"09:00"` default), or a wrong-typed/out-of-`i32`
-/// numeric field (the whole entry then fails to parse and only
-/// the loading process re-emits it). Genuinely unknown/future
+/// empty/`"09:00"` default), an out-of-`i32` numeric field
+/// (load clamps it to the bound), or an ambiguous numeric
+/// field (`3.5`, `"Mon"` — the whole entry then fails to parse
+/// and only the loading process re-emits it). The
+/// value-preserving numeric spellings load coerces (integral
+/// float, decimal string, in range) are NOT lossy, like the
+/// launcher store's. Genuinely unknown/future
 /// entry keys are NOT lossy — the entry carries them verbatim
 /// across load/save. Absent fields are NOT lossy either — the
 /// load defaults them and the save writes the defaults back,
@@ -2121,8 +2125,24 @@ pub fn scheduled_document_is_lossy(text: &str) -> bool {
                 Some("Daily" | "Weekly" | "Monthly" | "OneTime" | "Hourly")
             ),
             "DayOfWeek" | "DayOfMonth" | "IntervalHours" | "IntervalMinutes" => {
-                !value.as_i64().is_some_and(|n| i32::try_from(n).is_ok())
-                    && !value.as_u64().is_some_and(|n| i32::try_from(n).is_ok())
+                // In-range integer, integral float and decimal
+                // string all load as the value they denote;
+                // oversize clamps and ambiguous spellings keep
+                // the entry unparsed, so both are lossy here.
+                let in_range = |n: i64| i32::try_from(n).is_ok();
+                !(value.as_i64().is_some_and(in_range)
+                    || value
+                        .as_u64()
+                        .is_some_and(|n| i32::try_from(n).is_ok())
+                    || value.as_f64().is_some_and(|f| {
+                        f.is_finite()
+                            && f.fract() == 0.0
+                            && (i32::MIN as f64..=i32::MAX as f64).contains(&f)
+                    })
+                    || value
+                        .as_str()
+                        .and_then(|s| s.trim().parse::<i64>().ok())
+                        .is_some_and(in_range))
             }
             // A case-variant of a known key heals on save; a
             // genuinely unknown key is preserved verbatim.

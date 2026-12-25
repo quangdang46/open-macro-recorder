@@ -629,7 +629,14 @@ pub(crate) struct Inner {
     /// second `RegisterHotKeys` pass skips armed hotkeys, and a chord
     /// already held (by us or another app) fails `RegisterHotKey`, so
     /// duplicate chords resolve first-wins like the specified behaviour.
-    armed_hotkeys: Mutex<Vec<(HotkeyAction, i32, HotkeyModifiers)>>,
+    /// Entries carry their arming generation: a press queued in
+    /// the backend before teardown (session stop, modal suspend,
+    /// playback start) can dispatch after the same action was
+    /// re-armed with a different meaning (RecordKey: main RECORD
+    /// vs recording pause-toggle) — `dispatch_hotkey` drops a
+    /// generation that is no longer the armed entry.
+    armed_hotkeys: Mutex<Vec<(HotkeyAction, i32, HotkeyModifiers, u64)>>,
+    hotkey_gen: AtomicU64,
     /// Effective-chord conflicts already diagnosed, keyed by
     /// (winner, loser, effective vk, effective mods): re-arm cycles
     /// (dialog close, settings apply, finish tails) must not repeat
@@ -825,7 +832,7 @@ impl Inner {
         // settings change).
         if lock(&self.armed_hotkeys)
             .iter()
-            .any(|(a, _, _)| *a == action)
+            .any(|(a, _, _, _)| *a == action)
         {
             return;
         }
@@ -841,8 +848,8 @@ impl Inner {
         // both actions, even on the silent recording paths.
         let winner = lock(&self.armed_hotkeys)
             .iter()
-            .find(|(_, avk, amods)| hotkey_chords_collide(*avk, *amods, vk, mods))
-            .map(|(a, _, _)| *a);
+            .find(|(_, avk, amods, _)| hotkey_chords_collide(*avk, *amods, vk, mods))
+            .map(|(a, _, _, _)| *a);
         if let Some(winner) = winner {
             let (eff_vk, eff_mods) = effective_hotkey_chord(vk, mods);
             if lock(&self.hotkey_conflicts_warned).insert((winner, action, eff_vk, eff_mods.0)) {
@@ -868,12 +875,13 @@ impl Inner {
         // `RegisterHotKey` fail -> warning + skip (first-wins on
         // duplicate chords).
         let weak = self.weak();
+        let gen = self.hotkey_gen.fetch_add(1, Ordering::SeqCst) + 1;
         let ok = self.host.try_register_hotkey(
             vk,
             mods,
             Box::new(move || {
                 if let Some(inner) = weak.upgrade() {
-                    inner.dispatch_hotkey(action);
+                    inner.dispatch_hotkey(action, gen);
                 }
             }),
         );
@@ -912,7 +920,7 @@ impl Inner {
             }
             self.notify();
         } else {
-            lock(&self.armed_hotkeys).push((action, vk, mods));
+            lock(&self.armed_hotkeys).push((action, vk, mods, gen));
         }
     }
 
@@ -920,24 +928,41 @@ impl Inner {
     /// site that drops ALL OS hotkeys must also reset `armed_hotkeys`
     /// or the next `RegisterHotKeys` would skip re-arming.
     fn clear_armed_hotkeys(&self) {
-        self.host.unregister_hotkeys();
+        // Engine chords first: unregistering them invalidates their
+        // arming generations, so a pause/abort press queued in the
+        // backend cannot dispatch in the window before the
+        // host-wide clear and restart/stop a torn-down session.
+        // (The host-wide clear would drop the OS chords anyway, but
+        // the engine slots must clear too, or a later re-arm sees
+        // `current == desired` and skips re-registering a chord
+        // that no longer exists.)
         lock(&self.armed_hotkeys).clear();
-        // `unregister_hotkeys` dropped EVERY OS chord — including the
-        // engine's tracked playback chords. Clear its slots too, or a
-        // later `rearm_playback_chord` sees `current == desired` and
-        // skips re-registering a chord that no longer exists.
         if let Some(engine) = lock(&self.engine).as_ref() {
             engine.unregister_playback_hotkeys();
         }
+        self.host.unregister_hotkeys();
     }
 
     /// Drop the armed entry for a single chord — mirrors unregistering
     /// one `Hotkey` object (RecordForm suspend / `UnregisterRecordingHotkeys`).
     fn disarm_chord(&self, vk: i32, mods: HotkeyModifiers) {
-        lock(&self.armed_hotkeys).retain(|(_, v, m)| !(*v == vk && *m == mods));
+        lock(&self.armed_hotkeys).retain(|(_, v, m, _)| !(*v == vk && *m == mods));
     }
 
-    fn dispatch_hotkey(&self, action: HotkeyAction) {
+    fn dispatch_hotkey(&self, action: HotkeyAction, gen: u64) {
+        // A press queued before this arming was torn down (and the
+        // action possibly re-armed for another session/meaning)
+        // must not act now: e.g. a recording pause-toggle press
+        // dispatching after stop would start a new recording, a
+        // PLAY press after a modal suspend would play behind the
+        // dialog, an abort-recording press could abort a successor
+        // session.
+        if !lock(&self.armed_hotkeys)
+            .iter()
+            .any(|(a, _, _, g)| *a == action && *g == gen)
+        {
+            return;
+        }
         // AL17 (DOC-17): the recording chords arm BEFORE the platform
         // input tap installs — macOS tap setup takes ~5 s, and the
         // hotkey tap must stay OLDER than the recorder tap so the trim
@@ -1146,9 +1171,11 @@ impl Inner {
     /// `UnregisterRecordingHotkeys`.
     fn unregister_recording_hotkeys(&self) {
         let s = self.settings();
+        // Disarm first: a queued dispatch must observe the stale
+        // generation before the OS unregister runs.
+        self.disarm_chord(s.abort_rec_key, s.abort_rec_key_mod);
         self.host
             .unregister_hotkey(s.abort_rec_key, s.abort_rec_key_mod);
-        self.disarm_chord(s.abort_rec_key, s.abort_rec_key_mod);
     }
 
     /// PLAY hotkey callback: `!_recording && _commands.Count > 0 &&
@@ -1783,8 +1810,8 @@ impl Inner {
             (s.step_by_step_play_key, s.step_by_step_play_key_mod),
             (s.record_key, s.record_key_mod),
         ] {
-            self.host.unregister_hotkey(vk, m);
             self.disarm_chord(vk, m);
+            self.host.unregister_hotkey(vk, m);
         }
 
         // RecordForm_Load: `WinApi.TimeBeginPeriod(2)` — raised timer
@@ -1845,8 +1872,8 @@ impl Inner {
                     // the rollback's PLAY registration fail against it
                     // — spurious PLAY warning, and the chord silently
                     // dispatches RECORD until the next settings cycle.
-                    self.host.unregister_hotkey(s.record_key, s.record_key_mod);
                     self.disarm_chord(s.record_key, s.record_key_mod);
+                    self.host.unregister_hotkey(s.record_key, s.record_key_mod);
                     // Restore the idle hotkey set the unregister above
                     // removed (the session never started).
                     self.register_main_hotkeys();
@@ -2081,8 +2108,8 @@ impl Inner {
         // PLAY the chord (RECORD then fails + warns).
         self.unregister_recording_hotkeys();
         let s = self.settings();
-        self.host.unregister_hotkey(s.record_key, s.record_key_mod);
         self.disarm_chord(s.record_key, s.record_key_mod);
+        self.host.unregister_hotkey(s.record_key, s.record_key_mod);
         self.register_main_hotkeys();
         self.main_window_visible.store(true, Ordering::SeqCst);
         self.set_status(format!("Recorded {recorded_len} commands"));
@@ -2843,6 +2870,7 @@ impl RecorderApp {
             playback_result_generation: AtomicU64::new(0),
             hotkey_warning: Mutex::new(None),
             armed_hotkeys: Mutex::new(Vec::new()),
+            hotkey_gen: AtomicU64::new(0),
             hotkey_conflicts_warned: Mutex::new(std::collections::HashSet::new()),
             main_hotkey_suspend: AtomicU64::new(0),
             state_listener: Mutex::new(None),
@@ -3077,7 +3105,7 @@ impl RecorderApp {
         }
         !lock(&self.inner.armed_hotkeys)
             .iter()
-            .any(|(a, _, _)| *a == HotkeyAction::AbortRecording)
+            .any(|(a, _, _, _)| *a == HotkeyAction::AbortRecording)
     }
 
     pub fn is_recording(&self) -> bool {
@@ -3462,6 +3490,16 @@ impl RecorderApp {
         self.inner
             .playback_strip_dismissed
             .store(true, Ordering::SeqCst);
+        // Invalidate the playback chords BEFORE the stop: a pause
+        // press queued in the backend while the strip was up must
+        // not dispatch after the stop and restart the macro the
+        // user just closed (the button guard above cannot see the
+        // hotkey callback). The finish tail's own unregister is
+        // then a no-op; a stopped strip that stays open keeps its
+        // chords and Play-again.
+        if let Some(engine) = self.inner.engine() {
+            engine.unregister_playback_hotkeys();
+        }
         self.play_stop();
         self.inner.run_pending_playback_finish();
     }
@@ -4168,6 +4206,41 @@ mod tests {
         assert!(app2.record_state().paused);
         app2.record_stop_from_hotkey();
         assert!(!app2.is_recording());
+    }
+
+    #[test]
+    fn queued_record_hotkey_dispatch_after_stop_does_not_start_new_session() {
+        // The RecordKey chord is re-armed with a different meaning
+        // across the session boundary (main RECORD vs recording
+        // pause-toggle). A pause-toggle press accepted while
+        // recording whose dispatch was queued past the stop
+        // teardown reached `record_hotkey` with no session live
+        // and STARTED a new recording. Same for a queued PLAY /
+        // abort-recording press dispatching after its arming was
+        // torn down (modal suspend, playback start).
+        let (app, host) = test_app();
+        // Start directly: the mock keeps a chord in-flight during
+        // its own dispatch, so starting via the RECORD press would
+        // block re-arming RecordKey as the pause chord (a real
+        // backend unregisters it first inside the same callback).
+        app.record_start_replace();
+        assert!(app.is_recording());
+        let mut queued = host
+            .take_queued_hotkey_callback(0x52)
+            .expect("record pause chord armed");
+        app.record_stop_from_hotkey();
+        assert!(!app.is_recording());
+        queued();
+        assert!(
+            !app.is_recording(),
+            "queued record pause-toggle started a new session after stop"
+        );
+        // Positive control: the freshly re-armed main RECORD chord
+        // still starts a session.
+        assert!(host.press_registered_hotkey(0x52));
+        assert!(app.is_recording());
+        app.record_stop_from_hotkey();
+        assert!(!app.is_recording());
     }
 
     #[test]

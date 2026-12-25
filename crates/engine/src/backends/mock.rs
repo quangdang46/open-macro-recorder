@@ -361,6 +361,17 @@ impl MockHost {
         true
     }
 
+    /// Dequeue the callback registered for `vk` WITHOUT firing it —
+    /// a press the OS/backend already accepted whose dispatch is
+    /// still queued while teardown unregisters (and possibly
+    /// re-arms) the chord. Firing the returned callback afterwards
+    /// is that late dispatch.
+    pub fn take_queued_hotkey_callback(&self, vk: i32) -> Option<Box<dyn FnMut() + Send>> {
+        let mut hotkeys = self.hotkeys.lock().unwrap();
+        let pos = hotkeys.iter().rposition(|(k, _, _)| *k == vk)?;
+        Some(hotkeys.remove(pos).2)
+    }
+
     /// Fire the callback passed to `watch_any_input`, simulating user input.
     /// Returns whether a watch callback was pending. Callbacks whose
     /// `MockInputWatch` was dropped are discarded first — real backends
