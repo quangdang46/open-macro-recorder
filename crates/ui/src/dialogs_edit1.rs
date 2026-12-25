@@ -950,16 +950,34 @@ impl MouseDraft {
         // the box is enabled for it and playback injects it.
         let mouse_event_code = MouseEventCodes::from_event_name(&self.event_text)
             .map_err(|_| DialogReject::InvalidNumber("Event"))?;
+        // Stored wheel/randomize values past the field bounds (the
+        // loader accepts the full i32 range and playback uses them
+        // verbatim) load clamped for display; a field still holding
+        // exactly that clamped text was not edited, so keep the
+        // stored value instead of silently rewriting it to the
+        // bound on an untouched OK or a sibling edit. Edited text
+        // (including a typed out-of-bound value on a fresh insert,
+        // whose stored value is in range) parse-and-clamps as
+        // before. Same rule as the X/Y coordinates below.
+        let resolve_bounded = |text: &str, stored: i32, min: i64, max: i64, field| {
+            if (stored as i64) < min || (stored as i64) > max {
+                if text == (stored as i64).clamp(min, max).to_string() {
+                    return Ok(stored);
+                }
+            }
+            parse_clamped(text, min, max, field).map(|v| v as i32)
+        };
         let wheel_delta = if matches!(
             mouse_event_code,
             MouseEventCodes::Wheel | MouseEventCodes::HorizontalWheel
         ) {
-            parse_clamped(
+            resolve_bounded(
                 &self.wheel_delta_text,
+                prev.wheel_delta,
                 -WHEEL_DELTA_MAX,
                 WHEEL_DELTA_MAX,
                 "Wheel",
-            )? as i32
+            )?
         } else {
             prev.wheel_delta
         };
@@ -1024,12 +1042,13 @@ impl MouseDraft {
             use_current_position_ignore_xy: self.use_current_coords
                 && mouse_event_code != MouseEventCodes::Move,
             coordinates_mode,
-            randomize_coordinates_by: parse_clamped(
+            randomize_coordinates_by: resolve_bounded(
                 &self.randomize_text,
+                prev.randomize_coordinates_by,
                 0,
                 RANDOMIZE_MAX,
                 "Randomize",
-            )? as i32,
+            )?,
         };
         cmd.apply_edit_dialog_fields(&EditDialogFields::Mouse(fields));
         Ok(())
@@ -3162,6 +3181,71 @@ mod tests {
     }
 
     #[test]
+    fn mouse_out_of_range_wheel_and_randomize_survive_untouched_ok() {
+        // The loader accepts the full i32 range for wheel delta and
+        // randomize, and playback uses both verbatim, but the dialog
+        // fields only span ±1000 / 0..=100 and load clamped for
+        // display. An untouched OK (or editing a sibling field)
+        // must not silently rewrite the stored values to the field
+        // bounds; editing the field itself still parse-and-clamps,
+        // and a fresh insert still validates.
+        for (wheel, randomize) in [(5_000, 250), (-5_000, -5), (i32::MIN, i32::MAX)] {
+            let mut cmd = MouseCommand {
+                mouse_x: 10,
+                mouse_event_code: MouseEventCodes::Wheel,
+                wheel_delta: wheel,
+                randomize_coordinates_by: randomize,
+                ..Default::default()
+            };
+            let mut draft = MouseDraft::load(&cmd).unwrap();
+            // Sibling edit only: X changes, wheel/randomize untouched.
+            draft.x_text = "42".to_string();
+            draft.apply(&mut cmd).unwrap();
+            assert_eq!(cmd.mouse_x, 42);
+            assert_eq!(cmd.wheel_delta, wheel, "wheel={wheel}");
+            assert_eq!(cmd.randomize_coordinates_by, randomize, "rand={randomize}");
+            assert!(
+                cmd.to_line().contains(&wheel.to_string()),
+                "{}",
+                cmd.to_line()
+            );
+        }
+
+        // Editing wheel/randomize themselves opts back into the
+        // field bounds: in-bound saves verbatim, out-of-bound typed
+        // text clamps.
+        let mut cmd = MouseCommand {
+            mouse_event_code: MouseEventCodes::HorizontalWheel,
+            wheel_delta: 5_000,
+            randomize_coordinates_by: 250,
+            ..Default::default()
+        };
+        let mut draft = MouseDraft::load(&cmd).unwrap();
+        draft.wheel_delta_text = "-3".to_string();
+        draft.apply(&mut cmd).unwrap();
+        assert_eq!(cmd.wheel_delta, -3);
+        assert_eq!(cmd.randomize_coordinates_by, 250);
+        draft.wheel_delta_text = "5000".to_string();
+        draft.randomize_text = "-5".to_string();
+        draft.apply(&mut cmd).unwrap();
+        assert_eq!(cmd.wheel_delta, 1_000);
+        assert_eq!(cmd.randomize_coordinates_by, 0);
+
+        // Fresh insert (stored values in range): typed out-of-bound
+        // text still clamps to the field bounds.
+        let mut cmd = MouseCommand {
+            mouse_event_code: MouseEventCodes::Wheel,
+            ..Default::default()
+        };
+        let mut draft = MouseDraft::load(&cmd).unwrap();
+        draft.wheel_delta_text = "5000".to_string();
+        draft.randomize_text = "250".to_string();
+        draft.apply(&mut cmd).unwrap();
+        assert_eq!(cmd.wheel_delta, 1_000);
+        assert_eq!(cmd.randomize_coordinates_by, 100);
+    }
+
+    #[test]
     fn mouse_apply_move_clears_ignore_coordinates() {
         // Switching a click-at-cursor command to Move left the
         // ignore box checked but disabled (as were X/Y and the
@@ -3952,17 +4036,16 @@ mod tests {
     // `ArgumentOutOfRangeException` and the dialog fails to open. The
     // The delay and keyboard drafts now mirror the open-failure (with
     // an explanatory message instead of a silent no-op); the mouse
-    // draft still `clamp()`s on load and `parse_clamped`s on OK, so
-    // its clamped value is silently written back — pinned below as
-    // the remaining open case (audit w4 T4).
+    // draft `clamp()`s on load for display but preserves the stored
+    // value on OK while the field is untouched (audit w4 T4).
 
     #[test]
-    fn mouse_out_of_range_stored_values_clamp_on_load_and_ok() {
+    fn mouse_out_of_range_stored_values_clamp_on_load_and_survive_ok() {
         // EditMouseForm_Load: textX/textY.Value = MouseX/MouseY
         // (widened ±100000, so 20000 survives), txWheelDelta (±1000),
         // numRandomize.Value = RandomizeCoordinatesBy (default 0..=100)
-        // — the wheel/randomize `.Value` writes throw on the stored
-        // values below; X/Y no longer do at 20000.
+        // — wheel/randomize display clamped, but the untouched fields
+        // must not rewrite the stored values on OK.
         let mut cmd = MouseCommand {
             mouse_x: 20_000,
             mouse_y: -20_000,
@@ -3980,8 +4063,8 @@ mod tests {
         draft.apply(&mut cmd).unwrap();
         assert_eq!(cmd.mouse_x, 20_000);
         assert_eq!(cmd.mouse_y, -20_000);
-        assert_eq!(cmd.wheel_delta, 1_000);
-        assert_eq!(cmd.randomize_coordinates_by, 100);
+        assert_eq!(cmd.wheel_delta, 5_000);
+        assert_eq!(cmd.randomize_coordinates_by, 250);
     }
 
     #[test]
