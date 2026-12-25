@@ -310,6 +310,34 @@ fn reject_reason_with(
     }
 }
 
+/// Why a main-window drop must be refused right now, if it must:
+/// a drop is a gesture on this window, so unlike the programmatic
+/// opens (ShowMe, Finder open-documents, file-watch reload — all
+/// deferred, never refused) it is turned away with a notice while
+/// a modal dialog disables the owner or transport is live. The
+/// Welcome dialog counts even though it is owner-modal only at
+/// the OS level and not part of the counted modal set
+/// (`pending_dialog_blocks`): on X11 its modal transient is just
+/// a WM hint and XDND still delivers to the exposed owner, so
+/// without this check the drop loaded behind Welcome and its
+/// Record/recent choices could overwrite the dropped file (the
+/// same harm the ShowMe/open-documents/file-watch Welcome
+/// deferrals exist to prevent). A dialog refusal wins over
+/// transport, matching the handler's historical check order.
+pub fn main_drop_refusal(
+    modal_dialog_blocks: bool,
+    welcome_open: bool,
+    transport_live: bool,
+) -> Option<&'static str> {
+    if modal_dialog_blocks || welcome_open {
+        Some("Close the open dialog before dropping a macro file onto the main window.")
+    } else if transport_live {
+        Some("Stop playback/recording before dropping a macro file onto the main window.")
+    } else {
+        None
+    }
+}
+
 /// Main-window drop plan: open the FIRST openable `.mcr`; every other
 /// dropped path gets a notice (extra macros are named, never silently
 /// ignored, and never opened over the first).
@@ -798,6 +826,38 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn main_drop_refused_behind_welcome_dialog() {
+        // Welcome is owner-modal but NOT part of the counted modal
+        // set (`pending_dialog_blocks`), so the counted-modal check
+        // alone let a drop onto the exposed main window (X11 modal
+        // transient is only a WM hint; XDND still delivers) load
+        // behind Welcome — its Record/recent choices could then
+        // overwrite the dropped file, and the drop's dirty-gate
+        // prompt could stack under its sheet. Every other open
+        // drain (ShowMe, Finder open-documents, file-watch) already
+        // gates on Welcome for exactly this.
+        assert_eq!(main_drop_refusal(false, false, false), None);
+        assert_eq!(
+            main_drop_refusal(false, true, false),
+            Some("Close the open dialog before dropping a macro file onto the main window.")
+        );
+        assert_eq!(
+            main_drop_refusal(true, false, false),
+            Some("Close the open dialog before dropping a macro file onto the main window.")
+        );
+        assert_eq!(
+            main_drop_refusal(false, false, true),
+            Some("Stop playback/recording before dropping a macro file onto the main window.")
+        );
+        // A dialog refusal wins over transport, matching the
+        // handler's historical check order.
+        assert_eq!(
+            main_drop_refusal(false, true, true),
+            Some("Close the open dialog before dropping a macro file onto the main window.")
+        );
     }
 
     #[test]

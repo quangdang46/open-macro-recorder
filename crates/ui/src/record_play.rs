@@ -2456,7 +2456,43 @@ impl Inner {
     fn play_pause_toggle_inner(&self) {
         // On a stopped engine this RESTARTS playback (strip
         // Play-again) — a start like any other for the strip
-        // OS-close guard.
+        // OS-close guard. But Play-again belongs only to the strip
+        // that stays open in "Stopped.": once the user clicked
+        // Close (`playback_strip_dismissed`) or an
+        // AutoCloseAfterPlayback finish armed the strip's own
+        // close (`close_playback_strip` — Current / HidePlayWnd /
+        // autoplay / PlayAllThenRecord / shell-autoclose), the
+        // form is disposed/closing and only hides on the next
+        // shell tick. A Pause/Play click landing in that window
+        // must not restart the macro invisibly under the restored
+        // main window (whose finish tail already ran, so its
+        // single-shot latch would also swallow the restarted
+        // run's tail). A live run is unaffected: pause/resume
+        // still toggles. The autoclose predicate is also checked
+        // directly for a finished engine: `close_playback_strip`
+        // is only armed inside the worker's `Finished` emit, and
+        // a click landing between `finish()` flipping
+        // stopped/finished and that handler running would
+        // otherwise restart ahead of the flag.
+        if let Some(engine) = self.engine() {
+            if engine.is_stopped() {
+                let settings = self.settings();
+                let mode = *lock(&self.play_mode);
+                let autoclose_finish = engine.finished()
+                    && (self.autoplay_playback_armed.load(Ordering::SeqCst)
+                        || settings.hide_play_wnd
+                        || mode == PlayMode::Current
+                        || mode == PlayMode::PlayAllThenRecord
+                        || (settings.auto_close_shell_open
+                            && self.launched_with_args.load(Ordering::SeqCst)));
+                if self.playback_strip_dismissed.load(Ordering::SeqCst)
+                    || self.close_playback_strip.load(Ordering::SeqCst)
+                    || autoclose_finish
+                {
+                    return;
+                }
+            }
+        }
         self.with_playback_starting(|| {
             if let Some(engine) = self.engine() {
                 engine.pause_resume();
@@ -4350,6 +4386,84 @@ mod tests {
         app.play_all();
         assert!(app.playback_strip_visible());
         assert!(wait_for(|| app.playback_state().finished));
+    }
+
+    #[test]
+    fn playback_strip_pause_click_after_close_or_autoclose_does_not_restart() {
+        // The strip window only hides on the next shell tick, so its
+        // Pause/Play button stays clickable briefly after the Close
+        // button (dismissed) or an AutoCloseAfterPlayback finish
+        // (Current mode). A click in that window reached
+        // `engine.pause_resume()` on the stopped engine and RESTARTED
+        // the macro — with the strip already dismissed/auto-closed,
+        // so it replayed invisibly under the restored main window
+        // and main hotkeys, and the finish tail's single-shot latch
+        // swallowed the restarted run's own tail. The specified
+        // Play-again restart belongs only to the strip that stays
+        // open in "Stopped.".
+        // Arm 1: Close button during a live run.
+        let (app, _host) = test_app();
+        app.with_collection_mut(|c| {
+            c.add(delay_cmd(400));
+            c.add(key_cmd(0x41));
+        });
+        app.play_all();
+        assert!(app.playback_strip_visible());
+        app.playback_strip_close();
+        assert!(wait_for(|| app.playback_state().finished));
+        assert!(wait_for(|| app.main_window_visible()));
+        assert!(!app.playback_strip_visible());
+        app.play_pause_toggle();
+        std::thread::sleep(Duration::from_millis(150));
+        let restarted_after_close = app.is_playing();
+        app.play_stop();
+        assert!(wait_for(|| !app.is_playing()));
+        assert!(
+            !restarted_after_close,
+            "pause click after strip Close restarted the macro"
+        );
+        assert!(!app.playback_strip_visible());
+        assert!(app.main_window_visible());
+
+        // Arm 2: AutoCloseAfterPlayback finish (Current mode).
+        let (app, _host) = test_app();
+        app.with_collection_mut(|c| {
+            c.add(delay_cmd(400));
+            c.add(key_cmd(0x41));
+        });
+        app.play_at_cursor(&[0]);
+        assert!(wait_for(|| app.playback_state().finished));
+        assert!(wait_for(|| app.main_window_visible()));
+        assert!(!app.playback_strip_visible());
+        app.play_pause_toggle();
+        std::thread::sleep(Duration::from_millis(150));
+        let restarted_after_autoclose = app.is_playing();
+        app.play_stop();
+        assert!(wait_for(|| !app.is_playing()));
+        assert!(
+            !restarted_after_autoclose,
+            "pause click after autoclose finish restarted the macro"
+        );
+        assert!(!app.playback_strip_visible());
+
+        // Positive control: the stopped strip that stays open keeps
+        // its specified Play-again restart.
+        let (app, _host) = test_app();
+        app.with_collection_mut(|c| {
+            c.add(delay_cmd(400));
+            c.add(key_cmd(0x41));
+        });
+        app.play_all();
+        app.play_stop();
+        assert!(wait_for(|| app.playback_state().finished));
+        assert!(app.playback_strip_visible());
+        app.play_pause_toggle();
+        assert!(
+            wait_for(|| app.is_playing()),
+            "stopped-open strip Play-again no longer restarts"
+        );
+        app.playback_strip_close();
+        assert!(wait_for(|| !app.is_playing()));
     }
 
     #[test]
