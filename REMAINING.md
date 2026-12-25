@@ -6,6 +6,29 @@ verified on the target platform.
 
 ## Snapshot (2026-12-17)
 
+- Three more audit slices merged 2026-12-25
+  (merged head ea7bdb21, targeted green `-j1`:
+  engine set_clipboard_prompt 3/0, ui
+  repeat+mouse 16/0): prompted SET CLIPBOARD
+  values normalize line endings to CRLF in
+  the engine, matching the explicit form on
+  every host; the REPEAT editor shows the
+  mode playback resolves (prompt > clipboard
+  > random) when a hand-edited file sets
+  several mode flags, so an untouched OK no
+  longer rewrites the effective mode; mouse
+  coordinates stored beyond the dialog bound
+  survive an untouched OK (including with
+  "ignore coordinates" on) instead of being
+  silently clamped to the bound. Residuals:
+  NUL inside SET/IF clipboard text stays a
+  format limit; retyping the exact clamped
+  mouse text is indistinguishable from
+  untouched; wheel-delta/randomize still
+  clamp on load+OK by existing pin; DOC-20,
+  maintainer decisions, glyph/halftone
+  oracle.
+
 - Five more audit slices merged 2026-12-25
   (merged heads ed5b1325 and 880c6886,
   targeted green `-j1`: ui 3/0 + engine/ui
