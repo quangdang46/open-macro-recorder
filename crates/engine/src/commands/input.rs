@@ -1464,6 +1464,25 @@ impl MacroCommand for TypeEnvironmentCommand {
     }
 }
 
+/// A value entered at the multiline playback prompt, with CRLF
+/// line endings. The prompt editors return LF for typed/pasted
+/// lines and may keep a lone CR from a CR-only paste, while the
+/// explicit SET CLIPBOARD text is stored with CRLF (the edit
+/// dialog's multiline normalization and the `.mcr` `{#crlf#}`
+/// unescape) and a multiline text box returns CRLF — without
+/// this, the same two lines landed on the clipboard with
+/// different bytes depending on which entry path produced them,
+/// and a paste target received LF/CR-only text the explicit
+/// form would never have written.
+fn prompted_clipboard_text(text: String) -> String {
+    if !text.contains(['\r', '\n']) {
+        return text;
+    }
+    text.replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .replace('\n', "\r\n")
+}
+
 /// Port of `SetClipboardCommand` —
 /// `'SET CLIPBOARD : <text> : <promptFlag> : <promptText>'`, red row.
 /// Quirk preserved: `ToString` escapes newlines but NOT `" : "` in the text,
@@ -1529,7 +1548,7 @@ impl MacroCommand for SetClipboardCommand {
             return None;
         }
         if self.prompt_for_value {
-            self.text = ctx.playback.prompt_string(&self.prompt_text, true);
+            self.text = prompted_clipboard_text(ctx.playback.prompt_string(&self.prompt_text, true));
         }
         let written = set_clipboard_value_stoppable(&self.text, ctx.host, Some(&*ctx.playback));
         if !written && !ctx.playback.is_stopped() {
@@ -3611,6 +3630,34 @@ mod tests {
         let mut s2 = SetClipboardCommand::new("plain");
         run(&mut s2, 0, &commands, &host2, &mut playback, &settings);
         assert_eq!(host2.clipboard.lock().unwrap().as_deref(), Some("plain"));
+    }
+
+    #[test]
+    fn set_clipboard_prompt_normalizes_line_endings() {
+        // The multiline prompt editor returns LF for typed/pasted
+        // lines and may keep a lone CR; the explicit text form
+        // stores CRLF, so a prompted value must land on the
+        // clipboard with CRLF too instead of whichever spelling
+        // the editor produced. Existing CRLF stays single, and
+        // consecutive breaks stay consecutive.
+        let commands = Vec::new();
+        let settings = Settings::default();
+        let host = mock_host();
+        let mut playback = mock_playback();
+        playback.prompt = "a\nb\rc\r\nd\n\re".to_string();
+        let mut s = SetClipboardCommand::new("ignored");
+        s.set_prompt_for_value(true);
+        run(&mut s, 0, &commands, &host, &mut playback, &settings);
+        assert_eq!(
+            host.clipboard.lock().unwrap().as_deref(),
+            Some("a\r\nb\r\nc\r\nd\r\n\r\ne")
+        );
+        assert_eq!(s.text(), "a\r\nb\r\nc\r\nd\r\n\r\ne");
+        // Still masked from serialisation like any prompted value.
+        assert_eq!(
+            s.to_line(),
+            "SET CLIPBOARD :  : 1 : Please enter the text to store in clipboard:"
+        );
     }
 
     #[test]
