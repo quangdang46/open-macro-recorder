@@ -719,6 +719,13 @@ fn run() -> Result<()> {
         }
         Parsed::Args(a) => a,
     };
+    run_args(args, &mut io::stdin().lock(), &mut io::stderr())
+}
+
+/// Compile with fully-parsed `args`; `stdin`/`stderr` carry the
+/// overwrite prompt (injected so tests can drive it without a
+/// terminal, like `confirm_overwrite`).
+fn run_args<R: BufRead, W: Write>(args: Args, stdin: &mut R, stderr: &mut W) -> Result<()> {
     let input = args.input;
     let requested = args.output.clone().expect("checked in parse_args");
     let output = resolve_output_path(&requested)?;
@@ -838,6 +845,16 @@ fn run() -> Result<()> {
     // guards this too for API callers) — reject before the
     // overwrite prompt asks the user to confirm a doomed compile.
     app::ensure_compile_hotkeys_distinct(&args.settings)?;
+    // Read and validate the runner template BEFORE the overwrite
+    // prompt, like every other doomed-compile check above: the
+    // template used to be read inside `compile_commands`, after
+    // the prompt, so a typo'd `--runner` (missing, foreign, or
+    // already-compiled template) asked the user to confirm
+    // overwriting the existing output and only then failed.
+    // The validated bytes are handed to the compile below, so
+    // the template is not read twice and a swap while the user
+    // reads the prompt cannot change what gets compiled.
+    let template = app::read_runner_template(&runner)?;
     // Snapshot the output BEFORE the overwrite prompt: the
     // compile re-verifies it before the final rename, so a file
     // created after a "no existing output" check — or swapped
@@ -850,27 +867,24 @@ fn run() -> Result<()> {
         app::CompileOutputExpectation::capture(&output)
     };
     // Overwrite confirmation (UI compatibility: `confirm_save_overwrite`) —
-    // after every validation error above, before any work is done.
+    // after every validation error above (template included), so
+    // the user is only asked about a compile that can proceed.
     // A non-interactive stdin (EOF) declines rather than hanging.
-    if !confirm_overwrite(
-        &output,
-        args.force,
-        &mut io::stdin().lock(),
-        &mut io::stderr(),
-    ) {
+    if !confirm_overwrite(&output, args.force, stdin, stderr) {
         bail!(
             "aborted: {} already exists (pass --force to overwrite)",
             app::bounded_display_line(&output.display().to_string())
         );
     }
 
-    let report = app::compile_commands_with_expectation(
+    let report = app::compile_commands_with_expectation_and_template(
         &commands,
         &output,
         &runner,
         &args.settings,
         licensed,
         &expectation,
+        &template,
     )?;
     openrecorder_engine::out_line!(
         "Build successful: {} command(s) compiled to {}",
@@ -1927,5 +1941,78 @@ mod tests {
             .unwrap(),
         );
         assert_eq!(a.input.as_os_str().as_bytes(), b"-\xff.mcr");
+    }
+
+    #[test]
+    fn invalid_runner_template_fails_before_overwrite_prompt() {
+        // Every other doomed-compile check (output directory,
+        // app binary, hard link, missing parent, same hotkey
+        // chord) runs before the overwrite prompt, but the runner
+        // template was only read inside `compile_commands` —
+        // after the prompt. A typo'd `--runner` therefore asked
+        // the user to confirm overwriting the existing output
+        // and only then reported the template problem. The
+        // prompt must only fire for a compile that can proceed,
+        // and the existing output stays untouched either way.
+        use std::io::Cursor;
+        let dir = std::env::temp_dir().join(format!(
+            "or_compile_runner_prompt_{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let input = dir.join("in.mcr");
+        std::fs::write(&input, "DELAY : 1\n").unwrap();
+        let output = dir.join("out.exe");
+        let foreign = dir.join("foreign-runner");
+        std::fs::write(&foreign, b"not an executable").unwrap();
+
+        for runner in [dir.join("no-such-runner"), foreign] {
+            std::fs::write(&output, b"old").unwrap();
+            let mut args = fresh_args();
+            args.input = input.clone();
+            args.output = Some(output.clone());
+            args.runner = Some(runner.clone());
+            args.licensed_override = Some(true);
+            let mut stderr = Vec::new();
+            let err = run_args(args, &mut Cursor::new(b"y\n"), &mut stderr).unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(msg.contains("runner template"), "{runner:?}: {msg}");
+            assert!(
+                stderr.is_empty(),
+                "{runner:?}: prompted before failing: {}",
+                String::from_utf8_lossy(&stderr)
+            );
+            assert_eq!(std::fs::read(&output).unwrap(), b"old");
+        }
+
+        // A valid template still prompts for the existing output:
+        // declining leaves it untouched, accepting replaces it.
+        let runner = dir.join("openrecorder-run");
+        let mut template = b"MZ".to_vec();
+        template.extend_from_slice(app::RUNNER_TEMPLATE_MARKER);
+        std::fs::write(&runner, &template).unwrap();
+        for (answer, replaced) in [(b"n\n".as_slice(), false), (b"y\n".as_slice(), true)] {
+            std::fs::write(&output, b"old").unwrap();
+            let mut args = fresh_args();
+            args.input = input.clone();
+            args.output = Some(output.clone());
+            args.runner = Some(runner.clone());
+            args.licensed_override = Some(true);
+            let mut stderr = Vec::new();
+            let result = run_args(args, &mut Cursor::new(answer), &mut stderr);
+            assert!(
+                String::from_utf8_lossy(&stderr).contains("already exists"),
+                "no prompt for a valid compile"
+            );
+            if replaced {
+                result.unwrap();
+                assert_ne!(std::fs::read(&output).unwrap(), b"old");
+            } else {
+                assert!(result.is_err());
+                assert_eq!(std::fs::read(&output).unwrap(), b"old");
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
