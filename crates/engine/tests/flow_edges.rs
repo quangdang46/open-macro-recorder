@@ -41,7 +41,6 @@ struct Rig {
     started: Arc<Instant>,
     cursor: Arc<Mutex<Option<(i32, i32)>>>,
     clipboard: Arc<Mutex<Option<String>>>,
-    stopped: Arc<AtomicBool>,
     tick: Arc<AtomicI64>,
     fg_rect: Arc<Mutex<Option<Rect>>>,
     fg_special: Arc<AtomicBool>,
@@ -64,7 +63,6 @@ impl Rig {
             started: Arc::new(Instant::now()),
             cursor: Arc::new(Mutex::new(None)),
             clipboard: Arc::new(Mutex::new(None)),
-            stopped: Arc::new(AtomicBool::new(false)),
             tick: Arc::new(AtomicI64::new(0)),
             fg_rect: Arc::new(Mutex::new(None)),
             fg_special: Arc::new(AtomicBool::new(false)),
@@ -275,7 +273,15 @@ impl PlatformHost for Rig {
 
 impl PlaybackHost for Rig {
     fn is_stopped(&self) -> bool {
-        self.stopped.load(Ordering::SeqCst)
+        // No host-side stop latch: every real host delegates
+        // `is_stopped()` to the engine (the UI/launcher hosts read
+        // `engine.is_stopped()`; headless installs `|| false` and
+        // the engine's `PlaybackProxy` ORs its own stop flag, which
+        // `start()` resets per run). A latch here that only
+        // `stop_playback` sets would stay set across a restart and
+        // suppress the whole second run — the red breakpoint pin
+        // this rig once produced.
+        false
     }
     fn pause_playback(&mut self) {
         self.rec("pb:pause_playback", "()".into());
@@ -284,8 +290,10 @@ impl PlaybackHost for Rig {
         self.rec("pb:resume_playback", "()".into());
     }
     fn stop_playback(&mut self) {
+        // Record only: the proxy sets the engine stop flag after
+        // this callback, like the headless host's invoke-and-discard
+        // `stop_playback`.
         self.rec("pb:stop_playback", "()".into());
-        self.stopped.store(true, Ordering::SeqCst);
     }
     fn pause_play_wait_for_user(&mut self) {
         self.rec("pb:pause_play_wait_for_user", "()".into());
@@ -1708,13 +1716,10 @@ Keyboard : D : KeyDown
 
     // Restart: A runs once more and the breakpoint stops it again —
     // B/C/D still never run, so no stale repeater state leaked.
-    // The rig's `stopped` latch models a host-side stop flag, but
-    // every real host delegates `is_stopped()` to the engine, whose
-    // flag `start()` resets for the new run — clear the latch here
-    // to model that fresh run. Without this the latch stays set
-    // forever and every KeyDown (A included) is suppressed, which
-    // would make the B/C/D absence below vacuous.
-    f.rig.stopped.store(false, Ordering::SeqCst);
+    // The rig has no host-side stop latch (see `Rig::is_stopped`),
+    // so this restart needs no manual flag clearing to model a
+    // real host — and the A/stop counts below prove the second
+    // run really dispatched instead of being suppressed.
     f.engine.start();
     assert!(
         wait_for(|| finished_count(&f.events) == 2, 5000),

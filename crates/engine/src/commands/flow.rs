@@ -306,6 +306,14 @@ pub struct GotoCommand {
 
 impl MacroCommand for GotoCommand {
     fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
+        // Entry stop check like BREAKPOINT/PAUSE PLAYBACK: a stop
+        // landing after the worker's boundary check must not
+        // dispatch this command — the jump would move
+        // `last_cmd_played` (and pop/iterate repeaters) for a run
+        // that is already over.
+        if ctx.playback.is_stopped() {
+            return None;
+        }
         let command_index = ctx.label_index(&self.label_name)?;
         if !ctx.repeaters.is_empty() {
             // The boundary of an active loop is its MATCHING
@@ -463,6 +471,15 @@ pub struct ExitLoopCommand;
 
 impl MacroCommand for ExitLoopCommand {
     fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
+        // Entry stop check like BREAKPOINT/PAUSE PLAYBACK: a stop
+        // landing after the worker's boundary check must not
+        // dispatch this command — the jump would move
+        // `last_cmd_played` and pop repeaters for a run that is
+        // already over, and with no active repeater the modal
+        // "Stack empty." error would pop over the aborted run.
+        if ctx.playback.is_stopped() {
+            return None;
+        }
         let end = match ctx.structure.and_then(|s| s.exit_loop_end(ctx.index)) {
             Some(end) => end,
             None => exit_loop_target_scan(ctx),
@@ -513,6 +530,14 @@ pub struct ElseCommand;
 
 impl MacroCommand for ElseCommand {
     fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
+        // Entry stop check like BREAKPOINT/PAUSE PLAYBACK: a stop
+        // landing after the worker's boundary check must not
+        // dispatch this command — the jump would move
+        // `last_cmd_played` (and pop/iterate repeaters) for a run
+        // that is already over.
+        if ctx.playback.is_stopped() {
+            return None;
+        }
         Some(skip_to_endif(ctx))
     }
     fn command_name(&self) -> &'static str {
@@ -553,6 +578,14 @@ pub struct EndRepeatCommand;
 
 impl MacroCommand for EndRepeatCommand {
     fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
+        // Entry stop check like BREAKPOINT/PAUSE PLAYBACK: a stop
+        // landing after the worker's boundary check must not
+        // dispatch this command — the jump would move
+        // `last_cmd_played` (and pop/iterate repeaters) for a run
+        // that is already over.
+        if ctx.playback.is_stopped() {
+            return None;
+        }
         let pos = ctx.repeaters.len().checked_sub(1)?;
         // Only iterate the innermost repeater when THIS row is its
         // matching ENDREPEAT. An extra ENDREPEAT (or one whose REPEAT
@@ -1661,6 +1694,115 @@ mod tests {
         assert_eq!(PausePlaybackCommand.process(&mut cx), None);
         assert_eq!(playback.stop_calls, 0, "stopped BREAKPOINT re-stopped");
         assert_eq!(playback.pause_calls, 0, "stopped PAUSE PLAYBACK paused");
+    }
+
+    #[test]
+    fn flow_jumps_do_not_dispatch_after_stop() {
+        // Same entry rule as BREAKPOINT/PAUSE PLAYBACK above: a stop
+        // landing after the worker's boundary check (e.g. while it
+        // waits on the command lock) must not dispatch the flow
+        // command at all. GOTO/EXIT LOOP/ELSE would jump and pop
+        // repeaters — moving `last_cmd_played`, so the post-abort
+        // selection lands on the jump target instead of the row the
+        // abort interrupted — ENDREPEAT would iterate the loop, and
+        // an EXIT LOOP with no active repeater would pop its modal
+        // "Stack empty." error over the already-aborted run.
+        struct StoppedPlayback {
+            messages: std::cell::RefCell<Vec<String>>,
+        }
+        impl PlaybackHost for StoppedPlayback {
+            fn is_stopped(&self) -> bool {
+                true
+            }
+            fn pause_playback(&mut self) {}
+            fn resume_playback(&mut self) {}
+            fn stop_playback(&mut self) {}
+            fn pause_play_wait_for_user(&mut self) {}
+            fn resume_play_wait_for_user(&mut self) {}
+            fn show_message(&self, text: &str) {
+                self.messages.borrow_mut().push(text.to_string());
+            }
+        }
+        // 0 REPEAT, 1 <dispatch row>, 2 ENDREPEAT, 3 ELSE, 4 ENDIF,
+        // 5 LABEL end.
+        let commands = vec![
+            cmd(CommandKind::Repeat),
+            cmd(CommandKind::Other),
+            cmd(CommandKind::EndRepeat),
+            cmd(CommandKind::Else),
+            cmd(CommandKind::EndIf),
+            cmd(CommandKind::Label),
+        ];
+        let labels = HashMap::from([("end".to_string(), 5usize)]);
+        let host = MockHost;
+        let settings = Settings::default();
+        let fresh_repeaters = || {
+            vec![RepeatState {
+                command_index: 0,
+                repeat_count: 3,
+                iteration: 0,
+                nested_prefix: false,
+            }]
+        };
+
+        // (name, dispatch index, command) — each must be a no-op
+        // that leaves the repeater stack untouched.
+        let dispatches: Vec<(&str, usize, Box<dyn MacroCommand>)> = vec![
+            (
+                "GOTO",
+                1,
+                Box::new(GotoCommand {
+                    label_name: "end".into(),
+                }),
+            ),
+            ("EXIT LOOP", 1, Box::new(ExitLoopCommand)),
+            ("ELSE", 3, Box::new(ElseCommand)),
+            ("ENDREPEAT", 2, Box::new(EndRepeatCommand)),
+        ];
+        for (name, index, mut command) in dispatches {
+            let mut repeaters = fresh_repeaters();
+            let mut playback = StoppedPlayback {
+                messages: Default::default(),
+            };
+            let mut cx = ctx(
+                index,
+                &commands,
+                &labels,
+                &mut repeaters,
+                &host,
+                &mut playback,
+                &settings,
+            );
+            assert_eq!(command.process(&mut cx), None, "stopped {name} jumped");
+            assert_eq!(repeaters.len(), 1, "stopped {name} popped a repeater");
+            assert_eq!(repeaters[0].iteration, 0, "stopped {name} iterated");
+            assert!(
+                playback.messages.borrow().is_empty(),
+                "stopped {name} showed {:?}",
+                playback.messages.borrow()
+            );
+        }
+
+        // EXIT LOOP with no active repeater: no modal error either.
+        let mut repeaters = Vec::new();
+        let mut playback = StoppedPlayback {
+                messages: Default::default(),
+            };
+        let mut cx = ctx(
+            1,
+            &commands,
+            &labels,
+            &mut repeaters,
+            &host,
+            &mut playback,
+            &settings,
+        );
+        assert_eq!(ExitLoopCommand.process(&mut cx), None);
+        assert!(
+            playback.messages.borrow().is_empty(),
+            "stopped EXIT LOOP showed {:?}",
+            playback.messages
+        );
     }
 
     #[test]
