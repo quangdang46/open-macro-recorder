@@ -126,7 +126,14 @@ pub enum UiRequest {
     RunOnUiThread(Box<dyn FnOnce() + Send>),
     /// Step-by-step hotkey — needs the UI-side list selection, so it is
     /// routed through the request queue like the other UI-touching work.
-    StepPlayback,
+    /// Carries the press's arming generation: unlike PLAY/RECORD, whose
+    /// dispatch acts synchronously and re-validates the generation at
+    /// the act, this request only acts when the shell drains it, so the
+    /// service must re-validate then — a press queued before a modal
+    /// suspend (Settings/edit/Welcome) tore the arming down must drop
+    /// instead of playing behind the dialog, exactly like a queued
+    /// PLAY/RECORD dispatch after the suspend.
+    StepPlayback { gen: u64 },
     /// `record_start` Replace-mode overwrite prompt reached from a path
     /// that cannot show the dialog synchronously (the RECORD hotkey).
     /// The service re-checks `pending_record_confirm` — callers that
@@ -1001,7 +1008,7 @@ impl Inner {
             // `listCommands.SelectedItems[0]` — the selection lives in
             // AppState, so route through the UI request queue.
             HotkeyAction::StepPlayback => {
-                lock(&self.ui_requests).push(UiRequest::StepPlayback);
+                lock(&self.ui_requests).push(UiRequest::StepPlayback { gen });
                 self.notify();
             }
             HotkeyAction::AbortRecording => {
@@ -3510,6 +3517,28 @@ impl RecorderApp {
         self.inner.play_at_cursor_inner(selected);
     }
 
+    /// Service a queued [`UiRequest::StepPlayback`] on the UI thread.
+    /// The press was validated at dispatch, but the queue drain can
+    /// land after a modal suspend (or a recording/playback start, a
+    /// settings re-arm, shutdown) tore that arming down — re-validate
+    /// the generation at the act, like `play_hotkey` does, and drop
+    /// the stale request instead of playing behind the dialog. A
+    /// modal that opened AND closed before the drain also drops it:
+    /// the resume re-armed under a fresh generation, matching a
+    /// queued PLAY/RECORD dispatch that only runs after the re-arm.
+    /// Returns whether the request was still live (and so played,
+    /// subject to the usual empty-document/transport guards).
+    pub fn play_at_cursor_from_step_request(&self, gen: u64, selected: &[usize]) -> bool {
+        if !self
+            .inner
+            .hotkey_dispatch_live(HotkeyAction::StepPlayback, gen)
+        {
+            return false;
+        }
+        self.inner.play_at_cursor_inner(selected);
+        true
+    }
+
     /// Degenerate empty-slice playback — `PrepareCollectionForPlayback`
     /// yields an empty `cmdCollection` for empty selections and
     /// out-of-range cursor positions; `Replay()` still opens the
@@ -3651,6 +3680,91 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         false
+    }
+
+    #[test]
+    fn queued_step_request_drops_behind_modal_suspend() {
+        // STEP is the one main hotkey whose dispatch only QUEUES a
+        // UiRequest (the selection lives UI-side); PLAY/RECORD act
+        // synchronously and re-validate their arming generation at
+        // the act. A STEP press queued before a modal suspend
+        // (Settings/edit/Welcome) must therefore re-validate when
+        // the shell services it, or it plays the selected command
+        // behind the dialog that opened after the press.
+        let (app, host) = test_app();
+        app.with_collection_mut(|c| {
+            c.add(key_cmd(0x41));
+            c.add(key_cmd(0x42));
+        });
+        let step_vk = Settings::default().step_by_step_play_key;
+        let drain_step_gens = |app: &RecorderApp| -> Vec<u64> {
+            app.take_ui_requests()
+                .into_iter()
+                .filter_map(|req| match req {
+                    UiRequest::StepPlayback { gen } => Some(gen),
+                    _ => None,
+                })
+                .collect()
+        };
+        let service_and_close = |app: &RecorderApp, gen: u64| {
+            assert!(
+                app.play_at_cursor_from_step_request(gen, &[0]),
+                "live STEP request was dropped"
+            );
+            assert!(wait_for(|| app.playback_state().finished));
+            app.playback_strip_close();
+            assert!(wait_for(|| app.main_window_visible()));
+            assert_eq!(app.take_playback_results().len(), 1);
+        };
+
+        // No modal: press -> drain -> service plays the one command.
+        assert!(host.press_registered_hotkey(step_vk));
+        let gens = drain_step_gens(&app);
+        assert_eq!(gens.len(), 1);
+        service_and_close(&app, gens[0]);
+
+        // Press queued, then a (nested) modal suspend lands before
+        // the drain: servicing behind the modal — or after only the
+        // first resume — drops it; nothing plays.
+        assert!(host.press_registered_hotkey(step_vk));
+        app.suspend_main_hotkeys_pub();
+        app.suspend_main_hotkeys_pub();
+        let gens = drain_step_gens(&app);
+        assert_eq!(gens.len(), 1);
+        assert!(
+            !app.play_at_cursor_from_step_request(gens[0], &[0]),
+            "queued STEP serviced behind a modal suspend"
+        );
+        assert!(app.resume_main_hotkeys_pub());
+        assert!(
+            !app.play_at_cursor_from_step_request(gens[0], &[0]),
+            "queued STEP serviced with a modal suspend still outstanding"
+        );
+        assert!(!app.is_playing());
+        assert!(app.take_playback_results().is_empty());
+        assert!(app.resume_main_hotkeys_pub());
+
+        // A modal that opens AND closes before the service also
+        // drops the queued press (the resume re-armed under a fresh
+        // generation, like a queued PLAY dispatch after a re-arm) —
+        // it must not fire late against a possibly-edited document.
+        assert!(host.press_registered_hotkey(step_vk));
+        app.suspend_main_hotkeys_pub();
+        assert!(app.resume_main_hotkeys_pub());
+        let gens = drain_step_gens(&app);
+        assert_eq!(gens.len(), 1);
+        assert!(
+            !app.play_at_cursor_from_step_request(gens[0], &[0]),
+            "queued STEP serviced after its arming was torn down and re-armed"
+        );
+        assert!(!app.is_playing());
+        assert!(app.take_playback_results().is_empty());
+
+        // A fresh press after the modal closes plays as before.
+        assert!(host.press_registered_hotkey(step_vk));
+        let gens = drain_step_gens(&app);
+        assert_eq!(gens.len(), 1);
+        service_and_close(&app, gens[0]);
     }
 
     #[test]

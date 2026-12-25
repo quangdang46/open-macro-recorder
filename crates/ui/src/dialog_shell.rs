@@ -5761,12 +5761,15 @@ pub fn service_ui_request(ctx: &ShellCtx, req: UiRequest) {
         // `ReplayCurrent()`: `Skip(SelectedItems[0].Index)` then play
         // that one command (`PlaybackModes.Current`). An empty selection
         // still runs `OnPlaybackBarClosed(0)` -> selects row 0.
-        UiRequest::StepPlayback => {
+        UiRequest::StepPlayback { gen } => {
             let sel = ctx.state.borrow().selection().to_vec();
             // `play_at_cursor` covers both arms: a valid selection plays
             // that one command; an empty one runs C#'s degenerate
             // `Finished(0)` playback (strip flashes, selects row 0).
-            ctx.recorder.play_at_cursor(&sel);
+            // The generation re-check drops a press queued before a
+            // modal suspend tore the arming down — it must not play
+            // behind the dialog that opened after the press.
+            ctx.recorder.play_at_cursor_from_step_request(gen, &sel);
         }
         UiRequest::ConfirmYesNo { text, reply } => {
             // `IfMessageCommand` -> `TopMostMessageBox(text, form,
@@ -5919,7 +5922,7 @@ pub fn service_playback_ui_request(req: UiRequest) {
         // Recorder-only requests — the launcher has no command list
         // and no restart-as-admin / bind-hotkeys handoff.
         UiRequest::ConfirmRecordOverwrite
-        | UiRequest::StepPlayback
+        | UiRequest::StepPlayback { .. }
         | UiRequest::HandoffFinished { .. } => {}
         // The recorder applies WAIT FOR USER strip state inside the host
         // callback; this variant is launcher-only.
