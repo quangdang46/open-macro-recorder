@@ -1114,6 +1114,104 @@ pub fn compile_commands_with_expectation(
         settings,
         licensed,
         expectation,
+        None,
+    )
+}
+
+/// Read and validate the runner template at `runner_template` —
+/// the capped read plus the runnable-executable / runner-marker /
+/// not-already-compiled checks [`compile_commands`] applies.
+/// Split out so a caller that must ask before overwriting (the
+/// compile CLI's prompt) can fail on a missing, foreign or
+/// already-compiled template BEFORE asking, then hand the bytes
+/// to [`compile_commands_with_expectation_and_template`] instead
+/// of reading the (potentially hundreds of MB) template twice.
+pub fn read_runner_template(runner_template: &Path) -> Result<Vec<u8>> {
+    let template = read_bytes_capped(
+        runner_template,
+        "runner template",
+        MAX_RUNNER_TEMPLATE_BYTES,
+    )
+    .with_context(|| {
+        format!(
+            "cannot read runner template {} — build the `openrecorder-run` binary first \
+             or pass --runner",
+            bounded_path_line(runner_template)
+        )
+    })?;
+    validate_runner_template(&template, runner_template)?;
+    Ok(template)
+}
+
+/// The template must be a runnable executable — the specified
+/// `AssemblyDefinition.ReadAssembly` throws on non-assemblies. The
+/// port requires BOTH a known binary magic (PE / Mach-O / ELF / FAT)
+/// AND the [`RUNNER_TEMPLATE_MARKER`] bytes every `openrecorder-run`
+/// build carries: magic alone would accept any foreign executable
+/// and produce a "Build successful" exe whose appended payload is
+/// dead bytes (the foreign program runs instead of the macro).
+/// `runner_template` names the template in error messages.
+fn validate_runner_template(template: &[u8], runner_template: &Path) -> Result<()> {
+    if !is_executable_image(template) {
+        bail!(
+            "runner template {} is not a runnable executable",
+            bounded_path_line(runner_template)
+        );
+    }
+    // Same BUILD-2b note as `find_magic`: `memmem::find` instead of a
+    // `windows().any()` scan — the template is a ~400MB debug binary.
+    if memchr::memmem::find(template, RUNNER_TEMPLATE_MARKER).is_none() {
+        bail!(
+            "runner template {} is not the `openrecorder-run` binary \
+             (missing runner marker) — pass the `openrecorder-run` \
+             executable built from this workspace",
+            bounded_path_line(runner_template)
+        );
+    }
+    // A previously compiled exe also carries the marker — using it as
+    // the template would append the new payload after the old one.
+    // Extraction finds the new (rightmost) payload, so the result
+    // would even run, but the OLD macro text (which can contain
+    // typed secrets) stays embedded in every exe compiled from it,
+    // and each generation grows by a payload. Reject it: the
+    // template must be the bare runner.
+    if extract_embedded_payload(template).is_some() {
+        bail!(
+            "runner template {} is already a compiled macro (it carries \
+             an embedded payload) — pass the bare `openrecorder-run` \
+             executable instead",
+            bounded_path_line(runner_template)
+        );
+    }
+    Ok(())
+}
+
+/// [`compile_commands_with_expectation`] with the template bytes
+/// already read by [`read_runner_template`] — the caller asked
+/// its overwrite question only after the template validated, and
+/// the compile embeds exactly the bytes that were validated (a
+/// template swapped while the user reads the prompt does not
+/// change what gets compiled). The bytes are re-validated here
+/// regardless, so passing arbitrary bytes cannot bypass the
+/// template checks; `runner_template` still names the template
+/// for the output-identity guard and error messages.
+pub fn compile_commands_with_expectation_and_template(
+    commands: &[eng::SharedCommand],
+    output: &Path,
+    runner_template: &Path,
+    settings: &eng::CompiledExeSettings,
+    licensed: bool,
+    expectation: &CompileOutputExpectation,
+    template: &[u8],
+) -> Result<CompileReport> {
+    compile_commands_inner(
+        commands,
+        output,
+        runner_template,
+        settings,
+        licensed,
+        expectation,
+        Some(template),
     )
 }
 
@@ -1124,6 +1222,7 @@ fn compile_commands_inner(
     settings: &eng::CompiledExeSettings,
     licensed: bool,
     expectation: &CompileOutputExpectation,
+    pre_read_template: Option<&[u8]>,
 ) -> Result<CompileReport> {
     let total_commands = commands.len();
     let truncated = !licensed && total_commands > TRIAL_COMMAND_LIMIT;
@@ -1194,59 +1293,22 @@ fn compile_commands_inner(
     ensure_compile_output_parent_exists(&effective_output)?;
 
     let payload = eng::serialize_with_trailer(compiled, settings);
-    let template = read_bytes_capped(
-        runner_template,
-        "runner template",
-        MAX_RUNNER_TEMPLATE_BYTES,
-    )
-    .with_context(|| {
-        format!(
-            "cannot read runner template {} — build the `openrecorder-run` binary first \
-             or pass --runner",
-            bounded_path_line(runner_template)
-        )
-    })?;
+    // A caller that already read the template (the compile CLI,
+    // before its overwrite prompt) hands the bytes in; everyone
+    // else reads them here, after the guards above so those
+    // errors still precede a template error. Either way the
+    // bytes are validated before anything is written.
+    let read_template;
+    let template: &[u8] = match pre_read_template {
+        Some(bytes) => bytes,
+        None => {
+            read_template = read_runner_template(runner_template)?;
+            &read_template
+        }
+    };
+    validate_runner_template(template, runner_template)?;
 
-    // The template must be a runnable executable — the specified
-    // `AssemblyDefinition.ReadAssembly` throws on non-assemblies. The
-    // port requires BOTH a known binary magic (PE / Mach-O / ELF / FAT)
-    // AND the [`RUNNER_TEMPLATE_MARKER`] bytes every `openrecorder-run`
-    // build carries: magic alone would accept any foreign executable
-    // and produce a "Build successful" exe whose appended payload is
-    // dead bytes (the foreign program runs instead of the macro).
-    if !is_executable_image(&template) {
-        bail!(
-            "runner template {} is not a runnable executable",
-            bounded_path_line(runner_template)
-        );
-    }
-    // Same BUILD-2b note as `find_magic`: `memmem::find` instead of a
-    // `windows().any()` scan — the template is a ~400MB debug binary.
-    if memchr::memmem::find(&template, RUNNER_TEMPLATE_MARKER).is_none() {
-        bail!(
-            "runner template {} is not the `openrecorder-run` binary \
-             (missing runner marker) — pass the `openrecorder-run` \
-             executable built from this workspace",
-            bounded_path_line(runner_template)
-        );
-    }
-    // A previously compiled exe also carries the marker — using it as
-    // the template would append the new payload after the old one.
-    // Extraction finds the new (rightmost) payload, so the result
-    // would even run, but the OLD macro text (which can contain
-    // typed secrets) stays embedded in every exe compiled from it,
-    // and each generation grows by a payload. Reject it: the
-    // template must be the bare runner.
-    if extract_embedded_payload(&template).is_some() {
-        bail!(
-            "runner template {} is already a compiled macro (it carries \
-             an embedded payload) — pass the bare `openrecorder-run` \
-             executable instead",
-            bounded_path_line(runner_template)
-        );
-    }
-
-    let exe = append_payload(&template, payload.as_bytes());
+    let exe = append_payload(template, payload.as_bytes());
     // Write-then-rename so a crash mid-write can't leave a truncated
     // exe that fails payload extraction (settings_store precedent).
     // The tmp is created `create_new` + owner-only (see
