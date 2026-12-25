@@ -7,6 +7,36 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Three more audit slices merged 2026-12-25
+  (merged head 0af37d3d + 3204e25b, targeted
+  green `-j1`: engine mcr_parse 52/0, app
+  bins 42/0 + payload pin 1/0, ui autostart
+  31/0 Xvfb): autostart entries with a BOM or
+  keys before the first group are read as
+  systemd reads them (verified against GLib
+  and systemd-xdg-autostart-generator) — a
+  BOM no longer hides `Hidden=true`, stale
+  entries heal into a plain entry every
+  desktop agrees on, healthy ones are not
+  rewritten; .mcr parsing iterates lines
+  lazily so a blank-line-heavy file under the
+  size cap no longer allocates gigabytes of
+  line slices, with encoding edges pinned;
+  `--play -- <file>` works, extra `--play`
+  arguments are named in the error, and
+  compile to a missing output directory fails
+  fast naming the directory. Also fixed a
+  stale app test expectation left failing at
+  HEAD by the NUL-padding strip. Residuals:
+  healthy BOM/pre-header autostart entries
+  stay GLib-rejected by design (rewriting
+  would steal a live other-copy entry);
+  KConfig BOM parsing unverifiable on this
+  VM; corrupt byte inside a .mcr keyword
+  still skips the line (forward-compat,
+  deliberate); DOC-20, maintainer decisions,
+  glyph/halftone oracle.
+
+- Three more audit slices merged 2026-12-25
   (merged head 84ac74ee, targeted green `-j1`:
   engine file_exists 10/0, app compile bin
   30/0, ui linux_autostart 18/0 Xvfb):
