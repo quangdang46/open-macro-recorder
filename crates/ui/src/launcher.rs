@@ -349,10 +349,19 @@ fn entry_path_from_json(value: &serde_json::Value) -> Option<PathBuf> {
     if map.len() != 1 {
         return None;
     }
+    // A padded platform tag (`{" unix ": [...]}`) is the same
+    // tag hand-edited; the lone key cannot be ambiguous.
+    let tagged = |tag: &str| {
+        map.get(tag).or_else(|| {
+            map.iter()
+                .find(|(key, _)| key.trim() == tag && key.as_str() != tag)
+                .map(|(_, value)| value)
+        })
+    };
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStringExt;
-        let units = map.get("unix")?.as_array()?;
+        let units = tagged("unix")?.as_array()?;
         if units.len() > MAX_ENTRY_PATH_UNITS {
             return None;
         }
@@ -365,7 +374,7 @@ fn entry_path_from_json(value: &serde_json::Value) -> Option<PathBuf> {
     #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStringExt;
-        let units = map.get("windows")?.as_array()?;
+        let units = tagged("windows")?.as_array()?;
         if units.len() > MAX_ENTRY_PATH_UNITS {
             return None;
         }
@@ -1097,8 +1106,14 @@ fn parse_store_lenient(text: &str) -> LauncherStore {
     let mut hotkeys_variant: Option<serde_json::Value> = None;
     let mut minimized: Option<serde_json::Value> = None;
     let mut minimized_variant: Option<serde_json::Value> = None;
+    // Recognized padded spellings load as the canonical key;
+    // ambiguous ones stay foreign for the save merge.
+    let padded = openrecorder_engine::settings_store::unambiguous_padded_keys(
+        map.keys().map(String::as_str),
+        &["Hotkeys", "StartLauncherMinimized"],
+    );
     for (key, value) in map {
-        match key.as_str() {
+        match padded.get(&key).map_or(key.as_str(), String::as_str) {
             "Hotkeys" => hotkeys = Some(value),
             "StartLauncherMinimized" => minimized = Some(value),
             _ if key.eq_ignore_ascii_case("Hotkeys") => hotkeys_variant = Some(value),
@@ -1273,7 +1288,23 @@ fn parse_entry_lenient(value: serde_json::Value) -> Option<HotkeyEntry> {
     // Variant spellings are applied only where the exact field is
     // absent, so collect them first (last variant wins).
     let mut variants: Vec<(&str, &serde_json::Value)> = Vec::new();
+    // Recognized padded spellings (`" Enabled "`) load as the
+    // field — ignoring one would ARM a disabled hotkey;
+    // ambiguous padded spellings stay in `extra` verbatim.
+    let padded = openrecorder_engine::settings_store::unambiguous_padded_keys(
+        map.keys().map(String::as_str),
+        &FIELDS,
+    );
     for (key, value) in &map {
+        if let Some(canonical) = padded.get(key) {
+            let known = FIELDS
+                .iter()
+                .find(|known| **known == canonical.as_str())
+                .copied()
+                .unwrap_or("Enabled");
+            apply_entry_field(&mut entry, known, value);
+            continue;
+        }
         match FIELDS.iter().find(|known| key.eq_ignore_ascii_case(known)) {
             Some(known) if *known == key.as_str() => apply_entry_field(&mut entry, known, value),
             Some(known) => variants.push((known, value)),
@@ -1339,12 +1370,20 @@ pub(crate) fn merge_foreign_top_keys(path: &Path, known: &[&str], json: String) 
     let Some(serde_json::Value::Object(map)) = openrecorder_engine::parse_store_value(&text) else {
         return json;
     };
+    // Recognized padded spellings heal into the payload's
+    // canonical key and are not merged back; ambiguous padded
+    // spellings are foreign and ride along verbatim.
+    let padded = openrecorder_engine::settings_store::unambiguous_padded_keys(
+        map.keys().map(String::as_str),
+        known,
+    );
     let foreign: serde_json::Map<String, serde_json::Value> = map
         .into_iter()
         .filter(|(key, _)| {
-            !known
-                .iter()
-                .any(|known_key| key.eq_ignore_ascii_case(known_key))
+            !padded.contains_key(key)
+                && !known
+                    .iter()
+                    .any(|known_key| key.eq_ignore_ascii_case(known_key))
         })
         .collect();
     if foreign.is_empty() {
@@ -2552,6 +2591,96 @@ mod tests {
             .save_to(&coerced)
             .unwrap();
         assert!(!dir.join("coerced.json.bak").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn padded_known_keys_load_heal_and_ambiguous_stay_foreign() {
+        // A padded `" Enabled "` was a foreign key: the entry
+        // loaded with the enabled default and ARMED a hotkey the
+        // user disabled. One unambiguous padded spelling of a
+        // known key (top-level or per-entry) now loads as that
+        // key and heals on save, value-preserving with no
+        // `.bak`; ambiguous spellings stay foreign verbatim.
+        let dir = std::env::temp_dir().join(format!("launcher-padded-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("launcher.json");
+        fs::write(
+            &path,
+            r#"{" Hotkeys ":[{" Key ":88,"Modifier":2," Path ":"a.mcr"," Enabled ":false}]," StartLauncherMinimized ":false}"#,
+        )
+        .unwrap();
+        let store = LauncherStore::load_from(&path);
+        assert_eq!(store.entries.len(), 1);
+        assert_eq!(store.entries[0].vk, 88);
+        assert!(
+            !store.entries[0].enabled,
+            "padded Enabled:false must not arm"
+        );
+        assert_eq!(store.entries[0].path, Path::new("a.mcr"));
+        assert!(!store.start_minimized);
+        store.save_to(&path).unwrap();
+        assert!(
+            !dir.join("launcher.json.bak").exists(),
+            "value-preserving padded heal needs no backup"
+        );
+        let json = fs::read_to_string(&path).unwrap();
+        assert!(json.contains("\"Enabled\": false"), "{json}");
+        assert!(!json.contains("\" Enabled \""), "{json}");
+        assert!(!json.contains("\" Hotkeys \""), "{json}");
+
+        // Exact key present: exact wins, padded stays verbatim
+        // in the entry's foreign keys.
+        fs::write(
+            &path,
+            r#"{"Hotkeys":[{"Key":88,"Path":"a.mcr","Enabled":false," Enabled ":true}]}"#,
+        )
+        .unwrap();
+        let store = LauncherStore::load_from(&path);
+        assert!(!store.entries[0].enabled);
+        assert_eq!(
+            store.entries[0].extra.get(" Enabled "),
+            Some(&serde_json::json!(true))
+        );
+        store.save_to(&path).unwrap();
+        assert!(fs::read_to_string(&path).unwrap().contains("\" Enabled \""));
+        assert!(!dir.join("launcher.json.bak").exists());
+
+        // Two padded spellings conflict: neither guessed, both
+        // stay verbatim (the field keeps its default).
+        fs::write(
+            &path,
+            r#"{"Hotkeys":[{"Key":88,"Path":"a.mcr"," Enabled":false,"Enabled ":true}]}"#,
+        )
+        .unwrap();
+        let store = LauncherStore::load_from(&path);
+        assert_eq!(
+            store.entries[0].extra.get(" Enabled"),
+            Some(&serde_json::json!(false))
+        );
+        assert_eq!(
+            store.entries[0].extra.get("Enabled "),
+            Some(&serde_json::json!(true))
+        );
+        store.save_to(&path).unwrap();
+        let json = fs::read_to_string(&path).unwrap();
+        assert!(json.contains("\" Enabled\""), "{json}");
+        assert!(json.contains("\"Enabled \""), "{json}");
+        assert!(!dir.join("launcher.json.bak").exists());
+
+        // A clamped padded value is lossy like its exact
+        // spelling: original `.bak`-preserved.
+        let original =
+            r#"{"Hotkeys":[{"Key":88," Modifier ":"3000000000","Path":"a.mcr","Enabled":true}]}"#;
+        fs::write(&path, original).unwrap();
+        let store = LauncherStore::load_from(&path);
+        assert_eq!(store.entries[0].modifier, 0xF);
+        store.save_to(&path).unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.join("launcher.json.bak")).unwrap(),
+            original
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

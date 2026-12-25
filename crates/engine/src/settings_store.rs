@@ -1597,6 +1597,59 @@ fn canonical_settings_key(key: &str) -> Option<&'static str> {
         .map(String::as_str)
 }
 
+/// The canonical spelling a whitespace-padded key plainly means
+/// (`" Enabled "` -> `Enabled`), matched case-insensitively on
+/// the trimmed form like [`canonical_settings_key`]. `None`
+/// when the key carries no surrounding whitespace (exact and
+/// case-variant spellings are the existing rules' business) or
+/// the trimmed form is not a known key.
+pub fn padded_known_key(key: &str, known: &[impl AsRef<str>]) -> Option<String> {
+    let trimmed = key.trim();
+    if trimmed == key || trimmed.is_empty() {
+        return None;
+    }
+    known
+        .iter()
+        .map(AsRef::as_ref)
+        .find(|known| known.eq_ignore_ascii_case(trimmed))
+        .map(str::to_string)
+}
+
+/// The padded spellings in one store object that unambiguously
+/// mean a known key, mapped to that key's canonical spelling:
+/// exactly one padded spelling claims the key, and neither the
+/// exact key nor a case-variant spelling is present to claim
+/// it too. A hand-edited `" Enabled ": false` otherwise loads
+/// as a foreign key and the field silently defaults — a
+/// disabled launcher entry arms, a disabled recording channel
+/// records. Ambiguous padded spellings (an exact/case-variant
+/// claim beside them, or two padded spellings) are NOT in the
+/// map: they stay foreign verbatim, never guessed and never
+/// dropped, exactly like genuinely unknown keys. Shared by
+/// every JSON store loader and lossy predicate so the rule
+/// cannot drift between stores.
+pub fn unambiguous_padded_keys<'a>(
+    keys: impl IntoIterator<Item = &'a str>,
+    known: &[impl AsRef<str>],
+) -> std::collections::HashMap<String, String> {
+    let keys: Vec<&str> = keys.into_iter().collect();
+    let mut recognized = std::collections::HashMap::new();
+    for canonical in known.iter().map(AsRef::as_ref) {
+        if keys.iter().any(|key| key.eq_ignore_ascii_case(canonical)) {
+            // Exact or case-variant claim: the padded spelling
+            // beside it is ambiguous shadow, left foreign.
+            continue;
+        }
+        let mut padded = keys
+            .iter()
+            .filter(|key| padded_known_key(key, &[canonical]).is_some());
+        if let (Some(only), None) = (padded.next(), padded.next()) {
+            recognized.insert(only.to_string(), canonical.to_string());
+        }
+    }
+    recognized
+}
+
 /// Known keys whose raw stored value load had to alter or drop —
 /// clamped (`PlaybackSpeed: 1000`), reset (`WindowWidth: 0`),
 /// wrong-typed (`NumberOfPlaybacks: "many"`), migrated
@@ -1631,7 +1684,20 @@ fn garbage_settings_values(
     };
     let mut garbage = SettingsDocument::new();
     let mut heal_insert = SettingsDocument::new();
+    // A recognized padded spelling is garbage like a
+    // case-variant: load read it as the canonical key, so the
+    // next save removes the padded spelling and materializes
+    // the canonical key. Ambiguous padded spellings are
+    // foreign and stay verbatim.
+    let padded = unambiguous_padded_keys(raw.keys().map(String::as_str), canonical_settings_keys());
     for (key, value) in &raw {
+        if let Some(canonical) = padded.get(key) {
+            garbage.insert(key.clone(), value.clone());
+            if let Some(loaded_value) = loaded.get(canonical) {
+                heal_insert.insert(canonical.clone(), loaded_value.clone());
+            }
+            continue;
+        }
         match canonical_settings_key(key) {
             Some(canonical) if canonical != key => {
                 garbage.insert(key.clone(), value.clone());
@@ -1703,12 +1769,33 @@ fn settings_document_is_lossy_carried(
     // The migration rewrites PausePlayKey (and its modifier) by
     // design; only a modifier the migration itself overwrote with
     // a different chord counts as lost.
-    let migrating = raw.get("PausePlayKey").is_some_and(|value| {
-        value.as_f64() == Some(19.0) || value.as_str().and_then(decimal_string_i64) == Some(19)
-    });
+    let padded = unambiguous_padded_keys(raw.keys().map(String::as_str), canonical_settings_keys());
+    let migrating = raw
+        .iter()
+        .filter(|(key, _)| {
+            key.as_str() == "PausePlayKey"
+                || padded
+                    .get(key.as_str())
+                    .is_some_and(|c| c == "PausePlayKey")
+        })
+        .any(|(_, value)| {
+            value.as_f64() == Some(19.0) || value.as_str().and_then(decimal_string_i64) == Some(19)
+        });
     raw.iter().any(|(key, value)| {
         if carried.is_some_and(|map| map.get(key) == Some(value)) {
             return false;
+        }
+        // A recognized padded spelling heals to the canonical
+        // key on save: value-preserving spellings need no
+        // `.bak` (unlike a case-variant, whose original
+        // spelling the heal destroys — the padded form denotes
+        // the same key with only whitespace lost), while a
+        // clamped/sanitized/wrong-typed value stays lossy like
+        // its exact spelling. Ambiguous padded spellings are
+        // foreign, preserved verbatim, never lossy.
+        if let Some(canonical) = padded.get(key) {
+            return !(migrating && canonical == "PausePlayKey")
+                && !stored_value_is_preserving(canonical, value, loaded.get(canonical));
         }
         match canonical_settings_key(key) {
             // A case-variant spelling load recognized is removed
@@ -1806,11 +1893,19 @@ fn license_document_is_lossy(text: &str) -> bool {
     let Ok(serde_json::Value::Object(raw)) = serde_json::from_str::<serde_json::Value>(text) else {
         return false;
     };
-    raw.iter()
-        .any(|(key, value)| match canonical_license_key(key) {
+    let padded = unambiguous_padded_keys(raw.keys().map(String::as_str), &["Email", "Code"]);
+    raw.iter().any(|(key, value)| {
+        // Recognized padded credential: heals to the canonical
+        // key, value-preserving when it is a string; a
+        // wrong-typed value drops to empty, lossy like exact.
+        if padded.contains_key(key) {
+            return !value.is_string();
+        }
+        match canonical_license_key(key) {
             Some(canonical) => canonical != key || !value.is_string(),
             None => false,
-        })
+        }
+    })
 }
 
 /// Payload-aware form of [`license_document_is_lossy`] for the
@@ -1832,9 +1927,14 @@ fn license_payload_would_lose(payload: &str, text: &str) -> bool {
         Ok(serde_json::Value::Object(map)) => map,
         _ => serde_json::Map::new(),
     };
+    let padded = unambiguous_padded_keys(raw.keys().map(String::as_str), &["Email", "Code"]);
     raw.iter().any(|(key, value)| {
-        let overwritten_pair =
-            canonical_license_key(key) == Some(key.as_str()) && value.is_string();
+        // A recognized padded string credential is healed into
+        // the canonical pair the payload carries, like the
+        // exact pair; an ambiguous padded spelling must ride
+        // along verbatim or its loss earns the `.bak`.
+        let overwritten_pair = value.is_string()
+            && (canonical_license_key(key) == Some(key.as_str()) || padded.contains_key(key));
         !overwritten_pair && payload_map.get(key) != Some(value)
     })
 }
@@ -1912,7 +2012,15 @@ pub fn launcher_settings_document_is_lossy(text: &str) -> bool {
     let Ok(serde_json::Value::Object(raw)) = serde_json::from_str::<serde_json::Value>(text) else {
         return false;
     };
+    let padded = unambiguous_padded_keys(raw.keys().map(String::as_str), &["AutoStart"]);
     raw.iter().any(|(key, value)| {
+        // Recognized padded `AutoStart` heals to the canonical
+        // key: lossy only when the value itself cannot coerce,
+        // like the exact spelling. Ambiguous padded spellings
+        // stay foreign verbatim.
+        if padded.contains_key(key) {
+            return launcher_coerce_bool(value).is_none();
+        }
         (key == "AutoStart" && launcher_coerce_bool(value).is_none())
             || (key != "AutoStart" && key.eq_ignore_ascii_case("AutoStart"))
     })
@@ -2047,9 +2155,18 @@ fn launcher_entry_path_decodable(value: &serde_json::Value) -> bool {
         return false;
     }
     const MAX_ENTRY_PATH_UNITS: usize = 1 << 20;
+    // A padded platform tag (`{" unix ": [...]}`) is the same
+    // tag hand-edited; the lone key cannot be ambiguous.
+    let tagged = |tag: &str| {
+        map.get(tag).or_else(|| {
+            map.iter()
+                .find(|(key, _)| key.trim() == tag && key.as_str() != tag)
+                .map(|(_, value)| value)
+        })
+    };
     #[cfg(unix)]
     {
-        let Some(units) = map.get("unix").and_then(|v| v.as_array()) else {
+        let Some(units) = tagged("unix").and_then(|v| v.as_array()) else {
             return false;
         };
         units.len() <= MAX_ENTRY_PATH_UNITS
@@ -2060,7 +2177,7 @@ fn launcher_entry_path_decodable(value: &serde_json::Value) -> bool {
     }
     #[cfg(windows)]
     {
-        let Some(units) = map.get("windows").and_then(|v| v.as_array()) else {
+        let Some(units) = tagged("windows").and_then(|v| v.as_array()) else {
             return false;
         };
         units.len() <= MAX_ENTRY_PATH_UNITS
@@ -2103,8 +2220,16 @@ pub fn launcher_document_is_lossy(text: &str) -> bool {
     let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(text) else {
         return false;
     };
+    let padded_top = unambiguous_padded_keys(
+        map.keys().map(String::as_str),
+        &["Hotkeys", "StartLauncherMinimized"],
+    );
     for (key, value) in &map {
-        match key.as_str() {
+        // Judge a recognized padded key as the canonical key
+        // it heals to; ambiguous padded spellings fall through
+        // as foreign (preserved verbatim, not lossy).
+        let effective = padded_top.get(key).map_or(key.as_str(), String::as_str);
+        match effective {
             "Hotkeys" => {
                 let serde_json::Value::Array(arr) = value else {
                     return true;
@@ -2116,8 +2241,15 @@ pub fn launcher_document_is_lossy(text: &str) -> bool {
                     let serde_json::Value::Object(fields) = element else {
                         return true;
                     };
+                    let padded_fields = unambiguous_padded_keys(
+                        fields.keys().map(String::as_str),
+                        &["Key", "Modifier", "Path", "Enabled"],
+                    );
                     for (field, field_value) in fields {
-                        let lossy = match field.as_str() {
+                        let effective_field = padded_fields
+                            .get(field)
+                            .map_or(field.as_str(), String::as_str);
+                        let lossy = match effective_field {
                             "Key" => launcher_coerce_i32(field_value)
                                 .is_none_or(|vk| !(0..=255).contains(&vk) || vk == 91 || vk == 92),
                             "Modifier" => {
@@ -2204,35 +2336,38 @@ pub fn scheduled_document_is_lossy(text: &str) -> bool {
         let serde_json::Value::Object(fields) = entry else {
             return true;
         };
-        fields.iter().any(|(key, value)| match key.as_str() {
-            "File" | "Time" | "FirstRun" => !value.is_string(),
-            "Frequency" => !matches!(
-                value.as_str(),
-                Some("Daily" | "Weekly" | "Monthly" | "OneTime" | "Hourly")
-            ),
-            "DayOfWeek" | "DayOfMonth" | "IntervalHours" | "IntervalMinutes" => {
-                // In-range integer, integral float and decimal
-                // string all load as the value they denote;
-                // oversize clamps and ambiguous spellings keep
-                // the entry unparsed, so both are lossy here.
-                let in_range = |n: i64| i32::try_from(n).is_ok();
-                !(value.as_i64().is_some_and(in_range)
-                    || value.as_u64().is_some_and(|n| i32::try_from(n).is_ok())
-                    || value.as_f64().is_some_and(|f| {
-                        f.is_finite()
-                            && f.fract() == 0.0
-                            && (i32::MIN as f64..=i32::MAX as f64).contains(&f)
-                    })
-                    || value
-                        .as_str()
-                        .and_then(|s| s.trim().parse::<i64>().ok())
-                        .is_some_and(in_range))
+        let padded = unambiguous_padded_keys(fields.keys().map(String::as_str), &KNOWN_KEYS);
+        fields.iter().any(|(key, value)| {
+            match padded.get(key).map_or(key.as_str(), String::as_str) {
+                "File" | "Time" | "FirstRun" => !value.is_string(),
+                "Frequency" => !matches!(
+                    value.as_str(),
+                    Some("Daily" | "Weekly" | "Monthly" | "OneTime" | "Hourly")
+                ),
+                "DayOfWeek" | "DayOfMonth" | "IntervalHours" | "IntervalMinutes" => {
+                    // In-range integer, integral float and decimal
+                    // string all load as the value they denote;
+                    // oversize clamps and ambiguous spellings keep
+                    // the entry unparsed, so both are lossy here.
+                    let in_range = |n: i64| i32::try_from(n).is_ok();
+                    !(value.as_i64().is_some_and(in_range)
+                        || value.as_u64().is_some_and(|n| i32::try_from(n).is_ok())
+                        || value.as_f64().is_some_and(|f| {
+                            f.is_finite()
+                                && f.fract() == 0.0
+                                && (i32::MIN as f64..=i32::MAX as f64).contains(&f)
+                        })
+                        || value
+                            .as_str()
+                            .and_then(|s| s.trim().parse::<i64>().ok())
+                            .is_some_and(in_range))
+                }
+                // A case-variant of a known key heals on save; a
+                // genuinely unknown key is preserved verbatim.
+                _ => KNOWN_KEYS
+                    .iter()
+                    .any(|known| known.eq_ignore_ascii_case(key)),
             }
-            // A case-variant of a known key heals on save; a
-            // genuinely unknown key is preserved verbatim.
-            _ => KNOWN_KEYS
-                .iter()
-                .any(|known| known.eq_ignore_ascii_case(key)),
         })
     })
 }
@@ -2342,7 +2477,16 @@ fn parse_settings_lenient(text: &str) -> Settings {
         .collect();
     let mut variants: Vec<(String, serde_json::Value)> = Vec::new();
     let mut entries: Vec<(String, serde_json::Value)> = Vec::with_capacity(map.len());
+    // Recognized padded spellings load as the canonical key,
+    // like case-variants; ambiguous ones stay foreign (the
+    // probe below ignores them, the save merge preserves
+    // them verbatim).
+    let padded = unambiguous_padded_keys(map.keys().map(String::as_str), canonical_settings_keys());
     for (key, value) in map {
+        if let Some(canonical) = padded.get(&key) {
+            variants.push((canonical.clone(), value));
+            continue;
+        }
         match canonical_settings_key(&key) {
             Some(canonical) if canonical != key => {
                 variants.push((canonical.to_string(), value));
@@ -2432,9 +2576,14 @@ fn normalize_stored_window_origin(text: &str, settings: &mut Settings) {
         // coerces both to the integer).
         // Exact spelling wins; a case-variant spelling counts too
         // (load recognized it as this key).
+        let padded =
+            unambiguous_padded_keys(map.keys().map(String::as_str), canonical_settings_keys());
         let stored = map.get(key).or_else(|| {
             map.iter()
-                .find(|(k, _)| canonical_settings_key(k) == Some(key))
+                .find(|(k, _)| {
+                    canonical_settings_key(k) == Some(key)
+                        || padded.get(k.as_str()).is_some_and(|c| c == key)
+                })
                 .map(|(_, v)| v)
         });
         if stored.is_some_and(|value| {
@@ -5694,18 +5843,23 @@ fn merge_settings_document(path: &Path, ours: &SettingsDocument) -> SettingsDocu
             // file still holds exactly that raw value. A foreign
             // rewrite (merged differs from the raw garbage) or
             // deletion (key absent) after load wins.
-            let mut variant_healed: Vec<&str> = Vec::new();
+            let mut variant_healed: Vec<String> = Vec::new();
             for (key, raw) in &snapshot.garbage {
                 if merged.get(key) == Some(raw) {
-                    match canonical_settings_key(key) {
-                        // Case-variant spelling: remove it; the
+                    // Garbage holds case-variant and recognized
+                    // padded spellings; both heal the same way.
+                    let variant_canonical = canonical_settings_key(key)
+                        .map(str::to_string)
+                        .or_else(|| padded_known_key(key, canonical_settings_keys()));
+                    match variant_canonical.as_deref() {
+                        // Variant spelling: remove it; the
                         // canonical key is materialized below
                         // when it was absent at load and is still
                         // absent (a canonical key written or
                         // deleted after load wins).
-                        Some(canonical) if canonical != key => {
+                        Some(canonical) if canonical != key.as_str() => {
                             merged.remove(key);
-                            variant_healed.push(canonical);
+                            variant_healed.push(canonical.to_string());
                         }
                         _ => match ours.get(key) {
                             Some(value) => {
@@ -5719,9 +5873,7 @@ fn merge_settings_document(path: &Path, ours: &SettingsDocument) -> SettingsDocu
                 }
             }
             for canonical in snapshot.heal_insert.keys() {
-                if variant_healed.contains(&canonical.as_str())
-                    && !merged.contains_key(canonical)
-                {
+                if variant_healed.contains(canonical) && !merged.contains_key(canonical) {
                     if let Some(value) = ours.get(canonical) {
                         merged.insert(canonical.clone(), value.clone());
                     }
@@ -5734,8 +5886,13 @@ fn merge_settings_document(path: &Path, ours: &SettingsDocument) -> SettingsDocu
             // shadow of the canonical key; drop it (the original
             // document is `.bak`-preserved by the lossy check).
             // Genuinely foreign keys stay verbatim.
+            let padded = unambiguous_padded_keys(
+                merged.keys().map(String::as_str),
+                canonical_settings_keys(),
+            );
             merged.retain(|key, _| {
-                canonical_settings_key(key).is_none_or(|canonical| canonical == key)
+                !padded.contains_key(key)
+                    && canonical_settings_key(key).is_none_or(|canonical| canonical == key)
             });
             for (key, value) in ours {
                 merged.insert(key.clone(), value.clone());
@@ -7160,10 +7317,14 @@ fn parse_license_record(text: &str) -> LicenseRecord {
     let Some(serde_json::Value::Object(map)) = parse_store_value(text) else {
         return LicenseRecord::default();
     };
+    let padded = unambiguous_padded_keys(map.keys().map(String::as_str), &["Email", "Code"]);
     let field = |canonical: &str| -> String {
         let value = map.get(canonical).or_else(|| {
             map.iter()
-                .filter(|(key, _)| canonical_license_key(key) == Some(canonical))
+                .filter(|(key, _)| {
+                    canonical_license_key(key) == Some(canonical)
+                        || padded.get(key.as_str()).is_some_and(|c| c == canonical)
+                })
                 .map(|(_, value)| value)
                 .last()
         });
@@ -7270,7 +7431,10 @@ pub fn save_license_to(path: &Path, record: &LicenseRecord) -> io::Result<()> {
         Some(serde_json::Value::Object(map)) => map,
         _ => serde_json::Map::new(),
     };
-    merged.retain(|key, _| canonical_license_key(key).is_none());
+    // Recognized padded spellings heal into the canonical
+    // pair; ambiguous padded spellings are foreign and stay.
+    let padded = unambiguous_padded_keys(merged.keys().map(String::as_str), &["Email", "Code"]);
+    merged.retain(|key, _| canonical_license_key(key).is_none() && !padded.contains_key(key));
     merged.insert(
         "Email".to_string(),
         serde_json::Value::String(record.email.clone()),
@@ -10329,6 +10493,168 @@ mod tests {
             serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(doc["UiScalePercent"], serde_json::json!(50));
         assert_eq!(doc["PlaybackSpeed"], serde_json::json!(0));
+    }
+
+    #[test]
+    fn padded_known_keys_load_heal_and_ambiguous_stay_foreign() {
+        // A hand-edited key with surrounding whitespace
+        // (`" EnableKeyboardRecording "`) was treated as foreign:
+        // the value silently defaulted (keyboard recording back
+        // ON) and the padded spelling rode along forever. One
+        // unambiguous padded spelling of a known key — no exact
+        // key, no case-variant, no second padded spelling — now
+        // loads as that key and heals to the canonical spelling
+        // on save; a value-preserving heal needs no `.bak`, a
+        // clamped one keeps it. Ambiguous padded spellings stay
+        // foreign verbatim: never guessed, never dropped.
+        let path = temp_file("padded-keys");
+        fs::write(
+            &path,
+            br#"{" EnableKeyboardRecording ":false,"PlaybackSpeed ":9," WindowTop":-1,"FutureKey":"keep"}"#,
+        )
+        .unwrap();
+        let loaded = load_settings_from(&path);
+        assert!(!loaded.enable_keyboard_recording);
+        assert_eq!(loaded.playback_speed, 9);
+        assert_eq!(loaded.window_top, 0);
+        save_settings_to(&path, &loaded).unwrap();
+        assert!(
+            !path.with_file_name("data.json.bak").exists(),
+            "value-preserving padded heal needs no backup"
+        );
+        let doc: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(doc["EnableKeyboardRecording"], serde_json::json!(false));
+        assert_eq!(doc["PlaybackSpeed"], serde_json::json!(9));
+        assert_eq!(doc["WindowTop"], serde_json::json!(0));
+        assert!(doc.get(" EnableKeyboardRecording ").is_none(), "{doc}");
+        assert!(doc.get("PlaybackSpeed ").is_none(), "{doc}");
+        assert_eq!(doc["FutureKey"], serde_json::json!("keep"));
+
+        // A padded value load must clamp is lossy like its exact
+        // spelling: the original is `.bak`-preserved.
+        let path = temp_file("padded-keys-clamped");
+        let original = br#"{" PlaybackSpeed ":1000}"#;
+        fs::write(&path, original).unwrap();
+        let loaded = load_settings_from(&path);
+        assert_eq!(loaded.playback_speed, 9);
+        save_settings_to(&path, &loaded).unwrap();
+        assert_eq!(
+            fs::read(path.with_file_name("data.json.bak")).unwrap(),
+            original
+        );
+
+        // Exact key present: the padded spelling is ambiguous
+        // shadow, stays foreign verbatim, exact value wins.
+        let path = temp_file("padded-keys-exact-shadow");
+        fs::write(&path, br#"{"PlaybackSpeed":3," PlaybackSpeed ":9}"#).unwrap();
+        let loaded = load_settings_from(&path);
+        assert_eq!(loaded.playback_speed, 3);
+        save_settings_to(&path, &loaded).unwrap();
+        let doc: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(doc["PlaybackSpeed"], serde_json::json!(3));
+        assert_eq!(doc[" PlaybackSpeed "], serde_json::json!(9), "{doc}");
+        assert!(!path.with_file_name("data.json.bak").exists());
+
+        // Two padded spellings conflict: neither is guessed,
+        // both stay verbatim, the field defaults.
+        let path = temp_file("padded-keys-conflict");
+        fs::write(
+            &path,
+            br#"{" NumberOfPlaybacks":7,"NumberOfPlaybacks ":42}"#,
+        )
+        .unwrap();
+        let loaded = load_settings_from(&path);
+        assert_eq!(loaded.number_of_playbacks, 1);
+        save_settings_to(&path, &loaded).unwrap();
+        let doc: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(doc[" NumberOfPlaybacks"], serde_json::json!(7), "{doc}");
+        assert_eq!(doc["NumberOfPlaybacks "], serde_json::json!(42), "{doc}");
+
+        // A case-variant claim also makes the padded spelling
+        // ambiguous: the variant loads as before, the padded
+        // spelling stays foreign.
+        let path = temp_file("padded-keys-case-claim");
+        fs::write(&path, br#"{"playbackspeed":9," PlaybackSpeed ":3}"#).unwrap();
+        let loaded = load_settings_from(&path);
+        assert_eq!(loaded.playback_speed, 9);
+        save_settings_to(&path, &loaded).unwrap();
+        let doc: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(doc["PlaybackSpeed"], serde_json::json!(9));
+        assert_eq!(doc[" PlaybackSpeed "], serde_json::json!(3), "{doc}");
+
+        // License pair: unambiguous padded spellings load and
+        // heal with no `.bak`; an exact key makes the padded
+        // spelling foreign verbatim.
+        let path = temp_file("padded-license");
+        fs::write(
+            &path,
+            br#"{" Email ":"jane@example.com","Code ":"XYZ","FutureKey":1}"#,
+        )
+        .unwrap();
+        let loaded = load_license_from(&path);
+        assert_eq!(loaded.email, "jane@example.com");
+        assert_eq!(loaded.code, "XYZ");
+        save_license_to(&path, &loaded).unwrap();
+        assert!(!path.with_file_name("data.json.bak").exists());
+        let doc: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(doc["Email"], serde_json::json!("jane@example.com"));
+        assert!(doc.get(" Email ").is_none(), "{doc}");
+        assert_eq!(doc["FutureKey"], serde_json::json!(1));
+
+        let path = temp_file("padded-license-shadow");
+        fs::write(
+            &path,
+            br#"{"Email":"exact@example.com"," Email ":"shadow@example.com","Code":"XYZ"}"#,
+        )
+        .unwrap();
+        let loaded = load_license_from(&path);
+        assert_eq!(loaded.email, "exact@example.com");
+        save_license_to(&path, &loaded).unwrap();
+        let doc: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            doc[" Email "],
+            serde_json::json!("shadow@example.com"),
+            "{doc}"
+        );
+        assert!(!path.with_file_name("data.json.bak").exists());
+
+        // Sibling-store lossy predicates judge padded keys by
+        // the same rule: value-preserving recognized spellings
+        // are not lossy, clamped/wrong-typed ones are, and
+        // ambiguous spellings (preserved verbatim) are not.
+        assert!(!launcher_document_is_lossy(
+            r#"{" Hotkeys ":[{"Key":88," Enabled ":false}]," StartLauncherMinimized ":false}"#
+        ));
+        assert!(launcher_document_is_lossy(
+            r#"{"Hotkeys":[{"Key":88," Modifier ":"3000000000"}]}"#
+        ));
+        assert!(!launcher_document_is_lossy(
+            r#"{"Hotkeys":[{"Key":88,"Enabled":false," Enabled ":true}]}"#
+        ));
+        assert!(!launcher_settings_document_is_lossy(
+            r#"{" AutoStart ":true}"#
+        ));
+        assert!(launcher_settings_document_is_lossy(
+            r#"{" AutoStart ":"yes-please"}"#
+        ));
+        assert!(!launcher_settings_document_is_lossy(
+            r#"{"AutoStart":false," AutoStart ":true}"#
+        ));
+        assert!(!scheduled_document_is_lossy(
+            r#"[{" File ":"/tmp/a.mcr"," Frequency ":"Weekly"," DayOfWeek ":3}]"#
+        ));
+        assert!(scheduled_document_is_lossy(
+            r#"[{"File":"/tmp/a.mcr"," DayOfMonth ":3000000000}]"#
+        ));
+        assert!(!scheduled_document_is_lossy(
+            r#"[{"File":"/tmp/a.mcr"," File ":"/tmp/b.mcr"}]"#
+        ));
     }
 
     #[test]
