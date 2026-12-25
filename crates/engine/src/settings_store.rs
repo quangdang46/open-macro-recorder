@@ -1989,9 +1989,11 @@ fn launcher_entry_path_decodable(value: &serde_json::Value) -> bool {
 /// canonical spelling, like settings), a non-array `Hotkeys`,
 /// non-object elements, entries past [`MAX_LAUNCHER_ENTRIES`],
 /// fields that fall back to their default instead of coercing,
-/// modifier bits the load masks away, out-of-byte VKs the load
-/// drops to unbound, and entry paths that do not decode on this
-/// platform. Genuinely unknown/future keys are NOT lossy: the
+/// modifier bits the load masks away, out-of-byte VKs (and the
+/// LWin/RWin codes 91/92, which render as "None" in the capture
+/// control) the load drops to unbound, and entry paths that do
+/// not decode on this platform. Genuinely unknown/future keys
+/// are NOT lossy: the
 /// ui save keeps top-level ones verbatim from the current
 /// document and per-entry ones ride along with their entry.
 /// Value-preserving coercions (`"88"`, `88.0`, `Enabled: 0`)
@@ -2021,7 +2023,9 @@ pub fn launcher_document_is_lossy(text: &str) -> bool {
                     for (field, field_value) in fields {
                         let lossy = match field.as_str() {
                             "Key" => launcher_coerce_i32(field_value)
-                                .is_none_or(|vk| !(0..=255).contains(&vk)),
+                                .is_none_or(|vk| {
+                                    !(0..=255).contains(&vk) || vk == 91 || vk == 92
+                                }),
                             "Modifier" => {
                                 launcher_coerce_i32(field_value).is_none_or(|mods| mods & !0xF != 0)
                             }
