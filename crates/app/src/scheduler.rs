@@ -285,7 +285,23 @@ fn parse_scheduled_entry(entry: &serde_json::Value) -> Result<ScheduledMacro, se
     };
     let mut normalized = serde_json::Map::with_capacity(fields.len());
     let mut variants: Vec<(&'static str, serde_json::Value)> = Vec::new();
+    // Recognized padded spellings (`" Frequency "`) load as
+    // the field; ambiguous ones pass through into `extra`
+    // verbatim, never guessed.
+    let padded = eng::settings_store::unambiguous_padded_keys(
+        fields.keys().map(String::as_str),
+        &SCHEDULED_ENTRY_KEYS,
+    );
     for (key, value) in fields {
+        if let Some(canonical) = padded.get(key) {
+            let canonical = SCHEDULED_ENTRY_KEYS
+                .iter()
+                .find(|known| **known == canonical.as_str())
+                .copied()
+                .unwrap_or("File");
+            variants.push((canonical, value.clone()));
+            continue;
+        }
         match canonical_of(key) {
             Some(canonical) if canonical != key => {
                 variants.push((canonical, value.clone()));
@@ -420,26 +436,55 @@ fn scheduled_store_shape(value: serde_json::Value) -> ScheduledStoreShape {
                     .iter()
                     .any(|known| known.eq_ignore_ascii_case(key))
             };
+            // A padded wrapper spelling (`" entries "`) claims
+            // the wrapper role for shape purposes — beside
+            // entry fields it is ambiguous and refuses, like
+            // the exact spelling — but only an unambiguous one
+            // (no exact/case-variant/second padded claim) is
+            // actually read as the wrapper; the rest stay
+            // unrecognized rather than guessed.
+            let is_padded_wrapper_key = |key: &str| {
+                key.trim() != key
+                    && SCHEDULED_WRAPPER_KEYS
+                        .iter()
+                        .any(|known| known.eq_ignore_ascii_case(key.trim()))
+            };
+            let padded_wrappers = eng::settings_store::unambiguous_padded_keys(
+                fields.keys().map(String::as_str),
+                &SCHEDULED_WRAPPER_KEYS,
+            );
+            let padded_entry_fields = eng::settings_store::unambiguous_padded_keys(
+                fields.keys().map(String::as_str),
+                &SCHEDULED_ENTRY_KEYS,
+            );
             // Wrapper-named keys holding an array are schedule
             // list candidates; wrapper-named keys holding
             // anything else beside the one candidate are
             // siblings to preserve, not a second list.
             let array_wrappers: Vec<String> = fields
                 .iter()
-                .filter(|(key, value)| is_wrapper_key(key) && value.is_array())
+                .filter(|(key, value)| {
+                    (is_wrapper_key(key) || is_padded_wrapper_key(key)) && value.is_array()
+                })
                 .map(|(key, _)| key.clone())
                 .collect();
-            let has_wrapper_key = fields.keys().any(|key| is_wrapper_key(key));
+            let has_wrapper_key = fields
+                .keys()
+                .any(|key| is_wrapper_key(key) || is_padded_wrapper_key(key));
             let has_entry_field = fields.keys().any(|key| {
                 SCHEDULED_ENTRY_KEYS
                     .iter()
                     .any(|known| known.eq_ignore_ascii_case(key))
+                    || padded_entry_fields.contains_key(key)
             });
             match array_wrappers.as_slice() {
                 [] if !has_wrapper_key && has_entry_field => {
                     ScheduledStoreShape::Entries(vec![serde_json::Value::Object(fields)], None)
                 }
-                [key] if !has_entry_field => {
+                [key]
+                    if !has_entry_field
+                        && (is_wrapper_key(key) || padded_wrappers.contains_key(key)) =>
+                {
                     let Some(serde_json::Value::Array(entries)) = fields.remove(key) else {
                         return ScheduledStoreShape::Unrecognized;
                     };
@@ -15494,6 +15539,109 @@ mod tests {
         assert_eq!(store.all.len(), 1);
         assert_eq!(store.all[0].file, "/tmp/exact.mcr");
         assert_eq!(store.all[0].frequency, Frequency::Daily);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn padded_known_entry_keys_load_heal_and_ambiguous_stay_foreign() {
+        // A padded `" Frequency "` / `" File "` was an unknown
+        // key: the entry loaded Daily with an empty file, so
+        // the schedule never ran as written. One unambiguous
+        // padded spelling of a known field now loads as that
+        // field and heals on save, value-preserving with no
+        // `.bak`; ambiguous spellings stay foreign verbatim in
+        // the entry's extra keys. A padded wrapper key and a
+        // lone entry with padded fields load too.
+        let dir = tmpdir("paddedkeys");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("scheduled.json");
+        fs::write(
+            &path,
+            r#"[{" File ":"/tmp/a.mcr"," Frequency ":"Weekly"," DayOfWeek ":3}]"#,
+        )
+        .unwrap();
+        let mut store = ScheduledMacros::at_path(path.clone());
+        store.load();
+        assert_eq!(store.all.len(), 1);
+        assert_eq!(store.all[0].file, "/tmp/a.mcr");
+        assert_eq!(store.all[0].frequency, Frequency::Weekly);
+        assert_eq!(store.all[0].day_of_week, 3);
+        store.save().unwrap();
+        let disk = fs::read_to_string(&path).unwrap();
+        assert!(disk.contains(r#""File":"/tmp/a.mcr""#), "{disk}");
+        assert!(!disk.contains(r#"" File ""#), "{disk}");
+        assert!(
+            !dir.join("scheduled.json.bak").exists(),
+            "value-preserving padded heal needs no backup"
+        );
+
+        // Exact present: exact wins, padded stays verbatim.
+        fs::write(
+            &path,
+            r#"[{"File":"/tmp/exact.mcr"," File ":"/tmp/shadow.mcr","Frequency":"Daily"," Frequency ":"Weekly"}]"#,
+        )
+        .unwrap();
+        let mut store = ScheduledMacros::at_path(path.clone());
+        store.load();
+        assert_eq!(store.all.len(), 1);
+        assert_eq!(store.all[0].file, "/tmp/exact.mcr");
+        assert_eq!(store.all[0].frequency, Frequency::Daily);
+        assert_eq!(
+            store.all[0].extra.get(" File "),
+            Some(&serde_json::json!("/tmp/shadow.mcr"))
+        );
+        store.save().unwrap();
+        assert!(fs::read_to_string(&path).unwrap().contains(r#"" File ""#));
+        assert!(!dir.join("scheduled.json.bak").exists());
+
+        // Two padded spellings conflict: neither guessed.
+        fs::write(
+            &path,
+            r#"[{"File":"/tmp/a.mcr"," Frequency":"Weekly","Frequency ":"Monthly"}]"#,
+        )
+        .unwrap();
+        let mut store = ScheduledMacros::at_path(path.clone());
+        store.load();
+        assert_eq!(store.all.len(), 1);
+        assert_eq!(store.all[0].frequency, Frequency::Daily);
+        assert_eq!(
+            store.all[0].extra.get(" Frequency"),
+            Some(&serde_json::json!("Weekly"))
+        );
+        assert_eq!(
+            store.all[0].extra.get("Frequency "),
+            Some(&serde_json::json!("Monthly"))
+        );
+
+        // Padded wrapper key: entries load, wrapper spelling
+        // and siblings preserved verbatim on save.
+        fs::write(
+            &path,
+            r#"{" entries ":[{"File":"/tmp/a.mcr","Frequency":"Weekly"}],"Note":"keep"}"#,
+        )
+        .unwrap();
+        let mut store = ScheduledMacros::at_path(path.clone());
+        store.load();
+        assert_eq!(store.all.len(), 1, "padded wrapper loads");
+        assert_eq!(store.all[0].file, "/tmp/a.mcr");
+        store.save().unwrap();
+        let doc: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(doc[" entries "].as_array().unwrap().len(), 1, "{doc}");
+        assert_eq!(doc["Note"], "keep");
+
+        // Lone entry object with padded fields loads.
+        fs::write(
+            &path,
+            r#"{" File ":"/tmp/only.mcr"," Frequency ":"Weekly"," DayOfWeek ":2}"#,
+        )
+        .unwrap();
+        let mut store = ScheduledMacros::at_path(path.clone());
+        store.load();
+        assert_eq!(store.all.len(), 1, "lone padded entry loads");
+        assert_eq!(store.all[0].file, "/tmp/only.mcr");
+        assert_eq!(store.all[0].frequency, Frequency::Weekly);
         let _ = fs::remove_dir_all(&dir);
     }
 

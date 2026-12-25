@@ -4297,10 +4297,15 @@ fn parse_launcher_settings(text: &str) -> Option<LauncherSettingsStore> {
     };
     let mut exact: Option<&serde_json::Value> = None;
     let mut variant: Option<&serde_json::Value> = None;
+    // A recognized padded `" AutoStart "` loads as the key;
+    // ambiguous padded spellings stay foreign for the save
+    // merge (exact/case-variant claims win as before).
+    let padded =
+        settings_store::unambiguous_padded_keys(map.keys().map(String::as_str), &["AutoStart"]);
     for (key, value) in &map {
         if key == "AutoStart" {
             exact = Some(value);
-        } else if key.eq_ignore_ascii_case("AutoStart") {
+        } else if key.eq_ignore_ascii_case("AutoStart") || padded.contains_key(key) {
             variant = Some(value);
         }
     }
@@ -8211,6 +8216,50 @@ mod tests {
             assert!(!bak.exists(), "{original}");
             assert!(load_launcher_settings_from(&path).auto_start);
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn launcher_settings_padded_autostart_key() {
+        // A padded `" AutoStart "` was foreign: the login item
+        // the user enabled silently never registered. One
+        // unambiguous padded spelling now loads and heals with
+        // no `.bak`; ambiguous spellings stay foreign verbatim
+        // and the exact key (when present) wins.
+        let dir = temp_dir("padded-autostart");
+        let path = dir.join("launcher_settings.json");
+        let bak = dir.join("launcher_settings.json.bak");
+        fs::write(&path, r#"{" AutoStart ":true,"FutureKey":1}"#).unwrap();
+        let store = load_launcher_settings_from(&path);
+        assert!(store.auto_start);
+        save_launcher_settings_to(&path, &store).unwrap();
+        let json = fs::read_to_string(&path).unwrap();
+        assert!(json.contains("\"AutoStart\": true"), "{json}");
+        assert!(!json.contains("\" AutoStart \""), "{json}");
+        assert!(json.contains("\"FutureKey\""), "{json}");
+        assert!(
+            !bak.exists(),
+            "value-preserving padded heal needs no backup"
+        );
+
+        // Exact present: exact wins, padded stays verbatim.
+        fs::write(&path, r#"{"AutoStart":false," AutoStart ":true}"#).unwrap();
+        let store = load_launcher_settings_from(&path);
+        assert!(!store.auto_start);
+        save_launcher_settings_to(&path, &store).unwrap();
+        let json = fs::read_to_string(&path).unwrap();
+        assert!(json.contains("\" AutoStart \""), "{json}");
+        assert!(!bak.exists());
+
+        // Two padded spellings conflict: neither guessed.
+        fs::write(&path, r#"{" AutoStart":true,"AutoStart ":true}"#).unwrap();
+        let store = load_launcher_settings_from(&path);
+        assert!(!store.auto_start);
+        save_launcher_settings_to(&path, &store).unwrap();
+        let json = fs::read_to_string(&path).unwrap();
+        assert!(json.contains("\" AutoStart\""), "{json}");
+        assert!(json.contains("\"AutoStart \""), "{json}");
+        assert!(!bak.exists());
         let _ = fs::remove_dir_all(&dir);
     }
 
