@@ -608,10 +608,22 @@ pub(crate) fn reject_escaped_last_field_unrepresentable(stored: &str) -> Result<
 /// writes `"a :: :: b"`, whose first `" :: "` unescapes back), a
 /// lone `":"` re-splits to itself in a middle field, and `"a : : b"`
 /// corrupts despite containing no `" :: "` at all. A title loaded
-/// from disk always passes (it is the unescape of a split field),
-/// so this never traps an unchanged command. Callers pass the exact
-/// value that will be stored.
+/// from disk always passes that simulation (it is the unescape of
+/// a split field), so it never traps an unchanged command.
+/// Callers pass the exact value that will be stored.
+///
+/// A NUL is refused too, for the OPEN FILE / TYPE ENVIRONMENT
+/// reason rather than a file-format one: as a middle field it
+/// round-trips save/reload exactly (head, middle or tail), but no
+/// window title or process name contains one, so the stored
+/// caption could never match at playback — a WAIT FOR WINDOW with
+/// timeout 0 would wait forever on an invisible paste artefact.
 pub(crate) fn reject_caption_unrepresentable(stored: &str) -> Result<(), DialogReject> {
+    if stored.contains('\0') {
+        return Err(DialogReject::Message(
+            "This text cannot contain a NUL character — no window title or process name contains one, so it would never match when the macro plays. Please remove it.",
+        ));
+    }
     let escaped = stored.replace(" : ", " :: ");
     let line = format!("CAPTION : {escaped} : 1");
     let mut fields = line.split(" : ");
@@ -3495,6 +3507,41 @@ mod tests {
             draft.window_title_text = ok.to_string();
             draft.apply(&mut cmd).unwrap();
             assert_eq!(cmd.window_caption, ok);
+        }
+    }
+
+    #[test]
+    fn wait_drafts_reject_nul_caption_and_process() {
+        // A NUL round-trips save/reload (the caption is a middle
+        // field, head/middle/tail alike) but no window title or
+        // process name contains one, so the stored wait could
+        // never match — with timeout 0 it would wait forever.
+        // Both WAIT drafts refuse it in either mode, leaving the
+        // command untouched.
+        for bad in ["\0orig", "or\0ig", "orig\0", "\0"] {
+            for regex in [false, true] {
+                let mut cmd = WaitForWindowCommand::new();
+                cmd.window_caption = "orig".to_string();
+                let mut draft = WaitForWindowDraft::load(&cmd).unwrap();
+                draft.window_title_text = bad.to_string();
+                draft.treat_as_regex = regex;
+                assert!(
+                    matches!(draft.apply(&mut cmd), Err(DialogReject::Message(_))),
+                    "title {bad:?} regex={regex} must be rejected"
+                );
+                assert_eq!(cmd.window_caption, "orig");
+
+                let mut cmd = WaitForProcessCommand::new();
+                cmd.process_name = "orig".to_string();
+                let mut draft = WaitForProcessDraft::load(&cmd).unwrap();
+                draft.process_name_text = bad.to_string();
+                draft.treat_as_regex = regex;
+                assert!(
+                    matches!(draft.apply(&mut cmd), Err(DialogReject::Message(_))),
+                    "process {bad:?} regex={regex} must be rejected"
+                );
+                assert_eq!(cmd.process_name, "orig");
+            }
         }
     }
 
