@@ -857,8 +857,8 @@ impl MacroCommand for WaitForWindowCommand {
         // title either: appear mode would wait out the full
         // timeout — forever at 0 — and disappear mode would
         // return at once. Fail clearly before polling, like the
-        // blank caption above. A regex with a NUL-free
-        // alternation branch can match and polls normally.
+        // blank caption above. A regex that can match
+        // without the NUL polls normally.
         if caption_nul_can_never_match(&self.window_caption, self.treat_as_regex) {
             if ctx.playback.is_stopped() {
                 return None;
@@ -1035,8 +1035,8 @@ impl MacroCommand for WaitForProcessCommand {
         // either: appear mode would wait out the full timeout —
         // forever at 0 — and disappear mode would return at
         // once. Fail clearly before polling, like the blank name
-        // above. A regex with a NUL-free alternation branch can
-        // match and polls normally.
+        // above. A regex that can match without the NUL polls
+        // normally.
         if caption_nul_can_never_match(&self.process_name, self.treat_as_regex) {
             if ctx.playback.is_stopped() {
                 return None;
@@ -2764,12 +2764,13 @@ mod tests {
 
     #[test]
     fn wait_regex_nul_alternation_polls_instead_of_erroring() {
-        // A regex whose top-level alternation has a NUL-free
-        // branch can match a real title/process through that
-        // branch (like the escape spelling), so playback polls
-        // normally instead of failing on the literal NUL. The
-        // same caption without regex mode — and a regex whose
-        // every branch carries the NUL — still fails clearly.
+        // A regex that can match without the literal NUL
+        // (alternation, grouped, optional or classed
+        // spelling, like the escape spelling) matches a real
+        // title/process, so playback polls normally instead
+        // of failing on the NUL. The same caption without
+        // regex mode — and a regex whose NUL is mandatory —
+        // still fails clearly.
         let mut f = Fixture::new();
         f.host.window_exists_result = true;
         let mut cmd = WaitForWindowCommand::new();
@@ -2791,7 +2792,16 @@ mod tests {
             "notepad|\0x"
         );
 
-        for (caption, regex) in [("Notepad|\0x", false), ("a\0|b\0", true)] {
+        let mut f = Fixture::new();
+        f.host.window_exists_result = true;
+        let mut cmd = WaitForWindowCommand::new();
+        cmd.window_caption = "(?:Notepad|\0x)".to_string();
+        cmd.exists = true;
+        cmd.treat_as_regex = true;
+        cmd.process(&mut f.ctx());
+        assert!(f.host.window_exists_calls.load(Ordering::SeqCst) > 0);
+
+        for (caption, regex) in [("Notepad|\0x", false), ("a\0|b\0", true), ("[\0]foo", true)] {
             let mut f = Fixture::new();
             f.host.window_exists_result = true;
             let mut cmd = WaitForWindowCommand::new();
