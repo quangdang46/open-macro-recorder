@@ -552,8 +552,12 @@ pub(crate) fn reject_escaped_field_unrepresentable(stored: &str) -> Result<(), D
 /// are representable now: the writer
 /// (`escape_text_last_field`) appends a sacrificial " :" for the
 /// loader's strip to consume, and the simulation below runs that
-/// exact writer. A literal " :: " or "{#crlf#}" still corrupts
-/// and is refused. A trailing NUL is refused for the same
+/// exact writer. A literal " :: " with no exact encoding (a bare
+/// "a :: b") or "{#crlf#}" still corrupts and is refused; the
+/// overlapping "a : : :: b" shape now writes an alternative
+/// encoding ("a : :: :: b") the simulation accepts, so a loaded
+/// value of that shape no longer traps an untouched OK. A
+/// trailing NUL is refused for the same
 /// reason: the writer emits it raw at the end of the line and
 /// the loader strips NUL padding at line boundaries, so it
 /// would silently vanish on save/reload (a NUL anywhere else

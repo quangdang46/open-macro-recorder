@@ -4907,6 +4907,9 @@ mod tests {
             "a : b",
             "a : : b",
             "a : :: b",
+            // Overlapping " : " + literal " :: ": the writer picks
+            // an alternative encoding the loader reads back exact.
+            "a : : :: b",
             "foo :",
             ":",
             "foo : ",
