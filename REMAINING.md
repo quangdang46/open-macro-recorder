@@ -7,6 +7,31 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Three more audit slices merged 2026-12-25
+  (merged head 84ac74ee, targeted green `-j1`:
+  engine file_exists 10/0, app compile bin
+  30/0, ui linux_autostart 18/0 Xvfb):
+  spaced autostart groups (`[ Desktop Entry ]`)
+  stay inert and verbatim through heal (GLib,
+  systemd and KConfig all treat them as a
+  different group, verified empirically), and
+  conflicting duplicate launch keys decline
+  heal instead of last-wins stealing a live
+  systemd entry; compile CLI space-form
+  boolean values (`--licensed false`) are no
+  longer taken as the input file or misnamed
+  in errors; IF FILE EXISTS wildcard matching
+  uses simple case folding over UTF-16 units
+  (U+0130, final sigma, long s, micro sign and
+  astral `?` now match name-filter semantics).
+  Residuals: BOM / key-before-first-group
+  autostart entries (systemd accepts, GLib
+  rejects; heal stays conservative);
+  drive-relative wildcard and trailing-dot
+  patterns need a Windows oracle; DOC-20,
+  maintainer decisions, glyph/halftone
+  oracle.
+
+- Three more audit slices merged 2026-12-25
   (merged head aa80aa42, targeted green `-j1`:
   app scheduler 192/0, ui notice 11/0 and
   autostart 28/0 Xvfb): launcher autostart
