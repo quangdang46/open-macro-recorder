@@ -588,6 +588,29 @@ pub(crate) fn reject_escaped_last_field_unrepresentable(stored: &str) -> Result<
     }
 }
 
+/// Reject a NUL in a window caption / process name, for the
+/// OPEN FILE / TYPE ENVIRONMENT reason rather than a file-format
+/// one: as a middle field it round-trips save/reload exactly
+/// (head, middle or tail), but no window title or process name
+/// contains one, so the stored caption could never match at
+/// playback — a WAIT FOR WINDOW with timeout 0 would wait
+/// forever on an invisible paste artefact. Unlike the spelling
+/// simulation in [`reject_caption_unrepresentable`], this check
+/// runs even for a preserved stored value: a caption carrying
+/// both a line break and a NUL normalises differently from its
+/// stored form, which used to skip the gated check and keep the
+/// unmatchable value silently on an untouched OK (or an edit to
+/// another field). A preserved line break alone stays accepted
+/// — a real title can contain one — a NUL never can.
+pub(crate) fn reject_caption_nul(stored: &str) -> Result<(), DialogReject> {
+    if stored.contains('\0') {
+        return Err(DialogReject::Message(
+            "This text cannot contain a NUL character — no window title or process name contains one, so it would never match when the macro plays. Please remove it.",
+        ));
+    }
+    Ok(())
+}
+
 /// Reject a window caption / process name the `.mcr` title escape
 /// cannot represent. Titles escape only `" : "` -> `" :: "` on write
 /// and unescape `" :: "` -> `" : "` on load (`{#crlf#}` is literal
@@ -612,18 +635,9 @@ pub(crate) fn reject_escaped_last_field_unrepresentable(stored: &str) -> Result<
 /// a split field), so it never traps an unchanged command.
 /// Callers pass the exact value that will be stored.
 ///
-/// A NUL is refused too, for the OPEN FILE / TYPE ENVIRONMENT
-/// reason rather than a file-format one: as a middle field it
-/// round-trips save/reload exactly (head, middle or tail), but no
-/// window title or process name contains one, so the stored
-/// caption could never match at playback — a WAIT FOR WINDOW with
-/// timeout 0 would wait forever on an invisible paste artefact.
+/// A NUL is refused too (see [`reject_caption_nul`]).
 pub(crate) fn reject_caption_unrepresentable(stored: &str) -> Result<(), DialogReject> {
-    if stored.contains('\0') {
-        return Err(DialogReject::Message(
-            "This text cannot contain a NUL character — no window title or process name contains one, so it would never match when the macro plays. Please remove it.",
-        ));
-    }
+    reject_caption_nul(stored)?;
     let escaped = stored.replace(" : ", " :: ");
     let line = format!("CAPTION : {escaped} : 1");
     let mut fields = line.split(" : ");
@@ -1757,6 +1771,7 @@ impl WaitForWindowDraft {
             });
         }
         let timeout = resolve_wait_timeout(&self.timeout_text, prev.pause_in_milliseconds)?;
+        reject_caption_nul(&caption.stored)?;
         if caption.needs_representability_check() {
             reject_caption_unrepresentable(&caption.stored)?;
         }
@@ -1840,6 +1855,7 @@ impl WaitForProcessDraft {
             });
         }
         let timeout = resolve_wait_timeout(&self.timeout_text, prev.pause_in_milliseconds)?;
+        reject_caption_nul(&name.stored)?;
         if name.needs_representability_check() {
             reject_caption_unrepresentable(&name.stored)?;
         }
@@ -3558,6 +3574,51 @@ mod tests {
                 );
                 assert_eq!(cmd.process_name, "orig");
             }
+        }
+    }
+
+    #[test]
+    fn wait_drafts_reject_stored_nul_on_untouched_ok() {
+        // A stored NUL caption/name (hand-edited file) must not
+        // survive an untouched OK — or an edit to only the
+        // timeout — silently: it can never match at playback.
+        // The line-break spelling matters: a stored value
+        // carrying both CRLF and a NUL normalises differently
+        // from its stored form, so it counted as "preserved"
+        // and skipped the gated representability check that
+        // carried the NUL refusal. A preserved CRLF alone
+        // stays accepted (see
+        // `wait_untouched_crlf_caption_and_process_stay_verbatim`).
+        for (stored, field) in [
+            ("My App\0", "My App\0"),
+            ("My\r\nApp\0", "My App\0"),
+            ("My\nApp\0", "My App\0"),
+        ] {
+            let mut cmd = WaitForWindowCommand::new();
+            cmd.window_caption = stored.to_string();
+            cmd.pause_in_milliseconds = 1000;
+            let mut draft = WaitForWindowDraft::load(&cmd).unwrap();
+            draft.window_title_text = field.to_string(); // as the form returns it
+            draft.timeout_text = "2000".to_string(); // other-field edit
+            assert!(
+                matches!(draft.apply(&mut cmd), Err(DialogReject::Message(_))),
+                "stored caption {stored:?} must be rejected"
+            );
+            assert_eq!(cmd.window_caption, stored);
+            assert_eq!(cmd.pause_in_milliseconds, 1000);
+
+            let mut cmd = WaitForProcessCommand::new();
+            cmd.process_name = stored.to_string();
+            cmd.pause_in_milliseconds = 1000;
+            let mut draft = WaitForProcessDraft::load(&cmd).unwrap();
+            draft.process_name_text = field.to_string();
+            draft.timeout_text = "2000".to_string();
+            assert!(
+                matches!(draft.apply(&mut cmd), Err(DialogReject::Message(_))),
+                "stored process {stored:?} must be rejected"
+            );
+            assert_eq!(cmd.process_name, stored);
+            assert_eq!(cmd.pause_in_milliseconds, 1000);
         }
     }
 

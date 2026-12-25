@@ -40,10 +40,17 @@ fn escape_caption(s: &str) -> String {
 /// ignorable-only caption names nothing the same way (see
 /// [`window_caption_is_blank`]): invisible in the list, it
 /// matched no real title and the command silently did nothing
-/// instead of erroring like the blank it looks like.
-fn reject_blank_window_caption(command: &str, caption: &str) {
+/// instead of erroring like the blank it looks like. A caption
+/// carrying a NUL (a middle field, so a hand-edited file
+/// round-trips one) is refused the same way: the dialogs reject
+/// it because no window title contains one, so acting on it
+/// could only silently do nothing.
+fn reject_unusable_window_caption(command: &str, caption: &str) {
     if window_caption_is_blank(caption) {
         panic!("{command}: window caption is empty");
+    }
+    if caption.contains('\0') {
+        panic!("{command}: window caption contains a NUL character");
     }
 }
 
@@ -712,7 +719,7 @@ impl MacroCommand for CloseWindowCommand {
         if ctx.playback.is_stopped() {
             return None;
         }
-        reject_blank_window_caption("CLOSE WINDOW", &self.window_caption);
+        reject_unusable_window_caption("CLOSE WINDOW", &self.window_caption);
         if self.treat_as_regex {
             crate::commands_if::warn_unsupported_window_regex(ctx.host, &self.window_caption);
             // Stop landing while the warning queued: the op must
@@ -775,7 +782,7 @@ impl MacroCommand for SwitchToWindowCommand {
         if ctx.playback.is_stopped() {
             return None;
         }
-        reject_blank_window_caption("SWITCH TO WINDOW", &self.window_caption);
+        reject_unusable_window_caption("SWITCH TO WINDOW", &self.window_caption);
         if self.treat_as_regex {
             crate::commands_if::warn_unsupported_window_regex(ctx.host, &self.window_caption);
             // Stop landing while the warning queued: the op must
@@ -892,7 +899,7 @@ impl MacroCommand for MoveWindowCommand {
         if ctx.playback.is_stopped() {
             return None;
         }
-        reject_blank_window_caption("MOVE WINDOW", &self.window_caption);
+        reject_unusable_window_caption("MOVE WINDOW", &self.window_caption);
         // Specified: ShowWindow(state) always; the rect is applied
         // (ResizeWindowByCaption) only when State == Normal (0).
         let rect = if self.state == 0 {
@@ -2659,6 +2666,71 @@ mod tests {
         run(
             &mut CloseWindowCommand {
                 window_caption: String::new(),
+                treat_as_regex: false,
+            },
+            &host,
+            &mut pb,
+        );
+        assert!(host.window_ops.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn window_ops_nul_caption_error_without_acting() {
+        // The edit dialogs reject a NUL in the caption, but a
+        // hand-edited file can carry one (a middle field, so it
+        // round-trips save/reload). No window title contains a
+        // NUL, so the command could only silently do nothing;
+        // playback fails clearly and touches no window, in both
+        // regex modes, for all three commands. A stop already
+        // set stays silent.
+        let host = MockHost::new(10, 10);
+        let mut pb = playback();
+        for caption in ["\0Notepad", "Note\0pad", "Notepad\0"] {
+            for regex in [false, true] {
+                for result in [
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        run(
+                            &mut CloseWindowCommand {
+                                window_caption: caption.into(),
+                                treat_as_regex: regex,
+                            },
+                            &host,
+                            &mut pb,
+                        );
+                    })),
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        run(
+                            &mut SwitchToWindowCommand {
+                                window_caption: caption.into(),
+                                treat_as_regex: regex,
+                            },
+                            &host,
+                            &mut pb,
+                        );
+                    })),
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        run(
+                            &mut MoveWindowCommand {
+                                window_caption: caption.into(),
+                                treat_as_regex: regex,
+                                state: 0,
+                                rect: Rect::new(0, 0, 10, 10),
+                            },
+                            &host,
+                            &mut pb,
+                        );
+                    })),
+                ] {
+                    assert!(result.is_err(), "caption {caption:?} regex={regex}");
+                }
+            }
+        }
+        assert!(host.window_ops.lock().unwrap().is_empty());
+        assert!(host.backend_warnings.lock().unwrap().is_empty());
+        pb.stopped.store(true, Ordering::SeqCst);
+        run(
+            &mut CloseWindowCommand {
+                window_caption: "Note\0pad".into(),
                 treat_as_regex: false,
             },
             &host,
