@@ -1667,6 +1667,22 @@ fn delay_poll_sync(form: &EditDelayForm, baseline: &Rc<RefCell<DelayDraft>>) {
 // ntxPause Maximum = 1000000, Minimum = 0 (0 = infinite).
 const WAIT_TIMEOUT_MAX: i64 = 1_000_000;
 
+/// Resolve a WAIT timeout field against the stored value. The
+/// loader accepts timeouts past the field bound and playback
+/// honours them, but load shows such a value clamped — while the
+/// field still holds exactly that clamped text, OK keeps the
+/// stored timeout instead of silently rewriting it to the bound
+/// (an edit to any other field included). Edited text goes
+/// through the usual parse-and-clamp.
+fn resolve_wait_timeout(text: &str, stored: i64) -> Result<i64, DialogReject> {
+    if !(0..=WAIT_TIMEOUT_MAX).contains(&stored)
+        && text == stored.clamp(0, WAIT_TIMEOUT_MAX).to_string()
+    {
+        return Ok(stored);
+    }
+    parse_clamped(text, 0, WAIT_TIMEOUT_MAX, "Wait timeout")
+}
+
 /// `ComboBox.Sorted = true` approximation — the desktop UI sorts with the
 /// current culture's linguistic compare (case-insensitive primary);
 /// we sort case-insensitively then ordinally for determinism.
@@ -1740,7 +1756,7 @@ impl WaitForWindowDraft {
                 focus: "windows",
             });
         }
-        let timeout = parse_clamped(&self.timeout_text, 0, WAIT_TIMEOUT_MAX, "Wait timeout")?;
+        let timeout = resolve_wait_timeout(&self.timeout_text, prev.pause_in_milliseconds)?;
         if caption.needs_representability_check() {
             reject_caption_unrepresentable(&caption.stored)?;
         }
@@ -1823,7 +1839,7 @@ impl WaitForProcessDraft {
                 focus: "processes",
             });
         }
-        let timeout = parse_clamped(&self.timeout_text, 0, WAIT_TIMEOUT_MAX, "Wait timeout")?;
+        let timeout = resolve_wait_timeout(&self.timeout_text, prev.pause_in_milliseconds)?;
         if name.needs_representability_check() {
             reject_caption_unrepresentable(&name.stored)?;
         }
@@ -1954,7 +1970,7 @@ impl WaitForUserDraft {
                  'Abort playback' in Settings.",
             ));
         }
-        let timeout = parse_clamped(&self.timeout_text, 0, WAIT_TIMEOUT_MAX, "Wait timeout")?;
+        let timeout = resolve_wait_timeout(&self.timeout_text, prev.pause_in_milliseconds)?;
         let fields = WaitForUserDialogFields {
             wait_for_anything: self.wait_index == 0,
             key: self.hotkey_vk,
@@ -4120,39 +4136,46 @@ mod tests {
     }
 
     #[test]
-    fn wait_window_out_of_range_timeout_clamps_on_load_and_ok() {
-        // C# EditWaitForWindowForm_Load: ntxPause.Value =
-        // PauseInMilliseconds (designer 0..=1000000) throws above max.
+    fn wait_out_of_range_timeout_survives_untouched_ok() {
+        // The loader accepts timeouts far past the field bound
+        // (0..=1000000) and playback honours them, but load shows
+        // the value clamped — an untouched OK (or one editing only
+        // another field) must not silently rewrite the stored
+        // timeout to the bound. Editing the timeout text opts back
+        // into the usual parse-and-clamp.
         let mut cmd = WaitForWindowCommand::new();
         cmd.window_caption = "x".to_string();
         cmd.pause_in_milliseconds = 5_000_000;
-        let draft = WaitForWindowDraft::load(&cmd).unwrap();
+        let mut draft = WaitForWindowDraft::load(&cmd).unwrap();
         assert_eq!(draft.timeout_text, "1000000");
+        draft.treat_as_regex = true;
+        draft.apply(&mut cmd).unwrap();
+        assert_eq!(cmd.pause_in_milliseconds, 5_000_000);
+        assert!(cmd.treat_as_regex);
+        draft.timeout_text = "99999999".to_string();
         draft.apply(&mut cmd).unwrap();
         assert_eq!(cmd.pause_in_milliseconds, 1_000_000);
-    }
 
-    #[test]
-    fn wait_process_out_of_range_timeout_clamps_on_load_and_ok() {
-        // C# EditWaitProcessForm_Load: same ntxPause.Value throw.
         let mut cmd = WaitForProcessCommand::new();
         cmd.process_name = "proc".to_string();
-        cmd.pause_in_milliseconds = 5_000_000;
-        let draft = WaitForProcessDraft::load(&cmd).unwrap();
+        cmd.pause_in_milliseconds = 2_147_483_647;
+        let mut draft = WaitForProcessDraft::load(&cmd).unwrap();
         assert_eq!(draft.timeout_text, "1000000");
         draft.apply(&mut cmd).unwrap();
-        assert_eq!(cmd.pause_in_milliseconds, 1_000_000);
-    }
+        assert_eq!(cmd.pause_in_milliseconds, 2_147_483_647);
+        draft.timeout_text = "250".to_string();
+        draft.apply(&mut cmd).unwrap();
+        assert_eq!(cmd.pause_in_milliseconds, 250);
 
-    #[test]
-    fn wait_user_out_of_range_timeout_clamps_on_load_and_ok() {
-        // C# EditWaitForUserForm_Load: same ntxPause.Value throw.
         let mut cmd = WaitForUserCommand::new();
         cmd.pause_in_milliseconds = 5_000_000;
-        let draft = WaitForUserDraft::load(&cmd).unwrap();
+        let mut draft = WaitForUserDraft::load(&cmd).unwrap();
         assert_eq!(draft.timeout_text, "1000000");
         draft.apply(&mut cmd).unwrap();
-        assert_eq!(cmd.pause_in_milliseconds, 1_000_000);
+        assert_eq!(cmd.pause_in_milliseconds, 5_000_000);
+        draft.timeout_text = "0".to_string();
+        draft.apply(&mut cmd).unwrap();
+        assert_eq!(cmd.pause_in_milliseconds, 0);
     }
 
     #[test]
