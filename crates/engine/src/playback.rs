@@ -171,14 +171,11 @@ struct LoadedCommands {
 struct PlaybackProxy<'a> {
     inner: &'a Mutex<Box<dyn PlaybackHost>>,
     engine_stopped: &'a AtomicBool,
-    /// Armed playback-chord records + the platform host, so
-    /// `pause_play_wait_for_user` can perform C#'s guarded
-    /// `Hotkey.Unregister` itself — host-agnostic, so headless
-    /// PlaybackHosts (compiled runner, `--play`) get the same
-    /// unregister-on-wait behaviour as the UI host.
+    /// The platform host, so `pause_play_wait_for_user` can perform
+    /// C#'s guarded `Hotkey.Unregister` itself — host-agnostic, so
+    /// headless PlaybackHosts (compiled runner, `--play`) get the
+    /// same unregister-on-wait behaviour as the UI host.
     platform: &'a dyn PlatformHost,
-    abort_chord: &'a Mutex<Option<(i32, HotkeyModifiers)>>,
-    pause_chord: &'a Mutex<Option<(i32, HotkeyModifiers)>>,
     /// The owning `Shared`, so `resume_play_wait_for_user` can re-arm the
     /// playback chords engine-side (`ResumePlayWaitForUser` calls
     /// `RegisterPlaybackHotkeys`) for hosts that don't do it themselves.
@@ -203,11 +200,12 @@ impl PlaybackProxy<'_> {
                 .hotkey_ops
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            for slot in [self.abort_chord, self.pause_chord] {
-                let chord = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
-                if let Some((vk, mods)) = chord {
-                    self.platform.unregister_hotkey(vk, mods);
-                }
+            // Invalidate the arming generations too: a pause/abort
+            // press queued before the wait must not dispatch into
+            // it (abort would stop the wait, pause would restart
+            // after a later teardown).
+            for (vk, mods) in self.shared.take_playback_chords() {
+                self.platform.unregister_hotkey(vk, mods);
             }
         }
         // `PausePlayWaitForUser` also uninstalls the PauseOnMouse hook
@@ -764,6 +762,19 @@ struct Shared {
     /// registration race must not unregister another owner's binding.
     playback_abort_chord: Mutex<Option<(i32, HotkeyModifiers)>>,
     playback_pause_chord: Mutex<Option<(i32, HotkeyModifiers)>>,
+    /// Arming generation per playback chord, bumped whenever the
+    /// chord is invalidated (strip teardown, modal suspend, WAIT
+    /// FOR USER bracket, settings rebind, conflict drop). A press
+    /// the backend accepted while armed can dispatch only after
+    /// that teardown (queued `WM_HOTKEY`, in-flight portal signal)
+    /// — the callback captures its generation and drops the press
+    /// when it no longer matches, instead of restarting a closed
+    /// strip's macro or aborting the next session that re-armed
+    /// the same chord. Chords left armed across a finish (stopped
+    /// strip Play-again) keep their generation, so that restart
+    /// still works.
+    playback_abort_gen: AtomicU64,
+    playback_pause_gen: AtomicU64,
     /// Serializes the whole rearm/unregister sequence across the two
     /// chord slots — without it `unregister_playback_hotkeys` (WAIT FOR
     /// USER) can interleave between a chord's read→unregister→register
@@ -1683,10 +1694,18 @@ impl Shared {
         // chord while the other moves away) would otherwise register
         // against a chord the sibling slot still holds, fail on every
         // real backend, and leave that action silently dead.
-        let abort_pending =
-            self.prepare_playback_chord(&self.playback_abort_chord, abort_vk, abort_mods);
-        let pause_pending =
-            self.prepare_playback_chord(&self.playback_pause_chord, pause_vk, pause_mods);
+        let abort_pending = self.prepare_playback_chord(
+            &self.playback_abort_chord,
+            &self.playback_abort_gen,
+            abort_vk,
+            abort_mods,
+        );
+        let pause_pending = self.prepare_playback_chord(
+            &self.playback_pause_chord,
+            &self.playback_pause_gen,
+            pause_vk,
+            pause_mods,
+        );
         // Hand-edited settings / macro trailers can assign abort and
         // pause the same EFFECTIVE chord (alias VK spellings and
         // stray modifier bits included) even though the settings
@@ -1702,7 +1721,8 @@ impl Shared {
         let chord_conflict = hotkey_chords_collide(abort_vk, abort_mods, pause_vk, pause_mods);
         let mut pause_dropped = false;
         if chord_conflict && pause_pending.is_none() {
-            let tracked = self.playback_lock_chord(&self.playback_pause_chord).take();
+            let tracked =
+                self.take_playback_chord(&self.playback_pause_chord, &self.playback_pause_gen);
             if let Some((vk, mods)) = tracked {
                 self.host.unregister_hotkey(vk, mods);
                 pause_dropped = true;
@@ -1710,12 +1730,24 @@ impl Shared {
         }
         let abort_attempted = abort_pending.is_some();
         let pause_attempted = !chord_conflict && pause_pending.is_some();
+        // Each callback captures its chord's arming generation:
+        // a dispatch queued before a teardown/rebind (which bumps
+        // the generation) is dropped instead of acting on a
+        // closed strip or a successor session.
+        let abort_gen = self.playback_abort_gen.load(Ordering::SeqCst);
+        let pause_gen = self.playback_pause_gen.load(Ordering::SeqCst);
         let abort_registered = abort_pending.is_some_and(|(vk, mods)| {
             let weak = weak.clone();
             self.register_prepared_playback_chord(&self.playback_abort_chord, vk, mods, {
                 Box::new(move || {
                     if let Some(shared) = weak.upgrade() {
-                        shared.stop();
+                        if shared.playback_chord_dispatch_live(
+                            &shared.playback_abort_chord,
+                            &shared.playback_abort_gen,
+                            abort_gen,
+                        ) {
+                            shared.stop();
+                        }
                     }
                 })
             })
@@ -1728,7 +1760,13 @@ impl Shared {
                     mods,
                     Box::new(move || {
                         if let Some(shared) = weak.upgrade() {
-                            Shared::pause_resume(&shared);
+                            if shared.playback_chord_dispatch_live(
+                                &shared.playback_pause_chord,
+                                &shared.playback_pause_gen,
+                                pause_gen,
+                            ) {
+                                Shared::pause_resume(&shared);
+                            }
                         }
                     }),
                 )
@@ -1856,6 +1894,7 @@ impl Shared {
     fn prepare_playback_chord(
         &self,
         slot: &Mutex<Option<(i32, HotkeyModifiers)>>,
+        gen: &AtomicU64,
         vk: i32,
         mods: HotkeyModifiers,
     ) -> Option<(i32, HotkeyModifiers)> {
@@ -1869,9 +1908,13 @@ impl Shared {
         if vk > 0 && current == Some((vk, mods)) {
             return None;
         }
-        if let Some((ovk, omods)) = current {
-            *self.playback_lock_chord(slot) = None;
-            self.host.unregister_hotkey(ovk, omods);
+        if current.is_some() {
+            // Rebind/unbind: invalidate the old arming so a press
+            // queued on the old chord cannot dispatch into the new
+            // binding's session.
+            if let Some((ovk, omods)) = self.take_playback_chord(slot, gen) {
+                self.host.unregister_hotkey(ovk, omods);
+            }
         }
         (vk > 0).then_some((vk, mods))
     }
@@ -1900,6 +1943,45 @@ impl Shared {
         slot.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Invalidate one playback chord: bump its arming generation
+    /// FIRST — a press already queued in the backend must observe
+    /// the stale generation even while the OS unregister below is
+    /// still in flight — then take the tracked slot. Returns the
+    /// chord to unregister with the host, if one was armed.
+    /// Callers hold `hotkey_ops` (every invalidation site does).
+    fn take_playback_chord(
+        &self,
+        slot: &Mutex<Option<(i32, HotkeyModifiers)>>,
+        gen: &AtomicU64,
+    ) -> Option<(i32, HotkeyModifiers)> {
+        gen.fetch_add(1, Ordering::SeqCst);
+        self.playback_lock_chord(slot).take()
+    }
+
+    /// Invalidate both playback chords (see
+    /// [`Shared::take_playback_chord`]); returns the armed chords
+    /// for the caller to unregister with the host.
+    fn take_playback_chords(&self) -> Vec<(i32, HotkeyModifiers)> {
+        [
+            self.take_playback_chord(&self.playback_abort_chord, &self.playback_abort_gen),
+            self.take_playback_chord(&self.playback_pause_chord, &self.playback_pause_gen),
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
+    }
+
+    /// Whether a hotkey dispatch captured at generation `gen` is
+    /// still the live arming of its chord.
+    fn playback_chord_dispatch_live(
+        &self,
+        slot: &Mutex<Option<(i32, HotkeyModifiers)>>,
+        gen_counter: &AtomicU64,
+        gen: u64,
+    ) -> bool {
+        gen_counter.load(Ordering::SeqCst) == gen && self.playback_lock_chord(slot).is_some()
+    }
+
     /// WAIT FOR USER's deferred chord unregisters WITHOUT the
     /// playback-chord re-arm — `PlaybackProxy::resume_play_wait_for_user`
     /// drains them BEFORE the specified `PauseExecution(100)` tail so the wait
@@ -1923,10 +2005,14 @@ impl Shared {
             // unregister below removes OUR registration as well — drop
             // the slot so the re-arm re-registers instead of skipping a
             // now-dead chord.
-            for slot in [&self.playback_abort_chord, &self.playback_pause_chord] {
+            for (slot, gen) in [
+                (&self.playback_abort_chord, &self.playback_abort_gen),
+                (&self.playback_pause_chord, &self.playback_pause_gen),
+            ] {
                 let mut guard = self.playback_lock_chord(slot);
                 if *guard == Some((vk, mods)) {
                     *guard = None;
+                    gen.fetch_add(1, Ordering::SeqCst);
                 }
             }
             self.host.unregister_hotkey(vk, mods);
@@ -1996,11 +2082,8 @@ impl Shared {
     /// settings chord is never touched.
     fn unregister_playback_chords(&self) {
         let _ops = self.hotkey_ops.lock().unwrap_or_else(|e| e.into_inner());
-        for slot in [&self.playback_abort_chord, &self.playback_pause_chord] {
-            let chord = self.playback_lock_chord(slot).take();
-            if let Some((vk, mods)) = chord {
-                self.host.unregister_hotkey(vk, mods);
-            }
+        for (vk, mods) in self.take_playback_chords() {
+            self.host.unregister_hotkey(vk, mods);
         }
     }
 
@@ -2237,6 +2320,16 @@ impl Shared {
         // `clear_armed_hotkeys`) performs the unregister, matching
         // FormClosing. Headless consumers exit with the process, which
         // releases host hotkey registrations the same way.
+        // The compiled runner is the exception: its form auto-closes
+        // on finish (no Play-again surface) and the process only
+        // exits after the strip tick consumes `Finished`, so a
+        // pause press queued before the finish dispatching in that
+        // window would restart the completed/aborted macro.
+        // Invalidate the chords BEFORE the emit; a Finished-handler
+        // restart re-arms them in `start_inner` like any start.
+        if self.compiled_runner.load(Ordering::Relaxed) {
+            self.unregister_playback_chords();
+        }
         let gen_at_finish = self.worker_gen.load(Ordering::SeqCst);
         *self
             .finished_emit_thread
@@ -2775,8 +2868,6 @@ fn worker_main_inner(this: Arc<Shared>, gen: u64) {
                     inner: &this.playback,
                     engine_stopped: &this.is_stopped,
                     platform: &*this.host,
-                    abort_chord: &this.playback_abort_chord,
-                    pause_chord: &this.playback_pause_chord,
                     shared: &this,
                 };
                 let mut repeaters = this.repeaters_lock();
@@ -3093,6 +3184,8 @@ impl PlaybackEngine {
             repeaters: Mutex::new(Vec::new()),
             playback_abort_chord: Mutex::new(None),
             playback_pause_chord: Mutex::new(None),
+            playback_abort_gen: AtomicU64::new(0),
+            playback_pause_gen: AtomicU64::new(0),
             hotkey_ops: Mutex::new(()),
             playback_hotkey_suspend: AtomicU64::new(0),
             lifecycle: Mutex::new(()),
@@ -3540,6 +3633,16 @@ mod tests {
                 hotkeys.insert(ins, (vk, mods, cb));
             }
             true
+        }
+        /// Dequeue the callback registered for `vk` WITHOUT firing it —
+        /// a press the OS/backend already accepted whose dispatch is
+        /// still queued (WM_HOTKEY in the pump queue, a portal signal
+        /// in flight) while teardown unregisters the chord. Firing
+        /// the returned callback afterwards is that late dispatch.
+        fn take_queued_hotkey(&self, vk: i32) -> Option<Box<dyn FnMut() + Send>> {
+            let mut hotkeys = self.hotkeys.lock().unwrap();
+            let pos = hotkeys.iter().rposition(|(k, _, _)| *k == vk)?;
+            Some(hotkeys.remove(pos).2)
         }
         /// Fire the most recent `watch_any_input` callback (user input).
         /// Fire live `watch_mouse_moves` callbacks with event tick
@@ -7070,6 +7173,76 @@ mod tests {
     /// between the early flag reset and the worker spawn has to be
     /// honored, not erased (the old unconditional second reset cleared
     /// `is_paused`, leaving input unblocked and the pause lost).
+    #[test]
+    fn queued_playback_hotkey_dispatch_after_unregister_is_dropped() {
+        // A pause/abort press the backend accepted while the strip
+        // was up can dispatch only after teardown unregistered the
+        // chords (WM_HOTKEY queued behind a busy pump, a portal
+        // signal in flight): the strip-close guards cover the
+        // BUTTON, but the hotkey callback called `pause_resume` /
+        // `stop` directly — restarting a macro the user had just
+        // closed (recorder/launcher/runner strips), or aborting the
+        // NEXT session that re-armed the same chord.
+        //
+        // Arm 1: queued pause dispatching after strip teardown
+        // (unregister + stop) must not restart.
+        let mut s = settings();
+        s.number_of_playbacks = 1;
+        let f = fixture(s, vec![delay(60000), kb(65)]);
+        f.engine.start();
+        std::thread::sleep(Duration::from_millis(120));
+        let mut queued_pause = f.host.take_queued_hotkey(0x50).expect("pause chord armed");
+        f.engine.unregister_playback_hotkeys();
+        f.engine.stop();
+        assert!(wait_for(|| !f.engine.worker_alive(), 5000));
+        assert_eq!(finished_events(&f.events).len(), 1);
+        queued_pause();
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(
+            f.engine.is_stopped(),
+            "queued pause restarted after teardown"
+        );
+        assert!(!f.host.has_call("send_key:65:KeyDown"));
+        assert_eq!(finished_events(&f.events).len(), 1);
+
+        // Arm 2: queued abort from a previous arming dispatching
+        // after the chord was unregistered and re-armed for a new
+        // session must not stop the new session; the fresh abort
+        // chord still works.
+        let mut s = settings();
+        s.number_of_playbacks = 1;
+        let f = fixture(s, vec![delay(60000), kb(65)]);
+        f.engine.start();
+        std::thread::sleep(Duration::from_millis(120));
+        let mut queued_abort = f.host.take_queued_hotkey(0x51).expect("abort chord armed");
+        f.engine.unregister_playback_hotkeys();
+        f.engine.register_playback_hotkeys();
+        queued_abort();
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(
+            !f.engine.is_stopped() && f.engine.worker_alive(),
+            "queued abort stopped the re-armed session"
+        );
+        assert!(f.host.press_hotkey(0x51), "fresh abort chord dead");
+        assert!(wait_for(|| !f.engine.worker_alive(), 5000));
+        assert!(f.engine.is_stopped());
+
+        // Positive control: with the chords still armed (stopped
+        // strip stays open), the pause hotkey still restarts after
+        // finish — the specified Play-again.
+        let f = fixture(settings(), vec![kb(65)]);
+        f.engine.start();
+        assert!(wait_for(
+            || f.engine.is_stopped() && !f.engine.worker_alive(),
+            3000
+        ));
+        assert!(f.host.press_hotkey(0x50));
+        assert!(wait_for(
+            || f.engine.is_stopped() && f.host.calls("send_key:").len() == 10,
+            3000
+        ));
+    }
+
     #[test]
     fn restart_preserves_hotkey_press_landing_mid_start() {
         let f = fixture(settings(), vec![kb(65)]);

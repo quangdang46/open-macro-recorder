@@ -578,6 +578,11 @@ fn make_strip_window_non_key(window: &objc2_app_kit::NSWindow) {
 /// and `stop()` ends a running, paused and waiting run alike.
 /// Returns whether the window may hide.
 fn playback_strip_close_requested(engine: &PlaybackEngine) -> bool {
+    // Invalidate the playback chords BEFORE the stop: a pause
+    // press queued in the backend while the strip was up must not
+    // dispatch after the stop and restart the macro being closed
+    // (the button guard below cannot see the hotkey callback).
+    engine.unregister_playback_hotkeys();
     engine.stop();
     true
 }
@@ -686,6 +691,8 @@ impl PlaybackStripUi {
         {
             let engine = Arc::clone(engine);
             strip.on_close_strip(move || {
+                // Same queued-pause invalidation as the OS close.
+                engine.unregister_playback_hotkeys();
                 engine.stop();
                 let _ = slint::quit_event_loop();
             });

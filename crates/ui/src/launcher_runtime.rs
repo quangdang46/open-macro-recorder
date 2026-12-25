@@ -1174,6 +1174,13 @@ impl LauncherRuntime {
         self.inner
             .playback_strip_dismissed
             .store(true, Ordering::SeqCst);
+        // Invalidate the playback chords BEFORE the stop: a pause
+        // press queued in the backend while the strip was up must
+        // not dispatch after the stop and restart the macro the
+        // user just closed (the dismissed guard covers the button,
+        // not the hotkey callback). `playback_finished`'s own
+        // unregister is then a no-op.
+        self.inner.engine.unregister_playback_hotkeys();
         self.inner.engine.stop();
     }
 
