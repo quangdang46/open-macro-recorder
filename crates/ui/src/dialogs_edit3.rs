@@ -1212,6 +1212,18 @@ impl FindImageDraft {
         let similarity = updown_value(&self.similarity_text, 0, SIMILARITY_MAX, "Similarity")?;
         let search_region = if self.region_index == 2 {
             Some(self.region.rect()?)
+        } else if self.region_index == 1 {
+            // Foreground mode wins at playback, but a stored region
+            // can coexist with it in the file. The radio group cannot
+            // show both, yet the region fields still carry the stored
+            // values — keep a usable one instead of silently deleting
+            // it on an untouched OK (reloading stays in foreground
+            // mode, so this round-trips). Unusable disabled-field text
+            // (fresh insert zeroes, garbage) drops to `None` rather
+            // than wedging OK. Whole-screen mode cannot keep one:
+            // a stored region is what selects specific-region mode
+            // on reload, so keeping it would flip the mode.
+            self.region.rect().ok()
         } else {
             None
         };
@@ -4132,6 +4144,71 @@ mod tests {
         };
         let d2 = FindImageDraft::load(&all);
         assert_eq!(d2.region_index, 0);
+    }
+
+    #[test]
+    fn find_image_foreground_preserves_stored_region() {
+        // Playback searches the foreground window when both are set,
+        // so the region is inert — but opening the dialog and
+        // pressing OK untouched must not silently delete it from
+        // the file. Reloading stays in foreground mode.
+        let bytes = test_bmp();
+        let cmd = FindImageCommand {
+            image_bytes: Some(bytes.clone()),
+            foreground_window_only: true,
+            similarity: 5,
+            search_region: Some(Rect::new(10, 20, 110, 70)),
+        };
+        let d = FindImageDraft::load(&cmd);
+        assert_eq!(d.region_index, 1);
+        let mut out = FindImageCommand::default();
+        d.apply_to(&mut out).unwrap();
+        assert!(out.foreground_window_only);
+        assert_eq!(out.search_region, Some(Rect::new(10, 20, 110, 70)));
+        assert!(out.to_line().ends_with(" : 10;20;100;50"));
+        assert_eq!(FindImageDraft::load(&out).region_index, 1);
+
+        // The line loader (the live opener path) carries it too.
+        let d = find_image_draft_from_line(&cmd.to_line()).unwrap();
+        assert_eq!(d.region_index, 1);
+        let mut out = FindImageCommand::default();
+        d.apply_to(&mut out).unwrap();
+        assert_eq!(out.search_region, Some(Rect::new(10, 20, 110, 70)));
+
+        // Fresh foreground insert (zeroed fields) and garbage left
+        // in the disabled fields save as no region, never a reject.
+        for region in [
+            ImageRegionFields::load(None),
+            ImageRegionFields {
+                left_text: "abc".into(),
+                ..ImageRegionFields::load(Some(Rect::new(10, 20, 110, 70)))
+            },
+        ] {
+            let d = FindImageDraft {
+                image_bytes: Some(bytes.clone()),
+                similarity_text: "0".into(),
+                region_index: 1,
+                region,
+            };
+            let mut out = FindImageCommand::default();
+            d.apply_to(&mut out).unwrap();
+            assert!(out.foreground_window_only);
+            assert_eq!(out.search_region, None);
+        }
+
+        // Whole-screen mode still drops the fields: a stored region
+        // is what selects specific-region mode on reload, so
+        // keeping it would flip the mode the user just chose.
+        let d = FindImageDraft {
+            image_bytes: Some(bytes),
+            similarity_text: "0".into(),
+            region_index: 0,
+            region: ImageRegionFields::load(Some(Rect::new(10, 20, 110, 70))),
+        };
+        let mut out = FindImageCommand::default();
+        d.apply_to(&mut out).unwrap();
+        assert!(!out.foreground_window_only);
+        assert_eq!(out.search_region, None);
     }
 
     #[test]
