@@ -7,6 +7,22 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-25 (merged head
+  527cdcbd, targeted green `-j1` under Xvfb: app
+  playback_strip pause-after-stop 1/0, ui show_me drain
+  1/0): the compiled-runner strip's pause button stayed
+  clickable until the auto-close tick, and a click after
+  Stop or natural finish restarted the macro only for
+  the tick to quit the process mid-replay — the click
+  is now dropped once the engine is stopped; a
+  forwarded second-instance open (double-clicked .mcr
+  while the app runs) no longer loads behind the
+  Welcome dialog, where a Record/recent choice would
+  silently replace it — it defers like Finder
+  open-documents and the file-watch prompt already
+  did. Residuals: DOC-20, maintainer decisions,
+  glyph/halftone oracle.
+
+- Two more audit slices merged 2026-12-25 (merged head
   c575f332, targeted green `-j1` under Xvfb: engine
   flow_edges 59/0 + play_macro 24/0, ui win_key 5/0):
   GOTO/EXIT LOOP/ELSE/ENDREPEAT gained entry stop gates
