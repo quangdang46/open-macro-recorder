@@ -3362,13 +3362,15 @@ mod tests {
 
     #[test]
     fn wait_for_user_unarmable_key_never_registers_resume_chord() {
-        // An unarmable key (unbound, negative, or past the byte
-        // range from a hand-edited file) can never register, so
-        // the wait is skipped entirely instead of arming a dead
-        // chord and waiting forever — but the abort chord is
-        // still registered (and deferred-unregistered) exactly
-        // like the resume-register-failure path.
-        for key in [0, -5, 999] {
+        // An unarmable key (unbound, negative, past the byte
+        // range from a hand-edited file, or LWin/RWin 91/92 — a
+        // modifier the capture control renders as "None") can
+        // never register, so the wait is skipped entirely instead
+        // of arming a dead chord (or the Win key itself) and
+        // waiting forever — but the abort chord is still
+        // registered (and deferred-unregistered) exactly like the
+        // resume-register-failure path.
+        for key in [0, -5, 999, 91, 92] {
             let mut f = Fixture::new();
             let mut cmd = WaitForUserCommand::new();
             cmd.wait_for_anything = false;
@@ -3390,6 +3392,25 @@ mod tests {
             assert_eq!(pending.len(), 1, "key {key}: abort unregister only");
             assert_eq!(f.playback.stop_calls.get(), 0);
             assert_eq!(f.playback.resume_wait_calls.get(), 1);
+        }
+        // An in-memory abort chord of 91/92 (pushed without the
+        // load/store sanitize) arms nothing either.
+        for abort in [91, 92] {
+            let mut f = Fixture::new();
+            f.settings.abort_play_key = abort;
+            let mut cmd = WaitForUserCommand::new();
+            cmd.wait_for_anything = false;
+            cmd.key = 0;
+            cmd.process(&mut f.ctx());
+            assert!(
+                f.host.registered.lock().unwrap().is_empty(),
+                "abort {abort} must not register"
+            );
+            assert_eq!(
+                crate::command::take_wait_user_pending_unregisters().len(),
+                0,
+                "abort {abort}: nothing armed, nothing to unregister"
+            );
         }
     }
 

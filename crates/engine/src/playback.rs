@@ -1840,8 +1840,14 @@ impl Shared {
     /// Backspace/Delete clear): the live registration is dropped
     /// like any other settings edit this re-arm applies live,
     /// instead of leaving the old chord armed while the UI shows
-    /// "None". A corrupt vk (negative, or past the byte range —
-    /// see `is_armable_hotkey_vk`) is foreign data, not an unbind:
+    /// "None". LWin/RWin (91/92) get the same unbind treatment:
+    /// the capture control renders them as "None" and the
+    /// load/store sanitize drops them to unbound, so an in-memory
+    /// snapshot carrying one must drop the tracked chord instead
+    /// of arming the Win key (or leaving the old chord live under
+    /// a "None" display). A corrupt vk (negative, or past the
+    /// byte range — see `is_armable_hotkey_vk`) is foreign data,
+    /// not an unbind:
     /// it leaves tracking untouched, since attempting it would
     /// unregister the tracked chord and then fail
     /// `try_register_hotkey`, leaving nothing armed (and on
@@ -1853,6 +1859,9 @@ impl Shared {
         vk: i32,
         mods: HotkeyModifiers,
     ) -> Option<(i32, HotkeyModifiers)> {
+        // 91/92 drop to unbound (see the doc comment); modifiers
+        // in the snapshot are left untouched for a later rebind.
+        let vk = if matches!(vk, 91 | 92) { 0 } else { vk };
         if vk != 0 && !is_armable_hotkey_vk(vk) {
             return None;
         }
@@ -4136,6 +4145,68 @@ mod tests {
                 (0x51, HotkeyModifiers::CONTROL), // abort Q
             ]
         );
+        assert!(f.host.take_backend_warnings().is_empty());
+    }
+
+    #[test]
+    fn playback_win_key_vks_never_arm_and_drop_tracked_chords() {
+        // An in-memory settings snapshot pushed without the
+        // load/store sanitize can still carry LWin/RWin (91/92)
+        // as the abort/pause VK. The capture control renders
+        // those as "None", so registration must treat them as
+        // unbound — never arm the Win key itself, never warn —
+        // while Apps (93) / Pause (19) still arm. Editing a live
+        // chord onto 91/92 drops the tracked registration, like
+        // an explicit unbind, instead of leaving it live under
+        // the "None" display.
+        let mut s = settings();
+        s.abort_play_key = 91;
+        s.abort_play_key_mod = HotkeyModifiers::CONTROL;
+        s.pause_play_key = 92;
+        s.pause_play_key_mod = HotkeyModifiers::ALT;
+        let f = fixture(s, vec![kb(65)]);
+        f.engine.register_playback_hotkeys();
+        assert!(
+            !f.host.has_call("try_register_hotkey:91:")
+                && !f.host.has_call("try_register_hotkey:92:"),
+            "Win-key VKs must not reach the OS grab"
+        );
+        assert!(f.host.hotkeys.lock().unwrap().is_empty());
+        assert!(f.host.take_backend_warnings().is_empty());
+
+        // Apps/Pause neighbours arm normally...
+        let mut valid = settings();
+        valid.abort_play_key = 93;
+        valid.abort_play_key_mod = HotkeyModifiers::CONTROL;
+        valid.pause_play_key = 19;
+        valid.pause_play_key_mod = HotkeyModifiers::NONE;
+        f.engine.set_settings(valid);
+        f.engine.register_playback_hotkeys();
+        let mut armed: Vec<i32> = f
+            .host
+            .hotkeys
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(vk, _, _)| *vk)
+            .collect();
+        armed.sort_unstable();
+        assert_eq!(armed, vec![19, 93]);
+
+        // ...and editing back onto 91/92 unbinds both live chords.
+        let mut win = settings();
+        win.abort_play_key = 92;
+        win.abort_play_key_mod = HotkeyModifiers::CONTROL;
+        win.pause_play_key = 91;
+        win.pause_play_key_mod = HotkeyModifiers::NONE;
+        f.engine.set_settings(win);
+        f.engine.register_playback_hotkeys();
+        assert!(
+            f.host.hotkeys.lock().unwrap().is_empty(),
+            "tracked chords must drop on a 91/92 edit"
+        );
+        assert!(f.host.has_call("unregister_hotkey:93:"));
+        assert!(f.host.has_call("unregister_hotkey:19:"));
         assert!(f.host.take_backend_warnings().is_empty());
     }
 

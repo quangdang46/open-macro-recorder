@@ -811,8 +811,13 @@ impl Inner {
         // `MainForm.RegisterHotKeys` skips `KeyCode == 0` outright —
         // an empty hotkey is "not bound", not a registration failure. A
         // negative VK is NOT skipped: it reaches `RegisterHotKey`, fails,
-        // and warns like any other unregistrable chord.
-        if vk == 0 {
+        // and warns like any other unregistrable chord. LWin/RWin
+        // (91/92) skip like the unbind: they are chord modifiers the
+        // capture control renders as "None" and the load/store
+        // sanitize drops to unbound, so an in-memory settings
+        // snapshot carrying one (pushed without that sanitize) must
+        // not arm the Win key itself.
+        if vk == 0 || matches!(vk, 91 | 92) {
             return;
         }
         // `if (!_hkX.Registered ...)`: an already-armed hotkey is
@@ -4765,6 +4770,57 @@ mod tests {
         // Next burst warns again (no permanent latch).
         app.set_settings(Settings::default());
         assert_eq!(warnings(&app), 3);
+    }
+
+    #[test]
+    fn win_key_vks_never_arm_main_or_recording_hotkeys() {
+        // An in-memory settings snapshot pushed without the
+        // load/store sanitize can carry LWin/RWin (91/92) as the
+        // PLAY/RECORD/STEP or STOP RECORDING VK. The capture
+        // control renders those as "None", so registration must
+        // skip them like the unbind — never arm the Win key
+        // itself, never warn — while Apps (93) still arms.
+        let mut settings = Settings::default();
+        settings.pause_play_key = 91;
+        settings.pause_play_key_mod = HotkeyModifiers::CONTROL;
+        settings.record_key = 92;
+        settings.record_key_mod = HotkeyModifiers::ALT;
+        settings.step_by_step_play_key = 93;
+        settings.step_by_step_play_key_mod = HotkeyModifiers::NONE;
+        settings.abort_rec_key = 91;
+        settings.abort_rec_key_mod = HotkeyModifiers::NONE;
+        settings.hide_recording_confirmation = true;
+        let (app, host) = test_app();
+        host.clear_calls();
+        app.set_settings(settings);
+        let attempts: Vec<String> = host
+            .calls_named("try_register_hotkey")
+            .iter()
+            .map(|c| c.args.clone())
+            .collect();
+        assert!(
+            attempts.iter().all(|a| !a.contains("vk=91") && !a.contains("vk=92")),
+            "Win-key VKs must not reach the OS grab: {attempts:?}"
+        );
+        assert!(
+            attempts.iter().any(|a| a.contains("vk=93")),
+            "Apps must still arm: {attempts:?}"
+        );
+        assert!(app.take_hotkey_warning().is_none());
+
+        // Recording chords (STOP RECORDING + RECORD pause) skip
+        // 91/92 the same way.
+        host.clear_calls();
+        app.record_start_replace();
+        assert!(app.is_recording());
+        assert!(
+            host.calls_named("try_register_hotkey")
+                .iter()
+                .all(|c| !c.args.contains("vk=91") && !c.args.contains("vk=92")),
+            "recording Win-key VKs must not reach the OS grab"
+        );
+        assert!(app.take_hotkey_warning().is_none());
+        app.record_stop_from_strip();
     }
 
     #[test]

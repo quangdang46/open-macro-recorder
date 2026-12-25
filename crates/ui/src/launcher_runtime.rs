@@ -1536,7 +1536,11 @@ impl Inner {
             let Some((vk, mods)) = armed else {
                 continue;
             };
-            if !enabled || self.chord_held(vk, mods) {
+            // A suspended 91/92 (LWin/RWin) never re-arms: the
+            // capture control renders it "None" and the store
+            // sanitize drops it to unbound, so an in-memory entry
+            // carrying one must not arm the Win key itself.
+            if !enabled || matches!(vk, 91 | 92) || self.chord_held(vk, mods) {
                 continue;
             }
             let weak = self.weak();
@@ -1577,7 +1581,11 @@ impl Inner {
         let Some(entry) = entry else {
             return;
         };
-        if entry.is_empty() || !entry.enabled || entry.registered {
+        // 91/92 (LWin/RWin) arm nothing, like the empty chord:
+        // modifiers the capture control renders as "None", dropped
+        // to unbound by the store sanitize — an in-memory entry
+        // pushed without that sanitize must not arm the Win key.
+        if entry.is_empty() || matches!(entry.vk, 91 | 92) || !entry.enabled || entry.registered {
             return;
         }
         // Stored modifiers pass through verbatim (round-trip), but
@@ -1685,7 +1693,9 @@ impl Inner {
     /// the abort/pause chord mid-run (`playback_finished`'s
     /// `register_all` arms it then).
     fn promote_duplicate(&self, vk: i32, mods: i32) {
-        if vk == 0 || self.chord_held(vk, mods) {
+        // 91/92 (LWin/RWin) arm nothing (see `register_entry_at`),
+        // so a freed Win-key chord promotes nobody.
+        if vk == 0 || matches!(vk, 91 | 92) || self.chord_held(vk, mods) {
             return;
         }
         let live = {
@@ -2062,7 +2072,7 @@ impl Inner {
         // chords already held (1409) — at the CURRENT display chord,
         // which also heals the edit-time modifier skew. `try_register_hotkey`
         // re-checks at the OS level.
-        if vk == 0 || self.chord_held(vk, mods) {
+        if vk == 0 || matches!(vk, 91 | 92) || self.chord_held(vk, mods) {
             return true;
         }
         // Enabled mid-playback on the abort/pause chord: don't arm
@@ -2197,7 +2207,7 @@ impl Inner {
         // exception dialog; this implementation silently leaves the ghost unarmed
         // (the old chord was already unregistered above — same end
         // state minus the dialog).
-        if entry.is_empty() || self.chord_held(entry.vk, old_mods) {
+        if entry.is_empty() || matches!(entry.vk, 91 | 92) || self.chord_held(entry.vk, old_mods) {
             // The old chord was freed above — a checked duplicate
             // on it takes over now.
             self.promote_duplicate(avk, amods);
@@ -2835,6 +2845,45 @@ mod tests {
             })
             .collect();
         assert_eq!(registered, vec![0x58]);
+    }
+
+    #[test]
+    fn win_key_entry_vks_never_arm() {
+        // An in-memory entry pushed without the store sanitize
+        // (with_hosts / add_entry / update_entry) can carry
+        // LWin/RWin (91/92). The capture control renders those
+        // as "None", so registration must skip them like the
+        // empty chord — never arm the Win key itself — while
+        // Apps (93) still arms.
+        let (rt, host) = runtime_with(vec![
+            entry(91, 2, "a.mcr", true),
+            entry(92, 1, "b.mcr", true),
+            entry(93, 0, "c.mcr", true),
+        ]);
+        rt.register_all();
+        let registered: Vec<i32> = host
+            .calls_named("try_register_hotkey")
+            .iter()
+            .filter_map(|c| {
+                c.args
+                    .trim_start_matches("(vk=")
+                    .split(',')
+                    .next()
+                    .and_then(|s| s.parse().ok())
+            })
+            .collect();
+        assert_eq!(registered, vec![93]);
+        assert!(!rt.entries()[0].registered && !rt.entries()[1].registered);
+
+        // add_entry / set_enabled paths skip 91/92 too.
+        host.clear_calls();
+        let i = rt.add_entry(entry(92, 2, "d.mcr", true));
+        assert!(host.calls_named("try_register_hotkey").is_empty());
+        assert!(!rt.entries()[i].registered);
+        rt.update_entry(i, entry(91, 2, "d.mcr", false));
+        assert!(rt.set_enabled(i, true));
+        assert!(host.calls_named("try_register_hotkey").is_empty());
+        assert!(!rt.entries()[i].registered);
     }
 
     #[test]

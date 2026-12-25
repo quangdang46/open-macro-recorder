@@ -403,9 +403,16 @@ pub const fn effective_hotkey_chord(vk: i32, mods: HotkeyModifiers) -> (i32, Hot
 /// but a value reaching registration directly must never be handed
 /// to a backend: some reject it (leaving the caller believing a
 /// chord was attempted) and some accept any VK, planting a dead
-/// entry that can never fire.
+/// entry that can never fire. The LWin/RWin codes 91/92 are the
+/// same class even though they are in byte range: they are chord
+/// modifiers, the capture control can never produce them and
+/// renders them as "None", yet an in-memory 91/92 reaching
+/// registration directly (a settings/entry snapshot pushed
+/// without passing the load/store sanitize) would arm the Win
+/// key itself — an invisible binding. Apps (93) and Pause (19)
+/// stay armable.
 pub const fn is_armable_hotkey_vk(vk: i32) -> bool {
-    vk >= 1 && vk <= 255
+    vk >= 1 && vk <= 255 && vk != 91 && vk != 92
 }
 
 /// Whether two stored chords arm as the same physical chord (see
@@ -1826,6 +1833,14 @@ mod tests {
         assert!(!is_armable_hotkey_vk(0));
         assert!(!is_armable_hotkey_vk(-1));
         assert!(!is_armable_hotkey_vk(256));
+        // LWin/RWin are modifiers, never a chord key; their
+        // neighbours Apps/Pause stay armable.
+        assert!(!is_armable_hotkey_vk(91));
+        assert!(!is_armable_hotkey_vk(92));
+        assert!(is_armable_hotkey_vk(93));
+        assert!(is_armable_hotkey_vk(19));
+        assert!(!hotkey_chords_collide(91, M::CONTROL, 91, M::CONTROL));
+        assert!(!hotkey_chords_collide(92, M::NONE, 92, M::NONE));
         assert_eq!(
             effective_hotkey_chord(0x11, M(0x4000 | 2)),
             (0xA2, M::CONTROL)
