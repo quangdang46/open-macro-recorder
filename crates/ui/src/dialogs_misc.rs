@@ -301,6 +301,75 @@ impl SettingsDraft {
         self.validate_hotkeys_against(Some(settings))
     }
 
+    /// The launcher-entry counterpart of [`validate_hotkey_changes`]:
+    /// the launcher's edit/enable paths refuse to arm an enabled
+    /// entry on the Record / Step-by-step chord (those chords are
+    /// armed by this window whenever it is open and never by the
+    /// launcher, so the two processes race first-wins and one side
+    /// silently never fires), but this dialog could create the
+    /// same conflict from the other direction by moving Record or
+    /// Step-by-step onto an enabled entry's chord — the OK saved,
+    /// and the loser only surfaced later as a generic "taken by
+    /// another app" warning or a dead macro hotkey. Reject a
+    /// chord *change* onto an enabled entry's chord, with the
+    /// same transition semantics as the launcher side: a stored
+    /// Record/Step chord already on an entry's chord stays
+    /// saveable while untouched (unrelated edits must not wedge),
+    /// disabled or unbound entries never conflict, and chords
+    /// compare by effective form (alias VK spellings and stray
+    /// modifier bits collide, the Win bit distinguishes).
+    /// Play/Pause, Abort-playback and Abort-record stay exempt,
+    /// matching the launcher side's dual-use policy for those
+    /// chords. `entries` is `(vk, modifier, enabled)` per stored
+    /// launcher entry, as currently persisted.
+    pub fn validate_launcher_entry_conflicts(
+        &self,
+        settings: &Settings,
+        entries: impl IntoIterator<Item = (i32, i32, bool)>,
+    ) -> Result<(), HotkeyConflict> {
+        let entries: Vec<(i32, i32, bool)> = entries.into_iter().collect();
+        let checks = [
+            (
+                self.record,
+                HotkeyChord::from_settings(settings.record_key, settings.record_key_mod),
+                "Sorry, you can't assign the same hotkey to 'Record' and an enabled \
+                 launcher entry. Choose a different hotkey, or change or disable \
+                 the launcher entry first.",
+                SettingsErrorField::RecordHotkey,
+            ),
+            (
+                self.step_by_step,
+                HotkeyChord::from_settings(
+                    settings.step_by_step_play_key,
+                    settings.step_by_step_play_key_mod,
+                ),
+                "Sorry, you can't assign the same hotkey to 'Step-by-step play' and \
+                 an enabled launcher entry. Choose a different hotkey, or change \
+                 or disable the launcher entry first.",
+                SettingsErrorField::StepByStepHotkey,
+            ),
+        ];
+        for (draft, stored, message, field) in checks {
+            // Effective-chord unchanged: respelling the stored
+            // chord to its alias VK arms the same chord, so a
+            // pre-existing conflict stays exempt.
+            let unchanged = canonical_hotkey_vk(draft.vk) == canonical_hotkey_vk(stored.vk)
+                && draft.mods.canonical() == stored.mods.canonical();
+            if unchanged || !(1..=255).contains(&draft.vk) {
+                continue;
+            }
+            if entries.iter().any(|&(vk, modifier, enabled)| {
+                enabled
+                    && (1..=255).contains(&vk)
+                    && canonical_hotkey_vk(vk) == canonical_hotkey_vk(draft.vk)
+                    && HotkeyModifiers(modifier).canonical() == draft.mods.canonical()
+            }) {
+                return Err(HotkeyConflict { message, field });
+            }
+        }
+        Ok(())
+    }
+
     fn validate_hotkeys_against(&self, stored: Option<&Settings>) -> Result<(), HotkeyConflict> {
         // The Pause key (VK 19) is capturable here, but it cannot
         // persist as the Play/Pause chord: the settings load
@@ -2810,6 +2879,78 @@ mod tests {
             "Sorry, you can't assign the same hotkey to 'Abort playback' and 'Play/Pause'"
         );
         assert_eq!(serde_json::to_string(&s).unwrap(), before);
+    }
+
+    #[test]
+    fn settings_ok_rejects_record_or_step_moved_onto_enabled_launcher_entry() {
+        // The launcher refuses to arm an enabled entry on the
+        // Record / Step-by-step chord; moving either chord onto
+        // an enabled entry from this dialog created the same
+        // first-wins race and saved silently. A chord change into
+        // the conflict rejects (dialog stays open on that field);
+        // everything the launcher side exempts stays exempt here.
+        let s = Settings::default(); // Record Ctrl+R, Step Ctrl+Alt+F10
+        let entry = (0x71, HotkeyModifiers::CONTROL.0, true); // Ctrl+F2
+
+        // Record moved onto the enabled entry.
+        let mut d = SettingsDraft::from_settings(&s);
+        d.record = chord(0x71, HotkeyModifiers::CONTROL);
+        let err = d.validate_launcher_entry_conflicts(&s, [entry]).unwrap_err();
+        assert_eq!(err.field, SettingsErrorField::RecordHotkey);
+        assert!(err.message.contains("'Record'"), "{}", err.message);
+        assert!(err.message.contains("launcher entry"), "{}", err.message);
+
+        // Step-by-step moved onto it, via an alias VK spelling of
+        // the entry's key (generic Shift vs left Shift) and stray
+        // modifier bits on the entry: same effective chord.
+        let alias_entry = (0x10, HotkeyModifiers::CONTROL.0 | 0x4000, true);
+        let mut d = SettingsDraft::from_settings(&s);
+        d.step_by_step = chord(0xA0, HotkeyModifiers::CONTROL);
+        let err = d
+            .validate_launcher_entry_conflicts(&s, [alias_entry])
+            .unwrap_err();
+        assert_eq!(err.field, SettingsErrorField::StepByStepHotkey);
+        assert!(
+            err.message.contains("'Step-by-step play'"),
+            "{}",
+            err.message
+        );
+
+        // Win bit distinguishes: Win+Ctrl+F2 is not the entry chord.
+        let mut d = SettingsDraft::from_settings(&s);
+        d.record = chord(0x71, HotkeyModifiers::CONTROL | HotkeyModifiers::WIN);
+        assert!(d.validate_launcher_entry_conflicts(&s, [entry]).is_ok());
+
+        // Disabled or unbound entries never conflict.
+        let mut d = SettingsDraft::from_settings(&s);
+        d.record = chord(0x71, HotkeyModifiers::CONTROL);
+        assert!(d
+            .validate_launcher_entry_conflicts(&s, [(0x71, HotkeyModifiers::CONTROL.0, false)])
+            .is_ok());
+        assert!(d
+            .validate_launcher_entry_conflicts(&s, [(0, HotkeyModifiers::CONTROL.0, true)])
+            .is_ok());
+
+        // Play/Pause moved onto the entry stays dual-use, matching
+        // the launcher side's exemption.
+        let mut d = SettingsDraft::from_settings(&s);
+        d.pause_play = chord(0x71, HotkeyModifiers::CONTROL);
+        assert!(d.validate_launcher_entry_conflicts(&s, [entry]).is_ok());
+
+        // A stored Record chord already on the entry's chord does
+        // not wedge unrelated edits while untouched — only moving
+        // a chord into a conflict rejects.
+        let mut stored = Settings::default();
+        stored.record_key = 0x71;
+        stored.record_key_mod = HotkeyModifiers::CONTROL;
+        let mut d = SettingsDraft::from_settings(&stored);
+        d.spy_mode = !d.spy_mode;
+        assert!(d.validate_launcher_entry_conflicts(&stored, [entry]).is_ok());
+        // …but moving Step-by-step onto that same entry still does.
+        d.step_by_step = chord(0x71, HotkeyModifiers::CONTROL);
+        assert!(d
+            .validate_launcher_entry_conflicts(&stored, [entry])
+            .is_err());
     }
 
     #[test]

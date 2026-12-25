@@ -878,10 +878,12 @@ impl PlatformHost for WindowsHost {
     ) -> Result<(), String> {
         // A NUL in the path or arguments would truncate at the
         // shell boundary and launch the prefix instead of the
-        // target the macro shows (see
-        // `macro_path::open_file_nul_error`): report it like any
+        // target the macro shows, and a control character in a
+        // URL-shaped path would be stripped by the browser and
+        // open a different address (see
+        // `macro_path::open_file_launch_error`): report it like any
         // other launch failure and launch nothing.
-        if let Some(e) = crate::macro_path::open_file_nul_error(path, arguments) {
+        if let Some(e) = crate::macro_path::open_file_launch_error(path, arguments) {
             return Err(e.to_string());
         }
         let cwd = std::env::current_dir()
