@@ -572,24 +572,53 @@ pub fn open_url_control_char_error(url: &str) -> Option<&'static str> {
 }
 
 /// Why an `OPEN FILE` launch must not reach the platform launcher,
-/// if the path or the arguments carry a NUL. Both are middle fields
-/// in the macro file, so an interior NUL from a hand-edited file (or
-/// a paste into the edit dialog) round-trips into playback. No path
-/// or argument can contain one: the Unix spawn APIs reject it, and
-/// the Windows shell reads its wide strings only up to the NUL, so
-/// it would launch the truncated prefix — a different program, or
-/// the right program with truncated parameters — than the macro
-/// shows, elevated when the command asks for that. Other control
-/// characters stay allowed: a tab is a legal Unix file-name
-/// character and reaches the launcher as one argument. The message
-/// never echoes the value: it can be arbitrarily long and the NUL
-/// is invisible anyway.
-pub fn open_file_nul_error(path: &str, arguments: &str) -> Option<&'static str> {
+/// if the path or the arguments carry a NUL, or the path is a
+/// URL-shaped target carrying other control characters. Both fields
+/// are middle fields in the macro file, so an interior NUL from a
+/// hand-edited file (or a paste into the edit dialog) round-trips
+/// into playback. No path or argument can contain one: the Unix
+/// spawn APIs reject it, and the Windows shell reads its wide
+/// strings only up to the NUL, so it would launch the truncated
+/// prefix — a different program, or the right program with
+/// truncated parameters — than the macro shows, elevated when the
+/// command asks for that. A scheme target dispatches to its handler
+/// exactly as `OPEN WEBSITE` does, so it needs that command's
+/// control-character guard too: browsers strip a tab while parsing,
+/// turning `https://good.example<TAB>@evil.example` into a visit to
+/// the evil host with the good one as userinfo, while the command
+/// list shows the good one. Other control characters in a local
+/// path stay allowed: a tab is a legal Unix file-name character and
+/// reaches the launcher as one argument, and a literal entry of the
+/// URL-shaped spelling still wins over scheme dispatch (see
+/// [`expand_open_file_path`]), so it is not refused either. The
+/// message never echoes the value: it can be arbitrarily long and
+/// the controls are invisible anyway.
+pub fn open_file_launch_error(path: &str, arguments: &str) -> Option<&'static str> {
+    open_file_launch_error_with(path, arguments, &literal_entry_exists)
+}
+
+fn open_file_launch_error_with(
+    path: &str,
+    arguments: &str,
+    literal_exists: &dyn Fn(&str) -> bool,
+) -> Option<&'static str> {
     if path.contains('\0') {
         return Some("the path contains a NUL character");
     }
     if arguments.contains('\0') {
         return Some("the arguments contain a NUL character");
+    }
+    // Judge the spelling the launcher will actually receive:
+    // playback unwraps a quoted/padded paste spelling before
+    // launching, so `"https://good.example<TAB>@evil.example"`
+    // must not slip past as a schemeless local path.
+    let candidate = unquote_pasted_path(path);
+    if url_scheme(&candidate).is_some()
+        && candidate.chars().any(char::is_control)
+        && !literal_exists(path)
+        && !literal_exists(&candidate)
+    {
+        return Some("the path contains control characters");
     }
     None
 }
@@ -1256,7 +1285,7 @@ mod expand_tests {
     }
 
     #[test]
-    fn open_file_nul_in_path_or_arguments_is_rejected() {
+    fn open_file_launch_rejects_nul_and_url_control_characters() {
         // Regression: the OPEN FILE path and arguments are middle
         // fields, so an interior NUL round-tripped into playback,
         // where the Windows shell launched the truncated prefix
@@ -1265,19 +1294,56 @@ mod expand_tests {
         // with a message naming the field; other control
         // characters (a tab in a Unix file name) stay allowed.
         assert_eq!(
-            open_file_nul_error("/bin/true\0evil", ""),
+            open_file_launch_error("/bin/true\0evil", ""),
             Some("the path contains a NUL character")
         );
         assert_eq!(
-            open_file_nul_error("\0", "--flag"),
+            open_file_launch_error("\0", "--flag"),
             Some("the path contains a NUL character")
         );
         assert_eq!(
-            open_file_nul_error("/bin/true", "--flag\0evil"),
+            open_file_launch_error("/bin/true", "--flag\0evil"),
             Some("the arguments contain a NUL character")
         );
-        assert_eq!(open_file_nul_error("/tmp/my\tfile.txt", "--flag"), None);
-        assert_eq!(open_file_nul_error("", ""), None);
+        assert_eq!(open_file_launch_error("/tmp/my\tfile.txt", "--flag"), None);
+        assert_eq!(open_file_launch_error("", ""), None);
+        // Regression: the same target through `OPEN WEBSITE` was
+        // refused, but `OPEN FILE` handed a URL-shaped path to the
+        // scheme handler unchecked, so the browser stripped the tab
+        // and opened the host after the `@` instead of the one the
+        // command list shows. Quoted/padded paste spellings unwrap
+        // before launch and are judged as the URL inside.
+        for path in [
+            "https://good.example\t@evil.example",
+            "\"https://good.example\t@evil.example\"",
+            "  https://good.example\t@evil.example  ",
+            "mailto:a@example.com\u{1}",
+            "https://example.com/\u{7f}",
+        ] {
+            assert_eq!(
+                open_file_launch_error(path, ""),
+                Some("the path contains control characters"),
+                "{path:?} should reject"
+            );
+        }
+        // Ordinary scheme targets and local paths stay unrestricted,
+        // and a literal entry of the URL-shaped spelling wins over
+        // scheme dispatch at playback, so it stays openable.
+        for path in [
+            "https://example.com/a b?q=üñïçødé",
+            "custom:open/item",
+            "~/my\tpage.html",
+        ] {
+            assert_eq!(open_file_launch_error(path, ""), None, "{path:?}");
+        }
+        assert_eq!(
+            open_file_launch_error_with(
+                "https://good.example\t@evil.example",
+                "",
+                &|_| true
+            ),
+            None
+        );
     }
 
     #[test]

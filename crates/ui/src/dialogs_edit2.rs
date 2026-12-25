@@ -509,6 +509,22 @@ impl FileOpenDraft {
                 "This text cannot contain a NUL character — no program or file can be opened with one in its path or parameters. Please remove it.",
             ));
         }
+        // A URL-shaped path carrying another control character
+        // dispatches to its scheme handler at playback, where a
+        // browser strips the control while parsing — a tab before
+        // `@` silently turns the shown host into userinfo for a
+        // different host. `OPEN WEBSITE` refuses the same target;
+        // refuse it here too instead of storing a command that
+        // opens a different address than it shows (playback guards
+        // hand-edited files the same way). A tab in a local path
+        // stays accepted: it is a legal file-name character.
+        if path.needs_representability_check()
+            && openrecorder_engine::open_file_launch_error(&path.stored, "").is_some()
+        {
+            return Err(DialogReject::Message(
+                "This path cannot contain a control character — in a web address the browser would silently remove it and open a different address than the one shown. Please remove it.",
+            ));
+        }
         cmd.apply_edit_dialog_fields(&EditDialogFields::FileOpen(
             openrecorder_engine::command::FileOpenDialogFields {
                 filename: path.stored,
@@ -2623,6 +2639,51 @@ mod tests {
         }
         .commit(&cmd)
         .unwrap();
+    }
+
+    #[test]
+    fn file_open_rejects_control_characters_in_url_shaped_path() {
+        // Regression: `OPEN WEBSITE` refused a URL carrying a tab
+        // (browsers strip it, so the host after the `@` is the one
+        // visited), but the same target pasted into `OPEN FILE`
+        // was stored and dispatched to the scheme handler at
+        // playback, opening a different address than the command
+        // list shows. The dialog refuses it and leaves the command
+        // untouched; a tab in a local path and an ordinary URL
+        // stay accepted.
+        let cmd = shared(FileOpenCommand {
+            filename: "orig".into(),
+            arguments: String::new(),
+            run_as_administrator: false,
+        });
+        for path_text in [
+            "https://good.example\t@evil.example",
+            "\"https://good.example\t@evil.example\"",
+            "mailto:a@example.com\u{1}",
+        ] {
+            let draft = FileOpenDraft {
+                path_text: path_text.into(),
+                parameters_text: String::new(),
+                run_as_admin: false,
+            };
+            assert!(
+                matches!(draft.commit(&cmd), Err(DialogReject::Message(_))),
+                "path {path_text:?} must be rejected"
+            );
+        }
+        assert!(matches!(
+            fields(&cmd),
+            EditDialogFields::FileOpen(ref f) if f.filename == "orig"
+        ));
+        for path_text in ["/tmp/my\tfile.txt", "https://example.com/a b"] {
+            FileOpenDraft {
+                path_text: path_text.into(),
+                parameters_text: String::new(),
+                run_as_admin: false,
+            }
+            .commit(&cmd)
+            .unwrap();
+        }
     }
 
     #[test]

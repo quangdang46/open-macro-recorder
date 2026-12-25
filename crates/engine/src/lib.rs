@@ -61,7 +61,7 @@ pub use license::{
     MAX_CREDENTIAL_CHARS, PUBLIC_KEY_XML,
 };
 pub use macro_path::{
-    open_file_nul_error, open_url_control_char_error, unquote_pasted_path,
+    open_file_launch_error, open_url_control_char_error, unquote_pasted_path,
     windows_mangled_write_path,
 };
 pub use mcr_write::{

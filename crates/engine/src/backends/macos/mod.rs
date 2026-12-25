@@ -1574,10 +1574,13 @@ impl PlatformHost for MacosHost {
             return Ok(());
         }
         // A NUL in the path or arguments can never launch as
-        // written (see `macro_path::open_file_nul_error`): report
-        // it like any other launch failure instead of handing the
-        // spawn APIs a value they reject with a bare OS error.
-        if let Some(e) = crate::macro_path::open_file_nul_error(path, arguments) {
+        // written, and a control character in a URL-shaped path
+        // would be stripped by the browser and open a different
+        // address (see `macro_path::open_file_launch_error`):
+        // report it like any other launch failure instead of
+        // handing the spawn APIs a value they reject with a bare
+        // OS error.
+        if let Some(e) = crate::macro_path::open_file_launch_error(path, arguments) {
             return Err(e.to_string());
         }
         // Environment spellings (`~/tool.sh`, `$HOME/tool.sh`,
