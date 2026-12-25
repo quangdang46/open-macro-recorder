@@ -42,7 +42,8 @@
 
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Condvar, Mutex, Weak};
+use std::thread::ThreadId;
 
 use openrecorder_engine::backends;
 use openrecorder_engine::collection::{FileMacroParser, MacroCommandsCollection};
@@ -81,6 +82,65 @@ pub const GHOST_ROW_ID_BASE: usize = usize::MAX / 4;
 
 /// `on_fatal` sink — `Program.Main`'s `ExceptionForm` path.
 type FatalCallback = dyn Fn(String) + Send + Sync;
+
+/// Reentrant mutex serializing launcher hotkey dispatch against
+/// entry/ghost mutation. A press dispatch holds it across its
+/// arming-generation check, revalidation and the replay start, so
+/// a disable/delete/edit on another thread cannot slip between
+/// the check and the start (the press would replay a macro the
+/// user just disabled, deleted or edited). Mutation and
+/// registration paths take it before touching entry/ghost state
+/// and invalidate the chord's generation inside it. Reentrant
+/// because dispatch re-enters through `replay`'s unregister-all /
+/// ghost suspend, and mutations nest through duplicate promotion.
+struct ReentrantMutex {
+    state: Mutex<(Option<ThreadId>, usize)>,
+    released: Condvar,
+}
+
+struct ReentrantMutexGuard<'a> {
+    mutex: &'a ReentrantMutex,
+}
+
+impl ReentrantMutex {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new((None, 0)),
+            released: Condvar::new(),
+        }
+    }
+
+    fn lock(&self) -> ReentrantMutexGuard<'_> {
+        let me = std::thread::current().id();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            match state.0 {
+                None => {
+                    *state = (Some(me), 1);
+                    return ReentrantMutexGuard { mutex: self };
+                }
+                Some(owner) if owner == me => {
+                    state.1 += 1;
+                    return ReentrantMutexGuard { mutex: self };
+                }
+                Some(_) => {
+                    state = self.released.wait(state).unwrap_or_else(|e| e.into_inner());
+                }
+            }
+        }
+    }
+}
+
+impl Drop for ReentrantMutexGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = self.mutex.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.1 -= 1;
+        if state.1 == 0 {
+            state.0 = None;
+            self.mutex.released.notify_all();
+        }
+    }
+}
 
 /// The fatal text for a macro file that could not be read/parsed,
 /// shown in the exception dialog. Both halves are bounded escaped
@@ -170,9 +230,29 @@ struct Inner {
     /// `PlaybackEngine` can't, so they replay sequentially after the
     /// current run finishes (drained in `playback_finished`).
     /// Queued presses carry the ghost ROW id so deleting that ghost
-    /// row can purge its not-yet-run presses (`remove_ghost`).
-    pending_ghost_replays:
-        Mutex<std::collections::VecDeque<(Option<usize>, crate::launcher::HotkeyEntry)>>,
+    /// row can purge its not-yet-run presses (`remove_ghost`), plus
+    /// the arming generation (and its chord) the press was accepted
+    /// under: disabling, deleting or editing the ghost while the
+    /// press waits invalidates that generation, and the drain
+    /// drops the press instead of replaying the current snapshot.
+    pending_ghost_replays: Mutex<
+        std::collections::VecDeque<(Option<usize>, crate::launcher::HotkeyEntry, (i32, i32), u64)>,
+    >,
+    /// Serializes hotkey dispatch (generation check + revalidation
+    /// + replay start) against every entry/ghost mutation and
+    /// (un)registration — see [`ReentrantMutex`].
+    hotkey_ops: ReentrantMutex,
+    /// Live arming generation per registered chord. Each OS
+    /// registration installs a fresh generation and its callback
+    /// captures it; unregistering (disable/delete/edit/unregister-
+    /// all/suspend) removes it, so a press the backend accepted
+    /// under an older arming but that dispatches after a
+    /// disable/delete/edit — even one followed by a re-arm of the
+    /// same chord — is dropped instead of replaying. Keyed by the
+    /// exact registered `(vk, modifier)`; `chord_held` guarantees
+    /// at most one holder per effective chord.
+    arming_generations: Mutex<std::collections::HashMap<(i32, i32), u64>>,
+    next_arming_generation: AtomicU64,
     /// Row id currently playing (-1 = none) — UI status tint. Holds a
     /// store index for live rows or a [`GHOST_ROW_ID_BASE`] id for a
     /// ghost row (see that const); `i64` because ghost ids exceed `i32`.
@@ -303,6 +383,60 @@ impl Inner {
     /// Clone of the self weak-ref for `'static` callbacks.
     fn weak(&self) -> Weak<Inner> {
         self.me.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Install a fresh arming generation for `vk`/`mods` and build
+    /// the press callback capturing it. Callers hold `hotkey_ops`
+    /// and pass the callback to `try_register_hotkey`; on failure
+    /// they call [`Self::disarm_generation_if`] so no generation
+    /// outlives a registration that never happened.
+    fn press_callback(&self, vk: i32, mods: i32) -> (u64, Box<dyn FnMut() + Send>) {
+        let generation = self.next_arming_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        self.arming_generations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert((vk, mods), generation);
+        let weak = self.weak();
+        let callback = Box::new(move || {
+            if let Some(inner) = weak.upgrade() {
+                inner.hotkey_pressed(vk, mods, generation);
+            }
+        });
+        (generation, callback)
+    }
+
+    /// Invalidate the arming generation of `vk`/`mods`: a press
+    /// accepted under it that has not dispatched yet (or a ghost
+    /// press queued during playback) drops instead of replaying.
+    /// Callers hold `hotkey_ops` and call this before/with the OS
+    /// unregister or state change that ends the arming — never
+    /// when another holder keeps the same OS registration.
+    fn invalidate_generation(&self, vk: i32, mods: i32) {
+        self.arming_generations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&(vk, mods));
+    }
+
+    /// [`Self::invalidate_generation`] only if `generation` is
+    /// still the installed one (failed-registration cleanup must
+    /// not clear a successor arming).
+    fn disarm_generation_if(&self, vk: i32, mods: i32, generation: u64) {
+        let mut generations = self
+            .arming_generations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if generations.get(&(vk, mods)) == Some(&generation) {
+            generations.remove(&(vk, mods));
+        }
+    }
+
+    fn generation_current(&self, vk: i32, mods: i32, generation: u64) -> bool {
+        self.arming_generations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&(vk, mods))
+            == Some(&generation)
     }
 
     /// `true` while a playback start (`replay` or a strip
@@ -596,6 +730,9 @@ impl LauncherRuntime {
             main_conflicts_warned: Mutex::new(std::collections::HashSet::new()),
             ghosts: Mutex::new(Vec::new()),
             pending_ghost_replays: Mutex::new(std::collections::VecDeque::new()),
+            hotkey_ops: ReentrantMutex::new(),
+            arming_generations: Mutex::new(std::collections::HashMap::new()),
+            next_arming_generation: AtomicU64::new(0),
         });
         *inner.me.lock().unwrap_or_else(|e| e.into_inner()) = Arc::downgrade(&inner);
 
@@ -664,6 +801,7 @@ impl LauncherRuntime {
     /// `Add` has no failure path; the old `Option`'s `None` arm was
     /// unreachable).
     pub fn add_entry(&self, entry: crate::launcher::HotkeyEntry) -> usize {
+        let _ops = self.inner.hotkey_ops.lock();
         let index = {
             let mut store = self.inner.store_lock();
             store.entries.push(entry);
@@ -700,6 +838,7 @@ impl LauncherRuntime {
         index: usize,
         ghost_row: Option<usize>,
     ) -> Option<crate::launcher::HotkeyEntry> {
+        let _ops = self.inner.hotkey_ops.lock();
         let entry = {
             let mut store = self.inner.store_lock();
             if index >= store.entries.len() {
@@ -729,6 +868,9 @@ impl LauncherRuntime {
             // unbounded window; ours never does. (`armed` chords store
             // the RAW modifier — the `RegisterHotKey` fsModifiers value;
             // see `register_entry_at`.)
+            // A press accepted before the delete must not dispatch
+            // onto the duplicate promoted below.
+            self.inner.invalidate_generation(entry.vk, entry.modifier);
             self.inner
                 .host
                 .unregister_hotkey(entry.vk, HotkeyModifiers(entry.modifier));
@@ -749,9 +891,14 @@ impl LauncherRuntime {
             });
             if suspended {
                 if let Some((vk, mods)) = armed {
+                    self.inner.invalidate_generation(vk, mods);
                     self.inner.host.unregister_hotkey(vk, HotkeyModifiers(mods));
                 }
             }
+            // Unsuspended armed ghost: the OS registration (and its
+            // arming generation) carries over unchanged — the ghost
+            // row keeps replaying the same macro, so a press
+            // accepted before the delete still belongs to it.
             self.inner
                 .ghosts
                 .lock()
@@ -820,6 +967,7 @@ impl LauncherRuntime {
     /// — and a slot that still claims registration (contract violated)
     /// gets its OS chord dropped like `unregister_entry_at` would.
     fn write_entry(&self, index: usize, entry: crate::launcher::HotkeyEntry) {
+        let _ops = self.inner.hotkey_ops.lock();
         let mut entry = entry;
         entry.registered = false;
         let stale = {
@@ -838,6 +986,7 @@ impl LauncherRuntime {
             }
         };
         if let Some((vk, mods)) = stale {
+            self.inner.invalidate_generation(vk, mods);
             self.inner.host.unregister_hotkey(vk, HotkeyModifiers(mods));
             self.inner.promote_duplicate(vk, mods);
         }
@@ -857,6 +1006,11 @@ impl LauncherRuntime {
     /// transition is refused — an already-enabled stored duplicate
     /// is never flipped off by a redundant enable.
     pub fn set_enabled(&self, index: usize, enabled: bool) -> bool {
+        // Held across the enabled flip AND the (un)registration:
+        // dispatch revalidation keys on `registered`, so flipping
+        // `enabled` first must not leave a window where a queued
+        // press still finds the entry armed.
+        let _ops = self.inner.hotkey_ops.lock();
         let transition = {
             let store = self.inner.store_lock();
             let Some(e) = store.entries.get(index) else {
@@ -1518,6 +1672,7 @@ impl Inner {
     /// Play-again, mid-run Settings re-arm, WAIT FOR USER resume).
     /// Idempotent.
     fn suspend_ghosts_on_playback_chords(&self) {
+        let _ops = self.hotkey_ops.lock();
         let mut chords: Vec<(i32, i32)> = {
             let mut store = self.store_lock();
             let mut out = Vec::new();
@@ -1546,6 +1701,9 @@ impl Inner {
             out
         });
         for (vk, mods) in chords {
+            // Yielding the chord ends this arming: a press accepted
+            // before the yield must not dispatch onto the restore.
+            self.invalidate_generation(vk, mods);
             self.host.unregister_hotkey(vk, HotkeyModifiers(mods));
         }
     }
@@ -1558,6 +1716,7 @@ impl Inner {
     /// before the run. A chord taken meanwhile (foreign app, live
     /// entry) leaves the ghost unarmed, like a failed `Register`.
     fn restore_suspended_ghosts(&self) {
+        let _ops = self.hotkey_ops.lock();
         loop {
             let next = {
                 let mut ghosts = self.ghosts.lock().unwrap_or_else(|e| e.into_inner());
@@ -1581,16 +1740,10 @@ impl Inner {
             if !enabled || matches!(vk, 91 | 92) || self.chord_held(vk, mods) {
                 continue;
             }
-            let weak = self.weak();
-            let ok = self.host.try_register_hotkey(
-                vk,
-                HotkeyModifiers(mods),
-                Box::new(move || {
-                    if let Some(inner) = weak.upgrade() {
-                        inner.hotkey_pressed(vk, mods);
-                    }
-                }),
-            );
+            let (generation, callback) = self.press_callback(vk, mods);
+            let ok = self
+                .host
+                .try_register_hotkey(vk, HotkeyModifiers(mods), callback);
             if ok {
                 if let Some(g) = self
                     .ghosts
@@ -1605,6 +1758,8 @@ impl Inner {
                         g.armed = Some((vk, mods));
                     }
                 }
+            } else {
+                self.disarm_generation_if(vk, mods, generation);
             }
         }
     }
@@ -1615,6 +1770,7 @@ impl Inner {
     /// (`Register()` returns false on 1409). On success the entry's
     /// `registered` flag is set — the `Hotkey.Registered` equivalent.
     fn register_entry_at(&self, index: usize) {
+        let _ops = self.hotkey_ops.lock();
         let entry = self.store_lock().entries.get(index).cloned();
         let Some(entry) = entry else {
             return;
@@ -1645,15 +1801,10 @@ impl Inner {
         if self.playing.load(Ordering::SeqCst) && self.playback_chord_collides(vk, mods) {
             return;
         }
-        let weak = self.weak();
-        let on_press = move || {
-            if let Some(inner) = weak.upgrade() {
-                inner.hotkey_pressed(vk, mods);
-            }
-        };
+        let (generation, on_press) = self.press_callback(vk, mods);
         if self
             .host
-            .try_register_hotkey(vk, HotkeyModifiers(mods), Box::new(on_press))
+            .try_register_hotkey(vk, HotkeyModifiers(mods), on_press)
         {
             // TOCTOU guard: `write_entry`/`remove_entry` run on the UI
             // thread while `register_all` runs on the playback worker —
@@ -1673,9 +1824,11 @@ impl Inner {
                 }
             } else {
                 drop(store);
+                self.disarm_generation_if(vk, mods, generation);
                 self.host.unregister_hotkey(vk, HotkeyModifiers(mods));
             }
         } else {
+            self.disarm_generation_if(vk, mods, generation);
             // On OSes where `create_host()` is the headless fallback
             // (`HeadlessHost::try_register_hotkey` always returns false)
             // EVERY launcher hotkey is dead — the entries stay
@@ -1702,6 +1855,7 @@ impl Inner {
     /// that was actually armed — a concurrent `write_entry` can only
     /// observe `registered == false` and leave the OS unregister to us.
     fn unregister_entry_at(&self, index: usize) {
+        let _ops = self.hotkey_ops.lock();
         let (vk, mods) = {
             let mut store = self.store_lock();
             match store.entries.get_mut(index) {
@@ -1712,6 +1866,7 @@ impl Inner {
                 _ => return,
             }
         };
+        self.invalidate_generation(vk, mods);
         self.host.unregister_hotkey(vk, HotkeyModifiers(mods));
         self.promote_duplicate(vk, mods);
     }
@@ -1731,6 +1886,7 @@ impl Inner {
     /// the abort/pause chord mid-run (`playback_finished`'s
     /// `register_all` arms it then).
     fn promote_duplicate(&self, vk: i32, mods: i32) {
+        let _ops = self.hotkey_ops.lock();
         // 91/92 (LWin/RWin) arm nothing (see `register_entry_at`),
         // so a freed Win-key chord promotes nobody.
         if vk == 0 || matches!(vk, 91 | 92) || self.chord_held(vk, mods) {
@@ -1792,17 +1948,10 @@ impl Inner {
             }
             return;
         }
-        let weak = self.weak();
+        let (generation, callback) = self.press_callback(vk, mods);
         let registered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.host.try_register_hotkey(
-                vk,
-                HotkeyModifiers(mods),
-                Box::new(move || {
-                    if let Some(inner) = weak.upgrade() {
-                        inner.hotkey_pressed(vk, mods);
-                    }
-                }),
-            )
+            self.host
+                .try_register_hotkey(vk, HotkeyModifiers(mods), callback)
         }));
         let ok = match registered {
             Ok(ok) => ok,
@@ -1811,6 +1960,9 @@ impl Inner {
                 false
             }
         };
+        if !ok {
+            self.disarm_generation_if(vk, mods, generation);
+        }
         if ok {
             if let Some(g) = self
                 .ghosts
@@ -1942,6 +2094,7 @@ impl Inner {
     /// whose `Registered` flag is set. Ghosts are not in the collection
     /// and keep their registration, exactly like C#.
     fn unregister_all_registered(&self) {
+        let _ops = self.hotkey_ops.lock();
         let chords: Vec<(i32, i32)> = {
             let mut store = self.store_lock();
             let mut out = Vec::new();
@@ -1954,11 +2107,13 @@ impl Inner {
             out
         };
         for (vk, mods) in chords {
+            self.invalidate_generation(vk, mods);
             self.host.unregister_hotkey(vk, HotkeyModifiers(mods));
         }
     }
 
     fn register_all(&self) {
+        let _ops = self.hotkey_ops.lock();
         self.warn_stored_duplicates();
         self.warn_main_hotkey_conflicts();
         let n = self.store_lock().entries.len();
@@ -2011,6 +2166,7 @@ impl Inner {
     /// as a guard, so a disabled ghost can never replay even if a
     /// stale callback fires.
     fn set_ghost_enabled(&self, ghost_row: usize, enabled: bool) -> bool {
+        let _ops = self.hotkey_ops.lock();
         // Refuse a disabled→enabled transition onto a chord another
         // enabled entry already holds (live store or armed holder):
         // first-wins registration would leave the ghost checked but
@@ -2102,6 +2258,13 @@ impl Inner {
                 }
             }
             if let Some((avk, amods)) = freed {
+                // Ends this arming (a suspended ghost's generation
+                // was already invalidated at the yield): a press
+                // accepted before the uncheck must not dispatch
+                // onto a later re-check or the promoted duplicate.
+                // Inside `hotkey_ops`, so no dispatch can observe
+                // the gap between unregister and invalidation.
+                self.invalidate_generation(avk, amods);
                 self.promote_duplicate(avk, amods);
             }
             return true;
@@ -2130,17 +2293,10 @@ impl Inner {
             }
             return true;
         }
-        let weak = self.weak();
+        let (generation, callback) = self.press_callback(vk, mods);
         let registered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.host.try_register_hotkey(
-                vk,
-                HotkeyModifiers(mods),
-                Box::new(move || {
-                    if let Some(inner) = weak.upgrade() {
-                        inner.hotkey_pressed(vk, mods);
-                    }
-                }),
-            )
+            self.host
+                .try_register_hotkey(vk, HotkeyModifiers(mods), callback)
         }));
         let ok = match registered {
             Ok(ok) => ok,
@@ -2149,6 +2305,9 @@ impl Inner {
                 false
             }
         };
+        if !ok {
+            self.disarm_generation_if(vk, mods, generation);
+        }
         if ok {
             if let Some(g) = self
                 .ghosts
@@ -2183,6 +2342,7 @@ impl Inner {
     /// sync with the bin's ghost row — is therefore the modifier set
     /// the re-registration uses.
     fn ghost_update(&self, ghost_row: usize, entry: &crate::launcher::HotkeyEntry) {
+        let _ops = self.hotkey_ops.lock();
         let (pos, armed, old_mods, suspended) = {
             let mut ghosts = self.ghosts.lock().unwrap_or_else(|e| e.into_inner());
             let Some(pos) = ghosts.iter().position(|g| g.ghost_row == Some(ghost_row)) else {
@@ -2235,6 +2395,10 @@ impl Inner {
                 }
                 return;
             }
+            // The edit ends the old arming even when the re-register
+            // below lands on the same chord: a press accepted
+            // before the edit must not replay the edited snapshot.
+            self.invalidate_generation(avk, amods);
         }
         // `Register` runs while `Modifiers` still holds the PRE-edit
         // value: the OS chord becomes (new vk, OLD mods) even though
@@ -2267,18 +2431,11 @@ impl Inner {
             self.promote_duplicate(avk, amods);
             return;
         }
-        let weak = self.weak();
         let (vk, mods) = (entry.vk, old_mods);
+        let (generation, callback) = self.press_callback(vk, mods);
         let registered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.host.try_register_hotkey(
-                vk,
-                HotkeyModifiers(mods),
-                Box::new(move || {
-                    if let Some(inner) = weak.upgrade() {
-                        inner.hotkey_pressed(vk, mods);
-                    }
-                }),
-            )
+            self.host
+                .try_register_hotkey(vk, HotkeyModifiers(mods), callback)
         }));
         let ok = match registered {
             Ok(ok) => ok,
@@ -2289,6 +2446,9 @@ impl Inner {
                 false
             }
         };
+        if !ok {
+            self.disarm_generation_if(vk, mods, generation);
+        }
         if ok {
             if let Some(g) = self
                 .ghosts
@@ -2315,6 +2475,7 @@ impl Inner {
     /// macro already playing keeps playing (C#'s `PlaybackForm` is
     /// unaffected by the row delete). Unknown row ids are a no-op.
     fn remove_ghost(&self, ghost_row: usize) {
+        let _ops = self.hotkey_ops.lock();
         let removed = {
             let mut ghosts = self.ghosts.lock().unwrap_or_else(|e| e.into_inner());
             ghosts
@@ -2328,7 +2489,7 @@ impl Inner {
         self.pending_ghost_replays
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .retain(|(row, _)| *row != Some(ghost_row));
+            .retain(|(row, _, _, _)| *row != Some(ghost_row));
         // A suspended ghost yielded its chord to the engine — the OS
         // registration is abort/pause, not the ghost's to free. Its
         // claim is gone either way, so a checked duplicate may take
@@ -2384,6 +2545,7 @@ impl Inner {
                 .unwrap_or_else(|e| e.into_inner())
                 .push(ghost);
         } else {
+            self.invalidate_generation(avk, amods);
             self.promote_duplicate(avk, amods);
         }
     }
@@ -2394,14 +2556,23 @@ impl Inner {
     /// entry whose `registered` flag is set (at most one per chord —
     /// `register_entry_at` enforces the 1409 failure). A deleted entry
     /// keeps its registration as a ghost and still replays.
-    fn hotkey_pressed(&self, vk: i32, mods: i32) {
+    fn hotkey_pressed(&self, vk: i32, mods: i32, generation: u64) {
+        // Held across the generation check, revalidation and the
+        // replay start (or queue push): a disable/delete/edit
+        // either lands first — invalidating `generation`, so this
+        // press drops even if the chord was re-armed meanwhile —
+        // or waits until the start it raced has linearized.
+        let _ops = self.hotkey_ops.lock();
+        if !self.generation_current(vk, mods, generation) {
+            return;
+        }
         let found = {
             let store = self.store_lock();
             store
                 .entries
                 .iter()
                 .enumerate()
-                .find(|(_, e)| e.registered && e.vk == vk && e.modifier == mods)
+                .find(|(_, e)| e.enabled && e.registered && e.vk == vk && e.modifier == mods)
                 .map(|(i, e)| (i, e.clone()))
         };
         if let Some((index, entry)) = found {
@@ -2451,13 +2622,13 @@ impl Inner {
                     .pending_ghost_replays
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                let already_queued = pending.iter().any(|(row, e)| match (row, ghost_row) {
+                let already_queued = pending.iter().any(|(row, e, _, _)| match (row, ghost_row) {
                     (Some(a), Some(b)) => *a == b,
                     (None, None) => e.vk == entry.vk && e.modifier == entry.modifier,
                     _ => false,
                 });
                 if !already_queued {
-                    pending.push_back((ghost_row, entry));
+                    pending.push_back((ghost_row, entry, (vk, mods), generation));
                 }
             } else {
                 // No list index — `playing_index` stays -1 like an
@@ -2470,6 +2641,10 @@ impl Inner {
     /// `MacroHotkey.Replay`: File.Exists gate -> UnregisterAllHotkeys ->
     /// load .mcr -> play -> (Finished) dispose + RegisterAllHotkeys.
     fn replay(&self, index: usize, entry: &crate::launcher::HotkeyEntry) -> bool {
+        // Serialize the start against entry/ghost mutation (see
+        // `hotkey_pressed`); reentrant for dispatch/drain callers
+        // already holding it.
+        let _ops = self.hotkey_ops.lock();
         // The whole start runs inside a `playback_starting`
         // scope so an OS close of the playback strip landing
         // mid-start keeps the strip shown instead of stranding
@@ -2660,6 +2835,9 @@ impl Inner {
     /// live after playback: pause could silently restart the macro and
     /// the chords squatted against launcher entries.
     fn playback_finished(&self) {
+        // Re-arm + pending-ghost drain serialize against dispatch
+        // and mutation like every other hotkey path.
+        let _ops = self.hotkey_ops.lock();
         self.playing.store(false, Ordering::SeqCst);
         self.playing_index.store(-1, Ordering::SeqCst);
         // Runs inside the engine's event-dispatch swallow: a panic in
@@ -2691,18 +2869,19 @@ impl Inner {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .pop_front();
-            let Some((ghost_row, entry)) = next else {
+            let Some((ghost_row, entry, (vk, mods), generation)) = next else {
                 break;
             };
-            // The press was queued as a snapshot, but the ghost may
-            // have been disabled (or deleted — `remove_ghost` purges
-            // its queue entries, so this is belt-and-braces) or edited
-            // while it waited: unchecking the ghost row is the user's
-            // "stop this chord firing" gesture, so a press queued
-            // before it must not replay a now-disabled macro when its
-            // turn comes. Re-resolve against the live ghost and play
-            // its CURRENT entry (path edits included), skipping the
-            // press entirely when the ghost is gone or disabled.
+            // The press was queued under an arming generation: if
+            // the ghost was disabled, deleted or edited while it
+            // waited — even if re-enabled/re-armed since — that
+            // generation is gone and the press drops instead of
+            // replaying the current snapshot. The live-ghost
+            // re-resolve below is belt-and-braces for mutations
+            // that never held an arming.
+            if !self.generation_current(vk, mods, generation) {
+                continue;
+            }
             let entry = match ghost_row {
                 Some(row) => {
                     let current = self
@@ -3139,17 +3318,16 @@ mod tests {
         let b = dir.join("b.mcr");
         std::fs::write(&b, "DELAY : 3000\n").unwrap();
 
-        let (rt, _host) = runtime_with(vec![
+        let (rt, host) = runtime_with(vec![
             entry(0x58, 0, &a.to_string_lossy(), true),
             entry(0x59, 0, &b.to_string_lossy(), true),
         ]);
+        rt.register_all();
+        assert!(rt.remove_entry_remap(1, Some(GHOST_ROW_ID_BASE)).is_some());
         assert!(rt.replay_index(0));
-        // Ghost chord pressed during A + stale wait request from A.
-        rt.inner
-            .pending_ghost_replays
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push_back((None, entry(0x59, 0, &b.to_string_lossy(), true)));
+        // Ghost chord pressed during A (queued) + stale wait
+        // request from A.
+        assert!(host.press_registered_hotkey(0x59));
         rt.inner
             .ui_requests
             .lock()
@@ -4495,6 +4673,270 @@ mod tests {
             2,
             "autorepeated ghost presses queued extra replays"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A press the backend accepted while an entry was armed but
+    /// that only dispatches after the entry was disabled and
+    /// re-enabled (or edited and re-armed, or deleted so a duplicate
+    /// took the chord) belongs to the OLD arming: dispatch
+    /// revalidation alone finds the chord registered again and
+    /// replays, even though the user intervened between press and
+    /// dispatch. The stale press must drop; a fresh press on the
+    /// current arming still replays.
+    #[test]
+    fn queued_entry_press_dropped_after_disable_edit_or_delete_rearm() {
+        let dir = std::env::temp_dir().join(format!("launcher-genlive-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("a.mcr");
+        std::fs::write(&a, "DELAY : 300\n").unwrap();
+        let b = dir.join("b.mcr");
+        std::fs::write(&b, "DELAY : 300\n").unwrap();
+        let (pa, pb) = (
+            a.to_string_lossy().to_string(),
+            b.to_string_lossy().to_string(),
+        );
+
+        // Disable -> re-enable arm.
+        let (rt, host) = runtime_with(vec![entry(0x58, 0, &pa, true)]);
+        rt.register_all();
+        let mut queued = host.take_queued_hotkey_callback(0x58).unwrap();
+        assert!(rt.set_enabled(0, false));
+        assert!(rt.set_enabled(0, true));
+        queued();
+        assert!(
+            !rt.is_playing(),
+            "stale press replayed after disable/re-enable"
+        );
+        assert_eq!(rt.playback_run_id(), 0);
+        assert!(
+            host.press_registered_hotkey(0x58),
+            "fresh press must replay"
+        );
+        assert!(rt.is_playing());
+        wait_until_stopped(&rt);
+
+        // Edit (same chord, new path) -> re-arm arm.
+        let (rt, host) = runtime_with(vec![entry(0x58, 0, &pa, true)]);
+        rt.register_all();
+        let mut queued = host.take_queued_hotkey_callback(0x58).unwrap();
+        rt.unregister_all();
+        rt.update_entry(0, entry(0x58, 0, &pb, true));
+        rt.register_all();
+        queued();
+        assert!(!rt.is_playing(), "stale press replayed after edit/re-arm");
+        assert_eq!(rt.playback_run_id(), 0);
+        assert!(
+            host.press_registered_hotkey(0x58),
+            "fresh press must replay"
+        );
+        assert!(rt.is_playing());
+        wait_until_stopped(&rt);
+
+        // Delete -> duplicate promotion arm: the queued press was
+        // for the deleted entry, not the duplicate that took over.
+        let (rt, host) = runtime_with(vec![entry(0x58, 0, &pa, true), entry(0x58, 0, &pb, true)]);
+        rt.register_all();
+        let mut queued = host.take_queued_hotkey_callback(0x58).unwrap();
+        assert!(rt.remove_entry(0).is_some());
+        queued();
+        assert!(
+            !rt.is_playing(),
+            "stale press replayed the promoted duplicate"
+        );
+        assert_eq!(rt.playback_run_id(), 0);
+        assert!(
+            host.press_registered_hotkey(0x58),
+            "fresh press must replay"
+        );
+        assert!(rt.is_playing());
+        wait_until_stopped(&rt);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Ghost arm of the queued-press rule: a press accepted while
+    /// the ghost was armed must not dispatch after the ghost row
+    /// was unchecked/rechecked or edited (same chord, new path) —
+    /// the re-armed ghost is a new arming. A fresh press still
+    /// replays the ghost.
+    #[test]
+    fn queued_ghost_press_dropped_after_disable_or_edit_rearm() {
+        let dir = std::env::temp_dir().join(format!("launcher-genghost-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("a.mcr");
+        std::fs::write(&a, "DELAY : 300\n").unwrap();
+        let b = dir.join("b.mcr");
+        std::fs::write(&b, "DELAY : 300\n").unwrap();
+        let (pa, pb) = (
+            a.to_string_lossy().to_string(),
+            b.to_string_lossy().to_string(),
+        );
+
+        let (rt, host) = runtime_with(vec![entry(0x58, 0, &pa, true)]);
+        rt.register_all();
+        assert!(rt.remove_entry_remap(0, Some(GHOST_ROW_ID_BASE)).is_some());
+        let mut queued = host.take_queued_hotkey_callback(0x58).unwrap();
+        assert!(rt.set_ghost_enabled(GHOST_ROW_ID_BASE, false));
+        assert!(rt.set_ghost_enabled(GHOST_ROW_ID_BASE, true));
+        queued();
+        assert!(
+            !rt.is_playing(),
+            "stale ghost press replayed after disable/re-enable"
+        );
+        assert_eq!(rt.playback_run_id(), 0);
+
+        let mut queued = host.take_queued_hotkey_callback(0x58).unwrap();
+        rt.ghost_update(GHOST_ROW_ID_BASE, &entry(0x58, 0, &pb, true));
+        queued();
+        assert!(
+            !rt.is_playing(),
+            "stale ghost press replayed after edit/re-arm"
+        );
+        assert_eq!(rt.playback_run_id(), 0);
+
+        assert!(
+            host.press_registered_hotkey(0x58),
+            "fresh ghost press must replay"
+        );
+        assert!(rt.is_playing());
+        wait_until_stopped(&rt);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A ghost press queued during playback carries its arming: if
+    /// the ghost is edited (or unchecked/rechecked) while the press
+    /// waits, the drain must drop it instead of replaying the
+    /// current snapshot — the press predates the user's change.
+    #[test]
+    fn pending_ghost_press_dropped_when_ghost_edited_before_drain() {
+        let dir = std::env::temp_dir().join(format!("launcher-genpend-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("a.mcr");
+        std::fs::write(&a, "DELAY : 800\n").unwrap();
+        let b = dir.join("b.mcr");
+        std::fs::write(&b, "DELAY : 300\n").unwrap();
+        let c = dir.join("c.mcr");
+        std::fs::write(&c, "DELAY : 300\n").unwrap();
+
+        let (rt, host) = runtime_with(vec![
+            entry(0x58, 0, &a.to_string_lossy(), true),
+            entry(0x59, 0, &b.to_string_lossy(), true),
+        ]);
+        rt.register_all();
+        assert!(rt.remove_entry_remap(1, Some(GHOST_ROW_ID_BASE)).is_some());
+        assert!(rt.replay_index(0));
+        assert!(host.press_registered_hotkey(0x59));
+        // Edit the ghost's path while its press waits in the queue.
+        rt.ghost_update(
+            GHOST_ROW_ID_BASE,
+            &entry(0x59, 0, &c.to_string_lossy(), true),
+        );
+        wait_until_stopped(&rt);
+        assert!(!rt.is_playing(), "pending ghost press replayed after edit");
+        assert_eq!(rt.playback_run_id(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Dispatch already past the revalidation check serializes
+    /// against disable: while a press is inside `replay` (held in
+    /// its unregister-all by a gating host), disabling the entry
+    /// must not complete underneath it and then let the replay
+    /// start anyway — the disable lands after the start it raced.
+    #[test]
+    fn entry_disable_serializes_against_in_flight_press_dispatch() {
+        /// Delegates hotkey registration to a mock, but the first
+        /// unregister after `arm` blocks until released — holding
+        /// a press dispatch inside `replay`, past revalidation.
+        struct GateHost {
+            inner: Arc<MockHost>,
+            armed: AtomicBool,
+            entered: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+            release: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+        }
+        impl PlatformHost for GateHost {
+            fn try_register_hotkey(
+                &self,
+                vk: i32,
+                mods: HotkeyModifiers,
+                on_press: Box<dyn FnMut() + Send>,
+            ) -> bool {
+                self.inner.try_register_hotkey(vk, mods, on_press)
+            }
+            fn unregister_hotkey(&self, vk: i32, mods: HotkeyModifiers) {
+                if self.armed.swap(false, Ordering::SeqCst) {
+                    if let Some(tx) = self
+                        .entered
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take()
+                    {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = self
+                        .release
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take()
+                    {
+                        let _ = rx.recv();
+                    }
+                }
+                self.inner.unregister_hotkey(vk, mods);
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("launcher-gengate-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mcr = dir.join("ok.mcr");
+        std::fs::write(&mcr, "DELAY : 10\n").unwrap();
+
+        let mut platform = MockHost::new();
+        platform.hotkey_registration_ok = true;
+        let mock = Arc::new(platform);
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let gate = Arc::new(GateHost {
+            inner: Arc::clone(&mock),
+            armed: AtomicBool::new(false),
+            entered: Mutex::new(Some(entered_tx)),
+            release: Mutex::new(Some(release_rx)),
+        });
+        let rt = LauncherRuntime::with_hosts(
+            LauncherStore {
+                entries: vec![entry(0x58, 0, &mcr.to_string_lossy(), true)],
+                start_minimized: true,
+            },
+            gate.clone(),
+            Box::new(MockHost::new()),
+            Settings::default(),
+        );
+        rt.register_all();
+        gate.armed.store(true, Ordering::SeqCst);
+        let press_mock = Arc::clone(&mock);
+        let press = std::thread::spawn(move || press_mock.press_registered_hotkey(0x58));
+        // Dispatch is inside replay, held at the gate.
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("press never entered replay");
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let disable_rt = rt.clone();
+        let disable = std::thread::spawn(move || {
+            let ok = disable_rt.set_enabled(0, false);
+            let _ = done_tx.send(ok);
+        });
+        let disable_completed_early = done_rx
+            .recv_timeout(std::time::Duration::from_millis(500))
+            .is_ok();
+        // Release the dispatch; the press linearizes first.
+        let _ = release_tx.send(());
+        let _ = press.join();
+        let _ = disable.join();
+        wait_until_stopped(&rt);
+        assert!(
+            !disable_completed_early,
+            "disable completed while a press dispatch was past revalidation"
+        );
+        assert_eq!(rt.playback_run_id(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
