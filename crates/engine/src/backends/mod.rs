@@ -548,7 +548,7 @@ pub(crate) fn macos_open_file_argv(path: &str, arguments: &str) -> Vec<String> {
 /// it opens itself — resolved against the shell's cwd instead of
 /// the directory the macro's other relative paths use (the
 /// Windows arm passes the cwd to the shell explicitly and the
-/// Linux `pkexec` child inherits it). Pure and compiled
+/// Linux arm passes `pkexec --keep-cwd`). Pure and compiled
 /// everywhere so it is unit-testable off-macOS.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn macos_admin_shell_command(

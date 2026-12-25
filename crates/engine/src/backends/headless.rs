@@ -412,9 +412,13 @@ impl PlatformHost for HeadlessHost {
                 }
                 // Only a spawn failure is knowable here: `pkexec`
                 // stays alive for the program's lifetime, so a
-                // declined auth prompt surfaces only as the reaper
-                // thread's log line, not as this `Err`.
-                spawn_detached_reaped_labelled(cmd, "elevated launch (pkexec)")
+                // declined auth prompt cannot be this `Err` — the
+                // reaper thread reports it instead (stderr plus
+                // the GUI warning queue, naming the target), like
+                // the dropped-arguments warning below. Returning
+                // `Ok` here used to leave a declined prompt
+                // GUI-silent while playback carried on.
+                spawn_detached_elevated(cmd, path)
                     .map_err(|e| format!("elevated launch failed: {e}"))
             }
             OpenFileLaunch::XdgOpen(argv) => {
@@ -644,9 +648,16 @@ enum OpenFileLaunch {
     /// document with extra arguments elevates its associated app
     /// (arguments intact); without them it elevates `xdg-open`
     /// itself so the associated app still runs elevated, matching
-    /// `runas` on a document. `working_dir` carries an associated
-    /// entry's `Path=` through elevation (set on the `pkexec`
-    /// process, whose child inherits it); `None` otherwise.
+    /// `runas` on a document. Every elevated argv carries
+    /// `--keep-cwd`: `pkexec` otherwise runs the program in the
+    /// target user's home directory, so relative argument paths
+    /// (and an associated entry's `Path=`, carried in
+    /// `working_dir` and set on the `pkexec` process) silently
+    /// resolved against `/root` instead of the working directory
+    /// the unprivileged launch — and the Windows `runas` arm,
+    /// whose working directory is the caller's — would use.
+    /// `working_dir` is `None` unless an associated entry
+    /// supplied a `Path=`.
     Elevated {
         argv: Vec<std::ffi::OsString>,
         working_dir: Option<std::path::PathBuf>,
@@ -671,6 +682,7 @@ fn open_file_launch(
             let mut argv: Vec<OsString> = Vec::new();
             if run_as_admin {
                 argv.push(OsString::from("pkexec"));
+                argv.push(OsString::from("--keep-cwd"));
                 // `pkexec` execs the program itself, so the
                 // unprivileged arm's ENOEXEC -> `/bin/sh` retry can
                 // never happen inside it: a shebang-less script
@@ -706,7 +718,7 @@ fn open_file_launch(
             // or not.
             Some(launch) if run_as_admin => {
                 let AssociatedLaunch { argv, working_dir } = launch;
-                let mut elevated = vec![OsString::from("pkexec")];
+                let mut elevated = vec![OsString::from("pkexec"), OsString::from("--keep-cwd")];
                 // Same ENOEXEC guard as the direct program arm: a
                 // shebang-less associated script cannot retry
                 // inside `pkexec`, so route it through `/bin/sh`.
@@ -726,6 +738,7 @@ fn open_file_launch(
             None if run_as_admin => OpenFileLaunch::Elevated {
                 argv: vec![
                     OsString::from("pkexec"),
+                    OsString::from("--keep-cwd"),
                     OsString::from("xdg-open"),
                     target.clone().into_os_string(),
                 ],
@@ -1781,17 +1794,48 @@ fn spawn_detached_reaped(cmd: std::process::Command) -> Result<(), std::io::Erro
     spawn_detached_reaped_inner(cmd, None)
 }
 
-/// Like [`spawn_detached_reaped`], but a nonzero exit is reported:
-/// for the `pkexec` wrapper that means the auth prompt was declined
-/// or elevation failed, which must not pass as a successful launch.
-/// (The wrapper also propagates the program's own exit code, so the
-/// wording stays neutral.)
+/// Like [`spawn_detached_reaped`], for the `pkexec` wrapper: an
+/// exit status that means elevation never happened (see
+/// [`elevated_launch_failure_warning`]) is reported through the
+/// pending-warning queue — stderr plus the GUI dialog queue,
+/// naming the target — instead of a bare stderr line the GUI app
+/// never shows. The checked launch already returned `Ok` by then
+/// (`pkexec` stays alive for the program's lifetime), so this is
+/// the only surface a declined auth prompt gets, matching the
+/// Windows/macOS arms where the declined prompt is an `Err` the
+/// caller logs and queues.
 #[cfg(target_os = "linux")]
-fn spawn_detached_reaped_labelled(
-    cmd: std::process::Command,
-    label: &'static str,
-) -> Result<(), std::io::Error> {
-    spawn_detached_reaped_inner(cmd, Some(label))
+fn spawn_detached_elevated(cmd: std::process::Command, path: &str) -> Result<(), std::io::Error> {
+    spawn_detached_reaped_inner(cmd, Some(path.to_string()))
+}
+
+/// The warning for a finished `pkexec` wrapper, or `None` when it
+/// launched. `pkexec` reserves 126 for a dismissed authentication
+/// dialog and 127 for not-authorized / an error obtaining
+/// authorization; every other status is the launched program's
+/// own exit code propagated back, which is not a launch failure
+/// (the unprivileged detached launch reports none either) and
+/// must not pop a warning — possibly long after playback ended.
+/// A program that itself exits 126/127 is indistinguishable and
+/// gets the warning; the wording names the status so that case
+/// stays diagnosable.
+#[cfg(target_os = "linux")]
+fn elevated_launch_failure_warning(path: &str, code: Option<i32>) -> Option<String> {
+    let detail = match code {
+        Some(126) => {
+            "pkexec exited with status 126 (the administrator \
+                      authorization dialog was dismissed)"
+        }
+        Some(127) => {
+            "pkexec exited with status 127 (administrator \
+                      authorization could not be obtained, or an error occurred)"
+        }
+        _ => return None,
+    };
+    Some(format!(
+        "openrecorder: warning: could not open {path} as administrator: \
+         {detail}, so it was not launched"
+    ))
 }
 
 /// Detach a launched child from the recorder: own session and
@@ -1823,15 +1867,15 @@ fn detach_launched_child(cmd: &mut std::process::Command) {
 #[cfg(target_os = "linux")]
 fn spawn_detached_reaped_inner(
     mut cmd: std::process::Command,
-    label: Option<&'static str>,
+    elevated_path: Option<String>,
 ) -> Result<(), std::io::Error> {
     detach_launched_child(&mut cmd);
     let mut child = cmd.spawn()?;
     std::thread::spawn(move || {
         if let Ok(status) = child.wait() {
-            if let Some(label) = label {
-                if !status.success() {
-                    crate::err_line!("openrecorder: warning: {label} exited with {status}");
+            if let Some(path) = &elevated_path {
+                if let Some(warning) = elevated_launch_failure_warning(path, status.code()) {
+                    super::linux::warn_pending_once("open-file-elevated-failed", &warning);
                 }
             }
         }
@@ -2759,6 +2803,7 @@ mod tests {
             OpenFileLaunch::Elevated {
                 argv: vec![
                     OsString::from("pkexec"),
+                    OsString::from("--keep-cwd"),
                     OsString::from("xdg-open"),
                     dir.join("-missing.txt").into_os_string(),
                 ],
@@ -2797,7 +2842,11 @@ mod tests {
 
     /// `run_as_admin` elevates through `pkexec` for both programs
     /// and documents — it must never silently launch unprivileged
-    /// (the old behaviour: the flag was ignored on Linux).
+    /// (the old behaviour: the flag was ignored on Linux). The
+    /// argv carries `--keep-cwd`: without it `pkexec` runs the
+    /// program in the target user's home directory, so relative
+    /// argument paths resolved against `/root` instead of the
+    /// working directory every other launch arm uses.
     #[cfg(target_os = "linux")]
     #[test]
     fn linux_open_file_admin_launch_uses_pkexec() {
@@ -2808,6 +2857,7 @@ mod tests {
             OpenFileLaunch::Elevated {
                 argv: vec![
                     OsString::from("pkexec"),
+                    OsString::from("--keep-cwd"),
                     OsString::from("/opt/my app/tool"),
                     OsString::from("--flag"),
                     OsString::from("a b"),
@@ -2832,6 +2882,7 @@ mod tests {
             OpenFileLaunch::Elevated {
                 argv: vec![
                     OsString::from("pkexec"),
+                    OsString::from("--keep-cwd"),
                     OsString::from("xdg-open"),
                     OsString::from("/home/u/notes.txt"),
                 ],
@@ -2845,6 +2896,37 @@ mod tests {
                 OsString::from("/home/u/notes.txt"),
             ])
         );
+    }
+
+    /// Regression: a declined `pkexec` auth prompt (status 126)
+    /// or a not-authorized/error elevation (127) reached only a
+    /// stderr line that named no target — invisible in the GUI
+    /// app, whose checked launch had already returned `Ok` —
+    /// while playback carried on as if the program had opened,
+    /// unlike the Windows/macOS arms where the declined prompt
+    /// is queued for the GUI. The reaper now queues this warning
+    /// (stderr plus GUI) naming the target. The launched
+    /// program's own nonzero exit is not a launch failure and
+    /// stays silent, like the unprivileged detached launch.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_elevated_launch_failure_warning_names_target_only_for_pkexec_codes() {
+        for code in [126, 127] {
+            let warning = elevated_launch_failure_warning("/opt/my app/tool", Some(code))
+                .expect("pkexec elevation failure must warn");
+            assert!(
+                warning.contains("could not open /opt/my app/tool as administrator")
+                    && warning.contains(&format!("status {code}")),
+                "warning must name the target and status: {warning}"
+            );
+        }
+        for code in [Some(0), Some(1), Some(2), None] {
+            assert_eq!(
+                elevated_launch_failure_warning("/opt/my app/tool", code),
+                None,
+                "the program's own exit ({code:?}) is not a launch failure"
+            );
+        }
     }
 
     /// Regression: an elevated document open dropped the macro's
@@ -2875,6 +2957,7 @@ mod tests {
             OpenFileLaunch::Elevated {
                 argv: vec![
                     OsString::from("pkexec"),
+                    OsString::from("--keep-cwd"),
                     OsString::from("/usr/bin/editor"),
                     OsString::from("/home/u/-notes.txt"),
                     OsString::from("--line"),
@@ -2926,6 +3009,7 @@ mod tests {
             OpenFileLaunch::Elevated {
                 argv: vec![
                     OsString::from("pkexec"),
+                    OsString::from("--keep-cwd"),
                     OsString::from("/bin/sh"),
                     script.into_os_string(),
                     OsString::from("/home/u/-notes.txt"),
@@ -3421,6 +3505,7 @@ mod tests {
             OpenFileLaunch::Elevated {
                 argv: vec![
                     OsString::from("pkexec"),
+                    OsString::from("--keep-cwd"),
                     editor_bin.clone().into_os_string(),
                     OsString::from("--line"),
                     OsString::from("42"),
@@ -3819,6 +3904,7 @@ mod tests {
             OpenFileLaunch::Elevated {
                 argv: vec![
                     OsString::from("pkexec"),
+                    OsString::from("--keep-cwd"),
                     OsString::from("/bin/sh"),
                     script_path,
                     OsString::from("alpha"),
@@ -3843,7 +3929,7 @@ mod tests {
                 OpenFileLaunch::Elevated { argv, .. } => argv,
                 other => panic!("expected Elevated, got {other:?}"),
             };
-            assert_eq!(argv.len(), 2, "{name}: no /bin/sh wrapper: {argv:?}");
+            assert_eq!(argv.len(), 3, "{name}: no /bin/sh wrapper: {argv:?}");
             assert_eq!(argv[0], OsString::from("pkexec"));
         }
         let _ = std::fs::remove_dir_all(&dir);
