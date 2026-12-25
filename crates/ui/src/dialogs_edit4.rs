@@ -1762,6 +1762,13 @@ impl UrlDraft {
     /// macros already saved that way), so the stored URL is the
     /// clean one instead of the dirty spelling showing in the
     /// list/dialog; a quote inside the URL is data and stays.
+    /// An untouched stored target playback dispatches as-is (a
+    /// handler scheme, a local path, an environment spelling, an
+    /// upper-case scheme — all reachable in a hand-edited or
+    /// shared macro file, and all Test-launchable from this very
+    /// dialog) survives OK verbatim instead of trapping the user
+    /// into rewriting it as a web address or cancelling; only a
+    /// target this OK introduces must be the web address above.
     pub fn apply(&self, cmd: &mut dyn MacroCommand) -> Result<(), DialogReject> {
         let prev = match cmd.edit_dialog_fields() {
             Some(EditDialogFields::Url(f)) => f,
@@ -1777,7 +1784,18 @@ impl UrlDraft {
         let rest = url
             .strip_prefix("http://")
             .or_else(|| url.strip_prefix("https://"));
-        if rest.is_none_or(|rest| rest.is_empty()) || url.chars().any(char::is_control) {
+        let web_address =
+            rest.is_some_and(|rest| !rest.is_empty()) && !url.chars().any(char::is_control);
+        // The preserved-target arm still refuses what playback
+        // itself refuses (a NUL, a control character inside a
+        // URL-shaped target) and what the macro file cannot
+        // represent (the field separator), and a blank stored
+        // target stays rejected like a blank typed one.
+        let preserved_playback_target = field.preserved
+            && !url.is_empty()
+            && !url.contains(" : ")
+            && openrecorder_engine::open_url_control_char_error(&field.stored).is_none();
+        if !web_address && !preserved_playback_target {
             return Err(DialogReject::MessageFocused {
                 text: INVALID_URL_MESSAGE,
                 focus: "url",
@@ -5298,6 +5316,80 @@ mod tests {
                 focus: "url",
             })
         );
+    }
+
+    #[test]
+    fn url_untouched_stored_playback_target_survives_ok() {
+        // Regression: playback dispatches a stored handler
+        // scheme, local path, environment spelling or upper-case
+        // scheme verbatim (and this dialog's Test launch opens
+        // the same targets), but an untouched OK rejected every
+        // one of them as not-a-web-address, trapping the user
+        // into rewriting a working target or cancelling. The
+        // untouched stored value now survives OK verbatim; the
+        // same text typed over a different stored value still
+        // rejects, as do blank, control-carrying and
+        // separator-carrying stored targets.
+        for stored in [
+            "mailto:someone@example.com",
+            "~/page.html",
+            "%SITE_URL%",
+            "$SITE_URL",
+            "HTTP://example.com",
+            "ftp://example.com/file",
+            // Padded/quoted spellings playback unwraps stay
+            // verbatim, like the other path dialogs.
+            "  \"mailto:someone@example.com\"  ",
+        ] {
+            let cmd = shared(UrlCommand {
+                url: stored.into(),
+            });
+            let draft = UrlDraft::load(&*lock_command(&cmd).unwrap()).unwrap();
+            draft.commit(&cmd).unwrap();
+            assert!(
+                matches!(
+                    fields(&cmd),
+                    EditDialogFields::Url(ref f) if f.url == stored
+                ),
+                "untouched stored {stored:?} must survive OK verbatim"
+            );
+        }
+
+        // Typed over a different stored value, the same targets
+        // are still not the web address this dialog asks for.
+        let cmd = shared(UrlCommand {
+            url: "https://stored.example".into(),
+        });
+        for typed in ["mailto:someone@example.com", "~/page.html", "%SITE_URL%"] {
+            assert_eq!(
+                UrlDraft { url: typed.into() }.commit(&cmd),
+                Err(DialogReject::MessageFocused {
+                    text: INVALID_URL_MESSAGE,
+                    focus: "url",
+                }),
+                "typed {typed:?} must still be rejected"
+            );
+        }
+
+        // Untouched stored targets playback itself refuses (or
+        // the file cannot represent) still reject instead of
+        // being preserved into a failing command.
+        for stored in [
+            "",
+            "   ",
+            "https://good.example\t@evil.example",
+            "mailto:someone@example.com\u{1}",
+            "mailto:a : b@example.com",
+        ] {
+            let cmd = shared(UrlCommand {
+                url: stored.into(),
+            });
+            let draft = UrlDraft::load(&*lock_command(&cmd).unwrap()).unwrap();
+            assert!(
+                draft.commit(&cmd).is_err(),
+                "untouched stored {stored:?} must still be rejected"
+            );
+        }
     }
 
     #[test]
