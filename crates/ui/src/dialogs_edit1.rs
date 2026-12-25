@@ -602,10 +602,10 @@ pub(crate) fn reject_escaped_last_field_unrepresentable(stored: &str) -> Result<
 /// form, which used to skip the gated check and keep the
 /// unmatchable value silently on an untouched OK (or an edit to
 /// another field). A preserved line break alone stays accepted
-/// — a real title can contain one. A regex whose top-level
-/// alternation has a NUL-free branch can match through that
-/// branch (like the escape spelling), so it stays accepted
-/// too; see `caption_nul_can_never_match`.
+/// — a real title can contain one. A regex that can match
+/// without the NUL (alternation, grouped, optional or classed
+/// spelling, like the escape spelling) stays accepted too;
+/// see `caption_nul_can_never_match`.
 pub(crate) fn reject_caption_nul(stored: &str, treat_as_regex: bool) -> Result<(), DialogReject> {
     if openrecorder_engine::command::caption_nul_can_never_match(stored, treat_as_regex) {
         return Err(DialogReject::Message(

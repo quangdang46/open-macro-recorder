@@ -45,8 +45,8 @@ fn escape_caption(s: &str) -> String {
 /// hand-edited file round-trips one) is refused the same way:
 /// the dialogs reject it because no window title contains one,
 /// so acting on it could only silently do nothing. A regex
-/// with a NUL-free alternation branch can match and acts
-/// normally.
+/// that can match without the NUL (alternation, grouped,
+/// optional or classed spelling) acts normally.
 fn reject_unusable_window_caption(command: &str, caption: &str, treat_as_regex: bool) {
     if window_caption_is_blank(caption) {
         panic!("{command}: window caption is empty");
@@ -2747,10 +2747,11 @@ mod tests {
 
     #[test]
     fn window_ops_regex_nul_alternation_act_instead_of_erroring() {
-        // A regex with a NUL-free top-level alternation branch
-        // can match a real title through that branch, so all
-        // three commands act instead of failing on the literal
-        // NUL; the same caption without regex mode still errors
+        // A regex that can match without the literal NUL —
+        // a NUL-free alternation branch, grouped or optional
+        // spelling — matches a real title, so all three
+        // commands act instead of failing on the NUL; the
+        // same caption without regex mode still errors
         // (see `window_ops_nul_caption_error_without_acting`).
         let host = MockHost::new(10, 10);
         let mut pb = playback();
@@ -2780,8 +2781,24 @@ mod tests {
             &host,
             &mut pb,
         );
+        run(
+            &mut CloseWindowCommand {
+                window_caption: "(?:Notepad|\0x)".into(),
+                treat_as_regex: true,
+            },
+            &host,
+            &mut pb,
+        );
+        run(
+            &mut CloseWindowCommand {
+                window_caption: "Notepad\0?".into(),
+                treat_as_regex: true,
+            },
+            &host,
+            &mut pb,
+        );
         let ops = host.window_ops.lock().unwrap().clone();
-        assert_eq!(ops.len(), 3, "ops: {ops:?}");
+        assert_eq!(ops.len(), 5, "ops: {ops:?}");
         assert!(ops[0].starts_with("close:Notepad|"), "ops: {ops:?}");
         assert!(ops[1].starts_with("switch:Notepad|"), "ops: {ops:?}");
         assert!(ops[2].starts_with("move:Notepad|"), "ops: {ops:?}");

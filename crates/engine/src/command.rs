@@ -1189,23 +1189,28 @@ pub fn window_caption_is_blank(caption: &str) -> bool {
 /// clearly instead of hanging or silently doing nothing (see
 /// [`window_caption_is_blank`] for the shared-gate rationale).
 /// No title or process name contains a NUL, so a literal caption
-/// with one — or a regex whose every top-level alternation
-/// branch carries one — can never match. A regex with at least
-/// one NUL-free top-level branch (`Notepad|<NUL>x`) CAN match
-/// through that branch, exactly like the escape spelling
+/// with one can never match. A regex can: when some spelling of
+/// the pattern matches without consuming the NUL — a NUL-free
+/// alternation branch (`Notepad|<NUL>x`, `(?:<NUL>|Note)pad`),
+/// an optional NUL (`foo<NUL>?`, `(<NUL>bar)*foo`), a classed
+/// NUL with another member (`[<NUL>N]otepad`, `[^<NUL>]x`) —
+/// it matches a real title exactly like the escape spelling
 /// `Notepad|\x00x` the dialogs have always accepted, so it is
 /// not refused.
 ///
-/// The branch scan is deliberately conservative: only a `|`
-/// outside any group and character class splits branches, and a
-/// branch counts as NUL-bearing if the literal char appears
-/// anywhere in it. Spellings that could also match without the
-/// NUL — an optional or classed NUL (`<NUL>?Notepad`,
-/// `[<NUL>N]otepad`), a grouped alternation
-/// (`(?:<NUL>|Note)pad`) — stay refused rather than risk
-/// accepting a pattern whose NUL is mandatory (an invisible
-/// paste artefact a WAIT with timeout 0 would hang on); the
-/// escape spelling remains available for those.
+/// Acceptance beyond the top-level-branch scan is by exhibited
+/// witness: a small parser proposes NUL-free strings the
+/// pattern might match (choosing the clean alternation branch,
+/// skipping optional atoms, picking a non-NUL class member),
+/// and a candidate counts only when the playback regex engine
+/// itself matches it. A parser misunderstanding therefore
+/// refuses, never wrongly accepts. Constructs the parser
+/// cannot propose a witness for — backreferences, most
+/// `\p{…}` categories, very large repetitions, deep nesting —
+/// stay refused rather than risk accepting a pattern whose
+/// NUL is mandatory (an invisible paste artefact a WAIT with
+/// timeout 0 would hang on); the escape spelling remains
+/// available for those.
 pub fn caption_nul_can_never_match(caption: &str, treat_as_regex: bool) -> bool {
     if !caption.contains('\0') {
         return false;
@@ -1213,8 +1218,8 @@ pub fn caption_nul_can_never_match(caption: &str, treat_as_regex: bool) -> bool 
     if !treat_as_regex {
         return true;
     }
-    // Split into top-level alternation branches; the caption is
-    // unmatchable only when every branch carries a literal NUL.
+    // Split into top-level alternation branches; a NUL-free
+    // branch can match a real title through that branch.
     let mut depth: i32 = 0;
     let mut in_class = false;
     // `]` right after `[` or `[^` is a literal, not the close.
@@ -1251,7 +1256,787 @@ pub fn caption_nul_can_never_match(caption: &str, treat_as_regex: bool) -> bool 
             class_first = false;
         }
     }
-    branch_has_nul
+    if !branch_has_nul {
+        return false;
+    }
+    // Every top-level branch carries the NUL, but a grouped,
+    // optional or classed spelling may still match without it.
+    !regex_matches_nul_free_witness(caption)
+}
+
+/// Candidate witness strings a pattern might match, capped so a
+/// stored pattern cannot make the gate do unbounded work.
+type Witnesses = Vec<String>;
+/// `Ok(None)` = consumed, but no witness can be proposed for
+/// this construct; `Err(())` = the pattern could not even be
+/// scanned (unbalanced group/class, trailing escape), so no
+/// witness for the whole pattern is trustworthy.
+type WitnessResult = Result<Option<Witnesses>, ()>;
+
+const MAX_WITNESSES: usize = 16;
+const MAX_WITNESS_LEN: usize = 2048;
+const MAX_WITNESS_DEPTH: usize = 64;
+const MAX_WITNESS_PATTERN_CHARS: usize = 8192;
+
+/// Whether `pattern` provably matches some NUL-free string:
+/// propose witnesses, then let the playback engine judge.
+fn regex_matches_nul_free_witness(pattern: &str) -> bool {
+    if pattern.chars().count() > MAX_WITNESS_PATTERN_CHARS {
+        return false;
+    }
+    let mut parser = WitnessParser {
+        chars: pattern.chars().collect(),
+        pos: 0,
+        depth: 0,
+    };
+    let Ok(Some(candidates)) = parser.parse_alt(false) else {
+        return false;
+    };
+    if parser.pos != parser.chars.len() {
+        return false;
+    }
+    let Some(regex) = build_window_exists_regex(pattern) else {
+        return false;
+    };
+    candidates
+        .iter()
+        .any(|candidate| !candidate.contains('\0') && regex.is_match(candidate))
+}
+
+fn cap_witnesses(mut witnesses: Witnesses) -> Witnesses {
+    witnesses.retain(|w| w.len() <= MAX_WITNESS_LEN);
+    witnesses.sort();
+    witnesses.dedup();
+    witnesses.truncate(MAX_WITNESSES);
+    witnesses
+}
+
+struct WitnessParser {
+    chars: Vec<char>,
+    pos: usize,
+    depth: usize,
+}
+
+impl WitnessParser {
+    fn peek(&self) -> Option<char> {
+        self.chars.get(self.pos).copied()
+    }
+
+    fn peek_at(&self, offset: usize) -> Option<char> {
+        self.chars.get(self.pos + offset).copied()
+    }
+
+    fn bump(&mut self) -> Option<char> {
+        let c = self.peek()?;
+        self.pos += 1;
+        Some(c)
+    }
+
+    fn eat(&mut self, expected: char) -> bool {
+        if self.peek() == Some(expected) {
+            self.pos += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Alternation: a witness for any branch is a witness for
+    /// the whole. Every branch is still scanned so the closing
+    /// paren (or end of pattern) is found reliably.
+    fn parse_alt(&mut self, in_group: bool) -> WitnessResult {
+        let mut witnesses = Vec::new();
+        loop {
+            if let Some(branch) = self.parse_concat(in_group)? {
+                witnesses.extend(branch);
+            }
+            if !self.eat('|') {
+                break;
+            }
+        }
+        let witnesses = cap_witnesses(witnesses);
+        Ok((!witnesses.is_empty()).then_some(witnesses))
+    }
+
+    fn parse_concat(&mut self, in_group: bool) -> WitnessResult {
+        let mut witnesses: Option<Witnesses> = Some(vec![String::new()]);
+        loop {
+            match self.peek() {
+                None | Some('|') => break,
+                Some(')') if in_group => break,
+                _ => {}
+            }
+            let atom = self.parse_atom()?;
+            let atom = self.apply_quantifier(atom)?;
+            witnesses = match (witnesses, atom) {
+                (Some(prefixes), Some(suffixes)) => {
+                    let mut combined = Vec::new();
+                    for prefix in &prefixes {
+                        for suffix in &suffixes {
+                            if prefix.len() + suffix.len() <= MAX_WITNESS_LEN {
+                                combined.push(format!("{prefix}{suffix}"));
+                            }
+                        }
+                    }
+                    let combined = cap_witnesses(combined);
+                    (!combined.is_empty()).then_some(combined)
+                }
+                _ => None,
+            };
+        }
+        Ok(witnesses)
+    }
+
+    /// A quantifier after an atom. An optional atom needs no
+    /// witness of its own (the empty choice), which is what
+    /// lets `foo<NUL>?` and `(<NUL>bar)*foo` through; the
+    /// one-repetition choice is kept too for context that
+    /// needs it (a preceding lookahead, say).
+    fn apply_quantifier(&mut self, atom: Option<Witnesses>) -> WitnessResult {
+        let (min, max) = match self.peek() {
+            Some('?') => {
+                self.pos += 1;
+                (0, Some(1))
+            }
+            Some('*') => {
+                self.pos += 1;
+                (0, None)
+            }
+            Some('+') => {
+                self.pos += 1;
+                (1, None)
+            }
+            Some('{') => match self.scan_brace_quantifier() {
+                Some(bounds) => bounds,
+                None => return Ok(atom),
+            },
+            _ => return Ok(atom),
+        };
+        // Lazy marker; a further quantifier char is left for
+        // `parse_atom`, which refuses it as unscannable here.
+        self.eat('?');
+        if min > 100_000 || min > max.unwrap_or(u32::MAX) {
+            return Ok(None);
+        }
+        let mut witnesses = Vec::new();
+        if min == 0 {
+            witnesses.push(String::new());
+        }
+        if let Some(atom) = atom {
+            let reps = if min == 0 {
+                vec![1, 2]
+            } else if max == Some(min) {
+                vec![min]
+            } else {
+                vec![min, min + 1]
+            };
+            for candidate in &atom {
+                for &count in &reps {
+                    if candidate.len() * count as usize <= MAX_WITNESS_LEN {
+                        witnesses.push(candidate.repeat(count as usize));
+                    }
+                }
+            }
+        }
+        let witnesses = cap_witnesses(witnesses);
+        Ok((!witnesses.is_empty()).then_some(witnesses))
+    }
+
+    /// `{n}`, `{n,}`, `{n,m}` at the cursor; `None` (consuming
+    /// nothing) when the brace is a literal, as in `a{`.
+    fn scan_brace_quantifier(&mut self) -> Option<(u32, Option<u32>)> {
+        let mut i = self.pos + 1;
+        let mut min = String::new();
+        while let Some(c) = self.chars.get(i).copied() {
+            if c.is_ascii_digit() {
+                min.push(c);
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        if min.is_empty() {
+            return None;
+        }
+        let (max, end) = match self.chars.get(i).copied() {
+            Some('}') => (Some(min.clone()), i + 1),
+            Some(',') => {
+                i += 1;
+                let mut max = String::new();
+                while let Some(c) = self.chars.get(i).copied() {
+                    if c.is_ascii_digit() {
+                        max.push(c);
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if self.chars.get(i).copied() != Some('}') {
+                    return None;
+                }
+                ((if max.is_empty() { None } else { Some(max) }), i + 1)
+            }
+            _ => return None,
+        };
+        self.pos = end;
+        // Absurd counts parse as a huge bound and then simply
+        // propose no witness within the length cap.
+        let parse = |s: &str| s.parse::<u32>().unwrap_or(u32::MAX);
+        Some((parse(&min), max.as_deref().map(parse)))
+    }
+
+    fn parse_atom(&mut self) -> WitnessResult {
+        match self.bump() {
+            None => Err(()),
+            Some('\0') => Ok(None),
+            Some('.') => Ok(Some(vec!["a".to_string()])),
+            Some('^' | '$') => Ok(Some(vec![String::new()])),
+            Some('(') => self.parse_group(),
+            Some('[') => {
+                let info = self.parse_class()?;
+                Ok(class_witnesses(&info))
+            }
+            Some('\\') => self.parse_escape(),
+            Some(')' | '*' | '+' | '?') => Err(()),
+            Some(c) => Ok(Some(vec![c.to_string()])),
+        }
+    }
+
+    /// Group forms. Lookarounds and flag directives propose
+    /// the empty witness and let engine verification judge
+    /// the context; capturing, non-capturing, atomic, named
+    /// and conditional groups propose their inner witnesses.
+    fn parse_group(&mut self) -> WitnessResult {
+        if self.depth >= MAX_WITNESS_DEPTH {
+            return Err(());
+        }
+        if self.peek() != Some('?') {
+            return self.parse_group_body();
+        }
+        self.pos += 1; // '?'
+        match self.peek() {
+            Some(':') | Some('>') => {
+                self.pos += 1;
+                self.parse_group_body()
+            }
+            Some('=' | '!') => {
+                self.pos += 1;
+                self.parse_group_body()?;
+                Ok(Some(vec![String::new()]))
+            }
+            Some('<') if matches!(self.peek_at(1), Some('=' | '!')) => {
+                self.pos += 2;
+                self.parse_group_body()?;
+                Ok(Some(vec![String::new()]))
+            }
+            Some('<') | Some('\'') => {
+                let close = if self.peek() == Some('<') { '>' } else { '\'' };
+                self.pos += 1;
+                let name_start = self.pos;
+                while let Some(c) = self.peek() {
+                    if c == close {
+                        break;
+                    }
+                    self.pos += 1;
+                }
+                if !self.eat(close) {
+                    return Err(());
+                }
+                let name: String = self.chars[name_start..self.pos - 1].iter().collect();
+                let body = self.parse_group_body()?;
+                // A balancing pop `(?<-name>…)` matches text
+                // captured earlier; no witness can be proposed.
+                if name.starts_with('-') {
+                    Ok(None)
+                } else {
+                    Ok(body)
+                }
+            }
+            Some('#') => {
+                // Comment group: scan to its closing paren.
+                while let Some(c) = self.bump() {
+                    if c == ')' {
+                        return Ok(Some(vec![String::new()]));
+                    }
+                }
+                Err(())
+            }
+            Some('(') => {
+                // Conditional: consume the condition, then the
+                // yes/no branches propose the witnesses.
+                self.pos += 1;
+                if self.peek() == Some('?') {
+                    // Lookaround condition, scanned as a group.
+                    self.pos -= 1;
+                    self.parse_atom()?;
+                } else {
+                    while let Some(c) = self.bump() {
+                        if c == ')' {
+                            break;
+                        }
+                    }
+                }
+                self.parse_group_body()
+            }
+            Some('P') if self.peek_at(1) == Some('<') => {
+                self.pos += 1;
+                self.parse_group_named_angle()
+            }
+            _ => {
+                // Flag directive `(?i)` or scoped flags
+                // `(?i:…)`. Anything else after `(?` is not
+                // scanned further.
+                let flags_start = self.pos;
+                while matches!(self.peek(), Some('i' | 'm' | 's' | 'x' | 'n' | '-')) {
+                    self.pos += 1;
+                }
+                if self.pos == flags_start {
+                    return Err(());
+                }
+                if self.eat(')') {
+                    Ok(Some(vec![String::new()]))
+                } else if self.eat(':') {
+                    self.parse_group_body()
+                } else {
+                    Err(())
+                }
+            }
+        }
+    }
+
+    fn parse_group_named_angle(&mut self) -> WitnessResult {
+        // Cursor is on '<' of a `(?P<name>…)` spelling.
+        self.pos += 1;
+        while let Some(c) = self.bump() {
+            if c == '>' {
+                return self.parse_group_body();
+            }
+        }
+        Err(())
+    }
+
+    fn parse_group_body(&mut self) -> WitnessResult {
+        self.depth += 1;
+        let body = self.parse_alt(true);
+        self.depth -= 1;
+        let body = body?;
+        if self.eat(')') {
+            Ok(body)
+        } else {
+            Err(())
+        }
+    }
+
+    /// Escape outside a class. An unrecognized escape matches
+    /// the character itself; backreferences and digit escapes
+    /// (backreference/octal ambiguity) propose no witness.
+    fn parse_escape(&mut self) -> WitnessResult {
+        let Some(c) = self.bump() else {
+            return Err(());
+        };
+        let one = |s: &str| Ok(Some(vec![s.to_string()]));
+        match c {
+            'd' => one("1"),
+            'D' | 'w' | 'S' => one("a"),
+            'W' => one("-"),
+            's' => one(" "),
+            'b' | 'B' | 'A' | 'z' | 'Z' | 'G' => one(""),
+            'n' => one("\n"),
+            'r' => one("\r"),
+            't' => one("\t"),
+            'f' => one("\u{c}"),
+            'v' => one("\u{b}"),
+            'a' => one("\u{7}"),
+            'e' => one("\u{1b}"),
+            'x' => Ok(self
+                .hex_char(2)?
+                .filter(|&ch| ch != '\0')
+                .map(|ch| vec![ch.to_string()])),
+            'u' => Ok(self
+                .unicode_char()?
+                .filter(|&ch| ch != '\0')
+                .map(|ch| vec![ch.to_string()])),
+            'c' => {
+                let Some(control) = self.bump() else {
+                    return Err(());
+                };
+                let value = (control as u32) ^ 0x40;
+                Ok(char::from_u32(value)
+                    .filter(|&ch| ch != '\0')
+                    .map(|ch| vec![ch.to_string()]))
+            }
+            'p' | 'P' => {
+                let name = self.category_name()?;
+                Ok(category_witnesses(c == 'P', &name))
+            }
+            'k' => {
+                let close = match self.bump() {
+                    Some('<') => '>',
+                    Some('\'') => '\'',
+                    _ => return Err(()),
+                };
+                while let Some(ch) = self.bump() {
+                    if ch == close {
+                        return Ok(None);
+                    }
+                }
+                Err(())
+            }
+            '0'..='9' => {
+                while matches!(self.peek(), Some('0'..='9')) {
+                    self.pos += 1;
+                }
+                Ok(None)
+            }
+            '\0' => Ok(None),
+            other => Ok(Some(vec![other.to_string()])),
+        }
+    }
+
+    fn hex_char(&mut self, digits: usize) -> Result<Option<char>, ()> {
+        let mut value: u32 = 0;
+        for _ in 0..digits {
+            let Some(c) = self.bump() else {
+                return Err(());
+            };
+            let Some(digit) = c.to_digit(16) else {
+                return Err(());
+            };
+            value = value * 16 + digit;
+        }
+        Ok(char::from_u32(value))
+    }
+
+    fn unicode_char(&mut self) -> Result<Option<char>, ()> {
+        let Some(first) = self.hex_char(4)? else {
+            // A surrogate half on its own proposes nothing.
+            return Ok(None);
+        };
+        Ok(Some(first))
+    }
+
+    fn category_name(&mut self) -> Result<String, ()> {
+        if !self.eat('{') {
+            return Err(());
+        }
+        let start = self.pos;
+        while let Some(c) = self.peek() {
+            if c == '}' {
+                let name: String = self.chars[start..self.pos].iter().collect();
+                self.pos += 1;
+                return Ok(name);
+            }
+            self.pos += 1;
+        }
+        Err(())
+    }
+
+    /// Character class, including ranges and one subtraction
+    /// tail (`[a-z-[b]]`). Members are recorded as codepoint
+    /// intervals plus sample chars for the class escapes, so
+    /// a non-NUL member can be picked without enumerating.
+    fn parse_class(&mut self) -> Result<ClassInfo, ()> {
+        if self.depth >= MAX_WITNESS_DEPTH {
+            return Err(());
+        }
+        self.depth += 1;
+        let info = self.parse_class_body();
+        self.depth -= 1;
+        info
+    }
+
+    fn parse_class_body(&mut self) -> Result<ClassInfo, ()> {
+        let mut info = ClassInfo {
+            negated: self.eat('^'),
+            ..ClassInfo::default()
+        };
+        // `]` right after `[` or `[^` is a literal member.
+        let mut first = true;
+        loop {
+            match self.peek() {
+                None => return Err(()),
+                Some(']') if !first => {
+                    self.pos += 1;
+                    return Ok(info);
+                }
+                Some('-') if !first && self.peek_at(1) == Some('[') => {
+                    // Subtraction tail.
+                    self.pos += 2;
+                    let subtracted = self.parse_class()?;
+                    if subtracted.negated
+                        || !subtracted.predicates.is_empty()
+                        || !subtracted.samples.is_empty()
+                        || subtracted.unknown
+                    {
+                        info.unknown = true;
+                    }
+                    info.subtracted.extend(subtracted.intervals);
+                    info.subtracted.extend(subtracted.subtracted);
+                }
+                _ => {
+                    let element = self.parse_class_element()?;
+                    // Range `lo-hi`, unless the `-` starts a
+                    // subtraction or is a trailing literal.
+                    if let Some(lo) = element.codepoint {
+                        if self.peek() == Some('-')
+                            && !matches!(self.peek_at(1), None | Some(']') | Some('['))
+                        {
+                            self.pos += 1;
+                            let hi = self.parse_class_element()?;
+                            match hi.codepoint {
+                                Some(hi) if lo <= hi => info.intervals.push((lo, hi)),
+                                _ => info.unknown = true,
+                            }
+                            first = false;
+                            continue;
+                        }
+                    }
+                    if let Some(codepoint) = element.codepoint {
+                        info.intervals.push((codepoint, codepoint));
+                    }
+                    info.samples.extend(element.samples);
+                    if let Some(predicate) = element.predicate {
+                        info.predicates.push(predicate);
+                    }
+                    info.unknown |= element.unknown;
+                }
+            }
+            first = false;
+        }
+    }
+
+    fn parse_class_element(&mut self) -> Result<ClassElement, ()> {
+        let Some(c) = self.bump() else {
+            return Err(());
+        };
+        if c != '\\' {
+            return Ok(ClassElement::literal(c));
+        }
+        let Some(escape) = self.bump() else {
+            return Err(());
+        };
+        let element = match escape {
+            'd' => ClassElement::predicate(ClassPredicate::Digit, "1234567890"),
+            'D' => ClassElement::predicate(ClassPredicate::NonDigit, "aA -"),
+            'w' => ClassElement::predicate(ClassPredicate::Word, "aA1_"),
+            'W' => ClassElement::predicate(ClassPredicate::NonWord, " -."),
+            's' => ClassElement::predicate(ClassPredicate::Space, " \t"),
+            'S' => ClassElement::predicate(ClassPredicate::NonSpace, "a1-"),
+            // In a class `\b` is the backspace character.
+            'b' => ClassElement::literal('\u{8}'),
+            'n' => ClassElement::literal('\n'),
+            'r' => ClassElement::literal('\r'),
+            't' => ClassElement::literal('\t'),
+            'f' => ClassElement::literal('\u{c}'),
+            'v' => ClassElement::literal('\u{b}'),
+            'a' => ClassElement::literal('\u{7}'),
+            'e' => ClassElement::literal('\u{1b}'),
+            'x' => match self.hex_char(2)? {
+                Some(ch) => ClassElement::literal(ch),
+                None => ClassElement::unknown(),
+            },
+            'u' => match self.unicode_char()? {
+                Some(ch) => ClassElement::literal(ch),
+                None => ClassElement::unknown(),
+            },
+            'c' => {
+                let Some(control) = self.bump() else {
+                    return Err(());
+                };
+                match char::from_u32((control as u32) ^ 0x40) {
+                    Some(ch) => ClassElement::literal(ch),
+                    None => ClassElement::unknown(),
+                }
+            }
+            'p' | 'P' => {
+                let name = self.category_name()?;
+                match category_witnesses(escape == 'P', &name) {
+                    Some(samples) => ClassElement {
+                        codepoint: None,
+                        samples: samples.iter().flat_map(|s| s.chars()).collect(),
+                        predicate: None,
+                        unknown: true,
+                    },
+                    None => ClassElement::unknown(),
+                }
+            }
+            // Digit escapes in a class are never backreferences:
+            // `\0`-`\7` start an octal character escape of up
+            // to three digits, `\8` / `\9` are literal digits.
+            '0'..='7' => {
+                let mut value = escape as u32 - '0' as u32;
+                for _ in 0..2 {
+                    match self.peek() {
+                        Some(d @ '0'..='7') => {
+                            value = value * 8 + (d as u32 - '0' as u32);
+                            self.pos += 1;
+                        }
+                        _ => break,
+                    }
+                }
+                match char::from_u32(value) {
+                    Some(ch) => ClassElement::literal(ch),
+                    None => ClassElement::unknown(),
+                }
+            }
+            '8' | '9' => ClassElement::literal(escape),
+            other => ClassElement::literal(other),
+        };
+        Ok(element)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ClassPredicate {
+    Digit,
+    NonDigit,
+    Word,
+    NonWord,
+    Space,
+    NonSpace,
+}
+
+impl ClassPredicate {
+    /// Membership for the ASCII candidates proposed here.
+    fn matches(self, c: char) -> bool {
+        match self {
+            ClassPredicate::Digit => c.is_ascii_digit(),
+            ClassPredicate::NonDigit => !c.is_ascii_digit(),
+            ClassPredicate::Word => c.is_ascii_alphanumeric() || c == '_',
+            ClassPredicate::NonWord => !(c.is_ascii_alphanumeric() || c == '_'),
+            ClassPredicate::Space => c.is_whitespace(),
+            ClassPredicate::NonSpace => !c.is_whitespace(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct ClassInfo {
+    negated: bool,
+    intervals: Vec<(u32, u32)>,
+    subtracted: Vec<(u32, u32)>,
+    samples: Vec<char>,
+    predicates: Vec<ClassPredicate>,
+    /// A member or subtraction the samples cannot account
+    /// for; candidates are still proposed and verified.
+    unknown: bool,
+}
+
+struct ClassElement {
+    codepoint: Option<u32>,
+    samples: Vec<char>,
+    predicate: Option<ClassPredicate>,
+    unknown: bool,
+}
+
+impl ClassElement {
+    fn literal(c: char) -> Self {
+        ClassElement {
+            codepoint: Some(c as u32),
+            samples: Vec::new(),
+            predicate: None,
+            unknown: false,
+        }
+    }
+
+    fn predicate(predicate: ClassPredicate, samples: &str) -> Self {
+        ClassElement {
+            codepoint: None,
+            samples: samples.chars().collect(),
+            predicate: Some(predicate),
+            unknown: false,
+        }
+    }
+
+    fn unknown() -> Self {
+        ClassElement {
+            codepoint: None,
+            samples: Vec::new(),
+            predicate: None,
+            unknown: true,
+        }
+    }
+}
+
+/// Non-NUL members of a class, as witness strings. Preferred
+/// printable characters first; a class whose only members are
+/// control characters proposes nothing, so `[\0-\x1f]foo`
+/// stays refused like the literal NUL it effectively is.
+fn class_witnesses(info: &ClassInfo) -> Option<Witnesses> {
+    const PREFERRED: &str = "aA1zZ09 _-.@#eE";
+    let in_intervals = |intervals: &[(u32, u32)], c: char| {
+        intervals
+            .iter()
+            .any(|&(lo, hi)| lo <= c as u32 && c as u32 <= hi)
+    };
+    let mut candidates: Vec<char> = Vec::new();
+    let push = |c: char, candidates: &mut Vec<char>| {
+        if c != '\0' && !c.is_control() && !candidates.contains(&c) {
+            candidates.push(c);
+        }
+    };
+    if info.negated {
+        for c in PREFERRED.chars() {
+            if !in_intervals(&info.intervals, c)
+                && !in_intervals(&info.subtracted, c)
+                && !info.predicates.iter().any(|p| p.matches(c))
+            {
+                push(c, &mut candidates);
+            }
+        }
+    } else {
+        for &sample in &info.samples {
+            if !in_intervals(&info.subtracted, sample) {
+                push(sample, &mut candidates);
+            }
+        }
+        for c in PREFERRED.chars() {
+            if in_intervals(&info.intervals, c) && !in_intervals(&info.subtracted, c) {
+                push(c, &mut candidates);
+            }
+        }
+        for &(lo, hi) in &info.intervals {
+            // The first printable member of the interval,
+            // scanning a bounded prefix (printable members of
+            // a wide interval are found via PREFERRED above).
+            let mut codepoint = lo.max(1);
+            while codepoint <= hi && codepoint <= lo.saturating_add(0x300) {
+                if let Some(c) = char::from_u32(codepoint) {
+                    if !c.is_control() && !in_intervals(&info.subtracted, c) {
+                        push(c, &mut candidates);
+                        break;
+                    }
+                }
+                codepoint += 1;
+            }
+        }
+    }
+    candidates.truncate(4);
+    (!candidates.is_empty()).then(|| candidates.into_iter().map(|c| c.to_string()).collect())
+}
+
+/// Sample members for the common `\p{…}` categories; named
+/// blocks and the rest propose nothing. `\P{…}` proposes a
+/// spread and lets verification pick.
+fn category_witnesses(negated: bool, name: &str) -> Option<Witnesses> {
+    if negated {
+        return Some(vec![
+            "a".to_string(),
+            "1".to_string(),
+            " ".to_string(),
+            "-".to_string(),
+        ]);
+    }
+    let sample = match name {
+        "Lu" => "A",
+        "Ll" | "L" | "Letter" => "a",
+        "Nd" | "N" | "Number" => "1",
+        "P" | "Po" | "Punctuation" => ".",
+        "Zs" | "Z" | "Separator" => " ",
+        "S" | "Symbol" => "$",
+        _ => return None,
+    };
+    Some(vec![sample.to_string()])
 }
 
 /// One-title predicate of `WinApi.WindowExists` (IF WINDOW EXISTS /
@@ -1834,15 +2619,12 @@ mod tests {
         // ...but when every branch carries the NUL it cannot.
         assert!(caption_nul_can_never_match("Note\0pad", true));
         assert!(caption_nul_can_never_match("a\0|b\0", true));
-        // An escaped or classed pipe is not an alternation.
+        // An escaped pipe is not an alternation.
         assert!(caption_nul_can_never_match("a\\|\0", true));
-        assert!(caption_nul_can_never_match("[\0|]a", true));
-        // Conservative refusals: grouped alternation, optional
-        // and classed NUL could match without it, but stay
-        // refused rather than risk a mandatory-NUL pattern.
-        assert!(caption_nul_can_never_match("(?:\0|Note)pad", true));
-        assert!(caption_nul_can_never_match("\0?Notepad", true));
-        assert!(caption_nul_can_never_match("[\0N]otepad", true));
+        // A classed pipe is a class member, so this matches
+        // "|a" without the NUL (witness test below).
+        // Grouped, optional and classed spellings are covered
+        // by the witness test below.
         // A group does not hide a later top-level branch.
         assert!(!caption_nul_can_never_match("(?:\0x)|Notepad", true));
         // The alternation really matches through the clean
@@ -1856,6 +2638,113 @@ mod tests {
         assert!(!window_exists_item_match(
             "Calculator",
             "Notepad|\0x",
+            Some(&re)
+        ));
+    }
+
+    #[test]
+    fn caption_nul_grouped_optional_classed_witness() {
+        // Grouped alternation: the clean branch matches.
+        for pattern in [
+            "(foo|\0bar)",
+            "(?:\0|Note)pad",
+            "((\0|a)b)",
+            "(?:\0x|Notepad)+",
+            "(\0|)foo",
+            "(?<word>foo|\0bar)",
+            "(?(?=foo)foo|\0bar)",
+        ] {
+            assert!(
+                !caption_nul_can_never_match(pattern, true),
+                "grouped {pattern:?} can match without the NUL"
+            );
+        }
+        // Optional NUL: zero repetitions match.
+        for pattern in [
+            "foo\0?",
+            "\0?Notepad",
+            "\0*Notepad",
+            "foo\0{0,2}bar",
+            "\0{0}foo",
+            "(\0bar)*foo",
+            "foo(\0bar)?baz",
+            "foo\0??bar",
+            "^foo\0?$",
+            "(?=foo)foo\0?",
+        ] {
+            assert!(
+                !caption_nul_can_never_match(pattern, true),
+                "optional {pattern:?} can match without the NUL"
+            );
+        }
+        // Classed NUL with another member, a range reaching
+        // printable text, or a negated class.
+        for pattern in [
+            "[\0N]otepad",
+            "[a\0]foo",
+            "[\0|]a",
+            "[^\0]otepad",
+            "[\0-a]foo",
+            "[\0-\\x7f]foo",
+            "[\0\\w]foo",
+            "[\0a-[\0]]foo",
+        ] {
+            assert!(
+                !caption_nul_can_never_match(pattern, true),
+                "classed {pattern:?} can match without the NUL"
+            );
+        }
+        // Mandatory NUL in every spelling stays refused, as
+        // does a class left with only the NUL after
+        // subtraction and a control-only class range.
+        for pattern in [
+            "[\0]foo",
+            "[\0-\0]foo",
+            "[\0-\\x1f]foo",
+            "[\0a-[a]]foo",
+            "(foo\0|bar\0)",
+            "(?:\0|Note)\0pad",
+            "foo\0+",
+            "foo\0{1,2}",
+            "(\0)",
+            "foo\0bar",
+        ] {
+            assert!(
+                caption_nul_can_never_match(pattern, true),
+                "mandatory {pattern:?} can never match"
+            );
+        }
+        // No witness can be proposed (backreference), the
+        // witness does not verify in context, or the pattern
+        // cannot be scanned: refused, never guessed.
+        for pattern in [
+            "(a)\\1\0?",
+            "foo$^bar\0?",
+            "(?=bar)foo\0?",
+            "(foo|\0",
+            "[\0a",
+            "foo\0?\\",
+        ] {
+            assert!(
+                caption_nul_can_never_match(pattern, true),
+                "unprovable {pattern:?} stays refused"
+            );
+        }
+        // Non-regex mode is unchanged: any literal NUL refuses.
+        assert!(caption_nul_can_never_match("(foo|\0bar)", false));
+        assert!(caption_nul_can_never_match("foo\0?", false));
+        assert!(caption_nul_can_never_match("[\0N]otepad", false));
+        // The grouped spelling really matches through the
+        // clean branch on the playback matcher.
+        let re = build_window_exists_regex("(?:\0|Note)pad").expect("valid regex");
+        assert!(window_exists_item_match(
+            "Notepad",
+            "(?:\0|Note)pad",
+            Some(&re)
+        ));
+        assert!(!window_exists_item_match(
+            "Calculator",
+            "(?:\0|Note)pad",
             Some(&re)
         ));
     }
