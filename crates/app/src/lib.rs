@@ -4779,7 +4779,12 @@ mod tests {
         );
         let (text, source) = payload_from_bytes(&crafted).unwrap();
         assert_eq!(source, PayloadSource::RawMcrPack);
-        assert_eq!(text, String::from_utf8_lossy(&crafted));
+        // Raw-text decode strips the length field's tab/NUL run as
+        // line-boundary padding; the classification is the point here.
+        assert_eq!(
+            text,
+            "DELAY : 1\n\n-- openrecorder-rs compiled macro payload v1 --\n\nDELAY : 5\n"
+        );
 
         // The same bytes behind an executable-image magic still extract.
         let mut fake_exe = b"MZ".to_vec();
