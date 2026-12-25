@@ -1183,6 +1183,77 @@ pub fn window_caption_is_blank(caption: &str) -> bool {
         .all(|c| c.is_whitespace() || is_collation_ignorable(c))
 }
 
+/// Whether a caption / process name carrying a literal NUL can
+/// never match a real window title or process name, so the edit
+/// dialogs refuse it and WAIT/CLOSE/SWITCH/MOVE playback fails
+/// clearly instead of hanging or silently doing nothing (see
+/// [`window_caption_is_blank`] for the shared-gate rationale).
+/// No title or process name contains a NUL, so a literal caption
+/// with one — or a regex whose every top-level alternation
+/// branch carries one — can never match. A regex with at least
+/// one NUL-free top-level branch (`Notepad|<NUL>x`) CAN match
+/// through that branch, exactly like the escape spelling
+/// `Notepad|\x00x` the dialogs have always accepted, so it is
+/// not refused.
+///
+/// The branch scan is deliberately conservative: only a `|`
+/// outside any group and character class splits branches, and a
+/// branch counts as NUL-bearing if the literal char appears
+/// anywhere in it. Spellings that could also match without the
+/// NUL — an optional or classed NUL (`<NUL>?Notepad`,
+/// `[<NUL>N]otepad`), a grouped alternation
+/// (`(?:<NUL>|Note)pad`) — stay refused rather than risk
+/// accepting a pattern whose NUL is mandatory (an invisible
+/// paste artefact a WAIT with timeout 0 would hang on); the
+/// escape spelling remains available for those.
+pub fn caption_nul_can_never_match(caption: &str, treat_as_regex: bool) -> bool {
+    if !caption.contains('\0') {
+        return false;
+    }
+    if !treat_as_regex {
+        return true;
+    }
+    // Split into top-level alternation branches; the caption is
+    // unmatchable only when every branch carries a literal NUL.
+    let mut depth: i32 = 0;
+    let mut in_class = false;
+    // `]` right after `[` or `[^` is a literal, not the close.
+    let mut class_first = false;
+    let mut branch_has_nul = false;
+    let mut chars = caption.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\0' => branch_has_nul = true,
+            '\\' => {
+                // The escaped char is never syntax; a literal NUL
+                // behind the backslash still counts as carried.
+                if chars.next() == Some('\0') {
+                    branch_has_nul = true;
+                }
+                class_first = false;
+            }
+            '[' if !in_class => {
+                in_class = true;
+                class_first = true;
+            }
+            ']' if in_class && !class_first => in_class = false,
+            '(' if !in_class => depth += 1,
+            ')' if !in_class => depth -= 1,
+            '|' if !in_class && depth == 0 => {
+                if !branch_has_nul {
+                    return false;
+                }
+                branch_has_nul = false;
+            }
+            _ => {}
+        }
+        if in_class && c != '[' && !(c == '^' && class_first) {
+            class_first = false;
+        }
+    }
+    branch_has_nul
+}
+
 /// One-title predicate of `WinApi.WindowExists` (IF WINDOW EXISTS /
 /// WAIT FOR WINDOW): with a compiled regex (already `IgnoreCase`, `None`
 /// when the pattern was invalid — `catch { match = false }`) it is a
@@ -1744,6 +1815,49 @@ mod tests {
         assert!(!like("axb", "a.b"));
         assert!(!like("abc", "bcd"));
         assert!(!like("", "a"));
+    }
+
+    #[test]
+    fn caption_nul_can_never_match_only_without_a_nul_free_branch() {
+        // No literal NUL: never refused, either mode (the escape
+        // spelling of a NUL branch has always been accepted).
+        assert!(!caption_nul_can_never_match("Notepad", false));
+        assert!(!caption_nul_can_never_match(r"Notepad|\x00x", true));
+        // Literal mode: any NUL is unmatchable, alternation or not.
+        assert!(caption_nul_can_never_match("Note\0pad", false));
+        assert!(caption_nul_can_never_match("Notepad|\0x", false));
+        // Regex mode: a NUL-free top-level branch can match a
+        // real title, so the pattern is usable...
+        assert!(!caption_nul_can_never_match("Notepad|\0x", true));
+        assert!(!caption_nul_can_never_match("\0x|Notepad", true));
+        assert!(!caption_nul_can_never_match("a|\0|b", true));
+        // ...but when every branch carries the NUL it cannot.
+        assert!(caption_nul_can_never_match("Note\0pad", true));
+        assert!(caption_nul_can_never_match("a\0|b\0", true));
+        // An escaped or classed pipe is not an alternation.
+        assert!(caption_nul_can_never_match("a\\|\0", true));
+        assert!(caption_nul_can_never_match("[\0|]a", true));
+        // Conservative refusals: grouped alternation, optional
+        // and classed NUL could match without it, but stay
+        // refused rather than risk a mandatory-NUL pattern.
+        assert!(caption_nul_can_never_match("(?:\0|Note)pad", true));
+        assert!(caption_nul_can_never_match("\0?Notepad", true));
+        assert!(caption_nul_can_never_match("[\0N]otepad", true));
+        // A group does not hide a later top-level branch.
+        assert!(!caption_nul_can_never_match("(?:\0x)|Notepad", true));
+        // The alternation really matches through the clean
+        // branch on the playback matcher (IF/WAIT window path).
+        let re = build_window_exists_regex("Notepad|\0x").expect("valid regex");
+        assert!(window_exists_item_match(
+            "Untitled - Notepad",
+            "Notepad|\0x",
+            Some(&re)
+        ));
+        assert!(!window_exists_item_match(
+            "Calculator",
+            "Notepad|\0x",
+            Some(&re)
+        ));
     }
 
     #[test]

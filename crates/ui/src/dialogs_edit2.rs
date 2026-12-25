@@ -101,8 +101,8 @@ use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 use crate::dialogs_edit1::impl_focus_field;
 use crate::dialogs_edit1::{
     multiline_text, notify_reject_focus, preserved_path_field, preserved_single_line_field,
-    preserved_text_field, preserved_trimmed_field, process_names_for_dialog,
-    reject_caption_nul, reject_caption_unrepresentable, reject_escaped_field_unrepresentable,
+    preserved_text_field, preserved_trimmed_field, process_names_for_dialog, reject_caption_nul,
+    reject_caption_unrepresentable, reject_escaped_field_unrepresentable,
     reject_escaped_last_field_unrepresentable, reject_field_separator, reject_last_field_separator,
     reject_trailing_nul, reject_unmatchable_regex, single_line_text, window_titles_for_dialog,
     DialogReject, EditDialogHooks, FocusField, NotifyRequest,
@@ -905,10 +905,10 @@ impl WindowTitleDraft {
                 focus: "windows",
             });
         }
-        reject_caption_nul(&caption.stored)?;
+        reject_caption_nul(&caption.stored, self.treat_as_regex)?;
         if caption.needs_representability_check() {
             reject_caption_line_break(&self.window_title_text)?;
-            reject_caption_unrepresentable(&caption.stored)?;
+            reject_caption_unrepresentable(&caption.stored, self.treat_as_regex)?;
         }
         reject_unmatchable_regex(
             &caption.stored,
@@ -1201,10 +1201,10 @@ impl MoveWndDraft {
         if normal && ((w == 0 && !keep_w) || (h == 0 && !keep_h)) {
             return Err(DialogReject::Message(INVALID_SIZE_MESSAGE));
         }
-        reject_caption_nul(&caption.stored)?;
+        reject_caption_nul(&caption.stored, self.treat_as_regex)?;
         if caption.needs_representability_check() {
             reject_caption_line_break(&self.window_title_text)?;
-            reject_caption_unrepresentable(&caption.stored)?;
+            reject_caption_unrepresentable(&caption.stored, self.treat_as_regex)?;
         }
         reject_unmatchable_regex(
             &caption.stored,
@@ -1314,9 +1314,9 @@ impl IfProcessDraft {
             });
         }
         let name = preserved_text_field(&prev.process_name, &self.process_name_text);
-        reject_caption_nul(&name.stored)?;
+        reject_caption_nul(&name.stored, self.treat_as_regex)?;
         if name.needs_representability_check() {
-            reject_caption_unrepresentable(&name.stored)?;
+            reject_caption_unrepresentable(&name.stored, self.treat_as_regex)?;
         }
         reject_unmatchable_regex(
             &name.stored,
@@ -3747,6 +3747,74 @@ mod tests {
                 "stored process {stored:?} must be rejected"
             );
             assert!(lock_command(&cmd).unwrap().to_line().contains(stored));
+        }
+    }
+
+    #[test]
+    fn caption_drafts_accept_regex_nul_alternation() {
+        // A regex with a NUL-free top-level alternation branch
+        // can match through that branch (like the escape
+        // spelling), so all three title drafts accept it —
+        // including on an untouched OK of a stored pattern.
+        // The same caption without regex mode, and a regex
+        // whose every branch carries the NUL, stay refused.
+        let cmd = shared(CloseWindowCommand {
+            window_caption: "Notepad|\0x".into(),
+            treat_as_regex: true,
+        });
+        assert!(WindowTitleDraft {
+            window_title_text: "Notepad|\0x".into(),
+            treat_as_regex: true,
+        }
+        .commit(&cmd)
+        .is_ok());
+        assert!(lock_command(&cmd)
+            .unwrap()
+            .to_line()
+            .contains("Notepad|\0x"));
+
+        let cmd = shared(MoveWindowCommand {
+            window_caption: "orig".into(),
+            treat_as_regex: false,
+            state: 0,
+            rect: Rect::new(0, 0, 10, 10),
+        });
+        let mut d = MoveWndDraft::load(&*lock_command(&cmd).unwrap()).unwrap();
+        d.window_title_text = "Notepad|\0x".into();
+        d.treat_as_regex = true;
+        assert!(d.commit(&cmd).is_ok());
+
+        let cmd = shared(IfProcessExistsCommand {
+            process_name: "orig".into(),
+            treat_as_regex: false,
+        });
+        assert!(IfProcessDraft {
+            process_name_text: "notepad|\0x".into(),
+            treat_as_regex: true,
+        }
+        .commit(&cmd)
+        .is_ok());
+
+        for (caption, regex) in [("Notepad|\0x", false), ("a\0|b\0", true)] {
+            let cmd = shared(CloseWindowCommand {
+                window_caption: "orig".into(),
+                treat_as_regex: false,
+            });
+            assert!(
+                matches!(
+                    WindowTitleDraft {
+                        window_title_text: caption.into(),
+                        treat_as_regex: regex,
+                    }
+                    .commit(&cmd),
+                    Err(DialogReject::Message(_))
+                ),
+                "caption {caption:?} regex={regex} must be rejected"
+            );
+            assert_eq!(
+                lock_command(&cmd).unwrap().to_line(),
+                "CLOSE WINDOW : orig : 0"
+            );
         }
     }
 

@@ -9,8 +9,8 @@ use std::sync::Arc;
 use rand::Rng;
 
 use crate::command::{
-    pause_execution, window_caption_is_blank, CommandContext, CommandKind, ItemColor, MacroCommand,
-    RepeatState,
+    caption_nul_can_never_match, pause_execution, window_caption_is_blank, CommandContext,
+    CommandKind, ItemColor, MacroCommand, RepeatState,
 };
 use crate::host::{PlatformHost, PlaybackHost};
 use crate::primitives::keys_representation;
@@ -852,12 +852,14 @@ impl MacroCommand for WaitForWindowCommand {
             }
             panic!("WAIT FOR WINDOW: window caption is empty");
         }
-        // A NUL-bearing caption (hand-edited file; the dialog
-        // rejects it) names no real title either: appear mode
-        // would wait out the full timeout — forever at 0 — and
-        // disappear mode would return at once. Fail clearly
-        // before polling, like the blank caption above.
-        if self.window_caption.contains('\0') {
+        // A caption whose literal NUL can never match (hand-
+        // edited file; the dialog rejects it) names no real
+        // title either: appear mode would wait out the full
+        // timeout — forever at 0 — and disappear mode would
+        // return at once. Fail clearly before polling, like the
+        // blank caption above. A regex with a NUL-free
+        // alternation branch can match and polls normally.
+        if caption_nul_can_never_match(&self.window_caption, self.treat_as_regex) {
             if ctx.playback.is_stopped() {
                 return None;
             }
@@ -1028,12 +1030,14 @@ impl MacroCommand for WaitForProcessCommand {
             }
             panic!("WAIT FOR PROCESS: process name is empty");
         }
-        // A NUL-bearing name (hand-edited file; the dialog
-        // rejects it) names no real process either: appear mode
-        // would wait out the full timeout — forever at 0 — and
-        // disappear mode would return at once. Fail clearly
-        // before polling, like the blank name above.
-        if self.process_name.contains('\0') {
+        // A name whose literal NUL can never match (hand-edited
+        // file; the dialog rejects it) names no real process
+        // either: appear mode would wait out the full timeout —
+        // forever at 0 — and disappear mode would return at
+        // once. Fail clearly before polling, like the blank name
+        // above. A regex with a NUL-free alternation branch can
+        // match and polls normally.
+        if caption_nul_can_never_match(&self.process_name, self.treat_as_regex) {
             if ctx.playback.is_stopped() {
                 return None;
             }
@@ -2756,6 +2760,50 @@ mod tests {
         cmd.process_name = "or\0ig".to_string();
         cmd.process(&mut f.ctx());
         assert!(f.host.last_process_name.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn wait_regex_nul_alternation_polls_instead_of_erroring() {
+        // A regex whose top-level alternation has a NUL-free
+        // branch can match a real title/process through that
+        // branch (like the escape spelling), so playback polls
+        // normally instead of failing on the literal NUL. The
+        // same caption without regex mode — and a regex whose
+        // every branch carries the NUL — still fails clearly.
+        let mut f = Fixture::new();
+        f.host.window_exists_result = true;
+        let mut cmd = WaitForWindowCommand::new();
+        cmd.window_caption = "Notepad|\0x".to_string();
+        cmd.exists = true;
+        cmd.treat_as_regex = true;
+        cmd.process(&mut f.ctx());
+        assert!(f.host.window_exists_calls.load(Ordering::SeqCst) > 0);
+
+        let mut f = Fixture::new();
+        f.host.process_exists_result = true;
+        let mut cmd = WaitForProcessCommand::new();
+        cmd.process_name = "notepad|\0x".to_string();
+        cmd.exists = true;
+        cmd.treat_as_regex = true;
+        cmd.process(&mut f.ctx());
+        assert_eq!(
+            f.host.last_process_name.lock().unwrap().clone(),
+            "notepad|\0x"
+        );
+
+        for (caption, regex) in [("Notepad|\0x", false), ("a\0|b\0", true)] {
+            let mut f = Fixture::new();
+            f.host.window_exists_result = true;
+            let mut cmd = WaitForWindowCommand::new();
+            cmd.window_caption = caption.to_string();
+            cmd.exists = true;
+            cmd.treat_as_regex = regex;
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                cmd.process(&mut f.ctx());
+            }));
+            assert!(result.is_err(), "caption {caption:?} regex={regex}");
+            assert_eq!(f.host.window_exists_calls.load(Ordering::SeqCst), 0);
+        }
     }
 
     #[test]

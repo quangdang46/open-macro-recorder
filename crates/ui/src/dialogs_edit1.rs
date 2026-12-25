@@ -588,22 +588,26 @@ pub(crate) fn reject_escaped_last_field_unrepresentable(stored: &str) -> Result<
     }
 }
 
-/// Reject a NUL in a window caption / process name, for the
-/// OPEN FILE / TYPE ENVIRONMENT reason rather than a file-format
-/// one: as a middle field it round-trips save/reload exactly
-/// (head, middle or tail), but no window title or process name
-/// contains one, so the stored caption could never match at
-/// playback — a WAIT FOR WINDOW with timeout 0 would wait
-/// forever on an invisible paste artefact. Unlike the spelling
-/// simulation in [`reject_caption_unrepresentable`], this check
-/// runs even for a preserved stored value: a caption carrying
-/// both a line break and a NUL normalises differently from its
-/// stored form, which used to skip the gated check and keep the
+/// Reject a literal NUL in a window caption / process name that
+/// can never match, for the OPEN FILE / TYPE ENVIRONMENT reason
+/// rather than a file-format one: as a middle field it
+/// round-trips save/reload exactly (head, middle or tail), but
+/// no window title or process name contains one, so the stored
+/// caption could never match at playback — a WAIT FOR WINDOW
+/// with timeout 0 would wait forever on an invisible paste
+/// artefact. Unlike the spelling simulation in
+/// [`reject_caption_unrepresentable`], this check runs even for
+/// a preserved stored value: a caption carrying both a line
+/// break and a NUL normalises differently from its stored
+/// form, which used to skip the gated check and keep the
 /// unmatchable value silently on an untouched OK (or an edit to
 /// another field). A preserved line break alone stays accepted
-/// — a real title can contain one — a NUL never can.
-pub(crate) fn reject_caption_nul(stored: &str) -> Result<(), DialogReject> {
-    if stored.contains('\0') {
+/// — a real title can contain one. A regex whose top-level
+/// alternation has a NUL-free branch can match through that
+/// branch (like the escape spelling), so it stays accepted
+/// too; see `caption_nul_can_never_match`.
+pub(crate) fn reject_caption_nul(stored: &str, treat_as_regex: bool) -> Result<(), DialogReject> {
+    if openrecorder_engine::command::caption_nul_can_never_match(stored, treat_as_regex) {
         return Err(DialogReject::Message(
             "This text cannot contain a NUL character — no window title or process name contains one, so it would never match when the macro plays. Please remove it.",
         ));
@@ -636,8 +640,11 @@ pub(crate) fn reject_caption_nul(stored: &str) -> Result<(), DialogReject> {
 /// Callers pass the exact value that will be stored.
 ///
 /// A NUL is refused too (see [`reject_caption_nul`]).
-pub(crate) fn reject_caption_unrepresentable(stored: &str) -> Result<(), DialogReject> {
-    reject_caption_nul(stored)?;
+pub(crate) fn reject_caption_unrepresentable(
+    stored: &str,
+    treat_as_regex: bool,
+) -> Result<(), DialogReject> {
+    reject_caption_nul(stored, treat_as_regex)?;
     let escaped = stored.replace(" : ", " :: ");
     let line = format!("CAPTION : {escaped} : 1");
     let mut fields = line.split(" : ");
@@ -1771,9 +1778,9 @@ impl WaitForWindowDraft {
             });
         }
         let timeout = resolve_wait_timeout(&self.timeout_text, prev.pause_in_milliseconds)?;
-        reject_caption_nul(&caption.stored)?;
+        reject_caption_nul(&caption.stored, self.treat_as_regex)?;
         if caption.needs_representability_check() {
-            reject_caption_unrepresentable(&caption.stored)?;
+            reject_caption_unrepresentable(&caption.stored, self.treat_as_regex)?;
         }
         reject_unmatchable_regex(
             &caption.stored,
@@ -1855,9 +1862,9 @@ impl WaitForProcessDraft {
             });
         }
         let timeout = resolve_wait_timeout(&self.timeout_text, prev.pause_in_milliseconds)?;
-        reject_caption_nul(&name.stored)?;
+        reject_caption_nul(&name.stored, self.treat_as_regex)?;
         if name.needs_representability_check() {
-            reject_caption_unrepresentable(&name.stored)?;
+            reject_caption_unrepresentable(&name.stored, self.treat_as_regex)?;
         }
         reject_unmatchable_regex(
             &name.stored,
@@ -3619,6 +3626,46 @@ mod tests {
             );
             assert_eq!(cmd.process_name, stored);
             assert_eq!(cmd.pause_in_milliseconds, 1000);
+        }
+    }
+
+    #[test]
+    fn wait_drafts_accept_regex_nul_alternation() {
+        // A stored regex with a NUL-free top-level alternation
+        // branch can match through that branch (like the escape
+        // spelling), so an untouched OK — or a timeout-only
+        // edit — is not trapped by the NUL refusal. Switching
+        // regex mode off, or a pattern whose every branch
+        // carries the NUL, stays refused.
+        let mut cmd = WaitForWindowCommand::new();
+        cmd.window_caption = "Notepad|\0x".to_string();
+        cmd.treat_as_regex = true;
+        cmd.pause_in_milliseconds = 1000;
+        let mut draft = WaitForWindowDraft::load(&cmd).unwrap();
+        draft.timeout_text = "2000".to_string();
+        assert!(draft.apply(&mut cmd).is_ok());
+        assert_eq!(cmd.window_caption, "Notepad|\0x");
+        assert_eq!(cmd.pause_in_milliseconds, 2000);
+
+        let mut cmd = WaitForProcessCommand::new();
+        cmd.process_name = "notepad|\0x".to_string();
+        cmd.treat_as_regex = true;
+        cmd.pause_in_milliseconds = 1000;
+        let mut draft = WaitForProcessDraft::load(&cmd).unwrap();
+        draft.timeout_text = "2000".to_string();
+        assert!(draft.apply(&mut cmd).is_ok());
+        assert_eq!(cmd.process_name, "notepad|\0x");
+
+        for (caption, regex) in [("Notepad|\0x", false), ("a\0|b\0", true)] {
+            let mut cmd = WaitForWindowCommand::new();
+            cmd.window_caption = caption.to_string();
+            cmd.treat_as_regex = regex;
+            let draft = WaitForWindowDraft::load(&cmd).unwrap();
+            assert!(
+                matches!(draft.apply(&mut cmd), Err(DialogReject::Message(_))),
+                "caption {caption:?} regex={regex} must be rejected"
+            );
+            assert_eq!(cmd.window_caption, caption);
         }
     }
 
