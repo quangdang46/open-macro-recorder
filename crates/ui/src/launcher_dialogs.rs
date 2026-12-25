@@ -60,7 +60,8 @@ use openrecorder_engine::settings_store::{self, config_dir};
 
 use crate::dialogs_edit1::path_field_text;
 use crate::launcher::{
-    main_hotkey_conflict, probe_paths_bounded, sanitize_hotkey_vk, HotkeyEntry, LauncherStore,
+    entry_path_has_nul, main_hotkey_conflict, probe_paths_bounded, sanitize_entry_path,
+    sanitize_hotkey_vk, HotkeyEntry, LauncherStore,
 };
 use crate::launcher_runtime::LauncherRuntime;
 use crate::{LauncherEditHotkeyForm, LauncherSettingsForm};
@@ -122,6 +123,12 @@ const LAUNCHER_MOD_MASK: i32 = 0x0F;
 /// Ordinary names seed nothing: their typed spelling, paste
 /// artefacts included, keeps the `path_field_text` healing.
 pub fn verbatim_seed_path(entry: &HotkeyEntry) -> Option<PathBuf> {
+    if entry_path_has_nul(&entry.path) {
+        // Never seed the garbage spelling behind the field: it
+        // names no file on any filesystem (see
+        // `sanitize_entry_path`); the draft seeds empty instead.
+        return None;
+    }
     let display = entry.path_display();
     (entry.path.to_str().is_none()
         || display.contains(['\r', '\n'])
@@ -137,7 +144,16 @@ impl HotkeyDraft {
     /// Win bit included.
     pub fn from_entry(entry: &HotkeyEntry) -> Self {
         Self {
-            path: entry.path_display(),
+            // A NUL-bearing stored path seeds empty, not its
+            // invisible-NUL display spelling: load already heals
+            // it — this covers entries constructed in memory, so
+            // the field never shows (or commits back) a path that
+            // can never name a file.
+            path: if entry_path_has_nul(&entry.path) {
+                String::new()
+            } else {
+                entry.path_display()
+            },
             verbatim_path: verbatim_seed_path(entry),
             // A garbage VK displayed as "None"/"?" yet committed
             // back verbatim; seed it unbound so display and commit
@@ -186,12 +202,22 @@ impl HotkeyDraft {
     /// untouched, so the verbatim file wins there.
     fn effective_path(&self) -> PathBuf {
         let text = path_field_text(&self.path);
-        if let Some(verbatim) = &self.verbatim_path {
+        let mut path = if let Some(verbatim) = &self.verbatim_path {
             if text == path_field_text(&verbatim.to_string_lossy()) {
-                return verbatim.clone();
+                verbatim.clone()
+            } else {
+                PathBuf::from(text)
             }
-        }
-        PathBuf::from(text)
+        } else {
+            PathBuf::from(text)
+        };
+        // A NUL in the typed/pasted text or the verbatim spelling
+        // names no file on any filesystem: heal to empty so
+        // commit rejects it as blank and the failed-OK mutation
+        // never writes the garbage spelling onto the entry (the
+        // store load/save heal the same way).
+        sanitize_entry_path(&mut path);
+        path
     }
 
     /// `btnOK_Click` validation + write-back. Returns
@@ -4575,6 +4601,99 @@ mod tests {
             fs::read_to_string(dir.join("launcher.json.bak")).unwrap(),
             original,
             "healing save preserves the original store"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nul_path_entry_heals_at_load_save_and_draft() {
+        // A stored entry path with an embedded NUL (hand-edited or
+        // imported store) names no file on any filesystem: the row
+        // armed its chord yet replay's File.Exists gate refused it
+        // forever, and an untouched Edit OK wrote the garbage
+        // spelling straight back. Heal the path alone to empty at
+        // load/save/draft — vk/modifier/enabled/unknown keys and
+        // valid sibling entries survive per-field, like the
+        // undecodable-path fallback — and count it lossy so the
+        // healing save preserves the original store as `.bak`.
+        let dir = temp_dir("nul-path");
+        let mcr = dir.join("test.mcr");
+        fs::write(&mcr, "Keyboard : A : KeyDown\n").unwrap();
+        let good = mcr.to_string_lossy().to_string();
+
+        // Draft boundaries, entry constructed in memory.
+        let mut e = entry();
+        e.path = PathBuf::from("/macros/a\0b.mcr");
+        let seeded = HotkeyDraft::from_entry(&e);
+        assert_eq!(seeded.path, "", "seed shows empty, not invisible NUL");
+        assert_eq!(seeded.verbatim_path, None);
+        assert_eq!(seeded.vk, e.vk, "binding survives the heal");
+        let d = HotkeyDraft {
+            path: "/macros/a\0b.mcr".into(),
+            vk: 0x58,
+            modifier: MOD_CTRL,
+            verbatim_path: None,
+        };
+        let mut target = entry();
+        target.path = mcr.clone();
+        assert_eq!(d.commit(&mut target), Err(INVALID_PATH_MESSAGE));
+        assert_eq!(target.path, mcr, "rejected commit writes nothing");
+        d.apply_unchecked(&mut target);
+        assert_eq!(target.path, PathBuf::new(), "failed-OK heal");
+        // A verbatim NUL spelling heals the same way.
+        let d = HotkeyDraft {
+            path: "/macros/a\0b.mcr".into(),
+            vk: 0x58,
+            modifier: MOD_CTRL,
+            verbatim_path: Some(PathBuf::from("/macros/a\0b.mcr")),
+        };
+        d.apply_unchecked(&mut target);
+        assert_eq!(target.path, PathBuf::new(), "verbatim failed-OK heal");
+
+        // Store load/save: NUL entry healed, valid sibling and
+        // per-entry unknown keys untouched, original kept as .bak.
+        let store_path = dir.join("launcher.json");
+        let original = format!(
+            "{{\"Hotkeys\":[\
+             {{\"Key\":88,\"Modifier\":2,\"Path\":\"/macros/a\\u0000b.mcr\",\
+              \"Enabled\":true,\"Future\":1}},\
+             {{\"Key\":89,\"Modifier\":0,\"Path\":{good:?},\"Enabled\":false}}],\
+             \"StartLauncherMinimized\":false}}"
+        );
+        fs::write(&store_path, &original).unwrap();
+        let loaded = LauncherStore::load_from(&store_path);
+        assert_eq!(loaded.entries.len(), 2, "no entry dropped");
+        assert_eq!(loaded.entries[0].path, PathBuf::new(), "load heals");
+        assert_eq!(loaded.entries[0].vk, 88);
+        assert_eq!(loaded.entries[0].modifier, MOD_CTRL);
+        assert!(loaded.entries[0].enabled);
+        assert_eq!(loaded.entries[0].extra["Future"], 1);
+        assert!(!loaded.entries[0].macro_file_exists(), "replay gate");
+        assert_eq!(loaded.entries[1].path, mcr, "valid sibling intact");
+        assert!(!loaded.entries[1].enabled);
+        loaded.save_to(&store_path).unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.join("launcher.json.bak")).unwrap(),
+            original,
+            "healing save preserves the original store"
+        );
+        let saved = fs::read_to_string(&store_path).unwrap();
+        assert!(!saved.contains("\\u0000"), "saved store carries no NUL");
+        let reloaded = LauncherStore::load_from(&store_path);
+        assert_eq!(reloaded.entries[0].path, PathBuf::new());
+        assert_eq!(reloaded.entries[1].path, mcr);
+
+        // Save-side heal: an in-memory NUL entry (never loaded)
+        // must not mint the garbage spelling into a clean store.
+        let clean_path = dir.join("clean.json");
+        let mut store = LauncherStore::default();
+        let mut bad = entry();
+        bad.path = PathBuf::from("\0");
+        store.entries = vec![bad];
+        store.save_to(&clean_path).unwrap();
+        assert_eq!(
+            LauncherStore::load_from(&clean_path).entries[0].path,
+            PathBuf::new()
         );
         let _ = fs::remove_dir_all(&dir);
     }

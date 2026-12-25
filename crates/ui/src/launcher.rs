@@ -157,6 +157,41 @@ pub(crate) fn sanitize_hotkey_vk(vk: i32) -> i32 {
     }
 }
 
+/// Whether `path` carries an embedded NUL in its native spelling.
+/// No filesystem allows NUL in a path, so such a spelling (hand-
+/// edited/imported store, tagged unit array with a 0 unit, registry
+/// value) can never name a macro file: replay's `File.Exists` gate
+/// refuses it forever while the row still arms its chord.
+pub(crate) fn entry_path_has_nul(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        path.as_os_str().as_bytes().contains(&0)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        path.as_os_str().encode_wide().any(|u| u == 0)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        path.to_string_lossy().contains('\0')
+    }
+}
+
+/// Heal a NUL-bearing entry path to the empty path, per-field like
+/// [`sanitize_hotkey_vk`] and the undecodable-path fallback: the
+/// binding (vk/modifier/enabled/unknown keys) survives for the user
+/// to re-point at a real macro, instead of the whole entry being
+/// dropped or the garbage spelling being re-saved forever. Valid
+/// paths (including deliberate empty and non-UTF-8 names) pass
+/// through verbatim.
+pub(crate) fn sanitize_entry_path(path: &mut PathBuf) {
+    if entry_path_has_nul(path) {
+        path.clear();
+    }
+}
+
 /// Rejection text when a launcher entry chord equals the main
 /// window's Record chord, in the voice of the Settings hotkey
 /// conflict messages.
@@ -425,7 +460,11 @@ impl LauncherStore {
                                 .map(|(vk, modifier, path, enabled)| HotkeyEntry {
                                     vk: sanitize_hotkey_vk(vk),
                                     modifier: modifier & 0xF,
-                                    path,
+                                    path: {
+                                        let mut path = path;
+                                        sanitize_entry_path(&mut path);
+                                        path
+                                    },
                                     enabled,
                                     ..HotkeyEntry::default()
                                 })
@@ -619,6 +658,7 @@ impl LauncherStore {
         for entry in &mut sanitized.entries {
             entry.vk = sanitize_hotkey_vk(entry.vk);
             entry.modifier &= 0xF;
+            sanitize_entry_path(&mut entry.path);
         }
         // Three-way merge against the current disk document, so
         // known-key/entry edits another writer made after our
@@ -1086,12 +1126,14 @@ fn parse_store_lenient(text: &str) -> LauncherStore {
             .into_iter()
             .filter_map(parse_entry_lenient)
             // Mask garbage modifier bits (only Alt|Control|
-            // Shift|Win exist) and drop garbage VKs to
-            // unbound, so chord equality/display match
-            // what registration actually arms.
+            // Shift|Win exist), drop garbage VKs to unbound
+            // and heal NUL-bearing paths to empty, so chord
+            // equality/display match what registration arms
+            // and no unreplayable garbage row survives load.
             .map(|mut e| {
                 e.vk = sanitize_hotkey_vk(e.vk);
                 e.modifier &= 0xF;
+                sanitize_entry_path(&mut e.path);
                 e
             })
             .take(MAX_LAUNCHER_ENTRIES + 1)
@@ -1692,6 +1734,7 @@ fn merge_entries(
     for entry in &mut merged {
         entry.vk = sanitize_hotkey_vk(entry.vk);
         entry.modifier &= 0xF;
+        sanitize_entry_path(&mut entry.path);
     }
     merged
 }
