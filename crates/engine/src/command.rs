@@ -2406,8 +2406,256 @@ pub fn escape_text(s: &str) -> String {
 /// safe for a last field — a middle-field text (IF CLIPBOARD,
 /// SET CLIPBOARD) must use plain [`escape_text`], where a trailing
 /// `" :"` instead merges with the following separator.
+///
+/// The plain escape chain is not always an inverse of the loader's
+/// unescape: for a text carrying both `" : "` and a literal
+/// `" :: "` in overlapping positions (`"a : : :: b"`, which a
+/// hand-authored line loads as exactly that), the chain replaces
+/// only the first, non-overlapping `" : "` and leaves the literal
+/// `" :: "` for the loader to unescape into `" : "`, so a plain
+/// save/reload silently changed the text. The loader re-joins a
+/// last field's tail, so other encodings of the same text exist
+/// (that one reloads exactly from `"a : :: :: b"`); when the
+/// standard encoding does not round-trip, search for one that
+/// does and write that instead. Texts with no exact encoding at
+/// all (a literal `"{#crlf#}"`, a bare `" :: "`) keep the
+/// standard encoding — the edit dialogs refuse those up front.
 pub fn escape_text_last_field(s: &str) -> String {
-    raw_last_field(&escape_text(s))
+    let standard = raw_last_field(&escape_text(s));
+    if last_field_text_round_trips(s, &standard) {
+        return standard;
+    }
+    if let Some(alternative) = escape_text_last_field_alternative(s) {
+        let candidate = raw_last_field(&alternative);
+        if last_field_text_round_trips(s, &candidate) {
+            return candidate;
+        }
+    }
+    standard
+}
+
+/// Simulate the loader on a written last-field text tail: strip
+/// line-boundary NUL padding, strip one trailing `" :"`
+/// culture-sensitively (the blind last-two-UTF-16-units slice),
+/// split on `" : "`, re-join the tail and unescape it. True when
+/// the reloaded text is exactly `original`.
+fn last_field_text_round_trips(original: &str, written: &str) -> bool {
+    let line = format!("TEXT : {written}");
+    let line = line.trim_end_matches('\0');
+    let mut last_two = [None, None];
+    for c in line.chars() {
+        if !is_collation_ignorable(c) {
+            last_two = [last_two[1], Some(c)];
+        }
+    }
+    let stripped = if last_two == [Some(' '), Some(':')] {
+        let total_units: usize = line.chars().map(char::len_utf16).sum();
+        let mut units = 0;
+        let mut end = line.len();
+        for (i, c) in line.char_indices() {
+            if units >= total_units.saturating_sub(2) {
+                end = i;
+                break;
+            }
+            units += c.len_utf16();
+        }
+        &line[..end]
+    } else {
+        line
+    };
+    let mut fields = stripped.split(" : ");
+    matches!(fields.next(), Some("TEXT"))
+        && unescape_text(&fields.collect::<Vec<_>>().join(" : ")) == original
+}
+
+/// Search for an encoding of `s` the loader's unescape reads back
+/// exactly, for the overlapping-separator shapes the plain
+/// [`escape_text`] chain corrupts (see [`escape_text_last_field`]).
+///
+/// An encoding is built left to right from literal characters and
+/// `" :: "` blocks (each block unescapes to `" : "`), with CRLF
+/// written as `"{#crlf#}"`. It is exact iff no literal character
+/// starts a `" :: "` window in the encoded text — the loader's
+/// non-overlapping replace would consume that window instead of
+/// copying it. That is a small-state search: the state is the
+/// last three encoded characters plus which of them start a
+/// literal, choices exist only inside runs of spaces/colons, and
+/// every other character is forced literal. Returns `None` when
+/// no exact encoding exists (a bare `" :: "`, a literal
+/// `"{#crlf#}"` the caller rejects via the round-trip check) or
+/// the text carries a lone CR/LF, which no line-based encoding
+/// carries exactly.
+fn escape_text_last_field_alternative(s: &str) -> Option<String> {
+    // Units: a char, or CRLF as one unit (represented by '\n' in
+    // the search state, written as "{#crlf#}").
+    let mut units: Vec<char> = Vec::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\r' if chars.peek() == Some(&'\n') => {
+                chars.next();
+                units.push('\n');
+            }
+            '\r' | '\n' => return None,
+            c => units.push(c),
+        }
+    }
+
+    // (last up-to-three encoded chars, literal-start mask over
+    // them, count of valid chars in the array)
+    type State = ([char; 3], u8, u8);
+    fn emit(mut state: State, encoded: &[(char, bool)]) -> Option<State> {
+        for &(c, literal_start) in encoded {
+            let (suffix, mask, len) = state;
+            if len == 3 && mask & 1 != 0 && suffix == [' ', ':', ':'] && c == ' ' {
+                // A literal-started " :: " window: the loader
+                // would consume it as an escape, not copy it.
+                return None;
+            }
+            state = if len < 3 {
+                let mut suffix = suffix;
+                suffix[len as usize] = c;
+                let mask = if literal_start {
+                    mask | (1 << len)
+                } else {
+                    mask
+                };
+                (suffix, mask, len + 1)
+            } else {
+                let mask = (mask >> 1) | if literal_start { 0b100 } else { 0 };
+                ([suffix[1], suffix[2], c], mask, 3)
+            };
+        }
+        Some(state)
+    }
+
+    // Boundaries between segments: for each reachable state, the
+    // previous boundary's state index and the text emitted since.
+    type Boundary = Vec<(State, Option<(usize, String)>)>;
+    let mut boundaries: Vec<Boundary> = vec![vec![((['\0'; 3], 0, 0), None)]];
+    let mut i = 0;
+    while i < units.len() {
+        let separator_run = matches!(units[i], ' ' | ':');
+        let start = i;
+        while i < units.len() && matches!(units[i], ' ' | ':') == separator_run {
+            i += 1;
+        }
+        let segment = &units[start..i];
+        let prev = boundaries.last().unwrap();
+        let mut next: Boundary = Vec::new();
+        let mut seen: HashMap<State, usize> = HashMap::new();
+        let mut push = |next: &mut Boundary, state: State, from: (usize, String)| {
+            if !seen.contains_key(&state) {
+                seen.insert(state, next.len());
+                next.push((state, Some(from)));
+            }
+        };
+        if !separator_run {
+            // Forced literal segment, same emitted text for every
+            // incoming state.
+            let mut piece = String::new();
+            for &c in segment {
+                if c == '\n' {
+                    piece.push_str("{#crlf#}");
+                } else {
+                    piece.push(c);
+                }
+            }
+            for (idx, (state, _)) in prev.iter().enumerate() {
+                let mut current = Some(*state);
+                for &c in segment {
+                    current = current.and_then(|st| emit(st, &[(c, true)]));
+                    if current.is_none() {
+                        break;
+                    }
+                }
+                if let Some(state) = current {
+                    push(&mut next, state, (idx, piece.clone()));
+                }
+            }
+        } else {
+            if segment.len() > 8192 {
+                // A pathological separator run: keep the standard
+                // encoding rather than search it.
+                return None;
+            }
+            // Layers over the run: state -> (previous layer index
+            // into `layers`, state there, emitted piece). Literal
+            // steps advance one unit, " :: " blocks advance three
+            // (consuming a " : " of the original).
+            type Layer = Vec<(State, Option<(usize, State, &'static str)>)>;
+            let mut layers: Vec<Layer> = (0..=segment.len()).map(|_| Vec::new()).collect();
+            for (state, _) in prev {
+                layers[0].push((*state, None));
+            }
+            for pos in 0..segment.len() {
+                let mut transitions: Vec<(usize, State, State, &'static str)> = Vec::new();
+                for (state, _) in &layers[pos] {
+                    if let Some(ns) = emit(*state, &[(segment[pos], true)]) {
+                        let piece: &'static str = if segment[pos] == ' ' { " " } else { ":" };
+                        transitions.push((pos + 1, ns, *state, piece));
+                    }
+                    if segment[pos..].starts_with(&[' ', ':', ' ']) {
+                        if let Some(ns) = emit(
+                            *state,
+                            &[(' ', false), (':', false), (':', false), (' ', false)],
+                        ) {
+                            transitions.push((pos + 3, ns, *state, " :: "));
+                        }
+                    }
+                }
+                for (target_pos, ns, state, piece) in transitions {
+                    let target = &mut layers[target_pos];
+                    if !target.iter().any(|(st, _)| *st == ns) {
+                        target.push((ns, Some((pos, state, piece))));
+                    }
+                }
+            }
+            for (state, _) in &layers[segment.len()] {
+                // Reconstruct this state's run encoding and the
+                // incoming boundary state it came from.
+                let mut pieces: Vec<&'static str> = Vec::new();
+                let mut pos = segment.len();
+                let mut current = *state;
+                while pos > 0 {
+                    let (_, from) = layers[pos]
+                        .iter()
+                        .find(|(st, _)| *st == current)
+                        .expect("layer state recorded");
+                    let (prev_pos, prev_state, piece) = from.expect("non-initial layer state");
+                    pieces.push(piece);
+                    pos = prev_pos;
+                    current = prev_state;
+                }
+                let idx = prev
+                    .iter()
+                    .position(|(st, _)| *st == current)
+                    .expect("initial layer state is a boundary state");
+                pieces.reverse();
+                push(&mut next, *state, (idx, pieces.concat()));
+            }
+        }
+        if next.is_empty() {
+            return None;
+        }
+        boundaries.push(next);
+    }
+
+    // Walk the boundaries back from any final state.
+    let mut pieces: Vec<String> = Vec::new();
+    let mut idx = 0;
+    for boundary in boundaries.iter().rev() {
+        let (_, from) = &boundary[idx];
+        match from {
+            Some((prev_idx, piece)) => {
+                pieces.push(piece.clone());
+                idx = *prev_idx;
+            }
+            None => break,
+        }
+    }
+    pieces.reverse();
+    Some(pieces.concat())
 }
 
 /// Sacrificial-suffix writer for a RAW text payload that is the LAST

@@ -3293,6 +3293,46 @@ mod tests {
     }
 
     #[test]
+    fn type_text_overlapping_separator_spelling_survives_save_reload() {
+        // A hand-authored line whose tail re-joins and unescapes to
+        // a text carrying both " : " and a literal " :: " in
+        // overlapping positions: the plain escape chain replaces
+        // only the first, non-overlapping " : ", leaving the
+        // literal " :: " for the loader to unescape into " : " —
+        // so a plain save/reload silently changed the typed text
+        // ("a : : :: b" came back "a : : : b") and the edit dialog
+        // refused an untouched OK on the loaded value. The writer
+        // must pick an encoding the loader reads back exactly.
+        let loaded = crate::mcr::parse_commands("TYPE TEXT : a : :: :: b\n").unwrap();
+        assert_eq!(
+            loaded[0].lock().unwrap().describe(),
+            vec!["TYPE TEXT".to_string(), "a : : :: b".to_string()]
+        );
+        for text in [
+            "a : : :: b",
+            " : : :: ",
+            "x : : :: y",
+            "a\r\nb : : :: c",
+            "a : : :: b : : :: c",
+        ] {
+            let t = TypeTextCommand {
+                text: text.to_string(),
+            };
+            let line = t.to_line();
+            let cmds =
+                crate::mcr::parse_commands(&line).unwrap_or_else(|e| panic!("parse `{line}`: {e}"));
+            assert_eq!(cmds.len(), 1, "text {text:?} line `{line}`");
+            assert_eq!(
+                cmds[0].lock().unwrap().describe(),
+                vec!["TYPE TEXT".to_string(), text.to_string()],
+                "text {text:?} line `{line}`"
+            );
+            // Re-saving the reloaded command is a fixed point.
+            assert_eq!(cmds[0].lock().unwrap().to_line(), line, "text {text:?}");
+        }
+    }
+
+    #[test]
     fn type_text_whitespace_control_and_percent_spelling_paste_verbatim() {
         // Whitespace-only is not empty, control characters and
         // ZWJ/combining sequences paste byte-for-byte, and no
