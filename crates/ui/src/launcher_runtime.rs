@@ -567,6 +567,12 @@ impl LauncherRuntime {
         settings: Settings,
     ) -> Self {
         let engine = PlaybackEngine::new_shared(Arc::clone(&host), playback, settings);
+        // The strip form is disposed on finish (`playback_finished`
+        // unregisters the chords and re-arms the entry hotkeys):
+        // invalidate at finish, before the emit, so a pause press
+        // queued during the run cannot dispatch in between and
+        // restart the completed macro under the re-armed entries.
+        engine.set_invalidate_playback_chords_on_finish(true);
         let inner = Arc::new(Inner {
             store: Mutex::new(store),
             host,

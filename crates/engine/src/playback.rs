@@ -63,8 +63,8 @@
 use std::collections::HashMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicIsize, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, Weak};
-use std::thread::JoinHandle;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
+use std::thread::{JoinHandle, ThreadId};
 use std::time::Duration;
 
 use crate::collection::MacroCommandsCollection;
@@ -148,6 +148,63 @@ pub enum PlaybackEvent {
     Finished { last_cmd_played: isize },
 }
 
+/// Reentrant mutex for `Shared::hotkey_ops`. A hotkey dispatch holds
+/// it across its generation check AND the action it triggers, so a
+/// teardown invalidation on another thread cannot slip between the
+/// two (check-then-act: the press would restart a just-closed macro
+/// or abort its successor). The action itself re-enters the same
+/// lock — a pause restart re-registers the chords inside `start`,
+/// an abort's `Finished` handlers unregister/re-register them — so
+/// a plain `Mutex` would self-deadlock there.
+struct ReentrantMutex {
+    state: Mutex<(Option<ThreadId>, usize)>,
+    released: Condvar,
+}
+
+struct ReentrantMutexGuard<'a> {
+    mutex: &'a ReentrantMutex,
+}
+
+impl ReentrantMutex {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new((None, 0)),
+            released: Condvar::new(),
+        }
+    }
+
+    fn lock(&self) -> ReentrantMutexGuard<'_> {
+        let me = std::thread::current().id();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            match state.0 {
+                None => {
+                    *state = (Some(me), 1);
+                    return ReentrantMutexGuard { mutex: self };
+                }
+                Some(owner) if owner == me => {
+                    state.1 += 1;
+                    return ReentrantMutexGuard { mutex: self };
+                }
+                Some(_) => {
+                    state = self.released.wait(state).unwrap_or_else(|e| e.into_inner());
+                }
+            }
+        }
+    }
+}
+
+impl Drop for ReentrantMutexGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = self.mutex.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.1 -= 1;
+        if state.1 == 0 {
+            state.0 = None;
+            self.mutex.released.notify_all();
+        }
+    }
+}
+
 /// Command snapshot taken by `load_*` — see module docs for why playback
 /// doesn't hold the live `MacroCommandsCollection`.
 #[derive(Clone)]
@@ -195,11 +252,7 @@ impl PlaybackProxy<'_> {
         // mutate under `hotkey_ops` — take it here too or a WAIT FOR
         // USER unregister can interleave with a rearm.
         {
-            let _ops = self
-                .shared
-                .hotkey_ops
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let _ops = self.shared.hotkey_ops.lock();
             // Invalidate the arming generations too: a pause/abort
             // press queued before the wait must not dispatch into
             // it (abort would stop the wait, pause would restart
@@ -729,6 +782,18 @@ struct Shared {
     /// `true` for the compiled-exe (`extp.etl` template) playback path —
     /// see [`crate::command::CommandContext::compiled_runner`].
     compiled_runner: AtomicBool,
+    /// Invalidate the playback chords in `finish_tail`, BEFORE the
+    /// `Finished` emit, instead of leaving them armed across the
+    /// finish. Set by hosts whose strip fate is decided by the
+    /// Finished handler (recorder, launcher, headless): a pause
+    /// press accepted during the run but dispatching after the
+    /// finish — before the handler could unregister (autoclose /
+    /// launcher dispose) or re-register (stopped strip stays
+    /// open) — must not restart the completed macro or abort a
+    /// successor. The handler re-arms the chords when the strip
+    /// stays open, so a fresh press keeps the Play-again restart;
+    /// only the queued press from the finished run is dropped.
+    invalidate_chords_on_finish: AtomicBool,
     /// Whether `host.time_begin_period(2)` is currently held for this
     /// engine. C# pairs `TimeBeginPeriod` in the `PlaybackForm` ctor
     /// with `TimeEndPeriod` only in `PlaybackForm_FormClosing`, so the
@@ -779,7 +844,7 @@ struct Shared {
     /// chord slots — without it `unregister_playback_hotkeys` (WAIT FOR
     /// USER) can interleave between a chord's read→unregister→register
     /// steps and orphan a fresh registration the slot no longer tracks.
-    hotkey_ops: Mutex<()>,
+    hotkey_ops: ReentrantMutex,
     /// Modal-dialog suspend DEPTH for the playback chords — the UI's
     /// modal suspend (Settings / edit dialog) drops every OS chord,
     /// playback abort/pause included, and owns the slots until the
@@ -1649,7 +1714,7 @@ impl Shared {
     /// form), so there is no register→spawn gap whose chord presses
     /// `StartPlayback`'s flag reset would discard.
     fn register_playback_hotkeys(&self) -> bool {
-        let _ops = self.hotkey_ops.lock().unwrap_or_else(|e| e.into_inner());
+        let _ops = self.hotkey_ops.lock();
         self.register_playback_hotkeys_locked()
     }
 
@@ -1733,7 +1798,16 @@ impl Shared {
         // Each callback captures its chord's arming generation:
         // a dispatch queued before a teardown/rebind (which bumps
         // the generation) is dropped instead of acting on a
-        // closed strip or a successor session.
+        // closed strip or a successor session. The dispatch holds
+        // `hotkey_ops` across the check AND the action — every
+        // invalidation site takes the same lock, so a teardown
+        // cannot land between the two and be overtaken by the
+        // action (restarting the closed macro, aborting the
+        // successor). It either invalidates first (the check
+        // drops the press) or waits for the action and then tears
+        // down whatever it did. The lock is reentrant because the
+        // action re-enters it (restart re-registers, abort's
+        // Finished handlers unregister/re-register).
         let abort_gen = self.playback_abort_gen.load(Ordering::SeqCst);
         let pause_gen = self.playback_pause_gen.load(Ordering::SeqCst);
         let abort_registered = abort_pending.is_some_and(|(vk, mods)| {
@@ -1741,6 +1815,7 @@ impl Shared {
             self.register_prepared_playback_chord(&self.playback_abort_chord, vk, mods, {
                 Box::new(move || {
                     if let Some(shared) = weak.upgrade() {
+                        let _ops = shared.hotkey_ops.lock();
                         if shared.playback_chord_dispatch_live(
                             &shared.playback_abort_chord,
                             &shared.playback_abort_gen,
@@ -1760,6 +1835,7 @@ impl Shared {
                     mods,
                     Box::new(move || {
                         if let Some(shared) = weak.upgrade() {
+                            let _ops = shared.hotkey_ops.lock();
                             if shared.playback_chord_dispatch_live(
                                 &shared.playback_pause_chord,
                                 &shared.playback_pause_gen,
@@ -1994,7 +2070,7 @@ impl Shared {
         if pending.is_empty() {
             return;
         }
-        let _ops = self.hotkey_ops.lock().unwrap_or_else(|e| e.into_inner());
+        let _ops = self.hotkey_ops.lock();
         self.unregister_wait_user_chords(pending);
     }
 
@@ -2031,7 +2107,7 @@ impl Shared {
     /// USER abort chord IS `Settings.AbortPlayKey`), leaving the OS
     /// binding removed while the tracked slot still claimed it armed.
     fn resume_play_wait_for_user_hotkeys(&self) {
-        let _ops = self.hotkey_ops.lock().unwrap_or_else(|e| e.into_inner());
+        let _ops = self.hotkey_ops.lock();
         let pending = crate::command::take_wait_user_pending_unregisters();
         self.unregister_wait_user_chords(pending);
         self.register_playback_hotkeys_locked();
@@ -2081,7 +2157,7 @@ impl Shared {
     /// slots are skipped, so a foreign hotkey squatting the
     /// settings chord is never touched.
     fn unregister_playback_chords(&self) {
-        let _ops = self.hotkey_ops.lock().unwrap_or_else(|e| e.into_inner());
+        let _ops = self.hotkey_ops.lock();
         for (vk, mods) in self.take_playback_chords() {
             self.host.unregister_hotkey(vk, mods);
         }
@@ -2327,7 +2403,14 @@ impl Shared {
         // window would restart the completed/aborted macro.
         // Invalidate the chords BEFORE the emit; a Finished-handler
         // restart re-arms them in `start_inner` like any start.
-        if self.compiled_runner.load(Ordering::Relaxed) {
+        // Hosts that set `invalidate_chords_on_finish` get the same
+        // treatment: their Finished handler decides the strip's
+        // fate (autoclose/dispose vs stopped-open re-arm), and a
+        // queued press dispatching between the finish and that
+        // handler must not act on the completed run either way.
+        if self.compiled_runner.load(Ordering::Relaxed)
+            || self.invalidate_chords_on_finish.load(Ordering::Relaxed)
+        {
             self.unregister_playback_chords();
         }
         let gen_at_finish = self.worker_gen.load(Ordering::SeqCst);
@@ -3179,6 +3262,7 @@ impl PlaybackEngine {
             dont_restore_mouse_position: AtomicBool::new(false),
             orig_mouse_pos: Mutex::new(None),
             compiled_runner: AtomicBool::new(false),
+            invalidate_chords_on_finish: AtomicBool::new(false),
             timer_resolution_held: AtomicBool::new(false),
             keep_awake_held: AtomicBool::new(false),
             repeaters: Mutex::new(Vec::new()),
@@ -3186,7 +3270,7 @@ impl PlaybackEngine {
             playback_pause_chord: Mutex::new(None),
             playback_abort_gen: AtomicU64::new(0),
             playback_pause_gen: AtomicU64::new(0),
-            hotkey_ops: Mutex::new(()),
+            hotkey_ops: ReentrantMutex::new(),
             playback_hotkey_suspend: AtomicU64::new(0),
             lifecycle: Mutex::new(()),
             worker_spawning: AtomicBool::new(false),
@@ -3285,6 +3369,22 @@ impl PlaybackEngine {
     /// treats the env var's value as a date-format string).
     pub fn set_compiled_runner(&self, on: bool) {
         self.shared.compiled_runner.store(on, Ordering::Relaxed);
+    }
+
+    /// Invalidate the playback abort/pause chords at finish,
+    /// before the `Finished` emit, instead of leaving them armed
+    /// across it. For hosts whose Finished handler decides the
+    /// strip's fate: an autoclose/dispose handler then has no
+    /// window where a pause press queued during the run can
+    /// dispatch and restart the completed macro, and a
+    /// stopped-strip handler re-arms the chords itself
+    /// ([`PlaybackEngine::register_playback_hotkeys`]) so a fresh
+    /// press keeps the Play-again restart while the queued one
+    /// is dropped.
+    pub fn set_invalidate_playback_chords_on_finish(&self, on: bool) {
+        self.shared
+            .invalidate_chords_on_finish
+            .store(on, Ordering::Relaxed);
     }
 
     // ---------- transport ----------
@@ -7227,6 +7327,36 @@ mod tests {
         assert!(wait_for(|| !f.engine.worker_alive(), 5000));
         assert!(f.engine.is_stopped());
 
+        // Arm 3: finish invalidation (autoclose / strip-dispose
+        // hosts) — a pause press queued during the run dispatching
+        // after the natural finish must not restart the completed
+        // macro, even before any Finished handler unregisters.
+        // The handler's re-arm (stopped strip stays open) then
+        // gives a FRESH press the Play-again restart.
+        let mut s = settings();
+        s.number_of_playbacks = 1;
+        let f = fixture(s, vec![delay(300), kb(65)]);
+        f.engine.set_invalidate_playback_chords_on_finish(true);
+        f.engine.start();
+        std::thread::sleep(Duration::from_millis(120));
+        let mut queued_pause = f.host.take_queued_hotkey(0x50).expect("pause chord armed");
+        assert!(wait_for(
+            || f.engine.is_stopped() && !f.engine.worker_alive(),
+            5000
+        ));
+        queued_pause();
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(
+            f.engine.is_stopped() && !f.engine.worker_alive(),
+            "queued pause restarted after finish invalidation"
+        );
+        assert_eq!(finished_events(&f.events).len(), 1);
+        f.engine.register_playback_hotkeys();
+        assert!(f.host.press_hotkey(0x50), "re-armed pause chord dead");
+        assert!(wait_for(|| !f.engine.is_stopped(), 3000));
+        f.engine.stop();
+        assert!(wait_for(|| !f.engine.worker_alive(), 5000));
+
         // Positive control: with the chords still armed (stopped
         // strip stays open), the pause hotkey still restarts after
         // finish — the specified Play-again.
@@ -7241,6 +7371,35 @@ mod tests {
             || f.engine.is_stopped() && f.host.calls("send_key:").len() == 10,
             3000
         ));
+    }
+
+    #[test]
+    fn hotkey_ops_lock_is_reentrant_and_serializes_dispatch() {
+        // Dispatch holds `hotkey_ops` across check+action while
+        // the action re-enters it (restart re-register, abort
+        // Finished-handler unregister): same-thread nesting must
+        // not deadlock, and another thread's invalidation must
+        // wait for the outermost hold to release.
+        let mutex = Arc::new(ReentrantMutex::new());
+        let outer = mutex.lock();
+        let inner = mutex.lock();
+        drop(inner);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let other = {
+            let mutex = Arc::clone(&mutex);
+            std::thread::spawn(move || {
+                let _guard = mutex.lock();
+                tx.send(()).unwrap();
+            })
+        };
+        assert!(
+            rx.recv_timeout(Duration::from_millis(150)).is_err(),
+            "other thread entered while dispatch held the lock"
+        );
+        drop(outer);
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("other thread never entered after release");
+        other.join().unwrap();
     }
 
     #[test]

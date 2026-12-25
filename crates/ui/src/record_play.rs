@@ -949,6 +949,18 @@ impl Inner {
         lock(&self.armed_hotkeys).retain(|(_, v, m, _)| !(*v == vk && *m == mods));
     }
 
+    /// Whether `gen` is still the armed generation of `action`.
+    /// Checked at dispatch AND again inside each action's own
+    /// critical section (record lifecycle / play entry): a press
+    /// that passed the dispatch check can still be overtaken by
+    /// teardown before it acts, and the second check is what
+    /// drops it then instead of starting/aborting a successor.
+    fn hotkey_dispatch_live(&self, action: HotkeyAction, gen: u64) -> bool {
+        lock(&self.armed_hotkeys)
+            .iter()
+            .any(|(a, _, _, g)| *a == action && *g == gen)
+    }
+
     fn dispatch_hotkey(&self, action: HotkeyAction, gen: u64) {
         // A press queued before this arming was torn down (and the
         // action possibly re-armed for another session/meaning)
@@ -957,10 +969,7 @@ impl Inner {
         // PLAY press after a modal suspend would play behind the
         // dialog, an abort-recording press could abort a successor
         // session.
-        if !lock(&self.armed_hotkeys)
-            .iter()
-            .any(|(a, _, _, g)| *a == action && *g == gen)
-        {
+        if !self.hotkey_dispatch_live(action, gen) {
             return;
         }
         // AL17 (DOC-17): the recording chords arm BEFORE the platform
@@ -986,8 +995,8 @@ impl Inner {
             return;
         }
         match action {
-            HotkeyAction::PlayAll => self.play_hotkey(),
-            HotkeyAction::RecordToggle => self.record_hotkey(),
+            HotkeyAction::PlayAll => self.play_hotkey(gen),
+            HotkeyAction::RecordToggle => self.record_hotkey(gen),
             // `_hkStepByStepPlay_Pressed` -> `ReplayCurrent()` plays
             // `listCommands.SelectedItems[0]` — the selection lives in
             // AppState, so route through the UI request queue.
@@ -996,7 +1005,7 @@ impl Inner {
                 self.notify();
             }
             HotkeyAction::AbortRecording => {
-                self.finish_recording_abort_pub();
+                self.finish_recording_abort_pub(Some(gen));
             }
         }
     }
@@ -1180,7 +1189,7 @@ impl Inner {
 
     /// PLAY hotkey callback: `!_recording && _commands.Count > 0 &&
     /// (_engine == null || _engine.IsStopped)` -> play all.
-    fn play_hotkey(&self) {
+    fn play_hotkey(&self, gen: u64) {
         if self.is_recording() || self.record_start_in_progress() {
             return;
         }
@@ -1191,16 +1200,22 @@ impl Inner {
         if self.with_collection(|c| c.is_empty()) {
             return;
         }
+        // Re-validate at the act: a modal suspend / playback start
+        // that tore this arming down after the dispatch check
+        // must not be overtaken by the start below.
+        if !self.hotkey_dispatch_live(HotkeyAction::PlayAll, gen) {
+            return;
+        }
         self.play_all_pub();
     }
 
     /// RECORD hotkey callback (`OnRecordHotkey`): toggles record
     /// start/pause-resume.
-    fn record_hotkey(&self) {
+    fn record_hotkey(&self, gen: u64) {
         if self.is_recording() {
-            self.record_pause_toggle_hotkey_pub();
+            self.record_pause_toggle_hotkey_pub(Some(gen));
         } else {
-            self.record_start_replace_pub();
+            self.record_start_replace_pub(Some(gen));
         }
     }
 
@@ -1612,30 +1627,31 @@ impl Inner {
     // (which only hold `Arc<Inner>`) can reach them without a `RecorderApp`
     // handle.
 
-    fn record_start_replace_pub(&self) -> RecordStartOutcome {
-        self.record_start_pub(RecordMergeMode::Replace, None)
+    fn record_start_replace_pub(&self, gen: Option<u64>) -> RecordStartOutcome {
+        self.record_start_pub(RecordMergeMode::Replace, None, gen)
     }
 
-    fn record_pause_toggle_hotkey_pub(&self) {
-        self.record_pause_toggle(true);
+    fn record_pause_toggle_hotkey_pub(&self, gen: Option<u64>) {
+        self.record_pause_toggle(true, gen);
     }
 
     fn play_all_pub(&self) {
         self.play_all_inner();
     }
 
-    fn finish_recording_abort_pub(&self) {
-        self.finish_recording_abort();
+    fn finish_recording_abort_pub(&self, gen: Option<u64>) {
+        self.finish_recording_abort(gen);
     }
 
     fn finish_recording_trimmed_pub(&self, trim: StopTrim) {
-        self.finish_recording_trimmed(trim);
+        self.finish_recording_trimmed(trim, None);
     }
 
     fn record_start_pub(
         &self,
         mode: RecordMergeMode,
         at_index: Option<usize>,
+        gen: Option<u64>,
     ) -> RecordStartOutcome {
         // `record_starting` covers the whole check-then-act span —
         // including the gate checks and the AwaitingConfirmation
@@ -1647,6 +1663,15 @@ impl Inner {
             // single UI thread so the check-then-act race was unreachable;
             // two concurrent hotkey-thread calls here could both pass it.
             let _lifecycle = lock(&self.record_lifecycle);
+            // Hotkey dispatch re-validation under the lifecycle:
+            // teardown (session stop, modal suspend, playback
+            // start) invalidates the generation before releasing
+            // this lock / clearing the armed list, so a press that
+            // passed the dispatch check but was overtaken must not
+            // start a session now.
+            if gen.is_some_and(|g| !self.hotkey_dispatch_live(HotkeyAction::RecordToggle, g)) {
+                return RecordStartOutcome::AlreadyRecording;
+            }
             if self.is_recording() {
                 return RecordStartOutcome::AlreadyRecording;
             }
@@ -1663,12 +1688,12 @@ impl Inner {
             // `InsertAtCursor` without a cursor index collapses to Replace in
             // `merge_recorded` — normalize up front so `RecordMergeInfo.mode`
             // and the selection remap see the same mode the merge used.
-            let (mode, at_index) =
-                if mode == RecordMergeMode::InsertAtCursor && at_index.is_none() {
-                    (RecordMergeMode::Replace, None)
-                } else {
-                    (mode, at_index)
-                };
+            let (mode, at_index) = if mode == RecordMergeMode::InsertAtCursor && at_index.is_none()
+            {
+                (RecordMergeMode::Replace, None)
+            } else {
+                (mode, at_index)
+            };
             // Specified Record(): the overwrite prompt applies to Replace only.
             if mode == RecordMergeMode::Replace
                 && at_index.is_none()
@@ -1793,17 +1818,15 @@ impl Inner {
         #[cfg(any(windows, target_os = "linux"))]
         let accepting = recorder.accepting_flag();
 
-        *lock(&self.recorder) = Some(recorder);
-        *lock(&self.record_mode) = mode;
-        *lock(&self.pending_record_at) = at_index;
-        lock(&self.record_state).paused = false;
-
         // Specified `RecordForm_Load` order: `UnregisterHotKeys()` (ALL
         // main hotkeys) -> `SystemHook.InstallHooks` ->
         // `WinApi.TimeBeginPeriod(2)` -> `_timeHolder = TimeGetTime()`
         //. Unregistering first also closes the
         // window where a RECORD/PLAY chord could fire against a
-        // half-installed session.
+        // half-installed session — and invalidates the main
+        // generations before the session slot below makes
+        // `is_recording()` true, so a queued main press cannot
+        // dispatch against the newborn session.
         let s = self.settings();
         for (vk, m) in [
             (s.pause_play_key, s.pause_play_key_mod),
@@ -1813,6 +1836,11 @@ impl Inner {
             self.disarm_chord(vk, m);
             self.host.unregister_hotkey(vk, m);
         }
+
+        *lock(&self.recorder) = Some(recorder);
+        *lock(&self.record_mode) = mode;
+        *lock(&self.pending_record_at) = at_index;
+        lock(&self.record_state).paused = false;
 
         // RecordForm_Load: `WinApi.TimeBeginPeriod(2)` — raised timer
         // resolution for the recording session (no-op off Windows).
@@ -1856,14 +1884,17 @@ impl Inner {
             match tap_result {
                 Ok(tap) => *lock(&self.input_tap) = Some(tap),
                 Err(e) => {
+                    // Invalidate the recording generations BEFORE
+                    // the session slot is taken below: a queued
+                    // pause-toggle press dispatching in between
+                    // would find no session and start a new one
+                    // once the lifecycle frees.
+                    self.unregister_recording_hotkeys();
+                    self.disarm_chord(s.record_key, s.record_key_mod);
                     lock(&self.recorder).take();
                     *lock(&self.record_mode) = RecordMergeMode::Replace;
                     *lock(&self.pending_record_at) = None;
                     self.host.time_end_period(2);
-                    // The recording chords registered above must come
-                    // down too — `register_main_hotkeys` only restores
-                    // the three idle hotkeys.
-                    self.unregister_recording_hotkeys();
                     // The RECORD pause chord armed above must also come
                     // down before `RegisterHotKeys`, exactly like the
                     // finish path: when PLAY and RECORD share a chord
@@ -1872,7 +1903,6 @@ impl Inner {
                     // the rollback's PLAY registration fail against it
                     // — spurious PLAY warning, and the chord silently
                     // dispatches RECORD until the next settings cycle.
-                    self.disarm_chord(s.record_key, s.record_key_mod);
                     self.host.unregister_hotkey(s.record_key, s.record_key_mod);
                     // Restore the idle hotkey set the unregister above
                     // removed (the session never started).
@@ -1928,11 +1958,11 @@ impl Inner {
     /// `_hkAbort_Pressed` ordering: `UninstallHooks` FIRST, then
     /// `RemoveLastKeyEvent`, then `StopRecording` — events can no longer
     /// leak into the collection between the trim and the unhook.
-    fn finish_recording_abort(&self) {
-        self.finish_recording_trimmed(StopTrim::KeyEvent);
+    fn finish_recording_abort(&self, gen: Option<u64>) {
+        self.finish_recording_trimmed(StopTrim::KeyEvent, gen);
     }
 
-    fn finish_recording_trimmed(&self, trim: StopTrim) {
+    fn finish_recording_trimmed(&self, trim: StopTrim, gen: Option<u64>) {
         // Strip Stop while the tap is still installing: the hotkey
         // dispatch guard (AL17) doesn't cover the strip buttons, and
         // entering here would block on `record_lifecycle` until the
@@ -1943,15 +1973,35 @@ impl Inner {
         }
         // Panic recovery: a fault in the fallible tail must not strand
         // `main_window_visible` false — see `with_main_window_recovery`.
-        self.with_main_window_recovery(|| self.finish_recording_trimmed_inner(trim));
+        self.with_main_window_recovery(|| self.finish_recording_trimmed_inner(trim, gen));
     }
 
-    fn finish_recording_trimmed_inner(&self, trim: StopTrim) {
+    fn finish_recording_trimmed_inner(&self, trim: StopTrim, gen: Option<u64>) {
         // Serialize against `record_start_pub`/`record_pause_toggle` —
         // C# ran all of this on one UI thread; the hotkey-thread abort
         // and a UI-thread stop/pause could otherwise interleave into a
         // double trim or a torn-down mid-setup session.
         let _lifecycle = lock(&self.record_lifecycle);
+        // Abort-hotkey re-validation under the lifecycle: a press
+        // overtaken by the previous session's teardown (and a
+        // successor's start) must not abort the successor.
+        if gen.is_some_and(|g| !self.hotkey_dispatch_live(HotkeyAction::AbortRecording, g)) {
+            return;
+        }
+        // Invalidate the recording chords BEFORE the session is
+        // taken/merged below: a pause-toggle press queued during
+        // the session dispatching anywhere in the teardown would
+        // otherwise still see its generation live, find no session
+        // (slot taken) and START a new recording once the
+        // lifecycle frees. Only when a session actually exists —
+        // an idle strip close must not disarm the main RECORD
+        // chord. The OS unregisters stay at the tail, before the
+        // mains re-register.
+        if lock(&self.recorder).is_some() {
+            let s = self.settings();
+            self.disarm_chord(s.abort_rec_key, s.abort_rec_key_mod);
+            self.disarm_chord(s.record_key, s.record_key_mod);
+        }
         // `UninstallHooks` detaches the managed handlers BEFORE
         // unhooking, so input during teardown is dropped, not recorded.
         // Close the `accepting` gate first — procs stop enqueueing —
@@ -2115,7 +2165,7 @@ impl Inner {
         self.set_status(format!("Recorded {recorded_len} commands"));
     }
 
-    fn record_pause_toggle(&self, hotkey_path: bool) {
+    fn record_pause_toggle(&self, hotkey_path: bool, gen: Option<u64>) {
         // Strip Pause during tap install — same AL17 guard as
         // `finish_recording_trimmed` (the strip bypasses hotkey
         // dispatch); no-op instead of blocking on the lifecycle mutex
@@ -2126,6 +2176,12 @@ impl Inner {
         // Same lifecycle mutex as start/finish — two toggles (hotkey +
         // strip button) racing could double-pause or pause mid-teardown.
         let _lifecycle = lock(&self.record_lifecycle);
+        // Pause-toggle re-validation under the lifecycle, like
+        // the start/abort paths: a press overtaken by teardown
+        // must not pause/resume a successor session.
+        if gen.is_some_and(|g| !self.hotkey_dispatch_live(HotkeyAction::RecordToggle, g)) {
+            return;
+        }
         if !self.is_recording() {
             return;
         }
@@ -2355,6 +2411,13 @@ impl Inner {
         // Specified Replay(): DontRestoreMousePosition when mode == Current
         // OR Settings.HidePlayWnd.
         engine.set_dont_restore_mouse_position(mode == PlayMode::Current || settings.hide_play_wnd);
+        // The Finished handler decides the strip's fate (autoclose
+        // vs stopped-open re-arm): invalidate the playback chords
+        // at finish, before the emit, so a pause press queued
+        // during the run cannot dispatch in between and restart
+        // the completed macro. The stopped-open handler re-arms
+        // them, keeping fresh-press Play-again.
+        engine.set_invalidate_playback_chords_on_finish(true);
         // `PrepareCollectionForPlayback` + `MacroCommandsCollection(cmds)`:
         // a fresh collection that `Add`s each sliced command, inlining PLAY
         // MACRO children with `#ext` suffixes. The document collection keeps
@@ -3245,6 +3308,12 @@ impl RecorderApp {
     /// `FormClosing`: stop playback and any live input tap, release all
     /// hotkeys.
     pub fn shutdown(&self) {
+        // Invalidate every arming generation FIRST: a queued
+        // pause/record press dispatching during the stop below
+        // must not restart playback or a recording session. The
+        // second clear drops anything the finish handlers
+        // re-armed while stopping.
+        self.inner.clear_armed_hotkeys();
         if let Some(engine) = self.inner.engine() {
             engine.stop();
         }
@@ -3273,7 +3342,8 @@ impl RecorderApp {
 
     /// `BeginRecording(RecordMode.Replace)` — the RECORD button / hotkey.
     pub fn record_start_replace(&self) -> RecordStartOutcome {
-        self.inner.record_start_pub(RecordMergeMode::Replace, None)
+        self.inner
+            .record_start_pub(RecordMergeMode::Replace, None, None)
     }
 
     /// `record_start(mode, at_index)` — generic entry; `Replace` with
@@ -3283,7 +3353,7 @@ impl RecorderApp {
         mode: RecordMergeMode,
         at_index: Option<usize>,
     ) -> RecordStartOutcome {
-        self.inner.record_start_pub(mode, at_index)
+        self.inner.record_start_pub(mode, at_index, None)
     }
 
     /// `OnRecordAtCursorClick`: no selection falls back to Replace;
@@ -3291,18 +3361,20 @@ impl RecorderApp {
     pub fn record_at_cursor(&self, selected: &[usize]) {
         match selected.iter().copied().min() {
             None => {
-                self.inner.record_start_pub(RecordMergeMode::Replace, None);
+                self.inner
+                    .record_start_pub(RecordMergeMode::Replace, None, None);
             }
             Some(idx) => {
                 self.inner
-                    .record_start_pub(RecordMergeMode::InsertAtCursor, Some(idx));
+                    .record_start_pub(RecordMergeMode::InsertAtCursor, Some(idx), None);
             }
         }
     }
 
     /// `OnRecordAtEndClick` — Append mode.
     pub fn record_append(&self) -> RecordStartOutcome {
-        self.inner.record_start_pub(RecordMergeMode::Append, None)
+        self.inner
+            .record_start_pub(RecordMergeMode::Append, None, None)
     }
 
     /// User confirmed the overwrite prompt.
@@ -3359,14 +3431,14 @@ impl RecorderApp {
     /// Record strip "Pause recording" button — `RecordForm.TogglePause`:
     /// pause trims MOUSE clicks, resume does not.
     pub fn record_strip_pause_toggle(&self) {
-        self.inner.record_pause_toggle(false);
+        self.inner.record_pause_toggle(false, None);
     }
 
     /// RecordKey while recording — `_hkPause_Pressed` /
     /// `ToggleRecordingPause`: pause trims the KEY event instead.
     /// (Also reachable via the registered hotkey; exposed for UI glue.)
     pub fn record_pause_toggle_hotkey(&self) {
-        self.inner.record_pause_toggle(true);
+        self.inner.record_pause_toggle(true, None);
     }
 
     /// Record strip "Stop recording" button — `tbtnStop_MouseUp`:
@@ -3380,7 +3452,7 @@ impl RecorderApp {
     /// `RemoveLastKeyEvent`, then `StopRecording`. The registered hotkey
     /// calls this internally; exposed for UI glue compatibility.
     pub fn record_stop_from_hotkey(&self) {
-        self.inner.finish_recording_abort_pub();
+        self.inner.finish_recording_abort_pub(None);
     }
 
     /// OS close request on the record strip window (Alt+F4 / WM
@@ -3397,7 +3469,8 @@ impl RecorderApp {
     /// recorder slot is not stored yet at that point, so
     /// `is_recording` alone would wrongly allow the hide).
     pub fn record_strip_close_requested(&self) -> bool {
-        self.inner.finish_recording_trimmed_pub(StopTrim::WindowClose);
+        self.inner
+            .finish_recording_trimmed_pub(StopTrim::WindowClose);
         !self.inner.is_recording() && !self.inner.record_start_in_progress()
     }
 
@@ -4241,6 +4314,81 @@ mod tests {
         assert!(app.is_recording());
         app.record_stop_from_hotkey();
         assert!(!app.is_recording());
+    }
+
+    #[test]
+    fn queued_pause_hotkey_dispatch_after_finish_does_not_restart() {
+        // A pause press accepted while the macro was running whose
+        // dispatch was queued past the natural finish must not
+        // restart the completed run: the press meant "pause", and
+        // on an autoclose finish (Current mode) the strip is
+        // already closing, so the restart would replay invisibly
+        // under the restored main window. The finish therefore
+        // invalidates the playback chords before the Finished
+        // handlers run; the stopped strip that stays open re-arms
+        // them in its handler, so a FRESH press after the finish
+        // keeps the specified Play-again restart.
+        // Arm 1: stopped strip stays open (Play All).
+        let (app, host) = test_app();
+        app.with_collection_mut(|c| {
+            c.add(delay_cmd(300));
+            c.add(key_cmd(0x41));
+        });
+        app.play_all();
+        std::thread::sleep(Duration::from_millis(60)); // inside the delay
+        let mut queued_pause = host
+            .take_queued_hotkey_callback(0x50)
+            .expect("pause chord armed");
+        assert!(wait_for(|| app.playback_state().finished));
+        assert!(app.playback_strip_visible());
+        queued_pause();
+        std::thread::sleep(Duration::from_millis(150));
+        let restarted_by_queued = app.is_playing();
+        app.playback_strip_close();
+        assert!(
+            !restarted_by_queued,
+            "queued pause press restarted the finished macro"
+        );
+
+        // Arm 2: autoclose finish (Current mode).
+        let (app, host) = test_app();
+        app.with_collection_mut(|c| {
+            c.add(delay_cmd(300));
+            c.add(key_cmd(0x41));
+        });
+        app.play_at_cursor(&[0]);
+        std::thread::sleep(Duration::from_millis(60));
+        let mut queued_pause = host
+            .take_queued_hotkey_callback(0x50)
+            .expect("pause chord armed");
+        assert!(wait_for(|| app.playback_state().finished));
+        assert!(wait_for(|| app.main_window_visible()));
+        queued_pause();
+        std::thread::sleep(Duration::from_millis(150));
+        let restarted_after_autoclose = app.is_playing();
+        app.play_stop();
+        assert!(
+            !restarted_after_autoclose,
+            "queued pause press restarted after autoclose finish"
+        );
+
+        // Positive control: a fresh pause press on the stopped
+        // strip that stays open still restarts (Play-again).
+        let (app, host) = test_app();
+        app.with_collection_mut(|c| {
+            c.add(delay_cmd(300));
+            c.add(key_cmd(0x41));
+        });
+        app.play_all();
+        assert!(wait_for(|| app.playback_state().finished));
+        assert!(app.playback_strip_visible());
+        assert!(host.press_registered_hotkey(0x50));
+        assert!(
+            wait_for(|| app.is_playing()),
+            "fresh pause press no longer restarts the stopped strip"
+        );
+        app.playback_strip_close();
+        assert!(wait_for(|| !app.is_playing()));
     }
 
     #[test]

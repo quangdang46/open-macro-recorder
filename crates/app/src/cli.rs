@@ -580,6 +580,10 @@ pub fn run_headless_playback_anchored(
     // skip expansion entirely.
     let collection = eng::collection::playback_collection_anchored(commands, anchor_file);
     let engine = eng::PlaybackEngine::new(platform, playback, settings);
+    // No strip / Play-again surface: a pause press queued during
+    // the run must not dispatch after the finish and restart the
+    // completed macro while the process is exiting.
+    engine.set_invalidate_playback_chords_on_finish(true);
     engine.load_collection(&collection);
 
     let (tx, rx) = mpsc::channel::<isize>();
