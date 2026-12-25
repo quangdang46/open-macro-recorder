@@ -5676,7 +5676,30 @@ impl AppState {
         ) {
             return;
         }
-        self.file_watch = crate::file_watch::FileWatch::watch(&abs);
+        // A same-file re-arm (backend died, parent recreated)
+        // inherits the old watcher's queued prompts and known
+        // content — dropping them loses a deferred reload prompt
+        // and lets the next dirty Save overwrite an external
+        // version that landed while the old watch was stranded.
+        // If the re-arm itself fails, keep the old watcher for the
+        // same reason; it is dead/stale, so the next open/save
+        // retries the arm instead of keeping it for good.
+        let old = self.file_watch.take();
+        let same_file = old
+            .as_ref()
+            .is_some_and(|w| w.watched_path() == abs.as_path());
+        self.file_watch = match crate::file_watch::FileWatch::watch(&abs) {
+            Some(new) => {
+                if same_file {
+                    if let Some(old) = &old {
+                        new.inherit_state_from(old);
+                    }
+                }
+                Some(new)
+            }
+            None if same_file => old,
+            None => None,
+        };
     }
 
     /// The user declined the reload prompt for `path` while it held
@@ -13570,6 +13593,68 @@ mod tests {
         assert!(
             !events.is_empty(),
             "external change in recreated parent dir missed (watcher stranded)"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&moved);
+    }
+
+    /// Same-path re-arm (parent renamed away and recreated, here
+    /// already holding a different external version) must carry the
+    /// old watcher's known content over: a clean Save re-arms onto
+    /// the recreated directory, and if the known bytes are dropped
+    /// with the stranded watcher, the next dirty Save has nothing
+    /// to compare against and silently overwrites the external
+    /// version nobody was prompted about.
+    #[cfg(unix)]
+    #[test]
+    fn file_watch_rearm_preserves_known_content_for_dirty_save() {
+        let dir = std::env::temp_dir().join(format!("orw-rearm-known-{}", std::process::id()));
+        let moved =
+            std::env::temp_dir().join(format!("orw-rearm-known-moved-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&moved);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("macro.mcr");
+        let path_str = path.to_string_lossy().into_owned();
+        std::fs::write(&path, "DELAY : 1\n").unwrap();
+
+        let mut state = AppState::new();
+        assert!(matches!(
+            state.open_file(Path::new(&path_str)),
+            FileOutcome::Loaded { .. }
+        ));
+        let _ = state.take_file_watch_events();
+
+        // Parent renamed away; a fresh directory recreated at the
+        // same path already holds a different external version.
+        // The stranded watcher never sees it.
+        std::fs::rename(&dir, &moved).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&path, "DELAY : 2\n").unwrap();
+
+        // Clean Save: no write (the external version is preserved),
+        // but it re-arms the watcher onto the recreated directory.
+        state.save_file(Path::new(&path_str)).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "DELAY : 2\n");
+        let _ = state.take_file_watch_events();
+
+        // Edit and save: the external version was never prompted
+        // about, so this Save must refuse like any other unseen
+        // external change instead of clobbering it.
+        for cmd in mcr::parse_multiline("DELAY : 5").unwrap() {
+            state.collection_mut().add(cmd);
+        }
+        state.touch();
+        assert!(state.dirty());
+        assert!(
+            state.save_file(Path::new(&path_str)).is_err(),
+            "dirty save after re-arm clobbered unseen external change"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "DELAY : 2\n");
+        assert!(state.dirty(), "refused save cleared dirty");
+        assert!(
+            !state.take_file_watch_events().is_empty(),
+            "reload prompt for the external change was not queued"
         );
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&moved);
