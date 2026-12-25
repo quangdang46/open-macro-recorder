@@ -940,16 +940,31 @@ impl MouseDraft {
         // previously stored coordinates, like a NumericUpDown whose
         // Value never took the invalid text. Enabled fields still
         // reject garbage.
-        let mouse_x = match parse_clamped(&self.x_text, -MOUSE_XY_MAX, MOUSE_XY_MAX, "X") {
-            Ok(v) => v as i32,
-            Err(_) if self.use_current_coords => prev.mouse_x,
-            Err(e) => return Err(e),
+        //
+        // The same preservation covers a stored coordinate outside
+        // the field bound: load shows it clamped, so an untouched
+        // field still holds exactly that clamped text and a no-op OK
+        // (or OK with the fields disabled under "ignore coordinates",
+        // where the user cannot correct the displayed value at all)
+        // must not silently rewrite the stored coordinate to the
+        // bound — playback and the saved line keep the original
+        // point, and unchecking "ignore" later still shows it. Any
+        // edited text (including a typed out-of-bound value) goes
+        // through the usual parse-and-clamp.
+        let resolve_coord = |text: &str, stored: i32, field: &'static str| {
+            if (stored as i64).abs() > MOUSE_XY_MAX
+                && text == (stored as i64).clamp(-MOUSE_XY_MAX, MOUSE_XY_MAX).to_string()
+            {
+                return Ok(stored);
+            }
+            match parse_clamped(text, -MOUSE_XY_MAX, MOUSE_XY_MAX, field) {
+                Ok(v) => Ok(v as i32),
+                Err(_) if self.use_current_coords => Ok(stored),
+                Err(e) => Err(e),
+            }
         };
-        let mouse_y = match parse_clamped(&self.y_text, -MOUSE_XY_MAX, MOUSE_XY_MAX, "Y") {
-            Ok(v) => v as i32,
-            Err(_) if self.use_current_coords => prev.mouse_y,
-            Err(e) => return Err(e),
-        };
+        let mouse_x = resolve_coord(&self.x_text, prev.mouse_x, "X")?;
+        let mouse_y = resolve_coord(&self.y_text, prev.mouse_y, "Y")?;
         let fields = MouseDialogFields {
             mouse_x,
             mouse_y,
@@ -2997,6 +3012,50 @@ mod tests {
             draft.apply(&mut cmd),
             Err(DialogReject::InvalidNumber(_))
         ));
+    }
+
+    #[test]
+    fn mouse_out_of_bound_stored_coords_survive_untouched_ok() {
+        // A stored coordinate past the ±100000 field bound loads
+        // clamped for display; an untouched OK must not rewrite it
+        // to the bound — least of all under "ignore coordinates",
+        // where X/Y are disabled and the displayed clamp cannot be
+        // corrected. Edited text still parses and clamps as before.
+        for use_current in [false, true] {
+            let mut cmd = MouseCommand {
+                mouse_x: 200_000,
+                mouse_y: -200_000,
+                use_current_position_ignore_xy: use_current,
+                ..Default::default()
+            };
+            let draft = MouseDraft::load(&cmd).unwrap();
+            assert_eq!(draft.x_text, "100000");
+            assert_eq!(draft.y_text, "-100000");
+            draft.apply(&mut cmd).unwrap();
+            assert_eq!(
+                (cmd.mouse_x, cmd.mouse_y),
+                (200_000, -200_000),
+                "use_current={use_current}"
+            );
+            assert!(cmd.to_line().contains("200000"), "{}", cmd.to_line());
+        }
+
+        // Editing either field opts back into parse-and-clamp: a
+        // typed in-bound value saves verbatim, a typed out-of-bound
+        // value clamps to the bound, and the untouched axis keeps
+        // its stored coordinate.
+        let mut cmd = MouseCommand {
+            mouse_x: 200_000,
+            mouse_y: -200_000,
+            ..Default::default()
+        };
+        let mut draft = MouseDraft::load(&cmd).unwrap();
+        draft.x_text = "50000".to_string();
+        draft.apply(&mut cmd).unwrap();
+        assert_eq!((cmd.mouse_x, cmd.mouse_y), (50_000, -200_000));
+        draft.x_text = "100001".to_string();
+        draft.apply(&mut cmd).unwrap();
+        assert_eq!(cmd.mouse_x, 100_000);
     }
 
     #[test]
