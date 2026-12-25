@@ -7,6 +7,23 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-25 (merged head
+  60a959d5, targeted green `-j1` under Xvfb: engine
+  win_key/unarmable/play_macro 27/0, ui win_key/play_macro/
+  file_open 9/0): in-memory Settings/launcher entries pushed
+  straight to hotkey registration no longer arm LWin/RWin
+  (vk 91/92) at any registration point (playback, WAIT FOR
+  USER, recording, main, launcher entry/ghost), closing the
+  residual below; PLAY MACRO refuses a stored NUL path
+  anywhere on untouched OK and warns once at playback
+  instead of silently inlining nothing, and OPEN FILE's
+  NUL/URL-control refusal is no longer skipped when the
+  stored spelling also carries quotes/padding/CR-LF.
+  Residuals: ghost registration paths guarded but only
+  entry-path pinned by tests; PLAY MACRO NUL warning shares
+  the once-latch with other truncation warnings; DOC-20,
+  maintainer decisions, glyph/halftone oracle.
+
+- Two more audit slices merged 2026-12-25 (merged head
   debedec0, targeted green `-j1`: engine caption/wait/window
   NUL 4/0, app compile bin 31/0): compile CLI now rejects
   an explicit Win-key --abortkey/--pausekey (vk 91/92, any
