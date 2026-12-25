@@ -499,12 +499,15 @@ impl FileOpenDraft {
         // APIs reject it and the Windows shell would launch the
         // truncated prefix. Refuse it here like the other
         // unrepresentable spellings; playback guards hand-edited
-        // files the same way. A preserved value is already stored
-        // (and guarded at playback), so only a NUL this OK
-        // introduces refuses.
-        if (path.needs_representability_check() && path.stored.contains('\0'))
-            || (params.needs_representability_check() && params.stored.contains('\0'))
-        {
+        // files the same way. Like the caption NUL check this
+        // runs even for a preserved stored value: a plain stored
+        // NUL already refused on an untouched OK, but one
+        // combined with a spelling the field cannot hold (CR/LF,
+        // padding, quotes) normalises differently from its
+        // stored form and used to skip the gated check, keeping
+        // the unlaunchable value silently when only the admin
+        // toggle changed.
+        if path.stored.contains('\0') || params.stored.contains('\0') {
             return Err(DialogReject::Message(
                 "This text cannot contain a NUL character — no program or file can be opened with one in its path or parameters. Please remove it.",
             ));
@@ -518,9 +521,9 @@ impl FileOpenDraft {
         // opens a different address than it shows (playback guards
         // hand-edited files the same way). A tab in a local path
         // stays accepted: it is a legal file-name character.
-        if path.needs_representability_check()
-            && openrecorder_engine::open_file_launch_error(&path.stored, "").is_some()
-        {
+        // Ungated like the NUL check above: a quoted/padded stored
+        // spelling normalises differently and used to slip past.
+        if openrecorder_engine::open_file_launch_error(&path.stored, "").is_some() {
             return Err(DialogReject::Message(
                 "This path cannot contain a control character — in a web address the browser would silently remove it and open a different address than the one shown. Please remove it.",
             ));
@@ -2677,6 +2680,75 @@ mod tests {
         }
         .commit(&cmd)
         .unwrap();
+    }
+
+    #[test]
+    fn file_open_rejects_stored_nul_combined_with_unholdable_spelling() {
+        // Regression: a plain stored NUL refused on an untouched
+        // OK, but one combined with a spelling the field cannot
+        // hold (quotes, padding, CR/LF) normalises differently
+        // from its stored form and skipped the gated NUL check —
+        // toggling only Run-as-administrator kept the
+        // unlaunchable value silently. The same slip kept a
+        // quoted URL-shaped path whose tab the browser would
+        // strip, changing the host. Both refuse now, command
+        // untouched; a preserved CR/LF path with no NUL stays
+        // accepted verbatim.
+        for (filename, arguments, path_text, parameters_text) in [
+            ("\"/bin/true\0evil\"", "", "\"/bin/true\0evil\"", ""),
+            (" /bin/true\0evil ", "", " /bin/true\0evil ", ""),
+            ("/bin/true\0evil\r\n", "", "/bin/true\0evil\r ", ""),
+            (
+                "/bin/true",
+                "--flag\0evil\r\n",
+                "/bin/true",
+                "--flag\0evil\r ",
+            ),
+            (
+                "\"https://good.example\t@evil.example\"",
+                "",
+                "\"https://good.example\t@evil.example\"",
+                "",
+            ),
+        ] {
+            let cmd = shared(FileOpenCommand {
+                filename: filename.into(),
+                arguments: arguments.into(),
+                run_as_administrator: false,
+            });
+            let draft = FileOpenDraft {
+                path_text: path_text.into(),
+                parameters_text: parameters_text.into(),
+                run_as_admin: true,
+            };
+            assert!(
+                matches!(draft.commit(&cmd), Err(DialogReject::Message(_))),
+                "stored {filename:?} / {arguments:?} must be rejected"
+            );
+            assert!(matches!(
+                fields(&cmd),
+                EditDialogFields::FileOpen(ref f)
+                    if f.filename == filename && f.arguments == arguments
+                        && !f.run_as_administrator
+            ));
+        }
+        let cmd = shared(FileOpenCommand {
+            filename: "dir/my\r\napp.exe".into(),
+            arguments: String::new(),
+            run_as_administrator: false,
+        });
+        FileOpenDraft {
+            path_text: "dir/my\r app.exe".into(),
+            parameters_text: String::new(),
+            run_as_admin: true,
+        }
+        .commit(&cmd)
+        .unwrap();
+        assert!(matches!(
+            fields(&cmd),
+            EditDialogFields::FileOpen(ref f)
+                if f.filename == "dir/my\r\napp.exe" && f.run_as_administrator
+        ));
     }
 
     #[test]

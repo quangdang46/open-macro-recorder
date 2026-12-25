@@ -1151,10 +1151,24 @@ impl PlayMacroDraft {
         // No separator check: PLAY MACRO is a raw last field
         // whose loader re-joins the tail, and the writer's
         // sacrificial suffix carries a trailing " :" / lone ":".
-        // A trailing NUL is still line-boundary padding to the
-        // loader, so refuse that one shape.
-        if path.needs_representability_check() {
-            reject_trailing_nul(&path.stored)?;
+        // A NUL anywhere in the path is refused, though — not
+        // only a trailing one (line-boundary padding to the
+        // loader): no filesystem allows one in a file name, so
+        // the child could never be opened and playback inlined
+        // nothing silently, exactly like a missing optional
+        // child. Like the caption NUL check this runs even for a
+        // preserved stored value: a stored path carrying both a
+        // NUL and a spelling the field cannot hold (CR/LF,
+        // padding, quotes) normalises differently from its
+        // stored form, which used to skip the gated trailing-NUL
+        // check and keep the unopenable value on an untouched OK
+        // (or an edit to nothing else — this dialog has no other
+        // field). A preserved line break or tab alone stays
+        // accepted: both are legal file-name characters.
+        if path.stored.contains('\0') {
+            return Err(DialogReject::Message(
+                "This path cannot contain a NUL character — no file can be opened with one in its path, so the macro it names would never play. Please remove it.",
+            ));
         }
         cmd.apply_edit_dialog_fields(&EditDialogFields::PlayMacro(PlayMacroDialogFields {
             filename: path.stored,
@@ -3715,14 +3729,17 @@ mod tests {
             lock_command(&cmd).unwrap().to_line(),
             "PLAY MACRO : orig.mcr"
         );
-        PlayMacroDraft {
-            path: "a\0b.mcr".into(),
-        }
-        .commit(&cmd)
-        .unwrap();
-        let line = lock_command(&cmd).unwrap().to_line();
-        let back = mcr::parse_commands(&format!("{line}\n")).unwrap();
-        assert_eq!(lock_command(&back[0]).unwrap().to_line(), line);
+        // Unlike GOTO/LABEL above, an interior NUL is refused
+        // too: it round-trips, but no file can carry one in its
+        // name, so the child would never play (pinned in
+        // `play_macro_rejects_nul_anywhere_in_path`).
+        assert!(matches!(
+            PlayMacroDraft {
+                path: "a\0b.mcr".into(),
+            }
+            .commit(&cmd),
+            Err(DialogReject::Message(_))
+        ));
 
         let cmd = shared(RasCommand {
             connection_name: "orig".into(),
@@ -5032,6 +5049,69 @@ mod tests {
                 focus: "path",
             })
         );
+    }
+
+    #[test]
+    fn play_macro_rejects_nul_anywhere_in_path() {
+        // Regression: only a trailing NUL was refused, so an
+        // interior NUL pasted into the dialog (or already stored
+        // from a hand-edited file) was kept on OK — and playback
+        // then inlined nothing silently, since no filesystem
+        // allows a NUL in a file name. A stored NUL combined with
+        // a spelling the field cannot hold (CR/LF, padding,
+        // quotes) also slipped the gated trailing-NUL check on an
+        // untouched OK. All refuse now, command untouched; a tab
+        // or line break alone (legal file-name characters) stays
+        // accepted, preserved verbatim when untouched.
+        for stored in [
+            "child\0evil.mcr",
+            "\0child.mcr",
+            "child.mcr\0",
+            "\"child\0evil.mcr\"",
+            " child\0evil.mcr ",
+            "dir/child\0\r\nmacro.mcr",
+        ] {
+            let cmd = shared(PlayMacroCommand {
+                filename: stored.into(),
+            });
+            // The form hands an LF back as a space, CR kept.
+            let draft = PlayMacroDraft {
+                path: stored.replace('\n', " "),
+            };
+            assert!(
+                matches!(draft.commit(&cmd), Err(DialogReject::Message(_))),
+                "stored {stored:?} must be rejected on untouched OK"
+            );
+            assert!(matches!(
+                fields(&cmd),
+                EditDialogFields::PlayMacro(ref f) if f.filename == stored
+            ));
+        }
+        // A NUL this OK introduces into a clean command refuses too.
+        let cmd = shared(PlayMacroCommand {
+            filename: "orig.mcr".into(),
+        });
+        assert!(matches!(
+            PlayMacroDraft {
+                path: "child\0evil.mcr".into()
+            }
+            .commit(&cmd),
+            Err(DialogReject::Message(_))
+        ));
+        for ok in ["/tmp/my\tfile.mcr", "dir/child\r\nmacro.mcr"] {
+            let cmd = shared(PlayMacroCommand {
+                filename: ok.into(),
+            });
+            PlayMacroDraft {
+                path: ok.replace('\n', " "),
+            }
+            .commit(&cmd)
+            .unwrap();
+            assert!(matches!(
+                fields(&cmd),
+                EditDialogFields::PlayMacro(ref f) if f.filename == ok
+            ));
+        }
     }
 
     #[test]

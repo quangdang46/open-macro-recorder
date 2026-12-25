@@ -346,6 +346,22 @@ impl MacroCommandsCollection {
         // specified behaviour, and optional-child macros rely on it.)
         if self.inline_play_macro {
             if let Some(path) = play_macro_path {
+                // A NUL in the stored path (hand-edited file; the
+                // edit dialog refuses it) can name no file on any
+                // filesystem, so this is not the silent
+                // optional-child case below: the child can never
+                // run, however the macro is played. Report it like
+                // the truncation guards instead of inlining nothing
+                // silently. The echoed path spells the NUL out —
+                // a raw one would truncate the warning itself at
+                // the first C-string boundary it crosses.
+                if path.contains('\0') {
+                    self.warn_play_macro_truncated(
+                        &path.replace('\0', "\\0"),
+                        "its path contains a NUL character, so no such file can exist",
+                    );
+                    return;
+                }
                 if depth >= Self::PLAY_MACRO_MAX_DEPTH {
                     self.warn_play_macro_truncated(&path, "the nesting depth limit was reached");
                     return;
@@ -1088,6 +1104,32 @@ mod tests {
         c.add(play("child.mcr"));
         c.add(play("child.mcr"));
         assert!(warnings.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn play_macro_nul_path_warns_once_and_inlines_nothing() {
+        // Regression: a stored PLAY MACRO path carrying an
+        // embedded NUL (hand-edited file) can name no file on any
+        // filesystem, but playback inlined nothing silently —
+        // indistinguishable from a missing optional child, so the
+        // user believed the child had run. It now warns once
+        // (the echoed path spells the NUL out instead of
+        // truncating the warning) and still inlines nothing; a
+        // merely missing child stays silent, as pinned above.
+        let warnings = Arc::new(Mutex::new(Vec::new()));
+        let w = warnings.clone();
+        let mut c = MacroCommandsCollection::new();
+        c.set_message_handler(move |msg| w.lock().unwrap().push(msg.to_string()));
+        c.set_parser(parser(&[("child.mcr", vec![label("inner")])]));
+        c.add(play("child\0evil.mcr"));
+        c.add(play("\0child.mcr"));
+        c.add(play("missing.mcr"));
+        assert_eq!(c.len(), 3, "rows kept, nothing inlined");
+        let w = warnings.lock().unwrap();
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(w[0].contains(r#"PLAY MACRO "child\0evil.mcr""#), "{}", w[0]);
+        assert!(w[0].contains("NUL"), "{}", w[0]);
+        assert!(!w[0].contains('\0'), "{}", w[0]);
     }
 
     #[test]
