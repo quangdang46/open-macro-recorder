@@ -1522,20 +1522,22 @@ pub struct RepeatDraft {
 }
 
 impl RepeatDraft {
-    /// `EditRepeatForm_Load` — the specified sets `rbPrompt`, `rbClipboard`,
-    /// `rbNumber = !prompt && !clipboard`, then `rbRandom`; radio-group
-    /// mutual exclusion makes the LAST checked radio win, giving the
-    /// priority random > clipboard > prompt > number.
+    /// `EditRepeatForm_Load` — a hand-edited file can carry several
+    /// mode flags at once, but playback resolves exactly one, in
+    /// prompt > clipboard > random order. Show that effective mode:
+    /// picking a different radio here made the dialog describe a
+    /// mode playback never runs, and an unchanged OK then silently
+    /// rewrote the command to that other mode.
     pub fn load(cmd: &dyn MacroCommand) -> Option<Self> {
         let EditDialogFields::Repeat(f) = cmd.edit_dialog_fields()? else {
             return None;
         };
-        let repeat_mode = if f.random_number_repeats {
-            3
+        let repeat_mode = if f.prompt_number_repeats {
+            1
         } else if f.clipboard_number_repeats {
             2
-        } else if f.prompt_number_repeats {
-            1
+        } else if f.random_number_repeats {
+            3
         } else {
             0
         };
@@ -4840,7 +4842,11 @@ mod tests {
         assert_eq!(d.repeat_mode, 0);
         assert_eq!(d.repeat_count, 5);
 
-        // Random mode wins the load priority and zeroes RepeatCount on save.
+        // Several mode flags at once (hand-edited file): the dialog
+        // shows the mode playback actually resolves — prompt first,
+        // then clipboard, then random — so an unchanged OK keeps
+        // that effective mode instead of silently switching to
+        // another one. Saving still zeroes RepeatCount.
         let mut cmd = RepeatCommand::new();
         cmd.repeat_count = 9;
         cmd.set_prompt_number_repeats(true);
@@ -4849,7 +4855,7 @@ mod tests {
         cmd.random_repeats_upper_limit = 42;
         let shared_cmd = shared(cmd);
         let d = RepeatDraft::load(&*lock_command(&shared_cmd).unwrap()).unwrap();
-        assert_eq!(d.repeat_mode, 3);
+        assert_eq!(d.repeat_mode, 1);
         assert_eq!(d.random_upper_limit, 42);
 
         d.commit(&shared_cmd).unwrap();
@@ -4857,16 +4863,36 @@ mod tests {
         assert!(matches!(
             guard.edit_dialog_fields(),
             Some(EditDialogFields::Repeat(ref f))
-                if f.random_number_repeats
-                    && !f.prompt_number_repeats
+                if f.prompt_number_repeats
                     && !f.clipboard_number_repeats
-                    && f.repeat_count == 0 // setter zeroed it like the C#
+                    && !f.random_number_repeats
+                    && f.repeat_count == 0 // setter zeroed it
                     && f.random_repeats_upper_limit == 42
         ));
         assert_eq!(
             guard.to_line(),
-            "REPEAT : 0 : 0 : 0 : Enter the number of iterations: : 1 : 42"
+            "REPEAT : 0 : 1 : 0 : Enter the number of iterations: : 0 : 42"
         );
+        drop(guard);
+
+        // Clipboard + random (no prompt): clipboard is the mode
+        // playback resolves, so it is the one shown.
+        let mut cmd = RepeatCommand::new();
+        cmd.set_clipboard_number_repeats(true);
+        cmd.set_random_number_repeats(true);
+        cmd.random_repeats_upper_limit = 7;
+        let shared_cmd = shared(cmd);
+        let d = RepeatDraft::load(&*lock_command(&shared_cmd).unwrap()).unwrap();
+        assert_eq!(d.repeat_mode, 2);
+        d.commit(&shared_cmd).unwrap();
+        assert!(matches!(
+            fields(&shared_cmd),
+            EditDialogFields::Repeat(ref f)
+                if f.clipboard_number_repeats
+                    && !f.prompt_number_repeats
+                    && !f.random_number_repeats
+                    && f.random_repeats_upper_limit == 7
+        ));
     }
 
     #[test]
