@@ -67,6 +67,16 @@
 //!   Delete + recreate of the watched file queues the same
 //!   prompt (`Create`), since hard-link recreation and
 //!   unlink + symlink retargeting raise no `Modify` event.
+//!   The opened spelling is the stable identity across a
+//!   retarget: declining that prompt acknowledges the new
+//!   target's bytes and re-arms the watch onto it (edits there
+//!   prompt again), a re-arm onto the new target inherits the
+//!   known content like a same-file re-arm, and the dirty-Save
+//!   comparison still runs against the last known bytes —
+//!   keying any of those on the canonical target alone dropped
+//!   the decline, stranded the watch on the old target, and
+//!   let a dirty Save write through the link over a version
+//!   nobody had acknowledged.
 //! - Renaming/deleting the watched file's parent directory strands
 //!   the OS watch on the old inode; the parent-gone event marks the
 //!   watcher dead (and `sync_file_watch` also compares the parent
@@ -356,6 +366,19 @@ where
 /// How long a self-write suppression entry stays valid — echoes arrive
 /// within milliseconds; anything older is treated as external.
 const SELF_WRITE_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Test seam: drop `path`'s cached canonicalisation so the next
+/// [`canon`] re-probes, as it would once `CANON_CACHE_TTL` lapses
+/// between operations (a prompt answered, or a save made, minutes
+/// after the open that cached the spelling).
+#[cfg(test)]
+pub(crate) fn forget_canon_cache_for_test(path: &Path) {
+    let spelling = lexical(path);
+    let mut guard = CANON_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(st) = guard.as_mut() {
+        st.cache.remove(&spelling);
+    }
+}
 
 /// Owns the `notify` watcher plus the queues shared with the UI thread.
 pub struct FileWatch {
@@ -2013,7 +2036,12 @@ impl FileWatch {
         new_bytes: &[u8],
     ) -> Option<Option<Vec<u8>>> {
         let key = canon(path);
-        if self.watched != key {
+        // The opened spelling, not just the canonical target at
+        // arm time: after a symlink retarget the link canonicalises
+        // to the new target while `watched` still names the old
+        // one, and bailing out here let a dirty Save write through
+        // the link over content nobody had acknowledged.
+        if self.watched != key && !self.matches_opened_path(path) {
             return None;
         }
         let known = {
@@ -2021,6 +2049,8 @@ impl FileWatch {
             writes
                 .get(&key)
                 .or_else(|| writes.get(&lexical(path)))
+                .or_else(|| writes.get(&self.watched))
+                .or_else(|| self.alias.as_ref().and_then(|alias| writes.get(alias)))
                 .map(|(bytes, _)| bytes.clone())?
         };
         match std::fs::metadata(path) {
@@ -2069,12 +2099,21 @@ impl FileWatch {
             writes.insert(lexical_key.clone(), (content.to_vec(), now));
             writes.insert(key.clone(), (content.to_vec(), now));
         }
-        if read_macro_bytes_bounded(path, content.len() as u64).is_some_and(|cur| cur == content)
-        {
+        if read_macro_bytes_bounded(path, content.len() as u64).is_some_and(|cur| cur == content) {
             self.pending
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .retain(|p| p != &key && p != &lexical_key && canon(p) != key);
+                // Also drop queued spellings of the opened path
+                // itself (a rescan queues the old canonical target
+                // after a retarget): the disk holds exactly the
+                // acknowledged bytes, so every such prompt is a
+                // duplicate of this change.
+                .retain(|p| {
+                    p != &key
+                        && p != &lexical_key
+                        && canon(p) != key
+                        && !self.matches_opened_path(p)
+                });
         }
     }
 
@@ -2136,6 +2175,38 @@ impl FileWatch {
 
     pub fn watched_path(&self) -> &Path {
         &self.watched
+    }
+
+    /// Whether `path` spells the file this watcher was armed for:
+    /// the canonical target, the as-opened alias, or either with
+    /// the parent canonicalised (the spelling notify events and
+    /// queued prompts carry). This is the identity that survives
+    /// a symlink retarget — `canon(path)` then names the NEW
+    /// target and no longer equals `watched`, so comparisons
+    /// keyed on the canonical target alone (decline, dirty-Save
+    /// guard, re-arm inheritance) must go through here instead.
+    pub(crate) fn matches_opened_path(&self, path: &Path) -> bool {
+        let spelling = lexical(path);
+        if spelling == self.watched || self.alias.as_deref() == Some(spelling.as_path()) {
+            return true;
+        }
+        // Parent-canonicalised form (final component unresolved,
+        // like `event_candidate`): a queued prompt for a link in a
+        // symlinked directory spells the parent resolved, while
+        // the alias keeps the as-opened parent.
+        let parent_canon = |p: &Path| match (p.parent(), p.file_name()) {
+            (Some(parent), Some(name)) if !parent.as_os_str().is_empty() => {
+                canon(parent).join(name)
+            }
+            _ => p.to_path_buf(),
+        };
+        let candidate = parent_canon(&spelling);
+        candidate == self.watched
+            || self
+                .alias
+                .as_deref()
+                .is_some_and(|alias| candidate == parent_canon(alias))
+            || canon(path) == self.watched
     }
 
     /// Carry a replaced watcher's queued prompts and known

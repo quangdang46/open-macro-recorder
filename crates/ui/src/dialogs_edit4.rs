@@ -1852,8 +1852,48 @@ impl UrlDraft {
         let rest = url
             .strip_prefix("http://")
             .or_else(|| url.strip_prefix("https://"));
+        // Something after the scheme is not enough: the authority
+        // must name a host a browser can open. `https://?q=1`,
+        // `https://:8080/`, `https://user@/` and a host with a
+        // space in it were stored as valid and only failed at
+        // playback, as did a non-numeric or out-of-range port.
+        // Spaces later in the address (path/query) stay accepted,
+        // as do userinfo, an empty port and a bracketed IPv6 host.
+        fn authority_names_a_host(rest: &str) -> bool {
+            let authority = rest.split(['/', '\\', '?', '#']).next().unwrap_or(rest);
+            if authority.is_empty() || authority.chars().any(char::is_whitespace) {
+                return false;
+            }
+            let host_port = authority.rsplit('@').next().unwrap_or(authority);
+            let port_ok = |port: Option<&str>| match port {
+                None | Some("") => true,
+                Some(port) => {
+                    port.bytes().all(|b| b.is_ascii_digit())
+                        && port.parse::<u32>().is_ok_and(|port| port <= 65_535)
+                }
+            };
+            if let Some(bracketed) = host_port.strip_prefix('[') {
+                let Some((host, after)) = bracketed.split_once(']') else {
+                    return false;
+                };
+                if host.is_empty() {
+                    return false;
+                }
+                return match after {
+                    "" => true,
+                    _ => after
+                        .strip_prefix(':')
+                        .is_some_and(|port| port_ok(Some(port))),
+                };
+            }
+            let (host, port) = match host_port.split_once(':') {
+                Some((host, port)) => (host, Some(port)),
+                None => (host_port, None),
+            };
+            !host.is_empty() && !host.contains(['[', ']']) && port_ok(port)
+        }
         let web_address =
-            rest.is_some_and(|rest| !rest.is_empty()) && !url.chars().any(char::is_control);
+            rest.is_some_and(authority_names_a_host) && !url.chars().any(char::is_control);
         // The preserved-target arm still refuses what playback
         // itself refuses (a NUL, a control character inside a
         // URL-shaped target) and what the macro file cannot
@@ -5584,6 +5624,16 @@ mod tests {
             ("https://example.com/a?b=c#d", "https://example.com/a?b=c#d"),
             // Spaces and unicode/IDN in the address stay accepted.
             ("https://münchen.example/a b", "https://münchen.example/a b"),
+            // Userinfo, a port (empty included), a bracketed IPv6
+            // host and a backslash path separator are all real
+            // addresses a browser opens.
+            (
+                "https://user:pass@example.com:8080/a",
+                "https://user:pass@example.com:8080/a",
+            ),
+            ("https://example.com:/a", "https://example.com:/a"),
+            ("https://[::1]:8080/a", "https://[::1]:8080/a"),
+            ("https://example.com\\a", "https://example.com\\a"),
             // A quote inside the URL is data: kept, padding aside.
             (
                 "  https://example.com/?q=\"x\"  ",
@@ -5622,6 +5672,17 @@ mod tests {
             "xhttp://example.com",
             "example.com/http",
             "https://",
+            // A non-empty tail is not an address: no host (only a
+            // query/fragment/port), whitespace inside the host, or
+            // a non-numeric / out-of-range port can never open, so
+            // storing it only defers the failure to playback.
+            "https://?q=1",
+            "https://#frag",
+            "https://:8080/path",
+            "https://user@/path",
+            "https://exa mple.com/path",
+            "https://example.com:abc/path",
+            "https://example.com:99999/path",
             "https://good.example\t@evil.example",
             "https://example.com/\0evil",
             // Quote spellings the paste cleanup does not unwrap

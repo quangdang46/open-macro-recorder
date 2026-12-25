@@ -2382,7 +2382,9 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                     ) == dialog_shell::NativeMessageResult::Yes;
                     if !reload {
                         if let Some(bytes) = &declined_bytes {
-                            ctx.state.borrow().note_file_watch_declined(&changed, bytes);
+                            ctx.state
+                                .borrow_mut()
+                                .note_file_watch_declined(&changed, bytes);
                         }
                     }
                     if reload {
