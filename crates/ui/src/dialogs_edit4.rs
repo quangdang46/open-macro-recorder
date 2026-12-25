@@ -18,7 +18,10 @@
 //! spec-faithful quirks preserved:
 //! - `SaveCommand` trim/store split per form: COMMENT/LABEL/MESSAGE BOX/
 //!   IF MESSAGE store `Text.Trim()`; GOTO/RAS store the control text
-//!   VERBATIM (only the emptiness check trims); PLAY MACRO/OPEN URL
+//!   VERBATIM (only the emptiness check trims). An untouched stored
+//!   value keeps its padding — and a whitespace-only stored value
+//!   survives OK — instead of being trimmed away or rejected as
+//!   blank; newly entered blank text still rejects. PLAY MACRO/OPEN URL
 //!   strip a quoted/padded paste spelling before storing; RUN
 //!   CSHARP stores `Text.Trim()`; IF CLIPBOARD stores the raw text.
 //! - Single-line editors sanitize pasted CRLF on save
@@ -308,6 +311,51 @@ fn notify_request_plain_error(hooks: &EditDialogHooks) {
     }
 }
 
+/// Whether a single-line field still shows a stored whitespace-only
+/// value untouched. Such a value is real stored data — a COMMENT's
+/// text, or a LABEL/GOTO pair whose name is spaces, round-trips
+/// through the macro file and the pair still matches at playback —
+/// so an untouched OK must keep it instead of rejecting it as blank
+/// and trapping the dialog until the value is changed. The form
+/// hands a stored LF back as a space (the CR is kept), so that
+/// spelling counts as untouched too; editing the value into
+/// different whitespace, typing whitespace over a non-blank stored
+/// value, and the empty insert default all still reject.
+fn untouched_whitespace_single_line(prev: &str, field: &str) -> bool {
+    !prev.is_empty()
+        && prev.trim().is_empty()
+        && (field == prev || field == prev.replace('\n', " "))
+}
+
+/// Resolve a MESSAGE BOX / IF MESSAGE field against the stored
+/// text it was loaded from. `None` is the blank rejection.
+///
+/// The stored text may carry leading/trailing padding or blank
+/// lines (a hand-edited or shared macro file; playback shows the
+/// text exactly as stored, and it round-trips through the file),
+/// but `SaveCommand` trims, so a plain OK used to silently rewrite
+/// it trimmed — and a whitespace-only stored text was rejected as
+/// blank outright, trapping the dialog. Judging "untouched" by the
+/// trimmed, CRLF-normalised spelling (the form returns LF for a
+/// stored CRLF) keeps the stored text verbatim on such an OK, like
+/// the preserved single-line fields; a whitespace-only text counts
+/// as untouched only while the field still holds that exact
+/// whitespace, so newly entered blank text still rejects.
+fn message_text_to_store(prev: &str, field: &str) -> Option<String> {
+    let normalized = multiline_text(field.trim());
+    if normalized.is_empty() {
+        let untouched_whitespace = !prev.is_empty()
+            && prev.trim().is_empty()
+            && multiline_text(field) == multiline_text(prev);
+        return untouched_whitespace.then(|| prev.to_string());
+    }
+    if normalized == multiline_text(prev.trim()) {
+        Some(prev.to_string())
+    } else {
+        Some(normalized)
+    }
+}
+
 // ===========================================================================
 // COMMENT — EditCommentForm / CommentCommand
 // ===========================================================================
@@ -373,7 +421,9 @@ impl CommentDraft {
         let comment = preserved_single_line_field(&prev.text, &self.text, |text| {
             comment_text(text).trim().to_string()
         });
-        if comment.normalized.is_empty() {
+        if comment.normalized.is_empty()
+            && !untouched_whitespace_single_line(&prev.text, &self.text)
+        {
             return Err(DialogReject::MessageFocused {
                 text: INVALID_COMMENT_MESSAGE,
                 focus: "comment",
@@ -536,12 +586,6 @@ impl GotoDraft {
             Some(EditDialogFields::Goto(f)) => f,
             _ => return Err(DialogReject::WrongCommand),
         };
-        if self.label_name.trim().is_empty() {
-            return Err(DialogReject::MessageFocused {
-                text: INVALID_LABEL_MESSAGE,
-                focus: "label",
-            });
-        }
         // No separator check: GOTO is a raw last field whose
         // loader re-joins the tail, and the writer's sacrificial
         // suffix carries a trailing " :" / lone ":" — any label
@@ -549,6 +593,14 @@ impl GotoDraft {
         // the loader strips as line-boundary padding (and LABEL
         // refuses it too, so the pair stays matchable).
         let label = preserved_text_field(&prev.label_name, &self.label_name);
+        if self.label_name.trim().is_empty()
+            && !untouched_whitespace_single_line(&prev.label_name, &self.label_name)
+        {
+            return Err(DialogReject::MessageFocused {
+                text: INVALID_LABEL_MESSAGE,
+                focus: "label",
+            });
+        }
         if label.needs_representability_check() {
             reject_trailing_nul(&label.stored)?;
         }
@@ -853,21 +905,21 @@ impl IfMessageDraft {
     }
 
     /// `SaveCommand` — `Trim()==""` rejected; the TRIMMED text stored.
+    /// An untouched stored text keeps its padding/blank lines (or
+    /// its whitespace-only spelling) verbatim — see
+    /// [`message_text_to_store`].
     pub fn apply(&self, cmd: &mut dyn MacroCommand) -> Result<(), DialogReject> {
-        if !matches!(
-            cmd.edit_dialog_fields(),
-            Some(EditDialogFields::IfMessage(_))
-        ) {
-            return Err(DialogReject::WrongCommand);
-        }
-        let text = self.message_text.trim();
-        if text.is_empty() {
+        let prev = match cmd.edit_dialog_fields() {
+            Some(EditDialogFields::IfMessage(f)) => f,
+            _ => return Err(DialogReject::WrongCommand),
+        };
+        let Some(message_text) = message_text_to_store(&prev.message_text, &self.message_text)
+        else {
             return Err(DialogReject::MessageFocused {
                 text: INVALID_TEXT_MESSAGE,
                 focus: "message",
             });
-        }
-        let message_text = multiline_text(text);
+        };
         reject_escaped_last_field_unrepresentable(&message_text)?;
         cmd.apply_edit_dialog_fields(&EditDialogFields::IfMessage(IfMessageDialogFields {
             message_text,
@@ -949,7 +1001,9 @@ impl LabelDraft {
             _ => return Err(DialogReject::WrongCommand),
         };
         let label = preserved_trimmed_field(&prev.label_name, &self.label_name);
-        if label.normalized.is_empty() {
+        if label.normalized.is_empty()
+            && !untouched_whitespace_single_line(&prev.label_name, &self.label_name)
+        {
             return Err(DialogReject::MessageFocused {
                 text: INVALID_LABEL_MESSAGE,
                 focus: "label",
@@ -1009,21 +1063,21 @@ impl MessageBoxDraft {
     }
 
     /// `SaveCommand` — `Trim()==""` rejected; the TRIMMED text stored.
+    /// An untouched stored text keeps its padding/blank lines (or
+    /// its whitespace-only spelling) verbatim — see
+    /// [`message_text_to_store`].
     pub fn apply(&self, cmd: &mut dyn MacroCommand) -> Result<(), DialogReject> {
-        if !matches!(
-            cmd.edit_dialog_fields(),
-            Some(EditDialogFields::MessageBox(_))
-        ) {
-            return Err(DialogReject::WrongCommand);
-        }
-        let text = self.message_text.trim();
-        if text.is_empty() {
+        let prev = match cmd.edit_dialog_fields() {
+            Some(EditDialogFields::MessageBox(f)) => f,
+            _ => return Err(DialogReject::WrongCommand),
+        };
+        let Some(message_text) = message_text_to_store(&prev.message_text, &self.message_text)
+        else {
             return Err(DialogReject::MessageFocused {
                 text: INVALID_TEXT_MESSAGE,
                 focus: "message",
             });
-        }
-        let message_text = multiline_text(text);
+        };
         reject_escaped_last_field_unrepresentable(&message_text)?;
         cmd.apply_edit_dialog_fields(&EditDialogFields::MessageBox(MessageBoxDialogFields {
             message_text,
@@ -4582,6 +4636,208 @@ mod tests {
                 focus: "message",
             })
         );
+    }
+
+    #[test]
+    fn untouched_padded_and_whitespace_text_survives_ok() {
+        // Stored padding/blank lines and whitespace-only text are
+        // real data: they round-trip through the macro file (the
+        // lines below parse back byte-identically) and playback
+        // shows/matches them exactly as stored. An untouched OK
+        // must keep them instead of trimming the padding away or
+        // rejecting the whitespace-only value as blank and trapping
+        // the dialog. The form returns LF for a stored CRLF in the
+        // multiline editors, and a space for a stored LF in the
+        // single-line ones; both still count as untouched.
+        for line in [
+            "MESSAGE BOX :   hello  ",
+            "MESSAGE BOX :    ",
+            "IF MESSAGE :   continue?  ",
+            "IF MESSAGE :    ",
+            "COMMENT :    ",
+            "LABEL :    ",
+            "GOTO :    ",
+        ] {
+            let back = mcr::parse_commands(&format!("{line}\n")).unwrap();
+            assert_eq!(back.len(), 1, "{line:?}");
+            assert_eq!(lock_command(&back[0]).unwrap().to_line(), line);
+        }
+
+        for (stored, from_form) in [
+            ("  hello  ", "  hello  "),
+            ("\r\nhello\r\n", "\nhello\n"),
+            (" ", " "),
+            ("\t", "\t"),
+            (" \r\n ", " \n "),
+            ("\u{00A0}", "\u{00A0}"),
+        ] {
+            let cmd = shared(MessageBoxCommand {
+                message_text: stored.into(),
+            });
+            MessageBoxDraft {
+                message_text: from_form.into(),
+            }
+            .commit(&cmd)
+            .unwrap_or_else(|e| panic!("MESSAGE BOX stored {stored:?} untouched OK: {e:?}"));
+            assert!(
+                matches!(
+                    fields(&cmd),
+                    EditDialogFields::MessageBox(ref f) if f.message_text == stored
+                ),
+                "MESSAGE BOX stored {stored:?} must be kept verbatim"
+            );
+
+            let cmd = shared(IfMessageCommand {
+                message_text: stored.into(),
+            });
+            IfMessageDraft {
+                message_text: from_form.into(),
+            }
+            .commit(&cmd)
+            .unwrap_or_else(|e| panic!("IF MESSAGE stored {stored:?} untouched OK: {e:?}"));
+            assert!(
+                matches!(
+                    fields(&cmd),
+                    EditDialogFields::IfMessage(ref f) if f.message_text == stored
+                ),
+                "IF MESSAGE stored {stored:?} must be kept verbatim"
+            );
+        }
+
+        for (stored, from_form) in [
+            ("   ", "   "),
+            ("\t", "\t"),
+            ("\u{00A0}", "\u{00A0}"),
+            (" \r\n ", " \r  "),
+        ] {
+            let cmd = shared(CommentCommand {
+                text: stored.into(),
+            });
+            CommentDraft {
+                text: from_form.into(),
+            }
+            .commit(&cmd)
+            .unwrap_or_else(|e| panic!("COMMENT stored {stored:?} untouched OK: {e:?}"));
+            assert!(
+                matches!(
+                    fields(&cmd),
+                    EditDialogFields::Comment(ref f) if f.text == stored
+                ),
+                "COMMENT stored {stored:?} must be kept verbatim"
+            );
+
+            let cmd = shared(LabelCommand {
+                label_name: stored.into(),
+            });
+            LabelDraft {
+                label_name: from_form.into(),
+            }
+            .commit(&cmd)
+            .unwrap_or_else(|e| panic!("LABEL stored {stored:?} untouched OK: {e:?}"));
+            assert!(
+                matches!(
+                    fields(&cmd),
+                    EditDialogFields::Label(ref f) if f.label_name == stored
+                ),
+                "LABEL stored {stored:?} must be kept verbatim"
+            );
+
+            let cmd = shared(GotoCommand {
+                label_name: stored.into(),
+            });
+            GotoDraft {
+                label_name: from_form.into(),
+                label_index: -1,
+            }
+            .commit(&cmd)
+            .unwrap_or_else(|e| panic!("GOTO stored {stored:?} untouched OK: {e:?}"));
+            assert!(
+                matches!(
+                    fields(&cmd),
+                    EditDialogFields::Goto(ref f) if f.label_name == stored
+                ),
+                "GOTO stored {stored:?} must be kept verbatim"
+            );
+        }
+
+        // Newly entered blank text still rejects everywhere:
+        // editing a stored whitespace value into different
+        // whitespace, typing whitespace over a stored word, and
+        // the empty insert default alike.
+        let mb = shared(MessageBoxCommand {
+            message_text: " ".into(),
+        });
+        for edited in ["  ", "\t", ""] {
+            assert_eq!(
+                MessageBoxDraft {
+                    message_text: edited.into()
+                }
+                .commit(&mb),
+                Err(DialogReject::MessageFocused {
+                    text: INVALID_TEXT_MESSAGE,
+                    focus: "message",
+                }),
+                "MESSAGE BOX edited blank {edited:?} must reject"
+            );
+        }
+        let im = shared(IfMessageCommand {
+            message_text: "continue?".into(),
+        });
+        assert!(matches!(
+            IfMessageDraft {
+                message_text: "   ".into()
+            }
+            .commit(&im),
+            Err(DialogReject::MessageFocused {
+                focus: "message",
+                ..
+            })
+        ));
+        let comment = shared(CommentCommand { text: " ".into() });
+        for edited in ["  ", ""] {
+            assert!(matches!(
+                CommentDraft {
+                    text: edited.into()
+                }
+                .commit(&comment),
+                Err(DialogReject::MessageFocused {
+                    focus: "comment",
+                    ..
+                })
+            ));
+        }
+        let label = shared(LabelCommand {
+            label_name: String::new(),
+        });
+        assert!(matches!(
+            LabelDraft {
+                label_name: "   ".into()
+            }
+            .commit(&label),
+            Err(DialogReject::MessageFocused { focus: "label", .. })
+        ));
+        let goto = shared(GotoCommand {
+            label_name: " ".into(),
+        });
+        for edited in ["  ", ""] {
+            assert!(matches!(
+                GotoDraft {
+                    label_name: edited.into(),
+                    label_index: -1,
+                }
+                .commit(&goto),
+                Err(DialogReject::MessageFocused { focus: "label", .. })
+            ));
+        }
+        // Every rejected commit left its command untouched.
+        assert!(matches!(
+            fields(&mb),
+            EditDialogFields::MessageBox(ref f) if f.message_text == " "
+        ));
+        assert!(matches!(
+            fields(&goto),
+            EditDialogFields::Goto(ref f) if f.label_name == " "
+        ));
     }
 
     // -- PLAY MACRO ----------------------------------------------------------
