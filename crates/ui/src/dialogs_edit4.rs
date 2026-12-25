@@ -742,18 +742,34 @@ impl IfCurIterDraft {
     /// rejects unparseable text and keeps the dialog open, like the
     /// edit1/edit2 dialogs (E1).
     pub fn apply(&self, cmd: &mut dyn MacroCommand) -> Result<(), DialogReject> {
-        if !matches!(
-            cmd.edit_dialog_fields(),
-            Some(EditDialogFields::IfCurIter(_))
-        ) {
-            return Err(DialogReject::WrongCommand);
-        }
-        let iteration = crate::dialogs_edit1::parse_clamped(
-            &self.iteration_text,
-            IF_ITER_MIN,
-            IF_ITER_MAX,
-            "Iteration number",
-        )?;
+        let prev = match cmd.edit_dialog_fields() {
+            Some(EditDialogFields::IfCurIter(f)) => f,
+            _ => return Err(DialogReject::WrongCommand),
+        };
+        // A stored number outside the control range loads clamped
+        // for display, and playback compares/modulos the stored
+        // value itself (0 with MOD is its own error path, a number
+        // past the max can still be reached by a long repeat). An
+        // untouched field still holds exactly that clamped text, so
+        // a no-op OK — or one only toggling MOD — must not silently
+        // rewrite it to the bound, like the mouse dialog's
+        // coordinate preservation. Edited text parses and clamps.
+        let iteration = if !(IF_ITER_MIN..=IF_ITER_MAX).contains(&prev.iteration_number)
+            && self.iteration_text
+                == prev
+                    .iteration_number
+                    .clamp(IF_ITER_MIN, IF_ITER_MAX)
+                    .to_string()
+        {
+            prev.iteration_number
+        } else {
+            crate::dialogs_edit1::parse_clamped(
+                &self.iteration_text,
+                IF_ITER_MIN,
+                IF_ITER_MAX,
+                "Iteration number",
+            )?
+        };
         cmd.apply_edit_dialog_fields(&EditDialogFields::IfCurIter(IfCurIterDialogFields {
             iteration_number: iteration,
             mod_flag: self.mod_check,
@@ -4298,44 +4314,46 @@ mod tests {
     }
 
     #[test]
-    fn if_cur_iter_lower_bound_clamp_and_ok_writeback() {
-        // T4 clamp sweep (audit w4 §4.4 / w3-edit-flow-e2e F1): the specified
-        // `numericUpDown1.Value = IterationNumber` setter THROWS on
-        // stored values outside 1..=100000 and the dialog fails to open;
-        // this implementation clamps on load and a later OK writes the CLAMPED
-        // value back — a silent .mcr rewrite.
-        for stored in [0_i64, -5] {
+    fn if_cur_iter_out_of_range_stored_kept_on_untouched_ok() {
+        // A stored number outside 1..=100000 loads clamped for
+        // display, but playback uses the stored value itself — an
+        // untouched OK (or one only toggling MOD) must not silently
+        // rewrite it to the bound. Edited text clamps as before.
+        for stored in [0_i64, -5, 500_000] {
             let cmd = shared(IfCurIterCommand {
                 iteration_number: stored,
                 mod_flag: false,
             });
-            let d = IfCurIterDraft::load(&*lock_command(&cmd).unwrap()).unwrap();
-            assert_eq!(d.iteration, IF_ITER_MIN, "stored {stored} clamps to min");
-            // OK commits the clamped draft verbatim (`apply` does not
-            // re-clamp — the draft IS the already-clamped control value).
+            let mut d = IfCurIterDraft::load(&*lock_command(&cmd).unwrap()).unwrap();
+            assert_eq!(
+                d.iteration,
+                stored.clamp(IF_ITER_MIN, IF_ITER_MAX),
+                "stored {stored} clamps for display"
+            );
+            d.mod_check = true; // toggling MOD alone keeps the number
             d.commit(&cmd).unwrap();
             assert!(matches!(
                 fields(&cmd),
-                EditDialogFields::IfCurIter(ref f) if f.iteration_number == IF_ITER_MIN
+                EditDialogFields::IfCurIter(ref f)
+                    if f.iteration_number == stored && f.mod_flag
             ));
+            assert_eq!(
+                lock_command(&cmd).unwrap().to_line(),
+                format!("IF ITERATION EQUALS : {stored} : 1")
+            );
         }
-        // Upper bound write-back (the 500_000 -> 100_000 direction is
-        // pinned by `if_cur_iter_load_clamps_and_apply_writes_both`).
+        // Editing the text opts back into parse-and-clamp.
         let cmd = shared(IfCurIterCommand {
             iteration_number: 500_000,
             mod_flag: false,
         });
-        let d = IfCurIterDraft::load(&*lock_command(&cmd).unwrap()).unwrap();
-        assert_eq!(d.iteration, IF_ITER_MAX);
+        let mut d = IfCurIterDraft::load(&*lock_command(&cmd).unwrap()).unwrap();
+        d.iteration_text = "500001".into();
         d.commit(&cmd).unwrap();
         assert!(matches!(
             fields(&cmd),
             EditDialogFields::IfCurIter(ref f) if f.iteration_number == IF_ITER_MAX
         ));
-        assert_eq!(
-            lock_command(&cmd).unwrap().to_line(),
-            "IF ITERATION EQUALS : 100000 : 0"
-        );
     }
 
     #[test]
