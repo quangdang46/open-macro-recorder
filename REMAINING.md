@@ -7,6 +7,25 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-26 (merged head
+  3636ad03, targeted green `-j1` under Xvfb: app
+  playback_strip 12/0, ui file_watch_rearm 1/0): the
+  long-reported app playback_strip "flake" was
+  deterministic test wiring (bare HeadlessHost reported
+  stopped, so PAUSE/WAIT tests bailed; 50/50 fail
+  before, 0/50 after, production wiring was correct)
+  plus event-based synchronization in those tests; a
+  same-file file-watch re-arm (dead backend or
+  renamed/recreated parent directory) now inherits
+  queued reload prompts and known content, so a later
+  dirty Save still refuses instead of silently
+  overwriting an unseen external change, and a failed
+  re-arm keeps the old watcher for retry. Residuals:
+  declining a symlink-retarget prompt is not noted
+  (a queued duplicate can re-prompt once); clean Save
+  after re-arm does not proactively prompt; DOC-20,
+  maintainer decisions, glyph/halftone oracle.
+
+- Two more audit slices merged 2026-12-26 (merged head
   fa0f2986, targeted green `-j1` under Xvfb: app 3/0,
   engine 4/0, ui 8/0): a queued RECORD overwrite
   confirm now carries its press generation and drops
