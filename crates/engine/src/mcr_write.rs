@@ -160,13 +160,17 @@ impl Default for CompiledExeSettings {
 /// a byte code (0 = unbound), so a hand-crafted `abortkey=999999`
 /// can never register and must not reach the runner as a phantom
 /// chord that silently never fires — it drops to unbound, exactly
-/// like a garbage `AbortPlayKey` in settings.json. Modifier values
-/// mask to the four real flags (Alt|Control|Shift|Win) so chord
-/// equality/display match what registration arms. Everything the
-/// compiler itself writes (VK 0..=255, mods 0..=15) passes through
-/// untouched.
+/// like a garbage `AbortPlayKey` in settings.json. The LWin/RWin
+/// codes 91/92 drop the same way, as in the settings store: no
+/// capture control can produce them (a bare Win press is the Win
+/// modifier) and they render as "None" there, yet a hand-edited
+/// trailer armed the Win key itself in the runner — an invisible
+/// binding. Modifier values mask to the four real flags
+/// (Alt|Control|Shift|Win) so chord equality/display match what
+/// registration arms. Everything else the compiler itself writes
+/// (VK 0..=255, mods 0..=15) passes through untouched.
 fn sanitize_trailer_vk(vk: i32) -> i32 {
-    if (0..=255).contains(&vk) {
+    if (0..=255).contains(&vk) && vk != 91 && vk != 92 {
         vk
     } else {
         0
@@ -201,7 +205,7 @@ impl CompiledExeSettings {
     /// verbatim produced payload text (`abortkey=-1`,
     /// `abortkeymod=999999`) that the runner read back as a
     /// different value (0 / masked) than the text stated.
-    /// In-range values are byte-identical to the verbatim form.
+    /// Representable values are byte-identical to the verbatim form.
     pub fn trailer_line(&self) -> String {
         format!(
             "abortkey={};abortkeymod={};pausekey={};pausekeymod={};hideplaybox={};blockinput={}",
@@ -1055,5 +1059,54 @@ mod poison_tests {
         assert_eq!(written.abort_play_key, 0);
         assert_eq!(written.pause_play_key_mod.0, 999_999 & 0xF);
         assert!(written.trailer_line().starts_with("abortkey=0;"));
+    }
+
+    #[test]
+    fn trailer_win_key_vks_drop_to_unbound_like_settings_load() {
+        // A hand-edited `abortkey=91`/`pausekey=92` (LWin/RWin)
+        // armed the Win key itself in the runner, while the same
+        // stored VKs heal to unbound in Settings/launcher: no
+        // capture control can produce them (a bare Win press is
+        // the Win modifier) and they render as "None" there, so
+        // the binding was invisible. Every trailer entry point —
+        // parse, apply (the runner path) and the writer-side
+        // conversion/line — drops 91/92 to unbound, modifiers
+        // staying as in the settings store; representable VKs
+        // (incl. the Apps/Menu key 93) pass through per-field.
+        let line = "abortkey=91;abortkeymod=2;pausekey=92;pausekeymod=1";
+        let parsed = parse_compiled_exe_trailer(line).unwrap();
+        assert_eq!(parsed.abort_play_key, 0);
+        assert_eq!(parsed.abort_play_key_mod, HotkeyModifiers::CONTROL);
+        assert_eq!(parsed.pause_play_key, 0);
+        assert_eq!(parsed.pause_play_key_mod, HotkeyModifiers::ALT);
+
+        let mut settings = Settings::default();
+        apply_compiled_exe_trailer(&mut settings, line);
+        assert_eq!(settings.abort_play_key, 0);
+        assert_eq!(settings.abort_play_key_mod, HotkeyModifiers::CONTROL);
+        assert_eq!(settings.pause_play_key, 0);
+        assert_eq!(settings.pause_play_key_mod, HotkeyModifiers::ALT);
+
+        let win = Settings {
+            abort_play_key: 92,
+            pause_play_key: 91,
+            ..Settings::default()
+        };
+        let written = CompiledExeSettings::from(&win);
+        assert_eq!(written.abort_play_key, 0);
+        assert_eq!(written.pause_play_key, 0);
+        let direct = CompiledExeSettings {
+            abort_play_key: 91,
+            pause_play_key: 92,
+            ..CompiledExeSettings::default()
+        };
+        assert!(direct.trailer_line().starts_with("abortkey=0;abortkeymod="));
+        assert!(direct.trailer_line().contains(";pausekey=0;"));
+
+        let ok =
+            parse_compiled_exe_trailer("abortkey=93;abortkeymod=8;pausekey=19;pausekeymod=0")
+                .unwrap();
+        assert_eq!(ok.abort_play_key, 93);
+        assert_eq!(ok.pause_play_key, 19);
     }
 }
