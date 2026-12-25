@@ -1541,23 +1541,32 @@ impl TypeTextDraft {
 
     /// `SaveCommand` — blank rejected; text stored VERBATIM (no trim).
     pub fn apply(&self, cmd: &mut dyn MacroCommand) -> Result<(), DialogReject> {
-        if !matches!(
-            cmd.edit_dialog_fields(),
-            Some(EditDialogFields::PlainText(_))
-        ) {
-            return Err(DialogReject::WrongCommand);
-        }
-        if self.text_value.trim().is_empty() {
-            return Err(DialogReject::MessageFocused {
-                text: INVALID_TEXT_MESSAGE,
-                focus: "text",
-            });
-        }
+        let prev = match cmd.edit_dialog_fields() {
+            Some(EditDialogFields::PlainText(f)) => f,
+            _ => return Err(DialogReject::WrongCommand),
+        };
         // The escape chain stores " : " and line breaks, and the
         // last-field writer keeps a trailing " :" / lone ":" exact,
         // but a literal " :: " or "{#crlf#}" would silently change
         // on save/reload.
         let stored = multiline_text(&self.text_value);
+        // A whitespace-only stored text is real payload, not blank:
+        // it round-trips through the macro file and playback pastes
+        // the spaces/tabs/line break verbatim, so an untouched OK
+        // must keep it instead of trapping the dialog until the
+        // text is changed. Judging "untouched" after the CRLF
+        // normalization covers the form returning LF for a stored
+        // CRLF. Newly entered blank text (including editing a
+        // stored whitespace text into different whitespace, and the
+        // empty insert default) still rejects as before.
+        let untouched_whitespace =
+            !prev.text.is_empty() && stored == multiline_text(&prev.text);
+        if stored.trim().is_empty() && !untouched_whitespace {
+            return Err(DialogReject::MessageFocused {
+                text: INVALID_TEXT_MESSAGE,
+                focus: "text",
+            });
+        }
         reject_escaped_last_field_unrepresentable(&stored)?;
         cmd.apply_edit_dialog_fields(&EditDialogFields::PlainText(
             openrecorder_engine::command::PlainTextDialogFields { text: stored },
@@ -4380,6 +4389,59 @@ mod tests {
                 focus: "text",
             })
         );
+    }
+
+    #[test]
+    fn type_text_untouched_whitespace_only_stored_text_is_kept() {
+        // Whitespace-only text is real payload: it round-trips
+        // through the macro file and playback pastes it verbatim,
+        // so opening such a command and pressing OK untouched must
+        // keep it instead of rejecting it as blank. The form may
+        // return LF for a stored CRLF; that still counts untouched.
+        for (stored, from_form) in [
+            (" ", " "),
+            ("\t", "\t"),
+            (" \t ", " \t "),
+            ("\r\n", "\n"),
+            ("\u{00A0}", "\u{00A0}"),
+        ] {
+            let cmd = shared(TypeTextCommand {
+                text: stored.into(),
+            });
+            TypeTextDraft {
+                text_value: from_form.into(),
+            }
+            .commit(&cmd)
+            .unwrap_or_else(|e| panic!("stored {stored:?} untouched OK rejected: {e:?}"));
+            assert!(
+                matches!(
+                    fields(&cmd),
+                    EditDialogFields::PlainText(ref f) if f.text == stored
+                ),
+                "stored {stored:?} must be kept verbatim"
+            );
+        }
+        // Newly entered blank text still rejects: editing a stored
+        // whitespace text into different whitespace, clearing it,
+        // and the empty insert default alike.
+        let cmd = shared(TypeTextCommand { text: " ".into() });
+        for edited in ["  ", "\t", ""] {
+            assert_eq!(
+                TypeTextDraft {
+                    text_value: edited.into(),
+                }
+                .commit(&cmd),
+                Err(DialogReject::MessageFocused {
+                    text: INVALID_TEXT_MESSAGE,
+                    focus: "text",
+                }),
+                "edited blank {edited:?} must reject"
+            );
+        }
+        assert!(matches!(
+            fields(&cmd),
+            EditDialogFields::PlainText(ref f) if f.text == " "
+        ));
     }
 
     #[test]
