@@ -142,11 +142,15 @@ impl Default for HotkeyEntry {
 /// outside `0..=255` is hand-edited/foreign-store garbage that can
 /// never register (row renders a truncated `"Ctrl+"`, EditHotkey
 /// shows `"None"`/`"?"` yet OK wrote it back, macOS even reported
-/// it registered). Drop it alone to unbound — path/enabled/modifiers
-/// and valid entries (incl. OEM codes and deliberate `vk=0` rows)
-/// survive per-field.
+/// it registered). The LWin/RWin codes (91/92) are the same class:
+/// capture clears a bare Win press and can never produce them, the
+/// capture control renders them as `"None"` (modifiers included),
+/// yet a stored 91/92 committed back untouched and armed the Win
+/// key itself — an invisible binding. Drop either alone to
+/// unbound — path/enabled/modifiers and valid entries (incl. OEM
+/// codes and deliberate `vk=0` rows) survive per-field.
 pub(crate) fn sanitize_hotkey_vk(vk: i32) -> i32 {
-    if (0..=255).contains(&vk) {
+    if (0..=255).contains(&vk) && vk != 91 && vk != 92 {
         vk
     } else {
         0

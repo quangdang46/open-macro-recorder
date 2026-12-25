@@ -4523,6 +4523,63 @@ mod tests {
     }
 
     #[test]
+    fn win_key_vk_draft_never_commits() {
+        // A stored LWin/RWin VK (91/92, hand-edited or imported —
+        // capture clears a bare Win press and can never produce
+        // it) renders as "None" in the capture control, modifiers
+        // included, yet OK wrote it straight back and the runtime
+        // armed the Win key itself: an invisible binding the user
+        // could neither see nor clear from the dialog. Like the
+        // out-of-range garbage above, it seeds and commits as
+        // unbound so display, commit and registration agree; the
+        // store load heals it the same way (with the original
+        // preserved as `.bak` on save), so startup never arms it
+        // either. Path/enabled/modifiers survive per-field.
+        let dir = temp_dir("win-key-vk");
+        let mcr = dir.join("test.mcr");
+        fs::write(&mcr, "Keyboard : A : KeyDown\n").unwrap();
+        let good = mcr.to_string_lossy().to_string();
+
+        for win_vk in [91, 92] {
+            let mut e = entry();
+            e.vk = win_vk;
+            e.modifier = MOD_CTRL;
+            assert_eq!(HotkeyDraft::from_entry(&e).vk, 0, "seed {win_vk}");
+            let d = HotkeyDraft {
+                path: good.clone(),
+                vk: win_vk,
+                modifier: MOD_CTRL,
+                verbatim_path: None,
+            };
+            let mut target = entry();
+            assert_eq!(d.commit(&mut target), Ok(()), "commit {win_vk}");
+            assert_eq!(target.vk, 0, "commit {win_vk}");
+            assert_eq!(target.modifier, MOD_CTRL, "commit {win_vk}");
+            d.apply_unchecked(&mut target);
+            assert_eq!(target.vk, 0, "apply_unchecked {win_vk}");
+        }
+
+        let store_path = dir.join("launcher.json");
+        let original = format!(
+            "{{\"Hotkeys\":[{{\"Key\":91,\"Modifier\":2,\"Path\":{:?},\"Enabled\":true}}],\
+             \"StartLauncherMinimized\":false}}",
+            good
+        );
+        fs::write(&store_path, &original).unwrap();
+        let loaded = LauncherStore::load_from(&store_path);
+        assert_eq!(loaded.entries.len(), 1);
+        assert_eq!(loaded.entries[0].vk, 0, "load heals Win-key VK");
+        assert!(loaded.entries[0].enabled);
+        loaded.save_to(&store_path).unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.join("launcher.json.bak")).unwrap(),
+            original,
+            "healing save preserves the original store"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn ok_validation_matches_cs() {
         let dir = temp_dir("valid");
         let mcr = dir.join("test.mcr");
