@@ -11,9 +11,9 @@
 use std::path::Path;
 
 use crate::command::{
-    escape_text_last_field, parse_integer, parse_integer_saturating, parse_unsigned_integer,
-    raw_last_field, window_caption_is_blank, CommandContext, CommandKind, MacroCommand,
-    SharedCommand,
+    caption_nul_can_never_match, escape_text_last_field, parse_integer, parse_integer_saturating,
+    parse_unsigned_integer, raw_last_field, window_caption_is_blank, CommandContext, CommandKind,
+    MacroCommand, SharedCommand,
 };
 use crate::mcr::{self, CommandParser, MatchedLine};
 use crate::primitives::{Rect, ShutdownType};
@@ -41,15 +41,17 @@ fn escape_caption(s: &str) -> String {
 /// [`window_caption_is_blank`]): invisible in the list, it
 /// matched no real title and the command silently did nothing
 /// instead of erroring like the blank it looks like. A caption
-/// carrying a NUL (a middle field, so a hand-edited file
-/// round-trips one) is refused the same way: the dialogs reject
-/// it because no window title contains one, so acting on it
-/// could only silently do nothing.
-fn reject_unusable_window_caption(command: &str, caption: &str) {
+/// whose literal NUL can never match (a middle field, so a
+/// hand-edited file round-trips one) is refused the same way:
+/// the dialogs reject it because no window title contains one,
+/// so acting on it could only silently do nothing. A regex
+/// with a NUL-free alternation branch can match and acts
+/// normally.
+fn reject_unusable_window_caption(command: &str, caption: &str, treat_as_regex: bool) {
     if window_caption_is_blank(caption) {
         panic!("{command}: window caption is empty");
     }
-    if caption.contains('\0') {
+    if caption_nul_can_never_match(caption, treat_as_regex) {
         panic!("{command}: window caption contains a NUL character");
     }
 }
@@ -719,7 +721,7 @@ impl MacroCommand for CloseWindowCommand {
         if ctx.playback.is_stopped() {
             return None;
         }
-        reject_unusable_window_caption("CLOSE WINDOW", &self.window_caption);
+        reject_unusable_window_caption("CLOSE WINDOW", &self.window_caption, self.treat_as_regex);
         if self.treat_as_regex {
             crate::commands_if::warn_unsupported_window_regex(ctx.host, &self.window_caption);
             // Stop landing while the warning queued: the op must
@@ -782,7 +784,11 @@ impl MacroCommand for SwitchToWindowCommand {
         if ctx.playback.is_stopped() {
             return None;
         }
-        reject_unusable_window_caption("SWITCH TO WINDOW", &self.window_caption);
+        reject_unusable_window_caption(
+            "SWITCH TO WINDOW",
+            &self.window_caption,
+            self.treat_as_regex,
+        );
         if self.treat_as_regex {
             crate::commands_if::warn_unsupported_window_regex(ctx.host, &self.window_caption);
             // Stop landing while the warning queued: the op must
@@ -899,7 +905,7 @@ impl MacroCommand for MoveWindowCommand {
         if ctx.playback.is_stopped() {
             return None;
         }
-        reject_unusable_window_caption("MOVE WINDOW", &self.window_caption);
+        reject_unusable_window_caption("MOVE WINDOW", &self.window_caption, self.treat_as_regex);
         // Specified: ShowWindow(state) always; the rect is applied
         // (ResizeWindowByCaption) only when State == Normal (0).
         let rect = if self.state == 0 {
@@ -2737,6 +2743,49 @@ mod tests {
             &mut pb,
         );
         assert!(host.window_ops.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn window_ops_regex_nul_alternation_act_instead_of_erroring() {
+        // A regex with a NUL-free top-level alternation branch
+        // can match a real title through that branch, so all
+        // three commands act instead of failing on the literal
+        // NUL; the same caption without regex mode still errors
+        // (see `window_ops_nul_caption_error_without_acting`).
+        let host = MockHost::new(10, 10);
+        let mut pb = playback();
+        run(
+            &mut CloseWindowCommand {
+                window_caption: "Notepad|\0x".into(),
+                treat_as_regex: true,
+            },
+            &host,
+            &mut pb,
+        );
+        run(
+            &mut SwitchToWindowCommand {
+                window_caption: "Notepad|\0x".into(),
+                treat_as_regex: true,
+            },
+            &host,
+            &mut pb,
+        );
+        run(
+            &mut MoveWindowCommand {
+                window_caption: "Notepad|\0x".into(),
+                treat_as_regex: true,
+                state: 0,
+                rect: Rect::new(0, 0, 10, 10),
+            },
+            &host,
+            &mut pb,
+        );
+        let ops = host.window_ops.lock().unwrap().clone();
+        assert_eq!(ops.len(), 3, "ops: {ops:?}");
+        assert!(ops[0].starts_with("close:Notepad|"), "ops: {ops:?}");
+        assert!(ops[1].starts_with("switch:Notepad|"), "ops: {ops:?}");
+        assert!(ops[2].starts_with("move:Notepad|"), "ops: {ops:?}");
+        assert!(host.backend_warnings.lock().unwrap().is_empty());
     }
 
     #[test]
