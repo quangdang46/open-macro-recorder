@@ -6,6 +6,18 @@ verified on the target platform.
 
 ## Snapshot (2026-12-17)
 
+- Drain batch merged 2026-12-25 (merged head c1822f07,
+  targeted green `-j1` under Xvfb: ui record_strip +
+  command_list_ops 4/0): closing the focused record
+  strip with Alt+F4 no longer leaves the unmatched
+  close chord at the end of the macro (it would close
+  the foreground window at playback), while a balanced
+  Alt+F4 tap ahead of a bare close stays as genuine
+  content; a deterministic mixed-ops walk over the
+  command list pins selection/anchor/current validity,
+  dirty tracking and undo/redo round-trips. Residuals:
+  DOC-20, maintainer decisions, glyph/halftone oracle.
+
 - Two more audit slices merged 2026-12-25
   (merged head 2a8365ec, targeted green
   `-j1` under Xvfb: ui move_wnd+url_ 24/0;
