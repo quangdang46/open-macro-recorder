@@ -262,6 +262,47 @@ fn updown_value_lenient(text: &str, min: i32, max: i32, fallback: i32) -> i32 {
     }
 }
 
+/// Read-back that keeps a stored value outside the field range while
+/// the field still holds the untouched verbatim text load put there.
+/// The loader and playback carry such values as stored (a similarity
+/// past 100 loosens the match tolerance, a coordinate past the bound
+/// still names its point), so clamping on a no-op OK — or an OK that
+/// only toggles another field — silently rewrote the command to a
+/// different condition. Edited text keeps the parse-and-clamp
+/// behaviour, like the mouse dialog's coordinate preservation.
+fn preserved_updown(
+    text: &str,
+    min: i32,
+    max: i32,
+    field: &'static str,
+    stored: Option<i32>,
+) -> Result<i32, DialogReject> {
+    if let Some(stored) = stored {
+        if !(min..=max).contains(&stored) && text == stored.to_string() {
+            return Ok(stored);
+        }
+    }
+    updown_value(text, min, max, field)
+}
+
+/// Colour twin of [`preserved_updown`]: a stored colour above
+/// `0xFFFFFF` loads as its verbatim hex text, which the typed-input
+/// gate rejects — so an untouched OK (or one editing only X/Y, the
+/// rect, or a flag) could not save at all without replacing a colour
+/// playback compares exactly. Keep it while the text is untouched;
+/// typed text still goes through [`parse_color_hex`].
+fn preserved_color(text: &str, stored: Option<u32>) -> Result<u32, DialogReject> {
+    if let Some(stored) = stored {
+        if stored > 0xFF_FFFF && text == format_color_hex(stored) {
+            return Ok(stored);
+        }
+    }
+    parse_color_hex(text).ok_or(DialogReject::MessageFocused {
+        text: INVALID_COLOR_MESSAGE,
+        focus: "rgb",
+    })
+}
+
 /// Coordinate range for rect/region edges. The designer range is
 /// 0..=10000 (C# throws loading stored values outside it); widened so
 /// multi-monitor rects with negative or >10000 edges are preserved
@@ -516,6 +557,10 @@ pub struct PixelSearchDraft {
     /// left in the DISABLED rect group falls back to the stored edge
     /// instead of 0. `Rect::EMPTY` when unknown (fresh insert).
     pub stored_rect: Rect,
+    /// Colour stored when the dialog loaded, injected like
+    /// `stored_rect` so an out-of-range stored colour survives an
+    /// untouched OK (see [`preserved_color`]). `None` when unknown.
+    pub stored_color: Option<u32>,
 }
 
 impl PixelSearchDraft {
@@ -529,6 +574,7 @@ impl PixelSearchDraft {
             bottom_text: rect.bottom.to_string(),
             right_text: rect.right.to_string(),
             stored_rect: rect,
+            stored_color: Some(color),
         }
     }
 
@@ -565,6 +611,23 @@ impl PixelSearchDraft {
     /// disabled group — the live-command paths pass the command's
     /// current rect (the Mouse/MoveWnd keep-previous rule).
     fn rect_with_fallback(&self, fallback: Rect) -> Result<Rect, DialogReject> {
+        // Untouched fields still hold the stored edges verbatim:
+        // keep the stored rect exactly, even past the coordinate
+        // bound or inverted — clamping/rejecting here rewrote (or
+        // trapped) a command the user only opened to toggle another
+        // field. Any edited edge goes through the validation below.
+        let untouched = |rect: Rect| {
+            self.left_text == rect.left.to_string()
+                && self.top_text == rect.top.to_string()
+                && self.right_text == rect.right.to_string()
+                && self.bottom_text == rect.bottom.to_string()
+        };
+        if untouched(self.stored_rect) {
+            return Ok(self.stored_rect);
+        }
+        if untouched(fallback) {
+            return Ok(fallback);
+        }
         if self.search_rect {
             let rect = Rect::new(
                 updown_value(&self.left_text, -COORD_MAX, COORD_MAX, "Left")?,
@@ -609,17 +672,21 @@ impl PixelSearchDraft {
     /// `SaveCommand` colour gate — empty OR unparseable hex is rejected
     /// with the verbatim MessageBox text (see module internal notes).
     pub fn color(&self) -> Result<u32, DialogReject> {
-        parse_color_hex(&self.rgb_text).ok_or(DialogReject::MessageFocused {
-            text: INVALID_COLOR_MESSAGE,
-            focus: "rgb",
-        })
+        preserved_color(&self.rgb_text, self.stored_color)
+    }
+
+    /// [`Self::color`] with the live command's colour as the stored
+    /// fallback — the `btnTest`/`apply_to` paths read a `from_form`
+    /// draft whose `stored_color` was never injected.
+    fn color_with_fallback(&self, fallback: u32) -> Result<u32, DialogReject> {
+        preserved_color(&self.rgb_text, self.stored_color.or(Some(fallback)))
     }
 
     /// `SaveCommand` for `FindPixelCommand`.
     pub fn apply_to_find_pixel(&self, cmd: &mut FindPixelCommand) -> Result<(), DialogReject> {
         // Parse everything before mutating — a rejected save leaves
         // the command untouched (PreventFormClose semantics).
-        let color = self.color()?;
+        let color = self.color_with_fallback(cmd.color)?;
         let rect = self.rect_with_fallback(cmd.rectangle_to_search_in)?;
         cmd.color = color;
         cmd.foreground_window_only = self.search_in;
@@ -633,7 +700,7 @@ impl PixelSearchDraft {
         &self,
         cmd: &mut IfPixelFoundCommand,
     ) -> Result<(), DialogReject> {
-        let color = self.color()?;
+        let color = self.color_with_fallback(cmd.color)?;
         let rect = self.rect_with_fallback(cmd.rectangle_to_search_in)?;
         cmd.color = color;
         cmd.foreground_window_only = self.search_in;
@@ -648,11 +715,11 @@ impl PixelSearchDraft {
     /// rejected save leaves the stored values untouched). `WrongCommand`
     /// for anything but an IF PIXEL FOUND.
     pub fn apply_if_pixel_found(&self, cmd: &mut dyn MacroCommand) -> Result<(), DialogReject> {
-        let prev_rect = match cmd.edit_dialog_fields() {
-            Some(EditDialogFields::IfPixelFound(f)) => f.rectangle_to_search_in,
+        let (prev_rect, prev_color) = match cmd.edit_dialog_fields() {
+            Some(EditDialogFields::IfPixelFound(f)) => (f.rectangle_to_search_in, f.color),
             _ => return Err(DialogReject::WrongCommand),
         };
-        let color = self.color()?;
+        let color = self.color_with_fallback(prev_color)?;
         let rectangle_to_search_in = self.rect_with_fallback(prev_rect)?;
         cmd.apply_edit_dialog_fields(&EditDialogFields::IfPixelFound(IfPixelFoundDialogFields {
             color,
@@ -751,6 +818,7 @@ impl PixelSearchDraft {
             bottom_text: form.get_bottom_text().to_string(),
             right_text: form.get_right_text().to_string(),
             stored_rect: Rect::EMPTY, // injected by the OK handler
+            stored_color: None,       // injected by the OK handler
         }
     }
 
@@ -794,6 +862,7 @@ impl PixelSearchDraft {
             bottom_text: form.get_bottom_text().to_string(),
             right_text: form.get_right_text().to_string(),
             stored_rect: Rect::EMPTY, // injected by the OK handler
+            stored_color: None,       // injected by the OK handler
         }
     }
 
@@ -887,6 +956,12 @@ pub struct IfPixelColorDraft {
     pub relative_coords: bool,
     /// `cbNOTEquals`.
     pub not_equals: bool,
+    /// `(x, y, color)` stored when the dialog loaded, injected into
+    /// the `from_form` draft by the OK handler so out-of-range
+    /// stored values survive an untouched OK (see
+    /// [`preserved_updown`] / [`preserved_color`]). `None` when
+    /// unknown (fresh insert).
+    pub stored: Option<(i32, i32, u32)>,
 }
 
 impl IfPixelColorDraft {
@@ -898,6 +973,7 @@ impl IfPixelColorDraft {
             rgb_text: format_color_hex(cmd.color),
             relative_coords: cmd.relative_coordinates,
             not_equals: cmd.not_equals,
+            stored: Some((cmd.x, cmd.y, cmd.color)),
         }
     }
 
@@ -905,16 +981,28 @@ impl IfPixelColorDraft {
     /// [`Self::apply_to`] (concrete OK-path build) and [`Self::apply`]
     /// (trait-object `btnTest` path). Colour gate first like the specified
     /// (`X`/`Y`/flags are only written when the colour parses).
-    fn dialog_fields(&self) -> Result<IfPixelColorDialogFields, DialogReject> {
+    fn dialog_fields(
+        &self,
+        stored: Option<(i32, i32, u32)>,
+    ) -> Result<IfPixelColorDialogFields, DialogReject> {
         // Colour gate first like the specified.
-        let color = parse_color_hex(&self.rgb_text).ok_or(DialogReject::MessageFocused {
-            text: INVALID_COLOR_MESSAGE,
-            focus: "rgb",
-        })?;
+        let color = preserved_color(&self.rgb_text, stored.map(|s| s.2))?;
         Ok(IfPixelColorDialogFields {
             relative_coordinates: self.relative_coords,
-            x: updown_value(&self.x_text, -PIXEL_XY_MAX, PIXEL_XY_MAX, "X")?,
-            y: updown_value(&self.y_text, -PIXEL_XY_MAX, PIXEL_XY_MAX, "Y")?,
+            x: preserved_updown(
+                &self.x_text,
+                -PIXEL_XY_MAX,
+                PIXEL_XY_MAX,
+                "X",
+                stored.map(|s| s.0),
+            )?,
+            y: preserved_updown(
+                &self.y_text,
+                -PIXEL_XY_MAX,
+                PIXEL_XY_MAX,
+                "Y",
+                stored.map(|s| s.1),
+            )?,
             color,
             not_equals: self.not_equals,
         })
@@ -923,7 +1011,7 @@ impl IfPixelColorDraft {
     /// `SaveCommand` — colour gate first like the specified (X/Y/flags are only
     /// written when the colour parses).
     pub fn apply_to(&self, cmd: &mut IfPixelColorCommand) -> Result<(), DialogReject> {
-        let f = self.dialog_fields()?;
+        let f = self.dialog_fields(self.stored.or(Some((cmd.x, cmd.y, cmd.color))))?;
         cmd.color = f.color;
         cmd.x = f.x;
         cmd.y = f.y;
@@ -938,13 +1026,11 @@ impl IfPixelColorDraft {
     /// rejected save leaves the stored values untouched).
     /// `WrongCommand` for anything but an IF PIXEL COLOR EQUALS.
     pub fn apply(&self, cmd: &mut dyn MacroCommand) -> Result<(), DialogReject> {
-        if !matches!(
-            cmd.edit_dialog_fields(),
-            Some(EditDialogFields::IfPixelColor(_))
-        ) {
-            return Err(DialogReject::WrongCommand);
-        }
-        let f = self.dialog_fields()?;
+        let prev = match cmd.edit_dialog_fields() {
+            Some(EditDialogFields::IfPixelColor(f)) => f,
+            _ => return Err(DialogReject::WrongCommand),
+        };
+        let f = self.dialog_fields(self.stored.or(Some((prev.x, prev.y, prev.color))))?;
         cmd.apply_edit_dialog_fields(&EditDialogFields::IfPixelColor(f));
         Ok(())
     }
@@ -1017,6 +1103,7 @@ impl IfPixelColorDraft {
             rgb_text: form.get_rgb_text().to_string(),
             relative_coords: form.get_relative_coords(),
             not_equals: form.get_not_equals(),
+            stored: None, // injected by the OK handler
         }
     }
 
@@ -1062,14 +1149,16 @@ pub fn if_pixel_color_draft_from_line(line: &str) -> Option<IfPixelColorDraft> {
     };
     let (x, xr) = parse_coord(f[1])?;
     let (y, yr) = parse_coord(f[2])?;
+    let color = parse_decimal_color_field(f[3])?;
     Some(IfPixelColorDraft {
         x_text: x.to_string(),
         y_text: y.to_string(),
-        rgb_text: format_color_hex(parse_decimal_color_field(f[3])?),
+        rgb_text: format_color_hex(color),
         // The engine stores one flag; the parser sets it when EITHER
         // coordinate had the `R` prefix.
         relative_coords: xr || yr,
         not_equals: f.get(4) == Some(&"1"),
+        stored: Some((x, y, color)),
     })
 }
 
@@ -1084,6 +1173,12 @@ pub struct ImageRegionFields {
     pub top_text: String,
     pub width_text: String,
     pub height_text: String,
+    /// Region stored when the dialog loaded, injected into the
+    /// `from_form` draft by the OK handler so an untouched region
+    /// outside the field ranges (or with a non-positive size)
+    /// survives OK instead of clamping/rejecting. `None` for
+    /// whole-screen/fresh insert.
+    pub stored_rect: Option<Rect>,
 }
 
 impl ImageRegionFields {
@@ -1095,6 +1190,7 @@ impl ImageRegionFields {
             top_text: r.top.to_string(),
             width_text: r.width().to_string(),
             height_text: r.height().to_string(),
+            stored_rect: rect,
         }
     }
 
@@ -1102,6 +1198,20 @@ impl ImageRegionFields {
     /// Only called while the region fields are enabled (specific-region
     /// mode), so invalid text rejects (E2).
     pub fn rect(&self) -> Result<Rect, DialogReject> {
+        // Untouched fields still hold the stored region verbatim:
+        // keep it exactly, even past the field ranges or with a
+        // non-positive size playback already treats as its search
+        // area — clamping/rejecting trapped an OK that only toggled
+        // another field. Any edited field validates below.
+        if let Some(stored) = self.stored_rect {
+            if self.left_text == stored.left.to_string()
+                && self.top_text == stored.top.to_string()
+                && self.width_text == stored.width().to_string()
+                && self.height_text == stored.height().to_string()
+            {
+                return Ok(stored);
+            }
+        }
         let left = updown_value(&self.left_text, -COORD_MAX, COORD_MAX, "Left")?;
         let top = updown_value(&self.top_text, -COORD_MAX, COORD_MAX, "Top")?;
         let w = updown_value(&self.width_text, 0, COORD_MAX, "Width")?;
@@ -1173,6 +1283,10 @@ pub struct FindImageDraft {
     pub image_bytes: Option<Vec<u8>>,
     /// `numSimilarity.Text`.
     pub similarity_text: String,
+    /// Similarity stored when the dialog loaded, injected like
+    /// `image_bytes` so an out-of-range value survives an untouched
+    /// OK (see [`preserved_updown`]). `None` when unknown.
+    pub stored_similarity: Option<i32>,
     pub region_index: i32,
     pub region: ImageRegionFields,
 }
@@ -1195,6 +1309,7 @@ impl FindImageDraft {
         Self {
             image_bytes,
             similarity_text: cmd.similarity.to_string(),
+            stored_similarity: Some(cmd.similarity),
             region_index,
             region: ImageRegionFields::load(cmd.search_region),
         }
@@ -1209,9 +1324,21 @@ impl FindImageDraft {
             });
         }
         // Parse before mutating — rejected save leaves cmd untouched.
-        let similarity = updown_value(&self.similarity_text, 0, SIMILARITY_MAX, "Similarity")?;
+        let similarity = preserved_updown(
+            &self.similarity_text,
+            0,
+            SIMILARITY_MAX,
+            "Similarity",
+            self.stored_similarity.or(Some(cmd.similarity)),
+        )?;
+        // A `from_form` draft never injected carries no stored
+        // region; the live command's is the untouched fallback.
+        let mut region = self.region.clone();
+        if region.stored_rect.is_none() {
+            region.stored_rect = cmd.search_region;
+        }
         let search_region = if self.region_index == 2 {
-            Some(self.region.rect()?)
+            Some(region.rect()?)
         } else if self.region_index == 1 {
             // Foreground mode wins at playback, but a stored region
             // can coexist with it in the file. The radio group cannot
@@ -1223,7 +1350,7 @@ impl FindImageDraft {
             // than wedging OK. Whole-screen mode cannot keep one:
             // a stored region is what selects specific-region mode
             // on reload, so keeping it would flip the mode.
-            self.region.rect().ok()
+            region.rect().ok()
         } else {
             None
         };
@@ -1258,12 +1385,14 @@ impl FindImageDraft {
         Self {
             image_bytes: None, // bytes live outside the form; see apply_to_form
             similarity_text: form.get_similarity_text().to_string(),
+            stored_similarity: None, // injected by the OK handler
             region_index: form.get_region_index(),
             region: ImageRegionFields {
                 left_text: form.get_left_text().to_string(),
                 top_text: form.get_top_text().to_string(),
                 width_text: form.get_width_text().to_string(),
                 height_text: form.get_height_text().to_string(),
+                stored_rect: None, // injected by the OK handler
             },
         }
     }
@@ -1322,13 +1451,11 @@ pub fn find_image_draft_from_line(line: &str) -> Option<FindImageDraft> {
     } else {
         0
     };
+    let similarity = f.get(3).and_then(|s| s.parse::<i32>().ok()).unwrap_or(0);
     Some(FindImageDraft {
         image_bytes: cmd.image_bytes,
-        similarity_text: f
-            .get(3)
-            .and_then(|s| s.parse::<i32>().ok())
-            .unwrap_or(0)
-            .to_string(),
+        similarity_text: similarity.to_string(),
+        stored_similarity: Some(similarity),
         region_index,
         region: ImageRegionFields::load(search_region),
     })
@@ -1340,6 +1467,9 @@ pub fn find_image_draft_from_line(line: &str) -> Option<FindImageDraft> {
 pub struct IfImageDraft {
     pub image_bytes: Option<Vec<u8>>,
     pub similarity_text: String,
+    /// Similarity stored when the dialog loaded — see
+    /// [`FindImageDraft::stored_similarity`].
+    pub stored_similarity: Option<i32>,
     /// `cbPositionMouseOnImg`.
     pub position_mouse: bool,
     /// `cbNOTFound`.
@@ -1358,6 +1488,7 @@ impl IfImageDraft {
         Self {
             image_bytes,
             similarity_text: cmd.similarity.to_string(),
+            stored_similarity: Some(cmd.similarity),
             position_mouse: cmd.position_mouse_to_img,
             not_found: cmd.not_found,
             region_index: if cmd.search_region.is_some() { 1 } else { 0 },
@@ -1369,7 +1500,10 @@ impl IfImageDraft {
     /// [`Self::apply_to`] (concrete OK-path build) and [`Self::apply`]
     /// (trait-object `btnTest` path). "No image specified" gate first
     /// like the specified.
-    fn dialog_fields(&self) -> Result<IfImageDialogFields, DialogReject> {
+    fn dialog_fields(
+        &self,
+        stored_similarity: Option<i32>,
+    ) -> Result<IfImageDialogFields, DialogReject> {
         if !image_bytes_usable(&self.image_bytes) {
             return Err(DialogReject::MessageFocused {
                 text: NO_IMAGE_MESSAGE,
@@ -1379,7 +1513,13 @@ impl IfImageDraft {
         Ok(IfImageDialogFields {
             image_bytes: self.image_bytes.clone(),
             position_mouse_to_img: self.position_mouse,
-            similarity: updown_value(&self.similarity_text, 0, SIMILARITY_MAX, "Similarity")?,
+            similarity: preserved_updown(
+                &self.similarity_text,
+                0,
+                SIMILARITY_MAX,
+                "Similarity",
+                stored_similarity,
+            )?,
             not_found: self.not_found,
             search_region: if self.region_index == 1 {
                 Some(self.region.rect()?)
@@ -1391,7 +1531,11 @@ impl IfImageDraft {
 
     /// `SaveCommand` — "No image specified" gate first like the specified.
     pub fn apply_to(&self, cmd: &mut IfImageCommand) -> Result<(), DialogReject> {
-        let f = self.dialog_fields()?;
+        let mut draft = self.clone();
+        if draft.region.stored_rect.is_none() {
+            draft.region.stored_rect = cmd.search_region;
+        }
+        let f = draft.dialog_fields(self.stored_similarity.or(Some(cmd.similarity)))?;
         cmd.image_bytes = f.image_bytes;
         cmd.position_mouse_to_img = f.position_mouse_to_img;
         cmd.similarity = f.similarity;
@@ -1406,10 +1550,17 @@ impl IfImageDraft {
     /// rejected save leaves the stored values untouched).
     /// `WrongCommand` for anything but an IF IMAGE.
     pub fn apply(&self, cmd: &mut dyn MacroCommand) -> Result<(), DialogReject> {
-        if !matches!(cmd.edit_dialog_fields(), Some(EditDialogFields::IfImage(_))) {
-            return Err(DialogReject::WrongCommand);
+        let prev = match cmd.edit_dialog_fields() {
+            Some(EditDialogFields::IfImage(f)) => f,
+            _ => return Err(DialogReject::WrongCommand),
+        };
+        // The live command also carries the stored region for the
+        // `btnTest` path, whose `from_form` draft was never injected.
+        let mut draft = self.clone();
+        if draft.region.stored_rect.is_none() {
+            draft.region.stored_rect = prev.search_region;
         }
-        let f = self.dialog_fields()?;
+        let f = draft.dialog_fields(self.stored_similarity.or(Some(prev.similarity)))?;
         cmd.apply_edit_dialog_fields(&EditDialogFields::IfImage(f));
         Ok(())
     }
@@ -1474,6 +1625,7 @@ impl IfImageDraft {
         Self {
             image_bytes: None,
             similarity_text: form.get_similarity_text().to_string(),
+            stored_similarity: None, // injected by the OK handler
             position_mouse: form.get_position_mouse(),
             not_found: form.get_not_found(),
             region_index: form.get_region_index(),
@@ -1482,6 +1634,7 @@ impl IfImageDraft {
                 top_text: form.get_top_text().to_string(),
                 width_text: form.get_width_text().to_string(),
                 height_text: form.get_height_text().to_string(),
+                stored_rect: None, // injected by the OK handler
             },
         }
     }
@@ -1535,13 +1688,11 @@ pub fn if_image_draft_from_line(line: &str) -> Option<IfImageDraft> {
     let search_region = f
         .get(5)
         .and_then(|s| ImageRegionFields::from_region_field(s));
+    let similarity = f.get(3).and_then(|s| s.parse::<i32>().ok()).unwrap_or(0);
     Some(IfImageDraft {
         image_bytes: cmd.image_bytes,
-        similarity_text: f
-            .get(3)
-            .and_then(|s| s.parse::<i32>().ok())
-            .unwrap_or(0)
-            .to_string(),
+        similarity_text: similarity.to_string(),
+        stored_similarity: Some(similarity),
         position_mouse: f.get(2) == Some(&"1"),
         not_found: f.get(4) == Some(&"1"),
         region_index: if search_region.is_some() { 1 } else { 0 },
@@ -2360,6 +2511,7 @@ pub fn open_edit_find_pixel(
         }
     };
     let stored_rect = draft.stored_rect;
+    let stored_color = draft.stored_color;
     let form = EditFindPixelForm::new()?;
     crate::bind_chrome_dark!(form);
     draft.apply_to_find_pixel_form(&form);
@@ -2381,6 +2533,7 @@ pub fn open_edit_find_pixel(
                 }
                 let mut d = PixelSearchDraft::from_find_pixel_form(&f);
                 d.stored_rect = stored_rect;
+                d.stored_color = stored_color;
                 match d.build_find_pixel_shared() {
                     Ok(new_cmd) => {
                         finish_dialog(&weak, &session, DialogOutcome::Confirmed, Some(new_cmd));
@@ -2549,6 +2702,7 @@ pub fn open_edit_if_pixel_found(
         }
     };
     let stored_rect = draft.stored_rect;
+    let stored_color = draft.stored_color;
     let form = EditIfPixelFoundForm::new()?;
     crate::bind_chrome_dark!(form);
     draft.apply_to_if_pixel_found_form(&form);
@@ -2571,6 +2725,7 @@ pub fn open_edit_if_pixel_found(
                 }
                 let mut d = PixelSearchDraft::from_if_pixel_found_form(&f);
                 d.stored_rect = stored_rect;
+                d.stored_color = stored_color;
                 match d.build_if_pixel_found_shared() {
                     Ok(new_cmd) => {
                         finish_dialog(&weak, &session, DialogOutcome::Confirmed, Some(new_cmd));
@@ -2791,6 +2946,7 @@ pub fn open_edit_if_pixel(
             return Ok(());
         }
     };
+    let stored = draft.stored;
     let form = EditIfPixelForm::new()?;
     crate::bind_chrome_dark!(form);
     draft.apply_to_form(&form);
@@ -2811,7 +2967,9 @@ pub fn open_edit_if_pixel(
                 if let Some(md) = &hooks.mark_dirty {
                     md();
                 }
-                match IfPixelColorDraft::from_form(&f).build() {
+                let mut d = IfPixelColorDraft::from_form(&f);
+                d.stored = stored;
+                match d.build() {
                     Ok(cmd) => {
                         finish_dialog(
                             &weak,
@@ -2994,6 +3152,8 @@ pub fn open_edit_find_image(
         }
     };
     let image_bytes = Rc::new(RefCell::new(draft.image_bytes.clone()));
+    let stored_similarity = draft.stored_similarity;
+    let stored_region = draft.region.stored_rect;
     let form = EditFindImageForm::new()?;
     crate::bind_chrome_dark!(form);
     draft.apply_to_form(&form);
@@ -3016,6 +3176,8 @@ pub fn open_edit_find_image(
                 }
                 let mut d = FindImageDraft::from_form(&f);
                 d.image_bytes = image_bytes.borrow().clone();
+                d.stored_similarity = stored_similarity;
+                d.region.stored_rect = stored_region;
                 match d.build() {
                     Ok(cmd) => {
                         finish_dialog(
@@ -3164,6 +3326,8 @@ pub fn open_edit_if_image(
         }
     };
     let image_bytes = Rc::new(RefCell::new(draft.image_bytes.clone()));
+    let stored_similarity = draft.stored_similarity;
+    let stored_region = draft.region.stored_rect;
     let form = EditIfImageForm::new()?;
     crate::bind_chrome_dark!(form);
     draft.apply_to_form(&form);
@@ -3187,6 +3351,8 @@ pub fn open_edit_if_image(
                 }
                 let mut d = IfImageDraft::from_form(&f);
                 d.image_bytes = image_bytes.borrow().clone();
+                d.stored_similarity = stored_similarity;
+                d.region.stored_rect = stored_region;
                 match d.build() {
                     Ok(cmd) => {
                         finish_dialog(
@@ -3820,6 +3986,7 @@ mod tests {
             rgb_text: "0000FF".into(),
             relative_coords: false,
             not_equals: false,
+            ..Default::default()
         };
         let mut cmd = IfPixelColorCommand {
             relative_coordinates: true,
@@ -3986,6 +4153,7 @@ mod tests {
             top_text: "20".into(),
             width_text: "30".into(),
             height_text: "40".into(),
+            ..Default::default()
         };
         // SaveCommand: Rect(left, top, left+w, top+h) edges.
         assert_eq!(f.rect(), Ok(Rect::new(10, 20, 40, 60)));
@@ -4013,6 +4181,7 @@ mod tests {
                 top_text: "20".into(),
                 width_text: w.into(),
                 height_text: h.into(),
+                ..Default::default()
             };
             assert_eq!(
                 f.rect(),
@@ -4025,16 +4194,19 @@ mod tests {
             top_text: "20".into(),
             width_text: "1".into(),
             height_text: "1".into(),
+            ..Default::default()
         };
         assert_eq!(f.rect(), Ok(Rect::new(10, 20, 11, 21)));
     }
 
     #[test]
-    fn image_region_preserved_similarity_clamps_on_apply() {
+    fn image_region_preserved_similarity_kept_on_untouched_apply() {
         // Region L/T preserve multi-monitor values within ±100000 and
-        // W/H within 0..=100000 (E2); `numSimilarity` keeps the
-        // 0..=100 designer clamp. C# throws on out-of-range stored
-        // values at Load; this implementation keeps verbatim text.
+        // W/H within 0..=100000 (E2). A stored similarity outside
+        // the 0..=100 designer range loads verbatim and survives an
+        // untouched OK — playback's match tolerance is `1 +
+        // similarity`, so clamping silently changed the condition.
+        // Edited text still clamps to the designer range.
         let region = ImageRegionFields {
             left_text: "-10".into(),
             top_text: "5".into(),
@@ -4061,10 +4233,14 @@ mod tests {
         assert_eq!(d.region.height_text, "19995"); // 20000 - 5
         let mut out = FindImageCommand::default();
         d.apply_to(&mut out).unwrap();
-        assert_eq!(out.similarity, 100);
+        assert_eq!(out.similarity, 150, "untouched stored similarity kept");
         assert_eq!(out.search_region, Some(Rect::new(-10, 5, 50, 20_000)));
 
-        // Negative similarity clamps to 0 on the same path.
+        // Edited similarity text clamps to the designer range.
+        d.similarity_text = "151".into();
+        let mut out2 = FindImageCommand::default();
+        d.apply_to(&mut out2).unwrap();
+        assert_eq!(out2.similarity, 100);
         d.similarity_text = "-7".into();
         let mut out2 = FindImageCommand::default();
         d.apply_to(&mut out2).unwrap();
@@ -4090,8 +4266,105 @@ mod tests {
             search_region: None,
         };
         d.apply_to(&mut out).unwrap();
-        assert_eq!(out.similarity, 0);
+        assert_eq!(out.similarity, -3, "untouched stored similarity kept");
         assert_eq!(out.search_region, Some(Rect::new(0, 0, 99_999, 5)));
+    }
+
+    #[test]
+    fn if_dialogs_keep_out_of_range_stored_values_on_untouched_ok() {
+        // Stored values past the dialog field ranges load verbatim
+        // and playback uses them as stored; an OK that touches
+        // nothing (or only another field) must not clamp them,
+        // reject them, or trap the user into replacing them.
+        // Edited text keeps the existing validation.
+        let cmd = IfPixelColorCommand {
+            relative_coordinates: false,
+            x: 200_000,
+            y: -200_000,
+            color: 0xFFFF_FFFF,
+            not_equals: true,
+        };
+        let d = IfPixelColorDraft::load(&cmd);
+        assert_eq!(d.rgb_text, "FFFFFFFF");
+        let built = d.build().unwrap();
+        assert_eq!(
+            (built.x, built.y, built.color),
+            (200_000, -200_000, 0xFFFF_FFFF)
+        );
+        assert!(
+            built.to_line().contains("4294967295"),
+            "{}",
+            built.to_line()
+        );
+        // The line loader (the live opener path) carries them too.
+        let d = if_pixel_color_draft_from_line(&cmd.to_line()).unwrap();
+        assert_eq!(d.build().unwrap().color, 0xFFFF_FFFF);
+        // Editing X opts that field back into parse-and-clamp; the
+        // untouched Y and colour still keep their stored values.
+        let mut d = IfPixelColorDraft::load(&cmd);
+        d.x_text = "100001".into();
+        let built = d.build().unwrap();
+        assert_eq!(
+            (built.x, built.y, built.color),
+            (100_000, -200_000, 0xFFFF_FFFF)
+        );
+        // A typed out-of-range colour with no such stored value
+        // still rejects.
+        let mut d = IfPixelColorDraft::load(&IfPixelColorCommand {
+            relative_coordinates: false,
+            x: 0,
+            y: 0,
+            color: 0,
+            not_equals: false,
+        });
+        d.rgb_text = "FFFFFFFF".into();
+        assert!(d.build().is_err());
+
+        // IF PIXEL FOUND: out-of-bound, inverted stored rect plus an
+        // out-of-range colour survive untouched; editing an edge
+        // re-arms the inverted-rect rejection.
+        let cmd = IfPixelFoundCommand {
+            color: 0x1FF_0000,
+            foreground_window_only: false,
+            search_in_rect: true,
+            rectangle_to_search_in: Rect::new(200_000, 50, -200_000, 10),
+        };
+        let mut d = PixelSearchDraft::load_if_pixel_found(&cmd);
+        let built = d.build_if_pixel_found().unwrap();
+        assert_eq!(built.color, 0x1FF_0000);
+        assert_eq!(
+            built.rectangle_to_search_in,
+            Rect::new(200_000, 50, -200_000, 10)
+        );
+        d.left_text = "0".into();
+        assert_eq!(
+            d.build_if_pixel_found().err(),
+            Some(DialogReject::Message(INVALID_RECT_MESSAGE))
+        );
+
+        // IF IMAGE: a stored region with a negative width survives
+        // untouched; editing the width re-arms the size gate.
+        let cmd = IfImageCommand {
+            image_bytes: Some(test_bmp()),
+            position_mouse_to_img: false,
+            similarity: 5,
+            not_found: false,
+            search_region: Some(Rect::new(100, 10, 50, 60)),
+        };
+        let mut d = IfImageDraft::load(&cmd);
+        assert_eq!(d.region.width_text, "-50");
+        let built = d.build().unwrap();
+        assert_eq!(built.search_region, Some(Rect::new(100, 10, 50, 60)));
+        d.region.width_text = "0".into();
+        assert_eq!(
+            d.build().err(),
+            Some(DialogReject::Message(INVALID_REGION_SIZE_MESSAGE))
+        );
+        d.region.width_text = "20".into();
+        assert_eq!(
+            d.build().unwrap().search_region,
+            Some(Rect::new(100, 10, 120, 60))
+        );
     }
 
     #[test]
@@ -4189,6 +4462,7 @@ mod tests {
                 similarity_text: "0".into(),
                 region_index: 1,
                 region,
+                ..Default::default()
             };
             let mut out = FindImageCommand::default();
             d.apply_to(&mut out).unwrap();
@@ -4204,6 +4478,7 @@ mod tests {
             similarity_text: "0".into(),
             region_index: 0,
             region: ImageRegionFields::load(Some(Rect::new(10, 20, 110, 70))),
+            ..Default::default()
         };
         let mut out = FindImageCommand::default();
         d.apply_to(&mut out).unwrap();
