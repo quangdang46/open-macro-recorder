@@ -6,6 +6,25 @@ verified on the target platform.
 
 ## Snapshot (2026-12-17)
 
+- Two more audit slices merged 2026-12-25 (merged head
+  8931155f, targeted green `-j1` under Xvfb: engine
+  trailer_ 12/0 + caption/wait/window NUL 5/0, ui nul
+  13/0): a hand-edited compiled-EXE trailer binding
+  abortkey/pausekey to the Win key (vk 91/92) now drops
+  to unbound at parse/apply/write like stored Settings
+  and launcher entries, instead of arming Win/Super/
+  Command in the runner; title/process regex captions
+  with a literal NUL in one top-level alternation branch
+  are accepted by the dialogs and play back when another
+  branch can match, while non-regex NUL captions and
+  regexes whose every branch needs the NUL still refuse.
+  Residuals: in-memory Settings pushed directly to
+  registration still arm vk 91/92; compile CLI accepts
+  --abortkey 91 and the trailer writer silently writes
+  unbound; grouped/optional/classed NUL regex spellings
+  still blanket-refused; DOC-20, maintainer decisions,
+  glyph/halftone oracle.
+
 - Three more audit slices merged 2026-12-25 (merged head
   41e3338f, targeted green `-j1` under Xvfb: engine
   settings_store 144/0 + nul 12/0, ui settings_draft_win_key
