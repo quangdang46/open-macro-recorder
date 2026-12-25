@@ -3420,8 +3420,8 @@ fn cannot_load_description(path: &Path, error: &str) -> String {
 /// refused — while a blocking native dialog is awaiting an answer
 /// (its modal loop is running this tick; the pending answer must
 /// apply to the document it was prompted about) or while the
-/// Welcome dialog is up (owner-modal at the OS level but not part
-/// of the counted modal set): opening behind Welcome would let
+/// Welcome dialog is up (its flag is set before its counted modal
+/// slot lands): opening behind Welcome would let
 /// its Record/recent choices overwrite the file the user just
 /// double-clicked. Mirrors the Finder open-documents deferral
 /// (`open_documents::should_drain_open_documents`) for the
@@ -3511,8 +3511,8 @@ fn handle_file_drop(
             .show();
     };
     // Refused (with a notice, never silently swallowed) while a
-    // counted modal dialog, the Welcome dialog (owner-modal at
-    // the OS level but not counted — an X11 drop still reaches
+    // counted modal dialog, the Welcome dialog (its flag covers
+    // the pre-count window — an X11 drop still reaches
     // the exposed owner behind it), or transport is live. The
     // Finder open-documents caller never reaches the Welcome arm:
     // its drain defers while Welcome is up, so a Finder open is

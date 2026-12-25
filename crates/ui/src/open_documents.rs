@@ -179,9 +179,9 @@ pub fn drain_open_documents() -> Vec<OpenDocumentsBatch> {
 
 /// Whether the shell tick may drain queued batches now. A Finder
 /// open is deferred — never refused — while a counted modal dialog
-/// (startup Trial gate, edit dialog), the Welcome dialog (which is
-/// owner-modal at the OS level but not part of the counted modal
-/// set), or playback/recording is live: opening behind Welcome
+/// (startup Trial gate, edit dialog, Welcome), the Welcome flag
+/// (set before its counted slot lands), or playback/recording is
+/// live: opening behind Welcome
 /// would let its Record/recent choices overwrite the file the user
 /// just double-clicked, and a dirty-gate prompt under its sheet
 /// could be unreachable.
@@ -625,7 +625,7 @@ mod tests {
     fn drain_is_deferred_by_modal_welcome_or_transport() {
         assert!(should_drain_open_documents(false, false, false));
         assert!(!should_drain_open_documents(true, false, false));
-        // Welcome is not in the counted modal set — it must defer
+        // The Welcome flag alone (pre-count window) must defer
         // on its own or the Finder file opens behind it.
         assert!(!should_drain_open_documents(false, true, false));
         assert!(!should_drain_open_documents(false, false, true));

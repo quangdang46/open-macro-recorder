@@ -315,9 +315,10 @@ fn reject_reason_with(
 /// opens (ShowMe, Finder open-documents, file-watch reload — all
 /// deferred, never refused) it is turned away with a notice while
 /// a modal dialog disables the owner or transport is live. The
-/// Welcome dialog counts even though it is owner-modal only at
-/// the OS level and not part of the counted modal set
-/// (`pending_dialog_blocks`): on X11 its modal transient is just
+/// Welcome dialog counts on its own flag as well as through the
+/// counted modal set it now joins (`pending_dialog_blocks`): the
+/// flag is set before the count lands, and on X11 its modal
+/// transient is just
 /// a WM hint and XDND still delivers to the exposed owner, so
 /// without this check the drop loaded behind Welcome and its
 /// Record/recent choices could overwrite the dropped file (the
@@ -830,9 +831,10 @@ mod tests {
 
     #[test]
     fn main_drop_refused_behind_welcome_dialog() {
-        // Welcome is owner-modal but NOT part of the counted modal
-        // set (`pending_dialog_blocks`), so the counted-modal check
-        // alone let a drop onto the exposed main window (X11 modal
+        // Welcome's own flag refuses the drop even in the window
+        // before its counted modal slot lands; the counted-modal
+        // check alone once let a drop onto the exposed main window
+        // (X11 modal
         // transient is only a WM hint; XDND still delivers) load
         // behind Welcome — its Record/recent choices could then
         // overwrite the dropped file, and the drop's dirty-gate

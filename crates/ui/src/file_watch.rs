@@ -1638,9 +1638,9 @@ fn event_path_matches(event_path: &Path, watched: &Path) -> bool {
 /// backend died. A live watcher on the same file is kept.
 /// Whether the shell tick may show queued reload prompts now. The
 /// prompt is deferred — never dropped — while a counted modal
-/// dialog (edit dialog, startup gate), the Welcome dialog (which is
-/// owner-modal at the OS level but not part of the counted modal
-/// set), or playback/recording is live: a Yes reloads the document
+/// dialog (edit dialog, startup gate, Welcome), the Welcome flag
+/// (set before its counted slot lands), or playback/recording is
+/// live: a Yes reloads the document
 /// immediately, which would orphan the open edit dialog's pending
 /// state, let Welcome's Record/recent choices overwrite the
 /// reloaded file, or swap the recorder collection under a running
@@ -3130,7 +3130,7 @@ mod tests {
         // A Yes under an open edit dialog would reload the document
         // out from under its pending state.
         assert!(!should_prompt_file_watch(true, false, false));
-        // Welcome is not in the counted modal set — it must defer
+        // The Welcome flag alone (pre-count window) must defer
         // on its own or its choices overwrite the reloaded file.
         assert!(!should_prompt_file_watch(false, true, false));
         // Mid-transport a Yes swaps the recorder collection under

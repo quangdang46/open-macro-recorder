@@ -4795,14 +4795,27 @@ fn resolve_startup_gate(ctx: &ShellCtx) {
     maybe_show_welcome(ctx);
 }
 
+/// Release every gate Welcome holds, on EVERY close path (Record,
+/// recent pick, Close/Esc/X): the open flag, the OS-level modality,
+/// the counted modal slot and the main-hotkey suspend. Welcome joins
+/// the counted modal set and suspends the mains while it is up (see
+/// [`maybe_show_welcome`]) — a path that only cleared the flag would
+/// latch `pending_dialog_blocks` and the hotkey suspend forever.
+/// The flag clears FIRST so a panic in a caller's commit/hide tail
+/// cannot leave `WELCOME_OPEN` latched (the `/sched` auto-open timer
+/// waits on it), and the sheet detaches before the counted release
+/// hands activation back to the owner.
+fn release_welcome_gate(ctx: &ShellCtx, form: &WelcomeForm) {
+    set_welcome_open(false);
+    release_welcome_modality(ctx, form);
+    modal_dialog_close(ctx);
+    resume_main_hotkeys(ctx);
+}
+
 /// `WelcomeForm_FormClosed` tail shared by the Close button, Esc and the
 /// window chrome: persist `DisableStartupScreen`, hide, sync, refresh.
 fn finish_welcome(ctx: &ShellCtx, form: &WelcomeForm) {
-    // Clear the open-flag FIRST: a panic in the commit/hide tail must
-    // not leave `WELCOME_OPEN` latched — the `/sched` auto-open timer
-    // waits on it forever.
-    set_welcome_open(false);
-    release_welcome_modality(ctx, form);
+    release_welcome_gate(ctx, form);
     let draft = dialogs_misc::welcome_draft_from_form(form);
     {
         let mut state = ctx.state.borrow_mut();
@@ -4878,9 +4891,8 @@ pub fn maybe_show_welcome(ctx: &ShellCtx) {
                     return;
                 }
                 if let Some(f) = weak.upgrade() {
+                    release_welcome_gate(&ctx2, &f);
                     commit_disable(&ctx2, &f);
-                    set_welcome_open(false);
-                    release_welcome_modality(&ctx2, &f);
                     let _ = f.hide();
                 }
                 handle_menu_outcome(
@@ -4901,9 +4913,8 @@ pub fn maybe_show_welcome(ctx: &ShellCtx) {
                     return;
                 }
                 if let Some(f) = weak.upgrade() {
+                    release_welcome_gate(&ctx2, &f);
                     commit_disable(&ctx2, &f);
-                    set_welcome_open(false);
-                    release_welcome_modality(&ctx2, &f);
                     let _ = f.hide();
                 }
                 let path = path.to_string();
@@ -4989,6 +5000,13 @@ pub fn maybe_show_welcome(ctx: &ShellCtx) {
         });
     }
     set_welcome_open(true);
+    // The mains armed in `release_main_window` BEFORE Welcome shows,
+    // and a global chord fires regardless of the OS owner-disable —
+    // suspend them for the dialog's whole lifetime, like Settings.
+    // Before `show()` so a chord pressed during the show cannot start
+    // a recording/playback behind the sheet; resumed on show failure
+    // and on every close path (`release_welcome_gate`).
+    suspend_main_hotkeys(ctx);
     // WelcomeForm is the one C# Sizable dialog: CenterParent + resizable
     // chrome with no min/max boxes (not the FixedDialog trio).
     let shown = form.show().map(|()| {
@@ -4999,8 +5017,20 @@ pub fn maybe_show_welcome(ctx: &ShellCtx) {
     });
     if let Err(e) = shown {
         set_welcome_open(false);
+        resume_main_hotkeys(ctx);
         report_dialog_failure("show welcome dialog", &e);
     } else {
+        // Join the counted modal set: the OS owner-disable alone does
+        // not bite everywhere (Wayland-native has no client modal
+        // primitive; the X11 modal transient is a WM hint), so menu/
+        // toolbar/palette/context/list actions and the owner close
+        // must refuse in-process while Welcome is up, exactly like
+        // every other `ShowDialog(owner)` sheet. Otherwise inserting,
+        // pasting or opening behind Welcome and then choosing its
+        // Record/recent entry overwrites that work, and a Settings/
+        // edit dialog stacks under its sheet. `modal_dialog_open`
+        // runs after the successful show, like the other openers.
+        modal_dialog_open(ctx);
         // `ShowDialog(this)` owner-disable — see [`install_welcome_modality`].
         install_welcome_modality(ctx, &form);
     }
@@ -5029,9 +5059,11 @@ fn release_welcome_modality(ctx: &ShellCtx, form: &WelcomeForm) {
     #[cfg(windows)]
     {
         let _ = form;
-        // A counted modal/edit dialog may still hold the owner
-        // disabled (see `owner_disable_acquire`) — only re-enable
-        // when nothing else does.
+        // Welcome's own counted acquire (and any other counted
+        // modal/edit dialog) may still hold the owner disabled (see
+        // `owner_disable_acquire`) — only re-enable when nothing
+        // else does; the counted release right after this re-enables
+        // on the last hold.
         if owner_disable_depth() == 0 {
             set_main_window_enabled(ctx, true);
         }
@@ -7705,6 +7737,65 @@ mod tests {
         assert!(
             shell.matches("if !child.is_visible()").count() >= 2,
             "centering retries must stop once the dialog is hidden"
+        );
+    }
+
+    /// Welcome gating audit: Welcome is a `ShowDialog(owner)` sheet,
+    /// but it used to sit outside the counted modal set and the main
+    /// hotkeys armed before it showed — so on surfaces where the OS
+    /// owner-disable does not bite (Wayland-native, X11 modal hint)
+    /// menu/toolbar/palette/list actions ran behind it, and the
+    /// global RECORD/PLAY/STEP chords fired on every platform.
+    /// Inserting/opening/recording behind Welcome then choosing its
+    /// Record/recent entry overwrote that work, and Settings/edit
+    /// dialogs stacked under its sheet. Source pin (the callbacks
+    /// need a live window; the counted-modal dispatch freeze itself
+    /// is covered functionally in edit_flow): showing Welcome must
+    /// suspend the main hotkeys and join the counted modal set, and
+    /// every close path (Record, recent pick, Close/Esc/X via
+    /// `finish_welcome`) must release both through one helper.
+    #[test]
+    fn welcome_dialog_counts_as_modal_and_suspends_hotkeys() {
+        let shell = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/dialog_shell.rs"),
+        )
+        .unwrap();
+        let welcome = shell
+            .split("pub fn maybe_show_welcome")
+            .nth(1)
+            .unwrap()
+            .split("// WelcomeForm modality")
+            .next()
+            .unwrap();
+        assert!(
+            welcome.contains(concat!("suspend_main_hotkeys", "(ctx);")),
+            "Welcome must suspend the main hotkeys while it is up"
+        );
+        assert!(
+            welcome.contains(concat!("modal_dialog_open", "(ctx);")),
+            "Welcome must join the counted modal set while it is up"
+        );
+        // Record, recent pick and finish_welcome all release through
+        // the shared helper — a path that only cleared the open flag
+        // would latch the modal count / hotkey suspend forever.
+        assert_eq!(
+            shell
+                .matches(concat!("release_welcome_gate", "("))
+                .count(),
+            4,
+            "helper definition + Record + recent + finish_welcome"
+        );
+        let release = shell
+            .split(concat!("fn release_welcome_gate", "("))
+            .nth(1)
+            .unwrap()
+            .split("fn finish_welcome")
+            .next()
+            .unwrap();
+        assert!(
+            release.contains(concat!("modal_dialog_close", "(ctx);"))
+                && release.contains(concat!("resume_main_hotkeys", "(ctx);")),
+            "Welcome close must release the modal count and hotkey suspend"
         );
     }
 
