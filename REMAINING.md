@@ -7,6 +7,28 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-25 (merged head
+  c575f332, targeted green `-j1` under Xvfb: engine
+  flow_edges 59/0 + play_macro 24/0, ui win_key 5/0):
+  GOTO/EXIT LOOP/ELSE/ENDREPEAT gained entry stop gates
+  like BREAKPOINT/PAUSE PLAYBACK, so a stop landing after
+  the worker boundary check no longer dispatches the jump
+  (post-abort selection moved to the jump target, repeaters
+  popped/iterated for an over run, EXIT LOOP popped its
+  modal "Stack empty." over the aborted run); the
+  flow_edges rig's own stop latch (the red-on-base
+  breakpoint rig) was removed so it models real hosts.
+  PLAY MACRO's stored-NUL-path warning got its own
+  once-latch instead of sharing the truncation latch, so
+  it can no longer be silenced by an earlier truncation
+  warning; launcher ghost-entry Win-key (vk 91/92)
+  registration is now pinned directly (set_ghost_enabled,
+  promote_duplicate, restore_suspended_ghosts,
+  ghost_update). Residuals: REPEAT pushes its repeater
+  before stop checks (pinned C# push-first, cleared on
+  restart); other test rigs keep stop latches; DOC-20,
+  maintainer decisions, glyph/halftone oracle.
+
+- Two more audit slices merged 2026-12-25 (merged head
   60a959d5, targeted green `-j1` under Xvfb: engine
   win_key/unarmable/play_macro 27/0, ui win_key/play_macro/
   file_open 9/0): in-memory Settings/launcher entries pushed
