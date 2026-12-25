@@ -7,6 +7,23 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-25 (merged head
+  6e38b106, targeted green `-j1` under Xvfb: ui welcome/
+  launcher-strip/drop/modal 4/0): Welcome now joins the
+  counted modal set and suspends the main hotkeys for its
+  lifetime, so RECORD/PLAY/STEP chords and main-window
+  menu/toolbar/accelerator/list actions no longer mutate
+  the document behind it (owner-modal was OS-level only,
+  a WM hint on X11 and absent on Wayland-native); the
+  launcher playback strip's Pause/Play click after Close
+  or an OS close no longer restarts the macro the user
+  just closed (dismissed latch, cleared on fresh replay;
+  Play-again after Stop/finish stays specified).
+  Residuals: caption minimize/maximize/drag behind
+  Welcome (no mutation); queued pause-hotkey press
+  dispatching after teardown; DOC-20, maintainer
+  decisions, glyph/halftone oracle.
+
+- Two more audit slices merged 2026-12-25 (merged head
   a9898304, targeted green `-j1` under Xvfb: ui
   main_drop_refused_behind_welcome_dialog +
   playback_strip_pause_click_after_close_or_autoclose 2/0):
