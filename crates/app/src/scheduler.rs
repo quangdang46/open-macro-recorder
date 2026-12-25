@@ -265,7 +265,14 @@ const SCHEDULED_ENTRY_KEYS: [&str; 8] = [
 /// save heals the spelling to canonical, with the original
 /// document `.bak`-preserved by the lossy predicate. Genuinely
 /// unknown keys pass through untouched into
-/// [`ScheduledMacro::extra`].
+/// [`ScheduledMacro::extra`]. The unambiguous numeric spellings
+/// the settings/launcher stores coerce (integral float, decimal
+/// string, oversize integer clamped to the `i32` bound so the
+/// backend's own range rule applies) load as the value they
+/// denote instead of failing the whole entry — an unparsed
+/// entry never runs. Ambiguous values (`3.5`, `"Mon"`) still
+/// fail the entry and are preserved verbatim, never defaulted
+/// into a schedule the user did not pick.
 fn parse_scheduled_entry(entry: &serde_json::Value) -> Result<ScheduledMacro, serde_json::Error> {
     let Some(fields) = entry.as_object() else {
         return serde_json::from_value(entry.clone());
@@ -276,12 +283,6 @@ fn parse_scheduled_entry(entry: &serde_json::Value) -> Result<ScheduledMacro, se
             .find(|known| known.eq_ignore_ascii_case(key))
             .copied()
     };
-    if !fields
-        .keys()
-        .any(|key| canonical_of(key).is_some_and(|canonical| canonical != key))
-    {
-        return serde_json::from_value(entry.clone());
-    }
     let mut normalized = serde_json::Map::with_capacity(fields.len());
     let mut variants: Vec<(&'static str, serde_json::Value)> = Vec::new();
     for (key, value) in fields {
@@ -299,7 +300,44 @@ fn parse_scheduled_entry(entry: &serde_json::Value) -> Result<ScheduledMacro, se
             normalized.insert(canonical.to_string(), value);
         }
     }
+    for key in [
+        "DayOfWeek",
+        "DayOfMonth",
+        "IntervalHours",
+        "IntervalMinutes",
+    ] {
+        if let Some(value) = normalized.get(key) {
+            if let Some(coerced) = coerce_scheduled_i32(value) {
+                normalized.insert(key.to_string(), coerced);
+            }
+        }
+    }
     serde_json::from_value(serde_json::Value::Object(normalized))
+}
+
+/// [`parse_scheduled_entry`]'s numeric coercion: `Some` only for
+/// a spelling serde's `i32` would reject but whose value is
+/// unambiguous (see there). A plain in-range integer needs no
+/// rewrite and yields `None`.
+fn coerce_scheduled_i32(value: &serde_json::Value) -> Option<serde_json::Value> {
+    if let Some(n) = value.as_i64() {
+        return i32::try_from(n)
+            .is_err()
+            .then(|| serde_json::json!(n.clamp(i64::from(i32::MIN), i64::from(i32::MAX))));
+    }
+    if let Some(n) = value.as_u64() {
+        return i32::try_from(n)
+            .is_err()
+            .then(|| serde_json::json!(i32::MAX));
+    }
+    if let Some(f) = value.as_f64() {
+        return (f.is_finite() && f.fract() == 0.0)
+            .then(|| serde_json::json!(f.clamp(i32::MIN as f64, i32::MAX as f64) as i64));
+    }
+    let n: i64 = value.as_str()?.trim().parse().ok()?;
+    Some(serde_json::json!(
+        n.clamp(i64::from(i32::MIN), i64::from(i32::MAX))
+    ))
 }
 
 /// Wrapper keys a hand edit may put around the entry array
@@ -562,11 +600,12 @@ pub enum Frequency {
 impl<'de> Deserialize<'de> for Frequency {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let s = Option::<String>::deserialize(d)?;
-        // A case-variant spelling (`weekly`) is the frequency
-        // the hand editor plainly meant, like a case-variant
-        // field name (see `parse_scheduled_entry`); anything
-        // else unrecognized still falls through to Daily.
-        Ok(match s.as_deref() {
+        // A case-variant or padded spelling (`weekly`,
+        // ` Weekly `) is the frequency the hand editor plainly
+        // meant, like a case-variant field name (see
+        // `parse_scheduled_entry`); anything else unrecognized
+        // still falls through to Daily.
+        Ok(match s.as_deref().map(str::trim) {
             Some(v) if v.eq_ignore_ascii_case("Weekly") => Self::Weekly,
             Some(v) if v.eq_ignore_ascii_case("Monthly") => Self::Monthly,
             Some(v) if v.eq_ignore_ascii_case("OneTime") => Self::OneTime,
@@ -15360,6 +15399,49 @@ mod tests {
         assert!(disk.contains(r#""Frequency":"Monthly""#), "{disk}");
         assert!(disk.contains(r#""FutureOption":{"nested":[2]}"#), "{disk}");
         assert!(disk.contains(r#""Note":"edited""#), "{disk}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unambiguous_numeric_and_padded_frequency_spellings_load() {
+        // The settings and launcher stores coerce the unambiguous
+        // numeric spellings editors/sync tools emit (integral
+        // floats, decimal strings); a scheduled entry carrying
+        // one instead failed the whole-entry parse, so the
+        // schedule never ran and only sat in the store as an
+        // unparsed row. A padded frequency likewise fell
+        // through to Daily, firing more often than picked.
+        // Ambiguous values (`3.5`, `"Mon"`) stay unparsed.
+        let dir = tmpdir("numspell");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("scheduled.json");
+        fs::write(
+            &path,
+            r#"[{"File":"/tmp/a.mcr","Frequency":" Weekly ","DayOfWeek":3.0,"DayOfMonth":"15","IntervalHours":2.0,"IntervalMinutes":"30"},
+                {"File":"/tmp/b.mcr","Frequency":"Monthly","DayOfMonth":3000000000},
+                {"File":"/tmp/c.mcr","Frequency":"Weekly","DayOfWeek":3.5},
+                {"File":"/tmp/d.mcr","Frequency":"Weekly","DayOfWeek":"Mon"}]"#,
+        )
+        .unwrap();
+        let mut store = ScheduledMacros::at_path(path.clone());
+        store.load();
+        assert_eq!(store.all.len(), 2, "unambiguous spellings load");
+        assert_eq!(store.all[0].frequency, Frequency::Weekly);
+        assert_eq!(store.all[0].day_of_week, 3);
+        assert_eq!(store.all[0].day_of_month, 15);
+        assert_eq!(store.all[0].interval_hours, 2);
+        assert_eq!(store.all[0].interval_minutes, 30);
+        // Oversize clamps to the i32 bound like settings, so the
+        // backend's own range rule (monthly day clamp) applies
+        // instead of the entry never running.
+        assert_eq!(store.all[1].day_of_month, i32::MAX);
+        assert_eq!(store.unparsed.len(), 2, "ambiguous entries kept verbatim");
+        store.save().unwrap();
+        let disk = fs::read_to_string(&path).unwrap();
+        assert!(disk.contains(r#""DayOfWeek":3"#), "{disk}");
+        assert!(disk.contains(r#""Frequency":"Weekly""#), "{disk}");
+        assert!(disk.contains(r#""DayOfWeek":3.5"#), "{disk}");
         let _ = fs::remove_dir_all(&dir);
     }
 
