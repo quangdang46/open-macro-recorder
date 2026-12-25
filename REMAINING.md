@@ -7,6 +7,23 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-26 (merged head
+  89c2dafa, targeted green `-j1` under Xvfb: ui
+  launcher-generation/STEP-modal 5/0): launcher entry
+  and ghost hotkeys now carry per-chord arming
+  generations with serialized dispatch, so a press
+  accepted before disable/delete/edit/re-arm (or queued
+  during playback then edited) no longer replays the
+  old/new macro after the mutation; a queued STEP
+  request now carries its press generation and drops
+  if a suspending modal (Settings/edit/Welcome) opened
+  before drain, instead of playing behind it.
+  Residuals: ConfirmRecordOverwrite prompt can stack
+  behind a modal opened after the RECORD press; padded
+  store keys left foreign; app playback_strip tests
+  flaky pre-existing in this environment; DOC-20,
+  maintainer decisions, glyph/halftone oracle.
+
+- Two more audit slices merged 2026-12-26 (merged head
   227b6e2a, targeted green `-j1` under Xvfb: engine
   string-spelling/hotkey-lock/queued 3/0, ui launcher
   spelling/queued-pause-after-finish 2/0): playback
