@@ -6,6 +6,25 @@ verified on the target platform.
 
 ## Snapshot (2026-12-17)
 
+- Two more audit slices merged 2026-12-26 (merged head
+  8137d1c0, targeted green `-j1` under Xvfb: ui
+  repeat_out_of_range 1/0, engine linux_elevated_launch
+  1/0, linux_open_file_admin 1/0): the REPEAT dialog no
+  longer rewrites out-of-range stored count/random upper
+  limits (incl. inactive upper, negative values) on
+  untouched OK — edited text still clamps, genuine 0
+  still rejects; Linux OPEN FILE run-as-admin now passes
+  pkexec `--keep-cwd` (relative paths no longer resolve
+  against /root) and a declined elevation (pkexec
+  126/127) surfaces a GUI warning naming the target
+  instead of a stderr-only line, while the launched
+  program's own exit code stays silent. Residuals:
+  pkexec not installed on this VM (argv/status-mapping
+  unit tests only, real auth prompt DOC-20); a program
+  exiting 126/127 itself is indistinguishable from
+  declined elevation; DOC-20, maintainer decisions,
+  glyph/halftone oracle.
+
 - Four more audit slices merged 2026-12-26 (merged head
   ce82e98c, targeted green `-j1` under Xvfb: ui
   file_watch_symlink 2/0, url/set_clip 5/0, engine
