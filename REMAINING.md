@@ -7,6 +7,26 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-26 (merged head
+  094f5ba8, targeted green `-j1` under Xvfb: ui
+  image_and_pixel_region 1/0, schedule_prefill 1/0;
+  slices also ran ui 29/0 + 16/0, app 2/0): FIND/IF
+  IMAGE and FIND/IF PIXEL region fields are now
+  preserved per field — editing one field no longer
+  clamps untouched out-of-range siblings, wedges OK on
+  an untouched stored zero size, or overflows edge
+  math; the Schedule dialog no longer prefills
+  backend-refused entries (negative Hourly interval
+  operand, nonexistent FirstRun date) as plausible
+  running schedules that an unchanged OK would
+  silently install, and recurring far-future FirstRun
+  clamps like OneTime instead of prefilling today.
+  Residuals: FIND IMAGE empty-payload dialog gate
+  still traps OK (product decision, guards fresh
+  inserts); refused-FirstRun prefill shows 9998 with
+  no warning text; DOC-20, maintainer decisions,
+  glyph/halftone oracle.
+
+- Two more audit slices merged 2026-12-26 (merged head
   8137d1c0, targeted green `-j1` under Xvfb: ui
   repeat_out_of_range 1/0, engine linux_elevated_launch
   1/0, linux_open_file_admin 1/0): the REPEAT dialog no
