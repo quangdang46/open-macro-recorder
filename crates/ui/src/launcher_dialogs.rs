@@ -4282,9 +4282,11 @@ fn read_launcher_settings_from(path: &Path) -> LauncherSettingsStore {
 
 /// Parse one `launcher_settings.json` document; `None` when it is
 /// not a JSON object at all. Per-field tolerant parse
-/// (w10-settings-lenient-siblings-ftx): a wrong-typed `AutoStart`
-/// falls back to the `false` default instead of resetting the
-/// document. A case-variant spelling (`autostart`) loads as the
+/// (w10-settings-lenient-siblings-ftx): an `AutoStart` that is
+/// not one of the unambiguous boolean spellings the sibling
+/// stores coerce (`1`, `1.0`, `"true"`, `"1"`) falls back to
+/// the `false` default instead of resetting the document. A
+/// case-variant spelling (`autostart`) loads as the
 /// key, like settings.json — the exact spelling is authoritative
 /// over a variant shadow and the last variant wins among
 /// variants. Unknown keys are not carried in memory: the save
@@ -4305,7 +4307,7 @@ fn parse_launcher_settings(text: &str) -> Option<LauncherSettingsStore> {
     Some(LauncherSettingsStore {
         auto_start: exact
             .or(variant)
-            .and_then(serde_json::Value::as_bool)
+            .and_then(crate::launcher::coerce_bool)
             .unwrap_or_default(),
     })
 }
@@ -8140,6 +8142,30 @@ mod tests {
             load_launcher_settings_from(&path),
             LauncherSettingsStore::default()
         );
+        // The unambiguous spellings the sibling stores coerce
+        // load as the value they denote: `AutoStart: 1` /
+        // `"true"` used to load as the `false` default, so a
+        // hand-enabled login item silently never registered.
+        for (raw, want) in [
+            ("true", true),
+            ("1", true),
+            ("1.0", true),
+            (r#""true""#, true),
+            (r#"" True ""#, true),
+            (r#""1""#, true),
+            ("false", false),
+            ("0", false),
+            ("0.0", false),
+            (r#""false""#, false),
+            (r#""0""#, false),
+        ] {
+            fs::write(&path, format!(r#"{{"AutoStart":{raw}}}"#)).unwrap();
+            assert_eq!(
+                load_launcher_settings_from(&path).auto_start,
+                want,
+                "stored {raw}"
+            );
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -8156,7 +8182,6 @@ mod tests {
         let bak = dir.join("launcher_settings.json.bak");
         for original in [
             r#"{"AutoStart":"yes-please"}"#,
-            r#"{"AutoStart":1}"#,
             // Case-variant spelling: recognized on load, healed
             // to canonical on save, original preserved.
             r#"{"autostart":true}"#,
@@ -8176,11 +8201,16 @@ mod tests {
             assert!(load_launcher_settings_from(&path).auto_start);
         }
 
-        // A clean document preserves nothing.
-        let _ = fs::remove_file(&bak);
-        fs::write(&path, r#"{"AutoStart":true}"#).unwrap();
-        save_launcher_settings_to(&path, &load_launcher_settings_from(&path)).unwrap();
-        assert!(!bak.exists());
+        // A clean document preserves nothing — including a
+        // value-preserving coercion (`AutoStart: 1` loads true
+        // and heals to the canonical bool on save).
+        for original in [r#"{"AutoStart":true}"#, r#"{"AutoStart":1}"#] {
+            let _ = fs::remove_file(&bak);
+            fs::write(&path, original).unwrap();
+            save_launcher_settings_to(&path, &load_launcher_settings_from(&path)).unwrap();
+            assert!(!bak.exists(), "{original}");
+            assert!(load_launcher_settings_from(&path).auto_start);
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 
