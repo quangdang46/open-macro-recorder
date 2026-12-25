@@ -7,6 +7,27 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-25 (merged head
+  ddf31f8b, targeted green `-j1` under Xvfb: engine
+  hotkey 37/0, app scheduler spelling 1/0, ui queued
+  record hotkey 1/0): a pause/abort/record hotkey press
+  accepted while a strip/session was up but dispatching
+  after teardown no longer restarts a closed macro,
+  aborts a successor session, or starts a new recording
+  (per-chord arming generations, invalidated before
+  strip close/stop; stopped-strip Play-again by button
+  and hotkey unchanged); scheduled entries with
+  unambiguous numeric spellings (integral float, decimal
+  string, oversize clamped) or a padded Frequency now
+  load and heal on save instead of never running or
+  firing as Daily, while ambiguous values stay
+  unparsed verbatim. Residuals: dispatch already past
+  the generation check at the teardown instant;
+  autoclose/natural-finish invalidation window;
+  app playback_strip tests fail pre-existing on clean
+  main in this environment; DOC-20, maintainer
+  decisions, glyph/halftone oracle.
+
+- Two more audit slices merged 2026-12-25 (merged head
   6e38b106, targeted green `-j1` under Xvfb: ui welcome/
   launcher-strip/drop/modal 4/0): Welcome now joins the
   counted modal set and suspends the main hotkeys for its
