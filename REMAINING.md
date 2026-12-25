@@ -6,6 +6,30 @@ verified on the target platform.
 
 ## Snapshot (2026-12-17)
 
+- Two more audit slices merged 2026-12-25
+  (merged head 2a8365ec, targeted green
+  `-j1` under Xvfb: ui move_wnd+url_ 24/0;
+  Settings dialog/persistence audited clean,
+  no commit): MOVE WINDOW keeps a stored
+  non-positive size on an untouched OK (or
+  caption-only edit) instead of trapping the
+  user in an invalid-size rejection, while
+  editing the size to 0 or switching a stored
+  Maximize/Minimize to Normal still requires
+  a real size; OPEN WEBSITE keeps untouched
+  stored playback targets (scheme handlers,
+  local paths, env spellings, non-http
+  schemes) on OK instead of rejecting them,
+  while newly typed targets still must be
+  http/https and blank/control/separator
+  stored values still reject. Residuals:
+  caption NUL accepted by title dialogs and
+  never matches at playback (systemic, own
+  slice if wanted); retyping the exact stored
+  URL is indistinguishable from untouched;
+  DOC-20, maintainer decisions,
+  glyph/halftone oracle.
+
 - Five more audit slices merged 2026-12-25
   (merged heads 309068d9 and 1b9255c4,
   targeted green `-j1` under Xvfb: ui 65/0
