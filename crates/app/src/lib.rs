@@ -1185,6 +1185,13 @@ fn compile_commands_inner(
     // guards above; a missing template must not mask the real
     // problem. Re-checked immediately before the rename below.
     ensure_compile_output_replaceable(output, &effective_output)?;
+    // A missing (or non-directory) output parent can never be
+    // written: reject before reading the (potentially hundreds
+    // of MB) template, instead of failing at tmp creation with a
+    // generic "cannot write" after the whole template read —
+    // and never silently create the directory chain, which
+    // would report success for a typo'd path.
+    ensure_compile_output_parent_exists(&effective_output)?;
 
     let payload = eng::serialize_with_trailer(compiled, settings);
     let template = read_bytes_capped(
@@ -1471,6 +1478,35 @@ fn ensure_compile_output_replaceable(output: &Path, effective_output: &Path) -> 
 /// before writing and again immediately before the rename.
 pub fn ensure_compile_output_replaceable_path(output: &Path) -> Result<()> {
     ensure_compile_output_replaceable(output, output)
+}
+
+/// Reject a compile output whose parent directory does not exist
+/// (or is not a directory): the tmp+rename write can never land
+/// there. The CLI calls this before the overwrite prompt and the
+/// runner-template lookup, so `-o typo-dir/out.exe` names the
+/// missing directory instead of a missing template or a late
+/// generic "cannot write"; [`compile_commands`] re-checks the
+/// symlink-resolved target before reading the template. The
+/// directory chain is never created implicitly — a typo'd path
+/// must fail, not sprout folders and report success. A parent
+/// that cannot be stat'ed for another reason (permissions) is
+/// left to the write itself, which surfaces the real error.
+pub fn ensure_compile_output_parent_exists(output: &Path) -> Result<()> {
+    let Some(parent) = output.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return Ok(()); // bare file name: the cwd is the parent
+    };
+    match std::fs::metadata(parent) {
+        Ok(md) if md.is_dir() => Ok(()),
+        Ok(_) => bail!(
+            "output parent is not a directory: {}",
+            bounded_path_line(parent)
+        ),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => bail!(
+            "output directory does not exist: {}",
+            bounded_path_line(parent)
+        ),
+        Err(_) => Ok(()),
+    }
 }
 
 /// Rename `tmp` onto `dest` only if `dest` still does not
@@ -4594,7 +4630,10 @@ mod tests {
         let runner = fake_runner_template(&tmp);
         let nested = out.join("nested.exe");
         let err = compile_commands(&commands, &nested, &runner, &settings, true).unwrap_err();
-        assert!(format!("{err:#}").contains("cannot write"), "{err:#}");
+        assert!(
+            format!("{err:#}").contains("output parent is not a directory"),
+            "{err:#}"
+        );
         assert_eq!(std::fs::read(&out).unwrap(), b"PREVIOUS-EXE");
 
         let litter: Vec<_> = std::fs::read_dir(&tmp)
@@ -4788,6 +4827,73 @@ mod tests {
                 !out.exists(),
                 "{name}: output must not be written on template rejection"
             );
+        }
+        std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    #[test]
+    fn compile_output_in_missing_directory_fails_fast_without_creating_it() {
+        // `-o missing-dir/out.exe` used to read the whole runner
+        // template first and only fail at tmp creation with a
+        // generic "cannot write" — and a missing template masked
+        // the typo'd output path entirely. It must name the
+        // missing directory up front and never create the chain.
+        let tmp = std::env::temp_dir().join(format!("or_compile_nodir_{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let commands = eng::mcr::parse_commands("DELAY : 1\n").unwrap();
+        let out = tmp.join("no-such-dir").join("deeper").join("out.exe");
+        let err = compile_commands(
+            &commands,
+            &out,
+            &tmp.join("no-such-runner"),
+            &eng::CompiledExeSettings::default(),
+            true,
+        )
+        .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("output directory does not exist"), "{msg}");
+        assert!(msg.contains("no-such-dir"), "{msg}");
+        assert!(!tmp.join("no-such-dir").exists(), "directory chain created");
+        // Bare file name (cwd parent) and an existing parent pass.
+        assert!(ensure_compile_output_parent_exists(Path::new("out.exe")).is_ok());
+        assert!(ensure_compile_output_parent_exists(&tmp.join("out.exe")).is_ok());
+        std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    #[test]
+    fn compile_macro_input_edges_name_the_input() {
+        // Nonexistent and directory inputs fail naming the input
+        // (never a silent empty compile); a macro text file
+        // without the `.mcr` extension still compiles — the
+        // extension is a shell-association hint, not a gate.
+        let tmp = std::env::temp_dir().join(format!("or_compile_in_{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let runner = fake_runner_template(&tmp);
+        let settings = eng::CompiledExeSettings::default();
+        let out = tmp.join("out.exe");
+
+        let missing = tmp.join("does-not-exist.mcr");
+        let err = compile_macro(&missing, &out, &runner, &settings, true).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("cannot read"), "{msg}");
+        assert!(msg.contains("does-not-exist.mcr"), "{msg}");
+        assert!(!out.exists());
+
+        let dir_input = tmp.join("looks.mcr");
+        std::fs::create_dir_all(&dir_input).unwrap();
+        let err = compile_macro(&dir_input, &out, &runner, &settings, true).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("cannot read"), "{msg}");
+        assert!(msg.contains("not a regular file"), "{msg}");
+        assert!(!out.exists());
+
+        for name in ["macro", "macro.txt"] {
+            let input = tmp.join(name);
+            std::fs::write(&input, "DELAY : 1\n").unwrap();
+            let report = compile_macro(&input, &out, &runner, &settings, true)
+                .unwrap_or_else(|e| panic!("{name}: {e:#}"));
+            assert_eq!(report.compiled_commands, 1, "{name}");
+            std::fs::remove_file(&out).unwrap();
         }
         std::fs::remove_dir_all(&tmp).ok();
     }

@@ -518,11 +518,27 @@ fn main_inner() -> ExitCode {
     // scheduled `--play` whose file argument expanded away must fail
     // loudly (exit 1) instead of opening the GUI / forwarding to the
     // running instance and exiting 0 with the macro never played.
-    if cli.headless_play_missing_file() || cli.headless_play_extra_args() {
-        // Extra arguments after the `--play` file are rejected too:
-        // silently playing the first file (dropping a second file or
-        // a typo'd flag) exits 0 for a macro the user did not ask
-        // for — the runner template rejects the same shapes.
+    if cli.headless_play_missing_file() {
+        openrecorder_engine::err_line!(
+            "usage: openrecorder --play <file.mcr|file.mcrpack|file.exe>"
+        );
+        return ExitCode::FAILURE;
+    }
+    // Extra arguments after the `--play` file are rejected too:
+    // silently playing the first file (dropping a second file or
+    // a typo'd flag) exits 0 for a macro the user did not ask
+    // for — the runner template rejects the same shapes. The
+    // leftover is NAMED, like every other unknown-argument error,
+    // so the user can see which argument to drop.
+    if let Some(extra) = cli.headless_play_extra_arg() {
+        if extra.is_empty() {
+            openrecorder_engine::err_line!("openrecorder: empty argument after --play file");
+        } else {
+            let rendered = ui::file_drop::path_notice_line(Path::new(extra));
+            openrecorder_engine::err_line!(
+                "openrecorder: unexpected argument `{rendered}` after --play file"
+            );
+        }
         openrecorder_engine::err_line!(
             "usage: openrecorder --play <file.mcr|file.mcrpack|file.exe>"
         );

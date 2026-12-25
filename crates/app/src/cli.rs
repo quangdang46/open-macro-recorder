@@ -34,7 +34,8 @@
 //!   it used to fall through to an interactive GUI launch). A bare
 //!   `--play` with no file is a usage error ([`CliArgs::headless_play_missing_file`]),
 //!   not an interactive launch, and so are extra arguments after the
-//!   file ([`CliArgs::headless_play_extra_args`]) — silently playing
+//!   file ([`CliArgs::headless_play_extra_args`], named by
+//!   [`CliArgs::headless_play_extra_arg`]) — silently playing
 //!   the first file while dropping a second file or a typo'd flag is
 //!   how a scheduled job reports success for the wrong macro.
 //!   Anything else falls through to the interactive path.
@@ -141,15 +142,30 @@ impl CliArgs {
     /// exiting 0. The specified `/a`/`/c`/`/sched` switches have no
     /// headless meaning and count as extra here too.
     pub fn headless_play_extra_args(&self) -> bool {
+        self.headless_play_extra_arg().is_some()
+    }
+
+    /// The first extra argument after the `--play` file, if any —
+    /// the argument the usage error must NAME (a bare usage line
+    /// left the user guessing which of a second file or a typo'd
+    /// flag to drop, unlike every other binary's unknown-option
+    /// error). `None` when there is no headless request or no
+    /// leftover.
+    pub fn headless_play_extra_arg(&self) -> Option<&OsStr> {
         if self.headless_play.is_none() {
-            return false;
+            return None;
         }
         let consumed = if self.raw.first().map(OsString::as_os_str) == Some(OsStr::new("--play")) {
-            2
+            // `--play -- <file>` consumes the separator too.
+            if self.raw.get(1).map(OsString::as_os_str) == Some(OsStr::new("--")) {
+                3
+            } else {
+                2
+            }
         } else {
             1 // `--play=<file>`
         };
-        self.raw.len() > consumed
+        self.raw.get(consumed).map(OsString::as_os_str)
     }
 
     /// First argument the interactive launch does not understand, if
@@ -426,7 +442,20 @@ where
     // shell variable that expanded away) is the missing-file usage
     // error, not a file named "".
     let headless_play = match raw.first() {
-        Some(first) if first == "--play" => raw.get(1).filter(|v| !v.is_empty()).cloned(),
+        Some(first) if first == "--play" => {
+            // `--play -- <file>` takes the separator every other
+            // surface accepts before a dash-leading path (the GUI
+            // positional, compile and runner all do); without it
+            // the conventional spelling was an extra-argument
+            // usage error. A file literally named `--` is then
+            // `--play -- --` (or `--play=--`), like compile.
+            let file_index = if raw.get(1).is_some_and(|a| a == "--") {
+                2
+            } else {
+                1
+            };
+            raw.get(file_index).filter(|v| !v.is_empty()).cloned()
+        }
         Some(first) => strip_ascii_prefix_os(first, "--play=").filter(|v| !v.is_empty()),
         None => None,
     };
@@ -1246,6 +1275,88 @@ mod tests {
         assert!(!parse_cli_args(["--play"]).headless_play_extra_args());
         assert!(!parse_cli_args(["x.mcr", "/a", "/c"]).headless_play_extra_args());
         assert!(!parse_cli_args(Vec::<String>::new()).headless_play_extra_args());
+    }
+
+    #[test]
+    fn play_separator_and_extra_arg_naming() {
+        // `--play -- <file>` is the separator spelling every other
+        // surface accepts before a dash-leading path; it used to
+        // be an extra-argument usage error (`--` taken as the
+        // file, the real file dropped as the leftover).
+        let a = parse_cli_args(["--play", "--", "-odd.mcr"]);
+        assert_eq!(a.headless_play.as_deref(), Some(OsStr::new("-odd.mcr")));
+        assert!(!a.headless_play_missing_file());
+        assert!(!a.headless_play_extra_args());
+        assert_eq!(a.headless_play_extra_arg(), None);
+        // A file literally named `--` stays reachable after the
+        // separator (and via the `=` form).
+        let a = parse_cli_args(["--play", "--", "--"]);
+        assert_eq!(a.headless_play.as_deref(), Some(OsStr::new("--")));
+        let a = parse_cli_args(["--play=--"]);
+        assert_eq!(a.headless_play.as_deref(), Some(OsStr::new("--")));
+        // Separator with nothing (or an empty expansion) after it
+        // is the missing-file usage error, not a file named `--`.
+        for args in [vec!["--play", "--"], vec!["--play", "--", ""]] {
+            let a = parse_cli_args(args.clone());
+            assert_eq!(a.headless_play, None, "{args:?}");
+            assert!(a.headless_play_missing_file(), "{args:?}");
+            assert_eq!(a.headless_play_extra_arg(), None, "{args:?}");
+        }
+        // The extra argument is NAMED so the usage error can say
+        // which argument to drop — second file, typo'd flag and
+        // the separator form alike.
+        for (args, extra) in [
+            (vec!["--play", "a.mcr", "--bogus"], "--bogus"),
+            (vec!["--play", "a.mcr", "b.mcr"], "b.mcr"),
+            (vec!["--play=a.mcr", "--bogus"], "--bogus"),
+            (vec!["--play", "--", "a.mcr", "--bogus"], "--bogus"),
+            (vec!["--play", "a.mcr", "--"], "--"),
+        ] {
+            let a = parse_cli_args(args.clone());
+            assert!(a.headless_play_extra_args(), "{args:?}");
+            assert_eq!(
+                a.headless_play_extra_arg(),
+                Some(OsStr::new(extra)),
+                "{args:?}"
+            );
+        }
+        // No headless request -> nothing extra to name.
+        assert_eq!(
+            parse_cli_args(["x.mcr", "--bogus"]).headless_play_extra_arg(),
+            None
+        );
+        assert_eq!(parse_cli_args(["--play"]).headless_play_extra_arg(), None);
+    }
+
+    #[test]
+    fn headless_directory_input_exits_1_and_extensionless_text_plays() {
+        // A directory as the `--play` file fails fast (exit 1,
+        // nothing played) instead of a bare OS read error or a
+        // hang; a plain-text macro without the `.mcr` extension
+        // still plays under the plain recorder contract (the
+        // empty-`.txt` exit-1 half is pinned with the pack test).
+        let dir = std::env::temp_dir().join(format!("or_cli_test_dirin_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(
+            play_file_headless_with(&dir, Box::new(eng::HeadlessHost::new())),
+            1
+        );
+        let named_dir = dir.join("looks.mcr");
+        std::fs::create_dir_all(&named_dir).unwrap();
+        assert_eq!(
+            play_file_headless_with(&named_dir, Box::new(eng::HeadlessHost::new())),
+            1
+        );
+        for name in ["macro", "macro.txt", "macro.MCR"] {
+            let f = dir.join(name);
+            std::fs::write(&f, "DELAY : 1\n").unwrap();
+            assert_eq!(
+                play_file_headless_with(&f, Box::new(eng::HeadlessHost::new())),
+                0,
+                "{name}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Non-UTF-8 path arguments (legal on Unix) must survive argv
