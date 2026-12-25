@@ -1400,18 +1400,27 @@ impl ScheduleSpec {
     ///   every backend (the all-days fallback), so it prefills as
     ///   Daily — the same cadence — not as Sunday.
     /// - The interval is normalized by its backend-effective
-    ///   total (operands clamped at 0, like every backend):
-    ///   0h90m prefills 1h30m, not 0h59m. A total past the dialog
-    ///   domain (23h59m) — where the backends themselves diverge
-    ///   (clamp, error, or a multi-day interval) — and a zero
-    ///   total both stay 0h0m so OK validation prompts the user
-    ///   instead of silently rewriting the cadence.
-    /// - A OneTime `FirstRun` the backends accept but the picker
-    ///   cannot show (year 9999, or before 1753) clamps to the
-    ///   nearest picker bound instead of today: the far-future
-    ///   pick stays far-future, and the ancient pick stays in
-    ///   the past, where the OK path's past-pick confirmation
-    ///   fires. Recurring entries keep the today fallback above.
+    ///   total: 0h90m prefills 1h30m, not 0h59m. A total past
+    ///   the dialog domain (23h59m) — where the backends
+    ///   themselves diverge (clamp, error, or a multi-day
+    ///   interval) — a zero total, and any negative operand
+    ///   (refused by the backends even when the other operand
+    ///   would make the total positive) all stay 0h0m so OK
+    ///   validation prompts the user instead of silently
+    ///   rewriting the cadence or installing a refused entry.
+    /// - A `FirstRun` the backends accept but the picker
+    ///   cannot show (year 9999, or a OneTime pick before
+    ///   1753) clamps to the nearest picker bound instead of
+    ///   today: the far-future boundary stays far-future, and
+    ///   the ancient OneTime pick stays in the past, where the
+    ///   OK path's past-pick confirmation fires. A recurring
+    ///   boundary before 1753 keeps the today fallback above
+    ///   (already past either way, so the next firing is the
+    ///   same). A `FirstRun` plainly stating a date that does
+    ///   not exist is refused by the backends and never fires,
+    ///   so it prefills the far picker bound — visibly not a
+    ///   real pick — instead of today, which an unchanged OK
+    ///   would install as a running schedule.
     pub fn from_entry(entry: &openrecorder_app::scheduler::ScheduledMacro) -> Self {
         use openrecorder_app::scheduler::Frequency as F;
         let mut frequency = match entry.frequency {
@@ -1428,7 +1437,17 @@ impl ScheduleSpec {
         let today = FirstRunDateTime::now();
         let mut date = match parse_first_run_date(&entry.first_run) {
             Some(date) => date,
-            None if frequency == ScheduleFrequency::OneTime => {
+            // Refused by the backends, never fires (see
+            // above): the far picker bound, never today. The
+            // Weekly/Monthly day alignment below keeps the
+            // stored day fields at that bound.
+            None if openrecorder_app::scheduler::first_run_states_invalid_date(
+                &entry.first_run,
+            ) =>
+            {
+                (9998, 12, 31)
+            }
+            None => {
                 // Backend-parseable but outside the picker range
                 // (see above); unparseable keeps the today
                 // fallback, matching the backend's no-boundary
@@ -1440,13 +1459,14 @@ impl ScheduleSpec {
                     Some((year, month, day)) if year > 9998 => {
                         (9998, month, day.min(days_in_month(9998, month)))
                     }
-                    Some((year, month, day)) if year < 1753 => {
+                    Some((year, month, day))
+                        if year < 1753 && frequency == ScheduleFrequency::OneTime =>
+                    {
                         (1753, month, day.min(days_in_month(1753, month)))
                     }
                     _ => (today.year, today.month, today.day),
                 }
             }
-            None => (today.year, today.month, today.day),
         };
         match frequency {
             ScheduleFrequency::Weekly => {
@@ -1510,11 +1530,17 @@ impl ScheduleSpec {
         // Backend-effective interval total (see the doc above):
         // exact h/m split inside the dialog domain, else 0h0m
         // so OK validation prompts instead of clamping to a
-        // different cadence. i64 math: crafted i32::MAX operands
-        // must not wrap into a small total.
+        // different cadence. A negative operand is refused by
+        // the backends outright, so it prompts too rather than
+        // clamping at 0 into a cadence that would install.
+        // i64 math: crafted i32::MAX operands must not wrap
+        // into a small total.
         let total_minutes =
             i64::from(entry.interval_hours.max(0)) * 60 + i64::from(entry.interval_minutes.max(0));
-        let (hours, minutes) = if (1..=23 * 60 + 59).contains(&total_minutes) {
+        let (hours, minutes) = if entry.interval_hours >= 0
+            && entry.interval_minutes >= 0
+            && (1..=23 * 60 + 59).contains(&total_minutes)
+        {
             ((total_minutes / 60) as i32, (total_minutes % 60) as i32)
         } else {
             (0, 0)
@@ -3639,15 +3665,20 @@ mod tests {
             assert_eq!(spec.frequency, ScheduleFrequency::Daily, "dow {dow}");
             assert_eq!((spec.first_run.hour, spec.first_run.minute), (9, 5));
         }
-        // Interval: normalized by backend-effective total
-        // (operands clamped at 0), exact inside the dialog
-        // domain; past it (or zero) stays 0h0m so OK validation
+        // Interval: normalized by backend-effective total,
+        // exact inside the dialog domain; past it, zero, or
+        // with a negative operand stays 0h0m so OK validation
         // prompts instead of clamping to a different cadence.
+        // A negative operand is refused by the backends even
+        // when the other operand would make the total
+        // positive, so clamping it at 0 here would turn a
+        // refused entry into a running schedule on an
+        // unchanged OK.
         for ((ih, im), want) in [
             ((0, 90), (1, 30)),
             ((2, 90), (3, 30)),
-            ((-5, 30), (0, 30)),
-            ((2, -30), (2, 0)),
+            ((-5, 30), (0, 0)),
+            ((2, -30), (0, 0)),
             ((23, 59), (23, 59)),
             ((24, 0), (0, 0)),
             ((100, 30), (0, 0)),
@@ -3726,6 +3757,43 @@ mod tests {
             let spec = ScheduleSpec::from_entry(&e);
             assert_eq!((spec.first_run.hour, spec.first_run.minute), want, "{time}");
         }
+        // A FirstRun plainly stating a date that does not
+        // exist is refused by the backends (never fires);
+        // prefilling today would turn it into a running
+        // schedule on an unchanged OK. It prefills the far
+        // picker bound instead — visibly not a real pick, and
+        // an unchanged OK still does not fire in practice.
+        for freq in [F::Daily, F::Weekly, F::Monthly, F::OneTime, F::Hourly] {
+            let mut e = entry(freq, 0, 30);
+            e.first_run = "2099-02-30T09:05:00".into();
+            let spec = ScheduleSpec::from_entry(&e);
+            assert!(spec.first_run.is_valid(), "{freq:?}");
+            assert_eq!(spec.first_run.year, 9998, "{freq:?} refused FirstRun");
+        }
+        // A recurring FirstRun past the picker range is a
+        // far-future start boundary the backends honour;
+        // prefilling today would start it tomorrow on an
+        // unchanged OK. Clamp to the picker bound like the
+        // OneTime case above.
+        let mut e = entry(F::Daily, 0, 1);
+        e.first_run = "9999-06-10T09:05:00".into();
+        let spec = ScheduleSpec::from_entry(&e);
+        assert_eq!(
+            (
+                spec.first_run.year,
+                spec.first_run.month,
+                spec.first_run.day
+            ),
+            (9998, 6, 10)
+        );
+        // Non-date garbage keeps the today fallback: the
+        // backends treat it as no picked boundary, so the
+        // schedule does fire at the next slot.
+        let mut e = entry(F::Daily, 0, 1);
+        e.first_run = "garbage".into();
+        let spec = ScheduleSpec::from_entry(&e);
+        assert!(spec.first_run.is_valid());
+        assert_ne!(spec.first_run.year, 9998);
     }
 
     #[test]

@@ -14291,6 +14291,21 @@ pub fn first_run_local_date(first_run: &str) -> Option<(i32, u32, u32)> {
     first_run_parsed(&entry).map(|dt| (dt.year(), dt.month(), dt.day()))
 }
 
+/// Whether a stored `FirstRun` plainly states a date the
+/// backends refuse ([`invalid_first_run`]: Feb 30, month 13,
+/// hour 25, ...), as opposed to empty/non-date garbage, which
+/// keeps the no-picked-boundary fallback and does fire. The
+/// schedule dialog's prefill needs the distinction: a refused
+/// entry never fires, so prefilling it as today would turn it
+/// into a running schedule on an unchanged OK.
+pub fn first_run_states_invalid_date(first_run: &str) -> bool {
+    let entry = ScheduledMacro {
+        first_run: first_run.to_string(),
+        ..ScheduledMacro::default()
+    };
+    invalid_first_run(&entry).is_some()
+}
+
 /// Naive `FirstRun` forms — `DateTime.TryParse` also accepts
 /// seconds-less ISO forms (`2025-06-10T09:15`, `2025-06-10 09:15`) and
 /// date-only (midnight); without them a hand-edited store silently

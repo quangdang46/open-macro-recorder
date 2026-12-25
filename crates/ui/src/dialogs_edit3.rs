@@ -611,46 +611,76 @@ impl PixelSearchDraft {
     /// disabled group — the live-command paths pass the command's
     /// current rect (the Mouse/MoveWnd keep-previous rule).
     fn rect_with_fallback(&self, fallback: Rect) -> Result<Rect, DialogReject> {
-        // Untouched fields still hold the stored edges verbatim:
-        // keep the stored rect exactly, even past the coordinate
-        // bound or inverted — clamping/rejecting here rewrote (or
-        // trapped) a command the user only opened to toggle another
-        // field. Any edited edge goes through the validation below.
-        let untouched = |rect: Rect| {
-            self.left_text == rect.left.to_string()
-                && self.top_text == rect.top.to_string()
-                && self.right_text == rect.right.to_string()
-                && self.bottom_text == rect.bottom.to_string()
+        // Preservation is per edge, like the similarity and
+        // IF PIXEL COLOR X/Y fields: an untouched edge still holds
+        // its stored value verbatim and keeps it exactly, even past
+        // the coordinate bound — clamping it because a *sibling*
+        // edge was edited silently rewrote a search area the loader
+        // accepts and playback uses as stored. Edited edges go
+        // through the validation below. The stored rect and the
+        // live-command fallback are both consulted: a `from_form`
+        // draft carries no stored rect, so the fallback is its
+        // untouched source.
+        let preserved = |text: &str, stored: i32, fallback: i32, field: &'static str| {
+            for candidate in [stored, fallback] {
+                if text == candidate.to_string() {
+                    return Ok(candidate);
+                }
+            }
+            updown_value(text, -COORD_MAX, COORD_MAX, field)
         };
-        if untouched(self.stored_rect) {
-            return Ok(self.stored_rect);
-        }
-        if untouched(fallback) {
-            return Ok(fallback);
-        }
         if self.search_rect {
             let rect = Rect::new(
-                updown_value(&self.left_text, -COORD_MAX, COORD_MAX, "Left")?,
-                updown_value(&self.top_text, -COORD_MAX, COORD_MAX, "Top")?,
-                updown_value(&self.right_text, -COORD_MAX, COORD_MAX, "Right")?,
-                updown_value(&self.bottom_text, -COORD_MAX, COORD_MAX, "Bottom")?,
+                preserved(
+                    &self.left_text,
+                    self.stored_rect.left,
+                    fallback.left,
+                    "Left",
+                )?,
+                preserved(&self.top_text, self.stored_rect.top, fallback.top, "Top")?,
+                preserved(
+                    &self.right_text,
+                    self.stored_rect.right,
+                    fallback.right,
+                    "Right",
+                )?,
+                preserved(
+                    &self.bottom_text,
+                    self.stored_rect.bottom,
+                    fallback.bottom,
+                    "Bottom",
+                )?,
             );
             // Playback scans Right/Bottom as the last pixel
             // (inclusive edges), so equal edges are a real single
             // column/row/pixel — only an inverted rectangle scans
             // no pixels and could never match. Reject that while
             // the group is enabled; unchecking it keeps the stored
-            // edges writable through the lenient path below.
-            if rect.right < rect.left || rect.bottom < rect.top {
+            // edges writable through the lenient path below. A
+            // stored inverted rect left exactly as loaded is exempt:
+            // rejecting it trapped an OK that only toggled another
+            // field, while any edge edit re-arms the gate.
+            if (rect.right < rect.left || rect.bottom < rect.top)
+                && rect != self.stored_rect
+                && rect != fallback
+            {
                 return Err(DialogReject::Message(INVALID_RECT_MESSAGE));
             }
             Ok(rect)
         } else {
+            let lenient = |text: &str, stored: i32, fallback: i32| {
+                for candidate in [stored, fallback] {
+                    if text == candidate.to_string() {
+                        return candidate;
+                    }
+                }
+                updown_value_lenient(text, -COORD_MAX, COORD_MAX, fallback)
+            };
             Ok(Rect::new(
-                updown_value_lenient(&self.left_text, -COORD_MAX, COORD_MAX, fallback.left),
-                updown_value_lenient(&self.top_text, -COORD_MAX, COORD_MAX, fallback.top),
-                updown_value_lenient(&self.right_text, -COORD_MAX, COORD_MAX, fallback.right),
-                updown_value_lenient(&self.bottom_text, -COORD_MAX, COORD_MAX, fallback.bottom),
+                lenient(&self.left_text, self.stored_rect.left, fallback.left),
+                lenient(&self.top_text, self.stored_rect.top, fallback.top),
+                lenient(&self.right_text, self.stored_rect.right, fallback.right),
+                lenient(&self.bottom_text, self.stored_rect.bottom, fallback.bottom),
             ))
         }
     }
@@ -1174,10 +1204,11 @@ pub struct ImageRegionFields {
     pub width_text: String,
     pub height_text: String,
     /// Region stored when the dialog loaded, injected into the
-    /// `from_form` draft by the OK handler so an untouched region
+    /// `from_form` draft by the OK handler so untouched fields
     /// outside the field ranges (or with a non-positive size)
-    /// survives OK instead of clamping/rejecting. `None` for
-    /// whole-screen/fresh insert.
+    /// survive OK instead of clamping/rejecting, even when a
+    /// sibling field was edited. `None` for whole-screen/fresh
+    /// insert.
     pub stored_rect: Option<Rect>,
 }
 
@@ -1198,33 +1229,64 @@ impl ImageRegionFields {
     /// Only called while the region fields are enabled (specific-region
     /// mode), so invalid text rejects (E2).
     pub fn rect(&self) -> Result<Rect, DialogReject> {
-        // Untouched fields still hold the stored region verbatim:
-        // keep it exactly, even past the field ranges or with a
-        // non-positive size playback already treats as its search
-        // area — clamping/rejecting trapped an OK that only toggled
-        // another field. Any edited field validates below.
-        if let Some(stored) = self.stored_rect {
-            if self.left_text == stored.left.to_string()
-                && self.top_text == stored.top.to_string()
-                && self.width_text == stored.width().to_string()
-                && self.height_text == stored.height().to_string()
-            {
-                return Ok(stored);
-            }
-        }
-        let left = updown_value(&self.left_text, -COORD_MAX, COORD_MAX, "Left")?;
-        let top = updown_value(&self.top_text, -COORD_MAX, COORD_MAX, "Top")?;
-        let w = updown_value(&self.width_text, 0, COORD_MAX, "Width")?;
-        let h = updown_value(&self.height_text, 0, COORD_MAX, "Height")?;
+        // Preservation is per field, like the similarity field: an
+        // untouched field still holds its stored value verbatim
+        // and keeps it exactly, even past the field ranges or with
+        // a non-positive size playback already treats as its search
+        // area — clamping/rejecting it because a *sibling* field
+        // was edited silently rewrote (or trapped) a region the
+        // loader accepts. Edited fields validate below.
+        let stored = self.stored_rect;
+        let left = preserved_updown(
+            &self.left_text,
+            -COORD_MAX,
+            COORD_MAX,
+            "Left",
+            stored.map(|r| r.left),
+        )?;
+        let top = preserved_updown(
+            &self.top_text,
+            -COORD_MAX,
+            COORD_MAX,
+            "Top",
+            stored.map(|r| r.top),
+        )?;
+        let w = preserved_updown(
+            &self.width_text,
+            0,
+            COORD_MAX,
+            "Width",
+            stored.map(|r| r.width()),
+        )?;
+        let h = preserved_updown(
+            &self.height_text,
+            0,
+            COORD_MAX,
+            "Height",
+            stored.map(|r| r.height()),
+        )?;
         // Zero width/height (the fresh-insert region default) is an
         // empty search area that can never contain the image; the
         // move-window dialog gates its size the same way. Only
         // reached in specific-region mode, so switching back to
-        // whole-screen/foreground remains the escape hatch.
-        if w == 0 || h == 0 {
+        // whole-screen/foreground remains the escape hatch. A
+        // stored zero size left untouched is exempt (it is already
+        // the command's search area); editing that field to zero
+        // still rejects.
+        let untouched_w = stored.is_some_and(|r| self.width_text == r.width().to_string());
+        let untouched_h = stored.is_some_and(|r| self.height_text == r.height().to_string());
+        if (w == 0 && !untouched_w) || (h == 0 && !untouched_h) {
             return Err(DialogReject::Message(INVALID_REGION_SIZE_MESSAGE));
         }
-        Ok(Rect::new(left, top, left + w, top + h))
+        // `wrapping_add` matches the loader's `L;T;W;H` edge math:
+        // a preserved extreme left/top plus an edited size wraps
+        // instead of overflowing.
+        Ok(Rect::new(
+            left,
+            top,
+            left.wrapping_add(w),
+            top.wrapping_add(h),
+        ))
     }
 
     /// `btnCaptureRect_Click` — writes Top/Left/Width/Height.
@@ -4365,6 +4427,110 @@ mod tests {
             d.build().unwrap().search_region,
             Some(Rect::new(100, 10, 120, 60))
         );
+    }
+
+    #[test]
+    fn image_and_pixel_region_fields_preserved_per_field_on_partial_edit() {
+        // Region/rect preservation must be per field, like the
+        // similarity and IF PIXEL COLOR X/Y fields: editing one
+        // field must not clamp (or reject on) untouched stored
+        // fields outside the spin ranges, which the loader accepts
+        // and playback uses as stored.
+        // FIND IMAGE: edit only the height; the out-of-range left
+        // edge keeps its stored value instead of clamping to the
+        // coordinate bound (which also shifted the right edge).
+        let cmd = FindImageCommand {
+            image_bytes: Some(test_bmp()),
+            foreground_window_only: false,
+            similarity: 5,
+            search_region: Some(Rect::new(200_000, 10, 250_000, 60)),
+        };
+        let mut d = find_image_draft_from_line(&cmd.to_line()).unwrap();
+        d.region.height_text = "60".into();
+        assert_eq!(
+            d.build().unwrap().search_region,
+            Some(Rect::new(200_000, 10, 250_000, 70))
+        );
+        // Editing the left field itself opts it back into
+        // parse-and-clamp; the untouched width still writes through.
+        d.region.left_text = "200001".into();
+        assert_eq!(
+            d.build().unwrap().search_region,
+            Some(Rect::new(100_000, 10, 150_000, 70))
+        );
+
+        // IF IMAGE: a stored negative or zero width the user did
+        // not touch must not wedge an edit to the height on the
+        // size gate (the untouched width clamps to 0 first).
+        for (stored, want) in [
+            (Rect::new(100, 10, 50, 60), Rect::new(100, 10, 50, 70)),
+            (Rect::new(10, 20, 10, 60), Rect::new(10, 20, 10, 80)),
+        ] {
+            let cmd = IfImageCommand {
+                image_bytes: Some(test_bmp()),
+                position_mouse_to_img: false,
+                similarity: 5,
+                not_found: false,
+                search_region: Some(stored),
+            };
+            let mut d = IfImageDraft::load(&cmd);
+            d.region.height_text = "60".into();
+            assert_eq!(d.build().unwrap().search_region, Some(want));
+            // The btnTest path (`from_form` draft, stored region
+            // taken from the live command) preserves the same way.
+            let mut d = IfImageDraft::load(&cmd);
+            d.region.height_text = "60".into();
+            d.region.stored_rect = None;
+            d.stored_similarity = None;
+            let mut live = IfImageCommand {
+                image_bytes: Some(test_bmp()),
+                position_mouse_to_img: false,
+                similarity: 5,
+                not_found: false,
+                search_region: Some(stored),
+            };
+            d.apply(&mut live).unwrap();
+            assert_eq!(live.search_region, Some(want));
+        }
+
+        // Extreme stored left edge plus an edited width wraps like
+        // the loader's `L;T;W;H` edge math instead of overflowing.
+        let cmd = FindImageCommand {
+            image_bytes: Some(test_bmp()),
+            foreground_window_only: false,
+            similarity: 0,
+            search_region: Some(Rect::new(i32::MAX - 10, 0, i32::MAX, 10)),
+        };
+        let mut d = FindImageDraft::load(&cmd);
+        d.region.width_text = "20".into();
+        assert_eq!(
+            d.build().unwrap().search_region,
+            Some(Rect::new(
+                i32::MAX - 10,
+                0,
+                (i32::MAX - 10).wrapping_add(20),
+                10
+            ))
+        );
+
+        // FIND PIXEL / IF PIXEL FOUND share the rect group: edit
+        // only the top edge; untouched out-of-range left/right
+        // edges keep their stored values, enabled or disabled.
+        for search_rect in [true, false] {
+            let cmd = FindPixelCommand {
+                color: 0xFF,
+                foreground_window_only: false,
+                search_in_rect: search_rect,
+                rectangle_to_search_in: Rect::new(200_000, 10, 300_000, 60),
+            };
+            let mut d = PixelSearchDraft::load_find_pixel(&cmd);
+            d.top_text = "20".into();
+            assert_eq!(
+                d.build_find_pixel().unwrap().rectangle_to_search_in,
+                Rect::new(200_000, 20, 300_000, 60),
+                "search_rect={search_rect}"
+            );
+        }
     }
 
     #[test]
