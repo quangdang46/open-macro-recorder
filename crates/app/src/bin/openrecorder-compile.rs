@@ -14,7 +14,11 @@
 //! `vk_by_key_name` (e.g. `--abortkey Q --abortkeymod 2`). A VK code
 //! is a byte (0..=255): the runner's trailer parser drops anything
 //! above 255 to unbound, so larger values are rejected here instead
-//! of compiling into a hotkey that can never fire; `0`, `none`/`None`,
+//! of compiling into a hotkey that can never fire. The LWin/RWin
+//! codes 91/92 are rejected the same way: the trailer writer drops
+//! them to unbound (a bare Win press is the Win modifier, not a
+//! capturable hotkey key), so accepting `--abortkey 91` would
+//! silently compile an exe with no abort hotkey. `0`, `none`/`None`,
 //! `KeyCode0` and negative values are legal explicit unbinds — the
 //! engine's `vk <= 0` guard skips registration, failing closed.
 //! Abort and pause on the same chord (alias
@@ -132,6 +136,26 @@ fn parse_key(value: &str, flag: &str) -> Result<i32> {
     // closed as an explicit unbind.
     if !(-0xFFFF..=0xFF).contains(&vk) {
         bail!("{flag}: VK code {vk} out of range — expected -65535..=255");
+    }
+    // LWin/RWin (91/92) are in byte range but still cannot be a
+    // hotkey key: the trailer writer/reader sanitize them to
+    // unbound (0), as the settings store does — a bare Win press
+    // is the Win modifier, so no capture control can produce them
+    // as the key of a chord. Accepting `--abortkey 91` (or the
+    // `LWin`/`KeyCode91` spellings) here compiled "successfully"
+    // into an exe whose abort hotkey silently never fires, the
+    // same dead-hotkey outcome the range check above rejects.
+    // Fail fast and point at the two spellings that do mean
+    // something: explicit unbind, or Win as a modifier bit.
+    if vk == 91 || vk == 92 {
+        let name = if vk == 91 { "LWin" } else { "RWin" };
+        bail!(
+            "{flag}: VK code {vk} ({name}) cannot be a hotkey key — \
+             the Win key is a modifier, so the compiled exe would \
+             silently have no hotkey; pass 0 or none to leave it \
+             unbound, or pick another key and add the Win modifier \
+             with {flag}mod 8"
+        );
     }
     Ok(vk)
 }
@@ -1279,6 +1303,60 @@ mod tests {
             resolve_output_path(Path::new(" out ")).unwrap(),
             PathBuf::from(" out .exe")
         );
+    }
+
+    #[test]
+    fn win_key_vks_rejected_not_silently_unbound() {
+        // LWin/RWin (91/92) pass the byte-range check, but the
+        // trailer writer sanitizes them to unbound (0) — a bare
+        // Win press is the Win modifier, not a capturable hotkey
+        // key. Accepting `--abortkey 91` therefore compiled an
+        // exe with no abort hotkey while reporting success.
+        // Every spelling that resolves to 91/92 (numeric, key
+        // name, KeyCode escape) must fail fast on both flags,
+        // while the neighbouring codes and the explicit unbind
+        // stay legal.
+        for flag in ["--abortkey", "--pausekey"] {
+            for bad in [
+                "91",
+                "92",
+                " 91 ",
+                "+92",
+                "LWin",
+                "RWin",
+                "LWindows",
+                "RWindows",
+                "KeyCode91",
+                "KeyCode92",
+            ] {
+                let err = parse(&["in.mcr", "-o", "out.exe", flag, bad]).unwrap_err();
+                let msg = format!("{err:#}");
+                assert!(msg.contains(flag), "{flag} {bad}: {msg}");
+                assert!(
+                    msg.contains("cannot be a hotkey key"),
+                    "{flag} {bad}: {msg}"
+                );
+            }
+        }
+        for (flag, good, vk) in [
+            ("--abortkey", "90", 90),
+            ("--abortkey", "93", 93),
+            ("--pausekey", "90", 90),
+            ("--pausekey", "93", 93),
+            ("--abortkey", "0", 0),
+            ("--pausekey", "0", 0),
+        ] {
+            let a = args_of(
+                parse(&["in.mcr", "-o", "out.exe", flag, good])
+                    .unwrap_or_else(|e| panic!("{flag} {good}: {e:#}")),
+            );
+            let got = if flag == "--abortkey" {
+                a.settings.abort_play_key
+            } else {
+                a.settings.pause_play_key
+            };
+            assert_eq!(got, vk, "{flag} {good}");
+        }
     }
 
     #[test]
