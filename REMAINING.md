@@ -6,6 +6,31 @@ verified on the target platform.
 
 ## Snapshot (2026-12-17)
 
+- Five more audit slices merged 2026-12-25
+  (merged heads 309068d9 and 1b9255c4,
+  targeted green `-j1` under Xvfb: ui 65/0
+  across the batch): FIND IMAGE keeps a
+  stored search region when foreground mode
+  is also set instead of deleting it on an
+  untouched OK; the KEYBOARD editor refuses
+  out-of-range stored key codes with an
+  explanation instead of clamping them; the
+  schedule dialog prefills Weekly/Monthly
+  on the stored entry's first firing day so
+  an unchanged OK no longer lowers the start
+  boundary; TYPE TEXT keeps untouched
+  whitespace-only stored text (blank typed
+  fresh is still rejected); IF ITERATION /
+  IF PIXEL COLOR / IF PIXEL FOUND / IF IMAGE
+  (and FIND PIXEL / FIND IMAGE via the
+  shared drafts) keep out-of-range stored
+  values on an untouched OK instead of
+  clamping or rejecting them. Residuals:
+  retyping the exact clamped display text is
+  indistinguishable from untouched; DOC-20,
+  maintainer decisions, glyph/halftone
+  oracle.
+
 - Three more audit slices merged 2026-12-25
   (merged head ea7bdb21, targeted green `-j1`:
   engine set_clipboard_prompt 3/0, ui
