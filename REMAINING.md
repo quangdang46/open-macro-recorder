@@ -7,6 +7,22 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-26 (merged head
+  fa0f2986, targeted green `-j1` under Xvfb: app 3/0,
+  engine 4/0, ui 8/0): a queued RECORD overwrite
+  confirm now carries its press generation and drops
+  behind a suspending modal (Settings/edit/Welcome)
+  instead of stacking there, and a confirm answered
+  while suspended or stale is refused; one unambiguous
+  whitespace-padded spelling of a known key
+  (" Enabled ", " AutoStart ", " Frequency ") now loads
+  as that key in the settings, license, launcher,
+  launcher-settings and scheduler stores and heals on
+  save, while ambiguous padded spellings stay foreign
+  verbatim. Residuals: app playback_strip tests flaky
+  pre-existing in this environment; DOC-20, maintainer
+  decisions, glyph/halftone oracle.
+
+- Two more audit slices merged 2026-12-26 (merged head
   89c2dafa, targeted green `-j1` under Xvfb: ui
   launcher-generation/STEP-modal 5/0): launcher entry
   and ghost hotkeys now carry per-chord arming
