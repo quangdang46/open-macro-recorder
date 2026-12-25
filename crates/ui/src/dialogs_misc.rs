@@ -83,8 +83,17 @@ impl HotkeyChord {
             // chord, so it prefills as unbound — the same rule the
             // settings load sanitize applies — instead of riding
             // through an untouched OK back into the live settings.
-            // In-range alias spellings pass through verbatim.
-            vk: if (0..=255).contains(&vk) { vk } else { 0 },
+            // The LWin/RWin codes 91/92 likewise: the capture
+            // control renders them as "None" and capture can never
+            // produce them (a bare Win press is the Win modifier),
+            // yet an untouched OK wrote them back and the runtime
+            // armed the Win key itself. Other in-range alias
+            // spellings pass through verbatim.
+            vk: if (0..=255).contains(&vk) && vk != 91 && vk != 92 {
+                vk
+            } else {
+                0
+            },
             // Masked to the four defined modifier bits (Win included);
             // out-of-range bits can't form a distinct chord.
             mods: HotkeyModifiers(mods & 0x0F),
@@ -355,12 +364,15 @@ impl SettingsDraft {
             // pre-existing conflict stays exempt.
             let unchanged = canonical_hotkey_vk(draft.vk) == canonical_hotkey_vk(stored.vk)
                 && draft.mods.canonical() == stored.mods.canonical();
-            if unchanged || !(1..=255).contains(&draft.vk) {
+            // 91/92 (LWin/RWin) arm nothing once healed to
+            // unbound, so they conflict with nothing either.
+            if unchanged || !(1..=255).contains(&draft.vk) || matches!(draft.vk, 91 | 92) {
                 continue;
             }
             if entries.iter().any(|&(vk, modifier, enabled)| {
                 enabled
                     && (1..=255).contains(&vk)
+                    && !matches!(vk, 91 | 92)
                     && canonical_hotkey_vk(vk) == canonical_hotkey_vk(draft.vk)
                     && HotkeyModifiers(modifier).canonical() == draft.mods.canonical()
             }) {
@@ -452,11 +464,14 @@ impl SettingsDraft {
             // Compare the chords that will actually be armed
             // (canonical modifiers, Win included): Ctrl next to a
             // stored Win+Ctrl chord is not a duplicate.
-            // Only armable VKs can conflict: an unbound (0) or
-            // out-of-byte-range chord arms nothing, like the
-            // registration skip.
+            // Only armable VKs can conflict: an unbound (0),
+            // out-of-byte-range, or LWin/RWin (91/92, healed to
+            // unbound) chord arms nothing, like the registration
+            // skip.
             if (1..=255).contains(&a.vk)
+                && !matches!(a.vk, 91 | 92)
                 && (1..=255).contains(&b.vk)
+                && !matches!(b.vk, 91 | 92)
                 && canonical_hotkey_vk(a.vk) == canonical_hotkey_vk(b.vk)
                 && a.mods.canonical() == b.mods.canonical()
                 && !(unchanged(a, stored_a) && unchanged(b, stored_b))
@@ -2655,6 +2670,54 @@ mod tests {
         assert_eq!(back.record_key, 0);
         assert_eq!(back.pause_play_key, 0);
         assert_eq!(back.abort_play_key, 0x2A);
+    }
+
+    #[test]
+    fn settings_draft_win_key_vks_seed_and_commit_unbound() {
+        // A stored LWin/RWin VK (91/92, hand-edited or imported)
+        // renders as "None" in every Settings capture control and
+        // capture can never produce it (a bare Win press is the
+        // Win modifier), yet an untouched OK wrote it back and
+        // the runtime armed the Win key itself. It must seed and
+        // commit as unbound for all five actions — modifiers
+        // surviving per-field — so display, commit and
+        // registration agree; two healed chords are not a
+        // duplicate-hotkey conflict either.
+        let mut s = Settings::default();
+        s.pause_play_key = 91;
+        s.abort_play_key = 92;
+        s.record_key = 91;
+        s.abort_rec_key = 92;
+        s.step_by_step_play_key = 91;
+        s.record_key_mod = HotkeyModifiers::CONTROL;
+        let d = SettingsDraft::from_settings(&s);
+        assert_eq!(d.pause_play.vk, 0);
+        assert_eq!(d.abort_play.vk, 0);
+        assert_eq!(d.record.vk, 0);
+        assert_eq!(d.abort_rec.vk, 0);
+        assert_eq!(d.step_by_step.vk, 0);
+        assert_eq!(d.record.mods, HotkeyModifiers::CONTROL);
+        let mut back = s.clone();
+        d.commit(&mut back).unwrap();
+        assert_eq!(back.pause_play_key, 0);
+        assert_eq!(back.abort_play_key, 0);
+        assert_eq!(back.record_key, 0);
+        assert_eq!(back.abort_rec_key, 0);
+        assert_eq!(back.step_by_step_play_key, 0);
+        assert_eq!(back.record_key_mod, HotkeyModifiers::CONTROL);
+
+        // A draft chord minted outside the prefill/form paths
+        // heals on commit too, and identical 91/92 chords do not
+        // wedge OK as a duplicate.
+        let mut d = SettingsDraft::from_settings(&Settings::default());
+        d.record.vk = 91;
+        d.pause_play.vk = 91;
+        d.pause_play.mods = d.record.mods;
+        assert!(d.validate_hotkeys().is_ok());
+        let mut back = Settings::default();
+        d.commit(&mut back).unwrap();
+        assert_eq!(back.record_key, 0);
+        assert_eq!(back.pause_play_key, 0);
     }
 
     #[test]

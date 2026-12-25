@@ -5784,7 +5784,11 @@ pub fn save_settings_to(path: &Path, settings: &Settings) -> io::Result<()> {
 /// modifier bits make two visibly identical chords compare unequal in
 /// the Settings duplicate check; a hotkey VK outside the byte range
 /// (e.g. 999999) can never register and renders as a truncated chord
-/// ("Ctrl+"), so it drops to unbound. In-range values (everything the
+/// ("Ctrl+"), so it drops to unbound — as do the LWin/RWin codes
+/// 91/92, which the capture control renders as "None" (modifiers
+/// included) and can never produce (a bare Win press captures as
+/// the Win modifier), yet a stored 91/92 armed the Win key itself:
+/// an invisible binding. Other in-range values (everything the
 /// app itself writes: speed 0..=9, playbacks 0..=99999, modifier
 /// flags Alt|Control|Shift|Win, VK 0..=255 incl. OEM codes) pass
 /// through untouched.
@@ -5815,9 +5819,15 @@ fn sanitize_loaded_settings(settings: &mut Settings) {
     // Hotkey VKs are byte codes (0 = unbound). Anything outside
     // 0..=255 is hand-edited garbage: registration can only fail on
     // it and the chord label truncates to the modifier prefix
-    // ("Ctrl+"). Drop it to unbound — "(none)", registration skips
-    // it, and the garbage-heal merge rewrites the stored value on
-    // the next save. Modifiers stay: they are masked above and a
+    // ("Ctrl+"). The LWin/RWin codes 91/92 are the same class: the
+    // Settings capture control renders them as "None" and capture
+    // can never produce them (a bare Win/Super/Command press is
+    // the Win modifier), yet registration armed the Win key
+    // itself — invisible in Settings and unclearable there. Drop
+    // either to unbound — "(none)", registration skips it, and the
+    // garbage-heal merge rewrites the stored value on the next
+    // save (the lossy-document check preserves the original store
+    // as `.bak`). Modifiers stay: they are masked above and a
     // later capture overwrites the whole chord anyway.
     for vk in [
         &mut settings.abort_play_key,
@@ -5826,7 +5836,7 @@ fn sanitize_loaded_settings(settings: &mut Settings) {
         &mut settings.step_by_step_play_key,
         &mut settings.abort_rec_key,
     ] {
-        if !(0..=255).contains(vk) {
+        if !(0..=255).contains(vk) || *vk == 91 || *vk == 92 {
             *vk = 0;
         }
     }
@@ -10366,6 +10376,68 @@ mod tests {
         let loaded = load_settings_from(&path);
         assert_eq!(loaded.abort_play_key, 226);
         assert_eq!(loaded.record_key, 0);
+    }
+
+    #[test]
+    fn win_key_hotkey_vks_load_unbound_and_heal_on_save() {
+        // A stored LWin/RWin VK (91/92, hand-edited or imported)
+        // renders as "None" in the Settings capture control,
+        // modifiers included, and capture can never produce it (a
+        // bare Win/Super/Command press is the Win modifier), yet
+        // it armed the Win key itself at runtime — an invisible
+        // binding for every Settings action. Like out-of-range
+        // garbage it must load (and save) as unbound, with the
+        // healing save preserving the original store as `.bak`;
+        // modifiers and representable VKs (incl. the Apps/Menu
+        // key 93) survive per-field.
+        let path = temp_file("win-key-hotkey-vks");
+        let original = br#"{"AbortPlayKey":91,"AbortPlayKeyMod":2,"PausePlayKey":92,"RecordKey":91,"StepByStepPlayKey":92,"AbortRecKey":91,"PauseOnMouse":false}"#;
+        fs::write(&path, original).unwrap();
+        let mut ours = load_settings_from(&path);
+        assert_eq!(ours.abort_play_key, 0);
+        assert_eq!(ours.pause_play_key, 0);
+        assert_eq!(ours.record_key, 0);
+        assert_eq!(ours.step_by_step_play_key, 0);
+        assert_eq!(ours.abort_rec_key, 0);
+        assert_eq!(ours.abort_play_key_mod, HotkeyModifiers::CONTROL);
+
+        ours.pause_on_mouse = true;
+        save_settings_to(&path, &ours).unwrap();
+        let doc: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        for key in [
+            "AbortPlayKey",
+            "PausePlayKey",
+            "RecordKey",
+            "StepByStepPlayKey",
+            "AbortRecKey",
+        ] {
+            assert_eq!(doc[key], serde_json::json!(0), "{key} in {doc}");
+        }
+        assert_eq!(
+            fs::read(path.with_file_name("data.json.bak")).unwrap(),
+            original,
+            "healing save preserves the original store"
+        );
+
+        // An in-memory 91/92 minted after load is likewise never
+        // written back by a save.
+        let minted = Settings {
+            record_key: 92,
+            step_by_step_play_key: 91,
+            ..Settings::default()
+        };
+        let path2 = temp_file("win-key-hotkey-vks-minted");
+        save_settings_to(&path2, &minted).unwrap();
+        let doc: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path2).unwrap()).unwrap();
+        assert_eq!(doc["RecordKey"], serde_json::json!(0));
+        assert_eq!(doc["StepByStepPlayKey"], serde_json::json!(0));
+
+        fs::write(&path, br#"{"AbortPlayKey":93,"RecordKey":226}"#).unwrap();
+        let loaded = load_settings_from(&path);
+        assert_eq!(loaded.abort_play_key, 93);
+        assert_eq!(loaded.record_key, 226);
     }
 
     #[test]
