@@ -6,6 +6,27 @@ verified on the target platform.
 
 ## Snapshot (2026-12-17)
 
+- Three more audit slices merged 2026-12-25 (merged head
+  41e3338f, targeted green `-j1` under Xvfb: engine
+  settings_store 144/0 + nul 12/0, ui settings_draft_win_key
+  1/0 + nul 11/0): stored Settings hotkeys bound to the Win
+  key (vk 91/92, all five chords) heal to unbound at
+  load/save/draft with the original store preserved as
+  `.bak`, instead of arming Win/Super/Command invisibly;
+  title/process dialogs refuse a stored NUL caption on an
+  untouched OK (including line-break+NUL spellings that
+  bypassed the preserved-value gate), and WAIT/CLOSE/
+  SWITCH/MOVE playback errors clearly on a hand-edited NUL
+  caption instead of hanging or silently doing nothing;
+  launcher entry paths bearing an embedded NUL heal to
+  empty at load/save/merge/draft with `.bak` preserved,
+  keeping the entry editable instead of an unreplayable
+  garbage row. Residuals: compiled-EXE trailer
+  abortkey/pausekey=91/92 and in-memory Settings pushed
+  directly to registration still arm; regex captions with
+  literal NUL still blanket-refused by dialogs; DOC-20,
+  maintainer decisions, glyph/halftone oracle.
+
 - Two more audit slices merged 2026-12-25 (merged head
   dc60e516, targeted green `-j1` under Xvfb: ui vk_draft+wait_
   23/0, engine settings_store 142/0): a stored launcher entry
