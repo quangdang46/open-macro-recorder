@@ -85,8 +85,9 @@ pub struct HotkeyDraft {
     /// verbatim path rides in [`HotkeyDraft::verbatim_path`].
     pub path: String,
     /// The verbatim path behind `path` when the text cannot hold it:
-    /// seeded from an entry whose name is non-UTF-8 or carries a
-    /// CR/LF the single-line field destroys on load (see
+    /// seeded from an entry whose name is non-UTF-8, carries a
+    /// CR/LF the single-line field destroys on load, or would be
+    /// paste-healed into a different spelling (see
     /// [`verbatim_seed_path`]), and from the browse picker's chosen
     /// file. Honoured only while `path` still shows its display
     /// spelling — once the user edits the text, the typed spelling
@@ -105,16 +106,30 @@ const LAUNCHER_MOD_MASK: i32 = 0x0F;
 
 /// The verbatim path to seed behind an entry's display text, when
 /// the single-line path field cannot hold the name as-is: non-UTF-8
-/// (the field shows the lossy spelling) or a CR/LF in the name
+/// (the field shows the lossy spelling), a CR/LF in the name
 /// (legal on Unix, arrives via file drop or the store; the field
 /// turns LF into a space and the commit normalisation drops CR,
 /// so an untouched hotkey-only edit validated — and on failed OK
-/// stored — a mangled spelling naming no file). Ordinary names
-/// seed nothing: their typed spelling, paste artefacts included,
-/// keeps the `path_field_text` healing.
+/// stored — a mangled spelling naming no file), or a spelling the
+/// commit's paste healing would rewrite (surrounding whitespace —
+/// a macro file really named `a.mcr ` — or a quote pair wrapping
+/// the whole stored path). The healing only spares a literal
+/// spelling while that file exists, so an untouched edit of a
+/// temporarily missing padded entry validated against its trimmed
+/// namesake instead — committing onto that different macro when
+/// it existed, and on failed OK overwriting the stored spelling
+/// with the trimmed one even when the dialog was then cancelled.
+/// Ordinary names seed nothing: their typed spelling, paste
+/// artefacts included, keeps the `path_field_text` healing.
 pub fn verbatim_seed_path(entry: &HotkeyEntry) -> Option<PathBuf> {
     let display = entry.path_display();
-    (entry.path.to_str().is_none() || display.contains(['\r', '\n'])).then(|| entry.path.clone())
+    (entry.path.to_str().is_none()
+        || display.contains(['\r', '\n'])
+        || matches!(
+            openrecorder_engine::unquote_pasted_path(&display),
+            std::borrow::Cow::Owned(_)
+        ))
+    .then(|| entry.path.clone())
 }
 
 impl HotkeyDraft {
@@ -4750,6 +4765,64 @@ mod tests {
         let mut target = entry();
         assert_eq!(edited.commit(&mut target), Ok(()));
         assert_eq!(target.path, plain);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Stored entry whose spelling the commit's paste healing would
+    /// rewrite — a trailing-space / trailing-NBSP file name (drop
+    /// and Browse store those verbatim) or a quote-wrapped relative
+    /// spelling from the store. While the named file exists the
+    /// healing spares the literal spelling, but once it is missing
+    /// (deleted, unmounted share) an untouched hotkey-only edit
+    /// used to validate against the trimmed/unquoted namesake:
+    /// committing onto that different macro when it existed, and
+    /// on failed OK overwriting the stored spelling with the
+    /// healed one, so even Cancel lost the original path. The
+    /// seeded verbatim path must make the untouched edit judge
+    /// the entry's own file — invalid while it is missing, and
+    /// stored verbatim once it is back.
+    #[cfg(unix)]
+    #[test]
+    fn paste_healed_entry_path_commits_verbatim() {
+        let dir = temp_dir("paste-healed");
+        for (stored, namesake) in [
+            (dir.join("a.mcr "), dir.join("a.mcr")),
+            (dir.join("c.mcr\u{a0}"), dir.join("c.mcr")),
+            (
+                PathBuf::from("\"launcher-entry-namesake.mcr\""),
+                dir.join("launcher-entry-namesake.mcr"),
+            ),
+        ] {
+            // Only the healed namesake exists; the entry's own
+            // file is missing.
+            fs::write(&namesake, "x").unwrap();
+            let mut e = entry();
+            e.path = stored.clone();
+            let seeded = HotkeyDraft::from_entry(&e);
+            assert_eq!(
+                seeded.verbatim_path.as_deref(),
+                Some(stored.as_path()),
+                "seed for {stored:?}"
+            );
+            let mut target = entry();
+            assert_eq!(
+                seeded.commit(&mut target),
+                Err(INVALID_PATH_MESSAGE),
+                "commit must not land on the namesake for {stored:?}"
+            );
+            let mut unchecked = entry();
+            seeded.apply_unchecked(&mut unchecked);
+            assert_eq!(unchecked.path, stored, "apply_unchecked {stored:?}");
+        }
+        // The padded file itself present: the untouched edit
+        // commits it verbatim, trailing space included.
+        let padded = dir.join("a.mcr ");
+        fs::write(&padded, "x").unwrap();
+        let mut e = entry();
+        e.path = padded.clone();
+        let mut target = entry();
+        assert_eq!(HotkeyDraft::from_entry(&e).commit(&mut target), Ok(()));
+        assert_eq!(target.path, padded);
         let _ = fs::remove_dir_all(&dir);
     }
 

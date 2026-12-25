@@ -3400,7 +3400,8 @@ fn open_edit_dialog(
     launcher_dialogs::HotkeyDraft::load_entry(&entry, &form);
     // The verbatim path behind the (possibly lossy) field text: the
     // entry's own path when the field cannot hold its name
-    // (non-UTF-8, or a CR/LF the single-line field destroys — see
+    // (non-UTF-8, a CR/LF the single-line field destroys, or a
+    // spelling paste healing would rewrite — see
     // `launcher_dialogs::verbatim_seed_path`) until Browse replaces
     // it with the picked file, paired with the field text as first
     // displayed so Browse can tell an untouched field from an edit
