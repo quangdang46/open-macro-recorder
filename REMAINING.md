@@ -6,6 +6,16 @@ verified on the target platform.
 
 ## Snapshot (2026-12-17)
 
+- One more audit slice merged 2026-12-25 (merged head
+  c3a7ac6b, targeted green `-j1`: engine recent 25/0;
+  compile CLI/runner argv audited clean, app compile
+  bin 30/0 + runner bin 12/0, no commit): Recent
+  entries bearing an embedded NUL (hand-edited or
+  corrupt store) are dropped at load/save/record
+  instead of occupying a Recent/Welcome slot forever
+  as an unopenable, unprunable row. Residuals:
+  DOC-20, maintainer decisions, glyph/halftone oracle.
+
 - Drain batch merged 2026-12-25 (merged head c1822f07,
   targeted green `-j1` under Xvfb: ui record_strip +
   command_list_ops 4/0): closing the focused record
