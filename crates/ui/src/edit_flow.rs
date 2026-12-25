@@ -5505,6 +5505,32 @@ impl AppState {
             text.push_str(&c.to_line());
             text.push_str(newline);
         }
+        // Saving the current file over an external change the
+        // reload prompt has not resolved yet (deferred behind a
+        // modal/transport, or the watcher event missed) would
+        // clobber that version unseen: the guarded writer below
+        // only rechecks against a snapshot taken now, which
+        // already contains the external bytes, and its success
+        // path clears the queued prompt as stale. Refuse once —
+        // document stays dirty, external bytes stay, the reload
+        // prompt is (re)queued — noting the external bytes as
+        // known so saving again after the refusal (or declining
+        // the prompt) deliberately overwrites. A picker-confirmed
+        // Save-As (`expecting`) already guards its overwrite
+        // against the confirm-time snapshot, and a clean save
+        // never reaches here (the no-op above preserves the
+        // external version and its prompt).
+        if expecting.is_none() && self.file_path.as_deref() == Some(path) {
+            if let Some(w) = &self.file_watch {
+                if let Some(disk_bytes) = w.unacknowledged_disk_change(path, text.as_bytes()) {
+                    if let Some(bytes) = &disk_bytes {
+                        w.note_known_content(path, bytes);
+                    }
+                    w.queue_reload_prompt(path);
+                    return Err(crate::file_watch::external_change_error(path));
+                }
+            }
+        }
         // `SaveAS` calls `InitFileSystemWatcher` BEFORE `SaveFile`
         //, and `SaveFile` wraps the write in
         // `EnableRaisingEvents = false` — arm
@@ -13423,6 +13449,77 @@ mod tests {
             );
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    /// A dirty Save must not silently overwrite an external change
+    /// the reload prompt has not resolved yet (prompt deferred by a
+    /// modal/transport, or the watcher event missed): the guarded
+    /// writer only rechecks against a snapshot taken at save start,
+    /// so without a known-content check the external version is
+    /// clobbered and the queued prompt cleared as stale. The first
+    /// Save refuses (document stays dirty, external bytes stay, the
+    /// reload prompt stays queued); saving again — after the error
+    /// told the user — deliberately overwrites, as does a Save
+    /// after the user declined the reload prompt.
+    #[test]
+    fn dirty_save_refuses_unseen_external_change_until_acknowledged() {
+        let dir = std::env::temp_dir().join(format!("orw-unseen-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("macro.mcr");
+        let path_str = path.to_string_lossy().into_owned();
+        std::fs::write(&path, "DELAY : 1\n").unwrap();
+
+        let mut state = AppState::new();
+        assert!(matches!(
+            state.open_file(Path::new(&path_str)),
+            FileOutcome::Loaded { .. }
+        ));
+        let _ = state.take_file_watch_events();
+
+        // External change lands; the prompt has not been answered
+        // (here: not even drained). The user edits and saves.
+        std::fs::write(&path, "DELAY : 2\n").unwrap();
+        for cmd in mcr::parse_multiline("DELAY : 5").unwrap() {
+            state.collection_mut().add(cmd);
+        }
+        state.touch();
+        assert!(state.dirty());
+
+        let refused = state.save_file(Path::new(&path_str));
+        assert!(
+            refused.is_err(),
+            "dirty save clobbered unseen external change"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "DELAY : 2\n");
+        assert!(state.dirty(), "refused save cleared dirty");
+        assert!(
+            !state.take_file_watch_events().is_empty(),
+            "reload prompt for the external change was dropped"
+        );
+
+        // Second Save, after the refusal surfaced it, overwrites.
+        state.save_file(Path::new(&path_str)).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "DELAY : 1\nDELAY : 5\n"
+        );
+        assert!(!state.dirty());
+
+        // Declining the reload prompt acknowledges the external
+        // bytes: the next dirty Save overwrites without refusing.
+        std::fs::write(&path, "DELAY : 3\n").unwrap();
+        state.note_file_watch_declined(&path, b"DELAY : 3\n");
+        for cmd in mcr::parse_multiline("DELAY : 6").unwrap() {
+            state.collection_mut().add(cmd);
+        }
+        state.touch();
+        state.save_file(Path::new(&path_str)).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "DELAY : 1\nDELAY : 5\nDELAY : 6\n"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The watched file's parent directory is renamed away and a

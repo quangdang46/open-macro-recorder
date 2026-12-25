@@ -112,6 +112,19 @@
 //!   few minutes; the next open/save after the skip expires
 //!   re-probes and re-arms on the canonical path, so the fallback
 //!   never strands the watch permanently.
+//! - A dirty Save of the current file first compares the disk
+//!   against the last known (loaded/saved/declined) bytes
+//!   ([`FileWatch::unacknowledged_disk_change`]): the guarded
+//!   writer only rechecks against a snapshot taken at save start,
+//!   so an external change whose reload prompt is still deferred
+//!   (modal/transport) or whose event was missed would otherwise
+//!   be overwritten unseen and its queued prompt cleared as
+//!   stale. The first such Save refuses — document stays dirty,
+//!   external bytes stay, the reload prompt is (re)queued — and
+//!   notes the external bytes as known, so saving again after
+//!   the refusal (or declining the prompt) deliberately
+//!   overwrites. A picker-confirmed Save-As bypasses this: its
+//!   confirm-time snapshot already guards that overwrite.
 //! - The shell tick defers the reload prompt while a modal dialog,
 //!   the Welcome dialog, or playback/recording is live
 //!   ([`should_prompt_file_watch`]): answering Yes mid-dialog would
@@ -352,14 +365,17 @@ pub struct FileWatch {
     self_writes: Arc<Mutex<HashMap<PathBuf, (Vec<u8>, std::time::Instant)>>>,
     /// `EnableRaisingEvents = false` window — true while our write runs.
     writing: Arc<AtomicBool>,
-    /// `(canonical path, disk snapshot before the write)` captured
-    /// by [`FileWatch::begin_self_write`]: [`write_file_guarded`]
-    /// rechecks against it immediately before its rename commits,
-    /// and at [`FileWatch::end_self_write`] a failed write whose
-    /// disk no longer matches it (nor the written bytes) means an
+    /// `(canonical path, lexical spelling, disk snapshot before
+    /// the write)` captured by [`FileWatch::begin_self_write`]:
+    /// [`write_file_guarded`] rechecks against it immediately
+    /// before its rename commits, and at
+    /// [`FileWatch::end_self_write`] a failed write whose disk no
+    /// longer matches it (nor the written bytes) means an
     /// external overwrite landed inside the window and its event
-    /// was dropped.
-    write_snapshot: Mutex<Option<(PathBuf, DiskSnapshot)>>,
+    /// was dropped. The lexical spelling is the second
+    /// `self_writes` key, restored with the canonical one when a
+    /// failed write leaves the before-state on disk.
+    write_snapshot: Mutex<Option<(PathBuf, PathBuf, DiskSnapshot)>>,
     /// Set when the notify backend reports an error (inotify watch
     /// limit/queue overflow, watched directory removed, …): the OS
     /// watch is gone or unreliable, so the next `sync_file_watch`
@@ -677,7 +693,7 @@ impl DiskSnapshot {
 /// crafted name must not forge extra dialog lines or hand it
 /// an unbounded body (the same rule the watcher log lines and
 /// the in-place refusal errors below follow).
-fn external_change_error(path: &Path) -> std::io::Error {
+pub(crate) fn external_change_error(path: &Path) -> std::io::Error {
     std::io::Error::new(
         std::io::ErrorKind::Interrupted,
         format!(
@@ -1844,16 +1860,18 @@ impl FileWatch {
         // backend reports even when `canon` fell back lexically
         // on a slow share.
         let key = canon(path);
+        let lexical_key = lexical(path);
         let snapshot = expecting.unwrap_or_else(|| capture_disk_snapshot(path));
         *self
             .write_snapshot
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some((key.clone(), snapshot.clone()));
+            .unwrap_or_else(|e| e.into_inner()) =
+            Some((key.clone(), lexical_key.clone(), snapshot.clone()));
         self.writing.store(true, Ordering::SeqCst);
         hook();
         let mut writes = self.self_writes.lock().unwrap_or_else(|e| e.into_inner());
         let now = std::time::Instant::now();
-        writes.insert(lexical(path), (content.to_vec(), now));
+        writes.insert(lexical_key, (content.to_vec(), now));
         writes.insert(key, (content.to_vec(), now));
         snapshot
     }
@@ -1921,7 +1939,7 @@ impl FileWatch {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take();
-        if let Some((key, before)) = snapshot {
+        if let Some((key, lexical_key, before)) = snapshot {
             let written = self
                 .self_writes
                 .lock()
@@ -1950,9 +1968,80 @@ impl FileWatch {
             };
             if external {
                 queue_pending(&self.pending, key);
+            } else if !write_succeeded {
+                // Nothing landed and the disk still holds the
+                // before-state: the known content is that
+                // before-state again, not the attempted bytes
+                // `begin_self_write` stored. Leaving the attempt
+                // recorded made a later rescan notice prompt for
+                // unchanged content (and a retry of the save read
+                // as an unseen external change).
+                if let DiskState::Bytes { bytes, .. } = &before.inner.state {
+                    if current.as_deref() == Some(bytes.as_slice()) {
+                        let now = std::time::Instant::now();
+                        let mut writes = self.self_writes.lock().unwrap_or_else(|e| e.into_inner());
+                        writes.insert(lexical_key, (bytes.clone(), now));
+                        writes.insert(key, (bytes.clone(), now));
+                    }
+                }
             }
         }
         hook();
+    }
+
+    /// Whether the disk at `path` holds content the user has not
+    /// acknowledged — neither the last known (loaded / saved /
+    /// declined) bytes nor exactly `new_bytes` about to be
+    /// written. `Some(disk_bytes)` is that unacknowledged
+    /// content (`None` inside when it cannot be read back within
+    /// the macro cap: oversize, unreadable, or not a regular
+    /// file); the outer `None` means saving may proceed: no
+    /// known content for this path (watcher freshly armed), the
+    /// file is gone (recreating it is the save's job), the disk
+    /// still holds the known bytes, or it already holds exactly
+    /// what would be written. A probe error other than missing
+    /// also proceeds, so the guarded writer surfaces the real
+    /// error instead of an invented external change.
+    pub fn unacknowledged_disk_change(
+        &self,
+        path: &Path,
+        new_bytes: &[u8],
+    ) -> Option<Option<Vec<u8>>> {
+        let key = canon(path);
+        if self.watched != key {
+            return None;
+        }
+        let known = {
+            let writes = self.self_writes.lock().unwrap_or_else(|e| e.into_inner());
+            writes
+                .get(&key)
+                .or_else(|| writes.get(&lexical(path)))
+                .map(|(bytes, _)| bytes.clone())?
+        };
+        match std::fs::metadata(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+            Err(_) => return None,
+            Ok(md) if !md.is_file() => return Some(None),
+            Ok(_) => {}
+        }
+        // Bounded by the larger content already in RAM: a disk
+        // file larger than both differs from both by size alone,
+        // and its bytes are then read at the macro cap only so
+        // the caller can note them as acknowledged.
+        let cap = known.len().max(new_bytes.len()) as u64;
+        match read_macro_bytes_bounded(path, cap) {
+            Some(disk) if disk == known || disk == new_bytes => None,
+            Some(disk) => Some(Some(disk)),
+            None => Some(read_macro_bytes_capped(path)),
+        }
+    }
+
+    /// Queue the reload prompt for `path` (coalesced like a
+    /// watcher event) — for a change detected by a save refusal
+    /// rather than by the backend, whose event may have been
+    /// missed or already drained.
+    pub fn queue_reload_prompt(&self, path: &Path) {
+        queue_pending(&self.pending, canon(path));
     }
 
     /// Note content the user has already incorporated (reload) or
