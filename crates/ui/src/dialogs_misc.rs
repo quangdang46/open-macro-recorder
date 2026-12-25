@@ -1366,8 +1366,14 @@ impl ScheduleSpec {
     /// first-run date — the Weekly day-of-week / Monthly
     /// day-of-month / OneTime date. A hand-edited entry whose
     /// `DayOfWeek`/`DayOfMonth` disagrees with its `FirstRun` date
-    /// keeps the explicit day fields (the date is shifted to
-    /// match), because those are what the backends fire on. An
+    /// keeps the explicit day fields (the date is shifted FORWARD
+    /// to the first matching day on/after the stored date),
+    /// because those are what the backends fire on — and the
+    /// stored date is the start boundary they gate on, so
+    /// shifting backward to a matching day before it would let
+    /// an unchanged OK fire a week/month earlier than the stored
+    /// entry ever would. The forward date is exactly the stored
+    /// entry's first firing day. An
     /// unparseable `FirstRun` falls back to today's date with the
     /// stored time (recurring entries only use it as a start
     /// boundary, so the next firing is unchanged).
@@ -1432,28 +1438,39 @@ impl ScheduleSpec {
                 let target = entry.day_of_week;
                 if let Some(d) = chrono::NaiveDate::from_ymd_opt(date.0, date.1, date.2) {
                     let current = d.weekday().num_days_from_sunday() as i32;
-                    let mut shifted = d + chrono::Duration::days(i64::from(target - current));
+                    // Forward to the next matching weekday (see
+                    // the doc above): a backward shift would
+                    // lower the start boundary below the stored
+                    // one and fire a week early on unchanged OK.
+                    let delta = (target - current).rem_euclid(7);
+                    let mut shifted = d + chrono::Duration::days(i64::from(delta));
                     // Keep the shifted date inside the picker
-                    // range: a stored date at either bound can
-                    // shift a few days past it, and the resulting
+                    // range: a stored date in the last days of
+                    // 9998 can shift past it, and the resulting
                     // invalid spec prefills as today in the form.
                     // A whole week keeps the weekday (the field
-                    // the backends fire on).
+                    // the backends fire on); the boundary move is
+                    // unavoidable there — the picker cannot show
+                    // the first firing day at all.
                     if shifted.year() > 9998 {
                         shifted -= chrono::Duration::days(7);
-                    } else if shifted.year() < 1753 {
-                        shifted += chrono::Duration::days(7);
                     }
                     date = (shifted.year(), shifted.month(), shifted.day());
                 }
             }
             ScheduleFrequency::Monthly => {
                 let dom = entry.day_of_month.clamp(1, 31) as u32;
-                // Advance to a month that actually has that day
-                // (e.g. day 31 stored against a February first-run).
+                // Advance to the first month whose `dom` is a
+                // real day on/after the stored date (e.g. day 31
+                // stored against a February first-run, or day 15
+                // stored against Feb 20 — that month's 15th is
+                // before the start boundary, so the first firing
+                // is Mar 15; prefilling Feb 15 would lower the
+                // boundary and fire a month early on unchanged
+                // OK).
                 let (mut y, mut m) = (date.0, date.1);
                 for _ in 0..24 {
-                    if dom <= days_in_month(y, m) {
+                    if dom <= days_in_month(y, m) && ((y, m) != (date.0, date.1) || dom >= date.2) {
                         break;
                     }
                     m += 1;
@@ -1462,7 +1479,16 @@ impl ScheduleSpec {
                         y += 1;
                     }
                 }
-                date = (y, m, dom.min(days_in_month(y, m)));
+                // Stored in Dec 9998 with `dom` already past:
+                // the first firing day is in 9999, which the
+                // picker cannot show. Fall back to that day in
+                // Dec 9998 (every `dom` fits December) so the
+                // spec stays valid with the right day-of-month.
+                date = if y > 9998 {
+                    (9998, 12, dom)
+                } else {
+                    (y, m, dom)
+                };
             }
             _ => {}
         }
@@ -3451,6 +3477,65 @@ mod tests {
         entry.day_of_month = 31;
         let spec = ScheduleSpec::from_entry(&entry);
         assert_eq!(spec.first_run.day, 31);
+        assert!(spec.first_run.is_valid());
+        // The shift is FORWARD to the stored entry's first
+        // firing day, never backward below its start boundary:
+        // the backends gate recurring firing on the FirstRun
+        // date, so prefilling a matching day before it would
+        // let an unchanged OK fire a week/month earlier than
+        // the stored entry. Weekly: stored Wed 2026-03-18 with
+        // DayOfWeek=Monday first fires Mon 2026-03-23, not
+        // Mon 2026-03-16.
+        let mut entry =
+            ScheduledMacro::at_first_run("/tmp/x.mcr", F::Weekly, 2026, 3, 18, 9, 5, 0, 1);
+        entry.day_of_week = 1; // Monday; 2026-03-18 is a Wednesday
+        let spec = ScheduleSpec::from_entry(&entry);
+        assert_eq!(
+            (
+                spec.first_run.year,
+                spec.first_run.month,
+                spec.first_run.day
+            ),
+            (2026, 3, 23)
+        );
+        // Monthly: stored 2026-02-20 with DayOfMonth=15 first
+        // fires 2026-03-15, not 2026-02-15; stored 2026-01-31
+        // with DayOfMonth=30 skips February (no 30th) to
+        // 2026-03-30.
+        for ((y, mo, d, dom), want) in [
+            ((2026, 2, 20, 15), (2026, 3, 15)),
+            ((2026, 1, 31, 30), (2026, 3, 30)),
+            ((2026, 2, 10, 31), (2026, 3, 31)),
+        ] {
+            let mut entry =
+                ScheduledMacro::at_first_run("/tmp/x.mcr", F::Monthly, y, mo, d, 9, 5, 0, 1);
+            entry.day_of_month = dom;
+            let spec = ScheduleSpec::from_entry(&entry);
+            assert_eq!(
+                (
+                    spec.first_run.year,
+                    spec.first_run.month,
+                    spec.first_run.day
+                ),
+                want,
+                "stored {y}-{mo}-{d} dom {dom}"
+            );
+        }
+        // At the picker bound the first firing day can be in
+        // 9999, which the picker cannot show: fall back to the
+        // matching day inside Dec 9998, still valid.
+        let mut entry =
+            ScheduledMacro::at_first_run("/tmp/x.mcr", F::Monthly, 9998, 12, 31, 9, 5, 0, 1);
+        entry.day_of_month = 1;
+        let spec = ScheduleSpec::from_entry(&entry);
+        assert_eq!(
+            (
+                spec.first_run.year,
+                spec.first_run.month,
+                spec.first_run.day
+            ),
+            (9998, 12, 1)
+        );
         assert!(spec.first_run.is_valid());
         // A zone-offset FirstRun prefills the LOCAL date the
         // backends fire on, not the date text sliced off the
