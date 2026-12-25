@@ -3615,6 +3615,73 @@ mod tests {
     }
 
     #[test]
+    fn caption_drafts_reject_nul_titles() {
+        // A NUL round-trips save/reload (every caption is a middle
+        // field, head/middle/tail alike) but no window title or
+        // process name contains one, so the stored caption could
+        // never match at playback. All three title drafts refuse
+        // it in either mode, leaving the command untouched.
+        for bad in ["\0orig", "or\0ig", "orig\0", "\0"] {
+            for regex in [false, true] {
+                let cmd = shared(CloseWindowCommand {
+                    window_caption: "orig".into(),
+                    treat_as_regex: false,
+                });
+                assert!(
+                    matches!(
+                        WindowTitleDraft {
+                            window_title_text: bad.into(),
+                            treat_as_regex: regex,
+                        }
+                        .commit(&cmd),
+                        Err(DialogReject::Message(_))
+                    ),
+                    "caption {bad:?} regex={regex} must be rejected"
+                );
+                assert_eq!(
+                    lock_command(&cmd).unwrap().to_line(),
+                    "CLOSE WINDOW : orig : 0"
+                );
+
+                let cmd = shared(MoveWindowCommand {
+                    window_caption: "orig".into(),
+                    treat_as_regex: false,
+                    state: 0,
+                    rect: Rect::new(0, 0, 10, 10),
+                });
+                let mut d = MoveWndDraft::load(&*lock_command(&cmd).unwrap()).unwrap();
+                d.window_title_text = bad.into();
+                d.treat_as_regex = regex;
+                assert!(
+                    matches!(d.commit(&cmd), Err(DialogReject::Message(_))),
+                    "move caption {bad:?} regex={regex} must be rejected"
+                );
+                assert!(lock_command(&cmd).unwrap().to_line().contains(" : orig : "));
+
+                let cmd = shared(IfProcessExistsCommand {
+                    process_name: "orig".into(),
+                    treat_as_regex: false,
+                });
+                assert!(
+                    matches!(
+                        IfProcessDraft {
+                            process_name_text: bad.into(),
+                            treat_as_regex: regex,
+                        }
+                        .commit(&cmd),
+                        Err(DialogReject::Message(_))
+                    ),
+                    "process {bad:?} regex={regex} must be rejected"
+                );
+                assert_eq!(
+                    lock_command(&cmd).unwrap().to_line(),
+                    "IF PROCESS EXISTS : orig : 0"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn caption_drafts_reject_line_break_titles() {
         // A title picked from the combo can contain a real line
         // break, which the line-based macro file cannot store:
