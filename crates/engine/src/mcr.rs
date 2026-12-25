@@ -1025,10 +1025,7 @@ fn looks_like_macro_text(text: &str) -> bool {
     {
         return false;
     }
-    let Some(first_line) = csharp_lines(text)
-        .into_iter()
-        .find(|l| !l.trim().is_empty())
-    else {
+    let Some(first_line) = csharp_lines_iter(text).find(|l| !l.trim().is_empty()) else {
         return false;
     };
     if let Some((keyword, _)) = first_line.split_once(" : ") {
@@ -1097,26 +1094,55 @@ fn decode_utf32(bytes: &[u8], little_endian: bool) -> String {
 /// Empty segments between consecutive terminators are yielded so error
 /// line numbers match the physical line count.
 pub fn csharp_lines(text: &str) -> Vec<&str> {
-    let bytes = text.as_bytes();
-    let mut out = Vec::new();
-    let mut start = 0usize;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'\r' || bytes[i] == b'\n' {
-            out.push(&text[start..i]);
-            if bytes[i] == b'\r' && i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
-                i += 1;
+    csharp_lines_iter(text).collect()
+}
+
+/// Lazy [`csharp_lines`]: the parse entry points iterate instead of
+/// collecting, so a blank-line-heavy file (millions of empty or
+/// whitespace-only lines under the byte cap, producing no commands
+/// for the command cap to bound) does not materialize a `&str` per
+/// physical line before the first command is even looked at.
+fn csharp_lines_iter(text: &str) -> CSharpLines<'_> {
+    CSharpLines {
+        text,
+        start: Some(0),
+    }
+}
+
+struct CSharpLines<'a> {
+    text: &'a str,
+    /// Byte offset of the next segment, `None` once exhausted. A
+    /// trailing terminator yields no final empty segment (matching
+    /// `ReadLine` returning null at EOF), while consecutive
+    /// terminators yield the empty segment between them.
+    start: Option<usize>,
+}
+
+impl<'a> Iterator for CSharpLines<'a> {
+    type Item = &'a str;
+
+    fn next(&mut self) -> Option<&'a str> {
+        let start = self.start?;
+        let bytes = self.text.as_bytes();
+        if start >= bytes.len() {
+            self.start = None;
+            return None;
+        }
+        let mut i = start;
+        while i < bytes.len() {
+            if bytes[i] == b'\r' || bytes[i] == b'\n' {
+                let segment = &self.text[start..i];
+                if bytes[i] == b'\r' && i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                    i += 1;
+                }
+                self.start = Some(i + 1);
+                return Some(segment);
             }
             i += 1;
-            start = i;
-        } else {
-            i += 1;
         }
+        self.start = None;
+        Some(&self.text[start..])
     }
-    if start < bytes.len() {
-        out.push(&text[start..]);
-    }
-    out
 }
 
 /// `ReadCommandsFromFile` port over in-memory text: skips `Trim() == ""`
@@ -1172,7 +1198,7 @@ fn parse_commands_detailed_capped(
     // clipboard/import text).
     let text = strip_line_boundary_padding(text);
     let mut out = Vec::new();
-    for (i, line) in csharp_lines(&text).into_iter().enumerate() {
+    for (i, line) in csharp_lines_iter(&text).enumerate() {
         let ctx = LineCtx {
             number: i + 1,
             raw: line,
@@ -1207,7 +1233,7 @@ pub fn parse_commands_lossy(text: &str) -> Vec<SharedCommand> {
     let factories = parsers().lock().unwrap_or_else(|e| e.into_inner());
     let text = strip_line_boundary_padding(text);
     let mut out = Vec::new();
-    for (i, line) in csharp_lines(&text).into_iter().enumerate() {
+    for (i, line) in csharp_lines_iter(&text).enumerate() {
         if line.trim().is_empty() {
             continue;
         }

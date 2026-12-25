@@ -726,6 +726,11 @@ fn run() -> Result<()> {
     // to confirm replacing it (`compile_commands` re-checks the
     // resolved target before writing and before the rename).
     app::ensure_compile_output_replaceable_path(&output)?;
+    // `-o` under a nonexistent directory: name it now, before the
+    // input read, the runner-template lookup (whose "cannot find
+    // openrecorder-run" otherwise masks the typo'd output path)
+    // and the overwrite prompt; the chain is never created.
+    app::ensure_compile_output_parent_exists(&output)?;
 
     // `MainForm.CompileToEXE` shows the trial reminder BEFORE touching
     // the runner template (the specification precedes

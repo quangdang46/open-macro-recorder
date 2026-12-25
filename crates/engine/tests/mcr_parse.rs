@@ -1629,3 +1629,149 @@ fn encoding_line_ending_matrix_save_reload_identity() {
         vec!["DELAY : 1", "DELAY : 2", "DELAY : 3", "DELAY : 4"],
     );
 }
+
+/// A corrupt (non-UTF-8) byte in a numeric field is a clear parse
+/// error naming the physical line — across mixed CRLF/CR/LF
+/// endings — never a silently dropped command or a panic. The
+/// same byte in a text payload is rescued as Windows-1252, and
+/// overlong/CESU-8 byte sequences in a payload neither panic nor
+/// drop the following commands.
+#[test]
+fn corrupt_bytes_error_with_line_or_rescue_payload() {
+    let text = mcr::decode_csharp_bytes(b"DELAY : 1\r\nDELAY : 2\rDELAY : \xe9\nDELAY : 4");
+    let err = mcr::parse_commands(&text).err().unwrap();
+    assert_eq!(err.line, 3);
+    assert_eq!(err.line_text, "DELAY : \u{e9}");
+    assert!(err.to_string().contains("line 3"), "{err}");
+
+    // Invalid byte glued to a number at EOF (no trailing newline).
+    let err = mcr::parse_commands(&mcr::decode_csharp_bytes(b"DELAY : 5\xe9"))
+        .err()
+        .unwrap();
+    assert_eq!(err.line, 1);
+
+    // Payload bytes rescue instead of erroring, following lines load.
+    let cmds = mcr::parse_commands(&mcr::decode_csharp_bytes(
+        b"TYPE TEXT : hi\xe9\nTYPE TEXT : a\xed\xa0\x80b\xc0\xafc\nDELAY : 5",
+    ))
+    .unwrap();
+    let lines: Vec<String> = cmds.iter().map(|c| c.lock().unwrap().to_line()).collect();
+    assert_eq!(
+        lines,
+        vec![
+            "TYPE TEXT : hi\u{e9}".to_string(),
+            // CESU-8 surrogate + overlong '/' decode per byte as cp1252.
+            "TYPE TEXT : a\u{ed}\u{a0}\u{20ac}b\u{c0}\u{af}c".to_string(),
+            "DELAY : 5".to_string(),
+        ]
+    );
+}
+
+/// The exact Notepad save shapes — UTF-8 BOM + CRLF, with or
+/// without the final CRLF — load identically to the LF original,
+/// and every final-terminator spelling of a bare keyword
+/// (none/LF/CR/CRLF/doubled) yields that one command.
+#[test]
+fn notepad_bom_crlf_loads_identically() {
+    let lines_of = |bytes: &[u8]| -> Vec<String> {
+        mcr::parse_commands(&mcr::decode_csharp_bytes(bytes))
+            .unwrap()
+            .iter()
+            .map(|c| c.lock().unwrap().to_line())
+            .collect()
+    };
+    let expected = vec!["DELAY : 5".to_string(), "ENDIF".to_string()];
+    assert_eq!(lines_of(b"DELAY : 5\nENDIF\n"), expected);
+    assert_eq!(lines_of(b"\xef\xbb\xbfDELAY : 5\r\nENDIF\r\n"), expected);
+    assert_eq!(lines_of(b"\xef\xbb\xbfDELAY : 5\r\nENDIF"), expected);
+    // A BOM wedged between CR and LF is still line-boundary padding.
+    assert_eq!(lines_of(b"DELAY : 5\r\xef\xbb\xbf\nENDIF\n"), expected);
+    for bytes in [
+        &b"ENDIF"[..],
+        b"ENDIF\n",
+        b"ENDIF\r",
+        b"ENDIF\r\n",
+        b"ENDIF\n\n",
+        b"ENDIF\r\r\n",
+    ] {
+        assert_eq!(lines_of(bytes), vec!["ENDIF".to_string()], "{bytes:?}");
+    }
+}
+
+/// Unicode whitespace-only lines (em space, ideographic space,
+/// line separator) are blank like `Trim() == ""`, but U+2028/U+0085
+/// are NOT `ReadLine` terminators: inside a payload they survive
+/// verbatim, and glued into a numeric field they error on that
+/// line instead of splitting the command in two.
+#[test]
+fn unicode_whitespace_blank_but_not_line_terminators() {
+    for s in [
+        "\u{2003}\n",
+        "\u{3000}\r\n",
+        "\u{2028}\n",
+        "\u{feff}\u{2003}\r",
+    ] {
+        assert!(mcr::parse_commands(s).unwrap().is_empty(), "{s:?}");
+    }
+    let cmds = mcr::parse_commands("TYPE TEXT : a\u{2028}b\nDELAY : 6\n").unwrap();
+    assert_eq!(cmds[0].lock().unwrap().to_line(), "TYPE TEXT : a\u{2028}b");
+    let err = mcr::parse_commands("DELAY : 5\u{2028}DELAY : 6\n")
+        .err()
+        .unwrap();
+    assert_eq!(err.line, 1);
+}
+
+/// Very long lines of each shape stay bounded and non-fatal: a
+/// 1 MB whitespace-only line and a 1 MB unknown line are skipped
+/// with the next command intact, a 1 MB digit field errors with a
+/// bounded rendering naming its line, and millions of blank lines
+/// before a command neither drop it nor shift its error line
+/// number (the parse iterates lines lazily instead of collecting
+/// a slice per physical line).
+#[test]
+fn very_long_and_blank_heavy_lines_stay_bounded() {
+    let mut bytes = vec![b' '; 1_000_000];
+    bytes.extend_from_slice(b"\r\nDELAY : 5");
+    let cmds = mcr::parse_commands(&mcr::decode_csharp_bytes(&bytes)).unwrap();
+    assert_eq!(names(&cmds), vec!["DELAY".to_string()]);
+
+    let mut bytes = vec![b'z'; 1_000_000];
+    bytes.extend_from_slice(b"\nDELAY : 5");
+    let cmds = mcr::parse_commands(&mcr::decode_csharp_bytes(&bytes)).unwrap();
+    assert_eq!(names(&cmds), vec!["DELAY".to_string()]);
+
+    let mut text = String::from("DELAY : 1\nDELAY : ");
+    text.push_str(&"9".repeat(1_000_000));
+    let err = mcr::parse_commands(&text).err().unwrap();
+    assert_eq!(err.line, 2);
+    assert!(
+        err.to_string().chars().count() < 500,
+        "error rendering must stay bounded: {} chars",
+        err.to_string().chars().count()
+    );
+
+    let mut text = "\n".repeat(2_000_000);
+    text.push_str("DELAY : 5\r\nDELAY : \u{e9}");
+    let err = mcr::parse_commands(&text).err().unwrap();
+    assert_eq!(err.line, 2_000_002);
+
+    let mut text = "\r\n".repeat(1_000_000);
+    text.push_str("ENDIF");
+    let cmds = mcr::parse_commands(&text).unwrap();
+    assert_eq!(names(&cmds), vec!["END IF".to_string()]);
+    assert!(mcr::parse_commands_lossy(&text).len() == 1);
+}
+
+/// Saving an empty macro writes a truly empty file (no BOM, no
+/// newline), which reloads as an empty macro.
+#[test]
+fn empty_macro_saves_as_empty_file_and_reloads() {
+    let dir = std::env::temp_dir().join(format!("mcr-empty-save-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("empty.mcr");
+    openrecorder_engine::mcr_write::write_commands_to_file(&path, &[]).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), Vec::<u8>::new());
+    let text = mcr::read_text_csharp(path.to_str().unwrap()).unwrap();
+    assert!(mcr::parse_commands(&text).unwrap().is_empty());
+    std::fs::remove_dir_all(&dir).ok();
+}
