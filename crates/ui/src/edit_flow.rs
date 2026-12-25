@@ -5681,13 +5681,18 @@ impl AppState {
         // content — dropping them loses a deferred reload prompt
         // and lets the next dirty Save overwrite an external
         // version that landed while the old watch was stranded.
-        // If the re-arm itself fails, keep the old watcher for the
-        // same reason; it is dead/stale, so the next open/save
+        // The same holds when the opened path is a symlink whose
+        // target changed: the canonical path differs, but it is
+        // still the same document, and dropping the known content
+        // left the next dirty Save nothing to compare the new
+        // target against. If the re-arm itself fails, keep the
+        // old watcher for the same reason; it is dead/stale (or
+        // stranded on the old target), so the next open/save
         // retries the arm instead of keeping it for good.
         let old = self.file_watch.take();
         let same_file = old
             .as_ref()
-            .is_some_and(|w| w.watched_path() == abs.as_path());
+            .is_some_and(|w| w.watched_path() == abs.as_path() || w.matches_opened_path(path));
         self.file_watch = match crate::file_watch::FileWatch::watch(&abs) {
             Some(new) => {
                 if same_file {
@@ -5707,11 +5712,38 @@ impl AppState {
     /// the same change does not prompt again. A newer overwrite
     /// (different bytes) still queues — including one already
     /// queued while the prompt was up, which this does not clear.
-    pub fn note_file_watch_declined(&self, path: &std::path::Path, content: &[u8]) {
+    ///
+    /// The prompt may be for a symlink retarget: `path` then
+    /// canonicalises to the new target while the watcher still
+    /// names the old one, so keying the decline on the canonical
+    /// target dropped it entirely (late duplicates re-prompted,
+    /// and the dirty-Save guard had no acknowledged baseline).
+    /// Match the opened spelling instead, and re-arm onto the
+    /// current file first so the watch follows the retarget —
+    /// edits to the new target prompt again instead of the watch
+    /// staying stranded on the old one until the next open/save.
+    pub fn note_file_watch_declined(&mut self, path: &std::path::Path, content: &[u8]) {
+        let Some(w) = &self.file_watch else {
+            return;
+        };
+        if !w.matches_opened_path(path) {
+            return;
+        }
+        // Re-arm through the current file's spelling (the queued
+        // `path` may spell the old canonical target, e.g. a rescan
+        // notice, which would keep the stranded watch).
+        let target = self
+            .file_path
+            .clone()
+            .filter(|current| {
+                self.file_watch
+                    .as_ref()
+                    .is_some_and(|w| w.matches_opened_path(current))
+            })
+            .unwrap_or_else(|| path.to_path_buf());
+        self.sync_file_watch(&target);
         if let Some(w) = &self.file_watch {
-            if w.watched_path() == crate::file_watch::canon(path) {
-                w.note_known_content(path, content);
-            }
+            w.note_known_content(&target, content);
         }
     }
 
@@ -13658,6 +13690,165 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&moved);
+    }
+
+    /// Opened through a symlink, then the link is retargeted to a
+    /// different file: the reload prompt queues (alias watch), but
+    /// answering No must still acknowledge the new target's bytes
+    /// once the open-time canonicalisation cache has lapsed — the
+    /// decline was keyed on the canonical target, which the
+    /// retarget changed, so it was dropped entirely. The watcher
+    /// must also move onto the new target: a later edit there (in
+    /// another directory) prompts, and a dirty Save refuses to
+    /// clobber it unseen instead of writing through the link.
+    #[cfg(unix)]
+    #[test]
+    fn file_watch_symlink_retarget_decline_reprompts_and_guards_save() {
+        let dir = std::env::temp_dir().join(format!("orw-retarget-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let one_dir = dir.join("one");
+        let two_dir = dir.join("two");
+        let link_dir = dir.join("links");
+        for d in [&one_dir, &two_dir, &link_dir] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let one = one_dir.join("macro.mcr");
+        let two = two_dir.join("macro.mcr");
+        std::fs::write(&one, "DELAY : 1\n").unwrap();
+        std::fs::write(&two, "DELAY : 2\n").unwrap();
+        let link = link_dir.join("macro.mcr");
+        std::os::unix::fs::symlink(&one, &link).unwrap();
+        let link_str = link.to_string_lossy().into_owned();
+
+        let mut state = AppState::new();
+        assert!(matches!(
+            state.open_file(Path::new(&link_str)),
+            FileOutcome::Loaded { .. }
+        ));
+        let _ = state.take_file_watch_events();
+
+        // Retarget the link at the second file; the prompt queues.
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&two, &link).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut events = Vec::new();
+        while events.is_empty() && std::time::Instant::now() < deadline {
+            events = state.take_file_watch_events();
+            if events.is_empty() {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+        }
+        assert!(!events.is_empty(), "symlink retarget never queued a prompt");
+
+        // The user answers No after the canon cache from the open
+        // has lapsed, so the link now canonicalises to `two`.
+        crate::file_watch::forget_canon_cache_for_test(&link);
+        state.note_file_watch_declined(&link, b"DELAY : 2\n");
+        let _ = state.take_file_watch_events();
+
+        // A later edit to the new target itself must prompt: the
+        // watcher has to follow the retarget, not stay on `one`.
+        std::fs::write(&two, "DELAY : 3\n").unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut events = Vec::new();
+        while events.is_empty() && std::time::Instant::now() < deadline {
+            events = state.take_file_watch_events();
+            if events.is_empty() {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+        }
+        assert!(
+            !events.is_empty(),
+            "edit to the retargeted file never queued a prompt"
+        );
+
+        // Edit and save: DELAY 3 was never acknowledged (the
+        // decline covered DELAY 2), so the Save refuses rather
+        // than writing through the link over it.
+        for cmd in mcr::parse_multiline("DELAY : 5").unwrap() {
+            state.collection_mut().add(cmd);
+        }
+        state.touch();
+        assert!(state.dirty());
+        assert!(
+            state.save_file(Path::new(&link_str)).is_err(),
+            "dirty save after retarget+decline clobbered unseen change"
+        );
+        assert_eq!(std::fs::read_to_string(&two).unwrap(), "DELAY : 3\n");
+        assert_eq!(std::fs::read_to_string(&one).unwrap(), "DELAY : 1\n");
+        assert!(state.dirty(), "refused save cleared dirty");
+        assert!(
+            !state.take_file_watch_events().is_empty(),
+            "reload prompt for the unseen change was not queued"
+        );
+
+        // Saving again, after the refusal surfaced it, writes
+        // through the link to the new target only.
+        state.save_file(Path::new(&link_str)).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&two).unwrap(),
+            "DELAY : 1\nDELAY : 5\n"
+        );
+        assert_eq!(std::fs::read_to_string(&one).unwrap(), "DELAY : 1\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Retarget + clean Save (no prompt answered yet): the Save
+    /// re-arms the watcher onto the new target, and that re-arm
+    /// must carry the known loaded content over even though the
+    /// canonical target changed — the opened path is the same.
+    /// Dropping it left the next dirty Save with nothing to
+    /// compare against, silently overwriting the new target.
+    #[cfg(unix)]
+    #[test]
+    fn file_watch_symlink_retarget_clean_save_preserves_known_content() {
+        let dir = std::env::temp_dir().join(format!("orw-retarget-clean-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let one_dir = dir.join("one");
+        let two_dir = dir.join("two");
+        let link_dir = dir.join("links");
+        for d in [&one_dir, &two_dir, &link_dir] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let one = one_dir.join("macro.mcr");
+        let two = two_dir.join("macro.mcr");
+        std::fs::write(&one, "DELAY : 1\n").unwrap();
+        std::fs::write(&two, "DELAY : 2\n").unwrap();
+        let link = link_dir.join("macro.mcr");
+        std::os::unix::fs::symlink(&one, &link).unwrap();
+        let link_str = link.to_string_lossy().into_owned();
+
+        let mut state = AppState::new();
+        assert!(matches!(
+            state.open_file(Path::new(&link_str)),
+            FileOutcome::Loaded { .. }
+        ));
+        let _ = state.take_file_watch_events();
+
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&two, &link).unwrap();
+        crate::file_watch::forget_canon_cache_for_test(&link);
+
+        // Clean Save: no write (the new target is preserved), but
+        // it re-arms the watcher onto it.
+        state.save_file(Path::new(&link_str)).unwrap();
+        assert_eq!(std::fs::read_to_string(&two).unwrap(), "DELAY : 2\n");
+        let _ = state.take_file_watch_events();
+
+        // Edit and save: the retargeted content was never
+        // acknowledged, so this Save must refuse.
+        for cmd in mcr::parse_multiline("DELAY : 5").unwrap() {
+            state.collection_mut().add(cmd);
+        }
+        state.touch();
+        assert!(state.dirty());
+        assert!(
+            state.save_file(Path::new(&link_str)).is_err(),
+            "dirty save after retarget re-arm clobbered unseen content"
+        );
+        assert_eq!(std::fs::read_to_string(&two).unwrap(), "DELAY : 2\n");
+        assert!(state.dirty(), "refused save cleared dirty");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
