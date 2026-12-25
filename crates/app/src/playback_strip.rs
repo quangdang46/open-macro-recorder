@@ -400,9 +400,9 @@ fn schedule_chrome_attempt(weak: slint::Weak<PlaybackStrip>, attempts: Rc<std::c
             // Re-fetch `window().window_handle()` every attempt: a handle
             // captured before the OS window exists resolves to
             // `HandleError::Unavailable` forever.
-            let applied = weak.upgrade().is_some_and(|strip| {
-                apply_strip_chrome_handle(&strip.window().window_handle())
-            });
+            let applied = weak
+                .upgrade()
+                .is_some_and(|strip| apply_strip_chrome_handle(&strip.window().window_handle()));
             if applied {
                 return;
             }
@@ -968,9 +968,19 @@ mod tests {
     use super::*;
 
     fn engine() -> Arc<PlaybackEngine> {
+        // The playback host must be `for_playback()`, not `new()`:
+        // a bare `HeadlessHost` reports `is_stopped() == true` (the
+        // unset-predicate default), and the engine's playback proxy
+        // ORs that into every command's stop check — so PAUSE
+        // PLAYBACK and WAIT FOR USER saw a stopped host and bailed
+        // before engaging, deterministically, while DELAY-only tests
+        // still passed. Production wiring installs the same
+        // constant-false predicate (`set_is_stopped_func(|| false)`
+        // in the runner / `--play` paths); the proxy ORs the real
+        // engine stop flag on top.
         Arc::new(PlaybackEngine::new(
             Box::new(eng::HeadlessHost::new()),
-            Box::new(eng::HeadlessHost::new()),
+            Box::new(eng::HeadlessHost::for_playback()),
             Settings::default(),
         ))
     }
@@ -1111,10 +1121,21 @@ mod tests {
         engine.load_commands(vec![wait]);
         engine.start();
         // HeadlessHost can't watch for input, so the wait only ends on
-        // stop — but it must engage first (the wait flag is set before
-        // the status emit, so this is deterministic).
+        // stop — but it must engage first. Synchronize on the status
+        // EVENT as well as the flag: the engine sets the waiting flag
+        // before the bracket that emits `"Waiting for user..."`, so
+        // polling the flag alone can snapshot the event stream before
+        // the status lands. The flag stays set until stop, so the
+        // staged apply below still reads it as true.
         assert!(
-            wait_for(|| engine.waiting_for_user(), 3000),
+            wait_for(
+                || engine.waiting_for_user()
+                    && events.lock().unwrap().iter().any(|e| matches!(
+                        e,
+                        PlaybackEvent::StatusChanged(t) if t == "Waiting for user..."
+                    )),
+                3000
+            ),
             "WAIT FOR USER never engaged"
         );
         let mut st = StripState::started(engine.as_ref());
@@ -1195,7 +1216,20 @@ mod tests {
             "no events from started playback"
         );
         engine.pause_resume();
-        assert!(wait_for(|| engine.is_paused(), 3000), "pause never engaged");
+        // Synchronize on the Paused status event, not just the flag:
+        // the flag is set before the status emit, so a flag-only poll
+        // can snapshot the stream before the pause status lands.
+        assert!(
+            wait_for(
+                || engine.is_paused()
+                    && events.lock().unwrap().iter().any(|e| matches!(
+                        e,
+                        PlaybackEvent::StatusChanged(t) if t.starts_with("Paused.")
+                    )),
+                3000
+            ),
+            "pause never engaged"
+        );
         // Stage pause — apply the events so far WHILE paused, so the
         // pause status reads `is_paused() == true` (same staged-read
         // rationale as the WAIT FOR USER test above).
@@ -1209,8 +1243,17 @@ mod tests {
         }
         assert!(st.visible, "pause must pop the hideplaybox strip back");
         engine.pause_resume();
+        // Same event synchronization for the resume status (the
+        // paused flag clears before the Playing status emits).
         assert!(
-            wait_for(|| !engine.is_paused(), 3000),
+            wait_for(
+                || !engine.is_paused()
+                    && events.lock().unwrap()[applied..].iter().any(|e| matches!(
+                        e,
+                        PlaybackEvent::StatusChanged(t) if t.starts_with("Playing...")
+                    )),
+                3000
+            ),
             "resume never engaged"
         );
         // Stage resume — apply only the new events while unpaused.
@@ -1390,10 +1433,7 @@ mod tests {
             if stop_first {
                 // Live pause/resume through the strip helper still
                 // toggles before the stop.
-                assert!(
-                    wait_for(|| !engine.is_stopped(), 3000),
-                    "run never engaged"
-                );
+                assert!(wait_for(|| !engine.is_stopped(), 3000), "run never engaged");
                 playback_strip_pause_resume(engine.as_ref());
                 assert!(
                     wait_for(|| engine.is_paused(), 3000),
@@ -1406,8 +1446,21 @@ mod tests {
                 );
                 engine.stop();
             }
+            // Poll for the Finished EVENT, not just the engine flag:
+            // the flag flips at the top of `finish()` while the event
+            // is only emitted after the cleanup tail, so counting on
+            // the flag alone can read 0 and then see the original
+            // run's Finished land after the stray click.
             assert!(
-                wait_for(|| engine.finished(), 5000),
+                wait_for(
+                    || engine.finished()
+                        && events
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .any(|e| matches!(e, PlaybackEvent::Finished { .. })),
+                    5000
+                ),
                 "run never finished (stop_first={stop_first})"
             );
             let finished_before = events
