@@ -1805,6 +1805,25 @@ fn auto_start_probe() -> Option<bool> {
     Some(launch_agent_probe_value(plist_disabled, override_disabled))
 }
 
+/// Entry text with one leading UTF-8 BOM removed, for reading.
+/// The systemd autostart generator strips a BOM at the very
+/// start of the file and honours the entry (its in-group
+/// `Hidden`/`OnlyShowIn` included), while GLib's keyfile parser
+/// rejects such a file whole (both verified against the system
+/// parsers). Reading past the BOM therefore matches the one
+/// launcher that runs the entry: a disabled BOM entry probes
+/// disabled instead of checked, and a stale one can heal into a
+/// plain entry every desktop agrees on, restriction preserved.
+/// A healthy BOM entry is still never rewritten (the heal only
+/// fires on a stale/broken target or guard), so a live copy it
+/// names is not stolen just to strip the BOM. Only one BOM, and
+/// only at the very start: a doubled BOM or one after leading
+/// spaces is rejected by systemd too and stays unrecognisable.
+#[cfg(any(target_os = "linux", test))]
+fn autostart_entry_text(text: &str) -> &str {
+    text.strip_prefix('\u{feff}').unwrap_or(text)
+}
+
 /// Whether an XDG autostart entry's text actually autostarts.
 /// Existence alone is not enough: disabling the entry in GNOME
 /// Tweaks / Startup Applications keeps the file and flips
@@ -1818,6 +1837,7 @@ fn auto_start_probe() -> Option<bool> {
 /// autostart the user had turned off outside the app.
 #[cfg(any(target_os = "linux", test))]
 fn autostart_entry_enabled(text: &str) -> bool {
+    let text = autostart_entry_text(text);
     let mut in_entry = false;
     // Duplicate keys (hand-edited / sync-spliced entry): GLib's
     // keyfile parser keeps the LAST value, so the probe must too —
@@ -1922,10 +1942,16 @@ fn auto_start_probe() -> Option<bool> {
 //   rewriting it would re-enable what the user turned off) —
 //   including one with no recognisable `[Desktop Entry]` group
 //   header, whose restriction keys no reader here can see, and
-//   one whose structure the desktop's keyfile parser rejects
-//   whole (a key before the first header, a non-`key=value`
-//   line, a malformed header), which autostarts nothing and
-//   may carry a restriction no reader here can place. An
+//   one with a structure no reader here can place (a
+//   non-`key=value` line, a malformed header), which
+//   autostarts nothing and may carry a restriction no reader
+//   here can place. A leading BOM and keys before the first
+//   header are not that: systemd strips/ignores them and runs
+//   the entry by its in-group keys while GLib rejects the file
+//   whole (both verified), so those are read as systemd reads
+//   them — a healthy such entry is left exactly as found, a
+//   stale one heals into a plain entry every desktop agrees
+//   on, in-group restriction preserved. An
 //   empty/invalid-escape `TryExec` guard is the opposite: the
 //   desktop ignores it and launches the entry, so it never
 //   makes the entry broken. A
@@ -3498,18 +3524,23 @@ fn autostart_desktop_restriction(text: &str) -> Option<Option<AutostartDesktopRe
 }
 
 /// Whether every line of an XDG autostart entry is a shape the
-/// desktop's keyfile parser accepts: blank, a `#` comment, a
-/// well-formed `[group]` header, or a `key=value` line inside a
-/// group. Anything else — a key before the first header, a
-/// line with no `=` (a `;` comment included), an empty key, a
-/// header with trailing junk, brackets or control characters
-/// in its name (a tab included; the spec allows every ASCII
-/// character except brackets and controls, and both GLib and
-/// the systemd autostart generator reject such a file whole)
-/// — makes the parser reject the whole file (verified against GLib),
-/// so the entry autostarts nothing and keys sitting where no
-/// reader here can place them (an `OnlyShowIn` before the
-/// header above all) may scope it. Such an entry is never
+/// readers here can place: blank, a `#` comment, a well-formed
+/// `[group]` header, or a `key=value` line. A `key=value` line
+/// before the first header is placeable too: GLib's keyfile
+/// parser rejects such a file whole, but the systemd autostart
+/// generator ignores pre-header keys entirely and runs the
+/// entry by its in-group keys (verified: a pre-header
+/// `OnlyShowIn`/`Hidden`/`Exec`/`TryExec`/`Type` changes
+/// nothing there), and every reader here likewise only reads
+/// in-group keys — so healing a stale entry drops keys that
+/// configured nothing and preserves the in-group restriction
+/// that actually scoped it, instead of leaving it dead on
+/// GLib desktops forever. Anything else — a line with no `=`
+/// (a `;` comment included), an empty key, a header with
+/// trailing junk, brackets or control characters in its name
+/// (a tab included; the spec allows every ASCII character
+/// except brackets and controls, and both GLib and the systemd
+/// autostart generator reject such a file whole) — is never
 /// healed, exactly like one with no recognisable
 /// `[Desktop Entry]` header. Key names are not restricted
 /// beyond non-empty: the parser accepts dotted/spaced custom
@@ -3518,7 +3549,6 @@ fn autostart_desktop_restriction(text: &str) -> Option<Option<AutostartDesktopRe
 /// `autostart_desktop_restriction`).
 #[cfg(any(target_os = "linux", test))]
 fn autostart_entry_structure_recognisable(text: &str) -> bool {
-    let mut in_group = false;
     for line in text.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -3541,14 +3571,14 @@ fn autostart_entry_structure_recognisable(text: &str) -> bool {
             {
                 return false;
             }
-            in_group = true;
             continue;
         }
-        if !in_group {
-            return false;
-        }
+        // `key=value` before the first header is ignored by
+        // systemd and by every reader here (see the doc
+        // comment); any other pre-header shape declines.
         match line.split_once('=') {
-            Some((key, _)) if !key.trim().is_empty() => {}
+            Some((key, _))
+                if !key.trim().is_empty() && !key.chars().any(|c| c.is_control()) => {}
             _ => return false,
         }
     }
@@ -3619,8 +3649,12 @@ fn linux_autostart_registration_at(
     entry_path: Option<&Path>,
     name_locales: Option<&AutostartLocaleCandidates>,
 ) -> AutostartRegistration {
+    // Read past one leading BOM, as the systemd generator does
+    // (see `autostart_entry_text`); the healed rewrite it may
+    // trigger is plain text every desktop agrees on.
+    let text = autostart_entry_text(text);
     // No recognisable `[Desktop Entry]` group (a header with
-    // spaces inside the brackets, a trailing comment, a BOM, or
+    // spaces inside the brackets, a trailing comment, or
     // no group at all): the desktop does not autostart this
     // file — the spaces are part of the group name in the
     // spec, GLib reads `[ Desktop Entry ]` as a distinct
@@ -3640,7 +3674,9 @@ fn linux_autostart_registration_at(
     // `autostart_entry_structure_recognisable`): the desktop
     // rejects the whole file, so it autostarts nothing and an
     // unplaceable restriction may scope it. Never heal it into
-    // an every-desktop entry that suddenly runs.
+    // an every-desktop entry that suddenly runs. (Pre-header
+    // `key=value` lines are not malformed for this purpose:
+    // systemd ignores them and the in-group keys govern.)
     if !autostart_entry_structure_recognisable(text) {
         return AutostartRegistration::default();
     }
@@ -3909,9 +3945,14 @@ fn autostart_try_exec_executable(path: &Path) -> bool {
 /// against the system GLib): a guard without a slash is searched
 /// in each `PATH` directory (an empty `PATH` element means the
 /// session working directory, a relative element is taken
-/// relative to it); a guard with a slash is first taken relative
-/// to the session working directory and then also joined onto
-/// each `PATH` directory. The session working directory is
+/// relative to it); a guard with a slash is taken relative
+/// to the session working directory and also joined onto
+/// each `PATH` directory (the systemd generator only does the
+/// former — verified — so a slash guard resolving solely via
+/// a `PATH` join runs on GLib desktops and is skipped by
+/// systemd; the union here is deliberate, as healing it would
+/// steal an entry one launcher runs fine, exactly like a
+/// conflicting duplicate key). The session working directory is
 /// normally the home directory, and the session `PATH` normally
 /// carries the standard directories plus `~/.local/bin`/`~/bin`
 /// even when this process was launched with a stripped `PATH` —
@@ -6348,12 +6389,16 @@ mod tests {
             "Exec=/opt/a\\$b/launcher\n",
             // Exec parked in an action section autostarts nothing.
             "[Desktop Action x]\nExec=/usr/bin/launcher\n",
-            // Duplicate Exec: the last value is the one that runs.
-            "Exec=/usr/bin/launcher\nExec=\n",
         ] {
             let reg = linux(body);
             assert!(reg.exec_broken, "{body:?}");
             assert_eq!(reg.target, None, "{body:?}");
+        }
+        // Duplicate Exec with different values: GLib runs the
+        // last, systemd the first, so neither reading is safe
+        // to heal over (see the conflicting-duplicate test).
+        for body in ["Exec=/usr/bin/launcher\nExec=\n", "Exec=\nExec=/usr/bin/launcher\n"] {
+            assert_eq!(linux(body), AutostartRegistration::default(), "{body:?}");
         }
         // User-disabled: respected, never healed over.
         for body in [
@@ -6364,8 +6409,8 @@ mod tests {
             assert_eq!(linux(body), AutostartRegistration::default(), "{body:?}");
         }
         // Working registrations are not broken: absolute other
-        // copy, relative PATH lookup, an `env` wrapper, duplicate
-        // Exec ending valid, and our own written form.
+        // copy, relative PATH lookup, an `env` wrapper, and our
+        // own written form.
         for (body, target) in [
             (
                 "Exec=/opt/other/launcher\n",
@@ -6376,10 +6421,6 @@ mod tests {
                 Path::new("openrecorder-launcher"),
             ),
             ("Exec=env FOO=1 /opt/launcher\n", Path::new("env")),
-            (
-                "Exec=\nExec=/usr/bin/launcher\n",
-                Path::new("/usr/bin/launcher"),
-            ),
         ] {
             let reg = linux(body);
             assert!(!reg.exec_broken, "{body:?}");
@@ -6504,8 +6545,10 @@ mod tests {
         }
 
         // Non-Application Type: never broken, never healed, even
-        // with no Exec or a stale TryExec. Duplicate Type: last
-        // wins. Missing Type with a program still registers.
+        // with no Exec or a stale TryExec. Duplicate Type with
+        // different values never heals either (the parsers
+        // disagree on which runs). Missing Type with a program
+        // still registers.
         for body in [
             "Type=Link\nURL=https://example.invalid/\n",
             "Type=Directory\nExec=/nonexistent/launcher\n",
@@ -6521,8 +6564,10 @@ mod tests {
                 "{body:?}"
             );
         }
-        let r = reg("Type=Link\nType=Application\nExec=/opt/launcher\n", gnome);
-        assert_eq!(r.target.as_deref(), Some(Path::new("/opt/launcher")));
+        assert_eq!(
+            reg("Type=Link\nType=Application\nExec=/opt/launcher\n", gnome),
+            AutostartRegistration::default()
+        );
         let r = reg("Exec=/opt/launcher\n", gnome);
         assert!(!r.exec_broken);
         assert_eq!(r.target.as_deref(), Some(Path::new("/opt/launcher")));
@@ -6562,7 +6607,7 @@ mod tests {
         }
 
         // An included-here restriction is carried for the heal
-        // rewrite to preserve (raw spelling, last key wins); an
+        // rewrite to preserve (raw spelling); an
         // empty NotShowIn restricts nothing; a restriction that
         // cannot be carried faithfully is never healed.
         let r = reg("Type=Application\nOnlyShowIn=GNOME; KDE;\nExec=\n", gnome);
@@ -6580,8 +6625,17 @@ mod tests {
                 exec_nominimize: false,
             })
         );
+        // Duplicate OnlyShowIn with different values: the
+        // parsers disagree on the scope, so it never heals.
+        assert_eq!(
+            reg(
+                "Type=Application\nOnlyShowIn=KDE;\nOnlyShowIn=GNOME;\nNotShowIn=XFCE;\nExec=/opt/launcher\n",
+                gnome,
+            ),
+            AutostartRegistration::default()
+        );
         let r = reg(
-            "Type=Application\nOnlyShowIn=KDE;\nOnlyShowIn=GNOME;\nNotShowIn=XFCE;\nExec=/opt/launcher\n",
+            "Type=Application\nOnlyShowIn=GNOME;\nNotShowIn=XFCE;\nExec=/opt/launcher\n",
             gnome,
         );
         assert_eq!(
@@ -8191,7 +8245,8 @@ mod tests {
 
     /// An entry whose `[Desktop Entry]` group header is not in
     /// the exact form the desktop recognises (spaces inside the
-    /// brackets, a trailing comment, a BOM, or no group at all)
+    /// brackets, a trailing comment, a doubled/misplaced BOM,
+    /// or no group at all)
     /// is not an entry the desktop autostarts, and its keys —
     /// above all an `OnlyShowIn` restriction — sit outside any
     /// group this reader can carry over faithfully. Classifying
@@ -8205,7 +8260,8 @@ mod tests {
         for entry in [
             "[ Desktop Entry ]\nType=Application\nOnlyShowIn=GNOME;\nExec=/nonexistent-old/launcher\n",
             "[Desktop Entry] # note\nType=Application\nOnlyShowIn=GNOME;\nExec=/nonexistent-old/launcher\n",
-            "\u{feff}[Desktop Entry]\nType=Application\nOnlyShowIn=GNOME;\nExec=/nonexistent-old/launcher\n",
+            "\u{feff}\u{feff}[Desktop Entry]\nType=Application\nOnlyShowIn=GNOME;\nExec=/nonexistent-old/launcher\n",
+            " \u{feff}[Desktop Entry]\nType=Application\nOnlyShowIn=GNOME;\nExec=/nonexistent-old/launcher\n",
             "Type=Application\nOnlyShowIn=GNOME;\nExec=/nonexistent-old/launcher\n",
             "[Desktop Action quit]\nName=Quit\nExec=/nonexistent-old/launcher\n",
             "",
@@ -8349,22 +8405,24 @@ mod tests {
         }
     }
 
-    /// A structurally malformed entry — a key before the first
-    /// group header, a line that is neither comment, header nor
-    /// `key=value`, an empty key, a malformed header — is
-    /// rejected whole by the desktop's keyfile parser (verified
-    /// against GLib), so it autostarts nothing and keys this
-    /// reader cannot place (an `OnlyShowIn` before the header
-    /// above all) may scope it. Healing it would enable an
-    /// entry that never ran, widened past that invisible
-    /// restriction; like an unreadable entry it stays exactly
-    /// as found. Shapes the parser accepts (comments, blank
-    /// lines, dotted/spaced custom keys) still classify.
+    /// A structurally malformed entry — a line that is neither
+    /// comment, header nor `key=value`, an empty key, a
+    /// malformed header — is rejected whole by the desktop's
+    /// keyfile parser (verified against GLib), so it autostarts
+    /// nothing and keys this reader cannot place may scope it.
+    /// Healing it would enable an entry that never ran, widened
+    /// past that invisible restriction; like an unreadable
+    /// entry it stays exactly as found. Shapes the parser
+    /// accepts (comments, blank lines, dotted/spaced custom
+    /// keys) still classify, as do the BOM / pre-header-key
+    /// shapes systemd reads by their in-group keys (see
+    /// `linux_autostart_bom_and_pre_header_keys_read_as_systemd`).
     #[test]
     fn linux_autostart_malformed_entry_never_heals() {
         let current = Path::new("/opt/new/openrecorder-launcher");
         for entry in [
-            "OnlyShowIn=KDE;\n[Desktop Entry]\nType=Application\nExec=/nonexistent-old/launcher\n",
+            "garbage line\n[Desktop Entry]\nType=Application\nExec=/nonexistent-old/launcher\n",
+            "; a comment\n[Desktop Entry]\nType=Application\nExec=/nonexistent-old/launcher\n",
             "[Desktop Entry]\nType=Application\nOnlyShowIn=GNOME;\nnot a key line\nExec=/nonexistent-old/launcher\n",
             "[Desktop Entry]\nType=Application\nOnlyShowIn=GNOME;\n; a comment\nExec=/nonexistent-old/launcher\n",
             "[Desktop Entry]\nType=Application\n=value\nExec=/nonexistent-old/launcher\n",
@@ -8387,6 +8445,106 @@ mod tests {
             Some(Path::new("/nonexistent-old/launcher"))
         );
         assert!(reg.desktop_restriction.is_some(), "{reg:?}");
+    }
+
+    /// A leading UTF-8 BOM and `key=value` lines before the
+    /// first group header: GLib rejects such a file whole, but
+    /// the systemd autostart generator strips/ignores them and
+    /// runs the entry by its in-group keys (verified against
+    /// both parsers, including that pre-header
+    /// `OnlyShowIn`/`Hidden`/`Exec`/`TryExec`/`Type` change
+    /// nothing there). Reading them as systemd does means: a
+    /// healthy entry is left exactly as found (never rewritten
+    /// just to strip the BOM, so a live copy it names is not
+    /// stolen), a disabled one probes disabled (the BOM used
+    /// to hide `Hidden=true` from the probe, showing the
+    /// checkbox checked), an entry scoped away from this
+    /// desktop by its in-group restriction still never heals,
+    /// and a stale one heals into a plain entry every desktop
+    /// agrees on with the in-group restriction preserved and
+    /// the inert pre-header keys dropped.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_autostart_bom_and_pre_header_keys_read_as_systemd() {
+        let dir = temp_dir("autostart-heal-bom");
+        let current = Path::new("/opt/new/openrecorder-launcher");
+        let path = dir.join(AUTOSTART_DESKTOP_FILE);
+
+        // Healthy (current exe, and a live other copy): no
+        // broken flag, target as written — nothing to heal.
+        for entry in [
+            "\u{feff}[Desktop Entry]\nType=Application\nExec=/opt/new/openrecorder-launcher\n",
+            "\u{feff}# note\n[Desktop Entry]\nType=Application\nExec=/opt/other/launcher\n",
+            "X-Foo=bar\n[Desktop Entry]\nType=Application\nExec=/opt/other/launcher\n",
+        ] {
+            let reg = linux_autostart_registration(entry, current, &["GNOME"]);
+            assert!(!reg.exec_broken, "{entry:?}");
+            assert!(reg.target.is_some(), "{entry:?}");
+            assert!(autostart_entry_enabled(entry), "{entry:?}");
+        }
+        // Disabled in-group behind a BOM: probes disabled and
+        // never heals, however stale the Exec.
+        let entry = "\u{feff}[Desktop Entry]\nType=Application\nHidden=true\n\
+                     Exec=/nonexistent-old/launcher\n";
+        assert!(!autostart_entry_enabled(entry), "{entry:?}");
+        assert_eq!(
+            linux_autostart_registration(entry, current, &["GNOME"]),
+            AutostartRegistration::default(),
+            "{entry:?}"
+        );
+        // In-group restriction excluding this desktop: never
+        // heals, BOM or not; pre-header keys scope nothing.
+        let entry = "\u{feff}[Desktop Entry]\nType=Application\nOnlyShowIn=KDE;\n\
+                     Exec=/nonexistent-old/launcher\n";
+        assert_eq!(
+            linux_autostart_registration(entry, current, &["GNOME"]),
+            AutostartRegistration::default(),
+            "{entry:?}"
+        );
+
+        // Stale, scoped to this desktop in-group, with inert
+        // pre-header keys that must not scope, disable or
+        // repoint it: heals, restriction preserved, healed
+        // text carries no BOM and no pre-header keys.
+        let entry = "\u{feff}OnlyShowIn=KDE;\nHidden=true\nExec=/opt/other/launcher\n\
+                     [Desktop Entry]\nType=Application\nOnlyShowIn=GNOME;KDE;\n\
+                     X-Custom-Thing=keep-me\nExec=/nonexistent-old/launcher\n";
+        assert!(autostart_entry_enabled(entry), "{entry:?}");
+        let reg = linux_autostart_registration(entry, current, &["GNOME"]);
+        assert_eq!(
+            reg.target.as_deref(),
+            Some(Path::new("/nonexistent-old/launcher")),
+            "{entry:?}"
+        );
+        let restriction = reg.desktop_restriction.as_ref().expect("restriction");
+        assert_eq!(restriction.only_show_in.as_deref(), Some("GNOME;KDE;"));
+        apply_auto_start_linux_in_with_restriction(
+            &dir,
+            None,
+            current,
+            true,
+            reg.desktop_restriction.as_ref(),
+        )
+        .unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(!text.starts_with('\u{feff}'), "{text}");
+        for preserved in [
+            "OnlyShowIn=GNOME;KDE;\n",
+            "X-Custom-Thing=keep-me\n",
+            "Exec=/opt/new/openrecorder-launcher\n",
+        ] {
+            assert!(text.contains(preserved), "{preserved:?} in {text}");
+        }
+        assert!(!text.contains("Hidden="), "{text}");
+        let healed = linux_autostart_registration(&text, current, &["GNOME"]);
+        assert!(!healed.exec_broken, "{text}");
+        assert_eq!(healed.target.as_deref(), Some(current));
+        assert_eq!(
+            linux_autostart_registration(&text, current, &["XFCE"]),
+            AutostartRegistration::default(),
+            "{text}"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// The desktop resolves a `TryExec` guard by execute access
