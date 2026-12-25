@@ -2250,8 +2250,23 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                 // prompted about.
                 let blocking_dialog = dialog_shell::blocking_dialog_open();
 
-                // Second-instance requests (`ShowMe`).
-                let reqs: Vec<eng::ShowMeRequest> = if blocking_dialog {
+                // Second-instance requests (`ShowMe`). Deferred —
+                // never dropped, the queue is left untouched — while
+                // a blocking native dialog is awaiting an answer or
+                // the Welcome dialog is up: opening behind Welcome
+                // lets its Record/recent choices overwrite the file
+                // the user just double-clicked, and a dirty-gate
+                // prompt under its sheet could be unreachable. The
+                // Finder open-documents drain below defers for the
+                // same reason; a forwarded open is the same
+                // OS-delivered open on the other platforms. Edit
+                // dialogs and transport do NOT defer: a forwarded
+                // load there is the established behaviour (see
+                // `AppState::open_file`).
+                let reqs: Vec<eng::ShowMeRequest> = if !should_drain_show_me(
+                    blocking_dialog,
+                    dialog_shell::welcome_dialog_open(),
+                ) {
                     Vec::new()
                 } else {
                     pending
@@ -3400,6 +3415,22 @@ fn cannot_load_description(path: &Path, error: &str) -> String {
     )
 }
 
+/// Whether the shell tick may drain queued second-instance
+/// (`ShowMe`) requests now. A forwarded open is deferred — never
+/// refused — while a blocking native dialog is awaiting an answer
+/// (its modal loop is running this tick; the pending answer must
+/// apply to the document it was prompted about) or while the
+/// Welcome dialog is up (owner-modal at the OS level but not part
+/// of the counted modal set): opening behind Welcome would let
+/// its Record/recent choices overwrite the file the user just
+/// double-clicked. Mirrors the Finder open-documents deferral
+/// (`open_documents::should_drain_open_documents`) for the
+/// Welcome case; counted edit dialogs and transport deliberately
+/// do not defer a forwarded load.
+fn should_drain_show_me(blocking_dialog: bool, welcome_open: bool) -> bool {
+    !blocking_dialog && !welcome_open
+}
+
 /// Second-instance `ShowMe`:
 /// restore a minimised window (`WindowState = Normal`), pulse
 /// TopMost/foreground, then `OpenFile(LastOpenFile)`. It does NOT call
@@ -3678,6 +3709,21 @@ mod tests {
             indent: 0,
             selected,
         }
+    }
+
+    /// A forwarded second-instance open must not drain behind the
+    /// Welcome dialog: its Record/recent choices would overwrite
+    /// the file the user just double-clicked (the Finder
+    /// open-documents drain already defers for this). A blocking
+    /// native dialog defers too, so its pending answer applies to
+    /// the document it was prompted about. The queue is left
+    /// untouched either way and retries on a later tick.
+    #[test]
+    fn show_me_drain_defers_behind_welcome_or_blocking_dialog() {
+        assert!(should_drain_show_me(false, false));
+        assert!(!should_drain_show_me(true, false));
+        assert!(!should_drain_show_me(false, true));
+        assert!(!should_drain_show_me(true, true));
     }
 
     // ---- zau: refresh_window rebuild decision ---------------------------
