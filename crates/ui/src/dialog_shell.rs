@@ -5730,12 +5730,15 @@ pub fn service_ui_request(ctx: &ShellCtx, req: UiRequest) {
             });
         }
         UiRequest::RunOnUiThread(action) => run_ui_action(action),
-        // `BeginRecording(Replace)` overwrite prompt reached via the
-        // RECORD hotkey — same Yes/No as the menu path. Re-check the
-        // pending slot: `start_record` may already have resolved it
-        // inline before this queued request drained.
-        UiRequest::ConfirmRecordOverwrite => {
-            if ctx.recorder.has_pending_record_confirm() {
+        // Replace-mode overwrite prompt reached via the RECORD
+        // hotkey — same Yes/No as the menu path. The generation
+        // re-check drops a press queued before a modal suspend
+        // (Settings/edit/Welcome) tore the arming down, and a request
+        // `start_record` already resolved inline: the prompt must
+        // not stack behind the dialog or overwrite a document that
+        // changed there.
+        UiRequest::ConfirmRecordOverwrite { gen } => {
+            if ctx.recorder.record_confirm_request_live(gen) {
                 // A panic in the rfd prompt must not leave
                 // `pending_record_confirm` latched — the outer drain
                 // catch (main.rs) only shows the ExceptionForm, so the
@@ -5921,7 +5924,7 @@ pub fn service_playback_ui_request(req: UiRequest) {
         UiRequest::RunOnUiThread(action) => run_ui_action(action),
         // Recorder-only requests — the launcher has no command list
         // and no restart-as-admin / bind-hotkeys handoff.
-        UiRequest::ConfirmRecordOverwrite
+        UiRequest::ConfirmRecordOverwrite { .. }
         | UiRequest::StepPlayback { .. }
         | UiRequest::HandoffFinished { .. } => {}
         // The recorder applies WAIT FOR USER strip state inside the host
@@ -6239,10 +6242,16 @@ fn handle_menu_outcome_inner(ctx: &ShellCtx, outcome: MenuOutcome, _action: &str
             sync_transport_live(ctx);
         }
         MenuOutcome::ConfirmRecordOverwrite(mode) => {
-            // C# "recording will overwrite your existing macro!" —
-            // Yes -> `begin_record_confirmed`, No -> stay idle (the specified
-            // returns before `_commands.Clear()`, so a No keeps the doc).
-            if confirm_yes_no_titled(RECORD_OVERWRITE_MESSAGE, "Confirmation") {
+            // "Recording will overwrite your existing macro" — Yes ->
+            // `begin_record_confirmed`, No -> stay idle (a No keeps
+            // the document). A suspending modal up before the prompt,
+            // or opened while it was up, drops the press instead of
+            // stacking behind the dialog / overwriting a document
+            // that changed there.
+            if !ctx.recorder.main_hotkeys_suspended_pub()
+                && confirm_yes_no_titled(RECORD_OVERWRITE_MESSAGE, "Confirmation")
+                && !ctx.recorder.main_hotkeys_suspended_pub()
+            {
                 let next = ctx.state.borrow_mut().begin_record_confirmed(mode);
                 // The document was just cleared — re-sync so the
                 // recorder's collection is empty and `record_start`
@@ -6647,6 +6656,13 @@ fn start_record(
     ctx: &ShellCtx,
     mode: eng::RecordMergeMode,
 ) -> crate::record_play::RecordStartOutcome {
+    // A suspending modal owns the owner: never raise the overwrite
+    // prompt (or start) behind it. Callers roll the document back
+    // on the not-started outcome. Non-suspending dialogs (insert)
+    // keep their established record-over behaviour.
+    if ctx.recorder.main_hotkeys_suspended_pub() {
+        return crate::record_play::RecordStartOutcome::Failed;
+    }
     // `recordAtCursorinsert` anchors `RecordAt` at
     // `SelectedItems[0].Index` at click time; the merge adds +1 itself.
     let at_index = if mode == eng::RecordMergeMode::InsertAtCursor {

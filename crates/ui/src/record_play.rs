@@ -136,10 +136,13 @@ pub enum UiRequest {
     StepPlayback { gen: u64 },
     /// `record_start` Replace-mode overwrite prompt reached from a path
     /// that cannot show the dialog synchronously (the RECORD hotkey).
-    /// The service re-checks `pending_record_confirm` — callers that
-    /// already resolved it inline (menu/toolbar `start_record`) leave a
-    /// stale request that must no-op.
-    ConfirmRecordOverwrite,
+    /// Carries the press's arming generation (`None` for the
+    /// menu/toolbar path, which resolves inline and leaves a stale
+    /// request that must no-op): like [`UiRequest::StepPlayback`], the
+    /// service re-validates it at drain time, so a press queued before
+    /// a modal suspend (Settings/edit/Welcome) drops instead of
+    /// showing — and acting — behind the dialog that opened after it.
+    ConfirmRecordOverwrite { gen: Option<u64> },
     /// WAIT FOR USER strip transition — `true` entering the wait
     /// ("Waiting for user...", pause disabled), `false` leaving it.
     /// The recorder applies this to its strip state inside the host
@@ -564,9 +567,13 @@ pub(crate) struct Inner {
     /// no stop/pause control (the shell tick's shown-latch never
     /// re-shows the strip).
     playback_starting: AtomicU64,
-    /// Replace-mode overwrite confirmation in flight
-    /// (`(mode, at_index)` like `_recordMode`/`_pendingRecordAt`).
-    pending_record_confirm: Mutex<Option<(RecordMergeMode, Option<usize>)>>,
+    /// Replace-mode overwrite confirmation in flight: mode, anchor
+    /// index, and the arming generation of the press that raised it
+    /// (`None` when raised inline by the menu/toolbar path). The
+    /// generation lets the queued prompt's service tell its own
+    /// pending confirm from a fresher press's, so dropping a stale
+    /// request never clears the fresh one.
+    pending_record_confirm: Mutex<Option<(RecordMergeMode, Option<usize>, Option<u64>)>>,
     record_mode: Mutex<RecordMergeMode>,
     /// `_pendingRecordAt` — first selected command index for InsertAtCursor.
     pending_record_at: Mutex<Option<usize>>,
@@ -1707,9 +1714,9 @@ impl Inner {
                 && !self.settings().hide_recording_confirmation
                 && self.with_collection(|c| !c.is_empty())
             {
-                *lock(&self.pending_record_confirm) = Some((mode, at_index));
+                *lock(&self.pending_record_confirm) = Some((mode, at_index, gen));
                 self.notify();
-                lock(&self.ui_requests).push(UiRequest::ConfirmRecordOverwrite);
+                lock(&self.ui_requests).push(UiRequest::ConfirmRecordOverwrite { gen });
                 return RecordStartOutcome::AwaitingConfirmation;
             }
             self.begin_recording_locked(mode, at_index)
@@ -3384,12 +3391,57 @@ impl RecorderApp {
             .record_start_pub(RecordMergeMode::Append, None, None)
     }
 
-    /// User confirmed the overwrite prompt.
+    /// User confirmed the overwrite prompt. Refused (pending
+    /// cleared) while a modal suspend is up or the press's arming
+    /// generation is stale: a suspending modal that opened after
+    /// the press — or while the prompt itself was up — may have
+    /// changed the document, so the Yes must not overwrite whatever
+    /// it leaves behind. The user can press RECORD again once the
+    /// modal closes.
     pub fn confirm_record_start(&self) -> RecordStartOutcome {
         let pending = lock(&self.inner.pending_record_confirm).take();
         match pending {
-            Some((mode, at)) => self.inner.begin_recording(mode, at),
+            Some((mode, at, gen)) => {
+                if self.inner.main_hotkeys_suspended()
+                    || gen.is_some_and(|g| {
+                        !self
+                            .inner
+                            .hotkey_dispatch_live(HotkeyAction::RecordToggle, g)
+                    })
+                {
+                    return RecordStartOutcome::Failed;
+                }
+                self.inner.begin_recording(mode, at)
+            }
             None => RecordStartOutcome::AlreadyRecording,
+        }
+    }
+
+    /// Whether a queued [`UiRequest::ConfirmRecordOverwrite`] may
+    /// show its prompt now. The pending confirm must be the one this
+    /// request raised (an inline-resolved or superseded request
+    /// no-ops without touching a fresher press's pending), and its
+    /// arming generation must still be live with no modal suspend
+    /// up — otherwise the request drops and clears its own pending,
+    /// exactly like a queued STEP request behind a suspend. A modal
+    /// that opened and closed before the drain also drops it: the
+    /// resume re-armed under a fresh generation, and the document
+    /// may have changed behind the modal.
+    pub fn record_confirm_request_live(&self, gen: Option<u64>) -> bool {
+        let live = !self.inner.main_hotkeys_suspended()
+            && gen.is_none_or(|g| {
+                self.inner
+                    .hotkey_dispatch_live(HotkeyAction::RecordToggle, g)
+            });
+        let mut pending = lock(&self.inner.pending_record_confirm);
+        match &*pending {
+            Some((_, _, pending_gen)) if *pending_gen == gen => {
+                if !live {
+                    pending.take();
+                }
+                live
+            }
+            _ => false,
         }
     }
 
@@ -3399,9 +3451,7 @@ impl RecorderApp {
         self.inner.notify();
     }
 
-    /// Whether a Replace-mode overwrite confirm is still pending — the
-    /// `UiRequest::ConfirmRecordOverwrite` service checks this so a
-    /// request queued before an inline `start_record` resolution no-ops.
+    /// Whether a Replace-mode overwrite confirm is still pending.
     pub fn has_pending_record_confirm(&self) -> bool {
         lock(&self.inner.pending_record_confirm).is_some()
     }
@@ -3765,6 +3815,101 @@ mod tests {
         let gens = drain_step_gens(&app);
         assert_eq!(gens.len(), 1);
         service_and_close(&app, gens[0]);
+    }
+
+    #[test]
+    fn queued_record_overwrite_confirm_drops_behind_modal_suspend() {
+        // RECORD over a non-empty document only QUEUES the overwrite
+        // prompt; a suspending modal (Settings/edit/Welcome) opening
+        // before the shell drains it must not let the prompt show or
+        // act behind the dialog — the document may change there, so
+        // the queued press drops like a queued STEP request instead
+        // of overwriting whatever the modal leaves behind.
+        let (app, host) = test_app();
+        app.with_collection_mut(|c| c.add(key_cmd(0x41)));
+        let record_vk = Settings::default().record_key;
+        let drain_confirm_gens = |app: &RecorderApp| -> Vec<Option<u64>> {
+            app.take_ui_requests()
+                .into_iter()
+                .filter_map(|req| match req {
+                    UiRequest::ConfirmRecordOverwrite { gen } => Some(gen),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        // Press queued, then a nested modal suspend lands before the
+        // drain: the prompt must not show behind the modal, nor after
+        // only the first resume; the pending confirm is dropped.
+        assert!(host.press_registered_hotkey(record_vk));
+        assert!(app.has_pending_record_confirm());
+        app.suspend_main_hotkeys_pub();
+        app.suspend_main_hotkeys_pub();
+        let gens = drain_confirm_gens(&app);
+        assert_eq!(gens.len(), 1);
+        assert!(
+            !app.record_confirm_request_live(gens[0]),
+            "queued overwrite prompt serviced behind a modal suspend"
+        );
+        assert!(!app.has_pending_record_confirm());
+        assert!(app.resume_main_hotkeys_pub());
+        assert!(!app.record_confirm_request_live(gens[0]));
+        assert_ne!(app.confirm_record_start(), RecordStartOutcome::Started);
+        assert!(!app.is_recording());
+        assert_eq!(app.command_count(), 1, "document overwritten behind modal");
+        assert!(app.resume_main_hotkeys_pub());
+
+        // A modal that opens AND closes before the drain also drops
+        // the queued press (fresh arming generation on resume).
+        assert!(host.press_registered_hotkey(record_vk));
+        app.suspend_main_hotkeys_pub();
+        assert!(app.resume_main_hotkeys_pub());
+        let gens = drain_confirm_gens(&app);
+        assert_eq!(gens.len(), 1);
+        assert!(
+            !app.record_confirm_request_live(gens[0]),
+            "queued overwrite prompt serviced after its arming was re-armed"
+        );
+        assert!(!app.is_recording());
+        assert_eq!(app.command_count(), 1);
+
+        // A stale request draining alongside a fresh press must not
+        // clear the fresh press's pending confirm.
+        assert!(host.press_registered_hotkey(record_vk));
+        app.suspend_main_hotkeys_pub();
+        assert!(app.resume_main_hotkeys_pub());
+        assert!(host.press_registered_hotkey(record_vk));
+        let gens = drain_confirm_gens(&app);
+        assert_eq!(gens.len(), 2);
+        assert!(!app.record_confirm_request_live(gens[0]));
+        assert!(
+            app.record_confirm_request_live(gens[1]),
+            "fresh overwrite prompt dropped with the stale one"
+        );
+        assert!(app.has_pending_record_confirm());
+
+        // Reverse order: the prompt is up (request live) and a
+        // suspending modal opens before the answer — a Yes then must
+        // not start recording behind the modal.
+        app.suspend_main_hotkeys_pub();
+        assert_ne!(
+            app.confirm_record_start(),
+            RecordStartOutcome::Started,
+            "overwrite confirm acted behind a modal suspend"
+        );
+        assert!(!app.is_recording());
+        assert_eq!(app.command_count(), 1, "document overwritten behind modal");
+        assert!(app.resume_main_hotkeys_pub());
+
+        // A fresh press with no modal prompts and records as before.
+        assert!(host.press_registered_hotkey(record_vk));
+        let gens = drain_confirm_gens(&app);
+        assert_eq!(gens.len(), 1);
+        assert!(app.record_confirm_request_live(gens[0]));
+        assert_eq!(app.confirm_record_start(), RecordStartOutcome::Started);
+        assert!(app.is_recording());
+        app.record_stop_from_strip();
+        assert_eq!(app.command_count(), 0);
     }
 
     #[test]
