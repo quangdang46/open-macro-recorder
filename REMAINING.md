@@ -6,6 +6,22 @@ verified on the target platform.
 
 ## Snapshot (2026-12-17)
 
+- Two more audit slices merged 2026-12-25 (merged head
+  dc60e516, targeted green `-j1` under Xvfb: ui vk_draft+wait_
+  23/0, engine settings_store 142/0): a stored launcher entry
+  bound to the Win key (vk 91/92, hand-edited/imported) showed
+  "None" in the edit dialog while the runtime still armed the
+  real Win/Super/Command key - it now heals to unbound at
+  load/save/draft with the original store preserved as `.bak`;
+  the three WAIT dialogs keep a stored timeout beyond the
+  field bound on an untouched OK instead of silently clamping
+  it (parser/playback accept far larger values). Residuals:
+  main recorder Settings abort/record/step vk 91/92 still arm
+  (same class, own slice); launcher path with NUL stays an
+  unreplayable garbage entry; retyping the exact clamped WAIT
+  timeout text is indistinguishable from untouched; DOC-20,
+  maintainer decisions, glyph/halftone oracle.
+
 - One more audit slice merged 2026-12-25 (merged head
   c3a7ac6b, targeted green `-j1`: engine recent 25/0;
   compile CLI/runner argv audited clean, app compile
