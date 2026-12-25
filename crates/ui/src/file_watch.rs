@@ -72,6 +72,11 @@
 //!   watcher dead (and `sync_file_watch` also compares the parent
 //!   directory identity), so the next Open/Save re-arms onto a
 //!   recreated directory instead of silently never prompting again.
+//!   A same-file re-arm inherits the old watcher's queued prompts
+//!   and known content ([`FileWatch::inherit_state_from`]): dropping
+//!   them lost a deferred prompt and left the next dirty Save with
+//!   nothing to compare against, overwriting an external version
+//!   that landed while the old watch was stranded.
 //! - Content the user has already incorporated (reload) or declined
 //!   is noted like a self-write, so a late duplicate event for that
 //!   same change does not prompt a second time.
@@ -2131,6 +2136,38 @@ impl FileWatch {
 
     pub fn watched_path(&self) -> &Path {
         &self.watched
+    }
+
+    /// Carry a replaced watcher's queued prompts and known
+    /// (loaded/saved/declined) content into this fresh watcher on
+    /// the same file. A same-path re-arm (backend died, parent
+    /// directory recreated) otherwise drops both: a prompt queued
+    /// while a modal/transport deferred it never fires, and with
+    /// no known content the next dirty Save has nothing to compare
+    /// the disk against, so an external version that landed while
+    /// the old watch was stranded is overwritten unseen. Entries
+    /// keep their original timestamps, so self-write echo
+    /// suppression still expires on schedule.
+    pub(crate) fn inherit_state_from(&self, old: &FileWatch) {
+        for path in old
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .cloned()
+            .collect::<Vec<_>>()
+        {
+            queue_pending(&self.pending, path);
+        }
+        let mut writes = self.self_writes.lock().unwrap_or_else(|e| e.into_inner());
+        for (path, entry) in old
+            .self_writes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+        {
+            writes.entry(path.clone()).or_insert_with(|| entry.clone());
+        }
     }
 }
 
