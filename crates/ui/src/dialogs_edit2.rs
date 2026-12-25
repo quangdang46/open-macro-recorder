@@ -1157,21 +1157,47 @@ impl MoveWndDraft {
             "Y",
             prev.rect.top,
         )?;
-        let w = coord(
-            &self.width_text,
-            0,
-            MOVE_WND_SIZE_MAX,
-            "Width",
-            prev.rect.width(),
-        )?;
-        let h = coord(
-            &self.height_text,
-            0,
-            MOVE_WND_SIZE_MAX,
-            "Height",
-            prev.rect.height(),
-        )?;
-        if self.window_state == SLINT_STATE_NORMAL && (w == 0 || h == 0) {
+        // A stored non-positive size (hand-edited file; the loader
+        // carries it verbatim and playback clamps it up to 1) loads
+        // verbatim into the field, but the 0..=100000 read-back
+        // clamped it to 0 and the Normal check below then rejected
+        // an untouched OK — or one editing only the caption — so
+        // the command could not be saved at all without inventing
+        // a size. Keep the stored size while its field is
+        // untouched, like the IF dialogs' out-of-range
+        // preservation; switching a stored Maximize/Minimize to
+        // Normal still requires a real size, and an edited zero
+        // still rejects.
+        let newly_normal = normal && prev.state != 0;
+        let keep_w = !newly_normal
+            && prev.rect.width() <= 0
+            && self.width_text == prev.rect.width().to_string();
+        let keep_h = !newly_normal
+            && prev.rect.height() <= 0
+            && self.height_text == prev.rect.height().to_string();
+        let w = if keep_w {
+            prev.rect.width()
+        } else {
+            coord(
+                &self.width_text,
+                0,
+                MOVE_WND_SIZE_MAX,
+                "Width",
+                prev.rect.width(),
+            )?
+        };
+        let h = if keep_h {
+            prev.rect.height()
+        } else {
+            coord(
+                &self.height_text,
+                0,
+                MOVE_WND_SIZE_MAX,
+                "Height",
+                prev.rect.height(),
+            )?
+        };
+        if normal && ((w == 0 && !keep_w) || (h == 0 && !keep_h)) {
             return Err(DialogReject::Message(INVALID_SIZE_MESSAGE));
         }
         if caption.needs_representability_check() {
@@ -3933,6 +3959,67 @@ mod tests {
             fields(&cmd),
             EditDialogFields::MoveWindow(ref f) if f.state == 2
         ));
+    }
+
+    #[test]
+    fn move_wnd_keeps_stored_non_positive_size_on_untouched_ok() {
+        // The loader carries a hand-edited non-positive size
+        // verbatim and playback clamps it up to 1, but the dialog
+        // read-back clamped it to 0 and the Normal zero-size check
+        // rejected an untouched OK (or a caption-only edit),
+        // trapping the command until the user invented a size.
+        let cmd = shared(MoveWindowCommand {
+            window_caption: "w".into(),
+            treat_as_regex: false,
+            state: 0, // stored Normal
+            rect: Rect::new(10, 20, 10, 15), // width 0, height -5
+        });
+        let mut d = MoveWndDraft::load(&*lock_command(&cmd).unwrap()).unwrap();
+        assert_eq!(d.width_text, "0");
+        assert_eq!(d.height_text, "-5");
+        d.window_title_text = "renamed".into();
+        d.commit(&cmd).unwrap();
+        assert_eq!(
+            lock_command(&cmd).unwrap().to_line(),
+            "MOVE WINDOW : renamed : 0 : 0 : 10 : 20 : 0 : -5"
+        );
+
+        // Editing the size to zero still rejects, and switching a
+        // stored Maximize with a zero size to Normal still
+        // requires a real size.
+        let cmd = shared(MoveWindowCommand {
+            window_caption: "w".into(),
+            treat_as_regex: false,
+            state: 0,
+            rect: Rect::new(0, 0, 10, 10),
+        });
+        let mut d = MoveWndDraft::load(&*lock_command(&cmd).unwrap()).unwrap();
+        d.width_text = "0".into();
+        assert_eq!(
+            d.commit(&cmd),
+            Err(DialogReject::Message(INVALID_SIZE_MESSAGE))
+        );
+
+        let cmd = shared(MoveWindowCommand {
+            window_caption: "w".into(),
+            treat_as_regex: false,
+            state: 2, // stored maximized
+            rect: Rect::new(10, 20, 5, 120), // width -5, fields disabled
+        });
+        let mut d = MoveWndDraft::load(&*lock_command(&cmd).unwrap()).unwrap();
+        // Untouched Maximize OK keeps the stored size verbatim
+        // instead of clamping the disabled field to 0.
+        d.commit(&cmd).unwrap();
+        assert!(matches!(
+            fields(&cmd),
+            EditDialogFields::MoveWindow(ref f)
+                if f.rect == Rect::new(10, 20, 5, 120) && f.state == 2
+        ));
+        d.window_state = 2; // switch to Normal
+        assert_eq!(
+            d.commit(&cmd),
+            Err(DialogReject::Message(INVALID_SIZE_MESSAGE))
+        );
     }
 
     #[test]
