@@ -3397,8 +3397,23 @@ fn open_settings_dialog(ctx: &ShellCtx) {
                     // the live settings + recorder copy.
                     let draft = dialogs_misc::settings_draft_from_form(&f);
                     let mut candidate = ctx2.state.borrow().settings().clone();
-                    let result =
-                        draft.commit_and_persist(&mut candidate, |s| eng::save_settings(s));
+                    // Moving Record / Step-by-step onto an enabled
+                    // launcher entry's chord creates the conflict
+                    // the launcher's edit/enable paths refuse from
+                    // the other direction — reject it here too,
+                    // against the entries as currently persisted,
+                    // before anything is applied or saved.
+                    let launcher_entries = crate::launcher::LauncherStore::load()
+                        .entries
+                        .iter()
+                        .map(|e| (e.vk, e.modifier, e.enabled))
+                        .collect::<Vec<_>>();
+                    let result = draft
+                        .validate_launcher_entry_conflicts(&candidate, launcher_entries)
+                        .map_err(dialogs_misc::SettingsCommitError::Conflict)
+                        .and_then(|()| {
+                            draft.commit_and_persist(&mut candidate, |s| eng::save_settings(s))
+                        });
                     match result {
                         Ok(()) => {
                             *ctx2.state.borrow_mut().settings_mut() = candidate;
