@@ -1189,21 +1189,56 @@ pub struct KeyboardDraft {
 /// than re-implementing: the engine version trims the tail like C#
 /// `int.Parse` and handles the UTF-16 `Substring(7)` offset correctly.
 
+/// Largest key code the keyboard editor's keycode field can show.
+const KEYCODE_EDITABLE_MAX: i32 = 1000;
+
+/// Why the keyboard editor refuses a stored KEYBOARD command, for the
+/// message shown when opening the row would otherwise silently do
+/// nothing (a hand-edited `KeyCode<n>` outside the keycode field's
+/// range plays back as stored but cannot be shown — see
+/// [`KeyboardDraft::load`]). `None` for a non-KEYBOARD command or an
+/// editable value.
+fn keyboard_editor_refusal(cmd: &dyn MacroCommand) -> Option<String> {
+    let EditDialogFields::Keyboard(f) = cmd.edit_dialog_fields()? else {
+        return None;
+    };
+    if (0..=KEYCODE_EDITABLE_MAX).contains(&f.key_code) {
+        return None;
+    }
+    Some(format!(
+        "This KEYBOARD command can't be opened in the keyboard editor: \
+         its key code is {}, outside the range the editor can show \
+         (0 to {KEYCODE_EDITABLE_MAX}). It plays back exactly as \
+         stored. To change it, edit the macro file.",
+        f.key_code
+    ))
+}
+
 impl KeyboardDraft {
     /// `EditKeyboardForm_Load`: `GetKeyByCode` names containing
     /// `"KeyCode"` select index 0 and show the raw VK in textKeyCode;
     /// named keys fill the combo text (SelectedIndex = list position or
     /// -1 for `"none"`).
+    ///
+    /// A stored code on the keycode-entry path outside the field's
+    /// 0..=1000 range refuses the draft instead of clamping: the
+    /// loader and playback carry the stored code verbatim, so showing
+    /// the clamped value would let a plain OK silently rewrite the
+    /// command to a different key. The opener explains the refusal
+    /// (see [`keyboard_editor_refusal`]), like the delay editor.
     pub fn load(cmd: &dyn MacroCommand) -> Option<Self> {
         let EditDialogFields::Keyboard(f) = cmd.edit_dialog_fields()? else {
             return None;
         };
         let name = key_name_by_vk(f.key_code);
         let (key_text, key_index, keycode_text) = if culture_contains(&name, "KeyCode") {
+            if !(0..=KEYCODE_EDITABLE_MAX).contains(&f.key_code) {
+                return None;
+            }
             (
                 KEY_NAMES[KEYCODE_ENTRY_INDEX as usize].to_string(),
                 KEYCODE_ENTRY_INDEX,
-                (f.key_code as i64).clamp(0, 1000).to_string(),
+                f.key_code.to_string(),
             )
         } else {
             let index = KEY_NAMES
@@ -2097,11 +2132,24 @@ pub fn open_edit_keyboard(
     hooks: EditDialogHooks,
     on_closed: impl FnOnce(DialogOutcome) + 'static,
 ) -> Result<(), slint::PlatformError> {
-    let draft = match KeyboardDraft::load(&*cmd.lock().unwrap_or_else(|e| e.into_inner())) {
-        Some(d) => d,
-        None => {
-            on_closed(DialogOutcome::Cancelled);
-            return Ok(());
+    let draft = {
+        let guard = cmd.lock().unwrap_or_else(|e| e.into_inner());
+        match KeyboardDraft::load(&*guard) {
+            Some(d) => d,
+            None => {
+                // A stored key code outside the editor's range refuses
+                // to open — say why instead of silently doing nothing,
+                // so the row doesn't look broken. A non-KEYBOARD
+                // command routed here by mistake stays a silent cancel.
+                if let Some(message) = keyboard_editor_refusal(&*guard) {
+                    if let Some(notify) = &hooks.notify {
+                        notify(NotifyRequest::error(message));
+                    }
+                }
+                drop(guard);
+                on_closed(DialogOutcome::Cancelled);
+                return Ok(());
+            }
         }
     };
     let form = EditKeyboardForm::new()?;
@@ -3727,11 +3775,11 @@ mod tests {
     // `*Form_Load` assigns stored values to `NumericUpDown.Value`
     // UNGUARDED: an out-of-range `.mcr` value throws
     // `ArgumentOutOfRangeException` and the dialog fails to open. The
-    // Rust drafts `clamp()` on load and `parse_clamped` on OK, so the
-    // clamped value is silently written back — a rewrite the specified never
-    // performs. These tests pin the CURRENT clamp behavior; whether to
-    // replicate the specified open-failure is an open fix decision (audit w4
-    // T4), deliberately not decided here.
+    // The delay and keyboard drafts now mirror the open-failure (with
+    // an explanatory message instead of a silent no-op); the mouse
+    // draft still `clamp()`s on load and `parse_clamped`s on OK, so
+    // its clamped value is silently written back — pinned below as
+    // the remaining open case (audit w4 T4).
 
     #[test]
     fn mouse_out_of_range_stored_values_clamp_on_load_and_ok() {
@@ -3762,21 +3810,88 @@ mod tests {
     }
 
     #[test]
-    fn keyboard_keycode_out_of_range_clamps_on_load_and_ok() {
-        // C# EditKeyboardForm_Load: textKeyCode.Value = KeyCode
-        // (designer 0..=1000) on the "KeyCode*" path — stored 5000 and
-        // -5 both throw in C# (dialog fails to open).
-        for (stored, shown, saved) in [(5_000, "1000", 1_000), (-5, "0", 0)] {
-            let mut cmd = KeyboardCommand {
+    fn keyboard_keycode_out_of_range_refuses_to_open() {
+        // A stored `KeyCode5000` / `KeyCode-5` loads from the macro
+        // file and plays back verbatim, but the keycode field only
+        // spans 0..=1000. Clamping on load let a plain OK silently
+        // rewrite it to 1000 / 0 — a different key than the one
+        // stored. The editor refuses instead, like the delay editor,
+        // and the command is left untouched. The boundary codes
+        // themselves stay editable.
+        for stored in [5_000, 1_001, -5, -1] {
+            let cmd = KeyboardCommand {
                 key_code: stored,
                 ..Default::default()
             };
-            let draft = KeyboardDraft::load(&cmd).unwrap();
-            assert_eq!(draft.key_index, 0, "KeyCode{stored} name path");
-            assert_eq!(draft.keycode_text, shown);
-            draft.apply(&mut cmd).unwrap();
-            assert_eq!(cmd.key_code, saved);
+            assert!(KeyboardDraft::load(&cmd).is_none(), "KeyCode{stored}");
+            let message = keyboard_editor_refusal(&cmd).unwrap();
+            assert!(message.contains(&stored.to_string()), "{message}");
+            assert!(message.contains("1000"), "{message}");
         }
+        for stored in [0, 1_000] {
+            let cmd = KeyboardCommand {
+                key_code: stored,
+                ..Default::default()
+            };
+            assert!(keyboard_editor_refusal(&cmd).is_none(), "KeyCode{stored}");
+        }
+        let cmd = KeyboardCommand {
+            key_code: 1_000,
+            ..Default::default()
+        };
+        let draft = KeyboardDraft::load(&cmd).unwrap();
+        assert_eq!(draft.key_index, 0);
+        assert_eq!(draft.keycode_text, "1000");
+    }
+
+    #[test]
+    fn keyboard_editor_refusal_explains_unopenable_rows() {
+        // Opening an out-of-range row must say why, name the stored
+        // code and the editable range, report Cancelled exactly once,
+        // and leave the command untouched. A non-KEYBOARD command
+        // routed here by mistake stays a silent cancel.
+        let open = |cmd: SharedCommand| {
+            let notes: Rc<RefCell<Vec<String>>> = Rc::default();
+            let notes2 = notes.clone();
+            let hooks = EditDialogHooks {
+                notify: Some(Rc::new(move |req| notes2.borrow_mut().push(req.text))),
+                ..Default::default()
+            };
+            let outcomes: Rc<RefCell<Vec<DialogOutcome>>> = Rc::default();
+            let outcomes2 = outcomes.clone();
+            open_edit_keyboard(cmd, hooks, move |outcome| {
+                outcomes2.borrow_mut().push(outcome);
+            })
+            .unwrap();
+            (notes.take(), outcomes.take())
+        };
+
+        for stored in [5_000, -5] {
+            let cmd: SharedCommand = Arc::new(std::sync::Mutex::new(KeyboardCommand {
+                key_code: stored,
+                ..Default::default()
+            }));
+            let before = cmd.lock().unwrap().to_line();
+            let (notes, outcomes) = open(cmd.clone());
+            assert_eq!(outcomes, vec![DialogOutcome::Cancelled], "{before}");
+            assert_eq!(notes.len(), 1, "{before}: {notes:?}");
+            assert!(
+                notes[0].contains(&stored.to_string()),
+                "{before}: {}",
+                notes[0]
+            );
+            assert!(notes[0].contains("1000"), "{before}: {}", notes[0]);
+            assert_eq!(cmd.lock().unwrap().to_line(), before, "unchanged");
+        }
+
+        let delay: SharedCommand = Arc::new(std::sync::Mutex::new(DelayCommand {
+            pause_in_milliseconds: 1_000,
+            randomize: false,
+            randomize_milliseconds: 0,
+        }));
+        let (notes, outcomes) = open(delay);
+        assert!(notes.is_empty(), "{notes:?}");
+        assert_eq!(outcomes, vec![DialogOutcome::Cancelled]);
     }
 
     #[test]
