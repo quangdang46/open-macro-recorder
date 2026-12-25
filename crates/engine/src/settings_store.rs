@@ -6017,8 +6017,12 @@ fn clean_recent_files_within(
     // `RecentFiles()` skips `IsNullOrEmpty` entries — a hand-edited
     // `[""]` must not produce a phantom menu row. Whitespace-only
     // entries are the same phantom (blank row, dead click): stored
-    // entries are absolute paths, never whitespace-only.
-    files.retain(|f| !f.trim().is_empty());
+    // entries are absolute paths, never whitespace-only. An entry
+    // with an embedded NUL is likewise never a real file (no
+    // filesystem allows NUL in a path), and the missing-file prune
+    // cannot drop it — probing it fails with an invalid-name
+    // error, not `NotFound` — so it would hold a slot forever.
+    files.retain(|f| !f.trim().is_empty() && !f.contains('\0'));
     // Heal trailing-separator spellings before keying (see
     // [`heal_recent_spelling`]): the healed form canonicalises
     // onto its clean sibling instead of holding a second,
@@ -6805,9 +6809,10 @@ fn add_recent_file_within(
     registry: &RecentCanonicalizeRegistry,
     canonicalize: &RecentCanonicalizer,
 ) {
-    // A blank path is never a real macro file; recording one would
-    // surface a phantom blank menu row until the next load cleans it.
-    if path.trim().is_empty() {
+    // A blank (or NUL-bearing) path is never a real macro file;
+    // recording one would surface a phantom menu row until the
+    // next load cleans it.
+    if path.trim().is_empty() || path.contains('\0') {
         return;
     }
     // Heal trailing-separator spellings (see
@@ -6844,7 +6849,7 @@ fn add_recent_file_within(
     // hold slots until the file exists and a record keys them
     // canonically. Recording must not leave that duplicate (or a
     // blank phantom row) behind for the menu and the next save —
-    // drop blanks and later duplicate keys first, keeping the
+    // drop blanks, NUL entries and later duplicate keys first, keeping the
     // first (most recent) spelling, exactly as load cleaning does.
     // Keys that fell back to lexical past the canonicalisation
     // budget only collide on spelling variants that are the same
@@ -6854,7 +6859,8 @@ fn add_recent_file_within(
         let mut seen: Vec<&RecentPathKey> = Vec::with_capacity(files.len());
         let mut keep: Vec<bool> = Vec::with_capacity(files.len());
         for (entry, entry_key) in files.iter().zip(existing_keys.iter()) {
-            let duplicate = entry.trim().is_empty() || seen.contains(&entry_key);
+            let duplicate =
+                entry.trim().is_empty() || entry.contains('\0') || seen.contains(&entry_key);
             if !duplicate {
                 seen.push(entry_key);
             }
@@ -8292,6 +8298,41 @@ mod tests {
         let path = temp_file("recent-whitespace");
         fs::write(&path, "[\"   \",\"/a.mcr\",\"\\t\",\"/b.mcr\"]").unwrap();
         assert_eq!(load_recent_files_from(&path), ["/a.mcr", "/b.mcr"]);
+    }
+
+    #[test]
+    fn recent_files_nul_entries_skipped() {
+        // A hand-edited/imported store can carry an entry with an
+        // embedded NUL. No filesystem allows NUL in a path, so the
+        // row can never open — and the missing-file prune only
+        // drops `NotFound`, while probing a NUL path fails with an
+        // invalid-name error, so the dead row would occupy one of
+        // the five slots forever (until Clear-all). Drop it at the
+        // same boundaries that drop blank phantom rows: load,
+        // save, and record.
+        let path = temp_file("recent-nul");
+        fs::write(
+            &path,
+            "[\"/macros/a\\u0000b.mcr\",\"/a.mcr\",\"\\u0000\",\"/b.mcr\"]",
+        )
+        .unwrap();
+        assert_eq!(load_recent_files_from(&path), ["/a.mcr", "/b.mcr"]);
+
+        let saved = temp_file("recent-nul-save");
+        save_recent_files_to(
+            &saved,
+            &["/macros/a\0b.mcr".to_string(), "/a.mcr".to_string()],
+        )
+        .unwrap();
+        assert_eq!(load_recent_files_from(&saved), ["/a.mcr"]);
+
+        // Recording a NUL spelling records nothing, and recording
+        // a real file drops a NUL entry already in the list.
+        let mut files = vec!["/macros/a\0b.mcr".to_string(), "/a.mcr".to_string()];
+        add_recent_file(&mut files, "/macros/c\0d.mcr");
+        assert_eq!(files, ["/macros/a\0b.mcr", "/a.mcr"]);
+        add_recent_file(&mut files, "/b.mcr");
+        assert_eq!(files, ["/a.mcr", "/b.mcr"]);
     }
 
     #[test]
