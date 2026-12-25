@@ -1155,30 +1155,84 @@ fn parse_store_lenient(text: &str) -> LauncherStore {
     store
 }
 
-/// Unambiguous integer coercion for a hand-edited store field: a JSON
-/// integer in `i32` range, an integral JSON float (`88.0` — what some
-/// editors/sync tools emit), or a decimal string (`"88"`). Anything
-/// else is garbage and yields `None` (the field default applies).
-fn coerce_i32(value: &serde_json::Value) -> Option<i32> {
-    if let Some(n) = value.as_i64() {
-        return i32::try_from(n).ok();
+/// The parts of a decimal-string spelling (`" 88 "`, `"-1.0"`):
+/// sign, integer digits, fraction digits (empty when absent).
+/// Only that grammar counts — no exponent, hex, or unit suffix
+/// a hand editor might mean something else by. Mirrors the
+/// engine settings store's helper, whose lossy predicate judges
+/// this load.
+fn decimal_string_parts(text: &str) -> Option<(bool, &str, &str)> {
+    let text = text.trim();
+    let (negative, digits) = match text.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, text.strip_prefix('+').unwrap_or(text)),
+    };
+    let (int_digits, frac_digits) = match digits.split_once('.') {
+        Some((int, frac)) => (int, frac),
+        None => (digits, ""),
+    };
+    if int_digits.is_empty()
+        || !int_digits.bytes().all(|b| b.is_ascii_digit())
+        || (digits.contains('.')
+            && (frac_digits.is_empty() || !frac_digits.bytes().all(|b| b.is_ascii_digit())))
+    {
+        return None;
     }
-    if let Some(n) = value.as_u64() {
-        return i32::try_from(n).ok();
-    }
-    if let Some(f) = value.as_f64() {
-        return (f.fract() == 0.0 && f >= i32::MIN as f64 && f <= i32::MAX as f64)
-            .then_some(f as i32);
-    }
-    value.as_str()?.trim().parse::<i32>().ok()
+    Some((negative, int_digits, frac_digits))
 }
 
-/// Unambiguous boolean coercion: a JSON bool, a registry-DWORD-style
-/// integer (`0`/`1` — `Hotkey{n}enabled` is a DWORD in the specified
-/// store, so hand-edits copy that spelling; dropping it to the
-/// `enabled: true` default would silently ARM a disabled hotkey), or
-/// a `"true"`/`"false"` string (`Convert.ToBoolean` spellings).
-fn coerce_bool(value: &serde_json::Value) -> Option<bool> {
+/// The integer a decimal string denotes, clamped to the `i32`
+/// bound like an oversize JSON number, so the load's own range
+/// rule (VK drop-to-unbound, modifier mask) applies instead of
+/// the field default. `None` for a non-integral or non-decimal
+/// spelling.
+fn decimal_string_i32(text: &str) -> Option<i32> {
+    let (negative, int_digits, frac_digits) = decimal_string_parts(text)?;
+    if !frac_digits.bytes().all(|b| b == b'0') {
+        return None;
+    }
+    let significant = int_digits.trim_start_matches('0');
+    if significant.len() > 10 {
+        return Some(if negative { i32::MIN } else { i32::MAX });
+    }
+    let magnitude: i64 = if significant.is_empty() {
+        0
+    } else {
+        significant.parse().ok()?
+    };
+    let value = if negative { -magnitude } else { magnitude };
+    Some(value.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32)
+}
+
+/// Unambiguous integer coercion for a hand-edited store field: a
+/// JSON integer, an integral JSON float (`88.0` — what some
+/// editors/sync tools emit), or a decimal string (`"88"`,
+/// `"88.0"`), clamped to the `i32` bound when oversize.
+/// Anything else is garbage and yields `None` (the field
+/// default applies).
+fn coerce_i32(value: &serde_json::Value) -> Option<i32> {
+    if let Some(n) = value.as_i64() {
+        return Some(n.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32);
+    }
+    if let Some(n) = value.as_u64() {
+        return Some(n.min(i32::MAX as u64) as i32);
+    }
+    if let Some(f) = value.as_f64() {
+        return (f.is_finite() && f.fract() == 0.0)
+            .then_some(f.clamp(i32::MIN as f64, i32::MAX as f64) as i32);
+    }
+    decimal_string_i32(value.as_str()?)
+}
+
+/// Unambiguous boolean coercion: a JSON bool, a
+/// registry-DWORD-style integer (`0`/`1` — `Hotkey{n}enabled` is
+/// a DWORD in the specified store, so hand-edits copy that
+/// spelling; dropping it to the `enabled: true` default would
+/// silently ARM a disabled hotkey), an integral float
+/// (`0.0`), or a `"true"`/`"false"`/integer string. Shared with
+/// the launcher-settings `AutoStart` load, whose store accepts
+/// the same spellings as every sibling boolean.
+pub(crate) fn coerce_bool(value: &serde_json::Value) -> Option<bool> {
     if let Some(b) = value.as_bool() {
         return Some(b);
     }
@@ -1188,10 +1242,13 @@ fn coerce_bool(value: &serde_json::Value) -> Option<bool> {
     if let Some(n) = value.as_u64() {
         return Some(n != 0);
     }
+    if let Some(f) = value.as_f64() {
+        return (f.is_finite() && f.fract() == 0.0).then_some(f != 0.0);
+    }
     match value.as_str()?.trim() {
         s if s.eq_ignore_ascii_case("true") => Some(true),
         s if s.eq_ignore_ascii_case("false") => Some(false),
-        _ => None,
+        s => decimal_string_i32(s).map(|n| n != 0),
     }
 }
 
@@ -2385,6 +2442,62 @@ mod tests {
         );
         assert_eq!(store.entries[3].path, Path::new("d.mcr"));
         assert!(!store.start_minimized);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn float_and_string_bool_spellings_do_not_arm_disabled_entries() {
+        // The settings store coerces an integral float for a
+        // boolean; the launcher bool coercion did not, so
+        // `Enabled: 0.0` / `"0"` fell back to the enabled
+        // default and ARMED a hotkey the user disabled (and
+        // `StartLauncherMinimized: 0.0` started minimized
+        // anyway). A decimal-float string key (`"88.0"`) likewise
+        // unbound the entry. Value-preserving spellings heal on
+        // save with no `.bak`; an oversize modifier clamps and
+        // masks like the settings store, with the original
+        // `.bak`-preserved as lossy.
+        let dir = std::env::temp_dir().join(format!("launcher-spellings-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("launcher.json");
+        fs::write(
+            &path,
+            r#"{"Hotkeys":[
+                {"Key":"88.0","Modifier":2,"Path":"a.mcr","Enabled":0.0},
+                {"Key":89,"Modifier":1,"Path":"b.mcr","Enabled":"0"},
+                {"Key":90,"Modifier":1,"Path":"c.mcr","Enabled":" True "}
+            ],"StartLauncherMinimized":0.0}"#,
+        )
+        .unwrap();
+        let store = LauncherStore::load_from(&path);
+        assert_eq!(store.entries.len(), 3);
+        assert_eq!(store.entries[0].vk, 88);
+        assert!(!store.entries[0].enabled);
+        assert!(!store.entries[1].enabled);
+        assert!(store.entries[2].enabled);
+        assert!(!store.start_minimized);
+        store.save_to(&path).unwrap();
+        assert!(
+            !dir.join("launcher.json.bak").exists(),
+            "value-preserving spellings need no backup"
+        );
+        let json = fs::read_to_string(&path).unwrap();
+        assert!(json.contains("\"Enabled\": false"), "{json}");
+
+        // Oversize modifier: clamped to the i32 bound, then the
+        // load mask keeps the four real modifier bits, like a
+        // settings modifier; the original spelling is lossy.
+        let original =
+            r#"{"Hotkeys":[{"Key":88,"Modifier":"3000000000","Path":"a.mcr","Enabled":true}]}"#;
+        fs::write(&path, original).unwrap();
+        let store = LauncherStore::load_from(&path);
+        assert_eq!(store.entries[0].modifier, 0xF);
+        store.save_to(&path).unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.join("launcher.json.bak")).unwrap(),
+            original
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

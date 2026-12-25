@@ -1654,8 +1654,8 @@ fn garbage_settings_values(
 
 /// Whether a STRICT-parsed settings document would lose content
 /// going through load + the next save: a known key whose raw value
-/// load had to drop, clamp, reset or mask (`PlaybackSpeed: "9"` or
-/// `1000`, `EnableKeyboardRecording: "false"`, a garbage hotkey VK,
+/// load had to drop, clamp, reset or mask (`PlaybackSpeed: "fast"`
+/// or `1000`, `SpyMode: "yes"`, a garbage hotkey VK,
 /// unmasked modifier bits, an unusable window size) is healed to
 /// the loaded value by the garbage-heal merge — destroying the
 /// original spelling silently, because [`preserve_corrupt_store`]
@@ -1663,8 +1663,9 @@ fn garbage_settings_values(
 /// `.bak`-preserves its lossy-but-valid documents; this is the same
 /// guard for settings. NOT lossy: foreign/unknown keys (the per-key
 /// merge preserves them verbatim), absent keys, value-preserving
-/// numeric spellings (`7.0`, `0`/`1` for a bool — the coercions
-/// [`coerce_numeric_spelling`] applies), a stored `Window*` `-1`
+/// spellings (`7.0`, `"7"`, `0`/`1`/`"false"` for a bool — the
+/// coercions [`coerce_stored_spelling`] applies), a stored
+/// `Window*` `-1`
 /// (the unset/clamp-to-0 sentinel the load normalizes), and the
 /// deliberate `PausePlayKey == 19` migration. A document that does
 /// not strict-parse as an object is not lossy here — that is
@@ -1702,7 +1703,9 @@ fn settings_document_is_lossy_carried(
     // The migration rewrites PausePlayKey (and its modifier) by
     // design; only a modifier the migration itself overwrote with
     // a different chord counts as lost.
-    let migrating = raw.get("PausePlayKey").and_then(serde_json::Value::as_f64) == Some(19.0);
+    let migrating = raw.get("PausePlayKey").is_some_and(|value| {
+        value.as_f64() == Some(19.0) || value.as_str().and_then(decimal_string_i64) == Some(19)
+    });
     raw.iter().any(|(key, value)| {
         if carried.is_some_and(|map| map.get(key) == Some(value)) {
             return false;
@@ -1737,7 +1740,7 @@ fn stored_value_is_preserving(
     if matches!(
         key,
         "WindowTop" | "WindowLeft" | "WindowWidth" | "WindowHeight"
-    ) && raw.as_f64() == Some(-1.0)
+    ) && (raw.as_f64() == Some(-1.0) || raw.as_str().and_then(decimal_string_i64) == Some(-1))
     {
         return true;
     }
@@ -1758,6 +1761,18 @@ fn stored_value_is_preserving(
     // false/true/true).
     if let (Some(raw_n), Some(loaded_b)) = (raw.as_f64(), loaded.as_bool()) {
         return raw_n.is_finite() && raw_n.fract() == 0.0 && (raw_n != 0.0) == loaded_b;
+    }
+    // String spellings load coerces: `"false"`/`"1"` for a bool,
+    // a decimal string for an integer. An oversize or
+    // out-of-range string denotes a value the loaded side was
+    // clamped/sanitized away from, so it stays lossy.
+    if let Some(text) = raw.as_str() {
+        if let Some(loaded_b) = loaded.as_bool() {
+            return launcher_coerce_bool(raw) == Some(loaded_b);
+        }
+        if let Some(loaded_n) = loaded.as_i64() {
+            return decimal_string_i64(text) == Some(loaded_n);
+        }
     }
     false
 }
@@ -1878,14 +1893,16 @@ fn recent_document_is_lossy_within(
 }
 
 /// Whether a STRICT-parsed launcher-settings document would
-/// lose content on save: a wrong-typed `AutoStart` (dropped to
-/// the `false` default by the lenient load — including a
-/// numeric `0`/`1` spelling) is healed away, and a case-variant
-/// spelling (`autostart`) load recognized is removed by the
-/// heal to the canonical key, like settings. Genuinely
-/// foreign/future keys are NOT lossy: the ui save merges them
-/// verbatim from the current document, like the settings
-/// per-key merge. A non-object document is
+/// lose content on save: an `AutoStart` the lenient load
+/// cannot coerce (dropped to the `false` default) is healed
+/// away, and a case-variant spelling (`autostart`) load
+/// recognized is removed by the heal to the canonical key,
+/// like settings. The value-preserving spellings load coerces
+/// (`1`, `1.0`, `"true"`, `"1"` — the same set the launcher
+/// entries and settings booleans accept) are NOT lossy.
+/// Genuinely foreign/future keys are NOT lossy either: the ui
+/// save merges them verbatim from the current document, like
+/// the settings per-key merge. A non-object document is
 /// [`preserve_corrupt_store`]'s case, and a shadowed duplicate
 /// key is caught there too. `pub` so the ui caller's preserve
 /// step and this module's writer share the one predicate: the
@@ -1896,33 +1913,99 @@ pub fn launcher_settings_document_is_lossy(text: &str) -> bool {
         return false;
     };
     raw.iter().any(|(key, value)| {
-        (key == "AutoStart" && !value.is_boolean())
+        (key == "AutoStart" && launcher_coerce_bool(value).is_none())
             || (key != "AutoStart" && key.eq_ignore_ascii_case("AutoStart"))
     })
 }
 
+/// The parts of a decimal-string spelling (`" 88 "`, `"-1.0"`):
+/// sign, integer digits, fraction digits (empty when absent).
+/// Only that grammar counts — no exponent, hex, or unit suffix
+/// a hand editor might mean something else by.
+fn decimal_string_parts(text: &str) -> Option<(bool, &str, &str)> {
+    let text = text.trim();
+    let (negative, digits) = match text.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, text.strip_prefix('+').unwrap_or(text)),
+    };
+    let (int_digits, frac_digits) = match digits.split_once('.') {
+        Some((int, frac)) => (int, frac),
+        None => (digits, ""),
+    };
+    if int_digits.is_empty()
+        || !int_digits.bytes().all(|b| b.is_ascii_digit())
+        || (digits.contains('.')
+            && (frac_digits.is_empty() || !frac_digits.bytes().all(|b| b.is_ascii_digit())))
+    {
+        return None;
+    }
+    Some((negative, int_digits, frac_digits))
+}
+
+/// The integer a decimal string denotes, clamped to the `i32`
+/// bound like an oversize JSON number, so the field's own
+/// range rule (clamp, mask, drop-to-unbound) applies instead
+/// of the field default. `None` for a non-integral or
+/// non-decimal spelling.
+fn decimal_string_i32(text: &str) -> Option<i32> {
+    let (negative, int_digits, frac_digits) = decimal_string_parts(text)?;
+    if !frac_digits.bytes().all(|b| b == b'0') {
+        return None;
+    }
+    let significant = int_digits.trim_start_matches('0');
+    if significant.len() > 10 {
+        return Some(if negative { i32::MIN } else { i32::MAX });
+    }
+    let magnitude: i64 = if significant.is_empty() {
+        0
+    } else {
+        significant.parse().ok()?
+    };
+    let value = if negative { -magnitude } else { magnitude };
+    Some(value.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32)
+}
+
+/// The exact integer a decimal string denotes, when it fits
+/// `i64` — for judging whether a spelling preserved its value
+/// or was clamped/sanitized away from it.
+fn decimal_string_i64(text: &str) -> Option<i64> {
+    let (negative, int_digits, frac_digits) = decimal_string_parts(text)?;
+    if !frac_digits.bytes().all(|b| b == b'0') {
+        return None;
+    }
+    let magnitude: i64 = int_digits.parse().ok()?;
+    Some(if negative {
+        magnitude.checked_neg()?
+    } else {
+        magnitude
+    })
+}
+
 /// Unambiguous integer coercion the launcher load applies to a
-/// hand-edited field: a JSON integer in `i32` range, an integral
-/// JSON float, or a decimal string. Anything else falls back to
-/// the field default on load. Mirrors the ui load's coercion so
-/// [`launcher_document_is_lossy`] judges exactly what it drops.
+/// hand-edited field: a JSON integer, an integral JSON float,
+/// or a decimal string, clamped to the `i32` bound when
+/// oversize (see [`decimal_string_i32`]). Anything else falls
+/// back to the field default on load. Mirrors the ui load's
+/// coercion so [`launcher_document_is_lossy`] judges exactly
+/// what it drops.
 fn launcher_coerce_i32(value: &serde_json::Value) -> Option<i32> {
     if let Some(n) = value.as_i64() {
-        return i32::try_from(n).ok();
+        return Some(n.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32);
     }
     if let Some(n) = value.as_u64() {
-        return i32::try_from(n).ok();
+        return Some(n.min(i32::MAX as u64) as i32);
     }
     if let Some(f) = value.as_f64() {
-        return (f.fract() == 0.0 && f >= i32::MIN as f64 && f <= i32::MAX as f64)
-            .then_some(f as i32);
+        return (f.is_finite() && f.fract() == 0.0)
+            .then_some(f.clamp(i32::MIN as f64, i32::MAX as f64) as i32);
     }
-    value.as_str()?.trim().parse::<i32>().ok()
+    decimal_string_i32(value.as_str()?)
 }
 
 /// Unambiguous boolean coercion the launcher load applies: a
-/// JSON bool, a registry-DWORD-style integer, or a
-/// `"true"`/`"false"` string. See [`launcher_coerce_i32`].
+/// JSON bool, a registry-DWORD-style integer, an integral
+/// float, or a `"true"`/`"false"`/integer string. See
+/// [`launcher_coerce_i32`].
 fn launcher_coerce_bool(value: &serde_json::Value) -> Option<bool> {
     if let Some(b) = value.as_bool() {
         return Some(b);
@@ -1933,10 +2016,13 @@ fn launcher_coerce_bool(value: &serde_json::Value) -> Option<bool> {
     if let Some(n) = value.as_u64() {
         return Some(n != 0);
     }
+    if let Some(f) = value.as_f64() {
+        return (f.is_finite() && f.fract() == 0.0).then_some(f != 0.0);
+    }
     match value.as_str()?.trim() {
         s if s.eq_ignore_ascii_case("true") => Some(true),
         s if s.eq_ignore_ascii_case("false") => Some(false),
-        _ => None,
+        s => decimal_string_i32(s).map(|n| n != 0),
     }
 }
 
@@ -2004,8 +2090,10 @@ fn launcher_entry_path_decodable(value: &serde_json::Value) -> bool {
 /// are NOT lossy: the
 /// ui save keeps top-level ones verbatim from the current
 /// document and per-entry ones ride along with their entry.
-/// Value-preserving coercions (`"88"`, `88.0`, `Enabled: 0`)
-/// are NOT lossy — the loaded value is the stored value. A
+/// Value-preserving coercions (`"88"`, `88.0`, `"88.0"`,
+/// `Enabled: 0` / `0.0` / `"0"`) are NOT lossy — the loaded
+/// value is the stored value. An oversize Key/Modifier clamps
+/// then drops/masks on load, so it stays lossy above. A
 /// non-object document is [`preserve_corrupt_store`]'s case,
 /// and a shadowed duplicate key is caught there too. `pub` so
 /// the ui caller's preserve step and this module's writer share
@@ -2031,9 +2119,7 @@ pub fn launcher_document_is_lossy(text: &str) -> bool {
                     for (field, field_value) in fields {
                         let lossy = match field.as_str() {
                             "Key" => launcher_coerce_i32(field_value)
-                                .is_none_or(|vk| {
-                                    !(0..=255).contains(&vk) || vk == 91 || vk == 92
-                                }),
+                                .is_none_or(|vk| !(0..=255).contains(&vk) || vk == 91 || vk == 92),
                             "Modifier" => {
                                 launcher_coerce_i32(field_value).is_none_or(|mods| mods & !0xF != 0)
                             }
@@ -2131,9 +2217,7 @@ pub fn scheduled_document_is_lossy(text: &str) -> bool {
                 // the entry unparsed, so both are lossy here.
                 let in_range = |n: i64| i32::try_from(n).is_ok();
                 !(value.as_i64().is_some_and(in_range)
-                    || value
-                        .as_u64()
-                        .is_some_and(|n| i32::try_from(n).is_ok())
+                    || value.as_u64().is_some_and(|n| i32::try_from(n).is_ok())
                     || value.as_f64().is_some_and(|f| {
                         f.is_finite()
                             && f.fract() == 0.0
@@ -2153,25 +2237,27 @@ pub fn scheduled_document_is_lossy(text: &str) -> bool {
     })
 }
 
-/// Coerce the unambiguous numeric spellings a hand editor or sync
-/// tool can emit for a known field, so they load as the value they
-/// denote instead of failing the probe below and falling back to
-/// the field default: an integral float for an integer field
-/// (`RecordKey: 0.0` is an unbound hotkey, not the default chord;
-/// `NumberOfPlaybacks: 7.0` is 7, not 1) and a numeric 0/1 for a
-/// boolean field (`EnableKeyboardRecording: 0` is off — dropping
-/// it to the `true` default would record the keyboard the user
-/// turned off; the launcher store coerces the same spellings).
-/// An integral number outside `i32` range clamps to the nearest
-/// `i32` bound instead of failing the probe: `PlaybackSpeed:
-/// 1000` already clamps to 9 in [`sanitize_loaded_settings`], so
-/// `3000000000` must not fall back to the default 5, and a hotkey
+/// Coerce the unambiguous spellings a hand editor or sync tool
+/// can emit for a known field, so they load as the value they
+/// denote instead of failing the probe below and falling back
+/// to the field default: an integral float or decimal string
+/// for an integer field (`RecordKey: 0.0` / `"0"` is an unbound
+/// hotkey, not the default chord; `NumberOfPlaybacks: "7"` is
+/// 7, not 1) and a numeric or string boolean for a boolean
+/// field (`EnableKeyboardRecording: 0` / `"false"` is off —
+/// dropping it to the `true` default would record the keyboard
+/// the user turned off; the launcher and scheduler stores
+/// coerce the same spellings). An integral value outside `i32`
+/// range clamps to the nearest `i32` bound instead of failing
+/// the probe: `PlaybackSpeed: 1000` already clamps to 9 in
+/// [`sanitize_loaded_settings`], so `3000000000` (or its string
+/// spelling) must not fall back to the default 5, and a hotkey
 /// VK that large must drop to unbound there, not resurrect the
 /// default chord. Anything ambiguous passes through untouched
 /// and keeps the per-field fallback: non-integral floats,
-/// strings (pinned: `WindowHeight: "700"` stays unset), booleans
-/// in numeric fields, and unknown keys.
-fn coerce_numeric_spelling(
+/// non-decimal strings (`"700px"`, `"yes"`), booleans in
+/// numeric fields, and unknown keys.
+fn coerce_stored_spelling(
     key: &str,
     value: serde_json::Value,
     defaults: &SettingsDocument,
@@ -2183,19 +2269,15 @@ fn coerce_numeric_spelling(
             "WindowTop" | "WindowLeft" | "WindowWidth" | "WindowHeight"
         );
     if is_bool_field {
-        if let Some(n) = value.as_i64() {
-            return serde_json::json!(n != 0);
-        }
-        if let Some(n) = value.as_u64() {
-            return serde_json::json!(n != 0);
-        }
-        if let Some(n) = value.as_f64() {
-            if n.is_finite() && n.fract() == 0.0 {
-                return serde_json::json!(n != 0.0);
-            }
+        if let Some(b) = launcher_coerce_bool(&value) {
+            return serde_json::json!(b);
         }
     } else if is_int_field {
-        if let Some(n) = value.as_f64() {
+        if let Some(text) = value.as_str() {
+            if let Some(n) = decimal_string_i32(text) {
+                return serde_json::json!(n);
+            }
+        } else if let Some(n) = value.as_f64() {
             if n.is_finite() && n.fract() == 0.0 {
                 // Integral but outside `i32`: clamp to the bound
                 // so the probe passes and the load sanitize
@@ -2279,17 +2361,23 @@ fn parse_settings_lenient(text: &str) -> Settings {
         // percent the user meant, so clamp/truncate it into
         // 50..=300 here instead of letting the i32 probe below drop
         // `150.0` / `3000000000` to the 100 default while an
-        // in-i32 `10000` clamps to 300. Wrong TYPES (string/bool/
-        // null) still drop to the default like every other field.
+        // in-i32 `10000` clamps to 300; a decimal-string spelling
+        // (`"150"`) is the same percent. Wrong types (bool/null,
+        // a non-decimal string) still drop to the default like
+        // every other field.
         let value = if key == "UiScalePercent" {
-            match value.as_f64() {
-                Some(n) if n.is_finite() => {
-                    serde_json::json!(n.trunc().clamp(50.0, 300.0) as i64)
-                }
-                _ => value,
+            let numeric = value.as_f64().filter(|n| n.is_finite()).or_else(|| {
+                value
+                    .as_str()
+                    .filter(|text| decimal_string_parts(text).is_some())
+                    .and_then(|text| text.trim().parse::<f64>().ok())
+            });
+            match numeric {
+                Some(n) => serde_json::json!(n.trunc().clamp(50.0, 300.0) as i64),
+                None => value,
             }
         } else {
-            coerce_numeric_spelling(&key, value, &defaults)
+            coerce_stored_spelling(&key, value, &defaults)
         };
         let mut probe = serde_json::Map::new();
         probe.insert(key.clone(), value.clone());
@@ -2339,10 +2427,9 @@ fn normalize_stored_window_origin(text: &str, settings: &mut Settings) {
         // Only a stored -1 is rewritten; every other value (including
         // other negatives and absent keys) keeps what the lenient parse
         // produced — identical to [`stored_window_origin`] on the
-        // registry path. The `-1.0` float spelling counts as stored
-        // -1 too (the lenient parse coerces it to the integer), so
-        // compare through `as_f64`, which covers both spellings and
-        // still rejects strings.
+        // registry path. The `-1.0` float and `"-1"` string
+        // spellings count as stored -1 too (the lenient parse
+        // coerces both to the integer).
         // Exact spelling wins; a case-variant spelling counts too
         // (load recognized it as this key).
         let stored = map.get(key).or_else(|| {
@@ -2350,7 +2437,9 @@ fn normalize_stored_window_origin(text: &str, settings: &mut Settings) {
                 .find(|(k, _)| canonical_settings_key(k) == Some(key))
                 .map(|(_, v)| v)
         });
-        if stored.and_then(serde_json::Value::as_f64) == Some(-1.0) {
+        if stored.is_some_and(|value| {
+            value.as_f64() == Some(-1.0) || value.as_str().and_then(decimal_string_i64) == Some(-1)
+        }) {
             *slot = stored_window_origin(Some(-1));
         }
     }
@@ -7972,7 +8061,7 @@ mod tests {
         // like the launcher store's lossy documents.
         let path = temp_file("lossy-settings-bak");
         let original =
-            br#"{"PlaybackSpeed":"9","EnableKeyboardRecording":"false","NumberOfPlaybacks":7,"ForeignKey":1}"#;
+            br#"{"PlaybackSpeed":"fast","EnableKeyboardRecording":"yes","NumberOfPlaybacks":7,"ForeignKey":1}"#;
         fs::write(&path, original).unwrap();
         let loaded = load_settings_from(&path);
         assert_eq!(loaded.playback_speed, 5);
@@ -9486,7 +9575,7 @@ mod tests {
         let path = temp_file("lenient-field");
         fs::write(
             &path,
-            br#"{"PlaybackSpeed":"fast","NumberOfPlaybacks":42,"PauseOnMouse":true,"WindowTop":"100"}"#,
+            br#"{"PlaybackSpeed":"fast","NumberOfPlaybacks":42,"PauseOnMouse":true,"WindowTop":"soon"}"#,
         )
         .unwrap();
         let s = load_settings_from(&path);
@@ -9507,7 +9596,8 @@ mod tests {
     /// default, recording the keyboard the user turned off). The
     /// launcher store already coerces the same spellings. Genuinely
     /// ambiguous values keep the per-field fallback: non-integral
-    /// floats, strings, and booleans in numeric fields.
+    /// floats, non-decimal strings, and booleans in numeric
+    /// fields (the string spellings are pinned separately below).
     #[test]
     fn numeric_spellings_coerce_instead_of_defaulting() {
         let path = temp_file("lenient-numeric-spellings");
@@ -9545,7 +9635,77 @@ mod tests {
         // Ambiguous spellings still fall back per field.
         fs::write(
             &path,
-            br#"{"PlaybackSpeed":5.5,"SpyMode":"yes","WindowHeight":"700","AbortPlayKeyMod":true,"NumberOfPlaybacks":42}"#,
+            br#"{"PlaybackSpeed":5.5,"SpyMode":"yes","WindowHeight":"700px","AbortPlayKeyMod":true,"NumberOfPlaybacks":42}"#,
+        )
+        .unwrap();
+        let s = load_settings_from(&path);
+        assert_eq!(s.playback_speed, 5);
+        assert!(!s.spy_mode);
+        assert_eq!(s.window_height, -1);
+        assert_eq!(s.abort_play_key_mod, HotkeyModifiers::CONTROL);
+        assert_eq!(s.number_of_playbacks, 42);
+    }
+
+    /// The string spellings of the same unambiguous values load
+    /// too, like the launcher and scheduler stores: a hand-edited
+    /// `EnableKeyboardRecording: "false"` must not load as the
+    /// `true` default (recording what the user turned off), a
+    /// decimal-string hotkey/count must not resurrect defaults,
+    /// and a stored `WindowTop: "-1"` is a stored -1 (clamps to
+    /// 0), not the unset sentinel. Value-preserving spellings
+    /// heal on save without a `.bak`; an oversize spelling
+    /// clamps like its numeric form and stays lossy, so the
+    /// original is preserved. Ambiguous strings keep the
+    /// per-field fallback.
+    #[test]
+    fn string_spellings_coerce_instead_of_defaulting() {
+        let path = temp_file("lenient-string-spellings");
+        fs::write(
+            &path,
+            br#"{"EnableKeyboardRecording":"false","BlockInputOnPlayback":" True ","SpyMode":"0","PauseOnMouse":"1","RecordKey":"0","NumberOfPlaybacks":" 7 ","PlaybackSpeed":"9","PausePlayKeyMod":"0.0","WindowWidth":"900","WindowTop":"-1","UiScalePercent":"150"}"#,
+        )
+        .unwrap();
+        let s = load_settings_from(&path);
+        assert!(!s.enable_keyboard_recording);
+        assert!(s.block_input_on_playback);
+        assert!(!s.spy_mode);
+        assert!(s.pause_on_mouse);
+        assert_eq!(s.record_key, 0);
+        assert_eq!(s.number_of_playbacks, 7);
+        assert_eq!(s.playback_speed, 9);
+        assert_eq!(s.pause_play_key_mod, HotkeyModifiers::NONE);
+        assert_eq!(s.window_width, 900);
+        assert_eq!(s.window_top, 0);
+        assert_eq!(s.ui_scale_percent, 150);
+        save_settings_to(&path, &s).unwrap();
+        let doc: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(doc["EnableKeyboardRecording"], serde_json::json!(false));
+        assert_eq!(doc["NumberOfPlaybacks"], serde_json::json!(7));
+        assert_eq!(doc["WindowWidth"], serde_json::json!(900));
+        assert_eq!(doc["UiScalePercent"], serde_json::json!(150));
+        assert!(
+            !path.with_file_name("data.json.bak").exists(),
+            "value-preserving spellings need no backup"
+        );
+
+        // Oversize decimal string clamps like the numeric
+        // spelling, and the clamped original is `.bak`-kept.
+        let path = temp_file("lenient-string-oversize");
+        let original = br#"{"PlaybackSpeed":"3000000000"}"#;
+        fs::write(&path, original).unwrap();
+        let s = load_settings_from(&path);
+        assert_eq!(s.playback_speed, 9);
+        save_settings_to(&path, &s).unwrap();
+        assert_eq!(
+            fs::read(path.with_file_name("data.json.bak")).unwrap(),
+            original
+        );
+
+        // Ambiguous strings still fall back per field.
+        fs::write(
+            &path,
+            br#"{"PlaybackSpeed":"5.5","SpyMode":"yes","WindowHeight":"700px","AbortPlayKeyMod":"ctrl","NumberOfPlaybacks":42}"#,
         )
         .unwrap();
         let s = load_settings_from(&path);
@@ -10264,7 +10424,7 @@ mod tests {
         let path = temp_file("garbage-matrix");
         fs::write(
             &path,
-            br#"{"WindowTop":2147483647,"WindowLeft":-99999,"WindowWidth":900.5,"WindowHeight":"700","UiScalePercent":0,"PlaybackSpeed":"fast","SpyMode":"yes","NumberOfPlaybacks":-5,"PauseOnMouse":true,"FutureKey":{"x":1}}"#,
+            br#"{"WindowTop":2147483647,"WindowLeft":-99999,"WindowWidth":900.5,"WindowHeight":"700px","UiScalePercent":0,"PlaybackSpeed":"fast","SpyMode":"yes","NumberOfPlaybacks":-5,"PauseOnMouse":true,"FutureKey":{"x":1}}"#,
         )
         .unwrap();
         let mut ours = load_settings_from(&path);
@@ -10317,7 +10477,10 @@ mod tests {
             ("3000000000", 300),
             ("-3000000000", 50),
             ("1e3", 300),
-            ("\"150\"", 100),
+            ("\"150\"", 150),
+            ("\"150.9\"", 150),
+            ("\" 150 \"", 150),
+            ("\"150%\"", 100),
             ("true", 100),
             ("null", 100),
         ] {
@@ -13378,7 +13541,7 @@ mod tests {
     fn all_bak_slots_blocked_lossy_and_duplicate_stores_save_refused() {
         // Lossy settings (wrong-typed field the load resets).
         let path = temp_file("bak-full-lossy");
-        let original = br#"{"PlaybackSpeed":"9","NumberOfPlaybacks":7}"#;
+        let original = br#"{"PlaybackSpeed":"fast","NumberOfPlaybacks":7}"#;
         fs::write(&path, original).unwrap();
         block_bak_slots(&path, 0..MAX_BAK_SLOTS);
         assert!(save_settings_to(&path, &load_settings_from(&path)).is_err());
@@ -13689,7 +13852,7 @@ mod tests {
             (
                 "xproc-lossy-settings",
                 "settings.json",
-                br#"{"PlaybackSpeed":"9","NumberOfPlaybacks":7}"#.as_slice(),
+                br#"{"PlaybackSpeed":"fast","NumberOfPlaybacks":7}"#.as_slice(),
                 "{\"PlaybackSpeed\":9}",
             ),
             (
@@ -13835,10 +13998,6 @@ mod tests {
                 "xproc-lossy-launcher-settings-variant",
                 br#"{"autostart":true}"#.as_slice(),
             ),
-            (
-                "xproc-lossy-launcher-settings-numeric",
-                br#"{"AutoStart":1}"#.as_slice(),
-            ),
         ] {
             let dir = temp_file(tag).parent().unwrap().to_path_buf();
             let path = dir.join("launcher_settings.json");
@@ -13882,6 +14041,18 @@ mod tests {
                 "xproc-foreign-launcher-settings",
                 "launcher_settings.json",
                 "{\"AutoStart\":true,\"FutureKey\":1}",
+            ),
+            // Value-preserving coercions the load accepts
+            // (`AutoStart: 1` / `"true"`) need no backup either.
+            (
+                "xproc-coerced-launcher-settings",
+                "launcher_settings.json",
+                "{\"AutoStart\":1}",
+            ),
+            (
+                "xproc-coerced-launcher-settings-string",
+                "launcher_settings.json",
+                "{\"AutoStart\":\"true\"}",
             ),
         ] {
             let dir = temp_file(tag).parent().unwrap().to_path_buf();
@@ -14178,7 +14349,7 @@ mod tests {
             ),
             (
                 "xproc-renamed-settings",
-                br#"{"PlaybackSpeed":"9","NumberOfPlaybacks":7}"#.as_slice(),
+                br#"{"PlaybackSpeed":"fast","NumberOfPlaybacks":7}"#.as_slice(),
                 "{\"PlaybackSpeed\":9,\"NumberOfPlaybacks\":7,\
                  \"PauseOnMouse\":false,\"HidePlayWnd\":false}",
             ),
