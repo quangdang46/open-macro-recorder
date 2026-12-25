@@ -7,6 +7,20 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-25 (merged head
+  a9898304, targeted green `-j1` under Xvfb: ui
+  main_drop_refused_behind_welcome_dialog +
+  playback_strip_pause_click_after_close_or_autoclose 2/0):
+  a file drop onto the exposed main window no longer loads
+  behind the Welcome dialog (refused with a notice like
+  other modal/transport drops; every other open drain
+  already gated on Welcome); the recorder playback strip's
+  Pause/Play click after Close or an AutoCloseAfterPlayback
+  finish no longer restarts the macro invisibly under the
+  restored main window (the stopped strip that stays open
+  keeps its Play-again restart). Residuals: DOC-20,
+  maintainer decisions, glyph/halftone oracle.
+
+- Two more audit slices merged 2026-12-25 (merged head
   527cdcbd, targeted green `-j1` under Xvfb: app
   playback_strip pause-after-stop 1/0, ui show_me drain
   1/0): the compiled-runner strip's pause button stayed
