@@ -6,6 +6,34 @@ verified on the target platform.
 
 ## Snapshot (2026-12-17)
 
+- Five more audit slices merged 2026-12-25
+  (merged heads ed5b1325 and 880c6886,
+  targeted green `-j1`: ui 3/0 + engine/ui
+  3/0): an out-of-range DELAY row now explains
+  why its editor cannot open instead of
+  refusing silently; launcher entries whose
+  stored path paste-healing would rewrite
+  (e.g. a real trailing space) keep that path
+  verbatim on edit; TYPE ENVIRONMENT name
+  spellings that only miss at playback heal
+  to the defined spelling in the dialog;
+  OPEN FILE refuses URL-shaped paths carrying
+  control characters at dialog and launch, so
+  a tab before `@` cannot open a different
+  host than shown (local paths with tabs stay
+  valid); Settings refuses moving the
+  Record/Step-by-step chord onto an enabled
+  launcher entry's chord, matching the
+  launcher-side check, while pre-existing
+  untouched conflicts stay saveable.
+  Residuals: env expansion producing a
+  control-char URL is unguarded after
+  expansion (same limit as OPEN WEBSITE);
+  ghost launcher entries still armed at
+  runtime are invisible to the Settings
+  check; DOC-20, maintainer decisions,
+  glyph/halftone oracle.
+
 - Three more audit slices merged 2026-12-25
   (merged head 0af37d3d + 3204e25b, targeted
   green `-j1`: engine mcr_parse 52/0, app
