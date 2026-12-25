@@ -175,6 +175,13 @@ pub struct MacroCommandsCollection {
     /// command budget) already fired for this collection — it fires at
     /// most once per build, however many rows were truncated.
     play_macro_truncation_warned: bool,
+    /// Whether the PLAY MACRO stored-NUL-path warning already fired
+    /// for this collection. Deliberately separate from
+    /// `play_macro_truncation_warned`: a truncation warning about one
+    /// row must not swallow the NUL refusal for another (that child
+    /// inlines nothing, and without its own warning the user gets no
+    /// explanation at all), nor vice versa.
+    play_macro_nul_warned: bool,
     /// Folder relative PLAY MACRO paths anchor to — the containing
     /// macro file's directory, when the surface that built this
     /// collection knows it (document file, launcher entry, `--play`
@@ -201,6 +208,7 @@ impl MacroCommandsCollection {
             message_handler: None,
             inline_play_macro: true,
             play_macro_truncation_warned: false,
+            play_macro_nul_warned: false,
             play_macro_base_dir: None,
         }
     }
@@ -350,16 +358,15 @@ impl MacroCommandsCollection {
                 // edit dialog refuses it) can name no file on any
                 // filesystem, so this is not the silent
                 // optional-child case below: the child can never
-                // run, however the macro is played. Report it like
-                // the truncation guards instead of inlining nothing
-                // silently. The echoed path spells the NUL out —
-                // a raw one would truncate the warning itself at
-                // the first C-string boundary it crosses.
+                // run, however the macro is played. Report it
+                // instead of inlining nothing silently — on its own
+                // once-latch, so an earlier truncation warning in
+                // this build cannot swallow it. The echoed path
+                // spells the NUL out — a raw one would truncate
+                // the warning itself at the first C-string
+                // boundary it crosses.
                 if path.contains('\0') {
-                    self.warn_play_macro_truncated(
-                        &path.replace('\0', "\\0"),
-                        "its path contains a NUL character, so no such file can exist",
-                    );
+                    self.warn_play_macro_nul_path(&path.replace('\0', "\\0"));
                     return;
                 }
                 if depth >= Self::PLAY_MACRO_MAX_DEPTH {
@@ -516,6 +523,24 @@ impl MacroCommandsCollection {
         if let Some(handler) = &self.message_handler {
             handler(&format!(
                 "Warning!\nPLAY MACRO \"{path}\" was not fully expanded: {reason}.\n\
+                 Playback continues without the truncated part."
+            ));
+        }
+    }
+
+    /// Report a PLAY MACRO row whose stored path contains a NUL,
+    /// at most once per collection build and independently of the
+    /// truncation warning (see `play_macro_nul_warned`). `path` is
+    /// the already-escaped spelling (`\0` spelled out).
+    fn warn_play_macro_nul_path(&mut self, path: &str) {
+        if self.play_macro_nul_warned {
+            return;
+        }
+        self.play_macro_nul_warned = true;
+        if let Some(handler) = &self.message_handler {
+            handler(&format!(
+                "Warning!\nPLAY MACRO \"{path}\" was not fully expanded: \
+                 its path contains a NUL character, so no such file can exist.\n\
                  Playback continues without the truncated part."
             ));
         }
@@ -684,6 +709,7 @@ impl MacroCommandsCollection {
         self.imported_commands_counter = 0;
         self.nested_play_macro_counter = 0;
         self.play_macro_truncation_warned = false;
+        self.play_macro_nul_warned = false;
     }
 
     // ---------- read access ----------
@@ -1130,6 +1156,51 @@ mod tests {
         assert!(w[0].contains(r#"PLAY MACRO "child\0evil.mcr""#), "{}", w[0]);
         assert!(w[0].contains("NUL"), "{}", w[0]);
         assert!(!w[0].contains('\0'), "{}", w[0]);
+    }
+
+    #[test]
+    fn play_macro_nul_and_truncation_warnings_have_separate_latches() {
+        // Regression: the stored-NUL refusal shared the truncation
+        // warning's once-latch, so a cycle/depth/budget truncation
+        // earlier in the same build swallowed the NUL warning and
+        // the NUL child inlined nothing with no explanation at all.
+        // The two warnings are about different rows and different
+        // fixes, so each must fire once independently, in either
+        // order, however often each condition repeats.
+        for nul_first in [false, true] {
+            let warnings = Arc::new(Mutex::new(Vec::new()));
+            let w = warnings.clone();
+            let mut c = MacroCommandsCollection::new();
+            c.set_message_handler(move |msg| w.lock().unwrap().push(msg.to_string()));
+            c.set_parser(parser(&[("a.mcr", vec![play("a.mcr"), play("a.mcr")])]));
+            let add_nul = |c: &mut MacroCommandsCollection| {
+                c.add(play("child\0evil.mcr"));
+                c.add(play("\0child.mcr"));
+            };
+            let add_cycle = |c: &mut MacroCommandsCollection| {
+                c.add(play("a.mcr"));
+                c.add(play("a.mcr"));
+            };
+            if nul_first {
+                add_nul(&mut c);
+                add_cycle(&mut c);
+            } else {
+                add_cycle(&mut c);
+                add_nul(&mut c);
+            }
+            let w = warnings.lock().unwrap();
+            assert_eq!(w.len(), 2, "nul_first={nul_first}: {w:?}");
+            assert_eq!(
+                w.iter().filter(|m| m.contains("cycle")).count(),
+                1,
+                "nul_first={nul_first}: {w:?}"
+            );
+            assert_eq!(
+                w.iter().filter(|m| m.contains("NUL")).count(),
+                1,
+                "nul_first={nul_first}: {w:?}"
+            );
+        }
     }
 
     #[test]

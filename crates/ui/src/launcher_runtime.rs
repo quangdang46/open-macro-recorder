@@ -2887,6 +2887,99 @@ mod tests {
     }
 
     #[test]
+    fn win_key_ghost_vks_never_arm() {
+        // Ghost (deleted-entry) registration bypasses the live-entry
+        // path pinned above: checking a ghost row, rebinding a ghost,
+        // promoting a shadowed ghost duplicate and restoring a
+        // suspended ghost each reach `try_register_hotkey` on their
+        // own. An in-memory ghost carrying LWin/RWin (91/92, rendered
+        // "None" by the capture control) must arm nothing on any of
+        // them, while a normal vk (Apps, 93) ghost still arms.
+        fn registered_vks(host: &MockHost) -> Vec<i32> {
+            host.calls_named("try_register_hotkey")
+                .iter()
+                .filter_map(|c| {
+                    c.args
+                        .trim_start_matches("(vk=")
+                        .split(',')
+                        .next()
+                        .and_then(|s| s.parse().ok())
+                })
+                .collect()
+        }
+        fn ghost_armed(rt: &LauncherRuntime) -> Vec<Option<(i32, i32)>> {
+            rt.inner
+                .ghosts
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|g| g.armed)
+                .collect()
+        }
+
+        // set_ghost_enabled: disabled 91/92/93 entries deleted under
+        // surviving ghost rows, then each row checked.
+        let (rt, host) = runtime_with(vec![
+            entry(91, 2, "a.mcr", false),
+            entry(92, 1, "b.mcr", false),
+            entry(93, 0, "c.mcr", false),
+        ]);
+        for slot in 0..3 {
+            assert!(rt
+                .remove_entry_remap(0, Some(GHOST_ROW_ID_BASE + slot))
+                .is_some());
+        }
+        for slot in 0..3 {
+            assert!(rt.set_ghost_enabled(GHOST_ROW_ID_BASE + slot, true));
+        }
+        assert_eq!(registered_vks(&host), vec![93]);
+        assert_eq!(ghost_armed(&rt), vec![None, None, Some((93, 0))]);
+        assert!(!host.press_registered_hotkey(91));
+        assert!(!host.press_registered_hotkey(92));
+
+        // promote_duplicate: freeing a 91/92 chord promotes nobody,
+        // even with a checked, unarmed ghost duplicate waiting on it.
+        host.clear_calls();
+        rt.inner.promote_duplicate(91, 2);
+        rt.inner.promote_duplicate(92, 1);
+        assert!(host.calls_named("try_register_hotkey").is_empty());
+        assert_eq!(ghost_armed(&rt), vec![None, None, Some((93, 0))]);
+
+        // restore_suspended_ghosts: a suspended in-memory 91 ghost
+        // never re-arms after playback.
+        {
+            let mut ghosts = rt.inner.ghosts.lock().unwrap();
+            ghosts[0].armed = Some((91, 2));
+            ghosts[0].suspended = true;
+        }
+        rt.inner.restore_suspended_ghosts();
+        assert!(host.calls_named("try_register_hotkey").is_empty());
+        assert_eq!(ghost_armed(&rt), vec![None, None, Some((93, 0))]);
+
+        // ghost_update: armed normal ghosts rebound onto 91/92 drop
+        // their old chord and arm nothing; rebound onto 93 arms.
+        let (rt, host) = runtime_with(vec![
+            entry(0x58, 0, "a.mcr", true),
+            entry(0x59, 0, "b.mcr", true),
+            entry(0x5A, 0, "c.mcr", true),
+        ]);
+        rt.register_all();
+        for slot in 0..3 {
+            assert!(rt
+                .remove_entry_remap(0, Some(GHOST_ROW_ID_BASE + slot))
+                .is_some());
+        }
+        host.clear_calls();
+        rt.ghost_update(GHOST_ROW_ID_BASE, &entry(91, 2, "a.mcr", true));
+        rt.ghost_update(GHOST_ROW_ID_BASE + 1, &entry(92, 1, "b.mcr", true));
+        rt.ghost_update(GHOST_ROW_ID_BASE + 2, &entry(93, 0, "c.mcr", true));
+        assert_eq!(registered_vks(&host), vec![93]);
+        assert_eq!(ghost_armed(&rt), vec![None, None, Some((93, 0))]);
+        assert!(!host.press_registered_hotkey(91));
+        assert!(!host.press_registered_hotkey(92));
+    }
+
+    #[test]
     fn set_enabled_registers_and_unregisters() {
         let (rt, host) = runtime_with(vec![entry(0x58, 0, "x.mcr", false)]);
         rt.register_all();
