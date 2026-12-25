@@ -189,6 +189,14 @@ struct Inner {
     /// The strip glue keys `NotifyStarted` off this so a restarted run
     /// keeps the stale `lblPlayCount`/`tbtnPlayPause` text like C#.
     playback_run: AtomicU64,
+    /// The strip's Close button (or an OS close) dismissed the
+    /// current run's strip. The window only hides on the next shell
+    /// tick after `Finished`, so its Pause/Play button stays
+    /// clickable in that window; a click there must not restart the
+    /// macro the user just closed (the recorder strip's
+    /// `playback_strip_dismissed`). Cleared by the next fresh
+    /// `replay()` — a new session's strip is not dismissed.
+    playback_strip_dismissed: AtomicBool,
     /// Depth counter for playback-start critical sections
     /// (`replay` and the strip Play-again restart). An OS close
     /// of the playback strip landing inside one must keep the
@@ -567,6 +575,7 @@ impl LauncherRuntime {
             playing_index: AtomicI64::new(-1),
             last_replay_index: AtomicI64::new(-1),
             playback_run: AtomicU64::new(0),
+            playback_strip_dismissed: AtomicBool::new(false),
             playback_starting: AtomicU64::new(0),
             me: Mutex::new(Weak::new()),
             on_fatal: Mutex::new(None),
@@ -1104,6 +1113,15 @@ impl LauncherRuntime {
         // Arming after a post-hoc `!is_stopped()` check could interleave
         // with that finish and leave `playing` true on a stopped engine.
         let was_stopped = self.inner.engine.is_stopped();
+        if was_stopped && self.inner.playback_strip_dismissed.load(Ordering::SeqCst) {
+            // Pause/Play click on a strip the user already closed:
+            // the form is closing and only hides on the next tick.
+            // Restarting here would replay the macro under the
+            // re-armed launcher hotkeys with the strip re-shown by
+            // the pre-arm below. Live pause/resume is unaffected,
+            // and a Stop/finish-ended run keeps its Play-again.
+            return;
+        }
         if was_stopped {
             self.inner.playing.store(true, Ordering::SeqCst);
             self.inner.playing_index.store(
@@ -1149,6 +1167,13 @@ impl LauncherRuntime {
     /// RegisterAllHotkeys). Stop first so a running playback ends the
     /// same way; `playback_finished` re-arms the launcher hotkeys.
     pub fn playback_strip_close(&self) {
+        // Latch the dismissal BEFORE the stop so a Pause click
+        // landing while the worker tears down (engine already
+        // stopped, `Finished` not yet emitted) is dropped too, not
+        // just one after the finish.
+        self.inner
+            .playback_strip_dismissed
+            .store(true, Ordering::SeqCst);
         self.inner.engine.stop();
     }
 
@@ -2448,6 +2473,9 @@ impl Inner {
         if self.playing.swap(true, Ordering::SeqCst) {
             return false; // re-entrancy guard (see `playing` field docs)
         }
+        // Fresh `PlaybackForm` per Replay — a previous run's strip
+        // dismissal must not leak into this session.
+        self.playback_strip_dismissed.store(false, Ordering::SeqCst);
         // `UnregisterAllHotkeys` + `ReadCommandsFromFile` run INSIDE the
         // catch_unwind: a panic in a backend `unregister_hotkey` or the
         // `.mcr` read must not leave `playing` latched (every later
@@ -3217,6 +3245,71 @@ mod tests {
         assert!(rt.playback_strip_close_requested());
         wait_until_stopped(&rt);
         assert!(!rt.is_playing());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn playback_strip_pause_click_after_close_does_not_restart() {
+        // The launcher strip only hides on the next shell tick after
+        // `Finished` clears `playing`, so its Pause/Play button stays
+        // clickable briefly after the Close button (or an OS close).
+        // A click in that window reached `engine.pause_resume()` on
+        // the stopped engine and RESTARTED the macro the user had
+        // just closed — re-arming `playing` so the strip stayed up
+        // and the run replayed under the re-armed launcher hotkeys.
+        // The strip Play-again restart belongs to a run that ended
+        // via Stop/finish with the strip still up, not to a
+        // dismissed strip.
+        let dir = std::env::temp_dir().join(format!("launcher-closepause-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mcr = dir.join("ok.mcr");
+        std::fs::write(&mcr, "DELAY : 500\nKeyboard : A : KeyDown\n").unwrap();
+        let (rt, _host) = runtime_with(vec![entry(0x58, 0, &mcr.to_string_lossy(), true)]);
+
+        // Arm 1: Close button during a live run, then the stray
+        // Pause click after the finish landed but before the tick
+        // hid the strip.
+        assert!(rt.replay_index(0));
+        assert!(rt.playback_strip_visible());
+        rt.playback_strip_close();
+        wait_until_stopped(&rt);
+        assert!(!rt.is_playing());
+        rt.play_pause_toggle();
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        let restarted_after_close = rt.is_playing();
+        rt.play_stop();
+        wait_until_stopped(&rt);
+        assert!(
+            !restarted_after_close,
+            "pause click after strip Close restarted the macro"
+        );
+        assert!(!rt.playback_strip_visible());
+
+        // Arm 2: OS close takes the same dismissed path.
+        assert!(rt.replay_index(0));
+        assert!(rt.playback_strip_close_requested());
+        wait_until_stopped(&rt);
+        rt.play_pause_toggle();
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        let restarted_after_os_close = rt.is_playing();
+        rt.play_stop();
+        wait_until_stopped(&rt);
+        assert!(
+            !restarted_after_os_close,
+            "pause click after strip OS close restarted the macro"
+        );
+
+        // Positive control: a fresh replay after a dismissed strip
+        // is a new session — live pause/resume still toggles, and
+        // the dismissed latch does not leak into it.
+        assert!(rt.replay_index(0));
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        rt.play_pause_toggle();
+        assert!(rt.inner.engine.is_paused(), "live pause broke");
+        rt.play_pause_toggle();
+        assert!(!rt.inner.engine.is_paused(), "live resume broke");
+        rt.play_stop();
+        wait_until_stopped(&rt);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
