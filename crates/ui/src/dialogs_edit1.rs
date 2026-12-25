@@ -1415,6 +1415,52 @@ pub fn delay_resync(cur: &mut DelayDraft, prev: &DelayDraft) -> bool {
     true
 }
 
+/// Largest stored delay [`DelayDraft::load`] can show: the hour
+/// component must fit `tbHH` (Maximum=100), so 100h59m59.999s.
+const DELAY_EDITABLE_MS_MAX: i64 = 363_599_999;
+
+/// Why the delay editor refuses a stored DELAY, for the message shown
+/// when double-clicking the row would otherwise silently do nothing
+/// (a hand-edited or recorded value outside the editor's ranges plays
+/// back as stored but cannot be opened — see [`DelayDraft::load`]).
+/// `None` for a non-DELAY command or an editable value.
+fn delay_editor_refusal(cmd: &dyn MacroCommand) -> Option<String> {
+    let EditDialogFields::Delay(f) = cmd.edit_dialog_fields()? else {
+        return None;
+    };
+    let ms = f.pause_in_milliseconds as i64;
+    let rand_ms = f.randomize_milliseconds as i64;
+    let ms_out = !(0..=DELAY_EDITABLE_MS_MAX).contains(&ms);
+    let rand_out = f.randomize && !(0..=DELAY_RAND_MAX).contains(&rand_ms);
+    if !ms_out && !rand_out {
+        return None;
+    }
+    let mut parts = Vec::new();
+    if ms_out {
+        parts.push(format!("the delay is {ms} milliseconds"));
+    }
+    if rand_out {
+        parts.push(format!("the randomize amount is {rand_ms} milliseconds"));
+    }
+    // Bulk-edit can rewrite the base delay of a selected row but never
+    // touches the randomize amount, so only offer it when it can
+    // actually make the row editable again.
+    let remedy = if rand_out {
+        "To change it, edit the macro file."
+    } else {
+        "To change it, select the row and use \
+         \"Bulk edit delays in the selection...\", or edit the macro file."
+    };
+    Some(format!(
+        "This DELAY command can't be opened in the delay editor: {}, \
+         outside the range the editor can show (delay 0 to \
+         {DELAY_EDITABLE_MS_MAX} milliseconds, randomize 0 to \
+         {DELAY_RAND_MAX} milliseconds). It plays back exactly as \
+         stored. {remedy}",
+        parts.join(" and ")
+    ))
+}
+
 impl DelayDraft {
     /// `EditDelayForm_Load`: `tbMilliseconds.Value = PauseInMilliseconds`
     /// then `GetHHMMSSStringFromMilliseconds`. `tbRandomizeMS` is only
@@ -2115,11 +2161,25 @@ pub fn open_edit_delay(
     hooks: EditDialogHooks,
     on_closed: impl FnOnce(DialogOutcome) + 'static,
 ) -> Result<(), slint::PlatformError> {
-    let draft = match DelayDraft::load(&*cmd.lock().unwrap_or_else(|e| e.into_inner())) {
-        Some(d) => d,
-        None => {
-            on_closed(DialogOutcome::Cancelled);
-            return Ok(());
+    let draft = {
+        let guard = cmd.lock().unwrap_or_else(|e| e.into_inner());
+        match DelayDraft::load(&*guard) {
+            Some(d) => d,
+            None => {
+                // A stored DELAY outside the editor's ranges (negative,
+                // over 100 hours, randomize over its maximum) refuses
+                // to open — say why instead of silently doing nothing,
+                // so the row doesn't look broken. A non-DELAY command
+                // routed here by mistake stays a silent cancel.
+                if let Some(message) = delay_editor_refusal(&*guard) {
+                    if let Some(notify) = &hooks.notify {
+                        notify(NotifyRequest::error(message));
+                    }
+                }
+                drop(guard);
+                on_closed(DialogOutcome::Cancelled);
+                return Ok(());
+            }
         }
     };
     let form = EditDelayForm::new()?;
@@ -3766,6 +3826,76 @@ mod tests {
         draft.apply(&mut cmd).unwrap();
         assert_eq!(cmd.pause_in_milliseconds, 363_599_999);
         assert!(DelayDraft::load(&cmd).is_some());
+    }
+
+    #[test]
+    fn delay_editor_refusal_explains_unopenable_rows() {
+        // A stored DELAY the editor cannot show (hand-edited file:
+        // negative, over 100 hours, or a checked randomize amount over
+        // its maximum) used to make double-click silently do nothing.
+        // The opener must say why, name the stored value and the
+        // editable range, report Cancelled exactly once, and leave
+        // the command untouched. A non-DELAY command routed here by
+        // mistake stays a silent cancel.
+        let open = |cmd: SharedCommand| {
+            let notes: Rc<RefCell<Vec<String>>> = Rc::default();
+            let notes2 = notes.clone();
+            let hooks = EditDialogHooks {
+                notify: Some(Rc::new(move |req| notes2.borrow_mut().push(req.text))),
+                ..Default::default()
+            };
+            let outcomes: Rc<RefCell<Vec<DialogOutcome>>> = Rc::default();
+            let outcomes2 = outcomes.clone();
+            open_edit_delay(cmd, hooks, move |outcome| {
+                outcomes2.borrow_mut().push(outcome);
+            })
+            .unwrap();
+            (notes.take(), outcomes.take())
+        };
+        let shared_delay = |ms: i32, randomize: bool, rand_ms: i32| -> SharedCommand {
+            Arc::new(std::sync::Mutex::new(DelayCommand {
+                pause_in_milliseconds: ms,
+                randomize,
+                randomize_milliseconds: rand_ms,
+            }))
+        };
+
+        for (cmd, stored) in [
+            (shared_delay(500_000_000, false, 0), "500000000"),
+            (shared_delay(-50, false, 0), "-50"),
+            (shared_delay(1_000, true, 200_000_000), "200000000"),
+            (shared_delay(1_000, true, -5), "-5"),
+        ] {
+            let before = cmd.lock().unwrap().to_line();
+            let (notes, outcomes) = open(cmd.clone());
+            assert_eq!(outcomes, vec![DialogOutcome::Cancelled], "{before}");
+            assert_eq!(notes.len(), 1, "{before}: {notes:?}");
+            assert!(notes[0].contains(stored), "{before}: {}", notes[0]);
+            assert!(
+                notes[0].contains("363599999") && notes[0].contains("100000000"),
+                "{before}: {}",
+                notes[0]
+            );
+            assert_eq!(cmd.lock().unwrap().to_line(), before, "unchanged");
+        }
+
+        // The bulk-edit remedy is only offered when it can actually
+        // make the row editable: it rewrites the base delay but never
+        // the randomize amount.
+        let (notes, _) = open(shared_delay(500_000_000, false, 0));
+        assert!(notes[0].contains("Bulk edit delays"), "{}", notes[0]);
+        let (notes, _) = open(shared_delay(1_000, true, 200_000_000));
+        assert!(!notes[0].contains("Bulk edit delays"), "{}", notes[0]);
+        assert!(notes[0].contains("edit the macro file"), "{}", notes[0]);
+
+        // Wrong command type: silent cancel, no message.
+        let keyboard: SharedCommand = Arc::new(std::sync::Mutex::new(KeyboardCommand {
+            key_code: 65,
+            ..Default::default()
+        }));
+        let (notes, outcomes) = open(keyboard);
+        assert!(notes.is_empty(), "{notes:?}");
+        assert_eq!(outcomes, vec![DialogOutcome::Cancelled]);
     }
 
     #[test]

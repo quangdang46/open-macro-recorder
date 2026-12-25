@@ -42,7 +42,14 @@
 //!   NOT the file `StateCode`.
 //! - `EditTypeEnvirForm_Load` never writes `VarName` back into the
 //!   combo — the specified dialog always opens with an empty field; mirrored
-//!   by [`TypeEnvirDraft::load`].
+//!   by [`TypeEnvirDraft::load`]. The stored name is verbatim, except
+//!   that a spelling which names nothing here while its trimmed /
+//!   `%NAME%`-unwrapped / case-folded form names a defined variable
+//!   stores that defined spelling instead (the path-field rule: the
+//!   verbatim spelling only ever missed at playback, while a literal
+//!   defined spelling — padded included — always wins), and names
+//!   no environment can hold (`=` or NUL anywhere, or a line break
+//!   the line-based file cannot store) are refused up front.
 //! - The four window-title dialogs (CLOSE/SWITCH/IF WINDOW EXISTS/IF
 //!   WINDOW IN FOCUS) share one field payload; the process dialog has
 //!   its own because `to_line` drops the regex flag (C# quirk).
@@ -201,6 +208,72 @@ pub fn env_var_names() -> Vec<String> {
         .collect();
     sort_case_insensitive(&mut names);
     names
+}
+
+/// Whether `name` names a defined variable. `var_os` panics on a
+/// key containing `=` or NUL, and no environment holds such a name
+/// anyway, so those spellings simply read as undefined here (the
+/// dialog rejects them before this is consulted for storage).
+fn env_name_defined(name: &str) -> bool {
+    !name.is_empty() && !name.contains(['=', '\0']) && std::env::var_os(name).is_some()
+}
+
+/// The defined spelling for `name`: itself when defined, else the
+/// case-insensitive match among the names actually defined (the
+/// `%VAR%` path-expansion rule — prefer the upper-case form, then
+/// the first in sorted order — so a name typed in the case another
+/// platform's environment folds still finds the variable here).
+fn defined_env_spelling(name: &str) -> Option<String> {
+    if env_name_defined(name) {
+        return Some(name.to_string());
+    }
+    let folded = name.to_lowercase();
+    let mut matches: Vec<String> = env_var_names()
+        .into_iter()
+        .filter(|key| key.to_lowercase() == folded)
+        .collect();
+    if matches.is_empty() {
+        return None;
+    }
+    matches.sort();
+    let upper = name.to_uppercase();
+    Some(
+        matches
+            .iter()
+            .find(|key| **key == upper)
+            .cloned()
+            .unwrap_or_else(|| matches[0].clone()),
+    )
+}
+
+/// Resolve an authored TYPE ENVIRONMENT name against the variables
+/// defined here. A spelling that already names a variable is kept
+/// verbatim (a real padded or `%`-wrapped name included). One that
+/// names nothing, while its trimmed form, its `%NAME%`-unwrapped
+/// form, or a case variant of either names a defined variable,
+/// stores that defined spelling: verbatim it would only ever miss
+/// at playback and type nothing, exactly the padded-path trap
+/// `path_field_text` heals. A spelling with no defined form here
+/// stays verbatim — the macro may run where it is defined.
+fn resolve_env_name_spelling(authored: &str) -> String {
+    if env_name_defined(authored) {
+        return authored.to_string();
+    }
+    let trimmed = authored.trim();
+    if let Some(spelling) = defined_env_spelling(trimmed) {
+        return spelling;
+    }
+    if let Some(inner) = trimmed
+        .strip_prefix('%')
+        .and_then(|rest| rest.strip_suffix('%'))
+    {
+        if !inner.is_empty() && !inner.contains('%') {
+            if let Some(spelling) = defined_env_spelling(inner.trim()) {
+                return spelling;
+            }
+        }
+    }
+    authored.to_string()
 }
 
 /// Same approximation `dialogs_edit1` uses for `ComboBox.Sorted` —
@@ -1594,11 +1667,33 @@ impl TypeEnvirDraft {
                 focus: "var",
             });
         }
+        // A line break can only arrive from the combo itself (a
+        // pasted one reaches the field as a space): the macro file
+        // is line-based, so that name cannot be stored exactly and
+        // `single_line_text` would silently rewrite it to a
+        // different, probably undefined, name. Refuse it like a
+        // window caption carrying a line break.
+        if self.var_name_text.contains('\n') {
+            return Err(DialogReject::MessageFocused {
+                text: "This variable name contains a line break, which the macro file format cannot store — the name would change when the macro is saved and reloaded. Please type the name without the line break.",
+                focus: "var",
+            });
+        }
         let text = single_line_text(&self.var_name_text);
         // Raw last field, loader re-joins the tail and the writer
-        // carries a trailing " :" / lone ":" — no separator check,
-        // only the trailing-NUL one.
-        reject_trailing_nul(&text)?;
+        // carries a trailing " :" / lone ":" — no separator check.
+        // But `=` and NUL can appear in no environment variable
+        // name on any platform, so a name carrying either (not
+        // just a trailing NUL, which also vanishes on reload)
+        // would be accepted here, saved, and then never found at
+        // playback. Refuse it up front instead.
+        if text.contains('=') || text.contains('\0') {
+            return Err(DialogReject::MessageFocused {
+                text: "This variable name cannot contain \"=\" or a NUL character — no environment variable can have that name, so it would never be found when the macro plays. Please remove it.",
+                focus: "var",
+            });
+        }
+        let text = resolve_env_name_spelling(&text);
         cmd.apply_edit_dialog_fields(&EditDialogFields::PlainText(
             openrecorder_engine::command::PlainTextDialogFields { text },
         ));
@@ -3042,32 +3137,24 @@ mod tests {
         let back = mcr::parse_commands(&format!("{line}\n")).unwrap();
         assert_eq!(lock_command(&back[0]).unwrap().to_line(), line);
 
-        // TYPE ENVIRONMENT stores verbatim, so "PATH\0 " ends in a
-        // space, not at the stripped boundary, and round-trips.
+        // TYPE ENVIRONMENT: a NUL anywhere in the name is refused,
+        // not just a trailing one — it round-trips in the file, but
+        // no environment variable can carry one, so the name would
+        // never be found at playback.
         let cmd = shared(TypeEnvironmentCommand {
             var_name: "PATH".into(),
         });
-        for bad in ["PATH\0", "\0"] {
+        for bad in ["PATH\0", "\0", "PA\0TH", "PATH\0 "] {
             assert!(
                 matches!(
                     TypeEnvirDraft {
                         var_name_text: bad.into()
                     }
                     .commit(&cmd),
-                    Err(DialogReject::Message(_))
+                    Err(DialogReject::MessageFocused { focus: "var", .. })
                 ),
                 "TYPE ENVIRONMENT {bad:?} must be rejected"
             );
-        }
-        for ok in ["PA\0TH", "PATH\0 "] {
-            TypeEnvirDraft {
-                var_name_text: ok.into(),
-            }
-            .commit(&cmd)
-            .unwrap();
-            let line = lock_command(&cmd).unwrap().to_line();
-            let back = mcr::parse_commands(&format!("{line}\n")).unwrap();
-            assert_eq!(lock_command(&back[0]).unwrap().to_line(), line);
         }
     }
 
@@ -4376,6 +4463,63 @@ mod tests {
                 focus: "var",
             })
         );
+    }
+
+    #[test]
+    fn type_envir_spelling_healing_and_unresolvable_names() {
+        // Regression: the dialog stored the typed name verbatim, so
+        // a padded paste (`" PATH "`), the `%PATH%` spelling, or a
+        // case variant of a defined variable was accepted, saved,
+        // and then never found at playback (the name lookup is
+        // exact), typing nothing. A spelling that names nothing
+        // here while a trimmed / unwrapped / case-folded form
+        // names a defined variable now stores that spelling; a
+        // literal defined spelling wins verbatim, and a name with
+        // no defined form here stays verbatim for the machine
+        // where it is defined. Names no environment can hold (`=`,
+        // a line break from the combo) are refused up front.
+        std::env::set_var("OPENREC_DLG_HEAL", "1");
+        std::env::set_var(" OPENREC_DLG_PADDED ", "padded");
+        std::env::set_var("OPENREC_DLG_PADDED", "plain");
+        let stored = |text: &str| -> Result<String, DialogReject> {
+            let cmd = shared(TypeEnvironmentCommand {
+                var_name: String::new(),
+            });
+            TypeEnvirDraft {
+                var_name_text: text.into(),
+            }
+            .commit(&cmd)?;
+            Ok(match fields(&cmd) {
+                EditDialogFields::PlainText(f) => f.text,
+                other => panic!("unexpected fields {other:?}"),
+            })
+        };
+        assert_eq!(stored("  openrec_dlg_heal  ").unwrap(), "OPENREC_DLG_HEAL");
+        assert_eq!(stored("%openrec_dlg_heal%").unwrap(), "OPENREC_DLG_HEAL");
+        assert_eq!(stored("OPENREC_DLG_HEAL").unwrap(), "OPENREC_DLG_HEAL");
+        // The literal padded name is defined, so it wins verbatim
+        // over its trimmed form.
+        assert_eq!(
+            stored(" OPENREC_DLG_PADDED ").unwrap(),
+            " OPENREC_DLG_PADDED "
+        );
+        // No defined form here: verbatim, padding included.
+        assert_eq!(
+            stored("  OPENREC_DLG_MISSING_XYZ  ").unwrap(),
+            "  OPENREC_DLG_MISSING_XYZ  "
+        );
+        for bad in ["A=B", "OPENREC_DLG_HEAL=1", "A\nB"] {
+            assert!(
+                matches!(
+                    stored(bad),
+                    Err(DialogReject::MessageFocused { focus: "var", .. })
+                ),
+                "TYPE ENVIRONMENT {bad:?} must be rejected"
+            );
+        }
+        std::env::remove_var("OPENREC_DLG_HEAL");
+        std::env::remove_var(" OPENREC_DLG_PADDED ");
+        std::env::remove_var("OPENREC_DLG_PADDED");
     }
 
     #[test]
