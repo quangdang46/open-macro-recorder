@@ -582,6 +582,25 @@ fn playback_strip_close_requested(engine: &PlaybackEngine) -> bool {
     true
 }
 
+/// Pause/play button on the compiled-runner strip. Unlike the
+/// recorder strip — which stays open in "Stopped." with a Play
+/// (restart) button — the runner form auto-closes when playback
+/// ends, so there is no restart surface: the tick quits the event
+/// loop on `Finished`. But the button stays enabled and clickable
+/// until that tick runs (up to `STRIP_TICK` after a Stop click or
+/// a natural finish), and a bare `engine.pause_resume()` on the
+/// stopped engine RESTARTS the macro — replaying an aborted or
+/// completed run, which the tick then abandons mid-replay when it
+/// consumes the first run's `Finished` and quits. A pause click
+/// landing after the run ended is a click on a form that is
+/// already closing: drop it.
+fn playback_strip_pause_resume(engine: &PlaybackEngine) {
+    if engine.is_stopped() {
+        return;
+    }
+    engine.pause_resume();
+}
+
 /// The live playback strip. Created on the thread that will run the Slint
 /// event loop (the `openrecorder-run` main thread in practice); all
 /// component access stays on that thread.
@@ -658,7 +677,7 @@ impl PlaybackStripUi {
         // on the Finished that follows).
         {
             let engine = Arc::clone(engine);
-            strip.on_pause_resume(move || engine.pause_resume());
+            strip.on_pause_resume(move || playback_strip_pause_resume(&engine));
         }
         {
             let engine = Arc::clone(engine);
@@ -1338,6 +1357,74 @@ mod tests {
         // finish) still allows the hide.
         let engine = engine();
         assert!(playback_strip_close_requested(engine.as_ref()));
+    }
+
+    #[test]
+    fn playback_strip_pause_click_after_stop_or_finish_does_not_restart() {
+        // The runner strip auto-closes on Finished (the tick quits
+        // the loop), but the pause button stays clickable until
+        // that tick: a click after Stop — or after a natural
+        // finish — used to reach `engine.pause_resume()` on the
+        // stopped engine and RESTART the macro, which the tick
+        // then abandoned mid-replay on the first Finished.
+        for stop_first in [true, false] {
+            let engine = engine();
+            let src = if stop_first {
+                "DELAY : 60000\n"
+            } else {
+                "DELAY : 10\n"
+            };
+            let cmds = eng::mcr::parse_commands(src).unwrap();
+            let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let events2 = std::sync::Arc::clone(&events);
+            engine.add_event_handler(move |e| events2.lock().unwrap().push(e));
+            engine.load_commands(cmds);
+            engine.start();
+            if stop_first {
+                // Live pause/resume through the strip helper still
+                // toggles before the stop.
+                assert!(
+                    wait_for(|| !engine.is_stopped(), 3000),
+                    "run never engaged"
+                );
+                playback_strip_pause_resume(engine.as_ref());
+                assert!(
+                    wait_for(|| engine.is_paused(), 3000),
+                    "strip pause never engaged"
+                );
+                playback_strip_pause_resume(engine.as_ref());
+                assert!(
+                    wait_for(|| !engine.is_paused(), 3000),
+                    "strip resume never engaged"
+                );
+                engine.stop();
+            }
+            assert!(
+                wait_for(|| engine.finished(), 5000),
+                "run never finished (stop_first={stop_first})"
+            );
+            let finished_before = events
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|e| matches!(e, PlaybackEvent::Finished { .. }))
+                .count();
+            // The stray click in the auto-close tick window.
+            playback_strip_pause_resume(engine.as_ref());
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            assert!(
+                engine.is_stopped() && !engine.worker_alive(),
+                "pause click restarted an ended run (stop_first={stop_first})"
+            );
+            let evs = events.lock().unwrap();
+            assert_eq!(
+                evs.iter()
+                    .filter(|e| matches!(e, PlaybackEvent::Finished { .. }))
+                    .count(),
+                finished_before,
+                "restarted run emitted a second Finished (stop_first={stop_first})"
+            );
+        }
     }
 
     #[test]
