@@ -3510,17 +3510,19 @@ fn handle_file_drop(
             .set_description(text)
             .show();
     };
-    if ctx.state.borrow_mut().pending_dialog_blocks() {
-        notice(
-            "Close the open dialog before dropping a macro file onto the main window.".to_string(),
-        );
-        return;
-    }
-    if ctx.recorder.is_playing() || ctx.recorder.is_recording() {
-        notice(
-            "Stop playback/recording before dropping a macro file onto the main window."
-                .to_string(),
-        );
+    // Refused (with a notice, never silently swallowed) while a
+    // counted modal dialog, the Welcome dialog (owner-modal at
+    // the OS level but not counted — an X11 drop still reaches
+    // the exposed owner behind it), or transport is live. The
+    // Finder open-documents caller never reaches the Welcome arm:
+    // its drain defers while Welcome is up, so a Finder open is
+    // delayed rather than refused.
+    if let Some(refusal) = ui::file_drop::main_drop_refusal(
+        ctx.state.borrow_mut().pending_dialog_blocks(),
+        dialog_shell::welcome_dialog_open(),
+        ctx.recorder.is_playing() || ctx.recorder.is_recording(),
+    ) {
+        notice(refusal.to_string());
         return;
     }
     let mut plan = ui::file_drop::plan_main_drop(&paths);
