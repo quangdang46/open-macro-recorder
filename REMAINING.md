@@ -7,6 +7,24 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-26 (merged head
+  8997b37e, targeted green `-j1`: ui launcher bin 2/0
+  under Xvfb, engine playback+commands_wait 155/0):
+  launcher Settings now unregisters entry hotkeys while
+  open (re-armed on every close path, kept suspended on
+  conflict/persist-error retries), so capturing a new
+  abort chord no longer launches the macro bound to that
+  chord; a panic after WAIT FOR USER claims its bracket
+  now restores abort/pause chords, pause-on-mouse
+  polling and play status via worker error-arm recovery
+  instead of stranding the waiting shadow and silently
+  dropping every later pause. Residuals: panic between
+  registering the wait resume and abort chords can leak
+  the resume registration; ghost-entry hotkeys still
+  survive unregister (existing parity); no real-desktop
+  capture/hook verification; DOC-20, maintainer
+  decisions, glyph/halftone oracle.
+
+- Two more audit slices merged 2026-12-26 (merged head
   ee5ae664, targeted green `-j1`: ui launcher_dialogs
   71/0 under Xvfb, engine recording 93/0): the launcher
   EditHotkey dialog no longer mistakes editing a
