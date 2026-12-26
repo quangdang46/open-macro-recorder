@@ -532,10 +532,10 @@ impl CSharpDraft {
                 "This code cannot contain \"{#crlf#}\" — the macro file format uses that spelling to store a line break, so it would change when the macro is saved and reloaded. Please change it.",
             ));
         }
-        // Likewise a trailing NUL (the trim above can expose one
-        // from "}\0 ") sits at the line boundary the loader
-        // strips padding from; an interior NUL round-trips.
-        reject_trailing_nul(&csharp_code)?;
+        // A trailing NUL (the trim above can expose one from
+        // "}\0 ") round-trips like an interior one: the writer
+        // shields it behind the sacrificial suffix instead of
+        // leaving it as line-boundary padding.
         cmd.apply_edit_dialog_fields(&EditDialogFields::RunCSharp(RunCSharpDialogFields {
             csharp_code,
         }));
@@ -593,10 +593,12 @@ impl GotoDraft {
         };
         // No separator check: GOTO is a raw last field whose
         // loader re-joins the tail, and the writer's sacrificial
-        // suffix carries a trailing " :" / lone ":" — any label
-        // spelling is referenceable except a trailing NUL, which
-        // the loader strips as line-boundary padding (and LABEL
-        // refuses it too, so the pair stays matchable).
+        // suffix carries a trailing " :" / lone ":" and shields
+        // a trailing NUL, so any label spelling round-trips.
+        // A trailing NUL is still refused, though — not for the
+        // file format but because no LABEL can carry one (the
+        // LABEL prefix payload has no shield and its dialog
+        // refuses it), so the jump could never match a label.
         let label = preserved_text_field(&prev.label_name, &self.label_name);
         if self.label_name.trim().is_empty()
             && !untouched_whitespace_single_line(&prev.label_name, &self.label_name)
@@ -606,8 +608,10 @@ impl GotoDraft {
                 focus: "label",
             });
         }
-        if label.needs_representability_check() {
-            reject_trailing_nul(&label.stored)?;
+        if label.needs_representability_check() && label.stored.ends_with('\0') {
+            return Err(DialogReject::Message(
+                "This label cannot end with a NUL character — no LABEL can end with one, so this jump would never match when the macro plays. Please remove it.",
+            ));
         }
         cmd.apply_edit_dialog_fields(&EditDialogFields::Goto(GotoDialogFields {
             label_name: label.stored,
@@ -1062,9 +1066,10 @@ impl LabelDraft {
         // No separator check: LABEL is a prefix field (never
         // split) and GOTO's re-joined last field can reference
         // any spelling, so the pair stays matchable — except a
-        // trailing NUL, which is still at the line boundary the
-        // loader strips padding from (the trim above can expose
-        // one from "abc\0 ").
+        // trailing NUL: the prefix payload is written raw with
+        // no sacrificial shield, so it is still at the line
+        // boundary the loader strips padding from (the trim
+        // above can expose one from "abc\0 ").
         if label.needs_representability_check() {
             reject_trailing_nul(&label.stored)?;
         }
@@ -1201,17 +1206,18 @@ impl PlayMacroDraft {
         // No separator check: PLAY MACRO is a raw last field
         // whose loader re-joins the tail, and the writer's
         // sacrificial suffix carries a trailing " :" / lone ":".
-        // A NUL anywhere in the path is refused, though — not
-        // only a trailing one (line-boundary padding to the
-        // loader): no filesystem allows one in a file name, so
+        // A NUL anywhere in the path is refused, though — it
+        // round-trips in the file (the writer shields even a
+        // trailing one), but no filesystem allows one in a file
+        // name, so
         // the child could never be opened and playback inlined
         // nothing silently, exactly like a missing optional
         // child. Like the caption NUL check this runs even for a
         // preserved stored value: a stored path carrying both a
         // NUL and a spelling the field cannot hold (CR/LF,
         // padding, quotes) normalises differently from its
-        // stored form, which used to skip the gated trailing-NUL
-        // check and keep the unopenable value on an untouched OK
+        // stored form, which used to skip the gated check and
+        // keep the unopenable value on an untouched OK
         // (or an edit to nothing else — this dialog has no other
         // field). A preserved line break or tab alone stays
         // accepted: both are legal file-name characters.
@@ -1613,6 +1619,20 @@ impl RasDraft {
         let name = preserved_text_field(&prev.connection_name, &self.connection_name);
         if name.needs_representability_check() {
             reject_last_field_separator(&name.stored)?;
+        }
+        // A NUL anywhere in the name is refused: it round-trips
+        // in the file (the writer shields even a trailing one),
+        // but no connection can carry one in its name, so the
+        // dial could only error at playback. Ungated like the
+        // path dialogs: a stored NUL combined with a spelling
+        // the field cannot hold (CR/LF, padding) normalises
+        // differently from its stored form and would skip a
+        // gated check, keeping the unusable value on an
+        // untouched OK.
+        if name.stored.contains('\0') {
+            return Err(DialogReject::Message(
+                "This connection name cannot contain a NUL character — no connection can be dialed with one in its name. Please remove it.",
+            ));
         }
         cmd.apply_edit_dialog_fields(&EditDialogFields::Ras(RasDialogFields {
             connection_name: name.stored,
@@ -3779,18 +3799,18 @@ mod tests {
     }
 
     #[test]
-    fn raw_last_fields_reject_trailing_nul() {
-        // A trailing NUL in a raw last field (or the LABEL prefix
-        // payload) is written raw at the end of the line and
-        // stripped as line-boundary padding on reload, so it
-        // silently vanished (a lone NUL reloaded as empty). Every
-        // batch-4 draft with such a field refuses it — including
-        // the trim-exposed spelling in the trimming dialogs — and
-        // leaves the command untouched. An interior NUL
-        // round-trips and stays accepted. COMMENT already drops
-        // NULs (pinned in its own test) and OPEN WEBSITE already
-        // refuses control characters; both are pinned here only
-        // for the trailing shape.
+    fn trailing_nul_last_fields_follow_round_trip_and_use() {
+        // The writer shields a trailing NUL in a raw last field
+        // behind a sacrificial " :" suffix, so it reloads exactly.
+        // RUN CSHARP therefore accepts it (trim-exposed spelling
+        // included). The other batch-4 fields still refuse it,
+        // each for its own reason: LABEL is a prefix payload with
+        // no shield, so a trailing NUL is still stripped as
+        // line-boundary padding on reload; a GOTO target ending
+        // in a NUL could never match such a LABEL; PLAY MACRO /
+        // RASCONNECT / OPEN WEBSITE refuse a NUL anywhere because
+        // no file, connection or address can carry one. COMMENT
+        // already drops NULs (pinned in its own test).
         let cmd = shared(GotoCommand {
             label_name: "orig".into(),
         });
@@ -3878,7 +3898,10 @@ mod tests {
         let cmd = shared(RasCommand {
             connection_name: "orig".into(),
         });
-        for bad in ["VPN\0", "\0"] {
+        // A NUL anywhere in the connection name refuses, interior
+        // included: it round-trips in the file, but no connection
+        // can carry one and playback errors on it.
+        for bad in ["VPN\0", "\0", "V\0PN", "VPN\0 "] {
             assert!(
                 matches!(
                     RasDraft {
@@ -3892,26 +3915,22 @@ mod tests {
             );
         }
         assert_eq!(lock_command(&cmd).unwrap().to_line(), "RASCONNECT : orig");
-        RasDraft {
-            connection_name: "V\0PN".into(),
-            connection_index: -1,
-        }
-        .commit(&cmd)
-        .unwrap();
-        let line = lock_command(&cmd).unwrap().to_line();
-        let back = mcr::parse_commands(&format!("{line}\n")).unwrap();
-        assert_eq!(lock_command(&back[0]).unwrap().to_line(), line);
+        // A stored NUL name refuses on an untouched OK too, even
+        // combined with a spelling the field cannot hold.
+        let cmd = shared(RasCommand {
+            connection_name: "V\0PN\r\n".into(),
+        });
+        let draft = RasDraft::load(&*lock_command(&cmd).unwrap()).unwrap();
+        assert!(matches!(draft.commit(&cmd), Err(DialogReject::Message(_))));
 
         let cmd = shared(UrlCommand {
             url: "https://example.com".into(),
         });
-        assert!(
-            UrlDraft {
-                url: "https://example.com/\0".into(),
-            }
-            .commit(&cmd)
-            .is_err()
-        );
+        assert!(UrlDraft {
+            url: "https://example.com/\0".into(),
+        }
+        .commit(&cmd)
+        .is_err());
         assert_eq!(
             lock_command(&cmd).unwrap().to_line(),
             "OPEN WEBSITE : https://example.com"
@@ -3920,17 +3939,25 @@ mod tests {
         let cmd = shared(RunCSharpCommand {
             csharp_code: "class Program { static void Main() {} }".into(),
         });
-        for bad in [
+        // Trim-exposed spelling included: the shielded writer
+        // carries the trailing NUL through save/reload exactly.
+        for entered in [
             "class Program { static void Main() {} }\0",
             "class Program { static void Main() {} }\0 ",
         ] {
-            assert!(
-                matches!(
-                    CSharpDraft { code: bad.into() }.commit(&cmd),
-                    Err(DialogReject::Message(_))
-                ),
-                "RUN CSHARP trailing NUL must be rejected"
-            );
+            CSharpDraft {
+                code: entered.into(),
+            }
+            .commit(&cmd)
+            .unwrap_or_else(|e| panic!("RUN CSHARP {entered:?} rejected: {e:?}"));
+            assert!(matches!(
+                fields(&cmd),
+                EditDialogFields::RunCSharp(ref f)
+                    if f.csharp_code == "class Program { static void Main() {} }\0"
+            ));
+            let line = lock_command(&cmd).unwrap().to_line();
+            let back = mcr::parse_commands(&format!("{line}\n")).unwrap();
+            assert_eq!(lock_command(&back[0]).unwrap().to_line(), line);
         }
         CSharpDraft {
             code: "class Program { static void Main() { var s = \"a\0b\"; } }".into(),
@@ -4623,39 +4650,44 @@ mod tests {
                 EditDialogFields::IfClip(ref f) if f.compared_text == "orig"
             ));
         }
-        // A trailing NUL is refused in the last fields (written
-        // raw at the end of the line, stripped as line-boundary
-        // padding on reload) but representable in IF CLIPBOARD's
-        // middle field, where it sits before the flag separators.
-        for bad in ["abc\0", "abc\0 "] {
+        // A trailing NUL is representable in the last fields now:
+        // the writer shields it behind the sacrificial suffix, so
+        // it reloads exactly instead of vanishing as line-boundary
+        // padding (IF CLIPBOARD's middle field always carried it,
+        // sitting before the flag separators).
+        for entered in ["abc\0", "abc\0 "] {
             // MESSAGE BOX / IF MESSAGE trim first, so the second
             // spelling stores the same trailing-NUL text.
             let mb = shared(MessageBoxCommand {
                 message_text: "orig".into(),
             });
-            assert!(
-                matches!(
-                    MessageBoxDraft {
-                        message_text: bad.into(),
-                    }
-                    .commit(&mb),
-                    Err(DialogReject::Message(_))
-                ),
-                "MESSAGE BOX {bad:?} must be rejected"
-            );
+            MessageBoxDraft {
+                message_text: entered.into(),
+            }
+            .commit(&mb)
+            .unwrap_or_else(|e| panic!("MESSAGE BOX {entered:?} rejected: {e:?}"));
+            assert!(matches!(
+                fields(&mb),
+                EditDialogFields::MessageBox(ref f) if f.message_text == "abc\0"
+            ));
+            let line = lock_command(&mb).unwrap().to_line();
+            let back = mcr::parse_commands(&format!("{line}\n")).unwrap();
+            assert_eq!(lock_command(&back[0]).unwrap().to_line(), line);
             let im = shared(IfMessageCommand {
                 message_text: "orig".into(),
             });
-            assert!(
-                matches!(
-                    IfMessageDraft {
-                        message_text: bad.into(),
-                    }
-                    .commit(&im),
-                    Err(DialogReject::Message(_))
-                ),
-                "IF MESSAGE {bad:?} must be rejected"
-            );
+            IfMessageDraft {
+                message_text: entered.into(),
+            }
+            .commit(&im)
+            .unwrap_or_else(|e| panic!("IF MESSAGE {entered:?} rejected: {e:?}"));
+            assert!(matches!(
+                fields(&im),
+                EditDialogFields::IfMessage(ref f) if f.message_text == "abc\0"
+            ));
+            let line = lock_command(&im).unwrap().to_line();
+            let back = mcr::parse_commands(&format!("{line}\n")).unwrap();
+            assert_eq!(lock_command(&back[0]).unwrap().to_line(), line);
         }
         // Representable neighbours stay accepted, trailing " :"
         // and lone ":" included. MESSAGE BOX / IF MESSAGE trim
