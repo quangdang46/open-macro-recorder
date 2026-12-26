@@ -801,6 +801,299 @@ fn play_macro_child_shares_clipboard_counter_with_parent() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Like `play_macro_fixture`, but the whole parent macro is given as
+/// `.mcr` text with `{child}` standing for the child file's path, so a
+/// test can put the PLAY MACRO row inside parent structure (a REPEAT
+/// loop, labels) instead of only ahead of a tail keypress.
+fn play_macro_parent_fixture(
+    tag: &str,
+    parent_text: &str,
+    child_text: &str,
+) -> (Rig, PlaybackEngine, std::path::PathBuf) {
+    let dir = std::env::temp_dir().join(format!(
+        "openrecorder-playmacro-{tag}-{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let child = dir.join("child.mcr");
+    std::fs::write(&child, child_text).unwrap();
+
+    let mut collection = MacroCommandsCollection::new();
+    collection.set_parser(FileMacroParser::new(|text: &str| {
+        openrecorder_engine::mcr::parse_commands(text).unwrap_or_default()
+    }));
+    let parent_text = parent_text.replace("{child}", &child.to_string_lossy());
+    for command in parse(&parent_text) {
+        collection.add(command);
+    }
+
+    let rig = Rig::new();
+    let engine = PlaybackEngine::new(
+        Box::new(rig.clone()),
+        Box::new(rig.clone()),
+        Settings::default(),
+    );
+    engine.load_collection(&collection);
+    (rig, engine, dir)
+}
+
+/// Start a `play_macro_parent_fixture` engine, wait for it to finish,
+/// and return the recorded key events.
+fn run_play_macro_parent(rig: &Rig, engine: &PlaybackEngine) -> Vec<String> {
+    engine.start();
+    assert!(wait_for(
+        || engine.is_stopped() && !engine.worker_alive(),
+        3000
+    ));
+    rig.send_keys()
+}
+
+/// Expected `send_keys()` for a run pressing `vks` (KeyDown each),
+/// including the stop cleanup.
+fn expected_keys(vks: &[i32]) -> Vec<String> {
+    with_stop_cleanup(vks.iter().map(|vk| format!("(vk={vk}, KeyDown)")).collect())
+}
+
+// Flow control across the PLAY MACRO boundary: inlining flattens the
+// child into the one playback list (see `play_macro_fixture`), so
+// there is no child call frame — one repeater stack and one structure
+// matching serve parent and child alike. Only LABEL/GOTO names are
+// namespaced per child file (the `#ext<N>` suffix). The tests below
+// pin what that means for each flow command; BREAKPOINT stopping the
+// whole playback is pinned by
+// `play_macro_breakpoint_in_child_stops_whole_playback` above.
+
+/// EXIT LOOP inside the child's own REPEAT, itself inside a parent
+/// REPEAT, exits only the child loop: the rest of the child body is
+/// skipped, the child tail and the parent body still run, and the
+/// parent completes its full count, re-entering the child each pass.
+#[test]
+fn play_macro_exit_loop_in_child_loop_exits_only_child_loop() {
+    let (rig, engine, dir) = play_macro_parent_fixture(
+        "exit-child-loop",
+        "\
+REPEAT : 3 : 0 : 0 :  : 0 : 0
+PLAY MACRO : {child}
+Keyboard : B : KeyDown
+ENDREPEAT
+Keyboard : D : KeyDown
+",
+        "\
+REPEAT : 5 : 0 : 0 :  : 0 : 0
+Keyboard : A : KeyDown
+EXIT LOOP
+Keyboard : C : KeyDown
+ENDREPEAT
+Keyboard : F : KeyDown
+",
+    );
+    let keys = run_play_macro_parent(&rig, &engine);
+    // Per parent pass: A (child loop), F (child tail), B (parent
+    // body); C is skipped by the EXIT LOOP every time. Then D.
+    assert_eq!(
+        keys,
+        expected_keys(&[65, 70, 66, 65, 70, 66, 65, 70, 66, 68])
+    );
+    let messages = rig.messages.lock().unwrap();
+    assert!(messages.is_empty(), "unexpected messages: {messages:?}");
+    drop(messages);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// EXIT LOOP in a child with no loop of its own, played inside a
+/// parent REPEAT, exits the parent loop: in the flattened list the
+/// parent loop is the innermost (only) active loop, so the jump
+/// lands past its ENDREPEAT — the child tail and the rest of the
+/// parent body are skipped and no further parent pass runs. No
+/// "Stack empty" error: a repeater was active.
+#[test]
+fn play_macro_exit_loop_in_child_without_child_loop_exits_parent_loop() {
+    let (rig, engine, dir) = play_macro_parent_fixture(
+        "exit-parent-loop",
+        "\
+REPEAT : 3 : 0 : 0 :  : 0 : 0
+PLAY MACRO : {child}
+Keyboard : B : KeyDown
+ENDREPEAT
+Keyboard : D : KeyDown
+",
+        "\
+Keyboard : A : KeyDown
+EXIT LOOP
+Keyboard : C : KeyDown
+",
+    );
+    let keys = run_play_macro_parent(&rig, &engine);
+    assert_eq!(keys, expected_keys(&[65, 68]));
+    let messages = rig.messages.lock().unwrap();
+    assert!(messages.is_empty(), "unexpected messages: {messages:?}");
+    drop(messages);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// EXIT LOOP in a child with no ENDREPEAT anywhere in the flattened
+/// list (no loop in parent or child) takes the unterminated path:
+/// playback ends, skipping the child tail and the parent tail alike,
+/// with no error message.
+#[test]
+fn play_macro_exit_loop_in_child_without_any_loop_ends_playback() {
+    let (rig, engine, dir) = play_macro_parent_fixture(
+        "exit-no-loop",
+        "\
+PLAY MACRO : {child}
+Keyboard : B : KeyDown
+",
+        "\
+Keyboard : A : KeyDown
+EXIT LOOP
+Keyboard : C : KeyDown
+",
+    );
+    let keys = run_play_macro_parent(&rig, &engine);
+    assert_eq!(keys, expected_keys(&[65]));
+    let messages = rig.messages.lock().unwrap();
+    assert!(messages.is_empty(), "unexpected messages: {messages:?}");
+    drop(messages);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A stray ENDREPEAT in the child, played inside a parent REPEAT, is
+/// the parent loop's matching ENDREPEAT in the flattened list: it
+/// iterates the parent loop (the child runs once per parent pass),
+/// and the parent body after the PLAY MACRO row plus the parent's
+/// own ENDREPEAT only run / no-op once the loop is done.
+#[test]
+fn play_macro_stray_endrepeat_in_child_iterates_parent_loop() {
+    let (rig, engine, dir) = play_macro_parent_fixture(
+        "stray-endrepeat",
+        "\
+REPEAT : 3 : 0 : 0 :  : 0 : 0
+PLAY MACRO : {child}
+Keyboard : B : KeyDown
+ENDREPEAT
+Keyboard : D : KeyDown
+",
+        "\
+Keyboard : A : KeyDown
+ENDREPEAT
+Keyboard : C : KeyDown
+",
+    );
+    let keys = run_play_macro_parent(&rig, &engine);
+    // A once per parent pass (3), then the child tail C, the parent
+    // body B once, and D after the loop.
+    assert_eq!(keys, expected_keys(&[65, 65, 65, 67, 66, 68]));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The child's REPEAT counter is its own stack entry, reset on every
+/// entry: played inside a parent REPEAT, the child loop runs its
+/// full count on each parent pass, and the child's ENDREPEAT never
+/// advances the parent counter.
+#[test]
+fn play_macro_child_repeat_counter_resets_each_parent_pass() {
+    let (rig, engine, dir) = play_macro_parent_fixture(
+        "repeat-counter",
+        "\
+REPEAT : 2 : 0 : 0 :  : 0 : 0
+PLAY MACRO : {child}
+Keyboard : B : KeyDown
+ENDREPEAT
+Keyboard : D : KeyDown
+",
+        "\
+REPEAT : 3 : 0 : 0 :  : 0 : 0
+Keyboard : A : KeyDown
+ENDREPEAT
+",
+    );
+    let keys = run_play_macro_parent(&rig, &engine);
+    assert_eq!(keys, expected_keys(&[65, 65, 65, 66, 65, 65, 65, 66, 68]));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// IF ITERATION in a child with no loop of its own reads the parent
+/// loop's iteration — the repeater stack is shared, so the innermost
+/// active loop is the parent's.
+#[test]
+fn play_macro_child_if_iteration_reads_parent_loop() {
+    let (rig, engine, dir) = play_macro_parent_fixture(
+        "if-iteration",
+        "\
+REPEAT : 3 : 0 : 0 :  : 0 : 0
+PLAY MACRO : {child}
+Keyboard : B : KeyDown
+ENDREPEAT
+",
+        "\
+IF ITERATION EQUALS : 2 : 0
+Keyboard : A : KeyDown
+ENDIF
+",
+    );
+    let keys = run_play_macro_parent(&rig, &engine);
+    // A only on the parent's second pass; B on every pass.
+    assert_eq!(keys, expected_keys(&[66, 65, 66, 66]));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A child GOTO resolves to the child's own LABEL even when the
+/// parent uses the same label name: the child's pair is namespaced
+/// with the `#ext<N>` suffix at inline time, so the jump stays
+/// inside the child instead of looping back to the parent label.
+#[test]
+fn play_macro_child_goto_resolves_child_label_not_same_named_parent_label() {
+    let (rig, engine, dir) = play_macro_parent_fixture(
+        "goto-same-name",
+        "\
+LABEL : skip
+PLAY MACRO : {child}
+Keyboard : B : KeyDown
+",
+        "\
+GOTO : skip
+Keyboard : A : KeyDown
+LABEL : skip
+Keyboard : C : KeyDown
+",
+    );
+    let keys = run_play_macro_parent(&rig, &engine);
+    // The child GOTO skips A and lands on the child's LABEL; then the
+    // parent tail B. Resolving to the parent's `skip` would replay
+    // the child forever.
+    assert_eq!(keys, expected_keys(&[67, 66]));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Plain label names do not cross the boundary in either direction:
+/// a parent GOTO naming a label that only exists in the child is a
+/// missing-label no-op, and a child GOTO naming a label that only
+/// exists in the parent is likewise a no-op (its name is suffixed at
+/// inline time, so it cannot match the parent's label).
+#[test]
+fn play_macro_goto_plain_names_do_not_cross_boundary() {
+    let (rig, engine, dir) = play_macro_parent_fixture(
+        "goto-cross",
+        "\
+GOTO : inner
+Keyboard : B : KeyDown
+PLAY MACRO : {child}
+LABEL : target
+Keyboard : D : KeyDown
+",
+        "\
+GOTO : target
+Keyboard : A : KeyDown
+LABEL : inner
+Keyboard : C : KeyDown
+",
+    );
+    let keys = run_play_macro_parent(&rig, &engine);
+    // Both GOTOs no-op: B, then the whole child (A, C), then D.
+    assert_eq!(keys, expected_keys(&[66, 65, 67, 68]));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // ---------- REPEAT count sources ----------
 
 /// Clipboard-sourced repeat count: `clipboard_number_repeats` reads the

@@ -60,8 +60,8 @@ use openrecorder_engine::settings_store::{self, config_dir};
 
 use crate::dialogs_edit1::path_field_text;
 use crate::launcher::{
-    entry_path_has_nul, main_hotkey_conflict, probe_paths_bounded, sanitize_entry_path,
-    sanitize_hotkey_vk, HotkeyEntry, LauncherStore,
+    entry_path_has_nul, heal_trailing_separator_path, main_hotkey_conflict, probe_paths_bounded,
+    sanitize_entry_path, sanitize_hotkey_vk, HotkeyEntry, LauncherStore,
 };
 use crate::launcher_runtime::LauncherRuntime;
 use crate::{LauncherEditHotkeyForm, LauncherSettingsForm};
@@ -247,8 +247,7 @@ impl HotkeyDraft {
         // A trailing-separator spelling of an existing macro file
         // (`a.mcr/`, `a.mcr/.` — typed, pasted, or loaded from
         // the store) stats as ENOTDIR, so OK rejected a file that
-        // was right there and a stored entry spelled that way
-        // could neither replay nor be OK'd untouched. Heal to
+        // was right there. Heal to
         // the file it names, like the read-side path resolution
         // elsewhere; only when the healed spelling really is a
         // file, so a directory or missing name keeps its exact
@@ -314,89 +313,6 @@ pub fn macro_path_valid(path: &str) -> bool {
 fn macro_path_valid_path(path: &Path) -> bool {
     !path.to_string_lossy().trim().is_empty()
         && (path.is_file() || heal_trailing_separator_path(path).is_file())
-}
-
-/// Lexically strip trailing separators (and a trailing
-/// separator+`.` ) from a path spelling: `a.mcr/`, `a.mcr//` and
-/// `a.mcr/.` all become `a.mcr`. Roots keep their separator
-/// (`/`, `//`, a Windows drive root) — there it is the path.
-/// Off Windows only `/` is a separator, so a literal
-/// backslash-named file keeps its name. Verbatim throughout: a
-/// non-UTF-8 name heals by its native units, never through the
-/// lossy spelling. Purely lexical, probes nothing; callers
-/// decide whether the healed spelling may replace the spelled
-/// one (see [`HotkeyDraft::effective_path`]).
-fn heal_trailing_separator_path(path: &Path) -> PathBuf {
-    fn is_separator(unit: u32) -> bool {
-        unit == u32::from(b'/') || (cfg!(windows) && unit == u32::from(b'\\'))
-    }
-    fn heal_units(units: &mut Vec<u32>) {
-        loop {
-            if units.len() > 1 && is_separator(*units.last().unwrap()) {
-                let trimmed = &units[..units.len() - 1];
-                // Keep a root's separator: all-separator (`//`),
-                // or a drive root (`C:` left behind by `C:\\`).
-                if trimmed.iter().all(|&u| is_separator(u))
-                    || (trimmed.len() == 2 && trimmed[1] == u32::from(b':'))
-                {
-                    break;
-                }
-                units.pop();
-                continue;
-            }
-            if units.len() > 2
-                && *units.last().unwrap() == u32::from(b'.')
-                && is_separator(units[units.len() - 2])
-            {
-                let trimmed = &units[..units.len() - 2];
-                // A drive root's `.` (`C:\\.`) stays: healing it
-                // would leave the drive-relative `C:`.
-                if trimmed.len() == 2 && trimmed[1] == u32::from(b':') {
-                    break;
-                }
-                units.truncate(units.len() - 2);
-                continue;
-            }
-            break;
-        }
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::ffi::{OsStrExt, OsStringExt};
-        let mut units: Vec<u32> = path
-            .as_os_str()
-            .as_bytes()
-            .iter()
-            .map(|&b| u32::from(b))
-            .collect();
-        heal_units(&mut units);
-        let bytes: Vec<u8> = units.iter().map(|&u| u as u8).collect();
-        PathBuf::from(std::ffi::OsString::from_vec(bytes))
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::ffi::{OsStrExt, OsStringExt};
-        let mut units: Vec<u32> = path.as_os_str().encode_wide().map(u32::from).collect();
-        heal_units(&mut units);
-        let wide: Vec<u16> = units.iter().map(|&u| u as u16).collect();
-        PathBuf::from(std::ffi::OsString::from_wide(&wide))
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        match path.to_str() {
-            Some(text) => {
-                let mut units: Vec<u32> = text.chars().map(u32::from).collect();
-                heal_units(&mut units);
-                PathBuf::from(
-                    units
-                        .iter()
-                        .filter_map(|&u| char::from_u32(u))
-                        .collect::<String>(),
-                )
-            }
-            None => path.to_path_buf(),
-        }
-    }
 }
 
 /// Spelling persisted for a validated macro path: absolutize a

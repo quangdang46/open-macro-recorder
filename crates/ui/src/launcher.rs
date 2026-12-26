@@ -33,6 +33,7 @@
 //!   `launcher_dialogs.rs` (Windows Run key, macOS LaunchAgents plist,
 //!   Linux no-op).
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs;
 use std::io;
@@ -192,6 +193,89 @@ pub(crate) fn sanitize_entry_path(path: &mut PathBuf) {
     }
 }
 
+/// Lexically strip trailing separators (and a trailing
+/// separator+`.` ) from a path spelling: `a.mcr/`, `a.mcr//` and
+/// `a.mcr/.` all become `a.mcr`. Roots keep their separator
+/// (`/`, `//`, a Windows drive root) — there it is the path.
+/// Off Windows only `/` is a separator, so a literal
+/// backslash-named file keeps its name. Verbatim throughout: a
+/// non-UTF-8 name heals by its native units, never through the
+/// lossy spelling. Purely lexical, probes nothing; callers
+/// decide whether the healed spelling may replace the spelled
+/// one (see [`HotkeyEntry::replay_path`]).
+pub(crate) fn heal_trailing_separator_path(path: &Path) -> PathBuf {
+    fn is_separator(unit: u32) -> bool {
+        unit == u32::from(b'/') || (cfg!(windows) && unit == u32::from(b'\\'))
+    }
+    fn heal_units(units: &mut Vec<u32>) {
+        loop {
+            if units.len() > 1 && is_separator(*units.last().unwrap()) {
+                let trimmed = &units[..units.len() - 1];
+                // Keep a root's separator: all-separator (`//`),
+                // or a drive root (`C:` left behind by `C:\\`).
+                if trimmed.iter().all(|&u| is_separator(u))
+                    || (trimmed.len() == 2 && trimmed[1] == u32::from(b':'))
+                {
+                    break;
+                }
+                units.pop();
+                continue;
+            }
+            if units.len() > 2
+                && *units.last().unwrap() == u32::from(b'.')
+                && is_separator(units[units.len() - 2])
+            {
+                let trimmed = &units[..units.len() - 2];
+                // A drive root's `.` (`C:\\.`) stays: healing it
+                // would leave the drive-relative `C:`.
+                if trimmed.len() == 2 && trimmed[1] == u32::from(b':') {
+                    break;
+                }
+                units.truncate(units.len() - 2);
+                continue;
+            }
+            break;
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+        let mut units: Vec<u32> = path
+            .as_os_str()
+            .as_bytes()
+            .iter()
+            .map(|&b| u32::from(b))
+            .collect();
+        heal_units(&mut units);
+        let bytes: Vec<u8> = units.iter().map(|&u| u as u8).collect();
+        PathBuf::from(std::ffi::OsString::from_vec(bytes))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        let mut units: Vec<u32> = path.as_os_str().encode_wide().map(u32::from).collect();
+        heal_units(&mut units);
+        let wide: Vec<u16> = units.iter().map(|&u| u as u16).collect();
+        PathBuf::from(std::ffi::OsString::from_wide(&wide))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        match path.to_str() {
+            Some(text) => {
+                let mut units: Vec<u32> = text.chars().map(u32::from).collect();
+                heal_units(&mut units);
+                PathBuf::from(
+                    units
+                        .iter()
+                        .filter_map(|&u| char::from_u32(u))
+                        .collect::<String>(),
+                )
+            }
+            None => path.to_path_buf(),
+        }
+    }
+}
+
 /// Rejection text when a launcher entry chord equals the main
 /// window's Record chord, in the voice of the Settings hotkey
 /// conflict messages.
@@ -248,15 +332,42 @@ impl HotkeyEntry {
         self.vk == 0
     }
 
-    /// `MacroHotkey.Replay`'s `File.Exists(Macropath)` gate.
-    /// Deliberately NOT bounded like the startup probes: this runs
-    /// once per explicit Play/hotkey press on the very file the
-    /// user asked to run, and the `.mcr` read follows immediately
-    /// — a timeout-as-missing answer would silently refuse a
-    /// macro on a merely slow share without making the read any
-    /// safer.
+    /// The file replay should read for this entry: the stored
+    /// spelling verbatim, except a trailing-separator spelling of
+    /// an existing file (`a.mcr/`, `a.mcr//`, `a.mcr/.` — stored
+    /// by hand-edit/import, or an unchecked failed-OK assignment)
+    /// heals read-side to the file it names, mirroring the
+    /// engine's read-side path resolution. The spelled form stats
+    /// as ENOTDIR, so without this such an entry could not replay
+    /// until it was opened in Edit Hotkey and OK'd once. Heal
+    /// only when the healed spelling really is a file: a
+    /// directory, missing name, root, or (off Windows) literal
+    /// backslash-named file keeps its exact spelled form and its
+    /// prior verdict. Read-side only — the stored spelling,
+    /// enabled state and unknown keys are never rewritten here;
+    /// Edit Hotkey's OK is what persists the healed spelling.
+    pub fn replay_path(&self) -> Cow<'_, Path> {
+        if self.path.is_file() {
+            return Cow::Borrowed(&self.path);
+        }
+        let healed = heal_trailing_separator_path(&self.path);
+        if healed.as_os_str() != self.path.as_os_str() && healed.is_file() {
+            Cow::Owned(healed)
+        } else {
+            Cow::Borrowed(&self.path)
+        }
+    }
+
+    /// `MacroHotkey.Replay`'s `File.Exists(Macropath)` gate, on
+    /// [`Self::replay_path`] so the gate and the read that follows
+    /// name the same file. Deliberately NOT bounded like the
+    /// startup probes: this runs once per explicit Play/hotkey
+    /// press on the very file the user asked to run, and the
+    /// `.mcr` read follows immediately — a timeout-as-missing
+    /// answer would silently refuse a macro on a merely slow
+    /// share without making the read any safer.
     pub fn macro_file_exists(&self) -> bool {
-        !self.path.as_os_str().is_empty() && self.path.is_file()
+        !self.path.as_os_str().is_empty() && self.replay_path().is_file()
     }
 
     /// Lossy spelling for display-only surfaces (list row, edit
@@ -1028,7 +1139,11 @@ fn migrate_entry_paths(entries: &mut [HotkeyEntry]) {
         entries,
         LAUNCHER_PATH_PROBE_BUDGET,
         &LAUNCHER_PATH_PROBE_TIMED_OUT,
-        |path| path.is_file(),
+        // A trailing-separator spelling of a file under this cwd
+        // resolves here just like its plain spelling (replay
+        // heals it read-side), so pin it too instead of leaving
+        // it cwd-dependent.
+        |path| path.is_file() || heal_trailing_separator_path(path).is_file(),
     );
 }
 
@@ -3430,5 +3545,70 @@ mod tests {
         assert!(!e.macro_file_exists()); // path doesn't exist
         e.path = PathBuf::new();
         assert!(!e.macro_file_exists());
+    }
+
+    /// `replay_path` heals a trailing-separator spelling only to a
+    /// real file: directory / missing / root spellings keep their
+    /// exact form (and refused gate), and off Windows a literal
+    /// backslash is part of the name, never a separator to strip.
+    #[test]
+    fn replay_path_heals_only_to_a_real_file() {
+        let dir = std::env::temp_dir().join(format!("launcher-replaypath-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        let mcr = dir.join("ok.mcr");
+        fs::write(&mcr, "x").unwrap();
+        let p = mcr.to_string_lossy().to_string();
+        let mut e = entry();
+        for spelling in [format!("{p}/"), format!("{p}//"), format!("{p}/.")] {
+            e.path = PathBuf::from(&spelling);
+            assert_eq!(e.replay_path().as_ref(), mcr.as_path(), "{spelling:?}");
+            assert!(e.macro_file_exists(), "{spelling:?}");
+            assert_eq!(
+                e.path,
+                PathBuf::from(&spelling),
+                "stored spelling untouched"
+            );
+        }
+        // Plain spelling stays borrowed-verbatim.
+        e.path = mcr.clone();
+        assert_eq!(e.replay_path().as_ref(), mcr.as_path());
+        for spelling in [
+            format!("{}/", dir.join("sub").display()),
+            format!("{}/.", dir.join("sub").display()),
+            format!("{}/", dir.join("nope.mcr").display()),
+            "/".to_string(),
+            "//".to_string(),
+        ] {
+            e.path = PathBuf::from(&spelling);
+            assert_eq!(
+                e.replay_path().as_ref(),
+                Path::new(&spelling),
+                "kept verbatim {spelling:?}"
+            );
+            assert!(!e.macro_file_exists(), "gate {spelling:?}");
+        }
+        #[cfg(unix)]
+        {
+            // A file literally named with a trailing backslash:
+            // the backslash is its name, and `name/` heals to it.
+            let literal = dir.join("lit\\.mcr");
+            fs::write(&literal, "x").unwrap();
+            e.path = literal.clone();
+            assert_eq!(e.replay_path().as_ref(), literal.as_path());
+            assert!(e.macro_file_exists());
+            e.path = PathBuf::from(format!("{}/", literal.display()));
+            assert_eq!(e.replay_path().as_ref(), literal.as_path());
+            // Non-UTF-8 name heals by native bytes, not lossy text.
+            use std::os::unix::ffi::OsStringExt;
+            let bad = dir.join(std::ffi::OsString::from_vec(b"bad-\xff.mcr".to_vec()));
+            fs::write(&bad, "x").unwrap();
+            let mut spelled = bad.clone().into_os_string();
+            spelled.push("/");
+            e.path = PathBuf::from(spelled);
+            assert_eq!(e.replay_path().as_ref(), bad.as_path());
+            assert!(e.macro_file_exists());
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 }
