@@ -7,6 +7,29 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-26 (merged head
+  6d1da85d, targeted green `-j1`: ui
+  if_pixel_color_load_swatch 1/0 under Xvfb, app
+  cron_guard_clock 1/0; slices also ran ui dialogs_edit3
+  47/0, app scheduler 196/0): the IF PIXEL COLOR dialog
+  now syncs its load-time swatch from the stored colour's
+  RGB bytes like its sibling pixel dialogs, instead of
+  showing the white form default for a stored colour
+  above 0xFFFFFF that OK would preserve and playback
+  would never match; Linux cron date guards (OneTime
+  run/self-delete, recurring start) now read the system
+  clock via `unset TZ`, so a crontab `TZ=` set for the
+  user's own jobs no longer makes a OneTime schedule
+  silently never run and never self-delete (the macro
+  itself still inherits the user's TZ; existing blocks
+  heal via the drift probe). Residuals: `CRON_TZ=` above
+  the block on cronie still shifts firing (documented in
+  code; needs a design decision); swatch shows masked
+  RGB bytes for >0xFFFFFF and live text-change sync
+  keeps the len==6 quirk; no live cron daemon
+  verification; DOC-20, maintainer decisions,
+  glyph/halftone oracle.
+
+- Two more audit slices merged 2026-12-26 (merged head
   7d5d106f, targeted green `-j1`: ui equivalent_spelling
   1/0 under Xvfb, app cron_command 2/0; slices also ran
   app scheduler 195/0): Linux cron job commands now run
