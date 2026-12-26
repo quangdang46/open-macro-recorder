@@ -407,6 +407,13 @@ impl MacroCommandsCollection {
                     .map(|p| p.parse_file(&path))
                     .unwrap_or_default();
                 self.nested_play_macro_counter += 1;
+                // This expansion's identity for the label suffix
+                // below: the counter value this PLAY MACRO claimed.
+                // It is unique per expansion (the counter only ever
+                // increments within a build), unlike the per-item
+                // counter value, which an outer file's later rows
+                // share with a nested file's rows.
+                let expansion = self.nested_play_macro_counter;
                 import_stack.push(key);
                 for item in imported {
                     // The outer gate only checks once per PLAY MACRO — a
@@ -419,13 +426,37 @@ impl MacroCommandsCollection {
                         );
                         break;
                     }
-                    // C# builds `"#ext" + _nestedPlayMacroCounter` per
-                    // item INSIDE the loop: a nested PLAY MACRO earlier
-                    // in this same file bumps the shared counter via its
-                    // recursive `Add`, so later siblings get a higher
-                    // suffix (and a LABEL/GOTO pair can end up with
-                    // DIFFERENT suffixes — an specified quirk we keep).
-                    let suffix = format!("#ext{}", self.nested_play_macro_counter);
+                    // The counter is read per item INSIDE the loop:
+                    // a nested PLAY MACRO earlier in this same file
+                    // bumps the shared counter via its recursive
+                    // `Add`, so later siblings get a higher `#ext<N>`
+                    // (and a LABEL/GOTO pair split by the nested row
+                    // can end up with DIFFERENT suffixes — a quirk we
+                    // keep, pinned by
+                    // `nested_play_macro_splits_label_goto_suffixes`).
+                    //
+                    // The plain `#ext<N>` spelling is authorable
+                    // label text, though, so on its own it does not
+                    // scope anything: a parent LABEL/GOTO literally
+                    // named `inner#ext1` collided with the child's
+                    // suffixed `inner` (jumping into the child, or
+                    // shadowing / being shadowed by it), and an outer
+                    // child's rows after a nested PLAY MACRO shared
+                    // the grandchild's counter value, so a same-named
+                    // label on both sides collided too. Two additions
+                    // make the suffix collision-proof without
+                    // changing which rows pair up:
+                    // - `#<expansion>` — unique per PLAY MACRO
+                    //   expansion, so rows from different files never
+                    //   share a suffixed name even when their
+                    //   per-item counter values coincide;
+                    // - a trailing NUL — no authored label can end
+                    //   with one (the loader strips trailing NULs at
+                    //   line boundaries and the edit dialogs refuse
+                    //   them), so no parent/sibling spelling can
+                    //   ever match an imported name, and no imported
+                    //   name can match an authored one.
+                    let suffix = format!("#ext{}#{}\0", self.nested_play_macro_counter, expansion);
                     item.lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .apply_import_suffix(&suffix);
@@ -986,10 +1017,10 @@ mod tests {
         // 0 LABEL top, 1 PLAY MACRO, 2 LABEL inner#ext1, 3 GOTO inner#ext1,
         // 4 COMMENT, 5 STUB.
         assert_eq!(c.len(), 6);
-        assert_eq!(c.label_index("inner#ext1"), Some(2));
+        assert_eq!(c.label_index("inner#ext1#1\0"), Some(2));
         assert_eq!(c.label_index("inner"), None);
-        assert_eq!(to_line_of(&c, 3), "GOTO : inner#ext1");
-        assert_eq!(to_line_of(&c, 2), "LABEL : inner#ext1");
+        assert_eq!(to_line_of(&c, 3), "GOTO : inner#ext1#1\0");
+        assert_eq!(to_line_of(&c, 2), "LABEL : inner#ext1#1\0");
         assert_eq!(c.imported_commands_counter(), 3);
         // Parent's own label is untouched.
         assert_eq!(c.label_index("top"), Some(0));
@@ -1012,12 +1043,12 @@ mod tests {
 
         assert_eq!(c.len(), 3);
         assert_eq!(c.label_index("inner"), None);
-        assert_eq!(c.label_index("inner#ext1"), None);
+        assert_eq!(c.label_index("inner#ext1#1\0"), None);
         assert_eq!(c.label_index("top"), Some(0));
         assert_eq!(c.imported_commands_counter(), 0);
         // Save/to_lines sees the PLAY MACRO row, not flattened children.
         assert!(c.to_lines().contains("PLAY MACRO"));
-        assert!(!c.to_lines().contains("inner#ext1"));
+        assert!(!c.to_lines().contains("inner#ext1#1\0"));
     }
 
     #[test]
@@ -1041,7 +1072,7 @@ mod tests {
         // 0 LABEL top, 1 PLAY MACRO, 2 LABEL inner#ext1, 3 GOTO inner#ext1,
         // 4 STUB (children inline immediately after their PLAY MACRO row).
         assert_eq!(playback.len(), 5);
-        assert_eq!(playback.label_index("inner#ext1"), Some(2));
+        assert_eq!(playback.label_index("inner#ext1#1\0"), Some(2));
         assert_eq!(playback.imported_commands_counter(), 2);
         // The document is untouched — still 3 rows.
         assert_eq!(doc.len(), 3);
@@ -1075,9 +1106,9 @@ mod tests {
 
         // 0 PLAY parent, 1 PLAY child, 2 LABEL x#ext2, 3 GOTO x#ext2.
         assert_eq!(c.len(), 4);
-        assert_eq!(to_line_of(&c, 2), "LABEL : x#ext2");
-        assert_eq!(to_line_of(&c, 3), "GOTO : x#ext2");
-        assert_eq!(c.label_index("x#ext2"), Some(2));
+        assert_eq!(to_line_of(&c, 2), "LABEL : x#ext2#2\0");
+        assert_eq!(to_line_of(&c, 3), "GOTO : x#ext2#2\0");
+        assert_eq!(c.label_index("x#ext2#2\0"), Some(2));
         // Imported: 2 child commands + the child PLAY MACRO line itself = 3.
         assert_eq!(c.imported_commands_counter(), 3);
     }
@@ -1100,10 +1131,10 @@ mod tests {
         // the shared counter mid-loop, so a's later sibling gets #ext2,
         // not the #ext1 its file's PLAY MACRO started with (C# quirk).
         assert_eq!(c.len(), 5);
-        assert_eq!(to_line_of(&c, 3), "LABEL : in-b#ext2");
-        assert_eq!(to_line_of(&c, 4), "LABEL : in-a#ext2");
-        assert_eq!(c.label_index("in-b#ext2"), Some(3));
-        assert_eq!(c.label_index("in-a#ext2"), Some(4));
+        assert_eq!(to_line_of(&c, 3), "LABEL : in-b#ext2#2\0");
+        assert_eq!(to_line_of(&c, 4), "LABEL : in-a#ext2#1\0");
+        assert_eq!(c.label_index("in-b#ext2#2\0"), Some(3));
+        assert_eq!(c.label_index("in-a#ext2#1\0"), Some(4));
     }
 
     #[test]
@@ -1119,8 +1150,8 @@ mod tests {
 
         // 0 PLAY a, 1 PLAY a (kept, cycle), 2 LABEL in-a#ext1, 3 STUB.
         assert_eq!(c.len(), 4);
-        assert_eq!(to_line_of(&c, 2), "LABEL : in-a#ext1");
-        assert_eq!(c.label_index("in-a#ext1"), Some(2));
+        assert_eq!(to_line_of(&c, 2), "LABEL : in-a#ext1#1\0");
+        assert_eq!(c.label_index("in-a#ext1#1\0"), Some(2));
         assert_eq!(c.imported_commands_counter(), 2);
     }
 
@@ -1277,10 +1308,10 @@ mod tests {
         // nested PLAY MACRO bumps the shared counter mid-file, so the
         // sibling LABEL after it shares the child's suffix (C# quirk).
         assert_eq!(c.len(), 8);
-        assert_eq!(c.label_index("d#ext2"), Some(2));
-        assert_eq!(c.label_index("b#ext2"), Some(3));
-        assert_eq!(c.label_index("d#ext4"), Some(6));
-        assert_eq!(c.label_index("c#ext4"), Some(7));
+        assert_eq!(c.label_index("d#ext2#2\0"), Some(2));
+        assert_eq!(c.label_index("b#ext2#1\0"), Some(3));
+        assert_eq!(c.label_index("d#ext4#4\0"), Some(6));
+        assert_eq!(c.label_index("c#ext4#3\0"), Some(7));
         assert_eq!(c.imported_commands_counter(), 6);
     }
 
@@ -1313,8 +1344,8 @@ mod tests {
         assert_eq!(c.len(), 201);
         assert_eq!(c.imported_commands_counter(), 200);
         assert_eq!(to_line_of(&c, 100), "PLAY MACRO : l100.mcr");
-        assert_eq!(c.label_index("l99#ext100"), Some(101));
-        assert_eq!(c.label_index("l0#ext100"), Some(200));
+        assert_eq!(c.label_index("l99#ext100#100\0"), Some(101));
+        assert_eq!(c.label_index("l0#ext100#1\0"), Some(200));
     }
 
     #[test]
@@ -1341,8 +1372,8 @@ mod tests {
         // 0/1/2 PLAY MACRO rows kept, 3 LABEL inner#ext3 — the corrupt
         // child's LABEL never appears in any suffix namespace.
         assert_eq!(c.len(), 4);
-        assert_eq!(c.label_index("inner#ext3"), Some(3));
-        assert_eq!(c.label_index("lost#ext2"), None);
+        assert_eq!(c.label_index("inner#ext3#3\0"), Some(3));
+        assert_eq!(c.label_index("lost#ext2#2\0"), None);
         assert_eq!(c.imported_commands_counter(), 1);
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -1372,7 +1403,7 @@ mod tests {
         )
         .unwrap();
 
-        for (path, label) in [(&a, "in-a#ext1"), (&b, "in-b#ext1")] {
+        for (path, label) in [(&a, "in-a#ext1#1\0"), (&b, "in-b#ext1#1\0")] {
             let c = playback_collection(vec![play(&path.to_string_lossy())]);
             // PLAY row, the kept inner PLAY row, then the label: the
             // self-reference was not expanded a second time.
@@ -1402,7 +1433,7 @@ mod tests {
         ]);
 
         assert_eq!(c.len(), 4);
-        assert_eq!(c.label_index("inner#ext3"), Some(3));
+        assert_eq!(c.label_index("inner#ext3#3\0"), Some(3));
         assert_eq!(c.imported_commands_counter(), 1);
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -1423,10 +1454,10 @@ mod tests {
 
         // 0 PLAY parent, 1 LABEL x#ext1, 2 PLAY child, 3 STUB (child's),
         // 4 GOTO x#ext2 — the goto no longer targets the label.
-        assert_eq!(to_line_of(&c, 1), "LABEL : x#ext1");
-        assert_eq!(to_line_of(&c, 4), "GOTO : x#ext2");
-        assert_eq!(c.label_index("x#ext1"), Some(1));
-        assert!(c.label_index("x#ext2").is_none());
+        assert_eq!(to_line_of(&c, 1), "LABEL : x#ext1#1\0");
+        assert_eq!(to_line_of(&c, 4), "GOTO : x#ext2#1\0");
+        assert_eq!(c.label_index("x#ext1#1\0"), Some(1));
+        assert!(c.label_index("x#ext2#1\0").is_none());
     }
 
     #[test]
@@ -1479,9 +1510,145 @@ mod tests {
         c.set_parser(parser(&[("a.mcr", child()), ("b.mcr", child())]));
         c.add(play("a.mcr"));
         c.add(play("b.mcr"));
-        assert_eq!(c.label_index("same#ext1"), Some(1));
-        assert_eq!(c.label_index("same#ext2"), Some(3));
+        assert_eq!(c.label_index("same#ext1#1\0"), Some(1));
+        assert_eq!(c.label_index("same#ext2#2\0"), Some(3));
         assert_eq!(c.imported_commands_counter(), 2);
+    }
+
+    /// The index a GOTO row at `i` jumps to, resolved through the
+    /// collection's label map exactly as playback resolves it.
+    fn goto_target(c: &MacroCommandsCollection, i: usize) -> Option<usize> {
+        let line = to_line_of(c, i);
+        let name = line.strip_prefix("GOTO : ").expect("GOTO row");
+        c.label_index(name)
+    }
+
+    #[test]
+    fn parent_goto_spelled_like_suffixed_child_label_does_not_enter_child() {
+        // Label names are free text: a parent GOTO can literally spell
+        // the child's suffixed label name (`inner#ext1`). Scoped
+        // semantics say it names a parent label — there is none, so it
+        // must stay a missing-label no-op, not jump into the child.
+        let mut c = MacroCommandsCollection::new();
+        c.set_parser(parser(&[(
+            "child.mcr",
+            vec![label("inner"), goto("inner")],
+        )]));
+        c.add(goto("inner#ext1")); // 0
+        c.add(play("child.mcr")); // 1, inlines 2 LABEL, 3 GOTO
+        assert_eq!(c.label_index("inner#ext1"), None);
+        assert_eq!(goto_target(&c, 0), None);
+        // The child's own pair still resolves inside the child.
+        assert_eq!(goto_target(&c, 3), Some(2));
+    }
+
+    #[test]
+    fn parent_label_spelled_like_suffixed_child_label_stays_parent_scoped() {
+        // A parent LABEL literally named `inner#ext1` is the parent's
+        // own label: the child's `inner` must not shadow it (label
+        // after the PLAY MACRO) nor be shadowed by it (label before),
+        // and neither side may raise the duplicate-LABEL warning.
+        for label_first in [false, true] {
+            let warnings = Arc::new(Mutex::new(Vec::new()));
+            let w = warnings.clone();
+            let mut c = MacroCommandsCollection::new();
+            c.set_message_handler(move |msg| w.lock().unwrap().push(msg.to_string()));
+            c.set_parser(parser(&[(
+                "child.mcr",
+                vec![label("inner"), goto("inner")],
+            )]));
+            let (parent_label, child_label, child_goto, parent_goto) = if label_first {
+                c.add(label("inner#ext1")); // 0
+                c.add(play("child.mcr")); // 1, inlines 2 LABEL, 3 GOTO
+                c.add(goto("inner#ext1")); // 4
+                (0, 2, 3, 4)
+            } else {
+                c.add(play("child.mcr")); // 0, inlines 1 LABEL, 2 GOTO
+                c.add(label("inner#ext1")); // 3
+                c.add(goto("inner#ext1")); // 4
+                (3, 1, 2, 4)
+            };
+            assert_eq!(
+                c.label_index("inner#ext1"),
+                Some(parent_label),
+                "label_first={label_first}"
+            );
+            assert_eq!(goto_target(&c, parent_goto), Some(parent_label));
+            assert_eq!(goto_target(&c, child_goto), Some(child_label));
+            assert!(
+                warnings.lock().unwrap().is_empty(),
+                "label_first={label_first}: {:?}",
+                warnings.lock().unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn nested_child_label_does_not_shadow_same_named_outer_child_label() {
+        // The per-item counter evaluation gives the outer child's
+        // rows after its nested PLAY MACRO the same counter value as
+        // the grandchild's rows. Same authored name on both sides
+        // must still scope per macro: each GOTO lands on its own
+        // file's LABEL, with no duplicate warning.
+        let warnings = Arc::new(Mutex::new(Vec::new()));
+        let w = warnings.clone();
+        let mut c = MacroCommandsCollection::new();
+        c.set_message_handler(move |msg| w.lock().unwrap().push(msg.to_string()));
+        c.set_parser(parser(&[
+            ("child.mcr", vec![play("grand.mcr"), label("x"), goto("x")]),
+            ("grand.mcr", vec![label("x"), goto("x")]),
+        ]));
+        c.add(play("child.mcr"));
+        // 0 PLAY child, 1 PLAY grand, 2 LABEL x (grand), 3 GOTO x
+        // (grand), 4 LABEL x (child), 5 GOTO x (child).
+        assert_eq!(goto_target(&c, 3), Some(2));
+        assert_eq!(goto_target(&c, 5), Some(4));
+        assert!(
+            warnings.lock().unwrap().is_empty(),
+            "{:?}",
+            warnings.lock().unwrap()
+        );
+    }
+
+    #[test]
+    fn sibling_children_with_suffix_like_authored_names_stay_scoped() {
+        // One sibling authors `x`, the next authors the suffix-like
+        // `x#ext1`: each GOTO resolves to its own file's LABEL.
+        let mut c = MacroCommandsCollection::new();
+        c.set_parser(parser(&[
+            ("a.mcr", vec![label("x"), goto("x")]),
+            ("b.mcr", vec![label("x#ext1"), goto("x#ext1")]),
+        ]));
+        c.add(play("a.mcr")); // 0, inlines 1 LABEL, 2 GOTO
+        c.add(play("b.mcr")); // 3, inlines 4 LABEL, 5 GOTO
+        assert_eq!(goto_target(&c, 2), Some(1));
+        assert_eq!(goto_target(&c, 5), Some(4));
+        // No authored spelling resolves to an imported label.
+        assert_eq!(c.label_index("x"), None);
+        assert_eq!(c.label_index("x#ext1"), None);
+        assert_eq!(c.label_index("x#ext1#ext2"), None);
+    }
+
+    #[test]
+    fn same_child_played_twice_scopes_each_expansion() {
+        // The same file inlined twice: each expansion's GOTO lands
+        // on that expansion's LABEL. The parser builds fresh
+        // commands per call like the production file parser.
+        struct FreshParser;
+        impl MacroFileParser for FreshParser {
+            fn parse_file(&self, path: &Path) -> Vec<SharedCommand> {
+                match path.to_str().unwrap_or_default() {
+                    "child.mcr" => vec![label("x"), goto("x")],
+                    _ => Vec::new(),
+                }
+            }
+        }
+        let mut c = MacroCommandsCollection::new();
+        c.set_parser(FreshParser);
+        c.add(play("child.mcr")); // 0, inlines 1 LABEL, 2 GOTO
+        c.add(play("child.mcr")); // 3, inlines 4 LABEL, 5 GOTO
+        assert_eq!(goto_target(&c, 2), Some(1));
+        assert_eq!(goto_target(&c, 5), Some(4));
     }
 
     #[test]
@@ -2032,15 +2199,19 @@ mod poison_tests {
         c.add(play("sub/child.mcr"));
         // PLAY MACRO, PLAY MACRO#ext1, LABEL grand#ext2.
         assert_eq!(c.len(), 3);
-        assert!(c.label_index("grand#ext2").is_some(), "{:?}", c.to_lines());
-        assert!(c.label_index("wrong#ext2").is_none());
+        assert!(
+            c.label_index("grand#ext2#2\0").is_some(),
+            "{:?}",
+            c.to_lines()
+        );
+        assert!(c.label_index("wrong#ext2#2\0").is_none());
 
         // Backslash spelling of the same sibling resolves too.
         let mut c = real_parser_collection();
         c.set_play_macro_anchor_file(Some(&root.join("main.mcr")));
         c.add(play(r"sub\child.mcr"));
         assert_eq!(c.len(), 3);
-        assert!(c.label_index("grand#ext2").is_some());
+        assert!(c.label_index("grand#ext2#2\0").is_some());
 
         // No anchor (unsaved document): the relative child is not
         // found from this CWD and stays silently unexpanded — the
@@ -2095,7 +2266,7 @@ mod poison_tests {
         // The CWD-found child's own nested relative row anchors to
         // the child's folder (`elsewhere/`), so grand inlines too.
         assert_eq!(c.len(), 3, "{:?}", c.to_lines());
-        assert!(c.label_index("grand#ext2").is_some());
+        assert!(c.label_index("grand#ext2#2\0").is_some());
 
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -2115,7 +2286,7 @@ mod poison_tests {
         let slice: Vec<SharedCommand> = doc.commands().to_vec();
         let playback = doc.playback_collection(&slice);
         assert_eq!(playback.len(), 2);
-        assert!(playback.label_index("inner#ext1").is_some());
+        assert!(playback.label_index("inner#ext1#1\0").is_some());
 
         doc.clear();
         doc.set_inline_play_macro(true);
@@ -2145,7 +2316,11 @@ mod poison_tests {
         c.set_play_macro_anchor_file(Some(&folder.join("main.mcr")));
         c.add(play("child.mcr"));
         assert_eq!(c.len(), 3, "{:?}", c.to_lines());
-        assert!(c.label_index("grand#ext2").is_some(), "{:?}", c.to_lines());
+        assert!(
+            c.label_index("grand#ext2#2\0").is_some(),
+            "{:?}",
+            c.to_lines()
+        );
 
         // The trailing-separator heal joins onto the verbatim
         // anchor folder the same way.
@@ -2153,7 +2328,11 @@ mod poison_tests {
         c.set_play_macro_anchor_file(Some(&folder.join("main.mcr")));
         c.add(play("child.mcr/"));
         assert_eq!(c.len(), 3, "{:?}", c.to_lines());
-        assert!(c.label_index("grand#ext2").is_some(), "{:?}", c.to_lines());
+        assert!(
+            c.label_index("grand#ext2#2\0").is_some(),
+            "{:?}",
+            c.to_lines()
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -2174,15 +2353,15 @@ mod poison_tests {
         c.set_play_macro_anchor_file(Some(&root.join("home/main.mcr")));
         c.add(play(&root.join("elsewhere/child.mcr").to_string_lossy()));
         assert_eq!(c.len(), 2, "{:?}", c.to_lines());
-        assert!(c.label_index("right#ext1").is_some());
-        assert!(c.label_index("wrong#ext1").is_none());
+        assert!(c.label_index("right#ext1#1\0").is_some());
+        assert!(c.label_index("wrong#ext1#1\0").is_none());
 
         std::os::unix::fs::symlink(root.join("home"), root.join("link")).unwrap();
         let mut c = real_parser_collection();
         c.set_play_macro_anchor_file(Some(&root.join("link/main.mcr")));
         c.add(play("child.mcr"));
         assert_eq!(c.len(), 2, "{:?}", c.to_lines());
-        assert!(c.label_index("wrong#ext1").is_some());
+        assert!(c.label_index("wrong#ext1#1\0").is_some());
 
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -2224,8 +2403,8 @@ mod poison_tests {
             c.set_play_macro_anchor_file(Some(&home.join("main.mcr")));
             c.add(play(spelling));
             assert_eq!(c.len(), 4, "{spelling:?}: {:?}", c.to_lines());
-            assert!(c.label_index("grand#ext2").is_some(), "{spelling:?}");
-            assert!(c.label_index("inner#ext2").is_some(), "{spelling:?}");
+            assert!(c.label_index("grand#ext2#2\0").is_some(), "{spelling:?}");
+            assert!(c.label_index("inner#ext2#1\0").is_some(), "{spelling:?}");
         }
 
         // Windows-separator spelling with a trailing backslash.
@@ -2233,7 +2412,7 @@ mod poison_tests {
         c.set_play_macro_anchor_file(Some(&home.join("main.mcr")));
         c.add(play(r"sub2\child2.mcr\"));
         assert_eq!(c.len(), 2, "{:?}", c.to_lines());
-        assert!(c.label_index("inner2#ext1").is_some());
+        assert!(c.label_index("inner2#ext1#1\0").is_some());
 
         // An absolute trailing-separator spelling names its own
         // file (already healed on the CWD path) and is not
@@ -2248,7 +2427,7 @@ mod poison_tests {
             c.set_play_macro_anchor_file(Some(&root.join("elsewhere/main.mcr")));
             c.add(play(&spelling));
             assert_eq!(c.len(), 4, "{spelling:?}: {:?}", c.to_lines());
-            assert!(c.label_index("inner#ext2").is_some(), "{spelling:?}");
+            assert!(c.label_index("inner#ext2#1\0").is_some(), "{spelling:?}");
         }
 
         // Missing, root and navigation-only spellings inline
@@ -2312,7 +2491,7 @@ mod poison_tests {
         c.set_play_macro_anchor_file(Some(&home.join("main.mcr")));
         c.add(play("linkfile.mcr/"));
         assert_eq!(c.len(), 2, "{:?}", c.to_lines());
-        assert!(c.label_index("inner#ext1").is_some());
+        assert!(c.label_index("inner#ext1#1\0").is_some());
 
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -2334,12 +2513,12 @@ mod poison_tests {
         write_macro(&home.join("child.mcr"), "LABEL : plain\n");
 
         for (spelling, label) in [
-            (r"sub\child.mcr", "literal#ext1"),
-            (r"sub\child.mcr/", "literal#ext1"),
-            ("\"sub\\child.mcr/\"", "literal#ext1"),
-            (r"sub\child.mcr\", "translated#ext1"),
-            (r"child.mcr\", "trailing#ext1"),
-            ("child.mcr/", "plain#ext1"),
+            (r"sub\child.mcr", "literal#ext1#1\0"),
+            (r"sub\child.mcr/", "literal#ext1#1\0"),
+            ("\"sub\\child.mcr/\"", "literal#ext1#1\0"),
+            (r"sub\child.mcr\", "translated#ext1#1\0"),
+            (r"child.mcr\", "trailing#ext1#1\0"),
+            ("child.mcr/", "plain#ext1#1\0"),
         ] {
             let mut c = real_parser_collection();
             c.set_play_macro_anchor_file(Some(&home.join("main.mcr")));

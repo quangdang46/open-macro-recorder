@@ -14651,12 +14651,27 @@ fn shift_forward_out_of_gap(
     dt
 }
 
+/// The `/sd` date for a recurring entry: the picked `FirstRun`
+/// date while it is still ahead, today once it has passed (a
+/// past start date can't make the task never-fire) and today
+/// when there is no picked boundary at all (empty/garbage
+/// `FirstRun`, matching the unguarded cron/launchd arms — NOT
+/// the date of the now+5min fallback, which is tomorrow when
+/// registering in the last five minutes of the day and would
+/// skip tonight's Weekly/Monthly slot for a whole week/month).
+fn schtasks_recurring_start_date(m: &ScheduledMacro, now: NaiveDateTime) -> NaiveDate {
+    let today = now.date();
+    match first_run_parsed(m) {
+        Some(first) if first.date() > today => first.date(),
+        _ => today,
+    }
+}
+
 /// schtasks `/sd`+`/st` pair. OneTime uses [`onetime_start`] (the whole
 /// picked datetime is the boundary, so a past one rolls forward). For
 /// the recurring frequencies the wall-clock time stays `hh:mm` from
-/// `Time`; only the `/sd` date is clamped to today when `FirstRun` is
-/// already past — the recurrence itself is unaffected, and a past
-/// start date can't make the task never-fire.
+/// `Time` and the `/sd` date comes from
+/// [`schtasks_recurring_start_date`].
 /// The effective OneTime boundary may be supplied by the caller
 /// (see [`cron_upsert_script_at`]); `None` computes it here.
 fn schtasks_start_at(
@@ -14672,13 +14687,7 @@ fn schtasks_start_at(
             format!("{:02}:{:02}", s.hour(), s.minute()),
         );
     }
-    let first = first_run_date(m);
-    let today = Local::now().naive_local().date();
-    let date = if first.date() < today {
-        today
-    } else {
-        first.date()
-    };
+    let date = schtasks_recurring_start_date(m, Local::now().naive_local());
     (
         format!("{:04}/{:02}/{:02}", date.year(), date.month(), date.day()),
         // Clamp like `cron_schedule_exprs`: `schtasks_create_argv`
@@ -16903,6 +16912,42 @@ mod tests {
             assert_eq!(args[sd + 1], expected_sd, "{freq:?}: {args:?}");
             assert_eq!(args[st + 1], "14:30", "{freq:?}: {args:?}");
         }
+    }
+
+    #[test]
+    fn schtasks_recurring_unpicked_first_run_sd_is_today_even_before_midnight() {
+        // An empty/garbage FirstRun has no picked boundary: cron
+        // and launchd install no start guard, so the entry fires
+        // at tonight's matching slot. The schtasks `/sd` must
+        // likewise be today — taking the DATE of the now+5min
+        // fallback pushed `/sd` to tomorrow when registering in
+        // the last five minutes of the day, so a Weekly/Monthly
+        // entry whose slot was tonight first fired a week/month
+        // later (and the drift probe flags a no-boundary task
+        // dated after today as dormant).
+        let now = NaiveDate::from_ymd_opt(2027, 12, 31)
+            .unwrap()
+            .and_hms_opt(23, 57, 0)
+            .unwrap();
+        for first_run in ["", "garbage"] {
+            let mut m = entry(Frequency::Weekly);
+            m.first_run = first_run.into();
+            assert_eq!(
+                schtasks_recurring_start_date(&m, now),
+                now.date(),
+                "first_run={first_run:?}"
+            );
+        }
+        // A picked future date still stands, and a picked past
+        // date still clamps to today.
+        let mut m = entry(Frequency::Daily);
+        m.first_run = "2099-06-10T09:15:00".into();
+        assert_eq!(
+            schtasks_recurring_start_date(&m, now),
+            NaiveDate::from_ymd_opt(2099, 6, 10).unwrap()
+        );
+        m.first_run = "2020-06-01T09:00:00".into();
+        assert_eq!(schtasks_recurring_start_date(&m, now), now.date());
     }
 
     // ---------- schtasks args (cross-platform design dialect) ----------

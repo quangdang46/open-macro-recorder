@@ -528,7 +528,7 @@ pub trait MacroCommand: Send {
     }
 
     /// PLAY MACRO import hook (`MacroCommandsCollection.Add`): appends
-    /// `suffix` (e.g. `"#ext1"`) to the operand so LABEL/GOTO names coming
+    /// `suffix` (e.g. `"#ext1#1\0"`) to the operand so LABEL/GOTO names coming
     /// from an inlined .mcr file can't collide with the parent's. Only
     /// LABEL and GOTO commands override; everything else is a no-op.
     fn apply_import_suffix(&mut self, _suffix: &str) {}
