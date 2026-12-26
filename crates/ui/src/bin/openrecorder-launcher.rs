@@ -3417,7 +3417,10 @@ fn open_edit_dialog(
 
     // `MacroHotkey.OpenForEditing`: `UnregisterAllHotkeys()` before
     // `ShowDialog`, `RegisterAllHotkeys()` after — hotkeys must not fire
-    // while the edit dialog is open.
+    // while the edit dialog captures a chord. The dialog suspend
+    // goes further than `unregister_all`: ghost (deleted-entry)
+    // chords and the playback abort/pause pair drop too, and
+    // nothing re-arms under the dialog.
     launcher_dialog_opened(&state);
     // `dialog_open` must not latch if the unregister/dialog
     // wiring/`show()` panics (rfd/Slint fault) — recover (unlatch +
@@ -3425,7 +3428,7 @@ fn open_edit_dialog(
     // reaches `guard_ui_action`'s ExceptionForm so the owner window
     // stays usable.
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        state.borrow().runtime.unregister_all();
+        state.borrow().runtime.suspend_hotkeys_for_dialog();
         edit_dialog_modal(
             state,
             &form,
@@ -3442,12 +3445,12 @@ fn open_edit_dialog(
     }
 }
 
-/// Recovery for a panic while opening the edit dialog (unregister /
+/// Recovery for a panic while opening the edit dialog (suspend /
 /// wiring / `show()`): restore the same state the Cancel/show-failure
 /// paths restore before the payload reaches `guard_ui_action`'s
-/// ExceptionForm — unlatch `dialog_open`, re-arm the hotkeys
-/// `unregister_all` dropped (otherwise every launcher hotkey stays
-/// dead until some later `register_all`), and drop the btnNew
+/// ExceptionForm — unlatch `dialog_open`, resume the hotkeys the
+/// dialog suspend dropped (otherwise every launcher hotkey stays
+/// dead until some later re-arm), and drop the btnNew
 /// placeholder so it doesn't persist on exit.
 fn recover_edit_dialog_open_failure(
     state: &Rc<RefCell<LauncherState>>,
@@ -3456,7 +3459,7 @@ fn recover_edit_dialog_open_failure(
     window_weak: &slint::Weak<LauncherWindow>,
 ) {
     launcher_dialog_closed(state);
-    state.borrow().runtime.register_all();
+    state.borrow().runtime.resume_hotkeys_after_dialog();
     cancel_new_entry(state, index, is_new, window_weak);
 }
 
@@ -3583,7 +3586,7 @@ fn edit_dialog_modal(
                             // and wedge every owner handler.
                             launcher_dialog_closed(&state);
                             let _ = form.hide();
-                            runtime.register_all();
+                            runtime.resume_hotkeys_after_dialog();
                             // `MacroHotkey.OpenForEditing` OK path calls
                             // `FormatListItem(item)` unconditionally — the row
                             // refreshes for edits too, not just `btnNew_Click`.
@@ -3666,7 +3669,7 @@ fn edit_dialog_modal(
                 }));
                 if let Err(payload) = result {
                     launcher_dialog_closed(&state);
-                    runtime.register_all();
+                    runtime.resume_hotkeys_after_dialog();
                     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         let _ = form.hide();
                     }));
@@ -3685,7 +3688,7 @@ fn edit_dialog_modal(
                 if let Some(form) = weak.upgrade() {
                     let _ = form.hide();
                 }
-                state.borrow().runtime.register_all();
+                state.borrow().runtime.resume_hotkeys_after_dialog();
                 cancel_new_entry(&state, index, is_new, &window_weak);
             });
         });
@@ -3697,7 +3700,7 @@ fn edit_dialog_modal(
         form.window().on_close_requested(move || {
             guard_ui_callback(|| {
                 launcher_dialog_closed(&state);
-                state.borrow().runtime.register_all();
+                state.borrow().runtime.resume_hotkeys_after_dialog();
                 cancel_new_entry(&state, index, is_new, &window_weak);
                 slint::CloseRequestResponse::HideWindow
             })
@@ -3755,7 +3758,7 @@ fn edit_dialog_modal(
         }
         Err(e) => {
             launcher_dialog_closed(&state);
-            state.borrow().runtime.register_all();
+            state.borrow().runtime.resume_hotkeys_after_dialog();
             // Same cleanup the Cancel/X paths run — without it the
             // `btnNew_Click` placeholder entry would survive as a
             // stray empty row.
@@ -3794,12 +3797,14 @@ fn open_settings_dialog(state: &Rc<RefCell<LauncherState>>) {
     // ExceptionForm so the owner window stays usable (same guard as
     // `open_edit_dialog`).
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        // Entry hotkeys must not fire while Settings is open: the
+        // No launcher chord may fire while Settings is open: the
         // dialog captures a new abort chord, and pressing an entry
-        // chord to capture it would launch that macro instead.
-        // Same unregister/register pairing as the edit dialog;
-        // every close path re-arms via `close_settings_dialog`.
-        state.borrow().runtime.unregister_all();
+        // chord (live or ghost) to capture it would launch that
+        // macro instead, while pressing the current abort chord
+        // would abort a live run. Same suspend/resume pairing as
+        // the edit dialog; every close path re-arms via
+        // `close_settings_dialog`.
+        state.borrow().runtime.suspend_hotkeys_for_dialog();
         settings_dialog_modal(state)
     }));
     if let Err(payload) = result {
@@ -3808,16 +3813,17 @@ fn open_settings_dialog(state: &Rc<RefCell<LauncherState>>) {
     }
 }
 
-/// Close counterpart of [`open_settings_dialog`]'s unregister:
-/// unlatch `dialog_open` and re-arm the entry hotkeys. Used by
-/// every Settings close path (OK, Cancel, window X, create/show
-/// failure, panic recovery) — but not by the conflict/persist
-/// error arms, which keep the dialog open and the hotkeys
-/// suspended. `register_all` is idempotent, so a panic path that
-/// runs after an inner close already re-armed is harmless.
+/// Close counterpart of [`open_settings_dialog`]'s suspend:
+/// unlatch `dialog_open` and resume the suspended hotkeys. Used
+/// by every Settings close path (OK, Cancel, window X,
+/// create/show failure, panic recovery) — but not by the
+/// conflict/persist error arms, which keep the dialog open and
+/// the hotkeys suspended. The resume is depth-counted and a
+/// no-op at depth 0, so a panic path that runs after an inner
+/// close already resumed is harmless.
 fn close_settings_dialog(state: &RefCell<LauncherState>) {
     launcher_dialog_closed(state);
-    state.borrow().runtime.register_all();
+    state.borrow().runtime.resume_hotkeys_after_dialog();
 }
 
 /// The `ShowDialog` body of [`open_settings_dialog`] — form build +
@@ -5331,13 +5337,13 @@ mod tests {
         }
     }
 
-    /// A panic while opening the edit dialog (after
-    /// `unregister_all` dropped every launcher hotkey) must restore
+    /// A panic while opening the edit dialog (after the dialog
+    /// suspend dropped every launcher hotkey) must restore
     /// the same state the Cancel/show-failure paths restore:
     /// `dialog_open` unlatched, hotkeys re-armed, and the btnNew
     /// placeholder row removed instead of persisting on exit.
     /// Otherwise every launcher hotkey stays dead until some later
-    /// register_all (playback finish / next dialog close).
+    /// re-arm (playback finish / next dialog close).
     #[test]
     fn edit_dialog_open_failure_rearms_hotkeys_and_drops_placeholder() {
         use openrecorder_engine::backends::MockHost;
@@ -5363,7 +5369,7 @@ mod tests {
         let placeholder = runtime.add_entry(HotkeyEntry::default());
         let state = Rc::new(RefCell::new(LauncherState::new(runtime)));
         state.borrow_mut().dialog_open = true;
-        state.borrow().runtime.unregister_all();
+        state.borrow().runtime.suspend_hotkeys_for_dialog();
         assert!(!state.borrow().runtime.entries()[0].registered);
 
         recover_edit_dialog_open_failure(&state, placeholder, true, &slint::Weak::default());
@@ -5377,14 +5383,15 @@ mod tests {
         );
     }
 
-    /// The Settings dialog captures a new abort chord, so entry
-    /// hotkeys must be unregistered while it is open — otherwise
-    /// pressing an entry chord to capture it launches that macro
-    /// instead (the edit dialog and the main Settings dialog both
-    /// suspend their hotkeys this way). Every close path must
-    /// re-arm, while a conflict/persist error keeps the dialog
-    /// open and must NOT re-arm. The dialog itself needs a
-    /// display, so the wiring is pinned at source level.
+    /// The Settings dialog captures a new abort chord, so every
+    /// launcher chord (live entry, ghost, abort/pause) must be
+    /// suspended while it is open — otherwise pressing an entry
+    /// chord to capture it launches that macro instead (the edit
+    /// dialog and the main Settings dialog both suspend their
+    /// hotkeys this way). Every close path must re-arm, while a
+    /// conflict/persist error keeps the dialog open and must NOT
+    /// re-arm. The dialog itself needs a display, so the wiring
+    /// is pinned at source level.
     #[test]
     fn settings_dialog_suspends_entry_hotkeys_while_open() {
         let src = include_str!("openrecorder-launcher.rs");
@@ -5397,9 +5404,10 @@ mod tests {
             .unwrap_or(src.len());
         let body = &src[open..end];
         assert!(
-            body.contains(concat!("runtime.", "unregister_all()")),
-            "opening Settings must unregister entry hotkeys so \
-             capturing the abort chord cannot launch a macro"
+            body.contains(concat!("runtime.", "suspend_hotkeys_for_dialog()")),
+            "opening Settings must suspend every launcher chord so \
+             capturing the abort chord cannot launch a macro or \
+             abort a run"
         );
         // Close paths: open panic, create failure, OK success,
         // OK panic, Cancel, window X, show failure.
