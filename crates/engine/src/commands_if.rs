@@ -243,7 +243,14 @@ impl IfFileExistsCommand {
             // takes the ELSE branch (see `process`); a bare wildcard must
             // NOT silently scan ".".
             if dir.is_empty() {
-                return Err("The path is empty.".to_string());
+                // Name the pattern: the playback error dialog shows
+                // only the command name plus this message, so an
+                // unnamed error cannot be tied to the command that
+                // failed in a macro with several such checks. The
+                // same naming applies to every error below.
+                return Err(format!(
+                    "{filename}: the pattern has no directory part to scan"
+                ));
             }
             // `Path.GetDirectoryName` keeps the separator (`C:\*.txt` ->
             // `C:\`), but on Unix a `\` inside an otherwise-/ path is a
@@ -261,7 +268,8 @@ impl IfFileExistsCommand {
             // (`sub\deep\*.txt`); resolve the Windows spelling like
             // the plain branch below.
             let dir_resolved = crate::macro_path::resolve_existing(dir_fs);
-            let entries = std::fs::read_dir(dir_resolved.as_ref()).map_err(|e| e.to_string())?;
+            let entries =
+                std::fs::read_dir(dir_resolved.as_ref()).map_err(|e| format!("{filename}: {e}"))?;
             // A matching entry that cannot be stat'ed for a reason
             // other than "its target is not there" (a symlink loop,
             // a readable-but-not-searchable directory) must not fold
@@ -279,7 +287,7 @@ impl IfFileExistsCommand {
             // into a silent `false`.
             let mut unstatable: Option<String> = None;
             for entry in entries {
-                let entry = entry.map_err(|e| e.to_string())?;
+                let entry = entry.map_err(|e| format!("{filename}: {e}"))?;
                 if !wildcard_match(name, &entry.file_name().to_string_lossy()) {
                     continue;
                 }
@@ -295,7 +303,8 @@ impl IfFileExistsCommand {
                             std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
                         ) => {}
                     Err(e) => {
-                        unstatable.get_or_insert_with(|| e.to_string());
+                        unstatable
+                            .get_or_insert_with(|| format!("{}: {e}", entry.path().display()));
                     }
                 }
             }
@@ -327,7 +336,7 @@ impl IfFileExistsCommand {
             {
                 Ok(false)
             }
-            Err(e) => Err(e.to_string()),
+            Err(e) => Err(format!("{resolved}: {e}")),
         }
     }
 
@@ -4336,6 +4345,58 @@ mod tests {
             filename: format!("{}/*.txt", dir.display()),
         };
         assert_eq!(c.evaluate_result(), Ok(true));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An unevaluatable check must name the path it failed on: the
+    /// playback error dialog shows only the command name plus this
+    /// message, so a bare OS error ("No such file or directory")
+    /// left a macro with several IF FILE EXISTS commands with no
+    /// way to tell which one failed, or on what.
+    #[test]
+    fn file_exists_errors_name_the_path() {
+        let dir = std::env::temp_dir().join(format!("or-if-errpath-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Wildcard over a missing directory.
+        let missing = format!("{}/gone/*.txt", dir.display());
+        let err = IfFileExistsCommand {
+            filename: missing.clone(),
+        }
+        .evaluate_result()
+        .unwrap_err();
+        assert!(err.contains(&missing), "{err}");
+
+        // Bare wildcard: no directory part to scan.
+        let err = IfFileExistsCommand {
+            filename: "*.txt".into(),
+        }
+        .evaluate_result()
+        .unwrap_err();
+        assert!(err.contains("*.txt"), "{err}");
+
+        #[cfg(unix)]
+        {
+            // Plain path through a symlink loop.
+            std::os::unix::fs::symlink("loop", dir.join("loop")).unwrap();
+            let looped = dir.join("loop").join("file.txt").display().to_string();
+            let err = IfFileExistsCommand {
+                filename: looped.clone(),
+            }
+            .evaluate_result()
+            .unwrap_err();
+            assert!(err.contains(&looped), "{err}");
+
+            // Wildcard whose only match cannot be stat'ed.
+            std::os::unix::fs::symlink("spin.txt", dir.join("spin.txt")).unwrap();
+            let err = IfFileExistsCommand {
+                filename: format!("{}/*.txt", dir.display()),
+            }
+            .evaluate_result()
+            .unwrap_err();
+            assert!(err.contains("spin.txt"), "{err}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
