@@ -7,6 +7,31 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-27 (merged head
+  58855d79, targeted green `-j1` on merged head: engine
+  lib macos_pure/vpn/nmcli 29/0; slices also ran
+  macos_pure 25/0, aarch64-apple-darwin check exit 0,
+  vpn/nmcli/shutdown 5/0): macOS window lookup collapsed
+  a failed window enumeration to an empty list, so
+  IF WINDOW EXISTS/IN FOCUS reported false forever and
+  CLOSE/SWITCH/MOVE silently no-opped; enumeration
+  failure is now distinct from not-found and warns once
+  per surface (stop-gated, re-armed after success),
+  osascript window-op failures name the caption, and a
+  matched window with no owner name warns instead of
+  returning silently. Linux DIAL-UP/VPN activation
+  failures panicked with the bare nmcli helper error
+  naming no connection; the error now names it.
+  OPEN FILE/WEBSITE and SHUTDOWN/LOCK error paths
+  audited clean. Residuals: macOS try-guarded legs
+  (AXRaise, deminiaturize, MOVE state writes) still
+  swallow refusals indistinguishably from unsupported
+  attributes; Screen-Recording-denied blank window
+  names not detected as unavailable; Windows VPN
+  DLL-load failures still don't name the entry; real
+  Windows/macOS/desktop runtime unverified; DOC-20;
+  maintainer decisions, glyph/halftone oracle.
+
+- Two more audit slices merged 2026-12-27 (merged head
   70fd93e2, targeted green `-j1` on merged head: engine
   lib open_url/window_op_refusal 11/0; slices also ran
   open_url 10/0 and Xvfb window-op tests 2/0): OPEN URL
