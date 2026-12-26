@@ -1871,6 +1871,82 @@ mod tests {
     }
 
     #[test]
+    fn label_goto_dialog_fields_round_trip_through_save_reload() {
+        // The edit dialogs store the name through these fields, and
+        // playback matches LABEL/GOTO names exactly — so a name the
+        // dialog accepts must come back byte-identical after a
+        // save/reload on BOTH rows, or the pair silently stops
+        // matching (GOTO becomes a no-op). LABEL is a prefix payload
+        // and GOTO a re-joined raw last field; pin that the two
+        // spellings agree for separator / trailing-colon / padded /
+        // ignorable-tail names, not just plain ones.
+        use crate::command::{EditDialogFields, GotoDialogFields, LabelDialogFields};
+        fn label_name(cmd: &dyn MacroCommand) -> String {
+            match cmd.edit_dialog_fields() {
+                Some(EditDialogFields::Label(f)) => f.label_name,
+                other => panic!("expected Label fields, got {other:?}"),
+            }
+        }
+        fn goto_name(cmd: &dyn MacroCommand) -> String {
+            match cmd.edit_dialog_fields() {
+                Some(EditDialogFields::Goto(f)) => f.label_name,
+                other => panic!("expected Goto fields, got {other:?}"),
+            }
+        }
+        for name in ["step : one", "a :", ":", " pad ", "a :\u{200b}", ""] {
+            let mut label = LabelCommand {
+                label_name: "old".into(),
+            };
+            label.apply_edit_dialog_fields(&EditDialogFields::Label(LabelDialogFields {
+                label_name: name.into(),
+            }));
+            assert_eq!(label_name(&label), name);
+            let reloaded = crate::mcr::parse_commands(&format!("{}\n", label.to_line()))
+                .unwrap_or_else(|e| panic!("reload LABEL {name:?}: {e}"));
+            assert_eq!(reloaded.len(), 1, "LABEL {name:?}");
+            assert_eq!(
+                label_name(&*reloaded[0].lock().unwrap()),
+                name,
+                "LABEL {name:?} changed on save/reload"
+            );
+
+            let mut goto = GotoCommand {
+                label_name: "old".into(),
+            };
+            goto.apply_edit_dialog_fields(&EditDialogFields::Goto(GotoDialogFields {
+                label_name: name.into(),
+            }));
+            assert_eq!(goto_name(&goto), name);
+            let reloaded = crate::mcr::parse_commands(&format!("{}\n", goto.to_line()))
+                .unwrap_or_else(|e| panic!("reload GOTO {name:?}: {e}"));
+            assert_eq!(reloaded.len(), 1, "GOTO {name:?}");
+            assert_eq!(
+                goto_name(&*reloaded[0].lock().unwrap()),
+                name,
+                "GOTO {name:?} changed on save/reload"
+            );
+        }
+        // A fields value for the other command is ignored, and the
+        // dialog-less flow rows expose no fields at all.
+        let mut label = LabelCommand {
+            label_name: "keep".into(),
+        };
+        label.apply_edit_dialog_fields(&EditDialogFields::Goto(GotoDialogFields {
+            label_name: "other".into(),
+        }));
+        assert_eq!(label_name(&label), "keep");
+        let mut goto = GotoCommand {
+            label_name: "keep".into(),
+        };
+        goto.apply_edit_dialog_fields(&EditDialogFields::Label(LabelDialogFields {
+            label_name: "other".into(),
+        }));
+        assert_eq!(goto_name(&goto), "keep");
+        assert!(BreakpointCommand.edit_dialog_fields().is_none());
+        assert!(ExitLoopCommand.edit_dialog_fields().is_none());
+    }
+
+    #[test]
     fn comment_payload_is_not_escaped_like_csharp() {
         // `ToString()` concatenates CommentText raw (no " : " escaping).
         let c = CommentCommand {

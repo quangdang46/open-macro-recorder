@@ -850,6 +850,35 @@ Keyboard : B : KeyDown
     assert!(f.rig.messages().is_empty());
 }
 
+/// EXIT LOOP reached by GOTO into a REPEAT body whose REPEAT never
+/// executed: the forward scan finds that loop's ENDREPEAT, but the
+/// repeater stack is empty, so — like EXIT LOOP before a stray
+/// ENDREPEAT — it reports the empty-stack error and playback
+/// continues at the next row instead of jumping. The body tail and
+/// the row after ENDREPEAT each run once; no hang, no silent skip.
+#[test]
+fn exit_loop_after_goto_into_repeat_body_reports_and_continues() {
+    let f = fixture(
+        "\
+GOTO : inside
+REPEAT : 3 : 0 : 0 :  : 0 : 0
+LABEL : inside
+EXIT LOOP
+Keyboard : A : KeyDown
+ENDREPEAT
+Keyboard : B : KeyDown
+",
+    );
+    start_and_wait(&f);
+    assert_eq!(f.rig.send_keys(), with_stop_cleanup(vec![key(65), key(66)]));
+    let messages = f.rig.messages();
+    assert_eq!(messages.len(), 1, "messages: {messages:?}");
+    assert!(
+        messages[0].contains("Error executing command 'EXIT LOOP'"),
+        "messages: {messages:?}"
+    );
+}
+
 /// Nested IF: a false outer condition skips the whole inner
 /// IF/ELSE/ENDIF and lands in the OUTER else branch.
 #[test]
