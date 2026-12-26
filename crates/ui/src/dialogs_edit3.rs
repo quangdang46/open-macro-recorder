@@ -198,6 +198,13 @@ pub fn if_test_result_text(ok: bool) -> &'static str {
 /// swatch masked it to white — accepting it stored a never-matching
 /// colour behind a valid-looking preview.
 pub fn parse_color_hex(text: &str) -> Option<u32> {
+    parse_color_hex_raw(text).filter(|&v| v <= 0xFF_FFFF)
+}
+
+/// [`parse_color_hex`] without the `0xRRGGBB` bound — only for
+/// recognising an equivalent spelling (case, padding, `0x` prefix,
+/// leading zeros) of a stored out-of-range colour.
+fn parse_color_hex_raw(text: &str) -> Option<u32> {
     let t = text.trim();
     let digits = t
         .strip_prefix("0x")
@@ -206,9 +213,7 @@ pub fn parse_color_hex(text: &str) -> Option<u32> {
     if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
-    u32::from_str_radix(digits, 16)
-        .ok()
-        .filter(|&v| v <= 0xFF_FFFF)
+    u32::from_str_radix(digits, 16).ok()
 }
 
 /// `color.ToString("X6")` — the dialog's hex text format.
@@ -262,12 +267,27 @@ fn updown_value_lenient(text: &str, min: i32, max: i32, fallback: i32) -> i32 {
     }
 }
 
+/// The integer a NumericUpDown field's text denotes under the
+/// updown grammar (fraction truncates), or `None` when it does not
+/// parse or falls outside `i32`. Used to recognise an equivalent
+/// spelling of a stored value — padding, a leading `+`/zeros, a
+/// group separator — which is the same value, not an edit.
+fn updown_text_value(text: &str) -> Option<i32> {
+    let v = openrecorder_engine::parse_updown_decimal(text)?.trunc();
+    if (i32::MIN as f64..=i32::MAX as f64).contains(&v) {
+        Some(v as i32)
+    } else {
+        None
+    }
+}
+
 /// Read-back that keeps a stored value outside the field range while
-/// the field still holds the untouched verbatim text load put there.
-/// The loader and playback carry such values as stored (a similarity
-/// past 100 loosens the match tolerance, a coordinate past the bound
-/// still names its point), so clamping on a no-op OK — or an OK that
-/// only toggles another field — silently rewrote the command to a
+/// the field still holds that value — the untouched verbatim text
+/// load put there, or an equivalent spelling of it. The loader and
+/// playback carry such values as stored (a similarity past 100
+/// loosens the match tolerance, a coordinate past the bound still
+/// names its point), so clamping on a no-op OK — or an OK that only
+/// toggles another field — silently rewrote the command to a
 /// different condition. Edited text keeps the parse-and-clamp
 /// behaviour, like the mouse dialog's coordinate preservation.
 fn preserved_updown(
@@ -278,7 +298,7 @@ fn preserved_updown(
     stored: Option<i32>,
 ) -> Result<i32, DialogReject> {
     if let Some(stored) = stored {
-        if !(min..=max).contains(&stored) && text == stored.to_string() {
+        if !(min..=max).contains(&stored) && updown_text_value(text) == Some(stored) {
             return Ok(stored);
         }
     }
@@ -289,11 +309,12 @@ fn preserved_updown(
 /// `0xFFFFFF` loads as its verbatim hex text, which the typed-input
 /// gate rejects — so an untouched OK (or one editing only X/Y, the
 /// rect, or a flag) could not save at all without replacing a colour
-/// playback compares exactly. Keep it while the text is untouched;
-/// typed text still goes through [`parse_color_hex`].
+/// playback compares exactly. Keep it while the text still denotes
+/// that colour (any case/padding/`0x` spelling); other typed text
+/// still goes through [`parse_color_hex`].
 fn preserved_color(text: &str, stored: Option<u32>) -> Result<u32, DialogReject> {
     if let Some(stored) = stored {
-        if stored > 0xFF_FFFF && text == format_color_hex(stored) {
+        if stored > 0xFF_FFFF && parse_color_hex_raw(text) == Some(stored) {
             return Ok(stored);
         }
     }
@@ -623,7 +644,7 @@ impl PixelSearchDraft {
         // untouched source.
         let preserved = |text: &str, stored: i32, fallback: i32, field: &'static str| {
             for candidate in [stored, fallback] {
-                if text == candidate.to_string() {
+                if updown_text_value(text) == Some(candidate) {
                     return Ok(candidate);
                 }
             }
@@ -670,7 +691,7 @@ impl PixelSearchDraft {
         } else {
             let lenient = |text: &str, stored: i32, fallback: i32| {
                 for candidate in [stored, fallback] {
-                    if text == candidate.to_string() {
+                    if updown_text_value(text) == Some(candidate) {
                         return candidate;
                     }
                 }
@@ -1273,8 +1294,10 @@ impl ImageRegionFields {
         // stored zero size left untouched is exempt (it is already
         // the command's search area); editing that field to zero
         // still rejects.
-        let untouched_w = stored.is_some_and(|r| self.width_text == r.width().to_string());
-        let untouched_h = stored.is_some_and(|r| self.height_text == r.height().to_string());
+        let untouched_w =
+            stored.is_some_and(|r| updown_text_value(&self.width_text) == Some(r.width()));
+        let untouched_h =
+            stored.is_some_and(|r| updown_text_value(&self.height_text) == Some(r.height()));
         if (w == 0 && !untouched_w) || (h == 0 && !untouched_h) {
             return Err(DialogReject::Message(INVALID_REGION_SIZE_MESSAGE));
         }
@@ -4531,6 +4554,78 @@ mod tests {
                 "search_rect={search_rect}"
             );
         }
+    }
+
+    #[test]
+    fn equivalent_spelling_of_stored_value_is_not_an_edit() {
+        // Preservation keyed on the exact load spelling treated an
+        // equivalent spelling of the stored value as an edit: a
+        // padded/leading-zero similarity clamped to the field bound,
+        // a lowercase out-of-range colour rejected outright, and a
+        // "00" zero width wedged on the size gate — all while the
+        // numeric value was identical to the stored one playback
+        // honours. A genuinely different value still clamps/rejects.
+        let cmd = FindImageCommand {
+            image_bytes: Some(test_bmp()),
+            foreground_window_only: false,
+            similarity: 150,
+            search_region: None,
+        };
+        let mut d = FindImageDraft::load(&cmd);
+        d.similarity_text = " 0150 ".into();
+        assert_eq!(d.build().unwrap().similarity, 150);
+        d.similarity_text = "0151".into();
+        assert_eq!(d.build().unwrap().similarity, 100);
+
+        let cmd = IfPixelColorCommand {
+            relative_coordinates: false,
+            x: 200_000,
+            y: 0,
+            color: 0xFFFF_FFFF,
+            not_equals: false,
+        };
+        let mut d = IfPixelColorDraft::load(&cmd);
+        d.x_text = "200000 ".into();
+        d.rgb_text = "ffffffff".into();
+        let built = d.build().unwrap();
+        assert_eq!((built.x, built.color), (200_000, 0xFFFF_FFFF));
+
+        for search_rect in [true, false] {
+            let cmd = FindPixelCommand {
+                color: 0xFF,
+                foreground_window_only: false,
+                search_in_rect: search_rect,
+                rectangle_to_search_in: Rect::new(200_000, 10, 300_000, 60),
+            };
+            let mut d = PixelSearchDraft::load_find_pixel(&cmd);
+            d.left_text = "+200000".into();
+            assert_eq!(
+                d.build_find_pixel().unwrap().rectangle_to_search_in,
+                Rect::new(200_000, 10, 300_000, 60),
+                "search_rect={search_rect}"
+            );
+        }
+
+        // Stored zero width respelled "00" keeps the size-gate
+        // exemption; an edited negative size still rejects.
+        let cmd = IfImageCommand {
+            image_bytes: Some(test_bmp()),
+            position_mouse_to_img: false,
+            similarity: 5,
+            not_found: false,
+            search_region: Some(Rect::new(10, 20, 10, 60)),
+        };
+        let mut d = IfImageDraft::load(&cmd);
+        d.region.width_text = "00".into();
+        assert_eq!(
+            d.build().unwrap().search_region,
+            Some(Rect::new(10, 20, 10, 60))
+        );
+        d.region.width_text = "-5".into();
+        assert_eq!(
+            d.build().err(),
+            Some(DialogReject::Message(INVALID_REGION_SIZE_MESSAGE))
+        );
     }
 
     #[test]
