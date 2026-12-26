@@ -7,6 +7,27 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-27 (merged head
+  70fd93e2, targeted green `-j1` on merged head: engine
+  lib open_url/window_op_refusal 11/0; slices also ran
+  open_url 10/0 and Xvfb window-op tests 2/0): OPEN URL
+  playback launch failures surfaced the bare backend
+  error with no address, so a macro with several OPEN
+  URL commands gave no way to tell which one failed;
+  the error now names the address, stop-gate silence
+  unchanged. Linux window operations (CLOSE/SWITCH/MOVE
+  WINDOW, IF WINDOW EXISTS/IN FOCUS) discarded every
+  X11 request result, so a refused operation or missing
+  atoms silently looked like "window not found"; requests
+  are now checked, refusals warn once naming the caption,
+  unavailable is distinct from not-found, and MOVE WINDOW
+  reports a window that disappears mid-operation.
+  Residuals: EWMH requests have no WM acknowledgement to
+  surface; macOS window-op warnings name the operation
+  but not the caption; real WM/desktop, Windows/macOS
+  runtime unverified; DOC-20; maintainer decisions,
+  glyph/halftone oracle.
+
+- Two more audit slices merged 2026-12-27 (merged head
   d754369e, targeted green `-j1` on merged head: engine
   lib delete_file/file_exists 19/0; slices also ran
   delete_file 5/0, file_exists 14/0): DELETE FILE's two
