@@ -2113,6 +2113,49 @@ impl Shared {
         self.register_playback_hotkeys_locked();
     }
 
+    /// Restore the WAIT FOR USER bracket after a command panic
+    /// unwound past it. The claim unregisters the playback chords,
+    /// stops pause-on-mouse polling and raises the waiting shadow
+    /// that makes `pause()` drop requests; only the resume tail
+    /// undoes that. A panic in the bracket, the arming, the wait
+    /// loop or the tail's host callback therefore stranded the
+    /// rest of the run with dead abort/pause chords and every
+    /// pause request silently dropped, even though the worker
+    /// reports the error and continues the macro. Keyed on the
+    /// shadow itself: it is only up while a wait bracket is
+    /// claimed on this worker, so a completed tail (shadow
+    /// cleared) never re-runs this. Mirrors the tail's restore
+    /// half — drain the wait chords, re-arm, restart polling,
+    /// clear the shadow, restore the status — minus the host
+    /// resume callback (the fault may have come from it) and the
+    /// tail sleep. A stop that already landed gets the tail's
+    /// stopped treatment: drain and clear only, leaving
+    /// chord/status fate to the `Finished` handlers. Each host
+    /// step is contained so a second fault cannot strand the
+    /// shadow again.
+    fn recover_wait_for_user_bracket(this: &Arc<Self>) {
+        if !this.waiting_for_user.load(Ordering::SeqCst) {
+            return;
+        }
+        this.quiet(|| this.drain_wait_user_unregisters());
+        let stopped = this.is_stopped.load(Ordering::SeqCst);
+        if !stopped {
+            this.quiet(|| this.resume_play_wait_for_user_hotkeys());
+            if this.is_stopped.load(Ordering::SeqCst) {
+                // A stop landed inside the re-arm: tear down what
+                // it armed, like the resume tail's re-check.
+                this.quiet(|| this.unregister_playback_chords());
+            } else {
+                this.quiet(|| Self::restart_mouse_pause_polling(this));
+            }
+        }
+        this.waiting_for_user.store(false, Ordering::SeqCst);
+        if !stopped && !this.is_stopped.load(Ordering::SeqCst) {
+            let status = this.play_status();
+            this.emit(PlaybackEvent::StatusChanged(status));
+        }
+    }
+
     /// `WinApi.TimeBeginPeriod(2)` — once per strip lifetime, not per
     /// run: a hotkey restart re-enters `start()` while the strip is
     /// still open, and C# never re-begins (the form ctor ran once).
@@ -3028,6 +3071,13 @@ fn worker_main_inner(this: Arc<Shared>, gen: u64) {
                 }
                 Ok(None) => {}
                 Err((message, error_jump)) => {
+                    // A panic that unwound past a claimed WAIT FOR
+                    // USER bracket left its teardown standing
+                    // (dead playback chords, pause requests
+                    // dropped); restore it before the error dialog
+                    // so abort/pause work while it is up and for
+                    // the rest of the run.
+                    Shared::recover_wait_for_user_bracket(&this);
                     this.playback_lock().show_message(&message);
                     if let Some(jump) = error_jump {
                         curr = jump;
@@ -6853,6 +6903,75 @@ mod tests {
                 .any(|t| t.starts_with("Playing...")),
             "Playing status flashed after stop inside the resume callback: {statuses:?}"
         );
+    }
+
+    /// A host fault inside the WAIT FOR USER resume callback must
+    /// not strand the run in the waiting state: the worker catches
+    /// the panic, reports it and continues the macro, so the
+    /// bracket the claim tore down (playback chords unregistered,
+    /// pause requests dropped while the waiting shadow is up,
+    /// pause-on-mouse polling stopped) has to be restored on that
+    /// error path too — otherwise abort/pause stay dead and every
+    /// later pause request is silently dropped for the rest of
+    /// the run, behind a stale "Waiting for user..." status.
+    #[test]
+    fn wait_for_user_resume_callback_panic_restores_bracket() {
+        let mut s = settings();
+        s.number_of_playbacks = 1;
+        let f = fixture(
+            s,
+            vec![
+                sc(WaitForUserCommand {
+                    wait_for_anything: false,
+                    key: 88,
+                    modifiers: HotkeyModifiers::ALT | HotkeyModifiers::CONTROL,
+                    pause_in_milliseconds: 0,
+                }),
+                delay(4000),
+            ],
+        );
+        *f.host.resume_hook.lock().unwrap() = Some(Box::new(|| {
+            panic!("resume callback boom");
+        }));
+        f.engine.start();
+        assert!(wait_for(
+            || f.host
+                .hotkeys
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(vk, _, _)| *vk == 88),
+            3000
+        ));
+        assert!(f.host.press_hotkey(88));
+        // The panic is reported and the macro continues into the
+        // DELAY; the waiting shadow must clear on the error path.
+        assert!(
+            wait_for(
+                || f.host
+                    .messages
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|m| m.contains("WAIT FOR USER")),
+                3000
+            ),
+            "wait panic was not reported: {:?}",
+            f.host.messages.lock().unwrap()
+        );
+        assert!(
+            wait_for(|| !f.engine.waiting_for_user(), 3000),
+            "waiting shadow stranded after resume callback panic"
+        );
+        // The playback chords are armed again: the pause chord
+        // (0x50) pauses the DELAY instead of being dead/dropped.
+        assert!(
+            f.host.press_hotkey(0x50),
+            "pause chord not re-armed after resume callback panic"
+        );
+        assert!(wait_for(|| f.engine.is_paused(), 3000));
+        f.engine.stop();
+        assert!(wait_for(|| !f.engine.worker_alive(), 5000));
     }
 
     /// A modal dialog suspending every chord while WAIT FOR USER
