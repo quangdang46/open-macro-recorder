@@ -53,7 +53,10 @@ use x11rb::protocol::xproto::{
 };
 use x11rb::rust_connection::RustConnection;
 
-use super::headless::HeadlessHost;
+use super::headless::{
+    linux_process_enumeration, linux_process_exists_checked_playback_from,
+    linux_process_exists_from, linux_process_list_enumeration_failure, HeadlessHost,
+};
 use super::linux_wayland::{PortalInjector, PortalStream, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT};
 use super::linux_wayland_capture::{
     PortalScreenCapture, PortalScreenCaptureState, PortalScreenCaptureStatus,
@@ -6482,9 +6485,18 @@ impl PlatformHost for LinuxHost {
         // warn-once GUI warning for an unevaluatable pattern
         // instead of the headless inner host's stderr-only log.
         // The warning is suppressed when a stop lands during
-        // enumeration/matching, like the window query above.
-        crate::backends::process_match::process_name_matches_warned(
-            &self.inner.process_names(),
+        // enumeration/matching, like the window query above. A
+        // failed/partial `/proc` scan with no match panics naming
+        // the searched process (a command error) instead of
+        // reporting a not-found the scan cannot support — unless
+        // a stop landed during the scan, which ends the wait
+        // quietly instead.
+        let enumeration = linux_process_enumeration();
+        if is_stopped() {
+            return false;
+        }
+        linux_process_exists_from(
+            enumeration,
             name,
             treat_as_regex,
             Some(&|key, msg| {
@@ -6498,20 +6510,36 @@ impl PlatformHost for LinuxHost {
         self.inner.process_exists_checked(name, treat_as_regex)
     }
     /// IF PROCESS EXISTS playback: checked matching, GUI warning.
+    /// `None` is the pattern only; a failed/partial `/proc` scan
+    /// with no match panics naming the searched process instead
+    /// of collapsing into the invalid-pattern `None`.
     fn process_exists_checked_for_playback(
         &self,
         name: &str,
         treat_as_regex: bool,
     ) -> Option<bool> {
-        crate::backends::process_match::process_name_matches_checked_warned(
-            &self.inner.process_names(),
+        linux_process_exists_checked_playback_from(
+            linux_process_enumeration(),
             name,
             treat_as_regex,
             Some(&|key, msg| self.warn_backend(key, msg)),
         )
     }
     fn process_names(&self) -> Vec<String> {
-        self.inner.process_names()
+        // The picker combo is populated on the UI thread: a
+        // failed/partial `/proc` scan degrades to the names that
+        // could be read plus a warn-once warning instead of a
+        // silently empty/incomplete list. A clean scan re-arms
+        // the warning.
+        let enumeration = linux_process_enumeration();
+        match &enumeration.failure {
+            None => self.forget_warning_keys(&["linux-process-list-unavailable"]),
+            Some(detail) => {
+                let (key, msg) = linux_process_list_enumeration_failure(detail);
+                self.warn_backend(key, msg);
+            }
+        }
+        enumeration.names
     }
     fn open_url(&self, url: &str) {
         self.inner.open_url(url);

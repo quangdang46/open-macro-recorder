@@ -199,6 +199,24 @@ impl PlatformHost for HeadlessHost {
     fn process_exists(&self, name: &str, treat_as_regex: bool) -> bool {
         crate::backends::windows::process::process_exists(name, treat_as_regex)
     }
+    #[cfg(windows)]
+    fn process_exists_checked(&self, name: &str, treat_as_regex: bool) -> Option<bool> {
+        crate::backends::windows::process::process_exists_checked(name, treat_as_regex)
+    }
+    // IF PROCESS EXISTS playback headless: the trait default would
+    // delegate to the btnTest checked variant above, collapsing a
+    // Toolhelp32 enumeration failure into the `None` the command
+    // layer reports as an invalid regular expression. The headless
+    // playback form panics naming the searched process instead,
+    // keeping `None` for the pattern only.
+    #[cfg(windows)]
+    fn process_exists_checked_for_playback(
+        &self,
+        name: &str,
+        treat_as_regex: bool,
+    ) -> Option<bool> {
+        crate::backends::windows::process::process_exists_checked_headless(name, treat_as_regex)
+    }
     #[cfg(target_os = "macos")]
     fn process_exists(&self, name: &str, treat_as_regex: bool) -> bool {
         crate::backends::macos::process::process_exists(name, treat_as_regex)
@@ -230,15 +248,23 @@ impl PlatformHost for HeadlessHost {
     // same real scan the cross-platform design null-delegate fallback provided.
     #[cfg(target_os = "linux")]
     fn process_names(&self) -> Vec<String> {
-        linux_process_names()
+        // Picker list: a failed or partial `/proc` scan degrades to
+        // the names that could be read plus a warn-once warning,
+        // never a silently empty/incomplete list that looks like
+        // the whole machine. A clean scan re-arms the warning.
+        let enumeration = linux_process_enumeration();
+        match &enumeration.failure {
+            None => super::linux::forget_pending_warning_key("linux-process-list-unavailable"),
+            Some(detail) => {
+                let (key, msg) = linux_process_list_enumeration_failure(detail);
+                super::linux::warn_pending_once(key, &format!("openrecorder: warning: {msg}"));
+            }
+        }
+        enumeration.names
     }
     #[cfg(target_os = "linux")]
     fn process_exists(&self, name: &str, treat_as_regex: bool) -> bool {
-        crate::backends::process_match::process_name_matches(
-            &linux_process_names(),
-            name,
-            treat_as_regex,
-        )
+        linux_process_exists_from(linux_process_enumeration(), name, treat_as_regex, None)
     }
     // Linux `OPEN WEBSITE`/`OPEN FILE`: the shell-launch semantics of
     // the other backends (Windows `ShellExecuteW`, macOS
@@ -472,10 +498,28 @@ impl PlatformHost for HeadlessHost {
     }
     #[cfg(target_os = "linux")]
     fn process_exists_checked(&self, name: &str, treat_as_regex: bool) -> Option<bool> {
-        crate::backends::process_match::process_name_matches_checked(
-            &linux_process_names(),
+        // Test-button variant: a failed/partial `/proc` scan with
+        // no match is could-not-determine (`None`), distinct from
+        // a clean not-found (`Some(false)`).
+        linux_process_exists_checked_from(linux_process_enumeration(), name, treat_as_regex)
+    }
+    // IF PROCESS EXISTS playback headless: the trait default would
+    // delegate to the Test-button checked variant above, collapsing
+    // a `/proc` scan failure into the `None` the command layer
+    // reports as an invalid regular expression. The playback form
+    // panics naming the searched process instead, keeping `None`
+    // for the pattern only.
+    #[cfg(target_os = "linux")]
+    fn process_exists_checked_for_playback(
+        &self,
+        name: &str,
+        treat_as_regex: bool,
+    ) -> Option<bool> {
+        linux_process_exists_checked_playback_from(
+            linux_process_enumeration(),
             name,
             treat_as_regex,
+            None,
         )
     }
 }
@@ -2105,50 +2149,330 @@ fn run_launcher_stoppable(
     }
 }
 
-/// `/proc/<pid>/comm` names — the closest Linux analogue of
-/// `Process.ProcessName` (exe basename, no extension). Entries that
-/// vanish mid-scan are skipped. `comm` is kernel-truncated to 15
-/// bytes, so a long-named binary (`verylongprocessname123`) used to
-/// appear — and only match — as its 15-byte prefix; when the
-/// `/proc/<pid>/exe` basename proves the truncation (comm is exactly
-/// its first 15 bytes) the full basename is reported instead. The
-/// prefix proof keeps interpreter/script semantics intact: a process
-/// whose comm was set independently (script name, `prctl` rename)
-/// still reports comm unless it is precisely a truncated exe name.
+/// One `/proc` scan: the names that could be read, plus the first
+/// failure that makes the list incomplete, if any. A scan failure
+/// must never read as "no processes": an unreadable or missing
+/// `/proc`, an entry that cannot be read, another user's `comm`
+/// refused under restricted visibility, or a `hidepid` mount hiding
+/// other users' processes entirely all mean a not-found answer
+/// cannot be trusted. Callers shape the failure per surface (see
+/// the `linux_process_exists*_from` helpers and the picker legs).
 #[cfg(target_os = "linux")]
-fn linux_process_names() -> Vec<String> {
-    let Ok(entries) = std::fs::read_dir("/proc") else {
-        return Vec::new();
+pub(super) struct LinuxProcessEnumeration {
+    pub(super) names: Vec<String>,
+    pub(super) failure: Option<String>,
+}
+
+/// Scan the real `/proc`. See [`linux_process_enumeration_in`].
+#[cfg(target_os = "linux")]
+pub(super) fn linux_process_enumeration() -> LinuxProcessEnumeration {
+    linux_process_enumeration_in(std::path::Path::new("/proc"))
+}
+
+/// `/proc/<pid>/comm` names under `root` — the closest Linux
+/// analogue of an exe basename with no extension. Entries that
+/// vanish mid-scan are skipped silently (their `comm` read reports
+/// not-found); any other read failure is recorded in
+/// [`LinuxProcessEnumeration::failure`] while the names already
+/// collected are kept, so a match found before a partway failure
+/// still counts. `comm` is kernel-truncated to 15 bytes, so a
+/// long-named binary (`verylongprocessname123`) used to appear —
+/// and only match — as its 15-byte prefix; when the
+/// `/proc/<pid>/exe` basename proves the truncation (comm is
+/// exactly its first 15 bytes) the full basename is reported
+/// instead. The prefix proof keeps interpreter/script semantics
+/// intact: a process whose comm was set independently (script
+/// name, `prctl` rename) still reports comm unless it is precisely
+/// a truncated exe name.
+#[cfg(target_os = "linux")]
+fn linux_process_enumeration_in(root: &std::path::Path) -> LinuxProcessEnumeration {
+    let mut failure: Option<String> = None;
+    let mut note_failure = |detail: String| {
+        if failure.is_none() {
+            failure = Some(detail);
+        }
     };
-    entries
-        .filter_map(|e| {
-            let pid = e.ok()?.file_name();
-            let pid = pid.to_string_lossy();
-            if !pid.bytes().all(|b| b.is_ascii_digit()) {
-                return None;
+    let entries = match std::fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(e) => {
+            return LinuxProcessEnumeration {
+                names: Vec::new(),
+                failure: Some(format!("reading {} failed: {e}", root.display())),
+            };
+        }
+    };
+    let mut names = Vec::new();
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) => {
+                note_failure(format!(
+                    "reading an entry in {} failed: {e}",
+                    root.display()
+                ));
+                continue;
             }
-            let comm = std::fs::read(format!("/proc/{pid}/comm")).ok()?;
-            // A zombie/dead process has exited — only its exit status
-            // lingers until the parent reaps it, but `comm` stays
-            // readable, so without this check `WAIT FOR PROCESS ...
-            // disappear` hangs until the parent wait()s (never, for a
-            // long-running parent that doesn't reap). An unreadable
-            // stat keeps the process: dropping a live one on a
-            // transient read failure is the worse error.
-            if let Ok(stat) = std::fs::read(format!("/proc/{pid}/stat")) {
-                if linux_process_state_is_dead(&stat) {
-                    return None;
-                }
+        };
+        let pid = entry.file_name();
+        let pid = pid.to_string_lossy();
+        if pid.is_empty() || !pid.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let comm = match std::fs::read(root.join(&*pid).join("comm")) {
+            Ok(comm) => comm,
+            // Vanished between listing and reading: a normal race,
+            // not an incomplete scan.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                note_failure(format!("reading {}/{pid}/comm failed: {e}", root.display()));
+                continue;
             }
-            let exe = std::fs::read_link(format!("/proc/{pid}/exe")).ok();
-            linux_process_name(&comm, exe.as_deref())
-        })
-        .collect()
+        };
+        // A zombie/dead process has exited — only its exit status
+        // lingers until the parent reaps it, but `comm` stays
+        // readable, so without this check `WAIT FOR PROCESS ...
+        // disappear` hangs until the parent wait()s (never, for a
+        // long-running parent that doesn't reap). An unreadable
+        // stat keeps the process: dropping a live one on a
+        // transient read failure is the worse error.
+        if let Ok(stat) = std::fs::read(root.join(&*pid).join("stat")) {
+            if linux_process_state_is_dead(&stat) {
+                continue;
+            }
+        }
+        let exe = std::fs::read_link(root.join(&*pid).join("exe")).ok();
+        if let Some(name) = linux_process_name(&comm, exe.as_deref()) {
+            names.push(name);
+        }
+    }
+    if failure.is_none() {
+        // A `hidepid` mount can hide other users' pid directories
+        // from the listing itself, leaving no read error to record
+        // above; the mount options are the only evidence the scan
+        // is incomplete.
+        if let Ok(mounts) = std::fs::read_to_string(root.join("mounts")) {
+            let (euid, groups) = linux_euid_and_groups();
+            failure = linux_proc_hidepid_restriction(&mounts, root, euid, &groups);
+        }
+    }
+    LinuxProcessEnumeration { names, failure }
+}
+
+/// Effective uid plus effective/supplementary gids, for the
+/// `hidepid` gid-exception check.
+#[cfg(target_os = "linux")]
+fn linux_euid_and_groups() -> (u32, Vec<u32>) {
+    // SAFETY: geteuid/getegid/getgroups have no preconditions; the
+    // getgroups buffer is sized from a first sizing call and only
+    // the returned count is read back.
+    unsafe {
+        let euid = libc::geteuid();
+        let mut groups = vec![libc::getegid()];
+        let count = libc::getgroups(0, std::ptr::null_mut());
+        if count > 0 {
+            let mut buf = vec![0 as libc::gid_t; count as usize];
+            let filled = libc::getgroups(count, buf.as_mut_ptr());
+            if filled > 0 {
+                groups.extend_from_slice(&buf[..filled as usize]);
+            }
+        }
+        (euid, groups)
+    }
+}
+
+/// Detail text when the proc mount at `root` restricts process
+/// visibility for this user: a `hidepid` value above 0 hides other
+/// users' processes (from access, and at 2+ from the listing too),
+/// unless the caller is root or in the mount's `gid` exception
+/// group. Pure over the mounts text so it is testable without a
+/// restricted mount. `None` when visibility is unrestricted or no
+/// proc mount at `root` is listed.
+#[cfg(target_os = "linux")]
+fn linux_proc_hidepid_restriction(
+    mounts: &str,
+    root: &std::path::Path,
+    euid: u32,
+    groups: &[u32],
+) -> Option<String> {
+    if euid == 0 {
+        return None;
+    }
+    let root = root.to_string_lossy();
+    for line in mounts.lines() {
+        let mut fields = line.split_whitespace();
+        let (_source, mountpoint, fstype, options) = (
+            fields.next()?,
+            fields.next()?,
+            fields.next()?,
+            fields.next()?,
+        );
+        if fstype != "proc" || mountpoint != root {
+            continue;
+        }
+        let mut hidepid: Option<&str> = None;
+        let mut gid_exception: Option<u32> = None;
+        for option in options.split(',') {
+            if let Some(value) = option.strip_prefix("hidepid=") {
+                hidepid = Some(value);
+            } else if let Some(value) = option.strip_prefix("gid=") {
+                gid_exception = value.parse().ok();
+            }
+        }
+        let hidepid = hidepid?;
+        if matches!(hidepid, "0" | "off") {
+            return None;
+        }
+        if gid_exception.is_some_and(|gid| groups.contains(&gid)) {
+            return None;
+        }
+        return Some(format!(
+            "{} is mounted with hidepid={hidepid}, so other users' \
+             processes are hidden from this scan",
+            root
+        ));
+    }
+    None
+}
+
+/// Command-error text for a failed `/proc` scan during a lookup of
+/// `searched`: the scan detail alone does not say which process
+/// was being checked, and the failure must read as neither a plain
+/// "process not found" nor an invalid pattern — IF PROCESS EXISTS
+/// reports only the checked matcher's `None` as an invalid regular
+/// expression, so a scan failure has to travel as this throw
+/// instead of collapsing into that `None`.
+#[cfg(target_os = "linux")]
+pub(super) fn linux_process_enumeration_failure(searched: Option<&str>, detail: &str) -> String {
+    match searched {
+        Some(name) => format!(
+            "could not check whether process {name:?} exists: the process \
+             list could not be enumerated ({detail}) — this is not a \
+             \"process not found\" result"
+        ),
+        None => format!(
+            "the process list could not be enumerated ({detail}) — this \
+             is not a \"process not found\" result"
+        ),
+    }
+}
+
+/// Warn-once `(key, message)` for the edit-dialog process-picker
+/// list when the `/proc` scan fails or is partial: the names that
+/// could be read plus this warning instead of a silently empty or
+/// incomplete list that looks like the whole machine.
+#[cfg(target_os = "linux")]
+pub(super) fn linux_process_list_enumeration_failure(detail: &str) -> (&'static str, String) {
+    (
+        "linux-process-list-unavailable",
+        format!(
+            "the process list is unavailable ({detail}) — process-picker \
+             lists may be incomplete, so type the process name by hand"
+        ),
+    )
+}
+
+/// Unchecked lookup (WAIT FOR PROCESS polls this) over one scan: a
+/// match collected before a partway failure still counts; no match
+/// plus a failure panics naming the searched process instead of
+/// reporting a not-found the scan cannot support.
+#[cfg(target_os = "linux")]
+pub(super) fn linux_process_exists_from(
+    enumeration: LinuxProcessEnumeration,
+    searched: &str,
+    treat_as_regex: bool,
+    warn: Option<&dyn Fn(&str, String)>,
+) -> bool {
+    if let Some(detail) = &enumeration.failure {
+        if enumeration.names.is_empty() {
+            panic!(
+                "{}",
+                linux_process_enumeration_failure(Some(searched), detail)
+            );
+        }
+    }
+    let found = crate::backends::process_match::process_name_matches_warned(
+        &enumeration.names,
+        searched,
+        treat_as_regex,
+        warn,
+    );
+    if !found {
+        if let Some(detail) = &enumeration.failure {
+            panic!(
+                "{}",
+                linux_process_enumeration_failure(Some(searched), detail)
+            );
+        }
+    }
+    found
+}
+
+/// Test-button checked lookup over one scan: `None` is
+/// could-not-determine — an invalid pattern, or a failed/partial
+/// scan with no match — distinct from a clean not-found
+/// `Some(false)` and from a match collected before a partway
+/// failure, `Some(true)`.
+#[cfg(target_os = "linux")]
+fn linux_process_exists_checked_from(
+    enumeration: LinuxProcessEnumeration,
+    searched: &str,
+    treat_as_regex: bool,
+) -> Option<bool> {
+    if enumeration.failure.is_some() && enumeration.names.is_empty() {
+        return None;
+    }
+    match crate::backends::process_match::process_name_matches_checked(
+        &enumeration.names,
+        searched,
+        treat_as_regex,
+    ) {
+        Some(false) if enumeration.failure.is_some() => None,
+        result => result,
+    }
+}
+
+/// IF PROCESS EXISTS playback lookup over one scan: `None` means
+/// an unevaluatable pattern only. A failed/partial scan with no
+/// match panics naming the searched process, so the playback
+/// error reports the real cause instead of blaming the pattern,
+/// and never as a silent not-found.
+#[cfg(target_os = "linux")]
+pub(super) fn linux_process_exists_checked_playback_from(
+    enumeration: LinuxProcessEnumeration,
+    searched: &str,
+    treat_as_regex: bool,
+    warn: Option<&dyn Fn(&str, String)>,
+) -> Option<bool> {
+    if let Some(detail) = &enumeration.failure {
+        if enumeration.names.is_empty() {
+            panic!(
+                "{}",
+                linux_process_enumeration_failure(Some(searched), detail)
+            );
+        }
+    }
+    match crate::backends::process_match::process_name_matches_checked_warned(
+        &enumeration.names,
+        searched,
+        treat_as_regex,
+        warn,
+    ) {
+        Some(false) => {
+            if let Some(detail) = &enumeration.failure {
+                panic!(
+                    "{}",
+                    linux_process_enumeration_failure(Some(searched), detail)
+                );
+            }
+            Some(false)
+        }
+        result => result,
+    }
 }
 
 /// One process name from its raw `comm` bytes (newline-terminated,
 /// possibly truncated mid-UTF-8 at 15 bytes) and optional exe path.
-/// See [`linux_process_names`] for the truncation-proof rule.
+/// See [`linux_process_enumeration_in`] for the truncation-proof rule.
 #[cfg(target_os = "linux")]
 fn linux_process_name(comm: &[u8], exe: Option<&std::path::Path>) -> Option<String> {
     // `/proc/<pid>/comm` is the exact name plus ONE trailing newline.
@@ -2540,6 +2864,241 @@ mod tests {
             Some("my app ")
         );
         assert_eq!(linux_process_name(b"  \n", None).as_deref(), Some("  "));
+    }
+
+    /// Fake proc root for the enumeration tests: unique per test
+    /// (tests run in parallel), removed on drop.
+    #[cfg(target_os = "linux")]
+    struct FakeProcRoot(std::path::PathBuf);
+
+    #[cfg(target_os = "linux")]
+    impl FakeProcRoot {
+        fn new(tag: &str) -> Self {
+            let root = std::env::temp_dir().join(format!(
+                "openrecorder-fake-proc-{tag}-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(&root).unwrap();
+            Self(root)
+        }
+
+        fn add_process(&self, pid: &str, comm: &str) {
+            let dir = self.0.join(pid);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("comm"), format!("{comm}\n")).unwrap();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Drop for FakeProcRoot {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Panic message of a lookup that must throw, for asserting it
+    /// names the searched process and the scan failure.
+    #[cfg(target_os = "linux")]
+    fn linux_lookup_panic_message(run: impl FnOnce()) -> String {
+        let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run))
+            .expect_err("lookup must panic on a failed scan");
+        payload
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| payload.downcast_ref::<&str>().map(|s| s.to_string()))
+            .unwrap_or_default()
+    }
+
+    /// Regression: an unreadable/missing `/proc` used to scan as an
+    /// empty list, so every lookup read as a plain not-found (and
+    /// the picker as a machine with no processes). The failure is
+    /// now distinct on every surface: playback lookups throw
+    /// naming the searched process, the Test-button variant is
+    /// could-not-determine, and neither reads as an invalid
+    /// pattern.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_missing_proc_is_enumeration_failure_not_not_found() {
+        let root = FakeProcRoot::new("missing");
+        let missing = root.0.join("no-such-proc");
+        let enumeration = linux_process_enumeration_in(&missing);
+        assert!(enumeration.names.is_empty());
+        let detail = enumeration.failure.clone().expect("scan failure recorded");
+        assert!(detail.contains("no-such-proc"), "{detail}");
+
+        // Test-button variant: could-not-determine, not Some(false).
+        assert_eq!(
+            linux_process_exists_checked_from(
+                linux_process_enumeration_in(&missing),
+                "sleep",
+                false
+            ),
+            None
+        );
+        // Playback checked variant: throws naming the process; the
+        // `None` invalid-pattern signal is not used for this.
+        let msg = linux_lookup_panic_message(|| {
+            let _ = linux_process_exists_checked_playback_from(
+                linux_process_enumeration_in(&missing),
+                "sleep",
+                false,
+                None,
+            );
+        });
+        assert!(msg.contains("\"sleep\""), "{msg}");
+        assert!(msg.contains("could not be enumerated"), "{msg}");
+        assert!(msg.contains("not a \"process not found\""), "{msg}");
+        assert!(!msg.contains("regular expression"), "{msg}");
+        // Unchecked lookup (WAIT FOR PROCESS): same throw.
+        let msg = linux_lookup_panic_message(|| {
+            let _ = linux_process_exists_from(
+                linux_process_enumeration_in(&missing),
+                "sleep",
+                false,
+                None,
+            );
+        });
+        assert!(msg.contains("\"sleep\""), "{msg}");
+        // Picker warning: own key, names the failure, says the
+        // list may be incomplete instead of silently empty.
+        let (key, msg) = linux_process_list_enumeration_failure(&detail);
+        assert_eq!(key, "linux-process-list-unavailable");
+        assert!(msg.contains("no-such-proc"), "{msg}");
+        assert!(msg.contains("may be incomplete"), "{msg}");
+    }
+
+    /// A partway failure (one process's `comm` unreadable, as
+    /// restricted visibility causes for other users' processes)
+    /// keeps the names already collected: a match among them still
+    /// counts, a no-match is could-not-determine / a throw rather
+    /// than a trusted not-found, and an invalid pattern stays the
+    /// pattern error. A pid that merely vanished mid-scan (no
+    /// `comm`) is a normal race and records no failure.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_partial_proc_scan_keeps_matches_and_flags_no_match() {
+        let root = FakeProcRoot::new("partial");
+        root.add_process("111", "alpha");
+        // Unreadable comm: a directory where the file belongs
+        // (permission bits would not refuse the test runner).
+        std::fs::create_dir_all(root.0.join("222").join("comm")).unwrap();
+        // Vanished mid-scan: pid directory without comm.
+        std::fs::create_dir_all(root.0.join("333")).unwrap();
+        // Non-pid entries are not processes.
+        std::fs::write(root.0.join("uptime"), "1.0 2.0\n").unwrap();
+
+        let enumeration = linux_process_enumeration_in(&root.0);
+        assert_eq!(enumeration.names, ["alpha"]);
+        let detail = enumeration.failure.expect("partial failure recorded");
+        assert!(detail.contains("222/comm"), "{detail}");
+
+        // Match collected before the failure still counts.
+        assert!(linux_process_exists_from(
+            linux_process_enumeration_in(&root.0),
+            "alpha",
+            false,
+            None
+        ));
+        assert_eq!(
+            linux_process_exists_checked_playback_from(
+                linux_process_enumeration_in(&root.0),
+                "alpha",
+                false,
+                None
+            ),
+            Some(true)
+        );
+        // No match on a partial scan: not a trusted not-found.
+        assert_eq!(
+            linux_process_exists_checked_from(linux_process_enumeration_in(&root.0), "beta", false),
+            None
+        );
+        let msg = linux_lookup_panic_message(|| {
+            let _ = linux_process_exists_checked_playback_from(
+                linux_process_enumeration_in(&root.0),
+                "beta",
+                false,
+                None,
+            );
+        });
+        assert!(msg.contains("\"beta\""), "{msg}");
+        // Invalid pattern on a partial scan stays the pattern
+        // error (`None`), not the enumeration throw.
+        assert_eq!(
+            linux_process_exists_checked_playback_from(
+                linux_process_enumeration_in(&root.0),
+                "([",
+                true,
+                None
+            ),
+            None
+        );
+
+        // Clean scan (vanished pid only): no failure, plain
+        // not-found and invalid-pattern answers unchanged.
+        let clean = FakeProcRoot::new("clean");
+        clean.add_process("111", "alpha");
+        std::fs::create_dir_all(clean.0.join("333")).unwrap();
+        let enumeration = linux_process_enumeration_in(&clean.0);
+        assert_eq!(enumeration.names, ["alpha"]);
+        assert_eq!(enumeration.failure, None);
+        assert_eq!(
+            linux_process_exists_checked_playback_from(
+                linux_process_enumeration_in(&clean.0),
+                "beta",
+                false,
+                None
+            ),
+            Some(false)
+        );
+        assert_eq!(
+            linux_process_exists_checked_playback_from(
+                linux_process_enumeration_in(&clean.0),
+                "([",
+                true,
+                None
+            ),
+            None
+        );
+    }
+
+    /// `hidepid` hides other users' processes with no read error
+    /// to record (at 2+ they leave the listing entirely), so the
+    /// mount options decide whether the scan is complete — except
+    /// for root and the mount's gid exception group.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_hidepid_mount_restricts_enumeration() {
+        let root = std::path::Path::new("/proc");
+        let mounts = "proc /proc proc rw,nosuid,nodev,noexec,relatime,hidepid=2,gid=1001 0 0\n";
+        let detail = linux_proc_hidepid_restriction(mounts, root, 1000, &[1000])
+            .expect("hidepid=2 restricts a non-member user");
+        assert!(detail.contains("hidepid=2"), "{detail}");
+        // Root and gid-exception members see every process.
+        assert_eq!(linux_proc_hidepid_restriction(mounts, root, 0, &[0]), None);
+        assert_eq!(
+            linux_proc_hidepid_restriction(mounts, root, 1000, &[1000, 1001]),
+            None
+        );
+        // hidepid off/0 and other mounts do not restrict.
+        for mounts in [
+            "proc /proc proc rw,relatime 0 0\n",
+            "proc /proc proc rw,hidepid=0 0 0\n",
+            "proc /proc proc rw,hidepid=off 0 0\n",
+            "proc /proc/sys proc rw,hidepid=2 0 0\n",
+            "sysfs /sys sysfs rw,hidepid=2 0 0\n",
+        ] {
+            assert_eq!(
+                linux_proc_hidepid_restriction(mounts, root, 1000, &[1000]),
+                None,
+                "{mounts}"
+            );
+        }
+        // hidepid=1 (access hidden, listing kept) restricts too;
+        // the unreadable comm reads usually record it first.
+        let mounts = "proc /proc proc rw,hidepid=1 0 0\n";
+        assert!(linux_proc_hidepid_restriction(mounts, root, 1000, &[1000]).is_some());
     }
 
     /// A zombie has exited — only its exit status lingers until the
