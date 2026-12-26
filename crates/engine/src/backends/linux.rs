@@ -3293,6 +3293,13 @@ fn lock_failure_warning(error: &str) -> String {
     )
 }
 
+/// Playback-error text for a failed DIAL-UP/VPN activation:
+/// name the connection before the helper detail, like the
+/// Windows dial arm names its entry.
+fn vpn_connect_failure(name: &str, error: &str) -> String {
+    format!("could not connect to {name:?}: {error}")
+}
+
 /// XFixes cursor names that mean the hourglass (see
 /// `LinuxHost::is_wait_cursor`). Pure for unit tests.
 fn is_wait_cursor_name(name: &[u8]) -> bool {
@@ -6704,7 +6711,12 @@ impl PlatformHost for LinuxHost {
             match already_active {
                 None => return,
                 Some(true) => {}
-                Some(false) if !is_stopped() => panic!("{e}"),
+                // Name the connection, like the Windows dial arm:
+                // the helper error alone ("failed to run nmcli:
+                // ...", a bare exit status, a timeout) identifies
+                // none of a macro's several DIAL-UP/VPN commands
+                // when nmcli prints nothing.
+                Some(false) if !is_stopped() => panic!("{}", vpn_connect_failure(name, &e)),
                 Some(false) => {}
             }
         }
@@ -8067,6 +8079,19 @@ mod tests {
             "failure report waited on grandchild stderr: {:?}",
             start.elapsed()
         );
+    }
+
+    #[test]
+    fn vpn_connect_failure_names_the_connection() {
+        // The helper error alone ("failed to run nmcli: ...",
+        // "nmcli exited with exit status: 4", a timeout) names no
+        // connection when nmcli prints nothing, so a macro dialing
+        // several connections cannot tell which one failed — the
+        // Windows arm already names the entry. Keep the helper
+        // detail after the name.
+        let msg = vpn_connect_failure("Office VPN", "nmcli exited with exit status: 4");
+        assert!(msg.contains("Office VPN"), "{msg}");
+        assert!(msg.contains("nmcli exited with exit status: 4"), "{msg}");
     }
 
     #[test]
