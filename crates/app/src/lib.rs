@@ -768,10 +768,15 @@ pub fn parse_commands_tolerant(text: &str) -> TolerantParseOutcome {
 /// replaced, or changed in place since the snapshot. The
 /// application-binary and hard-link guards run regardless.
 ///
-/// [`CompileOutputExpectation::any`] is the `--force` form: the
-/// caller pre-authorized replacing whatever is there, so no
-/// identity check applies (the application-binary / hard-link
-/// guards still do).
+/// [`CompileOutputExpectation::any_for`] is the `--force` form:
+/// the caller pre-authorized replacing whatever file is there,
+/// so no identity check applies (the application-binary /
+/// hard-link guards still do) — but the symlink-resolved target
+/// is still pinned, because the rename lands on the target
+/// resolved when the compile starts: a link retargeted during
+/// the tmp write would otherwise report success for the output
+/// path while the exe landed on the old target and the link
+/// pointed at an untouched different file.
 ///
 /// Residual race, stated plainly: when the snapshot found no
 /// file, the final rename is a no-replace rename
@@ -794,13 +799,25 @@ pub struct CompileOutputExpectation {
 
 #[derive(Debug, Clone)]
 enum CompileOutputState {
-    /// `--force`: replace whatever occupies the output.
-    Any,
-    /// The output could not be resolved or stat'ed at capture
-    /// time (symlink loop, permission error): no identity check
-    /// is possible, and the compile's own guards / rename surface
-    /// the real error.
-    Unknown,
+    /// `--force`: replace whatever file occupies the output.
+    /// `effective` pins the symlink-resolved target the rename
+    /// must land on when it could be resolved at capture time,
+    /// so a retargeted link is refused instead of the exe
+    /// landing on the old target under a success message for
+    /// the link path; `None` (the path-less
+    /// [`CompileOutputExpectation::any`]) pins nothing.
+    Any {
+        effective: Option<std::path::PathBuf>,
+    },
+    /// The output could not be stat'ed at capture time
+    /// (permission error): no identity check is possible, and
+    /// the compile's own guards / rename surface the real
+    /// error. A resolved target is still pinned like `Any`;
+    /// a symlink loop resolves to nothing and stays `None`
+    /// (the verify-time resolve then errors cleanly).
+    Unknown {
+        effective: Option<std::path::PathBuf>,
+    },
     /// No file at the (symlink-resolved) output when captured.
     Missing { effective: std::path::PathBuf },
     /// A file existed when captured; only that exact file —
@@ -831,18 +848,35 @@ impl CompileOutputExpectation {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                     CompileOutputState::Missing { effective }
                 }
-                Err(_) => CompileOutputState::Unknown,
+                Err(_) => CompileOutputState::Unknown {
+                    effective: Some(effective),
+                },
             },
-            Err(_) => CompileOutputState::Unknown,
+            Err(_) => CompileOutputState::Unknown { effective: None },
         };
         Self { state }
     }
 
-    /// No identity check: replace whatever occupies the output
-    /// (the CLI `--force` form).
+    /// No identity check: replace whatever occupies the output.
+    /// Prefer [`CompileOutputExpectation::any_for`] when the
+    /// output path is known, so a retargeted symlink is still
+    /// refused.
     pub fn any() -> Self {
         Self {
-            state: CompileOutputState::Any,
+            state: CompileOutputState::Any { effective: None },
+        }
+    }
+
+    /// The CLI `--force` form for a known `output`: replace
+    /// whatever file occupies it, but pin the symlink-resolved
+    /// target as it is right now — a link retargeted after this
+    /// snapshot fails the compile instead of the rename landing
+    /// on the old target while success is reported for the link.
+    pub fn any_for(output: &Path) -> Self {
+        Self {
+            state: CompileOutputState::Any {
+                effective: eng::resolve_symlink_target(output).ok(),
+            },
         }
     }
 
@@ -862,7 +896,27 @@ impl CompileOutputExpectation {
         let effective = eng::resolve_symlink_target(output)
             .with_context(|| format!("cannot write {}", bounded_path_line(output)))?;
         let (captured_effective, captured) = match &self.state {
-            CompileOutputState::Any | CompileOutputState::Unknown => {
+            CompileOutputState::Any { effective: pinned }
+            | CompileOutputState::Unknown { effective: pinned } => {
+                // No identity check, but a pinned resolved target
+                // must still be where the rename would land: the
+                // tmp exe is written next to the target resolved
+                // at compile start, so a link retargeted since
+                // the snapshot would leave the exe on the old
+                // target and report success for a link that now
+                // points elsewhere.
+                if let Some(pinned) = pinned {
+                    if !paths_eq(
+                        &normalized_absolute(&effective),
+                        &normalized_absolute(pinned),
+                    ) {
+                        bail!(
+                            "output changed since the overwrite check: {} — \
+                             re-run to confirm overwriting the current file",
+                            bounded_path_line(output)
+                        );
+                    }
+                }
                 return Ok((effective, false));
             }
             CompileOutputState::Missing { effective } => (effective, None),
@@ -6096,6 +6150,65 @@ mod tests {
             "unexpected error: {msg}"
         );
         assert_eq!(std::fs::read(&target_b).unwrap(), b"TARGET-B-UNTOUCHED");
+        std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    /// `--force` pre-authorizes replacing whatever file occupies
+    /// the output, but not landing the exe somewhere else: the
+    /// rename goes to the symlink target resolved when the
+    /// compile starts, so a link retargeted after the force
+    /// decision (while the prompt-free compile writes the tmp
+    /// exe) used to report success for the output path while
+    /// the compiled exe landed on the OLD target and the link
+    /// now pointed at an untouched different file. The force
+    /// snapshot must pin the resolved target and refuse a
+    /// retarget, leaving both targets untouched; an unchanged
+    /// link still compiles onto its target.
+    #[cfg(unix)]
+    #[test]
+    fn compile_force_expectation_rejects_retargeted_link() {
+        let tmp =
+            std::env::temp_dir().join(format!("or_compile_force_link_{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let runner = fake_runner_template(&tmp);
+        let commands = eng::mcr::parse_commands("DELAY : 1\n").unwrap();
+        let settings = eng::CompiledExeSettings::default();
+
+        let target_a = tmp.join("a.exe");
+        let target_b = tmp.join("b.exe");
+        std::fs::write(&target_a, b"TARGET-A").unwrap();
+        std::fs::write(&target_b, b"TARGET-B-UNTOUCHED").unwrap();
+        let out = tmp.join("out.exe");
+        std::os::unix::fs::symlink(&target_a, &out).unwrap();
+        let expectation = CompileOutputExpectation::any_for(&out);
+        std::fs::remove_file(&out).unwrap();
+        std::os::unix::fs::symlink(&target_b, &out).unwrap();
+        let err = compile_commands_with_expectation(
+            &commands,
+            &out,
+            &runner,
+            &settings,
+            true,
+            &expectation,
+        )
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("changed"),
+            "unexpected error: {err:#}"
+        );
+        assert_eq!(std::fs::read(&target_a).unwrap(), b"TARGET-A");
+        assert_eq!(std::fs::read(&target_b).unwrap(), b"TARGET-B-UNTOUCHED");
+
+        // Unchanged link under force: compiles onto the target,
+        // link itself stays a link.
+        let expectation = CompileOutputExpectation::any_for(&out);
+        compile_commands_with_expectation(&commands, &out, &runner, &settings, true, &expectation)
+            .unwrap();
+        assert_ne!(std::fs::read(&target_b).unwrap(), b"TARGET-B-UNTOUCHED");
+        assert!(std::fs::symlink_metadata(&out)
+            .unwrap()
+            .file_type()
+            .is_symlink());
         std::fs::remove_dir_all(&tmp).ok();
     }
 

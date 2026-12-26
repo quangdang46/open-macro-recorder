@@ -210,6 +210,12 @@ fn parse_bool_flag(value: &str, flag: &str) -> Result<bool> {
 /// instead of erroring or blocking on an answer to a question nobody
 /// saw; `--force` is the explicit escape. A stdin read error declines
 /// the same way EOF does, rather than surfacing as a raw I/O error.
+///
+/// A symlinked output keeps the link and replaces its target (the
+/// compile rename lands on the resolved path), so the prompt names
+/// that target too: naming only the link asked the user to confirm
+/// replacing `out.exe` while the file actually destroyed was the
+/// differently-named target.
 fn confirm_overwrite<R: BufRead, W: Write>(
     output: &Path,
     force: bool,
@@ -219,10 +225,18 @@ fn confirm_overwrite<R: BufRead, W: Write>(
     if force || !output.exists() {
         return true;
     }
+    let target_note = match eng::resolve_symlink_target(output) {
+        Ok(target) if target != output => format!(
+            " (symlink to {})",
+            app::bounded_display_line(&target.display().to_string())
+        ),
+        _ => String::new(),
+    };
     if writeln!(
         stderr,
-        "output {} already exists — overwrite? [y/N] ",
-        app::bounded_display_line(&output.display().to_string())
+        "output {}{} already exists — overwrite? [y/N] ",
+        app::bounded_display_line(&output.display().to_string()),
+        target_note
     )
     .and_then(|()| stderr.flush())
     .is_err()
@@ -916,9 +930,12 @@ fn run_args_with_reader_cap<R: BufRead, W: Write>(
     // created after a "no existing output" check — or swapped
     // in while the user reads the prompt — fails the compile
     // instead of being clobbered unasked. `--force`
-    // pre-authorizes replacing whatever is there.
+    // pre-authorizes replacing whatever file is there, but
+    // still pins the symlink-resolved target so a retargeted
+    // link cannot land the exe on the old target under a
+    // success message for the link path.
     let expectation = if args.force {
-        app::CompileOutputExpectation::any()
+        app::CompileOutputExpectation::any_for(&output)
     } else {
         app::CompileOutputExpectation::capture(&output)
     };
@@ -1238,6 +1255,40 @@ mod tests {
             &mut Vec::new()
         ));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A symlinked `-o` keeps the link and replaces its TARGET
+    /// (the compile rename lands on the resolved path), so the
+    /// overwrite prompt must name that target: naming only the
+    /// link asked the user to confirm replacing `out.exe` while
+    /// the file actually destroyed was the differently-named
+    /// target. A plain existing output keeps the plain prompt.
+    #[cfg(unix)]
+    #[test]
+    fn confirm_overwrite_names_symlink_target() {
+        use std::io::Cursor;
+        let dir =
+            std::env::temp_dir().join(format!("or_compile_confirm_link_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("important.txt");
+        std::fs::write(&target, b"IMPORTANT").unwrap();
+        let link = dir.join("out.exe");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let mut err = Vec::new();
+        assert!(!confirm_overwrite(
+            &link,
+            false,
+            &mut Cursor::new(b"n\n"),
+            &mut err
+        ));
+        let prompt = String::from_utf8_lossy(&err).into_owned();
+        assert!(
+            prompt.contains(&target.display().to_string()),
+            "prompt must name the symlink target {target:?}: {prompt}"
+        );
+        assert_eq!(std::fs::read(&target).unwrap(), b"IMPORTANT");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

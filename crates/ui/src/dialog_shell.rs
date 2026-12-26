@@ -3807,21 +3807,54 @@ fn launch_hotkey_launcher(ctx: &ShellCtx) {
     open_hotkey_bind_dialog(ctx);
 }
 
-/// Why the compile dialog must refuse `output`, or `None` to proceed:
-/// the pick names the open macro's own source file. The compile CLI
-/// and `app::compile_macro` already refuse input == output; the UI
-/// compiles the live document via `app::compile_commands`, which
-/// never sees the source path, so without this check typing the
-/// open macro's `foo.mcr` name in the save picker (a typed extension
-/// overrides the `*.exe` filter) overwrote the source `.mcr` on disk
-/// with exe bytes. `ensure_output_differs` also folds `./`/`..`
+/// Why the compile dialog must refuse `output`, or `None` to proceed.
+/// Runs as the picker's `validate` step, before the overwrite
+/// confirm, so a certainly-doomed pick is refused without first
+/// asking the user to confirm replacing the existing file (and
+/// showing the trial reminder) for a compile that then fails in
+/// `compile_commands` — the same pre-prompt guards the compile CLI
+/// runs before its overwrite question.
+///
+/// The pick naming the open macro's own source file is the
+/// destructive case: the compile CLI and `app::compile_macro`
+/// already refuse input == output, but the UI compiles the live
+/// document via `app::compile_commands`, which never sees the
+/// source path, so without this check typing the open macro's
+/// `foo.mcr` name in the save picker (a typed extension overrides
+/// the `*.exe` filter) overwrote the source `.mcr` on disk with
+/// exe bytes. `ensure_output_differs` also folds `./`/`..`
 /// spellings and symlinked parents. An unsaved document (`None`)
-/// has no source file to protect.
-fn compile_output_rejection(output: &Path, source: Option<&Path>) -> Option<String> {
-    let source = source?;
-    app::ensure_output_differs(source, output)
-        .err()
-        .map(|e| bounded_display_line(&format!("{e:#}")))
+/// has no source file to protect. The remaining guards — the
+/// runner template itself, an application binary, a name Windows
+/// would mangle, a non-regular or hard-linked output, a missing
+/// output directory — mirror the CLI's; `compile_commands`
+/// re-checks every one before writing and again before the
+/// rename regardless, so a pick swapped after validation is
+/// still refused there.
+fn compile_output_rejection(output: &Path, source: Option<&Path>, runner: &Path) -> Option<String> {
+    // The app guards return `anyhow::Result`, which this crate
+    // does not name directly; the generic helper only needs the
+    // error's alternate-Debug chain rendering.
+    fn reject<E: std::fmt::Debug + std::fmt::Display>(result: Result<(), E>) -> Option<String> {
+        result
+            .err()
+            .map(|e| bounded_display_line(&format!("{e:#}")))
+    }
+    if let Some(source) = source {
+        if let Some(msg) = reject(app::ensure_output_differs(source, output)) {
+            return Some(msg);
+        }
+    }
+    if app::paths_same(output, runner) {
+        return Some(format!(
+            "output path is the runner template: {}",
+            bounded_display_line(&output.display().to_string())
+        ));
+    }
+    reject(app::ensure_compile_output_not_app_binary(output))
+        .or_else(|| reject(app::ensure_compile_output_name_not_mangled(output)))
+        .or_else(|| reject(app::ensure_compile_output_replaceable_path(output)))
+        .or_else(|| reject(app::ensure_compile_output_parent_exists(output)))
 }
 
 /// Pick the compile output together with the overwrite snapshot
@@ -3920,13 +3953,15 @@ fn compile_preflight(
 /// that cannot proceed (missing/invalid runner template, framed
 /// exe over the reader cap) is rejected without showing the save
 /// picker or its overwrite confirm, while a cancelled pick stays
-/// a silent `None` exactly as before.
+/// a silent `None` exactly as before. The pick receives the
+/// preflight so its validate step can refuse a pick naming the
+/// resolved runner template before the overwrite confirm.
 fn preflight_then_pick<P, T>(
     preflight: impl FnOnce() -> Result<P, String>,
-    pick: impl FnOnce() -> Option<T>,
+    pick: impl FnOnce(&P) -> Option<T>,
 ) -> Result<Option<(P, T)>, String> {
     let preflight = preflight()?;
-    Ok(pick().map(|picked| (preflight, picked)))
+    Ok(pick(&preflight).map(|picked| (preflight, picked)))
 }
 
 /// `file.compile-exe`: resolve and size-check the compile (see
@@ -3973,10 +4008,10 @@ fn compile_to_exe(ctx: &ShellCtx) {
                 app::MAX_COMPILED_EXE_BYTES,
             )
         },
-        || {
+        |preflight| {
             pick_compile_output_path(
                 || save_file_dialog(&[("EXE files", &["exe"])], None, None, "Save As"),
-                |path| match compile_output_rejection(path, source.as_deref()) {
+                |path| match compile_output_rejection(path, source.as_deref(), &preflight.runner) {
                     Some(msg) => {
                         message_dialog()
                             .set_title("Error")
@@ -9087,17 +9122,38 @@ mod tests {
     /// document with no source path) compiles as before.
     #[test]
     fn compile_dialog_rejects_output_naming_open_macro() {
-        let source = Some(Path::new("/tmp/macros/foo.mcr"));
-        assert!(compile_output_rejection(Path::new("/tmp/macros/foo.mcr"), source).is_some());
-        assert!(
-            compile_output_rejection(Path::new("/tmp/macros/./foo.mcr"), source).is_some()
-        );
-        assert!(
-            compile_output_rejection(Path::new("/tmp/other/../macros/foo.mcr"), source)
-                .is_some()
-        );
-        assert!(compile_output_rejection(Path::new("/tmp/macros/foo.exe"), source).is_none());
-        assert!(compile_output_rejection(Path::new("/tmp/macros/foo.mcr"), None).is_none());
+        let tmp = std::env::temp_dir().join(format!("or_compile_reject_{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let runner = compile_pick_test_runner(&tmp);
+        let source_path = tmp.join("foo.mcr");
+        std::fs::write(&source_path, "DELAY : 1\n").unwrap();
+        let source = Some(source_path.as_path());
+        assert!(compile_output_rejection(&source_path, source, &runner).is_some());
+        assert!(compile_output_rejection(&tmp.join("./foo.mcr"), source, &runner).is_some());
+        assert!(compile_output_rejection(&tmp.join("other/../foo.mcr"), source, &runner).is_some());
+        assert!(compile_output_rejection(&tmp.join("foo.exe"), source, &runner).is_none());
+        assert!(compile_output_rejection(&source_path, None, &runner).is_none());
+
+        // The other certainly-doomed picks the compile CLI
+        // refuses before its overwrite prompt must also refuse
+        // at the picker's validate step, instead of asking the
+        // user to confirm replacing the file (and showing the
+        // trial reminder) for a compile that then fails in
+        // `compile_commands`: the runner template itself, a
+        // hard-linked output, and a missing output directory.
+        let msg = compile_output_rejection(&runner, source, &runner)
+            .expect("runner template pick must be rejected");
+        assert!(msg.contains("runner template"), "{msg}");
+        let linked = tmp.join("linked.exe");
+        std::fs::write(&linked, b"LINKED").unwrap();
+        std::fs::hard_link(&linked, tmp.join("linked-other.exe")).unwrap();
+        let msg = compile_output_rejection(&linked, source, &runner)
+            .expect("hard-linked pick must be rejected");
+        assert!(msg.contains("hard-linked"), "{msg}");
+        let msg = compile_output_rejection(&tmp.join("no-dir/out.exe"), source, &runner)
+            .expect("missing-directory pick must be rejected");
+        assert!(msg.contains("does not exist"), "{msg}");
+        std::fs::remove_dir_all(&tmp).ok();
     }
 
     fn compile_pick_test_runner(dir: &Path) -> PathBuf {
@@ -9350,7 +9406,7 @@ mod tests {
         let picked = Cell::new(false);
         let err = preflight_then_pick(
             || compile_preflight(&commands, &settings, true, Some(runner.clone()), 1),
-            || {
+            |_| {
                 picked.set(true);
                 Some(())
             },
@@ -9366,7 +9422,7 @@ mod tests {
         // Missing runner: exact message, still before the pick.
         let err = preflight_then_pick(
             || compile_preflight(&commands, &settings, true, None, u64::MAX),
-            || -> Option<()> { panic!("picker must not run without a runner template") },
+            |_| -> Option<()> { panic!("picker must not run without a runner template") },
         )
         .unwrap_err();
         assert_eq!(err, "Template file extp.etl is missing.");
@@ -9377,7 +9433,7 @@ mod tests {
         std::fs::write(&bogus, b"not an executable").unwrap();
         let err = preflight_then_pick(
             || compile_preflight(&commands, &settings, true, Some(bogus), u64::MAX),
-            || -> Option<()> { panic!("picker must not run for an invalid template") },
+            |_| -> Option<()> { panic!("picker must not run for an invalid template") },
         )
         .unwrap_err();
         assert!(err.contains("runner template"), "unexpected error: {err}");
@@ -9387,13 +9443,13 @@ mod tests {
         // bytes the compile will embed.
         let cancelled = preflight_then_pick(
             || compile_preflight(&commands, &settings, true, Some(runner.clone()), u64::MAX),
-            || None::<()>,
+            |_| None::<()>,
         )
         .unwrap();
         assert!(cancelled.is_none());
         let (preflight, ()) = preflight_then_pick(
             || compile_preflight(&commands, &settings, true, Some(runner.clone()), u64::MAX),
-            || Some(()),
+            |_| Some(()),
         )
         .unwrap()
         .unwrap();
@@ -9439,7 +9495,7 @@ mod tests {
         let picked = Cell::new(false);
         let ok = preflight_then_pick(
             || compile_preflight(&commands, &settings, false, Some(runner.clone()), hi),
-            || {
+            |_| {
                 picked.set(true);
                 Some(())
             },
@@ -9449,7 +9505,7 @@ mod tests {
         let picked = Cell::new(false);
         let err = preflight_then_pick(
             || compile_preflight(&commands, &settings, true, Some(runner.clone()), hi),
-            || {
+            |_| {
                 picked.set(true);
                 Some(())
             },
