@@ -94,6 +94,20 @@ pub struct HotkeyDraft {
     /// spelling — once the user edits the text, the typed spelling
     /// wins and this is ignored.
     pub verbatim_path: Option<PathBuf>,
+    /// The field text as first displayed for `verbatim_path`
+    /// (the entry's display spelling, or the text read back
+    /// after a Browse pick). The verbatim path is honoured only
+    /// while the field still shows this spelling (modulo the
+    /// single-line field's LF-to-space mangle): an edit TO a
+    /// spelling that merely normalises alike — removing the
+    /// trailing space / quote pair / CR the stored spelling
+    /// carries — is a deliberate edit to the healed namesake,
+    /// and judging untouched by normalised spellings alone
+    /// validated (and wedged OK on, or silently committed) the
+    /// verbatim file instead of the one now shown. `None` when
+    /// no display was captured (draft built by hand); the
+    /// normalised check alone then decides, as before.
+    pub verbatim_display: Option<String>,
     /// `hotkeyControl1.Hotkey` — Windows VK code, 0 = "None".
     pub vk: i32,
     /// Modifier flags — Alt=1 Ctrl=2 Shift=4 Win=8.
@@ -154,6 +168,9 @@ impl HotkeyDraft {
             } else {
                 entry.path_display()
             },
+            verbatim_display: verbatim_seed_path(entry)
+                .as_ref()
+                .map(|_| entry.path_display()),
             verbatim_path: verbatim_seed_path(entry),
             // A garbage VK displayed as "None"/"?" yet committed
             // back verbatim; seed it unbound so display and commit
@@ -169,6 +186,7 @@ impl HotkeyDraft {
         Self {
             path: form.get_path_text().to_string(),
             verbatim_path: None,
+            verbatim_display: None,
             vk: form.get_hotkey_vk(),
             modifier: form.get_hotkey_mods(),
         }
@@ -197,13 +215,22 @@ impl HotkeyDraft {
     /// name's LF into a space, and normalisation trims a leading
     /// space off a non-UTF-8 name's lossy spelling — comparing
     /// against the raw lossy text missed both and committed the
-    /// mangled spelling. A typed path that normalises to the same
-    /// text as the display spelling is indistinguishable from
-    /// untouched, so the verbatim file wins there.
+    /// mangled spelling. That normalised check alone cannot tell
+    /// an edit TO the healed namesake spelling (trailing space /
+    /// quotes / CR removed) from untouched, so when the display
+    /// spelling was captured ([`HotkeyDraft::verbatim_display`])
+    /// the field must still show it; only a spelling the field
+    /// itself mangled on load (LF handed back as a space) is
+    /// indistinguishable from untouched, and the verbatim file
+    /// wins there.
     fn effective_path(&self) -> PathBuf {
         let text = path_field_text(&self.path);
+        let display_untouched = match &self.verbatim_display {
+            None => true,
+            Some(display) => self.path == *display || self.path == display.replace('\n', " "),
+        };
         let mut path = if let Some(verbatim) = &self.verbatim_path {
-            if text == path_field_text(&verbatim.to_string_lossy()) {
+            if display_untouched && text == path_field_text(&verbatim.to_string_lossy()) {
                 verbatim.clone()
             } else {
                 PathBuf::from(text)
@@ -450,6 +477,14 @@ impl EditBrowseSeed {
     /// shows its display spelling.
     pub fn verbatim_path(&self) -> Option<&Path> {
         self.verbatim.as_deref()
+    }
+
+    /// The field text as first displayed for the verbatim path;
+    /// the commit draft carries it so an edit to a spelling that
+    /// normalises alike is not mistaken for untouched (see
+    /// [`HotkeyDraft::verbatim_display`]).
+    pub fn display(&self) -> &str {
+        &self.display
     }
 
     /// Folder to seed the picker in for the field's current text.
@@ -4476,6 +4511,7 @@ mod tests {
             vk: 1,
             modifier: 0,
             verbatim_path: None,
+            verbatim_display: None,
         };
         let mut e = entry();
         assert_eq!(d.commit(&mut e), Ok(()));
@@ -4486,6 +4522,7 @@ mod tests {
             vk: 1,
             modifier: 0,
             verbatim_path: None,
+            verbatim_display: None,
         };
         d.apply_unchecked(&mut e);
         assert_eq!(e.path, Path::new("no such.mcr"));
@@ -4512,6 +4549,7 @@ mod tests {
             vk: 0x59,
             modifier: MOD_SHIFT | MOD_WIN,
             verbatim_path: None,
+            verbatim_display: None,
         };
         // path invalid -> commit fails before writing anything
         assert!(d.commit(&mut target).is_err());
@@ -4542,6 +4580,7 @@ mod tests {
                 vk: garbage,
                 modifier: MOD_CTRL,
                 verbatim_path: None,
+                verbatim_display: None,
             };
             let mut target = entry();
             assert_eq!(d.commit(&mut target), Ok(()), "commit {garbage}");
@@ -4583,6 +4622,7 @@ mod tests {
                 vk: win_vk,
                 modifier: MOD_CTRL,
                 verbatim_path: None,
+                verbatim_display: None,
             };
             let mut target = entry();
             assert_eq!(d.commit(&mut target), Ok(()), "commit {win_vk}");
@@ -4640,6 +4680,7 @@ mod tests {
             vk: 0x58,
             modifier: MOD_CTRL,
             verbatim_path: None,
+            verbatim_display: None,
         };
         let mut target = entry();
         target.path = mcr.clone();
@@ -4653,6 +4694,7 @@ mod tests {
             vk: 0x58,
             modifier: MOD_CTRL,
             verbatim_path: Some(PathBuf::from("/macros/a\0b.mcr")),
+            verbatim_display: None,
         };
         d.apply_unchecked(&mut target);
         assert_eq!(target.path, PathBuf::new(), "verbatim failed-OK heal");
@@ -4720,6 +4762,7 @@ mod tests {
                 vk: 1,
                 modifier: 0,
                 verbatim_path: None,
+                verbatim_display: None,
             };
             assert_eq!(d.commit(&mut e), Err(INVALID_PATH_MESSAGE));
         }
@@ -4729,6 +4772,7 @@ mod tests {
             vk: 1,
             modifier: 0,
             verbatim_path: None,
+            verbatim_display: None,
         };
         assert_eq!(d.commit(&mut e), Err(INVALID_PATH_MESSAGE));
         // directory is not a file (File.Exists == false for dirs)
@@ -4737,6 +4781,7 @@ mod tests {
             vk: 1,
             modifier: 0,
             verbatim_path: None,
+            verbatim_display: None,
         };
         assert_eq!(d.commit(&mut e), Err(INVALID_PATH_MESSAGE));
         // trailing whitespace strips before the existence check
@@ -4747,6 +4792,7 @@ mod tests {
             vk: 1,
             modifier: 0,
             verbatim_path: None,
+            verbatim_display: None,
         };
         assert_eq!(d.commit(&mut e), Ok(()));
         assert_eq!(e.path, good);
@@ -4757,6 +4803,7 @@ mod tests {
             vk: 0x59,
             modifier: MOD_SHIFT | MOD_WIN,
             verbatim_path: None,
+            verbatim_display: None,
         };
         e.enabled = false;
         assert_eq!(d.commit(&mut e), Ok(()));
@@ -4788,6 +4835,7 @@ mod tests {
             vk: 0x59,
             modifier: MOD_CTRL,
             verbatim_path: None,
+            verbatim_display: None,
         };
         let result = d.commit(&mut e);
         let stored = e.path.clone();
@@ -4831,6 +4879,7 @@ mod tests {
                 vk: 0x59,
                 modifier: MOD_CTRL,
                 verbatim_path: None,
+                verbatim_display: None,
             };
             assert_eq!(d.commit(&mut e), Ok(()));
             assert_eq!(e.path, p);
@@ -4855,6 +4904,7 @@ mod tests {
         let d = HotkeyDraft {
             path: bad.to_string_lossy().into_owned(),
             verbatim_path: Some(bad.clone()),
+            verbatim_display: None,
             vk: 0x59,
             modifier: MOD_CTRL,
         };
@@ -5006,6 +5056,60 @@ mod tests {
         let mut target = entry();
         assert_eq!(HotkeyDraft::from_entry(&e).commit(&mut target), Ok(()));
         assert_eq!(target.path, padded);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Editing a verbatim-seeded field TO the healed namesake
+    /// spelling is an edit, not an untouched field: removing the
+    /// trailing space / quote pair the stored spelling carries
+    /// (the obvious fix when that file is missing) used to still
+    /// validate — and fail OK on — the verbatim spelling, because
+    /// both spellings normalise alike; removing a CR likewise
+    /// committed the CR file instead of the namesake now shown.
+    /// The display spelling captured at seed time distinguishes
+    /// the edit, exactly as it already does for Browse seeding.
+    #[cfg(unix)]
+    #[test]
+    fn editing_verbatim_field_to_healed_namesake_wins() {
+        let dir = temp_dir("verbatim-edited-namesake");
+        let namesake = dir.join("a.mcr");
+        fs::write(&namesake, "x").unwrap();
+        for stored in [
+            // Padded / quoted stored spellings whose own file is
+            // missing; only the healed namesake exists.
+            dir.join("a.mcr "),
+            PathBuf::from(format!("\"{}\"", namesake.display())),
+        ] {
+            let mut e = entry();
+            e.path = stored.clone();
+            let mut draft = HotkeyDraft::from_entry(&e);
+            assert_eq!(draft.verbatim_path.as_deref(), Some(stored.as_path()));
+            // The user edits the field to the namesake spelling.
+            draft.path = namesake.to_string_lossy().into_owned();
+            let mut target = entry();
+            assert_eq!(
+                draft.commit(&mut target),
+                Ok(()),
+                "edited field must validate the namesake for {stored:?}"
+            );
+            assert_eq!(target.path, namesake, "commit for {stored:?}");
+            let mut unchecked = entry();
+            draft.apply_unchecked(&mut unchecked);
+            assert_eq!(unchecked.path, namesake, "apply_unchecked {stored:?}");
+        }
+        // CR stored spelling whose file exists, edited to its
+        // CR-less namesake: the namesake shown in the field wins.
+        let cr = dir.join("carriage\rreturn.mcr");
+        let cr_namesake = dir.join("carriagereturn.mcr");
+        fs::write(&cr, "x").unwrap();
+        fs::write(&cr_namesake, "x").unwrap();
+        let mut e = entry();
+        e.path = cr.clone();
+        let mut draft = HotkeyDraft::from_entry(&e);
+        draft.path = cr_namesake.to_string_lossy().into_owned();
+        let mut target = entry();
+        assert_eq!(draft.commit(&mut target), Ok(()));
+        assert_eq!(target.path, cr_namesake);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -5316,6 +5420,7 @@ mod tests {
             vk: 0x59,
             modifier: MOD_CTRL,
             verbatim_path: None,
+            verbatim_display: None,
         };
         assert_eq!(
             commit_edit(&runtime, 0, &draft, &Settings::default()),
@@ -5332,6 +5437,7 @@ mod tests {
             vk: 0x5A,
             modifier: 0,
             verbatim_path: None,
+            verbatim_display: None,
         };
         assert_eq!(
             commit_edit(&runtime, 0, &bad, &Settings::default()),
@@ -5393,6 +5499,7 @@ mod tests {
             vk: 0x58,
             modifier: MOD_CTRL,
             verbatim_path: None,
+            verbatim_display: None,
         };
         assert_eq!(
             commit_edit(&runtime, 1, &onto_held, &Settings::default()),
@@ -5474,6 +5581,7 @@ mod tests {
             vk: 0x58,
             modifier: MOD_CTRL,
             verbatim_path: None,
+            verbatim_display: None,
         };
         assert_eq!(
             commit_edit(&runtime, 1, &path_only, &Settings::default()),
@@ -5533,6 +5641,7 @@ mod tests {
             vk,
             modifier,
             verbatim_path: None,
+            verbatim_display: None,
         };
 
         let runtime = make_runtime(vec![base.clone()]);
@@ -5878,6 +5987,7 @@ mod tests {
             vk: 0xA2, // left Control — same key
             modifier: MOD_CTRL,
             verbatim_path: None,
+            verbatim_display: None,
         };
         assert_eq!(
             validate_no_duplicate_chord(&current, &onto_alias, [&holder]),
@@ -5904,6 +6014,7 @@ mod tests {
             vk: 0x58,
             modifier: MOD_CTRL | MOD_WIN,
             verbatim_path: None,
+            verbatim_display: None,
         };
         assert_eq!(
             validate_no_duplicate_chord(&current, &onto_win, [&win_holder]),
