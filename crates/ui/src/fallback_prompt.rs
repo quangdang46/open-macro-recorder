@@ -56,7 +56,7 @@
 /// are enough to diagnose without copying macro text to disk.
 use std::ffi::OsStr;
 use std::io::{Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 
@@ -346,6 +346,36 @@ fn is_executable(_path: &std::path::Path) -> bool {
     true
 }
 
+/// Directories probed for a portal `suffix` (`dbus-1/services`,
+/// `xdg-desktop-portal/portals`): the system data dirs, then
+/// `$XDG_DATA_DIRS` entries, then the per-user
+/// `~/.local/share/<suffix>`. Only absolute entries are honoured:
+/// a relative `XDG_DATA_DIRS` entry is invalid per the XDG spec,
+/// and a relative (or empty) `HOME` would root the probe under
+/// whatever directory the app was launched from, where a stray
+/// service/portal file could flip the detection.
+fn portal_probe_dirs(
+    suffix: &str,
+    xdg_data_dirs: Option<&OsStr>,
+    home: Option<&OsStr>,
+) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = vec![
+        PathBuf::from("/usr/share").join(suffix),
+        PathBuf::from("/usr/local/share").join(suffix),
+    ];
+    if let Some(xdg) = xdg_data_dirs {
+        dirs.extend(
+            std::env::split_paths(xdg)
+                .filter(|d| d.is_absolute())
+                .map(|d| d.join(suffix)),
+        );
+    }
+    if let Some(home) = home.filter(|h| Path::new(h).is_absolute()) {
+        dirs.push(PathBuf::from(home).join(".local/share").join(suffix));
+    }
+    dirs
+}
+
 /// Whether the xdg-desktop-portal file dialog could plausibly
 /// answer: a session bus to talk to and a portal service registered
 /// on it. The service-file check covers the common "D-Bus session
@@ -359,16 +389,11 @@ fn portal_plausible() -> bool {
         return false;
     }
     const SERVICE: &str = "org.freedesktop.portal.Desktop.service";
-    let mut dirs: Vec<PathBuf> = vec![
-        PathBuf::from("/usr/share/dbus-1/services"),
-        PathBuf::from("/usr/local/share/dbus-1/services"),
-    ];
-    if let Some(xdg) = std::env::var_os("XDG_DATA_DIRS") {
-        dirs.extend(std::env::split_paths(&xdg).map(|d| d.join("dbus-1/services")));
-    }
-    if let Some(home) = std::env::var_os("HOME") {
-        dirs.push(PathBuf::from(home).join(".local/share/dbus-1/services"));
-    }
+    let dirs = portal_probe_dirs(
+        "dbus-1/services",
+        std::env::var_os("XDG_DATA_DIRS").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+    );
     dirs.iter().any(|d| d.join(SERVICE).is_file())
 }
 
@@ -380,16 +405,11 @@ fn portal_plausible() -> bool {
 /// Cancel. The `.portal` files are how backends advertise the
 /// interfaces they serve, so no declaration means no dialog.
 fn portal_backend_declares_file_chooser() -> bool {
-    let mut dirs: Vec<PathBuf> = vec![
-        PathBuf::from("/usr/share/xdg-desktop-portal/portals"),
-        PathBuf::from("/usr/local/share/xdg-desktop-portal/portals"),
-    ];
-    if let Some(xdg) = std::env::var_os("XDG_DATA_DIRS") {
-        dirs.extend(std::env::split_paths(&xdg).map(|d| d.join("xdg-desktop-portal/portals")));
-    }
-    if let Some(home) = std::env::var_os("HOME") {
-        dirs.push(PathBuf::from(home).join(".local/share/xdg-desktop-portal/portals"));
-    }
+    let dirs = portal_probe_dirs(
+        "xdg-desktop-portal/portals",
+        std::env::var_os("XDG_DATA_DIRS").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+    );
     dirs.iter().any(|dir| {
         std::fs::read_dir(dir).is_ok_and(|entries| {
             entries.flatten().any(|entry| {
@@ -763,10 +783,14 @@ pub fn show_fallback_message(
 /// it resolves relative to the process cwd and open silently misses
 /// / save fails). `~user` is NOT expanded (no passwd lookup — a
 /// literal relative dir keeps working via `./~user/...`), nor is a
-/// `~` anywhere but the very start. No/empty `home` leaves the path
-/// untouched.
+/// `~` anywhere but the very start. No/empty/relative `home`
+/// leaves the path untouched: expanding against a relative
+/// `HOME` would root the typed path under the launch directory
+/// instead of the user's home (the same rule the base-dir
+/// lookups apply), so the literal `~/...` stays and fails
+/// visibly rather than opening/saving a namesake under the cwd.
 fn expand_tilde(path: &str, home: Option<&OsStr>) -> PathBuf {
-    let Some(home) = home.filter(|h| !h.is_empty()) else {
+    let Some(home) = home.filter(|h| Path::new(h).is_absolute()) else {
         return PathBuf::from(path);
     };
     if path == "~" {
@@ -1165,6 +1189,43 @@ mod tests {
         assert_eq!(
             expand_tilde("~/m.mcr", Some(OsStr::new(""))),
             PathBuf::from("~/m.mcr")
+        );
+        // A relative HOME counts as missing too: expanding would
+        // root the typed path under the launch cwd.
+        for rel in ["home/tester", ".", ".."] {
+            assert_eq!(
+                expand_tilde("~/m.mcr", Some(OsStr::new(rel))),
+                PathBuf::from("~/m.mcr"),
+                "{rel}"
+            );
+            assert_eq!(
+                expand_tilde("~", Some(OsStr::new(rel))),
+                PathBuf::from("~"),
+                "{rel}"
+            );
+        }
+    }
+
+    #[test]
+    fn portal_probe_dirs_skip_relative_home_and_xdg_entries() {
+        let dirs = portal_probe_dirs(
+            "dbus-1/services",
+            Some(OsStr::new("/opt/share:relative/share")),
+            Some(OsStr::new("home/tester")),
+        );
+        assert_eq!(
+            dirs,
+            vec![
+                PathBuf::from("/usr/share/dbus-1/services"),
+                PathBuf::from("/usr/local/share/dbus-1/services"),
+                PathBuf::from("/opt/share/dbus-1/services"),
+            ]
+        );
+        // Absolute HOME still contributes its per-user dir.
+        let dirs = portal_probe_dirs("dbus-1/services", None, Some(OsStr::new("/home/tester")));
+        assert_eq!(
+            dirs.last(),
+            Some(&PathBuf::from("/home/tester/.local/share/dbus-1/services"))
         );
     }
 
