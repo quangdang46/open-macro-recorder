@@ -7,6 +7,24 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-27 (merged head
+  5623e1d1, targeted green `-j1` on merged head: engine
+  macro_path expand 17/0, app schtasks_xml/calendar edges
+  8/0; slices also ran engine increment_clipboard 7/0 +
+  type_environment 5/0): dollar case variants `$home`/
+  `$tmpdir`/`$Home` now expand as ordinary case-sensitive
+  variables in OPEN FILE/OPEN WEBSITE paths and arguments
+  instead of staying literal when empty/relative (only
+  exact `$HOME`/`$TMPDIR` are base directories; `%home%`
+  stays case-insensitive); and OneTime schtasks drift is
+  judged against the recorded boundary, not stored Time,
+  so a rolled/DST-shifted/fallback boundary no longer
+  reads as drift and gets pushed forward on every launch
+  instead of firing. Residuals: `%%HOME%%` rescan pairing
+  unpinned (no Windows oracle here); real schtasks XML
+  shape unverified (DOC-20); maintainer decisions,
+  glyph/halftone oracle.
+
+- Two more audit slices merged 2026-12-27 (merged head
   fe5fe545, targeted green `-j1` on merged head: engine
   punctuation_glyph 2/0, app compiled_exe_reader_cap 1/0;
   slices also ran engine keyboard/vk 16/0, app compile
