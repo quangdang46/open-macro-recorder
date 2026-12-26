@@ -1008,7 +1008,10 @@ impl MouseDraft {
         // through the usual parse-and-clamp.
         let resolve_coord = |text: &str, stored: i32, field: &'static str| {
             if (stored as i64).abs() > MOUSE_XY_MAX
-                && text == (stored as i64).clamp(-MOUSE_XY_MAX, MOUSE_XY_MAX).to_string()
+                && text
+                    == (stored as i64)
+                        .clamp(-MOUSE_XY_MAX, MOUSE_XY_MAX)
+                        .to_string()
             {
                 return Ok(stored);
             }
@@ -1569,9 +1572,12 @@ fn delay_editor_refusal(cmd: &dyn MacroCommand) -> Option<String> {
 
 impl DelayDraft {
     /// `EditDelayForm_Load`: `tbMilliseconds.Value = PauseInMilliseconds`
-    /// then `GetHHMMSSStringFromMilliseconds`. `tbRandomizeMS` is only
-    /// assigned when `Randomize` is checked — an unchecked dialog shows
-    /// (and saves) 0, the specified quirk.
+    /// then `GetHHMMSSStringFromMilliseconds`. The stored randomize
+    /// amount is shown (clamped) even while Randomize is unchecked:
+    /// the loader keeps such an amount, and showing 0 made an
+    /// untouched OK silently rewrite it to 0 — checking Randomize
+    /// later then lost the stored value. While it stays unchecked
+    /// and unedited, [`DelayDraft::apply`] preserves it verbatim.
     ///
     /// None of the specified `.Value` writes is wrapped in try/catch, so an
     /// out-of-range stored value throws out of `Form.Load` and the
@@ -1587,9 +1593,7 @@ impl DelayDraft {
         if !(0..=DELAY_MS_MAX).contains(&ms) {
             return None;
         }
-        if f.randomize
-            && !(0..=DELAY_RAND_MAX).contains(&(f.randomize_milliseconds as i64))
-        {
+        if f.randomize && !(0..=DELAY_RAND_MAX).contains(&(f.randomize_milliseconds as i64)) {
             return None;
         }
         // `(int)tbMilliseconds.Value / 1000 / 3600` — C# int division.
@@ -1606,13 +1610,9 @@ impl DelayDraft {
             ss_text: ss.to_string(),
             mss_text: mss.to_string(),
             randomize: f.randomize,
-            randomize_ms_text: if f.randomize {
-                (f.randomize_milliseconds as i64)
-                    .clamp(0, DELAY_RAND_MAX)
-                    .to_string()
-            } else {
-                "0".to_string()
-            },
+            randomize_ms_text: (f.randomize_milliseconds as i64)
+                .clamp(0, DELAY_RAND_MAX)
+                .to_string(),
         })
     }
 
@@ -1621,9 +1621,10 @@ impl DelayDraft {
     /// five must still parse because the specified NumericUpDowns always hold
     /// valid numbers.
     pub fn apply(&self, cmd: &mut dyn MacroCommand) -> Result<(), DialogReject> {
-        if !matches!(cmd.edit_dialog_fields(), Some(EditDialogFields::Delay(_))) {
-            return Err(DialogReject::WrongCommand);
-        }
+        let prev = match cmd.edit_dialog_fields() {
+            Some(EditDialogFields::Delay(f)) => f,
+            _ => return Err(DialogReject::WrongCommand),
+        };
         let ms = parse_clamped(&self.ms_text, 0, DELAY_MS_MAX, "Milliseconds")?;
         // The milliseconds field (max 1e9) and HH=100/MM=60 can combine
         // into a total `load` then refuses (hour component > 100, i.e.
@@ -1644,19 +1645,32 @@ impl DelayDraft {
         ] {
             parse_clamped(text, 0, max, field)?;
         }
-        // Audit E4: tbRandomizeMS is disabled while Randomize is
-        // unchecked; leftover unparseable text must not trap OK.
-        // Fall back to 0, matching the load-time quirk above (an
-        // unchecked dialog shows/writes 0). Enabled still rejects.
-        let randomize_ms = match parse_clamped(
-            &self.randomize_ms_text,
-            0,
-            DELAY_RAND_MAX,
-            "Random milliseconds",
-        ) {
-            Ok(v) => v,
-            Err(_) if !self.randomize => 0,
-            Err(e) => return Err(e),
+        // The inactive randomize amount survives untouched: while
+        // Randomize stays unchecked and the field still holds the
+        // clamped display of the stored amount (which may itself
+        // be out of range — load only refuses it when checked),
+        // keep the stored value instead of rewriting it. Checking
+        // Randomize opts into the displayed, in-range amount, so
+        // saving can never trap the row un-editable. Audit E4:
+        // tbRandomizeMS is disabled while unchecked, so leftover
+        // unparseable text must not trap OK either — it falls back
+        // to the stored amount. Enabled still rejects garbage.
+        let stored_rand = prev.randomize_milliseconds as i64;
+        let randomize_ms = if !self.randomize
+            && self.randomize_ms_text == stored_rand.clamp(0, DELAY_RAND_MAX).to_string()
+        {
+            stored_rand
+        } else {
+            match parse_clamped(
+                &self.randomize_ms_text,
+                0,
+                DELAY_RAND_MAX,
+                "Random milliseconds",
+            ) {
+                Ok(v) => v,
+                Err(_) if !self.randomize => stored_rand,
+                Err(e) => return Err(e),
+            }
         };
         let fields = DelayDialogFields {
             pause_in_milliseconds: ms as i32,
@@ -1967,6 +1981,9 @@ impl WaitForUserDraft {
     /// the capture control clears it to vk 0) rejects: playback cannot
     /// register vk 0 and silently skips the wait entirely, so saving it
     /// would store a command that does nothing while looking armed.
+    /// A stored command that already carries the empty chord in
+    /// hotkey mode stays saveable, though: an unrelated edit (the
+    /// timeout) must not wedge on a value the user never touched.
     /// A resume chord equal to the abort-playback chord also rejects
     /// when the user changed it onto that chord or switched a stored
     /// abort chord into hotkey mode: playback registers resume first,
@@ -1984,7 +2001,10 @@ impl WaitForUserDraft {
             Some(EditDialogFields::WaitForUser(f)) => f,
             _ => return Err(DialogReject::WrongCommand),
         };
-        if self.wait_index != 0 && self.hotkey_vk <= 0 {
+        if self.wait_index != 0
+            && self.hotkey_vk <= 0
+            && (prev.wait_for_anything || prev.key != self.hotkey_vk)
+        {
             return Err(DialogReject::Message("Enter a hotkey please"));
         }
         // Effective chords, like playback's own conflict check:
@@ -2017,10 +2037,24 @@ impl WaitForUserDraft {
             ));
         }
         let timeout = resolve_wait_timeout(&self.timeout_text, prev.pause_in_milliseconds)?;
+        // Stray modifier bits outside Alt/Ctrl/Shift/Win round-trip
+        // in the file (playback arms only the canonical mask), but
+        // the capture control drops them on load — while the chord
+        // is otherwise untouched, keep the stored modifiers instead
+        // of silently rewriting them to the canonical form. A
+        // captured modifier change differs from the canonical
+        // stored value and wins as before.
+        let modifiers = if self.hotkey_vk == prev.key
+            && HotkeyModifiers(self.hotkey_mods) == prev.modifiers.canonical()
+        {
+            prev.modifiers
+        } else {
+            HotkeyModifiers(self.hotkey_mods)
+        };
         let fields = WaitForUserDialogFields {
             wait_for_anything: self.wait_index == 0,
             key: self.hotkey_vk,
-            modifiers: HotkeyModifiers(self.hotkey_mods),
+            modifiers,
             pause_in_milliseconds: timeout,
         };
         cmd.apply_edit_dialog_fields(&EditDialogFields::WaitForUser(fields));
@@ -3034,7 +3068,11 @@ mod tests {
             assert!(draft.apply(&mut cmd).is_err(), "key {bad:?}");
             assert_eq!(cmd.key_code, 65, "rejected key {bad:?} mutated cmd");
         }
-        for good in ["\u{212A}eyCode0", "\u{A0}KeyCode0\u{A0}", "\u{A0}none\u{A0}"] {
+        for good in [
+            "\u{212A}eyCode0",
+            "\u{A0}KeyCode0\u{A0}",
+            "\u{A0}none\u{A0}",
+        ] {
             cmd.key_code = 65;
             draft.key_text = good.to_string();
             draft
@@ -3352,7 +3390,7 @@ mod tests {
     }
 
     #[test]
-    fn delay_load_unchecked_randomize_shows_zero() {
+    fn delay_load_unchecked_randomize_shows_stored_amount() {
         let cmd = DelayCommand {
             pause_in_milliseconds: 1500,
             randomize: false,
@@ -3364,12 +3402,119 @@ mod tests {
         assert_eq!(draft.mm_text, "0");
         assert_eq!(draft.ss_text, "1");
         assert_eq!(draft.mss_text, "500");
-        assert_eq!(draft.randomize_ms_text, "0"); // C# quirk
+        assert_eq!(draft.randomize_ms_text, "500");
 
-        // Applying writes RandomizeMilliseconds = 0 back.
+        // Applying keeps the inactive stored amount.
         let mut cmd2 = cmd;
         draft.apply(&mut cmd2).unwrap();
-        assert_eq!(cmd2.randomize_milliseconds, 0);
+        assert_eq!(cmd2.randomize_milliseconds, 500);
+    }
+
+    #[test]
+    fn delay_unchecked_randomize_amount_survives_untouched_ok() {
+        // The loader stores a randomize amount even when the flag
+        // is off (`DELAY : 1500 : 0 : 500`), but load showed 0 in
+        // the disabled field and an untouched OK — or editing only
+        // the base delay — silently rewrote the stored amount to
+        // 0, so checking Randomize later (here or after reopening)
+        // lost it. The inactive amount is preserved like the
+        // REPEAT inactive limit; an out-of-range amount displays
+        // clamped and likewise survives while still unchecked,
+        // while checking the box opts into the displayed bound
+        // instead of saving a value the editor then refuses.
+        let mut cmd = DelayCommand {
+            pause_in_milliseconds: 1500,
+            randomize: false,
+            randomize_milliseconds: 500,
+        };
+        let mut draft = DelayDraft::load(&cmd).unwrap();
+        assert_eq!(draft.randomize_ms_text, "500");
+        draft.ms_text = "2000".to_string();
+        draft.ss_text = "2".to_string();
+        draft.mss_text = "0".to_string();
+        draft.apply(&mut cmd).unwrap();
+        assert_eq!(cmd.pause_in_milliseconds, 2000);
+        assert_eq!(cmd.randomize_milliseconds, 500);
+
+        // Checking Randomize with the shown amount saves it.
+        let mut draft = DelayDraft::load(&cmd).unwrap();
+        draft.randomize = true;
+        draft.apply(&mut cmd).unwrap();
+        assert!(cmd.randomize);
+        assert_eq!(cmd.randomize_milliseconds, 500);
+
+        for stored in [200_000_000, -5] {
+            let mut cmd = DelayCommand {
+                pause_in_milliseconds: 1000,
+                randomize: false,
+                randomize_milliseconds: stored,
+            };
+            let draft = DelayDraft::load(&cmd).unwrap();
+            assert_eq!(
+                draft.randomize_ms_text,
+                stored.clamp(0, 100_000_000).to_string()
+            );
+            draft.apply(&mut cmd).unwrap();
+            assert_eq!(cmd.randomize_milliseconds, stored);
+
+            // Enabling Randomize without editing the clamped text
+            // saves the displayed bound, never the out-of-range
+            // stored value the editor would then refuse to reopen.
+            let mut draft = DelayDraft::load(&cmd).unwrap();
+            draft.randomize = true;
+            draft.apply(&mut cmd).unwrap();
+            assert_eq!(cmd.randomize_milliseconds, stored.clamp(0, 100_000_000));
+            assert!(DelayDraft::load(&cmd).is_some());
+        }
+    }
+
+    #[test]
+    fn wait_user_untouched_empty_chord_and_stray_mods_survive_ok() {
+        // A stored hotkey-mode WAIT FOR USER with an empty chord
+        // (`WAIT FOR USER : 0 : 0 : 0 : 5000`) loads as stored;
+        // editing only the timeout must not wedge OK on the
+        // untouched empty chord. Clearing a valid chord, or
+        // switching into hotkey mode with none, still rejects
+        // (see `wait_user_hotkey_mode_rejects_empty_chord`).
+        for stored_vk in [0, -5] {
+            let mut cmd = WaitForUserCommand::new();
+            cmd.wait_for_anything = false;
+            cmd.key = stored_vk;
+            cmd.modifiers = HotkeyModifiers(0);
+            cmd.pause_in_milliseconds = 5000;
+            let mut draft = WaitForUserDraft::load(&cmd).unwrap();
+            draft.timeout_text = "250".to_string();
+            draft.apply(&mut cmd).unwrap();
+            assert_eq!(cmd.key, stored_vk);
+            assert_eq!(cmd.pause_in_milliseconds, 250);
+        }
+
+        // Stray modifier bits outside Alt/Ctrl/Shift/Win round-trip
+        // in the file and playback arms only the canonical mask,
+        // but the capture control drops the stray bits on load —
+        // an untouched OK must not silently rewrite the stored
+        // modifiers to the canonical form. Capturing a different
+        // modifier set still wins.
+        for stored_mods in [0x4002, -1] {
+            let mut cmd = WaitForUserCommand::new();
+            cmd.wait_for_anything = false;
+            cmd.key = 65;
+            cmd.modifiers = HotkeyModifiers(stored_mods);
+            let mut draft = WaitForUserDraft::load(&cmd).unwrap();
+            // As the form returns it: stray bits dropped.
+            draft.hotkey_mods = HotkeyModifiers(stored_mods).canonical().0;
+            draft.timeout_text = "250".to_string();
+            draft.apply(&mut cmd).unwrap();
+            assert_eq!(cmd.modifiers.0, stored_mods);
+            assert_eq!(cmd.pause_in_milliseconds, 250);
+
+            let mut draft = WaitForUserDraft::load(&cmd).unwrap();
+            draft.hotkey_mods = HotkeyModifiers::ALT.0;
+            if HotkeyModifiers(stored_mods).canonical() != HotkeyModifiers::ALT {
+                draft.apply(&mut cmd).unwrap();
+                assert_eq!(cmd.modifiers, HotkeyModifiers::ALT);
+            }
+        }
     }
 
     #[test]
@@ -3390,8 +3535,8 @@ mod tests {
     #[test]
     fn delay_apply_ignores_garbage_randomize_when_unchecked() {
         // Audit E4: tbRandomizeMS disabled while unchecked — garbage
-        // falls back to the load-quirk 0 instead of trapping OK; the
-        // same garbage with Randomize checked still rejects.
+        // falls back to the stored amount instead of trapping OK;
+        // the same garbage with Randomize checked still rejects.
         let mut cmd = DelayCommand {
             pause_in_milliseconds: 100,
             randomize: false,
@@ -3400,7 +3545,7 @@ mod tests {
         let mut draft = DelayDraft::load(&cmd).unwrap();
         draft.randomize_ms_text = "abc".to_string();
         draft.apply(&mut cmd).unwrap();
-        assert_eq!(cmd.randomize_milliseconds, 0);
+        assert_eq!(cmd.randomize_milliseconds, 500);
 
         draft.randomize = true;
         assert!(matches!(
