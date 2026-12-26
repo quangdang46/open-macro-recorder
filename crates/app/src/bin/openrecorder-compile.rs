@@ -753,6 +753,18 @@ fn run() -> Result<()> {
 /// overwrite prompt (injected so tests can drive it without a
 /// terminal, like `confirm_overwrite`).
 fn run_args<R: BufRead, W: Write>(args: Args, stdin: &mut R, stderr: &mut W) -> Result<()> {
+    run_args_with_reader_cap(args, stdin, stderr, app::MAX_COMPILED_EXE_BYTES)
+}
+
+/// [`run_args`] with an explicit compiled-exe reader cap (the seam
+/// its tests use, so an oversize compile needs no hundreds of
+/// megabytes of template + payload).
+fn run_args_with_reader_cap<R: BufRead, W: Write>(
+    args: Args,
+    stdin: &mut R,
+    stderr: &mut W,
+    reader_cap: u64,
+) -> Result<()> {
     let input = args.input;
     let requested = args.output.clone().expect("checked in parse_args");
     let output = resolve_output_path(&requested)?;
@@ -882,6 +894,23 @@ fn run_args<R: BufRead, W: Write>(args: Args, stdin: &mut R, stderr: &mut W) -> 
     // the template is not read twice and a swap while the user
     // reads the prompt cannot change what gets compiled.
     let template = app::read_runner_template(&runner)?;
+    // Size-check the framed exe BEFORE the overwrite prompt too:
+    // the guard inside `compile_commands` runs before anything is
+    // written (an oversize compile never clobbered the existing
+    // output), but after the prompt, so the user confirmed
+    // replacing the output and only then learned the compile was
+    // doomed. The exact template bytes validated above are sized,
+    // with the payload serialized exactly as the compile embeds
+    // it (trial truncation included); the compile re-checks
+    // before writing regardless.
+    app::ensure_compile_within_reader_cap(
+        &commands,
+        &output,
+        template.len(),
+        &args.settings,
+        licensed,
+        reader_cap,
+    )?;
     // Snapshot the output BEFORE the overwrite prompt: the
     // compile re-verifies it before the final rename, so a file
     // created after a "no existing output" check — or swapped
@@ -894,8 +923,9 @@ fn run_args<R: BufRead, W: Write>(args: Args, stdin: &mut R, stderr: &mut W) -> 
         app::CompileOutputExpectation::capture(&output)
     };
     // Overwrite confirmation (UI compatibility: `confirm_save_overwrite`) —
-    // after every validation error above (template included), so
-    // the user is only asked about a compile that can proceed.
+    // after every validation error above (template and size
+    // included), so the user is only asked about a compile that
+    // can proceed.
     // A non-interactive stdin (EOF) declines rather than hanging.
     if !confirm_overwrite(&output, args.force, stdin, stderr) {
         bail!(
@@ -2078,6 +2108,79 @@ mod tests {
                 assert_eq!(std::fs::read(&output).unwrap(), b"old");
             }
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn oversize_compile_fails_before_overwrite_prompt() {
+        // The compiled-exe size guard used to run only inside
+        // `compile_commands` — after the overwrite prompt. An
+        // oversize compile therefore asked the user to confirm
+        // replacing the existing output and only then failed on
+        // size. (The existing output was never clobbered: the
+        // guard runs before the tmp write and rename.) Like the
+        // template check above, the size check must run before
+        // the prompt, so the user is only asked about a compile
+        // that can proceed. A tiny reader cap stands in for a
+        // template + payload over the real ~768 MiB bound.
+        use std::io::Cursor;
+        let dir =
+            std::env::temp_dir().join(format!("or_compile_oversize_prompt_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let input = dir.join("in.mcr");
+        std::fs::write(&input, "DELAY : 1\n").unwrap();
+        let output = dir.join("out.exe");
+        let runner = dir.join("openrecorder-run");
+        let mut template = b"MZ".to_vec();
+        template.extend_from_slice(app::RUNNER_TEMPLATE_MARKER);
+        std::fs::write(&runner, &template).unwrap();
+
+        // Prompted and --force alike: no prompt, the answer is
+        // never read, and the existing output stays byte-identical.
+        for force in [false, true] {
+            std::fs::write(&output, b"old").unwrap();
+            let mut args = fresh_args();
+            args.input = input.clone();
+            args.output = Some(output.clone());
+            args.runner = Some(runner.clone());
+            args.licensed_override = Some(true);
+            args.force = force;
+            let mut stdin = Cursor::new(b"y\n".as_slice());
+            let mut stderr = Vec::new();
+            let err = run_args_with_reader_cap(args, &mut stdin, &mut stderr, 1).unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(msg.contains("too large"), "force={force}: {msg}");
+            assert!(
+                stderr.is_empty(),
+                "force={force}: prompted before failing: {}",
+                String::from_utf8_lossy(&stderr)
+            );
+            assert_eq!(stdin.position(), 0, "force={force}: prompt answer read");
+            assert_eq!(std::fs::read(&output).unwrap(), b"old");
+        }
+
+        // The same compile under a cap it fits still prompts for
+        // the existing output and replaces it on "y".
+        std::fs::write(&output, b"old").unwrap();
+        let mut args = fresh_args();
+        args.input = input.clone();
+        args.output = Some(output.clone());
+        args.runner = Some(runner.clone());
+        args.licensed_override = Some(true);
+        let mut stderr = Vec::new();
+        run_args_with_reader_cap(
+            args,
+            &mut Cursor::new(b"y\n".as_slice()),
+            &mut stderr,
+            u64::MAX,
+        )
+        .unwrap();
+        assert!(
+            String::from_utf8_lossy(&stderr).contains("already exists"),
+            "no prompt for a compile that fits"
+        );
+        assert_ne!(std::fs::read(&output).unwrap(), b"old");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
