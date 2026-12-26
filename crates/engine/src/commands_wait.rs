@@ -9,8 +9,8 @@ use std::sync::Arc;
 use rand::Rng;
 
 use crate::command::{
-    caption_nul_can_never_match, pause_execution, window_caption_is_blank, CommandContext,
-    CommandKind, ItemColor, MacroCommand, RepeatState,
+    caption_nul_can_never_match, middle_field_needs_sacrificial_tail, pause_execution,
+    window_caption_is_blank, CommandContext, CommandKind, ItemColor, MacroCommand, RepeatState,
 };
 use crate::host::{PlatformHost, PlaybackHost};
 use crate::primitives::keys_representation;
@@ -292,6 +292,21 @@ impl MacroCommand for RepeatCommand {
     }
 
     fn to_line(&self) -> String {
+        // Prompt ending in " :" with the default random tail:
+        // sacrificial form, or the canonical tail re-splits it
+        // and the prompt loses its trailing colon on reload.
+        if !self.random_number_repeats
+            && self.random_repeats_upper_limit == 0
+            && middle_field_needs_sacrificial_tail(&self.prompt_text)
+        {
+            return format!(
+                "REPEAT : {} : {} : {} : {} :",
+                self.repeat_count,
+                self.prompt_number_repeats as i32,
+                self.clipboard_number_repeats as i32,
+                self.prompt_text
+            );
+        }
         format!(
             "REPEAT : {} : {} : {} : {} : {} : {}",
             self.repeat_count,

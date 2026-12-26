@@ -12,8 +12,8 @@ use crate::clipboard::{
     type_text_via_clipboard,
 };
 use crate::command::{
-    escape_text, escape_text_last_field, pause_execution, raw_last_field, CommandContext,
-    CommandKind, ItemColor, MacroCommand,
+    escape_text, escape_text_last_field, middle_field_needs_sacrificial_tail, pause_execution,
+    raw_last_field, CommandContext, CommandKind, ItemColor, MacroCommand,
 };
 use crate::primitives::{key_name_by_vk, CoordinatesMode, KeyboardEventType, MouseEventCodes};
 
@@ -1603,9 +1603,18 @@ impl MacroCommand for SetClipboardCommand {
         // the matching unescape, so emitting " : " raw re-split the
         // fields on reload and shifted flag/prompt into the text.
         // A prompted value is never serialised (see `stored_text`).
+        let text = escape_text(self.stored_text());
+        // Text ending in " :" with the default prompt tail:
+        // sacrificial form, or the canonical tail re-splits it.
+        if !self.prompt_for_value
+            && self.prompt_text == "Please enter the text to store in clipboard:"
+            && middle_field_needs_sacrificial_tail(&text)
+        {
+            return format!("SET CLIPBOARD : {text} :");
+        }
         format!(
             "SET CLIPBOARD : {} : {} : {}",
-            escape_text(self.stored_text()),
+            text,
             if self.prompt_for_value { "1" } else { "0" },
             raw_last_field(&self.prompt_text)
         )
