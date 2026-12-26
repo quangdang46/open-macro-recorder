@@ -530,9 +530,13 @@ impl MacroCommand for CopyFileCommand {
                         // into a silent abort); surfacing it would
                         // pop the error dialog for an abort the
                         // user asked for. Without a stop it
-                        // surfaces exactly as before.
+                        // surfaces exactly as before. Name both
+                        // paths: the writer's error is a bare OS
+                        // error, which in a macro with several
+                        // copies identifies neither the copy nor
+                        // the side that failed.
                         if !ctx.playback.is_stopped() {
-                            panic!("{e}");
+                            panic!("{} -> {}: {e}", from.display(), to.display());
                         }
                     }
                 }
@@ -542,7 +546,7 @@ impl MacroCommand for CopyFileCommand {
                 // silent, like the entry gate.
                 Err(e) => {
                     if !ctx.playback.is_stopped() {
-                        panic!("{e}");
+                        panic!("{}: {e}", from.display());
                     }
                 }
             }
@@ -3381,6 +3385,161 @@ mod tests {
             0o600,
             "COPY FILE must not widen the destination's permissions"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A COPY FILE failure must name the paths it failed on: the
+    /// writer/stat errors are bare OS errors ("No such file or
+    /// directory (os error 2)", "Permission denied (os error 13)"),
+    /// so in a macro with several copies the playback error dialog
+    /// gave no way to tell which copy — or which side of it —
+    /// failed.
+    #[test]
+    fn copy_file_errors_name_the_paths() {
+        let dir = std::env::temp_dir().join(format!("misc-copy-errctx-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("src.txt");
+        std::fs::write(&src, b"data").unwrap();
+        let host = MockHost::new(10, 10);
+        let mut pb = playback();
+        let panic_message = |result: Result<(), Box<dyn std::any::Any + Send>>| {
+            let payload = result.expect_err("COPY FILE must error");
+            payload
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| payload.downcast_ref::<&str>().map(|s| s.to_string()))
+                .unwrap_or_default()
+        };
+
+        // Destination parent missing: the error names both paths.
+        let dst = dir.join("gone").join("dst.txt");
+        let message = panic_message(std::panic::catch_unwind(
+            std::panic::AssertUnwindSafe(|| {
+                run(
+                    &mut CopyFileCommand {
+                        from_filename: src.to_string_lossy().into_owned(),
+                        to_filename: dst.to_string_lossy().into_owned(),
+                    },
+                    &host,
+                    &mut pb,
+                );
+            }),
+        ));
+        assert!(
+            message.contains(&src.to_string_lossy().into_owned()),
+            "error must name the source, got: {message}"
+        );
+        assert!(
+            message.contains(&dst.to_string_lossy().into_owned()),
+            "error must name the destination, got: {message}"
+        );
+        assert!(!dir.join("gone").exists(), "missing parent not created");
+
+        // Unstatable source (symlink loop): the error names it.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("loop", dir.join("loop")).unwrap();
+            let looped = dir.join("loop").join("file.txt");
+            let message = panic_message(std::panic::catch_unwind(
+                std::panic::AssertUnwindSafe(|| {
+                    run(
+                        &mut CopyFileCommand {
+                            from_filename: looped.to_string_lossy().into_owned(),
+                            to_filename: dir.join("out.txt").to_string_lossy().into_owned(),
+                        },
+                        &host,
+                        &mut pb,
+                    );
+                }),
+            ));
+            assert!(
+                message.contains(&looped.to_string_lossy().into_owned()),
+                "error must name the unstatable source, got: {message}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Pin the quiet edges around COPY FILE: an empty or directory
+    /// source is a silent no-op that leaves an existing destination
+    /// untouched, an empty destination errors instead of copying
+    /// somewhere unnamed, overwriting shrinks the destination to
+    /// exactly the source bytes, and a dangling destination symlink
+    /// is followed (its target is created, the link stays a link).
+    #[test]
+    fn copy_file_empty_and_directory_edges() {
+        let dir = std::env::temp_dir().join(format!("misc-copy-edges-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("srcdir")).unwrap();
+        let src = dir.join("src.txt");
+        std::fs::write(&src, b"hi").unwrap();
+        let dst = dir.join("dst.txt");
+        std::fs::write(&dst, b"much longer old content").unwrap();
+        let host = MockHost::new(10, 10);
+        let mut pb = playback();
+
+        for from in ["", dir.join("srcdir").to_string_lossy().as_ref()] {
+            run(
+                &mut CopyFileCommand {
+                    from_filename: from.to_string(),
+                    to_filename: dst.to_string_lossy().into_owned(),
+                },
+                &host,
+                &mut pb,
+            );
+            assert_eq!(
+                std::fs::read(&dst).unwrap(),
+                b"much longer old content",
+                "no-op source {from:?} must leave the destination untouched"
+            );
+        }
+
+        let empty_dst = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run(
+                &mut CopyFileCommand {
+                    from_filename: src.to_string_lossy().into_owned(),
+                    to_filename: String::new(),
+                },
+                &host,
+                &mut pb,
+            );
+        }));
+        assert!(empty_dst.is_err(), "empty destination must error");
+
+        // Overwrite shrinks to exactly the source bytes.
+        run(
+            &mut CopyFileCommand {
+                from_filename: src.to_string_lossy().into_owned(),
+                to_filename: dst.to_string_lossy().into_owned(),
+            },
+            &host,
+            &mut pb,
+        );
+        assert_eq!(std::fs::read(&dst).unwrap(), b"hi");
+
+        #[cfg(unix)]
+        {
+            let target = dir.join("target.txt");
+            let link = dir.join("link.txt");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            run(
+                &mut CopyFileCommand {
+                    from_filename: src.to_string_lossy().into_owned(),
+                    to_filename: link.to_string_lossy().into_owned(),
+                },
+                &host,
+                &mut pb,
+            );
+            assert!(
+                std::fs::symlink_metadata(&link)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink(),
+                "dangling destination link must stay a link"
+            );
+            assert_eq!(std::fs::read(&target).unwrap(), b"hi");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
