@@ -7,6 +7,30 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-26 (merged head
+  485a7cb0, targeted green `-j1`: ui linux_autostart +
+  relative-HOME probes 24/0 Xvfb, engine
+  env_rooted_candidate 1/0): launcher autostart desktop
+  Exec now quotes exe paths containing `=`, `[`, `]`,
+  `{`, `}` or control characters (matching the
+  file-association writer; newline/tab/CR keep keyfile
+  escapes so no key injection), closing the owed UI
+  slice; and relative/empty `HOME` (plus relative
+  `XDG_*`/`ProgramData`/`APPDATA`/`USERPROFILE`/
+  `DOTNET_ROOT`/`ProgramFiles` where applicable) is now
+  treated as missing in read-only probes too —
+  fallback file-dialog seed, tilde expansion, portal
+  service probes, rasphone.pbk lookup, Linux
+  dark/high-contrast config probe, and dotnet SDK
+  candidates — so stray files under the launch
+  directory can no longer flip detection or be executed
+  as the SDK. Residuals: pre-existing unquoted
+  autostart entries heal only on re-register/other heal;
+  Windows/macOS cfg arms not compile-verified here;
+  `macos_home_dir()` still returns relative to its
+  filtering consumers; DOC-20, maintainer decisions,
+  glyph/halftone oracle.
+
+- Two more audit slices merged 2026-12-26 (merged head
   9df55f50, targeted green `-j1`: ui trailing_colon 3/0
   Xvfb, app file_assoc 27/0; slices also ran ui
   neighbouring reject tests 9/0): edit dialogs now keep a
