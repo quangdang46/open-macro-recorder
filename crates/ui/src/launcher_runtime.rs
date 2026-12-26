@@ -330,6 +330,16 @@ struct Inner {
     /// re-arm the chord via `IsEnabled` -> `RegisterHotkey`, registered
     /// or not.
     ghosts: Mutex<Vec<GhostHotkey>>,
+    /// Depth of modal launcher dialogs (EditHotkey / Settings)
+    /// currently capturing a chord — see
+    /// [`Inner::suspend_hotkeys_for_dialog`]. While non-zero no
+    /// launcher chord (live entry, ghost, or the engine's
+    /// abort/pause pair) may arm: a press of an existing chord is
+    /// the user capturing it, not invoking it. Mirrored into the
+    /// engine's own playback-chord suspend so engine re-arms
+    /// (playback start, WAIT FOR USER resume, Settings apply)
+    /// refuse the same way.
+    dialog_hotkey_suspend: AtomicU64,
 }
 
 /// A deleted entry's orphaned `MacroHotkey` — see [`Inner::ghosts`].
@@ -373,6 +383,16 @@ struct GhostHotkey {
     /// it. `armed` stays `Some` so `chord_held` keeps other entries
     /// from stealing the chord mid-run.
     suspended: bool,
+    /// `armed` chord temporarily dropped while a modal launcher
+    /// dialog captures a chord (EditHotkey / Settings): ghosts
+    /// survive `UnregisterAllHotkeys`, so without this pressing
+    /// the ghost chord to capture it would replay the deleted
+    /// entry's macro instead. Unlike `suspended` nobody else
+    /// owns the OS chord meanwhile; re-registered by the dialog
+    /// resume. Can combine with `suspended` (edited onto the
+    /// abort chord mid-run while a dialog is open) — the dialog
+    /// resume then leaves the yield to `playback_finished`.
+    dialog_suspended: bool,
 }
 
 impl Inner {
@@ -729,6 +749,7 @@ impl LauncherRuntime {
             duplicate_chords_warned: Mutex::new(std::collections::HashSet::new()),
             main_conflicts_warned: Mutex::new(std::collections::HashSet::new()),
             ghosts: Mutex::new(Vec::new()),
+            dialog_hotkey_suspend: AtomicU64::new(0),
             pending_ghost_replays: Mutex::new(std::collections::VecDeque::new()),
             hotkey_ops: ReentrantMutex::new(),
             arming_generations: Mutex::new(std::collections::HashMap::new()),
@@ -908,6 +929,7 @@ impl LauncherRuntime {
                     entry: entry.clone(),
                     armed,
                     suspended,
+                    dialog_suspended: false,
                 });
         }
         self.remap_playing_indices(index, ghost_row);
@@ -1147,6 +1169,30 @@ impl LauncherRuntime {
     /// registration exactly like C#.
     pub fn unregister_all(&self) {
         self.inner.unregister_all_registered();
+    }
+
+    /// Modal-dialog suspend for the chord-capturing launcher
+    /// dialogs (EditHotkey, Settings): drop EVERY launcher chord
+    /// — live entries, deleted-entry ghosts (which survive
+    /// [`Self::unregister_all`]), and the engine's abort/pause
+    /// pair — so pressing an existing chord captures it instead
+    /// of launching/aborting. Depth-counted; pair each call with
+    /// [`Self::resume_hotkeys_after_dialog`]. While suspended,
+    /// every arming path (playback finish, ghost enable/edit,
+    /// duplicate promotion, Settings apply) parks or defers
+    /// instead of registering, so nothing resurrects under the
+    /// dialog.
+    pub fn suspend_hotkeys_for_dialog(&self) {
+        self.inner.suspend_hotkeys_for_dialog();
+    }
+
+    /// Counterpart of [`Self::suspend_hotkeys_for_dialog`]:
+    /// re-arms ghosts, live entries and (for a still-live run)
+    /// the abort/pause chords when the LAST suspend resolves.
+    /// Safe no-op when no suspend is outstanding, so panic
+    /// recovery may call it after an inner close already did.
+    pub fn resume_hotkeys_after_dialog(&self) {
+        self.inner.resume_hotkeys_after_dialog();
     }
 
     // ---------------- replay ----------------------------------------------
@@ -1694,7 +1740,14 @@ impl Inner {
                 if let Some((vk, mods)) = g.armed {
                     if self.playback_chord_collides(vk, mods) {
                         g.suspended = true;
-                        out.push((vk, mods));
+                        // A dialog-suspended ghost's chord is
+                        // already down (and its generation already
+                        // invalidated): unregistering again could
+                        // tear down a foreign registration that
+                        // claimed the freed chord meanwhile.
+                        if !g.dialog_suspended {
+                            out.push((vk, mods));
+                        }
                     }
                 }
             }
@@ -1717,6 +1770,12 @@ impl Inner {
     /// entry) leaves the ghost unarmed, like a failed `Register`.
     fn restore_suspended_ghosts(&self) {
         let _ops = self.hotkey_ops.lock();
+        // A modal dialog holds every chord down for capture:
+        // defer to its resume (which restores these when no run
+        // is live) instead of resurrecting a ghost under it.
+        if self.dialog_hotkeys_suspended() {
+            return;
+        }
         loop {
             let next = {
                 let mut ghosts = self.ghosts.lock().unwrap_or_else(|e| e.into_inner());
@@ -1771,6 +1830,13 @@ impl Inner {
     /// `registered` flag is set — the `Hotkey.Registered` equivalent.
     fn register_entry_at(&self, index: usize) {
         let _ops = self.hotkey_ops.lock();
+        // A modal dialog holds every chord down for capture:
+        // defer to its resume's `register_all` instead of
+        // resurrecting an entry under it (playback finish, a
+        // checkbox flip or an edit commit landing mid-dialog).
+        if self.dialog_hotkeys_suspended() {
+            return;
+        }
         let entry = self.store_lock().entries.get(index).cloned();
         let Some(entry) = entry else {
             return;
@@ -1934,7 +2000,14 @@ impl Inner {
         let Some((pos, ghost_row, vk)) = ghost else {
             return;
         };
-        if self.playing.load(Ordering::SeqCst) && self.playback_chord_collides(vk, mods) {
+        // Park instead of arming while a modal dialog captures
+        // a chord (its resume registers the ghost) or while the
+        // chord is the live abort/pause pair (playback finish
+        // registers it) — both flags when both hold.
+        let dialog = self.dialog_hotkeys_suspended();
+        let playback =
+            self.playing.load(Ordering::SeqCst) && self.playback_chord_collides(vk, mods);
+        if dialog || playback {
             if let Some(g) = self
                 .ghosts
                 .lock()
@@ -1943,7 +2016,8 @@ impl Inner {
             {
                 if g.ghost_row == ghost_row && g.entry.enabled && g.armed.is_none() {
                     g.armed = Some((vk, mods));
-                    g.suspended = true;
+                    g.dialog_suspended = dialog;
+                    g.suspended = playback;
                 }
             }
             return;
@@ -2112,6 +2186,158 @@ impl Inner {
         }
     }
 
+    /// `true` while a modal launcher dialog holds every chord
+    /// down for capture — see [`Self::suspend_hotkeys_for_dialog`].
+    fn dialog_hotkeys_suspended(&self) -> bool {
+        self.dialog_hotkey_suspend.load(Ordering::SeqCst) > 0
+    }
+
+    /// Drop every launcher chord for a chord-capturing modal
+    /// dialog (EditHotkey / Settings): live entries via
+    /// [`Self::unregister_all_registered`], armed ghosts (which
+    /// survive that — pressing a ghost chord to capture it would
+    /// replay the deleted macro), and the engine's abort/pause
+    /// pair via its own modal suspend (pressing the current
+    /// abort chord to capture it would abort the run). The
+    /// depth increments FIRST, inside `hotkey_ops`, so an arming
+    /// path racing the suspend either arms first (and is dropped
+    /// below) or observes the depth and parks/defers.
+    /// Depth-counted; pair with [`Self::resume_hotkeys_after_dialog`].
+    fn suspend_hotkeys_for_dialog(&self) {
+        let _ops = self.hotkey_ops.lock();
+        self.dialog_hotkey_suspend.fetch_add(1, Ordering::SeqCst);
+        self.engine.suspend_playback_hotkeys();
+        self.unregister_all_registered();
+        let chords: Vec<(i32, i32)> = {
+            let mut ghosts = self.ghosts.lock().unwrap_or_else(|e| e.into_inner());
+            let mut out = Vec::new();
+            for g in ghosts.iter_mut() {
+                // A playback-suspended ghost already yielded its
+                // chord to the engine (dropped above with the
+                // abort/pause pair); an already dialog-suspended
+                // one is down from an outer dialog.
+                if g.suspended || g.dialog_suspended {
+                    continue;
+                }
+                if let Some((vk, mods)) = g.armed {
+                    g.dialog_suspended = true;
+                    out.push((vk, mods));
+                }
+            }
+            out
+        };
+        for (vk, mods) in chords {
+            // Dropping the chord ends this arming: a press
+            // accepted before the dialog opened must not dispatch
+            // onto the resume's re-arm.
+            self.invalidate_generation(vk, mods);
+            self.host.unregister_hotkey(vk, HotkeyModifiers(mods));
+        }
+    }
+
+    /// Counterpart of [`Self::suspend_hotkeys_for_dialog`] —
+    /// re-arms only when the LAST suspend resolves, exactly
+    /// once: dialog-suspended ghosts first (keeping the priority
+    /// over a live duplicate they held before the dialog), then
+    /// live entries, and the abort/pause pair for a still-live
+    /// run (a ghost restored onto the abort chord yields again
+    /// first). Playback-suspended ghosts restore here only when
+    /// no run is live — their `playback_finished` restore was
+    /// deferred by the suspend. Safe no-op at depth 0.
+    fn resume_hotkeys_after_dialog(&self) {
+        let _ops = self.hotkey_ops.lock();
+        let prev = match self.dialog_hotkey_suspend.try_update(
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+            |depth| depth.checked_sub(1),
+        ) {
+            Ok(prev) => prev,
+            Err(_) => return,
+        };
+        // Mirror the decrement into the engine on EVERY resume
+        // so its depth tracks this one exactly.
+        self.engine.resume_playback_hotkeys_suspend();
+        if prev > 1 {
+            return;
+        }
+        self.restore_dialog_suspended_ghosts();
+        if self.playing.load(Ordering::SeqCst) {
+            self.suspend_ghosts_on_playback_chords();
+            // A stopped run's chords stay down (its `Finished`
+            // tail unregisters/re-arms), and WAIT FOR USER owns
+            // the abort chord — its resume tail re-arms from the
+            // then-current settings, now that the suspend lifted.
+            if !self.engine.is_stopped() && !self.engine.waiting_for_user() {
+                self.engine.register_playback_hotkeys();
+            }
+        } else {
+            self.restore_suspended_ghosts();
+        }
+        self.register_all();
+    }
+
+    /// Re-register ghosts dropped by
+    /// [`Self::suspend_hotkeys_for_dialog`] — the dialog half of
+    /// [`Self::restore_suspended_ghosts`]. A ghost that also
+    /// yielded to playback keeps that yield (only the dialog
+    /// flag clears); a chord taken meanwhile leaves the ghost
+    /// unarmed, like a failed `Register`.
+    fn restore_dialog_suspended_ghosts(&self) {
+        let _ops = self.hotkey_ops.lock();
+        loop {
+            let next = {
+                let mut ghosts = self.ghosts.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(pos) = ghosts.iter().position(|g| g.dialog_suspended) else {
+                    return;
+                };
+                let g = &mut ghosts[pos];
+                g.dialog_suspended = false;
+                if g.suspended {
+                    // Still yielded to the engine for the run;
+                    // `playback_finished` (or the resume's idle
+                    // restore) re-arms it.
+                    continue;
+                }
+                // Take `armed` so `chord_held` below does not
+                // count this ghost as its own holder.
+                (pos, g.ghost_row, g.entry.enabled, g.armed.take())
+            };
+            let (pos, ghost_row, enabled, armed) = next;
+            let Some((vk, mods)) = armed else {
+                continue;
+            };
+            if !enabled || matches!(vk, 91 | 92) || self.chord_held(vk, mods) {
+                continue;
+            }
+            let (generation, callback) = self.press_callback(vk, mods);
+            let ok = self
+                .host
+                .try_register_hotkey(vk, HotkeyModifiers(mods), callback);
+            if ok {
+                if let Some(g) = self
+                    .ghosts
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get_mut(pos)
+                {
+                    // Only reclaim the slot if it is still the
+                    // same ghost and nothing re-armed, disabled
+                    // or re-suspended it while the OS call ran.
+                    if g.ghost_row == ghost_row
+                        && g.entry.enabled
+                        && g.armed.is_none()
+                        && !g.suspended
+                        && !g.dialog_suspended
+                    {
+                        g.armed = Some((vk, mods));
+                    }
+                }
+            } else {
+                self.disarm_generation_if(vk, mods, generation);
+            }
+        }
+    }
+
     fn register_all(&self) {
         let _ops = self.hotkey_ops.lock();
         self.warn_stored_duplicates();
@@ -2197,7 +2423,7 @@ impl Inner {
                 }
             }
         }
-        let (vk, mods, armed, suspended) = {
+        let (vk, mods, armed, suspended, dialog_suspended) = {
             let mut ghosts = self.ghosts.lock().unwrap_or_else(|e| e.into_inner());
             let Some(g) = ghosts.iter_mut().find(|g| g.ghost_row == Some(ghost_row)) else {
                 return true;
@@ -2214,7 +2440,13 @@ impl Inner {
             // identical to what the bin's ghost row shows.
             let vk = g.entry.vk;
             let mods = g.entry.modifier;
-            (vk, mods, g.armed.take(), std::mem::take(&mut g.suspended))
+            (
+                vk,
+                mods,
+                g.armed.take(),
+                std::mem::take(&mut g.suspended),
+                std::mem::take(&mut g.dialog_suspended),
+            )
         };
         if !enabled {
             // `UnregisterHotkey` frees the ARMED chord (`_id`-keyed in
@@ -2231,8 +2463,12 @@ impl Inner {
             // keeps the OS chord for the run; `promote_duplicate`'s
             // playback guard defers the duplicate to
             // `playback_finished` in that case).
-            let mut freed = armed.filter(|_| suspended);
-            if let Some((avk, amods)) = armed.filter(|_| !suspended) {
+            // A dialog-suspended ghost's chord is already down
+            // for capture — same leave-the-OS-alone treatment,
+            // and its claim still frees for promotion (which
+            // parks under the dialog).
+            let mut freed = armed.filter(|_| suspended || dialog_suspended);
+            if let Some((avk, amods)) = armed.filter(|_| !suspended && !dialog_suspended) {
                 if !self.chord_held(avk, amods) {
                     // `armed` was already taken above; a panic here
                     // would drop the record while the OS registration
@@ -2276,11 +2512,14 @@ impl Inner {
         if vk == 0 || matches!(vk, 91 | 92) || self.chord_held(vk, mods) {
             return true;
         }
-        // Enabled mid-playback on the abort/pause chord: don't arm
-        // against (or steal from) the engine — park as suspended
-        // and let `playback_finished` register it, so the checked
-        // box is not silently dead after the run.
-        if self.playing.load(Ordering::SeqCst) && self.playback_chord_collides(vk, mods) {
+        // Enabled while a modal dialog captures a chord, or
+        // mid-playback on the abort/pause chord: don't arm —
+        // park (dialog resume / `playback_finished` registers
+        // it) so the checked box is not silently dead after.
+        let dialog = self.dialog_hotkeys_suspended();
+        let playback =
+            self.playing.load(Ordering::SeqCst) && self.playback_chord_collides(vk, mods);
+        if dialog || playback {
             if let Some(g) = self
                 .ghosts
                 .lock()
@@ -2289,7 +2528,8 @@ impl Inner {
                 .find(|g| g.ghost_row == Some(ghost_row))
             {
                 g.armed = Some((vk, mods));
-                g.suspended = true;
+                g.dialog_suspended = dialog;
+                g.suspended = playback;
             }
             return true;
         }
@@ -2343,7 +2583,7 @@ impl Inner {
     /// the re-registration uses.
     fn ghost_update(&self, ghost_row: usize, entry: &crate::launcher::HotkeyEntry) {
         let _ops = self.hotkey_ops.lock();
-        let (pos, armed, old_mods, suspended) = {
+        let (pos, armed, old_mods, suspended, dialog_suspended) = {
             let mut ghosts = self.ghosts.lock().unwrap_or_else(|e| e.into_inner());
             let Some(pos) = ghosts.iter().position(|g| g.ghost_row == Some(ghost_row)) else {
                 return;
@@ -2351,6 +2591,7 @@ impl Inner {
             // `_hotkey.Registered` -> `Reregister` only acts when armed.
             let armed = ghosts[pos].armed.take();
             let suspended = std::mem::take(&mut ghosts[pos].suspended);
+            let dialog_suspended = std::mem::take(&mut ghosts[pos].dialog_suspended);
             // Pre-edit `Modifiers` — the value `KeyCode`'s `Reregister`
             // still sees (see the doc comment above).
             let old_mods = ghosts[pos].entry.modifier;
@@ -2359,7 +2600,7 @@ impl Inner {
             g.entry.modifier = entry.modifier;
             g.entry.path = entry.path.clone();
             g.entry.enabled = entry.enabled;
-            (pos, armed, old_mods, suspended)
+            (pos, armed, old_mods, suspended, dialog_suspended)
         };
         let Some((avk, amods)) = armed else {
             // Never armed (`_registered` false) — `Reregister` is a
@@ -2374,8 +2615,11 @@ impl Inner {
         // `set_ghost_enabled`'s disable path: never tear down an OS
         // registration another entry still claims. A suspended
         // ghost's old chord is yielded to the engine — unregistering
-        // it would kill abort/pause, so skip the OS call.
-        if !suspended && !self.chord_held(avk, amods) {
+        // it would kill abort/pause, so skip the OS call; a
+        // dialog-suspended ghost's chord is already down for
+        // capture, so skip it too (the edit itself — the
+        // failed-OK path — happens under the dialog).
+        if !suspended && !dialog_suspended && !self.chord_held(avk, amods) {
             // `armed` was already taken above; a panic here would drop
             // the record while the OS registration is likely still
             // live — restore it, surface the fatal, and skip the
@@ -2415,10 +2659,16 @@ impl Inner {
             self.promote_duplicate(avk, amods);
             return;
         }
-        // Edited onto the abort/pause chord mid-playback: park as
-        // suspended instead of arming against/stealing from the
-        // engine; `playback_finished` registers it.
-        if self.playing.load(Ordering::SeqCst) && self.playback_chord_collides(entry.vk, old_mods) {
+        // Edited while a modal dialog captures a chord (the
+        // failed-OK path keeps the dialog open), or onto the
+        // abort/pause chord mid-playback: park instead of
+        // arming — the dialog resume / `playback_finished`
+        // registers the new chord, so capturing it in the
+        // still-open dialog cannot replay the ghost.
+        let dialog = self.dialog_hotkeys_suspended();
+        let playback =
+            self.playing.load(Ordering::SeqCst) && self.playback_chord_collides(entry.vk, old_mods);
+        if dialog || playback {
             if let Some(g) = self
                 .ghosts
                 .lock()
@@ -2426,7 +2676,8 @@ impl Inner {
                 .get_mut(pos)
             {
                 g.armed = Some((entry.vk, old_mods));
-                g.suspended = true;
+                g.dialog_suspended = dialog;
+                g.suspended = playback;
             }
             self.promote_duplicate(avk, amods);
             return;
@@ -2491,10 +2742,12 @@ impl Inner {
             .unwrap_or_else(|e| e.into_inner())
             .retain(|(row, _, _, _)| *row != Some(ghost_row));
         // A suspended ghost yielded its chord to the engine — the OS
-        // registration is abort/pause, not the ghost's to free. Its
-        // claim is gone either way, so a checked duplicate may take
-        // over (deferred past playback by the promote guard).
-        if ghost.suspended {
+        // registration is abort/pause, not the ghost's to free. A
+        // dialog-suspended ghost's chord is already down for
+        // capture. Either way its claim is gone, so a checked
+        // duplicate may take over (parked by the promote guards
+        // while playback/dialog still hold chords down).
+        if ghost.suspended || ghost.dialog_suspended {
             if let Some((avk, amods)) = ghost.armed {
                 self.promote_duplicate(avk, amods);
             }
@@ -2593,7 +2846,10 @@ impl Inner {
                 // from the display chord after a quirky edit. A
                 // suspended ghost yielded its chord to abort/pause —
                 // a stale callback must not queue a replay either.
-                g.entry.enabled && !g.suspended && g.armed == Some((vk, mods))
+                g.entry.enabled
+                    && !g.suspended
+                    && !g.dialog_suspended
+                    && g.armed == Some((vk, mods))
             })
             .map(|g| (g.ghost_row, g.entry.clone()));
         if let Some((ghost_row, entry)) = ghost {
@@ -5264,5 +5520,205 @@ mod tests {
             })
             .collect();
         assert_eq!(warnings, vec!["bind failed\\nWarning: forged\\u{202e}"]);
+    }
+
+    /// While a launcher dialog captures a chord (Settings' abort
+    /// chord, EditHotkey's entry chord), pressing a live entry
+    /// chord or a deleted entry's still-armed ghost chord must
+    /// not replay instead of being captured — ghost parity with
+    /// live entries. The resume re-arms both, exactly once:
+    /// nested suspends need matching resumes and an unpaired
+    /// resume is a no-op.
+    #[test]
+    fn dialog_suspend_disarms_live_and_ghost_chords_until_resume() {
+        let dir = std::env::temp_dir().join(format!("launcher-dghost-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let live = dir.join("live.mcr");
+        std::fs::write(&live, "DELAY : 300\n").unwrap();
+        let ghost = dir.join("ghost.mcr");
+        std::fs::write(&ghost, "DELAY : 300\n").unwrap();
+        let (rt, host) = runtime_with(vec![
+            entry(0x58, 0, &live.to_string_lossy(), true),
+            entry(0x59, 0, &ghost.to_string_lossy(), true),
+        ]);
+        rt.register_all();
+        assert!(rt.remove_entry_remap(1, Some(GHOST_ROW_ID_BASE)).is_some());
+
+        rt.suspend_hotkeys_for_dialog();
+        rt.suspend_hotkeys_for_dialog();
+        assert!(
+            !host.press_registered_hotkey_chord(0x58, HotkeyModifiers(0)),
+            "live chord still armed while a dialog captures a chord"
+        );
+        assert!(
+            !host.press_registered_hotkey_chord(0x59, HotkeyModifiers(0)),
+            "ghost chord still armed while a dialog captures a chord"
+        );
+        assert!(!rt.is_playing());
+        // Arming paths landing mid-dialog defer instead of
+        // resurrecting a chord under it.
+        rt.register_all();
+        assert!(!host.press_registered_hotkey_chord(0x58, HotkeyModifiers(0)));
+        assert!(!host.press_registered_hotkey_chord(0x59, HotkeyModifiers(0)));
+
+        // One resume only resolves the inner suspend.
+        rt.resume_hotkeys_after_dialog();
+        assert!(!host.press_registered_hotkey_chord(0x58, HotkeyModifiers(0)));
+        assert!(!host.press_registered_hotkey_chord(0x59, HotkeyModifiers(0)));
+
+        rt.resume_hotkeys_after_dialog();
+        // Unpaired resume: no-op, chords stay armed exactly once.
+        rt.resume_hotkeys_after_dialog();
+        assert!(host.press_registered_hotkey_chord(0x59, HotkeyModifiers(0)));
+        assert!(rt.is_playing());
+        wait_until_stopped(&rt);
+        assert!(host.press_registered_hotkey_chord(0x58, HotkeyModifiers(0)));
+        assert!(rt.is_playing());
+        wait_until_stopped(&rt);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Settings opened during playback captures the abort chord:
+    /// pressing the CURRENT abort chord must capture it, not
+    /// abort the run — and the resume re-arms it for the still
+    /// live run. A ghost on a non-abort chord (armed through
+    /// playback) drops for the dialog and comes back too.
+    #[test]
+    fn dialog_suspend_disarms_abort_chord_during_playback() {
+        let dir = std::env::temp_dir().join(format!("launcher-dabort-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let live = dir.join("live.mcr");
+        std::fs::write(&live, "DELAY : 3000\n").unwrap();
+        let ghost = dir.join("ghost.mcr");
+        std::fs::write(&ghost, "DELAY : 300\n").unwrap();
+        let (rt, host) = runtime_with(vec![
+            entry(0x58, 0, &live.to_string_lossy(), true),
+            entry(0x59, 0, &ghost.to_string_lossy(), true),
+        ]);
+        rt.register_all();
+        assert!(rt.remove_entry_remap(1, Some(GHOST_ROW_ID_BASE)).is_some());
+        assert!(rt.replay_index(0));
+        assert!(rt.is_playing());
+
+        rt.suspend_hotkeys_for_dialog();
+        // Ctrl+Q is the default abort chord.
+        assert!(
+            !host.press_registered_hotkey_chord(0x51, HotkeyModifiers(2)),
+            "abort chord still armed while Settings captures it"
+        );
+        assert!(
+            !host.press_registered_hotkey_chord(0x59, HotkeyModifiers(0)),
+            "ghost chord still armed while Settings captures a chord"
+        );
+        assert!(rt.is_playing(), "capturing the abort chord aborted the run");
+
+        rt.resume_hotkeys_after_dialog();
+        assert!(host.press_registered_hotkey_chord(0x51, HotkeyModifiers(2)));
+        wait_until_stopped(&rt);
+        assert!(!rt.is_playing());
+        assert_eq!(rt.playback_run_id(), 1, "abort queued/replayed the ghost");
+        // Ghost owns its chord again after the run + dialog.
+        assert!(host.press_registered_hotkey_chord(0x59, HotkeyModifiers(0)));
+        assert!(rt.is_playing());
+        wait_until_stopped(&rt);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Playback finishing while a dialog is open must not
+    /// resurrect entry/ghost chords under it: the finish tail's
+    /// re-arm defers to the dialog resume.
+    #[test]
+    fn playback_finish_during_dialog_defers_rearm_to_resume() {
+        let dir = std::env::temp_dir().join(format!("launcher-dfinish-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let live = dir.join("live.mcr");
+        std::fs::write(&live, "DELAY : 3000\n").unwrap();
+        let ghost = dir.join("ghost.mcr");
+        std::fs::write(&ghost, "DELAY : 300\n").unwrap();
+        let (rt, host) = runtime_with(vec![
+            entry(0x58, 0, &live.to_string_lossy(), true),
+            entry(0x59, 0, &ghost.to_string_lossy(), true),
+        ]);
+        rt.register_all();
+        assert!(rt.remove_entry_remap(1, Some(GHOST_ROW_ID_BASE)).is_some());
+        assert!(rt.replay_index(0));
+        rt.suspend_hotkeys_for_dialog();
+        rt.play_stop();
+        wait_until_stopped(&rt);
+        assert!(!rt.is_playing());
+        assert!(
+            !host.press_registered_hotkey_chord(0x58, HotkeyModifiers(0)),
+            "finish tail re-armed the live chord under the dialog"
+        );
+        assert!(
+            !host.press_registered_hotkey_chord(0x59, HotkeyModifiers(0)),
+            "finish tail re-armed the ghost chord under the dialog"
+        );
+        rt.resume_hotkeys_after_dialog();
+        assert!(host.press_registered_hotkey_chord(0x59, HotkeyModifiers(0)));
+        assert!(rt.is_playing());
+        wait_until_stopped(&rt);
+        assert!(host.press_registered_hotkey_chord(0x58, HotkeyModifiers(0)));
+        assert!(rt.is_playing());
+        wait_until_stopped(&rt);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Ghost mutations landing while a dialog is open park
+    /// instead of arming: the EditHotkey failed-OK field writes
+    /// (`ghost_update`, dialog stays open) and a checkbox enable
+    /// must not resurrect a chord the capture field is reading,
+    /// and disabling a dialog-suspended ghost must not re-arm
+    /// on resume.
+    #[test]
+    fn ghost_mutations_during_dialog_park_until_resume() {
+        let dir = std::env::temp_dir().join(format!("launcher-dmut-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ghost = dir.join("ghost.mcr");
+        std::fs::write(&ghost, "DELAY : 300\n").unwrap();
+        let (rt, host) = runtime_with(vec![
+            entry(0x59, 0, &ghost.to_string_lossy(), true),
+            entry(0x5A, 0, &ghost.to_string_lossy(), false),
+        ]);
+        rt.register_all();
+        assert!(rt.remove_entry_remap(0, Some(GHOST_ROW_ID_BASE)).is_some());
+        assert!(rt
+            .remove_entry_remap(0, Some(GHOST_ROW_ID_BASE + 1))
+            .is_some());
+
+        rt.suspend_hotkeys_for_dialog();
+        // Failed-OK edit moves the armed ghost 0x59 -> 0x57.
+        rt.ghost_update(
+            GHOST_ROW_ID_BASE,
+            &entry(0x57, 0, &ghost.to_string_lossy(), true),
+        );
+        // Checkbox enable of the disabled ghost.
+        assert!(rt.set_ghost_enabled(GHOST_ROW_ID_BASE + 1, true));
+        assert!(!host.press_registered_hotkey_chord(0x59, HotkeyModifiers(0)));
+        assert!(
+            !host.press_registered_hotkey_chord(0x57, HotkeyModifiers(0)),
+            "ghost edit armed the new chord under the dialog"
+        );
+        assert!(
+            !host.press_registered_hotkey_chord(0x5A, HotkeyModifiers(0)),
+            "ghost enable armed under the dialog"
+        );
+        assert!(!rt.is_playing());
+
+        rt.resume_hotkeys_after_dialog();
+        assert!(host.press_registered_hotkey_chord(0x57, HotkeyModifiers(0)));
+        assert!(rt.is_playing());
+        wait_until_stopped(&rt);
+        assert!(host.press_registered_hotkey_chord(0x5A, HotkeyModifiers(0)));
+        assert!(rt.is_playing());
+        wait_until_stopped(&rt);
+
+        // Disable while suspended: resume must not resurrect it.
+        rt.suspend_hotkeys_for_dialog();
+        assert!(rt.set_ghost_enabled(GHOST_ROW_ID_BASE, false));
+        rt.resume_hotkeys_after_dialog();
+        assert!(!host.press_registered_hotkey_chord(0x57, HotkeyModifiers(0)));
+        assert!(!rt.is_playing());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
