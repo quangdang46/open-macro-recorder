@@ -87,6 +87,17 @@ fn key_code_strict(key: &str) -> Result<i32, String> {
 /// `array[4]`. `Math.Abs(int.MinValue)` throws inside the try too, discarding
 /// both fields.
 fn wait_tail(fields: &[&str], start: usize) -> Result<(bool, i64, bool), String> {
+    // Sacrificial form: a caption/name ending in `" :"` at the
+    // default tail (appear, timeout 0, regex off) loads from a
+    // line ending in the `" :"` the loader strips
+    // (`WAIT FOR : Notepad : :`), like every sibling caption
+    // command. The strip leaves exactly the keyword and the
+    // caption field; a merely truncated line (`WAIT FOR :
+    // Notepad`) has no trailing colon and stays a parse error
+    // below instead of becoming a silent appear-forever wait.
+    if fields.len() == start && fields[start - 1].ends_with(" :") {
+        return Ok((true, 0, false));
+    }
     // Outside the specified try: a missing field here is a real parse error.
     let exists = field(fields, start)? == "appear";
     let mut ms = 0i64;

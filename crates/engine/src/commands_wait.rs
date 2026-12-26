@@ -920,9 +920,23 @@ impl MacroCommand for WaitForWindowCommand {
     }
 
     fn to_line(&self) -> String {
+        let caption = escape_caption(&self.window_caption);
+        // Caption ending in `" :"` at the default tail (appear,
+        // timeout 0, regex off): sacrificial form, or the
+        // canonical tail re-splits it on reload — the caption
+        // loses its trailing colon and `appear` shifts into the
+        // mode field as a non-`"appear"` value, flipping the
+        // wait to disappear against a different window.
+        if self.exists
+            && self.pause_in_milliseconds == 0
+            && !self.treat_as_regex
+            && middle_field_needs_sacrificial_tail(&caption)
+        {
+            return format!("WAIT FOR : {caption} :");
+        }
         format!(
             "WAIT FOR : {} : {} : {} : {}",
-            escape_caption(&self.window_caption),
+            caption,
             if self.exists { "appear" } else { "disappear" },
             self.pause_in_milliseconds,
             self.treat_as_regex as i32
@@ -1083,9 +1097,19 @@ impl MacroCommand for WaitForProcessCommand {
     }
 
     fn to_line(&self) -> String {
+        let name = escape_caption(&self.process_name);
+        // Name ending in `" :"` at the default tail: sacrificial
+        // form, like WAIT FOR WINDOW above.
+        if self.exists
+            && self.pause_in_milliseconds == 0
+            && !self.treat_as_regex
+            && middle_field_needs_sacrificial_tail(&name)
+        {
+            return format!("WAIT FOR PROCESS : {name} :");
+        }
         format!(
             "WAIT FOR PROCESS : {} : {} : {} : {}",
-            escape_caption(&self.process_name),
+            name,
             if self.exists { "appear" } else { "disappear" },
             self.pause_in_milliseconds,
             self.treat_as_regex as i32
