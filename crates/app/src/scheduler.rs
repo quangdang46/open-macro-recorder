@@ -14798,10 +14798,11 @@ fn schedule_keys_at(
 }
 
 /// Minimal XML escaping for plist `<string>` element text (`&`, `<`,
-/// `>` — the only chars that can break element content; `"`/`'` are
-/// literal in element text). The reference implementation interpolated values raw,
-/// so a path containing `&` produced a plist `plutil`/launchd rejects;
-/// the the desktop UI specified has no plist, so escaping is a strict fix.
+/// `>` — the chars that can break element content; `"`/`'` are
+/// literal in element text — plus CR, which a raw byte would not
+/// survive: XML line-ending normalisation turns CR and CRLF into
+/// LF, so only the `&#13;` character reference round-trips a path
+/// containing one).
 /// Whether `s` can appear as XML 1.0 element text: tab/LF/CR and
 /// everything from U+0020 up except the noncharacters U+FFFE/U+FFFF
 /// (surrogates cannot occur in a Rust `str`).
@@ -14817,6 +14818,7 @@ fn xml_escape(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
+        .replace('\r', "&#13;")
 }
 
 /// `WriteLaunchd` plist body. `ProgramArguments` =
@@ -16545,6 +16547,44 @@ mod tests {
         // `&` is escaped before the entities it introduces are seen.
         assert!(!plist.contains("&amp;lt;"), "{plist}");
         assert!(!plist.contains("a&b"), "{plist}");
+    }
+
+    /// A carriage return is legal in a macOS file name and valid
+    /// XML 1.0 text, but only as a character reference: a raw CR
+    /// (or CRLF) in element content is normalised to LF by every
+    /// XML parser, so launchd would be handed a different path
+    /// than the one scheduled. The plist must carry `&#13;` so
+    /// the Label/exe/file round-trip exactly.
+    #[test]
+    fn plist_xml_escapes_carriage_returns() {
+        let mut m = entry(Frequency::Daily);
+        m.file = "/tmp/a\rb\r\nc.mcr".into();
+        m.time = "09:05".into();
+        let plist = launchd_plist(&m, "/opt/open\rrec", 9, 5);
+        assert!(!plist.contains('\r'), "{plist:?}");
+        assert!(
+            plist.contains("<string>/tmp/a&#13;b&#13;\nc.mcr</string>"),
+            "{plist}"
+        );
+        assert!(
+            plist.contains("<string>/opt/open&#13;rec</string>"),
+            "{plist}"
+        );
+        assert!(
+            plist.contains("<string>a&#13;b&#13;\nc.mcr - Macro</string>"),
+            "{plist}"
+        );
+        // And the semantic probe reads back the exact scheduled
+        // strings, so the registration is a match, not drift.
+        let entries = parse_launchd_plist(&plist).expect("canonical plist parses");
+        assert_eq!(
+            plist_last_value(&entries, "Label"),
+            Some(&PlistValue::Str("a\rb\r\nc.mcr - Macro".into()))
+        );
+        assert_eq!(
+            launchd_plist_drift(plist.as_bytes(), &m, "/opt/open\rrec", None),
+            LaunchdPlistDrift::Match
+        );
     }
 
     #[test]

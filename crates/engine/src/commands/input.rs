@@ -1118,6 +1118,29 @@ impl MacroCommand for KeyboardCommand {
         if self.key_event_type != KeyboardEventType::KeyUp && ctx.playback.is_stopped() {
             return None;
         }
+        // Key codes are byte values (0 is the stored unbound
+        // "none"), but the loader accepts any integer in the
+        // `KeyCode<n>` spelling. An out-of-range code handed to a
+        // backend is silently wrong: some backends drop it
+        // without a word, and one that narrows it to a byte/word
+        // injects a different key entirely (65601 narrows to
+        // 'A'). Skip the event — nothing is injected or noted as
+        // held, so down/up pairing stays balanced — and warn
+        // once per distinct code. A stop that already landed
+        // suppresses the warning: the user aborted, so the
+        // skipped release needs no dialog.
+        if !(0..=255).contains(&vk) {
+            if !ctx.playback.is_stopped() {
+                ctx.host.queue_backend_warning(
+                    &format!("keyboard-key-out-of-range:{vk}"),
+                    format!(
+                        "KEYBOARD key code {vk} is outside the valid \
+                         range 0-255, so the key event was skipped"
+                    ),
+                );
+            }
+            return None;
+        }
         // The held-input registry note goes out BEFORE a KeyDown
         // injection: a backend panic after the key physically went
         // down but before the note would leave it held and untracked
@@ -3061,6 +3084,82 @@ mod tests {
             &host.events.lock().unwrap()[2..],
             &["key:67:KeyDown", "key:67:KeyUp"]
         );
+    }
+
+    #[test]
+    fn keyboard_out_of_range_key_code_is_skipped_with_warning() {
+        // Key codes are byte values (0 = the unbound "none"), but
+        // the loader accepts any integer in the `KeyCode<n>`
+        // spelling. Handing an out-of-range code to a backend is
+        // silently wrong: some backends drop it without a word,
+        // and a backend that narrows it to a byte/word injects a
+        // different key entirely (65601 narrows to 'A'). Playback
+        // must skip the event, note nothing as held, and warn
+        // once per distinct code instead.
+        let commands = Vec::new();
+        let host = mock_host();
+        let mut playback = mock_playback();
+        let settings = Settings::default();
+
+        for (key_code, event) in [
+            (65601, KeyboardEventType::KeyPress),
+            (65601, KeyboardEventType::KeyPress),
+            (-1, KeyboardEventType::KeyDown),
+            (999, KeyboardEventType::KeyUp),
+        ] {
+            let start = std::time::Instant::now();
+            let mut k = KeyboardCommand {
+                key_code,
+                key_event_type: event,
+            };
+            run(&mut k, 0, &commands, &host, &mut playback, &settings);
+            assert!(
+                start.elapsed() < Duration::from_millis(95),
+                "{key_code} {event:?} still ran the press pause"
+            );
+        }
+        assert!(
+            host.events.lock().unwrap().is_empty(),
+            "out-of-range codes reached the host: {:?}",
+            host.events.lock().unwrap()
+        );
+        assert!(playback.noted_keys.is_empty());
+        let warnings = host.warnings.lock().unwrap();
+        assert_eq!(warnings.len(), 3, "warnings: {warnings:?}");
+        for code in ["65601", "-1", "999"] {
+            assert!(
+                warnings.iter().any(|(_, msg)| msg.contains(code)),
+                "no warning naming {code}: {warnings:?}"
+            );
+        }
+        drop(warnings);
+
+        // The byte-range boundaries still reach the host: 255 is
+        // an in-range code and 0 is the stored unbound "none".
+        for key_code in [255, 0] {
+            let mut k = KeyboardCommand {
+                key_code,
+                key_event_type: KeyboardEventType::KeyDown,
+            };
+            run(&mut k, 0, &commands, &host, &mut playback, &settings);
+        }
+        assert_eq!(
+            *host.events.lock().unwrap(),
+            vec!["key:255:KeyDown", "key:0:KeyDown"]
+        );
+
+        // A stop that already landed suppresses the warning too:
+        // the user aborted, so a skipped release needs no dialog.
+        let host = mock_host();
+        let mut playback = mock_playback();
+        playback.stopped.store(true, Ordering::Relaxed);
+        let mut k = KeyboardCommand {
+            key_code: 999,
+            key_event_type: KeyboardEventType::KeyUp,
+        };
+        run(&mut k, 0, &commands, &host, &mut playback, &settings);
+        assert!(host.events.lock().unwrap().is_empty());
+        assert!(host.warnings.lock().unwrap().is_empty());
     }
 
     #[test]
