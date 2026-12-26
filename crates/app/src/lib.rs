@@ -273,8 +273,15 @@ pub const MAX_RUNNER_TEMPLATE_BYTES: u64 = 512 * 1024 * 1024;
 /// Largest compiled-exe file the payload readers will load: a runner
 /// template (bounded above) plus a macro payload (bounded by the
 /// engine's [`eng::mcr::MAX_MACRO_FILE_BYTES`], the same cap the
-/// engine text reader applies to a plain `.mcr`).
-const MAX_PAYLOAD_FILE_BYTES: u64 = eng::mcr::MAX_MACRO_FILE_BYTES + MAX_RUNNER_TEMPLATE_BYTES;
+/// engine text reader applies to a plain `.mcr`), framed by
+/// [`PAYLOAD_MAGIC`] and its length field. The framing counts:
+/// without it the largest template plus the largest payload framed
+/// into an exe 57 bytes over this cap, so compile could report
+/// success for a file the runner then refused to read back.
+const MAX_PAYLOAD_FILE_BYTES: u64 = eng::mcr::MAX_MACRO_FILE_BYTES
+    + MAX_RUNNER_TEMPLATE_BYTES
+    + PAYLOAD_MAGIC.len() as u64
+    + PAYLOAD_LEN_SIZE as u64;
 
 fn file_too_large(path: &Path, what: &str, cap: u64, known_len: Option<u64>) -> std::io::Error {
     let size = match known_len {
@@ -369,7 +376,7 @@ fn read_macro_bytes_capped(path: &Path, cap: u64) -> std::io::Result<Vec<u8>> {
 /// Read a runnable payload file's bytes (`--play <file>`,
 /// `openrecorder-run <file>`): plain macro / `.mcrpack` text under
 /// the engine macro cap, a compiled exe under
-/// [`MAX_PAYLOAD_FILE_BYTES`] (template + payload). The executable
+/// [`MAX_PAYLOAD_FILE_BYTES`] (template + framing + payload). The executable
 /// magic sniff is the same gate [`payload_from_bytes`] applies, so a
 /// text file can never claim the larger exe allowance.
 pub fn read_payload_file_bytes(path: &Path) -> std::io::Result<Vec<u8>> {
@@ -1219,6 +1226,38 @@ pub fn compile_commands_with_expectation_and_template(
     )
 }
 
+/// Reject a compiled exe the runner's capped payload read would
+/// refuse: template + framing + payload must fit
+/// [`MAX_PAYLOAD_FILE_BYTES`]. The template read and the macro
+/// input read are each capped, but their sum is not the whole
+/// story — a payload serialized from an in-memory document (the
+/// UI compile path) has no file-size cap at all, and a pre-read
+/// template handed to
+/// [`compile_commands_with_expectation_and_template`] bypasses
+/// the template cap — so without this check compile could report
+/// success for an exe that fails on launch with "too large".
+/// `cap` is explicit so tests can pin the boundary without
+/// allocating hundreds of megabytes.
+fn ensure_compiled_exe_within_reader_cap(
+    output: &Path,
+    template_len: usize,
+    payload_len: usize,
+    cap: u64,
+) -> Result<()> {
+    let total = (template_len as u64)
+        .saturating_add(PAYLOAD_MAGIC.len() as u64)
+        .saturating_add(PAYLOAD_LEN_SIZE as u64)
+        .saturating_add(payload_len as u64);
+    if total > cap {
+        bail!(
+            "compiled macro is too large: {} ({total} bytes, limit {cap} bytes) — \
+             the runner could not read it back; shorten the macro",
+            bounded_path_line(output)
+        );
+    }
+    Ok(())
+}
+
 fn compile_commands_inner(
     commands: &[eng::SharedCommand],
     output: &Path,
@@ -1311,6 +1350,14 @@ fn compile_commands_inner(
         }
     };
     validate_runner_template(template, runner_template)?;
+    // Fail before writing (and before the append copy) when the
+    // framed exe would exceed what the runner will read back.
+    ensure_compiled_exe_within_reader_cap(
+        output,
+        template.len(),
+        payload.len(),
+        MAX_PAYLOAD_FILE_BYTES,
+    )?;
 
     let exe = append_payload(template, payload.as_bytes());
     // Write-then-rename so a crash mid-write can't leave a truncated
@@ -4003,6 +4050,44 @@ mod tests {
         assert!(format!("{err:#}").contains("too large"), "{err:#}");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compiled_exe_reader_cap_covers_template_payload_and_framing() {
+        // The largest template the compiler accepts plus the
+        // largest macro payload, framed with the magic + length
+        // field, must still be readable by the runner's capped
+        // payload read — otherwise compile can report success
+        // for an exe the runner then refuses as too large.
+        let framed = MAX_RUNNER_TEMPLATE_BYTES
+            + eng::mcr::MAX_MACRO_FILE_BYTES
+            + PAYLOAD_MAGIC.len() as u64
+            + PAYLOAD_LEN_SIZE as u64;
+        assert!(
+            MAX_PAYLOAD_FILE_BYTES >= framed,
+            "reader cap {MAX_PAYLOAD_FILE_BYTES} < framed maximum {framed}"
+        );
+
+        // The compile-side guard enforces the same bound on the
+        // actual template + payload being written (an in-memory
+        // document payload and a pre-read template bypass the
+        // per-file caps): exactly at the cap compiles, one byte
+        // over is refused before anything is written.
+        let out = Path::new("out.exe");
+        let framing = PAYLOAD_MAGIC.len() + PAYLOAD_LEN_SIZE;
+        ensure_compiled_exe_within_reader_cap(out, 100, 50, (100 + framing + 50) as u64).unwrap();
+        let err = ensure_compiled_exe_within_reader_cap(out, 100, 51, (100 + framing + 50) as u64)
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("too large"),
+            "unexpected error: {err:#}"
+        );
+        // Lengths near usize::MAX saturate instead of wrapping
+        // under the cap.
+        assert!(
+            ensure_compiled_exe_within_reader_cap(out, usize::MAX, usize::MAX, u64::MAX - 1)
+                .is_err()
+        );
     }
 
     /// Streamed sources are bounded, non-regular non-FIFO sources
