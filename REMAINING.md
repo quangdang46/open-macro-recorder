@@ -7,6 +7,22 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-27 (merged head
+  d754369e, targeted green `-j1` on merged head: engine
+  lib delete_file/file_exists 19/0; slices also ran
+  delete_file 5/0, file_exists 14/0): DELETE FILE's two
+  error sites (unstatable path, removal failure) and
+  IF FILE EXISTS evaluation errors surfaced as bare OS
+  errors with no path, so a macro with several such
+  commands gave no way to tell which one failed; errors
+  now name the path/pattern/entry, bare wildcard says
+  the pattern has no directory part, and stop-gate
+  silence is unchanged. OPEN FILE audited clean.
+  Residuals: OPEN URL still has the same bare-error
+  shape (next slice candidate); Windows/macOS runtime
+  unverified; DOC-20; maintainer decisions,
+  glyph/halftone oracle.
+
+- Two more audit slices merged 2026-12-27 (merged head
   ba2b1280, targeted green `-j1` on merged head: engine
   lib copy_file_/date_format 24/0, type_date_env 7/0;
   slices also ran copy_file_ 11/0, date_format 13/0):
