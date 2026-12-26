@@ -682,12 +682,23 @@ impl IfClipDraft {
     }
 
     /// `SaveCommand` — `Text == ""` (NO trim in the specified) rejected unless
-    /// the EMPTY radio is checked; all four values stored.
+    /// the EMPTY radio is checked; all four values stored. A stored
+    /// empty text in another mode is exempt while it stays in that
+    /// mode: the loader accepts it and playback honours it (Contains
+    /// "" is true exactly when the clipboard holds text, and NOT
+    /// inverts either spelling), so rejecting it trapped an untouched
+    /// OK — or one only toggling NOT — until the condition was
+    /// changed into a different one. Fresh blank text, and switching
+    /// a stored empty text to another non-EMPTY mode while blank,
+    /// still reject.
     pub fn apply(&self, cmd: &mut dyn MacroCommand) -> Result<(), DialogReject> {
-        if !matches!(cmd.edit_dialog_fields(), Some(EditDialogFields::IfClip(_))) {
-            return Err(DialogReject::WrongCommand);
-        }
-        if self.clipboard_text.is_empty() && self.compare_mode != 3 {
+        let prev = match cmd.edit_dialog_fields() {
+            Some(EditDialogFields::IfClip(f)) => f,
+            _ => return Err(DialogReject::WrongCommand),
+        };
+        let stored_empty_kept = prev.compared_text.is_empty()
+            && clip_compare_type(self.compare_mode) == prev.compare_type;
+        if self.clipboard_text.is_empty() && self.compare_mode != 3 && !stored_empty_kept {
             return Err(DialogReject::MessageFocused {
                 text: INVALID_IF_CLIP_TEXT_MESSAGE,
                 focus: "clip",
@@ -4239,6 +4250,83 @@ mod tests {
                 focus: "clip",
             })
         );
+    }
+
+    #[test]
+    fn if_clip_stored_empty_text_survives_untouched_ok() {
+        // A stored empty compared text outside EMPTY mode is a real
+        // condition the loader accepts and playback honours: Contains
+        // "" is true exactly when the clipboard holds text, and the
+        // NOT flag inverts either spelling. The blank-text gate used
+        // to reject it on an untouched OK — and on an OK that only
+        // toggled NOT — trapping the dialog until the text or mode
+        // was changed into a different condition.
+        for (compare_type, contains, not_equals) in [
+            (ClipboardCompareType::Contains, true, false),
+            (ClipboardCompareType::Equals, false, true),
+        ] {
+            let cmd = shared(IfClipboardCommand {
+                compared_text: String::new(),
+                contains,
+                not_equals,
+                compare_type,
+            });
+            let d = IfClipDraft::load(&*lock_command(&cmd).unwrap()).unwrap();
+            d.commit(&cmd).unwrap();
+            assert!(matches!(
+                fields(&cmd),
+                EditDialogFields::IfClip(ref f)
+                    if f.compared_text.is_empty()
+                        && f.compare_type == compare_type
+                        && f.contains == contains
+                        && f.not_equals == not_equals
+            ));
+            // Toggling only the sibling NOT flag saves too.
+            let d = IfClipDraft {
+                not_equal: !not_equals,
+                ..d
+            };
+            d.commit(&cmd).unwrap();
+            assert!(matches!(
+                fields(&cmd),
+                EditDialogFields::IfClip(ref f)
+                    if f.compared_text.is_empty() && f.not_equals == !not_equals
+            ));
+        }
+        // Fresh blank text still rejects, and so does switching the
+        // mode of a stored empty text to another non-EMPTY mode
+        // while leaving it blank — only the stored combination is
+        // exempt.
+        let cmd = shared(IfClipboardCommand {
+            compared_text: "x".into(),
+            contains: false,
+            not_equals: false,
+            compare_type: ClipboardCompareType::Equals,
+        });
+        assert!(matches!(
+            IfClipDraft {
+                clipboard_text: String::new(),
+                compare_mode: 1,
+                ..Default::default()
+            }
+            .commit(&cmd),
+            Err(DialogReject::MessageFocused { focus: "clip", .. })
+        ));
+        let cmd = shared(IfClipboardCommand {
+            compared_text: String::new(),
+            contains: true,
+            not_equals: false,
+            compare_type: ClipboardCompareType::Contains,
+        });
+        assert!(matches!(
+            IfClipDraft {
+                clipboard_text: String::new(),
+                compare_mode: 0,
+                ..Default::default()
+            }
+            .commit(&cmd),
+            Err(DialogReject::MessageFocused { focus: "clip", .. })
+        ));
     }
 
     #[test]

@@ -356,7 +356,10 @@ pub enum UnknownArgHint<'a> {
 /// likely option for a near miss. An exact known spelling in a
 /// position where it is not accepted (after `--`, a second
 /// positional flag) gets no hint — suggesting it back would be
-/// nonsense. `None` for a genuinely unknown argument.
+/// nonsense; the same holds for a value-taking option in its
+/// exact `--name=value` spelling (`--play=x.mcr` after the
+/// file), whose name [`option_suggestion`] would otherwise
+/// "suggest" verbatim. `None` for a genuinely unknown argument.
 pub fn unknown_arg_hint<'a>(
     arg: &str,
     known: &[&'a str],
@@ -365,6 +368,9 @@ pub fn unknown_arg_hint<'a>(
     if let Some((name, _value)) = arg.split_once('=') {
         if let Some(hit) = no_value.iter().find(|k| **k == name) {
             return Some(UnknownArgHint::DoesNotTakeValue(hit));
+        }
+        if known.contains(&name) {
+            return None;
         }
     }
     if known.contains(&arg) {
@@ -1171,10 +1177,14 @@ mod tests {
             unknown_arg_hint("nominimize=1", &launcher, &launcher),
             Some(UnknownArgHint::DoesNotTakeValue("nominimize"))
         );
-        assert_ne!(
-            unknown_arg_hint("--play=x.mcr", &gui, &gui_no_value),
-            Some(UnknownArgHint::DoesNotTakeValue("--play"))
-        );
+        // `--play` DOES take an `=value`, so `--play=x.mcr` is an
+        // exact known spelling: it only reaches the unknown-arg
+        // error in a position where it is not accepted (after the
+        // file), and suggesting `--play` back at
+        // the user would be nonsense — no hint, like the bare
+        // exact spelling above.
+        assert_eq!(unknown_arg_hint("--play=x.mcr", &gui, &gui_no_value), None);
+        assert_eq!(unknown_arg_hint("--play=", &gui, &gui_no_value), None);
         // The hint only ever carries a known option name, never
         // any part of the typed argument: a value (or name) full
         // of controls / zero-width chars cannot forge a line or
@@ -1416,6 +1426,9 @@ mod tests {
             (vec!["notes.txt"], "notes.txt"),
             (vec!["X.MCR"], "X.MCR"),
             (vec!["a.mcr", "b.mcr"], "b.mcr"),
+            // `--play` is only accepted as the first argument, in
+            // either spelling.
+            (vec!["x.mcr", "--play=y.mcr"], "--play=y.mcr"),
             (vec!["/a", "x.mcr"], "x.mcr"),
             (vec![""], ""),
             (vec!["x.mcr", ""], ""),
