@@ -155,6 +155,50 @@ fn wait_for_tail_sequential_try_semantics() {
     assert_eq!(wait_for_lines(&cmds), vec!["WAIT FOR : t : appear : 0 : 0"]);
 }
 
+/// A caption ending in `" :"` at the default tail (appear, timeout 0,
+/// regex off) loads from the sacrificial line ending the loader strips,
+/// like every sibling caption command (`IF WINDOW EXISTS : Notepad : :`).
+/// Writing the canonical tail after such a caption re-splits it on
+/// reload — the caption loses its trailing colon and `appear` shifts
+/// into the mode field as a non-`"appear"` value, silently flipping
+/// the wait to disappear against a different window.
+#[test]
+fn wait_trailing_colon_caption_survives_save_at_default_tail() {
+    openrecorder_engine::register_command_parsers();
+    for line in [
+        "WAIT FOR : Notepad : :",
+        "WAIT FOR : a :: b : :",
+        "WAIT FOR PROCESS : notepad : :",
+    ] {
+        let cmds = mcr::parse_commands(line).unwrap();
+        assert_eq!(lines(&cmds)[0].1, line, "{line:?}");
+        let reloaded = mcr::parse_commands(&lines(&cmds)[0].1).unwrap();
+        assert_eq!(lines(&reloaded)[0].1, line, "{line:?}");
+    }
+    // The sacrificial form means the default tail: appear, 0, regex off.
+    let cmds = mcr::parse_commands("WAIT FOR : Notepad : :").unwrap();
+    assert_eq!(
+        format!("{:?}", cmds[0].lock().unwrap().edit_dialog_fields()),
+        format!(
+            "{:?}",
+            Some(
+                openrecorder_engine::command::EditDialogFields::WaitForWindow(
+                    openrecorder_engine::command::WaitForWindowDialogFields {
+                        window_caption: "Notepad :".to_string(),
+                        exists: true,
+                        pause_in_milliseconds: 0,
+                        treat_as_regex: false,
+                    }
+                )
+            )
+        )
+    );
+    // A merely truncated line (no sacrificial ending) is still an
+    // error, not a silent appear-forever wait.
+    assert!(mcr::parse_commands("WAIT FOR : Notepad").is_err());
+    assert!(mcr::parse_commands("WAIT FOR PROCESS : notepad").is_err());
+}
+
 /// Reference `WinApi.WindowExists` matching semantics via the implemented
 /// predicate `command::window_exists_item_match`:
 /// - regex arm: `RegexOptions.IgnoreCase` — case-insensitive `IsMatch`.

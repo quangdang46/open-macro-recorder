@@ -1862,7 +1862,19 @@ impl WaitForWindowDraft {
         let timeout = resolve_wait_timeout(&self.timeout_text, prev.pause_in_milliseconds)?;
         reject_caption_nul(&caption.stored, self.treat_as_regex)?;
         if caption.needs_representability_check() {
-            reject_caption_unrepresentable(&caption.stored, self.treat_as_regex)?;
+            // A preserved trailing `" :"` is carried by the
+            // writer's sacrificial form while the tail stays at
+            // its defaults (appear, timeout 0, regex off); a
+            // sibling edit making the tail non-default would
+            // re-split it on reload, so the reject still runs.
+            let preservable = caption.preserved
+                && self.wait_index == 0
+                && timeout == 0
+                && !self.treat_as_regex
+                && caption_trailing_colon_preservable(&caption.stored);
+            if !preservable {
+                reject_caption_unrepresentable(&caption.stored, self.treat_as_regex)?;
+            }
         }
         reject_unmatchable_regex(
             &caption.stored,
@@ -1946,7 +1958,18 @@ impl WaitForProcessDraft {
         let timeout = resolve_wait_timeout(&self.timeout_text, prev.pause_in_milliseconds)?;
         reject_caption_nul(&name.stored, self.treat_as_regex)?;
         if name.needs_representability_check() {
-            reject_caption_unrepresentable(&name.stored, self.treat_as_regex)?;
+            // A preserved trailing `" :"` is carried by the
+            // writer's sacrificial form while the tail stays at
+            // its defaults (appear, timeout 0, regex off), like
+            // the window draft above.
+            let preservable = name.preserved
+                && self.wait_index == 0
+                && timeout == 0
+                && !self.treat_as_regex
+                && caption_trailing_colon_preservable(&name.stored);
+            if !preservable {
+                reject_caption_unrepresentable(&name.stored, self.treat_as_regex)?;
+            }
         }
         reject_unmatchable_regex(
             &name.stored,
@@ -3825,6 +3848,44 @@ mod tests {
             draft.apply(&mut cmd).unwrap();
             assert_eq!(cmd.window_caption, ok);
         }
+    }
+
+    #[test]
+    fn wait_preserved_trailing_colon_ok_at_default_tail_only() {
+        // A caption/name ending in `" :"` loaded from the
+        // sacrificial line ending is carried exactly while the
+        // tail stays at its defaults (appear, timeout 0, regex
+        // off), so an untouched OK must not trap the dialog.
+        // Making the tail non-default would re-split the value
+        // on reload, so those edits still reject.
+        let mut cmd = WaitForWindowCommand::new();
+        cmd.window_caption = "Notepad :".to_string();
+        let draft = WaitForWindowDraft::load(&cmd).unwrap();
+        draft.apply(&mut cmd).unwrap();
+        assert_eq!(cmd.window_caption, "Notepad :");
+
+        for edit in ["timeout", "disappear", "regex"] {
+            let mut cmd = WaitForWindowCommand::new();
+            cmd.window_caption = "Notepad :".to_string();
+            let mut draft = WaitForWindowDraft::load(&cmd).unwrap();
+            match edit {
+                "timeout" => draft.timeout_text = "5000".to_string(),
+                "disappear" => draft.wait_index = 1,
+                _ => draft.treat_as_regex = true,
+            }
+            assert!(
+                matches!(draft.apply(&mut cmd), Err(DialogReject::Message(_))),
+                "{edit} edit must be rejected"
+            );
+            assert_eq!(cmd.window_caption, "Notepad :");
+            assert!(cmd.exists && cmd.pause_in_milliseconds == 0 && !cmd.treat_as_regex);
+        }
+
+        let mut cmd = WaitForProcessCommand::new();
+        cmd.process_name = "notepad :".to_string();
+        let draft = WaitForProcessDraft::load(&cmd).unwrap();
+        draft.apply(&mut cmd).unwrap();
+        assert_eq!(cmd.process_name, "notepad :");
     }
 
     #[test]
