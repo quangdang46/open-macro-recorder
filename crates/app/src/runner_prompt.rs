@@ -105,6 +105,12 @@ pub(crate) enum RunnerPromptRequest {
 pub(crate) struct RunnerPlaybackHost {
     inner: eng::HeadlessHost,
     prompt_tx: Option<mpsc::Sender<RunnerPromptRequest>>,
+    /// Set by the caller once it knows whether a playback strip
+    /// actually exists for this run (see `pause_playback_handled`
+    /// below). Starts `false`: the strip
+    /// is created after this host is boxed into the engine, and
+    /// several runs never get one at all.
+    strip_owns_pause: Arc<AtomicBool>,
 }
 
 impl RunnerPlaybackHost {
@@ -115,6 +121,7 @@ impl RunnerPlaybackHost {
         Self {
             inner: eng::HeadlessHost::new_without_backend_warning(),
             prompt_tx: Some(prompt_tx),
+            strip_owns_pause: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -125,7 +132,14 @@ impl RunnerPlaybackHost {
         Self {
             inner: eng::HeadlessHost::new_without_backend_warning(),
             prompt_tx: None,
+            strip_owns_pause: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Shared flag the caller sets (before playback starts) to
+    /// whether a playback strip exists for this run.
+    pub(crate) fn strip_pause_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.strip_owns_pause)
     }
 
     pub(crate) fn set_is_stopped_func(&mut self, func: impl Fn() -> bool + Send + Sync + 'static) {
@@ -150,6 +164,19 @@ impl RunnerPlaybackHost {
     }
 }
 
+/// `PAUSE PLAYBACK` dispatch for the runner host: a live strip
+/// owns the pause (report unhandled without touching the inner
+/// host); with no strip the inner headless host decides (terminal
+/// Enter prompt, or unhandled when nobody can answer). Split out
+/// so the branch is testable without a terminal.
+fn pause_handled_with(strip_owns_pause: bool, inner: impl FnOnce() -> bool) -> bool {
+    if strip_owns_pause {
+        false
+    } else {
+        inner()
+    }
+}
+
 impl eng::PlaybackHost for RunnerPlaybackHost {
     fn is_stopped(&self) -> bool {
         self.inner.is_stopped()
@@ -159,12 +186,23 @@ impl eng::PlaybackHost for RunnerPlaybackHost {
         self.inner.pause_playback();
     }
 
-    /// The runner strip is the pause/resume surface (`PausePlayback`
-    /// forces it visible even with `hideplaybox=1`), so never delegate
-    /// to the inner headless host's terminal Enter prompt — report
-    /// unhandled and let the engine park paused for the strip/hotkey.
+    /// With a strip, it is the pause/resume surface (pausing forces
+    /// it visible even with `hideplaybox=1`), so report unhandled
+    /// and let the engine park paused for the strip/hotkey — never
+    /// also block on the inner headless host's terminal Enter
+    /// prompt. Without a strip there is no such surface: the
+    /// no-UI runner and the headless pack/exe `--play` path never
+    /// create one, so delegating is the only resume path a
+    /// terminal user has (the inner host prompts for Enter on a
+    /// terminal and reports unhandled otherwise, parking for the
+    /// hotkey exactly as before). Reporting unhandled
+    /// unconditionally parked those runs paused with nothing on
+    /// screen and Enter doing nothing, unlike a plain macro under
+    /// `--play`, which prompts.
     fn pause_playback_handled(&mut self) -> bool {
-        false
+        pause_handled_with(self.strip_owns_pause.load(Ordering::SeqCst), || {
+            self.inner.pause_playback_handled()
+        })
     }
 
     fn resume_playback(&mut self) {
@@ -1156,14 +1194,45 @@ mod tests {
     #[test]
     fn headless_fallback_matches_bare_headless_host() {
         let mut host = RunnerPlaybackHost::headless();
-        // The strip owns PAUSE PLAYBACK in the runner: the inner
-        // headless host's terminal Enter prompt must never fire here.
+        // No strip on this host, so PAUSE PLAYBACK delegates to the
+        // inner headless host — which reports unhandled here only
+        // because the test process has no terminal stdin.
         assert!(!eng::PlaybackHost::pause_playback_handled(&mut host));
         assert!(!eng::PlaybackHost::confirm_yes_no(&host, "q?"));
         assert_eq!(eng::PlaybackHost::prompt_string(&host, "t", true), "");
         assert_eq!(eng::PlaybackHost::prompt_int(&host, "t", 7), 7);
         // show_message_blocking -> println path; just ensure no panic.
         eng::PlaybackHost::show_message_blocking(&host, "hello");
+    }
+
+    /// Regression: `PAUSE PLAYBACK` reported unhandled
+    /// unconditionally, so a strip-less run (no-UI runner, or a
+    /// pack/exe under headless `--play`, which never creates a
+    /// strip) parked paused with no resume surface — a terminal
+    /// user got no Enter prompt, unlike a plain macro under
+    /// `--play`. Only a live strip owns the pause; without one
+    /// the inner headless host must decide.
+    #[test]
+    fn pause_delegates_to_headless_host_without_a_strip() {
+        let inner_calls = std::cell::Cell::new(0);
+        // No strip: the inner host is consulted and its answer
+        // (terminal Enter prompt satisfied) is reported.
+        assert!(pause_handled_with(false, || {
+            inner_calls.set(inner_calls.get() + 1);
+            true
+        }));
+        assert_eq!(inner_calls.get(), 1);
+        // Strip present: unhandled (engine parks for strip/hotkey)
+        // and the inner terminal prompt never fires.
+        assert!(!pause_handled_with(true, || {
+            inner_calls.set(inner_calls.get() + 1);
+            true
+        }));
+        assert_eq!(inner_calls.get(), 1);
+        // The flag the caller sets from the strip outcome starts
+        // unset (strip-less until proven otherwise).
+        let host = RunnerPlaybackHost::headless();
+        assert!(!host.strip_pause_flag().load(Ordering::SeqCst));
     }
 
     /// With a channel attached but the receiver dropped, `ask` falls
