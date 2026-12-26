@@ -458,6 +458,35 @@ pub fn window_op_failure_with_partial(
     }
 }
 
+/// Dedup key for the IF/WAIT FOR WINDOW partial-enumeration
+/// warning (see [`window_match_partial_enumeration_warning`]).
+pub const WINDOW_PARTIAL_ENUMERATION_KEY: &str = "windows-window-partial-enumeration";
+/// Dedup key for the IF/WAIT FOR PROCESS partial-enumeration
+/// warning (see [`process_match_partial_enumeration_warning`]).
+pub const PROCESS_PARTIAL_ENUMERATION_KEY: &str = "windows-process-partial-enumeration";
+
+/// Re-arm callback for a partial-enumeration warning: invoked
+/// with the warning's key when an enumeration completes cleanly,
+/// so the host forgets the claimed identity and a later partial
+/// failure warns again instead of staying suppressed for the
+/// host's lifetime. `None` on surfaces with no host gate (the
+/// headless/Test stderr dedup re-arms itself, see
+/// [`forget_partial_enumeration_warning`]).
+pub type PartialEnumerationRearm<'a> = Option<&'a dyn Fn(&str)>;
+
+/// A clean enumeration ends the failure episode: re-arm the
+/// partial-enumeration warning on both surfaces — the stderr
+/// dedup slot here and, via `rearm`, the host's GUI gate — like
+/// the picker-list and window-op warnings re-arm on their clean
+/// outcomes. Repeats without an intervening clean enumeration
+/// (WAIT polls) still warn once.
+fn rearm_partial_enumeration_warning(key: &str, rearm: PartialEnumerationRearm<'_>) {
+    forget_partial_enumeration_warning(key);
+    if let Some(rearm) = rearm {
+        rearm(key);
+    }
+}
+
 /// Warn-once `(key, message)` for a window match collected before
 /// enumeration failed partway (IF/WAIT FOR WINDOW existence, the
 /// MOVE dialog's get-position probe): the match counts, but a
@@ -465,7 +494,7 @@ pub fn window_op_failure_with_partial(
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn window_match_partial_enumeration_warning(title: &str, code: u32) -> (&'static str, String) {
     (
-        "windows-window-partial-enumeration",
+        WINDOW_PARTIAL_ENUMERATION_KEY,
         format!(
             "window {title:?} matched a window already found, but \
              enumerating the desktop windows failed partway \
@@ -486,7 +515,11 @@ pub fn window_exists_from_enumeration(
     failure: Option<u32>,
     title: &str,
     warn: crate::dotnet_regex::RegexWarningSink<'_>,
+    rearm: PartialEnumerationRearm<'_>,
 ) -> bool {
+    if failure.is_none() {
+        rearm_partial_enumeration_warning(WINDOW_PARTIAL_ENUMERATION_KEY, rearm);
+    }
     match (matched, failure) {
         (true, Some(code)) => {
             let (key, msg) = window_match_partial_enumeration_warning(title, code);
@@ -512,23 +545,7 @@ pub fn warn_partial_enumeration(
     match warn {
         Some(sink) => sink(key, msg),
         None => {
-            static LOGGED: std::sync::OnceLock<
-                std::sync::Mutex<std::collections::HashSet<String>>,
-            > = std::sync::OnceLock::new();
-            let identity = format!("{key}\0{msg}");
-            let logged = LOGGED.get_or_init(|| std::sync::Mutex::new(Default::default()));
-            let owed = {
-                let mut logged = logged.lock().unwrap_or_else(|e| e.into_inner());
-                if logged.contains(&identity) {
-                    false
-                } else {
-                    if logged.len() < 128 {
-                        logged.insert(identity);
-                    }
-                    true
-                }
-            };
-            if owed {
+            if warn_partial_enumeration_into(partial_enumeration_logged(), key, &msg) {
                 crate::err_line!(
                     "openrecorder: warning: {}",
                     crate::host::bounded_warning_line(&msg)
@@ -536,6 +553,59 @@ pub fn warn_partial_enumeration(
             }
         }
     }
+}
+
+/// Process-wide stderr dedup slot for partial-enumeration
+/// warnings raised with no GUI sink (headless / edit-dialog
+/// Test). Module-level, not function-local, so a clean
+/// enumeration can re-arm it (see
+/// [`forget_partial_enumeration_warning`]).
+fn partial_enumeration_logged() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
+    static LOGGED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+        std::sync::OnceLock::new();
+    LOGGED.get_or_init(|| std::sync::Mutex::new(Default::default()))
+}
+
+/// Claim one partial-enumeration identity in `logged`: whether
+/// its stderr line is still owed. Capped like the other pattern
+/// logs so endless distinct subjects cannot grow the set
+/// without bound (past the cap, log every time as before).
+fn warn_partial_enumeration_into(
+    logged: &std::sync::Mutex<std::collections::HashSet<String>>,
+    key: &str,
+    msg: &str,
+) -> bool {
+    let identity = format!("{key}\0{msg}");
+    let mut logged = logged.lock().unwrap_or_else(|e| e.into_inner());
+    if logged.contains(&identity) {
+        false
+    } else {
+        if logged.len() < 128 {
+            logged.insert(identity);
+        }
+        true
+    }
+}
+
+/// Re-arm every stderr-dedup identity claimed under `key`: the
+/// enumeration recovered, so its next partway failure logs
+/// again instead of staying silent for the process. Other keys
+/// stay latched.
+fn forget_partial_enumeration_warning(key: &str) {
+    forget_partial_enumeration_warning_into(partial_enumeration_logged(), key);
+}
+
+/// [`forget_partial_enumeration_warning`] over an explicit slot,
+/// for tests.
+fn forget_partial_enumeration_warning_into(
+    logged: &std::sync::Mutex<std::collections::HashSet<String>>,
+    key: &str,
+) {
+    let prefix = format!("{key}\0");
+    logged
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|identity| !identity.starts_with(&prefix));
 }
 
 /// IF WINDOW EXISTS / WAIT FOR WINDOW enumeration failure. The
@@ -608,7 +678,7 @@ pub fn process_match_partial_enumeration_warning(
     detail: &str,
 ) -> (&'static str, String) {
     (
-        "windows-process-partial-enumeration",
+        PROCESS_PARTIAL_ENUMERATION_KEY,
         format!(
             "process {searched:?} matched a process already found, but \
              enumerating the process list failed partway ({detail}) — \
@@ -634,7 +704,11 @@ pub fn process_exists_from_enumeration(
     searched: &str,
     treat_as_regex: bool,
     warn: crate::dotnet_regex::RegexWarningSink<'_>,
+    rearm: PartialEnumerationRearm<'_>,
 ) -> bool {
+    if failure.is_none() {
+        rearm_partial_enumeration_warning(PROCESS_PARTIAL_ENUMERATION_KEY, rearm);
+    }
     if let Some(detail) = &failure {
         if names.is_empty() {
             panic!("{}", process_enumeration_failure(Some(searched), detail));
@@ -671,7 +745,11 @@ pub fn process_exists_checked_from_enumeration(
     searched: &str,
     treat_as_regex: bool,
     warn: crate::dotnet_regex::RegexWarningSink<'_>,
+    rearm: PartialEnumerationRearm<'_>,
 ) -> Option<bool> {
+    if failure.is_none() {
+        rearm_partial_enumeration_warning(PROCESS_PARTIAL_ENUMERATION_KEY, rearm);
+    }
     if failure.is_some() && names.is_empty() {
         return None;
     }
@@ -712,7 +790,11 @@ pub fn process_exists_checked_playback(
     searched: &str,
     treat_as_regex: bool,
     warn: crate::dotnet_regex::RegexWarningSink<'_>,
+    rearm: PartialEnumerationRearm<'_>,
 ) -> Option<bool> {
+    if failure.is_none() {
+        rearm_partial_enumeration_warning(PROCESS_PARTIAL_ENUMERATION_KEY, rearm);
+    }
     if let Some(detail) = &failure {
         if names.is_empty() {
             panic!("{}", process_enumeration_failure(Some(searched), detail));
@@ -1947,6 +2029,7 @@ mod tests {
                 "notepad",
                 true,
                 None,
+                None,
             )
         });
         let payload = result.expect_err("enumeration failure must not return");
@@ -1962,15 +2045,15 @@ mod tests {
         // matching nothing is `Some(false)`, a match `Some(true)`.
         let names = || vec!["notepad".to_string()];
         assert_eq!(
-            process_exists_checked_playback(names(), None, "([", true, None),
+            process_exists_checked_playback(names(), None, "([", true, None, None),
             None
         );
         assert_eq!(
-            process_exists_checked_playback(names(), None, "calc", false, None),
+            process_exists_checked_playback(names(), None, "calc", false, None, None),
             Some(false)
         );
         assert_eq!(
-            process_exists_checked_playback(names(), None, "notepad", false, None),
+            process_exists_checked_playback(names(), None, "notepad", false, None, None),
             Some(true)
         );
     }
@@ -1989,7 +2072,8 @@ mod tests {
             true,
             Some(5),
             "Admin Console",
-            Some(&sink)
+            Some(&sink),
+            None
         ));
         {
             let seen = warnings.borrow();
@@ -2004,19 +2088,21 @@ mod tests {
             true,
             None,
             "Admin Console",
-            Some(&sink)
+            Some(&sink),
+            None
         ));
         assert!(!window_exists_from_enumeration(
             false,
             None,
             "Admin Console",
-            Some(&sink)
+            Some(&sink),
+            None
         ));
         assert_eq!(warnings.borrow().len(), 1);
         // No match plus a partway failure: still the lookup throw
         // naming the caption, never a silent not-found.
         let result = std::panic::catch_unwind(|| {
-            window_exists_from_enumeration(false, Some(5), "Admin Console", None)
+            window_exists_from_enumeration(false, Some(5), "Admin Console", None, None)
         });
         assert!(result.is_err());
         // CLOSE/SWITCH/MOVE on a pre-failure match: enumeration
@@ -2083,6 +2169,7 @@ mod tests {
                     "notepad",
                     false,
                     Some(&sink),
+                    None,
                 ),
                 1 => process_exists_checked_from_enumeration(
                     names(),
@@ -2090,6 +2177,7 @@ mod tests {
                     "notepad",
                     false,
                     Some(&sink),
+                    None,
                 )
                 .expect("checked match"),
                 _ => process_exists_checked_playback(
@@ -2098,6 +2186,7 @@ mod tests {
                     "notepad",
                     false,
                     Some(&sink),
+                    None,
                 )
                 .expect("playback match"),
             };
@@ -2113,15 +2202,15 @@ mod tests {
         // unchecked/playback panic naming the process, the Test
         // variant is could-not-determine.
         assert!(std::panic::catch_unwind(|| {
-            process_exists_from_enumeration(names(), detail(), "calc", false, None)
+            process_exists_from_enumeration(names(), detail(), "calc", false, None, None)
         })
         .is_err());
         assert!(std::panic::catch_unwind(|| {
-            process_exists_checked_playback(names(), detail(), "calc", false, None)
+            process_exists_checked_playback(names(), detail(), "calc", false, None, None)
         })
         .is_err());
         assert_eq!(
-            process_exists_checked_from_enumeration(names(), detail(), "calc", false, None),
+            process_exists_checked_from_enumeration(names(), detail(), "calc", false, None, None),
             None
         );
         // Invalid pattern on a partial scan stays the pattern
@@ -2129,11 +2218,11 @@ mod tests {
         // failure (no names at all) stays the enumeration throw,
         // never the invalid-pattern None.
         assert_eq!(
-            process_exists_checked_playback(names(), detail(), "([", true, None),
+            process_exists_checked_playback(names(), detail(), "([", true, None, None),
             None
         );
         assert!(std::panic::catch_unwind(|| {
-            process_exists_checked_playback(Vec::new(), detail(), "([", true, None)
+            process_exists_checked_playback(Vec::new(), detail(), "([", true, None, None)
         })
         .is_err());
         // Clean scan: match and not-found with no warning.
@@ -2146,20 +2235,154 @@ mod tests {
             None,
             "notepad",
             false,
-            Some(&sink)
+            Some(&sink),
+            None
         ));
         assert!(!process_exists_from_enumeration(
             names(),
             None,
             "calc",
             false,
-            Some(&sink)
+            Some(&sink),
+            None
         ));
         assert!(warnings.borrow().is_empty());
         // Picker list keeps the partial names: the warning says
         // the list may be incomplete, not that it stays empty.
         let (_, msg) = process_list_enumeration_failure("Process32NextW failed: Error(5)");
         assert!(msg.contains("may be incomplete"), "{msg}");
+    }
+
+    #[test]
+    fn partial_enumeration_warnings_rearm_after_clean_enumeration() {
+        // Warn-once is per failure episode, not per process: a
+        // partial enumeration warns, repeats (WAIT polls) stay
+        // deduplicated, a clean enumeration re-arms, and the next
+        // partial enumeration warns again as a new occurrence —
+        // the same forget-on-recovery pattern as the picker-list
+        // and window-op warnings. Simulated through the real
+        // host gate the GUI sink claims in.
+        use crate::host::{WarningClaim, WarningGate};
+        let gate = std::cell::RefCell::new(WarningGate::default());
+        let claims = std::cell::RefCell::new(Vec::new());
+        let sink = |key: &str, msg: String| {
+            let claim = gate.borrow_mut().claim(key, &msg);
+            claims.borrow_mut().push(claim);
+        };
+        let rearm = |key: &str| gate.borrow_mut().forget_key(key);
+
+        // Window leg: partial warns once, the WAIT-poll repeat is
+        // a duplicate, a different caption is its own warning.
+        for title in ["Admin Console", "Admin Console", "Other Window"] {
+            assert!(window_exists_from_enumeration(
+                true,
+                Some(5),
+                title,
+                Some(&sink),
+                Some(&rearm),
+            ));
+        }
+        assert_eq!(
+            *claims.borrow(),
+            vec![
+                WarningClaim::Show { occurrence: 1 },
+                WarningClaim::Duplicate,
+                WarningClaim::Show { occurrence: 1 },
+            ]
+        );
+        // A clean enumeration (match or not) ends the episode:
+        // the same partial failure warns again, occurrence 2.
+        assert!(!window_exists_from_enumeration(
+            false,
+            None,
+            "Admin Console",
+            Some(&sink),
+            Some(&rearm),
+        ));
+        assert!(window_exists_from_enumeration(
+            true,
+            Some(5),
+            "Admin Console",
+            Some(&sink),
+            Some(&rearm),
+        ));
+        assert_eq!(
+            claims.borrow().last(),
+            Some(&WarningClaim::Show { occurrence: 2 })
+        );
+
+        // Process leg: the three lookup shapes share one key, so
+        // a clean scan through any shape re-arms the warning the
+        // others claimed.
+        claims.borrow_mut().clear();
+        let detail = || Some("Process32NextW failed: Error(5)".to_string());
+        let names = || vec!["notepad".to_string()];
+        assert!(process_exists_from_enumeration(
+            names(),
+            detail(),
+            "notepad",
+            false,
+            Some(&sink),
+            Some(&rearm),
+        ));
+        assert_eq!(
+            process_exists_checked_playback(
+                names(),
+                detail(),
+                "notepad",
+                false,
+                Some(&sink),
+                Some(&rearm),
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            *claims.borrow(),
+            vec![
+                WarningClaim::Show { occurrence: 1 },
+                WarningClaim::Duplicate,
+            ]
+        );
+        assert_eq!(
+            process_exists_checked_from_enumeration(
+                names(),
+                None,
+                "notepad",
+                false,
+                Some(&sink),
+                Some(&rearm),
+            ),
+            Some(true)
+        );
+        assert!(process_exists_from_enumeration(
+            names(),
+            detail(),
+            "notepad",
+            false,
+            Some(&sink),
+            Some(&rearm),
+        ));
+        assert_eq!(
+            claims.borrow().last(),
+            Some(&WarningClaim::Show { occurrence: 2 })
+        );
+    }
+
+    #[test]
+    fn partial_enumeration_stderr_log_rearms_by_key() {
+        // The headless/Test stderr dedup slot: repeats stay
+        // silent, forgetting a different key does not re-arm, and
+        // forgetting the warning's own key (what a clean
+        // enumeration does) makes the next partial failure log
+        // again instead of staying suppressed for the process.
+        let logged = std::sync::Mutex::new(std::collections::HashSet::new());
+        let (key, msg) = window_match_partial_enumeration_warning("Admin Console", 5);
+        assert!(warn_partial_enumeration_into(&logged, key, &msg));
+        assert!(!warn_partial_enumeration_into(&logged, key, &msg));
+        forget_partial_enumeration_warning_into(&logged, PROCESS_PARTIAL_ENUMERATION_KEY);
+        assert!(!warn_partial_enumeration_into(&logged, key, &msg));
+        forget_partial_enumeration_warning_into(&logged, key);
+        assert!(warn_partial_enumeration_into(&logged, key, &msg));
     }
 
     #[test]
