@@ -3293,8 +3293,13 @@ impl Inner {
 
     fn replay_inner(&self, index: usize, entry: &crate::launcher::HotkeyEntry) -> bool {
         // `Replay` gates ONLY on `File.Exists(Macropath)` — an empty
-        // hotkey chord doesn't block the Play button path.
-        if !entry.macro_file_exists() {
+        // hotkey chord doesn't block the Play button path. Gate and
+        // read both use `replay_path`: a stored trailing-separator
+        // spelling (`a.mcr/`) heals read-side to the file it names
+        // (stored spelling untouched), so live, ghost and queued
+        // presses all replay without an Edit Hotkey round-trip.
+        let replay_path = entry.replay_path().into_owned();
+        if replay_path.as_os_str().is_empty() || !replay_path.is_file() {
             return false;
         }
         if self.playing.swap(true, Ordering::SeqCst) {
@@ -3316,7 +3321,7 @@ impl Inner {
             // registration for the whole run — yield it until
             // `playback_finished` restores it.
             self.suspend_ghosts_on_playback_chords();
-            self.load_collection(&entry.path)
+            self.load_collection(&replay_path)
         }));
         let collection = match loaded {
             Err(e) => {
@@ -4930,6 +4935,60 @@ mod tests {
         // stay empty and nothing persists it.
         assert!(rt.entries().is_empty());
         assert!(rt.store().entries.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A stored entry whose macro path carries trailing separators
+    /// (`a.mcr/`, `a.mcr//`, `a.mcr/.`) names a real file but stats
+    /// as ENOTDIR, so replay refused it until the entry was opened
+    /// in Edit Hotkey and OK'd once. Replay must heal read-side:
+    /// live-row and ghost-snapshot replay both run the file, the
+    /// stored spelling / enabled state / unknown keys stay exactly
+    /// as stored, and directory / missing spellings still refuse.
+    #[test]
+    fn replay_heals_trailing_separator_macro_path_spelling() {
+        let dir = std::env::temp_dir().join(format!("launcher-trailsep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mcr = dir.join("ok.mcr");
+        std::fs::write(&mcr, "DELAY : 10\n").unwrap();
+        let p = mcr.to_string_lossy().to_string();
+        for (i, spelling) in [format!("{p}/"), format!("{p}//"), format!("{p}/.")]
+            .into_iter()
+            .enumerate()
+        {
+            let mut e = entry(0x58, 0, &spelling, true);
+            e.extra.insert("Future".into(), serde_json::json!(1));
+            assert!(e.macro_file_exists(), "gate {spelling:?}");
+            let (rt, _host) = runtime_with(vec![e]);
+            assert!(rt.replay_index(0), "live replay {spelling:?}");
+            wait_until_stopped(&rt);
+            let stored = &rt.entries()[0];
+            assert_eq!(
+                stored.path,
+                std::path::PathBuf::from(&spelling),
+                "stored spelling untouched {i}"
+            );
+            assert!(stored.enabled);
+            assert_eq!(stored.extra.get("Future"), Some(&serde_json::json!(1)));
+            // Ghost snapshot (deleted-entry row / queued press) goes
+            // through the same replay funnel.
+            let ghost = entry(0x59, 0, &spelling, true);
+            assert!(
+                rt.replay_entry(GHOST_ROW_ID_BASE, &ghost),
+                "ghost replay {spelling:?}"
+            );
+            wait_until_stopped(&rt);
+        }
+        for spelling in [
+            format!("{}/", dir.display()),
+            format!("{}/", dir.join("nope.mcr").display()),
+        ] {
+            let e = entry(0x58, 0, &spelling, true);
+            assert!(!e.macro_file_exists(), "gate {spelling:?}");
+            let (rt, _host) = runtime_with(vec![e]);
+            assert!(!rt.replay_index(0), "refused {spelling:?}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
