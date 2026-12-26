@@ -7,6 +7,26 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-26 (merged head
+  a099bc46, targeted green `-j1`: engine file_exists
+  12/0, ui hotkey::tests 13/0 Xvfb): IF FILE EXISTS now
+  counts sockets/FIFOs/device nodes as existing (entry
+  exists and is not a directory) in both plain and
+  wildcard branches, instead of only regular files, so
+  a macro waiting on an IPC socket or serial device no
+  longer silently takes the ELSE branch (directories
+  and dangling symlinks stay false, unstatable paths
+  still error); and the launcher Edit Hotkey capture
+  now binds the Stop key (Key.Stop -> BrowserStop 169),
+  the one named key missing from the Slint capture
+  table while display/mirror tables already mapped it.
+  Residuals: other media/browser/volume VKs (166-183
+  except Back/Stop) and numpad VKs have no Slint Key
+  variant and stay unbindable via capture (stored
+  values still render); very-long plain IF FILE path
+  errors vs wildcard false stands as documented;
+  DOC-20, maintainer decisions, glyph/halftone oracle.
+
+- Two more audit slices merged 2026-12-26 (merged head
   f5aae6d6, targeted green `-j1`: engine linux_open_file
   4/0, app schtasks_ 20/0; slices also ran engine
   linux_open_file/elevated/desktop_entry/run_launcher
