@@ -1482,6 +1482,12 @@ impl PlatformHost for MacosHost {
         if is_stopped() {
             return Ok(());
         }
+        // An empty target or a control character in a URL-shaped
+        // one must not reach the launcher (see
+        // `macro_path::open_url_launch_error`), like the Linux arm.
+        if let Some(e) = crate::macro_path::open_url_launch_error(url) {
+            return Err(e.to_string());
+        }
         // A dash-leading target would be parsed by `open` as an
         // option (its `--` support is unverified on a real Mac —
         // DOC-20): a real dash-leading file opens via its absolute
@@ -1494,6 +1500,11 @@ impl PlatformHost for MacosHost {
         // `%USERPROFILE%\page.html`), which `open` would otherwise
         // look up literally (see `macro_path`).
         let expanded = crate::macro_path::expand_open_url(url);
+        // A spelling expanding to nothing (`$EMPTY`) is the same
+        // empty target refused above, one step later.
+        if crate::macro_path::expanded_launch_target_is_empty(&expanded) {
+            return Err("the address is empty".to_string());
+        }
         let target = crate::backends::launcher_url_target(&expanded, &cwd)?;
         let mut cmd = Command::new("/usr/bin/open");
         cmd.arg(&target);
@@ -1596,6 +1607,12 @@ impl PlatformHost for MacosHost {
         // file first (see `macro_path`); `open` would otherwise look
         // for a literal backslash-named file.
         let resolved = crate::macro_path::resolve_existing(&expanded_path);
+        // A spelling expanding to nothing (`$EMPTY`) is the same
+        // empty target `open_file_launch_error` refuses above, one
+        // step later, like the Linux arm.
+        if crate::macro_path::expanded_launch_target_is_empty(&resolved) {
+            return Err("the path is empty".to_string());
+        }
         let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
         // A bare name (`python3`, `Safari`) resolves against the
         // cwd, `PATH`, the standard tool locations a GUI launch's

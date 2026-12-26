@@ -255,6 +255,13 @@ impl PlatformHost for HeadlessHost {
         if is_stopped() {
             return Ok(());
         }
+        // An empty target or a control character in a URL-shaped
+        // one must not reach the launcher (see
+        // `macro_path::open_url_launch_error`): report it like any
+        // other launch failure, with the actual problem named.
+        if let Some(e) = crate::macro_path::open_url_launch_error(url) {
+            return Err(e.to_string());
+        }
         // `xdg-open` parses every `-*` argument as an option (it
         // has no `--` support): a dash-leading target that is a
         // real file opens via its absolute path, one that is not
@@ -265,6 +272,11 @@ impl PlatformHost for HeadlessHost {
         // `xdg-open` would otherwise look up literally.
         let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
         let expanded = crate::macro_path::expand_open_url(url);
+        // A spelling expanding to nothing (`$EMPTY`) is the same
+        // empty target refused above, one step later.
+        if crate::macro_path::expanded_launch_target_is_empty(&expanded) {
+            return Err("the address is empty".to_string());
+        }
         let target = crate::backends::launcher_url_target(&expanded, &cwd)?;
         let mut cmd = std::process::Command::new("xdg-open");
         cmd.arg(&target);
@@ -348,6 +360,13 @@ impl PlatformHost for HeadlessHost {
         // file before planning, or the `\` reads as a bare name and
         // the launch misses (see `macro_path`).
         let resolved = crate::macro_path::resolve_existing(&expanded_path);
+        // A spelling expanding to nothing (`$EMPTY`) is the same
+        // empty target `open_file_launch_error` refuses above, one
+        // step later: planning it launched `""` directly, and
+        // elevated that spawned `pkexec` and reported success.
+        if crate::macro_path::expanded_launch_target_is_empty(&resolved) {
+            return Err("the path is empty".to_string());
+        }
         let plan = open_file_plan(&resolved, &cwd, path_var.as_deref());
         // A document/folder/scheme target with extra arguments:
         // `xdg-open` cannot forward them (appending them is a
@@ -2685,6 +2704,66 @@ mod tests {
             .open_file_checked("/bin/true", "--flag\0evil", false)
             .expect_err("NUL arguments must not launch truncated");
         assert_eq!(err, "the arguments contain a NUL character");
+    }
+
+    /// Regression: an empty `OPEN FILE` target (a hand-edited
+    /// macro's empty middle field, a whitespace/quoted-empty paste
+    /// spelling, or a spelling that expands to nothing) planned
+    /// as a direct launch of `""`. Unprivileged that failed at
+    /// spawn with a bare OS error, but elevated it spawned
+    /// `pkexec` and reported a successful checked launch for a
+    /// target that cannot exist — Test launch showed success and
+    /// playback queued no warning. The checked launch must
+    /// refuse it up front, like a NUL, before any launcher or
+    /// elevation prompt.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_open_file_checked_rejects_empty_target() {
+        let host = HeadlessHost::new_without_backend_warning();
+        for path in ["", "   ", "\"\"", " \"  \" "] {
+            for admin in [false, true] {
+                let err = host
+                    .open_file_checked(path, "--flag", admin)
+                    .expect_err("empty target must not launch");
+                assert_eq!(err, "the path is empty", "{path:?} admin={admin}");
+            }
+        }
+        // A spelling that only becomes empty after environment
+        // expansion is the same unlaunchable target.
+        std::env::set_var("OPENRECORDER_EMPTY_TARGET_TEST", "");
+        let err = host
+            .open_file_checked("$OPENRECORDER_EMPTY_TARGET_TEST", "", true)
+            .expect_err("target expanding to empty must not launch");
+        std::env::set_var("OPENRECORDER_EMPTY_TARGET_TEST", "   ");
+        let err_spaces = host
+            .open_file_checked("$OPENRECORDER_EMPTY_TARGET_TEST", "", true)
+            .expect_err("target expanding to whitespace must not launch");
+        std::env::remove_var("OPENRECORDER_EMPTY_TARGET_TEST");
+        assert_eq!(err, "the path is empty");
+        assert_eq!(err_spaces, "the path is empty");
+    }
+
+    /// Regression: an empty `OPEN WEBSITE` target reached
+    /// `xdg-open` as `""` and failed as a generic launcher exit,
+    /// indistinguishable from a missing handler; a spelling
+    /// expanding to nothing did the same. Refuse it up front
+    /// with a message naming the problem, like `OPEN FILE`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_open_url_checked_rejects_empty_target() {
+        let host = HeadlessHost::new_without_backend_warning();
+        for url in ["", "   ", "\"\""] {
+            let err = host
+                .open_url_checked(url)
+                .expect_err("empty address must not launch");
+            assert_eq!(err, "the address is empty", "{url:?}");
+        }
+        std::env::set_var("OPENRECORDER_EMPTY_ADDRESS_TEST", "");
+        let err = host
+            .open_url_checked("$OPENRECORDER_EMPTY_ADDRESS_TEST")
+            .expect_err("address expanding to empty must not launch");
+        std::env::remove_var("OPENRECORDER_EMPTY_ADDRESS_TEST");
+        assert_eq!(err, "the address is empty");
     }
 
     /// Regression: an executable script without a shebang fails

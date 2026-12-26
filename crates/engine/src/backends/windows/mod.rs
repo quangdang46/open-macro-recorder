@@ -840,6 +840,13 @@ impl PlatformHost for WindowsHost {
     /// `Win32Exception` when the shell can't launch; `ShellExecuteW`
     /// reports the same failure as a return code `<= 32` (`SE_ERR_*`).
     fn open_url_checked(&self, url: &str) -> Result<(), String> {
+        // An empty target or a control character in a URL-shaped
+        // one must not reach the shell (see
+        // `macro_path::open_url_launch_error`), like the
+        // Linux/macOS arms and `open_file_checked` below.
+        if let Some(e) = crate::macro_path::open_url_launch_error(url) {
+            return Err(e.to_string());
+        }
         let url = crate::macro_path::unquote_pasted_path(url);
         pure::shell_execute_result(shell_execute(None, &url, None, None))
     }

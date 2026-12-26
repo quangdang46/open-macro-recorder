@@ -664,9 +664,57 @@ pub fn open_url_control_char_error(url: &str) -> Option<&'static str> {
     None
 }
 
+/// Why an `OPEN WEBSITE` target must not reach the launcher: the
+/// control characters of [`open_url_control_char_error`], or an
+/// empty target. An empty middle field from a hand-edited macro
+/// (or a whitespace/quoted-empty paste spelling, which unwraps to
+/// nothing) can only fail at the launcher, where it surfaced as a
+/// generic launcher exit indistinguishable from a missing
+/// handler; refusing it up front names the actual problem, like
+/// the `OPEN FILE` guard below. A literal entry of the spelled
+/// form still wins — a Unix file really named with spaces or
+/// quotes keeps opening, as everywhere else here.
+pub(crate) fn open_url_launch_error(url: &str) -> Option<&'static str> {
+    open_url_launch_error_with(url, &literal_entry_exists)
+}
+
+fn open_url_launch_error_with(
+    url: &str,
+    literal_exists: &dyn Fn(&str) -> bool,
+) -> Option<&'static str> {
+    if unquote_pasted_path(url).is_empty() && !literal_exists(url) {
+        return Some("the address is empty");
+    }
+    open_url_control_char_error(url)
+}
+
+/// Whether an `OPEN FILE` / `OPEN WEBSITE` target that has
+/// already been through environment expansion names nothing: a
+/// spelling like `$EMPTY` / `%EMPTY%` (a defined-but-empty
+/// variable) expands to `""`, and one expanding to whitespace
+/// only is the same unlaunchable target the pre-expansion guards
+/// refuse — except that the elevated Linux arm spawned `pkexec`
+/// for it and reported a successful checked launch. A literal
+/// entry of the expanded spelling (a file really named with
+/// spaces) still wins. Only the Linux/macOS backends expand
+/// spellings, so only they call it (on Windows the shell expands
+/// `%VAR%` itself and fails an empty target synchronously).
+#[cfg_attr(windows, allow(dead_code))]
+pub(crate) fn expanded_launch_target_is_empty(target: &str) -> bool {
+    target.trim().is_empty() && !literal_entry_exists(target)
+}
+
 /// Why an `OPEN FILE` launch must not reach the platform launcher,
-/// if the path or the arguments carry a NUL, or the path is a
-/// URL-shaped target carrying other control characters. Both fields
+/// if the path is empty, the path or the arguments carry a NUL, or
+/// the path is a URL-shaped target carrying other control
+/// characters. An empty path (a hand-edited macro's empty middle
+/// field, or a whitespace/quoted-empty paste spelling) can only
+/// fail at spawn — and on the elevated Linux arm it did not even
+/// do that synchronously: `pkexec` spawned and the checked launch
+/// reported success for a target that cannot exist, so Test
+/// launch showed success and playback queued no warning. A
+/// literal entry of the spelled form (a file really named with
+/// spaces or quotes) still wins. Both fields
 /// are middle fields in the macro file, so an interior NUL from a
 /// hand-edited file (or a paste into the edit dialog) round-trips
 /// into playback. No path or argument can contain one: the Unix
@@ -698,14 +746,18 @@ fn open_file_launch_error_with(
     if path.contains('\0') {
         return Some("the path contains a NUL character");
     }
-    if arguments.contains('\0') {
-        return Some("the arguments contain a NUL character");
-    }
     // Judge the spelling the launcher will actually receive:
     // playback unwraps a quoted/padded paste spelling before
     // launching, so `"https://good.example<TAB>@evil.example"`
-    // must not slip past as a schemeless local path.
+    // must not slip past as a schemeless local path, and a
+    // whitespace/quoted-empty spelling is the empty target.
     let candidate = unquote_pasted_path(path);
+    if candidate.is_empty() && !literal_exists(path) {
+        return Some("the path is empty");
+    }
+    if arguments.contains('\0') {
+        return Some("the arguments contain a NUL character");
+    }
     if url_scheme(&candidate).is_some()
         && candidate.chars().any(char::is_control)
         && !literal_exists(path)
@@ -1473,7 +1525,41 @@ mod expand_tests {
             Some("the arguments contain a NUL character")
         );
         assert_eq!(open_file_launch_error("/tmp/my\tfile.txt", "--flag"), None);
-        assert_eq!(open_file_launch_error("", ""), None);
+        // Regression: an empty path (a hand-edited macro's empty
+        // middle field, or a whitespace/quoted-empty paste
+        // spelling) planned as a direct launch of `""` — a bare
+        // spawn error unprivileged, and elevated a spawned
+        // `pkexec` with a successful checked launch for a target
+        // that cannot exist. Refuse it up front like a NUL; a
+        // literal entry of the spelled form (a file really named
+        // with spaces or quotes) still wins.
+        for path in ["", "   ", "\"\"", " \"  \" "] {
+            assert_eq!(
+                open_file_launch_error(path, "--flag"),
+                Some("the path is empty"),
+                "{path:?} should reject"
+            );
+            assert_eq!(
+                open_file_launch_error_with(path, "--flag", &|_| true),
+                None,
+                "{path:?} naming a literal entry stays openable"
+            );
+        }
+        for url in ["", "   ", "\"\""] {
+            assert_eq!(
+                open_url_launch_error(url),
+                Some("the address is empty"),
+                "{url:?} should reject"
+            );
+            assert_eq!(
+                open_url_launch_error_with(url, &|_| true),
+                None,
+                "{url:?} naming a literal entry stays openable"
+            );
+        }
+        // The control-character guard the dialogs use is unchanged:
+        // blank targets are the dialogs' own blank check there.
+        assert_eq!(open_url_control_char_error(""), None);
         // Regression: the same target through `OPEN WEBSITE` was
         // refused, but `OPEN FILE` handed a URL-shaped path to the
         // scheme handler unchecked, so the browser stripped the tab
