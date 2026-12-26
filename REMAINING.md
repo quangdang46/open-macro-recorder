@@ -7,6 +7,33 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-27 (merged head
+  de27b401, targeted green `-j1` on merged head: engine
+  lib ras_/macos_pure 31/0; slices also ran ras_ 3/0 +
+  x86_64-pc-windows-gnu check, macos_pure 28/0 +
+  aarch64-apple-darwin check): Windows DIAL-UP/VPN
+  pre-dial failures (rasdlg.dll load, RasDialDlgW export
+  lookup) surfaced bare loader errors naming no entry;
+  they now name the connection like the dial-result and
+  Linux/macOS paths. macOS window-operation legs
+  (deminiaturize, AXRaise, MOVE WINDOW state writes) were
+  bare AppleScript `try` blocks, so a refused operation
+  exited 0 exactly like an unsupported attribute and
+  SWITCH/MOVE could silently no-op; scripts now probe
+  attribute/action support and report an outcome marker,
+  refusals warn once naming the caption (unsupported stays
+  silent), and Screen-Recording-denied withheld window
+  names are detected (denied preflight + other-owned
+  windows present but none named) and warn once with the
+  remedy instead of reading as not-found forever.
+  Residuals: real Windows/macOS runtime unverified
+  (probe scripting, marker printing, SR-denied behaviour
+  are DOC-20 class); read-only-but-present attributes now
+  warn once; Windows EnumDesktopWindows/Toolhelp32
+  enumeration panics still bare (shared enumeration, no
+  single target at that layer); DOC-20; maintainer
+  decisions, glyph/halftone oracle.
+
+- Two more audit slices merged 2026-12-27 (merged head
   58855d79, targeted green `-j1` on merged head: engine
   lib macos_pure/vpn/nmcli 29/0; slices also ran
   macos_pure 25/0, aarch64-apple-darwin check exit 0,
