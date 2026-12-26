@@ -7,6 +7,24 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-26 (merged head
+  c9f9601f, targeted green `-j1`: engine clipboard_matches
+  4/0, ui shift_extend 2/0 Xvfb): IF CLIPBOARD Contains
+  with a needle made only of collation-ignorable
+  characters now decides like an empty needle without
+  reading or warning about an oversize clipboard,
+  instead of taking the false branch; and Shift-extend
+  (click, arrow, Space) after a menu Select-all /
+  Select-delays / Invert with no focus or anchor now
+  ranges from the head of the current selection instead
+  of collapsing onto the target row, with repeated
+  Shift+arrow extending the same range (mouse
+  coordinate/wheel bounds audited, already handled).
+  Residuals: oversize-clipboard Contains/GreaterThan
+  bounded approximation stands; live GUI click-through
+  of the selection fix not done; DOC-20, maintainer
+  decisions, glyph/halftone oracle.
+
+- Two more audit slices merged 2026-12-26 (merged head
   4b60649b, targeted green `-j1`: ui autostart 33/0 Xvfb,
   app cron_ 30/0): an enabled Linux autostart entry whose
   unquoted Exec program token needs quoting (`=[]{}`
