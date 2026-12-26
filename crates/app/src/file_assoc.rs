@@ -168,9 +168,19 @@ pub const MCR_MIME_PACKAGE_FILE: &str = "open-macro-recorder.xml";
 #[cfg(target_os = "linux")]
 pub fn desktop_exec_quote(arg: &str) -> String {
     let s = arg.replace('%', "%%");
+    // The spec's reserved list, plus `=` and the bracket/brace
+    // characters it omits: the spec prohibits `=` in the program
+    // path (assignment-style parsers read a leading `name=value`
+    // word as an environment assignment, not the program), and
+    // `[`/`]`/`{`/`}` are shell pathname/brace expansion — a
+    // launcher presenting the `Exec` line to a shell expanded an
+    // unquoted `/opt/app[1]/openrecorder` to a sibling
+    // `/opt/app1/openrecorder` when one existed, launching the
+    // wrong program. Quoting keeps the path one literal program
+    // token for shell and non-shell parsers alike.
     const RESERVED: &[char] = &[
         ' ', '\t', '\n', '\r', '"', '\'', '\\', '>', '<', '~', '|', '&', ';', '$', '*', '?', '#',
-        '(', ')', '`',
+        '(', ')', '`', '=', '[', ']', '{', '}',
     ];
     // Other C0/DEL control characters (vertical tab, form feed,
     // escape, ...) are not in the spec's reserved list, but some
@@ -936,6 +946,26 @@ mod tests {
             assert_eq!(
                 desktop_exec_value(Path::new("/opt/a;b&c/openrecorder")),
                 "\"/opt/a;b&c/openrecorder\" %f"
+            );
+            // `=` and brackets/braces are not in the spec's
+            // reserved list, but an unquoted `=` in the program
+            // path is prohibited there (assignment-style parsers
+            // misread it) and unquoted `[`/`]`/`{`/`}` undergo
+            // shell pathname/brace expansion in launchers that
+            // present the line to a shell: `/opt/app[1]/…`
+            // expanded to a sibling `/opt/app1/…` and launched
+            // the wrong program. All of them force quoting.
+            assert_eq!(
+                desktop_exec_value(Path::new("/opt/app=v2/openrecorder")),
+                "\"/opt/app=v2/openrecorder\" %f"
+            );
+            assert_eq!(
+                desktop_exec_value(Path::new("/opt/app[1]/openrecorder")),
+                "\"/opt/app[1]/openrecorder\" %f"
+            );
+            assert_eq!(
+                desktop_exec_value(Path::new("/opt/app{old,new}/openrecorder")),
+                "\"/opt/app{old,new}/openrecorder\" %f"
             );
             // Newline/tab take the keyfile escapes; other control
             // characters force quoting (some Exec parsers split
