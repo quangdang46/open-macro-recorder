@@ -100,9 +100,10 @@ use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
 use crate::dialogs_edit1::impl_focus_field;
 use crate::dialogs_edit1::{
-    multiline_text, notify_reject_focus, preserved_path_field, preserved_single_line_field,
-    preserved_text_field, preserved_trimmed_field, process_names_for_dialog, reject_caption_nul,
-    reject_caption_unrepresentable, reject_escaped_field_unrepresentable,
+    caption_trailing_colon_preservable, escaped_trailing_colon_preservable, multiline_text,
+    notify_reject_focus, preserved_path_field, preserved_single_line_field, preserved_text_field,
+    preserved_trimmed_field, process_names_for_dialog, raw_trailing_colon_preservable,
+    reject_caption_nul, reject_caption_unrepresentable, reject_escaped_field_unrepresentable,
     reject_escaped_last_field_unrepresentable, reject_field_separator, reject_last_field_separator,
     reject_trailing_nul, reject_unmatchable_regex, single_line_text, window_titles_for_dialog,
     DialogReject, EditDialogHooks, FocusField, NotifyRequest,
@@ -501,10 +502,24 @@ impl FileOpenDraft {
                 single_line_text(text)
             }
         });
-        if path.needs_representability_check() {
+        // A preserved trailing " :" in either field is carried by
+        // the writer's sacrificial form while the tail stays at
+        // its load defaults (no arguments / admin off for the
+        // path; admin off and a separator-free path for the
+        // arguments); any other combination still rejects.
+        let path_preservable = path.preserved
+            && !self.run_as_admin
+            && params.stored.is_empty()
+            && raw_trailing_colon_preservable(&path.stored);
+        let params_preservable = params.preserved
+            && !self.run_as_admin
+            && !path.stored.contains(" : ")
+            && !path.stored.ends_with(" :")
+            && raw_trailing_colon_preservable(&params.stored);
+        if path.needs_representability_check() && !path_preservable {
             reject_field_separator(&path.stored)?;
         }
-        if params.needs_representability_check() {
+        if params.needs_representability_check() && !params_preservable {
             reject_field_separator(&params.stored)?;
         }
         // A NUL in either field round-trips (both are middle
@@ -957,7 +972,14 @@ impl WindowTitleDraft {
         reject_caption_nul(&caption.stored, self.treat_as_regex)?;
         if caption.needs_representability_check() {
             reject_caption_line_break(&self.window_title_text)?;
-            reject_caption_unrepresentable(&caption.stored, self.treat_as_regex)?;
+            // A preserved trailing " :" is carried by the
+            // writer's sacrificial form while regex stays off.
+            let preservable = caption.preserved
+                && !self.treat_as_regex
+                && caption_trailing_colon_preservable(&caption.stored);
+            if !preservable {
+                reject_caption_unrepresentable(&caption.stored, self.treat_as_regex)?;
+            }
         }
         reject_unmatchable_regex(
             &caption.stored,
@@ -1365,7 +1387,14 @@ impl IfProcessDraft {
         let name = preserved_text_field(&prev.process_name, &self.process_name_text);
         reject_caption_nul(&name.stored, self.treat_as_regex)?;
         if name.needs_representability_check() {
-            reject_caption_unrepresentable(&name.stored, self.treat_as_regex)?;
+            // A preserved trailing " :" is carried by the
+            // writer's sacrificial form while regex stays off.
+            let preservable = name.preserved
+                && !self.treat_as_regex
+                && caption_trailing_colon_preservable(&name.stored);
+            if !preservable {
+                reject_caption_unrepresentable(&name.stored, self.treat_as_regex)?;
+            }
         }
         reject_unmatchable_regex(
             &name.stored,
@@ -1516,7 +1545,13 @@ impl SetClipDraft {
         } else {
             normalized.clone()
         };
-        if !self.prompt_for_value && text == normalized {
+        let prompt = preserved_trimmed_field(&prev.prompt_text, &self.prompt_text);
+        // A preserved trailing " :" is carried by the writer's
+        // sacrificial form while the prompt tail stays default.
+        let preservable = text == prev.text
+            && prompt.stored == "Please enter the text to store in clipboard:"
+            && escaped_trailing_colon_preservable(&text);
+        if !self.prompt_for_value && text == normalized && !preservable {
             reject_escaped_field_unrepresentable(&text)?;
         }
         // Raw last field, loader re-joins the tail and the writer
@@ -1524,7 +1559,6 @@ impl SetClipDraft {
         // The prompt is trimmed, so "abc\0 " stores a trailing
         // NUL at the line boundary; refuse that shape (the clip
         // text above is a middle field and keeps accepting it).
-        let prompt = preserved_trimmed_field(&prev.prompt_text, &self.prompt_text);
         if prompt.needs_representability_check() {
             reject_trailing_nul(&prompt.stored)?;
         }
@@ -3896,6 +3930,94 @@ mod tests {
                 Some(EditDialogFields::WindowCaption(ref f)) if f.window_caption == ok
             ));
         }
+    }
+
+    #[test]
+    fn trailing_colon_loaded_values_survive_untouched_ok() {
+        // A middle field ending in " :" loads from a line ending in
+        // the sacrificial " :" (following fields at their defaults)
+        // and the writer re-emits that form, so the value round-trips
+        // exactly. The representability rejects must not refuse an
+        // untouched OK for it — but a sibling edit that makes the
+        // tail non-default (regex on, admin on, a changed prompt)
+        // would re-split the value on reload, so that OK still
+        // rejects, as does typing the spelling in fresh.
+        for line in [
+            "CLOSE WINDOW : Notepad : :",
+            "SWITCH TO WINDOW : Notepad : :",
+            "IF WINDOW EXISTS : Notepad : :",
+            "IF WINDOW IN FOCUS : Notepad : :",
+        ] {
+            let cmd = mcr::parse_commands(&format!("{line}\n")).unwrap().remove(0);
+            let draft = WindowTitleDraft::load(&*lock_command(&cmd).unwrap()).unwrap();
+            assert_eq!(draft.window_title_text, "Notepad :");
+            draft.commit(&cmd).unwrap();
+            assert_eq!(lock_command(&cmd).unwrap().to_line(), line);
+            // Switching regex on breaks the sacrificial tail.
+            let draft = WindowTitleDraft {
+                treat_as_regex: true,
+                ..draft
+            };
+            assert!(matches!(draft.commit(&cmd), Err(DialogReject::Message(_))));
+            assert_eq!(lock_command(&cmd).unwrap().to_line(), line);
+        }
+        // Freshly typed trailing colon still rejects (regex off too).
+        let cmd = shared(CloseWindowCommand {
+            window_caption: "orig".into(),
+            treat_as_regex: false,
+        });
+        assert!(matches!(
+            WindowTitleDraft {
+                window_title_text: "Notepad :".into(),
+                treat_as_regex: false,
+            }
+            .commit(&cmd),
+            Err(DialogReject::Message(_))
+        ));
+
+        let line = "IF PROCESS EXISTS : notepad : :";
+        let cmd = mcr::parse_commands(&format!("{line}\n")).unwrap().remove(0);
+        let draft = IfProcessDraft::load(&*lock_command(&cmd).unwrap()).unwrap();
+        assert_eq!(draft.process_name_text, "notepad :");
+        draft.commit(&cmd).unwrap();
+        assert_eq!(lock_command(&cmd).unwrap().to_line(), line);
+        let draft = IfProcessDraft {
+            treat_as_regex: true,
+            ..draft
+        };
+        assert!(matches!(draft.commit(&cmd), Err(DialogReject::Message(_))));
+        assert_eq!(lock_command(&cmd).unwrap().to_line(), line);
+
+        for line in [
+            "OPEN FILE : tool.exe : args : :",
+            "OPEN FILE : tool.exe : :",
+        ] {
+            let cmd = mcr::parse_commands(&format!("{line}\n")).unwrap().remove(0);
+            let draft = FileOpenDraft::load(&*lock_command(&cmd).unwrap()).unwrap();
+            draft.commit(&cmd).unwrap();
+            assert_eq!(lock_command(&cmd).unwrap().to_line(), line);
+            // Admin on breaks the sacrificial tail.
+            let draft = FileOpenDraft {
+                run_as_admin: true,
+                ..draft
+            };
+            assert!(matches!(draft.commit(&cmd), Err(DialogReject::Message(_))));
+            assert_eq!(lock_command(&cmd).unwrap().to_line(), line);
+        }
+
+        let line = "SET CLIPBOARD : text : :";
+        let cmd = mcr::parse_commands(&format!("{line}\n")).unwrap().remove(0);
+        let draft = SetClipDraft::load(&*lock_command(&cmd).unwrap()).unwrap();
+        assert_eq!(draft.clip_text, "text :");
+        draft.commit(&cmd).unwrap();
+        assert_eq!(lock_command(&cmd).unwrap().to_line(), line);
+        // A changed prompt breaks the sacrificial tail.
+        let draft = SetClipDraft {
+            prompt_text: "Enter:".into(),
+            ..draft
+        };
+        assert!(matches!(draft.commit(&cmd), Err(DialogReject::Message(_))));
+        assert_eq!(lock_command(&cmd).unwrap().to_line(), line);
     }
 
     #[test]
