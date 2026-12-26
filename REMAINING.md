@@ -7,6 +7,26 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-26 (merged head
+  9a967384, targeted green `-j1` under Xvfb: ui
+  mouse_out_of_range 1/0, app compile invalid_runner
+  1/0; slices also ran ui mouse_ 16/0, app compile
+  bin 32/0 + lib compile_ 34/0): the Mouse dialog no
+  longer rewrites stored wheel-delta/randomize values
+  outside its field bounds on untouched OK or a
+  sibling-field edit (loader/playback use full i32;
+  edited text still clamps, fresh inserts validate);
+  the compile CLI validates the runner template
+  before the overwrite prompt, so a doomed compile
+  (missing/foreign/already-compiled --runner) fails
+  without asking to overwrite, and the validated
+  template bytes are what gets compiled. Residuals:
+  retyping the exact clamped bound text is
+  indistinguishable from untouched (same accepted
+  rule as X/Y); declining the overwrite prompt now
+  happens after the template read; DOC-20, maintainer
+  decisions, glyph/halftone oracle.
+
+- Two more audit slices merged 2026-12-26 (merged head
   094f5ba8, targeted green `-j1` under Xvfb: ui
   image_and_pixel_region 1/0, schedule_prefill 1/0;
   slices also ran ui 29/0 + 16/0, app 2/0): FIND/IF
