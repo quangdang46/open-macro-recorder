@@ -779,6 +779,22 @@ pub trait CommandRunner {
         None
     }
 
+    /// [`try_run_argv`] with the child's exact exit code:
+    /// `Some(code)` when the child ran and exited with that code,
+    /// `None` when no code can be reported (spawn failure, killed
+    /// child, or a runner with no status channel). The default
+    /// derives only the success code from [`try_run_argv`]: a
+    /// reported failure carries no code, so a caller that needs
+    /// to tell failure causes apart (the schtasks existence
+    /// probe) reads it as unknown, never as a specific cause.
+    /// [`ProcessRunner`] overrides with the real code.
+    fn try_run_argv_code(&self, program: &str, args: &[String]) -> Option<i32> {
+        match self.try_run_argv(program, args) {
+            Some(true) => Some(0),
+            _ => None,
+        }
+    }
+
     /// Run `program` argv-form and capture stdout: `Some((success,
     /// stdout))` when the child ran and its output fit the capture
     /// bound, `None` when the output cannot be trusted (runner has
@@ -855,6 +871,19 @@ impl CommandRunner for ProcessRunner {
         // After `wait_exit_timeout` the child has exited (or been
         // killed); `try_wait` reaps the status without blocking.
         child.try_wait().ok()?.map(|s| s.success())
+    }
+
+    fn try_run_argv_code(&self, program: &str, args: &[String]) -> Option<i32> {
+        // Same direct spawn as `try_run_argv`, keeping the exact
+        // code. A spawn failure reports `None` here (unlike
+        // `try_run_argv`'s `Some(false)`): the command never ran,
+        // so it produced no code a caller could classify.
+        let mut child = std::process::Command::new(program)
+            .args(args)
+            .spawn()
+            .ok()?;
+        wait_exit_timeout(&mut child);
+        child.try_wait().ok()??.code()
     }
 
     fn capture_argv(&self, program: &str, args: &[String]) -> Option<(bool, Vec<u8>)> {
@@ -6462,12 +6491,16 @@ impl ScheduledMacros {
     /// (removing an absent block still succeeds), so a failed
     /// removal — no `crontab` binary, say — is unconfirmed.
     /// Windows probes task existence by exit code
-    /// (`schtasks /query /tn <name>`): absent is confirmed gone
-    /// with no delete at all (a bare `/delete` also fails for an
-    /// absent task, indistinguishable from a refused delete),
-    /// present is deleted, and a refused/unknown probe or delete
-    /// is unconfirmed. On macOS the agent is unloaded and the
-    /// plist removed; its absence afterwards is the confirmation,
+    /// (`schtasks /query /tn <name> /hresult`, see
+    /// [`schtasks_task_presence`]): only the not-found HRESULT
+    /// confirms the task is already gone (no delete attempted),
+    /// a present task is deleted, and every other probe or
+    /// delete failure — access denied, scheduler service
+    /// unavailable, spawn failure — is unconfirmed, so the entry
+    /// is kept for a retry instead of being dropped while the
+    /// task may still be installed and firing. On macOS the
+    /// agent is unloaded and the plist removed; its absence
+    /// afterwards is the confirmation,
     /// so an unremovable plist stays unconfirmed. A platform with
     /// no backend confirms nothing.
     fn remove_registration_confirmed(&self, m: &ScheduledMacro, env: &SchedulerEnv) -> bool {
@@ -6475,25 +6508,19 @@ impl ScheduledMacros {
             self.remove_launchd(m, env);
             env.launchd_dir.is_absolute() && !Self::plist_path(m, &env.launchd_dir).exists()
         } else if cfg!(windows) {
-            let name = task_name(m);
-            match env.runner.try_run_argv(
-                "schtasks",
-                &["/query".to_string(), "/tn".to_string(), name.clone()],
+            match schtasks_task_presence(
+                env.runner
+                    .try_run_argv_code("schtasks", &schtasks_presence_args(m)),
             ) {
-                // Task not found: already gone, nothing to delete.
-                Some(false) => true,
-                Some(true) => {
-                    env.runner.try_run_argv(
-                        "schtasks",
-                        &[
-                            "/delete".to_string(),
-                            "/tn".to_string(),
-                            name,
-                            "/f".to_string(),
-                        ],
-                    ) == Some(true)
-                }
-                None => false,
+                // Proven absent: already gone, nothing to delete.
+                SchtasksTaskPresence::Absent => true,
+                SchtasksTaskPresence::Present => schtasks_delete_confirmed(
+                    env.runner
+                        .try_run_argv_code("schtasks", &schtasks_delete_argv(m)),
+                ),
+                // Refused or unreadable probe: the task may still
+                // be installed, so nothing is confirmed.
+                SchtasksTaskPresence::Unknown => false,
             }
         } else if cfg!(target_os = "linux") {
             env.runner
@@ -15155,6 +15182,68 @@ pub fn schtasks_delete_args(m: &ScheduledMacro) -> String {
     format!("/delete /tn \"{}\" /f", task_name(m))
 }
 
+/// Exit code `schtasks /query|/delete /hresult` reports for a task
+/// that does not exist: `HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND)`.
+/// Without `/hresult` schtasks collapses every failure to a
+/// generic nonzero exit, which cannot tell "already gone" from
+/// "refused" — the distinction removal confirmation depends on.
+const SCHTASKS_TASK_NOT_FOUND: i32 = 0x8007_0002_u32 as i32;
+
+/// What an existence probe proved about `m`'s task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SchtasksTaskPresence {
+    Present,
+    Absent,
+    /// The probe failed for a reason other than absence (access
+    /// denied, scheduler service unavailable, spawn failure, or
+    /// no status channel): presence is unproven either way.
+    Unknown,
+}
+
+/// Classify a `schtasks /query /tn <name> /hresult` exit code.
+/// Only the not-found HRESULT proves absence; every other
+/// failure is [`SchtasksTaskPresence::Unknown`], so removal is
+/// retried rather than confirmed on a guess.
+fn schtasks_task_presence(code: Option<i32>) -> SchtasksTaskPresence {
+    match code {
+        Some(0) => SchtasksTaskPresence::Present,
+        Some(SCHTASKS_TASK_NOT_FOUND) => SchtasksTaskPresence::Absent,
+        _ => SchtasksTaskPresence::Unknown,
+    }
+}
+
+/// Argv for the existence probe removal runs before deleting:
+/// exactly this entry's root-folder task, with the HRESULT exit
+/// code [`schtasks_task_presence`] classifies.
+fn schtasks_presence_args(m: &ScheduledMacro) -> Vec<String> {
+    vec![
+        "/query".to_string(),
+        "/tn".to_string(),
+        task_name(m),
+        "/hresult".to_string(),
+    ]
+}
+
+/// Argv form of [`schtasks_delete_args`], plus `/hresult` so a
+/// delete that raced an external removal reports the not-found
+/// code instead of a generic failure.
+fn schtasks_delete_argv(m: &ScheduledMacro) -> Vec<String> {
+    vec![
+        "/delete".to_string(),
+        "/tn".to_string(),
+        task_name(m),
+        "/f".to_string(),
+        "/hresult".to_string(),
+    ]
+}
+
+/// Whether a `schtasks /delete /hresult` exit code confirms the
+/// task is gone: deleted by this call, or already absent when
+/// the delete ran. A refused delete confirms nothing.
+fn schtasks_delete_confirmed(code: Option<i32>) -> bool {
+    matches!(code, Some(0) | Some(SCHTASKS_TASK_NOT_FOUND))
+}
+
 /// `RegistrationInfo.Description` value — `ScheduleForm` sets
 /// `"Launch macro - <file>"` on the `TaskService` registration
 /// (internal design notes I22(e), DEFECT-INDEX M2).
@@ -16879,6 +16968,57 @@ mod tests {
             schtasks_delete_args(&entry(Frequency::Daily)),
             "/delete /tn \"test.mcr - Macro\" /f"
         );
+    }
+
+    /// Removing a schedule must only treat the task as already gone
+    /// when the existence probe proves absence. Any other probe
+    /// failure (access denied, scheduler service unavailable, a
+    /// generic nonzero exit, or no status at all) leaves the task
+    /// possibly installed, so removal stays unconfirmed and the
+    /// entry is kept for a retry instead of being dropped while
+    /// the task keeps firing.
+    #[test]
+    fn schtasks_presence_probe_distinguishes_absent_from_refused() {
+        assert_eq!(
+            schtasks_task_presence(Some(0)),
+            SchtasksTaskPresence::Present
+        );
+        // HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND): the one probe
+        // result that proves the task is not there.
+        assert_eq!(
+            schtasks_task_presence(Some(0x8007_0002_u32 as i32)),
+            SchtasksTaskPresence::Absent
+        );
+        // HRESULT_FROM_WIN32(ERROR_ACCESS_DENIED) and the generic
+        // nonzero exit schtasks reports without `/hresult` prove
+        // nothing about presence.
+        assert_eq!(
+            schtasks_task_presence(Some(0x8007_0005_u32 as i32)),
+            SchtasksTaskPresence::Unknown
+        );
+        assert_eq!(
+            schtasks_task_presence(Some(1)),
+            SchtasksTaskPresence::Unknown
+        );
+        assert_eq!(schtasks_task_presence(None), SchtasksTaskPresence::Unknown);
+
+        // Both removal commands ask for the HRESULT exit code, and
+        // target exactly this entry's task name.
+        assert_eq!(
+            schtasks_presence_args(&entry(Frequency::Daily)),
+            ["/query", "/tn", "test.mcr - Macro", "/hresult"]
+        );
+        assert_eq!(
+            schtasks_delete_argv(&entry(Frequency::Daily)),
+            ["/delete", "/tn", "test.mcr - Macro", "/f", "/hresult"]
+        );
+        // A delete that raced an external removal reports the same
+        // not-found HRESULT and still confirms the task is gone;
+        // a refused delete does not.
+        assert!(schtasks_delete_confirmed(Some(0)));
+        assert!(schtasks_delete_confirmed(Some(0x8007_0002_u32 as i32)));
+        assert!(!schtasks_delete_confirmed(Some(0x8007_0005_u32 as i32)));
+        assert!(!schtasks_delete_confirmed(None));
     }
 
     // ---------- task Description (DOC-8 / I22(e) / DEFECT-INDEX M2) ----------
@@ -20003,6 +20143,16 @@ mod tests {
                     _ => Some(true),
                 }
             }
+            fn try_run_argv_code(&self, program: &str, args: &[String]) -> Option<i32> {
+                self.run_argv(program, args);
+                // `/hresult` codes: absent is the not-found
+                // HRESULT, a refused delete is access denied.
+                match args.first().map(String::as_str) {
+                    Some("/query") if !self.exists => Some(SCHTASKS_TASK_NOT_FOUND),
+                    Some("/delete") if !self.delete_ok => Some(0x8007_0005_u32 as i32),
+                    _ => Some(0),
+                }
+            }
         }
 
         let dir = tmpdir("apply_all_win_superseded");
@@ -21469,6 +21619,21 @@ mod tests {
                     Some("/query") => self.query,
                     Some("/delete") => Some(self.delete_ok),
                     _ => Some(true),
+                }
+            }
+            fn try_run_argv_code(&self, program: &str, args: &[String]) -> Option<i32> {
+                self.run_argv(program, args);
+                // `/hresult` codes: a `Some(false)` probe is the
+                // not-found HRESULT, a refused delete is access
+                // denied, and `None` stays status-unknown.
+                match args.first().map(String::as_str) {
+                    Some("/query") => match self.query {
+                        Some(true) => Some(0),
+                        Some(false) => Some(SCHTASKS_TASK_NOT_FOUND),
+                        None => None,
+                    },
+                    Some("/delete") if !self.delete_ok => Some(0x8007_0005_u32 as i32),
+                    _ => Some(0),
                 }
             }
         }
