@@ -7451,17 +7451,33 @@ impl ScheduledMacros {
     /// entry would have reached on its own failed probe, and a
     /// transient failure defers any heal to the next startup
     /// rather than risking a false one.
+    ///
+    /// The probe runs through `/bin/sh` with the same
+    /// [`CRON_PATH_SETUP`] augmentation as the mutation scripts,
+    /// not as a bare `crontab` spawn: a GUI launched with a
+    /// minimal `PATH` (desktop session, systemd unit) that omits
+    /// the system directories could install/remove blocks (the
+    /// scripts augment `PATH`) yet never read them back, so the
+    /// drift probe silently trusted the marker forever — and,
+    /// worse, the disabled check read `false` for a commented-out
+    /// block, so a stale-marker `apply_all` re-enabled a schedule
+    /// the user had disabled in the crontab, breaking the
+    /// disabled-wins rule in [`apply_all_gate`]
+    /// (Self::apply_all_gate).
     fn cron_snapshot_text<'a>(
         env: &SchedulerEnv,
         snapshot: &'a mut Option<Option<String>>,
     ) -> Option<&'a str> {
         snapshot
-            .get_or_insert_with(
-                || match env.runner.capture_argv("crontab", &["-l".to_string()]) {
+            .get_or_insert_with(|| {
+                match env
+                    .runner
+                    .capture_argv("/bin/sh", &["-c".to_string(), cron_probe_script()])
+                {
                     Some((true, bytes)) => Some(String::from_utf8_lossy(&bytes).into_owned()),
                     _ => None,
-                },
-            )
+                }
+            })
             .as_deref()
     }
 
@@ -10411,6 +10427,15 @@ fn cron_schedule_exprs_at(
 const CRON_PATH_SETUP: &str =
     "PATH=${PATH:+$PATH:}/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin; \
     export PATH; ";
+
+/// The read-only `crontab -l` drift/disabled probe script: the
+/// same `PATH` augmentation as the mutation scripts (see
+/// [`ScheduledMacros::cron_snapshot_text`] for why a bare spawn
+/// is not equivalent), then `exec` so the capture sees
+/// `crontab`'s own exit status and stdout verbatim.
+fn cron_probe_script() -> String {
+    format!("{CRON_PATH_SETUP}exec crontab -l")
+}
 
 /// Advisory-lock prefix shared by every crontab
 /// read/filter/install script (upsert, remove, OneTime
@@ -22345,8 +22370,11 @@ mod tests {
             Some(true)
         }
         fn capture_argv(&self, program: &str, args: &[String]) -> Option<(bool, Vec<u8>)> {
-            assert_eq!(program, "crontab");
-            assert_eq!(args, ["-l".to_string()]);
+            // The probe must go through `/bin/sh` with the PATH
+            // augmentation (see `cron_probe_script`), never a bare
+            // `crontab` spawn the inherited PATH may not resolve.
+            assert_eq!(program, "/bin/sh");
+            assert_eq!(args, ["-c".to_string(), cron_probe_script()]);
             *self.captures.borrow_mut() += 1;
             self.capture
                 .borrow()
@@ -22466,6 +22494,65 @@ mod tests {
         let rescheduled = store.all[0].clone();
         assert_eq!(store.apply(&rescheduled, &env), ApplyOutcome::Applied);
         assert_eq!(probe.rec.calls().len(), 4, "explicit apply must re-enable");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The drift/disabled probe resolves `crontab` the same way
+    /// the mutation scripts do — through `/bin/sh` plus the
+    /// `PATH` augmentation — not through the GUI's inherited
+    /// `PATH` alone. A bare spawn under a minimal desktop/systemd
+    /// `PATH` never found `crontab`, so drift trusted the marker
+    /// forever and a commented-out (disabled) block read as
+    /// enabled, letting a stale-marker `apply_all` re-enable it
+    /// even though install/remove worked in the same environment.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cron_probe_script_augments_path_like_mutation_scripts() {
+        let script = cron_probe_script();
+        assert_eq!(script, format!("{CRON_PATH_SETUP}exec crontab -l"));
+
+        // Functional: the script runs `crontab -l` and surfaces
+        // its stdout/status verbatim (`exec`), with an inherited
+        // PATH holding only the stub's directory.
+        let dir = tmpdir("cron_probe_path");
+        let _ = fs::remove_dir_all(&dir);
+        let bin = dir.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let stub = bin.join("crontab");
+        fs::write(&stub, "#!/bin/sh\necho '0 0 * * * /bin/true'\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let out = std::process::Command::new("/bin/sh")
+            .args(["-c", &script])
+            .env("PATH", &bin)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "probe failed: {out:?}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "0 0 * * * /bin/true\n");
+
+        // With an inherited PATH that resolves nothing, the
+        // augmentation still finds a system `crontab` where one
+        // is installed (any status but the shell's 127
+        // not-found); a bare spawn cannot. Hosts without cron
+        // have nothing to find either way.
+        let system_crontab = ["/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"]
+            .iter()
+            .any(|d| Path::new(d).join("crontab").is_file());
+        if system_crontab {
+            let out = std::process::Command::new("/bin/sh")
+                .args(["-c", &script])
+                .env("PATH", "/nonexistent")
+                .output()
+                .unwrap();
+            assert_ne!(
+                out.status.code(),
+                Some(127),
+                "augmented probe did not find system crontab: {out:?}"
+            );
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 
