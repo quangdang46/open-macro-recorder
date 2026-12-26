@@ -731,7 +731,9 @@ enum Tilde {
 /// when no same-named (in any case) variable is defined. `$VAR` is
 /// the Unix spelling and stays case-sensitive, like the shell. A
 /// defined-but-empty variable expands to nothing — except the
-/// base-directory spellings (`HOME`/`TMPDIR` in either form, and
+/// base-directory spellings (`HOME`/`TMPDIR` in either form — any
+/// case in the `%VAR%` form, exact case only in the `$VAR` form,
+/// where `$home` is a distinct ordinary Unix variable — and
 /// the Windows `%USERPROFILE%`/`%TEMP%`/`%TMP%`), whose value is
 /// only usable as an absolute directory: an empty value turned
 /// `~/x`'s cousins `$HOME/x`, `%USERPROFILE%\x` and `%TMP%\x`
@@ -769,14 +771,21 @@ fn lookup_in(
     // absolute directory (see `env_lookup`); every other variable
     // expands verbatim, empty and relative values included. The
     // Windows profile/temp names are base directories only in the
-    // `%VAR%` spelling: `$TEMP` is an ordinary Unix variable.
+    // `%VAR%` spelling: `$TEMP` is an ordinary Unix variable. The
+    // same case rule applies to `HOME`/`TMPDIR`: `%home%` is the
+    // Windows spelling of the base directory, but `$home` names a
+    // distinct, case-sensitive Unix variable and expands verbatim
+    // like any other ordinary variable.
     // Absolute means a leading `/`: only the Linux/macOS backends
     // call this, and a Windows drive spelling names nothing there.
     let usable = |name: &str, value: String| {
-        let base_directory = match name.to_ascii_uppercase().as_str() {
-            "HOME" | "TMPDIR" => true,
-            "USERPROFILE" | "TEMP" | "TMP" => percent,
-            _ => false,
+        let base_directory = if percent {
+            matches!(
+                name.to_ascii_uppercase().as_str(),
+                "HOME" | "TMPDIR" | "USERPROFILE" | "TEMP" | "TMP"
+            )
+        } else {
+            matches!(name, "HOME" | "TMPDIR")
         };
         (!base_directory || value.starts_with('/')).then_some(value)
     };
@@ -1249,6 +1258,8 @@ mod expand_tests {
         assert_eq!(path("/srv/$HOME/x"), "/srv//home/u/x");
         // A defined-but-empty variable expands to nothing.
         assert_eq!(path("$EMPTY/x"), "/x");
+        assert_eq!(path("%EMPTY%/x"), "/x");
+        assert_eq!(args("a%EMPTY%b"), "ab");
     }
 
     #[test]
@@ -1668,6 +1679,42 @@ mod expand_tests {
             _ => Err(std::env::VarError::NotPresent),
         };
         assert_eq!(lookup_in("HOME", false, &get, &vars).as_deref(), Some("/"));
+    }
+
+    #[test]
+    fn dollar_case_variants_of_home_and_tmpdir_are_ordinary_variables() {
+        // Regression: the base-directory guard folded case for
+        // both spellings, so a defined lowercase `$home` /
+        // `$tmpdir` (distinct Unix variables, exactly like the
+        // already-ordinary `$TEMP`) silently stayed literal when
+        // its value was empty or relative instead of expanding
+        // verbatim. The `%VAR%` spelling is case-insensitive, so
+        // `%home%` still names the base directory and declines.
+        let get = |key: &str| match key {
+            "home" => Ok("relative/home".to_string()),
+            "tmpdir" => Ok(String::new()),
+            "Home" => Ok("relative/Home".to_string()),
+            _ => Err(std::env::VarError::NotPresent),
+        };
+        let vars = || {
+            vec![
+                ("home".to_string(), Some("relative/home".to_string())),
+                ("tmpdir".to_string(), Some(String::new())),
+                ("Home".to_string(), Some("relative/Home".to_string())),
+            ]
+        };
+        let lookup = |name: &str, percent: bool| lookup_in(name, percent, &get, &vars);
+        assert_eq!(lookup("home", false).as_deref(), Some("relative/home"));
+        assert_eq!(lookup("tmpdir", false).as_deref(), Some(""));
+        assert_eq!(lookup("Home", false).as_deref(), Some("relative/Home"));
+        assert_eq!(lookup("home", true), None);
+        assert_eq!(lookup("tmpdir", true), None);
+        // End to end through the spelling expansion.
+        let expand =
+            |input: &str| expand_spellings(input, Tilde::LeadingOnly, &lookup).into_owned();
+        assert_eq!(expand("$home/tool.sh"), "relative/home/tool.sh");
+        assert_eq!(expand("${tmpdir}/out.txt"), "/out.txt");
+        assert_eq!(expand("%home%/tool.sh"), "%home%/tool.sh");
     }
 
     #[test]
