@@ -7,6 +7,30 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-26 (merged head
+  e30aeb73, targeted green `-j1`: engine delete_file 4/0 +
+  macos_process_state 1/0; slices also ran engine wait_ 68/0
+  +1 ignored and the aarch64-apple-darwin engine cross-check):
+  DELETE FILE now heals trailing-separator spellings
+  (`file.txt/`, `file.txt/.`, Windows `sub\file.txt\`)
+  lexically before judging the entry, instead of folding
+  ENOTDIR into missing and silently keeping the file (a
+  dir-symlink spelling likewise removes the link, not
+  no-ops on its target; roots, literal backslash names,
+  real directories and missing paths keep prior behaviour);
+  and macOS process enumeration skips zombie (SZOMB)
+  records, so WAIT FOR PROCESS disappear no longer hangs
+  forever on an unreaped child and IF PROCESS EXISTS /
+  the dialog combo no longer list the dead process,
+  matching the Linux /proc scan. Residuals: the same
+  trailing-separator class remains in IF FILE EXISTS
+  (`file.txt/` false) and COPY FILE source (silent
+  no-op) - a shared heal in macro_path::resolve_existing
+  is the wider fix; macOS zombie exclusion verified by
+  pure-predicate test + cross-check only, not on real
+  hardware; DOC-20, maintainer decisions, glyph/halftone
+  oracle.
+
+- Two more audit slices merged 2026-12-26 (merged head
   a099bc46, targeted green `-j1`: engine file_exists
   12/0, ui hotkey::tests 13/0 Xvfb): IF FILE EXISTS now
   counts sockets/FIFOs/device nodes as existing (entry
