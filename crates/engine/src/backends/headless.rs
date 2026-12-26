@@ -405,11 +405,6 @@ impl PlatformHost for HeadlessHost {
                 // unprivileged launch: if `pkexec` is missing or the
                 // user declines the auth prompt, the target does not
                 // run at all and the failure is reported.
-                let mut cmd = std::process::Command::new(&argv[0]);
-                cmd.args(&argv[1..]);
-                if let Some(working_dir) = &working_dir {
-                    cmd.current_dir(working_dir);
-                }
                 // Only a spawn failure is knowable here: `pkexec`
                 // stays alive for the program's lifetime, so a
                 // declined auth prompt cannot be this `Err` — the
@@ -418,7 +413,7 @@ impl PlatformHost for HeadlessHost {
                 // the dropped-arguments warning below. Returning
                 // `Ok` here used to leave a declined prompt
                 // GUI-silent while playback carried on.
-                spawn_detached_elevated(cmd, path)
+                spawn_detached_elevated(&argv, working_dir.as_deref(), path)
                     .map_err(|e| format!("elevated launch failed: {e}"))
             }
             OpenFileLaunch::XdgOpen(argv) => {
@@ -550,10 +545,16 @@ fn open_file_plan(
 }
 
 /// Spawn an `OPEN FILE` program/associated-app argv detached. A
-/// shebang-less executable retries through `/bin/sh` with its
+/// shebang-less text script retries through `/bin/sh` with its
 /// arguments intact (the `execvp` ENOEXEC fallback); handing it
 /// to `xdg-open` instead opened it in an editor / associated app
-/// and silently dropped the macro's arguments. Only the direct
+/// and silently dropped the macro's arguments. A binary the
+/// kernel rejects with the same ENOEXEC (wrong architecture,
+/// foreign format, corrupted) must not take that retry: the
+/// shell would parse it as script text, spawn successfully, and
+/// report a launch that never happened, so it falls through to
+/// the spawn-failure handling below like the elevated arm's
+/// `needs_shell_interpreter` gate. Only the direct
 /// program arm falls back to `xdg-open` on other spawn failures
 /// (interpreter missing etc. — the shell would still hand the
 /// file to an associated app), and only when the macro passed
@@ -573,26 +574,19 @@ fn spawn_open_file_direct(
     xdg_open_fallback: bool,
     is_stopped: &dyn Fn() -> bool,
 ) -> Result<(), String> {
-    let mut cmd = std::process::Command::new(&argv[0]);
-    cmd.args(&argv[1..]);
-    if let Some(working_dir) = working_dir {
-        cmd.current_dir(working_dir);
-    }
-    match spawn_detached_reaped(cmd) {
+    match spawn_detached_reaped(argv, working_dir) {
         Ok(()) => {
             // Direct spawn works: a later xdg-open fallback
             // warns again instead of staying latched.
             super::linux::forget_pending_warning_key("open-file-xdg-open-fallback");
             Ok(())
         }
-        Err(e) if e.raw_os_error() == Some(libc::ENOEXEC) => {
+        Err(e)
+            if e.raw_os_error() == Some(libc::ENOEXEC)
+                && needs_shell_interpreter(std::path::Path::new(&argv[0])) =>
+        {
             let shell_argv = enoexec_shell_argv(argv);
-            let mut cmd = std::process::Command::new(&shell_argv[0]);
-            cmd.args(&shell_argv[1..]);
-            if let Some(working_dir) = working_dir {
-                cmd.current_dir(working_dir);
-            }
-            spawn_detached_reaped(cmd).map_err(|e| {
+            spawn_detached_reaped(&shell_argv, working_dir).map_err(|e| {
                 format!(
                     "could not run {} via /bin/sh: {e}",
                     argv[0].to_string_lossy()
@@ -1755,9 +1749,11 @@ fn tokenize_desktop_exec(exec: &str) -> Option<Vec<DesktopExecToken>> {
 
 /// Whether an executable file can only run via a shell: no `#!`
 /// line and no binary format the kernel (or a `binfmt_misc`
-/// handler) would accept, so a direct `execve` is ENOEXEC. Only
-/// the elevated arm needs this up front — it cannot retry after
-/// `pkexec` fails. A file with a NUL byte in its head is treated
+/// handler) would accept, so a direct `execve` is ENOEXEC. The
+/// elevated arm needs this up front — it cannot retry after
+/// `pkexec` fails — and the unprivileged ENOEXEC retry needs it
+/// to tell a text script from a binary the kernel rejected. A
+/// file with a NUL byte in its head is treated
 /// as a binary and left for the kernel/`binfmt_misc`; an
 /// unreadable or missing file is left alone too (the launch
 /// reports that failure itself).
@@ -1786,12 +1782,19 @@ fn enoexec_shell_argv(argv: &[std::ffi::OsString]) -> Vec<std::ffi::OsString> {
     shell_argv
 }
 
-/// Spawn `cmd` and return immediately; a reaper thread waits on the
-/// child so it does not linger as a zombie, but playback neither
-/// blocks on it nor ever kills it.
+/// Spawn `argv` detached (own session, stdio on `/dev/null`,
+/// `working_dir` entered first when given) and return
+/// immediately; a reaper thread waits on the child so it does
+/// not linger as a zombie, but playback neither blocks on it
+/// nor ever kills it.
 #[cfg(target_os = "linux")]
-fn spawn_detached_reaped(cmd: std::process::Command) -> Result<(), std::io::Error> {
-    spawn_detached_reaped_inner(cmd, None)
+fn spawn_detached_reaped(
+    argv: &[std::ffi::OsString],
+    working_dir: Option<&std::path::Path>,
+) -> Result<(), std::io::Error> {
+    let pid = spawn_detached_posix(argv, working_dir)?;
+    reap_detached(pid, None);
+    Ok(())
 }
 
 /// Like [`spawn_detached_reaped`], for the `pkexec` wrapper: an
@@ -1805,8 +1808,163 @@ fn spawn_detached_reaped(cmd: std::process::Command) -> Result<(), std::io::Erro
 /// Windows/macOS arms where the declined prompt is an `Err` the
 /// caller logs and queues.
 #[cfg(target_os = "linux")]
-fn spawn_detached_elevated(cmd: std::process::Command, path: &str) -> Result<(), std::io::Error> {
-    spawn_detached_reaped_inner(cmd, Some(path.to_string()))
+fn spawn_detached_elevated(
+    argv: &[std::ffi::OsString],
+    working_dir: Option<&std::path::Path>,
+    path: &str,
+) -> Result<(), std::io::Error> {
+    let pid = spawn_detached_posix(argv, working_dir)?;
+    reap_detached(pid, Some(path.to_string()));
+    Ok(())
+}
+
+/// Reap a detached child on a thread, reporting a `pkexec`
+/// elevation failure (see [`spawn_detached_elevated`]) when
+/// `elevated_path` names the target.
+#[cfg(target_os = "linux")]
+fn reap_detached(pid: libc::pid_t, elevated_path: Option<String>) {
+    std::thread::spawn(move || {
+        let mut status: libc::c_int = 0;
+        // SAFETY: `pid` is our spawned child and `status` is a
+        // valid out-pointer; EINTR simply retries the wait.
+        let waited = loop {
+            let rc = unsafe { libc::waitpid(pid, &mut status, 0) };
+            if rc >= 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                break rc;
+            }
+        };
+        if waited >= 0 {
+            if let Some(path) = &elevated_path {
+                let code = if libc::WIFEXITED(status) {
+                    Some(libc::WEXITSTATUS(status))
+                } else {
+                    None
+                };
+                if let Some(warning) = elevated_launch_failure_warning(path, code) {
+                    super::linux::warn_pending_once("open-file-elevated-failed", &warning);
+                }
+            }
+        }
+    });
+}
+
+/// Spawn `argv` in its own session with stdio on `/dev/null`
+/// via `posix_spawnp` (a slash-free program name — `pkexec` —
+/// resolves through `PATH`, like `Command` did), returning the
+/// child pid. `Command` with a `pre_exec` setsid cannot be used
+/// here: that forces the standard library's fork path, whose
+/// child silently retries an `ENOEXEC` exec through `/bin/sh`,
+/// so a binary the kernel rejects (wrong architecture, foreign
+/// format) was shell-parsed and reported as a successful
+/// launch. `posix_spawnp` reports the exec failure itself,
+/// which is what lets the caller tell a shebang-less text
+/// script (retry through `/bin/sh`) from a binary (surface the
+/// failure) and keeps a `binfmt_misc` handler's verdict final.
+#[cfg(target_os = "linux")]
+fn spawn_detached_posix(
+    argv: &[std::ffi::OsString],
+    working_dir: Option<&std::path::Path>,
+) -> Result<libc::pid_t, std::io::Error> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    extern "C" {
+        static environ: *mut *mut libc::c_char;
+    }
+    let nul_error = || {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "launch argument contains a NUL character",
+        )
+    };
+    if argv.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "launch argv is empty",
+        ));
+    }
+    let c_argv: Vec<CString> = argv
+        .iter()
+        .map(|arg| CString::new(arg.as_bytes()))
+        .collect::<Result<_, _>>()
+        .map_err(|_| nul_error())?;
+    let c_working_dir = working_dir
+        .map(|dir| CString::new(dir.as_os_str().as_bytes()))
+        .transpose()
+        .map_err(|_| nul_error())?;
+    let mut argv_ptrs: Vec<*mut libc::c_char> = c_argv
+        .iter()
+        .map(|arg| arg.as_ptr() as *mut libc::c_char)
+        .collect();
+    argv_ptrs.push(std::ptr::null_mut());
+    // SAFETY: every pointer handed to libc below outlives the
+    // call (`c_argv`/`argv_ptrs`/`c_working_dir` are owned here,
+    // `environ` is the process environment), the attr/actions
+    // objects are initialised before use and destroyed on every
+    // path after, and a nonzero return is the errno itself.
+    unsafe {
+        let mut attr = std::mem::MaybeUninit::<libc::posix_spawnattr_t>::uninit();
+        let rc = libc::posix_spawnattr_init(attr.as_mut_ptr());
+        if rc != 0 {
+            return Err(std::io::Error::from_raw_os_error(rc));
+        }
+        let mut actions = std::mem::MaybeUninit::<libc::posix_spawn_file_actions_t>::uninit();
+        let rc = libc::posix_spawn_file_actions_init(actions.as_mut_ptr());
+        if rc != 0 {
+            libc::posix_spawnattr_destroy(attr.as_mut_ptr());
+            return Err(std::io::Error::from_raw_os_error(rc));
+        }
+        let dev_null = c"/dev/null";
+        let mut rc = libc::posix_spawnattr_setflags(attr.as_mut_ptr(), libc::POSIX_SPAWN_SETSID);
+        if rc == 0 {
+            rc = libc::posix_spawn_file_actions_addopen(
+                actions.as_mut_ptr(),
+                libc::STDIN_FILENO,
+                dev_null.as_ptr(),
+                libc::O_RDONLY,
+                0,
+            );
+        }
+        if rc == 0 {
+            rc = libc::posix_spawn_file_actions_addopen(
+                actions.as_mut_ptr(),
+                libc::STDOUT_FILENO,
+                dev_null.as_ptr(),
+                libc::O_WRONLY,
+                0,
+            );
+        }
+        if rc == 0 {
+            rc = libc::posix_spawn_file_actions_addopen(
+                actions.as_mut_ptr(),
+                libc::STDERR_FILENO,
+                dev_null.as_ptr(),
+                libc::O_WRONLY,
+                0,
+            );
+        }
+        if rc == 0 {
+            if let Some(dir) = &c_working_dir {
+                rc = libc::posix_spawn_file_actions_addchdir_np(actions.as_mut_ptr(), dir.as_ptr());
+            }
+        }
+        let mut pid: libc::pid_t = 0;
+        if rc == 0 {
+            rc = libc::posix_spawnp(
+                &mut pid,
+                argv_ptrs[0],
+                actions.as_ptr(),
+                attr.as_ptr(),
+                argv_ptrs.as_ptr(),
+                environ,
+            );
+        }
+        libc::posix_spawn_file_actions_destroy(actions.as_mut_ptr());
+        libc::posix_spawnattr_destroy(attr.as_mut_ptr());
+        if rc != 0 {
+            return Err(std::io::Error::from_raw_os_error(rc));
+        }
+        Ok(pid)
+    }
 }
 
 /// The warning for a finished `pkexec` wrapper, or `None` when it
@@ -1862,25 +2020,6 @@ fn detach_launched_child(cmd: &mut std::process::Command) {
             Ok(())
         });
     }
-}
-
-#[cfg(target_os = "linux")]
-fn spawn_detached_reaped_inner(
-    mut cmd: std::process::Command,
-    elevated_path: Option<String>,
-) -> Result<(), std::io::Error> {
-    detach_launched_child(&mut cmd);
-    let mut child = cmd.spawn()?;
-    std::thread::spawn(move || {
-        if let Ok(status) = child.wait() {
-            if let Some(path) = &elevated_path {
-                if let Some(warning) = elevated_launch_failure_warning(path, status.code()) {
-                    super::linux::warn_pending_once("open-file-elevated-failed", &warning);
-                }
-            }
-        }
-    });
-    Ok(())
 }
 
 /// Run a *launcher* (`xdg-open`): wait up to `timeout` so an
@@ -2625,6 +2764,62 @@ mod tests {
             err.contains("would drop its arguments"),
             "error must name the dropped arguments: {err}"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Regression: a binary the kernel cannot execute (a
+    /// wrong-architecture or foreign-format program, a corrupted
+    /// download) also fails direct exec with ENOEXEC, and it was
+    /// handed to `/bin/sh` to parse as shell text (the detached
+    /// spawn's setsid `pre_exec` put `Command` on the standard
+    /// library's fork path, whose child retries ENOEXEC through
+    /// the shell before the explicit script retry could judge
+    /// it). The shell spawn succeeded, its errors went
+    /// to the detached child's `/dev/null`, and the checked
+    /// launch reported success while nothing ran. Only a text
+    /// script may take the `/bin/sh` retry (the elevated arm
+    /// already gates on that); a binary must surface like any
+    /// other spawn failure.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_open_file_enoexec_binary_is_not_run_via_sh() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "openrecorder-open-file-enoexec-binary-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("shell-ran");
+        let program = dir.join("foreign-binary");
+        // Binary head (NUL bytes, no `#!`): direct exec is
+        // ENOEXEC, and the trailing line is what a shell parse
+        // would go on to execute.
+        let mut bytes = b"\x00\x01\x02\x03\x00\x00\x00\x00".to_vec();
+        bytes.extend_from_slice(format!("\ntouch {}\n", out.display()).as_bytes());
+        std::fs::write(&program, bytes).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let host = HeadlessHost::new_without_backend_warning();
+        let err = host
+            .open_file_checked(program.to_str().unwrap(), "--flag value", false)
+            .expect_err("a binary the kernel rejects must not report a successful launch");
+        assert!(
+            err.contains("would drop its arguments"),
+            "error must name the dropped arguments: {err}"
+        );
+        // The associated-application arm (no `xdg-open` fallback)
+        // reports the same failure instead of shell-parsing it.
+        let argv = vec![
+            program.clone().into_os_string(),
+            std::ffi::OsString::from("--flag"),
+        ];
+        assert!(
+            spawn_open_file_direct(&argv, None, false, &|| false).is_err(),
+            "associated binary launch failure must surface"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(!out.exists(), "the binary was parsed as a shell script");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
