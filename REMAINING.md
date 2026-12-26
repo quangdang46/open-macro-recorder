@@ -7,6 +7,25 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-26 (merged head
+  d8f86d9b, targeted green `-j1` under Xvfb: ui
+  if_clip/incr_clip/type_envir 9/0): the IF CLIPBOARD
+  dialog refuses newly entered GreaterThan text that
+  can never match (non-numeric, NaN, +Infinity,
+  whitespace-only — validated with the engine's own
+  numeric parser) instead of saving a constant
+  condition, while untouched stored text of that
+  shape stays saveable incl. a NOT-only toggle; the
+  INCREMENT CLIPBOARD dialog now opens for stored
+  values outside its field range or zero (loader and
+  playback accept full i32) and preserves them on
+  untouched OK, editing opts back into clamp/zero
+  rejection. TYPE ENVIRONMENT audited, no change
+  needed. Residuals: retyping a stored increment in
+  another spelling counts as an edit and clamps;
+  DOC-20, maintainer decisions, glyph/halftone
+  oracle.
+
+- Two more audit slices merged 2026-12-26 (merged head
   718fd325, targeted green `-j1`: ui type_date 2/0 under
   Xvfb, engine stored_spaced_username 1/0): the TYPE DATE
   dialog refuses a newly entered format playback would
