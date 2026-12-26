@@ -3401,6 +3401,48 @@ mod tests {
     }
 
     #[test]
+    fn type_text_trailing_nul_survives_save_reload() {
+        // A trailing NUL is payload once loaded (a hand-authored
+        // line shields it behind the sacrificial " :" the loader
+        // strips, e.g. `TYPE TEXT : abc\0 :` loads "abc\0"), but
+        // the writer emitted it raw at the end of the line, where
+        // the loader's line-boundary NUL strip ate it on the next
+        // save/reload — and for ":\0" the strip then exposed a
+        // trailing " :" whose own strip ate the separator, so the
+        // whole command vanished. The writer must shield a
+        // trailing NUL behind the same sacrificial suffix.
+        let loaded = crate::mcr::parse_commands("TYPE TEXT : abc\0 :\n").unwrap();
+        assert_eq!(
+            loaded[0].lock().unwrap().describe(),
+            vec!["TYPE TEXT".to_string(), "abc\0".to_string()]
+        );
+        for text in [
+            "abc\0",
+            ":\0",
+            "\0",
+            "a :\0",
+            "abc\0\0",
+            "a : : :: b\0",
+            "line\r\nend\0",
+        ] {
+            let t = TypeTextCommand {
+                text: text.to_string(),
+            };
+            let line = t.to_line();
+            let cmds =
+                crate::mcr::parse_commands(&line).unwrap_or_else(|e| panic!("parse `{line}`: {e}"));
+            assert_eq!(cmds.len(), 1, "text {text:?} line `{line}`");
+            assert_eq!(
+                cmds[0].lock().unwrap().describe(),
+                vec!["TYPE TEXT".to_string(), text.to_string()],
+                "text {text:?} line `{line}`"
+            );
+            // Re-saving the reloaded command is a fixed point.
+            assert_eq!(cmds[0].lock().unwrap().to_line(), line, "text {text:?}");
+        }
+    }
+
+    #[test]
     fn type_text_overlapping_separator_spelling_survives_save_reload() {
         // A hand-authored line whose tail re-joins and unescapes to
         // a text carrying both " : " and a literal " :: " in
