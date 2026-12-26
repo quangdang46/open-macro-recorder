@@ -286,7 +286,11 @@ pub fn classify_open_document_urls(
 /// embedded NUL — yields `None` so the caller can skip that entry
 /// instead of opening a mangled path. Off Unix the decoded bytes
 /// must additionally be valid UTF-8, as there is no byte-path form
-/// to keep them in.
+/// to keep them in. A trailing-separator (or trailing `/.`)
+/// spelling heals to the named file/folder itself, as launcher
+/// entry paths already do: verbatim, `a.mcr/` fails the drop
+/// planner's metadata probe on a regular file and the opened
+/// document is turned away as not found.
 pub fn file_url_to_path(url: &str) -> Option<PathBuf> {
     // URL schemes and host names are case-insensitive; `NSURL`
     // normally lower-cases both, but do not depend on it.
@@ -345,14 +349,13 @@ pub fn file_url_to_path(url: &str) -> Option<PathBuf> {
         return None;
     }
     #[cfg(unix)]
-    {
+    let path = {
         use std::os::unix::ffi::OsStringExt;
-        Some(PathBuf::from(std::ffi::OsString::from_vec(decoded)))
-    }
+        PathBuf::from(std::ffi::OsString::from_vec(decoded))
+    };
     #[cfg(not(unix))]
-    {
-        String::from_utf8(decoded).ok().map(PathBuf::from)
-    }
+    let path = PathBuf::from(String::from_utf8(decoded).ok()?);
+    Some(crate::launcher::heal_trailing_separator_path(&path))
 }
 
 /// Register the `kAEOpenDocuments` handler. Idempotent; call once,
@@ -790,6 +793,37 @@ mod tests {
         // path at the cap converts even though its URL is longer.
         let encoded = format!("file:///{}", "%61".repeat(MAX_DOCUMENT_PATH_BYTES - 1));
         assert!(file_url_to_path(&encoded).is_some());
+    }
+
+    /// A trailing-separator (or trailing `/.`) spelling of a macro
+    /// file must heal to the file itself, as launcher entry paths
+    /// already do: verbatim, the drop planner's metadata probe
+    /// fails on a regular file spelled `a.mcr/` and the document
+    /// the user opened is turned away as "could not be found".
+    /// The root keeps its separator (there it is the path), and a
+    /// folder spelling heals to the folder, which the planner
+    /// still names as a folder.
+    #[test]
+    fn file_url_heals_trailing_separator_spelling() {
+        for url in [
+            "file:///tmp/a.mcr/",
+            "file:///tmp/a.mcr//",
+            "file:///tmp/a.mcr/.",
+            "file:///tmp/a.mcr%2F",
+            "file://localhost/tmp/a.mcr/",
+        ] {
+            // Compare the verbatim spelling, not `Path` equality:
+            // component-wise equality already ignores the trailing
+            // separator, but the stored spelling is what the
+            // metadata probe (and the recent list) sees.
+            let path = file_url_to_path(url).unwrap();
+            assert_eq!(path.as_os_str(), "/tmp/a.mcr", "{url}");
+        }
+        assert_eq!(file_url_to_path("file:///").unwrap().as_os_str(), "/");
+        assert_eq!(
+            file_url_to_path("file:///tmp/folder/").unwrap().as_os_str(),
+            "/tmp/folder"
+        );
     }
 
     #[test]
