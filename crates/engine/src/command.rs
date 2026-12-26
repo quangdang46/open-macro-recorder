@@ -2701,6 +2701,23 @@ pub fn raw_last_field(s: &str) -> String {
     }
 }
 
+/// Whether a written MIDDLE field needs the sacrificial-tail form:
+/// the field text ends in `" :"` and carries no other `" : "`.
+/// Such a value loads only from a line ending in the sacrificial
+/// `" :"` the loader strips (the strip merges the tail into the
+/// field and the following fields take their defaults), and
+/// writing the canonical following fields after it
+/// (`... : Notepad : : 0`) re-splits the value on reload,
+/// silently dropping its trailing colon. When every following
+/// field is at its load default, the writer instead omits them
+/// and ends the line with the sacrificial `" :"` again, which
+/// reloads the value exactly. A written field with an interior
+/// `" : "` besides the trailing one has no such form (the
+/// re-split would cut it earlier) and keeps the canonical tail.
+pub fn middle_field_needs_sacrificial_tail(written: &str) -> bool {
+    written.ends_with(" :") && !written[..written.len() - 2].contains(" : ")
+}
+
 /// Port of `MacroCommand.Unescape` — inverse used by the parser:
 /// `{#crlf#}` -> CRLF first, then ` :: ` -> ` : `.
 pub fn unescape_text(s: &str) -> String {

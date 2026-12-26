@@ -89,7 +89,7 @@ pub use screen_match::{
 };
 pub use settings::Settings;
 pub use settings_store::{
-    add_and_save_recent_file, add_recent_file, config_dir, copy_file_atomic,
+    absolute_base_dir, add_and_save_recent_file, add_recent_file, config_dir, copy_file_atomic,
     copy_file_attributes_best_effort, ensure_not_mangled_windows_write_path,
     ensure_not_reserved_windows_device_path, license_path, load_license, load_license_from,
     load_recent_files, load_recent_files_from, load_settings, load_settings_from,

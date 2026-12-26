@@ -516,7 +516,10 @@ pub fn bare_name_bin_dirs(home: Option<&std::path::Path>) -> Vec<std::path::Path
         std::path::PathBuf::from("/usr/local/bin"),
         std::path::PathBuf::from("/opt/local/bin"),
     ];
-    if let Some(home) = home {
+    // A relative home counts as no home (see
+    // `settings_store::absolute_base_dir`): joining it would
+    // search under the launch cwd.
+    if let Some(home) = home.filter(|h| h.is_absolute()) {
         dirs.push(home.join(".local/bin"));
     }
     dirs.extend(
@@ -540,7 +543,7 @@ pub fn bare_name_bin_dirs(home: Option<&std::path::Path>) -> Vec<std::path::Path
 /// [`bare_name_bin_dirs`].
 pub fn bare_name_app_dirs(home: Option<&std::path::Path>) -> Vec<std::path::PathBuf> {
     let mut dirs = Vec::new();
-    if let Some(home) = home {
+    if let Some(home) = home.filter(|h| h.is_absolute()) {
         dirs.push(home.join("Applications"));
     }
     dirs.extend(
@@ -1018,6 +1021,12 @@ mod tests {
             bare_name_app_dirs(None).first().map(PathBuf::as_path),
             Some(Path::new("/Applications"))
         );
+        // A relative `HOME` counts as no home: joining it would
+        // search for tools/apps under the launch cwd instead.
+        for rel in [Path::new("relative/home"), Path::new("."), Path::new("")] {
+            assert_eq!(bare_name_app_dirs(Some(rel)), bare_name_app_dirs(None));
+            assert_eq!(bare_name_bin_dirs(Some(rel)), bare_name_bin_dirs(None));
+        }
         assert_eq!(
             bare_name_bin_dirs(Some(home)),
             vec![

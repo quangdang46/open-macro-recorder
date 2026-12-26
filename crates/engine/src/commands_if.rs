@@ -12,8 +12,9 @@
 use std::path::Path;
 
 use crate::command::{
-    escape_text, escape_text_last_field, fold_case_simple, like, raw_last_field,
-    window_caption_is_blank, CommandContext, CommandKind, MacroCommand,
+    escape_text, escape_text_last_field, fold_case_simple, like,
+    middle_field_needs_sacrificial_tail, raw_last_field, window_caption_is_blank, CommandContext,
+    CommandKind, MacroCommand,
 };
 use crate::commands::flow::skip_to_else_or_endif;
 use crate::dotnet_regex::{compile_user_regex, fancy_is_match_warned, UserRegex};
@@ -437,9 +438,19 @@ impl MacroCommand for IfClipboardCommand {
         vec!["IF CLIPBOARD".to_string(), self.compared_text.clone()]
     }
     fn to_line(&self) -> String {
+        let text = escape_text(&self.compared_text);
+        // Text ending in " :" with the default tail: sacrificial
+        // form, or the canonical tail re-splits it on reload.
+        if !self.not_equals
+            && !self.contains
+            && self.compare_type == ClipboardCompareType::Equals
+            && middle_field_needs_sacrificial_tail(&text)
+        {
+            return format!("IF CLIPBOARD EQUALS : {text} :");
+        }
         format!(
             "IF CLIPBOARD EQUALS : {} : {} : {}",
-            escape_text(&self.compared_text),
+            text,
             flag(self.not_equals),
             self.compare_type as i32
         )
@@ -620,9 +631,15 @@ impl MacroCommand for IfWindowExistsCommand {
         // parser unescapes ` :: ` back to ` : `, so emitting the caption
         // raw truncated it at the first ` : ` on reload and shifted the
         // regex flag into the wrong field.
+        let caption = self.window_name.replace(" : ", " :: ");
+        // Caption ending in " :" (regex off is its load default):
+        // sacrificial form, or the canonical tail re-splits it.
+        if !self.treat_as_regex && middle_field_needs_sacrificial_tail(&caption) {
+            return format!("IF WINDOW EXISTS : {caption} :");
+        }
         format!(
             "IF WINDOW EXISTS : {} : {}",
-            self.window_name.replace(" : ", " :: "),
+            caption,
             flag(self.treat_as_regex)
         )
     }
@@ -865,9 +882,13 @@ impl MacroCommand for IfWindowInFocusCommand {
         vec!["IF WINDOW IN FOCUS".to_string(), self.window_name.clone()]
     }
     fn to_line(&self) -> String {
+        let caption = self.window_name.replace(" : ", " :: ");
+        if !self.treat_as_regex && middle_field_needs_sacrificial_tail(&caption) {
+            return format!("IF WINDOW IN FOCUS : {caption} :");
+        }
         format!(
             "IF WINDOW IN FOCUS : {} : {}",
-            self.window_name.replace(" : ", " :: "),
+            caption,
             flag(self.treat_as_regex)
         )
     }
@@ -956,9 +977,13 @@ impl MacroCommand for IfProcessExistsCommand {
         // Emit the regex flag like IF WINDOW EXISTS / IN FOCUS: the
         // parser already reads it from field 2, so dropping it here
         // silently flipped regex matching off on save->load.
+        let name = self.process_name.replace(" : ", " :: ");
+        if !self.treat_as_regex && middle_field_needs_sacrificial_tail(&name) {
+            return format!("IF PROCESS EXISTS : {name} :");
+        }
         format!(
             "IF PROCESS EXISTS : {} : {}",
-            self.process_name.replace(" : ", " :: "),
+            name,
             flag(self.treat_as_regex)
         )
     }

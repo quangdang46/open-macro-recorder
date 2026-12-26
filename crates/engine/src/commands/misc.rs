@@ -11,9 +11,9 @@
 use std::path::Path;
 
 use crate::command::{
-    caption_nul_can_never_match, escape_text_last_field, parse_integer, parse_integer_saturating,
-    parse_unsigned_integer, raw_last_field, window_caption_is_blank, CommandContext, CommandKind,
-    MacroCommand, SharedCommand,
+    caption_nul_can_never_match, escape_text_last_field, middle_field_needs_sacrificial_tail,
+    parse_integer, parse_integer_saturating, parse_unsigned_integer, raw_last_field,
+    window_caption_is_blank, CommandContext, CommandKind, MacroCommand, SharedCommand,
 };
 use crate::mcr::{self, CommandParser, MatchedLine};
 use crate::primitives::{Rect, ShutdownType};
@@ -231,6 +231,23 @@ impl MacroCommand for FileOpenCommand {
         ]
     }
     fn to_line(&self) -> String {
+        // A filename/arguments value ending in " :" only loads
+        // with the following fields at their defaults; re-emit
+        // that sacrificial form instead of a canonical tail that
+        // would re-split the value on reload.
+        if !self.run_as_administrator
+            && middle_field_needs_sacrificial_tail(&self.arguments)
+            && !self.filename.contains(" : ")
+            && !self.filename.ends_with(" :")
+        {
+            return format!("OPEN FILE : {} : {} :", self.filename, self.arguments);
+        }
+        if self.arguments.is_empty()
+            && !self.run_as_administrator
+            && middle_field_needs_sacrificial_tail(&self.filename)
+        {
+            return format!("OPEN FILE : {} :", self.filename);
+        }
         format!(
             "OPEN FILE : {} : {} : {}",
             self.filename,
@@ -745,11 +762,13 @@ impl MacroCommand for CloseWindowCommand {
         vec!["CLOSE WINDOW".to_string(), self.window_caption.clone()]
     }
     fn to_line(&self) -> String {
-        format!(
-            "CLOSE WINDOW : {} : {}",
-            escape_caption(&self.window_caption),
-            flag(self.treat_as_regex)
-        )
+        let caption = escape_caption(&self.window_caption);
+        // Caption ending in " :" (regex off is its load default):
+        // sacrificial form, or the canonical tail re-splits it.
+        if !self.treat_as_regex && middle_field_needs_sacrificial_tail(&caption) {
+            return format!("CLOSE WINDOW : {caption} :");
+        }
+        format!("CLOSE WINDOW : {caption} : {}", flag(self.treat_as_regex))
     }
 
     // ---- EditCloseWindowForm dialog accessors (batch 2) ----
@@ -812,9 +831,14 @@ impl MacroCommand for SwitchToWindowCommand {
         vec!["SWITCH TO WINDOW".to_string(), self.window_caption.clone()]
     }
     fn to_line(&self) -> String {
+        let caption = escape_caption(&self.window_caption);
+        // Caption ending in " :" (regex off is its load default):
+        // sacrificial form, or the canonical tail re-splits it.
+        if !self.treat_as_regex && middle_field_needs_sacrificial_tail(&caption) {
+            return format!("SWITCH TO WINDOW : {caption} :");
+        }
         format!(
-            "SWITCH TO WINDOW : {} : {}",
-            escape_caption(&self.window_caption),
+            "SWITCH TO WINDOW : {caption} : {}",
             flag(self.treat_as_regex)
         )
     }

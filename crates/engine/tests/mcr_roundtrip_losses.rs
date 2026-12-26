@@ -292,3 +292,57 @@ fn lone_colon_raw_field_and_paste_import_parse_stability() {
     let reloaded = roundtrip("LABEL : :");
     assert_eq!(reloaded.lock().unwrap().to_line(), "LABEL : :");
 }
+
+/// A middle text field ending in `" :"` can be loaded when the line
+/// itself ends with the sacrificial `" :"` the loader strips: the
+/// strip merges the tail into the text field and the following
+/// fields take their defaults (caption/process with regex off,
+/// OPEN FILE arguments, clipboard text, REPEAT prompt). Writing
+/// the canonical tail after such a value (`... : Notepad : : 0`)
+/// re-splits it on reload — the caption loses its trailing colon
+/// and the command silently targets a different window/process/
+/// file/text. The writer must instead re-emit the sacrificial
+/// form (default tail omitted) so the loaded value reloads
+/// exactly, like the last-field writer already does.
+#[test]
+fn middle_field_trailing_colon_survives_save() {
+    for line in [
+        "CLOSE WINDOW : Notepad : :",
+        "SWITCH TO WINDOW : Notepad : :",
+        "IF WINDOW EXISTS : Notepad : :",
+        "IF WINDOW IN FOCUS : Notepad : :",
+        "IF PROCESS EXISTS : notepad : :",
+        "CLOSE WINDOW : a :: : :",
+        "OPEN FILE : tool.exe : args : :",
+        "OPEN FILE : tool.exe : :",
+        "SET CLIPBOARD : text : :",
+        "IF CLIPBOARD EQUALS : text : :",
+        "REPEAT : 2 : 0 : 0 : prompt : :",
+    ] {
+        let cmd = parse_one(line);
+        assert_eq!(cmd.lock().unwrap().to_line(), line, "{line:?}");
+        let reloaded = roundtrip(line);
+        assert_eq!(reloaded.lock().unwrap().to_line(), line, "{line:?}");
+        assert_eq!(
+            format!("{:?}", reloaded.lock().unwrap().edit_dialog_fields()),
+            format!("{:?}", cmd.lock().unwrap().edit_dialog_fields()),
+            "{line:?}"
+        );
+    }
+    // The loaded values really carry the trailing colon.
+    assert_eq!(
+        window_fields(&parse_one("CLOSE WINDOW : Notepad : :")),
+        ("Notepad :".to_string(), false)
+    );
+    // Non-default tails and ordinary values keep the canonical form.
+    for line in [
+        "CLOSE WINDOW : Notepad : 1",
+        "CLOSE WINDOW : Notepad : 0",
+        "OPEN FILE : tool.exe : args : 1",
+        "SET CLIPBOARD : text : 0 : note",
+        "REPEAT : 2 : 0 : 0 : prompt : 0 : 0",
+    ] {
+        let reloaded = roundtrip(line);
+        assert_eq!(reloaded.lock().unwrap().to_line(), line, "{line:?}");
+    }
+}

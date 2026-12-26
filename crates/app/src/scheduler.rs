@@ -922,9 +922,14 @@ impl SchedulerEnv {
         let exe = std::env::current_exe()
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_else(|_| "openrecorder".to_string());
-        let launchd_dir = directories::BaseDirs::new()
-            .map(|b| b.home_dir().join("Library").join("LaunchAgents"))
-            .unwrap_or_else(|| PathBuf::from("Library/LaunchAgents"));
+        // A relative home (or none) must not root LaunchAgents
+        // under the launch cwd; the empty path is the missing
+        // sentinel `write_launchd`/`remove_launchd` reject.
+        let launchd_dir = openrecorder_engine::absolute_base_dir(
+            directories::BaseDirs::new()
+                .map(|b| b.home_dir().join("Library").join("LaunchAgents")),
+        )
+        .unwrap_or_default();
         Self {
             exe,
             launchd_dir,
@@ -6027,6 +6032,9 @@ impl ScheduledMacros {
         cron_snapshot: &mut Option<Option<String>>,
     ) -> bool {
         if cfg!(target_os = "macos") {
+            if !env.launchd_dir.is_absolute() {
+                return false;
+            }
             let path = Self::plist_path(m, &env.launchd_dir);
             match fs::read(&path) {
                 Ok(bytes) => match launchd_plist_drift(
@@ -6465,7 +6473,7 @@ impl ScheduledMacros {
     fn remove_registration_confirmed(&self, m: &ScheduledMacro, env: &SchedulerEnv) -> bool {
         if cfg!(target_os = "macos") {
             self.remove_launchd(m, env);
-            !Self::plist_path(m, &env.launchd_dir).exists()
+            env.launchd_dir.is_absolute() && !Self::plist_path(m, &env.launchd_dir).exists()
         } else if cfg!(windows) {
             let name = task_name(m);
             match env.runner.try_run_argv(
@@ -6538,7 +6546,7 @@ impl ScheduledMacros {
     /// marker on Windows/Linux.
     fn os_registration_recorded(&self, m: &ScheduledMacro, env: &SchedulerEnv) -> bool {
         if cfg!(target_os = "macos") {
-            Self::plist_path(m, &env.launchd_dir).exists()
+            env.launchd_dir.is_absolute() && Self::plist_path(m, &env.launchd_dir).exists()
         } else if cfg!(any(windows, target_os = "linux")) {
             self.applied_marker(&task_name(m)).is_some()
         } else {
@@ -6628,7 +6636,7 @@ impl ScheduledMacros {
         let boundary = recorded
             .or_else(|| {
                 // Legacy macOS: the plist is the boundary record.
-                if cfg!(target_os = "macos") {
+                if cfg!(target_os = "macos") && env.launchd_dir.is_absolute() {
                     fs::read(Self::plist_path(m, &env.launchd_dir))
                         .ok()
                         .and_then(|bytes| decode_schtasks_xml(&bytes))
@@ -6972,6 +6980,12 @@ impl ScheduledMacros {
             ));
         }
         let dir = &env.launchd_dir;
+        if !dir.is_absolute() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "no home directory; cannot locate LaunchAgents",
+            ));
+        }
         fs::create_dir_all(dir)?;
         let plist = launchd_plist_at(m, &env.exe, hh, mm, onetime);
         let path = Self::plist_path(m, dir);
@@ -7078,6 +7092,11 @@ impl ScheduledMacros {
 
     /// `RemoveLaunchd`.
     fn remove_launchd(&self, m: &ScheduledMacro, env: &SchedulerEnv) {
+        // Never unload/delete a cwd-relative plist path: with no
+        // absolute home the agent's real location is unknown.
+        if !env.launchd_dir.is_absolute() {
+            return;
+        }
         let p = Self::plist_path(m, &env.launchd_dir);
         let quoted = sh_single_quote(&p.to_string_lossy());
         env.runner
@@ -17020,6 +17039,40 @@ mod tests {
             format!("unload '{p}' 2>/dev/null; launchctl load '{p}'")
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn relative_launchd_dir_is_never_written_or_removed_under_cwd() {
+        // A relative `HOME` (or no home at all) must not root the
+        // LaunchAgents directory under the launch cwd: writing
+        // there registers nothing with launchd, and removing there
+        // could delete an unrelated file that happens to share
+        // the plist name. The write reports the missing home
+        // directory and the removal is a no-op.
+        let rel = PathBuf::from(format!(
+            "omr-rel-launchd-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&rel);
+        let rec = Rec::default();
+        let env = test_env(rec.clone(), rel.clone());
+        let m = entry(Frequency::Daily);
+        let store = ScheduledMacros::at_path(tmpdir("rel_launchd").join("scheduled.json"));
+        let write = store.write_launchd(&m, 14, 30, &env, None);
+        let created = rel.exists();
+        let calls = rec.calls();
+        // Removal must not touch a same-named file under the cwd.
+        let _ = fs::remove_dir_all(&rel);
+        fs::create_dir_all(&rel).unwrap();
+        let stray = rel.join("test.mcr - Macro.plist");
+        fs::write(&stray, "keep").unwrap();
+        store.remove_launchd(&m, &env);
+        let stray_kept = stray.exists();
+        let _ = fs::remove_dir_all(&rel);
+        assert!(write.is_err(), "relative launchd dir must fail: {write:?}");
+        assert!(!created, "relative launchd dir was created under cwd");
+        assert!(calls.is_empty(), "launchctl ran for a relative dir: {calls:?}");
+        assert!(stray_kept, "relative launchd removal deleted a cwd file");
     }
 
     #[cfg(target_os = "macos")]
