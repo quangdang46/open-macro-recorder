@@ -142,14 +142,14 @@ impl MacroCommand for UrlCommand {
         if ctx.playback.is_stopped() {
             return None;
         }
-        // A hand-edited macro can carry control characters the edit
-        // dialog rejects: a NUL would truncate the target at the
-        // Windows shell boundary and a tab inside a URL is stripped
-        // by browsers, either way launching a different target than
-        // the one shown. Fail like a launch error instead. Scheme
-        // and local-path targets otherwise stay unrestricted, as
-        // before.
-        if let Some(e) = crate::macro_path::open_url_control_char_error(&self.url) {
+        // A hand-edited macro can carry an empty target or control
+        // characters the edit dialog rejects: a NUL would truncate
+        // the target at the Windows shell boundary and a tab inside
+        // a URL is stripped by browsers, either way launching a
+        // different target than the one shown. Fail like a launch
+        // error instead. Scheme and local-path targets otherwise
+        // stay unrestricted, as before.
+        if let Some(e) = crate::macro_path::open_url_launch_error(&self.url) {
             panic!("could not open the address: {e}");
         }
         if let Err(e) = ctx
