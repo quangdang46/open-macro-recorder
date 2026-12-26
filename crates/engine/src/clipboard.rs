@@ -14,7 +14,9 @@ use std::time::Duration;
 
 use crate::command::{parse_integer, parse_numeric, pause_execution};
 use crate::host::{ClipboardFormatsSnapshot, ClipboardTextRead, PlatformHost, PlaybackHost};
-use crate::primitives::{culture_contains, ClipboardCompareType, KeyboardEventType};
+use crate::primitives::{
+    culture_contains, is_collation_ignorable, ClipboardCompareType, KeyboardEventType,
+};
 
 /// `Clipboard.SetDataObject(value, copy, 20, 150)`:
 /// the desktop UI retries the WRITE up to 20 times at 150 ms intervals (~3 s)
@@ -1484,10 +1486,11 @@ pub fn clipboard_value_matches(
 /// compared text alone and never read at all / read only for
 /// non-emptiness: `GreaterThan` against a non-numeric, `NaN`
 /// or `+Infinity` compared value is `false` for every
-/// clipboard, and `Contains` with an empty needle (reachable
-/// from a hand-edited macro file; the dialog rejects it) is
-/// exactly "clipboard is non-empty", so an oversize clipboard
-/// proves it instead of failing it.
+/// clipboard, and `Contains` with an effectively empty needle
+/// (empty, or only collation-ignorable characters, which the
+/// culture-sensitive search skips) is exactly "clipboard is
+/// non-empty", so an oversize clipboard proves it instead of
+/// failing it.
 pub fn clipboard_matches(
     host: &dyn PlatformHost,
     compared_text: &str,
@@ -1521,10 +1524,17 @@ pub(crate) fn clipboard_matches_stoppable(
             Some(_) => {}
         }
     }
+    // The culture-sensitive Contains search skips
+    // collation-ignorable characters on both sides, so a needle
+    // made only of them matches exactly like an empty needle:
+    // any non-empty clipboard contains it. Reading only for
+    // non-emptiness decides it without draining (or warning
+    // about) an oversize clipboard.
+    let effectively_empty_needle = compared_text.chars().all(is_collation_ignorable);
     let max_bytes = match compare_type {
         ClipboardCompareType::Empty => 0,
         ClipboardCompareType::Equals => compared_text.len().saturating_mul(2),
-        ClipboardCompareType::Contains if compared_text.is_empty() => 0,
+        ClipboardCompareType::Contains if effectively_empty_needle => 0,
         ClipboardCompareType::Contains | ClipboardCompareType::GreaterThan => {
             MAX_CLIPBOARD_SNAPSHOT_BYTES.max(compared_text.len())
         }
@@ -1551,10 +1561,10 @@ pub(crate) fn clipboard_matches_stoppable(
         }
         ClipboardTextRead::TooLarge => {
             // Past a zero cap the clipboard is provably
-            // non-empty, which is all an empty-needle Contains
-            // asks; every other oversize read is the bounded
-            // approximation below.
-            if compare_type == ClipboardCompareType::Contains && compared_text.is_empty() {
+            // non-empty, which is all an effectively-empty-needle
+            // Contains asks; every other oversize read is the
+            // bounded approximation below.
+            if compare_type == ClipboardCompareType::Contains && effectively_empty_needle {
                 return true;
             }
             if !stopped()
@@ -4428,6 +4438,28 @@ mod tests {
         let host = MockHost::new(false).with_text("");
         assert!(!clipboard_matches(&host, "", Contains));
         assert!(host.warnings().is_empty(), "{:?}", host.warnings());
+
+        // A needle of only collation-ignorable characters is
+        // effectively empty under the culture-sensitive search,
+        // so it decides the same way: any non-empty clipboard
+        // contains it, however large, with no oversize warning.
+        for needle in ["\u{00AD}", "\u{200B}\u{FEFF}"] {
+            let host = MockHost::new(false).with_text("hello").text_too_large();
+            assert!(
+                clipboard_matches(&host, needle, Contains),
+                "needle {needle:?}"
+            );
+            assert!(
+                host.warnings().is_empty(),
+                "needle {needle:?}: {:?}",
+                host.warnings()
+            );
+            let host = MockHost::new(false).with_text("");
+            assert!(
+                !clipboard_matches(&host, needle, Contains),
+                "needle {needle:?}"
+            );
+        }
     }
 
     #[test]
