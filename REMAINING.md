@@ -7,6 +7,24 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-26 (merged head
+  7d5d106f, targeted green `-j1`: ui equivalent_spelling
+  1/0 under Xvfb, app cron_command 2/0; slices also ran
+  app scheduler 195/0): Linux cron job commands now run
+  wrapped in `/bin/sh -c`, so a crontab `SHELL=` set for
+  fish/csh no longer breaks every schedule with a syntax
+  error at firing time (existing blocks heal via the
+  drift probe; `%`/space/quote paths round-trip); the
+  pixel/image dialogs compare preserved stored values by
+  denoted value, so respelling similarity `150` as
+  ` 0150 `, colour hex in lowercase, or a rect edge with
+  a `+` no longer clamps or wedges OK. Residuals:
+  `TZ=`/`CRON_TZ=` inheritance above the cron block not
+  addressed; no live cron daemon/fish verification;
+  IF PIXEL COLOR swatch does not sync for stored colour
+  >0xFFFFFF; DOC-20, maintainer decisions,
+  glyph/halftone oracle.
+
+- Two more audit slices merged 2026-12-26 (merged head
   8997b37e, targeted green `-j1`: ui launcher bin 2/0
   under Xvfb, engine playback+commands_wait 155/0):
   launcher Settings now unregisters entry hotkeys while
