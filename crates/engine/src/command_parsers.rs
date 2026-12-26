@@ -221,9 +221,13 @@ fn substring1(s: &str) -> Result<String, String> {
 /// and `Mouse : 10 : R20 : ...` is an `int.Parse` error). `WheelDelta` is
 /// read (`int.Parse(array[4])`) for `Wheel` (required) and
 /// `HorizontalWheel` (kept when present, 0 when the field is absent so
-/// older short lines still load); every other event ignores `array[4]`
-/// entirely and keeps 0. `useCurXY`/`randCoords` keep the
-/// `array.Length > n` guards.
+/// older short lines still load). Every other event keeps a valid
+/// `array[4]` value as a dormant delta — the edit dialog preserves it
+/// when the event is switched away from a wheel event and `to_line`
+/// always writes it, so dropping it here silently reset it on
+/// save/reload — while a malformed or out-of-range dormant field
+/// still loads as 0, as it did when the field was ignored entirely.
+/// `useCurXY`/`randCoords` keep the `array.Length > n` guards.
 fn parse_mouse(fields: &[&str]) -> Result<MouseCommand, String> {
     let xs = field(fields, 1)?;
     let ys = field(fields, 2)?;
@@ -250,14 +254,19 @@ fn parse_mouse(fields: &[&str]) -> Result<MouseCommand, String> {
     let event = MouseEventCodes::from_event_name(field(fields, 3)?)?;
     // Missing `array[4]` is a real error ONLY for Wheel;
     // HorizontalWheel keeps a present delta (recorded macros carry
-    // one) and defaults to 0 without it.
+    // one) and defaults to 0 without it. Other events keep a valid
+    // present delta dormant (see the fn doc) and load a malformed
+    // one as 0 instead of failing a file that used to load.
     let wheel_delta = match event {
         MouseEventCodes::Wheel => parse_int(field(fields, 4)?)?,
         MouseEventCodes::HorizontalWheel => match fields.get(4) {
             Some(text) => parse_int(text)?,
             None => 0,
         },
-        _ => 0,
+        _ => fields
+            .get(4)
+            .and_then(|text| parse_int(text).ok())
+            .unwrap_or(0),
     };
     Ok(MouseCommand {
         mouse_x: parse_int(&x_text)?,
@@ -732,13 +741,13 @@ mod tests {
     #[test]
     fn parse_mouse_optional_field_boundaries() {
         // Wheel REQUIRES its delta field; HorizontalWheel defaults to 0
-        // without one (older short lines); other events ignore a
-        // present delta entirely and keep 0.
+        // without one (older short lines); other events keep a present
+        // delta dormant (see the dedicated test below).
         assert!(parse_mouse(&["Mouse", "1", "2", "Wheel"]).is_err());
         let h = parse_mouse(&["Mouse", "1", "2", "HorizontalWheel"]).unwrap();
         assert_eq!(h.wheel_delta, 0);
         let c = parse_mouse(&["Mouse", "1", "2", "Click", "7"]).unwrap();
-        assert_eq!(c.wheel_delta, 0);
+        assert_eq!(c.wheel_delta, 7);
 
         // useCurXY is the exact string "1" — "01"/"true" are false —
         // and a missing randCoords defaults to 0.
@@ -751,6 +760,34 @@ mod tests {
         assert_eq!(m.randomize_coordinates_by, 0);
         let m = parse_mouse(&["Mouse", "1", "2", "Move", "0", "true"]).unwrap();
         assert!(!m.use_current_position_ignore_xy);
+    }
+
+    #[test]
+    fn parse_mouse_keeps_dormant_wheel_delta_for_non_wheel_events() {
+        // The edit dialog preserves the stored delta when the event
+        // is switched away from Wheel/HorizontalWheel (so switching
+        // back restores it) and `to_line` always writes the field.
+        // The parser must keep a valid value too, or a save/reload
+        // (or a copy/paste clone through the serialized line)
+        // silently resets it to 0. Playback ignores the delta for
+        // non-wheel events, so keeping it changes nothing there.
+        let c = parse_mouse(&["Mouse", "1", "2", "Click", "-7", "0", "0"]).unwrap();
+        assert_eq!(c.wheel_delta, -7);
+        assert_eq!(c.to_line(), "Mouse : 1 : 2 : Click : -7 : 0 : 0");
+
+        let m = parse_mouse(&["Mouse", "1", "2", "Move", "-2147483648"]).unwrap();
+        assert_eq!(m.wheel_delta, i32::MIN);
+
+        let s = parse_mouse(&["Mouse", "1", "2", "523", "9"]).unwrap();
+        assert_eq!(s.wheel_delta, 9);
+
+        // A malformed or out-of-range dormant field still loads as
+        // 0, exactly as when the field was ignored entirely: files
+        // that load today must not start failing.
+        let bad = parse_mouse(&["Mouse", "1", "2", "Click", "abc"]).unwrap();
+        assert_eq!(bad.wheel_delta, 0);
+        let over = parse_mouse(&["Mouse", "1", "2", "Click", "2147483648"]).unwrap();
+        assert_eq!(over.wheel_delta, 0);
     }
 
     /// `KeyboardCommand.GetCodeByKey` boundary pins (audit w4 §4.8 / T9).
