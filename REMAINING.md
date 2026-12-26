@@ -7,6 +7,28 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-27 (merged head
+  d357c7d0, targeted green `-j1` on merged head: engine
+  lib partial_/enumeration 13/0, ui lib compile_ 5/0;
+  slices also ran windows-gnu check + tests): UI
+  compile-to-EXE asked for a save destination (and
+  overwrite confirm) before the reader-cap size check,
+  so an oversize compile prompted misleadingly then
+  failed; it now preflights runner/template/exact
+  trial-truncated size before the picker and compiles
+  from the validated template bytes. Windows matches
+  collected before a partway enumeration failure were
+  acted on silently (or discarded, for process names);
+  window/process matches now count with a warn-once
+  naming the target, pickers keep partial lists, and
+  not-found / failure / invalid-pattern stay distinct.
+  Residuals: real Windows/GUI-picker runtime unverified
+  (DOC-20); output-path-dependent compile guards still
+  resolve after the pick; IF/WAIT partial-match warnings
+  do not re-arm after a later clean enumeration; full
+  ui lib suite not run (targeted only); maintainer
+  decisions, glyph/halftone oracle.
+
+- Two more audit slices merged 2026-12-27 (merged head
   41fb407d, targeted green `-j1` on merged head: engine
   lib enumeration_failure+proc 40/0; slices also ran
   windows-gnu check, fail-first seam test): headless
