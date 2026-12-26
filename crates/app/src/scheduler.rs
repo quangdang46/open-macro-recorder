@@ -9385,7 +9385,19 @@ fn schtasks_xml_mismatch(
             && boundary[14..16].parse::<u32>().is_ok_and(|mi| mi <= 59);
         if ranges_ok && !boundary.ends_with(['Z', 'z']) {
             let date_time = &boundary[..16];
-            if !date_time.ends_with(&format!("T{hh:02}:{mm:02}")) {
+            // Recurring registration stamps `/st` with the stored
+            // `Time`, so its boundary wall clock must match it. A
+            // OneTime boundary is the effective datetime instead
+            // (recorded, else the candidate): a past pick rolled
+            // to now+1min, a DST-gap pick shifted to the first
+            // existing minute, and the garbage-`FirstRun` now+5min
+            // fallback all legitimately differ from `Time`, and
+            // judging them against `Time` reported drift on every
+            // launch — re-registering and pushing the boundary
+            // forward again instead of letting it fire.
+            if m.frequency != Frequency::OneTime
+                && !date_time.ends_with(&format!("T{hh:02}:{mm:02}"))
+            {
                 return true;
             }
             // Nonzero seconds: registration only ever sets whole
@@ -30343,5 +30355,130 @@ mod tests {
             ),
             "{plist}"
         );
+    }
+
+
+    /// A OneTime task registered with an effective boundary whose
+    /// wall-clock time differs from the stored `Time` — a past
+    /// pick rolled to now+1min, a DST-gap pick shifted to the
+    /// first existing minute, or the garbage-`FirstRun` now+5min
+    /// fallback — is the current registration, not drift. The
+    /// drift probe must judge it against the recorded boundary
+    /// (as the cron/launchd probes do), not against `Time`:
+    /// judging against `Time` reported mismatch on every launch,
+    /// so `apply_all` re-registered and pushed the boundary
+    /// forward again instead of letting it fire.
+    #[test]
+    fn schtasks_xml_onetime_recorded_boundary_time_is_current() {
+        let exe = r"C:\Program Files\OpenMacroRecorder\openrecorder.exe";
+        let mut m = entry(Frequency::OneTime);
+        m.file = r"C:\macros\test.mcr".into();
+        // entry() stores Time 14:30; registration used 03:00.
+        let boundary = NaiveDate::from_ymd_opt(2099, 6, 10)
+            .unwrap()
+            .and_hms_opt(3, 0, 0)
+            .unwrap();
+        let once = |start: &str| {
+            format!(
+                "<Task><Triggers><TimeTrigger>\
+                 <StartBoundary>{start}</StartBoundary></TimeTrigger></Triggers>\
+                 <Actions><Exec><Command>{exe}</Command>\
+                 <Arguments>&quot;C:\\macros\\test.mcr&quot; /a /c</Arguments>\
+                 </Exec></Actions></Task>"
+            )
+        };
+        assert!(
+            !schtasks_xml_mismatch(&once("2099-06-10T03:00:00"), &m, exe, Some(boundary)),
+            "recorded boundary is the registration, whatever Time says"
+        );
+        // The picked Time on the recorded date is NOT the
+        // registered boundary, and neither is a minute off it.
+        assert!(schtasks_xml_mismatch(
+            &once("2099-06-10T14:30:00"),
+            &m,
+            exe,
+            Some(boundary)
+        ));
+        assert!(schtasks_xml_mismatch(
+            &once("2099-06-10T03:01:00"),
+            &m,
+            exe,
+            Some(boundary)
+        ));
+        // Nonzero seconds on the recorded minute still drift.
+        assert!(schtasks_xml_mismatch(
+            &once("2099-06-10T03:00:45"),
+            &m,
+            exe,
+            Some(boundary)
+        ));
+    }
+
+    /// Day-edge wall clocks (00:00 / 23:59) on the weekly and
+    /// monthly arms, plus the longest dialog hourly interval:
+    /// every backend emits them verbatim — no backend rolls
+    /// 23:59 into the next day or 00:00 into the previous one,
+    /// and 23h59m stays a minute-arm/`StartInterval` cadence
+    /// (cron refuses it loudly, it does not divide the day).
+    #[test]
+    fn calendar_day_edges_at_midnight_and_last_minute() {
+        // Weekly Sunday 00:00 and Saturday 23:59.
+        let mut m = entry(Frequency::Weekly);
+        m.day_of_week = 0;
+        assert_eq!(cron_schedule_exprs(&m, 0, 0).unwrap(), ["0 0 * * 0"]);
+        let plist = launchd_plist(&m, "exe", 0, 0);
+        assert!(
+            plist.contains("<key>Weekday</key><integer>0</integer>"),
+            "{plist}"
+        );
+        assert!(
+            plist.contains("<key>Hour</key><integer>0</integer>"),
+            "{plist}"
+        );
+        assert!(
+            plist.contains("<key>Minute</key><integer>0</integer>"),
+            "{plist}"
+        );
+        assert!(schtasks_create_args(&m, "exe", 0, 0).contains("/sc weekly /d SUN /st 00:00"));
+        m.day_of_week = 6;
+        assert_eq!(cron_schedule_exprs(&m, 23, 59).unwrap(), ["59 23 * * 6"]);
+        let plist = launchd_plist(&m, "exe", 23, 59);
+        assert!(
+            plist.contains("<key>Weekday</key><integer>6</integer>"),
+            "{plist}"
+        );
+        assert!(
+            plist.contains("<key>Hour</key><integer>23</integer>"),
+            "{plist}"
+        );
+        assert!(
+            plist.contains("<key>Minute</key><integer>59</integer>"),
+            "{plist}"
+        );
+        assert!(schtasks_create_args(&m, "exe", 23, 59).contains("/sc weekly /d SAT /st 23:59"));
+
+        // Monthly day 30 at 00:00, day 31 at 23:59 (short months
+        // skipped by the OS, never clamped — see
+        // calendar_edges_emit_unclamped_wall_clock_specs).
+        let mut m = entry(Frequency::Monthly);
+        m.day_of_month = 30;
+        assert_eq!(cron_schedule_exprs(&m, 0, 0).unwrap(), ["0 0 30 * *"]);
+        assert!(launchd_plist(&m, "exe", 0, 0).contains("<key>Day</key><integer>30</integer>"));
+        assert!(schtasks_create_args(&m, "exe", 0, 0).contains("/sc monthly /d 30 /m * /st 00:00"));
+        m.day_of_month = 31;
+        assert_eq!(cron_schedule_exprs(&m, 23, 59).unwrap(), ["59 23 31 * *"]);
+        assert!(
+            schtasks_create_args(&m, "exe", 23, 59).contains("/sc monthly /d 31 /m * /st 23:59")
+        );
+
+        // Hourly 23h59m from 00:00: schtasks minute arm at the
+        // /mo ceiling, launchd StartInterval in seconds, cron Err.
+        let mut m = entry(Frequency::Hourly);
+        m.interval_hours = 23;
+        m.interval_minutes = 59;
+        assert!(cron_schedule_exprs(&m, 0, 0).is_err());
+        assert!(launchd_plist(&m, "exe", 0, 0)
+            .contains("<key>StartInterval</key><integer>86340</integer>"));
+        assert!(schtasks_create_args(&m, "exe", 0, 0).contains("/sc minute /mo 1439 /st 00:00"));
     }
 }
