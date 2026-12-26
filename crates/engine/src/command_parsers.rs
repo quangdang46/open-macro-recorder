@@ -77,15 +77,14 @@ fn key_code_strict(key: &str) -> Result<i32, String> {
 
 /// `WAIT FOR`/`WAIT FOR PROCESS` shared tail: `<appear|disappear> : <ms> : <regex>`.
 ///
-/// C# (`MacroCommand.CreateFromCommandString`, reference
-/// the specification and `:491-499`):
-/// `Exists`/`WindowCaption` are read unguarded, then ONE try wraps
-/// `PauseInMilliseconds = Math.Abs(int.Parse(array[3]))` and
-/// `TreatAsRegex = array[4] == "1"`. Any failure inside the try leaves the
-/// defaults (ms=0, regex=false) and STILL returns the command — but the
-/// assignments are sequential, so a good `array[3]` survives a missing
-/// `array[4]`. `Math.Abs(int.MinValue)` throws inside the try too, discarding
-/// both fields.
+/// The appear/disappear field is read unguarded, then the ms and regex
+/// fields are read sequentially inside one guarded step: a malformed ms
+/// leaves the defaults (ms=0, regex=false) and still returns the
+/// command, while a good ms survives a missing regex field. The
+/// timeout is stored as `i64`, so it is parsed with the saturating
+/// grammar the other `i64` fields use: a finite value past `i32`
+/// stays finite (and keeps its regex flag) instead of flipping to
+/// the wait-forever 0, and a magnitude past `i64` saturates.
 fn wait_tail(fields: &[&str], start: usize) -> Result<(bool, i64, bool), String> {
     // Sacrificial form: a caption/name ending in `" :"` at the
     // default tail (appear, timeout 0, regex off) loads from a
@@ -102,17 +101,17 @@ fn wait_tail(fields: &[&str], start: usize) -> Result<(bool, i64, bool), String>
     let exists = field(fields, start)? == "appear";
     let mut ms = 0i64;
     let mut regex = false;
-    // Inside the try: first `array[3]` must index AND parse AND abs safely.
+    // Inside the guarded step: first the ms field must index and
+    // parse. The abs saturates, so the most negative magnitude is
+    // the largest finite timeout, never an overflow.
     if let Ok(raw) = field(fields, start + 1) {
-        if let Ok(v) = parse_int(raw) {
-            if v != i32::MIN {
-                ms = i64::from(v).abs();
-                // `array[4]` is only reached when the ms assignment
-                // succeeded; a missing/bad index leaves regex=false but
-                // keeps the parsed ms (sequential try semantics).
-                if let Ok(f) = field(fields, start + 2) {
-                    regex = f == "1";
-                }
+        if let Ok(v) = parse_int64_saturating(raw) {
+            ms = v.saturating_abs();
+            // The regex field is only reached when the ms assignment
+            // succeeded; a missing/bad index leaves regex=false but
+            // keeps the parsed ms (sequential semantics).
+            if let Ok(f) = field(fields, start + 2) {
+                regex = f == "1";
             }
         }
     }
@@ -454,20 +453,16 @@ impl CommandParser for WaitParser {
                 }
                 // `WAIT FOR USER : <key> : <mods> : <anything> : <ms>` —
                 // when anything==1 the key/modifier fields are present but
-                // NOT parsed (C# keeps the defaults). `Modifiers` stores
-                // the raw int (`(HotkeyModifiers)int.Parse`) and
-                // `PauseInMilliseconds` is `Math.Abs`'d at parse time
-                //.
+                // NOT parsed (the defaults are kept). `Modifiers` stores
+                // the raw int and the timeout is abs'd at parse time.
+                // Like the window/process tail it is `i64`-stored, so a
+                // finite value past `i32` is kept (saturating past
+                // `i64`) instead of aborting the whole load; a malformed
+                // spelling is still a parse error.
                 "WAIT FOR USER" => {
                     let mut c = WaitForUserCommand::new();
                     if let Some(raw) = fields.get(4) {
-                        let v = parse_int(raw)?;
-                        // `Math.Abs(int.MinValue)` throws in C# — outside
-                        // the try, so it propagates as a parse error.
-                        if v == i32::MIN {
-                            return Err("Math.Abs(int.MinValue)".to_string());
-                        }
-                        c.pause_in_milliseconds = i64::from(v).abs();
+                        c.pause_in_milliseconds = parse_int64_saturating(raw)?.saturating_abs();
                     }
                     if flag_field(&fields, 3) {
                         c.wait_for_anything = true;
@@ -1266,7 +1261,6 @@ mod tests {
             "FIND PIXEL : 4294967296 : 1 : 0",
             "IF PIXEL COLOR EQUALS : 10 : 20 : -1 : 0",
             "MOVE WINDOW : t : 0 : 0 : 2147483648 : 0 : 10 : 10",
-            "WAIT FOR USER : 88 : 3 : 0 : 2147483648",
         ] {
             assert!(
                 crate::mcr::parse_commands(line).is_err(),
