@@ -7,6 +7,33 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-26 (merged head
+  5b270c3a, targeted green `-j1` on merged head: engine
+  trailing_separator 6/0 + wait_for_window 5/0; slices
+  also ran engine macro_path 23/0, file_exists 13/0,
+  copy_file 9/0, delete_file 4/0, wait_ 67/0 +1 ignored,
+  ui wait_ 25/0, and the Windows-gnu engine cross-check):
+  the trailing-separator heal is now shared in
+  macro_path::resolve_existing (read-side only), so
+  IF FILE EXISTS (`file.txt/`, `file.txt/.`,
+  `sub\file.txt\`) and COPY FILE source no longer fold
+  ENOTDIR into missing/false/no-op, while directory and
+  dir-symlink spellings, roots, missing paths, literal
+  backslash names, wildcard spellings and COPY
+  destinations keep prior behaviour (OPEN FILE / PLAY
+  MACRO CWD / OPEN WEBSITE local paths heal likewise);
+  and WAIT FOR WINDOW/PROCESS captions ending in " :"
+  now load, round-trip and survive an untouched dialog
+  OK at the default tail (appear, timeout 0, regex off)
+  instead of failing the whole macro parse or silently
+  flipping appear to disappear on reload. Residuals:
+  PLAY MACRO anchored child spelled `child.mcr/` beside
+  the parent still misses; trailing-" :" caption with a
+  non-default tail remains unrepresentable (regex
+  spelling is the workaround); Windows/macOS runtime
+  heal unverified; DOC-20, maintainer decisions,
+  glyph/halftone oracle.
+
+- Two more audit slices merged 2026-12-26 (merged head
   e30aeb73, targeted green `-j1`: engine delete_file 4/0 +
   macos_process_state 1/0; slices also ran engine wait_ 68/0
   +1 ignored and the aarch64-apple-darwin engine cross-check):
