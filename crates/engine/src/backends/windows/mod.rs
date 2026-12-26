@@ -232,18 +232,21 @@ impl WindowsHost {
 
     /// CLOSE/SWITCH/MOVE WINDOW failure surface: the window was
     /// found but the OS refused the operation (an elevated target
-    /// rejecting a non-elevated macro, the foreground lock), or
-    /// the desktop windows could not be enumerated so the caption
-    /// was never searched. The results used to be discarded
-    /// entirely, so playback carried on against a window that
-    /// never closed/switched/moved — an enumeration failure
-    /// indistinguishable from a not-found title. Queue a one-time
-    /// backend warning (GUI + stderr): refusals share one key
-    /// across the three ops so one elevation mismatch warns once
-    /// (the macOS arm's `macos-window-ops` pattern), enumeration
-    /// failures warn under their own key without the elevation
-    /// hint. A merely not-found title stays a silent no-op, like
-    /// every backend.
+    /// rejecting a non-elevated macro, the foreground lock), the
+    /// desktop windows could not be enumerated so the caption was
+    /// never searched, or enumeration failed partway after a
+    /// match was collected and acted on. The results used to be
+    /// discarded entirely, so playback carried on against a
+    /// window that never closed/switched/moved — an enumeration
+    /// failure indistinguishable from a not-found title — or
+    /// silently acted on a match that may not have been the last
+    /// one. Queue a one-time backend warning (GUI + stderr):
+    /// refusals share one key across the three ops so one
+    /// elevation mismatch warns once (the macOS arm's
+    /// `macos-window-ops` pattern), enumeration failures warn
+    /// under their own key without the elevation hint, and a
+    /// clean op re-arms both. A merely not-found title stays a
+    /// silent no-op, like every backend.
     fn warn_window_op_failure(
         &self,
         failure: Option<pure::WindowOpFailure>,
@@ -798,11 +801,21 @@ impl PlatformHost for WindowsHost {
     /// `WinApi.GetHWndByCaption` + `GetWindowState` + `GetWndPosition`.
     fn window_info_by_title(&self, caption: &str) -> Option<(i32, Rect)> {
         match window::window_info_by_title(caption) {
-            Ok(info) => {
+            (info, None) => {
                 self.forget_backend_warning_key("windows-window-info-unavailable");
                 info
             }
-            Err(code) => {
+            (Some(info), Some(code)) => {
+                // Enumeration failed partway after a match: the
+                // fields fill from that match, but a later
+                // matching window may have been missed — warn
+                // once naming the caption instead of silently
+                // presenting possibly the wrong window.
+                let (_, msg) = pure::window_match_partial_enumeration_warning(caption, code);
+                self.queue_backend_warning("windows-window-info-unavailable", msg);
+                Some(info)
+            }
+            (None, Some(code)) => {
                 // Enumeration failed: the caption was never
                 // searched, so the form zeroing its fields must not
                 // look like a not-found caption — warn once naming
@@ -859,20 +872,21 @@ impl PlatformHost for WindowsHost {
     /// `Process.GetProcesses().Select(p => p.ProcessName)` — EditWaitProcessForm.
     fn process_names(&self) -> Vec<String> {
         // The picker combo is populated on the UI thread: an
-        // enumeration failure degrades to an empty list plus a
-        // warn-once warning instead of a panic escaping the engine
-        // or a silently empty combo.
-        match process::process_names_checked() {
-            Ok(names) => {
+        // enumeration failure degrades to the names collected
+        // before it plus a warn-once warning instead of a panic
+        // escaping the engine or a silently empty/incomplete
+        // combo.
+        let (names, failure) = process::process_names_checked();
+        match failure {
+            None => {
                 self.forget_backend_warning_key("windows-process-list-unavailable");
-                names
             }
-            Err(detail) => {
+            Some(detail) => {
                 let (key, msg) = process::process_names_failure_warning(&detail);
                 self.queue_backend_warning(key, msg);
-                Vec::new()
             }
         }
+        names
     }
 
     // ---- misc ----

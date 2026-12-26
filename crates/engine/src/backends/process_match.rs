@@ -119,6 +119,7 @@ fn warn_unsupported_process_pattern(
 /// (`ToLower().EndsWith(".exe")`, OrdinalIgnoreCase-equivalent) and use
 /// the STRIPPED name for ALL THREE passes — `foo.exe` is the literal
 /// pattern `foo` in regex and wildcard mode too.
+#[cfg_attr(windows, allow(dead_code))]
 pub(crate) fn process_name_matches(
     names: &[String],
     process_name: &str,
@@ -191,6 +192,7 @@ pub(crate) fn process_name_matches_warned(
 /// the full-scan fallback matches every process. The edit dialog maps
 /// `None` to "Error. Could not test the IF command." —
 /// `BaseEditIfForm.btnTest_Click`'s catch-all.
+#[cfg_attr(windows, allow(dead_code))]
 pub(crate) fn process_name_matches_checked(
     names: &[String],
     process_name: &str,
