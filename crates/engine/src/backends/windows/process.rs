@@ -14,7 +14,7 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
 
 use crate::backends::windows_pure::{
     process_exists_checked_from_enumeration, process_exists_checked_playback,
-    process_exists_from_enumeration, process_list_enumeration_failure,
+    process_exists_from_enumeration, process_list_enumeration_failure, PartialEnumerationRearm,
 };
 
 /// All process names (without the ".exe" extension), like
@@ -114,7 +114,7 @@ pub(crate) fn process_names_failure_warning(detail: &str) -> (&'static str, Stri
 /// this surface); no match plus a failure panics naming it.
 pub fn process_exists(process_name: &str, treat_as_regex: bool) -> bool {
     let (names, failure) = process_names_checked();
-    process_exists_from_enumeration(names, failure, process_name, treat_as_regex, None)
+    process_exists_from_enumeration(names, failure, process_name, treat_as_regex, None, None)
 }
 
 /// Playback variant: warnings (unevaluatable pattern, partway
@@ -124,9 +124,17 @@ pub fn process_exists_warned(
     process_name: &str,
     treat_as_regex: bool,
     warn: &dyn Fn(&str, String),
+    rearm: PartialEnumerationRearm<'_>,
 ) -> bool {
     let (names, failure) = process_names_checked();
-    process_exists_from_enumeration(names, failure, process_name, treat_as_regex, Some(warn))
+    process_exists_from_enumeration(
+        names,
+        failure,
+        process_name,
+        treat_as_regex,
+        Some(warn),
+        rearm,
+    )
 }
 
 /// `PlatformHost::process_exists_checked` — the non-panicking variant
@@ -137,10 +145,21 @@ pub fn process_exists_warned(
 /// collected before a partway failure is `Some(true)` with a
 /// deduplicated stderr warning naming the process. The matcher
 /// itself stays behind `catch_unwind` like the trait default.
-pub fn process_exists_checked(process_name: &str, treat_as_regex: bool) -> Option<bool> {
+pub fn process_exists_checked(
+    process_name: &str,
+    treat_as_regex: bool,
+    rearm: PartialEnumerationRearm<'_>,
+) -> Option<bool> {
     let (names, failure) = process_names_checked();
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        process_exists_checked_from_enumeration(names, failure, process_name, treat_as_regex, None)
+        process_exists_checked_from_enumeration(
+            names,
+            failure,
+            process_name,
+            treat_as_regex,
+            None,
+            rearm,
+        )
     }))
     .ok()
     .flatten()
@@ -158,9 +177,17 @@ pub fn process_exists_checked_warned(
     process_name: &str,
     treat_as_regex: bool,
     warn: &dyn Fn(&str, String),
+    rearm: PartialEnumerationRearm<'_>,
 ) -> Option<bool> {
     let (names, failure) = process_names_checked();
-    process_exists_checked_playback(names, failure, process_name, treat_as_regex, Some(warn))
+    process_exists_checked_playback(
+        names,
+        failure,
+        process_name,
+        treat_as_regex,
+        Some(warn),
+        rearm,
+    )
 }
 
 /// Headless playback variant of [`process_exists_checked_warned`]:
@@ -171,5 +198,5 @@ pub fn process_exists_checked_warned(
 /// `None` — enumerate through the checked-playback seam instead.
 pub fn process_exists_checked_headless(process_name: &str, treat_as_regex: bool) -> Option<bool> {
     let (names, failure) = process_names_checked();
-    process_exists_checked_playback(names, failure, process_name, treat_as_regex, None)
+    process_exists_checked_playback(names, failure, process_name, treat_as_regex, None, None)
 }

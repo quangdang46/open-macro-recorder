@@ -683,8 +683,16 @@ impl PlatformHost for WindowsHost {
     fn window_exists(&self, title: &str, treat_as_regex: bool) -> bool {
         // Edit-dialog Test surface: step-limit abort keeps the
         // deduplicated stderr line, no dialog stacked on the
-        // edit dialog.
-        window::window_exists(title, treat_as_regex, None)
+        // edit dialog. A clean enumeration still re-arms the
+        // partial-enumeration warning on both surfaces, so a
+        // Test after recovery does not leave playback's warning
+        // latched (or vice versa).
+        window::window_exists(
+            title,
+            treat_as_regex,
+            None,
+            Some(&|key| self.forget_backend_warning_key(key)),
+        )
     }
     fn window_exists_for_playback(&self, title: &str, treat_as_regex: bool) -> bool {
         self.window_exists_for_playback_stoppable(title, treat_as_regex, &|| false)
@@ -708,6 +716,10 @@ impl PlatformHost for WindowsHost {
                     self.queue_backend_warning(key, msg);
                 }
             }),
+            // A clean enumeration re-arms the partial warning
+            // even if a stop landed during it: the recovery is
+            // real either way.
+            Some(&|key| self.forget_backend_warning_key(key)),
         )
     }
     fn close_window_by_title(&self, title: &str, treat_as_regex: bool) {
@@ -849,15 +861,24 @@ impl PlatformHost for WindowsHost {
         // instead of the stderr-only log. The warning is
         // suppressed when a stop lands during
         // enumeration/matching, like the window query above.
-        process::process_exists_warned(name, treat_as_regex, &|key, msg| {
-            if !is_stopped() {
-                self.queue_backend_warning(key, msg);
-            }
-        })
+        process::process_exists_warned(
+            name,
+            treat_as_regex,
+            &|key, msg| {
+                if !is_stopped() {
+                    self.queue_backend_warning(key, msg);
+                }
+            },
+            Some(&|key| self.forget_backend_warning_key(key)),
+        )
     }
     /// `btnTest_Click` variant — `None` on the specified throw paths.
     fn process_exists_checked(&self, name: &str, treat_as_regex: bool) -> Option<bool> {
-        process::process_exists_checked(name, treat_as_regex)
+        process::process_exists_checked(
+            name,
+            treat_as_regex,
+            Some(&|key| self.forget_backend_warning_key(key)),
+        )
     }
     /// IF PROCESS EXISTS playback: checked matching, GUI warning.
     fn process_exists_checked_for_playback(
@@ -865,9 +886,12 @@ impl PlatformHost for WindowsHost {
         name: &str,
         treat_as_regex: bool,
     ) -> Option<bool> {
-        process::process_exists_checked_warned(name, treat_as_regex, &|key, msg| {
-            self.queue_backend_warning(key, msg)
-        })
+        process::process_exists_checked_warned(
+            name,
+            treat_as_regex,
+            &|key, msg| self.queue_backend_warning(key, msg),
+            Some(&|key| self.forget_backend_warning_key(key)),
+        )
     }
     /// `Process.GetProcesses().Select(p => p.ProcessName)` — EditWaitProcessForm.
     fn process_names(&self) -> Vec<String> {

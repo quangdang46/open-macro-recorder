@@ -23,7 +23,7 @@ use crate::backends::windows_pure::{
     build_matcher, show_cmd_to_window_state, window_exists_from_enumeration,
     window_list_enumeration_failure, window_op_enumeration_failure, window_op_failure_with_partial,
     window_op_partial_enumeration_failure, window_op_refused_failure, window_state_show_cmd,
-    TitleMatcher, WindowOpFailure,
+    PartialEnumerationRearm, TitleMatcher, WindowOpFailure,
 };
 use crate::primitives::Rect;
 
@@ -308,6 +308,7 @@ pub fn window_exists(
     title: &str,
     treat_as_regex: bool,
     warn: crate::dotnet_regex::RegexWarningSink<'_>,
+    rearm: PartialEnumerationRearm<'_>,
 ) -> bool {
     // `WindowExists` calls `GetDesktopWindowsTitles()` FIRST — an
     // enum failure throws before the regex is ever compiled — and only
@@ -344,7 +345,7 @@ pub fn window_exists(
     // `find_window_by_title_checked`. The message names the
     // searched caption — the bare Win32 code alone did not say
     // which lookup failed.
-    window_exists_from_enumeration(matched, failure, title, warn)
+    window_exists_from_enumeration(matched, failure, title, warn, rearm)
 }
 
 /// `FindWindowByTitle` — `(match, failure)`: the last matching
