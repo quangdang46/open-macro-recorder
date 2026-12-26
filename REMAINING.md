@@ -7,6 +7,31 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-26 (merged head
+  f5aae6d6, targeted green `-j1`: engine linux_open_file
+  4/0, app schtasks_ 20/0; slices also ran engine
+  linux_open_file/elevated/desktop_entry/run_launcher
+  19/0, app scheduler:: 200/0 and the Windows-gnu app
+  cross-check): Linux OPEN FILE no longer shell-parses a
+  binary the kernel rejects with ENOEXEC (wrong arch,
+  foreign format, corrupted download) and reports success
+  while nothing ran - the detached launch now uses
+  posix_spawnp so the exec failure surfaces, shebang-less
+  text scripts still retry via /bin/sh with arguments,
+  and a binfmt_misc verdict stays final; and Windows
+  schedule removal only confirms on proven absence
+  (schtasks /hresult not-found code), so a refused or
+  unknown presence probe (access denied, service down,
+  spawn failure) keeps the store entry and applied marker
+  for retry instead of dropping them while the task may
+  still fire. Residuals: the xdg-open arm still spawns
+  via Command+pre_exec (system shebang script), the
+  text-script heuristic can still misread a NUL-free
+  binary head, addchdir_np needs glibc >= 2.29 for an
+  associated entry's Path=, real schtasks /hresult and
+  service-down behaviour unverified; DOC-20, maintainer
+  decisions, glyph/halftone oracle.
+
+- Two more audit slices merged 2026-12-26 (merged head
   c9f9601f, targeted green `-j1`: engine clipboard_matches
   4/0, ui shift_extend 2/0 Xvfb): IF CLIPBOARD Contains
   with a needle made only of collation-ignorable
