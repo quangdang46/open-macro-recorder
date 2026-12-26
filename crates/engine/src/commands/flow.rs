@@ -2595,4 +2595,129 @@ mod tests {
             });
         }
     }
+
+    /// The precomputed `StructureIndex` plus the nested-prefix fast
+    /// paths must be observationally identical to the general
+    /// depth-counted scans (`structure: None`): same visited rows,
+    /// same repeater stack (index/count/iteration) after every
+    /// command, same stop state. Random small programs over the
+    /// flow alphabet (REPEAT counts 0/1/2, ENDREPEAT, EXIT LOOP,
+    /// IF ITERATION plain/MOD, ELSE, ENDIF, GOTO/LABEL,
+    /// BREAKPOINT, other) cover the crossing/stray shapes the
+    /// hand-written cases enumerate one at a time; a divergence
+    /// here is a wrong iteration count or a stale repeater in
+    /// real playback, which always runs with the index.
+    #[test]
+    fn structure_index_matches_general_scans_on_random_programs() {
+        use crate::command::StructureIndex;
+        use crate::commands_if::IfCurIterCommand;
+        use crate::commands_wait::RepeatCommand;
+        fn build(tokens: &[u8]) -> Vec<SharedCommand> {
+            tokens
+                .iter()
+                .map(|&t| -> SharedCommand {
+                    match t {
+                        0 | 11 | 12 => {
+                            let mut c = RepeatCommand::new();
+                            c.repeat_count = match t {
+                                0 => 2,
+                                11 => 0,
+                                _ => 1,
+                            };
+                            Arc::new(Mutex::new(c))
+                        }
+                        1 => Arc::new(Mutex::new(EndRepeatCommand)),
+                        2 => Arc::new(Mutex::new(ExitLoopCommand)),
+                        3 => Arc::new(Mutex::new(IfCurIterCommand {
+                            iteration_number: 1,
+                            mod_flag: false,
+                        })),
+                        4 => Arc::new(Mutex::new(ElseCommand)),
+                        5 => Arc::new(Mutex::new(EndIfCommand)),
+                        6 => Arc::new(Mutex::new(GotoCommand {
+                            label_name: "L".into(),
+                        })),
+                        7 => Arc::new(Mutex::new(LabelCommand {
+                            label_name: "L".into(),
+                        })),
+                        9 => Arc::new(Mutex::new(IfCurIterCommand {
+                            iteration_number: 2,
+                            mod_flag: true,
+                        })),
+                        10 => Arc::new(Mutex::new(BreakpointCommand)),
+                        _ => cmd(CommandKind::Other),
+                    }
+                })
+                .collect()
+        }
+        fn simulate(
+            tokens: &[u8],
+            with_structure: bool,
+        ) -> Vec<(usize, Vec<(usize, i64, i64)>, bool)> {
+            let commands = build(tokens);
+            let labels: HashMap<String, usize> = tokens
+                .iter()
+                .position(|&t| t == 7)
+                .map(|i| HashMap::from([("L".to_string(), i)]))
+                .unwrap_or_default();
+            let structure = StructureIndex::build(&commands);
+            let host = MockHost;
+            let settings = Settings::default();
+            let mut playback = MockPlayback {
+                stopped: AtomicBool::new(false),
+                paused: AtomicBool::new(false),
+            };
+            let mut repeaters: Vec<RepeatState> = Vec::new();
+            let mut trace = Vec::new();
+            let mut curr = 0usize;
+            for _ in 0..120 {
+                if curr >= commands.len() {
+                    break;
+                }
+                let jump = {
+                    let mut cx = ctx(
+                        curr,
+                        &commands,
+                        &labels,
+                        &mut repeaters,
+                        &host,
+                        &mut playback,
+                        &settings,
+                    );
+                    if with_structure {
+                        cx.structure = Some(&structure);
+                    }
+                    let mut c = commands[curr].lock().unwrap();
+                    c.process(&mut cx)
+                };
+                trace.push((
+                    curr,
+                    repeaters
+                        .iter()
+                        .map(|r| (r.command_index, r.repeat_count, r.iteration))
+                        .collect(),
+                    playback.stopped.load(Ordering::Relaxed),
+                ));
+                if playback.stopped.load(Ordering::Relaxed) {
+                    break;
+                }
+                curr = jump.map_or(curr + 1, |j| j + 1);
+            }
+            trace
+        }
+        let mut state: u64 = 0x9e3779b97f4a7c15;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for case in 0..40_000u32 {
+            let len = 1 + (next() % 9) as usize;
+            let tokens: Vec<u8> = (0..len).map(|_| (next() % 13) as u8).collect();
+            let a = simulate(&tokens, true);
+            let b = simulate(&tokens, false);
+            assert_eq!(a, b, "case {case} tokens {tokens:?}");
+        }
+    }
 }

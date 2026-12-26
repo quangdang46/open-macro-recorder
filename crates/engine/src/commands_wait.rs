@@ -2032,6 +2032,97 @@ mod tests {
     }
 
     #[test]
+    fn repeat_count_source_precedence_prompt_then_clipboard_then_random() {
+        // A hand-edited file can carry several mode flags at once;
+        // playback resolves exactly one source, in prompt >
+        // clipboard > random order. The losing sources must not
+        // even be consulted: an invalid random upper limit that
+        // would error on its own stays silent while clipboard or
+        // prompt wins.
+        let mut f = Fixture::new();
+        *f.host.clipboard.lock().unwrap() = Some("3".to_string());
+        let mut cmd = RepeatCommand::new();
+        cmd.set_clipboard_number_repeats(true);
+        cmd.set_random_number_repeats(true);
+        cmd.random_repeats_upper_limit = -2;
+        cmd.process(&mut f.ctx());
+        assert_eq!(f.repeaters[0].repeat_count, 3);
+        assert!(f.playback.messages.lock().unwrap().is_empty());
+
+        let mut f2 = Fixture::new();
+        f2.playback.prompt_value = 5;
+        *f2.host.clipboard.lock().unwrap() = Some("3".to_string());
+        let mut cmd2 = RepeatCommand::new();
+        cmd2.set_prompt_number_repeats(true);
+        cmd2.set_clipboard_number_repeats(true);
+        cmd2.set_random_number_repeats(true);
+        cmd2.random_repeats_upper_limit = -2;
+        cmd2.process(&mut f2.ctx());
+        assert_eq!(f2.repeaters[0].repeat_count, 5);
+        assert!(f2.playback.messages.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn repeat_edit_dialog_fields_round_trip_and_mode_ordering() {
+        use crate::command::{EditDialogFields, RepeatDialogFields};
+        let fields = |cmd: &RepeatCommand| match cmd.edit_dialog_fields() {
+            Some(EditDialogFields::Repeat(f)) => f,
+            other => panic!("expected Repeat fields, got {other:?}"),
+        };
+
+        // Fixed mode: every field round-trips verbatim, including
+        // the inactive random upper limit and a negative count
+        // the loader accepts.
+        let mut cmd = RepeatCommand::new();
+        cmd.apply_edit_dialog_fields(&EditDialogFields::Repeat(RepeatDialogFields {
+            repeat_count: -3,
+            prompt_number_repeats: false,
+            clipboard_number_repeats: false,
+            prompt_text: "How many?".to_string(),
+            random_number_repeats: false,
+            random_repeats_upper_limit: 9,
+        }));
+        let f = fields(&cmd);
+        assert_eq!(f.repeat_count, -3);
+        assert_eq!(f.prompt_text, "How many?");
+        assert_eq!(f.random_repeats_upper_limit, 9);
+        assert_eq!(cmd.to_line(), "REPEAT : -3 : 0 : 0 : How many? : 0 : 9");
+
+        // Switching to a dynamic mode zeroes the stored count
+        // (the mode setters run after the count write), while the
+        // prompt text and upper limit survive for a later switch
+        // back.
+        cmd.apply_edit_dialog_fields(&EditDialogFields::Repeat(RepeatDialogFields {
+            repeat_count: 7,
+            prompt_number_repeats: false,
+            clipboard_number_repeats: false,
+            prompt_text: "How many?".to_string(),
+            random_number_repeats: true,
+            random_repeats_upper_limit: 9,
+        }));
+        let f = fields(&cmd);
+        assert_eq!(f.repeat_count, 0);
+        assert!(f.random_number_repeats);
+        assert_eq!(f.random_repeats_upper_limit, 9);
+        assert_eq!(cmd.to_line(), "REPEAT : 0 : 0 : 0 : How many? : 1 : 9");
+
+        // Switching back to fixed takes the count from the fields
+        // (not the zeroed stored value) and keeps the upper limit.
+        cmd.apply_edit_dialog_fields(&EditDialogFields::Repeat(RepeatDialogFields {
+            repeat_count: 4,
+            prompt_number_repeats: false,
+            clipboard_number_repeats: false,
+            prompt_text: "How many?".to_string(),
+            random_number_repeats: false,
+            random_repeats_upper_limit: 9,
+        }));
+        let f = fields(&cmd);
+        assert_eq!(f.repeat_count, 4);
+        assert!(!f.random_number_repeats);
+        assert_eq!(f.random_repeats_upper_limit, 9);
+    }
+
+    #[test]
     fn wait_for_user_any_input_uses_watch_and_resumes() {
         let mut f = Fixture::new();
         let mut cmd = WaitForUserCommand::new(); // wait_for_anything = true
