@@ -6967,7 +6967,7 @@ impl ScheduledMacros {
     // ---------------- macOS: launchd ----------------
 
     fn plist_path(m: &ScheduledMacro, launchd_dir: &Path) -> PathBuf {
-        launchd_dir.join(format!("{}.plist", task_name(m)))
+        launchd_dir.join(launchd_plist_file_name(&task_name(m)))
     }
 
     /// `WriteLaunchd` — write the plist then
@@ -10925,6 +10925,40 @@ fn task_names_same_slot(a: &str, b: &str) -> bool {
 /// so both arms are unit-testable on any host.
 fn task_names_same_slot_fold(a: &str, b: &str, fold_case: bool) -> bool {
     a == b || (fold_case && a.to_lowercase() == b.to_lowercase())
+}
+
+/// Plist file name for a task name: `<task name>.plist`, shortened
+/// when that would exceed the 255-byte filename limit. A macro
+/// basename may itself run to 255 bytes, so past a 241-byte
+/// basename the plain derivation cannot be created at all and the
+/// schedule could never register. The shortened form keeps a
+/// recognisable prefix plus a stable digest of the full task name
+/// (FNV-1a, spelled out so the name is identical across runs and
+/// toolchains), so two long names sharing the kept prefix still
+/// get different files. The digest is taken over the lowercased
+/// name: a case variant is the same schedule slot on the default
+/// case-insensitive volume ([`task_names_same_slot`]), and its
+/// shortened name must fold to the same file instead of minting a
+/// second agent. Only the file name shortens — the `Label` inside
+/// the plist keeps the full task name.
+fn launchd_plist_file_name(task: &str) -> String {
+    const MAX_FILE_NAME_BYTES: usize = 255;
+    const SUFFIX: &str = " - Macro.plist";
+    if task.len() + ".plist".len() <= MAX_FILE_NAME_BYTES {
+        return format!("{task}.plist");
+    }
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in task.to_lowercase().bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    // Budget: prefix + "-" + 16 hex digits + SUFFIX <= 255.
+    let budget = MAX_FILE_NAME_BYTES - SUFFIX.len() - 17;
+    let mut end = budget.min(task.len());
+    while !task.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}-{hash:016x}{SUFFIX}", &task[..end])
 }
 
 /// Identity/presence key for one scheduled-macro spelling,
@@ -17248,6 +17282,73 @@ mod tests {
             calls[0].1,
             format!("unload '{p}' 2>/dev/null; launchctl load '{p}'")
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_launchd_long_macro_name_fits_plist_filename_limit() {
+        // A macro basename may legally run to 255 bytes, but the
+        // plist name appends " - Macro.plist": past a 241-byte
+        // basename the derived name exceeds the 255-byte filename
+        // limit, the write failed with ENAMETOOLONG, and the
+        // schedule could never register (apply reported Failed on
+        // every retry). The plist filename must be shortened
+        // deterministically instead — while the Label inside the
+        // plist (the launchd identity) keeps the full task name.
+        let dir = tmpdir("launchd_long_name");
+        let _ = fs::remove_dir_all(&dir);
+        let launchd = dir.join("LaunchAgents");
+        let rec = Rec::default();
+        let env = test_env(rec.clone(), launchd.clone());
+        let store = ScheduledMacros::at_path(dir.join("scheduled.json"));
+
+        let mut m = entry(Frequency::Daily);
+        m.file = format!("/tmp/macros/{}.mcr", "a".repeat(250));
+        let path = ScheduledMacros::plist_path(&m, &launchd);
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(
+            name.len() <= 255,
+            "plist filename {} bytes: {name}",
+            name.len()
+        );
+        assert!(name.ends_with(" - Macro.plist"), "{name}");
+        store.write_launchd(&m, 14, 30, &env, None).unwrap();
+        let plist = fs::read_to_string(&path).unwrap();
+        assert!(
+            plist.contains(&format!(
+                "<key>Label</key><string>{}.mcr - Macro</string>",
+                "a".repeat(250)
+            )),
+            "label keeps the full task name"
+        );
+        assert!(plist.contains(&m.file), "program argument keeps full path");
+
+        // A second long name sharing the whole kept prefix must not
+        // collide with the first: the shortening carries a digest
+        // of the full name.
+        let mut other = entry(Frequency::Daily);
+        other.file = format!("/tmp/macros/{}b.mcr", "a".repeat(249));
+        let other_path = ScheduledMacros::plist_path(&other, &launchd);
+        assert_ne!(path, other_path);
+        store.write_launchd(&other, 14, 30, &env, None).unwrap();
+        assert!(path.exists() && other_path.exists());
+
+        // A case variant is the same schedule slot on the default
+        // case-insensitive volume, so its shortened name must fold
+        // to the same filename, not mint a second agent.
+        let mut upper = entry(Frequency::Daily);
+        upper.file = format!("/tmp/macros/{}.MCR", "A".repeat(250));
+        let upper_name = ScheduledMacros::plist_path(&upper, &launchd)
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .to_lowercase();
+        assert_eq!(upper_name, name.to_lowercase());
+
+        // Removal resolves the same shortened path.
+        store.remove_launchd(&m, &env);
+        assert!(!path.exists());
+        assert!(other_path.exists());
         let _ = fs::remove_dir_all(&dir);
     }
 
