@@ -296,6 +296,18 @@ impl MacroCommand for DeleteFileCommand {
             return None;
         }
         let mut resolved = crate::macro_path::resolve_existing(&self.filename);
+        // A trailing separator (`file.txt/`, `file.txt/.`) names
+        // the same entry, but stat'ing it fails with ENOTDIR —
+        // folded into the missing case below, so the delete
+        // silently never happened — and a directory symlink
+        // spelled that way stat'ed as its target directory and
+        // survived, though the plain spelling removes the link.
+        // Heal the spelling before judging the entry; a real
+        // directory and a missing path stay silent no-ops.
+        let healed = heal_trailing_separator(resolved.as_ref());
+        if healed.len() != resolved.len() {
+            resolved = std::borrow::Cow::Owned(healed.to_string());
+        }
         // A dangling symlink `exists()` in neither spelling, so the
         // Windows-separator translation above cannot pick the real
         // entry (`sub\dangling` on Unix); fall back to the translated
@@ -305,10 +317,13 @@ impl MacroCommand for DeleteFileCommand {
         if std::fs::symlink_metadata(resolved.as_ref()).is_err() && resolved.contains('\\') {
             // Translate the resolved spelling, not the raw field:
             // a quoted `"sub\\dangling"` resolves to the unquoted
-            // backslash spelling first.
+            // backslash spelling first. Heal the translated form
+            // too: `sub\file.txt\` translates to `sub/file.txt/`,
+            // which stat's as ENOTDIR and named no entry.
             let translated = resolved.replace('\\', "/");
-            if std::fs::symlink_metadata(&translated).is_ok() {
-                resolved = std::borrow::Cow::Owned(translated);
+            let healed = heal_trailing_separator(&translated);
+            if std::fs::symlink_metadata(healed).is_ok() {
+                resolved = std::borrow::Cow::Owned(healed.to_string());
             }
         }
         let path = Path::new(resolved.as_ref());
@@ -411,6 +426,51 @@ impl MacroCommand for DeleteFileCommand {
             self.filename = f.filename.clone();
         }
     }
+}
+
+/// Heal a trailing-separator spelling (`file.txt/`, `file.txt/.`,
+/// `file.txt//`) to the entry it names, like the recent-files
+/// list's spelling heal. Roots keep their separator (`/`, `//`,
+/// `C:\`): there it is the path. Off Windows only `/` heals — a
+/// trailing `\` is a literal file-name character there, and the
+/// Windows-authored spelling is healed after separator
+/// translation instead, so a literal backslash-named file keeps
+/// winning. Purely lexical, probes nothing.
+fn heal_trailing_separator(path: &str) -> &str {
+    fn is_separator(c: char) -> bool {
+        c == '/' || (cfg!(windows) && c == '\\')
+    }
+    let mut healed = path;
+    loop {
+        if healed.len() > 1 && healed.ends_with(is_separator) {
+            let trimmed = &healed[..healed.len() - 1];
+            // Keep a root's separator: all-separator (`//`), or a
+            // drive root (`C:` left behind by `C:\`).
+            if trimmed.chars().all(is_separator)
+                || (trimmed.len() == 2 && trimmed.as_bytes()[1] == b':')
+            {
+                break;
+            }
+            healed = trimmed;
+            continue;
+        }
+        if healed.len() > 2
+            && healed.ends_with('.')
+            && healed[..healed.len() - 1].ends_with(is_separator)
+        {
+            let trimmed = &healed[..healed.len() - 2];
+            // `C:\.` is the drive root, not `C:` (that drive's
+            // working directory); both are directories and stay
+            // no-ops, but keep the spelled root intact.
+            if trimmed.len() == 2 && trimmed.as_bytes()[1] == b':' {
+                break;
+            }
+            healed = trimmed;
+            continue;
+        }
+        break;
+    }
+    healed
 }
 
 /// True when a stat failure only says "there is no such entry" —
@@ -3058,6 +3118,72 @@ mod tests {
         assert!(std::fs::symlink_metadata(dir.join("dirlink")).is_err());
         assert!(std::fs::symlink_metadata(dir.join("sub").join("dangling")).is_err());
         assert!(dir.join("realdir").is_dir(), "real directory must survive");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A trailing separator (`file.txt/`, `file.txt/.`, the
+    /// Windows-authored `sub\file.txt\`) names the same entry, but
+    /// stat'ing it fails with ENOTDIR — folded into the missing
+    /// case, so DELETE FILE silently deleted nothing and playback
+    /// continued against the stale file. A directory symlink with
+    /// a trailing separator stat'ed as the target directory and
+    /// likewise survived, though the plain spelling removes the
+    /// link. Heal the spelling like the recent-files list does; a
+    /// real directory and a missing path stay silent no-ops, and a
+    /// literal backslash-named file keeps winning on Unix.
+    #[cfg(unix)]
+    #[test]
+    fn delete_file_heals_trailing_separator_spellings() {
+        let dir = std::env::temp_dir().join(format!("misc-del-trailsep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("realdir")).unwrap();
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        for name in ["file.txt", "dotted.txt", "target.txt"] {
+            std::fs::write(dir.join(name), b"x").unwrap();
+        }
+        std::fs::write(dir.join("sub").join("win.txt"), b"x").unwrap();
+        std::os::unix::fs::symlink(dir.join("target.txt"), dir.join("filelink")).unwrap();
+        std::os::unix::fs::symlink(dir.join("realdir"), dir.join("dirlink")).unwrap();
+        // Literal backslash name plus a plain sibling: the literal
+        // spelling names a real entry and must win.
+        std::fs::write(dir.join("lit\\"), b"literal").unwrap();
+        std::fs::write(dir.join("lit"), b"plain").unwrap();
+        let host = MockHost::new(10, 10);
+        let mut pb = playback();
+        for name in [
+            format!("{}/file.txt/", dir.display()),
+            format!("{}/dotted.txt/.", dir.display()),
+            format!("{}/filelink/", dir.display()),
+            format!("{}/dirlink//", dir.display()),
+            format!("{}\\sub\\win.txt\\", dir.display()),
+            format!("{}/lit\\", dir.display()),
+            // Real directory / missing path: silent no-op, no panic.
+            format!("{}/realdir/", dir.display()),
+            format!("{}/missing/", dir.display()),
+        ] {
+            run(&mut DeleteFileCommand { filename: name }, &host, &mut pb);
+        }
+        assert!(!dir.join("file.txt").exists(), "file.txt/ must delete");
+        assert!(!dir.join("dotted.txt").exists(), "dotted.txt/. must delete");
+        assert!(
+            std::fs::symlink_metadata(dir.join("filelink")).is_err(),
+            "filelink/ must remove the link"
+        );
+        assert!(dir.join("target.txt").exists(), "link target must survive");
+        assert!(
+            std::fs::symlink_metadata(dir.join("dirlink")).is_err(),
+            "dirlink// must remove the link"
+        );
+        assert!(dir.join("realdir").is_dir(), "real directory must survive");
+        assert!(
+            !dir.join("sub").join("win.txt").exists(),
+            "Windows-separator trailing-backslash spelling must delete"
+        );
+        assert!(
+            !dir.join("lit\\").exists(),
+            "literal backslash file must delete"
+        );
+        assert!(dir.join("lit").exists(), "plain sibling must survive");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
