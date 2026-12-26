@@ -342,24 +342,47 @@ fn username_is_effectively_empty(email: &str) -> bool {
 /// the register form's cleaned retry form). Script-context spelling
 /// stays, so cleaning never decomposes a name spelled with it.
 fn cleaned_username(email: &str) -> String {
+    artifact_cleaned_username(email, false)
+}
+
+/// [`cleaned_username`] for a legitimately spaced name: artifacts
+/// still come out, but whitespace is kept as one ASCII space per
+/// run (an NBSP or tab pasted where the signed space belongs, or a
+/// doubled space, normalises to that space) instead of deleting
+/// the space and fusing the name into a different one. Leading and
+/// trailing runs drop, like a trim.
+fn spaced_cleaned_username(email: &str) -> String {
+    artifact_cleaned_username(email, true)
+}
+
+fn artifact_cleaned_username(email: &str, keep_space: bool) -> String {
     let chars: Vec<char> = email.chars().collect();
     let keep_tag = crate::display_text::flag_tag_keep_mask(&chars);
-    chars
-        .iter()
-        .enumerate()
-        .filter(|(i, c)| {
-            !c.is_whitespace()
-                && !c.is_control()
-                && (keep_tag[*i]
-                    || !crate::display_text::escapes_in_context(
-                        **c,
-                        i.checked_sub(1).map(|j| chars[j]),
-                        chars.get(i + 1).copied(),
-                        true,
-                    ))
-        })
-        .map(|(_, c)| *c)
-        .collect()
+    let mut out = String::with_capacity(email.len());
+    for (i, c) in chars.iter().enumerate() {
+        if c.is_whitespace() {
+            if keep_space && !out.is_empty() && !out.ends_with(' ') {
+                out.push(' ');
+            }
+            continue;
+        }
+        if c.is_control()
+            || (!keep_tag[i]
+                && crate::display_text::escapes_in_context(
+                    *c,
+                    i.checked_sub(1).map(|j| chars[j]),
+                    chars.get(i + 1).copied(),
+                    true,
+                ))
+        {
+            continue;
+        }
+        out.push(*c);
+    }
+    if keep_space && out.ends_with(' ') {
+        out.pop();
+    }
+    out
 }
 
 /// `LicenseChecker.VerifySerialNumber`: empty credentials are `Wrong`
@@ -372,10 +395,15 @@ fn cleaned_username(email: &str) -> String {
 /// the file/value) exactly as it can in the serial, which
 /// [`compact_serial`] already strips — so the register form's
 /// cleaned-username retry applies here too instead of reporting
-/// `Wrong` for a serial that verifies under the bare name. The
-/// exact form is tried first, then trimmed, then cleaned, and the
-/// first non-`Wrong` verdict stands (only one form can carry the
-/// signature), making this a strict superset of the exact check.
+/// `Wrong` for a serial that verifies under the bare name. A
+/// legitimately spaced name needs the spaced variant of that
+/// cleaning: deleting every whitespace char fuses it into a
+/// different name, so artifacts come out while the real space is
+/// kept (normalised from NBSP/tab/doubling). The exact form is
+/// tried first, then trimmed, then cleaned, then spaced-cleaned,
+/// and the first non-`Wrong` verdict stands (only one form can
+/// carry the signature), making this a strict superset of the
+/// exact check.
 /// The empty gate counts an artifacts-only username or serial as
 /// empty instead of letting the bypass pattern answer for it.
 pub fn verify_credentials(email: &str, code: &str) -> VerifyResult {
@@ -401,7 +429,14 @@ pub fn verify_credentials(email: &str, code: &str) -> VerifyResult {
     }
     let cleaned = cleaned_username(email);
     if cleaned != email && cleaned != trimmed {
-        return verify_key(&cleaned, code);
+        let result = verify_key(&cleaned, code);
+        if result != VerifyResult::Wrong {
+            return result;
+        }
+    }
+    let spaced = spaced_cleaned_username(email);
+    if spaced != email && spaced != trimmed && spaced != cleaned {
+        return verify_key(&spaced, code);
     }
     VerifyResult::Wrong
 }
@@ -1590,6 +1625,42 @@ mod tests {
         assert_eq!(verify_credentials("Jane Smith", &spaced), VerifyResult::Ok);
         assert_eq!(
             verify_credentials("Jane\u{200b}Smith", &spaced),
+            VerifyResult::Wrong
+        );
+    }
+
+    #[test]
+    fn stored_spaced_username_with_paste_artifacts_still_verifies() {
+        // The cleaned-username retry deletes every whitespace char,
+        // which is right for an email-style name but destroys a
+        // legitimately spaced one: a stored "Jane Smith" carrying a
+        // BOM, a zero-width char beside its space, or an NBSP where
+        // the space belongs cleans to "JaneSmith" and the serial
+        // signed for the spaced name reports `Wrong`. Removing the
+        // artifacts while keeping (and normalising) the real space
+        // must verify, exact form first as before.
+        let serial = mint_serial("Jane Smith", 2400, false);
+        for stored in [
+            "\u{feff}Jane Smith",
+            "Jane \u{200b}Smith",
+            "Jane\u{a0}Smith",
+            "Jane Smith\u{202e}",
+        ] {
+            assert_eq!(
+                verify_credentials(stored, &serial),
+                VerifyResult::Ok,
+                "stored username {stored:?}"
+            );
+        }
+        // Artifact removal must not rescue a genuinely different
+        // name: no space at all, or a different visible char, is
+        // still `Wrong`.
+        assert_eq!(
+            verify_credentials("JaneSmith", &serial),
+            VerifyResult::Wrong
+        );
+        assert_eq!(
+            verify_credentials("Jane Smyth", &serial),
             VerifyResult::Wrong
         );
     }
