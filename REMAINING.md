@@ -7,6 +7,29 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-27 (merged head
+  bc6d3e78, targeted green `-j1` on merged head: engine
+  type_text_trailing_nul + mapper_extreme_motion 2/0;
+  slices also ran engine type_text 38/0, input 70/0,
+  mapper_ 10/0): a TYPE TEXT value ending in NUL (and
+  every other raw last field sharing the writer) was
+  written raw at end-of-line, where the loader's
+  line-boundary NUL strip silently ate it on save/reload
+  (`":\0"` lost the whole command); the writer now
+  appends the existing sacrificial `" :"` shield. And
+  Wayland recording's synthetic-cursor zone clamp compared
+  f32 dist², so infinite/huge motion overflowed every
+  zone to `inf` and the first-listed zone always won —
+  a drag flung right on the second monitor recorded its
+  release on the first; reports are now clamped to the
+  i32 range and compared in f64. Residuals: UI dialogs
+  still refuse trailing NUL on the now-stale premise it
+  is unrepresentable (safe, overly strict; UI follow-up);
+  both-axes-extreme Wayland nearest-zone order is
+  approximate after i32 clamping; real Wayland desktop
+  unverified (DOC-20); maintainer decisions,
+  glyph/halftone oracle.
+
+- Two more audit slices merged 2026-12-27 (merged head
   5623e1d1, targeted green `-j1` on merged head: engine
   macro_path expand 17/0, app schtasks_xml/calendar edges
   8/0; slices also ran engine increment_clipboard 7/0 +
