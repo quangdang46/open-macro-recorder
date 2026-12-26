@@ -3794,12 +3794,30 @@ fn open_settings_dialog(state: &Rc<RefCell<LauncherState>>) {
     // ExceptionForm so the owner window stays usable (same guard as
     // `open_edit_dialog`).
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // Entry hotkeys must not fire while Settings is open: the
+        // dialog captures a new abort chord, and pressing an entry
+        // chord to capture it would launch that macro instead.
+        // Same unregister/register pairing as the edit dialog;
+        // every close path re-arms via `close_settings_dialog`.
+        state.borrow().runtime.unregister_all();
         settings_dialog_modal(state)
     }));
     if let Err(payload) = result {
-        launcher_dialog_closed(&state);
+        close_settings_dialog(&state);
         std::panic::resume_unwind(payload);
     }
+}
+
+/// Close counterpart of [`open_settings_dialog`]'s unregister:
+/// unlatch `dialog_open` and re-arm the entry hotkeys. Used by
+/// every Settings close path (OK, Cancel, window X, create/show
+/// failure, panic recovery) — but not by the conflict/persist
+/// error arms, which keep the dialog open and the hotkeys
+/// suspended. `register_all` is idempotent, so a panic path that
+/// runs after an inner close already re-armed is harmless.
+fn close_settings_dialog(state: &RefCell<LauncherState>) {
+    launcher_dialog_closed(state);
+    state.borrow().runtime.register_all();
 }
 
 /// The `ShowDialog` body of [`open_settings_dialog`] — form build +
@@ -3809,7 +3827,7 @@ fn settings_dialog_modal(state: &Rc<RefCell<LauncherState>>) {
     let form = match LauncherSettingsForm::new() {
         Ok(f) => f,
         Err(e) => {
-            launcher_dialog_closed(&state);
+            close_settings_dialog(&state);
             report_dialog_failure("create settings dialog", &e);
             return;
         }
@@ -3836,7 +3854,7 @@ fn settings_dialog_modal(state: &Rc<RefCell<LauncherState>>) {
                     let runtime = state.borrow().runtime.clone();
                     match commit_settings(&runtime, &seed, &draft) {
                         Ok(()) => {
-                            launcher_dialog_closed(&state);
+                            close_settings_dialog(&state);
                             let _ = form.hide();
                         }
                         Err(LauncherSettingsCommitError::Conflict(message)) => {
@@ -3872,7 +3890,7 @@ fn settings_dialog_modal(state: &Rc<RefCell<LauncherState>>) {
                     }
                 }));
                 if let Err(payload) = result {
-                    launcher_dialog_closed(&state);
+                    close_settings_dialog(&state);
                     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         let _ = form.hide();
                     }));
@@ -3886,7 +3904,7 @@ fn settings_dialog_modal(state: &Rc<RefCell<LauncherState>>) {
         let state = Rc::clone(state);
         form.on_cancel(move || {
             guard_ui_action(|| {
-                launcher_dialog_closed(&state);
+                close_settings_dialog(&state);
                 if let Some(form) = weak.upgrade() {
                     let _ = form.hide();
                 }
@@ -3897,7 +3915,7 @@ fn settings_dialog_modal(state: &Rc<RefCell<LauncherState>>) {
         let state = Rc::clone(state);
         form.window().on_close_requested(move || {
             guard_ui_callback(|| {
-                launcher_dialog_closed(&state);
+                close_settings_dialog(&state);
                 slint::CloseRequestResponse::HideWindow
             })
             .unwrap_or(slint::CloseRequestResponse::KeepWindowShown)
@@ -3914,7 +3932,7 @@ fn settings_dialog_modal(state: &Rc<RefCell<LauncherState>>) {
             form.invoke_focus_primary();
         }
         Err(e) => {
-            launcher_dialog_closed(&state);
+            close_settings_dialog(&state);
             report_dialog_failure("show settings dialog", &e);
         }
     }
@@ -5356,6 +5374,40 @@ mod tests {
         assert!(
             st.runtime.entries()[0].registered,
             "hotkeys re-armed after open failure"
+        );
+    }
+
+    /// The Settings dialog captures a new abort chord, so entry
+    /// hotkeys must be unregistered while it is open — otherwise
+    /// pressing an entry chord to capture it launches that macro
+    /// instead (the edit dialog and the main Settings dialog both
+    /// suspend their hotkeys this way). Every close path must
+    /// re-arm, while a conflict/persist error keeps the dialog
+    /// open and must NOT re-arm. The dialog itself needs a
+    /// display, so the wiring is pinned at source level.
+    #[test]
+    fn settings_dialog_suspends_entry_hotkeys_while_open() {
+        let src = include_str!("openrecorder-launcher.rs");
+        let open = src
+            .find(concat!("fn open_settings", "_dialog"))
+            .expect("settings opener");
+        let end = src[open..]
+            .find(concat!("fn set_dock", "_icon"))
+            .map(|i| open + i)
+            .unwrap_or(src.len());
+        let body = &src[open..end];
+        assert!(
+            body.contains(concat!("runtime.", "unregister_all()")),
+            "opening Settings must unregister entry hotkeys so \
+             capturing the abort chord cannot launch a macro"
+        );
+        // Close paths: open panic, create failure, OK success,
+        // OK panic, Cancel, window X, show failure.
+        assert_eq!(
+            body.matches(concat!("close_settings", "_dialog(&state)"))
+                .count(),
+            7,
+            "every Settings close path must re-arm entry hotkeys"
         );
     }
 
