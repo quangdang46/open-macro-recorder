@@ -334,10 +334,15 @@ fn parse_args_from(argv: &[OsString], mut args: Args) -> Result<Parsed> {
     // ONLY positional it must not silently become the input —
     // `--hideplaybox false -o out.exe` in a directory holding a
     // file named `false` would compile that file with the flag
-    // set, the opposite of what was asked. An input genuinely
-    // named `true`/`false` still parses before the flag, after
-    // `--`, or after the `=value` spelling.
-    let mut stray_bool_value: Option<String> = None;
+    // set, the opposite of what was asked. `--force` takes no
+    // value at all, so a separate `true`/`false` after it is the
+    // same mistake with worse stakes (`--force false` compiled a
+    // same-named file WITH the overwrite prompt skipped). An
+    // input genuinely named `true`/`false` still parses before
+    // the flag, after `--`, or after the `=value` spelling. The
+    // flag is remembered with the token so the error can give
+    // the right spelling for each (`=false` vs no value at all).
+    let mut stray_bool_value: Option<(String, &'static str)> = None;
     let mut i = 0;
     // Option values must not swallow a following flag (`-o --runner x`
     // used to treat `--runner` as the output path). `inline_val`
@@ -475,14 +480,20 @@ fn parse_args_from(argv: &[OsString], mut args: Args) -> Result<Parsed> {
             Some((n, v)) if n.starts_with("--") => (n, Some(v)),
             _ => (arg, None),
         };
-        if inline_val.is_none()
-            && matches!(name, "--hideplaybox" | "--blockinput" | "--licensed")
-            && stray_bool_value.is_none()
-        {
-            if let Some(next) = argv.get(i + 1).and_then(|v| v.to_str()) {
-                let next = next.trim();
-                if next.eq_ignore_ascii_case("true") || next.eq_ignore_ascii_case("false") {
-                    stray_bool_value = Some(next.to_string());
+        if inline_val.is_none() && stray_bool_value.is_none() {
+            let stray_flag = match name {
+                "--hideplaybox" => Some("--hideplaybox"),
+                "--blockinput" => Some("--blockinput"),
+                "--licensed" => Some("--licensed"),
+                "--force" => Some("--force"),
+                _ => None,
+            };
+            if let Some(flag) = stray_flag {
+                if let Some(next) = argv.get(i + 1).and_then(|v| v.to_str()) {
+                    let next = next.trim();
+                    if next.eq_ignore_ascii_case("true") || next.eq_ignore_ascii_case("false") {
+                        stray_bool_value = Some((next.to_string(), flag));
+                    }
                 }
             }
         }
@@ -607,7 +618,16 @@ fn parse_args_from(argv: &[OsString], mut args: Args) -> Result<Parsed> {
             // The sole positional is the stray space-form value:
             // the user named no input, so say that instead of
             // compiling a same-named file (see `stray_bool_value`).
-            if let Some(stray) = &stray_bool_value {
+            if let Some((stray, flag)) = &stray_bool_value {
+                if *flag == "--force" {
+                    bail!(
+                        "unexpected argument `{0}` after `--force` \
+                         (`--force` does not take a value); missing \
+                         <input.mcr> (use `-- {0}` for an input file \
+                         named `{0}`)\n{USAGE}",
+                        app::bounded_display_line(stray)
+                    );
+                }
                 bail!(
                     "unexpected argument `{0}` after a boolean option \
                      (boolean options take =true/=false, not a separate \
@@ -621,7 +641,14 @@ fn parse_args_from(argv: &[OsString], mut args: Args) -> Result<Parsed> {
             // `--hideplaybox false in.mcr` leaves `false`
             // positional BEFORE the real input: name `false` as
             // the extra argument, not `in.mcr`.
-            if let Some(stray) = &stray_bool_value {
+            if let Some((stray, flag)) = &stray_bool_value {
+                if *flag == "--force" {
+                    bail!(
+                        "unexpected extra argument `{}` (`--force` \
+                         does not take a value)\n{USAGE}",
+                        app::bounded_display_line(stray)
+                    );
+                }
                 bail!(
                     "unexpected extra argument `{}` (boolean options \
                      take =true/=false, not a separate value)\n{USAGE}",
@@ -1789,6 +1816,45 @@ mod tests {
         ] {
             let a = args_of(parse(&parts).unwrap());
             assert_eq!(a.input, PathBuf::from("false"), "{parts:?}");
+        }
+    }
+
+    #[test]
+    fn force_space_value_is_not_the_input() {
+        // `--force` takes no value at all (`--force=false` is
+        // rejected as such), so a separate `true`/`false` after it
+        // is the same space-form mistake as after a boolean
+        // option — but it used to slip past the stray-value check:
+        // as the only positional it silently became the input
+        // (compiling a same-named file WITH the overwrite prompt
+        // skipped, the opposite of `--force false`), and with a
+        // real input after it the extra-argument error named the
+        // input instead of the stray token.
+        for parts in [
+            vec!["--force", "false", "-o", "out.exe"],
+            vec!["--force", "True", "-o", "out.exe"],
+        ] {
+            let err = parse(&parts).unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("`--force` does not take a value"),
+                "{parts:?}: {msg}"
+            );
+            assert!(msg.contains("missing <input.mcr>"), "{parts:?}: {msg}");
+        }
+        let err = parse(&["--force", "false", "in.mcr", "-o", "out.exe"]).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("unexpected extra argument `false`"), "{msg}");
+        assert!(msg.contains("`--force` does not take a value"), "{msg}");
+        // An input genuinely named `false` still parses before
+        // the flag and after `--`.
+        for parts in [
+            vec!["false", "--force", "-o", "out.exe"],
+            vec!["--force", "-o", "out.exe", "--", "false"],
+        ] {
+            let a = args_of(parse(&parts).unwrap());
+            assert_eq!(a.input, PathBuf::from("false"), "{parts:?}");
+            assert!(a.force, "{parts:?}");
         }
     }
 

@@ -1473,8 +1473,24 @@ fn repair_store_json(text: &str) -> Option<String> {
 /// `%AppData%` (Roaming) on Windows, `~/Library/Application Support` on
 /// macOS and `$XDG_CONFIG_HOME`/`~/.config` on Linux, matching
 /// `Environment.SpecialFolder.ApplicationData` semantics.
+///
+/// A relative result counts as no config directory: on Unix a
+/// relative (or `.`) `HOME` with no absolute `XDG_CONFIG_HOME`
+/// makes `BaseDirs` hand back a cwd-relative path, so every store
+/// rooted here (settings, recent, license, launcher, scheduler)
+/// would load from — and save into — whatever directory the app
+/// happened to be launched from, scattering copies and losing
+/// the user's real values between launches. Loads then fall back
+/// to defaults and saves report the missing directory instead,
+/// the same rule the Linux file-association registration applies
+/// to a relative `HOME`.
 pub fn config_dir() -> Option<PathBuf> {
-    directories::BaseDirs::new().map(|b| b.config_dir().join(APP_DIR_NAME))
+    absolute_config_dir(directories::BaseDirs::new().map(|b| b.config_dir().join(APP_DIR_NAME)))
+}
+
+/// Pure core of [`config_dir`]'s relative-path rejection.
+fn absolute_config_dir(dir: Option<PathBuf>) -> Option<PathBuf> {
+    dir.filter(|dir| dir.is_absolute())
 }
 
 pub fn settings_path() -> Option<PathBuf> {
@@ -7804,6 +7820,33 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir.join("data.json")
+    }
+
+    #[test]
+    fn relative_config_dir_counts_as_missing() {
+        // A relative `HOME` (or `.`) with no absolute
+        // `XDG_CONFIG_HOME` makes `BaseDirs` return a
+        // cwd-relative config path; accepting it would root
+        // every store under the launch directory instead of the
+        // user's config home. It must read as "no config
+        // directory", like a missing one, while an absolute
+        // path passes through untouched.
+        for relative in [
+            "relative/home/.config/OpenMacroRecorder",
+            "./.config/OpenMacroRecorder",
+            ".config/OpenMacroRecorder",
+            "",
+        ] {
+            assert_eq!(
+                absolute_config_dir(Some(PathBuf::from(relative))),
+                None,
+                "{relative:?}"
+            );
+        }
+        assert_eq!(absolute_config_dir(None), None);
+        let absolute = std::env::temp_dir().join("OpenMacroRecorder");
+        assert!(absolute.is_absolute());
+        assert_eq!(absolute_config_dir(Some(absolute.clone())), Some(absolute));
     }
 
     #[test]
