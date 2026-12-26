@@ -378,6 +378,111 @@ pub fn window_op_failure_warning(op: &str, title: &str, detail: &str) -> String 
     format!("{op} {title:?} failed: {detail}")
 }
 
+/// A CLOSE/SWITCH/MOVE WINDOW failure, split by cause so the host
+/// warns with the right hint: a refused op (elevated target,
+/// foreground lock) vs an `EnumDesktopWindows` failure that meant
+/// the caption was never even searched. Collapsing the second into
+/// the silent not-found no-op made a broken desktop session look
+/// like "window not open"; collapsing it into the first would
+/// blame elevation for an enumeration error. A merely not-found
+/// title stays a silent no-op on every backend.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WindowOpFailure {
+    /// The window was found but the OS refused the operation.
+    Refused(String),
+    /// The desktop windows could not be enumerated, so no window
+    /// was searched for at all.
+    EnumerationFailed(String),
+}
+
+impl WindowOpFailure {
+    pub fn message(&self) -> &str {
+        match self {
+            WindowOpFailure::Refused(msg) | WindowOpFailure::EnumerationFailed(msg) => msg,
+        }
+    }
+
+    pub fn is_enumeration_failure(&self) -> bool {
+        matches!(self, WindowOpFailure::EnumerationFailed(_))
+    }
+}
+
+/// [`WindowOpFailure::Refused`] from the op/title/detail triple.
+pub fn window_op_refused_failure(op: &str, title: &str, detail: &str) -> WindowOpFailure {
+    WindowOpFailure::Refused(window_op_failure_warning(op, title, detail))
+}
+
+/// [`WindowOpFailure::EnumerationFailed`]: names the op and the
+/// caption that was never searched, with the Win32 code.
+pub fn window_op_enumeration_failure(op: &str, title: &str, code: u32) -> WindowOpFailure {
+    WindowOpFailure::EnumerationFailed(format!(
+        "{op} {title:?} could not run: the desktop windows could not be \
+         enumerated (EnumDesktopWindows failed with code {code}) — this is \
+         not a \"window not found\" result; the command is a no-op until \
+         window enumeration works again"
+    ))
+}
+
+/// IF WINDOW EXISTS / WAIT FOR WINDOW enumeration failure. The
+/// throw itself is kept (a command error, not false-forever), but
+/// the message names the searched caption instead of surfacing
+/// the bare Win32 code alone.
+pub fn window_lookup_enumeration_failure(title: &str, code: u32) -> String {
+    format!(
+        "could not check whether window {title:?} exists: the desktop \
+         windows could not be enumerated (EnumDesktopWindows failed with \
+         code {code}) — this is not a \"window not found\" result"
+    )
+}
+
+/// Warn-once `(key, message)` for the edit-dialog window-picker
+/// list when enumeration fails: the combo keeps whatever titles
+/// were collected before the failure (possibly none) instead of
+/// silently looking like a desktop with no windows.
+pub fn window_list_enumeration_failure(code: u32) -> (&'static str, String) {
+    (
+        "windows-window-list-unavailable",
+        format!(
+            "the window list is unavailable (EnumDesktopWindows failed \
+             with code {code}) — window-picker lists may be incomplete, \
+             so type the window title by hand"
+        ),
+    )
+}
+
+/// IF PROCESS EXISTS / WAIT FOR PROCESS enumeration failure. The
+/// throw itself is kept (a command error, not false-forever), but
+/// the message names the searched process instead of surfacing
+/// the bare Toolhelp32 stage error alone. `detail` is the stage
+/// error from the snapshot walk.
+pub fn process_enumeration_failure(searched: Option<&str>, detail: &str) -> String {
+    match searched {
+        Some(name) => format!(
+            "could not check whether process {name:?} exists: the process \
+             list could not be enumerated ({detail}) — this is not a \
+             \"process not found\" result"
+        ),
+        None => format!(
+            "the process list could not be enumerated ({detail}) — this \
+             is not a \"process not found\" result"
+        ),
+    }
+}
+
+/// Warn-once `(key, message)` for the edit-dialog process-picker
+/// list when enumeration fails: an empty combo plus this warning
+/// instead of a panic escaping the UI thread or a silently empty
+/// list that looks like a machine with no processes.
+pub fn process_list_enumeration_failure(detail: &str) -> (&'static str, String) {
+    (
+        "windows-process-list-unavailable",
+        format!(
+            "the process list is unavailable ({detail}) — process-picker \
+             lists stay empty, so type the process name by hand"
+        ),
+    )
+}
+
 /// Interpret `SetThreadExecutionState`'s return value: it returns
 /// the PREVIOUS execution-state flags, and `0` when the call fails.
 /// A previous state is never legitimately `0` (a thread that never
@@ -1492,6 +1597,84 @@ mod tests {
             window_op_failure_warning("close window", "Admin Console", "Access is denied."),
             "close window \"Admin Console\" failed: Access is denied."
         );
+    }
+
+    #[test]
+    fn window_enumeration_failure_is_distinct_from_not_found() {
+        // CLOSE/SWITCH/MOVE: a failed EnumDesktopWindows used to be
+        // discarded, so the command silently no-opped exactly like a
+        // not-found title. The failure must surface as its own
+        // warn-once outcome naming the op and caption, while a
+        // refused op keeps its separate shape (elevated hint).
+        let failure = window_op_enumeration_failure("close window", "Admin Console", 5);
+        assert!(failure.is_enumeration_failure());
+        assert!(
+            failure.message().contains("close window"),
+            "{}",
+            failure.message()
+        );
+        assert!(
+            failure.message().contains("\"Admin Console\""),
+            "{}",
+            failure.message()
+        );
+        assert!(
+            failure.message().contains("code 5"),
+            "{}",
+            failure.message()
+        );
+        assert!(
+            failure.message().contains("not a \"window not found\""),
+            "{}",
+            failure.message()
+        );
+        let refused =
+            window_op_refused_failure("close window", "Admin Console", "Access is denied.");
+        assert!(!refused.is_enumeration_failure());
+        assert_eq!(
+            refused.message(),
+            "close window \"Admin Console\" failed: Access is denied."
+        );
+    }
+
+    #[test]
+    fn window_lookup_and_list_enumeration_failures_name_the_search() {
+        // IF WINDOW EXISTS / WAIT FOR WINDOW keep the throw (command
+        // error, not false-forever) but the message must name the
+        // searched caption instead of the bare Win32 code.
+        let msg = window_lookup_enumeration_failure("Admin Console", 5);
+        assert!(msg.contains("\"Admin Console\""), "{msg}");
+        assert!(
+            msg.contains("EnumDesktopWindows failed with code 5"),
+            "{msg}"
+        );
+        assert!(msg.contains("not a \"window not found\""), "{msg}");
+        // The picker list degrades to (partial) titles plus a
+        // warn-once key, not a silently empty combo.
+        let (key, msg) = window_list_enumeration_failure(5);
+        assert_eq!(key, "windows-window-list-unavailable");
+        assert!(msg.contains("window-picker"), "{msg}");
+        assert!(msg.contains("code 5"), "{msg}");
+    }
+
+    #[test]
+    fn process_enumeration_failure_names_the_searched_process() {
+        // IF PROCESS EXISTS / WAIT FOR PROCESS keep the throw, but
+        // a bare Toolhelp32 stage error does not say which process
+        // was being looked up.
+        let msg = process_enumeration_failure(
+            Some("notepad"),
+            "CreateToolhelp32Snapshot failed: Error(5)",
+        );
+        assert!(msg.contains("\"notepad\""), "{msg}");
+        assert!(msg.contains("CreateToolhelp32Snapshot"), "{msg}");
+        assert!(msg.contains("not a \"process not found\""), "{msg}");
+        // The process-picker list warns once instead of panicking
+        // out of the UI thread or showing a silently empty combo.
+        let (key, msg) = process_list_enumeration_failure("Process32FirstW failed: Error(5)");
+        assert_eq!(key, "windows-process-list-unavailable");
+        assert!(msg.contains("process-picker"), "{msg}");
+        assert!(msg.contains("Process32FirstW"), "{msg}");
     }
 
     #[test]

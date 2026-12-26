@@ -16,9 +16,13 @@ use crate::backends::process_match::{
     process_name_matches, process_name_matches_checked, process_name_matches_checked_warned,
     process_name_matches_warned,
 };
+use crate::backends::windows_pure::{
+    process_enumeration_failure, process_list_enumeration_failure,
+};
 
 /// All process names (without the ".exe" extension), like
-/// `Process.GetProcesses().Select(p => p.ProcessName)`.
+/// `Process.GetProcesses().Select(p => p.ProcessName)`, or the
+/// Toolhelp32 stage error when enumeration fails.
 ///
 /// RESIDUAL (needs Windows runtime verification): Toolhelp32 can report
 /// an EMPTY `szExeFile` for synthesized system processes (System/Idle —
@@ -28,17 +32,23 @@ use crate::backends::process_match::{
 /// `WAIT FOR PROCESS "System"`/`IF PROCESS EXISTS "Idle"` may behave
 /// differently than the specified. No special-casing was added — unverifiable
 /// on macOS; see docs/internal design notes.
-pub(crate) fn process_names() -> Vec<String> {
+pub(crate) fn process_names_checked() -> Result<Vec<String>, String> {
     let mut names = Vec::new();
     // SAFETY: snapshot handle is closed on all paths below.
     unsafe {
         // `Process.GetProcesses()` has no try/catch in
         // `FindProcessByName` — a snapshot failure propagates as a
-        // command error, not a silent "no processes".
-        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
-            .unwrap_or_else(|e| panic!("CreateToolhelp32Snapshot failed: {e:?}"));
+        // command error, not a silent "no processes". The checked
+        // form returns the stage error so each caller can shape it:
+        // the lookup paths panic naming the searched process, the
+        // picker list warns once instead of panicking on the UI
+        // thread.
+        let snap = match CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) {
+            Ok(snap) => snap,
+            Err(e) => return Err(format!("CreateToolhelp32Snapshot failed: {e:?}")),
+        };
         if snap.is_invalid() {
-            panic!("CreateToolhelp32Snapshot returned an invalid handle.");
+            return Err("CreateToolhelp32Snapshot returned an invalid handle.".to_string());
         }
         let mut entry = PROCESSENTRY32W {
             dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
@@ -49,7 +59,8 @@ pub(crate) fn process_names() -> Vec<String> {
         // scan cleanly. A transient snapshot error must surface as a
         // command error, not a silent partial/empty process list.
         if let Err(e) = Process32FirstW(snap, &mut entry) {
-            panic!("Process32FirstW failed: {e:?}");
+            let _ = CloseHandle(snap);
+            return Err(format!("Process32FirstW failed: {e:?}"));
         }
         loop {
             // NUL-terminated UTF-16 decode + `Process.ProcessName`
@@ -65,12 +76,33 @@ pub(crate) fn process_names() -> Vec<String> {
                 Err(e) if e.code() == windows::core::HRESULT::from_win32(ERROR_NO_MORE_FILES.0) => {
                     break
                 }
-                Err(e) => panic!("Process32NextW failed: {e:?}"),
+                Err(e) => {
+                    let _ = CloseHandle(snap);
+                    return Err(format!("Process32NextW failed: {e:?}"));
+                }
             }
         }
         let _ = CloseHandle(snap);
     }
-    names
+    Ok(names)
+}
+
+/// Process names for a lookup of `searched`: an enumeration failure
+/// panics naming the searched process (the specified
+/// `Process.GetProcesses()` throw, surfaced as a command error by
+/// the playback `catch_unwind`) instead of the bare Toolhelp32
+/// stage error, and never as a silent "process not found".
+fn process_names_for_lookup(searched: &str) -> Vec<String> {
+    match process_names_checked() {
+        Ok(names) => names,
+        Err(detail) => panic!("{}", process_enumeration_failure(Some(searched), &detail)),
+    }
+}
+
+/// Warn-once `(key, message)` for a failed picker-list enumeration
+/// (see [`process_names_checked`]).
+pub(crate) fn process_names_failure_warning(detail: &str) -> (&'static str, String) {
+    process_list_enumeration_failure(detail)
 }
 
 /// `Host.ProcessExists` — the shared three-stage matcher in
@@ -79,7 +111,11 @@ pub(crate) fn process_names() -> Vec<String> {
 /// ONCE up front and uses the stripped name for ALL THREE passes.
 /// `PlatformHost::process_exists`.
 pub fn process_exists(process_name: &str, treat_as_regex: bool) -> bool {
-    process_name_matches(&process_names(), process_name, treat_as_regex)
+    process_name_matches(
+        &process_names_for_lookup(process_name),
+        process_name,
+        treat_as_regex,
+    )
 }
 
 /// Playback variant: an unevaluatable pattern warns through the
@@ -89,37 +125,44 @@ pub fn process_exists_warned(
     treat_as_regex: bool,
     warn: &dyn Fn(&str, String),
 ) -> bool {
-    process_name_matches_warned(&process_names(), process_name, treat_as_regex, Some(warn))
+    process_name_matches_warned(
+        &process_names_for_lookup(process_name),
+        process_name,
+        treat_as_regex,
+        Some(warn),
+    )
 }
 
 /// `PlatformHost::process_exists_checked` — the non-panicking variant
 /// for the edit dialog's Test button (`btnTest_Click` catch-all).
-/// `process_names()` panics on Toolhelp32 failure (the specified
-/// `Process.GetProcesses()` throw propagates); the checked variant must
-/// honor the `Option` contract — panic -> `None`, same as the trait
-/// default's `catch_unwind`.
+/// A Toolhelp32 failure honors the `Option` contract as `None`
+/// (could-not-determine, distinguishable from not-found `Some(false)`);
+/// the matcher itself stays behind `catch_unwind` like the trait
+/// default.
 pub fn process_exists_checked(process_name: &str, treat_as_regex: bool) -> Option<bool> {
+    let names = process_names_checked().ok()?;
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        process_name_matches_checked(&process_names(), process_name, treat_as_regex)
+        process_name_matches_checked(&names, process_name, treat_as_regex)
     }))
     .ok()
     .flatten()
 }
 
-/// Playback variant of [`process_exists_checked`]: same `None`
-/// contract, GUI warning sink for an unevaluatable pattern.
+/// Playback variant of [`process_exists_checked`]: `None` means an
+/// unevaluatable pattern ONLY (the command layer reports it as an
+/// invalid regular expression), GUI warning sink for that pattern.
+/// An enumeration failure must not collapse into that `None` — it
+/// panics naming the searched process, so the playback
+/// `catch_unwind` reports the real cause instead of blaming the
+/// pattern, and never as a silent not-found.
 pub fn process_exists_checked_warned(
     process_name: &str,
     treat_as_regex: bool,
     warn: &dyn Fn(&str, String),
 ) -> Option<bool> {
+    let names = process_names_for_lookup(process_name);
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        process_name_matches_checked_warned(
-            &process_names(),
-            process_name,
-            treat_as_regex,
-            Some(warn),
-        )
+        process_name_matches_checked_warned(&names, process_name, treat_as_regex, Some(warn))
     }))
     .ok()
     .flatten()

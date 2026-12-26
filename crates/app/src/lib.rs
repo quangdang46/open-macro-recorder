@@ -278,7 +278,10 @@ pub const MAX_RUNNER_TEMPLATE_BYTES: u64 = 512 * 1024 * 1024;
 /// without it the largest template plus the largest payload framed
 /// into an exe 57 bytes over this cap, so compile could report
 /// success for a file the runner then refused to read back.
-const MAX_PAYLOAD_FILE_BYTES: u64 = eng::mcr::MAX_MACRO_FILE_BYTES
+/// Public so a caller that must ask before overwriting (the compile
+/// CLI's prompt) can run [`ensure_compile_within_reader_cap`] with
+/// the real bound before asking.
+pub const MAX_COMPILED_EXE_BYTES: u64 = eng::mcr::MAX_MACRO_FILE_BYTES
     + MAX_RUNNER_TEMPLATE_BYTES
     + PAYLOAD_MAGIC.len() as u64
     + PAYLOAD_LEN_SIZE as u64;
@@ -376,11 +379,11 @@ fn read_macro_bytes_capped(path: &Path, cap: u64) -> std::io::Result<Vec<u8>> {
 /// Read a runnable payload file's bytes (`--play <file>`,
 /// `openrecorder-run <file>`): plain macro / `.mcrpack` text under
 /// the engine macro cap, a compiled exe under
-/// [`MAX_PAYLOAD_FILE_BYTES`] (template + framing + payload). The executable
+/// [`MAX_COMPILED_EXE_BYTES`] (template + framing + payload). The executable
 /// magic sniff is the same gate [`payload_from_bytes`] applies, so a
 /// text file can never claim the larger exe allowance.
 pub fn read_payload_file_bytes(path: &Path) -> std::io::Result<Vec<u8>> {
-    read_payload_bytes_capped(path, eng::mcr::MAX_MACRO_FILE_BYTES, MAX_PAYLOAD_FILE_BYTES)
+    read_payload_bytes_capped(path, eng::mcr::MAX_MACRO_FILE_BYTES, MAX_COMPILED_EXE_BYTES)
 }
 
 /// [`read_payload_file_bytes`] with explicit caps (test seam).
@@ -1228,7 +1231,7 @@ pub fn compile_commands_with_expectation_and_template(
 
 /// Reject a compiled exe the runner's capped payload read would
 /// refuse: template + framing + payload must fit
-/// [`MAX_PAYLOAD_FILE_BYTES`]. The template read and the macro
+/// [`MAX_COMPILED_EXE_BYTES`]. The template read and the macro
 /// input read are each capped, but their sum is not the whole
 /// story — a payload serialized from an in-memory document (the
 /// UI compile path) has no file-size cap at all, and a pre-read
@@ -1258,6 +1261,51 @@ fn ensure_compiled_exe_within_reader_cap(
     Ok(())
 }
 
+/// The commands a compile actually embeds: the trial cap truncates
+/// an unlicensed build to the first [`TRIAL_COMMAND_LIMIT`]. Shared
+/// by the compile itself and the pre-prompt size check below so the
+/// two can never disagree about which payload is being sized — a
+/// check over the untruncated list would refuse compiles the trial
+/// cap would have made fit.
+fn compiled_slice(commands: &[eng::SharedCommand], licensed: bool) -> &[eng::SharedCommand] {
+    if !licensed && commands.len() > TRIAL_COMMAND_LIMIT {
+        &commands[..TRIAL_COMMAND_LIMIT]
+    } else {
+        commands
+    }
+}
+
+/// Reject, before anything is asked or written, a compile whose
+/// framed exe would exceed what the runner will read back: the
+/// `template_len` runner template plus framing plus the payload
+/// serialized from `commands` (trial-truncated exactly as the
+/// compile embeds it) must fit `cap` — pass
+/// [`MAX_COMPILED_EXE_BYTES`].
+///
+/// Split out for callers that must ask before overwriting: the
+/// compile CLI runs this after validating the template and BEFORE
+/// its overwrite prompt, so an oversize compile fails with the
+/// size error instead of asking the user to confirm replacing the
+/// existing output and only then failing. Nothing is touched
+/// either way — the compile's own guard runs before the tmp write
+/// and rename, so the existing output was never clobbered; this
+/// check only moves the failure ahead of the question.
+/// [`compile_commands`] re-checks against the real cap before
+/// writing regardless, so a caller passing a wrong `cap` here
+/// cannot emit an unreadable exe. `cap` is explicit so tests can
+/// pin the boundary without allocating hundreds of megabytes.
+pub fn ensure_compile_within_reader_cap(
+    commands: &[eng::SharedCommand],
+    output: &Path,
+    template_len: usize,
+    settings: &eng::CompiledExeSettings,
+    licensed: bool,
+    cap: u64,
+) -> Result<()> {
+    let payload = eng::serialize_with_trailer(compiled_slice(commands, licensed), settings);
+    ensure_compiled_exe_within_reader_cap(output, template_len, payload.len(), cap)
+}
+
 fn compile_commands_inner(
     commands: &[eng::SharedCommand],
     output: &Path,
@@ -1268,12 +1316,8 @@ fn compile_commands_inner(
     pre_read_template: Option<&[u8]>,
 ) -> Result<CompileReport> {
     let total_commands = commands.len();
-    let truncated = !licensed && total_commands > TRIAL_COMMAND_LIMIT;
-    let compiled = if truncated {
-        &commands[..TRIAL_COMMAND_LIMIT]
-    } else {
-        commands
-    };
+    let compiled = compiled_slice(commands, licensed);
+    let truncated = compiled.len() < total_commands;
 
     // `-o` naming the runner template would overwrite it with
     // template+payload, corrupting every future compile (and making a
@@ -1356,7 +1400,7 @@ fn compile_commands_inner(
         output,
         template.len(),
         payload.len(),
-        MAX_PAYLOAD_FILE_BYTES,
+        MAX_COMPILED_EXE_BYTES,
     )?;
 
     let exe = append_payload(template, payload.as_bytes());
@@ -4064,8 +4108,8 @@ mod tests {
             + PAYLOAD_MAGIC.len() as u64
             + PAYLOAD_LEN_SIZE as u64;
         assert!(
-            MAX_PAYLOAD_FILE_BYTES >= framed,
-            "reader cap {MAX_PAYLOAD_FILE_BYTES} < framed maximum {framed}"
+            MAX_COMPILED_EXE_BYTES >= framed,
+            "reader cap {MAX_COMPILED_EXE_BYTES} < framed maximum {framed}"
         );
 
         // The compile-side guard enforces the same bound on the
@@ -4088,6 +4132,36 @@ mod tests {
             ensure_compiled_exe_within_reader_cap(out, usize::MAX, usize::MAX, u64::MAX - 1)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn compile_size_precheck_sizes_the_trial_truncated_payload() {
+        // The pre-prompt size check must size the payload the
+        // compile actually embeds: an unlicensed build truncates
+        // to the trial cap first, so commands past it cannot make
+        // the check refuse a compile that would have fit — and a
+        // licensed build of the same list is sized whole.
+        let settings = eng::CompiledExeSettings::default();
+        let text = "DELAY : 1\n".repeat(TRIAL_COMMAND_LIMIT + 5);
+        let commands = eng::mcr::parse_commands(&text).unwrap();
+        assert_eq!(commands.len(), TRIAL_COMMAND_LIMIT + 5);
+        let out = Path::new("out.exe");
+        let framing = (PAYLOAD_MAGIC.len() + PAYLOAD_LEN_SIZE) as u64;
+        let truncated_payload =
+            eng::serialize_with_trailer(&commands[..TRIAL_COMMAND_LIMIT], &settings);
+        let cap = 100 + framing + truncated_payload.len() as u64;
+
+        // Exactly at the cap with the truncated payload: fits
+        // unlicensed, one byte less of cap refuses.
+        ensure_compile_within_reader_cap(&commands, out, 100, &settings, false, cap).unwrap();
+        let err =
+            ensure_compile_within_reader_cap(&commands, out, 100, &settings, false, cap - 1)
+                .unwrap_err();
+        assert!(format!("{err:#}").contains("too large"), "{err:#}");
+        // Licensed, the same cap is too small: all commands embed.
+        let err = ensure_compile_within_reader_cap(&commands, out, 100, &settings, true, cap)
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("too large"), "{err:#}");
     }
 
     /// Streamed sources are bounded, non-regular non-FIFO sources

@@ -20,8 +20,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::backends::window_title::{window_title_from_utf16, MAX_WINDOW_TITLE_UTF16_UNITS};
 use crate::backends::windows_pure::{
-    build_matcher, show_cmd_to_window_state, window_op_failure_warning, window_state_show_cmd,
-    TitleMatcher,
+    build_matcher, show_cmd_to_window_state, window_list_enumeration_failure,
+    window_lookup_enumeration_failure, window_op_enumeration_failure, window_op_refused_failure,
+    window_state_show_cmd, TitleMatcher, WindowOpFailure,
 };
 use crate::primitives::Rect;
 
@@ -185,13 +186,17 @@ fn find_window_handle(class: &str, name: Option<&str>) -> HWND {
 /// success flag — `NULL` `hDesktop` matches the specified `IntPtr.Zero`
 ///.
 ///
-/// behaviour compatibility split:
-/// - `GetHWndByCaption` DISCARDS `EnumDesktopWindows`'s
-///   return — CLOSE/SWITCH/MOVE WINDOW silently no-op on enum failure.
-///   `find_window_by_title` therefore ignores this `Result`.
-/// - `GetDesktopWindowsTitles` THROWS
-///   `Exception("EnumDesktopWindows failed with code N.")` — the
-///   titles/`WindowExists` callers go through [`enum_windows_or_panic`].
+/// Callers split on the `Result`:
+/// - `GetDesktopWindowsTitles` THROWS on enum failure — the
+///   `WindowExists` caller keeps that throw (a command error, not
+///   false-forever), with the searched caption in the message.
+/// - `GetHWndByCaption` DISCARDS the return, so CLOSE/SWITCH/MOVE
+///   WINDOW silently no-opped on enum failure, indistinguishable
+///   from a not-found title. Those callers now surface the failure
+///   as a warn-once [`WindowOpFailure::EnumerationFailed`] instead
+///   (the op itself still no-ops; a not-found title stays silent).
+/// - The window-picker list keeps the titles collected before the
+///   failure and warns once, instead of a silently empty combo.
 fn enum_windows(ctx: &mut EnumCtx<'_>) -> Result<(), u32> {
     let ptr = ctx as *mut EnumCtx;
     // SAFETY: ctx outlives the call; the callback only touches it.
@@ -206,19 +211,11 @@ fn enum_windows(ctx: &mut EnumCtx<'_>) -> Result<(), u32> {
     Ok(())
 }
 
-/// `WinApi.GetDesktopWindowsTitles`'s throw path: panic AFTER the call
-/// returns (the callback already ran) so it reaches the playback
-/// engine's `catch_unwind`, same pattern as the invalid-regex panic in
-/// `find_window_by_title`.
-fn enum_windows_or_panic(ctx: &mut EnumCtx<'_>) {
-    if let Err(code) = enum_windows(ctx) {
-        panic!("EnumDesktopWindows failed with code {code}.");
-    }
-}
-
 /// Titles of all visible top-level windows with a non-empty title —
-/// `Host.GetWindowTitles`.
-pub fn window_titles() -> Vec<String> {
+/// `Host.GetWindowTitles`, plus the enumeration error code when
+/// `EnumDesktopWindows` failed partway (the titles collected before
+/// the failure are still returned).
+pub fn window_titles_checked() -> (Vec<String>, Option<u32>) {
     let mut ctx = EnumCtx {
         matcher: None,
         warn: None,
@@ -230,11 +227,17 @@ pub fn window_titles() -> Vec<String> {
     // THROWS on enum failure, surfaced as a command error by the playback
     // engine's `catch_unwind`), this feeds the window-picker combos,
     // which the UI populates on its own thread — a panic here would escape
-    // the engine entirely. An enum failure therefore degrades to an empty
-    // list; the user can still type a title by hand. `GetHWndByCaption`
-    // (via `find_window_by_title`) discards the same failure.
-    let _ = enum_windows(&mut ctx);
-    ctx.titles
+    // the engine entirely. An enum failure therefore degrades to the
+    // partial list plus a warn-once GUI warning from the host; the user
+    // can still type a title by hand.
+    let failure = enum_windows(&mut ctx).err();
+    (ctx.titles, failure)
+}
+
+/// Warn-once `(key, message)` for a failed picker-list enumeration
+/// (see [`window_titles_checked`]).
+pub fn window_titles_failure_warning(code: u32) -> (&'static str, String) {
+    window_list_enumeration_failure(code)
 }
 
 /// `Host.GetForegroundWindowTitle` — "" becomes `None` for the trait's
@@ -311,7 +314,15 @@ pub fn window_exists(
         found: HWND::default(),
         invalid_regex_hit: false,
     };
-    enum_windows_or_panic(&mut ctx);
+    if let Err(code) = enum_windows(&mut ctx) {
+        // Panic AFTER the call returns (the callback already ran) so
+        // it reaches the playback engine's `catch_unwind`, same
+        // pattern as the invalid-regex panic in
+        // `find_window_by_title_checked`. The message names the
+        // searched caption — the bare Win32 code alone did not say
+        // which lookup failed.
+        panic!("{}", window_lookup_enumeration_failure(title, code));
+    }
     let regex = if treat_as_regex {
         match crate::command::build_window_exists_regex(title) {
             Some(re) => Some(re),
@@ -325,13 +336,18 @@ pub fn window_exists(
     })
 }
 
-/// `FindWindowByTitle` — `None` when nothing matches.
-pub fn find_window_by_title(
+/// `FindWindowByTitle` — `Ok(None)` when nothing matches, `Err(code)`
+/// when `EnumDesktopWindows` failed and no match had been collected
+/// before the failure (a match collected before a partway failure is
+/// still used, as the specified's discarded return used `_foundHwd`).
+/// A stop landing during enumeration is `Ok(None)`: the aborted
+/// command performs no window op and raises no warning.
+pub fn find_window_by_title_checked(
     title: &str,
     treat_as_regex: bool,
     warn: crate::dotnet_regex::RegexWarningSink<'_>,
     is_stopped: &dyn Fn() -> bool,
-) -> Option<HWND> {
+) -> Result<Option<HWND>, u32> {
     let mut ctx = EnumCtx {
         matcher: Some(build_matcher(title, treat_as_regex)),
         warn,
@@ -341,8 +357,10 @@ pub fn find_window_by_title(
     };
     // `GetHWndByCaption` discards the `EnumDesktopWindows` return —
     // on enum failure `_foundHwd` stays 0 and the command silently
-    // no-ops. Only the titles path throws.
-    let _ = enum_windows(&mut ctx);
+    // no-ops, exactly like a not-found title. Keep the failure so
+    // the caller can warn once instead (see the `Err` arm below);
+    // the op itself still no-ops.
+    let enum_failure = enum_windows(&mut ctx).err();
     // `Regex.IsMatch` throws `ArgumentException` on the first
     // non-empty titled window — surface it here (outside the FFI
     // callback) so it reaches the playback engine's `catch_unwind`.
@@ -358,37 +376,47 @@ pub fn find_window_by_title(
         // Stop landed during enumeration: no match, so the
         // caller performs no window op after the abort (and an
         // invalid pattern stays silent instead of popping the
-        // error dialog for the aborted command).
-        return None;
+        // error dialog for the aborted command). An enumeration
+        // failure racing the stop stays silent too.
+        return Ok(None);
     }
-    if ctx.found.is_invalid() {
-        None
-    } else {
-        Some(ctx.found)
+    if !ctx.found.is_invalid() {
+        return Ok(Some(ctx.found));
+    }
+    match enum_failure {
+        // The caption was never (fully) searched — distinguishable
+        // from the not-found `Ok(None)` below.
+        Some(code) => Err(code),
+        None => Ok(None),
     }
 }
 
 /// `CloseWindowByTitle` — `PostMessage(WM_CLOSE)`. Returns the
-/// failure message when the window was found but the post was
-/// refused (UIPI: an elevated target rejects messages from a
-/// non-elevated macro) so the caller can warn once instead of
-/// playback silently continuing against a window that never
-/// closed. A not-found title is `None` — a silent no-op on every
-/// backend.
+/// failure when the window was found but the post was refused
+/// (UIPI: an elevated target rejects messages from a non-elevated
+/// macro), or when the desktop windows could not be enumerated so
+/// the caption was never searched — so the caller can warn once
+/// instead of playback silently continuing against a window that
+/// never closed. A not-found title is `None` — a silent no-op on
+/// every backend.
 pub fn close_window_by_title(
     title: &str,
     treat_as_regex: bool,
     warn: crate::dotnet_regex::RegexWarningSink<'_>,
     is_stopped: &dyn Fn() -> bool,
-) -> Option<String> {
-    let hwnd = find_window_by_title(title, treat_as_regex, warn, is_stopped)?;
+) -> Option<WindowOpFailure> {
+    let hwnd = match find_window_by_title_checked(title, treat_as_regex, warn, is_stopped) {
+        Ok(Some(hwnd)) => hwnd,
+        Ok(None) => return None,
+        Err(code) => return Some(window_op_enumeration_failure("close window", title, code)),
+    };
     if is_stopped() {
         return None;
     }
     // SAFETY: posting to a valid top-level window handle.
     match unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) } {
         Ok(()) => None,
-        Err(e) => Some(window_op_failure_warning(
+        Err(e) => Some(window_op_refused_failure(
             "close window",
             title,
             &e.to_string(),
@@ -397,8 +425,9 @@ pub fn close_window_by_title(
 }
 
 /// `SwitchToWndByCaption` — `WinApi.SwitchToWindow`. Returns the
-/// failure message when the window was found but never became the
-/// foreground window (foreground lock, elevated target), so the
+/// failure when the window was found but never became the
+/// foreground window (foreground lock, elevated target), or when
+/// enumeration failed so the caption was never searched — so the
 /// following keystrokes are not silently typed into the wrong
 /// window. A not-found title is `None`, like CLOSE.
 pub fn switch_to_window_by_title(
@@ -406,15 +435,25 @@ pub fn switch_to_window_by_title(
     treat_as_regex: bool,
     warn: crate::dotnet_regex::RegexWarningSink<'_>,
     is_stopped: &dyn Fn() -> bool,
-) -> Option<String> {
-    let hwnd = find_window_by_title(title, treat_as_regex, warn, is_stopped)?;
+) -> Option<WindowOpFailure> {
+    let hwnd = match find_window_by_title_checked(title, treat_as_regex, warn, is_stopped) {
+        Ok(Some(hwnd)) => hwnd,
+        Ok(None) => return None,
+        Err(code) => {
+            return Some(window_op_enumeration_failure(
+                "switch to window",
+                title,
+                code,
+            ))
+        }
+    };
     if is_stopped() {
         return None;
     }
     if switch_to_window(hwnd) {
         None
     } else {
-        Some(window_op_failure_warning(
+        Some(window_op_refused_failure(
             "switch to window",
             title,
             "the window did not become the foreground window",
@@ -489,11 +528,12 @@ fn switch_to_window(hwnd: HWND) -> bool {
 /// resize leg re-enumerates and may last-match a DIFFERENT same-titled
 /// window — reproduced here: `rect.is_some()` is exactly the State==0
 /// gate (the command layer only passes `Some` for state 0).
-/// Returns the failure message when the rect leg's `SetWindowPos`
-/// was refused (UIPI/elevated target), for the caller's one-time
-/// warning. The state leg's `ShowWindow` returns the PREVIOUS
-/// visibility, not success, so it has no failure to report; a
-/// not-found title is `None`, like CLOSE/SWITCH.
+/// Returns the failure when the rect leg's `SetWindowPos` was
+/// refused (UIPI/elevated target), or when either enumeration pass
+/// failed so a leg never searched for the caption, for the
+/// caller's one-time warning. The state leg's `ShowWindow` returns
+/// the PREVIOUS visibility, not success, so it has no failure to
+/// report; a not-found title is `None`, like CLOSE/SWITCH.
 pub fn set_window_rect_by_title(
     title: &str,
     treat_as_regex: bool,
@@ -501,13 +541,21 @@ pub fn set_window_rect_by_title(
     rect: Option<Rect>,
     warn: crate::dotnet_regex::RegexWarningSink<'_>,
     is_stopped: &dyn Fn() -> bool,
-) -> Option<String> {
-    // Pass 1 (`SetWindowStateWindowByCaption`): a `None` here only skips
-    // the `ShowWindow` — C# still falls through to `ResizeWindowByCaption`,
-    // whose own `GetHWndByCaption` is pass 2 below (w8-window-ops F1: it
-    // runs unconditionally, so a window appearing in the µs-gap between
-    // the two enums still gets `SetWindowPos` with no state change).
-    if let Some(hwnd) = find_window_by_title(title, treat_as_regex, warn, is_stopped) {
+) -> Option<WindowOpFailure> {
+    // Pass 1 (`SetWindowStateWindowByCaption`): a not-found here only
+    // skips the `ShowWindow` — C# still falls through to
+    // `ResizeWindowByCaption`, whose own `GetHWndByCaption` is pass 2
+    // below (w8-window-ops F1: it runs unconditionally, so a window
+    // appearing in the µs-gap between the two enums still gets
+    // `SetWindowPos` with no state change). An enumeration failure
+    // is remembered: if no later leg reports a refusal, it is the
+    // failure the caller warns about (the state leg never ran).
+    let mut enum_failure: Option<u32> = None;
+    let pass1 = find_window_by_title_checked(title, treat_as_regex, warn, is_stopped);
+    if let Err(code) = pass1 {
+        enum_failure = Some(code);
+    }
+    if let Ok(Some(hwnd)) = pass1 {
         if is_stopped() {
             return None;
         }
@@ -526,7 +574,16 @@ pub fn set_window_rect_by_title(
             return None;
         }
         // Second `EnumDesktopWindows` pass — see the doc comment.
-        let hwnd = find_window_by_title(title, treat_as_regex, warn, is_stopped)?;
+        let hwnd = match find_window_by_title_checked(title, treat_as_regex, warn, is_stopped) {
+            Ok(Some(hwnd)) => hwnd,
+            // Not found on the resize leg: a pass-1 enumeration
+            // failure still means the state leg never searched.
+            Ok(None) => {
+                return enum_failure
+                    .map(|code| window_op_enumeration_failure("move window", title, code))
+            }
+            Err(code) => return Some(window_op_enumeration_failure("move window", title, code)),
+        };
         if is_stopped() {
             return None;
         }
@@ -542,14 +599,20 @@ pub fn set_window_rect_by_title(
                 SWP_SHOWWINDOW,
             )
         } {
-            return Some(window_op_failure_warning(
+            return Some(window_op_refused_failure(
                 "move window",
                 title,
                 &e.to_string(),
             ));
         }
     }
-    None
+    // No refusal: a pass-1 enumeration failure (state leg skipped,
+    // resize leg absent or landed) is still reported, stop-gated
+    // by the caller like every window-op failure.
+    if is_stopped() {
+        return None;
+    }
+    enum_failure.map(|code| window_op_enumeration_failure("move window", title, code))
 }
 
 /// `WinApi.GetHWndByCaption` + `GetWindowState` + `GetWndPosition` —
@@ -561,9 +624,16 @@ pub fn set_window_rect_by_title(
 /// `showCmd`, e.g. a window minimized while another app held
 /// foreground).
 /// `GetWndPosition` is `GetWindowRect` as (left, top, right, bottom)
-/// edges. `None` when no window matches or the rect query fails.
-pub fn window_info_by_title(caption: &str) -> Option<(i32, Rect)> {
-    let hwnd = find_window_by_title(caption, false, None, &|| false)?;
+/// edges. `Ok(None)` when no window matches; `Err(code)` when the
+/// desktop windows could not be enumerated, so the caption was
+/// never searched (the host warns once instead of the form
+/// silently zeroing its fields like a not-found caption).
+pub fn window_info_by_title(caption: &str) -> Result<Option<(i32, Rect)>, u32> {
+    let hwnd = match find_window_by_title_checked(caption, false, None, &|| false) {
+        Ok(Some(hwnd)) => hwnd,
+        Ok(None) => return Ok(None),
+        Err(code) => return Err(code),
+    };
     // SAFETY: `hwnd` is a live top-level window from EnumDesktopWindows; all
     // three queries are plain Win32 reads.
     unsafe {
@@ -586,7 +656,7 @@ pub fn window_info_by_title(caption: &str) -> Option<(i32, Rect)> {
         } else {
             Rect::EMPTY
         };
-        Some((state, rect))
+        Ok(Some((state, rect)))
     }
 }
 
@@ -594,16 +664,21 @@ pub fn window_info_by_title(caption: &str) -> Option<(i32, Rect)> {
 mod tests {
     use super::*;
 
-    /// ENG-9: `window_titles` feeds the window-picker combos, which the
-    /// UI populates on its own thread — an `EnumDesktopWindows` failure
-    /// must degrade to an empty list, never panic out of the engine
-    /// (contrast `window_exists`, whose playback path keeps the specified
-    /// `GetDesktopWindowsTitles` throw so the playback `catch_unwind`
-    /// reports it as a command error). Runs on Windows only; on a
-    /// healthy desktop this just returns the live titles.
+    /// ENG-9: `window_titles_checked` feeds the window-picker combos,
+    /// which the UI populates on its own thread — an
+    /// `EnumDesktopWindows` failure must degrade to the partial list
+    /// plus an error code for the host's warn-once warning, never
+    /// panic out of the engine (contrast `window_exists`, whose
+    /// playback path keeps the specified `GetDesktopWindowsTitles`
+    /// throw so the playback `catch_unwind` reports it as a command
+    /// error). Runs on Windows only; on a healthy desktop this just
+    /// returns the live titles with no failure code.
     #[test]
     fn window_titles_never_panics() {
-        let titles = window_titles();
+        let (titles, failure) = window_titles_checked();
         assert!(titles.iter().all(|t| !t.is_empty()));
+        if failure.is_none() {
+            assert!(window_titles_failure_warning(5).1.contains("code 5"));
+        }
     }
 }

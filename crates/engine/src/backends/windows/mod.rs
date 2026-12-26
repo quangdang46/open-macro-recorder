@@ -232,30 +232,50 @@ impl WindowsHost {
 
     /// CLOSE/SWITCH/MOVE WINDOW failure surface: the window was
     /// found but the OS refused the operation (an elevated target
-    /// rejecting a non-elevated macro, the foreground lock). The
-    /// results used to be discarded entirely, so playback carried
-    /// on against a window that never closed/switched/moved.
-    /// Queue a one-time backend warning (GUI + stderr), shared
-    /// across the three ops so one elevation mismatch warns once —
-    /// the macOS arm's `macos-window-ops` pattern. A merely
-    /// not-found title stays a silent no-op, like every backend.
-    fn warn_window_op_failure(&self, failure: Option<String>, is_stopped: &dyn Fn() -> bool) {
+    /// rejecting a non-elevated macro, the foreground lock), or
+    /// the desktop windows could not be enumerated so the caption
+    /// was never searched. The results used to be discarded
+    /// entirely, so playback carried on against a window that
+    /// never closed/switched/moved — an enumeration failure
+    /// indistinguishable from a not-found title. Queue a one-time
+    /// backend warning (GUI + stderr): refusals share one key
+    /// across the three ops so one elevation mismatch warns once
+    /// (the macOS arm's `macos-window-ops` pattern), enumeration
+    /// failures warn under their own key without the elevation
+    /// hint. A merely not-found title stays a silent no-op, like
+    /// every backend.
+    fn warn_window_op_failure(
+        &self,
+        failure: Option<pure::WindowOpFailure>,
+        is_stopped: &dyn Fn() -> bool,
+    ) {
         if failure.is_none() {
-            // The op landed: a later refusal warns again instead
-            // of staying latched for the host's lifetime.
+            // The op landed (or the title was genuinely not found
+            // after a successful enumeration): a later failure
+            // warns again instead of staying latched for the
+            // host's lifetime.
             self.forget_backend_warning_key("windows-window-ops");
+            self.forget_backend_warning_key("windows-window-enumeration-unavailable");
         }
-        // A refusal racing a stop stays silent: no warning dialog
+        // A failure racing a stop stays silent: no warning dialog
         // for the aborted command, and the dedup slot survives
-        // for the next unstopped refusal.
-        if let Some(msg) = failure.filter(|_| !is_stopped()) {
-            self.queue_backend_warning(
-                "windows-window-ops",
-                format!(
-                    "{msg} — the target window may be running elevated; \
-                     run this app elevated too, or close/switch/move it manually"
-                ),
-            );
+        // for the next unstopped failure.
+        if let Some(failure) = failure.filter(|_| !is_stopped()) {
+            if failure.is_enumeration_failure() {
+                self.queue_backend_warning(
+                    "windows-window-enumeration-unavailable",
+                    failure.message().to_string(),
+                );
+            } else {
+                self.queue_backend_warning(
+                    "windows-window-ops",
+                    format!(
+                        "{} — the target window may be running elevated; \
+                         run this app elevated too, or close/switch/move it manually",
+                        failure.message()
+                    ),
+                );
+            }
         }
     }
 }
@@ -640,7 +660,19 @@ impl PlatformHost for WindowsHost {
     // ---- windows ----
 
     fn window_titles(&self) -> Vec<String> {
-        window::window_titles()
+        // A failed enumeration would silently leave the
+        // window-picker combos empty (or partial); warn once
+        // instead, and forget the warning after a clean list so a
+        // later failure warns again.
+        let (titles, failure) = window::window_titles_checked();
+        match failure {
+            Some(code) => {
+                let (key, msg) = window::window_titles_failure_warning(code);
+                self.queue_backend_warning(key, msg);
+            }
+            None => self.forget_backend_warning_key("windows-window-list-unavailable"),
+        }
+        titles
     }
     fn foreground_window_title(&self) -> Option<String> {
         window::foreground_window_title()
@@ -765,7 +797,23 @@ impl PlatformHost for WindowsHost {
     }
     /// `WinApi.GetHWndByCaption` + `GetWindowState` + `GetWndPosition`.
     fn window_info_by_title(&self, caption: &str) -> Option<(i32, Rect)> {
-        window::window_info_by_title(caption)
+        match window::window_info_by_title(caption) {
+            Ok(info) => {
+                self.forget_backend_warning_key("windows-window-info-unavailable");
+                info
+            }
+            Err(code) => {
+                // Enumeration failed: the caption was never
+                // searched, so the form zeroing its fields must not
+                // look like a not-found caption — warn once naming
+                // it (the lookup message shape).
+                self.queue_backend_warning(
+                    "windows-window-info-unavailable",
+                    pure::window_lookup_enumeration_failure(caption, code),
+                );
+                None
+            }
+        }
     }
 
     // ---- processes ----
@@ -810,7 +858,21 @@ impl PlatformHost for WindowsHost {
     }
     /// `Process.GetProcesses().Select(p => p.ProcessName)` — EditWaitProcessForm.
     fn process_names(&self) -> Vec<String> {
-        process::process_names()
+        // The picker combo is populated on the UI thread: an
+        // enumeration failure degrades to an empty list plus a
+        // warn-once warning instead of a panic escaping the engine
+        // or a silently empty combo.
+        match process::process_names_checked() {
+            Ok(names) => {
+                self.forget_backend_warning_key("windows-process-list-unavailable");
+                names
+            }
+            Err(detail) => {
+                let (key, msg) = process::process_names_failure_warning(&detail);
+                self.queue_backend_warning(key, msg);
+                Vec::new()
+            }
+        }
     }
 
     // ---- misc ----
