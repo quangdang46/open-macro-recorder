@@ -19,8 +19,8 @@ IF PIXEL COLOR EQUALS : R : 5 : 255 : 0
 Mouse : R : 5 : Click : 0 : 0 : 0
 Mouse : RC10 : 20 : Click : 0 : 0 : 0
 Mouse : CR10 : 20 : Click : 0 : 0 : 0
-WAIT FOR USER : 88 : 3 : 1 : -2147483648
-WAIT FOR USER : x : y : 1 : -2147483648
+WAIT FOR USER : 88 : 3 : 1 : 1.5
+WAIT FOR USER : x : y : 1 : 1.5
 DELAY : 2147483648
 DELAY : 100 : :
 DELAY : 100 ::
