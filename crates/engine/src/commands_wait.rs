@@ -430,10 +430,6 @@ impl MacroCommand for WaitForUserCommand {
         crate::command::clear_wait_user_pending_unregisters();
 
         let mut watch = None;
-        // `(resume_registered, abort_registered)` for the
-        // non-WaitForAnything branch — C# guards each tail unregister
-        // with the Hotkey's own `Registered` flag.
-        let mut registered = None;
         // A stop landing after the claim but before arming: arm
         // nothing (the watch spawn can block for seconds and a
         // chord press in that window would act on a stopped run),
@@ -573,7 +569,28 @@ impl MacroCommand for WaitForUserCommand {
                         .to_string(),
                 );
             }
-            registered = Some((ok, abort_registered));
+            // Record the serialized unregisters NOW, not at the
+            // tail: the drain still only runs in the resume tail
+            // (or the worker's error recovery), so the chords stay
+            // armed for the whole wait, but a panic anywhere after
+            // registration — arming, the wait loop, the tail's
+            // host callback — leaves the recovery a record of
+            // exactly which chords to remove before re-arming the
+            // playback chords. Only chords that actually
+            // registered are recorded: unregistering a chord we
+            // failed to register could remove another owner's
+            // hotkey (unregister is chord-scoped, not
+            // per-instance). Abort first, then resume, matching
+            // the tail's unregister order.
+            if abort_registered {
+                crate::command::defer_wait_user_unregister(
+                    ctx.settings.abort_play_key,
+                    ctx.settings.abort_play_key_mod,
+                );
+            }
+            if ok {
+                crate::command::defer_wait_user_unregister(self.key, self.modifiers);
+            }
         }
 
         // C# reads `PauseInMilliseconds` raw here — a negative value makes
@@ -597,36 +614,13 @@ impl MacroCommand for WaitForUserCommand {
 
         // `watch` drops here (RAII stop), like the specified Dispose.
         drop(watch);
-        // Specified unregisters only its own wait hotkeys; the playback
-        // abort/pause hotkeys are restored by ResumePlayWaitForUser.
-        // C# guards each with `if (_hotkey.Registered)` — unregistering
-        // a chord we failed to register could remove ANOTHER owner's
-        // hotkey (unregister is chord-scoped, not per-instance).
-        if !self.wait_for_anything {
-            if let Some((resume_ok, abort_ok)) = registered {
-                // C# unregisters the ABORT chord first, then the resume
-                // chord — and BOTH before
-                // the `PauseExecution(100)` tail, so a chord press inside
-                // that window is dead in the specified behaviour. The actual
-                // unregister is still DEFERRED: this command can't reach
-                // the engine's `hotkey_ops` mutex through `CommandContext`,
-                // so the chords are recorded and
-                // `PlaybackProxy::resume_play_wait_for_user` below drains
-                // them under `hotkey_ops` BEFORE its `PauseExecution(100)`
-                // — a raw unregister here could remove a concurrently
-                // re-registered engine chord while its slot still claims
-                // it armed.
-                if abort_ok {
-                    crate::command::defer_wait_user_unregister(
-                        ctx.settings.abort_play_key,
-                        ctx.settings.abort_play_key_mod,
-                    );
-                }
-                if resume_ok {
-                    crate::command::defer_wait_user_unregister(self.key, self.modifiers);
-                }
-            }
-        }
+        // The wait chords' unregisters were recorded when they
+        // registered (above); `PlaybackProxy::resume_play_wait_for_user`
+        // below drains them under `hotkey_ops` BEFORE its
+        // `PauseExecution(100)` tail, so both chords are dead for
+        // the whole tail window and a raw unregister here cannot
+        // remove a concurrently re-registered engine chord while
+        // its slot still claims it armed.
         // C# tail: `PauseExecution(100)` (the no-host overload — no stop
         // check) THEN `ResumePlayWaitForUser`. Both now live engine-side
         // inside `PlaybackProxy::resume_play_wait_for_user`, which drains
