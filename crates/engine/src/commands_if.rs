@@ -269,7 +269,7 @@ impl IfFileExistsCommand {
             // surfaces the same failure, so the wildcard spelling of
             // the same check silently taking the ELSE branch was the
             // odd one out. Keep scanning after such an entry — a
-            // later matching regular file still proves existence —
+            // later matching entry still proves existence —
             // and only report the error when nothing matched. A
             // dangling symlink (NotFound/NotADirectory) and a
             // matching directory stay `false`, and entries whose
@@ -284,7 +284,10 @@ impl IfFileExistsCommand {
                     continue;
                 }
                 match std::fs::metadata(entry.path()) {
-                    Ok(md) if md.is_file() => return Ok(true),
+                    // Existence, not regularity: a matching socket /
+                    // FIFO / device entry counts, like the plain
+                    // branch below; only a directory does not.
+                    Ok(md) if !md.is_dir() => return Ok(true),
                     Ok(_) => {}
                     Err(e)
                         if matches!(
@@ -312,7 +315,10 @@ impl IfFileExistsCommand {
         // symlink stays `false` (metadata follows the link, so a
         // dangling one is NotFound).
         match std::fs::metadata(resolved.as_ref()) {
-            Ok(md) => Ok(md.is_file()),
+            // Existence, not regularity: a socket / FIFO / device
+            // entry a macro waits on exists even though it is not a
+            // regular file; only a directory is `false`.
+            Ok(md) => Ok(!md.is_dir()),
             Err(e)
                 if matches!(
                     e.kind(),
@@ -1617,7 +1623,7 @@ impl IfImageCommand {
 // `PlatformHost` (the specified reaches the static `Host`).
 
 impl IfFileExistsCommand {
-    /// `btnTest` condition for IF FILE EXISTS — the wildcard/`is_file`
+    /// `btnTest` condition for IF FILE EXISTS — the wildcard/existence
     /// check needs no host services (`_host` unused, kept for a uniform
     /// signature across the IF dialogs).
     pub fn eval_condition(&self, _host: &dyn crate::host::PlatformHost) -> bool {
@@ -4170,6 +4176,35 @@ mod tests {
             let c = IfFileExistsCommand { filename };
             assert_eq!(c.evaluate_result(), Ok(false), "{}", c.filename);
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Existence is "the entry is there and is not a directory",
+    /// not "it is a regular file": a socket (likewise a FIFO or a
+    /// device node, e.g. another program's IPC socket or a serial
+    /// device a macro waits on) exists, but `is_file` rejected it,
+    /// so both the plain spelling and a wildcard matching only
+    /// that entry silently took the ELSE branch. A directory and
+    /// a dangling symlink stay `false` (pinned above).
+    #[cfg(unix)]
+    #[test]
+    fn file_exists_socket_entry_is_true() {
+        let dir = std::env::temp_dir().join(format!("or-if-socket-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("app.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        std::os::unix::fs::symlink(&socket, dir.join("link.sock")).unwrap();
+
+        for filename in [
+            socket.display().to_string(),
+            dir.join("link.sock").display().to_string(),
+            format!("{}/*.sock", dir.display()),
+        ] {
+            let c = IfFileExistsCommand { filename };
+            assert_eq!(c.evaluate_result(), Ok(true), "{}", c.filename);
+        }
+        drop(_listener);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
