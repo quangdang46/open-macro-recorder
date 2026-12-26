@@ -6,6 +6,29 @@ verified on the target platform.
 
 ## Snapshot (2026-12-17)
 
+- Two more audit slices merged 2026-12-27 (merged head
+  070c729b, targeted green `-j1` on merged head: engine
+  repeat precedence/dialog/structure-index 4/0, app
+  launchd 9/0; slices also ran engine repeat/structure
+  40/0 + flow/repeat edges 67/0, app plist_ 12/0): a
+  macro basename past 241 bytes made the derived launchd
+  plist filename exceed the 255-byte filename limit, so
+  the macOS schedule could never register and failed
+  identically on every retry; over-long names now shorten
+  to a char-safe prefix plus a digest of the lowercased
+  full task name (case variants keep one slot, fitting
+  names byte-identical, Label/ProgramArguments keep the
+  full name). REPEAT/IF ITERATION/EXIT LOOP audit found
+  no bug; pinning tests added for count-source
+  precedence (prompt/clipboard win over an invalid random
+  upper limit), REPEAT dialog-field round-trip/mode
+  ordering, and structure-index vs general-scan
+  equivalence over 40k random small programs. Residuals:
+  real launchctl on a Mac unverified; a crafted macro
+  named like a shortened slot shares it (accepted
+  last-wins class); DOC-20, maintainer decisions,
+  glyph/halftone oracle.
+
 - Two more audit slices merged 2026-12-26 (merged head
   e7f78e37, targeted green `-j1` on merged head: engine
   clipboard_matches_decided 1/0, ui open_documents::
