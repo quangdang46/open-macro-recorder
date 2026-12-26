@@ -2295,6 +2295,11 @@ fn play_payload_impl(
         std::sync::mpsc::channel::<runner_prompt::RunnerPromptRequest>();
     let mut playback_host = runner_prompt::RunnerPlaybackHost::new(prompt_tx);
     playback_host.set_is_stopped_func(|| false);
+    // Whether a strip ends up owning `PAUSE PLAYBACK` is only
+    // known after the strip creation below (which needs the
+    // engine this host is boxed into); the shared flag is set
+    // from the outcome before `engine.start()`.
+    let strip_owns_pause = playback_host.strip_pause_flag();
 
     // Same PLAY MACRO inlining as the UI playback path — see cli.rs.
     // Relative children anchor to the macro's own folder (the
@@ -2350,6 +2355,11 @@ fn play_payload_impl(
     } else {
         None
     };
+    // No strip (headless `--play`, no-UI runner, or strip
+    // creation failed): `PAUSE PLAYBACK` falls back to the
+    // terminal Enter prompt instead of parking with no resume
+    // surface. With a strip, the strip/hotkey owns the pause.
+    strip_owns_pause.store(strip.is_some(), std::sync::atomic::Ordering::SeqCst);
 
     engine.start();
 
