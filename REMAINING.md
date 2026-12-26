@@ -7,6 +7,34 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-26 (merged head
+  50714804, targeted green `-j1`: engine
+  middle_field_trailing_colon 1/0, relative_base_dir +
+  bare_name_search_dirs 2/0, app relative_launchd 1/0;
+  slices also ran engine roundtrip/corpus/parse 8+7+52/0,
+  engine trial set 11/0, app launchd set 4/0, ui check
+  clean): a relative `HOME` is now treated as missing at
+  every base-dir lookup, not just `config_dir()` — trial
+  marker, launchd LaunchAgents (including the hard-coded
+  relative fallback, which could write/remove a plist
+  under the launch directory), launcher autostart/icon/
+  LaunchAgent paths, and bare-name search folders no
+  longer root under the working directory; and a middle
+  text field ending in ` :` (window caption, OPEN FILE,
+  clipboard text, REPEAT prompt, …) loaded from the
+  sacrificial-tail spelling now survives save/reload
+  instead of silently losing its trailing colon and
+  retargeting the command. Residuals: the same
+  trailing-colon shape with a non-default tail stays
+  unrepresentable (dialogs already refuse it), and the
+  edit dialogs still refuse an untouched loaded
+  trailing-colon value on OK — engine save/reload is
+  exact, a UI slice is still owed; read-only `HOME`
+  probes (file-dialog start dir, tilde expansion) still
+  accept a relative value; macOS-only launcher branches
+  need a real Mac; DOC-20, maintainer decisions,
+  glyph/halftone oracle.
+
+- Two more audit slices merged 2026-12-26 (merged head
   f7324f73, targeted green `-j1`: engine
   relative_config_dir_counts_as_missing 1/0, app compile
   force_space_value_is_not_the_input 1/0; slices also ran
