@@ -7,6 +7,27 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-26 (merged head
+  e7f78e37, targeted green `-j1` on merged head: engine
+  clipboard_matches_decided 1/0, ui open_documents::
+  19/0 under Xvfb; slices also ran engine clipboard
+  146/0): IF CLIPBOARD EQUALS against an empty compared
+  text is constant-false for every clipboard, so it now
+  returns without reading the clipboard (no blocking
+  portal read, no spurious read-failed warning),
+  mirroring the GreaterThan/Contains decided-by-text
+  shortcut; and a file URL spelling a macro with a
+  trailing separator (`file:///tmp/a.mcr/`, `a.mcr//`,
+  `a.mcr/.`, encoded/localhost forms) now heals to the
+  file it names in open-document conversion instead of
+  being turned away as not found, while root and folder
+  spellings keep prior behaviour. Residuals: interior
+  `./`/`..`, symlink and case spellings stay verbatim by
+  design; INCREMENT/REPEAT oversize-or-failed clipboard
+  reads keep the pinned not-an-integer warning; real
+  Finder delivery on a real Mac unverified; DOC-20,
+  maintainer decisions, glyph/halftone oracle.
+
+- Two more audit slices merged 2026-12-26 (merged head
   da0c9f3d, targeted green `-j1` on merged head: engine
   collection:: 51/0, app schtasks_recurring 2/0; slices
   also ran playback_semantics play_macro 13/0): PLAY
