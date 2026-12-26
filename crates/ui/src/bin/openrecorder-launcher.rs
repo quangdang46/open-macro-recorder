@@ -3493,6 +3493,12 @@ fn edit_dialog_modal(
                         .borrow()
                         .verbatim_path()
                         .map(|p| p.to_path_buf());
+                    // Pair the verbatim path with the display
+                    // spelling it was captured under, so editing
+                    // the field to the healed namesake spelling
+                    // (padding/quotes/CR removed) commits the
+                    // file now shown instead of the verbatim one.
+                    draft.verbatim_display = Some(browse_seed.borrow().display().to_string());
                     // Ghost row: `commit_edit` writes the store — a ghost
                     // has no store slot, so commit onto the snapshot like
                     // C#'s `EditedMacroHotkey` field writes + `FormatListItem`.

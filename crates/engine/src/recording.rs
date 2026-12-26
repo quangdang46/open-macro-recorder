@@ -1458,6 +1458,15 @@ pub struct Recorder {
     paused: bool,
     /// First keyup after start/resume is dropped (see module docs).
     just_resumed: bool,
+    /// Mouse analogue of `just_resumed`: a button release with
+    /// no recorded press drops after start/resume. Kept
+    /// separate because mouse events never clear `just_resumed`
+    /// (the start/resume chord's keyup must still drop after a
+    /// click), while a recorded button press — a double-click
+    /// press form included, whose release has no plain
+    /// button-down row to pair against — clears this one, so
+    /// its release records in a mouse-only session.
+    just_resumed_mouse: bool,
     last_event_ms: i64,
     /// Floor for event timestamps: hook procs stamp `GetTickCount64`
     /// at event time, which can precede the `input_source_ready`
@@ -1668,6 +1677,7 @@ impl Recorder {
             recording: false,
             paused: false,
             just_resumed: false,
+            just_resumed_mouse: false,
             last_event_ms: 0,
             ready_floor_ms: i64::MIN,
             hook_epoch_floor_ms: i64::MIN,
@@ -2876,7 +2886,7 @@ impl Recorder {
                 | MouseEventCodes::RightButtonUp
                 | MouseEventCodes::MiddleButtonUp
                 | MouseEventCodes::Other(524)
-        ) && (self.just_resumed || self.commands.is_empty())
+        ) && (self.just_resumed_mouse || self.commands.is_empty())
         {
             if !self.has_unmatched_button_down(stored_up) {
                 if let Some(press) = release_press_code {
@@ -2884,6 +2894,11 @@ impl Recorder {
                 }
                 return;
             }
+        }
+        if press_code.is_some() && settings.enable_mouse_recording {
+            // A recorded press ends the start/resume window for
+            // button releases (see `just_resumed_mouse`).
+            self.just_resumed_mouse = false;
         }
         self.add_delay(host, hook_ms);
         if press_code.is_some() && settings.enable_mouse_recording {
@@ -3131,7 +3146,15 @@ impl InputRecorder for Recorder {
         self.ready_floor_ms = i64::MIN;
         self.mouse.clear();
         self.paused = false;
-        self.just_resumed = false;
+        // Arm the release suppression like `resume`: the chord
+        // or strip click that started recording was pressed
+        // before the gate opened, so its release has no
+        // recorded press — and the empty-list check alone stops
+        // covering it as soon as a mouse move (recorded by
+        // default) or click lands first, letting the orphan
+        // key/button release into the macro.
+        self.just_resumed = true;
+        self.just_resumed_mouse = true;
         self.filtered_keys_down.clear();
         self.filtered_buttons_down.clear();
         self.split_chord_modifiers.clear();
@@ -3217,6 +3240,7 @@ impl InputRecorder for Recorder {
         }
         self.paused = false;
         self.just_resumed = true;
+        self.just_resumed_mouse = true;
         self.last_event_ms = host.tick_count();
         self.hook_epoch_floor_ms = self.last_event_ms;
         self.sync_accepting();
@@ -3224,6 +3248,12 @@ impl InputRecorder for Recorder {
 
     fn clear(&mut self) {
         self.commands.clear();
+        // Releases of presses the clear just emptied out have
+        // nothing to pair with in the fresh list: arm the
+        // start/resume suppression so a mouse move landing
+        // first does not let them in as orphans.
+        self.just_resumed = true;
+        self.just_resumed_mouse = true;
         // `filtered_keys_down`/`filtered_buttons_down` and the
         // `recorded_buttons_down` pins deliberately survive: a
         // press filtered out before the clear is still physically
@@ -4198,6 +4228,49 @@ mod tests {
     /// press was never recorded (pressed before start or while
     /// paused, released after) must drop like the other buttons:
     /// playback of a lone 524 only repositions the cursor to the
+    /// The start hotkey (or the strip Record click) is pressed
+    /// before recording begins and released after it: that
+    /// release has no recorded press and must drop even when a
+    /// mouse move — recorded by default — lands first and the
+    /// command list is no longer empty. The empty-list check
+    /// alone let the orphan key/button release into the macro,
+    /// where playback fires a stray release (and, for a button,
+    /// teleports the cursor to the release point). `start`
+    /// arms the same suppression `resume` does; the first
+    /// recorded key press clears it, so a genuine pair after
+    /// the start still records whole.
+    #[test]
+    fn start_hotkey_release_dropped_even_after_first_mouse_move() {
+        let (mut rec, mut host, settings) = started_recorder(0);
+        host.tick_ms = 10;
+        rec.on_mouse_move(50, 50, &host, &settings);
+        let after_move = rec.command_count();
+        assert!(after_move > 0);
+        // Start-chord releases: no recorded press for either.
+        host.tick_ms = 20;
+        rec.on_key_event(0x52, KeyboardEventType::KeyUp, &host, &settings);
+        host.tick_ms = 30;
+        rec.on_mouse_button(5, 5, MouseEventCodes::LeftButtonUp, &host, &settings);
+        assert_eq!(rec.command_count(), after_move);
+        // A genuine key pair after the start records whole.
+        host.tick_ms = 40;
+        rec.on_key_event(0x41, KeyboardEventType::KeyDown, &host, &settings);
+        host.tick_ms = 50;
+        rec.on_key_event(0x41, KeyboardEventType::KeyUp, &host, &settings);
+        let keys: Vec<(i32, KeyboardEventType)> = rec
+            .commands()
+            .iter()
+            .filter_map(keyboard_info)
+            .collect();
+        assert_eq!(
+            keys,
+            vec![
+                (0x41, KeyboardEventType::KeyDown),
+                (0x41, KeyboardEventType::KeyUp),
+            ]
+        );
+    }
+
     /// release point. A press recorded before a pause still pairs
     /// with its release after resume, for both press forms.
     #[test]
