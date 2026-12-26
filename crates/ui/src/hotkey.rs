@@ -1216,6 +1216,27 @@ mod tests {
         );
     }
 
+    /// The Stop key (XF86Stop) captures as BrowserStop (169): the
+    /// Rust mirror maps it, but the production capture table in
+    /// `hotkey_control.slint` omitted it, so pressing Stop in the
+    /// Edit Hotkey field was swallowed as an unmapped key and the
+    /// chord could never be bound. Pin the Slint arm by source
+    /// scan (the established pattern for Slint-only logic).
+    #[test]
+    fn stop_key_capture_maps_to_browser_stop() {
+        assert_eq!(vk_for_text("Stop"), 169);
+        assert_eq!(vk_for_text("\u{f734}"), 169);
+        let slint = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/hotkey_control.slint"),
+        )
+        .unwrap();
+        assert!(
+            slint.contains("if (t == Key.Stop) { return 169; }"),
+            "hotkey_control.slint vk-for-text must map Key.Stop to \
+             BrowserStop (169), or the Stop key is swallowed unmapped"
+        );
+    }
+
     /// Meta (Win/Super/Command) captures as the Win modifier: the
     /// control stores flag 8 and labels it, a bare Meta press is a
     /// modifier-only "Win + None" (never an invisible vk 91/92
