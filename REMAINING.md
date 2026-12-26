@@ -7,6 +7,22 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-26 (merged head
+  e8d7b1ed, targeted green `-j1` under Xvfb: ui
+  caption/window/move 21/0, app runner_prompt 15/0):
+  the window-target dialogs (CLOSE/SWITCH/IF WINDOW
+  EXISTS/IN FOCUS/MOVE WINDOW) now reject a picked or
+  typed caption carrying a lone CR instead of silently
+  stripping it into a pattern that can match a different
+  window (pasted-CRLF collapse and untouched stored
+  lone-CR captions unchanged); strip-less runner runs
+  (no-UI env, strip creation failure, headless payload
+  playback) now answer PAUSE PLAYBACK with the terminal
+  Enter prompt instead of parking paused with nothing on
+  screen. Residuals: no real-terminal/GUI verification of
+  the pause prompt; DOC-20, maintainer decisions,
+  glyph/halftone oracle.
+
+- Two more audit slices merged 2026-12-26 (merged head
   d8f86d9b, targeted green `-j1` under Xvfb: ui
   if_clip/incr_clip/type_envir 9/0): the IF CLIPBOARD
   dialog refuses newly entered GreaterThan text that
