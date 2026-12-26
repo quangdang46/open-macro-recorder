@@ -1485,11 +1485,18 @@ fn repair_store_json(text: &str) -> Option<String> {
 /// the same rule the Linux file-association registration applies
 /// to a relative `HOME`.
 pub fn config_dir() -> Option<PathBuf> {
-    absolute_config_dir(directories::BaseDirs::new().map(|b| b.config_dir().join(APP_DIR_NAME)))
+    absolute_base_dir(directories::BaseDirs::new().map(|b| b.config_dir().join(APP_DIR_NAME)))
 }
 
-/// Pure core of [`config_dir`]'s relative-path rejection.
-fn absolute_config_dir(dir: Option<PathBuf>) -> Option<PathBuf> {
+/// Reject a relative per-user base directory, treating it as
+/// missing. On Unix a relative (or `.`) `HOME` with no absolute
+/// XDG override makes `BaseDirs` hand back cwd-relative paths,
+/// so anything rooted there (config, data, home) would load
+/// from — and save into — whatever directory the app happened
+/// to be launched from. Every direct `BaseDirs` use goes
+/// through this filter so the rule stays consistent; an
+/// absolute path passes through untouched.
+pub fn absolute_base_dir(dir: Option<PathBuf>) -> Option<PathBuf> {
     dir.filter(|dir| dir.is_absolute())
 }
 
@@ -7823,7 +7830,7 @@ mod tests {
     }
 
     #[test]
-    fn relative_config_dir_counts_as_missing() {
+    fn relative_base_dir_counts_as_missing() {
         // A relative `HOME` (or `.`) with no absolute
         // `XDG_CONFIG_HOME` makes `BaseDirs` return a
         // cwd-relative config path; accepting it would root
@@ -7838,15 +7845,15 @@ mod tests {
             "",
         ] {
             assert_eq!(
-                absolute_config_dir(Some(PathBuf::from(relative))),
+                absolute_base_dir(Some(PathBuf::from(relative))),
                 None,
                 "{relative:?}"
             );
         }
-        assert_eq!(absolute_config_dir(None), None);
+        assert_eq!(absolute_base_dir(None), None);
         let absolute = std::env::temp_dir().join("OpenMacroRecorder");
         assert!(absolute.is_absolute());
-        assert_eq!(absolute_config_dir(Some(absolute.clone())), Some(absolute));
+        assert_eq!(absolute_base_dir(Some(absolute.clone())), Some(absolute));
     }
 
     #[test]

@@ -719,12 +719,16 @@ fn days_in_month(year: i32, month: u32) -> Option<u32> {
 // ===========================================================================
 
 fn trial_dir() -> Option<PathBuf> {
-    directories::BaseDirs::new().map(|b| {
+    // A relative result (relative `HOME`, no absolute XDG data
+    // home) counts as missing: accepting it would create the
+    // trial marker under the launch cwd, restarting the trial
+    // from every new directory.
+    settings_store::absolute_base_dir(directories::BaseDirs::new().map(|b| {
         b.data_local_dir()
             .join("Microsoft.Windows")
             .join("Installer")
             .join(TRIAL_APP_GUID)
-    })
+    }))
 }
 
 /// Legacy marker dir used by earlier builds before the reference-path fix
@@ -743,7 +747,11 @@ fn legacy_trial_dir() -> Option<PathBuf> {
 /// path); silently granting a fresh trial on IO failure would let an
 /// unwritable config dir bypass expiry entirely.
 pub fn trial_days_left(trial_days: i32) -> i32 {
-    match trial_dir() {
+    // When the primary location is unresolvable (e.g. relative
+    // `HOME` but an absolute `XDG_CONFIG_HOME`), the legacy
+    // config-dir location still gives an honest marker instead
+    // of the fatal no-directory path below.
+    match trial_dir().or_else(legacy_trial_dir) {
         Some(dir) => {
             // Port-migration continuity: an install whose marker still
             // lives at the legacy `<config>/.../.trial/config.ini`

@@ -1355,11 +1355,12 @@ const LAUNCH_AGENT_PLIST_FILE: &str = "com.openmacrorecorder.hotkeylauncher.plis
 
 #[cfg(target_os = "macos")]
 fn launch_agent_plist_path() -> Option<PathBuf> {
-    directories::BaseDirs::new().map(|b| {
+    // A relative home counts as missing, never cwd-relative.
+    openrecorder_engine::absolute_base_dir(directories::BaseDirs::new().map(|b| {
         b.home_dir()
             .join("Library/LaunchAgents")
             .join(LAUNCH_AGENT_PLIST_FILE)
-    })
+    }))
 }
 
 /// `gui/<uid>` launchd domain target for this user.
@@ -1393,9 +1394,10 @@ fn launchd_disabled_override() -> Option<bool> {
 
 #[cfg(target_os = "macos")]
 fn apply_auto_start_platform(enabled: bool) -> io::Result<()> {
-    let dir = directories::BaseDirs::new()
-        .map(|b| b.home_dir().join("Library/LaunchAgents"))
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no home dir"))?;
+    let dir = openrecorder_engine::absolute_base_dir(
+        directories::BaseDirs::new().map(|b| b.home_dir().join("Library/LaunchAgents")),
+    )
+    .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no home dir"))?;
     let plist = dir.join(LAUNCH_AGENT_PLIST_FILE);
     if !enabled {
         // Removing the plist is enough: a leftover disabled
@@ -1800,7 +1802,12 @@ fn apply_auto_start_linux_in_with_restriction(
 #[cfg(target_os = "linux")]
 fn autostart_dir() -> Option<PathBuf> {
     // BaseDirs::config_dir honours $XDG_CONFIG_HOME, else ~/.config.
-    directories::BaseDirs::new().map(|b| b.config_dir().join("autostart"))
+    // A relative result (relative `HOME`, no absolute XDG config
+    // home) counts as missing instead of writing the entry
+    // under the launch cwd, where no desktop would ever read it.
+    openrecorder_engine::absolute_base_dir(
+        directories::BaseDirs::new().map(|b| b.config_dir().join("autostart")),
+    )
 }
 
 #[cfg(target_os = "linux")]
@@ -1808,7 +1815,12 @@ fn apply_auto_start_platform(enabled: bool) -> io::Result<()> {
     let dir =
         autostart_dir().ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no config dir"))?;
     let exe = std::env::current_exe()?;
-    let data_dir = directories::BaseDirs::new().map(|b| b.data_dir().to_path_buf());
+    // Relative data dir counts as missing: the entry then
+    // simply carries no Icon instead of installing it (and
+    // pointing `Icon=` at a relative path) under the cwd.
+    let data_dir = openrecorder_engine::absolute_base_dir(
+        directories::BaseDirs::new().map(|b| b.data_dir().to_path_buf()),
+    );
     apply_auto_start_linux_in(&dir, data_dir.as_deref(), &exe, enabled)
 }
 
@@ -1829,7 +1841,12 @@ fn apply_auto_start_heal(restriction: Option<&AutostartDesktopRestriction>) -> i
     let dir =
         autostart_dir().ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no config dir"))?;
     let exe = std::env::current_exe()?;
-    let data_dir = directories::BaseDirs::new().map(|b| b.data_dir().to_path_buf());
+    // Relative data dir counts as missing: the entry then
+    // simply carries no Icon instead of installing it (and
+    // pointing `Icon=` at a relative path) under the cwd.
+    let data_dir = openrecorder_engine::absolute_base_dir(
+        directories::BaseDirs::new().map(|b| b.data_dir().to_path_buf()),
+    );
     apply_auto_start_linux_in_with_restriction(&dir, data_dir.as_deref(), &exe, true, restriction)
 }
 
@@ -4138,7 +4155,9 @@ fn autostart_try_exec_probe_combine(answers: &[Option<bool>]) -> Option<bool> {
 fn autostart_try_exec_found(guard: &Path) -> Option<bool> {
     let path_var = std::env::var_os("PATH");
     let cwd = std::env::current_dir().ok();
-    let home = directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf());
+    let home = openrecorder_engine::absolute_base_dir(
+        directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf()),
+    );
     let candidates =
         autostart_try_exec_candidates(guard, path_var.as_deref(), cwd.as_deref(), home.as_deref())?;
     let answers = probe_paths_bounded(&candidates, |p| autostart_try_exec_executable(p));
