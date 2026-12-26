@@ -7,6 +7,29 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-26 (merged head
+  533557cc, targeted green `-j1` on merged head: engine
+  play_macro 27/0, ui dialog_suspend/playback_finish/
+  ghost_mutations 4/0 under Xvfb; slices also ran engine
+  play_macro+trailing_separator 28/0, ui launcher_runtime
+  56/0 and launcher_dialogs+launcher 103/0): PLAY MACRO
+  anchored child spellings now heal trailing separators
+  (`child.mcr/`, `child.mcr/.`, quoted/padded/backslash
+  forms) beside the parent macro, mirroring
+  resolve_existing order and literal-backslash precedence,
+  while directories, dir-symlinks, roots and missing
+  paths still inline nothing; and launcher EditHotkey/
+  Settings dialogs now depth-suspend live entry, ghost
+  and playback abort/pause chords while capturing, with
+  mid-dialog finish/edit/enable/promotion re-arms deferred
+  until the last resume re-arms exactly once. Residuals:
+  WAIT FOR USER raw wait chords are not dropped by the
+  modal suspend; pre-existing ui bin test
+  edit_toggle_drop_mutators_keep_view_position failure at
+  base (expects 10 sorted_row_order sites, base has 12);
+  Windows/macOS runtime unverified; DOC-20, maintainer
+  decisions, glyph/halftone oracle.
+
+- Two more audit slices merged 2026-12-26 (merged head
   5b270c3a, targeted green `-j1` on merged head: engine
   trailing_separator 6/0 + wait_for_window 5/0; slices
   also ran engine macro_path 23/0, file_exists 13/0,
