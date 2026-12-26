@@ -1555,32 +1555,37 @@ pub struct IncrClipDraft {
 }
 
 impl IncrClipDraft {
-    /// `EditIncrClipForm_Load`: `nValue.Value = Value` (designer
-    /// -100000..=100000) throws ArgumentOutOfRangeException on an
-    /// out-of-range stored value and there is NO try/catch — the
-    /// exception escapes `Form.Load`, so the dialog fails to open.
-    /// Mirrored by refusing the draft (`open_edit_incr_clip` then
-    /// returns `Ok(None)`).
+    /// `EditIncrClipForm_Load`: `nValue.Value = Value`. The stored
+    /// value loads verbatim even outside the designer
+    /// -100000..=100000 range (the spin keeps out-of-range text
+    /// as-is): the loader accepts the full i32 range and playback
+    /// adds it verbatim, so refusing to open left such a command
+    /// silently uneditable, like a cancel with no explanation.
     pub fn load(cmd: &dyn MacroCommand) -> Option<Self> {
         let EditDialogFields::IncrementClipboard(f) = cmd.edit_dialog_fields()? else {
             return None;
         };
-        if !(INCR_CLIP_MIN..=INCR_CLIP_MAX).contains(&f.value) {
-            return None;
-        }
         Some(Self {
             value_text: f.value.to_string(),
         })
     }
 
     /// `SaveCommand` — `nValue.Value == 0` rejected; the NumericUpDown
-    /// range -100000..=100000 is applied via clamp.
+    /// range -100000..=100000 is applied via clamp. An untouched
+    /// stored value outside that range, or a stored 0, is kept
+    /// verbatim instead (the `preserved_updown` pattern): it is
+    /// already stored and playback honours it, so OK must not
+    /// silently rewrite it to the bound or wedge on the zero
+    /// check. Editing the text opts back into clamp/rejection.
     pub fn apply(&self, cmd: &mut dyn MacroCommand) -> Result<(), DialogReject> {
-        if !matches!(
-            cmd.edit_dialog_fields(),
-            Some(EditDialogFields::IncrementClipboard(_))
-        ) {
-            return Err(DialogReject::WrongCommand);
+        let prev = match cmd.edit_dialog_fields() {
+            Some(EditDialogFields::IncrementClipboard(f)) => f,
+            _ => return Err(DialogReject::WrongCommand),
+        };
+        if (!(INCR_CLIP_MIN..=INCR_CLIP_MAX).contains(&prev.value) || prev.value == 0)
+            && self.value_text == prev.value.to_string()
+        {
+            return Ok(());
         }
         let value = updown_i32(&self.value_text, INCR_CLIP_MIN, INCR_CLIP_MAX, "Value")?;
         if value == 0 {
@@ -5687,10 +5692,10 @@ mod tests {
     // -- T4 (audit w4 §4.4 / w3-edit-flow-e2e F1): out-of-range stored
     // numerics ---------------------------------------------------------
     //
-    // `NumericUpDown.Value` throws on out-of-range writes; the W8-T4
-    // audit pinned the pre-fix clamp behavior, now mirrored for
-    // IncrClip (load refuses the draft — the specified exception
-    // escapes Form.Load -> the dialog fails to open). MoveWnd is the
+    // `NumericUpDown.Value` throws on out-of-range writes. IncrClip
+    // loads the stored value verbatim and preserves it on an
+    // untouched OK (see its test below), like the other preserved
+    // fields. MoveWnd is the
     // deliberate exception below: its designer range cannot represent
     // negative virtual-screen coordinates at all, so mirroring the
     // blank-to-"0" load destroyed stored rects on a no-op OK.
@@ -5749,15 +5754,49 @@ mod tests {
     }
 
     #[test]
-    fn incr_clip_out_of_range_value_fails_to_open() {
-        // C# EditIncrClipForm_Load: nValue.Value = Value
-        // (designer -100000..=100000) throws on the stored values with
-        // no try/catch -> the dialog fails to open. Mirrored: load
-        // returns None and open_edit_incr_clip yields Ok(None).
-        for stored in [200_000, -250_000, i32::MAX, i32::MIN] {
+    fn incr_clip_out_of_range_and_zero_stored_values_survive_untouched_ok() {
+        // The loader accepts the full i32 range (and 0) and playback
+        // adds the stored value verbatim, but the dialog field only
+        // spans -100000..=100000 and fresh input rejects 0. Such a
+        // stored command used to be uneditable: out-of-range values
+        // refused to open at all (silently, like a cancel), and a
+        // stored 0 wedged OK. Load now shows the stored value
+        // verbatim and an untouched OK keeps it; editing the text
+        // opts back into the usual clamp / zero rejection.
+        for stored in [200_000, -250_000, i32::MAX, i32::MIN, 0] {
             let cmd = shared(IncrementClipboardCommand { value: stored });
-            assert!(IncrClipDraft::load(&*lock_command(&cmd).unwrap()).is_none());
+            let d = IncrClipDraft::load(&*lock_command(&cmd).unwrap())
+                .unwrap_or_else(|| panic!("stored {stored} must open"));
+            assert_eq!(d.value_text, stored.to_string());
+            d.commit(&cmd).unwrap();
+            assert!(matches!(
+                fields(&cmd),
+                EditDialogFields::IncrementClipboard(ref f) if f.value == stored
+            ));
         }
+        // Editing an out-of-range stored value clamps like fresh
+        // input; editing it to zero still rejects.
+        let cmd = shared(IncrementClipboardCommand { value: 200_000 });
+        (IncrClipDraft {
+            value_text: "250000".into(),
+        })
+        .commit(&cmd)
+        .unwrap();
+        assert!(matches!(
+            fields(&cmd),
+            EditDialogFields::IncrementClipboard(ref f) if f.value == 100_000
+        ));
+        let cmd = shared(IncrementClipboardCommand { value: 0 });
+        assert_eq!(
+            IncrClipDraft {
+                value_text: "0.5".into(),
+            }
+            .commit(&cmd),
+            Err(DialogReject::MessageFocused {
+                text: INVALID_VALUE_MESSAGE,
+                focus: "value",
+            })
+        );
         // In-range values still load and round-trip verbatim.
         for stored in [-100_000, -1, 1, 100_000] {
             let cmd = shared(IncrementClipboardCommand { value: stored });
