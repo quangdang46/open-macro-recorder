@@ -7,6 +7,26 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-26 (merged head
+  da0c9f3d, targeted green `-j1` on merged head: engine
+  collection:: 51/0, app schtasks_recurring 2/0; slices
+  also ran playback_semantics play_macro 13/0): PLAY
+  MACRO inlined label suffixes are now collision-proof
+  (`#ext<N>#<expansion>` plus a trailing NUL no authored
+  label can carry), so a parent/sibling GOTO or LABEL
+  spelled like the old `#ext<N>` suffix no longer jumps
+  into or shadows the child, and nested expansions no
+  longer share a suffix; and a recurring schtasks entry
+  with no picked FirstRun registered in the last five
+  minutes of the day now keeps `/sd` on today instead
+  of tomorrow, so tonight's weekly/monthly slot is not
+  skipped a week/month (cron/launchd already fired it).
+  Residuals: split LABEL/GOTO across a nested PLAY
+  MACRO keeps its pinned broken jump; hourly intervals
+  not dividing the day keep backend-specific phases;
+  Windows/macOS runtime unverified; DOC-20, maintainer
+  decisions, glyph/halftone oracle.
+
+- Two more audit slices merged 2026-12-26 (merged head
   7a764f34, targeted green `-j1` on merged head: ui
   replay_heals_trailing_separator + replay_path 2/0
   under Xvfb, engine playback_semantics play_macro_
