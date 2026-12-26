@@ -7,6 +7,26 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-26 (merged head
+  4b60649b, targeted green `-j1`: ui autostart 33/0 Xvfb,
+  app cron_ 30/0): an enabled Linux autostart entry whose
+  unquoted Exec program token needs quoting (`=[]{}`
+  control/shell chars, written by older builds) and names
+  the running exe now heals by rewrite at launcher startup
+  instead of only on re-register, preserving restrictions,
+  gating keys and user keys, and never touching disabled,
+  scoped-out, unreadable or other-program entries; and the
+  crontab drift/disabled probe now augments PATH like the
+  mutation scripts, so under a minimal desktop PATH it can
+  no longer miss `crontab`, trust a stale marker forever,
+  or re-enable a schedule the user disabled in the
+  crontab (the shared flock across upsert/remove/OneTime
+  self-delete was audited and already correct). Residuals:
+  manual `crontab -e` takes no app lock, no-flock systems
+  keep the warned unlocked fallback, probe augmentation
+  unverified on a real cron host; DOC-20, maintainer
+  decisions, glyph/halftone oracle.
+
+- Two more audit slices merged 2026-12-26 (merged head
   485a7cb0, targeted green `-j1`: ui linux_autostart +
   relative-HOME probes 24/0 Xvfb, engine
   env_rooted_candidate 1/0): launcher autostart desktop
