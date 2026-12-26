@@ -7,6 +7,33 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-26 (merged head
+  7a764f34, targeted green `-j1` on merged head: ui
+  replay_heals_trailing_separator + replay_path 2/0
+  under Xvfb, engine playback_semantics play_macro_
+  13/0; slices also ran ui launcher 171+1/0): a stored
+  launcher entry spelled with trailing separators
+  (`a.mcr/`, `a.mcr//`, `a.mcr/.`) now replays the file
+  it names on every route (Play, hotkey, live/ghost/
+  queued) via a read-side heal shared with Edit Hotkey,
+  instead of staying unreplayable until edited and OK'd
+  once; directory/missing/root/literal-backslash
+  spellings keep exact prior behaviour and the stored
+  spelling/enabled state/unknown keys are never
+  rewritten. PLAY MACRO flow-control boundary audited:
+  no bug - the child is inlined flat (only LABEL/GOTO
+  names are suffixed), so EXIT LOOP in a child with no
+  child loop exits the parent loop, a stray child
+  ENDREPEAT becomes the parent loop's match, IF
+  ITERATION reads the parent iteration, and GOTO/LABEL
+  stay scoped per macro; 8 pinning tests added.
+  Residuals: sealing the child flow-control boundary
+  would be a maintainer design decision, not a fix;
+  parent GOTO spelled with the suffixed child label
+  name resolves into the child (unpinned); Windows/
+  macOS runtime unverified; DOC-20, maintainer
+  decisions, glyph/halftone oracle.
+
+- Two more audit slices merged 2026-12-26 (merged head
   17f636ee, targeted green `-j1` on merged head: engine
   label_goto_dialog_fields 1/0 + flow_edges
   exit_loop_after_goto 1/0, ui
