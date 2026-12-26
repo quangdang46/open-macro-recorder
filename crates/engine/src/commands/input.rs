@@ -4448,6 +4448,56 @@ mod tests {
     }
 
     #[test]
+    fn date_format_adjacent_tokens_and_quoted_specifiers() {
+        // Adjacent specifier runs with no separator between them each
+        // expand in place: "HHmmss" is three two-digit fields back to
+        // back, and an eight-long year run pads to eight digits.
+        let out = format_local_now("HHmmss");
+        assert_eq!(out.len(), 6, "{out:?}");
+        assert!(out.chars().all(|c| c.is_ascii_digit()), "{out:?}");
+        assert!(out[..2].parse::<u32>().unwrap() <= 23, "{out:?}");
+        assert!(out[2..4].parse::<u32>().unwrap() <= 59, "{out:?}");
+        assert!(out[4..].parse::<u32>().unwrap() <= 60, "{out:?}");
+        let out = format_local_now("yyyyyyyy");
+        assert_eq!(out.len(), 8, "{out:?}");
+        assert!(out.starts_with("0000"), "{out:?}");
+
+        // Specifier letters inside quotes are literal text, so a
+        // quoted pattern next to the real one types both spellings;
+        // adjacent quoted literals (either quote kind, empty pairs
+        // included) concatenate with nothing between them.
+        let out = format_local_now("'yyyy-MM-dd' yyyy");
+        assert!(out.starts_with("yyyy-MM-dd "), "{out:?}");
+        assert_eq!(out.len(), "yyyy-MM-dd ".len() + 4, "{out:?}");
+        let out = format_local_now("\"HH:mm\" HH");
+        assert!(out.starts_with("HH:mm "), "{out:?}");
+        assert_eq!(out.len(), "HH:mm ".len() + 2, "{out:?}");
+        assert_eq!(format_local_now("'a'\"b\"'c'"), "abc");
+        let out = format_local_now("HH''mm");
+        assert_eq!(out.len(), 4, "{out:?}");
+        assert!(out.chars().all(|c| c.is_ascii_digit()), "{out:?}");
+
+        // Escaped specifier letters stay literal even directly
+        // beside the real specifier, and "%x" forms chain: each
+        // forces its single-character specifier in turn.
+        let out = format_local_now(r"\H\H HH");
+        assert!(out.starts_with("HH "), "{out:?}");
+        assert_eq!(out.len(), 5, "{out:?}");
+        let out = format_local_now("%d-%M-%y");
+        let parts: Vec<&str> = out.split('-').collect();
+        assert_eq!(parts.len(), 3, "{out:?}");
+        let day: u32 = parts[0].parse().expect("day number");
+        let month: u32 = parts[1].parse().expect("month number");
+        let year: u32 = parts[2].parse().expect("two-digit year");
+        assert!((1..=31).contains(&day), "{out:?}");
+        assert!((1..=12).contains(&month), "{out:?}");
+        assert!(year <= 99, "{out:?}");
+        // A quoted run of fraction letters is literal, not an
+        // over-long fraction specifier.
+        assert_eq!(format_local_now("'ffffffff'"), "ffffffff");
+    }
+
+    #[test]
     fn type_text_special_key_syntax_and_unicode_paste_verbatim() {
         // TYPE TEXT has no special-key syntax: brace/modifier
         // spellings, tab, CRLF and astral emoji are pasted exactly
