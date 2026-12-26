@@ -86,10 +86,12 @@ struct KinfoProc {
 const _: () = assert!(size_of::<ExternProc>() == 296);
 const _: () = assert!(offset_of!(ExternProc, p_comm) == 243);
 const _: () = assert!(offset_of!(ExternProc, p_pid) == 40);
+const _: () = assert!(offset_of!(ExternProc, p_stat) == 36);
 const _: () = assert!(size_of::<KinfoProc>() == 648);
 
 const P_COMM_OFFSET: usize = offset_of!(ExternProc, p_comm);
 const P_PID_OFFSET: usize = offset_of!(ExternProc, p_pid);
+const P_STAT_OFFSET: usize = offset_of!(ExternProc, p_stat);
 const KINFO_PROC_SIZE: usize = size_of::<KinfoProc>();
 /// `MAXCOMLEN + 1` — `p_comm` field width.
 const P_COMM_LEN: usize = size_of::<[libc::c_char; 17]>();
@@ -159,10 +161,20 @@ pub(crate) fn process_names() -> Vec<String> {
 
     let mut names = Vec::new();
     for record in buf[..size.min(buf.len())].as_chunks::<KINFO_PROC_SIZE>().0 {
+        // A zombie (`p_stat == SZOMB`) has exited — only its exit
+        // status lingers until the parent reaps it, but the record
+        // (and its `p_comm`) stays listed, so without this check
+        // `WAIT FOR PROCESS ... disappear` hangs until the parent
+        // wait()s (never, for a long-running parent that doesn't
+        // reap), like the Linux `/proc` scan already guards.
+        if crate::backends::macos_pure::macos_process_state_is_dead(record[P_STAT_OFFSET] as i8) {
+            continue;
+        }
         // Read `p_comm` by byte offset (the buffer is a Vec<u8> — only
         // guaranteed 1-byte aligned, so no typed reference is formed).
-        // Every record is a live process, pid 0 (`kernel_task`) included —
-        // same coverage as `Process.GetProcesses`.
+        // Every remaining record is a live process, pid 0
+        // (`kernel_task`) included — same coverage as
+        // `Process.GetProcesses`.
         let name = comm_name(&record[P_COMM_OFFSET..P_COMM_OFFSET + P_COMM_LEN]);
         if !name.is_empty() {
             // `p_comm` truncates at MAXCOMLEN (16) chars: a

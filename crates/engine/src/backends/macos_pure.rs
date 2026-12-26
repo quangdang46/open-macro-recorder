@@ -559,10 +559,44 @@ pub fn bare_name_app_dirs(home: Option<&std::path::Path>) -> Vec<std::path::Path
     dirs
 }
 
+/// Whether an XNU `p_stat` value (from `kinfo_proc`) names an
+/// exited process: only `SZOMB` (5) — a zombie has exited and
+/// only its exit status lingers until the parent reaps it, but
+/// `KERN_PROC_ALL` still lists it, so counting it as existing
+/// makes `WAIT FOR PROCESS ... disappear` hang (timeout 0)
+/// whenever the parent never `wait()`s (the Linux `/proc` scan
+/// excludes zombies for the same reason). `SIDL`/`SRUN`/
+/// `SSLEEP`/`SSTOP` are live — a stopped/traced process still
+/// exists — and an unknown state keeps the process: dropping a
+/// live one on an unrecognised state is the worse error.
+pub fn macos_process_state_is_dead(p_stat: i8) -> bool {
+    p_stat == 5 // SZOMB
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use MouseEventCodes as C;
+
+    #[test]
+    fn macos_process_state_dead_only_for_zombie() {
+        // XNU `p_stat` values: SIDL/SRUN/SSLEEP/SSTOP are live
+        // (a stopped/traced process still exists), SZOMB has
+        // exited — only its exit status lingers until the parent
+        // reaps it. Counting it as existing makes
+        // `WAIT FOR PROCESS ... disappear` hang (timeout 0)
+        // whenever the parent never wait()s, like the Linux scan
+        // already guards against.
+        assert!(macos_process_state_is_dead(5)); // SZOMB
+        for live in [1, 2, 3, 4] {
+            assert!(!macos_process_state_is_dead(live), "p_stat {live}");
+        }
+        // Unknown/future states keep the process: dropping a live
+        // one on an unrecognised state is the worse error.
+        assert!(!macos_process_state_is_dead(0));
+        assert!(!macos_process_state_is_dead(6));
+        assert!(!macos_process_state_is_dead(-1));
+    }
 
     #[test]
     fn move_is_hover_until_a_button_is_held_then_drag() {
