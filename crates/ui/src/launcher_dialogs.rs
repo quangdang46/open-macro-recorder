@@ -1472,6 +1472,44 @@ fn apply_auto_start_platform(enabled: bool) -> io::Result<()> {
 #[cfg(target_os = "linux")]
 const AUTOSTART_DESKTOP_FILE: &str = "openmacrorecorder-hotkey-launcher.desktop";
 
+/// Whether a character in the program path forces the whole
+/// `Exec` program token into double quotes (see
+/// [`autostart_exec_value`]). Shared with the heal classifier,
+/// which recognises an existing entry whose program token
+/// carries such a character unquoted — written before the
+/// writer quoted `=`/`[]`/`{}`/control characters, or by hand
+/// — so the two can never drift apart.
+#[cfg(any(target_os = "linux", test))]
+fn autostart_exec_char_needs_quoting(c: char) -> bool {
+    matches!(
+        c,
+        ' ' | '\t'
+            | '\n'
+            | '\r'
+            | '"'
+            | '\''
+            | '\\'
+            | '>'
+            | '<'
+            | '~'
+            | '|'
+            | '&'
+            | ';'
+            | '$'
+            | '*'
+            | '?'
+            | '#'
+            | '('
+            | ')'
+            | '`'
+            | '='
+            | '['
+            | ']'
+            | '{'
+            | '}'
+    ) || c.is_control()
+}
+
 /// `Exec` value for the autostart entry: the launcher exe path,
 /// quoted per the desktop-entry spec (same rule as the APP-1 `.mcr`
 /// association entry in `crates/app/src/file_assoc.rs`, verified
@@ -1501,11 +1539,7 @@ const AUTOSTART_DESKTOP_FILE: &str = "openmacrorecorder-hotkey-launcher.desktop"
 #[cfg(any(target_os = "linux", test))]
 fn autostart_exec_value(exe: &Path) -> String {
     let s = exe.display().to_string().replace('%', "%%");
-    const RESERVED: &[char] = &[
-        ' ', '\t', '\n', '\r', '"', '\'', '\\', '>', '<', '~', '|', '&', ';', '$', '*', '?', '#',
-        '(', ')', '`', '=', '[', ']', '{', '}',
-    ];
-    if !s.contains(RESERVED) && !s.chars().any(|c| c.is_control()) {
+    if !s.chars().any(autostart_exec_char_needs_quoting) {
         return s;
     }
     let mut out = String::from("\"");
@@ -2030,6 +2064,17 @@ fn auto_start_probe() -> Option<bool> {
 //   an entry probes on — the user asked for autostart and never
 //   turned it off — yet launches nothing at login, and nothing
 //   ever repaired it short of opening Settings and pressing OK.
+//   The one live-target exception: a Linux entry already naming
+//   the running exe, but with a character that needs quoting
+//   (`=`/`[]`/`{}`/control/reserved) left unquoted in the program
+//   token — written before the writer quoted those, or by hand.
+//   Some parsers reject or misread such a line and shell-presenting
+//   launchers expand it, so it may launch the wrong program or
+//   nothing; rewriting it only adds the quotes around the same
+//   program (restriction/user configuration preserved as below),
+//   and the rewritten entry is canonical, so it heals once. An
+//   unquoted entry naming any other program is not this case: a
+//   live other copy is never stolen to fix its quoting.
 //   A target that still exists (another install copy the user may
 //   run on purpose, a symlink, a dev build run once beside the
 //   installed copy) is never stolen; Settings OK remains the
@@ -2109,23 +2154,27 @@ fn autostart_heal_needed(
 /// relative target, or the target IS the running exe — probing
 /// that last one synchronously could hang startup on the very
 /// share this process was launched from), nor when the entry is
-/// broken (no program to probe). A broken entry behind a disabled
-/// probe still never heals: turning autostart off outside the app
-/// is respected whatever state the entry is in.
+/// broken (no program to probe) or merely needs its program
+/// token quoted (the target is the running exe itself; see the
+/// section comment). A broken or unquoted entry behind a
+/// disabled probe still never heals: turning autostart off
+/// outside the app is respected whatever state the entry is in.
 fn autostart_heal_needed_probed(
     enabled: bool,
     registered_target: Option<&Path>,
     exec_broken: bool,
+    exec_needs_quoting: bool,
     current_exe: &Path,
     probe_exists: impl FnOnce(&Path) -> Option<bool>,
 ) -> bool {
     if !enabled {
         return false;
     }
-    // No usable program in an enabled entry: rewrite it. There is
-    // no target whose existence could argue otherwise, so the
-    // bounded probe is not called.
-    if exec_broken {
+    // No usable program in an enabled entry, or the running exe
+    // named with a character that needs quoting left unquoted:
+    // rewrite it. There is no target whose existence could argue
+    // otherwise, so the bounded probe is not called.
+    if exec_broken || exec_needs_quoting {
         return true;
     }
     let Some(target) = registered_target else {
@@ -3120,6 +3169,24 @@ fn autostart_exec_field_code_only(value: &str) -> bool {
             .all(|token| autostart_token_field_codes_only(token))
 }
 
+/// Whether an `Exec` value's program token carries a character
+/// that needs quoting (see [`autostart_exec_char_needs_quoting`])
+/// outside quotes — including a partly-quoted token such as
+/// `"/opt/app"[1]/launcher`. Arguments after the program do not
+/// count: an unquoted `=` in an argument (`--opt=1`, a field
+/// code) is ordinary, and only the program token is what a
+/// parser or shell-presenting launcher can misread or expand.
+#[cfg(any(target_os = "linux", test))]
+fn autostart_exec_program_needs_quoting(value: &str) -> bool {
+    autostart_exec_tokens(value)
+        .and_then(|tokens| tokens.into_iter().next())
+        .is_some_and(|token| {
+            token
+                .iter()
+                .any(|&(c, quoted)| !quoted && autostart_exec_char_needs_quoting(c))
+        })
+}
+
 /// What the current OS autostart entry launches. `exec_broken`
 /// marks an entry that is present and readable yet names no
 /// usable program (missing/empty/unparseable `Exec`, a Run value
@@ -3132,6 +3199,16 @@ fn autostart_exec_field_code_only(value: &str) -> bool {
 struct AutostartRegistration {
     target: Option<PathBuf>,
     exec_broken: bool,
+    /// Linux entry naming the running exe with a character that
+    /// needs quoting left unquoted in the program token (see
+    /// [`autostart_exec_program_needs_quoting`]): the heal
+    /// rewrites it in the writer's quoted form, same program.
+    /// Never set for any other target — a live other copy is
+    /// not stolen to fix its quoting — nor for a disabled,
+    /// non-`Application`, desktop-excluded or unreadable entry,
+    /// which classify as the default registration before `Exec`
+    /// is read.
+    exec_needs_quoting: bool,
     /// Linux `TryExec` guard program, when the entry carries one:
     /// the desktop skips the entry unless this program exists and
     /// is executable, so a stale absolute guard silently disables
@@ -3158,6 +3235,7 @@ fn windows_autostart_registration(value: &str, current_exe: &Path) -> AutostartR
         return AutostartRegistration {
             target: Some(current_exe.to_path_buf()),
             exec_broken: false,
+            exec_needs_quoting: false,
             try_exec: None,
             desktop_restriction: None,
         };
@@ -3165,6 +3243,7 @@ fn windows_autostart_registration(value: &str, current_exe: &Path) -> AutostartR
     let target = windows_run_target(value);
     AutostartRegistration {
         exec_broken: target.is_none() && !value.is_empty(),
+        exec_needs_quoting: false,
         target,
         try_exec: None,
         desktop_restriction: None,
@@ -3180,6 +3259,7 @@ fn macos_autostart_registration(text: &str) -> AutostartRegistration {
     let target = launch_agent_program_target(text);
     AutostartRegistration {
         exec_broken: target.is_none(),
+        exec_needs_quoting: false,
         target,
         try_exec: None,
         desktop_restriction: None,
@@ -3837,6 +3917,7 @@ fn linux_autostart_registration_at(
         Some(value) if value == autostart_exec_value(current_exe) => AutostartRegistration {
             target: Some(current_exe.to_path_buf()),
             exec_broken: false,
+            exec_needs_quoting: false,
             try_exec,
             desktop_restriction,
         },
@@ -3847,6 +3928,7 @@ fn linux_autostart_registration_at(
                 return AutostartRegistration {
                     target: None,
                     exec_broken: true,
+                    exec_needs_quoting: false,
                     try_exec,
                     desktop_restriction,
                 };
@@ -3866,21 +3948,37 @@ fn linux_autostart_registration_at(
                 location: entry_path,
             };
             match autostart_exec_target(&value, &expansion) {
-                AutostartExecTarget::Program(target) => AutostartRegistration {
-                    target: Some(target),
-                    exec_broken: false,
-                    try_exec,
-                    desktop_restriction,
-                },
+                AutostartExecTarget::Program(target) => {
+                    // Already naming the running exe, but with a
+                    // character that needs quoting left unquoted
+                    // in the program token (an entry written
+                    // before the writer quoted `=`/`[]`/`{}`/
+                    // control characters, or by hand): heal it
+                    // into the quoted form. Any other target is
+                    // left exactly as found — a live other copy
+                    // is never stolen to fix its quoting, and a
+                    // gone one heals as stale anyway.
+                    let exec_needs_quoting =
+                        target == current_exe && autostart_exec_program_needs_quoting(&value);
+                    AutostartRegistration {
+                        target: Some(target),
+                        exec_broken: false,
+                        exec_needs_quoting,
+                        try_exec,
+                        desktop_restriction,
+                    }
+                }
                 AutostartExecTarget::NoProgram => AutostartRegistration {
                     target: None,
                     exec_broken: true,
+                    exec_needs_quoting: false,
                     try_exec,
                     desktop_restriction,
                 },
                 AutostartExecTarget::Unknown => AutostartRegistration {
                     target: None,
                     exec_broken: false,
+                    exec_needs_quoting: false,
                     try_exec,
                     desktop_restriction,
                 },
@@ -3891,6 +3989,7 @@ fn linux_autostart_registration_at(
         None => AutostartRegistration {
             target: None,
             exec_broken: true,
+            exec_needs_quoting: false,
             try_exec,
             desktop_restriction,
         },
@@ -4241,6 +4340,7 @@ pub fn heal_stale_auto_start_registration() {
         true,
         registration.target.as_deref(),
         registration.exec_broken,
+        registration.exec_needs_quoting,
         &current_exe,
         |t| probe_paths_bounded(&[t.to_path_buf()], |p| autostart_target_executable(p))[0],
     );
@@ -6574,6 +6674,7 @@ mod tests {
             true,
             Some(stale),
             false,
+            false,
             current,
             |_| Some(false)
         ));
@@ -6581,12 +6682,14 @@ mod tests {
             true,
             Some(stale),
             false,
+            false,
             current,
             |_| Some(true)
         ));
         assert!(!autostart_heal_needed_probed(
             true,
             Some(stale),
+            false,
             false,
             current,
             |_| None
@@ -6601,6 +6704,7 @@ mod tests {
                 enabled,
                 target,
                 false,
+                false,
                 current,
                 |_| panic!("probe must not run when heal is impossible")
             ));
@@ -6611,6 +6715,7 @@ mod tests {
             true,
             None,
             true,
+            false,
             current,
             |_| panic!("probe must not run for a broken entry")
         ));
@@ -6618,6 +6723,7 @@ mod tests {
             false,
             None,
             true,
+            false,
             current,
             |_| panic!("probe must not run for a disabled entry")
         ));
@@ -6947,6 +7053,165 @@ mod tests {
             let reg = macos_autostart_registration(text);
             assert!(!reg.exec_broken, "{text:?}");
             assert_eq!(reg.target.as_deref(), Some(Path::new(target)), "{text:?}");
+        }
+    }
+
+    /// An enabled entry naming the running exe with a character
+    /// that needs quoting left unquoted in the program token —
+    /// written before the writer quoted `=`/`[]`/`{}`/control
+    /// characters, or by hand — heals into the quoted form at
+    /// startup instead of staying misreadable/expandable until
+    /// Settings OK. The same shape naming another program, or
+    /// behind a disabled/non-`Application`/desktop-excluded/
+    /// unreadable entry, is left exactly as found.
+    #[test]
+    fn autostart_unquoted_exec_needing_quotes_heals() {
+        let gnome: &[&str] = &["GNOME"];
+        // Every character class the writer quotes, unquoted in an
+        // entry naming the running exe: needs quoting, heals
+        // without probing (the target is this exe), and never
+        // heals behind a disabled probe.
+        for c in "=[]{}\u{b}\u{c}\u{1b}\u{7f};&|<>~*?#()'$`".chars() {
+            let current = PathBuf::from(format!("/opt/a{c}b/launcher"));
+            let entry = format!("[Desktop Entry]\nType=Application\nExec=/opt/a{c}b/launcher\n");
+            let reg = linux_autostart_registration(&entry, &current, gnome);
+            assert_eq!(reg.target.as_deref(), Some(current.as_path()), "{c:?}");
+            assert!(!reg.exec_broken, "{c:?}");
+            assert!(reg.exec_needs_quoting, "{c:?}");
+            assert!(
+                autostart_heal_needed_probed(
+                    true,
+                    reg.target.as_deref(),
+                    reg.exec_broken,
+                    reg.exec_needs_quoting,
+                    &current,
+                    |_| panic!("current target must not be probed"),
+                ),
+                "{c:?}"
+            );
+            assert!(
+                !autostart_heal_needed_probed(
+                    false,
+                    reg.target.as_deref(),
+                    reg.exec_broken,
+                    reg.exec_needs_quoting,
+                    &current,
+                    |_| panic!("disabled entry must not be probed"),
+                ),
+                "{c:?}"
+            );
+        }
+
+        let current = Path::new("/opt/app[1]/launcher");
+        let reg = |body: &str, desktops: &[&str]| {
+            linux_autostart_registration(&format!("[Desktop Entry]\n{body}"), current, desktops)
+        };
+        // Partly quoted, `nominimize`, and a restriction that
+        // includes this desktop: still heals, with the argument
+        // and restriction carried for the rewrite to preserve.
+        let r = reg("Type=Application\nExec=\"/opt/app\"[1]/launcher\n", gnome);
+        assert!(r.exec_needs_quoting);
+        let r = reg(
+            "Type=Application\nOnlyShowIn=GNOME;KDE;\n\
+             Exec=/opt/app[1]/launcher nominimize\n",
+            gnome,
+        );
+        assert!(r.exec_needs_quoting);
+        let restriction = r.desktop_restriction.as_ref().expect("restriction");
+        assert_eq!(restriction.only_show_in.as_deref(), Some("GNOME;KDE;"));
+        assert!(restriction.exec_nominimize);
+
+        // Disabled, non-Application, desktop-excluded, and
+        // structurally unreadable entries: never healed, however
+        // unquoted the program token is.
+        for body in [
+            "Type=Application\nHidden=true\nExec=/opt/app[1]/launcher\n",
+            "Type=Application\nHidden=1\nExec=/opt/app[1]/launcher\n",
+            "Type=Application\nX-GNOME-Autostart-enabled=false\nExec=/opt/app[1]/launcher\n",
+            "Type=Application\nX-GNOME-Autostart-enabled=0\nExec=/opt/app[1]/launcher\n",
+            "Type=Link\nExec=/opt/app[1]/launcher\n",
+            "Type=Application\nOnlyShowIn=KDE;\nExec=/opt/app[1]/launcher\n",
+            "Type=Application\nNotShowIn=GNOME;\nExec=/opt/app[1]/launcher\n",
+            "Type=Application\nExec=/opt/app[1]/launcher\ngarbage-line\n",
+        ] {
+            assert_eq!(
+                reg(body, gnome),
+                AutostartRegistration::default(),
+                "{body:?}"
+            );
+        }
+        assert_eq!(
+            linux_autostart_registration(
+                "Type=Application\nExec=/opt/app[1]/launcher\n",
+                current,
+                gnome,
+            ),
+            AutostartRegistration::default()
+        );
+
+        // Already canonical (quoted, with or without
+        // `nominimize`), a plain unquoted path needing no
+        // quotes, and `=`/field codes in arguments only: no
+        // rewrite, so a healthy entry is not churned per launch.
+        for body in [
+            "Type=Application\nExec=\"/opt/app[1]/launcher\"\n",
+            "Type=Application\nExec=\"/opt/app[1]/launcher\" nominimize\n",
+        ] {
+            let r = reg(body, gnome);
+            assert!(!r.exec_needs_quoting, "{body:?}");
+            assert_eq!(r.target.as_deref(), Some(current), "{body:?}");
+        }
+        let plain = Path::new("/opt/new/launcher");
+        for body in [
+            "Type=Application\nExec=/opt/new/launcher\n",
+            "Type=Application\nExec=/opt/new/launcher --opt=1 %f\n",
+            // Another copy, unquoted: a live registration the
+            // heal must not steal to fix its quoting.
+            "Type=Application\nExec=/opt/app[1]/launcher\n",
+        ] {
+            let r = linux_autostart_registration(&format!("[Desktop Entry]\n{body}"), plain, gnome);
+            assert!(!r.exec_needs_quoting, "{body:?}");
+            assert!(!r.exec_broken, "{body:?}");
+        }
+
+        // The heal rewrite itself: quoted `Exec` for the same
+        // program, restriction/`nominimize`/custom name kept,
+        // and the result no longer classifies as needing it.
+        #[cfg(target_os = "linux")]
+        {
+            let dir = temp_dir("autostart-unquoted");
+            let path = dir.join(AUTOSTART_DESKTOP_FILE);
+            fs::write(
+                &path,
+                "[Desktop Entry]\nType=Application\nName=My Launcher\n\
+                 OnlyShowIn=GNOME;KDE;\nExec=/opt/app[1]/launcher nominimize\n\
+                 X-GNOME-Autostart-enabled=true\n",
+            )
+            .unwrap();
+            assert!(auto_start_probe_in(&dir));
+            let r =
+                linux_autostart_registration(&fs::read_to_string(&path).unwrap(), current, gnome);
+            assert!(r.exec_needs_quoting);
+            apply_auto_start_linux_in_with_restriction(
+                &dir,
+                None,
+                current,
+                true,
+                r.desktop_restriction.as_ref(),
+            )
+            .unwrap();
+            let text = fs::read_to_string(&path).unwrap();
+            for preserved in [
+                "Exec=\"/opt/app[1]/launcher\" nominimize\n",
+                "OnlyShowIn=GNOME;KDE;\n",
+                "Name=My Launcher\n",
+            ] {
+                assert!(text.contains(preserved), "{preserved:?} in {text}");
+            }
+            let healed = linux_autostart_registration(&text, current, gnome);
+            assert!(!healed.exec_needs_quoting, "{text}");
+            assert_eq!(healed.target.as_deref(), Some(current));
+            let _ = fs::remove_dir_all(&dir);
         }
     }
 
@@ -7459,6 +7724,7 @@ mod tests {
                     true,
                     r.target.as_deref(),
                     r.exec_broken,
+                    r.exec_needs_quoting,
                     current,
                     |_| panic!("probe must not run for an undecidable entry")
                 ),
@@ -8248,6 +8514,7 @@ mod tests {
                     true,
                     r.target.as_deref(),
                     r.exec_broken,
+                    r.exec_needs_quoting,
                     current,
                     |_| panic!("probe must not run for an undecidable entry")
                 ),
@@ -8281,6 +8548,7 @@ mod tests {
                 auto_start_probe_in(&dir),
                 reg.target.as_deref(),
                 reg.exec_broken,
+                reg.exec_needs_quoting,
                 current,
                 |_| panic!("probe must not run for a broken entry")
             ));
@@ -8301,6 +8569,7 @@ mod tests {
             auto_start_probe_in(&dir),
             reg.target.as_deref(),
             reg.exec_broken,
+            reg.exec_needs_quoting,
             current,
             |_| panic!("probe must not run for a disabled entry")
         ));
