@@ -364,6 +364,205 @@ pub fn window_enumeration_unavailable_warning(
     }
 }
 
+/// Quote a string as an AppleScript string literal.
+pub fn apple_script_quote(s: &str) -> String {
+    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+/// Outcome of one probed window-operation leg (restore, raise,
+/// MOVE WINDOW state write). These legs used to be bare AppleScript
+/// `try` blocks, so osascript exited 0 whether the attribute/action
+/// was merely unsupported or the operation was refused — a vanished
+/// or renamed window, a denied permission — and SWITCH/MOVE WINDOW
+/// silently no-opped. The scripts below probe the supported
+/// attribute/action names first and print an outcome marker, so
+/// unsupported stays silent while a refusal warns like every other
+/// window-operation failure.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WindowLegOutcome {
+    /// The attribute write / action landed: re-arms the warn-once
+    /// window-operations warning.
+    Applied,
+    /// The window does not support the attribute/action: silent,
+    /// and no re-arm — it proves nothing about refused legs.
+    Unsupported,
+    /// The operation was refused or failed: warn once, naming the
+    /// targeted caption.
+    Refused(String),
+}
+
+/// Accessibility error numbers that mean "this element does not
+/// support that attribute/action" rather than a refusal, for the
+/// race where support vanishes between the script's probe and the
+/// attempt: AttributeUnsupported, ActionUnsupported,
+/// NotImplemented, ParameterizedAttributeUnsupported.
+const AX_UNSUPPORTED_CODES: [i64; 4] = [-25205, -25206, -25208, -25213];
+
+/// Classify one probed leg run from its exit status and the
+/// outcome marker on stdout (`applied`, `unsupported`, or
+/// `error:<number>:<message>`). A non-zero exit or a run that did
+/// not finish is a refusal carrying the usual failure wording; an
+/// unrecognised marker on a clean exit counts as applied so a
+/// marker-format drift cannot manufacture warnings. Pure so the
+/// distinction is testable off macOS.
+pub fn window_leg_outcome(
+    what: &str,
+    caption: &str,
+    status: Option<(bool, &str)>,
+    stdout: &[u8],
+    stderr: &[u8],
+) -> WindowLegOutcome {
+    if let Some(msg) = apple_script_failure_message(what, Some(caption), status, stderr) {
+        return WindowLegOutcome::Refused(msg);
+    }
+    let marker = String::from_utf8_lossy(stdout);
+    let marker = marker.trim();
+    if marker == "unsupported" {
+        return WindowLegOutcome::Unsupported;
+    }
+    if let Some(rest) = marker.strip_prefix("error:") {
+        let (number, detail) = match rest.split_once(':') {
+            Some((number, detail)) => (number.trim(), detail.trim()),
+            None => (rest.trim(), ""),
+        };
+        if let Ok(code) = number.parse::<i64>() {
+            if AX_UNSUPPORTED_CODES.contains(&code) {
+                return WindowLegOutcome::Unsupported;
+            }
+            let detail = detail.lines().next().unwrap_or("").trim();
+            return WindowLegOutcome::Refused(if detail.is_empty() {
+                format!("{what} {caption:?} failed: error {code}")
+            } else {
+                format!("{what} {caption:?} failed: {detail} ({code})")
+            });
+        }
+        return WindowLegOutcome::Refused(format!("{what} {caption:?} failed: {rest}"));
+    }
+    WindowLegOutcome::Applied
+}
+
+/// Script for the attribute-write legs: probe the window's
+/// supported attribute names, attempt each supported write (an
+/// unsupported one must not abort the rest), and print the outcome
+/// marker [`window_leg_outcome`] classifies. Resolving the process
+/// or window is deliberately outside any `try`: a vanished process,
+/// an AX title that differs from the window-list name, or a denied
+/// permission fails the script and warns instead of being
+/// swallowed as "unsupported".
+fn window_attribute_script(owner: &str, name: &str, writes: &[(&str, &str)]) -> String {
+    let mut body = format!(
+        "set attrNames to name of every attribute of window {}\n\
+         set outcome to \"unsupported\"\n\
+         set errNum to 0\n\
+         set errMsg to \"\"\n",
+        apple_script_quote(name)
+    );
+    for (attr, value) in writes {
+        body.push_str(&format!(
+            "if attrNames contains \"{attr}\" then\n\
+             try\n\
+             set value of attribute \"{attr}\" of window {} to {value}\n\
+             set outcome to \"applied\"\n\
+             on error e number n\n\
+             if errNum is 0 then\n\
+             set errNum to n\n\
+             set errMsg to e\n\
+             end if\n\
+             end try\n\
+             end if\n",
+            apple_script_quote(name)
+        ));
+    }
+    body.push_str(
+        "if errNum is not 0 then return \"error:\" & errNum & \":\" & errMsg\n\
+         return outcome\n",
+    );
+    format!(
+        "tell application \"System Events\" to tell (first process whose name is {})\n{body}end tell",
+        apple_script_quote(owner)
+    )
+}
+
+/// Best-effort `AXMinimized = false` — the restore leg of CLOSE /
+/// SWITCH TO WINDOW. Probed, not `try`-swallowed: see
+/// [`WindowLegOutcome`].
+pub fn deminiaturize_window_script(owner: &str, name: &str) -> String {
+    window_attribute_script(owner, name, &[("AXMinimized", "false")])
+}
+
+/// Best-effort `AXRaise` of the matched window — makes it the key
+/// window of its app, so CLOSE/SWITCH land on the titled window
+/// rather than whichever document was already key. Probed by
+/// action name, not `try`-swallowed: see [`WindowLegOutcome`].
+pub fn raise_window_script(owner: &str, name: &str) -> String {
+    format!(
+        "tell application \"System Events\" to tell (first process whose name is {})\n\
+         set actionNames to name of every action of window {name}\n\
+         if not (actionNames contains \"AXRaise\") then return \"unsupported\"\n\
+         try\n\
+         perform action \"AXRaise\" of window {name}\n\
+         on error e number n\n\
+         return \"error:\" & n & \":\" & e\n\
+         end try\n\
+         return \"applied\"\n\
+         end tell",
+        apple_script_quote(owner),
+        name = apple_script_quote(name)
+    )
+}
+
+/// The state-write script for MOVE WINDOW. `state` uses the codes
+/// the engine passes: 2=maximized (`AXFullScreen`, the fill-screen
+/// analogue that round-trips with the state query), 1=minimized
+/// (`AXMinimized`), anything else = normal, which restores both.
+/// Each write is probed so an unsupported attribute does not abort
+/// the remaining writes, while a refused write still warns: see
+/// [`WindowLegOutcome`].
+pub fn window_state_script(owner: &str, name: &str, state: i32) -> String {
+    let writes: &[(&str, &str)] = match state {
+        1 => &[("AXMinimized", "true")],
+        2 => &[("AXFullScreen", "true")],
+        _ => &[("AXMinimized", "false"), ("AXFullScreen", "false")],
+    };
+    window_attribute_script(owner, name, writes)
+}
+
+/// Whether window names are being withheld by a denied Screen
+/// Recording permission: without it the window server returns
+/// other applications' windows with empty names, so every title
+/// lookup misses exactly like a not-found title. The signature is
+/// the denied preflight plus other-owned layer-0 windows present
+/// but none named — a genuinely untitled window has named
+/// neighbours, and with permission granted blank names are real,
+/// so neither warns. Pure so the decision is testable off macOS.
+pub fn window_names_withheld(
+    screen_recording_granted: bool,
+    other_layer0_windows: usize,
+    other_layer0_named: usize,
+) -> bool {
+    !screen_recording_granted && other_layer0_windows > 0 && other_layer0_named == 0
+}
+
+/// Warn-once `(key, message)` for withheld window names (see
+/// [`window_names_withheld`]). One key for every surface: the
+/// cause and remedy are the same, so whichever command runs first
+/// reports it and the rest stay deduplicated.
+pub fn window_names_withheld_warning() -> (&'static str, &'static str) {
+    (
+        "macos-window-names-withheld",
+        concat!(
+            "window titles are hidden because Screen Recording ",
+            "permission is not granted — IF WINDOW EXISTS and IF ",
+            "WINDOW IN FOCUS always report false, WAIT FOR WINDOW ",
+            "(appear) can only end via its timeout or playback ",
+            "stop, and CLOSE/SWITCH/MOVE WINDOW cannot match other ",
+            "applications' windows by title; grant it in System ",
+            "Settings > Privacy & Security > Screen Recording, ",
+            "then restart the app"
+        ),
+    )
+}
+
 /// Warning for a window that matched the caption but carries no
 /// owning-application name to script against. That is a found
 /// window the command cannot act on, not the silent not-found
@@ -988,6 +1187,132 @@ mod tests {
         assert!(msg.contains("close window"), "{msg}");
         assert!(msg.contains("\"Admin Console\""), "{msg}");
         assert!(msg.contains("no owning application"), "{msg}");
+    }
+
+    #[test]
+    fn window_leg_scripts_probe_support_instead_of_swallowing_refusals() {
+        // The restore/raise/state legs used to be bare `try` blocks:
+        // osascript exited 0 whether the attribute/action was merely
+        // unsupported or the write was refused (window vanished, AX
+        // title differs, permission denied), so SWITCH/MOVE WINDOW
+        // could silently no-op. The scripts must probe the supported
+        // attribute/action names first and report an outcome marker.
+        let raise = raise_window_script("TextEdit", "Doc \"B\"");
+        assert!(
+            raise.contains("(first process whose name is \"TextEdit\")"),
+            "{raise}"
+        );
+        assert!(
+            raise.contains("name of every action of window \"Doc \\\"B\\\"\""),
+            "{raise}"
+        );
+        assert!(raise.contains("contains \"AXRaise\""), "{raise}");
+        assert!(
+            raise.contains("perform action \"AXRaise\" of window"),
+            "{raise}"
+        );
+        assert!(raise.contains("return \"unsupported\""), "{raise}");
+        assert!(raise.contains("on error"), "{raise}");
+
+        let restore = deminiaturize_window_script("TextEdit", "Doc");
+        assert!(
+            restore.contains("name of every attribute of window \"Doc\""),
+            "{restore}"
+        );
+        assert!(restore.contains("contains \"AXMinimized\""), "{restore}");
+        assert!(
+            restore.contains("set value of attribute \"AXMinimized\" of window \"Doc\" to false"),
+            "{restore}"
+        );
+
+        // MOVE WINDOW state: minimize/maximize write one attribute,
+        // normal restores both, each probed so an unsupported one
+        // does not abort the other.
+        let min = window_state_script("TextEdit", "Doc", 1);
+        assert!(min.contains("contains \"AXMinimized\""), "{min}");
+        assert!(!min.contains("AXFullScreen"), "{min}");
+        let max = window_state_script("TextEdit", "Doc", 2);
+        assert!(max.contains("contains \"AXFullScreen\""), "{max}");
+        assert!(
+            max.contains("set value of attribute \"AXFullScreen\" of window \"Doc\" to true"),
+            "{max}"
+        );
+        let normal = window_state_script("TextEdit", "Doc", 0);
+        assert!(normal.contains("contains \"AXMinimized\""), "{normal}");
+        assert!(normal.contains("contains \"AXFullScreen\""), "{normal}");
+    }
+
+    #[test]
+    fn window_leg_outcome_distinguishes_unsupported_from_refused() {
+        let ok = Some((true, "exit status: 0"));
+        assert_eq!(
+            window_leg_outcome("raise window", "Doc", ok, b"applied\n", b""),
+            WindowLegOutcome::Applied
+        );
+        // Merely unsupported attribute/action: silent.
+        assert_eq!(
+            window_leg_outcome("raise window", "Doc", ok, b"unsupported\n", b""),
+            WindowLegOutcome::Unsupported
+        );
+        // AX unsupported codes racing the probe stay silent too:
+        // AttributeUnsupported, ActionUnsupported, NotImplemented,
+        // ParameterizedAttributeUnsupported.
+        for code in [-25205, -25206, -25208, -25213] {
+            let marker = format!("error:{code}:unsupported\n");
+            assert_eq!(
+                window_leg_outcome("restore window", "Doc", ok, marker.as_bytes(), b""),
+                WindowLegOutcome::Unsupported,
+                "code {code}"
+            );
+        }
+        // Refusals warn naming the caption: vanished/renamed window,
+        // automation denial, cannot-complete.
+        for code in [-1719, -1728, -1743, -25204, -10006] {
+            let marker = format!("error:{code}:Can't get window\n");
+            match window_leg_outcome("raise window", "Admin Console", ok, marker.as_bytes(), b"") {
+                WindowLegOutcome::Refused(msg) => {
+                    assert!(msg.contains("raise window"), "{msg}");
+                    assert!(msg.contains("\"Admin Console\""), "{msg}");
+                    assert!(msg.contains(&code.to_string()), "{msg}");
+                }
+                other => panic!("code {code} must refuse, got {other:?}"),
+            }
+        }
+        // Script-level failure (process gone, permission denied at
+        // the tell) and a run that never finished also refuse.
+        assert!(matches!(
+            window_leg_outcome(
+                "move window",
+                "Doc",
+                Some((false, "exit status: 1")),
+                b"",
+                b"execution error: Not authorized (-1743)\n"
+            ),
+            WindowLegOutcome::Refused(_)
+        ));
+        assert!(matches!(
+            window_leg_outcome("move window", "Doc", None, b"", b""),
+            WindowLegOutcome::Refused(_)
+        ));
+    }
+
+    #[test]
+    fn withheld_window_names_need_denied_screen_recording_and_all_blank() {
+        // Without Screen Recording permission the window server
+        // withholds other applications' window names, so every
+        // title lookup misses like a not-found. That signature —
+        // permission denied AND other-owned layer-0 windows present
+        // but none named — is distinguishable from a genuinely
+        // untitled window (named neighbours) and from a granted
+        // permission (blank names are then real).
+        assert!(window_names_withheld(false, 3, 0));
+        assert!(!window_names_withheld(true, 3, 0));
+        assert!(!window_names_withheld(false, 3, 1));
+        assert!(!window_names_withheld(false, 0, 0));
+        let (key, msg) = window_names_withheld_warning();
+        assert_eq!(key, "macos-window-names-withheld");
+        assert!(msg.contains("Screen Recording"), "{msg}");
+        assert!(msg.contains("CLOSE/SWITCH/MOVE WINDOW"), "{msg}");
     }
 
     #[test]
