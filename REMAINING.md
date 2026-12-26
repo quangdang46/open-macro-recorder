@@ -7,6 +7,26 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-27 (merged head
+  fe5fe545, targeted green `-j1` on merged head: engine
+  punctuation_glyph 2/0, app compiled_exe_reader_cap 1/0;
+  slices also ran engine keyboard/vk 16/0, app compile
+  targeted 5/0): punctuation glyph key names (`;`, `=`,
+  `,`, `-`, `.`, `/`, backtick, `[`, `\`, `]`, `'`) now
+  resolve to their OEM VKs in the shared key-name lookup
+  instead of degrading to key 0 / `none` on load, dialog
+  entry and `--abortkey`, with canonical `KeyCode<n>`
+  saving unchanged and shifted glyphs still unknown; and
+  the compiled-exe reader cap now includes the 57-byte
+  payload framing, with a compile-time guard refusing to
+  emit an exe larger than the runner will read back
+  (previously the largest template plus largest payload
+  compiled "successfully" into an unlaunchable exe).
+  Residuals: oversize compile still prompts overwrite
+  before the size check; a signed exe exactly at cap can
+  exceed it via overlay; DOC-20, maintainer decisions,
+  glyph/halftone oracle.
+
+- Two more audit slices merged 2026-12-27 (merged head
   5aaf3643, targeted green `-j1` on merged head: engine
   wait_timeout_past_i32 1/0, app cron_indented 1/0;
   slices also ran engine wait/delay 112/0, app cron
