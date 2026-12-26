@@ -89,7 +89,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use openrecorder_engine::command::{
-    CommentDialogFields, EditDialogFields, GotoDialogFields, IfClipDialogFields,
+    parse_numeric, CommentDialogFields, EditDialogFields, GotoDialogFields, IfClipDialogFields,
     IfCurIterDialogFields, IfMessageDialogFields, LabelDialogFields, MacroCommand,
     MessageBoxDialogFields, PlayMacroDialogFields, RasDialogFields, RepeatDialogFields,
     RunCSharpDialogFields, SharedCommand, ShutdownDialogFields, UrlDialogFields,
@@ -154,6 +154,11 @@ pub const INVALID_REPEAT_NUMBER_MESSAGE: &str = "Enter a valid number please";
 /// `INVALID_CLIP_TEXT_MESSAGE` ("Enter valid text please", which is
 /// `EditSetClipForm`'s wording; the IF form says "Enter a valid text").
 pub const INVALID_IF_CLIP_TEXT_MESSAGE: &str = "Enter a valid text please";
+/// `EditIfClipForm` GreaterThan rejection — the compared text is not
+/// a number the clipboard can be greater than, so the condition
+/// could never match (or, under NOT, would always match).
+pub const INVALID_IF_CLIP_NUMBER_MESSAGE: &str =
+    "Enter a valid number please — Greater Than compares the clipboard as a number, so this text could never match";
 /// `EditPlayMacroForm.SaveCommand` second rejection (`Trim().Length > 256`).
 pub const PLAY_MACRO_PATH_TOO_LONG_MESSAGE: &str =
     "The file path appears to be too long, make sure the path does not exceed 256 characters.";
@@ -690,7 +695,18 @@ impl IfClipDraft {
     /// OK — or one only toggling NOT — until the condition was
     /// changed into a different one. Fresh blank text, and switching
     /// a stored empty text to another non-EMPTY mode while blank,
-    /// still reject.
+    /// still reject. GreaterThan likewise refuses a newly entered
+    /// compared text playback can never match: it parses both sides
+    /// as numbers and the flag is false whenever either side fails
+    /// to parse, and nothing is greater than NaN or +Infinity, so
+    /// such a text makes the condition constant (always false, or
+    /// always true under NOT) whatever the clipboard holds. An
+    /// untouched stored GreaterThan text of that shape stays
+    /// saveable, NOT toggle included, so a plain OK is not trapped;
+    /// switching a stored non-numeric text into GreaterThan, or
+    /// editing it to another non-numeric text, still rejects.
+    /// `-Infinity` stays allowed: any numeric clipboard is greater
+    /// than it.
     pub fn apply(&self, cmd: &mut dyn MacroCommand) -> Result<(), DialogReject> {
         let prev = match cmd.edit_dialog_fields() {
             Some(EditDialogFields::IfClip(f)) => f,
@@ -706,6 +722,20 @@ impl IfClipDraft {
         }
         let compared_text = multiline_text(&self.clipboard_text);
         reject_escaped_field_unrepresentable(&compared_text)?;
+        let stored_greater_than_kept = prev.compare_type == ClipboardCompareType::GreaterThan
+            && compared_text == prev.compared_text;
+        if self.compare_mode == 2
+            && !stored_greater_than_kept
+            && match parse_numeric(&compared_text) {
+                None => true,
+                Some(v) => v.is_nan() || v == f64::INFINITY,
+            }
+        {
+            return Err(DialogReject::MessageFocused {
+                text: INVALID_IF_CLIP_NUMBER_MESSAGE,
+                focus: "clip",
+            });
+        }
         cmd.apply_edit_dialog_fields(&EditDialogFields::IfClip(IfClipDialogFields {
             compared_text,
             not_equals: self.not_equal,
@@ -4224,7 +4254,8 @@ mod tests {
             (3, ClipboardCompareType::Empty, false),
         ] {
             let d = IfClipDraft {
-                clipboard_text: "v".into(),
+                // GreaterThan needs a numeric compared text.
+                clipboard_text: if mode == 2 { "5".into() } else { "v".into() },
                 not_equal: true,
                 compare_mode: mode,
             };
@@ -4327,6 +4358,144 @@ mod tests {
             .commit(&cmd),
             Err(DialogReject::MessageFocused { focus: "clip", .. })
         ));
+    }
+
+    #[test]
+    fn if_clip_greater_than_refuses_text_that_can_never_match() {
+        // Playback's GreaterThan parses BOTH sides as numbers and
+        // the flag is false whenever either side fails to parse —
+        // and nothing is greater than NaN or +Infinity — so a
+        // non-numeric / NaN / +Infinity compared text makes the
+        // condition constant (always false, or always true under
+        // NOT) no matter what the clipboard holds. The dialog used
+        // to accept such text silently on a fresh insert or a mode
+        // switch. Refuse it while the dialog is still open; an
+        // untouched stored one stays saveable (NOT toggle included)
+        // so a plain OK is not trapped.
+        for bad in ["abc", " ", "NaN", "Infinity", "1e999", "1.2.3", "--5"] {
+            let cmd = shared(IfClipboardCommand {
+                compared_text: "x".into(),
+                contains: false,
+                not_equals: false,
+                compare_type: ClipboardCompareType::Equals,
+            });
+            let result = IfClipDraft {
+                clipboard_text: bad.into(),
+                not_equal: false,
+                compare_mode: 2,
+            }
+            .commit(&cmd);
+            assert!(
+                matches!(
+                    result,
+                    Err(DialogReject::MessageFocused { text, focus: "clip" })
+                        if text.contains("number")
+                ),
+                "GreaterThan {bad:?} must be rejected, got {result:?}"
+            );
+            assert!(matches!(
+                fields(&cmd),
+                EditDialogFields::IfClip(ref f)
+                    if f.compared_text == "x"
+                        && f.compare_type == ClipboardCompareType::Equals
+            ));
+        }
+        // Switching a stored non-numeric text into GreaterThan
+        // while keeping the text rejects too — only the stored
+        // text+mode combination is exempt.
+        let cmd = shared(IfClipboardCommand {
+            compared_text: "abc".into(),
+            contains: false,
+            not_equals: false,
+            compare_type: ClipboardCompareType::Equals,
+        });
+        assert!(matches!(
+            IfClipDraft {
+                clipboard_text: "abc".into(),
+                not_equal: false,
+                compare_mode: 2,
+            }
+            .commit(&cmd),
+            Err(DialogReject::MessageFocused { focus: "clip", .. })
+        ));
+        // Every numeric spelling playback accepts saves, including
+        // -Infinity (any numeric clipboard is greater than it).
+        let cmd = shared(IfClipboardCommand {
+            compared_text: "x".into(),
+            contains: false,
+            not_equals: false,
+            compare_type: ClipboardCompareType::Equals,
+        });
+        for good in ["2.5", " 2.5 ", "+3", "1,000", "1e3", ".5", "-Infinity"] {
+            IfClipDraft {
+                clipboard_text: good.into(),
+                not_equal: false,
+                compare_mode: 2,
+            }
+            .commit(&cmd)
+            .unwrap_or_else(|e| panic!("GreaterThan {good:?} must save, got {e:?}"));
+            assert!(matches!(
+                fields(&cmd),
+                EditDialogFields::IfClip(ref f)
+                    if f.compared_text == good
+                        && f.compare_type == ClipboardCompareType::GreaterThan
+            ));
+        }
+        // An untouched stored GreaterThan non-numeric text survives
+        // OK and a NOT-only toggle; editing it to another
+        // non-numeric text rejects, editing it to a number saves.
+        for stored in ["abc", "NaN"] {
+            let cmd = shared(IfClipboardCommand {
+                compared_text: stored.into(),
+                contains: false,
+                not_equals: false,
+                compare_type: ClipboardCompareType::GreaterThan,
+            });
+            let d = IfClipDraft::load(&*lock_command(&cmd).unwrap()).unwrap();
+            d.commit(&cmd).unwrap();
+            let d = IfClipDraft {
+                not_equal: true,
+                ..d
+            };
+            d.commit(&cmd).unwrap();
+            assert!(matches!(
+                fields(&cmd),
+                EditDialogFields::IfClip(ref f)
+                    if f.compared_text == stored && f.not_equals
+            ));
+            assert!(matches!(
+                IfClipDraft {
+                    clipboard_text: "xyz".into(),
+                    not_equal: true,
+                    compare_mode: 2,
+                }
+                .commit(&cmd),
+                Err(DialogReject::MessageFocused { focus: "clip", .. })
+            ));
+            IfClipDraft {
+                clipboard_text: "5".into(),
+                not_equal: true,
+                compare_mode: 2,
+            }
+            .commit(&cmd)
+            .unwrap();
+        }
+        // Non-numeric text stays fine in the text modes.
+        let cmd = shared(IfClipboardCommand {
+            compared_text: "x".into(),
+            contains: false,
+            not_equals: false,
+            compare_type: ClipboardCompareType::Equals,
+        });
+        for mode in [0, 1] {
+            IfClipDraft {
+                clipboard_text: "abc".into(),
+                not_equal: false,
+                compare_mode: mode,
+            }
+            .commit(&cmd)
+            .unwrap();
+        }
     }
 
     #[test]
