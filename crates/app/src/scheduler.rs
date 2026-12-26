@@ -130,7 +130,24 @@
 //!   `mktemp`/`grep`/`awk`/`date`/`crontab`. The installed job
 //!   command likewise re-enters `/bin/sh -c` itself, so a `SHELL=`
 //!   assignment above the block (a crontab written for fish/csh)
-//!   cannot run its POSIX syntax under the wrong shell.
+//!   cannot run its POSIX syntax under the wrong shell. A `TZ=`
+//!   assignment above the block cannot move the firing either
+//!   (neither cron implementation schedules by `TZ` — cronie
+//!   schedules by `CRON_TZ`, the Vixie-derived cron by the
+//!   system zone only), but it did move the `date` stamp the
+//!   OneTime/recurring guards compare, rejecting fires cron had
+//!   correctly made at the picked local time; the guards
+//!   therefore read the system clock with `TZ` unset, while the
+//!   macro itself still inherits the user's `TZ`. A `CRON_TZ=`
+//!   assignment above the block (cronie only) DOES move the
+//!   firing into that zone and is deliberately not
+//!   counteracted: resetting it inside the block would leak
+//!   into the user's own jobs below the block, and there is no
+//!   reliable spelling for "the system zone" to reset to nor a
+//!   way to restore the user's value afterwards — a user who
+//!   set `CRON_TZ` for their hand-written jobs and then picks
+//!   a local time in the dialog gets that time in the
+//!   `CRON_TZ` zone on cronie.
 //!   `crontab` missing (no cron installed) surfaces as `Failed`,
 //!   not a silent no-op.
 //! - **other platforms**: [`ApplyOutcome::UnsupportedPlatform`]; the specified
@@ -10528,6 +10545,18 @@ fn cron_read_current(no_crontab: &str) -> String {
 /// needed — and none is made, so a user-deleted block stays deleted
 /// across the upgrade.
 ///
+/// The date guards below likewise read the clock with `TZ` unset
+/// (`$(unset TZ; date ...)`): a `TZ=` assignment above the block
+/// does not move when cron fires (neither implementation
+/// schedules by `TZ`), but it moved the guard's stamp, so a
+/// OneTime fire at exactly the picked local minute compared
+/// against a stamp hours away and neither ran nor self-deleted.
+/// The guard must compare against the same system clock cron
+/// matched on; only the guard's `date` is insulated — the macro
+/// still inherits the user's `TZ`, and a cronie `CRON_TZ=` above
+/// the block still moves the firing itself (see the module doc
+/// for why that is not counteracted).
+///
 /// OneTime is wrapped in a full-date guard plus a self-deletion.
 /// Cron has no year field, so the `MM HH DD MM *` line alone would
 /// fire at the NEXT occurrence of that month/day — a pick more
@@ -10632,7 +10661,7 @@ fn cron_command_at(m: &ScheduledMacro, exe: &str, marker: &str, start: NaiveDate
         );
         format!(
             "{CRON_PATH_SETUP}omr_delete() {{ {delete}; }}; \
-             now=$(date +%Y%m%d%H%M); \
+             now=$(unset TZ; date +%Y%m%d%H%M); \
              if [ \"$now\" -ge {} ] && [ \"$now\" -le {} ]; then \
              {base}; omr_delete; \
              elif [ \"$now\" -gt {} ]; then omr_delete; fi \
@@ -10649,7 +10678,7 @@ fn cron_command_at(m: &ScheduledMacro, exe: &str, marker: &str, start: NaiveDate
         // passes the guard is permanently true. The `date` output
         // is unquoted so the upsert script stays double-quote-free.
         format!(
-            "{CRON_PATH_SETUP}[ $(date +%Y%m%d%H%M) -ge {} ] && {base}",
+            "{CRON_PATH_SETUP}[ $(unset TZ; date +%Y%m%d%H%M) -ge {} ] && {base}",
             start_stamp(boundary)
         )
     } else {
@@ -17285,7 +17314,7 @@ mod tests {
                 "/bin/sh -c {}",
                 sh_single_quote(&format!(
                     "{CRON_PATH_SETUP}omr_delete() {{ {delete}; }}; \
-                     now=$(date +%Y%m%d%H%M); \
+                     now=$(unset TZ; date +%Y%m%d%H%M); \
                      if [ \"$now\" -ge 209906101430 ] && [ \"$now\" -le 209906111430 ]; then \
                      '/usr/local/bin/openrecorder' '/tmp/macros/test.mcr' /a /c; \
                      omr_delete; \
@@ -17305,7 +17334,7 @@ mod tests {
             format!(
                 "/bin/sh -c {}",
                 sh_single_quote(&format!(
-                    "{CRON_PATH_SETUP}[ $(date +%Y%m%d%H%M) -ge 209906101430 ] && \
+                    "{CRON_PATH_SETUP}[ $(unset TZ; date +%Y%m%d%H%M) -ge 209906101430 ] && \
                      '/usr/local/bin/openrecorder' '/tmp/macros/test.mcr' /a /c"
                 ))
             )
@@ -17530,7 +17559,7 @@ mod tests {
             format!(
                 "/bin/sh -c {}",
                 sh_single_quote(&format!(
-                    "{CRON_PATH_SETUP}[ $(date +%Y%m%d%H%M) -ge 209906101430 ] && \
+                    "{CRON_PATH_SETUP}[ $(unset TZ; date +%Y%m%d%H%M) -ge 209906101430 ] && \
                      '/opt/50%/openrecorder' '/tmp/100% done/test.mcr' /a /c"
                 ))
             )
@@ -17602,6 +17631,121 @@ mod tests {
         assert_eq!(
             fs::read_to_string(&ran_file).unwrap(),
             "/tmp/100% done/o'clock.mcr\n/a\n/c\n"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cron_guard_clock_ignores_crontab_tz() {
+        // The block is appended at the END of the user's crontab,
+        // so a `TZ=` assignment above it is in the job's
+        // environment. Neither cron implementation schedules by
+        // `TZ` (cronie schedules by `CRON_TZ`, the Vixie-derived
+        // cron by the system zone only), so the line still fires
+        // at the picked local wall-clock time — but the `date`
+        // stamp the OneTime/recurring guards compare DID follow
+        // `TZ`. With `TZ=UTC` above the block on a UTC+7 desktop,
+        // a OneTime fire's stamp read 7 hours before the picked
+        // minute: neither guard branch ran, so the macro never
+        // ran and the block never self-deleted (the next annual
+        // invocation then deleted it without running). The
+        // guards must read the same system clock cron matched
+        // on, whatever `TZ` the crontab sets for the user's own
+        // jobs; the macro itself still inherits that `TZ`.
+        let dir = tmpdir("cron_guard_tz");
+        let _ = fs::remove_dir_all(&dir);
+        let bin = dir.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let cron_file = dir.join("crontab.txt");
+        let ran_file = dir.join("ran.txt");
+        let stub = bin.join("crontab");
+        fs::write(
+            &stub,
+            "#!/bin/sh\nif [ \"$1\" = \"-l\" ]; then cat \"$CRON_FILE\" 2>/dev/null || exit 1; else cat > \"$CRON_FILE.tmp\" && mv \"$CRON_FILE.tmp\" \"$CRON_FILE\"; fi\n",
+        )
+        .unwrap();
+        let exe = bin.join("openrecorder-stub");
+        fs::write(&exe, "#!/bin/sh\ntouch \"$RAN_FILE\"\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+            fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        // A POSIX zone 14 hours behind UTC: its wall clock reads
+        // at least 2 hours behind the system stamp in every real
+        // system zone, so a guard that followed it would reject
+        // both fires below as "too early".
+        let fire = |cmd: &str| {
+            let _ = fs::remove_file(&ran_file);
+            let path = format!(
+                "{}:{}",
+                bin.display(),
+                std::env::var("PATH").unwrap_or_default()
+            );
+            let status = std::process::Command::new("sh")
+                .args(["-c", cmd])
+                .env("PATH", path)
+                .env("TZ", "XXX+14")
+                .env("CRON_FILE", &cron_file)
+                .env("RAN_FILE", &ran_file)
+                .status()
+                .unwrap();
+            assert!(status.success(), "command failed: {cmd}");
+        };
+        let now = Local::now().naive_local();
+
+        // OneTime, picked an hour ago (in the run window): must
+        // run and self-delete despite the inherited `TZ`.
+        let m = entry(Frequency::OneTime);
+        let marker = cron_marker(&m);
+        fs::write(
+            &cron_file,
+            format!(
+                "# openrecorder-begin: {marker}\n\
+                 30 14 10 6 * placeholder # openrecorder-onetime: {marker}\n\
+                 # openrecorder-end: {marker}\n"
+            ),
+        )
+        .unwrap();
+        fire(&cron_command_at(
+            &m,
+            &exe.to_string_lossy(),
+            &marker,
+            now - Duration::hours(1),
+        ));
+        assert!(ran_file.exists(), "OneTime fire rejected by crontab TZ");
+        let text = fs::read_to_string(&cron_file).unwrap_or_default();
+        assert!(!text.contains("openrecorder-begin"), "{text}");
+
+        // Recurring, picked start half an hour ago: the start
+        // guard must likewise pass on the system clock.
+        let boundary = now - Duration::minutes(30);
+        let mut m = entry(Frequency::Daily);
+        m.first_run = boundary.format("%Y-%m-%dT%H:%M:%S").to_string();
+        m.time = boundary.format("%H:%M").to_string();
+        fire(&cron_command(&m, &exe.to_string_lossy(), "x"));
+        assert!(ran_file.exists(), "recurring fire rejected by crontab TZ");
+
+        // Existing blocks carrying the old guard spelling heal
+        // through the drift probe (the command is app-owned), so
+        // no spec-fingerprint bump is needed and a user-deleted
+        // block stays deleted.
+        let m = entry(Frequency::Daily);
+        let (hh, mm) = parse_time(&m.time);
+        let lines =
+            cron_block_lines_at(&m, "/usr/local/bin/openrecorder", hh, mm, None).unwrap();
+        let current = lines.join("\n") + "\n";
+        assert!(
+            !cron_block_mismatch(&current, &m, "/usr/local/bin/openrecorder", None),
+            "{current}"
+        );
+        let old = current.replace("$(unset TZ; date", "$(date");
+        assert_ne!(old, current, "guard spelling not found: {current}");
+        assert!(
+            cron_block_mismatch(&old, &m, "/usr/local/bin/openrecorder", None),
+            "{old}"
         );
         let _ = fs::remove_dir_all(&dir);
     }
@@ -29353,7 +29497,7 @@ mod tests {
             let cmd = cron_command(&m, "/usr/local/bin/openrecorder", "x");
             assert!(
                 cmd.contains(&format!(
-                    "{CRON_PATH_SETUP}[ $(date +\\%Y\\%m\\%d\\%H\\%M) -ge 209906101430 ] && "
+                    "{CRON_PATH_SETUP}[ $(unset TZ; date +\\%Y\\%m\\%d\\%H\\%M) -ge 209906101430 ] && "
                 )),
                 "{freq:?} cron command lacks start guard: {cmd}"
             );
