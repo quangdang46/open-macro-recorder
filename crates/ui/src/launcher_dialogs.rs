@@ -1483,7 +1483,18 @@ const AUTOSTART_DESKTOP_FILE: &str = "openmacrorecorder-hotkey-launcher.desktop"
 /// in the file (the string escape rule applies before the Exec
 /// quoting rule): writing two collapsed `\\` in a directory
 /// name to `\` and left `\"` unparseable. Newline/tab/CR use
-/// the keyfile `\n`/`\t`/`\r` escapes. Callers refuse a
+/// the keyfile `\n`/`\t`/`\r` escapes, so they cannot break
+/// out of the `Exec=` line and inject keys. The reserved set
+/// also covers `=` and `[`/`]`/`{`/`}`, which the spec's list
+/// omits: an unquoted `=` in the program path is prohibited
+/// there (assignment-style parsers misread it), and unquoted
+/// brackets/braces undergo shell pathname/brace expansion in
+/// launchers that present the line to a shell — an exe under
+/// `app[1]` expanded to a sibling `app1` and launched the
+/// wrong program at login. Other control characters (vertical
+/// tab, form feed, escape, DEL, …) likewise force quoting —
+/// some Exec parsers treat them as argument whitespace — and
+/// stay literal inside the quotes. Callers refuse a
 /// non-UTF-8 exe path before writing (see
 /// `apply_auto_start_linux_in`); `display()` here would
 /// otherwise register a lossy replacement-character path.
@@ -1492,9 +1503,9 @@ fn autostart_exec_value(exe: &Path) -> String {
     let s = exe.display().to_string().replace('%', "%%");
     const RESERVED: &[char] = &[
         ' ', '\t', '\n', '\r', '"', '\'', '\\', '>', '<', '~', '|', '&', ';', '$', '*', '?', '#',
-        '(', ')', '`',
+        '(', ')', '`', '=', '[', ']', '{', '}',
     ];
-    if !s.contains(RESERVED) {
+    if !s.contains(RESERVED) && !s.chars().any(|c| c.is_control()) {
         return s;
     }
     let mut out = String::from("\"");
@@ -6213,6 +6224,55 @@ mod tests {
             autostart_exec_value(Path::new("/opt/a\"b$c/launcher")),
             "\"/opt/a\\\\\"b\\\\$c/launcher\""
         );
+        // `=` and brackets/braces are not in the spec's reserved
+        // list, but an unquoted `=` in the program path is
+        // prohibited there (assignment-style parsers misread it)
+        // and unquoted `[`/`]`/`{`/`}` undergo shell
+        // pathname/brace expansion in launchers that present
+        // the line to a shell: `/opt/app[1]/…` expanded to a
+        // sibling `/opt/app1/…` and launched the wrong program
+        // at login. Each one alone forces quoting.
+        assert_eq!(
+            autostart_exec_value(Path::new("/opt/app=v2/launcher")),
+            "\"/opt/app=v2/launcher\""
+        );
+        assert_eq!(
+            autostart_exec_value(Path::new("/opt/app[1]/launcher")),
+            "\"/opt/app[1]/launcher\""
+        );
+        assert_eq!(
+            autostart_exec_value(Path::new("/opt/app{old,new}/launcher")),
+            "\"/opt/app{old,new}/launcher\""
+        );
+        for c in ['=', '[', ']', '{', '}'] {
+            let exe = format!("/opt/a{c}b/launcher");
+            assert_eq!(
+                autostart_exec_value(Path::new(&exe)),
+                format!("\"{exe}\""),
+                "{exe:?}"
+            );
+        }
+        // Newline/tab/CR take the keyfile escapes (a raw newline
+        // would split the entry and inject keys); other control
+        // characters force quoting (some Exec parsers split
+        // arguments on vertical tab / form feed) and stay
+        // literal inside the quotes.
+        assert_eq!(
+            autostart_exec_value(Path::new("/opt/a\nb\tc\rd/launcher")),
+            "\"/opt/a\\nb\\tc\\rd/launcher\""
+        );
+        assert_eq!(
+            autostart_exec_value(Path::new("/opt/a\u{b}b\u{c}c\u{1b}d\u{7f}e/launcher")),
+            "\"/opt/a\u{b}b\u{c}c\u{1b}d\u{7f}e/launcher\""
+        );
+        for c in ['\u{b}', '\u{c}', '\u{1b}', '\u{7f}'] {
+            let exe = format!("/opt/a{c}b/launcher");
+            assert_eq!(
+                autostart_exec_value(Path::new(&exe)),
+                format!("\"{exe}\""),
+                "{exe:?}"
+            );
+        }
         apply_auto_start_linux_in(&dir, Some(&data_dir), exe, false).unwrap();
         assert!(!dir.join(AUTOSTART_DESKTOP_FILE).exists());
         assert!(!icon_path.exists(), "installed icon removed with entry");
@@ -6321,6 +6381,11 @@ mod tests {
             "/opt/100% sure/launcher",
             "/opt/a\nb\tc\rd/launcher",
             "/opt/My Apps/launcher",
+            "/opt/app=v2/launcher",
+            "/opt/app[1]/launcher",
+            "/opt/app{old,new}/launcher",
+            "/opt/a\u{b}b\u{c}c\u{1b}d\u{7f}e/launcher",
+            "/opt/a\nHidden=true/launcher",
         ] {
             let text = autostart_desktop_entry_text(Path::new(exe), None);
             let target = autostart_entry_exec_value(&text).and_then(|value| {
@@ -6328,6 +6393,19 @@ mod tests {
             });
             assert_eq!(target.as_deref(), Some(Path::new(exe)), "{exe:?}");
         }
+
+        // A newline in the exe path stays escaped inside the
+        // `Exec=` value: it must not break out of the line and
+        // inject a `Hidden=true` key disabling the entry.
+        let text = autostart_desktop_entry_text(Path::new("/opt/a\nHidden=true/launcher"), None);
+        assert!(
+            text.contains("Exec=\"/opt/a\\nHidden=true/launcher\"\n"),
+            "{text}"
+        );
+        assert!(
+            autostart_entry_enabled(&text),
+            "injected Hidden=true must stay inside the Exec value"
+        );
 
         // Non-UTF-8 exe: refuse before writing entry or icon; a
         // lossy U+FFFD path would silently launch nothing.
