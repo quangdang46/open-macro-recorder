@@ -7,6 +7,25 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-26 (merged head
+  886b5232, targeted green `-j1` under Xvfb: ui
+  delay_/wait_user_untouched/file_path_dialogs 16/0,
+  engine file_exists_nul 1/0): the DELAY dialog no
+  longer zeroes a stored randomize amount while
+  Randomize is unchecked (shown clamped, preserved
+  verbatim incl. out-of-range until checked/edited);
+  a stored hotkey-mode WAIT FOR USER with an empty
+  chord no longer wedges OK on a timeout-only edit,
+  and stray modifier bits survive untouched OK;
+  COPY FILE, DELETE FILE and IF FILE EXISTS dialogs
+  now refuse an interior NUL in the path like OPEN
+  FILE/PLAY MACRO (ungated, so stored NUL plus
+  padded/quoted spelling cannot slip past), and IF
+  FILE EXISTS playback reports a NUL path as an
+  error instead of a silent never-match. Residuals:
+  DOC-20, maintainer decisions, glyph/halftone
+  oracle.
+
+- Two more audit slices merged 2026-12-26 (merged head
   9a967384, targeted green `-j1` under Xvfb: ui
   mouse_out_of_range 1/0, app compile invalid_runner
   1/0; slices also ran ui mouse_ 16/0, app compile
