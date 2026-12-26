@@ -160,8 +160,13 @@ impl MacroCommand for UrlCommand {
             // launcher then exiting nonzero, must not pop the
             // playback error dialog for an abort the user asked
             // for — like the clipboard/VPN post-wait silence.
+            // Name the address, like the unchecked log line and
+            // the dialog's Test launch: the backend error alone
+            // ("launcher exited with exit status: 1", "ShellExecute
+            // failed (31)") identifies none of a macro's several
+            // OPEN URL commands.
             if !ctx.playback.is_stopped() {
-                panic!("{e}");
+                panic!("could not open {}: {e}", self.url);
             }
         }
         None
@@ -2231,6 +2236,58 @@ mod tests {
             run(&mut u, &host, &mut pb);
         }));
         assert!(result.is_err(), "launch failure without stop must surface");
+    }
+
+    /// An OPEN URL launch failure must name the address it failed
+    /// on: the backend errors are bare launcher/shell reports
+    /// ("launcher exited with exit status: 1", "ShellExecute
+    /// failed (31)"), so in a macro with several OPEN URL commands
+    /// the playback error dialog gave no way to tell which address
+    /// failed — the same bare-error shape COPY FILE / DELETE FILE
+    /// were fixed for. An empty/whitespace target is refused
+    /// before launching, and stays silent after a stop like every
+    /// other entry gate.
+    #[test]
+    fn open_url_launch_failure_names_the_address() {
+        let host = MockHost::new(10, 10);
+        host.fail_url.store(true, Ordering::SeqCst);
+        let mut pb = playback();
+        let url = "https://example.com/no-handler-here";
+        let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run(&mut UrlCommand { url: url.into() }, &host, &mut pb);
+        }))
+        .expect_err("launch failure must surface");
+        let message = payload
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| payload.downcast_ref::<&str>().map(|s| s.to_string()))
+            .unwrap_or_default();
+        assert!(
+            message.contains(url),
+            "error must name the address, got: {message}"
+        );
+        assert!(
+            message.contains("launcher exited with exit status: 1"),
+            "error must keep the backend detail, got: {message}"
+        );
+
+        // Empty/whitespace targets never reach the launcher.
+        let host = MockHost::new(10, 10);
+        let mut pb = playback();
+        for url in ["", "   "] {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                run(
+                    &mut UrlCommand { url: url.into() },
+                    &host,
+                    &mut pb,
+                );
+            }));
+            assert!(result.is_err(), "empty target {url:?} must error");
+        }
+        assert!(host.opened_urls.lock().unwrap().is_empty());
+        // ...but after a stop the same empty target stays silent.
+        pb.stopped.store(true, Ordering::SeqCst);
+        run(&mut UrlCommand { url: String::new() }, &host, &mut pb);
     }
 
     #[test]
