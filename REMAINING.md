@@ -7,6 +7,26 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-27 (merged head
+  8a4d5c1d, targeted green `-j1` on merged head: engine
+  lib mouse/macro_path/open-launch 83/0 +1 ignored,
+  mcr_parse 52/0 after refreshing two stale fixture lines
+  the WAIT i64 slice left behind; slices also ran mouse_
+  40/0, corpus/fidelity 21/0, launch neighbours 44/0,
+  macOS/Windows engine cross-checks): a dormant wheel
+  delta the mouse dialog preserves across an event-type
+  switch was dropped by the parser on save/reload, so
+  switching back to Wheel lost the user's delta; and an
+  empty/whitespace/expands-to-empty OPEN FILE or OPEN
+  WEBSITE target planned a launch of "" (elevated Linux
+  even reported checked success via pkexec) instead of
+  refusing up front with a clear error on all platforms.
+  Residuals: macOS/Windows launch arms compile-checked
+  only; missing non-empty elevated program still reports
+  checked success by pkexec design; real desktop
+  behaviour remains DOC-20; maintainer decisions,
+  glyph/halftone oracle.
+
+- Two more audit slices merged 2026-12-27 (merged head
   bc6d3e78, targeted green `-j1` on merged head: engine
   type_text_trailing_nul + mapper_extreme_motion 2/0;
   slices also ran engine type_text 38/0, input 70/0,
