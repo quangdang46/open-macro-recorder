@@ -367,17 +367,22 @@ impl MacroCommand for DeleteFileCommand {
                             && !ctx.playback.is_stopped()
                             && !(md.file_type().is_symlink() && std::fs::remove_dir(path).is_ok())
                         {
-                            panic!("{e}");
+                            // Name the path: the removal error is a
+                            // bare OS error, which in a macro with
+                            // several deletes identifies none of
+                            // them (same naming as COPY FILE).
+                            panic!("{}: {e}", path.display());
                         }
                     }
                 }
             }
             Err(e) if is_missing_path_error(&e) => {}
             // Stop landing during the stat stays silent, like
-            // the read-only gate above.
+            // the read-only gate above. Name the path, as at the
+            // removal site above.
             Err(e) => {
                 if !ctx.playback.is_stopped() {
-                    panic!("{e}");
+                    panic!("{}: {e}", path.display());
                 }
             }
         }
@@ -3258,6 +3263,91 @@ mod tests {
         let mut perms = std::fs::metadata(&protected).unwrap().permissions();
         perms.set_readonly(false);
         std::fs::set_permissions(&protected, perms).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A DELETE FILE failure must name the path it failed on: the
+    /// stat/removal errors are bare OS errors ("Too many levels of
+    /// symbolic links (os error 40)", "Permission denied (os error
+    /// 13)"), so in a macro with several deletes the playback error
+    /// dialog gave no way to tell which delete failed. An empty
+    /// path stays a silent no-op, like a missing one.
+    #[test]
+    fn delete_file_errors_name_the_path() {
+        let dir = std::env::temp_dir().join(format!("misc-del-errctx-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let host = MockHost::new(10, 10);
+        let mut pb = playback();
+        let panic_message = |result: Result<(), Box<dyn std::any::Any + Send>>| {
+            let payload = result.expect_err("DELETE FILE must error");
+            payload
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| payload.downcast_ref::<&str>().map(|s| s.to_string()))
+                .unwrap_or_default()
+        };
+
+        run(
+            &mut DeleteFileCommand {
+                filename: String::new(),
+            },
+            &host,
+            &mut pb,
+        );
+
+        // Unstatable path (symlink loop in a parent): names it.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("loop", dir.join("loop")).unwrap();
+            let looped = dir.join("loop").join("file.txt");
+            let message = panic_message(std::panic::catch_unwind(
+                std::panic::AssertUnwindSafe(|| {
+                    run(
+                        &mut DeleteFileCommand {
+                            filename: looped.to_string_lossy().into_owned(),
+                        },
+                        &host,
+                        &mut pb,
+                    );
+                }),
+            ));
+            assert!(
+                message.contains(&looped.to_string_lossy().into_owned()),
+                "error must name the unstatable path, got: {message}"
+            );
+        }
+
+        // Removal itself refused (a procfs entry stats as a plain
+        // writable file but can never be unlinked): names it, and
+        // the entry survives.
+        #[cfg(target_os = "linux")]
+        {
+            let proc_file = Path::new("/proc/sys/kernel/hostname");
+            if proc_file.is_file()
+                && !std::fs::metadata(proc_file)
+                    .unwrap()
+                    .permissions()
+                    .readonly()
+            {
+                let message = panic_message(std::panic::catch_unwind(
+                    std::panic::AssertUnwindSafe(|| {
+                        run(
+                            &mut DeleteFileCommand {
+                                filename: proc_file.to_string_lossy().into_owned(),
+                            },
+                            &host,
+                            &mut pb,
+                        );
+                    }),
+                ));
+                assert!(
+                    message.contains("/proc/sys/kernel/hostname"),
+                    "error must name the undeletable path, got: {message}"
+                );
+                assert!(proc_file.exists(), "refused delete must keep the entry");
+            }
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
