@@ -7,6 +7,28 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-26 (merged head
+  f7324f73, targeted green `-j1`: engine
+  relative_config_dir_counts_as_missing 1/0, app compile
+  force_space_value_is_not_the_input 1/0; slices also ran
+  compile bin 33/0): a relative `HOME` (with no absolute
+  `XDG_CONFIG_HOME`) no longer roots every config store
+  under the launch directory — `config_dir()` rejects a
+  relative result as missing, so settings/recent/license/
+  launcher/scheduler stores fall back to defaults instead
+  of scattering copies into working directories and
+  apparently resetting between launches; the compile CLI
+  now treats a space-form `true`/`false` after `--force`
+  as a stray value naming `--force`, instead of compiling
+  a same-named file with the overwrite prompt skipped
+  (a genuine `true`/`false` input still parses before the
+  flag or after `--`). Residuals: other direct BaseDirs
+  uses (autostart/data/home lookups, trial-marker dir,
+  launchd dir) still accept a relative `HOME`;
+  `ensure_compile_hotkeys_distinct` counts VK 91/92 as a
+  real chord unlike the trailer writer/parser (API-only);
+  DOC-20, maintainer decisions, glyph/halftone oracle.
+
+- Two more audit slices merged 2026-12-26 (merged head
   0d3b2fe0, targeted green `-j1`: engine
   keyboard_out_of_range 1/0, app
   plist_xml_escapes_carriage_returns 1/0; slices also ran
