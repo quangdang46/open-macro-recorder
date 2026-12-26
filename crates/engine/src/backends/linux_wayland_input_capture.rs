@@ -1250,7 +1250,18 @@ impl EiMapper {
     /// screen's edge, like a real cursor sliding along it, and
     /// cross over once the neighbouring screen is nearer.
     fn clamp(&self, x: f32, y: f32) -> (f32, f32) {
-        let mut best: Option<(f32, f32, f32)> = None; // (dist², x, y)
+        // Bound the report to the i32 coordinate range first: an
+        // infinite or merely huge motion report is a direction,
+        // and the nearest-zone comparison below must still tell
+        // the zones apart. Unbounded, the squared distances all
+        // overflowed to infinity, every zone tied, and the first
+        // zone listed won — a drag flung right on the second
+        // monitor recorded its release on the first monitor's
+        // edge. Zone edges are i32, so nothing on a real screen
+        // is lost by the bound.
+        let x = x.clamp(i32::MIN as f32, i32::MAX as f32);
+        let y = y.clamp(i32::MIN as f32, i32::MAX as f32);
+        let mut best: Option<(f64, f32, f32)> = None; // (dist², x, y)
         for z in &self.zones {
             if z.width <= 0 || z.height <= 0 {
                 continue;
@@ -1267,7 +1278,13 @@ impl EiMapper {
                 z.y as f32,
                 z.y.saturating_add(z.height).saturating_sub(1).max(z.y) as f32,
             );
-            let dist_sq = (x - cx) * (x - cx) + (y - cy) * (y - cy);
+            // f64: with both points inside the i32 range the
+            // squares reach ~2^64, past f32's exact integers —
+            // in f32 neighbouring zones' distances rounded to the
+            // same value and the first zone won the tie.
+            let dx = f64::from(x) - f64::from(cx);
+            let dy = f64::from(y) - f64::from(cy);
+            let dist_sq = dx * dx + dy * dy;
             if best.is_none_or(|(d, _, _)| dist_sq < d) {
                 best = Some((dist_sq, cx, cy));
             }
@@ -1907,6 +1924,55 @@ mod tests {
         assert_eq!(out, vec![LinuxRecordedEvent::MouseMove { x: 3000, y: 540 }]);
         mapper.seed_cursor(3000.0, 500.0);
         assert_eq!(mapper.cursor(), Some((3000.0, 540.0)));
+    }
+
+    #[test]
+    fn mapper_extreme_motion_lands_on_nearest_zone_edge() {
+        // Multi-monitor: an infinite (or merely huge) motion report
+        // is a direction — it must land on the edge of the zone it
+        // points at, not teleport to whichever zone is listed
+        // first. The squared-distance comparison overflowed f32
+        // for every zone, so all zones tied at infinity and the
+        // first one always won.
+        let mut mapper = EiMapper::default();
+        mapper.set_zones(vec![
+            Zone {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            },
+            Zone {
+                x: 1920,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            },
+        ]);
+        mapper.seed_cursor(3000.0, 500.0);
+        let out = mapper.map(EiInput::RelMotion {
+            dx: f32::INFINITY,
+            dy: 0.0,
+        });
+        assert_eq!(out, vec![LinuxRecordedEvent::MouseMove { x: 3839, y: 500 }]);
+        // A huge finite absolute report points the same way.
+        let out = mapper.map(EiInput::AbsMotion {
+            x: 1.0e20,
+            y: 500.0,
+        });
+        assert_eq!(mapper.cursor(), Some((3839.0, 500.0)));
+        assert!(out.is_empty(), "already at that edge: {out:?}");
+        // And the opposite direction lands on the first zone's
+        // left edge, not the second zone's.
+        let out = mapper.map(EiInput::RelMotion {
+            dx: f32::NEG_INFINITY,
+            dy: 0.0,
+        });
+        assert_eq!(out, vec![LinuxRecordedEvent::MouseMove { x: 0, y: 500 }]);
+        // A seed far below both zones keeps its x on the zone
+        // under it instead of snapping to the first zone.
+        mapper.seed_cursor(3000.0, 1.0e20);
+        assert_eq!(mapper.cursor(), Some((3000.0, 1079.0)));
     }
 
     #[test]

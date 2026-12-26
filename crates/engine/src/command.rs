@@ -2672,8 +2672,14 @@ fn escape_text_last_field_alternative(s: &str) -> Option<String> {
 /// in `" :"` plus ignorables, with an ignorable between the space
 /// and the colon, or as a lone `":"` behind ignorables — those
 /// spellings stripped too, eating the value's last two UTF-16
-/// units (or the whole command for a lone colon). Every other
-/// value is byte-identical to before. This only covers the
+/// units (or the whole command for a lone colon). A trailing NUL
+/// gets the same suffix: written raw it sits at the line
+/// boundary, where the loader strips NUL padding, so the value
+/// silently lost its tail on save/reload (and a lone `":\0"`
+/// lost the whole command once the exposed trailing `" :"`
+/// stripped too); shielded behind the suffix the NUL is interior
+/// payload and reloads exactly, under older parsers as well.
+/// Every other value is byte-identical to before. This only covers the
 /// tail shapes: an interior `" : "` in a last field whose loader
 /// does not re-join the tail (DELETE FILE, COPY FILE destination,
 /// OPEN WEBSITE, RASCONNECT) still re-splits, so those dialogs keep
@@ -2694,7 +2700,7 @@ pub fn raw_last_field(s: &str) -> String {
             last_two = [last_two[1], Some(c)];
         }
     }
-    if last_two == [Some(' '), Some(':')] {
+    if s.ends_with('\0') || last_two == [Some(' '), Some(':')] {
         format!("{s} :")
     } else {
         s.to_string()
