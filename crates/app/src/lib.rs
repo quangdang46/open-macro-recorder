@@ -1038,26 +1038,30 @@ pub fn ensure_compile_input_not_executable(bytes: &[u8], input: &Path) -> Result
 /// the overwrite prompt so the user is not asked to confirm a
 /// compile that cannot proceed.
 ///
-/// Compares what registration will arm: alias VK spellings of
-/// one physical key collapse via `canonical_hotkey_vk`,
-/// modifiers mask to the four real flags (the trailer parser's
-/// sanitize), and an unbound side (0, negative, or above the
-/// byte range the trailer parser drops to unbound) can never
-/// conflict.
+/// Compares what registration will arm, via the engine's
+/// `hotkey_chords_collide`: alias VK spellings of one physical
+/// key collapse, modifiers mask to the four real flags (the
+/// trailer parser's sanitize), and a side that arms nothing
+/// can never conflict — unbound 0, negative or above-byte-range
+/// values the trailer writer drops to unbound, and the
+/// LWin/RWin codes 91/92, which the writer likewise drops and
+/// registration never arms (the Win key is a modifier). The
+/// compile CLI rejects an explicit `--abortkey 91` and
+/// settings/UI values heal to 0 before reaching here; counting
+/// 91/92 as chords here only falsely rejected direct callers
+/// minting the pub fields with the same Win code on both
+/// sides, for a pair the runner arms as neither.
 pub fn ensure_compile_hotkeys_distinct(settings: &eng::CompiledExeSettings) -> Result<()> {
-    let effective_chord = |vk: i32, mods: eng::HotkeyModifiers| {
-        ((1..=255).contains(&vk)).then(|| (eng::canonical_hotkey_vk(vk), mods.0 & 0xF))
-    };
-    if let (Some(abort), Some(pause)) = (
-        effective_chord(settings.abort_play_key, settings.abort_play_key_mod),
-        effective_chord(settings.pause_play_key, settings.pause_play_key_mod),
+    if eng::hotkey_chords_collide(
+        settings.abort_play_key,
+        settings.abort_play_key_mod,
+        settings.pause_play_key,
+        settings.pause_play_key_mod,
     ) {
-        if abort == pause {
-            bail!(
-                "abort and pause hotkeys are the same hotkey — \
-                 assign different keys or modifiers"
-            );
-        }
+        bail!(
+            "abort and pause hotkeys are the same hotkey — \
+             assign different keys or modifiers"
+        );
     }
     Ok(())
 }
@@ -6235,9 +6239,22 @@ mod tests {
         }
         // Same key with different modifiers, and unbound spellings
         // (0, negative fail-closed) on either side, compile fine.
-        for (abort, abort_mod, pause, pause_mod) in
-            [(0x50, 2, 0x50, 6), (0, 2, 0, 2), (-1, 2, -1, 2), (0x50, 2, 0, 2)]
-        {
+        // LWin/RWin (91/92) are unbound spellings too: the trailer
+        // writer drops them to 0 and registration never arms them,
+        // so the same Win code on both sides is not a duplicate
+        // chord. (The compile CLI still rejects an explicit
+        // `--abortkey 91`; settings/UI values heal to 0 before
+        // reaching here — this pins the shared compile gate for
+        // direct callers minting the pub fields.)
+        for (abort, abort_mod, pause, pause_mod) in [
+            (0x50, 2, 0x50, 6),
+            (0, 2, 0, 2),
+            (-1, 2, -1, 2),
+            (0x50, 2, 0, 2),
+            (91, 2, 91, 2),
+            (92, 2, 92, 2),
+            (91, 2, 92, 2),
+        ] {
             compile_commands(
                 &commands,
                 &out,
@@ -6246,6 +6263,34 @@ mod tests {
                 true,
             )
             .unwrap();
+            std::fs::remove_file(&out).unwrap();
+        }
+        // The Win codes heal to unbound in the written trailer —
+        // never armed as a different chord — while a valid pause
+        // chord beside a healed abort is preserved verbatim.
+        for (abort, pause, trailer) in [
+            (91, 91, "abortkey=0;abortkeymod=2;pausekey=0;pausekeymod=2"),
+            (
+                92,
+                0x50,
+                "abortkey=0;abortkeymod=2;pausekey=80;pausekeymod=2",
+            ),
+        ] {
+            compile_commands(
+                &commands,
+                &out,
+                &runner,
+                &settings(abort, 2, pause, 2),
+                true,
+            )
+            .unwrap();
+            let exe = std::fs::read(&out).unwrap();
+            let payload =
+                String::from_utf8(extract_embedded_payload(&exe).unwrap().to_vec()).unwrap();
+            assert!(
+                payload.contains(trailer),
+                "abort {abort} pause {pause}: payload {payload:?} lacks {trailer:?}"
+            );
             std::fs::remove_file(&out).unwrap();
         }
         std::fs::remove_dir_all(&tmp).ok();

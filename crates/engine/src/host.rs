@@ -1295,6 +1295,12 @@ pub trait PlaybackHost: Send {
         true
     }
     fn resume_play_wait_for_user(&mut self);
+    /// The wait is about to claim its resume chord: a host that
+    /// owns other hotkeys on the same chord (the launcher's
+    /// entry/ghost chords) yields them here so the wait can
+    /// register, and restores them from
+    /// `resume_play_wait_for_user`. Default: nothing to yield.
+    fn suspend_hotkeys_for_wait_user(&mut self, _resume_chord: Option<(i32, HotkeyModifiers)>) {}
     /// Arm WAIT FOR USER's own chords — the resume chord (sets
     /// `return_flow`) and the abort chord (sets `abort_macro` and
     /// `return_flow`) — returning `(resume_armed, abort_armed)`.
