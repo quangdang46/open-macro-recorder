@@ -7,6 +7,25 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-26 (merged head
+  9df55f50, targeted green `-j1`: ui trailing_colon 3/0
+  Xvfb, app file_assoc 27/0; slices also ran ui
+  neighbouring reject tests 9/0): edit dialogs now keep a
+  loaded trailing-colon value (window/process captions,
+  OPEN FILE path/arguments, SET/IF CLIPBOARD text, REPEAT
+  prompt) on untouched OK while the tail stays at load
+  defaults, closing the UI slice owed by 52841c57 — a
+  tail-breaking sibling edit or freshly typed trailing
+  colon still rejects; and the Linux file-association
+  desktop Exec line now quotes exe paths containing
+  `=`, `[`, `]`, `{`, `}` so launchers cannot expand or
+  misparse them (verified against GLib parsers by the
+  slice). Residuals: launcher autostart Exec quoting in
+  crates/ui has the same reserved-set omission (plus no
+  control-char quoting) — owed UI slice; non-default-tail
+  trailing-colon shape stays unrepresentable; DOC-20,
+  maintainer decisions, glyph/halftone oracle.
+
+- Two more audit slices merged 2026-12-26 (merged head
   50714804, targeted green `-j1`: engine
   middle_field_trailing_colon 1/0, relative_base_dir +
   bare_name_search_dirs 2/0, app relative_launchd 1/0;
