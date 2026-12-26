@@ -274,16 +274,24 @@ pub fn recorded_scroll_deltas(delta_y: i64, delta_x: i64) -> Option<(i32, i32)> 
 /// Failure message for one `osascript` window-operation run, or
 /// `None` when it succeeded. `status` is `(success, display)` of
 /// the exit status, `None` when the run did not finish (spawn
-/// failure or the bounded wait killed it). The first non-empty
-/// stderr line is appended — it carries the actionable part
-/// (automation-permission denial, missing process/window) that
-/// the bare exit status hides. Pure so the wording is testable
-/// off macOS; the caller queues it as a one-time backend warning.
+/// failure or the bounded wait killed it). The caption the
+/// command targeted is named (like the Windows/Linux refusal
+/// warnings) so the user can tell which window the macro failed
+/// on; the first non-empty stderr line is appended — it carries
+/// the actionable part (automation-permission denial, missing
+/// process/window) that the bare exit status hides. Pure so the
+/// wording is testable off macOS; the caller queues it as a
+/// one-time backend warning.
 pub fn apple_script_failure_message(
     what: &str,
+    caption: Option<&str>,
     status: Option<(bool, &str)>,
     stderr: &[u8],
 ) -> Option<String> {
+    let subject = match caption {
+        Some(caption) => format!("{what} {caption:?}"),
+        None => what.to_string(),
+    };
     match status {
         Some((true, _)) => None,
         Some((false, display)) => {
@@ -294,13 +302,74 @@ pub fn apple_script_failure_message(
                 .map(str::to_string);
             Some(match detail {
                 Some(detail) => {
-                    format!("{what} failed: osascript exited with {display}: {detail}")
+                    format!("{subject} failed: osascript exited with {display}: {detail}")
                 }
-                None => format!("{what} failed: osascript exited with {display}"),
+                None => format!("{subject} failed: osascript exited with {display}"),
             })
         }
-        None => Some(format!("{what} failed: osascript did not finish")),
+        None => Some(format!("{subject} failed: osascript did not finish")),
     }
+}
+
+/// Which caller a failed window enumeration blocked, so each
+/// surface warns once under its own dedup key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowEnumerationUse {
+    /// IF WINDOW EXISTS / IN FOCUS and WAIT FOR WINDOW.
+    Lookup,
+    /// CLOSE/SWITCH/MOVE WINDOW.
+    Ops,
+    /// The edit-dialog window-picker lists.
+    List,
+}
+
+/// Warn-once `(key, message)` for a window enumeration that
+/// failed outright (no window-server answer), as opposed to a
+/// successful enumeration that simply contains no matching
+/// title — the latter stays a silent not-found on every
+/// backend. Collapsing the two made a broken session look like
+/// "window not open": IF WINDOW EXISTS / IN FOCUS reported
+/// false forever, WAIT FOR WINDOW (appear) could only end via
+/// timeout/stop, and CLOSE/SWITCH/MOVE WINDOW no-opped with no
+/// hint. Pure so the wording/keys are testable off macOS.
+pub fn window_enumeration_unavailable_warning(
+    use_: WindowEnumerationUse,
+) -> (&'static str, &'static str) {
+    match use_ {
+        WindowEnumerationUse::Lookup => (
+            "macos-window-lookup-unavailable",
+            concat!(
+                "window title lookup is unavailable (the window list ",
+                "could not be read) — IF WINDOW EXISTS and IF WINDOW ",
+                "IN FOCUS always report false and WAIT FOR WINDOW ",
+                "(appear) can only end via its timeout or playback stop"
+            ),
+        ),
+        WindowEnumerationUse::Ops => (
+            "macos-window-ops-unavailable",
+            concat!(
+                "window operations are unavailable (the window list ",
+                "could not be read) — CLOSE/SWITCH/MOVE WINDOW are ",
+                "no-ops until the window list can be read again"
+            ),
+        ),
+        WindowEnumerationUse::List => (
+            "macos-window-list-unavailable",
+            concat!(
+                "the window list is unavailable (it could not be ",
+                "read) — window-picker lists stay empty, so type ",
+                "the window title by hand"
+            ),
+        ),
+    }
+}
+
+/// Warning for a window that matched the caption but carries no
+/// owning-application name to script against. That is a found
+/// window the command cannot act on, not the silent not-found
+/// no-op, so it names the caption like a refused operation.
+pub fn window_owner_missing_warning(op: &str, caption: &str) -> String {
+    format!("{op} {caption:?} failed: the matched window has no owning application name to act on")
 }
 
 /// Failure message for one bounded helper-tool run (the lock
@@ -853,31 +922,72 @@ mod tests {
     #[test]
     fn apple_script_failure_message_covers_success_exit_and_timeout() {
         assert_eq!(
-            apple_script_failure_message("close window", Some((true, "exit status: 0")), b""),
+            apple_script_failure_message(
+                "close window",
+                Some("Admin Console"),
+                Some((true, "exit status: 0")),
+                b""
+            ),
             None
         );
         assert_eq!(
             apple_script_failure_message(
                 "close window",
+                Some("Admin Console"),
                 Some((false, "exit status: 1")),
                 b"\n  execution error: Not authorized (-1743)\nmore\n",
             )
             .as_deref(),
             Some(
-                "close window failed: osascript exited with exit status: 1: \
+                "close window \"Admin Console\" failed: osascript exited with exit status: 1: \
                  execution error: Not authorized (-1743)"
             )
         );
         // No stderr detail: status alone.
         assert_eq!(
-            apple_script_failure_message("move window", Some((false, "signal: 9")), b"  \n")
-                .as_deref(),
-            Some("move window failed: osascript exited with signal: 9")
+            apple_script_failure_message(
+                "move window",
+                Some("Doc \"B\""),
+                Some((false, "signal: 9")),
+                b"  \n"
+            )
+            .as_deref(),
+            Some("move window \"Doc \\\"B\\\"\" failed: osascript exited with signal: 9")
         );
         assert_eq!(
-            apple_script_failure_message("switch to window", None, b"").as_deref(),
+            apple_script_failure_message("switch to window", None, None, b"").as_deref(),
             Some("switch to window failed: osascript did not finish")
         );
+    }
+
+    #[test]
+    fn window_enumeration_unavailable_is_distinct_from_not_found() {
+        // A failed CGWindowList query is not "no such window":
+        // lookup, ops and picker each warn once under their own
+        // key, while an empty-but-successful enumeration (the
+        // not-found case) is represented by the caller not
+        // asking for a warning at all.
+        let (key, msg) = window_enumeration_unavailable_warning(WindowEnumerationUse::Lookup);
+        assert_eq!(key, "macos-window-lookup-unavailable");
+        assert!(msg.contains("IF WINDOW EXISTS"), "{msg}");
+        assert!(msg.contains("IF WINDOW IN FOCUS"), "{msg}");
+        let (key, msg) = window_enumeration_unavailable_warning(WindowEnumerationUse::Ops);
+        assert_eq!(key, "macos-window-ops-unavailable");
+        assert!(msg.contains("CLOSE/SWITCH/MOVE WINDOW"), "{msg}");
+        let (key, msg) = window_enumeration_unavailable_warning(WindowEnumerationUse::List);
+        assert_eq!(key, "macos-window-list-unavailable");
+        assert!(msg.contains("window-picker"), "{msg}");
+    }
+
+    #[test]
+    fn found_window_without_owner_warns_naming_caption() {
+        // The window matched but has no owner name to script:
+        // that is a refusal/unavailable outcome, not the silent
+        // not-found no-op.
+        let msg = window_owner_missing_warning("close window", "Admin Console");
+        assert!(msg.contains("close window"), "{msg}");
+        assert!(msg.contains("\"Admin Console\""), "{msg}");
+        assert!(msg.contains("no owning application"), "{msg}");
     }
 
     #[test]

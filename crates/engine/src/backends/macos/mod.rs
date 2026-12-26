@@ -1129,7 +1129,25 @@ impl PlatformHost for MacosHost {
 
     fn foreground_window_title(&self) -> Option<String> {
         // `GetFrontWindow()?.Name` — layer-0 named, z-order first.
-        window_list::front_window().map(|w| w.name)
+        // IF WINDOW IN FOCUS is the playback caller: a failed
+        // enumeration must warn unavailable, not silently report
+        // "not in focus" forever; a successful enumeration with
+        // simply no front window stays silent.
+        match window_list::front_window_checked() {
+            Some(front) => {
+                self.forget_window_enumeration_warning(
+                    crate::backends::macos_pure::WindowEnumerationUse::Lookup,
+                );
+                front.map(|w| w.name)
+            }
+            None => {
+                self.warn_window_enumeration_unavailable(
+                    crate::backends::macos_pure::WindowEnumerationUse::Lookup,
+                    &|| false,
+                );
+                None
+            }
+        }
     }
 
     /// `IsForegroundWindowSpecial`: no front window, or the front
@@ -1164,7 +1182,23 @@ impl PlatformHost for MacosHost {
 
     /// `GetWindowTitles` — layer-0 titled windows, distinct, z-order.
     fn window_titles(&self) -> Vec<String> {
-        window_list::window_titles()
+        // A failed enumeration would silently leave the
+        // window-picker combos empty; warn once instead.
+        match window_list::window_titles_checked() {
+            Some(titles) => {
+                self.forget_window_enumeration_warning(
+                    crate::backends::macos_pure::WindowEnumerationUse::List,
+                );
+                titles
+            }
+            None => {
+                self.warn_window_enumeration_unavailable(
+                    crate::backends::macos_pure::WindowEnumerationUse::List,
+                    &|| false,
+                );
+                Vec::new()
+            }
+        }
     }
 
     fn window_exists(&self, title: &str, treat_as_regex: bool) -> bool {
@@ -1177,7 +1211,16 @@ impl PlatformHost for MacosHost {
         // caption with surrounding spaces (`" Notepad "`) never
         // matched here while matching on Windows/Linux, and
         // non-layer-0 windows (palettes, menus) counted as existing.
-        let titles = window_list::window_titles();
+        let Some(titles) = window_list::window_titles_checked() else {
+            self.warn_window_enumeration_unavailable(
+                crate::backends::macos_pure::WindowEnumerationUse::Lookup,
+                &|| false,
+            );
+            return false;
+        };
+        self.forget_window_enumeration_warning(
+            crate::backends::macos_pure::WindowEnumerationUse::Lookup,
+        );
         // Edit-dialog Test surface: step-limit abort keeps the
         // deduplicated stderr line, no dialog stacked on the
         // edit dialog.
@@ -1202,7 +1245,18 @@ impl PlatformHost for MacosHost {
         if is_stopped() {
             return false;
         }
-        let titles = window_list::window_titles();
+        let Some(titles) = window_list::window_titles_checked() else {
+            // Unavailable, not "not found": warn once (WAIT polls
+            // this, dedup keeps it to one), stop-gated.
+            self.warn_window_enumeration_unavailable(
+                crate::backends::macos_pure::WindowEnumerationUse::Lookup,
+                is_stopped,
+            );
+            return false;
+        };
+        self.forget_window_enumeration_warning(
+            crate::backends::macos_pure::WindowEnumerationUse::Lookup,
+        );
         window_exists_in_titles_warned(
             titles.iter().map(String::as_str),
             title,
@@ -1235,7 +1289,7 @@ impl PlatformHost for MacosHost {
         // Each leg re-checks the stop flag (the script waits can
         // block for seconds): a stop during enumeration or an
         // earlier leg must not still close the window.
-        let Some(w) = find_window(
+        let Some(found) = find_window(
             title,
             treat_as_regex,
             Some(&|key, msg| {
@@ -1244,16 +1298,29 @@ impl PlatformHost for MacosHost {
                 }
             }),
         ) else {
+            self.warn_window_enumeration_unavailable(
+                crate::backends::macos_pure::WindowEnumerationUse::Ops,
+                is_stopped,
+            );
             return;
         };
-        if w.owner.is_empty() || is_stopped() {
+        self.forget_window_enumeration_warning(
+            crate::backends::macos_pure::WindowEnumerationUse::Ops,
+        );
+        // A merely not-found title stays a silent no-op.
+        let Some(w) = found else { return };
+        if is_stopped() {
+            return;
+        }
+        if w.owner.is_empty() {
+            self.warn_window_owner_missing("close window", title, is_stopped);
             return;
         }
         // `PostMessage(WM_CLOSE)` reaches iconic windows on Windows; a
         // Dock-minimized window is not key, so the app's Cmd+W would
         // miss it — restore it first (W4-M3).
-        self.deminiaturize_window(&w, is_stopped);
-        self.activate_app(&w.owner, is_stopped);
+        self.deminiaturize_window(&w, title, is_stopped);
+        self.activate_app(&w.owner, title, is_stopped);
         // Activating the app alone surfaces its key window, which is
         // not necessarily the matched one: with several windows open,
         // Cmd+W would close whichever document was key instead of
@@ -1262,13 +1329,14 @@ impl PlatformHost for MacosHost {
         // raise fails (AX title differs from the window-list name),
         // Cmd+W still runs, preserving the previous behaviour for
         // the already-key case.
-        self.raise_window(&w, is_stopped);
+        self.raise_window(&w, title, is_stopped);
         self.apple_script_stoppable(
             &format!(
             "tell application \"System Events\" to tell (first process whose name is {}) to keystroke \"w\" using command down",
                 quote(&w.owner)
             ),
             "close window",
+            Some(title),
             is_stopped,
         );
     }
@@ -1289,7 +1357,7 @@ impl PlatformHost for MacosHost {
         self.warn_invalid_window_pattern(title, treat_as_regex, is_stopped);
         // Port of MacOSBackend.SwitchToWindow. Legs re-check the
         // stop flag like CLOSE: no switch after the abort.
-        if let Some(w) = find_window(
+        let Some(found) = find_window(
             title,
             treat_as_regex,
             Some(&|key, msg| {
@@ -1297,21 +1365,36 @@ impl PlatformHost for MacosHost {
                     self.queue_backend_warning(key, msg);
                 }
             }),
-        ) {
-            if !w.owner.is_empty() && !is_stopped() {
-                // Win32 `SwitchToWindow` runs `SW_RESTORE` when the
-                // target `IsIconic` — a Dock-minimized window must be
-                // deminiaturized before app activation can surface it
-                // (W4-M3). Maximize is left alone, like the specified behaviour.
-                self.deminiaturize_window(&w, is_stopped);
-                self.activate_app(&w.owner, is_stopped);
-                // App activation alone surfaces the app's key window,
-                // not necessarily the matched one — raise the titled
-                // window so SWITCH lands on it when the app has
-                // several windows open.
-                self.raise_window(&w, is_stopped);
-            }
+        ) else {
+            self.warn_window_enumeration_unavailable(
+                crate::backends::macos_pure::WindowEnumerationUse::Ops,
+                is_stopped,
+            );
+            return;
+        };
+        self.forget_window_enumeration_warning(
+            crate::backends::macos_pure::WindowEnumerationUse::Ops,
+        );
+        // A merely not-found title stays a silent no-op.
+        let Some(w) = found else { return };
+        if is_stopped() {
+            return;
         }
+        if w.owner.is_empty() {
+            self.warn_window_owner_missing("switch to window", title, is_stopped);
+            return;
+        }
+        // Win32 `SwitchToWindow` runs `SW_RESTORE` when the
+        // target `IsIconic` — a Dock-minimized window must be
+        // deminiaturized before app activation can surface it
+        // (W4-M3). Maximize is left alone, like the specified behaviour.
+        self.deminiaturize_window(&w, title, is_stopped);
+        self.activate_app(&w.owner, title, is_stopped);
+        // App activation alone surfaces the app's key window,
+        // not necessarily the matched one — raise the titled
+        // window so SWITCH lands on it when the app has
+        // several windows open.
+        self.raise_window(&w, title, is_stopped);
     }
 
     /// Port of MacOSBackend.SetWindowRect — activates the owning app
@@ -1347,7 +1430,7 @@ impl PlatformHost for MacosHost {
             return;
         }
         self.warn_invalid_window_pattern(title, treat_as_regex, is_stopped);
-        let Some(w) = find_window(
+        let Some(found) = find_window(
             title,
             treat_as_regex,
             Some(&|key, msg| {
@@ -1356,17 +1439,31 @@ impl PlatformHost for MacosHost {
                 }
             }),
         ) else {
+            self.warn_window_enumeration_unavailable(
+                crate::backends::macos_pure::WindowEnumerationUse::Ops,
+                is_stopped,
+            );
             return;
         };
-        if w.owner.is_empty() || w.name.is_empty() || is_stopped() {
+        self.forget_window_enumeration_warning(
+            crate::backends::macos_pure::WindowEnumerationUse::Ops,
+        );
+        // A merely not-found title stays a silent no-op.
+        let Some(w) = found else { return };
+        if is_stopped() || w.name.is_empty() {
+            return;
+        }
+        if w.owner.is_empty() {
+            self.warn_window_owner_missing("move window", title, is_stopped);
             return;
         }
         // Legs re-check the stop flag like CLOSE: no state/rect
         // change after the abort.
-        self.activate_app(&w.owner, is_stopped);
+        self.activate_app(&w.owner, title, is_stopped);
         self.apple_script_stoppable(
             &window_state_script(&w.owner, &w.name, state),
             "move window",
+            Some(title),
             is_stopped,
         );
         let Some(r) = rect else { return };
@@ -1382,6 +1479,7 @@ impl PlatformHost for MacosHost {
                 r.height(),
             ),
             "move window",
+            Some(title),
             is_stopped,
         );
     }
@@ -1759,6 +1857,7 @@ impl PlatformHost for MacosHost {
         match run_apple_script_stoppable(
             &format!("tell application \"System Events\" to {event}"),
             "shutdown",
+            None,
             is_stopped,
         ) {
             None if !is_stopped() => {
@@ -2067,10 +2166,13 @@ fn find_window(
     title: &str,
     treat_as_regex: bool,
     warn: crate::dotnet_regex::RegexWarningSink<'_>,
-) -> Option<window_list::WindowEntry> {
-    window_list::all_windows().into_iter().find(|w| {
+) -> Option<Option<window_list::WindowEntry>> {
+    // Outer `None`: enumeration failed (unavailable — callers
+    // warn); `Some(None)`: enumerated fine, no match (silent
+    // not-found, like every backend).
+    Some(window_list::all_windows()?.into_iter().find(|w| {
         !w.name.is_empty() && window_title_matches_warned(title, &w.name, treat_as_regex, warn)
-    })
+    }))
 }
 
 /// `WinApi.GetHWndByCaption` (the button's hardcoded non-regex arm:
@@ -2081,7 +2183,7 @@ fn find_window(
 /// so minimized windows can be probed too (W4-M3; `EnumDesktopWindows`
 /// sees iconic windows).
 fn window_info_by_title(caption: &str) -> Option<(i32, Rect)> {
-    let w = window_list::all_windows().into_iter().find(|w| {
+    let w = window_list::all_windows()?.into_iter().find(|w| {
         w.layer == 0 && !w.name.is_empty() && window_title_matches(caption, &w.name, false)
     })?;
     Some((window_ax_state(&w), w.bounds_rect()))
@@ -2151,6 +2253,7 @@ fn quote(s: &str) -> String {
 fn run_apple_script_stoppable(
     script: &str,
     what: &str,
+    caption: Option<&str>,
     is_stopped: &dyn Fn() -> bool,
 ) -> Option<String> {
     let mut cmd = Command::new("/usr/bin/osascript");
@@ -2161,10 +2264,11 @@ fn run_apple_script_stoppable(
     match output_with_timeout_stoppable(cmd, Duration::from_secs(3), is_stopped) {
         Some(out) => crate::backends::macos_pure::apple_script_failure_message(
             what,
+            caption,
             Some((out.status.success(), &out.status.to_string())),
             &out.stderr,
         ),
-        None => crate::backends::macos_pure::apple_script_failure_message(what, None, &[]),
+        None => crate::backends::macos_pure::apple_script_failure_message(what, caption, None, &[]),
     }
 }
 
@@ -2248,11 +2352,17 @@ impl MacosHost {
     /// failure). A script that still completed re-arms the
     /// warning even if the stop landed during it — the success
     /// is real either way.
-    fn apple_script_stoppable(&self, script: &str, what: &str, is_stopped: &dyn Fn() -> bool) {
+    fn apple_script_stoppable(
+        &self,
+        script: &str,
+        what: &str,
+        caption: Option<&str>,
+        is_stopped: &dyn Fn() -> bool,
+    ) {
         if is_stopped() {
             return;
         }
-        match run_apple_script_stoppable(script, what, is_stopped) {
+        match run_apple_script_stoppable(script, what, caption, is_stopped) {
             None => self.forget_backend_warning_key("macos-window-ops"),
             Some(msg) if !is_stopped() => {
                 self.queue_backend_warning(
@@ -2268,13 +2378,51 @@ impl MacosHost {
         }
     }
 
-    fn activate_app(&self, owner: &str, is_stopped: &dyn Fn() -> bool) {
+    /// Queue the warn-once unavailable warning for a failed
+    /// window enumeration, stop-gated like the refusal warning.
+    fn warn_window_enumeration_unavailable(
+        &self,
+        use_: crate::backends::macos_pure::WindowEnumerationUse,
+        is_stopped: &dyn Fn() -> bool,
+    ) {
+        if !is_stopped() {
+            let (key, msg) =
+                crate::backends::macos_pure::window_enumeration_unavailable_warning(use_);
+            self.queue_backend_warning(key, msg.to_string());
+        }
+    }
+
+    /// A successful enumeration re-arms the unavailable warning
+    /// so a later failure warns again instead of staying
+    /// deduplicated forever.
+    fn forget_window_enumeration_warning(
+        &self,
+        use_: crate::backends::macos_pure::WindowEnumerationUse,
+    ) {
+        let (key, _) = crate::backends::macos_pure::window_enumeration_unavailable_warning(use_);
+        self.forget_backend_warning_key(key);
+    }
+
+    /// Found window, no owner name to script: warn naming the
+    /// caption (stop-gated, sharing the window-ops dedup key)
+    /// instead of the silent not-found return this used to take.
+    fn warn_window_owner_missing(&self, op: &str, title: &str, is_stopped: &dyn Fn() -> bool) {
+        if !is_stopped() {
+            self.queue_backend_warning(
+                "macos-window-ops",
+                crate::backends::macos_pure::window_owner_missing_warning(op, title),
+            );
+        }
+    }
+
+    fn activate_app(&self, owner: &str, caption: &str, is_stopped: &dyn Fn() -> bool) {
         self.apple_script_stoppable(
             &format!(
                 "tell application \"System Events\" to set frontmost of (first process whose name is {}) to true",
                 quote(owner)
             ),
             "activate window owner",
+            Some(caption),
             is_stopped,
         );
     }
@@ -2286,7 +2434,12 @@ impl MacosHost {
     /// and SWITCH TO WINDOW (`SwitchToWindow` restores iconic targets
     /// before foregrounding). `try`-guarded: windows without the attribute
     /// must not abort the script.
-    fn deminiaturize_window(&self, w: &window_list::WindowEntry, is_stopped: &dyn Fn() -> bool) {
+    fn deminiaturize_window(
+        &self,
+        w: &window_list::WindowEntry,
+        caption: &str,
+        is_stopped: &dyn Fn() -> bool,
+    ) {
         self.apple_script_stoppable(
             &format!(
                 "tell application \"System Events\" to tell (first process whose name is {}) \
@@ -2299,6 +2452,7 @@ impl MacosHost {
                 quote(&w.name),
             ),
             "restore window",
+            Some(caption),
             is_stopped,
         );
     }
@@ -2311,10 +2465,16 @@ impl MacosHost {
     /// window of a multi-window app. `try`-guarded: a window without
     /// the action (or whose AX title differs from the window-list
     /// name) must not abort anything.
-    fn raise_window(&self, w: &window_list::WindowEntry, is_stopped: &dyn Fn() -> bool) {
+    fn raise_window(
+        &self,
+        w: &window_list::WindowEntry,
+        caption: &str,
+        is_stopped: &dyn Fn() -> bool,
+    ) {
         self.apple_script_stoppable(
             &raise_window_script(&w.owner, &w.name),
             "raise window",
+            Some(caption),
             is_stopped,
         );
     }

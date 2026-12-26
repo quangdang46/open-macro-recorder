@@ -120,28 +120,32 @@ fn parse_entry(dict: &CFDictionary) -> WindowEntry {
     }
 }
 
-fn windows_with_options(option: CGWindowListOption) -> Vec<WindowEntry> {
-    let Some(arr) = CGDisplay::window_list_info(option, None) else {
-        return Vec::new();
-    };
-    arr.iter()
-        .filter_map(|item| {
-            let ptr = *item;
-            if ptr.is_null() {
-                return None;
-            }
-            // SAFETY: each element is a CFDictionaryRef.
-            let dict = unsafe { CFDictionary::wrap_under_get_rule(ptr as _) };
-            Some(parse_entry(&dict))
-        })
-        .collect()
+/// `None` when the window server gave no answer at all — kept
+/// distinct from a successful empty list so callers can warn
+/// "lookup unavailable" instead of silently reporting every
+/// title as not found.
+fn windows_with_options(option: CGWindowListOption) -> Option<Vec<WindowEntry>> {
+    let arr = CGDisplay::window_list_info(option, None)?;
+    Some(
+        arr.iter()
+            .filter_map(|item| {
+                let ptr = *item;
+                if ptr.is_null() {
+                    return None;
+                }
+                // SAFETY: each element is a CFDictionaryRef.
+                let dict = unsafe { CFDictionary::wrap_under_get_rule(ptr as _) };
+                Some(parse_entry(&dict))
+            })
+            .collect(),
+    )
 }
 
 /// `GetOnscreenWindows` — every on-screen window in z-order
 /// (front-to-back), all layers. Minimized (Dock-icon) windows are
 /// absent; use [`all_windows`] for the `EnumDesktopWindows`-equivalent
 /// set that includes them.
-pub fn onscreen_windows() -> Vec<WindowEntry> {
+pub fn onscreen_windows() -> Option<Vec<WindowEntry>> {
     windows_with_options(kCGWindowListOptionOnScreenOnly)
 }
 
@@ -155,7 +159,7 @@ pub fn onscreen_windows() -> Vec<WindowEntry> {
 /// strictly better than missing minimized windows entirely (WINDOW
 /// EXISTS / WAIT FOR WINDOW / SWITCH|CLOSE|MOVE WINDOW all operate on
 /// iconic windows in the specified behaviour). Desktop elements are excluded.
-pub fn all_windows() -> Vec<WindowEntry> {
+pub fn all_windows() -> Option<Vec<WindowEntry>> {
     windows_with_options(kCGWindowListOptionAll | kCGWindowListExcludeDesktopElements)
 }
 
@@ -164,23 +168,35 @@ pub fn all_windows() -> Vec<WindowEntry> {
 /// the frontmost window (same as `GetForegroundWindow`, which never
 /// returns an iconic HWND).
 pub fn front_window() -> Option<WindowEntry> {
-    onscreen_windows()
-        .into_iter()
-        .find(|w| w.layer == 0 && !w.name.is_empty())
+    front_window_checked().flatten()
+}
+
+/// [`front_window`] keeping "enumeration failed" (`None`)
+/// distinct from "no front window" (`Some(None)`) — IF WINDOW
+/// IN FOCUS must warn unavailable for the former instead of
+/// silently reporting not-in-focus forever.
+pub fn front_window_checked() -> Option<Option<WindowEntry>> {
+    Some(
+        onscreen_windows()?
+            .into_iter()
+            .find(|w| w.layer == 0 && !w.name.is_empty()),
+    )
 }
 
 /// `GetWindowTitles` — layer-0 named windows, distinct titles in
 /// z-order. Uses [`all_windows`] like the Windows backend's
 /// `GetDesktopWindowsTitles` (EnumDesktopWindows + IsWindowVisible
 /// includes iconic windows), so minimized windows' titles are offered.
-pub fn window_titles() -> Vec<String> {
+/// `GetWindowTitles` keeping "enumeration failed" (`None`)
+/// distinct from "no titled windows" (`Some([])`).
+pub fn window_titles_checked() -> Option<Vec<String>> {
     let mut out: Vec<String> = Vec::new();
-    for w in all_windows() {
+    for w in all_windows()? {
         if w.layer == 0 && !w.name.is_empty() && !out.contains(&w.name) {
             out.push(w.name);
         }
     }
-    out
+    Some(out)
 }
 
 #[cfg(test)]
@@ -191,7 +207,7 @@ mod tests {
     /// parsed entry has sane geometry and the layer-0 filters behave.
     #[test]
     fn window_list_parses_and_filters() {
-        let all = onscreen_windows();
+        let all = onscreen_windows().unwrap_or_default();
         for w in &all {
             assert!(w.bounds.is_none_or(|(_, _, wd, ht)| wd >= 0.0 && ht >= 0.0));
         }
@@ -210,7 +226,7 @@ mod tests {
                 expected.map(|w| w.name.as_str())
             ),
         }
-        let titles = window_titles();
+        let titles = window_titles_checked().unwrap_or_default();
         assert_eq!(titles.len(), {
             let mut d = titles.clone();
             d.sort();
