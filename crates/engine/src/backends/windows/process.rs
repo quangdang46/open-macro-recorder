@@ -13,11 +13,10 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
 };
 
 use crate::backends::process_match::{
-    process_name_matches, process_name_matches_checked, process_name_matches_checked_warned,
-    process_name_matches_warned,
+    process_name_matches, process_name_matches_checked, process_name_matches_warned,
 };
 use crate::backends::windows_pure::{
-    process_enumeration_failure, process_list_enumeration_failure,
+    process_enumeration_failure, process_exists_checked_playback, process_list_enumeration_failure,
 };
 
 /// All process names (without the ".exe" extension), like
@@ -160,10 +159,20 @@ pub fn process_exists_checked_warned(
     treat_as_regex: bool,
     warn: &dyn Fn(&str, String),
 ) -> Option<bool> {
-    let names = process_names_for_lookup(process_name);
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        process_name_matches_checked_warned(&names, process_name, treat_as_regex, Some(warn))
-    }))
-    .ok()
-    .flatten()
+    process_exists_checked_playback(
+        process_names_checked(),
+        process_name,
+        treat_as_regex,
+        Some(warn),
+    )
+}
+
+/// Headless playback variant of [`process_exists_checked_warned`]:
+/// same `None`-means-pattern-only contract, but the pattern warning
+/// keeps the deduplicated stderr log (no GUI sink headless). The
+/// trait default would delegate to the btnTest checked variant,
+/// collapsing an enumeration failure into the invalid-pattern
+/// `None` — enumerate through the checked-playback seam instead.
+pub fn process_exists_checked_headless(process_name: &str, treat_as_regex: bool) -> Option<bool> {
+    process_exists_checked_playback(process_names_checked(), process_name, treat_as_regex, None)
 }

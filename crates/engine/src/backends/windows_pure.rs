@@ -483,6 +483,39 @@ pub fn process_list_enumeration_failure(detail: &str) -> (&'static str, String) 
     )
 }
 
+/// Checked IF PROCESS EXISTS playback decision over an enumeration
+/// result: `None` means an unevaluatable pattern ONLY (the command
+/// layer reports it as an invalid regular expression). An
+/// enumeration failure must not collapse into that `None` — it
+/// panics naming the searched process, so the playback
+/// `catch_unwind` reports the real cause instead of blaming the
+/// pattern, and never as a silent not-found. Pure seam so the
+/// distinction is unit-tested off Windows; the Toolhelp32 walk and
+/// the warning sink (GUI queue vs headless stderr log) stay with
+/// the caller.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn process_exists_checked_playback(
+    names: Result<Vec<String>, String>,
+    searched: &str,
+    treat_as_regex: bool,
+    warn: crate::dotnet_regex::RegexWarningSink<'_>,
+) -> Option<bool> {
+    let names = match names {
+        Ok(names) => names,
+        Err(detail) => panic!("{}", process_enumeration_failure(Some(searched), &detail)),
+    };
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        crate::backends::process_match::process_name_matches_checked_warned(
+            &names,
+            searched,
+            treat_as_regex,
+            warn,
+        )
+    }))
+    .ok()
+    .flatten()
+}
+
 /// Interpret `SetThreadExecutionState`'s return value: it returns
 /// the PREVIOUS execution-state flags, and `0` when the call fails.
 /// A previous state is never legitimately `0` (a thread that never
@@ -1675,6 +1708,45 @@ mod tests {
         assert_eq!(key, "windows-process-list-unavailable");
         assert!(msg.contains("process-picker"), "{msg}");
         assert!(msg.contains("Process32FirstW"), "{msg}");
+    }
+
+    #[test]
+    fn checked_playback_enumeration_failure_is_not_invalid_pattern() {
+        // Enumeration failure: panics naming the searched process,
+        // never the `None` the command layer reports as an invalid
+        // regular expression and never a silent not-found.
+        let result = std::panic::catch_unwind(|| {
+            process_exists_checked_playback(
+                Err("CreateToolhelp32Snapshot failed: Error(5)".to_string()),
+                "notepad",
+                true,
+                None,
+            )
+        });
+        let payload = result.expect_err("enumeration failure must not return");
+        let msg = payload
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| payload.downcast_ref::<&str>().copied())
+            .unwrap_or("");
+        assert!(msg.contains("\"notepad\""), "{msg}");
+        assert!(msg.contains("CreateToolhelp32Snapshot"), "{msg}");
+        assert!(msg.contains("not a \"process not found\""), "{msg}");
+        // `None` stays reserved for the pattern; a valid pattern
+        // matching nothing is `Some(false)`, a match `Some(true)`.
+        let names = || Ok(vec!["notepad".to_string()]);
+        assert_eq!(
+            process_exists_checked_playback(names(), "([", true, None),
+            None
+        );
+        assert_eq!(
+            process_exists_checked_playback(names(), "calc", false, None),
+            Some(false)
+        );
+        assert_eq!(
+            process_exists_checked_playback(names(), "notepad", false, None),
+            Some(true)
+        );
     }
 
     #[test]

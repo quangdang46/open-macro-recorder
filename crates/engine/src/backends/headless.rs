@@ -199,6 +199,24 @@ impl PlatformHost for HeadlessHost {
     fn process_exists(&self, name: &str, treat_as_regex: bool) -> bool {
         crate::backends::windows::process::process_exists(name, treat_as_regex)
     }
+    #[cfg(windows)]
+    fn process_exists_checked(&self, name: &str, treat_as_regex: bool) -> Option<bool> {
+        crate::backends::windows::process::process_exists_checked(name, treat_as_regex)
+    }
+    // IF PROCESS EXISTS playback headless: the trait default would
+    // delegate to the btnTest checked variant above, collapsing a
+    // Toolhelp32 enumeration failure into the `None` the command
+    // layer reports as an invalid regular expression. The headless
+    // playback form panics naming the searched process instead,
+    // keeping `None` for the pattern only.
+    #[cfg(windows)]
+    fn process_exists_checked_for_playback(
+        &self,
+        name: &str,
+        treat_as_regex: bool,
+    ) -> Option<bool> {
+        crate::backends::windows::process::process_exists_checked_headless(name, treat_as_regex)
+    }
     #[cfg(target_os = "macos")]
     fn process_exists(&self, name: &str, treat_as_regex: bool) -> bool {
         crate::backends::macos::process::process_exists(name, treat_as_regex)
