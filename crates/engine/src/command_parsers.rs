@@ -838,6 +838,41 @@ mod tests {
     }
 
     #[test]
+    fn keyboard_punctuation_glyph_round_trip() {
+        // Hand-authored Keyboard lines naming a punctuation key by
+        // its glyph (`;`, `-`, …) used to load as key 0 ("none"),
+        // play back as a no-op, and re-save with the intent
+        // destroyed — the recorded spelling of the same key is the
+        // opaque `KeyCode186`. They now parse to the OEM key and
+        // serialize in the canonical spelling, a fixed point.
+        for (glyph, vk) in [
+            (";", 186),
+            ("=", 187),
+            (",", 188),
+            ("-", 189),
+            (".", 190),
+            ("/", 191),
+            ("`", 192),
+            ("[", 219),
+            ("\\", 220),
+            ("]", 221),
+            ("'", 222),
+        ] {
+            let line = format!("Keyboard : {glyph} : KeyPress");
+            let cmds = crate::mcr::parse_commands(&line).unwrap();
+            assert_eq!(cmds.len(), 1, "`{line}`");
+            let saved = cmds[0].lock().unwrap().to_line();
+            assert_eq!(
+                saved,
+                format!("Keyboard : KeyCode{vk} : KeyPress"),
+                "`{line}`"
+            );
+            let cmds = crate::mcr::parse_commands(&saved).unwrap();
+            assert_eq!(cmds[0].lock().unwrap().to_line(), saved, "`{saved}`");
+        }
+    }
+
+    #[test]
     fn key_code_strict_embedded_substring_edges() {
         // `IndexOf("KeyCode")` hits at ANY position, but `Substring(7)`
         // is absolute: with a non-empty prefix the tail starts inside
