@@ -105,8 +105,8 @@ use crate::dialogs_edit1::{
     preserved_trimmed_field, process_names_for_dialog, raw_trailing_colon_preservable,
     reject_caption_nul, reject_caption_unrepresentable, reject_escaped_field_unrepresentable,
     reject_escaped_last_field_unrepresentable, reject_field_separator, reject_last_field_separator,
-    reject_trailing_nul, reject_unmatchable_regex, single_line_text, window_titles_for_dialog,
-    DialogReject, EditDialogHooks, FocusField, NotifyRequest,
+    reject_unmatchable_regex, single_line_text, window_titles_for_dialog, DialogReject,
+    EditDialogHooks, FocusField, NotifyRequest,
 };
 /// `BaseEditIfForm` chrome texts — re-exported from `dialogs_edit3`
 /// (same C# base form).
@@ -816,9 +816,9 @@ impl IfFileExistsDraft {
         // No separator check: IF FILE EXISTS is a raw last field
         // whose loader re-joins the tail, and the writer's
         // sacrificial suffix carries a trailing " :" / lone ":".
-        // A NUL anywhere is refused, though — not only a
-        // trailing one (line-boundary padding to the loader):
-        // no filesystem allows one in a file name, so a plain
+        // A NUL anywhere is refused, though — it round-trips
+        // in the file (the writer shields even a trailing one),
+        // but no filesystem allows one in a file name, so a plain
         // path could only error at playback and a wildcard
         // pattern carrying one would silently never match.
         // Ungated like OPEN FILE / PLAY MACRO, for the same
@@ -1555,13 +1555,10 @@ impl SetClipDraft {
             reject_escaped_field_unrepresentable(&text)?;
         }
         // Raw last field, loader re-joins the tail and the writer
-        // carries a trailing " :" / lone ":" — no separator check.
-        // The prompt is trimmed, so "abc\0 " stores a trailing
-        // NUL at the line boundary; refuse that shape (the clip
-        // text above is a middle field and keeps accepting it).
-        if prompt.needs_representability_check() {
-            reject_trailing_nul(&prompt.stored)?;
-        }
+        // carries a trailing " :" / lone ":" and shields a
+        // trailing NUL (the prompt is trimmed, so "abc\0 "
+        // stores one) — no separator or trailing-NUL check, like
+        // the clip text above.
         cmd.apply_edit_dialog_fields(&EditDialogFields::SetClipboard(
             openrecorder_engine::command::SetClipboardDialogFields {
                 text,
@@ -1834,12 +1831,10 @@ impl TypeDateDraft {
         }
         let format = preserved_trimmed_field(&prev.text, &self.format_text);
         // Raw last field, loader re-joins the tail and the writer
-        // carries a trailing " :" / lone ":", so "HH : mm" and
-        // "HH :" both round-trip — no separator check, only the
-        // trailing-NUL one (the trim above can expose it).
-        if format.needs_representability_check() {
-            reject_trailing_nul(&format.stored)?;
-        }
+        // carries a trailing " :" / lone ":" and shields a
+        // trailing NUL (the trim above can expose one), so
+        // "HH : mm", "HH :" and "HH\0" all round-trip — no
+        // separator or trailing-NUL check.
         // A format playback's date formatter throws on — a single
         // character that is not a standard specifier ("H" for the
         // hour is the natural typo), an unterminated quoted
@@ -1935,9 +1930,9 @@ impl TypeEnvirDraft {
         // Raw last field, loader re-joins the tail and the writer
         // carries a trailing " :" / lone ":" — no separator check.
         // But `=` and NUL can appear in no environment variable
-        // name on any platform, so a name carrying either (not
-        // just a trailing NUL, which also vanishes on reload)
-        // would be accepted here, saved, and then never found at
+        // name on any platform, so a name carrying either would
+        // be accepted here, saved (a trailing NUL included —
+        // the writer shields it), and then never found at
         // playback. Refuse it up front instead.
         if text.contains('=') || text.contains('\0') {
             return Err(DialogReject::MessageFocused {
@@ -3366,18 +3361,17 @@ mod tests {
     }
 
     #[test]
-    fn raw_last_fields_reject_trailing_nul() {
-        // A trailing NUL in a raw last field is written raw at the
-        // end of the line and stripped as line-boundary padding on
-        // reload, so it silently vanished (a lone NUL reloaded as
-        // empty). Every batch-2 raw-last-field draft refuses it —
-        // including the trim-exposed spelling in the trimming
-        // dialogs — and leaves the command untouched. An interior
-        // NUL in a non-path field round-trips and stays accepted
-        // (SET CLIPBOARD text, pinned in
-        // `set_clip_rejects_unrepresentable_spellings`); the file
-        // path dialogs refuse a NUL anywhere, pinned in
-        // `file_path_dialogs_reject_nul_anywhere_in_path`.
+    fn trailing_nul_last_fields_follow_round_trip_and_use() {
+        // The writer shields a trailing NUL in a raw last field
+        // behind a sacrificial " :" suffix, so it reloads exactly
+        // instead of vanishing as line-boundary padding. The
+        // non-path batch-2 fields (SET CLIPBOARD prompt, TYPE
+        // DATE) therefore accept it — trim-exposed spelling
+        // included — and the stored value survives save/reload.
+        // The file path dialogs still refuse a NUL anywhere, not
+        // for the file format but because no file can carry one
+        // in its name (pinned in
+        // `file_path_dialogs_reject_nul_anywhere_in_path`).
         let cmd = shared(CopyFileCommand {
             from_filename: "a".into(),
             to_filename: "b".into(),
@@ -3428,18 +3422,24 @@ mod tests {
             );
         }
         // SET CLIPBOARD prompt text is the raw last field (trimmed,
-        // so "abc\0 " stores the same trailing-NUL prompt).
+        // so "abc\0 " stores the same trailing-NUL prompt); the
+        // shielded writer carries it through save/reload exactly.
         let cmd = shared(SetClipboardCommand::new("orig"));
-        for bad in ["abc\0", "abc\0 ", "\0"] {
-            let draft = SetClipDraft {
+        for (entered, stored) in [("abc\0", "abc\0"), ("abc\0 ", "abc\0"), ("\0", "\0")] {
+            SetClipDraft {
                 clip_text: "x".into(),
                 prompt_for_value: true,
-                prompt_text: bad.into(),
-            };
-            assert!(
-                matches!(draft.commit(&cmd), Err(DialogReject::Message(_))),
-                "SET CLIPBOARD prompt {bad:?} must be rejected"
-            );
+                prompt_text: entered.into(),
+            }
+            .commit(&cmd)
+            .unwrap_or_else(|e| panic!("SET CLIPBOARD prompt {entered:?} rejected: {e:?}"));
+            assert!(matches!(
+                fields(&cmd),
+                EditDialogFields::SetClipboard(ref f) if f.prompt_text == stored
+            ));
+            let line = lock_command(&cmd).unwrap().to_line();
+            let back = mcr::parse_commands(&format!("{line}\n")).unwrap();
+            assert_eq!(lock_command(&back[0]).unwrap().to_line(), line);
         }
         let draft = SetClipDraft {
             clip_text: "x".into(),
@@ -3454,18 +3454,33 @@ mod tests {
         let cmd = shared(TypeDateCommand {
             format_string: "yyyy".into(),
         });
-        for bad in ["HH\0", "HH\0 ", "\0"] {
-            assert!(
-                matches!(
-                    TypeDateDraft {
-                        format_text: bad.into()
-                    }
-                    .commit(&cmd),
-                    Err(DialogReject::Message(_))
-                ),
-                "TYPE DATE {bad:?} must be rejected"
-            );
+        for entered in ["HH\0", "HH\0 "] {
+            TypeDateDraft {
+                format_text: entered.into(),
+            }
+            .commit(&cmd)
+            .unwrap_or_else(|e| panic!("TYPE DATE {entered:?} rejected: {e:?}"));
+            assert!(matches!(
+                fields(&cmd),
+                EditDialogFields::PlainText(ref f) if f.text == "HH\0"
+            ));
+            let line = lock_command(&cmd).unwrap().to_line();
+            let back = mcr::parse_commands(&format!("{line}\n")).unwrap();
+            assert_eq!(lock_command(&back[0]).unwrap().to_line(), line);
         }
+        // A lone NUL is a one-character format that is no standard
+        // specifier, so it still rejects — as an invalid format,
+        // not as unrepresentable text.
+        assert!(matches!(
+            TypeDateDraft {
+                format_text: "\0".into()
+            }
+            .commit(&cmd),
+            Err(DialogReject::MessageFocused {
+                focus: "format",
+                ..
+            })
+        ));
         TypeDateDraft {
             format_text: "H\0H".into(),
         }
@@ -5204,10 +5219,7 @@ mod tests {
         let cmd = shared(TypeTextCommand {
             text: "orig".into(),
         });
-        // A trailing NUL is written raw at the end of the line and
-        // stripped as line-boundary padding on reload, so it too
-        // would silently vanish (a lone NUL reloads as empty text).
-        for bad in ["a :: b", "line1{#crlf#}line2", "{#crlf#}", "abc\0", "\0", "a\n\0"] {
+        for bad in ["a :: b", "line1{#crlf#}line2", "{#crlf#}"] {
             assert!(
                 matches!(
                     TypeTextDraft {
@@ -5242,9 +5254,15 @@ mod tests {
             ":: b",
             "{ENTER} +^%~ (x)",
             "tab\there e\u{301} \u{1F600}",
-            // A NUL that is not at the very end round-trips.
+            // A NUL round-trips anywhere, trailing included: the
+            // writer shields a trailing one behind the sacrificial
+            // suffix instead of leaving it as line-boundary padding.
             "a\0b",
             "\0abc",
+            "abc\0",
+            "\0",
+            "a :\0",
+            "a : \0",
         ] {
             TypeTextDraft {
                 text_value: ok.into(),
@@ -5258,7 +5276,28 @@ mod tests {
                 ),
                 "text {ok:?} must be stored verbatim"
             );
+            let line = lock_command(&cmd).unwrap().to_line();
+            let back = mcr::parse_commands(&format!("{line}\n")).unwrap();
+            assert_eq!(
+                lock_command(&back[0]).unwrap().to_line(),
+                line,
+                "text {ok:?} must survive save/reload"
+            );
         }
+        // Multi-line text ending in a NUL: stored with CRLF, and
+        // the shielded trailing NUL survives save/reload.
+        TypeTextDraft {
+            text_value: "a\n\0".into(),
+        }
+        .commit(&cmd)
+        .unwrap();
+        assert!(matches!(
+            fields(&cmd),
+            EditDialogFields::PlainText(ref f) if f.text == "a\r\n\0"
+        ));
+        let line = lock_command(&cmd).unwrap().to_line();
+        let back = mcr::parse_commands(&format!("{line}\n")).unwrap();
+        assert_eq!(lock_command(&back[0]).unwrap().to_line(), line);
     }
 
     #[test]
