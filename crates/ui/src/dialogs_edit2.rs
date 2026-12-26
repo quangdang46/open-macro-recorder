@@ -1683,6 +1683,75 @@ impl TypeTextDraft {
 // TYPE DATE — EditTypeDateForm / TypeDateCommand
 // ===========================================================================
 
+/// Whether playback's date formatter accepts `format` instead of
+/// throwing. Mirrors the engine's format rules: a single UTF-16
+/// code unit must be a standard specifier (a single astral
+/// character is a two-unit custom format and stays a literal);
+/// in a custom format a quoted literal must close (a backslash
+/// inside escapes the next character), "%" must be followed by a
+/// character other than "%", a quote or a backslash, a backslash
+/// must escape something, and an f/F fraction run past seven
+/// throws. Everything else is a specifier run or literal text.
+fn date_format_is_valid(format: &str) -> bool {
+    if format.encode_utf16().count() == 1 {
+        return format
+            .chars()
+            .next()
+            .is_some_and(|c| "dDtTfFgGmMyYoOrRsuU".contains(c));
+    }
+    let chars: Vec<char> = format.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        match chars[i] {
+            quote @ ('"' | '\'') => {
+                i += 1;
+                let mut closed = false;
+                while i < chars.len() {
+                    match chars[i] {
+                        ch if ch == quote => {
+                            i += 1;
+                            closed = true;
+                            break;
+                        }
+                        '\\' => {
+                            if i + 1 >= chars.len() {
+                                return false;
+                            }
+                            i += 2;
+                        }
+                        _ => i += 1,
+                    }
+                }
+                if !closed {
+                    return false;
+                }
+            }
+            '%' => match chars.get(i + 1) {
+                Some(next) if !matches!(next, '%' | '\'' | '"' | '\\') => i += 2,
+                _ => return false,
+            },
+            '\\' => {
+                if i + 1 >= chars.len() {
+                    return false;
+                }
+                i += 2;
+            }
+            c @ ('f' | 'F') => {
+                let mut j = i;
+                while j < chars.len() && chars[j] == c {
+                    j += 1;
+                }
+                if j - i > 7 {
+                    return false;
+                }
+                i = j;
+            }
+            _ => i += 1,
+        }
+    }
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct TypeDateDraft {
     pub format_text: String,
@@ -1718,6 +1787,23 @@ impl TypeDateDraft {
         // trailing-NUL one (the trim above can expose it).
         if format.needs_representability_check() {
             reject_trailing_nul(&format.stored)?;
+        }
+        // A format playback's date formatter throws on — a single
+        // character that is not a standard specifier ("H" for the
+        // hour is the natural typo), an unterminated quoted
+        // literal, a trailing "%" or "\", "%%", an f/F run past
+        // seven — used to be accepted here and only fail when the
+        // macro played, with an execution-error dialog and the
+        // clipboard left cleared. Refuse a newly entered one
+        // while the dialog is still open. An untouched stored
+        // invalid format (hand-edited file) stays saveable, like
+        // an unmatchable stored regex, so a plain OK is not
+        // trapped and playback behaviour is unchanged.
+        if format.stored != prev.text && !date_format_is_valid(&format.stored) {
+            return Err(DialogReject::MessageFocused {
+                text: "Enter a valid date format please — this format cannot be used when the macro plays. A single character must be a standard specifier (like \"d\" or \"G\"); use e.g. \"HH\" for the hour, and close any quoted text.",
+                focus: "format",
+            });
         }
         cmd.apply_edit_dialog_fields(&EditDialogFields::PlainText(
             openrecorder_engine::command::PlainTextDialogFields {
@@ -3200,8 +3286,11 @@ mod tests {
         let back = mcr::parse_commands(&format!("{line}\n")).unwrap();
         assert_eq!(lock_command(&back[0]).unwrap().to_line(), line);
 
+        // A lone ":" is not a usable date format, so it is only
+        // saveable as the untouched stored spelling; the raw
+        // last field still round-trips it exactly.
         let cmd = shared(TypeDateCommand {
-            format_string: "yyyy".into(),
+            format_string: ":".into(),
         });
         TypeDateDraft {
             format_text: ":".into(),
@@ -5052,6 +5141,69 @@ mod tests {
             lock_command(&cmd).unwrap().to_line(),
             "TYPE DATE : yyyy-MM-dd"
         );
+    }
+
+    #[test]
+    fn type_date_rejects_format_that_throws_at_playback() {
+        // Playback's date formatter throws (execution-error dialog,
+        // clipboard left cleared) on a single character that is not
+        // a standard specifier ("H" is the natural typo for the
+        // hour), an unterminated quoted literal, a trailing "%" or
+        // "\", "%%", and an f/F run past seven. The dialog used to
+        // accept all of these on OK and only fail when the macro
+        // played; a newly entered one must be refused while the
+        // dialog is still open, leaving the stored format intact.
+        for bad in [
+            "H",
+            "-",
+            "yyyy-'MM",
+            "HH%",
+            "HH%%mm",
+            "yyyy\\",
+            "ss.ffffffff",
+            "ss.FFFFFFFF",
+        ] {
+            let cmd = shared(TypeDateCommand::default());
+            let reject = (TypeDateDraft {
+                format_text: bad.into(),
+            })
+            .commit(&cmd)
+            .unwrap_err();
+            assert!(
+                matches!(reject, DialogReject::MessageFocused { focus: "format", .. }),
+                "{bad:?} rejected with {reject:?}"
+            );
+            assert_eq!(
+                lock_command(&cmd).unwrap().to_line(),
+                "TYPE DATE : MM/dd/yyyy hh:mm:ss",
+                "{bad:?} must not overwrite the stored format"
+            );
+        }
+        // Valid spellings still save: a standard single character,
+        // %x forcing a custom specifier, quoted literals, escaped
+        // characters, and a seven-digit fraction.
+        for good in ["d", "G", "%H", "HH 'o''clock'", "yyyy\\-MM", "ss.fffffff"] {
+            let cmd = shared(TypeDateCommand::default());
+            (TypeDateDraft {
+                format_text: good.into(),
+            })
+            .commit(&cmd)
+            .unwrap_or_else(|e| panic!("{good:?} rejected with {e:?}"));
+            assert_eq!(
+                lock_command(&cmd).unwrap().to_line(),
+                format!("TYPE DATE : {good}")
+            );
+        }
+        // An untouched stored invalid format (hand-edited file)
+        // stays saveable on a plain OK, like an unmatchable stored
+        // regex: refusing it would trap the dialog with no edit
+        // the user asked for, and playback behaviour is unchanged.
+        let cmd = shared(TypeDateCommand {
+            format_string: "H".into(),
+        });
+        let d = TypeDateDraft::load(&*lock_command(&cmd).unwrap()).unwrap();
+        d.commit(&cmd).unwrap();
+        assert_eq!(lock_command(&cmd).unwrap().to_line(), "TYPE DATE : H");
     }
 
     #[test]
