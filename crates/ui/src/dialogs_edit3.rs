@@ -1165,7 +1165,13 @@ impl IfPixelColorDraft {
         form.set_rgb_text(self.rgb_text.as_str().into());
         form.set_relative_coords(self.relative_coords);
         form.set_not_equals(self.not_equals);
-        if let Some(color) = parse_color_hex(&self.rgb_text) {
+        // Load-time swatch sync is unconditional, like the FIND PIXEL /
+        // IF PIXEL FOUND forms: a stored colour above 0xFFFFFF (kept
+        // verbatim by `preserved_color` on OK) shows its RGB bytes
+        // instead of leaving the form's white default, which read as
+        // a white condition the command does not hold. The hex text
+        // beside it still shows the full stored value.
+        if let Ok(color) = preserved_color(&self.rgb_text, self.stored.map(|s| s.2)) {
             form.set_swatch_color(swatch_color(color));
         }
     }
@@ -4112,6 +4118,32 @@ mod tests {
         assert_eq!(d.x_text, "321");
         assert_eq!(d.y_text, "123");
         assert_eq!(d.rgb_text, "102030");
+    }
+
+    #[test]
+    fn if_pixel_color_load_swatch_syncs_stored_colour_beyond_rrggbb() {
+        // A stored colour above 0xFFFFFF loads as 7-8 hex digits and
+        // survives an untouched OK (preserved_color), so the load-time
+        // swatch must show that colour's RGB bytes like the FIND
+        // PIXEL / IF PIXEL FOUND dialogs do — not the form's white
+        // default, which reads as a different (white) condition.
+        let cmd = IfPixelColorCommand {
+            relative_coordinates: false,
+            x: 1,
+            y: 2,
+            color: 0x1FF_8000,
+            not_equals: false,
+        };
+        let d = IfPixelColorDraft::load(&cmd);
+        assert_eq!(d.rgb_text, "1FF8000");
+        // Form creation needs a display backend; headless test runs
+        // skip (the assertion runs under Xvfb / a real desktop).
+        let Ok(form) = EditIfPixelForm::new() else {
+            return;
+        };
+        d.apply_to_form(&form);
+        let c = form.get_swatch_color();
+        assert_eq!((c.red(), c.green(), c.blue()), (255, 128, 0));
     }
 
     #[test]
