@@ -455,10 +455,10 @@ impl MacroCommand for WaitForUserCommand {
         // chords/status the claim tore down.
         let arm = !ctx.playback.is_stopped();
         if arm && self.wait_for_anything {
-            let flag = return_flow.clone();
-            watch = ctx.host.watch_any_input(Box::new(move || {
-                flag.store(true, Ordering::SeqCst);
-            }));
+            // Through the playback host so the engine can gate the
+            // watch while a modal dialog suspends every chord —
+            // dialog input must not end the wait.
+            watch = ctx.playback.watch_wait_user_input(ctx.host, &return_flow);
             if watch.is_some() {
                 // The watch armed: a later failure to watch warns
                 // again instead of staying latched for the host's
@@ -510,39 +510,36 @@ impl MacroCommand for WaitForUserCommand {
                 && canonical_hotkey_vk(self.key)
                     == canonical_hotkey_vk(ctx.settings.abort_play_key)
                 && self.modifiers.canonical() == ctx.settings.abort_play_key_mod.canonical();
-            let flag = return_flow.clone();
-            let ok = !abort_chord_conflict
-                && is_armable_hotkey_vk(self.key)
-                && ctx.host.try_register_hotkey(
-                    self.key,
-                    self.modifiers,
-                    Box::new(move || {
-                        flag.store(true, Ordering::SeqCst);
-                    }),
-                );
+            // Both chords arm through the playback host so the
+            // engine tracks the pair: a modal dialog suspending
+            // every chord drops them (pressing the chord it is
+            // capturing must not end/abort the wait from behind
+            // it) and the last resume re-arms them; a wait starting
+            // under a suspend parks them instead of arming under
+            // the dialog. Resume registers before abort. The abort
+            // hotkey registers unconditionally in the
+            // non-WaitForAnything branch — even when the resume
+            // chord failed to register — except an unarmable abort
+            // VK (unbound or corrupt) never registers: same guard
+            // as the resume chord, since a backend that accepts
+            // any VK would plant a dead abort entry.
+            let resume_chord = (!abort_chord_conflict && is_armable_hotkey_vk(self.key))
+                .then_some((self.key, self.modifiers));
+            let abort_chord = is_armable_hotkey_vk(ctx.settings.abort_play_key)
+                .then_some((ctx.settings.abort_play_key, ctx.settings.abort_play_key_mod));
+            let (ok, abort_registered) = ctx.playback.register_wait_user_chords(
+                ctx.host,
+                resume_chord,
+                abort_chord,
+                &return_flow,
+                &abort_macro,
+            );
             if !ok && !abort_chord_conflict {
                 // C# sets `_returnFlow = true` and FALLS THROUGH to the
                 // unregister + PauseExecution(100) + ResumePlayWaitForUser
                 // tail — it does not return early.
                 return_flow.store(true, Ordering::SeqCst);
             }
-            // The abort hotkey registers unconditionally in the
-            // non-WaitForAnything branch — even when the resume
-            // chord failed to register — except an unarmable abort
-            // VK (unbound or corrupt) never registers: same guard
-            // as the resume chord above, since a backend that
-            // accepts any VK would plant a dead abort entry.
-            let abort_flag = abort_macro.clone();
-            let resume_flag = return_flow.clone();
-            let abort_registered = is_armable_hotkey_vk(ctx.settings.abort_play_key)
-                && ctx.host.try_register_hotkey(
-                    ctx.settings.abort_play_key,
-                    ctx.settings.abort_play_key_mod,
-                    Box::new(move || {
-                        abort_flag.store(true, Ordering::SeqCst);
-                        resume_flag.store(true, Ordering::SeqCst);
-                    }),
-                );
             if !abort_chord_conflict {
                 // Distinct chords: a later recreated conflict
                 // warns again instead of staying latched.
@@ -595,8 +592,11 @@ impl MacroCommand for WaitForUserCommand {
             // registered are recorded: unregistering a chord we
             // failed to register could remove another owner's
             // hotkey (unregister is chord-scoped, not
-            // per-instance). Abort first, then resume, matching
-            // the tail's unregister order.
+            // per-instance). Chords parked under a modal suspend
+            // report registered and are recorded too; the drain
+            // consults the engine's tracking and skips any still
+            // parked at the tail. Abort first, then resume,
+            // matching the tail's unregister order.
             if abort_registered {
                 crate::command::defer_wait_user_unregister(
                     ctx.settings.abort_play_key,

@@ -492,6 +492,38 @@ impl PlaybackHost for PlaybackProxy<'_> {
             self.shared.emit(PlaybackEvent::StatusChanged(status));
         }
     }
+    fn register_wait_user_chords(
+        &mut self,
+        _platform: &dyn PlatformHost,
+        resume: Option<(i32, HotkeyModifiers)>,
+        abort: Option<(i32, HotkeyModifiers)>,
+        return_flow: &Arc<AtomicBool>,
+        abort_macro: &Arc<AtomicBool>,
+    ) -> (bool, bool) {
+        // Tracked engine-side (on the shared host, which is the
+        // command's platform host in production) so the modal
+        // suspend can drop/park and later re-arm the pair — see
+        // `Shared::register_wait_user_chords`.
+        self.shared
+            .register_wait_user_chords(resume, abort, return_flow, abort_macro)
+    }
+    fn watch_wait_user_input(
+        &mut self,
+        platform: &dyn PlatformHost,
+        return_flow: &Arc<AtomicBool>,
+    ) -> Option<Box<dyn crate::host::InputWatch>> {
+        // Gate on the modal suspend: input typed/clicked into a
+        // dialog that suspended every chord must not end the
+        // wait. The watch stays installed; the gate lifts with
+        // the last resume.
+        let shared = Arc::clone(self.shared);
+        let flag = Arc::clone(return_flow);
+        platform.watch_any_input(Box::new(move || {
+            if shared.playback_hotkey_suspend.load(Ordering::SeqCst) == 0 {
+                flag.store(true, Ordering::SeqCst);
+            }
+        }))
+    }
     fn show_message(&self, text: &str) {
         self.inner
             .lock()
@@ -654,6 +686,18 @@ impl HeldInput {
     fn is_empty(&self) -> bool {
         self.held.is_empty()
     }
+}
+
+/// WAIT FOR USER's own chords while a wait is claimed — see
+/// [`Shared::wait_user_chords`]. Each chord carries whether it is
+/// currently OS-registered (`false` while parked under a modal
+/// suspend, or after a failed registration/re-arm).
+struct WaitUserChords {
+    resume: Option<(i32, HotkeyModifiers, bool)>,
+    abort: Option<(i32, HotkeyModifiers, bool)>,
+    return_flow: Arc<AtomicBool>,
+    abort_macro: Arc<AtomicBool>,
+    gen: u64,
 }
 
 /// All state shared between the `PlaybackEngine` handle (UI thread), the
@@ -861,6 +905,17 @@ struct Shared {
     /// and the register refuses. Depth-counted for nested modals;
     /// the UI mirrors its own modal depth into this counter.
     playback_hotkey_suspend: AtomicU64,
+    /// WAIT FOR USER's own chords (resume + abort) while a wait is
+    /// claimed — tracked here, not just in the worker's deferred
+    /// unregister list, so the modal suspend above can drop them
+    /// with every other OS chord and the last resume can re-arm
+    /// them for the still-live wait. `None` outside a wait (the
+    /// resume tail / panic recovery drains and clears it).
+    wait_user_chords: Mutex<Option<WaitUserChords>>,
+    /// Arming generation for [`Shared::wait_user_chords`], bumped
+    /// on every arm/park/drop so a press queued before a modal
+    /// suspend cannot dispatch onto the resume's re-arm.
+    wait_user_gen: AtomicU64,
     /// Serializes `Shared::start`'s run-state reset section (worker_gen
     /// bump + `is_stopped`/`finished`/`is_paused` stores) against the
     /// pause-teardown worker epilogue's `finish_if_current_gen` claim —
@@ -2058,6 +2113,219 @@ impl Shared {
         gen_counter.load(Ordering::SeqCst) == gen && self.playback_lock_chord(slot).is_some()
     }
 
+    /// Dispatch callback for a WAIT FOR USER chord armed at
+    /// generation `gen`. Holds `hotkey_ops` across the liveness
+    /// check and the flag stores — every invalidation (modal
+    /// suspend drop, wait tail drain) takes the same lock, so a
+    /// press queued before a suspend cannot dispatch onto the
+    /// resume's re-arm or into a successor wait.
+    fn wait_user_chord_callback(&self, gen: u64, abort: bool) -> Box<dyn FnMut() + Send> {
+        let weak: Weak<Shared> = self.me.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        Box::new(move || {
+            if let Some(shared) = weak.upgrade() {
+                let _ops = shared.hotkey_ops.lock();
+                let flags = {
+                    let guard = shared
+                        .wait_user_chords
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    guard.as_ref().filter(|w| w.gen == gen).and_then(|w| {
+                        let armed = if abort { w.abort } else { w.resume }
+                            .is_some_and(|(_, _, armed)| armed);
+                        armed.then(|| (Arc::clone(&w.return_flow), Arc::clone(&w.abort_macro)))
+                    })
+                };
+                if let Some((return_flow, abort_macro)) = flags {
+                    if abort {
+                        abort_macro.store(true, Ordering::SeqCst);
+                    }
+                    return_flow.store(true, Ordering::SeqCst);
+                }
+            }
+        })
+    }
+
+    /// Arm WAIT FOR USER's own chords, tracked in
+    /// [`Shared::wait_user_chords`] so the modal suspend can drop
+    /// them and the last resume re-arm them. Serialized under
+    /// `hotkey_ops` against the suspend's increment-then-drop:
+    /// either this arms first (and the suspend drops the pair) or
+    /// the suspend depth is already up and the pair parks —
+    /// reported armed, so the wait is not skipped, but no OS
+    /// chord exists under the dialog. Resume registers before
+    /// abort, matching the command's raw order.
+    fn register_wait_user_chords(
+        &self,
+        resume: Option<(i32, HotkeyModifiers)>,
+        abort: Option<(i32, HotkeyModifiers)>,
+        return_flow: &Arc<AtomicBool>,
+        abort_macro: &Arc<AtomicBool>,
+    ) -> (bool, bool) {
+        let _ops = self.hotkey_ops.lock();
+        let gen = self.wait_user_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        if self.playback_hotkey_suspend.load(Ordering::SeqCst) > 0 {
+            *self
+                .wait_user_chords
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(WaitUserChords {
+                resume: resume.map(|(vk, mods)| (vk, mods, false)),
+                abort: abort.map(|(vk, mods)| (vk, mods, false)),
+                return_flow: Arc::clone(return_flow),
+                abort_macro: Arc::clone(abort_macro),
+                gen,
+            });
+            return (resume.is_some(), abort.is_some());
+        }
+        // Track BEFORE registering (armed optimistically, corrected
+        // below): a press dispatching the instant a chord lands
+        // must find its generation live.
+        *self
+            .wait_user_chords
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(WaitUserChords {
+            resume: resume.map(|(vk, mods)| (vk, mods, true)),
+            abort: abort.map(|(vk, mods)| (vk, mods, true)),
+            return_flow: Arc::clone(return_flow),
+            abort_macro: Arc::clone(abort_macro),
+            gen,
+        });
+        let resume_armed = resume.is_some_and(|(vk, mods)| {
+            self.host
+                .try_register_hotkey(vk, mods, self.wait_user_chord_callback(gen, false))
+        });
+        let abort_armed = abort.is_some_and(|(vk, mods)| {
+            self.host
+                .try_register_hotkey(vk, mods, self.wait_user_chord_callback(gen, true))
+        });
+        if let Some(wait) = self
+            .wait_user_chords
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+            .filter(|w| w.gen == gen)
+        {
+            if let Some(chord) = wait.resume.as_mut() {
+                chord.2 = resume_armed;
+            }
+            if let Some(chord) = wait.abort.as_mut() {
+                chord.2 = abort_armed;
+            }
+        }
+        (resume_armed, abort_armed)
+    }
+
+    /// Drop the wait's OS chords for a modal suspend, keeping the
+    /// tracking parked for the last resume's re-arm.
+    /// `hotkey_ops` ALREADY held by the caller.
+    fn drop_wait_user_chords_locked(&self) {
+        let chords: Vec<(i32, HotkeyModifiers)> = {
+            let mut guard = self
+                .wait_user_chords
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let Some(wait) = guard.as_mut() else {
+                return;
+            };
+            // Invalidate queued presses from this arming.
+            wait.gen = self.wait_user_gen.fetch_add(1, Ordering::SeqCst) + 1;
+            [wait.resume.as_mut(), wait.abort.as_mut()]
+                .into_iter()
+                .flatten()
+                .filter_map(|chord| {
+                    std::mem::replace(&mut chord.2, false).then_some((chord.0, chord.1))
+                })
+                .collect()
+        };
+        for (vk, mods) in chords {
+            self.host.unregister_hotkey(vk, mods);
+        }
+    }
+
+    /// Re-arm parked wait chords when the last modal suspend
+    /// resolves and the wait is still live. `hotkey_ops` ALREADY
+    /// held; the depth is re-checked inside it so a fresh suspend
+    /// racing this resume either lands first (parked stays) or
+    /// drops what this armed. A failed re-arm warns once — the
+    /// wait would otherwise sit with a dead chord and no signal.
+    fn rearm_wait_user_chords_locked(&self) {
+        if self.playback_hotkey_suspend.load(Ordering::SeqCst) > 0
+            || !self.waiting_for_user.load(Ordering::SeqCst)
+        {
+            return;
+        }
+        // No generation bump here: the suspend's drop already
+        // bumped it (queued pre-suspend presses carry the older
+        // generation and drop), and bumping again would orphan a
+        // sibling chord that stayed armed through a partial
+        // re-arm.
+        let (gen, parked): (u64, Vec<(bool, i32, HotkeyModifiers)>) = {
+            let guard = self
+                .wait_user_chords
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let Some(wait) = guard.as_ref() else {
+                return;
+            };
+            (
+                wait.gen,
+                [(false, wait.resume), (true, wait.abort)]
+                    .into_iter()
+                    .filter_map(|(abort, chord)| {
+                        chord
+                            .filter(|(_, _, armed)| !armed)
+                            .map(|(vk, mods, _)| (abort, vk, mods))
+                    })
+                    .collect(),
+            )
+        };
+        if parked.is_empty() {
+            return;
+        }
+        for (abort, vk, mods) in parked {
+            let armed =
+                self.host
+                    .try_register_hotkey(vk, mods, self.wait_user_chord_callback(gen, abort));
+            if let Some(wait) = self
+                .wait_user_chords
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_mut()
+                .filter(|w| w.gen == gen)
+            {
+                let slot = if abort {
+                    wait.abort.as_mut()
+                } else {
+                    wait.resume.as_mut()
+                };
+                if let Some(chord) = slot {
+                    chord.2 = armed;
+                }
+            }
+            if !armed {
+                if abort {
+                    self.host.queue_backend_warning(
+                        "wait-for-user-abort-chord-unavailable",
+                        "WAIT FOR USER: the abort-playback hotkey could not \
+                         be registered, so it will not stop this wait — \
+                         use the playback strip stop button, or set a \
+                         timeout on the command"
+                            .to_string(),
+                    );
+                } else {
+                    self.host.queue_backend_warning(
+                        "wait-for-user-resume-chord-unavailable",
+                        "WAIT FOR USER: the resume hotkey could not be \
+                         re-registered after the dialog closed, so it \
+                         will not end this wait — use the playback \
+                         strip stop button, or set a timeout on the \
+                         command"
+                            .to_string(),
+                    );
+                }
+            }
+        }
+    }
+
     /// WAIT FOR USER's deferred chord unregisters WITHOUT the
     /// playback-chord re-arm — `PlaybackProxy::resume_play_wait_for_user`
     /// drains them BEFORE the specified `PauseExecution(100)` tail so the wait
@@ -2076,7 +2344,32 @@ impl Shared {
 
     /// The pending-unregister drain body — `hotkey_ops` ALREADY held.
     fn unregister_wait_user_chords(&self, pending: Vec<(i32, HotkeyModifiers)>) {
+        // The tracked pair is authoritative for chords parked
+        // under a modal suspend: they hold no OS registration, so
+        // unregistering them could remove a foreign owner's chord
+        // grabbed meanwhile. Pending entries matching a parked
+        // tracked chord are skipped; everything else (armed
+        // tracked chords, orphans with no tracking) unregisters
+        // as before. Tracking clears either way — the wait is over.
+        let parked: Vec<(i32, HotkeyModifiers)> = {
+            let mut guard = self
+                .wait_user_chords
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            match guard.take() {
+                Some(wait) => [wait.resume, wait.abort]
+                    .into_iter()
+                    .flatten()
+                    .filter(|(_, _, armed)| !armed)
+                    .map(|(vk, mods, _)| (vk, mods))
+                    .collect(),
+                None => Vec::new(),
+            }
+        };
         for (vk, mods) in pending {
+            if parked.contains(&(vk, mods)) {
+                continue;
+            }
             // If a tracked playback slot claims this chord, the
             // unregister below removes OUR registration as well — drop
             // the slot so the re-arm re-registers instead of skipping a
@@ -2213,14 +2506,24 @@ impl Shared {
     /// the depth inside `hotkey_ops` and refuses.
     fn suspend_playback_hotkeys(&self) {
         self.playback_hotkey_suspend.fetch_add(1, Ordering::SeqCst);
+        // WAIT FOR USER's own chords drop with the playback pair:
+        // they are raw registrations outside the playback slots,
+        // and pressing the chord a capture dialog is reading must
+        // not end/abort the wait from behind it. Parked tracking
+        // lets the last resume re-arm them for the live wait.
+        let _ops = self.hotkey_ops.lock();
         self.unregister_playback_chords();
+        self.drop_wait_user_chords_locked();
     }
 
     /// Modal-suspend counterpart: decrement the depth, returning
-    /// `true` when the LAST suspend resolved. Does not re-arm by
-    /// itself — the caller knows whether a live run / stopped strip
-    /// still wants the chords and calls
-    /// [`Shared::register_playback_hotkeys`] then. Safe no-op at
+    /// `true` when the LAST suspend resolved. Does not re-arm the
+    /// playback pair by itself — the caller knows whether a live
+    /// run / stopped strip still wants the chords and calls
+    /// [`Shared::register_playback_hotkeys`] then. Parked WAIT FOR
+    /// USER chords DO re-arm here: only the engine knows the wait
+    /// is still live, and every caller (main window, launcher,
+    /// startup reset) would otherwise strand it. Safe no-op at
     /// depth 0.
     fn resume_playback_hotkeys_suspend(&self) -> bool {
         match self
@@ -2228,7 +2531,13 @@ impl Shared {
             .try_update(Ordering::SeqCst, Ordering::SeqCst, |depth| {
                 depth.checked_sub(1)
             }) {
-            Ok(prev) => prev == 1,
+            Ok(prev) => {
+                if prev == 1 {
+                    let _ops = self.hotkey_ops.lock();
+                    self.rearm_wait_user_chords_locked();
+                }
+                prev == 1
+            }
             Err(_) => false,
         }
     }
@@ -3322,6 +3631,8 @@ impl PlaybackEngine {
             playback_pause_gen: AtomicU64::new(0),
             hotkey_ops: ReentrantMutex::new(),
             playback_hotkey_suspend: AtomicU64::new(0),
+            wait_user_chords: Mutex::new(None),
+            wait_user_gen: AtomicU64::new(0),
             lifecycle: Mutex::new(()),
             worker_spawning: AtomicBool::new(false),
             worker: Mutex::new(None),
@@ -6994,7 +7305,10 @@ mod tests {
                     wait_for_anything: false,
                     key: 88,
                     modifiers: HotkeyModifiers::ALT | HotkeyModifiers::CONTROL,
-                    pause_in_milliseconds: 0,
+                    // Timeout ends the wait under the modal: the
+                    // suspend drops the wait's own chords too, so
+                    // no press can end it there.
+                    pause_in_milliseconds: 800,
                 }),
                 delay(4000),
             ],
@@ -7013,7 +7327,8 @@ mod tests {
         f.engine.suspend_playback_hotkeys();
         f.engine.suspend_playback_hotkeys();
         assert!(f.engine.playback_hotkeys_suspended());
-        assert!(f.host.press_hotkey(88));
+        // Advance the mock clock past the wait timeout.
+        f.host.tick.fetch_add(2000, Ordering::SeqCst);
         assert!(wait_for(|| !f.engine.waiting_for_user(), 3000));
         // The tail ran (callback logged) but armed nothing, and a
         // bare register under the suspend is refused too.
@@ -7052,6 +7367,157 @@ mod tests {
         assert_eq!(armed, vec![80, 81], "chords not restored on modal resume");
         // A stray resume at depth 0 is a no-op.
         assert!(!f.engine.resume_playback_hotkeys_suspend());
+        f.engine.stop();
+        assert!(wait_for(|| !f.engine.worker_alive(), 5000));
+    }
+
+    /// The wait's OWN chords (resume + abort) are raw host
+    /// registrations, not playback chord slots: a modal suspend
+    /// landing mid-wait must drop them too, or pressing the chord
+    /// the dialog is capturing ends/aborts the wait from behind
+    /// it. The last resume re-arms both for the still-live wait
+    /// (the pause chord stays down until the wait tail).
+    #[test]
+    fn modal_suspend_drops_and_rearms_wait_user_chords() {
+        let mut s = settings();
+        s.number_of_playbacks = 1;
+        let f = fixture(
+            s,
+            vec![
+                sc(WaitForUserCommand {
+                    wait_for_anything: false,
+                    key: 88,
+                    modifiers: HotkeyModifiers::ALT | HotkeyModifiers::CONTROL,
+                    pause_in_milliseconds: 0,
+                }),
+                delay(4000),
+            ],
+        );
+        f.engine.start();
+        assert!(wait_for(
+            || f.host
+                .hotkeys
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(vk, _, _)| *vk == 88),
+            3000
+        ));
+        f.engine.suspend_playback_hotkeys();
+        f.engine.suspend_playback_hotkeys();
+        let armed: Vec<i32> = f
+            .host
+            .hotkeys
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(vk, _, _)| *vk)
+            .collect();
+        assert!(
+            armed.is_empty(),
+            "wait chords live under a modal suspend: {armed:?}"
+        );
+        assert!(!f.host.press_hotkey(88), "resume chord fired under modal");
+        assert!(!f.host.press_hotkey(81), "abort chord fired under modal");
+        assert!(f.engine.waiting_for_user(), "wait must survive the modal");
+        assert!(!f.engine.is_stopped());
+        // Nested resume: still down. Last resume: both wait chords
+        // back, pause (80) still down for the wait's duration.
+        assert!(!f.engine.resume_playback_hotkeys_suspend());
+        assert!(f.host.hotkeys.lock().unwrap().is_empty());
+        assert!(f.engine.resume_playback_hotkeys_suspend());
+        let mut armed: Vec<i32> = f
+            .host
+            .hotkeys
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(vk, _, _)| *vk)
+            .collect();
+        armed.sort_unstable();
+        assert_eq!(armed, vec![81, 88], "wait chords not re-armed on resume");
+        assert!(f.host.press_hotkey(88));
+        assert!(wait_for(|| !f.engine.waiting_for_user(), 3000));
+        f.engine.stop();
+        assert!(wait_for(|| !f.engine.worker_alive(), 5000));
+    }
+
+    /// A wait that STARTS while a modal suspend is already up
+    /// (playback running behind the dialog reaches WAIT FOR USER)
+    /// must park its chords instead of arming them under the
+    /// dialog; the last resume arms them for the live wait.
+    #[test]
+    fn wait_user_chords_park_when_wait_starts_under_modal_suspend() {
+        let mut s = settings();
+        s.number_of_playbacks = 1;
+        let f = fixture(
+            s,
+            vec![
+                sc(WaitForUserCommand {
+                    wait_for_anything: false,
+                    key: 88,
+                    modifiers: HotkeyModifiers::ALT | HotkeyModifiers::CONTROL,
+                    pause_in_milliseconds: 0,
+                }),
+                delay(4000),
+            ],
+        );
+        f.engine.suspend_playback_hotkeys();
+        f.engine.start();
+        assert!(wait_for(|| f.engine.waiting_for_user(), 3000));
+        // Give a buggy arming path its chance, then prove no chord
+        // armed under the modal and the wait did not skip itself.
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(
+            f.host.hotkeys.lock().unwrap().is_empty(),
+            "wait chords armed under a modal suspend"
+        );
+        assert!(f.engine.waiting_for_user(), "parked wait must keep waiting");
+        assert!(f.engine.resume_playback_hotkeys_suspend());
+        assert!(wait_for(
+            || f.host
+                .hotkeys
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(vk, _, _)| *vk == 88),
+            3000
+        ));
+        assert!(f.host.press_hotkey(88));
+        assert!(wait_for(|| !f.engine.waiting_for_user(), 3000));
+        f.engine.stop();
+        assert!(wait_for(|| !f.engine.worker_alive(), 5000));
+    }
+
+    /// Any-input mode: input typed/clicked into the modal dialog
+    /// must not end the wait either — the watch callback is gated
+    /// while a modal suspend is up.
+    #[test]
+    fn modal_suspend_gates_wait_user_any_input_watch() {
+        let mut s = settings();
+        s.number_of_playbacks = 1;
+        let f = fixture(
+            s,
+            vec![
+                sc(WaitForUserCommand {
+                    wait_for_anything: true,
+                    key: 88,
+                    modifiers: HotkeyModifiers::ALT | HotkeyModifiers::CONTROL,
+                    pause_in_milliseconds: 0,
+                }),
+                delay(4000),
+            ],
+        );
+        f.engine.start();
+        assert!(wait_for(|| f.host.has_call("watch_any_input"), 3000));
+        f.engine.suspend_playback_hotkeys();
+        assert!(f.host.fire_watch(), "watch callback present");
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(
+            f.engine.waiting_for_user(),
+            "dialog input ended the wait under a modal suspend"
+        );
+        assert!(f.engine.resume_playback_hotkeys_suspend());
         f.engine.stop();
         assert!(wait_for(|| !f.engine.worker_alive(), 5000));
     }

@@ -6171,14 +6171,39 @@ mod tests {
     #[test]
     fn edit_toggle_drop_mutators_keep_view_position() {
         let src = include_str!("openrecorder-launcher.rs");
-        // Re-sort call sites: the definition, the column-click
-        // handler and eight sorted-order unit-test calls. Edit/toggle
-        // adding one would move the edited row under a fixed
-        // viewport. (Needle assembled so this test does not count.)
+        // Re-sort call sites, audited per site instead of by a
+        // whole-file count (which every new sorted-order unit test
+        // breaks, as the canonical-spelling sort test did): in
+        // production code there is the definition plus exactly one
+        // call, inside the column-click handler, and every other
+        // call is a sorted-order unit test. Edit/toggle/drop adding
+        // a production call would move the edited row under a fixed
+        // viewport. (Needles assembled so this test does not count;
+        // it also sits below the split, in the test module.)
+        let (prod, _tests) = src
+            .split_once(concat!("#[cfg", "(test)]\nmod tests {"))
+            .expect("test module marker");
         assert_eq!(
-            src.matches(concat!("sorted_row", "_order(")).count(),
-            10,
+            prod.matches(concat!("fn sorted_row", "_order(")).count(),
+            1,
+            "one sorted-order definition"
+        );
+        assert_eq!(
+            prod.matches(concat!("sorted_row", "_order(")).count(),
+            2,
             "only the column-click handler may re-sort the view"
+        );
+        let sort_handler = prod
+            .split(concat!("window.on_sort", "_requested("))
+            .nth(1)
+            .and_then(|rest| rest.split(concat!("window.on_key", "_navigate(")).next())
+            .expect("sort-requested handler body");
+        assert_eq!(
+            sort_handler
+                .matches(concat!("sorted_row", "_order("))
+                .count(),
+            1,
+            "the one production re-sort is the column-click handler"
         );
         // Edit dialog: exactly one scroll reveal, on the New path
         // (the appended row); editing an existing entry neither
