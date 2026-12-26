@@ -7,6 +7,21 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-26 (merged head
+  718fd325, targeted green `-j1`: ui type_date 2/0 under
+  Xvfb, engine stored_spaced_username 1/0): the TYPE DATE
+  dialog refuses a newly entered format playback would
+  throw on (bad single specifier, unterminated quote,
+  trailing %/backslash, fraction run past seven) instead
+  of saving it to fail mid-playback, while an untouched
+  stored invalid format stays saveable; license username
+  cleaning keeps the real space, so a spaced name carrying
+  paste artifacts (BOM/NBSP/bidi) still verifies against
+  its serial instead of reporting Wrong. Residuals: the
+  dialog validator duplicates the engine format rules and
+  must track them; username case variants still fail;
+  DOC-20, maintainer decisions, glyph/halftone oracle.
+
+- Two more audit slices merged 2026-12-26 (merged head
   07a3a106, targeted green `-j1`: ui if_clip 3/0 under
   Xvfb, app cli:: 37/0): the IF CLIPBOARD dialog no
   longer wedges OK on a stored empty compared text
