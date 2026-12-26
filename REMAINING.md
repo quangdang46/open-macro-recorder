@@ -7,6 +7,25 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-27 (merged head
+  5aaf3643, targeted green `-j1` on merged head: engine
+  wait_timeout_past_i32 1/0, app cron_indented 1/0;
+  slices also ran engine wait/delay 112/0, app cron
+  33/0): a crontab managed block the user indented in
+  `crontab -e` still fires (crontab ignores leading
+  blanks) but no marker matcher recognised it, so upsert
+  duplicated the job, remove left it firing, the drift
+  probe read it absent and OneTime never self-deleted;
+  all three matchers now strip leading blanks. WAIT
+  timeouts past i32::MAX (stored i64, dialog-preserved)
+  flipped WAIT FOR WINDOW/PROCESS to timeout 0 = wait
+  forever and aborted WAIT FOR USER loads; all three now
+  parse saturating i64, finite and round-tripping.
+  Residuals: non-UTF8 exe path lossy upstream (all
+  backends); marker respellings beyond indentation
+  unrecognised by design; DOC-20, maintainer decisions,
+  glyph/halftone oracle.
+
+- Two more audit slices merged 2026-12-27 (merged head
   070c729b, targeted green `-j1` on merged head: engine
   repeat precedence/dialog/structure-index 4/0, app
   launchd 9/0; slices also ran engine repeat/structure
