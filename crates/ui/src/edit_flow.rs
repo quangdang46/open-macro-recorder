@@ -2109,6 +2109,31 @@ impl AppState {
         self.selection.dedup();
     }
 
+    /// Row a Shift-extend (Shift+arrow/Space/click) ranges from:
+    /// the recorded anchor, else the focused row (anchor gone but
+    /// focus survives — insert-Cancel clears it, deleting the
+    /// anchor row drops it), else the head of the current
+    /// selection. The last step matters after the menu selection
+    /// ops (Select all / by type / Invert), which set the
+    /// selection without touching focus or anchor: from a
+    /// no-focus state (fresh open, empty-area click) there is
+    /// neither, and ranging from the extend target instead
+    /// collapsed the whole selection onto that single row.
+    /// Out-of-range candidates are skipped so a stale anchor can
+    /// never range in phantom rows past the end of the list.
+    fn shift_anchor(&self, fallback: usize) -> usize {
+        let len = self.collection.len();
+        [
+            self.selection_anchor,
+            self.current,
+            self.selection.first().copied(),
+        ]
+        .into_iter()
+        .flatten()
+        .find(|&i| i < len)
+        .unwrap_or(fallback)
+    }
+
     /// Native `ListView` keyboard navigation (`listCommands` Details
     /// view): Up/Down/PageUp/PageDown/Home/End move the focused item.
     /// `key` codes match `command_list.slint` (0=Up 1=Down 2=PageUp
@@ -2179,10 +2204,17 @@ impl AppState {
             // Shift (and Ctrl+Shift — Shift wins over Ctrl, comctl32):
             // extend from the anchor through the target.
             // Anchor can be gone while focus survives (insert-Cancel
-            // clears it, deleting the anchor row drops it): extend
-            // from the focused row like comctl32, not collapse onto
-            // the target.
-            let anchor = self.selection_anchor.or(self.current).unwrap_or(target) as i64;
+            // clears it, deleting the anchor row drops it), and a
+            // menu selection op can leave a selection with neither:
+            // extend from the focused row / selection head like
+            // comctl32, not collapse onto the target.
+            let anchor = self.shift_anchor(target) as i64;
+            // Record the resolved anchor: when it came from the
+            // focused row / selection head, leaving it unset made
+            // the next Shift+arrow re-resolve from the row focus
+            // just moved to, sliding the range instead of
+            // extending it.
+            self.selection_anchor = Some(anchor as usize);
             let (lo, hi) = (anchor.min(target as i64), anchor.max(target as i64));
             self.selection = (lo..=hi).map(|i| i as usize).collect();
             self.current = Some(target);
@@ -2235,7 +2267,8 @@ impl AppState {
         if mods & 2 != 0 {
             // Shift+Space: extend the range from the anchor through
             // the focused row (same semantics as Shift+arrow).
-            let anchor = self.selection_anchor.or(self.current).unwrap_or(cur) as i64;
+            let anchor = self.shift_anchor(cur) as i64;
+            self.selection_anchor = Some(anchor as usize);
             let (lo, hi) = (anchor.min(cur as i64), anchor.max(cur as i64));
             self.selection = (lo..=hi).map(|i| i as usize).collect();
             return;
@@ -4146,9 +4179,10 @@ impl AppState {
             self.current = None;
             return;
         }
-        // Same anchor-gone-but-focused case as `navigate_key`:
-        // Shift+click ranges from the focused row.
-        let anchor = self.selection_anchor.or(self.current).unwrap_or(index);
+        // Same anchor-gone case as `navigate_key`: Shift+click
+        // ranges from the focused row, or from the selection head
+        // when a menu selection op left neither anchor nor focus.
+        let anchor = self.shift_anchor(index);
         let (selection, new_anchor) = click_selection(
             &self.selection,
             index,
@@ -7623,6 +7657,53 @@ mod tests {
         assert_eq!(state.selection(), &[0, 2, 3, 4]);
         state.select_none();
         assert!(state.selection().is_empty());
+    }
+
+    #[test]
+    fn shift_extend_after_menu_select_without_focus_ranges_from_selection_head() {
+        // Fresh open / empty-area click: no focused row and no
+        // shift anchor. The menu selection ops (Select all, Select
+        // all delays, Invert) set the selection without touching
+        // focus/anchor, so a following Shift+click or Shift+arrow
+        // has neither to range from. It must range from the head
+        // of the selection those ops just made — ranging from the
+        // click/arrow target instead collapsed the whole selection
+        // onto that single row, so the next Delete/Copy acted on
+        // one row instead of the range the user asked for.
+        let lines = [
+            "DELAY : 10",
+            "COMMENT : a",
+            "COMMENT : b",
+            "COMMENT : c",
+            "DELAY : 20",
+        ];
+        let mut state = state_with_commands(&lines);
+        state.select_all();
+        state.on_selection_changed(3, false, true);
+        assert_eq!(state.selection(), &[0, 1, 2, 3]);
+        assert_eq!(state.current_index(), Some(3));
+
+        let mut state = state_with_commands(&lines);
+        state.select_delays();
+        assert_eq!(state.selection(), &[0, 4]);
+        // Shift+Down (key 1, mods 2): focus starts at the selection
+        // head, so the range is head..=target.
+        state.navigate_key(1, 2, 3.0, 0);
+        assert_eq!(state.selection(), &[0, 1]);
+        assert_eq!(state.current_index(), Some(1));
+        // A second Shift+Down extends the same range from the
+        // head instead of sliding it down one row.
+        state.navigate_key(1, 2, 3.0, 0);
+        assert_eq!(state.selection(), &[0, 1, 2]);
+        assert_eq!(state.current_index(), Some(2));
+
+        // A real anchor from an earlier click still wins over the
+        // selection head: Select all must not reset it.
+        let mut state = state_with_commands(&lines);
+        state.on_selection_changed(2, false, false);
+        state.select_all();
+        state.on_selection_changed(4, false, true);
+        assert_eq!(state.selection(), &[2, 3, 4]);
     }
 
     #[test]
