@@ -423,6 +423,121 @@ pub fn window_op_enumeration_failure(op: &str, title: &str, code: u32) -> Window
     ))
 }
 
+/// [`WindowOpFailure::EnumerationFailed`] for a match collected
+/// before `EnumDesktopWindows` failed partway: the op still ran on
+/// that match, but enumeration order is last-match-wins, so a
+/// later matching window may have been missed and the window acted
+/// on may not be the intended one. Acting on it silently hid that.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn window_op_partial_enumeration_failure(op: &str, title: &str, code: u32) -> WindowOpFailure {
+    WindowOpFailure::EnumerationFailed(format!(
+        "{op} {title:?} ran on a matching window already found, but \
+         enumerating the desktop windows failed partway \
+         (EnumDesktopWindows failed with code {code}) — a later \
+         matching window may have been missed, so the window acted \
+         on may not be the intended one"
+    ))
+}
+
+/// A refusal on a pre-failure match carries both facts: the
+/// refusal shape (so the host adds its elevation hint) with the
+/// partial-enumeration note appended, instead of one silently
+/// swallowing the other.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn window_op_failure_with_partial(
+    refusal: WindowOpFailure,
+    partial: Option<WindowOpFailure>,
+) -> WindowOpFailure {
+    match partial {
+        None => refusal,
+        Some(partial) => WindowOpFailure::Refused(format!(
+            "{}; also, {}",
+            refusal.message(),
+            partial.message()
+        )),
+    }
+}
+
+/// Warn-once `(key, message)` for a window match collected before
+/// enumeration failed partway (IF/WAIT FOR WINDOW existence, the
+/// MOVE dialog's get-position probe): the match counts, but a
+/// later matching window may have been missed.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn window_match_partial_enumeration_warning(title: &str, code: u32) -> (&'static str, String) {
+    (
+        "windows-window-partial-enumeration",
+        format!(
+            "window {title:?} matched a window already found, but \
+             enumerating the desktop windows failed partway \
+             (EnumDesktopWindows failed with code {code}) — a later \
+             matching window may have been missed"
+        ),
+    )
+}
+
+/// IF WINDOW EXISTS / WAIT FOR WINDOW decision over one
+/// enumeration: a match collected before a partway failure still
+/// counts (existence is proven) with a warn-once naming the
+/// caption; no match plus a failure keeps the lookup throw naming
+/// the caption, never a silent not-found.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn window_exists_from_enumeration(
+    matched: bool,
+    failure: Option<u32>,
+    title: &str,
+    warn: crate::dotnet_regex::RegexWarningSink<'_>,
+) -> bool {
+    match (matched, failure) {
+        (true, Some(code)) => {
+            let (key, msg) = window_match_partial_enumeration_warning(title, code);
+            warn_partial_enumeration(warn, key, msg);
+            true
+        }
+        (false, Some(code)) => panic!("{}", window_lookup_enumeration_failure(title, code)),
+        (matched, None) => matched,
+    }
+}
+
+/// Route a partial-enumeration warn-once: the caller's GUI sink on
+/// playback (the host gate dedupes by key + message and the
+/// caller stop-gates it), otherwise one deduplicated stderr line
+/// per key + message for the headless / edit-dialog Test surface,
+/// capped like the other pattern logs.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn warn_partial_enumeration(
+    warn: crate::dotnet_regex::RegexWarningSink<'_>,
+    key: &str,
+    msg: String,
+) {
+    match warn {
+        Some(sink) => sink(key, msg),
+        None => {
+            static LOGGED: std::sync::OnceLock<
+                std::sync::Mutex<std::collections::HashSet<String>>,
+            > = std::sync::OnceLock::new();
+            let identity = format!("{key}\0{msg}");
+            let logged = LOGGED.get_or_init(|| std::sync::Mutex::new(Default::default()));
+            let owed = {
+                let mut logged = logged.lock().unwrap_or_else(|e| e.into_inner());
+                if logged.contains(&identity) {
+                    false
+                } else {
+                    if logged.len() < 128 {
+                        logged.insert(identity);
+                    }
+                    true
+                }
+            };
+            if owed {
+                crate::err_line!(
+                    "openrecorder: warning: {}",
+                    crate::host::bounded_warning_line(&msg)
+                );
+            }
+        }
+    }
+}
+
 /// IF WINDOW EXISTS / WAIT FOR WINDOW enumeration failure. The
 /// throw itself is kept (a command error, not false-forever), but
 /// the message names the searched caption instead of surfacing
@@ -470,41 +585,140 @@ pub fn process_enumeration_failure(searched: Option<&str>, detail: &str) -> Stri
 }
 
 /// Warn-once `(key, message)` for the edit-dialog process-picker
-/// list when enumeration fails: an empty combo plus this warning
-/// instead of a panic escaping the UI thread or a silently empty
-/// list that looks like a machine with no processes.
+/// list when enumeration fails: the names collected before the
+/// failure plus this warning instead of a panic escaping the UI
+/// thread or a silently empty/incomplete list that looks like the
+/// whole machine.
 pub fn process_list_enumeration_failure(detail: &str) -> (&'static str, String) {
     (
         "windows-process-list-unavailable",
         format!(
             "the process list is unavailable ({detail}) — process-picker \
-             lists stay empty, so type the process name by hand"
+             lists may be incomplete, so type the process name by hand"
         ),
     )
 }
 
-/// Checked IF PROCESS EXISTS playback decision over an enumeration
-/// result: `None` means an unevaluatable pattern ONLY (the command
-/// layer reports it as an invalid regular expression). An
-/// enumeration failure must not collapse into that `None` — it
-/// panics naming the searched process, so the playback
-/// `catch_unwind` reports the real cause instead of blaming the
-/// pattern, and never as a silent not-found. Pure seam so the
-/// distinction is unit-tested off Windows; the Toolhelp32 walk and
-/// the warning sink (GUI queue vs headless stderr log) stay with
-/// the caller.
+/// Warn-once `(key, message)` for a process match collected before
+/// the snapshot walk failed partway: the match proves existence,
+/// but the rest of the process list was never seen.
 #[cfg_attr(not(windows), allow(dead_code))]
-pub fn process_exists_checked_playback(
-    names: Result<Vec<String>, String>,
+pub fn process_match_partial_enumeration_warning(
+    searched: &str,
+    detail: &str,
+) -> (&'static str, String) {
+    (
+        "windows-process-partial-enumeration",
+        format!(
+            "process {searched:?} matched a process already found, but \
+             enumerating the process list failed partway ({detail}) — \
+             the rest of the process list was not seen"
+        ),
+    )
+}
+
+/// Unchecked IF/WAIT FOR PROCESS decision over one enumeration
+/// (`names` collected, `failure` the stage error when the walk
+/// failed partway or outright): a match collected before the
+/// failure still counts, with a warn-once naming the searched
+/// process; no match plus a failure panics naming it instead of
+/// reporting a not-found the scan cannot support. A total failure
+/// (no names) panics before the pattern is evaluated, so an
+/// invalid pattern never masks the enumeration failure; with
+/// names collected, the matcher's invalid-pattern panic and
+/// exact-match-first ordering are unchanged.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn process_exists_from_enumeration(
+    names: Vec<String>,
+    failure: Option<String>,
+    searched: &str,
+    treat_as_regex: bool,
+    warn: crate::dotnet_regex::RegexWarningSink<'_>,
+) -> bool {
+    if let Some(detail) = &failure {
+        if names.is_empty() {
+            panic!("{}", process_enumeration_failure(Some(searched), detail));
+        }
+    }
+    let found = crate::backends::process_match::process_name_matches_warned(
+        &names,
+        searched,
+        treat_as_regex,
+        warn,
+    );
+    match (found, failure) {
+        (true, Some(detail)) => {
+            let (key, msg) = process_match_partial_enumeration_warning(searched, &detail);
+            warn_partial_enumeration(warn, key, msg);
+            true
+        }
+        (false, Some(detail)) => {
+            panic!("{}", process_enumeration_failure(Some(searched), &detail))
+        }
+        (found, None) => found,
+    }
+}
+
+/// Test-button checked decision over one enumeration: `None` is
+/// could-not-determine — an invalid pattern, or a failed/partial
+/// scan with no match — distinct from a clean not-found
+/// `Some(false)` and from a match collected before a partway
+/// failure, `Some(true)` with a warn-once naming the process.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn process_exists_checked_from_enumeration(
+    names: Vec<String>,
+    failure: Option<String>,
     searched: &str,
     treat_as_regex: bool,
     warn: crate::dotnet_regex::RegexWarningSink<'_>,
 ) -> Option<bool> {
-    let names = match names {
-        Ok(names) => names,
-        Err(detail) => panic!("{}", process_enumeration_failure(Some(searched), &detail)),
-    };
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    if failure.is_some() && names.is_empty() {
+        return None;
+    }
+    match crate::backends::process_match::process_name_matches_checked_warned(
+        &names,
+        searched,
+        treat_as_regex,
+        warn,
+    ) {
+        Some(true) => {
+            if let Some(detail) = &failure {
+                let (key, msg) = process_match_partial_enumeration_warning(searched, detail);
+                warn_partial_enumeration(warn, key, msg);
+            }
+            Some(true)
+        }
+        Some(false) if failure.is_some() => None,
+        result => result,
+    }
+}
+
+/// Checked IF PROCESS EXISTS playback decision over one
+/// enumeration: `None` means an unevaluatable pattern ONLY (the
+/// command layer reports it as an invalid regular expression). A
+/// failed/partial scan with no match must not collapse into that
+/// `None` — it panics naming the searched process, so the
+/// playback `catch_unwind` reports the real cause instead of
+/// blaming the pattern, and never as a silent not-found. A match
+/// collected before a partway failure is `Some(true)` with a
+/// warn-once naming the process. Pure seam so the distinctions
+/// are unit-tested off Windows; the Toolhelp32 walk and the
+/// warning sink (GUI queue vs headless stderr log) stay with the
+/// caller.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn process_exists_checked_playback(
+    names: Vec<String>,
+    failure: Option<String>,
+    searched: &str,
+    treat_as_regex: bool,
+    warn: crate::dotnet_regex::RegexWarningSink<'_>,
+) -> Option<bool> {
+    if let Some(detail) = &failure {
+        if names.is_empty() {
+            panic!("{}", process_enumeration_failure(Some(searched), detail));
+        }
+    }
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         crate::backends::process_match::process_name_matches_checked_warned(
             &names,
             searched,
@@ -513,7 +727,18 @@ pub fn process_exists_checked_playback(
         )
     }))
     .ok()
-    .flatten()
+    .flatten();
+    match (result, failure) {
+        (Some(true), Some(detail)) => {
+            let (key, msg) = process_match_partial_enumeration_warning(searched, &detail);
+            warn_partial_enumeration(warn, key, msg);
+            Some(true)
+        }
+        (Some(false), Some(detail)) => {
+            panic!("{}", process_enumeration_failure(Some(searched), &detail))
+        }
+        (result, _) => result,
+    }
 }
 
 /// Interpret `SetThreadExecutionState`'s return value: it returns
@@ -1717,7 +1942,8 @@ mod tests {
         // regular expression and never a silent not-found.
         let result = std::panic::catch_unwind(|| {
             process_exists_checked_playback(
-                Err("CreateToolhelp32Snapshot failed: Error(5)".to_string()),
+                Vec::new(),
+                Some("CreateToolhelp32Snapshot failed: Error(5)".to_string()),
                 "notepad",
                 true,
                 None,
@@ -1734,19 +1960,206 @@ mod tests {
         assert!(msg.contains("not a \"process not found\""), "{msg}");
         // `None` stays reserved for the pattern; a valid pattern
         // matching nothing is `Some(false)`, a match `Some(true)`.
-        let names = || Ok(vec!["notepad".to_string()]);
+        let names = || vec!["notepad".to_string()];
         assert_eq!(
-            process_exists_checked_playback(names(), "([", true, None),
+            process_exists_checked_playback(names(), None, "([", true, None),
             None
         );
         assert_eq!(
-            process_exists_checked_playback(names(), "calc", false, None),
+            process_exists_checked_playback(names(), None, "calc", false, None),
             Some(false)
         );
         assert_eq!(
-            process_exists_checked_playback(names(), "notepad", false, None),
+            process_exists_checked_playback(names(), None, "notepad", false, None),
             Some(true)
         );
+    }
+
+    #[test]
+    fn partial_window_enumeration_match_warns_and_still_counts() {
+        // A match collected before EnumDesktopWindows failed partway
+        // is still acted on, but not silently: a later matching
+        // window may have been missed (last match wins), so the
+        // user gets a warn-once naming the caption.
+        let warnings = std::cell::RefCell::new(Vec::new());
+        let sink = |key: &str, msg: String| {
+            warnings.borrow_mut().push((key.to_string(), msg));
+        };
+        assert!(window_exists_from_enumeration(
+            true,
+            Some(5),
+            "Admin Console",
+            Some(&sink)
+        ));
+        {
+            let seen = warnings.borrow();
+            assert_eq!(seen.len(), 1, "warnings: {seen:?}");
+            assert_eq!(seen[0].0, "windows-window-partial-enumeration");
+            assert!(seen[0].1.contains("\"Admin Console\""), "{}", seen[0].1);
+            assert!(seen[0].1.contains("code 5"), "{}", seen[0].1);
+            assert!(seen[0].1.contains("partway"), "{}", seen[0].1);
+        }
+        // Clean enumeration: no warning either way.
+        assert!(window_exists_from_enumeration(
+            true,
+            None,
+            "Admin Console",
+            Some(&sink)
+        ));
+        assert!(!window_exists_from_enumeration(
+            false,
+            None,
+            "Admin Console",
+            Some(&sink)
+        ));
+        assert_eq!(warnings.borrow().len(), 1);
+        // No match plus a partway failure: still the lookup throw
+        // naming the caption, never a silent not-found.
+        let result = std::panic::catch_unwind(|| {
+            window_exists_from_enumeration(false, Some(5), "Admin Console", None)
+        });
+        assert!(result.is_err());
+        // CLOSE/SWITCH/MOVE on a pre-failure match: enumeration
+        // failure shape (no elevation hint), naming op and caption,
+        // saying the op ran on the match already found.
+        let failure = window_op_partial_enumeration_failure("close window", "Admin Console", 5);
+        assert!(failure.is_enumeration_failure());
+        assert!(
+            failure.message().contains("close window"),
+            "{}",
+            failure.message()
+        );
+        assert!(
+            failure.message().contains("\"Admin Console\""),
+            "{}",
+            failure.message()
+        );
+        assert!(
+            failure.message().contains("partway"),
+            "{}",
+            failure.message()
+        );
+        assert!(
+            failure.message().contains("already found"),
+            "{}",
+            failure.message()
+        );
+        // A refusal on that same match keeps the refusal shape and
+        // still carries the partial-enumeration note.
+        let combined = window_op_failure_with_partial(
+            window_op_refused_failure("close window", "Admin Console", "Access is denied."),
+            Some(failure),
+        );
+        assert!(!combined.is_enumeration_failure());
+        assert!(
+            combined.message().contains("Access is denied."),
+            "{}",
+            combined.message()
+        );
+        assert!(
+            combined.message().contains("partway"),
+            "{}",
+            combined.message()
+        );
+    }
+
+    #[test]
+    fn partial_process_enumeration_match_warns_and_still_counts() {
+        // A match collected before the Toolhelp32 walk failed
+        // partway proves existence, so every lookup shape returns
+        // it — with a warn-once naming the searched process instead
+        // of silently (or, previously, discarding the match).
+        let detail = || Some("Process32NextW failed: Error(5)".to_string());
+        let names = || vec!["notepad".to_string()];
+        for shape in 0..3 {
+            let warnings = std::cell::RefCell::new(Vec::new());
+            let sink = |key: &str, msg: String| {
+                warnings.borrow_mut().push((key.to_string(), msg));
+            };
+            let found = match shape {
+                0 => process_exists_from_enumeration(
+                    names(),
+                    detail(),
+                    "notepad",
+                    false,
+                    Some(&sink),
+                ),
+                1 => process_exists_checked_from_enumeration(
+                    names(),
+                    detail(),
+                    "notepad",
+                    false,
+                    Some(&sink),
+                )
+                .expect("checked match"),
+                _ => process_exists_checked_playback(
+                    names(),
+                    detail(),
+                    "notepad",
+                    false,
+                    Some(&sink),
+                )
+                .expect("playback match"),
+            };
+            assert!(found, "shape {shape}");
+            let seen = warnings.borrow();
+            assert_eq!(seen.len(), 1, "shape {shape}: {seen:?}");
+            assert_eq!(seen[0].0, "windows-process-partial-enumeration");
+            assert!(seen[0].1.contains("\"notepad\""), "{}", seen[0].1);
+            assert!(seen[0].1.contains("Process32NextW"), "{}", seen[0].1);
+            assert!(seen[0].1.contains("partway"), "{}", seen[0].1);
+        }
+        // No match on a partial scan is not a trusted not-found:
+        // unchecked/playback panic naming the process, the Test
+        // variant is could-not-determine.
+        assert!(std::panic::catch_unwind(|| {
+            process_exists_from_enumeration(names(), detail(), "calc", false, None)
+        })
+        .is_err());
+        assert!(std::panic::catch_unwind(|| {
+            process_exists_checked_playback(names(), detail(), "calc", false, None)
+        })
+        .is_err());
+        assert_eq!(
+            process_exists_checked_from_enumeration(names(), detail(), "calc", false, None),
+            None
+        );
+        // Invalid pattern on a partial scan stays the pattern
+        // outcome for the checked shapes (None), and a total
+        // failure (no names at all) stays the enumeration throw,
+        // never the invalid-pattern None.
+        assert_eq!(
+            process_exists_checked_playback(names(), detail(), "([", true, None),
+            None
+        );
+        assert!(std::panic::catch_unwind(|| {
+            process_exists_checked_playback(Vec::new(), detail(), "([", true, None)
+        })
+        .is_err());
+        // Clean scan: match and not-found with no warning.
+        let warnings = std::cell::RefCell::new(Vec::new());
+        let sink = |key: &str, msg: String| {
+            warnings.borrow_mut().push((key.to_string(), msg));
+        };
+        assert!(process_exists_from_enumeration(
+            names(),
+            None,
+            "notepad",
+            false,
+            Some(&sink)
+        ));
+        assert!(!process_exists_from_enumeration(
+            names(),
+            None,
+            "calc",
+            false,
+            Some(&sink)
+        ));
+        assert!(warnings.borrow().is_empty());
+        // Picker list keeps the partial names: the warning says
+        // the list may be incomplete, not that it stays empty.
+        let (_, msg) = process_list_enumeration_failure("Process32NextW failed: Error(5)");
+        assert!(msg.contains("may be incomplete"), "{msg}");
     }
 
     #[test]

@@ -20,9 +20,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::backends::window_title::{window_title_from_utf16, MAX_WINDOW_TITLE_UTF16_UNITS};
 use crate::backends::windows_pure::{
-    build_matcher, show_cmd_to_window_state, window_list_enumeration_failure,
-    window_lookup_enumeration_failure, window_op_enumeration_failure, window_op_refused_failure,
-    window_state_show_cmd, TitleMatcher, WindowOpFailure,
+    build_matcher, show_cmd_to_window_state, window_exists_from_enumeration,
+    window_list_enumeration_failure, window_op_enumeration_failure, window_op_failure_with_partial,
+    window_op_partial_enumeration_failure, window_op_refused_failure, window_state_show_cmd,
+    TitleMatcher, WindowOpFailure,
 };
 use crate::primitives::Rect;
 
@@ -188,13 +189,18 @@ fn find_window_handle(class: &str, name: Option<&str>) -> HWND {
 ///
 /// Callers split on the `Result`:
 /// - `GetDesktopWindowsTitles` THROWS on enum failure — the
-///   `WindowExists` caller keeps that throw (a command error, not
-///   false-forever), with the searched caption in the message.
+///   `WindowExists` caller keeps that throw when no collected
+///   title matches (a command error, not false-forever), with the
+///   searched caption in the message; a match collected before a
+///   partway failure still counts, with a warn-once.
 /// - `GetHWndByCaption` DISCARDS the return, so CLOSE/SWITCH/MOVE
 ///   WINDOW silently no-opped on enum failure, indistinguishable
-///   from a not-found title. Those callers now surface the failure
-///   as a warn-once [`WindowOpFailure::EnumerationFailed`] instead
-///   (the op itself still no-ops; a not-found title stays silent).
+///   from a not-found title, and silently acted on a match
+///   collected before a partway failure. Those callers now
+///   surface both as warn-once
+///   [`WindowOpFailure::EnumerationFailed`] instead (the op still
+///   no-ops with no match and still runs on a pre-failure match;
+///   a not-found title stays silent).
 /// - The window-picker list keeps the titles collected before the
 ///   failure and warns once, instead of a silently empty combo.
 fn enum_windows(ctx: &mut EnumCtx<'_>) -> Result<(), u32> {
@@ -305,8 +311,13 @@ pub fn window_exists(
 ) -> bool {
     // `WindowExists` calls `GetDesktopWindowsTitles()` FIRST — an
     // enum failure throws before the regex is ever compiled — and only
-    // then builds the pattern inside try/catch -> false. Keep that
-    // order so an enum failure still panics on an invalid pattern.
+    // then builds the pattern inside try/catch -> false. The titles
+    // collected before a partway failure are matched first here: a
+    // collected match proves existence (warn-once naming the
+    // caption, since a later match may have been missed), while
+    // no match plus a failure keeps the throw — including on an
+    // invalid pattern, which matches nothing and so still reaches
+    // the enumeration panic rather than the clean-scan `false`.
     let mut ctx = EnumCtx {
         matcher: None,
         warn: None,
@@ -314,40 +325,45 @@ pub fn window_exists(
         found: HWND::default(),
         invalid_regex_hit: false,
     };
-    if let Err(code) = enum_windows(&mut ctx) {
-        // Panic AFTER the call returns (the callback already ran) so
-        // it reaches the playback engine's `catch_unwind`, same
-        // pattern as the invalid-regex panic in
-        // `find_window_by_title_checked`. The message names the
-        // searched caption — the bare Win32 code alone did not say
-        // which lookup failed.
-        panic!("{}", window_lookup_enumeration_failure(title, code));
-    }
+    let failure = enum_windows(&mut ctx).err();
     let regex = if treat_as_regex {
-        match crate::command::build_window_exists_regex(title) {
-            Some(re) => Some(re),
-            None => return false,
-        }
+        crate::command::build_window_exists_regex(title)
     } else {
         None
     };
-    ctx.titles.iter().any(|item| {
-        crate::command::window_exists_item_match_warned(item, title, regex.as_ref(), warn)
-    })
+    // An invalid regex matches nothing; on a clean scan that is
+    // the plain `false` below, on a failed scan the enumeration
+    // throw. (`regex` is `None` for both non-regex and invalid.)
+    let matched = !(treat_as_regex && regex.is_none())
+        && ctx.titles.iter().any(|item| {
+            crate::command::window_exists_item_match_warned(item, title, regex.as_ref(), warn)
+        });
+    // Panic AFTER the call returns (the callback already ran) so
+    // it reaches the playback engine's `catch_unwind`, same
+    // pattern as the invalid-regex panic in
+    // `find_window_by_title_checked`. The message names the
+    // searched caption — the bare Win32 code alone did not say
+    // which lookup failed.
+    window_exists_from_enumeration(matched, failure, title, warn)
 }
 
-/// `FindWindowByTitle` — `Ok(None)` when nothing matches, `Err(code)`
-/// when `EnumDesktopWindows` failed and no match had been collected
-/// before the failure (a match collected before a partway failure is
-/// still used, as the specified's discarded return used `_foundHwd`).
-/// A stop landing during enumeration is `Ok(None)`: the aborted
-/// command performs no window op and raises no warning.
+/// `FindWindowByTitle` — `(match, failure)`: the last matching
+/// window collected (if any) plus the `EnumDesktopWindows` error
+/// code when enumeration failed. A match collected before a
+/// partway failure is still used, as the discarded return used
+/// `_foundHwd`, but the failure now travels with it so the caller
+/// warns once instead of acting silently on a match that may not
+/// be the last one; no match plus a failure is the caption never
+/// being (fully) searched, distinct from a clean not-found
+/// `(None, None)`. A stop landing during enumeration is
+/// `(None, None)`: the aborted command performs no window op and
+/// raises no warning.
 pub fn find_window_by_title_checked(
     title: &str,
     treat_as_regex: bool,
     warn: crate::dotnet_regex::RegexWarningSink<'_>,
     is_stopped: &dyn Fn() -> bool,
-) -> Result<Option<HWND>, u32> {
+) -> (Option<HWND>, Option<u32>) {
     let mut ctx = EnumCtx {
         matcher: Some(build_matcher(title, treat_as_regex)),
         warn,
@@ -356,10 +372,11 @@ pub fn find_window_by_title_checked(
         invalid_regex_hit: false,
     };
     // `GetHWndByCaption` discards the `EnumDesktopWindows` return —
-    // on enum failure `_foundHwd` stays 0 and the command silently
-    // no-ops, exactly like a not-found title. Keep the failure so
-    // the caller can warn once instead (see the `Err` arm below);
-    // the op itself still no-ops.
+    // on enum failure with no match `_foundHwd` stays 0 and the
+    // command silently no-ops, exactly like a not-found title,
+    // and a match collected before a partway failure is acted on
+    // silently. Keep the failure so the caller can warn once in
+    // both cases; the op itself still no-ops / still runs.
     let enum_failure = enum_windows(&mut ctx).err();
     // `Regex.IsMatch` throws `ArgumentException` on the first
     // non-empty titled window — surface it here (outside the FFI
@@ -378,85 +395,90 @@ pub fn find_window_by_title_checked(
         // invalid pattern stays silent instead of popping the
         // error dialog for the aborted command). An enumeration
         // failure racing the stop stays silent too.
-        return Ok(None);
+        return (None, None);
     }
-    if !ctx.found.is_invalid() {
-        return Ok(Some(ctx.found));
-    }
-    match enum_failure {
-        // The caption was never (fully) searched — distinguishable
-        // from the not-found `Ok(None)` below.
-        Some(code) => Err(code),
-        None => Ok(None),
-    }
+    let found = if ctx.found.is_invalid() {
+        None
+    } else {
+        Some(ctx.found)
+    };
+    (found, enum_failure)
 }
 
 /// `CloseWindowByTitle` — `PostMessage(WM_CLOSE)`. Returns the
 /// failure when the window was found but the post was refused
 /// (UIPI: an elevated target rejects messages from a non-elevated
-/// macro), or when the desktop windows could not be enumerated so
-/// the caption was never searched — so the caller can warn once
-/// instead of playback silently continuing against a window that
-/// never closed. A not-found title is `None` — a silent no-op on
-/// every backend.
+/// macro), when the desktop windows could not be enumerated so
+/// the caption was never searched, or when enumeration failed
+/// partway after a match was collected (the close still runs on
+/// that match) — so the caller can warn once instead of playback
+/// silently continuing. A not-found title is `None` — a silent
+/// no-op on every backend.
 pub fn close_window_by_title(
     title: &str,
     treat_as_regex: bool,
     warn: crate::dotnet_regex::RegexWarningSink<'_>,
     is_stopped: &dyn Fn() -> bool,
 ) -> Option<WindowOpFailure> {
-    let hwnd = match find_window_by_title_checked(title, treat_as_regex, warn, is_stopped) {
-        Ok(Some(hwnd)) => hwnd,
-        Ok(None) => return None,
-        Err(code) => return Some(window_op_enumeration_failure("close window", title, code)),
+    let (found, failure) = find_window_by_title_checked(title, treat_as_regex, warn, is_stopped);
+    let hwnd = match found {
+        Some(hwnd) => hwnd,
+        None => {
+            return failure.map(|code| window_op_enumeration_failure("close window", title, code))
+        }
     };
     if is_stopped() {
         return None;
     }
+    let partial =
+        failure.map(|code| window_op_partial_enumeration_failure("close window", title, code));
     // SAFETY: posting to a valid top-level window handle.
     match unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) } {
-        Ok(()) => None,
-        Err(e) => Some(window_op_refused_failure(
-            "close window",
-            title,
-            &e.to_string(),
+        Ok(()) => partial,
+        Err(e) => Some(window_op_failure_with_partial(
+            window_op_refused_failure("close window", title, &e.to_string()),
+            partial,
         )),
     }
 }
 
 /// `SwitchToWndByCaption` — `WinApi.SwitchToWindow`. Returns the
 /// failure when the window was found but never became the
-/// foreground window (foreground lock, elevated target), or when
-/// enumeration failed so the caption was never searched — so the
-/// following keystrokes are not silently typed into the wrong
-/// window. A not-found title is `None`, like CLOSE.
+/// foreground window (foreground lock, elevated target), when
+/// enumeration failed so the caption was never searched, or when
+/// enumeration failed partway after a match was collected (the
+/// switch still runs on that match) — so the following
+/// keystrokes are not silently typed into the wrong window. A
+/// not-found title is `None`, like CLOSE.
 pub fn switch_to_window_by_title(
     title: &str,
     treat_as_regex: bool,
     warn: crate::dotnet_regex::RegexWarningSink<'_>,
     is_stopped: &dyn Fn() -> bool,
 ) -> Option<WindowOpFailure> {
-    let hwnd = match find_window_by_title_checked(title, treat_as_regex, warn, is_stopped) {
-        Ok(Some(hwnd)) => hwnd,
-        Ok(None) => return None,
-        Err(code) => {
-            return Some(window_op_enumeration_failure(
-                "switch to window",
-                title,
-                code,
-            ))
+    let (found, failure) = find_window_by_title_checked(title, treat_as_regex, warn, is_stopped);
+    let hwnd = match found {
+        Some(hwnd) => hwnd,
+        None => {
+            return failure
+                .map(|code| window_op_enumeration_failure("switch to window", title, code))
         }
     };
     if is_stopped() {
         return None;
     }
+    let partial =
+        failure.map(|code| window_op_partial_enumeration_failure("switch to window", title, code));
     if switch_to_window(hwnd) {
-        None
+        partial
     } else {
-        Some(window_op_refused_failure(
-            "switch to window",
-            title,
-            "the window did not become the foreground window",
+        Some(window_op_failure_with_partial(
+            window_op_refused_failure(
+                "switch to window",
+                title,
+                "the window did not become the foreground window",
+            ),
+            partial,
         ))
     }
 }
@@ -529,11 +551,13 @@ fn switch_to_window(hwnd: HWND) -> bool {
 /// window — reproduced here: `rect.is_some()` is exactly the State==0
 /// gate (the command layer only passes `Some` for state 0).
 /// Returns the failure when the rect leg's `SetWindowPos` was
-/// refused (UIPI/elevated target), or when either enumeration pass
-/// failed so a leg never searched for the caption, for the
-/// caller's one-time warning. The state leg's `ShowWindow` returns
-/// the PREVIOUS visibility, not success, so it has no failure to
-/// report; a not-found title is `None`, like CLOSE/SWITCH.
+/// refused (UIPI/elevated target), when either enumeration pass
+/// failed so a leg never searched for the caption, or when a pass
+/// failed partway after a match was collected (that leg still ran
+/// on the match), for the caller's one-time warning. The state
+/// leg's `ShowWindow` returns the PREVIOUS visibility, not
+/// success, so it has no failure to report; a not-found title is
+/// `None`, like CLOSE/SWITCH.
 pub fn set_window_rect_by_title(
     title: &str,
     treat_as_regex: bool,
@@ -547,15 +571,27 @@ pub fn set_window_rect_by_title(
     // `ResizeWindowByCaption`, whose own `GetHWndByCaption` is pass 2
     // below (w8-window-ops F1: it runs unconditionally, so a window
     // appearing in the µs-gap between the two enums still gets
-    // `SetWindowPos` with no state change). An enumeration failure
-    // is remembered: if no later leg reports a refusal, it is the
-    // failure the caller warns about (the state leg never ran).
+    // `SetWindowPos` with no state change). Enumeration failures
+    // are remembered: a partway failure after a match (either
+    // pass) and a pass-1 failure with no match (the state leg
+    // never searched) are both reported if no refusal supersedes
+    // them.
     let mut enum_failure: Option<u32> = None;
-    let pass1 = find_window_by_title_checked(title, treat_as_regex, warn, is_stopped);
-    if let Err(code) = pass1 {
-        enum_failure = Some(code);
+    let mut partial_failure: Option<WindowOpFailure> = None;
+    let (pass1_found, pass1_failure) =
+        find_window_by_title_checked(title, treat_as_regex, warn, is_stopped);
+    match (pass1_found, pass1_failure) {
+        (Some(_), Some(code)) => {
+            partial_failure = Some(window_op_partial_enumeration_failure(
+                "move window",
+                title,
+                code,
+            ));
+        }
+        (None, Some(code)) => enum_failure = Some(code),
+        _ => {}
     }
-    if let Ok(Some(hwnd)) = pass1 {
+    if let Some(hwnd) = pass1_found {
         if is_stopped() {
             return None;
         }
@@ -574,15 +610,35 @@ pub fn set_window_rect_by_title(
             return None;
         }
         // Second `EnumDesktopWindows` pass — see the doc comment.
-        let hwnd = match find_window_by_title_checked(title, treat_as_regex, warn, is_stopped) {
-            Ok(Some(hwnd)) => hwnd,
-            // Not found on the resize leg: a pass-1 enumeration
-            // failure still means the state leg never searched.
-            Ok(None) => {
-                return enum_failure
-                    .map(|code| window_op_enumeration_failure("move window", title, code))
+        let (pass2_found, pass2_failure) =
+            find_window_by_title_checked(title, treat_as_regex, warn, is_stopped);
+        let hwnd = match (pass2_found, pass2_failure) {
+            (Some(hwnd), failure) => {
+                if let Some(code) = failure {
+                    // The resize leg still runs on this match; warn
+                    // once that a later match may have been missed
+                    // (unless pass 1 already reported the same).
+                    if partial_failure.is_none() {
+                        partial_failure = Some(window_op_partial_enumeration_failure(
+                            "move window",
+                            title,
+                            code,
+                        ));
+                    }
+                }
+                hwnd
             }
-            Err(code) => return Some(window_op_enumeration_failure("move window", title, code)),
+            // Not found on the resize leg: a pass-1 partway failure
+            // (state leg acted on a pre-failure match) or full
+            // failure (state leg never searched) still reports,
+            // as does this pass failing with no match.
+            (None, failure) => {
+                return partial_failure.or_else(|| {
+                    failure
+                        .or(enum_failure)
+                        .map(|code| window_op_enumeration_failure("move window", title, code))
+                })
+            }
         };
         if is_stopped() {
             return None;
@@ -599,20 +655,22 @@ pub fn set_window_rect_by_title(
                 SWP_SHOWWINDOW,
             )
         } {
-            return Some(window_op_refused_failure(
-                "move window",
-                title,
-                &e.to_string(),
+            return Some(window_op_failure_with_partial(
+                window_op_refused_failure("move window", title, &e.to_string()),
+                partial_failure,
             ));
         }
     }
-    // No refusal: a pass-1 enumeration failure (state leg skipped,
-    // resize leg absent or landed) is still reported, stop-gated
-    // by the caller like every window-op failure.
+    // No refusal: a partway failure on either pass (a leg acted
+    // on a pre-failure match) or a pass-1 full failure (state leg
+    // skipped, resize leg absent or landed) is still reported,
+    // stop-gated by the caller like every window-op failure.
     if is_stopped() {
         return None;
     }
-    enum_failure.map(|code| window_op_enumeration_failure("move window", title, code))
+    partial_failure.or_else(|| {
+        enum_failure.map(|code| window_op_enumeration_failure("move window", title, code))
+    })
 }
 
 /// `WinApi.GetHWndByCaption` + `GetWindowState` + `GetWndPosition` —
@@ -624,15 +682,19 @@ pub fn set_window_rect_by_title(
 /// `showCmd`, e.g. a window minimized while another app held
 /// foreground).
 /// `GetWndPosition` is `GetWindowRect` as (left, top, right, bottom)
-/// edges. `Ok(None)` when no window matches; `Err(code)` when the
-/// desktop windows could not be enumerated, so the caption was
-/// never searched (the host warns once instead of the form
-/// silently zeroing its fields like a not-found caption).
-pub fn window_info_by_title(caption: &str) -> Result<Option<(i32, Rect)>, u32> {
-    let hwnd = match find_window_by_title_checked(caption, false, None, &|| false) {
-        Ok(Some(hwnd)) => hwnd,
-        Ok(None) => return Ok(None),
-        Err(code) => return Err(code),
+/// edges. `(info, failure)`: `info` is `None` when no window
+/// matches; `failure` carries the enumeration error code when
+/// the desktop windows could not be enumerated — with no match
+/// the caption was never searched (the host warns once instead
+/// of the form silently zeroing its fields like a not-found
+/// caption), and with a match collected before the partway
+/// failure the fields still fill from that match but the host
+/// warns once that a later matching window may have been missed.
+pub fn window_info_by_title(caption: &str) -> (Option<(i32, Rect)>, Option<u32>) {
+    let (found, failure) = find_window_by_title_checked(caption, false, None, &|| false);
+    let hwnd = match found {
+        Some(hwnd) => hwnd,
+        None => return (None, failure),
     };
     // SAFETY: `hwnd` is a live top-level window from EnumDesktopWindows; all
     // three queries are plain Win32 reads.
@@ -656,7 +718,7 @@ pub fn window_info_by_title(caption: &str) -> Result<Option<(i32, Rect)>, u32> {
         } else {
             Rect::EMPTY
         };
-        Ok(Some((state, rect)))
+        (Some((state, rect)), failure)
     }
 }
 
