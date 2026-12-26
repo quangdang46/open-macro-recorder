@@ -7,6 +7,24 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-27 (merged head
+  ba2b1280, targeted green `-j1` on merged head: engine
+  lib copy_file_/date_format 24/0, type_date_env 7/0;
+  slices also ran copy_file_ 11/0, date_format 13/0):
+  COPY FILE writer/source-stat failures surfaced as bare
+  OS errors with no path, so a macro with several copies
+  gave no way to tell which copy or side failed; errors
+  now name source (and destination), stop-gate silence
+  unchanged, and empty/directory-source, empty-dest,
+  shrink-overwrite and dangling-dest-symlink edges are
+  pinned. TYPE DATE audited clean (dialog validator and
+  playback formatter agree on invalid shapes); adjacent
+  tokens, quoted specifiers and empty-format typing are
+  now pinned. Residuals: DELETE FILE still surfaces bare
+  OS errors at its two panic sites (same shape, separate
+  slice); real Windows/macOS/desktop behaviour remains
+  DOC-20; maintainer decisions, glyph/halftone oracle.
+
+- Two more audit slices merged 2026-12-27 (merged head
   8a4d5c1d, targeted green `-j1` on merged head: engine
   lib mouse/macro_path/open-launch 83/0 +1 ignored,
   mcr_parse 52/0 after refreshing two stale fixture lines
