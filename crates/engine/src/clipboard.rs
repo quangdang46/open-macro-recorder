@@ -1482,11 +1482,14 @@ pub fn clipboard_value_matches(
 /// instead of silently evaluating as empty, which would take
 /// the EMPTY / NOT-EQUALS branch (or skip the EQUALS one) as
 /// if the contents had been checked; a landed read re-arms
-/// it. Two outcomes are decided by the
+/// it. Three outcomes are decided by the
 /// compared text alone and never read at all / read only for
 /// non-emptiness: `GreaterThan` against a non-numeric, `NaN`
 /// or `+Infinity` compared value is `false` for every
-/// clipboard, and `Contains` with an effectively empty needle
+/// clipboard, `Equals` against an empty compared text is
+/// `false` for every clipboard (the non-Empty compares
+/// require a non-empty clipboard, which never normalizes to
+/// ""), and `Contains` with an effectively empty needle
 /// (empty, or only collation-ignorable characters, which the
 /// culture-sensitive search skips) is exactly "clipboard is
 /// non-empty", so an oversize clipboard proves it instead of
@@ -1513,6 +1516,13 @@ pub(crate) fn clipboard_matches_stoppable(
     playback: Option<&dyn PlaybackHost>,
 ) -> bool {
     let stopped = || playback.is_some_and(|p| p.is_stopped());
+    if compare_type == ClipboardCompareType::Equals && compared_text.is_empty() {
+        // Exact `false` for every clipboard (see
+        // `clipboard_value_matches`): do not drain the clipboard
+        // — or warn that it could not be read — for a result
+        // already decided, like the GreaterThan arm below.
+        return false;
+    }
     if compare_type == ClipboardCompareType::GreaterThan {
         match parse_numeric(compared_text) {
             // Both sides must be numeric, and nothing is greater
@@ -4459,6 +4469,30 @@ mod tests {
                 !clipboard_matches(&host, needle, Contains),
                 "needle {needle:?}"
             );
+        }
+
+        // Equals against an empty compared text is likewise
+        // decided by the compared text alone: the non-Empty
+        // compares require a non-empty clipboard, and a
+        // non-empty clipboard never normalizes to "". A stored
+        // empty Equals text (the edit dialog keeps one on an
+        // untouched OK) must not still drain the clipboard —
+        // or warn that it could not be read — for a constant
+        // `false` (constant `true` under NOT).
+        for host in [
+            MockHost::new(false).with_text("hello").text_too_large(),
+            MockHost::new(false)
+                .with_text("hello")
+                .snapshot_unreadable(),
+            MockHost::new(false).with_text(""),
+        ] {
+            assert!(!clipboard_matches(&host, "", Equals));
+            assert_eq!(
+                host.reads.load(Ordering::Relaxed),
+                0,
+                "empty Equals must not read the clipboard"
+            );
+            assert!(host.warnings().is_empty(), "{:?}", host.warnings());
         }
     }
 
