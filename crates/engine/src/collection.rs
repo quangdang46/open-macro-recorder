@@ -469,17 +469,41 @@ fn resolve_play_macro_path(path: &str, base_dir: Option<&Path>) -> PathBuf {
             // Same spelling leniency as the CWD resolution, in the
             // same order: literal first (a real backslash-named or
             // quote-named file beside the parent wins), then the
-            // unquoted paste spelling, then `\` -> `/` for a
-            // Windows-authored `sub\child.mcr` on Unix.
+            // unquoted paste spelling, then its trailing-separator
+            // heal (`child.mcr/`, `child.mcr/.` — the spelled form
+            // stat's as ENOTDIR beside the parent just as it does
+            // against the CWD, and healing before the separator
+            // translation keeps a literal backslash-named file
+            // spelled `sub\child.mcr/` ahead of its translated
+            // sibling), then `\` -> `/` for a Windows-authored
+            // `sub\child.mcr` on Unix and that spelling's heal
+            // (`sub\child.mcr\`). A directory spelling never reaches
+            // its heal: it names a real entry as spelled, so it
+            // stays a directory and inlines nothing.
             let unquoted = crate::macro_path::unquote_pasted_path(path);
-            let mut candidates = vec![base.join(path)];
+            let mut spellings: Vec<std::borrow::Cow<'_, str>> =
+                vec![std::borrow::Cow::Borrowed(path)];
             if unquoted != path {
-                candidates.push(base.join(unquoted.as_ref()));
+                spellings.push(unquoted.clone());
+            }
+            let healed = crate::macro_path::heal_trailing_separator(&unquoted);
+            if healed.len() != unquoted.len() {
+                spellings.push(std::borrow::Cow::Owned(healed.to_string()));
             }
             #[cfg(not(windows))]
             if unquoted.contains('\\') {
-                candidates.push(base.join(unquoted.replace('\\', "/")));
+                let translated = unquoted.replace('\\', "/");
+                let healed = crate::macro_path::heal_trailing_separator(&translated);
+                let healed = (healed.len() != translated.len()).then(|| healed.to_string());
+                spellings.push(std::borrow::Cow::Owned(translated));
+                if let Some(healed) = healed {
+                    spellings.push(std::borrow::Cow::Owned(healed));
+                }
             }
+            let candidates: Vec<PathBuf> = spellings
+                .iter()
+                .map(|spelling| base.join(spelling.as_ref()))
+                .collect();
             for candidate in candidates {
                 // Verbatim `Path` throughout: a non-UTF-8 anchor
                 // folder still names its sibling child, instead of
@@ -2123,6 +2147,14 @@ mod poison_tests {
         assert_eq!(c.len(), 3, "{:?}", c.to_lines());
         assert!(c.label_index("grand#ext2").is_some(), "{:?}", c.to_lines());
 
+        // The trailing-separator heal joins onto the verbatim
+        // anchor folder the same way.
+        let mut c = real_parser_collection();
+        c.set_play_macro_anchor_file(Some(&folder.join("main.mcr")));
+        c.add(play("child.mcr/"));
+        assert_eq!(c.len(), 3, "{:?}", c.to_lines());
+        assert!(c.label_index("grand#ext2").is_some(), "{:?}", c.to_lines());
+
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -2151,6 +2183,174 @@ mod poison_tests {
         c.add(play("child.mcr"));
         assert_eq!(c.len(), 2, "{:?}", c.to_lines());
         assert!(c.label_index("wrong#ext1").is_some());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn play_macro_anchored_trailing_separator_spellings_inline_child() {
+        // Regression: the read-side trailing-separator heal covered
+        // the CWD spelling, but an anchored sibling spelled
+        // `child.mcr/` still missed — the anchored candidate
+        // stat'ed as ENOTDIR and resolution fell through to a CWD
+        // spelling naming nothing, so the child beside the parent
+        // silently never played. The anchored candidates need the
+        // same heal, in the same order.
+        let root = anchor_temp_dir("trailsep");
+        let home = root.join("home");
+        write_macro(
+            &home.join("child.mcr"),
+            "PLAY MACRO : grand.mcr\nLABEL : inner\n",
+        );
+        write_macro(&home.join("grand.mcr"), "LABEL : grand\n");
+        write_macro(&home.join("sub2/child2.mcr"), "LABEL : inner2\n");
+        std::fs::create_dir_all(home.join("sub")).unwrap();
+
+        // Every spelling of the sibling child inlines it, and the
+        // child's own nested row still re-anchors beside the child.
+        for spelling in [
+            "child.mcr/",
+            "child.mcr/.",
+            "child.mcr//",
+            "child.mcr/./",
+            "./child.mcr/",
+            "./child.mcr/.",
+            "../home/child.mcr/",
+            "sub/../child.mcr/",
+            "\"child.mcr/\"",
+            " child.mcr/ ",
+        ] {
+            let mut c = real_parser_collection();
+            c.set_play_macro_anchor_file(Some(&home.join("main.mcr")));
+            c.add(play(spelling));
+            assert_eq!(c.len(), 4, "{spelling:?}: {:?}", c.to_lines());
+            assert!(c.label_index("grand#ext2").is_some(), "{spelling:?}");
+            assert!(c.label_index("inner#ext2").is_some(), "{spelling:?}");
+        }
+
+        // Windows-separator spelling with a trailing backslash.
+        let mut c = real_parser_collection();
+        c.set_play_macro_anchor_file(Some(&home.join("main.mcr")));
+        c.add(play(r"sub2\child2.mcr\"));
+        assert_eq!(c.len(), 2, "{:?}", c.to_lines());
+        assert!(c.label_index("inner2#ext1").is_some());
+
+        // An absolute trailing-separator spelling names its own
+        // file (already healed on the CWD path) and is not
+        // re-anchored, quoted or padded paste spelling included.
+        let absolute = format!("{}/", home.join("child.mcr").display());
+        for spelling in [
+            absolute.clone(),
+            format!("\"{absolute}\""),
+            format!(" {absolute} "),
+        ] {
+            let mut c = real_parser_collection();
+            c.set_play_macro_anchor_file(Some(&root.join("elsewhere/main.mcr")));
+            c.add(play(&spelling));
+            assert_eq!(c.len(), 4, "{spelling:?}: {:?}", c.to_lines());
+            assert!(c.label_index("inner#ext2").is_some(), "{spelling:?}");
+        }
+
+        // Missing, root and navigation-only spellings inline
+        // nothing: healing must not invent a child from `..`, `.`
+        // or a root, and `child.mcr/..` is not a healable spelling.
+        for spelling in [
+            "nope.mcr/",
+            "nope.mcr/.",
+            "child.mcr/..",
+            ".",
+            "..",
+            "./",
+            "../",
+            "/",
+            "//",
+            "/.",
+            "sub/",
+            "sub/.",
+        ] {
+            let mut c = real_parser_collection();
+            c.set_play_macro_anchor_file(Some(&home.join("main.mcr")));
+            c.add(play(spelling));
+            assert_eq!(c.len(), 1, "{spelling:?}: {:?}", c.to_lines());
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A directory (or a symlink to one) beside the parent is not a
+    /// macro file, however it is spelled; a symlink to a real child
+    /// file spelled with a trailing separator still inlines, and a
+    /// dangling symlink inlines nothing.
+    #[cfg(unix)]
+    #[test]
+    fn play_macro_anchored_directory_and_symlink_spellings() {
+        let root = anchor_temp_dir("trailsep-dir");
+        let home = root.join("home");
+        write_macro(&home.join("child.mcr"), "LABEL : inner\n");
+        std::fs::create_dir_all(home.join("dir.mcr")).unwrap();
+        std::os::unix::fs::symlink(home.join("dir.mcr"), home.join("linkdir.mcr")).unwrap();
+        std::os::unix::fs::symlink(home.join("child.mcr"), home.join("linkfile.mcr")).unwrap();
+        std::os::unix::fs::symlink(home.join("gone.mcr"), home.join("dangling.mcr")).unwrap();
+
+        for spelling in [
+            "dir.mcr",
+            "dir.mcr/",
+            "dir.mcr/.",
+            "linkdir.mcr",
+            "linkdir.mcr/",
+            "linkdir.mcr/.",
+            "dangling.mcr",
+            "dangling.mcr/",
+        ] {
+            let mut c = real_parser_collection();
+            c.set_play_macro_anchor_file(Some(&home.join("main.mcr")));
+            c.add(play(spelling));
+            assert_eq!(c.len(), 1, "{spelling:?}: {:?}", c.to_lines());
+        }
+
+        let mut c = real_parser_collection();
+        c.set_play_macro_anchor_file(Some(&home.join("main.mcr")));
+        c.add(play("linkfile.mcr/"));
+        assert_eq!(c.len(), 2, "{:?}", c.to_lines());
+        assert!(c.label_index("inner#ext1").is_some());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Literal backslash-named files beside the parent keep the
+    /// read-side precedence: the exact spelling wins, a trailing
+    /// `/` heals to the literal name before the translated sibling
+    /// is considered, and a trailing `\` is a name character (the
+    /// translated spelling heals instead), matching
+    /// `macro_path::resolve_existing`.
+    #[cfg(unix)]
+    #[test]
+    fn play_macro_anchored_literal_backslash_names_win() {
+        let root = anchor_temp_dir("trailsep-literal");
+        let home = root.join("home");
+        write_macro(&home.join(r"sub\child.mcr"), "LABEL : literal\n");
+        write_macro(&home.join("sub/child.mcr"), "LABEL : translated\n");
+        write_macro(&home.join(r"child.mcr\"), "LABEL : trailing\n");
+        write_macro(&home.join("child.mcr"), "LABEL : plain\n");
+
+        for (spelling, label) in [
+            (r"sub\child.mcr", "literal#ext1"),
+            (r"sub\child.mcr/", "literal#ext1"),
+            ("\"sub\\child.mcr/\"", "literal#ext1"),
+            (r"sub\child.mcr\", "translated#ext1"),
+            (r"child.mcr\", "trailing#ext1"),
+            ("child.mcr/", "plain#ext1"),
+        ] {
+            let mut c = real_parser_collection();
+            c.set_play_macro_anchor_file(Some(&home.join("main.mcr")));
+            c.add(play(spelling));
+            assert_eq!(c.len(), 2, "{spelling:?}: {:?}", c.to_lines());
+            assert!(
+                c.label_index(label).is_some(),
+                "{spelling:?}: {:?}",
+                c.to_lines()
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&root);
     }
