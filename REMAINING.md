@@ -7,6 +7,31 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-27 (merged head
+  3224a75f, targeted green `-j1` on merged head: engine
+  lib enumeration_failure 3/0, app compile-bin
+  oversize_compile 1/0; slices also ran windows_pure
+  54/0 + x86_64-pc-windows-gnu check, compile targeted
+  4/0): Windows window/process enumeration failures
+  (EnumDesktopWindows/Toolhelp32) were silent no-ops,
+  empty picker lists, or bare panics naming no caption/
+  process, and IF PROCESS EXISTS could blame the regex;
+  enumeration failure is now distinct from not-found,
+  warn-once/stop-gated naming the target, picker lists
+  degrade with a warning, snapshot handle closed on
+  error paths. Oversize compile prompted overwrite
+  before the reader-cap size check (no clobber: inner
+  guard already preceded writes); CLI now size-checks
+  the exact trial-truncated payload before the prompt.
+  Residuals: real Windows runtime unverified (DOC-20);
+  match collected before partway enumeration failure
+  acted on silently; macOS process_exists_checked_warned
+  has the same invalid-regex misattribution shape; UI
+  compile path still prompts first (save picker before
+  sizing inputs resolve; helper available); signed
+  at-cap exe overlay still exceeds reader cap; DOC-20;
+  maintainer decisions, glyph/halftone oracle.
+
+- Two more audit slices merged 2026-12-27 (merged head
   de27b401, targeted green `-j1` on merged head: engine
   lib ras_/macos_pure 31/0; slices also ran ras_ 3/0 +
   x86_64-pc-windows-gnu check, macos_pure 28/0 +
