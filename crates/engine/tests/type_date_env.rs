@@ -280,6 +280,18 @@ fn type_date_single_char_standard_formats() {
 }
 
 #[test]
+fn type_date_empty_format_types_nothing() {
+    // An empty stored format (a hand-edited `TYPE DATE : ` line)
+    // types nothing: the command guards on the empty field instead
+    // of feeding "" to the formatter, where it would mean the
+    // general date/time pattern. No clipboard text is staged.
+    let mut cmd = TypeDateCommand {
+        format_string: String::new(),
+    };
+    assert_eq!(typed_text(&mut cmd), None);
+}
+
+#[test]
 fn type_date_multi_char_stays_custom() {
     // Two-character strings are custom format specifiers, not standard
     // aliases: "mm" is MINUTES (0-59), while single "m" is month/day.
