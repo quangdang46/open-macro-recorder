@@ -7,6 +7,33 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-26 (merged head
+  17f636ee, targeted green `-j1` on merged head: engine
+  label_goto_dialog_fields 1/0 + flow_edges
+  exit_loop_after_goto 1/0, ui
+  commit_accepts_trailing_separator 1/0 under Xvfb;
+  slices also ran ui launcher_dialogs filters 10/0):
+  launcher Edit Hotkey now accepts trailing-separator
+  macro path spellings (`a.mcr/`, `a.mcr//`, `a.mcr/.`)
+  and stores the healed file spelling, instead of
+  rejecting with "Please enter a valid path." and
+  leaving a stored entry spelled that way unable to
+  replay or be OK'd untouched; directory/missing names
+  keep their exact spelling and invalid verdict, and
+  enabled state/unknown keys are preserved. GOTO/LABEL/
+  EXIT LOOP/BREAKPOINT audit found no bug (duplicate
+  first-wins, missing-label no-op, exact name matching,
+  GOTO in/out of REPEAT/IF all already pinned); two
+  pinning tests added for LABEL/GOTO dialog-field
+  save/reload round-trip and EXIT LOOP after GOTO into
+  a loop body. Residuals: a stored trailing-separator
+  launcher entry still will not replay until edited
+  and OK'd once (no heal-on-load yet); Windows
+  backslash-separator healing compile-reasoned only;
+  EXIT LOOP in a PLAY MACRO child exiting the parent
+  loop unpinned; DOC-20, maintainer decisions,
+  glyph/halftone oracle.
+
+- Two more audit slices merged 2026-12-26 (merged head
   f136882b, targeted green `-j1` on merged head: ui
   wait_resume_chord + claimant_mutations 3/0 under
   Xvfb, app compile_rejects_abort_pause_same_chord +
