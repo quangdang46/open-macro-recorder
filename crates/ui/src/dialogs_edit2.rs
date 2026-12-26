@@ -644,6 +644,21 @@ impl CopyFileDraft {
         if to.needs_representability_check() {
             reject_last_field_separator(&to.stored)?;
         }
+        // A NUL in either path round-trips (the source is a
+        // middle field, an interior NUL in the destination
+        // survives the last-field writer) but no filesystem
+        // allows one in a file name, so the copy could only
+        // error at playback. Refuse it here like OPEN FILE /
+        // PLAY MACRO do. Ungated like theirs: a stored NUL
+        // combined with a spelling the field cannot hold
+        // (CR/LF, padding, quotes) normalises differently from
+        // its stored form and would skip a gated check, keeping
+        // the unusable value when only the other path changed.
+        if from.stored.contains('\0') || to.stored.contains('\0') {
+            return Err(DialogReject::Message(
+                "This path cannot contain a NUL character — no file can be copied with one in its path. Please remove it.",
+            ));
+        }
         cmd.apply_edit_dialog_fields(&EditDialogFields::CopyFile(
             openrecorder_engine::command::CopyFileDialogFields {
                 from_filename: from.stored,
@@ -705,6 +720,16 @@ impl DelFileDraft {
         if path.needs_representability_check() {
             reject_last_field_separator(&path.stored)?;
         }
+        // An interior NUL round-trips in this raw last field but
+        // no filesystem allows one in a file name, so the delete
+        // could only error at playback. Refuse any NUL here like
+        // OPEN FILE / PLAY MACRO do, ungated for the same
+        // preserved-spelling reason as COPY FILE above.
+        if path.stored.contains('\0') {
+            return Err(DialogReject::Message(
+                "This path cannot contain a NUL character — no file can be deleted with one in its path. Please remove it.",
+            ));
+        }
         cmd.apply_edit_dialog_fields(&EditDialogFields::FilePath(
             openrecorder_engine::command::FilePathDialogFields {
                 filename: path.stored,
@@ -763,10 +788,18 @@ impl IfFileExistsDraft {
         // No separator check: IF FILE EXISTS is a raw last field
         // whose loader re-joins the tail, and the writer's
         // sacrificial suffix carries a trailing " :" / lone ":".
-        // A trailing NUL still sits at the line boundary the
-        // loader strips padding from, so refuse that one shape.
-        if path.needs_representability_check() {
-            reject_trailing_nul(&path.stored)?;
+        // A NUL anywhere is refused, though — not only a
+        // trailing one (line-boundary padding to the loader):
+        // no filesystem allows one in a file name, so a plain
+        // path could only error at playback and a wildcard
+        // pattern carrying one would silently never match.
+        // Ungated like OPEN FILE / PLAY MACRO, for the same
+        // preserved-spelling reason as COPY FILE above;
+        // playback guards hand-edited files the same way.
+        if path.stored.contains('\0') {
+            return Err(DialogReject::Message(
+                "This path cannot contain a NUL character — no file can be checked with one in its path. Please remove it.",
+            ));
         }
         let filename = path.stored;
         // The dialog invites wildcard patterns, but a pattern with
@@ -3199,10 +3232,11 @@ mod tests {
         // empty). Every batch-2 raw-last-field draft refuses it —
         // including the trim-exposed spelling in the trimming
         // dialogs — and leaves the command untouched. An interior
-        // NUL round-trips and stays accepted, as does a trailing
-        // NUL in a middle field (COPY FILE source, SET CLIPBOARD
-        // text — the latter pinned in
-        // `set_clip_rejects_unrepresentable_spellings`).
+        // NUL in a non-path field round-trips and stays accepted
+        // (SET CLIPBOARD text, pinned in
+        // `set_clip_rejects_unrepresentable_spellings`); the file
+        // path dialogs refuse a NUL anywhere, pinned in
+        // `file_path_dialogs_reject_nul_anywhere_in_path`.
         let cmd = shared(CopyFileCommand {
             from_filename: "a".into(),
             to_filename: "b".into(),
@@ -3218,15 +3252,6 @@ mod tests {
             );
         }
         assert_eq!(lock_command(&cmd).unwrap().to_line(), "COPY FILE : a : b");
-        CopyFileDraft {
-            from_text: "a.txt\0".into(),
-            to_text: "c\0d.txt".into(),
-        }
-        .commit(&cmd)
-        .unwrap();
-        let line = lock_command(&cmd).unwrap().to_line();
-        let back = mcr::parse_commands(&format!("{line}\n")).unwrap();
-        assert_eq!(lock_command(&back[0]).unwrap().to_line(), line);
 
         for bad in ["a.txt\0", "a.txt\0 ", "\0"] {
             let cmd = shared(DeleteFileCommand {
@@ -3261,29 +3286,6 @@ mod tests {
                 "IF FILE EXISTS : orig"
             );
         }
-        let cmd = shared(DeleteFileCommand {
-            filename: "orig".into(),
-        });
-        DelFileDraft {
-            path_text: "a\0b.txt".into(),
-        }
-        .commit(&cmd)
-        .unwrap();
-        let line = lock_command(&cmd).unwrap().to_line();
-        let back = mcr::parse_commands(&format!("{line}\n")).unwrap();
-        assert_eq!(lock_command(&back[0]).unwrap().to_line(), line);
-        let cmd = shared(IfFileExistsCommand {
-            filename: "orig".into(),
-        });
-        IfFileExistsDraft {
-            path_text: "a\0b.txt".into(),
-        }
-        .commit(&cmd)
-        .unwrap();
-        let line = lock_command(&cmd).unwrap().to_line();
-        let back = mcr::parse_commands(&format!("{line}\n")).unwrap();
-        assert_eq!(lock_command(&back[0]).unwrap().to_line(), line);
-
         // SET CLIPBOARD prompt text is the raw last field (trimmed,
         // so "abc\0 " stores the same trailing-NUL prompt).
         let cmd = shared(SetClipboardCommand::new("orig"));
@@ -3351,6 +3353,82 @@ mod tests {
                 "TYPE ENVIRONMENT {bad:?} must be rejected"
             );
         }
+    }
+
+    #[test]
+    fn file_path_dialogs_reject_nul_anywhere_in_path() {
+        // A NUL round-trips in these raw fields, but no filesystem
+        // allows one in a file name: COPY/DELETE FILE then error at
+        // playback and an IF FILE EXISTS wildcard pattern carrying
+        // one silently never matches. OPEN FILE and PLAY MACRO
+        // already refuse it in the dialog; these three must too —
+        // in either COPY FILE field, and even when the stored
+        // spelling also carries padding/quotes/CR-LF that the field
+        // cannot hold (the preserved-spelling loophole).
+        let cmd = shared(CopyFileCommand {
+            from_filename: "a".into(),
+            to_filename: "b".into(),
+        });
+        for draft in [
+            CopyFileDraft {
+                from_text: "a\0b.txt".into(),
+                to_text: "c.txt".into(),
+            },
+            CopyFileDraft {
+                from_text: "a.txt".into(),
+                to_text: "c\0d.txt".into(),
+            },
+            CopyFileDraft {
+                from_text: "a.txt\0".into(),
+                to_text: "c.txt".into(),
+            },
+        ] {
+            assert!(
+                matches!(draft.commit(&cmd), Err(DialogReject::Message(_))),
+                "COPY FILE {draft:?} must be rejected"
+            );
+        }
+        assert_eq!(lock_command(&cmd).unwrap().to_line(), "COPY FILE : a : b");
+
+        for bad in ["a\0b.txt", "\"a\0b.txt\"", " a\0b.txt ", "a\0b.txt\r\n"] {
+            let cmd = shared(DeleteFileCommand {
+                filename: bad.into(),
+            });
+            let draft = DelFileDraft::load(&*lock_command(&cmd).unwrap()).unwrap();
+            assert!(
+                matches!(draft.commit(&cmd), Err(DialogReject::Message(_))),
+                "DELETE FILE stored {bad:?} must be rejected untouched"
+            );
+            let cmd = shared(IfFileExistsCommand {
+                filename: bad.into(),
+            });
+            let draft = IfFileExistsDraft::load(&*lock_command(&cmd).unwrap()).unwrap();
+            assert!(
+                matches!(draft.commit(&cmd), Err(DialogReject::Message(_))),
+                "IF FILE EXISTS stored {bad:?} must be rejected untouched"
+            );
+        }
+        // A wildcard pattern is no exception: the NUL can never be
+        // part of a matched name.
+        let cmd = shared(IfFileExistsCommand {
+            filename: "orig".into(),
+        });
+        assert!(matches!(
+            IfFileExistsDraft {
+                path_text: "dir\\*\0.txt".into(),
+            }
+            .commit(&cmd),
+            Err(DialogReject::Message(_))
+        ));
+        // Legal-but-unusual name characters stay accepted.
+        let cmd = shared(DeleteFileCommand {
+            filename: "orig".into(),
+        });
+        DelFileDraft {
+            path_text: "a\tb.txt".into(),
+        }
+        .commit(&cmd)
+        .unwrap();
     }
 
     #[test]

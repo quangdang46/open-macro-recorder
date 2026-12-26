@@ -203,6 +203,19 @@ impl IfFileExistsCommand {
     /// `Err` where the specified `Directory.GetFiles` throws (empty
     /// directory part, missing/unreadable directory).
     fn evaluate_result(&self) -> Result<bool, String> {
+        // No filesystem allows a NUL in a file name. A plain
+        // path carrying one already errors through the stat
+        // below, but a wildcard pattern carrying one in its
+        // name part (`dir\*\0.txt`) matched nothing and
+        // silently took the ELSE branch; report it like the
+        // other unevaluatable shapes instead. The edit dialog
+        // refuses a NUL up front — this guards hand-edited
+        // files.
+        if self.filename.contains('\0') {
+            return Err(
+                "The path contains a NUL character, which no file name can contain.".to_string(),
+            );
+        }
         // A quoted/padded pattern (`"dir\\*.txt"`) unwraps before
         // the directory/name split below, which would otherwise
         // keep the quotes in both halves and never match; a literal
@@ -3800,6 +3813,20 @@ mod tests {
                 Some(1),
                 "{name} should take the ELSE branch"
             );
+        }
+    }
+
+    #[test]
+    fn file_exists_nul_in_path_is_an_error_not_a_silent_miss() {
+        // No file name can contain a NUL: a wildcard pattern
+        // carrying one in its name part used to match nothing
+        // and silently take the ELSE branch, while the plain
+        // spelling errored through the stat. Both report now.
+        for name in ["dir\\*\0.txt", "a\0b.txt", "\0"] {
+            let c = IfFileExistsCommand {
+                filename: name.to_string(),
+            };
+            assert!(c.evaluate_result().is_err(), "{name:?}");
         }
     }
 
