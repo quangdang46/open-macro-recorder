@@ -1141,9 +1141,12 @@ fn ras_dial_connection(entry_name: &str) -> Result<(), String> {
     // SAFETY: plain kernel32 loader calls.
     let module = unsafe { LoadLibraryW(PCWSTR(dll.as_ptr())) };
     if module == 0 {
-        return Err(format!(
-            "rasdlg.dll not found (LoadLibraryW failed, error {})",
-            unsafe { windows::Win32::Foundation::GetLastError() }.0
+        // Name the entry, like the dial-result errors below: the
+        // bare loader error identifies none of a macro's several
+        // DIAL-UP/VPN commands.
+        return Err(pure::ras_dll_load_failure(
+            entry_name,
+            unsafe { windows::Win32::Foundation::GetLastError() }.0,
         ));
     }
     let proc_name = b"RasDialDlgW\0";
@@ -1155,7 +1158,7 @@ fn ras_dial_connection(entry_name: &str) -> Result<(), String> {
         unsafe {
             let _ = FreeLibrary(module);
         }
-        return Err("RasDialDlgW export not found in rasdlg.dll".to_string());
+        return Err(pure::ras_export_missing_failure(entry_name));
     }
     // SAFETY: rasdlg.dll's RasDialDlgW has the documented signature.
     let ras_dial_dlg: RasDialDlgWFn = unsafe { std::mem::transmute(proc) };

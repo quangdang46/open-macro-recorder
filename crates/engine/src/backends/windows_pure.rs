@@ -424,6 +424,27 @@ pub fn ras_dial_result(established: bool, dw_error: u32, entry_name: &str) -> Re
     }
 }
 
+/// Playback-error text when `rasdlg.dll` itself cannot be loaded
+/// for a DIAL-UP/VPN command: name the entry before the loader
+/// detail, like [`ras_dial_result`] and the Linux/macOS activation
+/// failures name their connection — the bare loader error
+/// identifies none of a macro's several DIAL-UP/VPN commands.
+pub fn ras_dll_load_failure(entry_name: &str, error_code: u32) -> String {
+    format!(
+        "RasDialDlg failed connecting to {entry_name:?} \
+         (rasdlg.dll not found, LoadLibraryW error {error_code})"
+    )
+}
+
+/// Playback-error text when `rasdlg.dll` loads but exports no
+/// `RasDialDlgW`: name the entry, like [`ras_dll_load_failure`].
+pub fn ras_export_missing_failure(entry_name: &str) -> String {
+    format!(
+        "RasDialDlg failed connecting to {entry_name:?} \
+         (RasDialDlgW export not found in rasdlg.dll)"
+    )
+}
+
 pub fn ras_entry_utf16_buffer(entry_name: &str) -> Vec<u16> {
     let mut entry: Vec<u16> = entry_name.encode_utf16().collect();
     entry.push(0);
@@ -1522,6 +1543,23 @@ mod tests {
         // macro must not proceed as if the VPN were up.
         let err = ras_dial_result(false, 0, "Office VPN").unwrap_err();
         assert!(err.contains("did not establish"), "{err}");
+    }
+
+    #[test]
+    fn ras_dial_load_failures_name_the_entry() {
+        // The DLL-load / export-missing errors used to surface bare
+        // ("rasdlg.dll not found ...", "RasDialDlgW export not
+        // found ..."), identifying none of a macro's several
+        // DIAL-UP/VPN commands — unlike the dial-result errors
+        // above and the Linux/macOS activation failures, which name
+        // the connection. Keep the loader detail after the entry.
+        let err = ras_dll_load_failure("Office VPN", 126);
+        assert!(err.contains("Office VPN"), "{err}");
+        assert!(err.contains("rasdlg.dll"), "{err}");
+        assert!(err.contains("126"), "{err}");
+        let err = ras_export_missing_failure("Office VPN");
+        assert!(err.contains("Office VPN"), "{err}");
+        assert!(err.contains("RasDialDlgW"), "{err}");
     }
 
     // ---- szExeFile decode (process.rs) ----
