@@ -7,6 +7,30 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-26 (merged head
+  978b0d41, targeted green `-j1` on merged head: engine
+  modal_suspend/wait_user_chords_park 4/0, ui launcher
+  edit_toggle/sorted_row_order 5/0 under Xvfb; slices
+  also ran engine wait/modal 76/0, ui modal/dialog
+  suspend 9/0, app wait_for_user 2/0, launcher bin
+  45/0): WAIT FOR USER resume/abort chords and the
+  any-input watch now park/drop under modal suspend
+  and re-arm on last resume while the wait is live
+  (generation-gated, so dialog capture input can no
+  longer end/abort the wait and a main-window modal
+  no longer strands an unbounded wait or arms the
+  playback pair over it); and the launcher re-sort pin
+  now asserts the production invariant (one definition
+  + one call inside the sort handler) instead of a
+  whole-file count that sort unit tests kept breaking
+  - the 2 extra sites were legitimate tests, no
+  view-position bug. Residuals: launcher entry/ghost
+  sharing the wait resume chord can stay unregistered
+  after dialog resume until next register_all;
+  queued any-input callback across suspend is
+  indistinguishable from fresh input; DOC-20,
+  maintainer decisions, glyph/halftone oracle.
+
+- Two more audit slices merged 2026-12-26 (merged head
   533557cc, targeted green `-j1` on merged head: engine
   play_macro 27/0, ui dialog_suspend/playback_finish/
   ghost_mutations 4/0 under Xvfb; slices also ran engine
