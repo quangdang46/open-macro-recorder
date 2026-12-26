@@ -296,35 +296,17 @@ impl MacroCommand for DeleteFileCommand {
             return None;
         }
         let mut resolved = crate::macro_path::resolve_existing(&self.filename);
-        // A trailing separator (`file.txt/`, `file.txt/.`) names
-        // the same entry, but stat'ing it fails with ENOTDIR —
-        // folded into the missing case below, so the delete
-        // silently never happened — and a directory symlink
-        // spelled that way stat'ed as its target directory and
-        // survived, though the plain spelling removes the link.
-        // Heal the spelling before judging the entry; a real
-        // directory and a missing path stay silent no-ops.
-        let healed = heal_trailing_separator(resolved.as_ref());
+        // A trailing separator (`file.txt/`, `file.txt/.`, the
+        // Windows-authored `sub\file.txt\`) names the same entry:
+        // `resolve_existing` already heals it when the spelled
+        // form names nothing, but a directory symlink spelled
+        // that way (`dirlink//`) names its target directory, so
+        // it survived though the plain spelling removes the
+        // link. Heal the spelling before judging the entry; a
+        // real directory and a missing path stay silent no-ops.
+        let healed = crate::macro_path::heal_trailing_separator(resolved.as_ref());
         if healed.len() != resolved.len() {
             resolved = std::borrow::Cow::Owned(healed.to_string());
-        }
-        // A dangling symlink `exists()` in neither spelling, so the
-        // Windows-separator translation above cannot pick the real
-        // entry (`sub\dangling` on Unix); fall back to the translated
-        // spelling when only it names an entry. The literal spelling
-        // still wins whenever it names one.
-        #[cfg(not(windows))]
-        if std::fs::symlink_metadata(resolved.as_ref()).is_err() && resolved.contains('\\') {
-            // Translate the resolved spelling, not the raw field:
-            // a quoted `"sub\\dangling"` resolves to the unquoted
-            // backslash spelling first. Heal the translated form
-            // too: `sub\file.txt\` translates to `sub/file.txt/`,
-            // which stat's as ENOTDIR and named no entry.
-            let translated = resolved.replace('\\', "/");
-            let healed = heal_trailing_separator(&translated);
-            if std::fs::symlink_metadata(healed).is_ok() {
-                resolved = std::borrow::Cow::Owned(healed.to_string());
-            }
         }
         let path = Path::new(resolved.as_ref());
         // On Windows a reserved device name, an alternate data
@@ -426,51 +408,6 @@ impl MacroCommand for DeleteFileCommand {
             self.filename = f.filename.clone();
         }
     }
-}
-
-/// Heal a trailing-separator spelling (`file.txt/`, `file.txt/.`,
-/// `file.txt//`) to the entry it names, like the recent-files
-/// list's spelling heal. Roots keep their separator (`/`, `//`,
-/// `C:\`): there it is the path. Off Windows only `/` heals — a
-/// trailing `\` is a literal file-name character there, and the
-/// Windows-authored spelling is healed after separator
-/// translation instead, so a literal backslash-named file keeps
-/// winning. Purely lexical, probes nothing.
-fn heal_trailing_separator(path: &str) -> &str {
-    fn is_separator(c: char) -> bool {
-        c == '/' || (cfg!(windows) && c == '\\')
-    }
-    let mut healed = path;
-    loop {
-        if healed.len() > 1 && healed.ends_with(is_separator) {
-            let trimmed = &healed[..healed.len() - 1];
-            // Keep a root's separator: all-separator (`//`), or a
-            // drive root (`C:` left behind by `C:\`).
-            if trimmed.chars().all(is_separator)
-                || (trimmed.len() == 2 && trimmed.as_bytes()[1] == b':')
-            {
-                break;
-            }
-            healed = trimmed;
-            continue;
-        }
-        if healed.len() > 2
-            && healed.ends_with('.')
-            && healed[..healed.len() - 1].ends_with(is_separator)
-        {
-            let trimmed = &healed[..healed.len() - 2];
-            // `C:\.` is the drive root, not `C:` (that drive's
-            // working directory); both are directories and stay
-            // no-ops, but keep the spelled root intact.
-            if trimmed.len() == 2 && trimmed.as_bytes()[1] == b':' {
-                break;
-            }
-            healed = trimmed;
-            continue;
-        }
-        break;
-    }
-    healed
 }
 
 /// True when a stat failure only says "there is no such entry" —
@@ -3317,6 +3254,97 @@ mod tests {
         let mut perms = std::fs::metadata(&protected).unwrap().permissions();
         perms.set_readonly(false);
         std::fs::set_permissions(&protected, perms).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A trailing separator on the COPY FILE source (`file.txt/`,
+    /// `file.txt/.`, the Windows-authored `sub\file.txt\`) names
+    /// the same entry, but stat'ing it fails with ENOTDIR, which
+    /// folded into the missing-source case — the copy silently
+    /// never happened (DELETE FILE already healed the spelling;
+    /// this command did not). A directory, a dangling symlink
+    /// and a missing source stay silent no-ops, and the
+    /// destination is never healed: a trailing separator there
+    /// may mean a directory, so it errors instead of silently
+    /// creating the stripped file.
+    #[cfg(unix)]
+    #[test]
+    fn copy_file_heals_trailing_separator_source() {
+        let dir = std::env::temp_dir().join(format!("misc-copy-trailsep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("file.txt"), b"plain").unwrap();
+        std::fs::write(dir.join("dotted.txt"), b"dotted").unwrap();
+        std::fs::write(dir.join("sub").join("win.txt"), b"win").unwrap();
+        std::os::unix::fs::symlink(dir.join("gone.txt"), dir.join("dangling")).unwrap();
+        let host = MockHost::new(10, 10);
+        let mut pb = playback();
+
+        for (source, dest, expected) in [
+            (format!("{}/file.txt/", dir.display()), "out1.txt", "plain"),
+            (
+                format!("{}/dotted.txt/.", dir.display()),
+                "out2.txt",
+                "dotted",
+            ),
+            (
+                format!("{}\\\\sub\\\\win.txt\\\\", dir.display()),
+                "out3.txt",
+                "win",
+            ),
+        ] {
+            run(
+                &mut CopyFileCommand {
+                    from_filename: source,
+                    to_filename: dir.join(dest).to_string_lossy().into_owned(),
+                },
+                &host,
+                &mut pb,
+            );
+            assert_eq!(
+                std::fs::read(dir.join(dest)).unwrap(),
+                expected.as_bytes(),
+                "{dest} must be copied from the trailing-separator source"
+            );
+        }
+
+        // Directory / dangling / missing sources stay silent
+        // no-ops and create nothing.
+        for source in [
+            format!("{}/sub/", dir.display()),
+            format!("{}/dangling/", dir.display()),
+            format!("{}/missing.txt/", dir.display()),
+        ] {
+            run(
+                &mut CopyFileCommand {
+                    from_filename: source,
+                    to_filename: dir.join("never.txt").to_string_lossy().into_owned(),
+                },
+                &host,
+                &mut pb,
+            );
+            assert!(
+                !dir.join("never.txt").exists(),
+                "no-op source created a file"
+            );
+        }
+
+        // The destination spelling is not healed.
+        let dest = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run(
+                &mut CopyFileCommand {
+                    from_filename: dir.join("file.txt").to_string_lossy().into_owned(),
+                    to_filename: format!("{}/fresh.txt/", dir.display()),
+                },
+                &host,
+                &mut pb,
+            );
+        }));
+        assert!(dest.is_err(), "trailing-separator destination must error");
+        assert!(
+            !dir.join("fresh.txt").exists(),
+            "destination must not heal into the stripped file"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

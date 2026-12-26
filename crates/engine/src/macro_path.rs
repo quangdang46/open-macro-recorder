@@ -49,6 +49,13 @@
 //! On Windows a quote can never be part of a file name, so the
 //! quoted spelling could only ever miss there.
 //!
+//! A trailing separator on a read-side path (`file.txt/`,
+//! `file.txt/.`, `sub\file.txt\`) likewise heals to the entry it
+//! names when that entry exists (see [`resolve_existing`]): the
+//! spelled form stat's as ENOTDIR for a non-directory and folded
+//! into "missing" in every caller. A write target never heals —
+//! a trailing separator there may mean a directory.
+//!
 //! Environment-variable spellings in `OPEN FILE` / `OPEN WEBSITE`
 //! targets and `OPEN FILE` arguments are the one exception, handled
 //! by [`expand_open_file_path`] and friends below: the specified
@@ -95,8 +102,68 @@ pub(crate) fn literal_entry_exists(path: &str) -> bool {
     std::fs::symlink_metadata(path).is_ok()
 }
 
+/// Heal a trailing-separator spelling (`file.txt/`, `file.txt/.`,
+/// `file.txt//`) to the entry it names, like the recent-files
+/// list's spelling heal. Roots keep their separator (`/`, `//`,
+/// `C:\`): there it is the path. Off Windows only `/` heals — a
+/// trailing `\` is a literal file-name character there, and the
+/// Windows-authored spelling is healed after separator
+/// translation instead (see [`resolve`]), so a literal
+/// backslash-named file keeps winning. Purely lexical, probes
+/// nothing; callers decide whether the healed spelling may
+/// replace the spelled one.
+pub(crate) fn heal_trailing_separator(path: &str) -> &str {
+    fn is_separator(c: char) -> bool {
+        c == '/' || (cfg!(windows) && c == '\\')
+    }
+    let mut healed = path;
+    loop {
+        if healed.len() > 1 && healed.ends_with(is_separator) {
+            let trimmed = &healed[..healed.len() - 1];
+            // Keep a root's separator: all-separator (`//`), or a
+            // drive root (`C:` left behind by `C:\`).
+            if trimmed.chars().all(is_separator)
+                || (trimmed.len() == 2 && trimmed.as_bytes()[1] == b':')
+            {
+                break;
+            }
+            healed = trimmed;
+            continue;
+        }
+        if healed.len() > 2
+            && healed.ends_with('.')
+            && healed[..healed.len() - 1].ends_with(is_separator)
+        {
+            let trimmed = &healed[..healed.len() - 2];
+            // `C:\.` is the drive root, not `C:` (that drive's
+            // working directory); both are directories and stay
+            // no-ops, but keep the spelled root intact.
+            if trimmed.len() == 2 && trimmed.as_bytes()[1] == b':' {
+                break;
+            }
+            healed = trimmed;
+            continue;
+        }
+        break;
+    }
+    healed
+}
+
 /// Resolve a path that is about to be read / opened / tested for
-/// existence.
+/// existence. A trailing-separator spelling (`file.txt/`,
+/// `file.txt/.`, the Windows-authored `sub\file.txt\`) heals to
+/// the entry it names when that entry exists: stat'ing the
+/// spelled form fails with ENOTDIR, which every read-side caller
+/// folded into "missing" — IF FILE EXISTS took the ELSE branch
+/// and COPY FILE silently copied nothing for a file that was
+/// right there. The spelled form still wins whenever it names a
+/// real entry (a directory's `dir/`, a directory symlink's
+/// `link/`, a literal backslash-named file), so healing never
+/// turns a directory spelling into a file spelling, and a
+/// missing path stays verbatim. A write target
+/// ([`resolve_for_write`]) never heals: a trailing separator
+/// there may mean a directory, and healing it would silently
+/// create the stripped file instead of erroring.
 pub(crate) fn resolve_existing(path: &str) -> Cow<'_, str> {
     resolve(path, false)
 }
@@ -336,6 +403,24 @@ fn resolve(path: &str, for_write: bool) -> Cow<'_, str> {
     if literal_entry_exists(&candidate) {
         return candidate;
     }
+    // Trailing-separator spelling of an existing entry
+    // (`file.txt/`, `file.txt/.`): the spelled form named
+    // nothing above (ENOTDIR for a non-directory), so the healed
+    // form is the named entry — including a dangling symlink or
+    // a socket/FIFO, which `symlink_metadata` still sees. Only
+    // when the healed entry exists: a missing path stays
+    // verbatim, and a directory spelling never reaches here
+    // (it named a real entry above). Read-side only; a write
+    // target keeps its spelling (see `resolve_existing`).
+    // Before the `\` -> `/` translation, so a literal
+    // backslash-named file spelled with a trailing `/`
+    // (`sub\file.txt/`) still wins over its translated sibling.
+    if !for_write {
+        let healed = heal_trailing_separator(&candidate);
+        if healed.len() != candidate.len() && literal_entry_exists(healed) {
+            return Cow::Owned(healed.to_string());
+        }
+    }
     #[cfg(windows)]
     {
         let _ = for_write;
@@ -379,7 +464,15 @@ fn resolve(path: &str, for_write: bool) -> Cow<'_, str> {
         // the translated spelling is still the named entry, like
         // the literal spelling above.
         if literal_entry_exists(&translated) {
-            Cow::Owned(translated)
+            return Cow::Owned(translated);
+        }
+        // Windows-authored trailing backslash (`sub\file.txt\`):
+        // it translates to `sub/file.txt/`, which stat's as
+        // ENOTDIR and named no entry above; heal the translated
+        // form the same way as the spelled form.
+        let healed = heal_trailing_separator(&translated);
+        if healed.len() != translated.len() && literal_entry_exists(healed) {
+            Cow::Owned(healed.to_string())
         } else {
             candidate
         }
@@ -972,6 +1065,69 @@ mod tests {
             resolve_existing(&authored),
             format!("{}/sub/dangling", dir.display())
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn trailing_separator_spellings_resolve_to_the_named_entry() {
+        // Regression: DELETE FILE healed a trailing separator
+        // (`file.txt/`, `file.txt/.`, the Windows-authored
+        // `sub\file.txt\`), but the other read-side commands still
+        // stat'ed the spelled path, got ENOTDIR, and folded it
+        // into "missing" — IF FILE EXISTS took the ELSE branch
+        // and COPY FILE silently copied nothing for a file that
+        // was right there. The heal belongs in the shared
+        // read-side resolution; a write target keeps its spelling
+        // (a trailing separator there may mean a directory, and
+        // healing it would silently create the stripped file).
+        let dir = fixture("trailsep");
+        let plain = dir.join("sub").join("file.txt");
+        let plain = plain.to_str().unwrap();
+        assert_eq!(resolve_existing(&format!("{plain}/")), plain);
+        assert_eq!(resolve_existing(&format!("{plain}/.")), plain);
+        assert_eq!(resolve_existing(&format!("{plain}//")), plain);
+        assert_eq!(resolve_existing(&format!("\"{plain}/\"")), plain);
+        // Windows-separator spelling, trailing backslash included.
+        let win = format!("{}\\sub\\file.txt\\", dir.display());
+        assert_eq!(resolve_existing(&win), plain);
+        // A dangling symlink named with a trailing separator is
+        // still the named entry, like the plain spelling.
+        std::os::unix::fs::symlink(dir.join("gone.txt"), dir.join("sub").join("dangling")).unwrap();
+        assert_eq!(
+            resolve_existing(&format!("{}/sub/dangling/", dir.display())),
+            format!("{}/sub/dangling", dir.display())
+        );
+        // A real directory keeps its spelled form: healing must
+        // not turn a directory spelling into a file spelling for
+        // the callers that judge directories (IF FILE EXISTS
+        // stays false, COPY/DELETE stay no-ops).
+        let sub = format!("{}/sub", dir.display());
+        assert_eq!(resolve_existing(&format!("{sub}/")), format!("{sub}/"));
+        assert_eq!(resolve_existing(&format!("{sub}/.")), format!("{sub}/."));
+        // Roots keep their separator, and a missing path stays
+        // verbatim so the caller's missing-file handling sees the
+        // authored string.
+        assert_eq!(resolve_existing("/"), "/");
+        assert_eq!(resolve_existing("//"), "//");
+        let missing = format!("{}/sub/nope.txt/", dir.display());
+        assert_eq!(resolve_existing(&missing), missing);
+        // A literal backslash-named file still wins: spelled
+        // exactly, and spelled with a trailing `/` (which heals
+        // to the literal name, not to the translated sibling).
+        let literal = dir.join("sub\\file.txt");
+        std::fs::write(&literal, b"literal").unwrap();
+        let literal = literal.to_str().unwrap();
+        assert_eq!(resolve_existing(literal), literal);
+        assert_eq!(resolve_existing(&format!("{literal}/")), literal);
+        let trailing_backslash = dir.join("lit\\");
+        std::fs::write(&trailing_backslash, b"literal").unwrap();
+        let trailing_backslash = trailing_backslash.to_str().unwrap();
+        assert_eq!(resolve_existing(trailing_backslash), trailing_backslash);
+        // The write side never heals: neither an existing file's
+        // trailing-separator spelling nor a fresh target's.
+        assert_eq!(resolve_for_write(&format!("{plain}/")), format!("{plain}/"));
+        let fresh = format!("{}/sub/new.txt/", dir.display());
+        assert_eq!(resolve_for_write(&fresh), fresh);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

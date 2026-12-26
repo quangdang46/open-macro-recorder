@@ -4208,6 +4208,58 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A trailing separator (`file.txt/`, `file.txt/.`, the
+    /// Windows-authored `sub\file.txt\`) names the same entry,
+    /// but stat'ing it fails with ENOTDIR, which folded into the
+    /// missing case — the ELSE branch for a file that exists
+    /// (DELETE FILE already healed the spelling; this command
+    /// did not). A real directory, a directory symlink, a
+    /// dangling symlink and a missing path stay `false`; a
+    /// socket entry stays `true`, like the plain spelling. The
+    /// wildcard branch is untouched: a pattern with a trailing
+    /// separator still errors like before instead of scanning.
+    #[cfg(unix)]
+    #[test]
+    fn file_exists_heals_trailing_separator_spellings() {
+        let dir = std::env::temp_dir().join(format!("or-if-trailsep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("sub").join("file.txt"), b"x").unwrap();
+        std::os::unix::fs::symlink(dir.join("sub").join("file.txt"), dir.join("filelink")).unwrap();
+        std::os::unix::fs::symlink(dir.join("sub"), dir.join("dirlink")).unwrap();
+        std::os::unix::fs::symlink(dir.join("gone.txt"), dir.join("dangling")).unwrap();
+        let socket = dir.join("app.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+
+        for (filename, expected) in [
+            (format!("{}/sub/file.txt/", dir.display()), true),
+            (format!("{}/sub/file.txt/.", dir.display()), true),
+            (format!("{}\\\\sub\\\\file.txt\\\\", dir.display()), true),
+            (format!("{}/filelink/", dir.display()), true),
+            (format!("{}/app.sock/", dir.display()), true),
+            // Directory spellings must not heal into file-true.
+            (format!("{}/sub/", dir.display()), false),
+            (format!("{}/sub/.", dir.display()), false),
+            (format!("{}/dirlink/", dir.display()), false),
+            (format!("{}/dangling/", dir.display()), false),
+            (format!("{}/missing.txt/", dir.display()), false),
+            // Wildcard branch unchanged.
+            (format!("{}/sub/*.txt", dir.display()), true),
+        ] {
+            let c = IfFileExistsCommand { filename };
+            assert_eq!(c.evaluate_result(), Ok(expected), "{}", c.filename);
+        }
+        let trailing_wildcard = IfFileExistsCommand {
+            filename: format!("{}/sub/*.txt/", dir.display()),
+        };
+        assert!(
+            trailing_wildcard.evaluate_result().is_err(),
+            "wildcard pattern with a trailing separator keeps erroring"
+        );
+        drop(_listener);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A plain (non-wildcard) path that cannot even be stat'ed for
     /// a reason other than "it is not there" (here: a symlink loop
     /// in a parent component) must be an evaluation error — the
