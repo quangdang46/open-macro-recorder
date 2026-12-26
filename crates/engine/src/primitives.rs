@@ -1093,7 +1093,8 @@ pub fn is_unbound_key_name(key: &str) -> bool {
 /// Spellings neither name table carries but other surfaces show or
 /// users commonly type — menu labels `PgUp`/`PgDn`/`Ins`/`Del`,
 /// hotkey-capture names `Backspace`/`CapsLock`/`ScrollLock`, `Esc`,
-/// `Spacebar` and the bare modifiers `Shift`/`Control`/`Ctrl`/`Alt` —
+/// `Spacebar`, the bare modifiers `Shift`/`Control`/`Ctrl`/`Alt`
+/// and a punctuation key's own unshifted glyph (`;`, `-`, …) —
 /// resolve here too, so every entry point (`.mcr` lines, the edit
 /// dialog, `--abortkey`/`--pausekey`) accepts the same names; saving
 /// and display keep the canonical table spelling.
@@ -1120,6 +1121,32 @@ pub fn vk_by_key_name(key: &str) -> i32 {
     // `5` still means VK 5, not D5.
     if key.len() == 1 && key.as_bytes()[0].is_ascii_digit() {
         return 48 + i32::from(key.as_bytes()[0] - b'0');
+    }
+    // A punctuation key's own unshifted glyph names it, like the
+    // bare digit above: neither name table carries a readable name
+    // for the OEM keys (the serializer writes `KeyCode186`, the
+    // hotkey surfaces show `Oem1`), so `Keyboard : ; : …` — the
+    // spelling a hand-authored line, the edit dialog or
+    // `--abortkey ';'` naturally uses — degraded to key 0. US-layout
+    // OEM codes, as everywhere else in this table. Shifted glyphs
+    // (`:`, `?`, `+`, …) are Shift chords, not single keys, and
+    // stay unknown.
+    let glyph = match key {
+        ";" => 186,
+        "=" => 187,
+        "," => 188,
+        "-" => 189,
+        "." => 190,
+        "/" => 191,
+        "`" => 192,
+        "[" => 219,
+        "\\" => 220,
+        "]" => 221,
+        "'" => 222,
+        _ => 0,
+    };
+    if glyph != 0 {
+        return glyph;
     }
     let exact = match key {
         "Back" => 8,
@@ -1700,6 +1727,48 @@ mod tests {
         // stored spelling of key 0 on purpose).
         assert_eq!(vk_by_key_name("ZZZ_UNKNOWN_KEY"), 0);
         assert_eq!(vk_by_key_name("none"), 0);
+    }
+
+    #[test]
+    fn vk_by_key_name_accepts_punctuation_glyphs() {
+        // A lone letter and a lone digit already name their keys
+        // (`a`, `5`), but the punctuation keys had no glyph
+        // spelling: `Keyboard : ; : KeyPress` (or typing `;` into
+        // the edit dialog / `--abortkey ';'`) degraded silently to
+        // key 0 ("none") and re-saved with the intent destroyed,
+        // even though the recorded form of the same key is the
+        // opaque `KeyCode186`. The unshifted glyph on a US layout
+        // names its OEM key, like the bare digit names the D row;
+        // shifted glyphs (`:`, `?`, `+`, …) are chords, not keys,
+        // and stay unknown.
+        for (glyph, vk) in [
+            (";", 186),
+            ("=", 187),
+            (",", 188),
+            ("-", 189),
+            (".", 190),
+            ("/", 191),
+            ("`", 192),
+            ("[", 219),
+            ("\\", 220),
+            ("]", 221),
+            ("'", 222),
+        ] {
+            assert_eq!(vk_by_key_name(glyph), vk, "glyph {glyph:?}");
+            assert_eq!(
+                vk_by_key_name(&format!(" {glyph} ")),
+                vk,
+                "padded glyph {glyph:?}"
+            );
+            // Saving keeps the canonical spelling, a fixed point.
+            assert_eq!(key_name_by_vk(vk), format!("KeyCode{vk}"));
+            assert_eq!(vk_by_key_name(&key_name_by_vk(vk)), vk);
+        }
+        for shifted in [
+            ":", "?", "+", "*", "_", "|", "~", "{", "}", "<", ">", "\"", "!",
+        ] {
+            assert_eq!(vk_by_key_name(shifted), 0, "shifted glyph {shifted:?}");
+        }
     }
 
     #[test]
