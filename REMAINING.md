@@ -7,6 +7,36 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-26 (merged head
+  f136882b, targeted green `-j1` on merged head: ui
+  wait_resume_chord + claimant_mutations 3/0 under
+  Xvfb, app compile_rejects_abort_pause_same_chord +
+  win_key_vks_rejected 2/0; slices also ran ui
+  launcher_runtime 59/0, engine modal/wait 32/0):
+  launcher live-entry and ghost claims sharing the
+  WAIT FOR USER resume chord now park while the wait
+  owns the chord and restore exactly once at the wait
+  tail, playback finish, or dialog resume when the
+  wait ends under a dialog, instead of failing
+  duplicate registration and staying dead until (or
+  past) the next register_all; an already-armed ghost
+  likewise yields before a fresh wait claims the
+  chord, and disable/edit/delete while parked
+  revalidate without unregistering the wait. Compile
+  hotkey distinctness now uses the engine collision
+  rule, so Win-key codes 91/92 (which trailer/runtime
+  heal to unbound) are no longer falsely rejected as
+  duplicate abort/pause chords through the public
+  compile API; explicit CLI Win keys still reject.
+  Residuals: panic inside the wait resume callback
+  restores parked claimants only at playback
+  finish/re-arm; a claimant failing against a foreign
+  chord retries at wait tail and finish; queued
+  any-input callback across suspend is
+  indistinguishable from fresh input; real-desktop /
+  real-Windows runner behaviour unverified; DOC-20,
+  maintainer decisions, glyph/halftone oracle.
+
+- Two more audit slices merged 2026-12-26 (merged head
   978b0d41, targeted green `-j1` on merged head: engine
   modal_suspend/wait_user_chords_park 4/0, ui launcher
   edit_toggle/sorted_row_order 5/0 under Xvfb; slices
