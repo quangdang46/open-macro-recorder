@@ -10,10 +10,11 @@
 //! Reference quirks pinned here:
 //! - `Exists = (array[2] == "appear")` — ORDINAL, case-sensitive: `Appear`
 //!   / `PRESENT` / `gone` all parse as `disappear`.
-//! - `PauseInMilliseconds = Math.Abs(int.Parse(array[3]))` inside ONE try
-//!   with `TreatAsRegex = array[4] == "1"`: a bad/missing ms discards BOTH
-//!   tail fields (ms=0 = wait forever, regex=false); a good ms survives a
-//!   missing regex field; `Math.Abs(int.MinValue)` discards both.
+//! - The ms/regex tail is read sequentially in one guarded step: a
+//!   bad/missing ms discards BOTH tail fields (ms=0 = wait forever,
+//!   regex=false); a good ms survives a missing regex field. The
+//!   timeout is i64-stored, so a finite value past i32 is kept exact
+//!   (saturating past i64) instead of flipping to wait-forever.
 //! - Captions use the symmetric ` :: ` <-> ` : ` escape only — `{#crlf#}`
 //!   is NOT special in titles.
 //! - Playback-time matching (`WinApi.WindowExists`): regex arm is
@@ -141,9 +142,13 @@ fn wait_for_tail_sequential_try_semantics() {
         wait_for_lines(&cmds),
         vec!["WAIT FOR : t : appear : 5000 : 0"]
     );
-    // int.MinValue -> Math.Abs throws inside the try -> defaults.
+    // Past i32 the i64-stored timeout is abs'd and kept, regex too:
+    // it must not flip to the wait-forever 0.
     let cmds = mcr::parse_commands("WAIT FOR : t : appear : -2147483648 : 1").unwrap();
-    assert_eq!(wait_for_lines(&cmds), vec!["WAIT FOR : t : appear : 0 : 0"]);
+    assert_eq!(
+        wait_for_lines(&cmds),
+        vec!["WAIT FOR : t : appear : 2147483648 : 1"]
+    );
     // Negative ms -> Math.Abs.
     let cmds = mcr::parse_commands("WAIT FOR : t : disappear : -42 : 1").unwrap();
     assert_eq!(

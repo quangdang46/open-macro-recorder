@@ -519,8 +519,7 @@ fn fuzz74_invalid_utf8_bin_decodes_cp1252_and_aborts() {
 
 /// Sign/space/tab/double-sign forms, i32/u32 boundaries, fullwidth and
 /// Arabic-Indic digits, embedded VT/FF, delay-prefix TryParse edges and
-/// the `Math.Abs(int.MinValue)` split (swallowed in WAIT FOR/WTP, fatal
-/// in WAIT FOR USER). VERIFY: .NET `int.Parse`/`uint.Parse` accept
+/// the i64-stored WAIT timeouts abs-ing past i32 exactly. VERIFY: .NET `int.Parse`/`uint.Parse` accept
 /// NATIVE digits (fullwidth `５`, Arabic-Indic `٥`) where Rust rejects —
 /// lines 29-32/46-47 error here but may PARSE on the real binary.
 #[test]
@@ -589,16 +588,22 @@ fn fuzz75_int_forms_per_line_spot_checks() {
     assert_eq!(outcome(58), r#"OK ["DELAY : 2147483647"]"#);
     assert_eq!(outcome(59), r#"OK []"#); // "++5 : DELAY"
     assert_eq!(outcome(60), r#"OK ["DELAY : 5"]"#); // "5  : DELAY"
-                                                    // Math.Abs(int.MinValue): swallowed -> ms=0 in WAIT FOR /
-                                                    // WAIT FOR PROCESS; FATAL in WAIT FOR USER.
-    assert_eq!(outcome(61), r#"OK ["WAIT FOR : t : appear : 0 : 0"]"#);
+                                                    // The i64-stored WAIT timeouts abs past i32 exactly:
+                                                    // no flip to wait-forever 0, no load abort.
+    assert_eq!(
+        outcome(61),
+        r#"OK ["WAIT FOR : t : appear : 2147483648 : 0"]"#
+    );
     assert_eq!(
         outcome(62),
-        r#"OK ["WAIT FOR PROCESS : p : disappear : 0 : 0"]"#
+        r#"OK ["WAIT FOR PROCESS : p : disappear : 2147483648 : 1"]"#
     );
-    assert_eq!(outcome(63), "ERR"); // WAIT FOR USER ... : -2147483648
-                                    // Partial WAIT FOR tails: ms kept when array[3] parses, both fields
-                                    // discarded on bad ms.
+    assert_eq!(
+        outcome(63),
+        r#"OK ["WAIT FOR USER : 65 : 2 : 0 : 2147483648"]"#
+    );
+    // Partial WAIT FOR tails: ms kept when array[3] parses, both fields
+    // discarded on bad ms.
     assert_eq!(outcome(64), r#"OK ["WAIT FOR : t : appear : 500 : 0"]"#);
     assert_eq!(outcome(65), r#"OK ["WAIT FOR : t : appear : 0 : 0"]"#);
 }
@@ -808,8 +813,8 @@ fn fuzz78_separators_per_line() {
             Outcome::Skip,                         // "WAIT FOR CURSOR : x" fields[0] mismatch
             Outcome::Skip,                         // "WAIT FOR CURSOR :"
             Outcome::Ok(&["DELAY : 5"]),           // "DELAY : 5 :" trailing " :" strip
-            Outcome::Err,                          // "DELAY : 5 : :" -> int.Parse("5 :")
-            Outcome::Err,                          // "DELAY : 5 :  :  " -> int.Parse(" ")
+            Outcome::Err,                // "DELAY : 5 : :" -> int.Parse("5 :")
+            Outcome::Err,                // "DELAY : 5 :  :  " -> int.Parse(" ")
         ],
     );
 }

@@ -352,9 +352,9 @@ impl MacroCommand for RepeatCommand {
     }
 }
 
-/// Port of `WaitForUserCommand`. `pause_in_milliseconds` is stored
-/// `Math.Abs`'d — the specified parser applies `Math.Abs(int.Parse(array[4]))`
-/// at load time, so `to_line` serializes the positive value.
+/// `WaitForUserCommand`. `pause_in_milliseconds` is stored abs'd —
+/// the parser abses the timeout field at load time, so `to_line`
+/// serializes the positive value.
 pub struct WaitForUserCommand {
     /// `WaitForAnything` — default true (any input resumes).
     pub wait_for_anything: bool,
@@ -3884,9 +3884,9 @@ mod tests {
     #[test]
     fn wait_and_delay_parse_serialize_boundaries() {
         // Parse -> serialize pins for the whole WAIT/DELAY family,
-        // including the abs'd timeouts, the sequential-try tail (a bad
-        // or overflowing ms discards the regex flag too, without a
-        // parse error), and DELAY's randomize-field rules.
+        // including the abs'd timeouts, the sequential tail (a bad
+        // ms discards the regex flag too, without a parse error),
+        // and DELAY's randomize-field rules.
         let round_trip = |line: &str| -> String {
             let cmds =
                 crate::mcr::parse_commands(line).unwrap_or_else(|e| panic!("parse `{line}`: {e}"));
@@ -3904,15 +3904,15 @@ mod tests {
                 "WAIT FOR : t : appear : 2147483647 : 1",
                 "WAIT FOR : t : appear : 2147483647 : 1",
             ),
-            // int.Parse overflow inside the try: ms AND regex default.
+            // Past i32 the i64-stored timeout is kept exactly, with
+            // its regex flag (see the saturating test below).
             (
                 "WAIT FOR : t : appear : 2147483648 : 1",
-                "WAIT FOR : t : appear : 0 : 0",
+                "WAIT FOR : t : appear : 2147483648 : 1",
             ),
-            // Math.Abs(int.MinValue) throws inside the same try.
             (
                 "WAIT FOR PROCESS : a :: b.exe : appear : -2147483648 : 1",
-                "WAIT FOR PROCESS : a :: b.exe : appear : 0 : 0",
+                "WAIT FOR PROCESS : a :: b.exe : appear : 2147483648 : 1",
             ),
             // Any-input mode: key/modifier fields are not even parsed,
             // so garbage there keeps the 88 / Alt|Ctrl defaults; the
@@ -3943,15 +3943,74 @@ mod tests {
         ] {
             assert_eq!(round_trip(line), expected, "`{line}`");
         }
-        // Outside-try failures are real parse errors: WAIT FOR USER's
-        // Math.Abs(int.MinValue) timeout, DELAY int overflow, and a
-        // DELAY randomize flag without its randMs field.
-        for line in [
-            "WAIT FOR USER : 88 : 3 : 0 : -2147483648",
-            "DELAY : 2147483648",
-            "DELAY : 5 : 1",
-        ] {
+        // DELAY is i32-stored, so its overflow stays a parse error,
+        // as does a randomize flag without its randMs field.
+        for line in ["DELAY : 2147483648", "DELAY : 5 : 1"] {
             assert!(crate::mcr::parse_commands(line).is_err(), "`{line}`");
         }
+    }
+
+    #[test]
+    fn wait_timeout_past_i32_stays_finite_and_round_trips() {
+        // The WAIT timeout fields are stored as i64 (and the edit
+        // dialogs preserve stored values past their field bound), but
+        // the parser read them with the strict i32 grammar: a finite
+        // timeout past i32::MAX flipped WAIT FOR WINDOW/PROCESS to
+        // timeout 0 — wait forever, regex flag discarded too — and
+        // aborted the whole load for WAIT FOR USER. Values inside
+        // i64 must be kept exactly (abs'd, like every negative
+        // timeout), magnitudes past i64 saturate, and the serialized
+        // line must reload to itself instead of to an unbounded wait.
+        let round_trip = |line: &str| -> String {
+            let cmds =
+                crate::mcr::parse_commands(line).unwrap_or_else(|e| panic!("parse `{line}`: {e}"));
+            assert_eq!(cmds.len(), 1, "`{line}`");
+            let line = cmds[0].lock().unwrap().to_line();
+            line
+        };
+        for (line, expected) in [
+            (
+                "WAIT FOR : t : appear : 3000000000 : 1",
+                "WAIT FOR : t : appear : 3000000000 : 1",
+            ),
+            (
+                "WAIT FOR PROCESS : p : disappear : -3000000000 : 1",
+                "WAIT FOR PROCESS : p : disappear : 3000000000 : 1",
+            ),
+            (
+                "WAIT FOR USER : 88 : 3 : 0 : 3000000000",
+                "WAIT FOR USER : 88 : 3 : 0 : 3000000000",
+            ),
+            (
+                "WAIT FOR USER : 88 : 3 : 1 : -2147483648",
+                "WAIT FOR USER : 88 : 3 : 1 : 2147483648",
+            ),
+        ] {
+            assert_eq!(round_trip(line), expected, "`{line}`");
+            assert_eq!(round_trip(expected), expected, "reload `{expected}`");
+        }
+        // Past i64 the magnitude saturates (both signs, through the
+        // abs) instead of wrapping, erroring, or landing on the
+        // wait-forever 0.
+        for line in [
+            "WAIT FOR : t : appear : 99999999999999999999 : 1",
+            "WAIT FOR : t : appear : -99999999999999999999 : 1",
+            "WAIT FOR PROCESS : p : appear : -9223372036854775808 : 0",
+        ] {
+            let out = round_trip(line);
+            assert!(out.contains(&i64::MAX.to_string()), "`{line}` -> `{out}`");
+            assert_eq!(round_trip(&out), out, "reload `{out}`");
+        }
+        let out = round_trip("WAIT FOR USER : 88 : 3 : 0 : -99999999999999999999");
+        assert_eq!(out, format!("WAIT FOR USER : 88 : 3 : 0 : {}", i64::MAX));
+        // Malformed spellings keep their old outcomes: the
+        // window/process tail defaults both fields, WAIT FOR USER
+        // (outside the try) is a load error. A fractional timeout
+        // must not silently become a different finite value.
+        assert_eq!(
+            round_trip("WAIT FOR : t : appear : 1.5 : 1"),
+            "WAIT FOR : t : appear : 0 : 0"
+        );
+        assert!(crate::mcr::parse_commands("WAIT FOR USER : 88 : 3 : 0 : 1.5").is_err());
     }
 }

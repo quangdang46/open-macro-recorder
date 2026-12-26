@@ -1308,38 +1308,48 @@ fn delay_prefix_i32_boundaries() {
         .is_empty());
 }
 
-/// `WAIT FOR USER`: `PauseInMilliseconds = Math.Abs(int.Parse(array[4]))`
-/// sits OUTSIDE any try — `Math.Abs(int.MinValue)`
-/// throws and aborts the whole file parse.
+/// `WAIT FOR USER`: the timeout is i64-stored and abs'd at parse
+/// time, so a finite value past i32 loads exactly instead of
+/// aborting the whole file parse; a malformed spelling still does.
 #[test]
-fn wait_for_user_int_minvalue_aborts_parse() {
-    let err = match mcr::parse_commands("WAIT FOR USER : 88 : 3 : 0 : -2147483648") {
-        Err(e) => e,
-        Ok(_) => panic!("expected parse error"),
-    };
-    assert_eq!(err.line, 1);
-    // A later line is never reached — the throw kills the whole read.
-    assert!(mcr::parse_commands("WAIT FOR USER : 88 : 3 : 0 : -2147483648\nDELAY : 1").is_err());
+fn wait_for_user_timeout_past_i32_loads_exactly() {
+    let cmds = mcr::parse_commands("WAIT FOR USER : 88 : 3 : 0 : -2147483648\nDELAY : 1").unwrap();
+    assert_eq!(
+        names(&cmds),
+        vec!["WAIT FOR USER".to_string(), "DELAY".to_string()]
+    );
+    assert_eq!(
+        cmds[0].lock().unwrap().to_line(),
+        "WAIT FOR USER : 88 : 3 : 0 : 2147483648"
+    );
+    assert!(mcr::parse_commands("WAIT FOR USER : 88 : 3 : 0 : 1.5").is_err());
 }
 
-/// `WAIT FOR`/`WAIT FOR PROCESS`: the ms/regex tail sits inside ONE try
-/// — `Math.Abs(int.MinValue)` is caught,
-/// leaving the defaults (ms=0, regex=false) while the command still
-/// returns and serializes with the defaults.
+/// `WAIT FOR`/`WAIT FOR PROCESS`: the ms/regex tail is read
+/// sequentially in one guarded step — a malformed ms leaves the
+/// defaults (ms=0, regex=false), but a finite timeout past i32 is
+/// i64-stored and kept exact with its regex flag instead of
+/// flipping to the wait-forever 0.
 #[test]
-fn wait_for_tail_int_minvalue_keeps_defaults() {
+fn wait_for_tail_timeout_past_i32_keeps_value_and_regex() {
     let cmds = mcr::parse_commands("WAIT FOR : t : appear : -2147483648 : 1").unwrap();
     assert_eq!(names(&cmds), vec!["WAIT FOR WINDOW".to_string()]);
     assert_eq!(
         cmds[0].lock().unwrap().to_line(),
-        "WAIT FOR : t : appear : 0 : 0"
+        "WAIT FOR : t : appear : 2147483648 : 1"
     );
 
     let cmds = mcr::parse_commands("WAIT FOR PROCESS : p : appear : -2147483648 : 1").unwrap();
     assert_eq!(names(&cmds), vec!["WAIT FOR PROCESS".to_string()]);
     assert_eq!(
         cmds[0].lock().unwrap().to_line(),
-        "WAIT FOR PROCESS : p : appear : 0 : 0"
+        "WAIT FOR PROCESS : p : appear : 2147483648 : 1"
+    );
+
+    let cmds = mcr::parse_commands("WAIT FOR : t : appear : 1.5 : 1").unwrap();
+    assert_eq!(
+        cmds[0].lock().unwrap().to_line(),
+        "WAIT FOR : t : appear : 0 : 0"
     );
 }
 

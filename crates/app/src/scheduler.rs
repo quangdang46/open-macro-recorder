@@ -7978,11 +7978,13 @@ fn launchd_spec_key(m: &ScheduledMacro, exe: &str) -> String {
 
 /// The complete marker blocks for `m` in `crontab`, as
 /// `(is_current_marker, lines)` including the begin/end lines.
-/// Marker lines compare ignoring trailing blanks/CR, so a block
-/// saved with CRLF endings or trailing spaces is still the same
-/// block (the upsert's delete filter applies the same rule —
-/// otherwise a heal could never remove such a block and would
-/// append a fresh copy on every launch). `None` when a block is
+/// Marker lines compare ignoring leading blanks (crontab(5)
+/// ignores them, so an indented block still fires) and trailing
+/// blanks/CR, so a block saved with CRLF endings, trailing
+/// spaces or indentation is still the same block (the upsert's
+/// delete filter applies the same rule — otherwise a heal could
+/// never remove such a block and would append a fresh copy on
+/// every launch). `None` when a block is
 /// hand-broken (a second begin before the matching end, or no
 /// end at all): unknown, trust the marker.
 fn cron_blocks<'a>(crontab: &'a str, m: &ScheduledMacro) -> Option<Vec<(bool, Vec<&'a str>)>> {
@@ -7991,7 +7993,9 @@ fn cron_blocks<'a>(crontab: &'a str, m: &ScheduledMacro) -> Option<Vec<(bool, Ve
     let mut blocks: Vec<(bool, Vec<&str>)> = Vec::new();
     let mut open: Option<(bool, Vec<&str>)> = None;
     for line in crontab.lines() {
-        let trimmed = line.trim_end_matches([' ', '\t', '\r']);
+        let trimmed = line
+            .trim_start_matches([' ', '\t'])
+            .trim_end_matches([' ', '\t', '\r']);
         let begin = if trimmed == format!("# openrecorder-begin: {current}") {
             Some(true)
         } else if legacy != current && trimmed == format!("# openrecorder-begin: {legacy}") {
@@ -10199,9 +10203,11 @@ fn cron_marker_legacy(m: &ScheduledMacro) -> String {
 /// marker and the legacy one (migration). Whole-line equality on
 /// the begin/end comments (markers are passed via `-v`, so no
 /// regex escaping is involved and a marker that is a prefix of
-/// another entry's cannot match its lines), ignoring trailing
-/// blanks/CR so a block saved with CRLF endings or trailing
-/// spaces is still removed instead of duplicated by every heal.
+/// another entry's cannot match its lines), ignoring leading
+/// blanks (crontab(5) ignores them, so an indented block still
+/// fires) and trailing blanks/CR so a block saved with CRLF
+/// endings, trailing spaces or indentation is still removed
+/// instead of duplicated by every heal.
 ///
 /// Deliberately NOT a `sed '/begin/,/end/d'` range delete: when
 /// the end line is missing (hand-edited crontab, truncated copy)
@@ -10262,7 +10268,7 @@ fn cron_block_filter(m: &ScheduledMacro, preserve: bool) -> String {
     let keep = if preserve { 1 } else { 0 };
     format!(
         "{assign}awk{vars} 'BEGIN {{ keep = {keep}; xf = ENVIRON[xk]; yf = ENVIRON[yk] }} \
-         function norm(s) {{ sub(/[ \\t\\r]+$/, z, s); return s }} \
+         function norm(s) {{ sub(/^[ \\t]+/, z, s); sub(/[ \\t\\r]+$/, z, s); return s }} \
          function flush(i) {{ for (i = 1; i <= n; i++) print buf[i]; \
          delete buf; n = 0; skip = 0; cur = 0 }} \
          function extra(s, t) {{ t = s; sub(/^[ \\t]+/, z, t); \
@@ -10656,8 +10662,8 @@ fn cron_read_current(no_crontab: &str) -> String {
 ///
 /// The self-deletion removes the WHOLE marker block with a
 /// buffering `awk` filter (whole-line equality on the begin/end
-/// comments, trailing blanks/CR ignored, an unterminated block
-/// flushed back verbatim) — the same shape as
+/// comments, leading/trailing blanks and CR ignored, an
+/// unterminated block flushed back verbatim) — the same shape as
 /// [`cron_block_filter`], minus the legacy marker and the
 /// preserve-extras logic. It used to be an end-anchored
 /// `grep -vE ': <marker>$'`, on the assumption that a OneTime
@@ -10722,7 +10728,7 @@ fn cron_command_at(m: &ScheduledMacro, exe: &str, marker: &str, start: NaiveDate
         let delete = format!(
             "({CRON_PATH_SETUP}{CRON_LOCK_SETUP}{CRON_TMP_SETUP}if LC_ALL=C crontab -l >$t 2>$e; then \
              awk -v b='# openrecorder-begin: {marker}' -v e='# openrecorder-end: {marker}' -v z='' \
-             'function norm(s) {{ sub(/[ \\t\\r]+$/, z, s); return s }} \
+             'function norm(s) {{ sub(/^[ \\t]+/, z, s); sub(/[ \\t\\r]+$/, z, s); return s }} \
              function flush(i) {{ for (i = 1; i <= n; i++) print buf[i]; delete buf; n = 0; skip = 0 }} \
              norm($0) == b {{ flush(); skip = 1; buf[++n] = $0; next }} \
              skip && norm($0) == e {{ delete buf; n = 0; skip = 0; next }} \
@@ -17700,7 +17706,7 @@ mod tests {
         let delete = format!(
             "({CRON_PATH_SETUP}{CRON_LOCK_SETUP}{CRON_TMP_SETUP}if LC_ALL=C crontab -l >$t 2>$e; then \
              awk -v b='# openrecorder-begin: test.mcr_u20_-_u20_Macro' -v e='# openrecorder-end: test.mcr_u20_-_u20_Macro' -v z='' \
-             'function norm(s) {{ sub(/[ \\t\\r]+$/, z, s); return s }} \
+             'function norm(s) {{ sub(/^[ \\t]+/, z, s); sub(/[ \\t\\r]+$/, z, s); return s }} \
              function flush(i) {{ for (i = 1; i <= n; i++) print buf[i]; delete buf; n = 0; skip = 0 }} \
              norm($0) == b {{ flush(); skip = 1; buf[++n] = $0; next }} \
              skip && norm($0) == e {{ delete buf; n = 0; skip = 0; next }} \
@@ -19205,6 +19211,118 @@ mod tests {
         )
         .unwrap();
         let text = run_script(&cron_remove_script(&m));
+        assert_eq!(text, "0 0 * * * /usr/bin/user-backup\n", "{text:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cron_indented_marker_block_is_replaced_removed_and_probed() {
+        // crontab(5) ignores leading spaces/tabs, so a block the
+        // user indented in `crontab -e` still fires — the marker
+        // matchers must ignore the same leading blanks the
+        // trailing-blank/CR rule already covers, or an upsert
+        // appends a second copy (the macro fires twice), a
+        // remove leaves the indented job firing forever, the
+        // drift/disabled probe reads the block as absent, and a
+        // OneTime block never self-deletes.
+        let dir = tmpdir("cron_indented_markers");
+        let _ = fs::remove_dir_all(&dir);
+        let bin = dir.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let cron_file = dir.join("crontab.txt");
+        let stub = bin.join("crontab");
+        fs::write(
+            &stub,
+            "#!/bin/sh\nif [ \"$1\" = \"-l\" ]; then cat \"$CRON_FILE\" 2>/dev/null || exit 1; else cat > \"$CRON_FILE.tmp\" && mv \"$CRON_FILE.tmp\" \"$CRON_FILE\"; fi\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let run_script = |script: &str| {
+            let path = format!(
+                "{}:{}",
+                bin.display(),
+                std::env::var("PATH").unwrap_or_default()
+            );
+            let status = std::process::Command::new("sh")
+                .args(["-c", script])
+                .env("PATH", path)
+                .env("CRON_FILE", &cron_file)
+                .status()
+                .unwrap();
+            assert!(status.success(), "script failed: {script}");
+            fs::read_to_string(&cron_file).unwrap_or_default()
+        };
+        let m = entry(Frequency::Daily);
+        let marker = cron_marker(&m);
+        let indented = format!(
+            "0 0 * * * /usr/bin/user-backup\n\
+             \x20  # openrecorder-begin: {marker}\n\
+             \x20  DISPLAY=:0\n\
+             \x20  30 14 * * * '/bin/old'\n\
+             \t# openrecorder-end: {marker}\n"
+        );
+
+        // The probe sees the indented block: a drifted job line
+        // is drift, and a commented-out job line is a disable.
+        assert!(
+            cron_block_mismatch(&indented, &m, "/usr/local/bin/openrecorder", None),
+            "indented block read as absent"
+        );
+        let disabled = indented.replace("30 14", "# 30 14");
+        assert!(cron_block_disabled(&disabled, &m), "{disabled}");
+        assert!(!cron_block_mismatch(
+            &disabled,
+            &m,
+            "/usr/local/bin/openrecorder",
+            None
+        ));
+
+        // Upsert replaces the indented block once, preserving
+        // the user's environment line; it does not append a
+        // second block beside the still-firing indented one.
+        fs::write(&cron_file, &indented).unwrap();
+        let script = cron_upsert_script(&m, "/usr/local/bin/openrecorder", 14, 30).unwrap();
+        let text = run_script(&script);
+        assert_eq!(text.matches("openrecorder-begin").count(), 1, "{text}");
+        assert!(!text.contains("'/bin/old'"), "stale job kept: {text}");
+        assert!(text.contains("DISPLAY=:0"), "{text}");
+        assert!(text.contains("/usr/bin/user-backup"), "{text}");
+        // The rewritten (unindented) block is not drift.
+        assert!(!cron_block_mismatch(
+            &text,
+            &m,
+            "/usr/local/bin/openrecorder",
+            None
+        ));
+
+        // Remove deletes the indented block whole.
+        fs::write(&cron_file, &indented).unwrap();
+        let text = run_script(&cron_remove_script(&m));
+        assert_eq!(text, "0 0 * * * /usr/bin/user-backup\n", "{text:?}");
+
+        // OneTime self-deletion removes an indented block too
+        // (missed-window fire: delete without running).
+        let once = entry(Frequency::OneTime);
+        let once_marker = cron_marker(&once);
+        fs::write(
+            &cron_file,
+            format!(
+                "0 0 * * * /usr/bin/user-backup\n\
+                 \x20 # openrecorder-begin: {once_marker}\n\
+                 \x20 DISPLAY=:0\n\
+                 \x20 30 14 10 6 * placeholder # openrecorder-onetime: {once_marker}\n\
+                 \t# openrecorder-end: {once_marker}\n"
+            ),
+        )
+        .unwrap();
+        let start = Local::now().naive_local() - Duration::days(2);
+        let cmd = cron_command_at(&once, "/bin/true", &once_marker, start);
+        let text = run_script(&cmd);
         assert_eq!(text, "0 0 * * * /usr/bin/user-backup\n", "{text:?}");
         let _ = fs::remove_dir_all(&dir);
     }
