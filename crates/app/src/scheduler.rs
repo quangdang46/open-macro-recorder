@@ -127,8 +127,12 @@
 //!   `/bin/sh` and append the system directories to the inherited
 //!   `PATH` (see [`CRON_PATH_SETUP`]), so a GUI/cron environment
 //!   with a minimal `PATH` still finds
-//!   `mktemp`/`grep`/`awk`/`date`/`crontab`. `crontab` missing (no cron
-//!   installed) surfaces as `Failed`, not a silent no-op.
+//!   `mktemp`/`grep`/`awk`/`date`/`crontab`. The installed job
+//!   command likewise re-enters `/bin/sh -c` itself, so a `SHELL=`
+//!   assignment above the block (a crontab written for fish/csh)
+//!   cannot run its POSIX syntax under the wrong shell.
+//!   `crontab` missing (no cron installed) surfaces as `Failed`,
+//!   not a silent no-op.
 //! - **other platforms**: [`ApplyOutcome::UnsupportedPlatform`]; the specified
 //!   `OperatingSystem.IsMacOS()/IsWindows()` chain silently no-ops there,
 //!   we surface the outcome so callers can report it.
@@ -10365,9 +10369,9 @@ fn cron_schedule_exprs_at(
 /// which the shell would read as the current directory.
 /// `export` so child processes (the `crontab` binary's own
 /// helpers) inherit the augmented value even when `PATH` was
-/// not exported to begin with. No double quotes and no `%`,
-/// like [`CRON_TMP_SETUP`], so the upsert script still
-/// round-trips naive quoting and the cron line needs no `\%`.
+/// not exported to begin with. No double quotes, like
+/// [`CRON_TMP_SETUP`], so the upsert script still round-trips
+/// naive quoting.
 const CRON_PATH_SETUP: &str =
     "PATH=${PATH:+$PATH:}/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin; \
     export PATH; ";
@@ -10430,10 +10434,9 @@ const CRON_PATH_SETUP: &str =
 /// script holds the lock, and the next script then creates and
 /// locks a fresh inode — both believing they hold the lock.
 /// Best-effort: no `touch` binary just keeps the old exposure.
-/// No double quotes and no `%`, like [`CRON_TMP_SETUP`], so the
-/// prefix round-trips naive quoting and needs no `\%` in a cron
-/// line; the warnings use the shell-builtin `echo`, so they do
-/// not depend on `PATH` either.
+/// No double quotes, like [`CRON_TMP_SETUP`], so the prefix
+/// round-trips naive quoting; the warnings use the
+/// shell-builtin `echo`, so they do not depend on `PATH` either.
 const CRON_LOCK_SETUP: &str = "lk=/tmp/openrecorder-crontab-$(id -u 2>/dev/null).lock; \
     if command -v flock >/dev/null 2>&1 && [ ! -L $lk ] && \
     { { [ -f $lk ] && [ -r $lk ] && [ -w $lk ]; } || { [ ! -e $lk ] && [ -w /tmp ]; }; }; \
@@ -10510,6 +10513,21 @@ fn cron_read_current(no_crontab: &str) -> String {
 /// `/tr` use. Both paths are single-quote escaped ([`sh_single_quote`])
 /// so spaces/`$`/backticks cannot break or inject.
 ///
+/// The whole command is wrapped in `/bin/sh -c '...'`: the block is
+/// appended at the end of the user's crontab, so environment
+/// assignments above it apply to this job too — including `SHELL=`.
+/// A crontab written for fish/csh (`SHELL=/usr/bin/fish`) otherwise
+/// ran this command's POSIX syntax under that shell, a syntax error
+/// at every firing: the macro silently never ran and a OneTime
+/// block never self-deleted, while registration reported success.
+/// The wrapped form is one simple command any shell can start, and
+/// unlike a `SHELL=/bin/sh` line inside the block it does not leak
+/// into the user's own jobs below the block. Existing unwrapped
+/// blocks heal through the drift probe (the wrapped command is a
+/// proven difference), so no spec-fingerprint version bump is
+/// needed — and none is made, so a user-deleted block stays deleted
+/// across the upgrade.
+///
 /// OneTime is wrapped in a full-date guard plus a self-deletion.
 /// Cron has no year field, so the `MM HH DD MM *` line alone would
 /// fire at the NEXT occurrence of that month/day — a pick more
@@ -10534,7 +10552,7 @@ fn cron_read_current(no_crontab: &str) -> String {
 /// the block after the macro plays (even if the exe fails to
 /// spawn: "once" still means once).
 /// The `\%` escapes are crontab-level: cron turns `\%` into the
-/// literal `%` the shell's `date` format needs.
+/// literal `%` the inner shell's `date` format and paths need.
 ///
 /// The self-deletion removes the WHOLE marker block with a
 /// buffering `awk` filter (whole-line equality on the begin/end
@@ -10566,14 +10584,25 @@ fn cron_command(m: &ScheduledMacro, exe: &str, marker: &str) -> String {
 /// computation between fields and guard).
 fn cron_command_at(m: &ScheduledMacro, exe: &str, marker: &str, start: NaiveDateTime) -> String {
     let (hh, mm) = parse_time(&m.time);
-    // crontab(5): an unescaped `%` in the command is turned into a
-    // newline by cron itself (the rest becomes the command's stdin),
-    // regardless of shell quoting — a macro under `100%/` would have
-    // its line truncated mid-quote and never run. `\%` reaches the
-    // shell as a literal `%`.
-    let cron_quote = |s: &str| sh_single_quote(s).replace('%', "\\%");
-    let base = format!("{} {} /a /c", cron_quote(exe), cron_quote(&m.file));
-    if m.frequency == Frequency::OneTime {
+    // The inner command is plain POSIX sh with literal `%` (in the
+    // `date` formats and possibly the paths); the `/bin/sh -c`
+    // wrap at the end single-quotes it for whatever `SHELL` the
+    // crontab sets (see the doc above) and only then escapes `%`
+    // for cron: crontab(5) turns an unescaped `%` into a newline
+    // (the rest becomes the command's stdin) regardless of shell
+    // quoting — a macro under `100%/` would have its line
+    // truncated mid-quote and never run — while `\%` reaches the
+    // outer shell as a literal `%` inside the quoted inner
+    // command, so the inner shell sees exactly the `%` written
+    // here. A path already containing `\%` gets `\\%` in the
+    // crontab, which cron hands over as `\%`, preserved verbatim
+    // by both quoting layers.
+    let base = format!(
+        "{} {} /a /c",
+        sh_single_quote(exe),
+        sh_single_quote(&m.file)
+    );
+    let inner = if m.frequency == Frequency::OneTime {
         // Run window: [picked minute, picked minute + 1 day]. The
         // upper bound is what stops a missed pick from running at
         // the next annual occurrence (see the doc above); past it
@@ -10603,7 +10632,7 @@ fn cron_command_at(m: &ScheduledMacro, exe: &str, marker: &str, start: NaiveDate
         );
         format!(
             "{CRON_PATH_SETUP}omr_delete() {{ {delete}; }}; \
-             now=$(date +\\%Y\\%m\\%d\\%H\\%M); \
+             now=$(date +%Y%m%d%H%M); \
              if [ \"$now\" -ge {} ] && [ \"$now\" -le {} ]; then \
              {base}; omr_delete; \
              elif [ \"$now\" -gt {} ]; then omr_delete; fi \
@@ -10620,12 +10649,13 @@ fn cron_command_at(m: &ScheduledMacro, exe: &str, marker: &str, start: NaiveDate
         // passes the guard is permanently true. The `date` output
         // is unquoted so the upsert script stays double-quote-free.
         format!(
-            "{CRON_PATH_SETUP}[ $(date +\\%Y\\%m\\%d\\%H\\%M) -ge {} ] && {base}",
+            "{CRON_PATH_SETUP}[ $(date +%Y%m%d%H%M) -ge {} ] && {base}",
             start_stamp(boundary)
         )
     } else {
         base
-    }
+    };
+    format!("/bin/sh -c {}", sh_single_quote(&inner)).replace('%', "\\%")
 }
 
 /// The `sh -c` script installing `m`'s crontab block: read the
@@ -17252,15 +17282,19 @@ mod tests {
                 "test.mcr_u20_-_u20_Macro"
             ),
             format!(
-                "{CRON_PATH_SETUP}omr_delete() {{ {delete}; }}; \
-                 now=$(date +\\%Y\\%m\\%d\\%H\\%M); \
-                 if [ \"$now\" -ge 209906101430 ] && [ \"$now\" -le 209906111430 ]; then \
-                 '/usr/local/bin/openrecorder' '/tmp/macros/test.mcr' /a /c; \
-                 omr_delete; \
-                 elif [ \"$now\" -gt 209906111430 ]; then \
-                 omr_delete; fi \
-                 # openrecorder-onetime: test.mcr_u20_-_u20_Macro"
+                "/bin/sh -c {}",
+                sh_single_quote(&format!(
+                    "{CRON_PATH_SETUP}omr_delete() {{ {delete}; }}; \
+                     now=$(date +%Y%m%d%H%M); \
+                     if [ \"$now\" -ge 209906101430 ] && [ \"$now\" -le 209906111430 ]; then \
+                     '/usr/local/bin/openrecorder' '/tmp/macros/test.mcr' /a /c; \
+                     omr_delete; \
+                     elif [ \"$now\" -gt 209906111430 ]; then \
+                     omr_delete; fi \
+                     # openrecorder-onetime: test.mcr_u20_-_u20_Macro"
+                ))
             )
+            .replace('%', "\\%")
         );
         // Recurring entries carry the start-date guard (entry()
         // picks 2099-06-10 14:30) — cron fields alone would fire
@@ -17269,9 +17303,13 @@ mod tests {
         assert_eq!(
             cron_command(&m, "/usr/local/bin/openrecorder", "x"),
             format!(
-                "{CRON_PATH_SETUP}[ $(date +\\%Y\\%m\\%d\\%H\\%M) -ge 209906101430 ] && \
-                 '/usr/local/bin/openrecorder' '/tmp/macros/test.mcr' /a /c"
+                "/bin/sh -c {}",
+                sh_single_quote(&format!(
+                    "{CRON_PATH_SETUP}[ $(date +%Y%m%d%H%M) -ge 209906101430 ] && \
+                     '/usr/local/bin/openrecorder' '/tmp/macros/test.mcr' /a /c"
+                ))
             )
+            .replace('%', "\\%")
         );
     }
 
@@ -17490,9 +17528,13 @@ mod tests {
         assert_eq!(
             cron_command(&m, "/opt/50%/openrecorder", "x"),
             format!(
-                "{CRON_PATH_SETUP}[ $(date +\\%Y\\%m\\%d\\%H\\%M) -ge 209906101430 ] && \
-                 '/opt/50\\%/openrecorder' '/tmp/100\\% done/test.mcr' /a /c"
+                "/bin/sh -c {}",
+                sh_single_quote(&format!(
+                    "{CRON_PATH_SETUP}[ $(date +%Y%m%d%H%M) -ge 209906101430 ] && \
+                     '/opt/50%/openrecorder' '/tmp/100% done/test.mcr' /a /c"
+                ))
             )
+            .replace('%', "\\%")
         );
         // A newline in the path would split the crontab entry and
         // inject the remainder as extra lines — refuse instead.
@@ -17500,6 +17542,68 @@ mod tests {
         assert!(cron_upsert_script(&m, "/usr/local/bin/openrecorder", 14, 30).is_err());
         let m = entry(Frequency::Daily);
         assert!(cron_upsert_script(&m, "/opt/a\nb/openrecorder", 14, 30).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cron_command_runs_under_bin_sh_not_the_crontab_shell() {
+        // The block is appended at the END of the user's crontab,
+        // so environment assignments above it apply to our job —
+        // including `SHELL=`. A crontab whose jobs are written for
+        // fish/csh (`SHELL=/usr/bin/fish`) ran this command's POSIX
+        // syntax (`PATH=...; export`, `$(date ...)`, `[ ... ] &&`)
+        // under that shell: a syntax error at every firing, so the
+        // macro silently never ran (and a OneTime block never
+        // self-deleted), while registration reported success. The
+        // command cron hands to whatever `SHELL` is set must
+        // therefore be one simple command that re-enters `/bin/sh`
+        // — not a `SHELL=/bin/sh` line inside the block, which
+        // would leak into the user's own jobs below the block.
+        for freq in [
+            Frequency::Daily,
+            Frequency::Weekly,
+            Frequency::Monthly,
+            Frequency::OneTime,
+            Frequency::Hourly,
+        ] {
+            let cmd = cron_command(&entry(freq), "/usr/local/bin/openrecorder", "x");
+            assert!(
+                cmd.starts_with("/bin/sh -c '"),
+                "{freq:?} cron command is not /bin/sh-wrapped: {cmd}"
+            );
+        }
+        // Functional round-trip through cron's own processing: cron
+        // turns `\%` into `%` before the shell sees the line, so
+        // simulate that, then run the result the way cron would.
+        // Paths carrying `%`, a space and a quote must still reach
+        // the exe verbatim through both quoting layers.
+        let dir = tmpdir("cron_shell_wrap");
+        let _ = fs::remove_dir_all(&dir);
+        let bin = dir.join("100% o'clock");
+        fs::create_dir_all(&bin).unwrap();
+        let exe = bin.join("openrecorder-stub");
+        fs::write(&exe, "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$RAN_FILE\"\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let ran_file = dir.join("ran.txt");
+        let mut m = file_entry("/tmp/100% done/o'clock.mcr", Frequency::Daily);
+        m.first_run = "garbage".into(); // no start guard: bare command
+        let cmd = cron_command(&m, &exe.to_string_lossy(), "x");
+        let as_cron_hands_it = cmd.replace("\\%", "%");
+        let status = std::process::Command::new("sh")
+            .args(["-c", &as_cron_hands_it])
+            .env("RAN_FILE", &ran_file)
+            .status()
+            .unwrap();
+        assert!(status.success(), "wrapped command failed: {cmd}");
+        assert_eq!(
+            fs::read_to_string(&ran_file).unwrap(),
+            "/tmp/100% done/o'clock.mcr\n/a\n/c\n"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -18757,9 +18861,9 @@ mod tests {
         );
         assert!(!CRON_PATH_SETUP.contains("PATH=:"), "{CRON_PATH_SETUP}");
         let once_cmd = cron_command(&entry(Frequency::OneTime), "/bin/true", "x");
-        assert!(once_cmd.starts_with(CRON_PATH_SETUP), "{once_cmd}");
+        assert!(once_cmd.contains(CRON_PATH_SETUP), "{once_cmd}");
         let daily_cmd = cron_command(&m, "/bin/true", "x");
-        assert!(daily_cmd.starts_with(CRON_PATH_SETUP), "{daily_cmd}");
+        assert!(daily_cmd.contains(CRON_PATH_SETUP), "{daily_cmd}");
 
         // Behaviour: PATH contains ONLY the stub directory — no
         // system directories at all. The stub `crontab` itself
@@ -22230,6 +22334,17 @@ mod tests {
         if cron_marker_legacy(&m) != cron_marker(&m) {
             assert!(cron_block_mismatch(&legacy_text, &m, exe, None));
         }
+        // A block installed before the `/bin/sh -c` wrap (the
+        // bare POSIX command, at the mercy of the crontab's
+        // `SHELL=` line) is proven drift, so it heals at startup
+        // without a fingerprint bump resurrecting deleted blocks.
+        let unwrapped = format!(
+            "{}\n30 14 * * * {CRON_PATH_SETUP}[ $(date +\\%Y\\%m\\%d\\%H\\%M) \
+             -ge 209906101430 ] && '{exe}' '/tmp/macros/test.mcr' /a /c\n{}\n",
+            lines[0], lines[2]
+        );
+        assert!(cron_block_mismatch(&unwrapped, &m, exe, None), "unwrapped");
+
         // OneTime: block installed for the recorded boundary
         // matches even though the pick is now in the past.
         let once = entry(Frequency::OneTime);
@@ -29237,7 +29352,7 @@ mod tests {
             let m = entry(freq);
             let cmd = cron_command(&m, "/usr/local/bin/openrecorder", "x");
             assert!(
-                cmd.starts_with(&format!(
+                cmd.contains(&format!(
                     "{CRON_PATH_SETUP}[ $(date +\\%Y\\%m\\%d\\%H\\%M) -ge 209906101430 ] && "
                 )),
                 "{freq:?} cron command lacks start guard: {cmd}"
@@ -29264,7 +29379,10 @@ mod tests {
         m.first_run = "garbage".into();
         assert_eq!(
             cron_command(&m, "/usr/local/bin/openrecorder", "x"),
-            "'/usr/local/bin/openrecorder' '/tmp/macros/test.mcr' /a /c"
+            format!(
+                "/bin/sh -c {}",
+                sh_single_quote("'/usr/local/bin/openrecorder' '/tmp/macros/test.mcr' /a /c")
+            )
         );
         let plist = launchd_plist(&m, "/usr/local/bin/openrecorder", 14, 30);
         assert!(!plist.contains("/bin/sh"), "{plist}");
