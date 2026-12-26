@@ -1,4 +1,6 @@
 use std::any::Any;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use crate::primitives::{HotkeyModifiers, KeyboardEventType, MouseEventCodes, Rect};
 
@@ -1293,6 +1295,62 @@ pub trait PlaybackHost: Send {
         true
     }
     fn resume_play_wait_for_user(&mut self);
+    /// Arm WAIT FOR USER's own chords — the resume chord (sets
+    /// `return_flow`) and the abort chord (sets `abort_macro` and
+    /// `return_flow`) — returning `(resume_armed, abort_armed)`.
+    /// A `None` chord is not attempted and reports `false`. The
+    /// engine's `PlaybackProxy` overrides this to track the pair
+    /// so a modal-dialog suspend drops them with every other OS
+    /// chord (pressing the chord a capture dialog is reading must
+    /// not end/abort the wait from behind it) and the last resume
+    /// re-arms them for the still-live wait; a wait that starts
+    /// under a suspend parks its chords and reports them armed so
+    /// the wait itself is not skipped. Hosts without an engine
+    /// (direct command execution) register raw, exactly as the
+    /// command did before.
+    fn register_wait_user_chords(
+        &mut self,
+        platform: &dyn PlatformHost,
+        resume: Option<(i32, HotkeyModifiers)>,
+        abort: Option<(i32, HotkeyModifiers)>,
+        return_flow: &Arc<AtomicBool>,
+        abort_macro: &Arc<AtomicBool>,
+    ) -> (bool, bool) {
+        let resume_armed = resume.is_some_and(|(vk, mods)| {
+            let flag = Arc::clone(return_flow);
+            platform.try_register_hotkey(
+                vk,
+                mods,
+                Box::new(move || flag.store(true, Ordering::SeqCst)),
+            )
+        });
+        let abort_armed = abort.is_some_and(|(vk, mods)| {
+            let abort_flag = Arc::clone(abort_macro);
+            let resume_flag = Arc::clone(return_flow);
+            platform.try_register_hotkey(
+                vk,
+                mods,
+                Box::new(move || {
+                    abort_flag.store(true, Ordering::SeqCst);
+                    resume_flag.store(true, Ordering::SeqCst);
+                }),
+            )
+        });
+        (resume_armed, abort_armed)
+    }
+    /// Arm WAIT FOR USER's any-input watch (sets `return_flow` on
+    /// the first user input). The engine's `PlaybackProxy` gates
+    /// the callback while a modal suspend is up, so typing or
+    /// clicking into the dialog does not end the wait; hosts
+    /// without an engine watch raw.
+    fn watch_wait_user_input(
+        &mut self,
+        platform: &dyn PlatformHost,
+        return_flow: &Arc<AtomicBool>,
+    ) -> Option<Box<dyn InputWatch>> {
+        let flag = Arc::clone(return_flow);
+        platform.watch_any_input(Box::new(move || flag.store(true, Ordering::SeqCst)))
+    }
     fn show_message(&self, _text: &str) {}
     /// `MessageBox.Show(text, caption)` — `show_message` with an explicit
     /// C# caption. Defaults to `show_message` (caption dropped) so mock

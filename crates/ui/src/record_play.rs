@@ -1119,9 +1119,14 @@ impl Inner {
                 // chord's slot and leave pause dead — and the
                 // playback chords the modal held down come back
                 // instead. The finish tail re-arms the mains when
-                // the strip closes.
+                // the strip closes. A live WAIT FOR USER owns the
+                // slots instead: the engine resume above re-armed
+                // the wait's own chords, and the playback pair
+                // stays down until the wait tail restores it.
                 if let Some(engine) = &engine {
-                    engine.register_playback_hotkeys();
+                    if !engine.waiting_for_user() {
+                        engine.register_playback_hotkeys();
+                    }
                 }
             } else {
                 // No live playback ownership — including a finish
