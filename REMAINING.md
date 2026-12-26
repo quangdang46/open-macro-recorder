@@ -7,6 +7,25 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-26 (merged head
+  0d3b2fe0, targeted green `-j1`: engine
+  keyboard_out_of_range 1/0, app
+  plist_xml_escapes_carriage_returns 1/0; slices also ran
+  engine commands::input 69/0, app scheduler 197/0):
+  KEYBOARD playback now skips stored key codes outside
+  0-255 with a warn-once warning instead of handing them
+  to the backend, where Windows narrowing could inject a
+  different key than stored; launchd plist strings now
+  escape carriage returns as `&#13;`, so a CR in a macro
+  path or label is no longer normalised to LF by XML
+  parsing and handed to launchd as a different path
+  (existing raw-CR plists heal via the drift probe).
+  Residuals: in-range unmapped key codes stay
+  backend-dependent; launchd guards inherit a user-set
+  EnvironmentVariables TZ/PATH (needs macOS evidence);
+  no real launchd/Windows verification; DOC-20,
+  maintainer decisions, glyph/halftone oracle.
+
+- Two more audit slices merged 2026-12-26 (merged head
   6d1da85d, targeted green `-j1`: ui
   if_pixel_color_load_swatch 1/0 under Xvfb, app
   cron_guard_clock 1/0; slices also ran ui dialogs_edit3
