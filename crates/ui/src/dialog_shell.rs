@@ -62,9 +62,11 @@
 //!   than claiming the build is current, and the automatic check
 //!   resolves `Silent` via the licensing stub.
 //! - `file.compile-exe` compiles the live collection via
-//!   [`app::compile_commands_with_expectation`], snapshotting the
-//!   output at the save dialog's overwrite confirm (trial cap +
-//!   reminder/build dialogs).
+//!   [`app::compile_commands_with_expectation_and_template`]:
+//!   the runner template is resolved, validated and size-checked
+//!   against the reader cap before the save dialog opens, and the
+//!   output is snapshotted at the dialog's overwrite confirm
+//!   (trial cap + reminder/build dialogs).
 //! - `tools.restart-admin` / `tools.bind-hotkeys` hand off to a
 //!   helper process and exit only on its success verdict — an auth
 //!   cancel or instantly-dying launcher leaves the recorder open.
@@ -3859,11 +3861,96 @@ fn pick_compile_output_path(
     )
 }
 
-/// `file.compile-exe` — `CompileToEXE`:
-/// SaveFileDialog (DefaultExt `exe`, filter `"EXE files|*.exe"`),
-/// trial-cap reminder when unlicensed (>30 commands), then
+/// Everything the compile size check needs, resolved before the
+/// save picker opens: the runner template path and its exact
+/// validated bytes. The bytes are handed to the compile, so a
+/// template swapped while the picker is open can neither change
+/// what gets compiled nor invalidate the size check.
+#[derive(Debug)]
+struct CompilePreflight {
+    runner: PathBuf,
+    template: Vec<u8>,
+}
+
+/// Resolve the runner template and size-check the framed exe
+/// before anything is asked or written. The size guard inside
+/// the compile already ran before any write, so an oversize
+/// compile never clobbered an existing output — but it ran
+/// after the save picker and its overwrite confirm, so the user
+/// picked a destination, possibly confirmed replacing it, and
+/// only then learned the compile could not proceed. Resolving
+/// the sizing inputs here (commands, settings and licence state
+/// are snapshotted by the caller; the payload is serialized
+/// exactly as the compile embeds it, trial truncation included,
+/// against the exact template bytes) moves that failure ahead
+/// of the question, like the compile CLI. A missing or invalid
+/// runner template is likewise reported before the picker
+/// instead of after it. `cap` is explicit so tests can pin the
+/// boundary without hundreds of megabytes; production passes
+/// [`app::MAX_COMPILED_EXE_BYTES`], and the compile re-checks
+/// against the real cap before writing regardless.
+fn compile_preflight(
+    commands: &[SharedCommand],
+    settings: &eng::CompiledExeSettings,
+    licensed: bool,
+    runner: Option<PathBuf>,
+    cap: u64,
+) -> Result<CompilePreflight, String> {
+    let Some(runner) = runner else {
+        return Err("Template file extp.etl is missing.".to_string());
+    };
+    let template =
+        app::read_runner_template(&runner).map_err(|e| bounded_display_line(&format!("{e:#}")))?;
+    // No output path exists yet — the picker has not run — so the
+    // size error names the compiled macro itself rather than a
+    // file the user never chose.
+    app::ensure_compile_within_reader_cap(
+        commands,
+        Path::new("the compiled macro"),
+        template.len(),
+        settings,
+        licensed,
+        cap,
+    )
+    .map_err(|e| bounded_display_line(&format!("{e:#}")))?;
+    Ok(CompilePreflight { runner, template })
+}
+
+/// Run the compile `preflight` before the save `pick`: a compile
+/// that cannot proceed (missing/invalid runner template, framed
+/// exe over the reader cap) is rejected without showing the save
+/// picker or its overwrite confirm, while a cancelled pick stays
+/// a silent `None` exactly as before.
+fn preflight_then_pick<P, T>(
+    preflight: impl FnOnce() -> Result<P, String>,
+    pick: impl FnOnce() -> Option<T>,
+) -> Result<Option<(P, T)>, String> {
+    let preflight = preflight()?;
+    Ok(pick().map(|picked| (preflight, picked)))
+}
+
+/// `file.compile-exe`: resolve and size-check the compile (see
+/// [`compile_preflight`]), then the save picker (DefaultExt
+/// `exe`, filter `"EXE files|*.exe"`), the trial-cap reminder
+/// when unlicensed (>30 commands), then
 /// `"Build successful"`/`"Build complete"`.
 fn compile_to_exe(ctx: &ShellCtx) {
+    // Snapshot everything sizing depends on before the picker:
+    // the live commands and compile settings, and a fresh licence
+    // load per invocation instead of the startup snapshot (same
+    // fresh-load pattern as `About`/`Register`/`CheckUpdates`
+    // below). The picker is modal, so the document cannot change
+    // under it; sizing and embedding therefore see one snapshot.
+    let (commands, compile_settings, source) = {
+        let state = ctx.state.borrow();
+        (
+            state.collection().commands().to_vec(),
+            eng::CompiledExeSettings::from(state.settings()),
+            state.file_path().map(Path::to_path_buf),
+        )
+    };
+    let licensed = crate::licensing::LicenseState::load().is_licensed();
+
     // The save dialog's default extension appends `exe` when the
     // typed name has none; the overwrite confirm runs on that final
     // path, a "No" re-shows the picker, Cancel returns silently.
@@ -3871,45 +3958,54 @@ fn compile_to_exe(ctx: &ShellCtx) {
     // `compile_output_rejection`) is the picker's `validate` step, so
     // that certain rejection is reported — same Error surface as a
     // failed build, nothing written yet — without first asking the
-    // user to confirm replacing the source file.
-    let source = ctx.state.borrow().file_path().map(Path::to_path_buf);
-    // The overwrite snapshot is taken at the confirm (see
+    // user to confirm replacing the source file. The overwrite
+    // snapshot is taken at the confirm (see
     // `pick_compile_output_path`), not at compile entry, so the
     // trial reminder below cannot widen the window in which an
     // appeared/swapped output would be clobbered unasked.
-    let Some((output, expectation)) = pick_compile_output_path(
-        || save_file_dialog(&[("EXE files", &["exe"])], None, None, "Save As"),
-        |path| match compile_output_rejection(path, source.as_deref()) {
-            Some(msg) => {
-                message_dialog()
-                    .set_title("Error")
-                    .set_description(msg)
-                    .set_level(rfd::MessageLevel::Error)
-                    .show();
-                OverwriteAnswer::Abort
-            }
-            None => OverwriteAnswer::Proceed,
+    let picked = preflight_then_pick(
+        || {
+            compile_preflight(
+                &commands,
+                &compile_settings,
+                licensed,
+                app::default_runner_template(),
+                app::MAX_COMPILED_EXE_BYTES,
+            )
         },
-        confirm_save_overwrite,
-    ) else {
-        return;
+        || {
+            pick_compile_output_path(
+                || save_file_dialog(&[("EXE files", &["exe"])], None, None, "Save As"),
+                |path| match compile_output_rejection(path, source.as_deref()) {
+                    Some(msg) => {
+                        message_dialog()
+                            .set_title("Error")
+                            .set_description(msg)
+                            .set_level(rfd::MessageLevel::Error)
+                            .show();
+                        OverwriteAnswer::Abort
+                    }
+                    None => OverwriteAnswer::Proceed,
+                },
+                confirm_save_overwrite,
+            )
+        },
+    );
+    let (preflight, (output, expectation)) = match picked {
+        Ok(Some(pair)) => pair,
+        // Cancelled picker / aborted confirm: silent, as before.
+        Ok(None) => return,
+        Err(msg) => {
+            message_dialog()
+                .set_title("Error")
+                .set_description(msg)
+                .set_level(rfd::MessageLevel::Error)
+                .show();
+            return;
+        }
     };
 
-    let (commands, compile_settings) = {
-        let state = ctx.state.borrow();
-        (
-            state.collection().commands().to_vec(),
-            eng::CompiledExeSettings::from(state.settings()),
-        )
-    };
-    // `CompileToEXE` constructs a fresh `LicenseChecker` on every
-    // invocation — reload the license state here instead of trusting
-    // `state.is_licensed`, the startup snapshot (same fresh-load pattern
-    // as `About`/`Register`/`CheckUpdates` below).
-    let licensed = crate::licensing::LicenseState::load().is_licensed();
-
-    // `num > 30 && verifyResult != OK` — the reminder only shows for
-    // unlicensed builds over the cap.
+    // The reminder only shows for unlicensed builds over the cap.
     if !licensed && commands.len() > app::TRIAL_COMMAND_LIMIT {
         message_dialog()
             .set_title("Reminder")
@@ -3917,23 +4013,14 @@ fn compile_to_exe(ctx: &ShellCtx) {
             .show();
     }
 
-    let Some(runner) = app::default_runner_template() else {
-        // cross-platform design the specification: "Template file extp.etl is missing."
-        // under caption "Error" with the Error icon.
-        message_dialog()
-            .set_title("Error")
-            .set_description("Template file extp.etl is missing.")
-            .set_level(rfd::MessageLevel::Error)
-            .show();
-        return;
-    };
-    match app::compile_commands_with_expectation(
+    match app::compile_commands_with_expectation_and_template(
         &commands,
         &output,
-        &runner,
+        &preflight.runner,
         &compile_settings,
         licensed,
         &expectation,
+        &preflight.template,
     ) {
         Ok(_) => {
             message_dialog()
@@ -3941,7 +4028,6 @@ fn compile_to_exe(ctx: &ShellCtx) {
                 .set_description("Build successful")
                 .show();
         }
-        // cross-platform design the specification: `ex.Message` under "Error"/Error.
         Err(e) => {
             message_dialog()
                 .set_title("Error")
@@ -9237,6 +9323,140 @@ mod tests {
             |_, _| OverwriteAnswer::Abort,
         )
         .is_none());
+        std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    /// Compile-dialog size audit: the reader-cap size guard ran
+    /// only inside the compile — after the save picker and its
+    /// overwrite confirm — so an oversize compile asked the user
+    /// to pick (and possibly confirm replacing) a destination and
+    /// only then failed on size. Nothing was clobbered, but the
+    /// question was asked for a compile that could not proceed.
+    /// The preflight must reject before the pick runs, with the
+    /// size error naming no unchosen file; a missing runner keeps
+    /// its exact message, also before the pick; and a compile
+    /// that fits still picks, with Cancel staying silent.
+    #[test]
+    fn compile_preflight_rejects_oversize_before_pick() {
+        let tmp =
+            std::env::temp_dir().join(format!("or_compile_preflight_{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let runner = compile_pick_test_runner(&tmp);
+        let commands = eng::mcr::parse_commands("DELAY : 1\n").unwrap();
+        let settings = eng::CompiledExeSettings::default();
+
+        // Oversize (tiny cap stands in for the real bound): the
+        // pick — save dialog plus overwrite confirm — never runs.
+        let picked = Cell::new(false);
+        let err = preflight_then_pick(
+            || compile_preflight(&commands, &settings, true, Some(runner.clone()), 1),
+            || {
+                picked.set(true);
+                Some(())
+            },
+        )
+        .unwrap_err();
+        assert!(!picked.get(), "picker ran for an oversize compile");
+        assert!(err.contains("too large"), "unexpected error: {err}");
+        assert!(
+            err.contains("the compiled macro"),
+            "size error must not name an unchosen file: {err}"
+        );
+
+        // Missing runner: exact message, still before the pick.
+        let err = preflight_then_pick(
+            || compile_preflight(&commands, &settings, true, None, u64::MAX),
+            || -> Option<()> { panic!("picker must not run without a runner template") },
+        )
+        .unwrap_err();
+        assert_eq!(err, "Template file extp.etl is missing.");
+
+        // Invalid runner template: rejected before the pick too,
+        // instead of after the overwrite confirm.
+        let bogus = tmp.join("bogus-runner");
+        std::fs::write(&bogus, b"not an executable").unwrap();
+        let err = preflight_then_pick(
+            || compile_preflight(&commands, &settings, true, Some(bogus), u64::MAX),
+            || -> Option<()> { panic!("picker must not run for an invalid template") },
+        )
+        .unwrap_err();
+        assert!(err.contains("runner template"), "unexpected error: {err}");
+
+        // Fits: the pick runs; Cancel stays a silent `None`, and
+        // an accepted pick carries the exact validated template
+        // bytes the compile will embed.
+        let cancelled = preflight_then_pick(
+            || compile_preflight(&commands, &settings, true, Some(runner.clone()), u64::MAX),
+            || None::<()>,
+        )
+        .unwrap();
+        assert!(cancelled.is_none());
+        let (preflight, ()) = preflight_then_pick(
+            || compile_preflight(&commands, &settings, true, Some(runner.clone()), u64::MAX),
+            || Some(()),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(preflight.runner, runner);
+        assert_eq!(preflight.template, std::fs::read(&runner).unwrap());
+        std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    /// The preflight sizes the payload the compile actually
+    /// embeds: an unlicensed build truncates to the trial cap
+    /// first, so commands past it cannot make the check refuse a
+    /// compile that would have fit — while the same list licensed
+    /// is sized whole and rejected before the pick at that cap.
+    #[test]
+    fn compile_preflight_sizes_trial_truncated_payload() {
+        let tmp = std::env::temp_dir()
+            .join(format!("or_compile_preflight_trial_{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let runner = compile_pick_test_runner(&tmp);
+        let text = "DELAY : 1\n".repeat(app::TRIAL_COMMAND_LIMIT + 5);
+        let commands = eng::mcr::parse_commands(&text).unwrap();
+        let settings = eng::CompiledExeSettings::default();
+        let fits = |cap: u64, licensed: bool| {
+            compile_preflight(&commands, &settings, licensed, Some(runner.clone()), cap).is_ok()
+        };
+
+        // Smallest cap the unlicensed (truncated) compile fits.
+        let (mut lo, mut hi) = (0u64, 1_000_000u64);
+        assert!(!fits(lo, false) && fits(hi, false));
+        while hi - lo > 1 {
+            let mid = lo + (hi - lo) / 2;
+            if fits(mid, false) {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        assert!(fits(hi, false) && !fits(hi - 1, false));
+
+        // At that cap the unlicensed compile reaches the pick,
+        // but the licensed compile of the same list is oversize
+        // and is rejected before it.
+        let picked = Cell::new(false);
+        let ok = preflight_then_pick(
+            || compile_preflight(&commands, &settings, false, Some(runner.clone()), hi),
+            || {
+                picked.set(true);
+                Some(())
+            },
+        )
+        .unwrap();
+        assert!(ok.is_some() && picked.get());
+        let picked = Cell::new(false);
+        let err = preflight_then_pick(
+            || compile_preflight(&commands, &settings, true, Some(runner.clone()), hi),
+            || {
+                picked.set(true);
+                Some(())
+            },
+        )
+        .unwrap_err();
+        assert!(!picked.get(), "picker ran for an oversize licensed compile");
+        assert!(err.contains("too large"), "unexpected error: {err}");
         std::fs::remove_dir_all(&tmp).ok();
     }
 
