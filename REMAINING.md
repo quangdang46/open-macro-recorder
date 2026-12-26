@@ -7,6 +7,27 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-26 (merged head
+  ee5ae664, targeted green `-j1`: ui launcher_dialogs
+  71/0 under Xvfb, engine recording 93/0): the launcher
+  EditHotkey dialog no longer mistakes editing a
+  verbatim-seeded path field to its healed namesake
+  spelling (trailing space / quote pair removed, CR
+  removed) for "untouched", which wedged OK on the
+  missing verbatim file or silently committed it
+  instead of the file shown; recording start/clear now
+  arm the same start-chord release suppression as
+  resume, so a first mouse move/click before the start
+  hotkey is released no longer records an orphan
+  key-up/button-up into the macro (button side has its
+  own flag so double-click press forms still pair).
+  Residuals: LF-in-name edited to its space-namesake
+  stays indistinguishable from the field load mangle;
+  launcher Settings capture does not unregister entry
+  hotkeys while capturing the abort chord (follow-up);
+  no real-desktop/hook verification; DOC-20,
+  maintainer decisions, glyph/halftone oracle.
+
+- Two more audit slices merged 2026-12-26 (merged head
   e8d7b1ed, targeted green `-j1` under Xvfb: ui
   caption/window/move 21/0, app runner_prompt 15/0):
   the window-target dialogs (CLOSE/SWITCH/IF WINDOW
