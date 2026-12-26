@@ -302,14 +302,27 @@ pub const INVALID_SIZE_MESSAGE: &str = "Enter a valid width/height please";
 /// cannot be stored exactly: `single_line_text` would silently
 /// rewrite the break to a space, and the stored pattern could
 /// then match a different window than the one picked (for CLOSE
-/// WINDOW, close it). Only `\n` is rejected — a pasted CRLF
-/// reaches the draft as `\r` plus the space the single-line
-/// editor substituted for `\n`, and that paste artefact keeps
-/// collapsing to the one space. Callers skip this for a preserved
-/// (untouched) stored value: that value is already stored, and
-/// refusing it would trap an unrelated edit.
+/// WINDOW, close it). A lone `\r` is rejected the same way:
+/// `single_line_text` strips it outright, so a picked title
+/// carrying one was stored as a different pattern even though
+/// the loader and playback honour an interior `\r` verbatim.
+/// The one `\r` spelling that stays accepted is the pasted-CRLF
+/// artefact — `\r` plus the space the single-line editor
+/// substituted for `\n` — which keeps collapsing to the one
+/// space. Callers skip this for a preserved (untouched) stored
+/// value: that value is already stored, and refusing it would
+/// trap an unrelated edit.
 fn reject_caption_line_break(text: &str) -> Result<(), DialogReject> {
-    if text.contains('\n') {
+    let mut chars = text.chars().peekable();
+    let has_line_break = loop {
+        match chars.next() {
+            None => break false,
+            Some('\n') => break true,
+            Some('\r') if chars.peek() != Some(&' ') => break true,
+            Some(_) => {}
+        }
+    };
+    if has_line_break {
         return Err(DialogReject::MessageFocused {
             text: "This window title contains a line break, which the macro file format cannot store — the title would change when the macro is saved and reloaded. Please match part of the title instead, or use a regular expression with \\s for the line break.",
             focus: "windows",
@@ -4095,8 +4108,12 @@ mod tests {
         // close) a different window than the one picked. Reject
         // it in both caption drafts, leaving the command
         // untouched; the pasted-CRLF artefact (`\r` + the space
-        // the editor substituted for `\n`) still collapses.
-        for bad in ["a\nb", "a\r\nb", "title\n"] {
+        // the editor substituted for `\n`) still collapses. A
+        // lone `\r` is a line break too: a picked title carrying
+        // one (the loader and playback honour an interior `\r`
+        // verbatim) was silently stored with the `\r` stripped,
+        // matching a different window than the one picked.
+        for bad in ["a\nb", "a\r\nb", "title\n", "a\rb", "title\r", "\rtitle"] {
             let cmd = shared(CloseWindowCommand {
                 window_caption: "orig".into(),
                 treat_as_regex: false,
@@ -4162,6 +4179,20 @@ mod tests {
         }
         .commit(&cmd)
         .unwrap();
+
+        // A stored caption already carrying a lone `\r` (loaded
+        // from disk, where playback honours it) stays verbatim
+        // on an untouched OK — only introducing one rejects.
+        let cmd = shared(CloseWindowCommand {
+            window_caption: "My\rApp".into(),
+            treat_as_regex: false,
+        });
+        let d = WindowTitleDraft::load(&*lock_command(&cmd).unwrap()).unwrap();
+        d.commit(&cmd).unwrap();
+        assert_eq!(
+            lock_command(&cmd).unwrap().to_line(),
+            "CLOSE WINDOW : My\rApp : 0"
+        );
     }
 
     #[test]
