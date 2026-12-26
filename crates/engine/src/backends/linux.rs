@@ -246,6 +246,25 @@ fn serve_clipboard_text(text: String, on_ready: impl FnOnce() -> bool) -> i32 {
     }
 }
 
+/// Outcome of one CLOSE/SWITCH/MOVE WINDOW attempt, keeping
+/// backend-unavailable and OS-refused distinct from a merely
+/// not-found title (a silent no-op on every backend).
+enum WindowOpOutcome {
+    Unavailable,
+    NotFound,
+    Succeeded,
+    Failed(String),
+}
+
+impl WindowOpOutcome {
+    fn from_result(result: Result<(), String>) -> Self {
+        match result {
+            Ok(()) => Self::Succeeded,
+            Err(detail) => Self::Failed(detail),
+        }
+    }
+}
+
 pub struct LinuxHost {
     /// Process scan / open-url / open-file / tick clock.
     inner: HeadlessHost,
@@ -800,6 +819,61 @@ impl LinuxHost {
              are no-ops; enable XWayland or use an X11 session"
                 .to_string(),
         );
+    }
+
+    /// No usable X11 window enumeration (Wayland-native/headless,
+    /// or atom interning failed): distinguish from "no windows
+    /// open" — IF WINDOW EXISTS / IN FOCUS are always false here
+    /// and WAIT FOR WINDOW (appear) with timeout 0 hangs until
+    /// stop while the strip just says "Playing...". Queue a GUI
+    /// warning once per kind; WAIT polls this every 500 ms,
+    /// dedup keeps it to one. A stop already set stays silent.
+    fn warn_window_lookup_unavailable(&self, is_stopped: &dyn Fn() -> bool) {
+        if !is_stopped() {
+            self.warn_backend(
+                "window-lookup-unavailable",
+                "window title lookup is unavailable in this session \
+                 (Wayland-native/headless) — IF WINDOW EXISTS and \
+                 IF WINDOW IN FOCUS always report false and WAIT FOR \
+                 WINDOW (appear) can only end via its timeout or \
+                 playback stop; enable XWayland or use an X11 session"
+                    .to_string(),
+            );
+        }
+    }
+
+    /// Surface a CLOSE/SWITCH/MOVE WINDOW outcome: unavailable
+    /// and refused ops warn once (naming the caption for a
+    /// refusal, like the Windows/macOS backends), a merely
+    /// not-found title stays a silent no-op, and a success
+    /// re-arms the refusal warning. A refusal racing a stop
+    /// stays silent and keeps its dedup slot.
+    fn report_window_op(
+        &self,
+        op: &str,
+        title: &str,
+        outcome: Option<WindowOpOutcome>,
+        is_stopped: &dyn Fn() -> bool,
+    ) {
+        match outcome {
+            None | Some(WindowOpOutcome::Unavailable) => {
+                if !is_stopped() {
+                    self.warn_window_ops_unavailable();
+                }
+            }
+            Some(WindowOpOutcome::Failed(detail)) => {
+                if !is_stopped() {
+                    self.warn_backend(
+                        "linux-window-ops",
+                        super::windows_pure::window_op_failure_warning(op, title, &detail),
+                    );
+                }
+            }
+            Some(WindowOpOutcome::Succeeded) => {
+                self.forget_warning_keys(&["linux-window-ops"]);
+            }
+            Some(WindowOpOutcome::NotFound) => {}
+        }
     }
 
     fn stamp_injected(&self) {
@@ -2026,6 +2100,14 @@ impl X11Capture {
         )
     }
 
+    /// Window enumeration/ops need the interned atoms and a root
+    /// window. Without them every lookup came back empty and
+    /// every op silently did nothing, indistinguishable from
+    /// "window not found" — callers warn unavailable instead.
+    fn window_ops_available(&self) -> bool {
+        self.atoms.is_some() && self.root().is_some()
+    }
+
     fn send_client_message(
         &self,
         destination: u32,
@@ -2033,7 +2115,7 @@ impl X11Capture {
         type_: u32,
         data: [u32; 5],
         mask: EventMask,
-    ) {
+    ) -> Result<(), String> {
         let event = ClientMessageEvent {
             response_type: 33, // ClientMessage
             format: 32,
@@ -2042,28 +2124,31 @@ impl X11Capture {
             type_,
             data: data.into(),
         };
-        let _ = self.conn.send_event(false, destination, mask, event);
-        let _ = self.conn.flush();
+        // Checked: an unchecked request's error (target window
+        // died between enumeration and the op, connection lost)
+        // was discarded, so CLOSE/SWITCH/MOVE silently did
+        // nothing while playback carried on — the Windows/macOS
+        // backends warn once for the same refusal.
+        check_void(self.conn.send_event(false, destination, mask, event))
     }
 
     /// EWMH request to the WM via the root window.
-    fn send_to_wm(&self, window: u32, type_: u32, data: [u32; 5]) {
-        if let Some(root) = self.root() {
-            self.send_client_message(
-                root,
-                window,
-                type_,
-                data,
-                EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
-            );
-        }
+    fn send_to_wm(&self, window: u32, type_: u32, data: [u32; 5]) -> Result<(), String> {
+        let root = self.root().ok_or("no root window")?;
+        self.send_client_message(
+            root,
+            window,
+            type_,
+            data,
+            EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+        )
     }
 
-    fn close_window(&self, window: u32) {
-        let Some(atoms) = self.atoms else { return };
+    fn close_window(&self, window: u32) -> Result<(), String> {
+        let atoms = self.atoms.ok_or("window operations unavailable")?;
         if self.has_wm(&atoms) {
             // _NET_CLOSE_WINDOW: [timestamp, source indication, ..]
-            self.send_to_wm(window, atoms.net_close_window, [0, 1, 0, 0, 0]);
+            self.send_to_wm(window, atoms.net_close_window, [0, 1, 0, 0, 0])
         } else {
             // ICCCM polite close, the WM_CLOSE analogue. Sent
             // whether or not WM_PROTOCOLS lists it — an app that
@@ -2075,7 +2160,7 @@ impl X11Capture {
                 atoms.wm_protocols,
                 [atoms.wm_delete_window, 0, 0, 0, 0],
                 EventMask::NO_EVENT,
-            );
+            )
         }
     }
 
@@ -2085,10 +2170,10 @@ impl X11Capture {
     /// listed (Windows iconic semantics), and every restore path
     /// stamps NormalState back. With a WM the property is the WM's
     /// to write and is never touched here.
-    fn stamp_wm_state(&self, atoms: &Atoms, window: u32, state: u32) {
+    fn stamp_wm_state(&self, atoms: &Atoms, window: u32, state: u32) -> Result<(), String> {
         use x11rb::protocol::xproto::PropMode;
         let bytes: Vec<u8> = [state, 0].iter().flat_map(|v| v.to_ne_bytes()).collect();
-        let _ = self.conn.change_property(
+        check_void(self.conn.change_property(
             PropMode::REPLACE,
             window,
             atoms.wm_state,
@@ -2096,42 +2181,51 @@ impl X11Capture {
             32,
             2,
             &bytes,
-        );
+        ))
     }
 
-    fn switch_to_window(&self, window: u32) {
-        let Some(atoms) = self.atoms else { return };
+    fn switch_to_window(&self, window: u32) -> Result<(), String> {
+        let atoms = self.atoms.ok_or("window operations unavailable")?;
         if self.has_wm(&atoms) {
             // _NET_ACTIVE_WINDOW: [source, timestamp, active, ..];
             // the WM restores iconic windows on this request, the
             // SW_RESTORE-when-iconic leg of the Windows switch.
-            self.send_to_wm(window, atoms.net_active_window, [1, 0, 0, 0, 0]);
+            self.send_to_wm(window, atoms.net_active_window, [1, 0, 0, 0, 0])
         } else {
-            self.stamp_wm_state(&atoms, window, WM_STATE_NORMAL);
-            let _ = self.conn.map_window(window);
-            let _ = self.conn.configure_window(
-                window,
-                &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
+            // Attempt every leg, report the first refusal: a
+            // failed stamp must not skip the map/focus that
+            // actually surfaces the window.
+            let mut result = self.stamp_wm_state(&atoms, window, WM_STATE_NORMAL);
+            result = first_error(result, check_void(self.conn.map_window(window)));
+            result = first_error(
+                result,
+                check_void(self.conn.configure_window(
+                    window,
+                    &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
+                )),
             );
-            let _ = self
-                .conn
-                .set_input_focus(InputFocus::PARENT, window, x11rb::CURRENT_TIME);
-            let _ = self.conn.flush();
+            first_error(
+                result,
+                check_void(self.conn.set_input_focus(
+                    InputFocus::PARENT,
+                    window,
+                    x11rb::CURRENT_TIME,
+                )),
+            )
         }
     }
 
-    fn set_window_state(&self, window: u32, state: i32) {
-        let Some(atoms) = self.atoms else { return };
+    fn set_window_state(&self, window: u32, state: i32) -> Result<(), String> {
+        let atoms = self.atoms.ok_or("window operations unavailable")?;
         let wm = self.has_wm(&atoms);
         match state {
             1 => {
                 if wm {
                     // ICCCM WM_CHANGE_STATE -> IconicState.
-                    self.send_to_wm(window, atoms.wm_change_state, [3, 0, 0, 0, 0]);
+                    self.send_to_wm(window, atoms.wm_change_state, [3, 0, 0, 0, 0])
                 } else {
-                    self.stamp_wm_state(&atoms, window, WM_STATE_ICONIC);
-                    let _ = self.conn.unmap_window(window);
-                    let _ = self.conn.flush();
+                    let result = self.stamp_wm_state(&atoms, window, WM_STATE_ICONIC);
+                    first_error(result, check_void(self.conn.unmap_window(window)))
                 }
             }
             2 => {
@@ -2144,62 +2238,75 @@ impl X11Capture {
                             atoms.net_wm_state_maximized_vert,
                             atoms.net_wm_state_maximized_horz,
                         ),
-                    );
+                    )
                 } else if let Some(screen) = self.conn.setup().roots.get(self.screen_num) {
-                    self.stamp_wm_state(&atoms, window, WM_STATE_NORMAL);
-                    let _ = self.conn.map_window(window);
-                    let _ = self.conn.configure_window(
-                        window,
-                        &ConfigureWindowAux::new()
-                            .x(0)
-                            .y(0)
-                            .width(u32::from(screen.width_in_pixels))
-                            .height(u32::from(screen.height_in_pixels)),
-                    );
-                    let _ = self.conn.flush();
+                    let mut result = self.stamp_wm_state(&atoms, window, WM_STATE_NORMAL);
+                    result = first_error(result, check_void(self.conn.map_window(window)));
+                    first_error(
+                        result,
+                        check_void(
+                            self.conn.configure_window(
+                                window,
+                                &ConfigureWindowAux::new()
+                                    .x(0)
+                                    .y(0)
+                                    .width(u32::from(screen.width_in_pixels))
+                                    .height(u32::from(screen.height_in_pixels)),
+                            ),
+                        ),
+                    )
+                } else {
+                    Err("no root window".to_string())
                 }
             }
             _ => {
-                if wm {
-                    self.send_to_wm(
+                let mut result = if wm {
+                    let result = self.send_to_wm(
                         window,
                         atoms.net_wm_state,
                         net_wm_state_data(0, atoms.net_wm_state_hidden, 0),
                     );
-                    self.send_to_wm(
-                        window,
-                        atoms.net_wm_state,
-                        net_wm_state_data(
-                            0,
-                            atoms.net_wm_state_maximized_vert,
-                            atoms.net_wm_state_maximized_horz,
+                    first_error(
+                        result,
+                        self.send_to_wm(
+                            window,
+                            atoms.net_wm_state,
+                            net_wm_state_data(
+                                0,
+                                atoms.net_wm_state_maximized_vert,
+                                atoms.net_wm_state_maximized_horz,
+                            ),
                         ),
-                    );
+                    )
                 } else {
-                    self.stamp_wm_state(&atoms, window, WM_STATE_NORMAL);
-                }
-                let _ = self.conn.map_window(window);
-                let _ = self.conn.flush();
+                    self.stamp_wm_state(&atoms, window, WM_STATE_NORMAL)
+                };
+                result = first_error(result, check_void(self.conn.map_window(window)));
+                result
             }
         }
     }
 
-    fn move_resize(&self, window: u32, rect: Rect) {
-        let Some(atoms) = self.atoms else { return };
+    fn move_resize(&self, window: u32, rect: Rect) -> Result<(), String> {
+        let atoms = self.atoms.ok_or("window operations unavailable")?;
         if self.has_wm(&atoms) {
-            self.send_to_wm(window, atoms.net_moveresize_window, moveresize_data(rect));
+            self.send_to_wm(window, atoms.net_moveresize_window, moveresize_data(rect))
         } else {
-            self.stamp_wm_state(&atoms, window, WM_STATE_NORMAL);
-            let _ = self.conn.map_window(window);
-            let _ = self.conn.configure_window(
-                window,
-                &ConfigureWindowAux::new()
-                    .x(clamp_x11_coord(rect.left))
-                    .y(clamp_x11_coord(rect.top))
-                    .width(clamp_x11_size(rect.width()))
-                    .height(clamp_x11_size(rect.height())),
-            );
-            let _ = self.conn.flush();
+            let mut result = self.stamp_wm_state(&atoms, window, WM_STATE_NORMAL);
+            result = first_error(result, check_void(self.conn.map_window(window)));
+            first_error(
+                result,
+                check_void(
+                    self.conn.configure_window(
+                        window,
+                        &ConfigureWindowAux::new()
+                            .x(clamp_x11_coord(rect.left))
+                            .y(clamp_x11_coord(rect.top))
+                            .width(clamp_x11_size(rect.width()))
+                            .height(clamp_x11_size(rect.height())),
+                    ),
+                ),
+            )
         }
     }
 }
@@ -2310,6 +2417,27 @@ fn clamp_x11_coord(v: i32) -> i32 {
 
 fn clamp_x11_size(v: i32) -> u32 {
     v.clamp(1, i32::from(u16::MAX)) as u32
+}
+
+/// Checked form of a void X11 request: surface the server's
+/// refusal (dead window, lost connection) instead of discarding
+/// it like the unchecked form does.
+fn check_void(
+    cookie: Result<x11rb::cookie::VoidCookie<'_, RustConnection>, x11rb::errors::ConnectionError>,
+) -> Result<(), String> {
+    cookie
+        .map_err(|e| e.to_string())?
+        .check()
+        .map_err(|e| e.to_string())
+}
+
+/// Keep the first failure of a multi-leg window op while still
+/// attempting the remaining legs.
+fn first_error(result: Result<(), String>, next: Result<(), String>) -> Result<(), String> {
+    match result {
+        Err(_) => result,
+        Ok(()) => next,
+    }
 }
 
 fn moveresize_data(rect: Rect) -> [u32; 5] {
@@ -5328,29 +5456,18 @@ impl LinuxHost {
         // Windows `WindowExists` semantics exactly: match against
         // the titles list, invalid regex = false (never a panic
         // on this path, unlike close/switch/move).
-        let Some(titles) = self.with_x11(|x| {
-            x.list_windows()
-                .into_iter()
-                .map(|(_, t)| t)
-                .collect::<Vec<_>>()
-        }) else {
-            // No X11 enumeration at all (Wayland-native/headless):
-            // distinguish from "no windows open" — IF WINDOW EXISTS
-            // is always false here and WAIT FOR WINDOW (appear) with
-            // timeout 0 hangs until stop while the strip just says
-            // "Playing...". Queue a GUI warning once per kind; the
-            // wait polls this every 500 ms, dedup keeps it to one.
-            if !is_stopped() {
-                self.warn_backend(
-                    "window-lookup-unavailable",
-                    "window title lookup is unavailable in this session \
-                 (Wayland-native/headless) — IF WINDOW EXISTS always \
-                 reports false and WAIT FOR WINDOW (appear) can only \
-                 end via its timeout or playback stop; enable \
-                     XWayland or use an X11 session"
-                        .to_string(),
-                );
-            }
+        let Some(titles) = self
+            .with_x11(|x| {
+                x.window_ops_available().then(|| {
+                    x.list_windows()
+                        .into_iter()
+                        .map(|(_, t)| t)
+                        .collect::<Vec<_>>()
+                })
+            })
+            .flatten()
+        else {
+            self.warn_window_lookup_unavailable(is_stopped);
             return false;
         };
         crate::command::window_exists_in_titles_warned(
@@ -6128,7 +6245,13 @@ impl PlatformHost for LinuxHost {
         }
     }
     fn window_titles(&self) -> Vec<String> {
-        match self.with_x11(|x| x.list_windows().into_iter().map(|(_, t)| t).collect()) {
+        match self
+            .with_x11(|x| {
+                x.window_ops_available()
+                    .then(|| x.list_windows().into_iter().map(|(_, t)| t).collect())
+            })
+            .flatten()
+        {
             Some(titles) => titles,
             None => {
                 // No X11 enumeration (Wayland-native/headless): the
@@ -6150,11 +6273,27 @@ impl PlatformHost for LinuxHost {
         }
     }
     fn foreground_window_title(&self) -> Option<String> {
-        self.with_x11(|x| {
+        // IF WINDOW IN FOCUS is the playback caller: no usable
+        // enumeration must warn unavailable like IF WINDOW
+        // EXISTS, not silently report "not in focus" forever.
+        // A connected X11 with simply no foreground window is
+        // `Some(None)` and stays silent.
+        match self.with_x11(|x| {
+            if !x.window_ops_available() {
+                return None;
+            }
             let atoms = x.atoms?;
-            x.title_of(&atoms, x.foreground_window()?)
-        })
-        .flatten()
+            Some(match x.foreground_window() {
+                Some(w) => x.title_of(&atoms, w),
+                None => None,
+            })
+        }) {
+            Some(Some(title)) => title,
+            Some(None) | None => {
+                self.warn_window_lookup_unavailable(&|| false);
+                None
+            }
+        }
     }
     fn window_exists(&self, title: &str, treat_as_regex: bool) -> bool {
         // Edit-dialog Test surface: step-limit abort keeps the
@@ -6201,20 +6340,17 @@ impl PlatformHost for LinuxHost {
                 self.warn_backend(key, msg);
             }
         };
-        if self
-            .with_x11(|x| {
-                if let Some(w) = x.find_window(title, treat_as_regex, Some(&warn), is_stopped) {
-                    // Re-check after enumeration: no close after abort.
-                    if !is_stopped() {
-                        x.close_window(w);
-                    }
-                }
-            })
-            .is_none()
-            && !is_stopped()
-        {
-            self.warn_window_ops_unavailable();
-        }
+        let outcome = self.with_x11(|x| {
+            if !x.window_ops_available() {
+                return WindowOpOutcome::Unavailable;
+            }
+            match x.find_window(title, treat_as_regex, Some(&warn), is_stopped) {
+                // Re-check after enumeration: no close after abort.
+                Some(w) if !is_stopped() => WindowOpOutcome::from_result(x.close_window(w)),
+                _ => WindowOpOutcome::NotFound,
+            }
+        });
+        self.report_window_op("close window", title, outcome, is_stopped);
     }
     fn switch_to_window_by_title(&self, title: &str, treat_as_regex: bool) {
         self.switch_to_window_by_title_stoppable(title, treat_as_regex, &|| false);
@@ -6233,19 +6369,16 @@ impl PlatformHost for LinuxHost {
                 self.warn_backend(key, msg);
             }
         };
-        if self
-            .with_x11(|x| {
-                if let Some(w) = x.find_window(title, treat_as_regex, Some(&warn), is_stopped) {
-                    if !is_stopped() {
-                        x.switch_to_window(w);
-                    }
-                }
-            })
-            .is_none()
-            && !is_stopped()
-        {
-            self.warn_window_ops_unavailable();
-        }
+        let outcome = self.with_x11(|x| {
+            if !x.window_ops_available() {
+                return WindowOpOutcome::Unavailable;
+            }
+            match x.find_window(title, treat_as_regex, Some(&warn), is_stopped) {
+                Some(w) if !is_stopped() => WindowOpOutcome::from_result(x.switch_to_window(w)),
+                _ => WindowOpOutcome::NotFound,
+            }
+        });
+        self.report_window_op("switch to window", title, outcome, is_stopped);
     }
     fn set_window_rect_by_title(
         &self,
@@ -6272,37 +6405,50 @@ impl PlatformHost for LinuxHost {
                 self.warn_backend(key, msg);
             }
         };
-        // Two enumeration passes like the Windows backend / C#
+        // Two enumeration passes like the Windows backend
         // (`SetWindowStateWindowByCaption` then
         // `ResizeWindowByCaption`): the state change can alter
         // stacking, so the rect leg re-finds its window. Each leg
         // re-checks the stop flag after its enumeration, so a
         // stop during either pass suppresses that leg (and the
         // rect leg entirely) instead of moving after the abort.
-        if self
-            .with_x11(|x| {
-                if let Some(w) = x.find_window(title, treat_as_regex, Some(&warn), is_stopped) {
-                    if !is_stopped() {
-                        x.set_window_state(w, state);
-                    }
+        let outcome = self.with_x11(|x| {
+            if !x.window_ops_available() {
+                return WindowOpOutcome::Unavailable;
+            }
+            let state_outcome = match x.find_window(title, treat_as_regex, Some(&warn), is_stopped)
+            {
+                Some(w) if !is_stopped() => {
+                    WindowOpOutcome::from_result(x.set_window_state(w, state))
                 }
-                if let Some(r) = rect {
-                    if !is_stopped() {
-                        if let Some(w) =
-                            x.find_window(title, treat_as_regex, Some(&warn), is_stopped)
-                        {
-                            if !is_stopped() {
-                                x.move_resize(w, r);
-                            }
-                        }
-                    }
+                _ => WindowOpOutcome::NotFound,
+            };
+            let Some(r) = rect else {
+                return state_outcome;
+            };
+            if is_stopped() {
+                return WindowOpOutcome::NotFound;
+            }
+            let rect_outcome = match x.find_window(title, treat_as_regex, Some(&warn), is_stopped) {
+                Some(w) if !is_stopped() => WindowOpOutcome::from_result(x.move_resize(w, r)),
+                _ => WindowOpOutcome::NotFound,
+            };
+            match (state_outcome, rect_outcome) {
+                (WindowOpOutcome::Failed(detail), _) => WindowOpOutcome::Failed(detail),
+                (_, WindowOpOutcome::Failed(detail)) => WindowOpOutcome::Failed(detail),
+                // The window was there for the state leg but gone
+                // for the rect leg: the move never happened, so
+                // this is a refusal to surface, not a success.
+                (WindowOpOutcome::Succeeded, WindowOpOutcome::NotFound) => WindowOpOutcome::Failed(
+                    "the window disappeared before it could be moved".to_string(),
+                ),
+                (WindowOpOutcome::Succeeded, _) | (_, WindowOpOutcome::Succeeded) => {
+                    WindowOpOutcome::Succeeded
                 }
-            })
-            .is_none()
-            && !is_stopped()
-        {
-            self.warn_window_ops_unavailable();
-        }
+                _ => WindowOpOutcome::NotFound,
+            }
+        });
+        self.report_window_op("move window", title, outcome, is_stopped);
     }
     fn window_info_by_title(&self, caption: &str) -> Option<(i32, Rect)> {
         self.with_x11(|x| {
@@ -7244,6 +7390,122 @@ mod tests {
         // Drained + deduped: polling again queues nothing new.
         assert!(!host.window_exists("anything", false));
         assert!(drain_warnings(&host).is_empty());
+    }
+
+    /// X11 connected but atom interning failed (`atoms: None`):
+    /// window enumeration/ops are unavailable, which must warn
+    /// like the no-X11 session instead of looking exactly like
+    /// "window not found" / an empty desktop. `xvfb-run -a cargo
+    /// test -p openrecorder-engine --lib -- --ignored --exact
+    /// backends::linux::tests::window_ops_without_atoms_warn_unavailable_not_not_found`
+    #[test]
+    #[ignore = "needs an X11 DISPLAY (xvfb-run)"]
+    fn window_ops_without_atoms_warn_unavailable_not_not_found() {
+        assert!(std::env::var_os("DISPLAY").is_some(), "DISPLAY required");
+        let (conn, screen_num) = x11rb::connect(None).unwrap();
+        let host = LinuxHost::new();
+        *host.x11.lock().unwrap() = Some(Some(X11Capture {
+            conn,
+            screen_num,
+            atoms: None,
+            xfixes: false,
+        }));
+        host.close_window_by_title("anything", false);
+        host.switch_to_window_by_title("anything", false);
+        host.set_window_rect_by_title("anything", false, 0, Some(Rect::new(0, 0, 10, 10)));
+        assert!(!host.window_exists("anything", false));
+        assert_eq!(host.foreground_window_title(), None);
+        assert!(host.window_titles().is_empty());
+        let warnings = drain_warnings(&host);
+        assert!(
+            warnings.iter().any(|w| w.contains("window operations")),
+            "warnings: {warnings:?}"
+        );
+        assert!(
+            warnings.iter().any(|w| w.contains("window title lookup")),
+            "warnings: {warnings:?}"
+        );
+        assert!(
+            warnings.iter().any(|w| w.contains("window list")),
+            "warnings: {warnings:?}"
+        );
+    }
+
+    #[test]
+    fn window_op_refusal_warns_naming_caption_and_rearms_on_success() {
+        // A found window the X server refuses (died between
+        // enumeration and the op, connection lost) used to be
+        // discarded silently on Linux, unlike Windows/macOS.
+        // The warning names the caption, dedups while failures
+        // repeat, re-arms after a success, and a not-found title
+        // or a stop-racing refusal stays silent.
+        let host = LinuxHost::new();
+        let _ = drain_warnings(&host);
+        host.report_window_op(
+            "close window",
+            "Untitled",
+            Some(WindowOpOutcome::NotFound),
+            &|| false,
+        );
+        assert!(drain_warnings(&host).is_empty());
+        // Stop-racing refusal: silent, dedup slot preserved.
+        host.report_window_op(
+            "close window",
+            "Untitled",
+            Some(WindowOpOutcome::Failed("BadWindow".to_string())),
+            &|| true,
+        );
+        assert!(drain_warnings(&host).is_empty());
+        for _ in 0..2 {
+            host.report_window_op(
+                "close window",
+                "Untitled",
+                Some(WindowOpOutcome::Failed("BadWindow".to_string())),
+                &|| false,
+            );
+        }
+        let warnings = drain_warnings(&host);
+        assert_eq!(warnings.len(), 1, "warnings: {warnings:?}");
+        assert!(
+            warnings[0].contains("close window \"Untitled\" failed: BadWindow"),
+            "warnings: {warnings:?}"
+        );
+        host.report_window_op(
+            "close window",
+            "Untitled",
+            Some(WindowOpOutcome::Succeeded),
+            &|| false,
+        );
+        host.report_window_op(
+            "move window",
+            "Untitled",
+            Some(WindowOpOutcome::Failed("BadWindow".to_string())),
+            &|| false,
+        );
+        let warnings = drain_warnings(&host);
+        assert_eq!(warnings.len(), 1, "warnings: {warnings:?}");
+        assert!(
+            warnings[0].contains("move window \"Untitled\" failed"),
+            "warnings: {warnings:?}"
+        );
+    }
+
+    /// Checked window ops against a dead window id must report
+    /// the server refusal instead of discarding it. Bare Xvfb
+    /// has no WM, so the ops address the window directly.
+    /// `xvfb-run -a cargo test -p openrecorder-engine --lib --
+    /// --ignored --exact
+    /// backends::linux::tests::window_ops_on_dead_window_report_refusal`
+    #[test]
+    #[ignore = "needs an X11 DISPLAY (xvfb-run, no WM)"]
+    fn window_ops_on_dead_window_report_refusal() {
+        assert!(std::env::var_os("DISPLAY").is_some(), "DISPLAY required");
+        let x = connect_x11().expect("connect to Xvfb");
+        let dead = 0x00ff_ffff;
+        assert!(x.close_window(dead).is_err());
+        assert!(x.switch_to_window(dead).is_err());
+        assert!(x.set_window_state(dead, 0).is_err());
+        assert!(x.move_resize(dead, Rect::new(0, 0, 10, 10)).is_err());
     }
 
     #[test]
