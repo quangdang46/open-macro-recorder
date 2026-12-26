@@ -7,6 +7,23 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-26 (merged head
+  07a3a106, targeted green `-j1`: ui if_clip 3/0 under
+  Xvfb, app cli:: 37/0): the IF CLIPBOARD dialog no
+  longer wedges OK on a stored empty compared text
+  outside EMPTY mode (a real condition playback
+  honours) on untouched OK or a NOT-only toggle,
+  while fresh blank text and mode switches still
+  reject; the CLI no longer answers an exact
+  `--play=value` in the wrong position with
+  "did you mean '--play'?", while near-miss
+  suggestions and no-value-flag errors are unchanged.
+  Residuals: wrong-position error is still generic
+  unknown-argument wording; IF CLIPBOARD GreaterThan
+  accepts non-numeric text that can never match;
+  DOC-20, maintainer decisions, glyph/halftone
+  oracle.
+
+- Two more audit slices merged 2026-12-26 (merged head
   886b5232, targeted green `-j1` under Xvfb: ui
   delay_/wait_user_untouched/file_path_dialogs 16/0,
   engine file_exists_nul 1/0): the DELAY dialog no
