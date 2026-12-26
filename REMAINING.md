@@ -7,6 +7,29 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-27 (merged head
+  41fb407d, targeted green `-j1` on merged head: engine
+  lib enumeration_failure+proc 40/0; slices also ran
+  windows-gnu check, fail-first seam test): headless
+  Windows process enumeration failure (Toolhelp32) fell
+  through trait defaults and collapsed to the
+  invalid-regex result in IF PROCESS EXISTS playback;
+  it now panics naming the searched process, distinct
+  from not-found and from an invalid pattern, with the
+  Test-button variant reporting could-not-determine.
+  Linux /proc scan failure (unreadable/missing root,
+  unreadable comm, hidepid restriction) read as plain
+  not-found / silently empty picker; it is now distinct
+  from not-found and invalid pattern on playback, WAIT,
+  Test-button and picker (warn-once) legs, GUI and
+  headless, while a match found before a partway
+  failure still counts and vanished-mid-scan pids still
+  skip silently. Residuals: real Windows/hidepid
+  desktop runtime unverified (DOC-20); hidepid
+  detection needs a readable mounts file; full ui lib
+  suite not run (targeted only); DOC-20; maintainer
+  decisions, glyph/halftone oracle.
+
+- Two more audit slices merged 2026-12-27 (merged head
   10729fec, targeted green `-j1` on merged head: engine
   lib macos_pure 29/0, ui lib nul 16/0; slices also ran
   aarch64-apple-darwin check, ui trailing-NUL 4/0):
