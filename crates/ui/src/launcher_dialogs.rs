@@ -244,6 +244,19 @@ impl HotkeyDraft {
         // never writes the garbage spelling onto the entry (the
         // store load/save heal the same way).
         sanitize_entry_path(&mut path);
+        // A trailing-separator spelling of an existing macro file
+        // (`a.mcr/`, `a.mcr/.` — typed, pasted, or loaded from
+        // the store) stats as ENOTDIR, so OK rejected a file that
+        // was right there and a stored entry spelled that way
+        // could neither replay nor be OK'd untouched. Heal to
+        // the file it names, like the read-side path resolution
+        // elsewhere; only when the healed spelling really is a
+        // file, so a directory or missing name keeps its exact
+        // spelling (and its invalid verdict).
+        let healed = heal_trailing_separator_path(&path);
+        if healed.as_os_str() != path.as_os_str() && healed.is_file() {
+            path = healed;
+        }
         path
     }
 
@@ -299,7 +312,91 @@ pub fn macro_path_valid(path: &str) -> bool {
 /// timeout-as-invalid verdict would reject a macro on a merely
 /// slow share with the "valid path" message.
 fn macro_path_valid_path(path: &Path) -> bool {
-    !path.to_string_lossy().trim().is_empty() && path.is_file()
+    !path.to_string_lossy().trim().is_empty()
+        && (path.is_file() || heal_trailing_separator_path(path).is_file())
+}
+
+/// Lexically strip trailing separators (and a trailing
+/// separator+`.` ) from a path spelling: `a.mcr/`, `a.mcr//` and
+/// `a.mcr/.` all become `a.mcr`. Roots keep their separator
+/// (`/`, `//`, a Windows drive root) — there it is the path.
+/// Off Windows only `/` is a separator, so a literal
+/// backslash-named file keeps its name. Verbatim throughout: a
+/// non-UTF-8 name heals by its native units, never through the
+/// lossy spelling. Purely lexical, probes nothing; callers
+/// decide whether the healed spelling may replace the spelled
+/// one (see [`HotkeyDraft::effective_path`]).
+fn heal_trailing_separator_path(path: &Path) -> PathBuf {
+    fn is_separator(unit: u32) -> bool {
+        unit == u32::from(b'/') || (cfg!(windows) && unit == u32::from(b'\\'))
+    }
+    fn heal_units(units: &mut Vec<u32>) {
+        loop {
+            if units.len() > 1 && is_separator(*units.last().unwrap()) {
+                let trimmed = &units[..units.len() - 1];
+                // Keep a root's separator: all-separator (`//`),
+                // or a drive root (`C:` left behind by `C:\\`).
+                if trimmed.iter().all(|&u| is_separator(u))
+                    || (trimmed.len() == 2 && trimmed[1] == u32::from(b':'))
+                {
+                    break;
+                }
+                units.pop();
+                continue;
+            }
+            if units.len() > 2
+                && *units.last().unwrap() == u32::from(b'.')
+                && is_separator(units[units.len() - 2])
+            {
+                let trimmed = &units[..units.len() - 2];
+                // A drive root's `.` (`C:\\.`) stays: healing it
+                // would leave the drive-relative `C:`.
+                if trimmed.len() == 2 && trimmed[1] == u32::from(b':') {
+                    break;
+                }
+                units.truncate(units.len() - 2);
+                continue;
+            }
+            break;
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+        let mut units: Vec<u32> = path
+            .as_os_str()
+            .as_bytes()
+            .iter()
+            .map(|&b| u32::from(b))
+            .collect();
+        heal_units(&mut units);
+        let bytes: Vec<u8> = units.iter().map(|&u| u as u8).collect();
+        PathBuf::from(std::ffi::OsString::from_vec(bytes))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        let mut units: Vec<u32> = path.as_os_str().encode_wide().map(u32::from).collect();
+        heal_units(&mut units);
+        let wide: Vec<u16> = units.iter().map(|&u| u as u16).collect();
+        PathBuf::from(std::ffi::OsString::from_wide(&wide))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        match path.to_str() {
+            Some(text) => {
+                let mut units: Vec<u32> = text.chars().map(u32::from).collect();
+                heal_units(&mut units);
+                PathBuf::from(
+                    units
+                        .iter()
+                        .filter_map(|&u| char::from_u32(u))
+                        .collect::<String>(),
+                )
+            }
+            None => path.to_path_buf(),
+        }
+    }
 }
 
 /// Spelling persisted for a validated macro path: absolutize a
@@ -5013,6 +5110,79 @@ mod tests {
             };
             assert_eq!(d.commit(&mut e), Ok(()));
             assert_eq!(e.path, p);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Renaming an entry by typing (or loading from the store) a
+    /// trailing-separator spelling of an existing macro file —
+    /// `a.mcr/`, `a.mcr//`, `a.mcr/.` — must commit the file it
+    /// names, like the read-side path resolution elsewhere: the
+    /// spelled form stats as ENOTDIR, so OK used to reject a file
+    /// that was right there, and a stored entry spelled that way
+    /// could neither replay nor be OK'd untouched. The healed
+    /// spelling is what stores (the replay gate stats the stored
+    /// path). A trailing separator on a directory or a missing
+    /// name stays invalid and is not rewritten by the failed-OK
+    /// unchecked assignment.
+    #[test]
+    fn commit_accepts_trailing_separator_macro_path_spelling() {
+        let dir = temp_dir("trailing-sep");
+        let mcr = dir.join("ok.mcr");
+        fs::write(&mcr, "x").unwrap();
+        let p = mcr.to_string_lossy().to_string();
+        for spelling in [format!("{p}/"), format!("{p}//"), format!("{p}/.")] {
+            let mut e = entry();
+            e.enabled = false;
+            e.extra.insert("Future".into(), serde_json::json!(1));
+            let d = HotkeyDraft {
+                path: spelling.clone(),
+                vk: 0x59,
+                modifier: MOD_CTRL,
+                verbatim_path: None,
+                verbatim_display: None,
+            };
+            assert_eq!(d.commit(&mut e), Ok(()), "commit {spelling:?}");
+            assert_eq!(e.path, mcr, "stored spelling for {spelling:?}");
+            assert!(e.macro_file_exists(), "replay gate for {spelling:?}");
+            assert!(!e.enabled, "enabled untouched for {spelling:?}");
+            assert_eq!(e.extra.get("Future"), Some(&serde_json::json!(1)));
+            assert!(macro_path_valid(&spelling), "helper {spelling:?}");
+        }
+        // An untouched stored entry spelled with a trailing
+        // separator OKs and stores the healed spelling.
+        let mut stored = entry();
+        stored.path = PathBuf::from(format!("{p}/"));
+        let mut target = entry();
+        assert_eq!(HotkeyDraft::from_entry(&stored).commit(&mut target), Ok(()));
+        assert_eq!(target.path, mcr);
+        // Directory / missing names keep the invalid verdict and
+        // their exact spelling on the failed-OK assignment.
+        for spelling in [
+            format!("{}/", dir.display()),
+            format!("{}/", dir.join("nope.mcr").display()),
+        ] {
+            let d = HotkeyDraft {
+                path: spelling.clone(),
+                vk: 0x59,
+                modifier: MOD_CTRL,
+                verbatim_path: None,
+                verbatim_display: None,
+            };
+            let mut e = entry();
+            assert_eq!(
+                d.commit(&mut e),
+                Err(INVALID_PATH_MESSAGE),
+                "commit {spelling:?}"
+            );
+            let mut unchecked = entry();
+            d.apply_unchecked(&mut unchecked);
+            assert_eq!(
+                unchecked.path,
+                PathBuf::from(&spelling),
+                "apply_unchecked {spelling:?}"
+            );
+            assert!(!macro_path_valid(&spelling), "helper {spelling:?}");
         }
         let _ = fs::remove_dir_all(&dir);
     }
