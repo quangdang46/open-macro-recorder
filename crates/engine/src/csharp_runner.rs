@@ -253,8 +253,8 @@ fn dotnet_candidates() -> Vec<PathBuf> {
         "dotnet"
     };
     let mut candidates = Vec::new();
-    if let Some(root) = std::env::var_os("DOTNET_ROOT").filter(|v| !v.is_empty()) {
-        candidates.push(PathBuf::from(root).join(exe_name));
+    if let Some(candidate) = env_rooted_candidate(std::env::var_os("DOTNET_ROOT"), &[exe_name]) {
+        candidates.push(candidate);
     }
     #[cfg(target_os = "macos")]
     {
@@ -271,17 +271,38 @@ fn dotnet_candidates() -> Vec<PathBuf> {
     #[cfg(windows)]
     {
         for var in ["ProgramFiles", "ProgramFiles(x86)"] {
-            if let Some(root) = std::env::var_os(var).filter(|v| !v.is_empty()) {
-                candidates.push(PathBuf::from(root).join("dotnet").join(exe_name));
+            if let Some(candidate) =
+                env_rooted_candidate(std::env::var_os(var), &["dotnet", exe_name])
+            {
+                candidates.push(candidate);
             }
         }
     }
     // The install-script location (`~/.dotnet`).
     let home_var = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
-    if let Some(home) = std::env::var_os(home_var).filter(|v| !v.is_empty()) {
-        candidates.push(PathBuf::from(home).join(".dotnet").join(exe_name));
+    if let Some(candidate) =
+        env_rooted_candidate(std::env::var_os(home_var), &[".dotnet", exe_name])
+    {
+        candidates.push(candidate);
     }
     candidates
+}
+
+/// A `dotnet` candidate rooted at an environment-provided base
+/// directory (`DOTNET_ROOT`, `ProgramFiles`, `HOME`/
+/// `USERPROFILE`), or `None` when the value is unset, empty or
+/// relative. A relative base would name an executable under
+/// whatever directory the probe happens to run from — and the
+/// resolved candidate is handed to build/run children whose
+/// working directory is the throwaway project, so it could
+/// execute a namesake planted there instead of the installed
+/// SDK (the same rule the base-dir lookups apply to `HOME`).
+fn env_rooted_candidate(root: Option<std::ffi::OsString>, parts: &[&str]) -> Option<PathBuf> {
+    let mut candidate = root.map(PathBuf::from).filter(|p| p.is_absolute())?;
+    for part in parts {
+        candidate.push(part);
+    }
+    Some(candidate)
 }
 
 /// The `dotnet` child currently running (probe/build/run) and the
@@ -3564,6 +3585,26 @@ mod tests {
             Some(((8, 0, 404), None))
         );
         assert!(parse_sdk_line("garbage").is_none());
+    }
+
+    #[test]
+    fn env_rooted_candidate_ignores_relative_home() {
+        use std::ffi::OsString;
+        assert_eq!(
+            env_rooted_candidate(Some(OsString::from("/home/tester")), &[".dotnet", "dotnet"]),
+            Some(PathBuf::from("/home/tester/.dotnet/dotnet"))
+        );
+        // Relative/empty HOME counts as missing: the candidate
+        // must never name an executable under the launch (or
+        // throwaway-project) directory.
+        for rel in ["home/tester", ".", ""] {
+            assert_eq!(
+                env_rooted_candidate(Some(OsString::from(rel)), &[".dotnet", "dotnet"]),
+                None,
+                "{rel:?}"
+            );
+        }
+        assert_eq!(env_rooted_candidate(None, &["dotnet"]), None);
     }
 
     #[test]

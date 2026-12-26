@@ -715,6 +715,36 @@ fn start_portal_settings_watcher() {
     });
 }
 
+/// The per-user config directory the Linux theme probes read
+/// (`$XDG_CONFIG_HOME`, else `~/.config`), or `None` when neither
+/// is absolute: a relative `XDG_CONFIG_HOME` is invalid per the
+/// XDG spec, and a relative (or empty) `HOME` would root the
+/// probe under the launch directory, where a stray
+/// `gtk-3.0/settings.ini`/`kdeglobals` could flip the caption
+/// theme (the same rule the base-dir lookups apply).
+#[cfg(target_os = "linux")]
+fn linux_config_dir() -> Option<std::path::PathBuf> {
+    linux_config_dir_from(
+        std::env::var_os("XDG_CONFIG_HOME").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+    )
+}
+
+/// Pure core of [`linux_config_dir`].
+#[cfg(any(target_os = "linux", test))]
+fn linux_config_dir_from(
+    xdg_config_home: Option<&std::ffi::OsStr>,
+    home: Option<&std::ffi::OsStr>,
+) -> Option<std::path::PathBuf> {
+    xdg_config_home
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| {
+            home.filter(|h| std::path::Path::new(h).is_absolute())
+                .map(|h| std::path::PathBuf::from(h).join(".config"))
+        })
+}
+
 /// Linux has no single dark-mode API: GNOME exposes
 /// `org.gnome.desktop.interface color-scheme`, GTK honours the
 /// `GTK_THEME` override and `gtk-application-prefer-dark-theme` in
@@ -733,10 +763,7 @@ fn linux_dark_mode() -> bool {
     if gsettings_prefers_dark() {
         return true;
     }
-    let config = std::env::var_os("XDG_CONFIG_HOME")
-        .map(std::path::PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config")));
+    let config = linux_config_dir();
     let Some(config) = config else {
         return false;
     };
@@ -826,10 +853,7 @@ fn linux_high_contrast() -> Option<bool> {
         // `HighContrast` theme unless a dark scheme is also on.
         return Some(linux_dark_mode());
     }
-    let config = std::env::var_os("XDG_CONFIG_HOME")
-        .map(std::path::PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config")));
+    let config = linux_config_dir();
     let config = config?;
     for ini in ["gtk-4.0/settings.ini", "gtk-3.0/settings.ini"] {
         if let Ok(text) = std::fs::read_to_string(config.join(ini)) {
@@ -3186,6 +3210,34 @@ fn force_light_appearance_inner() {}
 mod tests {
     use super::*;
     use openrecorder_engine::HotkeyModifiers;
+
+    #[test]
+    fn linux_config_dir_from_ignores_relative_home_and_xdg() {
+        use std::ffi::OsStr;
+        assert_eq!(
+            linux_config_dir_from(None, Some(OsStr::new("/home/tester"))),
+            Some(std::path::PathBuf::from("/home/tester/.config"))
+        );
+        assert_eq!(
+            linux_config_dir_from(Some(OsStr::new("/xdg")), Some(OsStr::new("home/tester"))),
+            Some(std::path::PathBuf::from("/xdg"))
+        );
+        // Relative HOME (with no absolute XDG override) is missing,
+        // not a cwd-relative config probe.
+        for rel in ["home/tester", ".", ""] {
+            assert_eq!(
+                linux_config_dir_from(None, Some(OsStr::new(rel))),
+                None,
+                "{rel:?}"
+            );
+            assert_eq!(
+                linux_config_dir_from(Some(OsStr::new("rel/xdg")), Some(OsStr::new(rel))),
+                None,
+                "{rel:?}"
+            );
+        }
+        assert_eq!(linux_config_dir_from(None, None), None);
+    }
 
     fn settings() -> Settings {
         Settings::default()

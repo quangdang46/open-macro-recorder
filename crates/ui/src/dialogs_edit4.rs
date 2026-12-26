@@ -1324,6 +1324,16 @@ mod ras_pbk {
         }
     }
 
+    /// An environment-rooted base directory, or `None` when the
+    /// value is unset, empty or relative: joining the pbk suffix
+    /// onto a relative `HOME`/`APPDATA`/`XDG_CONFIG_HOME` would
+    /// probe under whatever directory the app was launched from,
+    /// where a stray `rasphone.pbk` could inject connection names
+    /// (the same rule the base-dir lookups apply).
+    pub(super) fn absolute_env_dir(value: Option<std::ffi::OsString>) -> Option<PathBuf> {
+        value.map(PathBuf::from).filter(|p| p.is_absolute())
+    }
+
     /// The two pbk locations `GetRASConnectionsFromFile` enumerates, in
     /// the specified order: `SHGetSpecialFolderPath(CSIDL_COMMON_APPDATA)` first,
     /// then `Environment.SpecialFolder.ApplicationData`.
@@ -1344,39 +1354,31 @@ mod ras_pbk {
             .join("rasphone.pbk");
         #[cfg(windows)]
         {
-            let program_data = std::env::var_os("ProgramData")
-                .map(PathBuf::from)
+            let program_data = absolute_env_dir(std::env::var_os("ProgramData"))
                 .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
-            let appdata = std::env::var_os("APPDATA")
-                .map(PathBuf::from)
-                .or_else(|| {
-                    std::env::var_os("USERPROFILE")
-                        .map(|u| PathBuf::from(u).join(r"AppData\Roaming"))
-                })
+            let appdata = absolute_env_dir(std::env::var_os("APPDATA")).or_else(|| {
+                absolute_env_dir(std::env::var_os("USERPROFILE"))
+                    .map(|u| u.join(r"AppData\Roaming"))
+            })
                 .unwrap_or_else(|| PathBuf::from(r"C:\Users\Default\AppData\Roaming"));
             vec![program_data.join(&rel), appdata.join(&rel)]
         }
         #[cfg(target_os = "macos")]
         {
             let mut paths = vec![PathBuf::from("/Library/Application Support").join(&rel)];
-            if let Some(home) = std::env::var_os("HOME") {
-                paths.push(
-                    PathBuf::from(home)
-                        .join("Library")
-                        .join("Application Support")
-                        .join(&rel),
-                );
+            if let Some(home) = absolute_env_dir(std::env::var_os("HOME")) {
+                paths.push(home.join("Library").join("Application Support").join(&rel));
             }
             paths
         }
         #[cfg(all(unix, not(target_os = "macos")))]
         {
             let common = std::env::var_os("XDG_CONFIG_DIRS")
-                .and_then(|v| std::env::split_paths(&v).next().map(PathBuf::from))
+                .and_then(|v| std::env::split_paths(&v).find(|d| d.is_absolute()))
                 .unwrap_or_else(|| PathBuf::from("/etc/xdg"));
-            let user = std::env::var_os("XDG_CONFIG_HOME")
-                .map(PathBuf::from)
-                .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")));
+            let user = absolute_env_dir(std::env::var_os("XDG_CONFIG_HOME")).or_else(|| {
+                absolute_env_dir(std::env::var_os("HOME")).map(|h| h.join(".config"))
+            });
             let mut paths = vec![common.join(&rel)];
             if let Some(u) = user {
                 paths.push(u.join(&rel));
@@ -6354,6 +6356,25 @@ mod tests {
     }
 
     // -- rasphone.pbk INI section enumeration (IniHelper.EnumSections) ----
+
+    #[test]
+    fn ras_pbk_absolute_env_dir_ignores_relative_home() {
+        use std::ffi::OsString;
+        assert_eq!(
+            ras_pbk::absolute_env_dir(Some(OsString::from("/home/tester"))),
+            Some(std::path::PathBuf::from("/home/tester"))
+        );
+        // Relative/empty HOME counts as missing, never a
+        // cwd-relative pbk probe.
+        for rel in ["home/tester", ".", ""] {
+            assert_eq!(
+                ras_pbk::absolute_env_dir(Some(OsString::from(rel))),
+                None,
+                "{rel:?}"
+            );
+        }
+        assert_eq!(ras_pbk::absolute_env_dir(None), None);
+    }
 
     #[test]
     fn ras_pbk_enum_sections_basic() {

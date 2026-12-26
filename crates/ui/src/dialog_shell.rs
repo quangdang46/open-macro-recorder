@@ -2319,6 +2319,35 @@ pub fn save_file_dialog(
         .flatten()
 }
 
+/// The path the fallback entry starts with: the caller's
+/// directory, else `HOME`, plus the file name (or a trailing
+/// separator on save). A relative (or empty) `HOME` counts as
+/// missing — seeding the entry with it would pre-fill a
+/// cwd-relative path, so accepting the seed would open/save
+/// under whatever directory the app was launched from instead
+/// of the user's home (the same rule the base-dir lookups
+/// apply). The caller's directory is the user's own current
+/// folder and passes through as given.
+fn fallback_initial_path(
+    directory: Option<&Path>,
+    home: Option<&std::ffi::OsStr>,
+    file_name: Option<&str>,
+    save: bool,
+) -> PathBuf {
+    let mut initial = directory
+        .map(Path::to_path_buf)
+        .or_else(|| home.filter(|h| Path::new(h).is_absolute()).map(PathBuf::from))
+        .unwrap_or_default();
+    if let Some(name) = file_name {
+        initial.push(name);
+    } else if save {
+        // A trailing separator makes the intended directory obvious
+        // and leaves the cursor where the file name goes.
+        initial.push("");
+    }
+    initial
+}
+
 fn fallback_file_dialog(
     filters: &[(&str, &[&str])],
     directory: Option<&Path>,
@@ -2345,17 +2374,8 @@ fn fallback_file_dialog(
             if save { "save" } else { "open" }
         )
     };
-    let mut initial = directory
-        .map(Path::to_path_buf)
-        .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
-        .unwrap_or_default();
-    if let Some(name) = file_name {
-        initial.push(name);
-    } else if save {
-        // A trailing separator makes the intended directory obvious
-        // and leaves the cursor where the file name goes.
-        initial.push("");
-    }
+    let initial =
+        fallback_initial_path(directory, std::env::var_os("HOME").as_deref(), file_name, save);
     // No overwrite prompt here: the save callers run
     // `confirm_save_overwrite` on the FINAL path (after the
     // `DefaultExt` append), which prompts through the fallback
@@ -7357,6 +7377,44 @@ pub fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fallback_initial_path_ignores_relative_home() {
+        use std::ffi::OsStr;
+        // Absolute HOME seeds as before.
+        assert_eq!(
+            fallback_initial_path(None, Some(OsStr::new("/home/tester")), Some("a.mcr"), true),
+            PathBuf::from("/home/tester/a.mcr")
+        );
+        assert_eq!(
+            fallback_initial_path(None, Some(OsStr::new("/home/tester")), None, true),
+            PathBuf::from("/home/tester/")
+        );
+        // Relative/empty HOME counts as missing: no cwd-relative
+        // seed is pre-filled.
+        for rel in ["home/tester", ".", ""] {
+            assert_eq!(
+                fallback_initial_path(None, Some(OsStr::new(rel)), Some("a.mcr"), true),
+                PathBuf::from("a.mcr"),
+                "{rel:?}"
+            );
+            assert_eq!(
+                fallback_initial_path(None, Some(OsStr::new(rel)), None, false),
+                PathBuf::new(),
+                "{rel:?}"
+            );
+        }
+        // The caller's own directory wins over HOME either way.
+        assert_eq!(
+            fallback_initial_path(
+                Some(Path::new("/docs")),
+                Some(OsStr::new("home/tester")),
+                None,
+                false
+            ),
+            PathBuf::from("/docs")
+        );
+    }
 
     #[test]
     fn schedule_dialog_entry_keeps_macro_path_verbatim() {
