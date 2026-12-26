@@ -7,6 +7,32 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-27 (merged head
+  10729fec, targeted green `-j1` on merged head: engine
+  lib macos_pure 29/0, ui lib nul 16/0; slices also ran
+  aarch64-apple-darwin check, ui trailing-NUL 4/0):
+  macOS process enumeration failure (sysctl) was caught
+  and collapsed to the invalid-regex result, so
+  IF PROCESS EXISTS blamed the pattern; enumeration
+  failure is now distinct from not-found and from an
+  invalid pattern, naming the searched process, the
+  picker list degrades with a warn-once instead of
+  panicking, and headless macOS gets its own checked
+  playback leg. UI dialogs still refused trailing NUL
+  on the stale premise it is unrepresentable; fields
+  whose writer shields it (TYPE TEXT, MESSAGE BOX,
+  IF MESSAGE, SET CLIPBOARD prompt, TYPE DATE,
+  RUN CSHARP) now accept it, LABEL/GOTO keep an
+  accurate refusal (unshielded prefix / never matches),
+  and RASCONNECT now refuses an interior NUL at edit
+  time instead of erroring at playback. Residuals:
+  real macOS runtime unverified (DOC-20); headless
+  Windows has the same invalid-regex collapse shape
+  (next candidate); Linux /proc scan failure still
+  reads as not-found; full ui lib suite not run
+  (targeted only); DOC-20; maintainer decisions,
+  glyph/halftone oracle.
+
+- Two more audit slices merged 2026-12-27 (merged head
   3224a75f, targeted green `-j1` on merged head: engine
   lib enumeration_failure 3/0, app compile-bin
   oversize_compile 1/0; slices also ran windows_pure
