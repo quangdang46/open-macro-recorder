@@ -51,8 +51,8 @@ use xcap::Monitor;
 use crate::backends::pixel_rgb_from_located_capture;
 use crate::command::{fold_case_simple, like, window_exists_in_titles_warned};
 use crate::host::{
-    bounded_warning_line, warning_line, ClipboardTextRead, InputWatch, PlatformHost,
-    ScreenCapture, ScreenCaptureRgb24, WarningClaim, WarningGate,
+    bounded_warning_line, warning_line, ClipboardTextRead, InputWatch, PlatformHost, ScreenCapture,
+    ScreenCaptureRgb24, WarningClaim, WarningGate,
 };
 use crate::primitives::{
     canonical_hotkey_vk, HotkeyModifiers, KeyboardEventType, MouseEventCodes, Rect,
@@ -1138,6 +1138,7 @@ impl PlatformHost for MacosHost {
                 self.forget_window_enumeration_warning(
                     crate::backends::macos_pure::WindowEnumerationUse::Lookup,
                 );
+                self.warn_if_window_names_withheld(&|| false);
                 front.map(|w| w.name)
             }
             None => {
@@ -1189,6 +1190,7 @@ impl PlatformHost for MacosHost {
                 self.forget_window_enumeration_warning(
                     crate::backends::macos_pure::WindowEnumerationUse::List,
                 );
+                self.warn_if_window_names_withheld(&|| false);
                 titles
             }
             None => {
@@ -1221,6 +1223,7 @@ impl PlatformHost for MacosHost {
         self.forget_window_enumeration_warning(
             crate::backends::macos_pure::WindowEnumerationUse::Lookup,
         );
+        self.warn_if_window_names_withheld(&|| false);
         // Edit-dialog Test surface: step-limit abort keeps the
         // deduplicated stderr line, no dialog stacked on the
         // edit dialog.
@@ -1257,6 +1260,7 @@ impl PlatformHost for MacosHost {
         self.forget_window_enumeration_warning(
             crate::backends::macos_pure::WindowEnumerationUse::Lookup,
         );
+        self.warn_if_window_names_withheld(is_stopped);
         window_exists_in_titles_warned(
             titles.iter().map(String::as_str),
             title,
@@ -1307,7 +1311,9 @@ impl PlatformHost for MacosHost {
         self.forget_window_enumeration_warning(
             crate::backends::macos_pure::WindowEnumerationUse::Ops,
         );
-        // A merely not-found title stays a silent no-op.
+        // A merely not-found title stays a silent no-op, unless
+        // window names are withheld (then it warns once).
+        self.warn_if_window_names_withheld(is_stopped);
         let Some(w) = found else { return };
         if is_stopped() {
             return;
@@ -1375,7 +1381,9 @@ impl PlatformHost for MacosHost {
         self.forget_window_enumeration_warning(
             crate::backends::macos_pure::WindowEnumerationUse::Ops,
         );
-        // A merely not-found title stays a silent no-op.
+        // A merely not-found title stays a silent no-op, unless
+        // window names are withheld (then it warns once).
+        self.warn_if_window_names_withheld(is_stopped);
         let Some(w) = found else { return };
         if is_stopped() {
             return;
@@ -1448,7 +1456,9 @@ impl PlatformHost for MacosHost {
         self.forget_window_enumeration_warning(
             crate::backends::macos_pure::WindowEnumerationUse::Ops,
         );
-        // A merely not-found title stays a silent no-op.
+        // A merely not-found title stays a silent no-op, unless
+        // window names are withheld (then it warns once).
+        self.warn_if_window_names_withheld(is_stopped);
         let Some(w) = found else { return };
         if is_stopped() || w.name.is_empty() {
             return;
@@ -1460,10 +1470,10 @@ impl PlatformHost for MacosHost {
         // Legs re-check the stop flag like CLOSE: no state/rect
         // change after the abort.
         self.activate_app(&w.owner, title, is_stopped);
-        self.apple_script_stoppable(
-            &window_state_script(&w.owner, &w.name, state),
+        self.window_leg_stoppable(
+            &crate::backends::macos_pure::window_state_script(&w.owner, &w.name, state),
             "move window",
-            Some(title),
+            title,
             is_stopped,
         );
         let Some(r) = rect else { return };
@@ -2232,7 +2242,7 @@ fn window_ax_state(w: &window_list::WindowEntry) -> i32 {
 // ------------------------------------------------------------ osascript ---
 
 fn quote(s: &str) -> String {
-    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+    crate::backends::macos_pure::apple_script_quote(s)
 }
 
 /// Run one `osascript -e` script with a bounded spawn+wait and
@@ -2269,6 +2279,35 @@ fn run_apple_script_stoppable(
             &out.stderr,
         ),
         None => crate::backends::macos_pure::apple_script_failure_message(what, caption, None, &[]),
+    }
+}
+
+/// Run one probed window-operation leg (restore/raise/state
+/// write) and classify its outcome marker: unsupported stays
+/// silent, a refusal carries the warning wording. Same bounded,
+/// stop-polled wait as [`run_apple_script_stoppable`]; a stop
+/// mid-wait abandons the run and reads as a refusal, so callers
+/// must re-check the stop flag before warning.
+fn run_window_leg_stoppable(
+    script: &str,
+    what: &str,
+    caption: &str,
+    is_stopped: &dyn Fn() -> bool,
+) -> crate::backends::macos_pure::WindowLegOutcome {
+    let mut cmd = Command::new("/usr/bin/osascript");
+    cmd.arg("-e").arg(script);
+    cmd.stdin(Stdio::null());
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::piped());
+    match output_with_timeout_stoppable(cmd, Duration::from_secs(3), is_stopped) {
+        Some(out) => crate::backends::macos_pure::window_leg_outcome(
+            what,
+            caption,
+            Some((out.status.success(), &out.status.to_string())),
+            &out.stdout,
+            &out.stderr,
+        ),
+        None => crate::backends::macos_pure::window_leg_outcome(what, caption, None, &[], &[]),
     }
 }
 
@@ -2343,8 +2382,9 @@ impl MacosHost {
     /// while playback carried on. Queue a one-time backend
     /// warning (GUI + stderr) instead; every leg shares one dedup
     /// key so a single permission denial warns once, not once per
-    /// leg. The `try`-guarded legs still exit 0 when an attribute
-    /// is merely unsupported, so this fires only on real failures.
+    /// leg. The probed legs (restore/raise/state) go through
+    /// [`Self::window_leg_stoppable`] instead, which keeps a
+    /// merely unsupported attribute/action silent.
     /// The above with the stop flag: a
     /// stop at entry spawns nothing, a stop mid-wait abandons the
     /// script wait, and a failure racing the stop queues no
@@ -2364,17 +2404,85 @@ impl MacosHost {
         }
         match run_apple_script_stoppable(script, what, caption, is_stopped) {
             None => self.forget_backend_warning_key("macos-window-ops"),
-            Some(msg) if !is_stopped() => {
-                self.queue_backend_warning(
-                    "macos-window-ops",
-                    format!(
-                        "{msg} — window commands need Automation \
-                         permission for System Events (System Settings \
-                         > Privacy & Security > Automation)"
-                    ),
-                );
-            }
+            Some(msg) if !is_stopped() => self.queue_window_ops_warning(msg),
             Some(_) => {}
+        }
+    }
+
+    fn queue_window_ops_warning(&self, msg: String) {
+        self.queue_backend_warning(
+            "macos-window-ops",
+            format!(
+                "{msg} — window commands need Automation \
+                 permission for System Events (System Settings \
+                 > Privacy & Security > Automation)"
+            ),
+        );
+    }
+
+    /// Probed window-operation leg (restore/raise/MOVE WINDOW
+    /// state write): an unsupported attribute/action stays silent
+    /// and does not re-arm the warning, an applied leg re-arms it,
+    /// and a refused leg queues the warn-once warning naming the
+    /// caption. Stop-gated like [`Self::apple_script_stoppable`]:
+    /// a stop at entry spawns nothing and a failure racing the
+    /// stop queues no warning.
+    fn window_leg_stoppable(
+        &self,
+        script: &str,
+        what: &str,
+        caption: &str,
+        is_stopped: &dyn Fn() -> bool,
+    ) {
+        use crate::backends::macos_pure::WindowLegOutcome;
+        if is_stopped() {
+            return;
+        }
+        match run_window_leg_stoppable(script, what, caption, is_stopped) {
+            WindowLegOutcome::Applied => self.forget_backend_warning_key("macos-window-ops"),
+            WindowLegOutcome::Unsupported => {}
+            WindowLegOutcome::Refused(msg) if !is_stopped() => self.queue_window_ops_warning(msg),
+            WindowLegOutcome::Refused(_) => {}
+        }
+    }
+
+    /// Warn once when window names are withheld by a denied
+    /// Screen Recording permission, so a title lookup that can
+    /// never match does not read as a plain not-found. The
+    /// preflight is checked first: with permission granted (the
+    /// normal case) this costs no extra enumeration. A granted
+    /// permission or a named other-owned window re-arms the
+    /// warning. Stop-gated like the refusal warning.
+    fn warn_if_window_names_withheld(&self, is_stopped: &dyn Fn() -> bool) {
+        let (key, msg) = crate::backends::macos_pure::window_names_withheld_warning();
+        if permissions::preflight_screen_recording() {
+            self.forget_backend_warning_key(key);
+            return;
+        }
+        let Some(windows) = window_list::all_windows() else {
+            return;
+        };
+        let own_pid = std::process::id() as i32;
+        let mut other_layer0 = 0usize;
+        let mut other_layer0_named = 0usize;
+        for w in &windows {
+            if w.layer == 0 && w.owner_pid != own_pid {
+                other_layer0 += 1;
+                if !w.name.is_empty() {
+                    other_layer0_named += 1;
+                }
+            }
+        }
+        if crate::backends::macos_pure::window_names_withheld(
+            false,
+            other_layer0,
+            other_layer0_named,
+        ) {
+            if !is_stopped() {
+                self.queue_backend_warning(key, msg.to_string());
+            }
+        } else {
+            self.forget_backend_warning_key(key);
         }
     }
 
@@ -2427,32 +2535,22 @@ impl MacosHost {
         );
     }
 
-    /// Best-effort `AXMinimized = false` for `w` — the macOS analogue of
-    /// Win32 `SW_RESTORE`/`IsIconic` handling (W4-M3). Used by CLOSE
-    /// WINDOW (`PostMessage(WM_CLOSE)` reaches iconic windows on Windows;
-    /// a Dock-minimized window isn't key so the app's Cmd+W would miss it)
-    /// and SWITCH TO WINDOW (`SwitchToWindow` restores iconic targets
-    /// before foregrounding). `try`-guarded: windows without the attribute
-    /// must not abort the script.
+    /// Best-effort `AXMinimized = false` for `w`, restoring a
+    /// Dock-minimized window before CLOSE WINDOW (a minimized
+    /// window is not key, so the app's Cmd+W would miss it) and
+    /// SWITCH TO WINDOW (activation alone cannot surface it).
+    /// Probed: a window without the attribute stays silent, a
+    /// refused restore warns naming the caption.
     fn deminiaturize_window(
         &self,
         w: &window_list::WindowEntry,
         caption: &str,
         is_stopped: &dyn Fn() -> bool,
     ) {
-        self.apple_script_stoppable(
-            &format!(
-                "tell application \"System Events\" to tell (first process whose name is {}) \
-                 to tell window {}\n\
-                 try\n\
-                 set value of attribute \"AXMinimized\" to false\n\
-                 end try\n\
-                 end tell",
-                quote(&w.owner),
-                quote(&w.name),
-            ),
+        self.window_leg_stoppable(
+            &crate::backends::macos_pure::deminiaturize_window_script(&w.owner, &w.name),
             "restore window",
-            Some(caption),
+            caption,
             is_stopped,
         );
     }
@@ -2462,69 +2560,23 @@ impl MacosHost {
     /// forward with whichever window was already key, so CLOSE
     /// WINDOW's Cmd+W could close a different document than the
     /// titled target and SWITCH TO WINDOW could land on the wrong
-    /// window of a multi-window app. `try`-guarded: a window without
-    /// the action (or whose AX title differs from the window-list
-    /// name) must not abort anything.
+    /// window of a multi-window app. Probed: a window without the
+    /// action stays silent, while a refused raise (including an
+    /// AX title that differs from the window-list name) warns
+    /// naming the caption instead of silently landing elsewhere.
     fn raise_window(
         &self,
         w: &window_list::WindowEntry,
         caption: &str,
         is_stopped: &dyn Fn() -> bool,
     ) {
-        self.apple_script_stoppable(
-            &raise_window_script(&w.owner, &w.name),
+        self.window_leg_stoppable(
+            &crate::backends::macos_pure::raise_window_script(&w.owner, &w.name),
             "raise window",
-            Some(caption),
+            caption,
             is_stopped,
         );
     }
-}
-
-fn raise_window_script(owner: &str, name: &str) -> String {
-    format!(
-        "tell application \"System Events\" to tell (first process whose name is {}) \
-         to tell window {}\n\
-         try\n\
-         perform action \"AXRaise\"\n\
-         end try\n\
-         end tell",
-        quote(owner),
-        quote(name),
-    )
-}
-
-/// The `ShowWindow`-equivalent AppleScript for MOVE WINDOW (W4-M2).
-/// `state` uses the swapped `State` codes the engine passes:
-/// 2=maximized, 1=minimized, anything else = normal/restore — mirroring
-/// the Windows backend's `SW_SHOWMAXIMIZED`/`SW_SHOWMINIMIZED`/
-/// `SW_SHOWNORMAL` mapping. macOS has no classic maximize, so
-/// `AXFullScreen` is the fill-screen analogue — it round-trips with
-/// [`window_ax_state`]'s `AXFullScreen -> 2` reporting. `SW_SHOWNORMAL`
-/// restores BOTH minimized and maximized windows on Windows, so the
-/// normal arm clears `AXMinimized` and `AXFullScreen`. Every attribute
-/// write is `try`-guarded: an unsupported attribute must not abort the
-/// remaining writes.
-fn window_state_script(owner: &str, name: &str, state: i32) -> String {
-    let target = format!("window {}", quote(name));
-    let process = format!("(first process whose name is {})", quote(owner));
-    let set = |attr: &str, value: &str| {
-        format!("try\nset value of attribute \"{attr}\" to {value}\nend try")
-    };
-    let body = match state {
-        // SW_SHOWMINIMIZED.
-        1 => set("AXMinimized", "true"),
-        // SW_SHOWMAXIMIZED.
-        2 => set("AXFullScreen", "true"),
-        // SW_SHOWNORMAL — restore from minimized AND fullscreen.
-        _ => format!(
-            "{}\n{}",
-            set("AXMinimized", "false"),
-            set("AXFullScreen", "false")
-        ),
-    };
-    format!(
-        "tell application \"System Events\" to tell {process} to tell {target}\n{body}\nend tell"
-    )
 }
 
 /// The user's home directory for the bare-name search folders,
@@ -2761,7 +2813,7 @@ pub mod permissions {
 
 #[cfg(test)]
 mod tests {
-    use super::{output_with_timeout, raise_window_script, window_title_matches, MacosHost};
+    use super::{output_with_timeout, window_title_matches, MacosHost};
     use crate::backends::split_arguments;
     use crate::host::PlatformHost;
     use crate::primitives::Rect;
@@ -2875,10 +2927,10 @@ mod tests {
         // CLOSE/SWITCH must raise the matched window itself, not
         // just activate its app (whose key window may be another
         // document). Owner/name are quoted like every other script.
-        let script = raise_window_script("TextEdit", "Doc \"B\"");
+        let script = crate::backends::macos_pure::raise_window_script("TextEdit", "Doc \"B\"");
         assert!(script.contains("(first process whose name is \"TextEdit\")"));
-        assert!(script.contains("tell window \"Doc \\\"B\\\"\""));
-        assert!(script.contains("perform action \"AXRaise\""));
+        assert!(script.contains("name of every action of window \"Doc \\\"B\\\"\""));
+        assert!(script.contains("perform action \"AXRaise\" of window"));
     }
 
     #[test]
