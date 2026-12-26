@@ -207,6 +207,20 @@ impl PlatformHost for HeadlessHost {
     fn process_exists_checked(&self, name: &str, treat_as_regex: bool) -> Option<bool> {
         crate::backends::macos::process::process_exists_checked(name, treat_as_regex)
     }
+    // IF PROCESS EXISTS playback headless: the trait default would
+    // delegate to the btnTest checked variant above, collapsing a
+    // sysctl enumeration failure into the `None` the command layer
+    // reports as an invalid regular expression. The headless
+    // playback form panics naming the searched process instead,
+    // keeping `None` for the pattern only.
+    #[cfg(target_os = "macos")]
+    fn process_exists_checked_for_playback(
+        &self,
+        name: &str,
+        treat_as_regex: bool,
+    ) -> Option<bool> {
+        crate::backends::macos::process::process_exists_checked_headless(name, treat_as_regex)
+    }
     // The `#[cfg(target_os = "linux")]` impls below are Linux-only: the
     // `/proc` scan and `xdg-open` helpers don't exist on other unixes, so
     // FreeBSD & co. fall through to the trait's safe no-op defaults (the

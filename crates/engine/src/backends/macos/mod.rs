@@ -1550,7 +1550,21 @@ impl PlatformHost for MacosHost {
 
     /// `Process.GetProcesses().Select(p => p.ProcessName)` — EditWaitProcessForm.
     fn process_names(&self) -> Vec<String> {
-        process::process_names()
+        // The picker combo is populated on the UI thread: an
+        // enumeration failure degrades to an empty list plus a
+        // warn-once warning instead of a panic escaping the engine
+        // or a silently empty combo.
+        match process::process_names_checked() {
+            Ok(names) => {
+                self.forget_backend_warning_key("macos-process-list-unavailable");
+                names
+            }
+            Err(detail) => {
+                let (key, msg) = process::process_names_failure_warning(&detail);
+                self.queue_backend_warning(key, msg);
+                Vec::new()
+            }
+        }
     }
 
     // ---- misc ----

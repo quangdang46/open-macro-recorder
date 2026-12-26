@@ -364,6 +364,42 @@ pub fn window_enumeration_unavailable_warning(
     }
 }
 
+/// Command-error text for a failed process enumeration during a
+/// lookup of `searched`: the sysctl stage detail alone does not say
+/// which process was being checked, and the failure must read as
+/// neither a plain "process not found" nor an invalid pattern —
+/// IF PROCESS EXISTS reports only the checked matcher's `None` as
+/// an invalid regular expression, so an enumeration failure has to
+/// travel as this throw instead of collapsing into that `None`.
+/// Pure so the wording is testable off macOS.
+pub fn process_enumeration_failure(searched: Option<&str>, detail: &str) -> String {
+    match searched {
+        Some(name) => format!(
+            "could not check whether process {name:?} exists: the process \
+             list could not be enumerated ({detail}) — this is not a \
+             \"process not found\" result"
+        ),
+        None => format!(
+            "the process list could not be enumerated ({detail}) — this \
+             is not a \"process not found\" result"
+        ),
+    }
+}
+
+/// Warn-once `(key, message)` for the edit-dialog process-picker
+/// list when enumeration fails: an empty combo plus this warning
+/// instead of a panic escaping the UI thread or a silently empty
+/// list that looks like a machine with no processes.
+pub fn process_list_enumeration_failure(detail: &str) -> (&'static str, String) {
+    (
+        "macos-process-list-unavailable",
+        format!(
+            "the process list is unavailable ({detail}) — process-picker \
+             lists stay empty, so type the process name by hand"
+        ),
+    )
+}
+
 /// Quote a string as an AppleScript string literal.
 pub fn apple_script_quote(s: &str) -> String {
     format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
@@ -1187,6 +1223,34 @@ mod tests {
         assert!(msg.contains("close window"), "{msg}");
         assert!(msg.contains("\"Admin Console\""), "{msg}");
         assert!(msg.contains("no owning application"), "{msg}");
+    }
+
+    #[test]
+    fn process_enumeration_failure_names_the_searched_process() {
+        // IF PROCESS EXISTS playback keeps the throw, but a bare
+        // sysctl stage error does not say which process was being
+        // looked up — and it must never read as an invalid pattern
+        // or a plain not-found.
+        let msg = process_enumeration_failure(
+            Some("Safari"),
+            "sysctl KERN_PROC_ALL fetch failed after retries",
+        );
+        assert!(msg.contains("\"Safari\""), "{msg}");
+        assert!(msg.contains("sysctl KERN_PROC_ALL"), "{msg}");
+        assert!(msg.contains("not a \"process not found\""), "{msg}");
+        assert!(!msg.contains("regular expression"), "{msg}");
+        // No searched name (picker-style enumeration): still names
+        // the stage, still distinct from not-found.
+        let msg = process_enumeration_failure(None, "sysctl KERN_PROC_ALL size query failed");
+        assert!(msg.contains("could not be enumerated"), "{msg}");
+        assert!(msg.contains("not a \"process not found\""), "{msg}");
+        // The process-picker list warns once instead of panicking
+        // out of the UI thread or showing a silently empty combo.
+        let (key, msg) =
+            process_list_enumeration_failure("sysctl KERN_PROC_ALL fetch failed after retries");
+        assert_eq!(key, "macos-process-list-unavailable");
+        assert!(msg.contains("process-picker"), "{msg}");
+        assert!(msg.contains("sysctl KERN_PROC_ALL"), "{msg}");
     }
 
     #[test]
