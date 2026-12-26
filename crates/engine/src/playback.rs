@@ -500,6 +500,16 @@ impl PlaybackHost for PlaybackProxy<'_> {
         return_flow: &Arc<AtomicBool>,
         abort_macro: &Arc<AtomicBool>,
     ) -> (bool, bool) {
+        // A host owning other hotkeys on the resume chord
+        // yields them before the wait registers, so a shared
+        // chord arms for the wait instead of failing as a
+        // duplicate and skipping it. No engine lock is held
+        // here; the host restores its chords from the resume
+        // tail, after the wait chords drain.
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .suspend_hotkeys_for_wait_user(resume);
         // Tracked engine-side (on the shared host, which is the
         // command's platform host in production) so the modal
         // suspend can drop/park and later re-arm the pair — see
@@ -3838,6 +3848,24 @@ impl PlaybackEngine {
     /// order sees the matching flag for each status.
     pub fn waiting_for_user(&self) -> bool {
         self.shared.waiting_for_user.load(Ordering::SeqCst)
+    }
+    /// The live wait's resume chord, while a wait is claimed —
+    /// armed, or parked under a modal suspend. Hosts owning
+    /// other hotkeys park a claimant on this chord instead of
+    /// attempting a duplicate registration that would fail and
+    /// lose the claim; the wait tail drains the tracking
+    /// before the host resume callback, so this reads `None`
+    /// there and the claimant may re-arm.
+    pub fn wait_user_resume_chord(&self) -> Option<(i32, HotkeyModifiers)> {
+        if !self.shared.waiting_for_user.load(Ordering::SeqCst) {
+            return None;
+        }
+        self.shared
+            .wait_user_chords
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(|wait| wait.resume.map(|(vk, mods, _)| (vk, mods)))
     }
     /// Whether the playback worker thread is currently alive.
     pub fn worker_alive(&self) -> bool {
