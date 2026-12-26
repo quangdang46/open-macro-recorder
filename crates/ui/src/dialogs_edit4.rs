@@ -101,12 +101,12 @@ use slint::ComponentHandle;
 
 use crate::dialogs_edit1::impl_focus_field;
 use crate::dialogs_edit1::{
-    arm_prevent_form_close, multiline_text, notify_reject_focus, path_field_text,
-    preserved_path_field, preserved_single_line_field, preserved_text_field,
-    preserved_trimmed_field, reject_escaped_field_unrepresentable,
-    reject_escaped_last_field_unrepresentable, reject_last_field_separator,
-    reject_repeat_prompt_unrepresentable, reject_trailing_nul, DialogOutcome, DialogReject,
-    EditDialogHooks, FocusField, NotifyRequest,
+    arm_prevent_form_close, escaped_trailing_colon_preservable, multiline_text,
+    notify_reject_focus, path_field_text, preserved_path_field, preserved_single_line_field,
+    preserved_text_field, preserved_trimmed_field, raw_trailing_colon_preservable,
+    reject_escaped_field_unrepresentable, reject_escaped_last_field_unrepresentable,
+    reject_last_field_separator, reject_repeat_prompt_unrepresentable, reject_trailing_nul,
+    DialogOutcome, DialogReject, EditDialogHooks, FocusField, NotifyRequest,
 };
 use crate::dialogs_edit2::{
     lock_command, notify_reject, string_model, INVALID_PATH_MESSAGE, INVALID_TEXT_MESSAGE,
@@ -721,7 +721,16 @@ impl IfClipDraft {
             });
         }
         let compared_text = multiline_text(&self.clipboard_text);
-        reject_escaped_field_unrepresentable(&compared_text)?;
+        // A preserved trailing " :" is carried by the writer's
+        // sacrificial form while the tail stays at its load
+        // defaults (NOT off, Equals).
+        let preservable = compared_text == prev.compared_text
+            && !self.not_equal
+            && clip_compare_type(self.compare_mode) == ClipboardCompareType::Equals
+            && escaped_trailing_colon_preservable(&compared_text);
+        if !preservable {
+            reject_escaped_field_unrepresentable(&compared_text)?;
+        }
         let stored_greater_than_kept = prev.compare_type == ClipboardCompareType::GreaterThan
             && compared_text == prev.compared_text;
         if self.compare_mode == 2
@@ -1768,7 +1777,14 @@ impl RepeatDraft {
         // corrupts it (and flips the mode) on reload, whatever
         // mode is active when OK is pressed.
         let prompt = preserved_text_field(&prev.prompt_text, &self.prompt_text);
-        if prompt.needs_representability_check() {
+        // A preserved trailing " :" is carried by the writer's
+        // sacrificial form while the random tail stays at its
+        // load defaults (random off, upper limit 0).
+        let preservable = prompt.preserved
+            && self.repeat_mode != 3
+            && random_upper_limit == 0
+            && raw_trailing_colon_preservable(&prompt.stored);
+        if prompt.needs_representability_check() && !preservable {
             reject_repeat_prompt_unrepresentable(&prompt.stored)?;
         }
         cmd.apply_edit_dialog_fields(&EditDialogFields::Repeat(RepeatDialogFields {
@@ -4361,6 +4377,42 @@ mod tests {
     }
 
     #[test]
+    fn if_clip_trailing_colon_loaded_text_survives_untouched_ok() {
+        // Compared text ending in " :" loads from the sacrificial
+        // line ending (NOT off, Equals) and the writer re-emits
+        // that form, so an untouched OK must keep it verbatim.
+        // Toggling NOT breaks the sacrificial tail and still
+        // rejects, as does typing the spelling in fresh.
+        let line = "IF CLIPBOARD EQUALS : text : :";
+        let cmd = mcr::parse_commands(&format!("{line}\n")).unwrap().remove(0);
+        let draft = IfClipDraft::load(&*lock_command(&cmd).unwrap()).unwrap();
+        assert_eq!(draft.clipboard_text, "text :");
+        draft.commit(&cmd).unwrap();
+        assert_eq!(lock_command(&cmd).unwrap().to_line(), line);
+        let draft = IfClipDraft {
+            not_equal: true,
+            ..draft
+        };
+        assert!(matches!(draft.commit(&cmd), Err(DialogReject::Message(_))));
+        assert_eq!(lock_command(&cmd).unwrap().to_line(), line);
+
+        let cmd = shared(IfClipboardCommand {
+            compared_text: "orig".into(),
+            contains: false,
+            not_equals: false,
+            compare_type: ClipboardCompareType::Equals,
+        });
+        assert!(matches!(
+            IfClipDraft {
+                clipboard_text: "text :".into(),
+                ..Default::default()
+            }
+            .commit(&cmd),
+            Err(DialogReject::Message(_))
+        ));
+    }
+
+    #[test]
     fn if_clip_greater_than_refuses_text_that_can_never_match() {
         // Playback's GreaterThan parses BOTH sides as numbers and
         // the flag is false whenever either side fails to parse —
@@ -5617,6 +5669,42 @@ mod tests {
                 if f.prompt_number_repeats
                     && f.prompt_text == "Iterations:"
                     && f.repeat_count == 0
+        ));
+    }
+
+    #[test]
+    fn repeat_trailing_colon_loaded_prompt_survives_untouched_ok() {
+        // A prompt ending in " :" loads from the sacrificial line
+        // ending (random off, upper 0) and the writer re-emits
+        // that form, so an untouched OK must keep it verbatim.
+        // Switching to random breaks the sacrificial tail and
+        // still rejects, as does typing the spelling in fresh.
+        let line = "REPEAT : 2 : 0 : 0 : prompt : :";
+        let cmd = mcr::parse_commands(&format!("{line}\n")).unwrap().remove(0);
+        let draft = RepeatDraft::load(&*lock_command(&cmd).unwrap()).unwrap();
+        assert_eq!(draft.prompt_text, "prompt :");
+        draft.commit(&cmd).unwrap();
+        assert_eq!(lock_command(&cmd).unwrap().to_line(), line);
+        let draft = RepeatDraft {
+            repeat_mode: 3,
+            random_upper_limit: 5,
+            random_upper_limit_text: "5".into(),
+            ..draft
+        };
+        assert!(matches!(draft.commit(&cmd), Err(DialogReject::Message(_))));
+        assert_eq!(lock_command(&cmd).unwrap().to_line(), line);
+
+        let cmd = shared(RepeatCommand::new());
+        assert!(matches!(
+            RepeatDraft {
+                repeat_mode: 0,
+                repeat_count: 2,
+                repeat_count_text: "2".into(),
+                prompt_text: "prompt :".into(),
+                ..Default::default()
+            }
+            .commit(&cmd),
+            Err(DialogReject::Message(_))
         ));
     }
 

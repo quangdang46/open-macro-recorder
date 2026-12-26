@@ -45,9 +45,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use openrecorder_engine::command::{
-    parse_integer_saturating, DelayDialogFields, EditDialogFields, KeyboardDialogFields,
-    MacroCommand, MouseDialogFields, SharedCommand, WaitForProcessDialogFields,
-    WaitForUserDialogFields, WaitForWindowDialogFields,
+    middle_field_needs_sacrificial_tail, parse_integer_saturating, DelayDialogFields,
+    EditDialogFields, KeyboardDialogFields, MacroCommand, MouseDialogFields, SharedCommand,
+    WaitForProcessDialogFields, WaitForUserDialogFields, WaitForWindowDialogFields,
 };
 use openrecorder_engine::commands_wait::{
     wait_process_name_is_blank, wait_window_caption_is_blank,
@@ -354,6 +354,37 @@ pub(crate) fn preserved_trimmed_field(prev: &str, field: &str) -> SingleLineFiel
     })
 }
 
+/// Whether a PRESERVED middle-field value ending in `" :"` is
+/// carried exactly by the writer's sacrificial-tail form (the
+/// following fields omitted at their load defaults, the line
+/// ending in the `" :"` the loader strips). Such a value loads
+/// from that form, so refusing it on an untouched OK trapped the
+/// dialog; the representability rejects below still run for a
+/// freshly typed spelling and whenever a sibling edit makes the
+/// tail non-default, which would re-split the value on reload.
+/// Each variant simulates its field's write -> load round trip
+/// under the sacrificial form, so a value that is also
+/// unrepresentable another way (a literal `" :: "`, `"{#crlf#}"`)
+/// is not exempted.
+pub(crate) fn raw_trailing_colon_preservable(stored: &str) -> bool {
+    middle_field_needs_sacrificial_tail(stored)
+}
+
+/// [`raw_trailing_colon_preservable`] for a caption/process title
+/// (only `" : "` -> `" :: "` escapes on write).
+pub(crate) fn caption_trailing_colon_preservable(stored: &str) -> bool {
+    let written = stored.replace(" : ", " :: ");
+    middle_field_needs_sacrificial_tail(&written) && written.replace(" :: ", " : ") == stored
+}
+
+/// [`raw_trailing_colon_preservable`] for an escaped text field
+/// (SET CLIPBOARD / IF CLIPBOARD).
+pub(crate) fn escaped_trailing_colon_preservable(stored: &str) -> bool {
+    let written = openrecorder_engine::escape_text(stored);
+    middle_field_needs_sacrificial_tail(&written)
+        && openrecorder_engine::unescape_text(&written) == stored
+}
+
 /// Reject text a raw (non-escaped) `.mcr` field cannot represent.
 ///
 /// The loader splits command lines on `" : "`. Escaped text fields
@@ -374,9 +405,13 @@ pub(crate) fn preserved_trimmed_field(prev: &str, field: &str) -> SingleLineFiel
 /// named `a :: b.txt` would load as `a : b.txt`), so the dialog
 /// refuses the unrepresentable text up front instead of letting
 /// save silently corrupt it. A trailing `" :"` is equally lossy in
-/// a middle field: it merges with the following separator into an
-/// extra empty field, shifting every field after it. A lone `":"`
-/// re-splits to itself in a middle field and stays accepted.
+/// a middle field with a written tail: it merges with the
+/// following separator into an extra empty field, shifting every
+/// field after it (a preserved one whose tail stays at its load
+/// defaults is exempted by callers — the writer's sacrificial
+/// form carries it; see [`raw_trailing_colon_preservable`]). A
+/// lone `":"` re-splits to itself in a middle field and stays
+/// accepted.
 /// Callers pass the exact value that will be stored (after `single_line_text`/trim normalization, which can
 /// itself create the separator from a pasted newline).
 pub(crate) fn reject_field_separator(stored: &str) -> Result<(), DialogReject> {
@@ -433,7 +468,10 @@ pub(crate) fn reject_last_field_separator(stored: &str) -> Result<(), DialogReje
 /// `" : "` (and a lone `":"`) round-trip exactly. Two shapes do not:
 ///
 /// - a trailing `" :"` merges with the following separator into an
-///   extra empty field and reloads with a trailing space instead;
+///   extra empty field and reloads with a trailing space instead
+///   (a preserved one with the random tail at its load defaults
+///   is exempted by the caller — the writer's sacrificial form
+///   carries it);
 /// - a prompt whose first separator is followed by a flag-like
 ///   segment (`"How many : 1"`, `"x : 0 : 5"`) mimics a canonical
 ///   tail: the loader's positional fields then already look like
@@ -445,9 +483,10 @@ pub(crate) fn reject_last_field_separator(stored: &str) -> Result<(), DialogReje
 ///   trailing extra fields, which the loader deliberately ignores,
 ///   so no parser rule can honour both readings; like the other
 ///   raw-field checks, the dialog refuses the spelling up front.
-///   A value loaded from disk never trips this: it is the re-join
-///   of a line the loader already resolved, so its first separator
-///   segment cannot mimic the tail (or it would have been cut).
+///   A value loaded from disk never trips the tail-mimic shape:
+///   it is the re-join of a line the loader already resolved, so
+///   its first separator segment cannot mimic the tail (or it
+///   would have been cut).
 pub(crate) fn reject_repeat_prompt_unrepresentable(stored: &str) -> Result<(), DialogReject> {
     if stored.ends_with(" :") {
         return Err(DialogReject::Message(
@@ -507,8 +546,10 @@ pub(crate) fn reject_repeat_prompt_unrepresentable(stored: &str) -> Result<(), D
 /// substring-matching: `"a : :: b"` contains `" :: "` yet
 /// round-trips (it writes `"a :: :: b"`, whose first `" :: "`
 /// unescapes back), while `"a : : b"` corrupts despite
-/// containing no `" :: "` at all. A value loaded from disk
-/// always passes (it is the unescape of a split field), so this
+/// containing no `" :: "` at all. A value loaded from disk passes
+/// except for a trailing `" :"` loaded from the sacrificial line
+/// ending, which callers exempt while the tail stays at its load
+/// defaults (see [`escaped_trailing_colon_preservable`]), so this
 /// never traps an unchanged command. The sentinel makes the
 /// field a middle one, so the simulation itself accepts the
 /// lone `":"` that a last field could not carry before the
@@ -627,8 +668,11 @@ pub(crate) fn reject_caption_nul(stored: &str, treat_as_regex: bool) -> Result<(
 ///
 /// A literal `" :: "` therefore reads back as `" : "` — the reloaded
 /// command matches a different window/process than the one picked —
-/// a trailing `" :"` merges with the following separator (truncating
-/// the title and shifting the flag/tail fields), and the overlapping
+/// a trailing `" :"` merges with a written following separator
+/// (truncating the title and shifting the flag/tail fields; a
+/// preserved one with the flag at its load default is exempted
+/// by callers whose writer has the sacrificial form — see
+/// [`caption_trailing_colon_preservable`]), and the overlapping
 /// `" : : "` re-splits the same way. No alternative encoding exists
 /// without changing what existing files containing those spellings
 /// mean, so the dialog refuses them up front, like the checks above.
@@ -639,8 +683,9 @@ pub(crate) fn reject_caption_nul(stored: &str, treat_as_regex: bool) -> Result<(
 /// writes `"a :: :: b"`, whose first `" :: "` unescapes back), a
 /// lone `":"` re-splits to itself in a middle field, and `"a : : b"`
 /// corrupts despite containing no `" :: "` at all. A title loaded
-/// from disk always passes that simulation (it is the unescape of
-/// a split field), so it never traps an unchanged command.
+/// from disk passes that simulation except for a trailing `" :"`
+/// loaded from the sacrificial line ending, exempted as above,
+/// so it never traps an unchanged command.
 /// Callers pass the exact value that will be stored.
 ///
 /// A NUL is refused too (see [`reject_caption_nul`]).
