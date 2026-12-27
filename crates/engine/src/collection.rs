@@ -1019,7 +1019,7 @@ mod tests {
         assert_eq!(c.len(), 6);
         assert_eq!(c.label_index("inner#ext1#1\0"), Some(2));
         assert_eq!(c.label_index("inner"), None);
-        assert_eq!(to_line_of(&c, 3), "GOTO : inner#ext1#1\0");
+        assert_eq!(to_line_of(&c, 3), "GOTO : inner#ext1#1\0 :");
         assert_eq!(to_line_of(&c, 2), "LABEL : inner#ext1#1\0");
         assert_eq!(c.imported_commands_counter(), 3);
         // Parent's own label is untouched.
@@ -1107,7 +1107,7 @@ mod tests {
         // 0 PLAY parent, 1 PLAY child, 2 LABEL x#ext2, 3 GOTO x#ext2.
         assert_eq!(c.len(), 4);
         assert_eq!(to_line_of(&c, 2), "LABEL : x#ext2#2\0");
-        assert_eq!(to_line_of(&c, 3), "GOTO : x#ext2#2\0");
+        assert_eq!(to_line_of(&c, 3), "GOTO : x#ext2#2\0 :");
         assert_eq!(c.label_index("x#ext2#2\0"), Some(2));
         // Imported: 2 child commands + the child PLAY MACRO line itself = 3.
         assert_eq!(c.imported_commands_counter(), 3);
@@ -1455,7 +1455,7 @@ mod tests {
         // 0 PLAY parent, 1 LABEL x#ext1, 2 PLAY child, 3 STUB (child's),
         // 4 GOTO x#ext2 — the goto no longer targets the label.
         assert_eq!(to_line_of(&c, 1), "LABEL : x#ext1#1\0");
-        assert_eq!(to_line_of(&c, 4), "GOTO : x#ext2#1\0");
+        assert_eq!(to_line_of(&c, 4), "GOTO : x#ext2#1\0 :");
         assert_eq!(c.label_index("x#ext1#1\0"), Some(1));
         assert!(c.label_index("x#ext2#1\0").is_none());
     }
@@ -1520,6 +1520,10 @@ mod tests {
     fn goto_target(c: &MacroCommandsCollection, i: usize) -> Option<usize> {
         let line = to_line_of(c, i);
         let name = line.strip_prefix("GOTO : ").expect("GOTO row");
+        // The writer shields a trailing-NUL label name behind a
+        // sacrificial " :" the loader strips; resolve the name the
+        // loader would recover, as playback's field does.
+        let name = name.strip_suffix(" :").unwrap_or(name);
         c.label_index(name)
     }
 
