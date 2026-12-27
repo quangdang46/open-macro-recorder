@@ -8032,20 +8032,201 @@ pub fn save_license(record: &LicenseRecord) -> io::Result<()> {
     }
 }
 
-/// `LicenseChecker.Register`'s `regKey.SetValue("Email", ...)` /
-/// `SetValue("Code", ...)` — REG_SZ writes under the same HKCU key the
-/// E1 import reads. Best-effort like the other exports: the specified would
-/// propagate a `SetValue` failure as an exception, but our callers
-/// already treat persistence as log-and-continue.
+/// One value in the Windows registry peer store. Text values
+/// are plain strings; path values keep their native spelling
+/// (on Windows that includes any unpaired surrogates in a
+/// file name).
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PeerValue {
+    Text(String),
+    Path(PathBuf),
+}
+
+/// The registry peer as the export executors see it: named
+/// values that can be set, deleted, and (for text) read back.
+/// Every operation reports success instead of swallowing its
+/// error, so an executor can retry or neutralise a value
+/// rather than leave a stale one for a later import to
+/// resurrect. Extracted from the registry calls so the
+/// failure handling is testable off Windows.
+#[cfg_attr(not(windows), allow(dead_code))]
+trait PeerValueStore {
+    fn set_value(&mut self, name: &str, value: &PeerValue) -> bool;
+    fn delete_value(&mut self, name: &str) -> bool;
+    fn text_value(&mut self, name: &str) -> Option<String>;
+}
+
+/// The real peer: values under the per-user registry key the
+/// imports read.
+#[cfg(windows)]
+struct WindowsPeerStore(winreg::RegKey);
+
+#[cfg(windows)]
+impl PeerValueStore for WindowsPeerStore {
+    fn set_value(&mut self, name: &str, value: &PeerValue) -> bool {
+        match value {
+            PeerValue::Text(text) => self.0.set_value(name, text).is_ok(),
+            PeerValue::Path(path) => {
+                // Raw wide units, never through a lossy
+                // `String`, so a name with unpaired surrogates
+                // survives verbatim.
+                let raw = winreg::RegValue {
+                    bytes: crate::single_instance::reg_sz_bytes_from_wide_units(
+                        std::os::windows::ffi::OsStrExt::encode_wide(path.as_os_str()),
+                    ),
+                    vtype: winreg::enums::REG_SZ,
+                };
+                self.0.set_raw_value(name, &raw).is_ok()
+            }
+        }
+    }
+
+    fn delete_value(&mut self, name: &str) -> bool {
+        self.0.delete_value(name).is_ok()
+    }
+
+    fn text_value(&mut self, name: &str) -> Option<String> {
+        self.0.get_value::<String, _>(name).ok()
+    }
+}
+
+/// Open the peer key for writing, creating it when absent.
+/// `None` when it cannot be created; the export then does
+/// nothing, as before.
+#[cfg(windows)]
+fn windows_peer_store() -> Option<WindowsPeerStore> {
+    winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
+        .create_subkey(REGISTRY_SUBKEY)
+        .ok()
+        .map(|(key, _)| WindowsPeerStore(key))
+}
+
+/// Set a value, retrying once: a transient failure must not
+/// be the reason a stale value survives.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn peer_set_with_retry(store: &mut impl PeerValueStore, name: &str, value: &PeerValue) -> bool {
+    store.set_value(name, value) || store.set_value(name, value)
+}
+
+/// Make a value unreadable as data: overwrite it with the
+/// empty tombstone the imports skip, then delete it. Either
+/// step alone suffices — a failed delete after a landed
+/// tombstone leaves only the empty value, and a failed
+/// tombstone can still be cleared by the delete — so both
+/// are attempted, and the pair is retried once when both
+/// fail.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn peer_neutralise(store: &mut impl PeerValueStore, name: &str, empty: &PeerValue) {
+    for _ in 0..2 {
+        let tombstoned = store.set_value(name, empty);
+        let deleted = store.delete_value(name);
+        if tombstoned || deleted {
+            return;
+        }
+    }
+}
+
+/// Whether an email/code pair is a complete credential: both
+/// halves present and non-blank. A lone half can only be a
+/// partial write or a hand edit, and can never verify.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn license_pair_is_complete(email: &str, code: &str) -> bool {
+    !email.trim().is_empty() && !code.trim().is_empty()
+}
+
+/// The license record a peer `Email`/`Code` pair imports as:
+/// only a complete pair. Importing a lone half would persist
+/// the partial pair into the JSON store, shadowing a
+/// complete pair written to the peer later.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn license_record_from_peer(email: String, code: String) -> Option<LicenseRecord> {
+    license_pair_is_complete(&email, &code).then_some(LicenseRecord { email, code })
+}
+
+/// Export the license pair to the peer. The two values are
+/// only meaningful together, so a write that still fails
+/// after its retry must not leave a mismatched pair (new
+/// email with the old code, or a cleared email with the code
+/// still present) for a later import to resurrect: when both
+/// the intended and the previous pair are complete, the
+/// previous pair is restored; otherwise both values are
+/// neutralised. A field whose stored value already equals
+/// the intended one counts as written even if its write
+/// failed.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn export_license_to_peer(store: &mut impl PeerValueStore, record: &LicenseRecord) {
+    let previous_email = store.text_value("Email");
+    let previous_code = store.text_value("Code");
+    let email_ok = peer_set_with_retry(store, "Email", &PeerValue::Text(record.email.clone()))
+        || previous_email.as_deref() == Some(record.email.as_str());
+    let code_ok = peer_set_with_retry(store, "Code", &PeerValue::Text(record.code.clone()))
+        || previous_code.as_deref() == Some(record.code.as_str());
+    if email_ok && code_ok {
+        return;
+    }
+    let previous_complete = match (&previous_email, &previous_code) {
+        (Some(email), Some(code)) => license_pair_is_complete(email, code),
+        _ => false,
+    };
+    if previous_complete && license_pair_is_complete(&record.email, &record.code) {
+        let restored_email = peer_set_with_retry(
+            store,
+            "Email",
+            &PeerValue::Text(previous_email.unwrap_or_default()),
+        );
+        let restored_code = peer_set_with_retry(
+            store,
+            "Code",
+            &PeerValue::Text(previous_code.unwrap_or_default()),
+        );
+        if restored_email && restored_code {
+            return;
+        }
+    }
+    // No complete pair to fall back to (a clear, a first
+    // registration, or a failed restore): leave nothing
+    // importable rather than a mismatched or removed pair.
+    let empty = PeerValue::Text(String::new());
+    peer_neutralise(store, "Code", &empty);
+    peer_neutralise(store, "Email", &empty);
+}
+
+/// Export the recent list to the peer slots
+/// `RecentFile1..=MAX_RECENT_FILES`. Current slots are
+/// written first — deleting everything first, as this export
+/// used to, destroyed the peer copy before its replacement
+/// landed, and a swallowed delete error on a shrink or clear
+/// left the tail in place for a later import to resurrect.
+/// Stale slots past the end of the list are tombstoned and
+/// deleted (see [`peer_neutralise`]), and a current slot
+/// whose write keeps failing is neutralised the same way so
+/// its previous entry cannot resurrect in place of the new
+/// one.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn export_recent_files_to_peer(store: &mut impl PeerValueStore, files: &[PathBuf]) {
+    let files = &files[..files.len().min(MAX_RECENT_FILES)];
+    let empty = PeerValue::Path(PathBuf::new());
+    for (i, file) in files.iter().enumerate() {
+        let name = format!("RecentFile{}", i + 1);
+        if !peer_set_with_retry(store, &name, &PeerValue::Path(file.clone())) {
+            peer_neutralise(store, &name, &empty);
+        }
+    }
+    for i in files.len()..MAX_RECENT_FILES {
+        peer_neutralise(store, &format!("RecentFile{}", i + 1), &empty);
+    }
+}
+
+/// Write the `Email`/`Code` pair to the registry peer (see
+/// [`export_license_to_peer`] for the failure handling).
+/// No-op off Windows or when the key can't be created;
+/// callers already treat persistence as log-and-continue.
 #[cfg(windows)]
 pub fn export_windows_license(record: &LicenseRecord) {
-    let Ok((key, _)) =
-        winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER).create_subkey(REGISTRY_SUBKEY)
-    else {
-        return;
-    };
-    let _ = key.set_value("Email", &record.email);
-    let _ = key.set_value("Code", &record.code);
+    if let Some(mut store) = windows_peer_store() {
+        export_license_to_peer(&mut store, record);
+    }
 }
 
 #[cfg(not(windows))]
@@ -8473,50 +8654,28 @@ pub fn export_windows_csharp_form_size(width: i32, height: i32) {
 #[cfg(not(windows))]
 pub fn export_windows_csharp_form_size(_width: i32, _height: i32) {}
 
-/// `LicenseChecker` ctor: `GetValue("Email", "")` / `GetValue("Code", "")`
-/// under the same `HKCU\Software\OpenMacroRecorder` key.
+/// Read the `Email`/`Code` pair from the registry peer.
+/// Only a complete pair imports (see
+/// [`license_record_from_peer`]): returning a partial pair
+/// would write it into `license.json`, shadowing a complete
+/// pair written to the peer later.
 #[cfg(windows)]
 fn import_windows_registry_license() -> Option<LicenseRecord> {
     let key = registry_key()?;
-    let rec = LicenseRecord {
-        email: key.get_value::<String, _>("Email").unwrap_or_default(),
-        code: key.get_value::<String, _>("Code").unwrap_or_default(),
-    };
-    // Both empty -> nothing to import. Returning `None` avoids writing an
-    // empty `license.json` that would shadow a later registry write.
-    if rec.email.is_empty() && rec.code.is_empty() {
-        return None;
-    }
-    Some(rec)
+    license_record_from_peer(
+        key.get_value::<String, _>("Email").unwrap_or_default(),
+        key.get_value::<String, _>("Code").unwrap_or_default(),
+    )
 }
 
-/// `RecentFiles.SaveToRegistry` — deletes `RecentFile1..5` then writes
-/// the current entries in order (REG_SZ, raw wide units).
-/// The C# body deletes-then-sets each slot inside one loop and then
-/// sets them all again; the net effect is exactly "clear all five,
-/// write the list". No-op off Windows or when the key can't be created
-/// (same best-effort policy as `export_windows_launcher_hotkeys`).
+/// Write the recent list to the registry peer slots (see
+/// [`export_recent_files_to_peer`] for the ordering and
+/// failure handling). No-op off Windows or when the key
+/// can't be created.
 #[cfg(windows)]
 pub fn export_windows_recent_files(files: &[PathBuf]) {
-    let Ok((key, _)) =
-        winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER).create_subkey(REGISTRY_SUBKEY)
-    else {
-        return;
-    };
-    for i in 1..=MAX_RECENT_FILES as u32 {
-        let _ = key.delete_value(format!("RecentFile{i}"));
-    }
-    for (i, file) in files.iter().take(MAX_RECENT_FILES).enumerate() {
-        // Raw wide units, never through a lossy `String`, so a
-        // name with unpaired surrogates survives verbatim (same
-        // treatment as the launcher hotkey paths).
-        let raw = winreg::RegValue {
-            bytes: crate::single_instance::reg_sz_bytes_from_wide_units(
-                std::os::windows::ffi::OsStrExt::encode_wide(file.as_os_str()),
-            ),
-            vtype: winreg::enums::REG_SZ,
-        };
-        let _ = key.set_raw_value(format!("RecentFile{}", i + 1), &raw);
+    if let Some(mut store) = windows_peer_store() {
+        export_recent_files_to_peer(&mut store, files);
     }
 }
 
@@ -12328,6 +12487,284 @@ mod tests {
             })
             .collect();
         assert_eq!(deleted, vec!["Hotkey0path", "HOTKEY9KEY"]);
+    }
+
+    /// In-memory peer value store with injectable failures, so
+    /// the registry export executors can be exercised off
+    /// Windows. `imported_*` mirror what the import side reads
+    /// back (recent slots in order with empties skipped; the
+    /// license pair through [`license_record_from_peer`]).
+    struct FakePeer {
+        values: HashMap<String, PeerValue>,
+        /// `(name, value to match (None = any), failures left)`.
+        set_failures: Vec<(String, Option<PeerValue>, usize)>,
+        delete_failures: Vec<(String, usize)>,
+        log: Vec<String>,
+    }
+
+    impl FakePeer {
+        fn new(pairs: &[(&str, PeerValue)]) -> Self {
+            FakePeer {
+                values: pairs
+                    .iter()
+                    .map(|(name, value)| (name.to_string(), value.clone()))
+                    .collect(),
+                set_failures: Vec::new(),
+                delete_failures: Vec::new(),
+                log: Vec::new(),
+            }
+        }
+
+        fn fail_set(&mut self, name: &str, value: Option<PeerValue>, times: usize) {
+            self.set_failures.push((name.to_string(), value, times));
+        }
+
+        fn fail_delete(&mut self, name: &str, times: usize) {
+            self.delete_failures.push((name.to_string(), times));
+        }
+
+        fn imported_recent(&self) -> Vec<PathBuf> {
+            (1..=MAX_RECENT_FILES)
+                .filter_map(|i| match self.values.get(&format!("RecentFile{i}")) {
+                    Some(PeerValue::Path(path)) if !path.as_os_str().is_empty() => {
+                        Some(path.clone())
+                    }
+                    _ => None,
+                })
+                .collect()
+        }
+
+        fn imported_license(&self) -> Option<LicenseRecord> {
+            let text = |name: &str| match self.values.get(name) {
+                Some(PeerValue::Text(text)) => text.clone(),
+                _ => String::new(),
+            };
+            license_record_from_peer(text("Email"), text("Code"))
+        }
+    }
+
+    impl PeerValueStore for FakePeer {
+        fn set_value(&mut self, name: &str, value: &PeerValue) -> bool {
+            self.log.push(format!("set {name}"));
+            for (fail_name, fail_value, left) in &mut self.set_failures {
+                if fail_name == name
+                    && *left > 0
+                    && fail_value.as_ref().is_none_or(|v| v == value)
+                {
+                    *left = left.saturating_sub(1);
+                    return false;
+                }
+            }
+            self.values.insert(name.to_string(), value.clone());
+            true
+        }
+
+        fn delete_value(&mut self, name: &str) -> bool {
+            self.log.push(format!("delete {name}"));
+            for (fail_name, left) in &mut self.delete_failures {
+                if fail_name == name && *left > 0 {
+                    *left = left.saturating_sub(1);
+                    return false;
+                }
+            }
+            self.values.remove(name);
+            true
+        }
+
+        fn text_value(&mut self, name: &str) -> Option<String> {
+            match self.values.get(name) {
+                Some(PeerValue::Text(text)) => Some(text.clone()),
+                _ => None,
+            }
+        }
+    }
+
+    fn peer_recent(paths: &[&str]) -> Vec<(&'static str, PeerValue)> {
+        // Slot names are leaked to keep the helper terse; the
+        // five names are fixed strings.
+        const NAMES: [&str; MAX_RECENT_FILES] = [
+            "RecentFile1",
+            "RecentFile2",
+            "RecentFile3",
+            "RecentFile4",
+            "RecentFile5",
+        ];
+        paths
+            .iter()
+            .enumerate()
+            .map(|(i, path)| (NAMES[i], PeerValue::Path(PathBuf::from(path))))
+            .collect()
+    }
+
+    /// Regression: the recent export used to delete every slot
+    /// first and swallow each error, so a failed delete on a
+    /// shrink (or a clear) left the tail in the key for a later
+    /// import to resurrect. Current slots must be written
+    /// first, and a stale slot whose delete fails must still
+    /// be neutralised by an empty tombstone the import skips.
+    #[test]
+    fn recent_peer_export_shrink_and_clear_survive_failed_deletes() {
+        let mut peer = FakePeer::new(&peer_recent(&["a.mcr", "b.mcr", "c.mcr", "d.mcr", "e.mcr"]));
+        for i in 1..=MAX_RECENT_FILES {
+            peer.fail_delete(&format!("RecentFile{i}"), usize::MAX);
+        }
+        export_recent_files_to_peer(&mut peer, &recent_paths(&["a.mcr", "b.mcr"]));
+        assert_eq!(peer.imported_recent(), recent_paths(&["a.mcr", "b.mcr"]));
+        // Writes precede any stale-slot cleanup.
+        let first_cleanup = peer
+            .log
+            .iter()
+            .position(|op| op == "set RecentFile3" || op == "delete RecentFile3")
+            .expect("stale slots must be cleaned up");
+        assert!(
+            peer.log[..first_cleanup]
+                .iter()
+                .all(|op| op == "set RecentFile1" || op == "set RecentFile2"),
+            "current slots must be written before cleanup: {:?}",
+            peer.log
+        );
+
+        // Clear with every delete failing: nothing resurrects.
+        let mut peer = FakePeer::new(&peer_recent(&["a.mcr", "b.mcr", "c.mcr"]));
+        for i in 1..=MAX_RECENT_FILES {
+            peer.fail_delete(&format!("RecentFile{i}"), usize::MAX);
+        }
+        export_recent_files_to_peer(&mut peer, &[]);
+        assert_eq!(peer.imported_recent(), Vec::<PathBuf>::new());
+    }
+
+    /// A current slot whose write keeps failing must not keep
+    /// its previous entry: the import would resurrect a file
+    /// the new list replaced. The slot is tombstoned instead,
+    /// and a one-off transient failure is retried.
+    #[test]
+    fn recent_peer_export_failed_current_write_does_not_resurrect_old_entry() {
+        let mut peer = FakePeer::new(&peer_recent(&["old1.mcr", "old2.mcr"]));
+        peer.fail_set(
+            "RecentFile1",
+            Some(PeerValue::Path(PathBuf::from("new1.mcr"))),
+            usize::MAX,
+        );
+        export_recent_files_to_peer(&mut peer, &recent_paths(&["new1.mcr"]));
+        assert_eq!(peer.imported_recent(), Vec::<PathBuf>::new());
+
+        let mut peer = FakePeer::new(&peer_recent(&["old1.mcr"]));
+        peer.fail_set("RecentFile1", None, 1);
+        export_recent_files_to_peer(&mut peer, &recent_paths(&["new1.mcr"]));
+        assert_eq!(peer.imported_recent(), recent_paths(&["new1.mcr"]));
+    }
+
+    fn peer_license(email: &str, code: &str) -> Vec<(&'static str, PeerValue)> {
+        vec![
+            ("Email", PeerValue::Text(email.to_string())),
+            ("Code", PeerValue::Text(code.to_string())),
+        ]
+    }
+
+    /// Regression: the license export wrote `Email` then
+    /// `Code` and swallowed both errors, so one failed write
+    /// left a mismatched pair (new email, old code) for a
+    /// later import. A failed overwrite of a complete pair
+    /// rolls back to the previous complete pair.
+    #[test]
+    fn license_peer_export_failed_overwrite_rolls_back_to_previous_pair() {
+        let mut peer = FakePeer::new(&peer_license("old@example.com", "OLD-CODE"));
+        peer.fail_set(
+            "Code",
+            Some(PeerValue::Text("NEW-CODE".to_string())),
+            usize::MAX,
+        );
+        export_license_to_peer(
+            &mut peer,
+            &LicenseRecord {
+                email: "new@example.com".to_string(),
+                code: "NEW-CODE".to_string(),
+            },
+        );
+        assert_eq!(
+            peer.imported_license(),
+            Some(LicenseRecord {
+                email: "old@example.com".to_string(),
+                code: "OLD-CODE".to_string(),
+            })
+        );
+
+        // A one-off transient failure is retried, not rolled back.
+        let mut peer = FakePeer::new(&peer_license("old@example.com", "OLD-CODE"));
+        peer.fail_set("Code", None, 1);
+        export_license_to_peer(
+            &mut peer,
+            &LicenseRecord {
+                email: "new@example.com".to_string(),
+                code: "NEW-CODE".to_string(),
+            },
+        );
+        assert_eq!(
+            peer.imported_license(),
+            Some(LicenseRecord {
+                email: "new@example.com".to_string(),
+                code: "NEW-CODE".to_string(),
+            })
+        );
+    }
+
+    /// Clearing (or first registering) has no previous pair to
+    /// roll back to: a failed write must neutralise both
+    /// values so neither a removed code nor a lone half of a
+    /// new pair can be imported later.
+    #[test]
+    fn license_peer_export_failed_clear_or_first_write_neutralises_both() {
+        // Clear: the empty `Code` write keeps failing, so the
+        // old code must be deleted instead of resurrecting.
+        let mut peer = FakePeer::new(&peer_license("old@example.com", "OLD-CODE"));
+        peer.fail_set("Code", Some(PeerValue::Text(String::new())), usize::MAX);
+        export_license_to_peer(&mut peer, &LicenseRecord::default());
+        assert_eq!(peer.imported_license(), None);
+
+        // First registration: `Email` keeps failing after
+        // `Code` landed; no lone code may remain importable.
+        let mut peer = FakePeer::new(&[]);
+        peer.fail_set(
+            "Email",
+            Some(PeerValue::Text("new@example.com".to_string())),
+            usize::MAX,
+        );
+        export_license_to_peer(
+            &mut peer,
+            &LicenseRecord {
+                email: "new@example.com".to_string(),
+                code: "NEW-CODE".to_string(),
+            },
+        );
+        assert_eq!(peer.imported_license(), None);
+    }
+
+    /// A lone half of a pair is never a usable credential:
+    /// importing it would persist the partial pair into the
+    /// JSON store and shadow a complete pair written to the
+    /// peer later. Only a complete pair imports.
+    #[test]
+    fn license_peer_import_requires_a_complete_pair() {
+        assert_eq!(license_record_from_peer(String::new(), String::new()), None);
+        assert_eq!(
+            license_record_from_peer("a@example.com".to_string(), String::new()),
+            None
+        );
+        assert_eq!(
+            license_record_from_peer(String::new(), "CODE".to_string()),
+            None
+        );
+        assert_eq!(
+            license_record_from_peer("  ".to_string(), "CODE".to_string()),
+            None
+        );
+        assert_eq!(
+            license_record_from_peer("a@example.com".to_string(), "CODE".to_string()),
+            Some(LicenseRecord {
+                email: "a@example.com".to_string(),
+                code: "CODE".to_string(),
+            })
+        );
     }
 
     /// Same stub contract for the `csFormPosition` write-through
