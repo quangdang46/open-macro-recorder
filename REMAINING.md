@@ -7,6 +7,29 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-27 (merged head
+  e911307e, targeted green `-j1` flock on merged head:
+  engine lib trial+license+macos_open+pin+spawn+launcher
+  46/0; slice-level fail-first both, Windows/macOS engine
+  cross-checks pass): the trial marker was created with a
+  plain truncating write — no file/dir fsync, racing first
+  launches could rewrite each other, loose umask could leave
+  it group/world-writable — so a power loss could roll the
+  trial back to a fresh term; creation is now exclusive,
+  synced (file + dir chain), mode-capped, existing markers
+  never rewritten but synced best-effort. macOS OPEN FILE
+  sent every target through LaunchServices, whose cwd is
+  `/`, so relative arguments and the opened program's own
+  relative reads missed the macro folder (Windows/Linux
+  already pinned); plain executables now spawn directly
+  with the recorder cwd and relative argument paths naming
+  existing entries are absolutised for document/app arms.
+  Residuals: Windows dir-sync no-op (FlushFileBuffers +
+  NTFS journal), document/app's own relative opens still
+  resolve against LaunchServices cwd (no cwd option in
+  `open`), real macOS/Windows DOC-20; maintainer
+  decisions, glyph/halftone oracle.
+
+- Two more audit slices merged 2026-12-27 (merged head
   1c8c52c5, targeted green `-j1` flock on merged head:
   engine lib csharp_runner+recent_ 91/0; slice-level
   fail-first both): RUN CSHARP scripts ran with the
