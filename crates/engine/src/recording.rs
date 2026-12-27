@@ -3414,31 +3414,67 @@ impl InputRecorder for Recorder {
         // after the last resume carry no mark and keep the
         // faithful-capture behaviour. Draining the marks keeps
         // a second `stop` from duplicating the releases; the
-        // unmatched check guards downs the split-chord cleanup
-        // above (or a trim) already removed.
-        for vk in std::mem::take(&mut self.pause_held_keys) {
-            if self.has_unmatched_key_down(vk) {
-                self.commands.push(shared(KeyboardCommand {
-                    key_code: vk,
-                    key_event_type: KeyboardEventType::KeyUp,
-                }));
-            }
-        }
-        // Mouse analogue (see `pause_held_buttons`): a button
-        // released during a pause and never re-pressed pairs
-        // here, on the side pinned at its recorded press,
+        // latest-event check guards downs the split-chord
+        // cleanup above (or a trim) already removed. Buttons
+        // pair on the side pinned at their recorded press,
         // released in place so the cursor does not teleport
-        // back to the holder point. The unmatched check guards
-        // presses a trim already removed; draining the marks
-        // keeps a second `stop` from duplicating the releases.
-        for stored_up in std::mem::take(&mut self.pause_held_buttons) {
-            if self.has_unmatched_button_down(stored_up) {
-                self.commands.push(shared(MouseCommand {
-                    mouse_event_code: stored_up,
-                    use_current_position_ignore_xy: true,
-                    ..Default::default()
-                }));
+        // back to the holder point.
+        //
+        // One reverse scan over both kinds, so the releases
+        // land in reverse press order like a physical release:
+        // emitting every key release before every button
+        // release would drop a modifier before the button of a
+        // modifier-drag, and the drop would lose its modifier.
+        let held_keys = std::mem::take(&mut self.pause_held_keys);
+        let held_buttons = std::mem::take(&mut self.pause_held_buttons);
+        if !held_keys.is_empty() || !held_buttons.is_empty() {
+            let mut decided_keys: Vec<i32> = Vec::new();
+            let mut decided_buttons: Vec<MouseEventCodes> = Vec::new();
+            let mut releases: Vec<SharedCommand> = Vec::new();
+            for cmd in self.commands.iter().rev() {
+                if let Some((vk, event)) = keyboard_info(cmd) {
+                    if held_keys.contains(&vk) && !decided_keys.contains(&vk) {
+                        decided_keys.push(vk);
+                        if event == KeyboardEventType::KeyDown {
+                            releases.push(shared(KeyboardCommand {
+                                key_code: vk,
+                                key_event_type: KeyboardEventType::KeyUp,
+                            }));
+                        }
+                    }
+                    continue;
+                }
+                let (stored_up, is_down) = match cmd
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .mouse_event_code()
+                {
+                    Some(MouseEventCodes::LeftButtonDown) => (MouseEventCodes::LeftButtonUp, true),
+                    Some(MouseEventCodes::LeftButtonUp) => (MouseEventCodes::LeftButtonUp, false),
+                    Some(MouseEventCodes::RightButtonDown) => {
+                        (MouseEventCodes::RightButtonUp, true)
+                    }
+                    Some(MouseEventCodes::RightButtonUp) => (MouseEventCodes::RightButtonUp, false),
+                    Some(MouseEventCodes::MiddleButtonDown) => {
+                        (MouseEventCodes::MiddleButtonUp, true)
+                    }
+                    Some(MouseEventCodes::MiddleButtonUp) => {
+                        (MouseEventCodes::MiddleButtonUp, false)
+                    }
+                    _ => continue,
+                };
+                if held_buttons.contains(&stored_up) && !decided_buttons.contains(&stored_up) {
+                    decided_buttons.push(stored_up);
+                    if is_down {
+                        releases.push(shared(MouseCommand {
+                            mouse_event_code: stored_up,
+                            use_current_position_ignore_xy: true,
+                            ..Default::default()
+                        }));
+                    }
+                }
             }
+            self.commands.extend(releases);
         }
         self.commands.clone()
     }
@@ -9274,6 +9310,50 @@ mod tests {
                 MouseEventCodes::Other(515),
             ]
         );
+    }
+
+    /// Holders of both kinds released during a pause pair at
+    /// `stop` in reverse press order, like a physical release:
+    /// a modifier pressed before a drag button must still be
+    /// down when the synthesized button release plays back, or
+    /// the drop loses its modifier. Emitting every key release
+    /// before every button release breaks that ordering.
+    #[test]
+    fn pause_held_key_and_button_pair_at_stop_in_reverse_press_order() {
+        let (mut rec, mut host, settings) = started_recorder(9);
+        host.tick_ms = 10;
+        rec.on_key_event(162, KeyboardEventType::KeyDown, &host, &settings);
+        host.tick_ms = 11;
+        rec.on_mouse_button(5, 5, MouseEventCodes::LeftButtonDown, &host, &settings);
+        rec.pause();
+        host.tick_ms = 12;
+        rec.on_mouse_button(5, 5, MouseEventCodes::LeftButtonUp, &host, &settings);
+        host.tick_ms = 13;
+        rec.on_key_event(162, KeyboardEventType::KeyUp, &host, &settings);
+        host.tick_ms = 100;
+        rec.resume(&host);
+        let out = rec.stop();
+        let events: Vec<String> = out
+            .iter()
+            .map(|cmd| {
+                if let Some((vk, event)) = keyboard_info(cmd) {
+                    format!("key {vk} {event:?}")
+                } else {
+                    format!("mouse {:?}", mouse_code(cmd).unwrap())
+                }
+            })
+            .collect();
+        assert_eq!(
+            events,
+            vec![
+                "key 162 KeyDown",
+                "mouse LeftButtonDown",
+                "mouse LeftButtonUp",
+                "key 162 KeyUp",
+            ]
+        );
+        // A second stop must not duplicate either release.
+        assert_eq!(rec.stop().len(), out.len());
     }
 
     /// The pause/stop trimmer must treat generic Shift/Ctrl/Alt
