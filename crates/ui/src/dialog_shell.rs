@@ -11586,7 +11586,8 @@ mod tests {
         for needle in [
             "function step-by(delta: int)",
             "let clamped = min(max(v, root.min-value), root.max-value);",
-            "root.text.is-float() && v * 0 == 0",
+            "t.is-float() && v * 0 == 0",
+            "function parseable-text() -> string",
             "root.step-by(root.spin-state);",
             "root.step-by(scroll-bands);",
             "accessible-action-increment => { if (root.enabled) { root.step-by(1); } }",

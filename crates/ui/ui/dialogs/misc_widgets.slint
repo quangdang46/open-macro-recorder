@@ -66,9 +66,46 @@ export component WinSpinInt inherits Rectangle {
     // fraction. Out-of-range/garbage text stays verbatim for the
     // OK parser to clamp or reject, like the Schedule first-run
     // buffer. NaN fails both range comparisons, ±inf one of them.
+    // The typed buffer normalised to the plain-float spelling
+    // `is-float` understands, for the spellings the OK parser
+    // accepts but a plain float parse does not: group
+    // separators ("1,000"), a trailing sign ("250-") and
+    // surrounding whitespace. "" for spellings the OK parser
+    // rejects that a plain float parse would accept (exponent
+    // text) or that are malformed either way (a leading group
+    // separator, more than one sign), so stepping/syncing such
+    // text keeps the last valid value instead of silently
+    // converting or discarding what the user typed.
+    function parseable-text() -> string {
+        let no-ws = root.text.replace-all(" ", "").replace-all("\u{9}", "")
+            .replace-all("\u{d}", "").replace-all("\u{a}", "");
+        let leading-sign = no-ws.starts-with("-") || no-ws.starts-with("+");
+        let trailing-sign = no-ws.ends-with("-") || no-ws.ends-with("+");
+        let sign-count = (no-ws.character-count
+                - no-ws.replace-all("-", "").character-count)
+            + (no-ws.character-count
+                - no-ws.replace-all("+", "").character-count);
+        let comma-lead = no-ws.starts-with(",")
+            || no-ws.starts-with("+,") || no-ws.starts-with("-,");
+        let has-exponent = no-ws.replace-all("e", "").character-count
+                != no-ws.character-count
+            || no-ws.replace-all("E", "").character-count
+                != no-ws.character-count;
+        if (sign-count > 1 || comma-lead || has-exponent) {
+            return "";
+        }
+        let trailing-neg = trailing-sign && !leading-sign
+            && no-ws.ends-with("-");
+        let stripped = trailing-sign && !leading-sign
+            ? no-ws.replace-all("-", "").replace-all("+", "")
+            : no-ws;
+        let cleaned = stripped.replace-all(",", "");
+        return trailing-neg ? "-" + cleaned : cleaned;
+    }
     changed text => {
-        if (root.text.is-float()) {
-            let v = root.text.to-float();
+        let t = root.parseable-text();
+        if (t.is-float()) {
+            let v = t.to-float();
             if (v >= root.min-value && v <= root.max-value) {
                 let iv = v >= 0 ? Math.floor(v) : Math.ceil(v);
                 if (iv != root.value) {
@@ -97,9 +134,10 @@ export component WinSpinInt inherits Rectangle {
     // step that lands on the current `value` (already at the
     // bound) fires no `changed value` to mirror it.
     function step-by(delta: int) {
-        let v = root.text.to-float();
+        let t = root.parseable-text();
+        let v = t.to-float();
         let clamped = min(max(v, root.min-value), root.max-value);
-        let base = root.text.is-float() && v * 0 == 0
+        let base = t.is-float() && v * 0 == 0
             ? (clamped >= 0 ? Math.floor(clamped) : Math.ceil(clamped))
             : root.value;
         root.value = min(max(base + delta, root.min-value),
@@ -220,9 +258,10 @@ export component WinSpinInt inherits Rectangle {
             // RangeValue must stay numeric and inside
             // [minimum, maximum]: report the last valid clamped
             // `value` until the text parses in range again.
-            accessible-value: root.text.is-float()
-                && root.text.to-float() >= root.min-value
-                && root.text.to-float() <= root.max-value ? root.text
+            accessible-value: root.parseable-text().is-float()
+                && root.parseable-text().to-float() >= root.min-value
+                && root.parseable-text().to-float() <= root.max-value
+                ? root.parseable-text()
                 : root.value.to-string-unlocalized();
             accessible-value-minimum: root.min-value;
             accessible-value-maximum: root.max-value;

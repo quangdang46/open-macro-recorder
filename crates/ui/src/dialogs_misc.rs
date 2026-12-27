@@ -2629,6 +2629,18 @@ mod tests {
         step_click(100, "49.9", true, "51");
         step_click(100, "150.9", true, "151");
         step_click(100, "150.9", false, "149");
+        // Spellings the OK parser accepts (group separators,
+        // trailing sign, surrounding whitespace) step from the
+        // typed number too, not the stale value: "1,000" clamps
+        // to 300 before stepping, "250-" is -250.
+        step_click(100, "1,000", false, "299");
+        step_click(100, "1,50", true, "151");
+        step_click(100, "250-", true, "51");
+        step_click(100, " 150 ", true, "151");
+        // Exponent text the OK parser rejects must not be
+        // converted into an accepted value by stepping either.
+        step_click(100, "2e2", true, "101");
+        step_click(100, ",150", true, "101");
         // Not a finite number: step from the last valid value.
         step_click(100, "abc", true, "101");
         step_click(100, "", false, "99");
