@@ -1958,18 +1958,23 @@ pub fn starts_minimized(store: &LauncherStore, args: &[String]) -> bool {
 }
 
 /// Index of the first argument that is really the user's, skipping
-/// leading arguments that are not: the `--` end-of-options separator
-/// and a macOS `-psn_…` process-serial argument LaunchServices
-/// passes to bundled apps (rejecting it, or letting it shadow a
-/// following `nominimize`, would break Finder/`open --args` launches).
+/// leading arguments that are not: a macOS `-psn_…` process-serial
+/// argument LaunchServices passes to bundled apps (rejecting it, or
+/// letting it shadow a following `nominimize`, would break
+/// Finder/`open --args` launches) and then the `--` end-of-options
+/// separator. Each prefix is skipped at most once, in
+/// LaunchServices order (the injected `-psn_…` comes first): a
+/// second `--` or `-psn_…` is a positional the launcher does not
+/// understand, so it must reach [`unknown_launcher_arg`] instead of
+/// being silently swallowed on the way to `nominimize` — the same
+/// rule the main binary's argument scan already applies.
 fn launcher_arg_index(args: &[String]) -> usize {
     let mut i = 0;
-    while let Some(a) = args.get(i).map(String::as_str) {
-        if a == "--" || a.starts_with("-psn_") {
-            i += 1;
-        } else {
-            break;
-        }
+    if args.get(i).is_some_and(|a| a.starts_with("-psn_")) {
+        i += 1;
+    }
+    if args.get(i).is_some_and(|a| a == "--") {
+        i += 1;
     }
     i
 }
@@ -2451,6 +2456,16 @@ mod tests {
             (vec!["--", "--help"], "--help"),
             (vec!["--", "nominimze"], "nominimze"),
             (vec!["-psn_0_12345", "nominimze"], "nominimze"),
+            // Each leading prefix is skipped at most once, in
+            // LaunchServices order: a second `--`/`-psn_…` (or a
+            // `-psn_…` after the separator) used to be silently
+            // swallowed while the launcher started, unlike the
+            // main binary where it is an unknown argument.
+            (vec!["--", "--"], "--"),
+            (vec!["--", "--", "nominimize"], "--"),
+            (vec!["--", "-psn_0_12345"], "-psn_0_12345"),
+            (vec!["-psn_0_1", "-psn_0_2", "nominimize"], "-psn_0_2"),
+            (vec!["-psn_0_12345", "--", "--"], "--"),
         ] {
             assert_eq!(unknown_launcher_arg(&argv(&args)), Some(bad), "{args:?}");
         }
@@ -2463,6 +2478,10 @@ mod tests {
             // macOS LaunchServices injects -psn_… into bundled apps.
             vec!["-psn_0_12345"],
             vec!["-psn_0_12345", "nominimize"],
+            // The injected prefix followed by the separator (the
+            // `open --args -- nominimize` shape) still counts.
+            vec!["-psn_0_12345", "--"],
+            vec!["-psn_0_12345", "--", "nominimize"],
         ] {
             assert_eq!(unknown_launcher_arg(&argv(&args)), None, "{args:?}");
         }
@@ -2474,6 +2493,10 @@ mod tests {
             &argv(&["-psn_0_12345", "nominimize"])
         ));
         assert!(starts_minimized(&store, &argv(&["-psn_0_12345"])));
+        assert!(!starts_minimized(
+            &store,
+            &argv(&["-psn_0_12345", "--", "nominimize"])
+        ));
     }
 
     #[test]
