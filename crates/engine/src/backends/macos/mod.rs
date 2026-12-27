@@ -922,6 +922,24 @@ impl PlatformHost for MacosHost {
             u64::try_from(NSPasteboard::generalPasteboard().changeCount()).ok()
         })
     }
+    /// Non-text pasteboard content (image/rich/file types) a
+    /// text-only snapshot cannot retain, so the TYPE TEXT
+    /// dance warns instead of silently restoring the text
+    /// channel over it. No items is positively empty.
+    fn clipboard_has_non_text_content(&self) -> Option<bool> {
+        use objc2_app_kit::NSPasteboard;
+        objc2::rc::autoreleasepool(|_| {
+            let pasteboard = NSPasteboard::generalPasteboard();
+            let Some(items) = pasteboard.pasteboardItems() else {
+                return Some(false);
+            };
+            Some(items.iter().any(|item| {
+                item.types().iter().any(|t| {
+                    crate::backends::macos_pure::pasteboard_type_is_non_text_content(&t.to_string())
+                })
+            }))
+        })
+    }
     // clipboard_snapshot_formats / restore stay `None` — text-only, like
     // the specified backend (pbcopy/pbpaste can't round-trip arbitrary types).
 

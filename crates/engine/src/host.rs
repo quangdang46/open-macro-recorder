@@ -94,8 +94,10 @@ pub enum ClipboardTextRead {
 /// ([`PlatformHost::clipboard_snapshot_formats_capped`]).
 pub enum ClipboardFormatsSnapshot {
     /// All-formats snapshots are unsupported on this backend;
-    /// the caller falls back to a text-only snapshot quietly
-    /// (that is the backend's normal, documented fidelity).
+    /// the caller falls back to a text-only snapshot — quietly
+    /// for a text-only clipboard, degraded with a warning when
+    /// [`PlatformHost::clipboard_has_non_text_content`] proves
+    /// non-text formats would be lost.
     Unsupported,
     /// Opaque all-formats snapshot payload, within the cap.
     Snapshot(Box<dyn Any + Send>),
@@ -412,6 +414,21 @@ pub trait PlatformHost: Send + Sync {
     /// a change, never evidence of one, so counter-less
     /// backends keep the text-only checks exactly.
     fn clipboard_change_counter(&self) -> Option<u64> {
+        None
+    }
+    /// Whether the clipboard currently holds non-text content
+    /// (an image, rich text, a file list, …) beside or instead
+    /// of its text channel. Only consulted when the all-formats
+    /// snapshot is unsupported (Linux/macOS text-only snapshot):
+    /// `Some(true)` lets the TYPE TEXT dance warn that the
+    /// text-only restore will not bring those formats back,
+    /// instead of silently replacing an image clipboard with
+    /// the restored empty/text state. `Some(false)` = positively
+    /// text-only/empty; `None` = this backend cannot tell (or
+    /// the query failed), which keeps the quiet text fallback —
+    /// no evidence, never a guessed warning. Backends with a
+    /// faithful all-formats snapshot need not implement it.
+    fn clipboard_has_non_text_content(&self) -> Option<bool> {
         None
     }
 

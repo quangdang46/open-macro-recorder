@@ -479,6 +479,10 @@ impl PortalInjector {
         self.clipboard()?.get_text_capped(max_bytes)
     }
 
+    pub fn clipboard_has_non_text_content(&self) -> PortalResult<Option<bool>> {
+        Ok(self.clipboard()?.has_non_text_content())
+    }
+
     pub fn clipboard_set_text(&self, text: &str) -> PortalResult<()> {
         self.clipboard()?.set_text(text)
     }
