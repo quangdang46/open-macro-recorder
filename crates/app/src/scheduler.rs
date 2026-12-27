@@ -15431,28 +15431,49 @@ pub fn day_name(d: i32) -> &'static str {
 
 /// `Describe(m)` — one-line summary for UI/logging.
 pub fn describe(m: &ScheduledMacro) -> String {
+    // The wall-clock time the backends fire at, not the raw
+    // store spelling: `parse_time` clamps an out-of-range
+    // `Time` (25:99 fires 23:59) and defaults garbage to
+    // 09:00, so describing `m.time` verbatim would name a
+    // time the macro never fires at — the same reason the
+    // Weekly/Monthly arms below describe the effective day.
+    let (hh, mm) = parse_time(&m.time);
+    let time = format!("{hh:02}:{mm:02}");
     let when = match m.frequency {
         // Out-of-range crafted `DayOfWeek` fires every day on
         // every backend (the all-days fallback) — the summary
         // must not claim Sunday (`day_name`'s fallback).
         Frequency::Weekly if (0..=6).contains(&m.day_of_week) => {
-            format!("Weekly on {} at {}", day_name(m.day_of_week), m.time)
+            format!("Weekly on {} at {}", day_name(m.day_of_week), time)
         }
-        Frequency::Weekly => format!("Weekly on every day at {}", m.time),
+        Frequency::Weekly => format!("Weekly on every day at {time}"),
         // Backends clamp the monthly day into 1..=31.
         Frequency::Monthly => format!(
             "Monthly on day {} at {}",
             m.day_of_month.clamp(1, 31),
-            m.time
+            time
         ),
-        Frequency::OneTime => format!("Once at {}", m.time),
-        Frequency::Hourly => format!("Every {}h {}m", m.interval_hours, m.interval_minutes),
-        Frequency::Daily => format!("Daily at {}", m.time),
+        Frequency::OneTime => format!("Once at {time}"),
+        Frequency::Hourly => {
+            // The backend-effective total, split like the
+            // dialog prefill (0h90m fires every 90 minutes).
+            // A refused interval (negative operand, zero
+            // total — see [`invalid_hourly_interval`]) never
+            // fires, so it keeps its stated spelling instead
+            // of a normalised cadence it will not run at.
+            let total = i64::from(m.interval_hours) * 60 + i64::from(m.interval_minutes);
+            if m.interval_hours >= 0 && m.interval_minutes >= 0 && total >= 1 {
+                format!("Every {}h {}m", total / 60, total % 60)
+            } else {
+                format!("Every {}h {}m", m.interval_hours, m.interval_minutes)
+            }
+        }
+        Frequency::Daily => format!("Daily at {time}"),
     };
     let file_name = task_name(m);
     let file_name = file_name.strip_suffix(" - Macro").unwrap_or(&file_name);
-    // `m.time`/`m.file` come from the store: one bounded escaped
-    // line for the UI/log summary, ordinary entries unchanged.
+    // `m.file` comes from the store: one bounded escaped line
+    // for the UI/log summary, ordinary entries unchanged.
     crate::bounded_display_line(&format!("{when}  →  {file_name}"))
 }
 
@@ -17080,6 +17101,29 @@ mod tests {
         let mut m = entry(Frequency::Monthly);
         m.day_of_month = 40;
         assert_eq!(describe(&m), "Monthly on day 31 at 14:30  →  test.mcr");
+        // The wall-clock time is the one `parse_time` hands the
+        // backends, not the raw store spelling: an out-of-range
+        // `Time` clamps (25:99 fires 23:59, like the garbage
+        // matrix entry), garbage defaults to 09:00, and an
+        // unpadded spelling normalises — describing the raw text
+        // would name a time the macro never fires at.
+        let mut m = entry(Frequency::Daily);
+        m.time = "25:99".into();
+        assert_eq!(describe(&m), "Daily at 23:59  →  test.mcr");
+        m.time = "garbage".into();
+        assert_eq!(describe(&m), "Daily at 09:00  →  test.mcr");
+        m.time = "7:5".into();
+        assert_eq!(describe(&m), "Daily at 07:05  →  test.mcr");
+        // The Every interval is the backend-effective total,
+        // split like the dialog prefill (0h90m fires every
+        // 90 minutes); a refused interval (negative operand)
+        // keeps its stated spelling, since it never fires.
+        let mut m = entry(Frequency::Hourly);
+        m.interval_hours = 0;
+        m.interval_minutes = 90;
+        assert_eq!(describe(&m), "Every 1h 30m  →  test.mcr");
+        m.interval_hours = -1;
+        assert_eq!(describe(&m), "Every -1h 90m  →  test.mcr");
     }
 
     #[test]
