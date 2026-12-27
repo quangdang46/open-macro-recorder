@@ -7063,12 +7063,40 @@ fn finish_handoff(ctx: &ShellCtx, elevated: bool, success: bool) {
     }
 }
 
+/// Whether the elevated relaunch must refuse `file`: on Windows
+/// and macOS the macro path is interpolated into a `String`
+/// command (PowerShell / AppleScript), so a non-UTF-8 name would
+/// reach the elevated instance U+FFFD-mangled — it would open a
+/// different (or no) file while this instance exits as if the
+/// hand-off had succeeded. The Linux pkexec relay passes the path
+/// as argv verbatim, so it never refuses.
+fn elevated_relaunch_refuses_file(file: Option<&Path>, via_string_command: bool) -> bool {
+    via_string_command && file.is_some_and(|f| f.to_str().is_none())
+}
+
 /// `VistaSecurity.RestartElevated(arguments, exitOriginal: true)` —
 /// relaunch the binary elevated and exit this instance once the
 /// helper reports the auth verdict (see [`spawn_handoff`]). The
 /// elevated instance gets `/restart-admin` so it waits for this
 /// instance's single-instance lock instead of forwarding to it.
 fn restart_elevated(ctx: &ShellCtx, file: Option<&Path>, sched: bool) {
+    // Refuse before spawning anything: this instance stays open
+    // with the macro still loaded, instead of exiting into an
+    // elevated instance holding a mangled path (see
+    // `elevated_relaunch_refuses_file`). The scheduler entry point
+    // already refuses non-UTF-8 names earlier; this covers the
+    // plain restart-as-administrator path.
+    if elevated_relaunch_refuses_file(file, cfg!(any(windows, target_os = "macos"))) {
+        message_dialog()
+            .set_level(rfd::MessageLevel::Error)
+            .set_title("Restart as administrator")
+            .set_description(
+                "Cannot restart as administrator with a macro whose file name \
+                 is not valid UTF-8. The application will stay open.",
+            )
+            .show();
+        return;
+    }
     let exe = match std::env::current_exe() {
         Ok(p) => p,
         Err(e) => {
@@ -8591,6 +8619,26 @@ mod tests {
         );
         assert_eq!(picked, None);
         assert_eq!(reports.get(), 1);
+    }
+
+    /// Elevated-relaunch audit: the Windows/macOS relays embed the
+    /// open macro's path in a `String` command, so a non-UTF-8
+    /// name must refuse the relaunch instead of handing the
+    /// elevated instance a U+FFFD-mangled namesake while this
+    /// instance exits. The Linux argv relay and UTF-8 / absent
+    /// files never refuse.
+    #[cfg(unix)]
+    #[test]
+    fn elevated_relaunch_refuses_non_utf8_file_only_for_string_commands() {
+        use std::os::unix::ffi::OsStringExt;
+        let bad = PathBuf::from(std::ffi::OsString::from_vec(b"/tmp/bad-\xff.mcr".to_vec()));
+        assert!(elevated_relaunch_refuses_file(Some(&bad), true));
+        assert!(!elevated_relaunch_refuses_file(Some(&bad), false));
+        assert!(!elevated_relaunch_refuses_file(
+            Some(Path::new("/tmp/good.mcr")),
+            true
+        ));
+        assert!(!elevated_relaunch_refuses_file(None, true));
     }
 
     /// Edit-dialog browse audit: every browse button whose result
