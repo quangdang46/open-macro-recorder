@@ -7,6 +7,28 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-28 (merged head
+  96c5f058, targeted green `-j1` flock on merged head:
+  engine lib abs_coord 2/0, app lib write_launchd 5/0;
+  slice-level fail-first both): Windows absolute mouse
+  positioning normalized as `rel * 65535 / (extent - 1)`
+  while Windows maps back as `extent * abs / 65536`, so
+  many recorded positions replayed one pixel left/up
+  (e.g. x=1 on a 1920-wide screen landed on x=0); it now
+  emits the smallest normalized value landing on exactly
+  the requested pixel, clamped at the edges. A macOS
+  schedule disabled via `launchctl disable` kept its
+  override in launchd's database, so an explicit
+  re-schedule reported Applied and recorded the dedup
+  marker while never firing; explicit re-schedule now
+  probes `print-disabled` and clears a proven override
+  (enable, then load) before applying, while startup
+  heal still respects it as user intent. Residuals:
+  real Windows multi-monitor and real launchd behaviour
+  DOC-20, unprobeable `print-disabled` leaves a possible
+  override uncleared (deliberate); maintainer decisions,
+  glyph/halftone oracle.
+
+- Two more audit slices merged 2026-12-28 (merged head
   1b92027e, targeted green `-j1` flock on merged head:
   app compile bin 38/0, engine lib mapper_ 11/0;
   slice-level fail-first both): `openrecorder-compile
