@@ -7,6 +7,35 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-27 (merged head
+  717b04ee, targeted green `-j1` flock on merged head:
+  engine lib macos_admin 2/0, app non_utf8 13/0;
+  slice-level: app scheduler:: 213/0, ui schedule
+  17/17 incl. Xvfb): the scheduler now records
+  non-UTF-8 macro paths verbatim (platform-tagged unit
+  array like Recent, foreign/padded tags lossy so the
+  save .bak-preserves), Linux cron fires the exact
+  bytes via a printf-octal word, and launchd/schtasks
+  — which cannot represent such paths — report
+  UnrepresentablePath, save the entry, and remove any
+  same-slot old registration instead of registering a
+  U+FFFD namesake; task names hex-encode non-UTF-8
+  basenames so slots stay distinct. This closes the
+  "scheduler still visibly refuses non-UTF-8" residual
+  below. Also, OPEN FILE with admin rights on macOS
+  backgrounded the elevated program with output
+  discarded and reported success even when exec or the
+  working-directory cd failed; the shell now waits a
+  short grace period and surfaces exec-failure
+  statuses (126/127) like the Linux pkexec reaper,
+  while a running or self-exited program still counts
+  as launched. Residuals: Windows schtasks / macOS
+  launchd unrepresentable paths, Windows wide-unit
+  store round-trip, macOS elevated exec, and
+  real-desktop cron firing are code-reviewed/unit
+  only (DOC-20); maintainer decisions,
+  glyph/halftone oracle.
+
+- Two more audit slices merged 2026-12-27 (merged head
   97775484, targeted green `-j1` flock on merged head:
   engine lib recent+lossy 37/0, ui lib non_utf8 13/0
   Xvfb; slice-level fail-first both): Recent entries
