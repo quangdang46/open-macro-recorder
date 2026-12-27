@@ -7,6 +7,30 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-27 (merged head
+  91aea37e, targeted green `-j1` flock on merged head:
+  app lib file_assoc+marker 48/0; slice-level fail-first
+  both, scheduler module 211/0, file_assoc 28/0,
+  windows/macos cross-checks pass): applied-marker
+  sidecar write failures were swallowed, so a failed
+  marker write after apply resurrected user-deleted
+  tasks at next startup, and after remove left a plain
+  marker that made a re-added identical entry look
+  applied and never register; apply/remove/superseded/
+  expired-OneTime heal now surface the failure and keep
+  the entry for retry instead of reporting clean
+  success. Windows file association baked the exe path
+  into the registry lossily (unpaired surrogates became
+  U+FFFD, dead DefaultIcon/open command reported as
+  success); registry values now carry the exact path
+  as UTF-16 OsString, verbatim-prefix stripping at
+  native-unit level. Residuals: UI dialog does not yet
+  display RegisterOutcome::marker_error (outcome +
+  stderr only); real Windows registry/Explorer check
+  from a surrogate-named install folder is DOC-20;
+  launchd plist-path quoting still lossy; maintainer
+  decisions, glyph/halftone oracle.
+
+- Two more audit slices merged 2026-12-27 (merged head
   097c2fe5, targeted green `-j1` flock on merged head:
   engine lib pointer_position 1/0, app lib scheduler
   unrepresentable-exe/heal-retry 3/0; slice-level
