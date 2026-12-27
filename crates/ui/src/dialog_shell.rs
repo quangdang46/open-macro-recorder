@@ -43,9 +43,10 @@
 //! - rfd's Windows backend never sets `FOS_OVERWRITEPROMPT`, so the
 //!   save pickers re-implement the desktop UI `OverwritePrompt` themselves
 //!   (`confirm_save_overwrite` — Windows, the typed-path fallback,
-//!   and any final path whose default extension was appended after
-//!   the picker returned; other rfd backends prompt natively for
-//!   the exact name they return).
+//!   any final path whose default extension was appended after
+//!   the picker returned, and any symlink pick, whose target the
+//!   native prompt never names; other rfd backends prompt natively
+//!   for the exact name they return).
 //! - Playback `UiRequest::ConfirmYesNo` uses the same rfd Yes/No dialog;
 //!   `PromptString`/`PromptInt` show the non-blocking
 //!   `PromptForm` and answer the worker's channel on OK/cancel.
@@ -1995,7 +1996,9 @@ const RECORD_OVERWRITE_MESSAGE: &str =
 /// not fallback-only: a native picker that returns the extensionless
 /// typed name (`foo`) prompted, if at all, about `foo` — never about
 /// the `foo.mcr` the append then targets — so an appended final path
-/// prompts here on every platform. Only an un-appended final path
+/// prompts here on every platform, as does a symlink pick, whose
+/// target (replaced, or created when the link dangles) the native
+/// prompt never names. Only an un-appended, non-symlink final path
 /// (the exact name the native dialog returned, and therefore the
 /// exact name it already confirmed) skips the second prompt off
 /// Windows.
@@ -2009,19 +2012,24 @@ enum OverwriteAnswer {
     Abort,
 }
 
-/// Whether [`confirm_save_overwrite`] must prompt itself for an
-/// existing final path: always on Windows (no native prompt) and
-/// for the typed-path fallback (no native prompt), on every
-/// platform when the default extension was appended after the
-/// picker returned — the native prompt, if any, covered the typed
-/// name, not this final path — and whenever the final path is a
-/// symlink to a differently-named existing target: the native
-/// prompt names only the link, while the write keeps the link and
-/// replaces its target, so the user confirmed replacing one file
-/// while another was destroyed (the compile CLI prompt names the
-/// target for the same reason). An un-appended, non-symlink
-/// existing path off Windows was already confirmed by the native
-/// dialog itself.
+/// Whether [`confirm_save_overwrite`] must prompt itself for the
+/// final path: always on Windows (no native prompt) and for the
+/// typed-path fallback (no native prompt), on every platform
+/// when the default extension was appended after the picker
+/// returned — the native prompt, if any, covered the typed name,
+/// not this final path — and whenever the final path is a
+/// symlink to a differently-named target: the native prompt
+/// names only the link, while the write keeps the link and
+/// replaces its target, so the user confirmed replacing one
+/// file while another was destroyed (the compile CLI prompt
+/// names the target for the same reason). A dangling link
+/// prompts for the same reason one step earlier: `exists`
+/// follows the link and reads as missing, so no native prompt
+/// covers it, yet the write silently creates the target —
+/// possibly in another directory. An un-appended, non-symlink
+/// existing path off Windows was already confirmed by the
+/// native dialog itself, and a plain missing path needs no
+/// prompt anywhere.
 fn overwrite_prompt_needed(
     exists: bool,
     fallback: bool,
@@ -2029,22 +2037,33 @@ fn overwrite_prompt_needed(
     appended: bool,
     symlink_target: bool,
 ) -> bool {
-    exists && (fallback || windows || appended || symlink_target)
+    symlink_target || (exists && (fallback || windows || appended))
 }
 
-/// The differently-named existing file a save through `path`
-/// actually replaces, when `path` is a symlink to one. `None` for
-/// a plain path, a dangling link (nothing exists to replace yet),
-/// or an unresolvable chain (the writer's own guard reports it).
+/// The differently-named file a save through `path` actually
+/// lands on, when `path` is a symlink to one — the existing
+/// target it replaces, or the not-yet-existing target a dangling
+/// link makes it create. `None` for a plain path or an
+/// unresolvable chain (the writer's own guard reports it).
 fn overwrite_symlink_target(path: &Path) -> Option<PathBuf> {
     let target = eng::resolve_symlink_target(path).ok()?;
-    (target != path && target.exists()).then_some(target)
+    (target != path).then_some(target)
 }
 
-/// The overwrite-confirm body: the OS wording with the full path,
-/// plus the symlink target when the write replaces that instead
-/// of the named link.
+/// The save-confirm body: the OS overwrite wording with the full
+/// path, plus the symlink target when the write replaces that
+/// instead of the named link. A dangling link's target does not
+/// exist yet, so the body asks about creating it rather than
+/// claiming an overwrite.
 fn overwrite_confirm_message(path: &Path, target: Option<&Path>) -> String {
+    if let Some(target) = target.filter(|target| !target.exists()) {
+        return format!(
+            "\"{}\" is a symlink to \"{}\", which does not exist yet.\n\
+             Do you want to create it?",
+            crate::file_drop::path_notice_line(path),
+            crate::file_drop::path_notice_line(target)
+        );
+    }
     let target_note = match target {
         Some(target) => format!(
             " (symlink to \"{}\")",
@@ -9047,16 +9066,21 @@ mod tests {
         // even where the native dialog prompts (Linux/macOS, no
         // fallback); an existing un-appended path there was already
         // confirmed natively; Windows and the typed-path fallback
-        // always prompt; a missing final path never does.
+        // always prompt; a plain missing final path never does.
         assert!(overwrite_prompt_needed(true, false, false, true, false));
         assert!(!overwrite_prompt_needed(true, false, false, false, false));
         assert!(overwrite_prompt_needed(true, false, true, false, false));
         assert!(overwrite_prompt_needed(true, true, false, false, false));
-        assert!(!overwrite_prompt_needed(false, true, true, true, true));
+        assert!(!overwrite_prompt_needed(false, true, true, true, false));
         // A symlink to an existing target prompts even where the
         // native dialog already confirmed: it named only the
         // link, not the target the write replaces.
         assert!(overwrite_prompt_needed(true, false, false, false, true));
+        // A dangling symlink (`exists` follows the link, so it
+        // reads as missing) prompts on every platform too: the
+        // write creates its differently-named target, which no
+        // native prompt named.
+        assert!(overwrite_prompt_needed(false, false, false, false, true));
 
         // Abort (prompt helper unavailable) cancels the whole pick
         // instead of looping the picker forever.
@@ -9110,8 +9134,12 @@ mod tests {
     /// naming only the link, while the write keeps the link and
     /// replaces its differently-named target. The app-level
     /// confirm must therefore run for a symlink pick on every
-    /// platform and name that target; a plain path and a dangling
-    /// link (nothing to replace yet) keep the plain message.
+    /// platform and name that target. A dangling link is the
+    /// same surprise one step earlier: nothing exists to
+    /// replace, but the write silently creates the target —
+    /// possibly in another directory — so the confirm must name
+    /// the file it will create instead of claiming an overwrite.
+    /// A plain path keeps the plain message.
     #[cfg(unix)]
     #[test]
     fn overwrite_confirm_names_symlink_target() {
@@ -9136,10 +9164,30 @@ mod tests {
         let message = overwrite_confirm_message(&target, None);
         assert!(!message.contains("symlink"), "{message}");
 
-        // Dangling link: nothing exists to replace, no note.
-        let dangling = dir.join("dangling.exe");
-        std::os::unix::fs::symlink(dir.join("missing.exe"), &dangling).unwrap();
-        assert_eq!(overwrite_symlink_target(&dangling), None);
+        // Plain missing path: no target, no prompt (see the
+        // prompt-policy asserts above).
+        assert_eq!(overwrite_symlink_target(&dir.join("plain-missing.exe")), None);
+
+        // Dangling link into another directory: the confirm
+        // names the target the write will create there, and
+        // does not claim anything already exists to replace.
+        let sub = dir.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(dir.join("elsewhere")).unwrap();
+        let dangling = sub.join("dangling.exe");
+        std::os::unix::fs::symlink("../elsewhere/missing.exe", &dangling).unwrap();
+        let created = sub.join("../elsewhere/missing.exe");
+        assert_eq!(overwrite_symlink_target(&dangling), Some(created.clone()));
+        let message = overwrite_confirm_message(&dangling, Some(&created));
+        assert!(
+            message.contains(&format!("symlink to \"{}\"", created.display())),
+            "confirm must name the target it creates: {message}"
+        );
+        assert!(message.contains(&dangling.display().to_string()), "{message}");
+        assert!(message.contains("does not exist yet"), "{message}");
+        assert!(message.contains("create it"), "{message}");
+        assert!(!message.contains("already exists"), "{message}");
+        assert!(!message.contains("replace it"), "{message}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
