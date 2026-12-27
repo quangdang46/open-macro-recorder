@@ -6530,6 +6530,7 @@ fn load_recent_files_within(
                         registry,
                         canonicalize,
                     );
+                    record_recent_snapshot(&path, &files, &files);
                     return files;
                 }
             }
@@ -6554,19 +6555,39 @@ fn load_recent_files_from_within(
     registry: &RecentCanonicalizeRegistry,
     canonicalize: &RecentCanonicalizer,
 ) -> Vec<PathBuf> {
+    let (files, raw) = read_recent_files_from_within(path, deadline, registry, canonicalize);
+    // The merge base for the next save (see
+    // [`merge_recent_files`]): what this process last knew the
+    // store to hold, so a save can tell its own delta apart
+    // from entries another writer added since.
+    record_recent_snapshot(path, &files, &raw);
+    files
+}
+
+/// The cleaned list currently on disk at `path` plus the raw
+/// decodable spellings it was cleaned from, without touching
+/// the merge snapshot — the load path records both, the save
+/// merge only reads the cleaned list.
+fn read_recent_files_from_within(
+    path: &Path,
+    deadline: Instant,
+    registry: &RecentCanonicalizeRegistry,
+    canonicalize: &RecentCanonicalizer,
+) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let Ok(text) = read_store_text(path) else {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     };
     // Lenient per-element parse: the previous whole-document
     // deserialize let ONE undecodable element drop the entire
     // list (`unwrap_or_default` -> empty). Keep the decodable
     // elements instead — the same blast-radius fix as
     // `parse_settings_lenient` (w10-settings-lenient-siblings-ftx).
-    let files: Vec<PathBuf> = parse_store_value(&text)
+    let raw: Vec<PathBuf> = parse_store_value(&text)
         .and_then(|v| v.as_array().cloned())
         .map(|arr| arr.iter().filter_map(recent_entry_from_json).collect())
         .unwrap_or_default();
-    clean_recent_files_within(files, deadline, registry, canonicalize, false)
+    let files = clean_recent_files_within(raw.clone(), deadline, registry, canonicalize, false);
+    (files, raw)
 }
 
 /// JSON spelling of one recent entry. UTF-8 paths keep the
@@ -6856,6 +6877,89 @@ fn clean_recent_files_within(
     deduped
 }
 
+/// Per-path last-known recent list, the merge base for
+/// [`write_recent_files_to_within`] — the recent store's
+/// analogue of the settings snapshot map. Recorded on load and
+/// on every successful save (as OUR list, not the merged one,
+/// so foreign entries the merge kept keep deferring to disk on
+/// the next save instead of becoming entries this session is
+/// deemed to have removed when its in-memory list lacks them).
+#[derive(Clone)]
+struct RecentSnapshot {
+    /// The cleaned list this session loaded (or last saved).
+    base: Vec<PathBuf>,
+    /// The raw spellings on disk at load, before cleaning
+    /// dropped blank/duplicate/alias/over-cap entries. A disk
+    /// entry spelled here was already there at load — dropped
+    /// by cleaning, not added by a foreign writer since — so
+    /// the merge must not resurrect it as a foreign addition.
+    raw_at_load: Vec<PathBuf>,
+}
+
+static RECENT_SNAPSHOTS: Mutex<Option<HashMap<PathBuf, RecentSnapshot>>> = Mutex::new(None);
+
+fn recent_snapshots() -> std::sync::MutexGuard<'static, Option<HashMap<PathBuf, RecentSnapshot>>> {
+    // A poisoned lock just means a previous holder panicked
+    // mid-update; the map contents stay valid, so recover
+    // rather than propagate (the settings snapshot rule).
+    RECENT_SNAPSHOTS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn record_recent_snapshot(path: &Path, files: &[PathBuf], raw_at_load: &[PathBuf]) {
+    recent_snapshots().get_or_insert_with(HashMap::new).insert(
+        snapshot_key(path),
+        RecentSnapshot {
+            base: files.to_vec(),
+            raw_at_load: raw_at_load.to_vec(),
+        },
+    );
+}
+
+fn recent_snapshot(path: &Path) -> Option<RecentSnapshot> {
+    recent_snapshots()
+        .as_ref()
+        .and_then(|map| map.get(&snapshot_key(path)).cloned())
+}
+
+/// Three-way merge for the recent store, mirroring the
+/// settings/launcher/scheduler saves: this session's list
+/// (`ours`, order included — the AddRecent swap-to-front and
+/// the menu order are ours to set) with the entries another
+/// writer added since our load (`disk` minus the `base` we
+/// loaded) kept after it, and the entries this session removed
+/// since load (prune, clear) kept removed even though the
+/// foreign list still carries them. Identity is
+/// [`same_recent_path`]'s lexical normalisation; the caller
+/// re-cleans the result, so a canonical-alias duplicate the
+/// lexical comparison cannot see still collapses to one slot
+/// (ours first) and the cap still holds.
+fn merge_recent_files(
+    base: &[PathBuf],
+    raw_at_load: &[PathBuf],
+    ours: &[PathBuf],
+    disk: &[PathBuf],
+) -> Vec<PathBuf> {
+    let removed: Vec<&PathBuf> = base
+        .iter()
+        .filter(|entry| !ours.iter().any(|ours| same_recent_path(ours, entry)))
+        .collect();
+    let mut merged = ours.to_vec();
+    for entry in disk {
+        let known = merged.iter().any(|ours| same_recent_path(ours, entry));
+        let dropped = removed.iter().any(|gone| same_recent_path(gone, entry));
+        // Already on disk at load but dropped by load cleaning
+        // (an alias duplicate, a blank, an over-cap tail): not
+        // a foreign addition, and resurrecting it would undo
+        // the cleaning the load (and the lossy `.bak` preserve)
+        // already accounted for.
+        let was_there = raw_at_load.iter().any(|raw| same_recent_path(raw, entry));
+        if !known && !dropped && !was_there {
+            merged.push(entry.clone());
+        }
+    }
+    merged
+}
+
 pub fn save_recent_files(files: &[PathBuf]) -> io::Result<()> {
     save_recent_files_within(
         files,
@@ -6887,14 +6991,30 @@ fn save_recent_files_within(
     // `RecentFiles.SaveToRegistry` runs on EVERY Add/Clear in C# — the
     // HKCU write-through is unconditional like the hotkeys/license
     // exports, independent of the JSON write's outcome (the two stores
-    // are peers, not layers).
-    export_windows_recent_files(&files);
+    // are peers, not layers). It exports the list the JSON write
+    // actually landed (the merge may have kept foreign entries
+    // this session never saw), or our list when the write failed
+    // or no JSON store exists, so the peer never lags the merge.
     match recent_path() {
-        Some(path) => write_recent_files_to_within(&path, &files, deadline, registry, canonicalize),
-        None => Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            "no platform config directory",
-        )),
+        Some(path) => {
+            match write_recent_files_to_within(&path, &files, deadline, registry, canonicalize) {
+                Ok(merged) => {
+                    export_windows_recent_files(&merged);
+                    Ok(())
+                }
+                Err(e) => {
+                    export_windows_recent_files(&files);
+                    Err(e)
+                }
+            }
+        }
+        None => {
+            export_windows_recent_files(&files);
+            Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "no platform config directory",
+            ))
+        }
     }
 }
 
@@ -6919,22 +7039,42 @@ fn save_recent_files_to_within(
     // [`save_recent_files_within`]): this entry point is public
     // and bypasses that wrapper.
     let files = clean_recent_files_within(files.to_vec(), deadline, registry, canonicalize, false);
-    write_recent_files_to_within(path, &files, deadline, registry, canonicalize)
+    write_recent_files_to_within(path, &files, deadline, registry, canonicalize).map(|_| ())
 }
 
 /// Persist an already-cleaned list (see
 /// [`clean_recent_files_within`]) to the JSON store, preserving
-/// a lossy/corrupt on-disk document first.
+/// a lossy/corrupt on-disk document first. Returns the list
+/// actually written.
+///
+/// The write is a locked three-way merge, not a blind
+/// whole-list replace — the recent store was the one JSON
+/// store without the discipline the settings, launcher and
+/// scheduler saves already had: the in-memory list is a
+/// snapshot from load, so an entry another writer (a second
+/// copy, a sync tool, a hand edit) added since was silently
+/// dropped by the next record/prune/clear save rewriting the
+/// stale list over it, and two saves landing together let the
+/// later rename win the whole file. Under the same per-path
+/// save lock as the settings merge, the store is re-read and
+/// only this session's delta against its load snapshot is
+/// replayed onto it (see [`merge_recent_files`]); with no
+/// load snapshot (a direct save that never loaded) the list
+/// writes whole, as before. A corrupt/unreadable disk list
+/// merges as empty — the preserve step below still
+/// `.bak`-guards its bytes, and the atomic writer still
+/// refuses unloaded bytes it could not preserve.
 fn write_recent_files_to_within(
     path: &Path,
     files: &[PathBuf],
     deadline: Instant,
     registry: &RecentCanonicalizeRegistry,
     canonicalize: &RecentCanonicalizer,
-) -> io::Result<()> {
+) -> io::Result<Vec<PathBuf>> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
+    let _save_lock = acquire_settings_save_lock(path);
     // Same preserve step as `preserve_store_before_save`, but the
     // lossy check shares the caller's canonicalisation deadline
     // instead of opening a second budget (see
@@ -6951,8 +7091,23 @@ fn write_recent_files_to_within(
     } else {
         preserve_corrupt_store(path, StoreShape::Array);
     }
+    let snapshot = recent_snapshot(path);
+    let merged = match &snapshot {
+        Some(snapshot) => {
+            let (disk, _raw) =
+                read_recent_files_from_within(path, deadline, registry, canonicalize);
+            clean_recent_files_within(
+                merge_recent_files(&snapshot.base, &snapshot.raw_at_load, files, &disk),
+                deadline,
+                registry,
+                canonicalize,
+                false,
+            )
+        }
+        None => files.to_vec(),
+    };
     let json = serde_json::to_string(&serde_json::Value::Array(
-        files.iter().map(|f| recent_entry_to_json(f)).collect(),
+        merged.iter().map(|f| recent_entry_to_json(f)).collect(),
     ))
     .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     write_json_atomic_within(
@@ -6963,7 +7118,18 @@ fn write_recent_files_to_within(
             registry,
             canonicalize,
         })),
-    )
+    )?;
+    // Our list is the new merge base, not the merged one (see
+    // [`RECENT_SNAPSHOTS`]); the raw-at-load spellings carry
+    // over, so a foreign entry the merge kept is still
+    // recognised as foreign — not as a load-dropped spelling —
+    // on the next save. With no prior snapshot the written
+    // list is both.
+    let raw_at_load = snapshot
+        .map(|snapshot| snapshot.raw_at_load)
+        .unwrap_or_else(|| merged.clone());
+    record_recent_snapshot(path, files, &raw_at_load);
+    Ok(merged)
 }
 
 /// Identity key for a Recent spelling. An existing file keys by its
@@ -9543,6 +9709,63 @@ mod tests {
         save_recent_files_to(&store, &[PathBuf::from(alias_s.clone()), PathBuf::from(real_s)]).unwrap();
         let raw: Vec<String> = serde_json::from_str(&fs::read_to_string(&store).unwrap()).unwrap();
         assert_eq!(raw, [alias_s]);
+    }
+
+    #[test]
+    fn recent_save_merges_foreign_entries_added_since_load() {
+        // The recent store is the one JSON store whose save was a
+        // blind whole-list replace: settings, launcher and
+        // scheduler saves all three-way merge against the load
+        // snapshot under a cross-process lock, but a recent entry
+        // another writer (a second copy, a sync tool, a hand edit)
+        // added after this process loaded was silently dropped by
+        // the next record/prune/clear save, which rewrote the
+        // stale in-memory list over it. The save must replay only
+        // this session's delta (reorder, removal, clear) onto the
+        // list currently on disk.
+        let store = temp_file("recent-save-merge-foreign");
+        fs::write(&store, r#"["/macros/a.mcr","/macros/b.mcr"]"#).unwrap();
+        let loaded = load_recent_files_from(&store);
+        assert_eq!(loaded, recent_paths(&["/macros/a.mcr", "/macros/b.mcr"]));
+        // A foreign writer adds an entry after our load.
+        fs::write(
+            &store,
+            r#"["/macros/a.mcr","/macros/b.mcr","/macros/c.mcr"]"#,
+        )
+        .unwrap();
+        // Our session only reorders (the AddRecent swap): the
+        // foreign entry survives, after our list.
+        save_recent_files_to(
+            &store,
+            &recent_paths(&["/macros/b.mcr", "/macros/a.mcr"]),
+        )
+        .unwrap();
+        let raw: Vec<String> = serde_json::from_str(&fs::read_to_string(&store).unwrap()).unwrap();
+        assert_eq!(raw, ["/macros/b.mcr", "/macros/a.mcr", "/macros/c.mcr"]);
+        // Clearing removes the entries this session knew, not the
+        // foreign one it never saw.
+        save_recent_files_to(&store, &[]).unwrap();
+        let raw: Vec<String> = serde_json::from_str(&fs::read_to_string(&store).unwrap()).unwrap();
+        assert_eq!(raw, ["/macros/c.mcr"]);
+    }
+
+    #[test]
+    fn recent_save_removal_stays_removed_against_foreign_list() {
+        // The merge's other half: an entry this session removed
+        // (the missing-file prune) must not be resurrected from
+        // the foreign list that still carries it, while a foreign
+        // addition in the same list survives.
+        let store = temp_file("recent-save-merge-prune");
+        fs::write(&store, r#"["/macros/a.mcr","/macros/b.mcr"]"#).unwrap();
+        let _loaded = load_recent_files_from(&store);
+        fs::write(
+            &store,
+            r#"["/macros/a.mcr","/macros/b.mcr","/macros/c.mcr"]"#,
+        )
+        .unwrap();
+        save_recent_files_to(&store, &recent_paths(&["/macros/a.mcr"])).unwrap();
+        let raw: Vec<String> = serde_json::from_str(&fs::read_to_string(&store).unwrap()).unwrap();
+        assert_eq!(raw, ["/macros/a.mcr", "/macros/c.mcr"]);
     }
 
     #[test]
