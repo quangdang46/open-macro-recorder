@@ -1462,7 +1462,12 @@ fn find_desktop_file_in(
 /// which is how a quoted path containing `%f` is written. A
 /// target with no unquoted file/URI code to land in is appended
 /// so the document still opens, and the macro's extra arguments
-/// follow verbatim. `None` for an entry that cannot be launched
+/// follow it — except before a `--` operand separator guarding
+/// the document (`Exec=player -- %U`), where appending them
+/// after the document would hand them to the program as
+/// further file operands instead of options (see
+/// [`desktop_extra_arguments_insert_at`]). `None` for an entry
+/// that cannot be launched
 /// this way (no `Exec=`, `Terminal=true`, `Hidden=true`, an
 /// unquoted field code where the program belongs, a stale
 /// `TryExec=` guard, an unusable `Path=`) — the caller falls
@@ -1605,8 +1610,95 @@ fn desktop_entry_launch(
             argv.push(target.file.clone());
         }
     }
-    argv.extend(extra.iter().map(|arg| OsString::from(arg.as_str())));
+    let insert_at = desktop_extra_arguments_insert_at(&argv);
+    argv.splice(
+        insert_at..insert_at,
+        extra.iter().map(|arg| OsString::from(arg.as_str())),
+    );
     Some(AssociatedLaunch { argv, working_dir })
+}
+
+/// Where the macro's extra arguments land in an associated
+/// application's argv: at the end, unless the entry guards its
+/// file operand with a `--` separator (`Exec=player -- %U`,
+/// the common media-player shape). Appended after the
+/// document, an extra `--fullscreen` sits past that separator,
+/// where the program parses it as another file operand
+/// instead of an option; inserted before the separator it
+/// reaches the program as the option the macro authored.
+/// Quoting the separator in the entry changes nothing the
+/// program receives, so any standalone `--` token counts. Two
+/// prefixes own their separator instead: an `env` prefix
+/// (`Exec=env -- player %f` — inserting there would hand the
+/// macro's option to `env` as the program to run, so the
+/// search starts after the program behind the assignments and
+/// `env` options), and a shell `-c` form (`Exec=sh -c '…' --
+/// %f`, where the separator is the script's `$0` and inserting
+/// before it would shift every positional parameter). Both
+/// keep the append-at-end order.
+#[cfg(target_os = "linux")]
+fn desktop_extra_arguments_insert_at(argv: &[std::ffi::OsString]) -> usize {
+    let program = std::path::Path::new(&argv[0])
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let mut start = 1;
+    if program == "env" {
+        // Skip the assignment/option prefix and the program
+        // behind it; only a separator after that program is
+        // the program's own.
+        let mut i = 1;
+        while i < argv.len() {
+            let token = argv[i].to_string_lossy();
+            if token == "--" {
+                i += 1;
+                break;
+            }
+            let is_assignment = token.split_once('=').is_some_and(|(name, _)| {
+                !name.is_empty()
+                    && name
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                    && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            });
+            if is_assignment
+                || matches!(
+                    token.as_ref(),
+                    "-i" | "--ignore-environment" | "-0" | "--null" | "-v" | "--debug"
+                )
+                || token.starts_with("--unset=")
+                || token.starts_with("--chdir=")
+            {
+                i += 1;
+            } else if matches!(token.as_ref(), "-u" | "--unset" | "-C" | "--chdir") {
+                i += 2;
+            } else {
+                break;
+            }
+        }
+        start = (i + 1).min(argv.len());
+    }
+    if matches!(program.as_str(), "sh" | "bash" | "dash" | "zsh" | "ksh") {
+        let separator = argv.iter().position(|arg| arg == "--");
+        let command_string = argv[1..].iter().position(|arg| {
+            let token = arg.to_string_lossy();
+            token.len() > 1
+                && token.starts_with('-')
+                && !token.starts_with("--")
+                && token[1..].contains('c')
+        });
+        if let (Some(separator), Some(command)) = (separator, command_string) {
+            if command + 1 < separator {
+                return argv.len();
+            }
+        }
+    }
+    argv[start..]
+        .iter()
+        .position(|arg| arg == "--")
+        .map(|offset| start + offset)
+        .unwrap_or(argv.len())
 }
 
 /// Whether a desktop entry's `TryExec=` guard resolves to an
@@ -4373,6 +4465,101 @@ mod tests {
         // No extra arguments: never resolve, `xdg-open` keeps
         // the plain document open exactly as before.
         assert_eq!(associated_document_argv(&editor, "  ", &cwd, None), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Regression: an associated entry that guards its file
+    /// operand with a `--` separator (`Exec=player -- %U`, the
+    /// common media-player shape) received the macro's extra
+    /// arguments appended after the document — past the
+    /// separator, where the program parses them as further file
+    /// operands instead of options, so `OPEN FILE clip.mp4 :
+    /// --fullscreen` tried to play a file literally named
+    /// `--fullscreen`. The extra arguments belong before that
+    /// separator — quoted in the entry or not, the program
+    /// receives the same `--` token either way. A separator
+    /// belonging to an `env` prefix is not the program's, so
+    /// the append-at-end order stands there.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_desktop_entry_arguments_precede_the_operand_separator() {
+        use std::ffi::OsString;
+        let dir = std::env::temp_dir().join(format!(
+            "openrecorder-desktop-separator-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = AssociatedTarget {
+            file: OsString::from("/home/u/clip.mp4"),
+            uri: file_uri(std::path::Path::new("/home/u/clip.mp4")),
+        };
+        let extra = vec!["--fullscreen".to_string()];
+        let launch = |name: &str, exec: &str| {
+            let path = dir.join(name);
+            std::fs::write(&path, format!("[Desktop Entry]\nExec={exec}\n")).unwrap();
+            desktop_entry_launch(&path, Some(&target), &extra, std::path::Path::new("/"), None)
+                .map(|launch| launch.argv)
+        };
+        // Separator before the URI code: options land before it.
+        assert_eq!(
+            launch("player.desktop", "player --mode=gui -- %U"),
+            Some(vec![
+                OsString::from("player"),
+                OsString::from("--mode=gui"),
+                OsString::from("--fullscreen"),
+                OsString::from("--"),
+                OsString::from("file:///home/u/clip.mp4"),
+            ])
+        );
+        // Separator with no field code: the document is appended
+        // after it, the options still before it.
+        assert_eq!(
+            launch("viewer.desktop", "viewer --"),
+            Some(vec![
+                OsString::from("viewer"),
+                OsString::from("--fullscreen"),
+                OsString::from("--"),
+                OsString::from("/home/u/clip.mp4"),
+            ])
+        );
+        // Quoting the separator in the entry changes nothing
+        // the program receives: it is still the separator.
+        assert_eq!(
+            launch("quoted.desktop", "viewer \"--\" %f"),
+            Some(vec![
+                OsString::from("viewer"),
+                OsString::from("--fullscreen"),
+                OsString::from("--"),
+                OsString::from("/home/u/clip.mp4"),
+            ])
+        );
+        // An `env` prefix: the program's own separator still
+        // takes the extra arguments before it, while `env`'s
+        // separator (ending its option/assignment prefix) does
+        // not — inserting there would hand the option to `env`
+        // as the program to run.
+        assert_eq!(
+            launch("env-player.desktop", "env FOO=1 player -- %U"),
+            Some(vec![
+                OsString::from("env"),
+                OsString::from("FOO=1"),
+                OsString::from("player"),
+                OsString::from("--fullscreen"),
+                OsString::from("--"),
+                OsString::from("file:///home/u/clip.mp4"),
+            ])
+        );
+        assert_eq!(
+            launch("env-separator.desktop", "env -- player %f"),
+            Some(vec![
+                OsString::from("env"),
+                OsString::from("--"),
+                OsString::from("player"),
+                OsString::from("/home/u/clip.mp4"),
+                OsString::from("--fullscreen"),
+            ])
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
