@@ -1236,16 +1236,21 @@ fn leaf_selectable(n: &MenuLeafItem) -> bool {
 /// `n` and "Clear recent items" at `n+1` (same indexing as
 /// `MenuRecentPanel`).
 pub fn recent_rows(files: &[String]) -> Vec<NavRow> {
+    // `files` are display spellings; the action carries the
+    // row index, resolved against the verbatim entry list at
+    // dispatch (a non-UTF-8 entry has no string spelling to
+    // carry).
     let mut rows: Vec<NavRow> = files
         .iter()
-        .map(|f| NavRow {
+        .enumerate()
+        .map(|(i, f)| NavRow {
             selectable: true,
             popup: false,
             sub_first: -1,
-            action: format!("file.open-recent:{f}"),
+            action: format!("file.open-recent-index:{i}"),
             kind: 0,
-            // Display/type-ahead text is the bounded escaped label
-            // the panel shows; the action keeps the verbatim path.
+            // Display/type-ahead text is the bounded escaped
+            // label the panel shows.
             text: crate::dialog_text::bounded_title_path_line(f),
         })
         .collect();
@@ -1981,20 +1986,17 @@ mod tests {
         let files = vec!["a.mcr".to_string(), "b.mcr".to_string()];
         let rows = recent_rows(&files);
         assert_eq!(rows.len(), 4);
-        assert!(rows[0].selectable && rows[0].action == "file.open-recent:a.mcr");
+        assert!(rows[0].selectable && rows[0].action == "file.open-recent-index:0");
         assert!(rows[1].selectable);
         assert!(!rows[2].selectable); // separator
         assert!(rows[3].selectable && rows[3].action == "file.clear-recent");
         // A stored path with a newline/bidi/zero-width char shows
-        // as one bounded escaped label, while the action payload
-        // keeps the verbatim path for opening.
+        // as one bounded escaped label; the action carries only
+        // the row index.
         let evil = vec!["/tmp/evil\n\u{202e}\u{200b}x.mcr".to_string()];
         let rows = recent_rows(&evil);
         assert_eq!(rows[0].text, "/tmp/evil\\n\\u{202e}\\u{200b}x.mcr");
-        assert_eq!(
-            rows[0].action,
-            "file.open-recent:/tmp/evil\n\u{202e}\u{200b}x.mcr"
-        );
+        assert_eq!(rows[0].action, "file.open-recent-index:0");
     }
 
     /// drop() with labels so type-ahead has something to match.

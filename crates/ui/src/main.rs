@@ -3143,7 +3143,7 @@ struct RowsSync {
     /// Last published recent-files list — a change rebuilds the specified
     /// `RecentFiles.LoadMenu` dropdown items, so an open recent submenu
     /// must drop its highlight (the items it pointed at are gone).
-    recent: Vec<String>,
+    recent: Vec<std::path::PathBuf>,
     /// `Arc` identities of the commands the published rows were built
     /// from — the cheap structural fingerprint for the selection-only
     /// fast path (W8-perf `open-recorder-rs-zau`). Keeping the clones
@@ -3194,22 +3194,25 @@ fn refresh_window(
     let mut sync = rows_sync.borrow_mut();
     if sync.recent != ms.recent_files {
         sync.recent = ms.recent_files.clone();
+        // Display spellings only: entries are verbatim paths
+        // (a non-UTF-8 name cannot ride the string model), and
+        // picking emits the row index, resolved against the
+        // state's list at dispatch.
         window.set_recent_files(slint::ModelRc::new(slint::VecModel::from(
             ms.recent_files
                 .iter()
-                .map(|s| s.as_str().into())
+                .map(|s| s.to_string_lossy().as_ref().into())
                 .collect::<Vec<slint::SharedString>>(),
         )));
         // Display labels are one bounded escaped line per path, so
         // a stored recent path with a newline/bidi/zero-width char
         // or extreme length cannot forge, reorder or overflow its
-        // menu row; `recent-files` itself stays verbatim because
-        // the open-recent action payload is read back from it.
-        // The popup width is estimated from the labels it shows.
+        // menu row. The popup width is estimated from the labels
+        // it shows.
         let recent_labels: Vec<String> = ms
             .recent_files
             .iter()
-            .map(|s| ui::bounded_title_path_line(s))
+            .map(|s| ui::bounded_title_path_line(&s.to_string_lossy()))
             .collect();
         window.set_recent_popup_width(ui::strips::recent_popup_width(&recent_labels));
         window.set_recent_file_labels(slint::ModelRc::new(slint::VecModel::from(

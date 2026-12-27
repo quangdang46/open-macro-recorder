@@ -1327,7 +1327,7 @@ pub struct AppState {
     /// `ClipboardHelper.SetClipboardValue` / `Clipboard.GetText()`. `None`
     /// in tests, where the internal `clipboard_text` buffer stands in.
     clipboard_host: Option<Arc<dyn PlatformHost>>,
-    recent_files: Vec<String>,
+    recent_files: Vec<PathBuf>,
     /// Whether recent-file changes are written through to
     /// `settings_store::save_recent_files` (off in tests).
     persist_recent: bool,
@@ -2522,7 +2522,7 @@ impl AppState {
         self.clipboard_host = Some(host);
     }
 
-    pub fn recent_files(&self) -> &[String] {
+    pub fn recent_files(&self) -> &[PathBuf] {
         &self.recent_files
     }
 
@@ -5846,12 +5846,10 @@ impl AppState {
     /// was used. A failed write is logged (w9-exceptions F2), not
     /// swallowed: `RecentFiles.SaveToRegistry` throws.
     fn record_recent(&mut self, path: &Path) {
-        // Recent entries persist as JSON strings: a non-UTF-8 path
-        // cannot round-trip, and recording its lossy rendering
-        // would make Recent open a different file. Skip it.
-        let Some(path) = path.to_str() else {
-            return;
-        };
+        // Recent entries are verbatim paths: a non-UTF-8 name
+        // (legal on Unix, an unpaired surrogate on Windows)
+        // records and reopens exactly, never as its
+        // U+FFFD-mangled namesake and never silently skipped.
         if self.persist_recent {
             // One shared canonicalisation budget for add+save: two
             // dead-share entries must not block the UI for a fresh
@@ -5888,7 +5886,7 @@ impl AppState {
         {
             let resolved = resolve_path(path);
             self.recent_files.retain(|f| {
-                !settings_store::same_recent_path(&resolve_path(Path::new(f)), &resolved)
+                !settings_store::same_recent_path(&resolve_path(f), &resolved)
             });
             if self.persist_recent {
                 if let Err(e) = settings_store::save_recent_files(&self.recent_files) {
@@ -6524,6 +6522,29 @@ impl AppState {
 
     // ---------- menu / toolbar dispatch ----------------------------------------------
 
+    /// Open a Recent pick and map the outcome for the menu
+    /// dispatch: a missing file (deleted/moved since recorded)
+    /// is reported — and its stale entry pruned by
+    /// `open_recent_file` — instead of a silent dead click.
+    fn open_recent_outcome(&mut self, path: &Path) -> MenuOutcome {
+        match self.open_recent_file(path) {
+            FileOutcome::Loaded { .. } => MenuOutcome::Handled,
+            // `LoadFile` lets read/parse exceptions escape as an
+            // unhandled crash; this implementation surfaces the
+            // same error dialog the file-open path uses.
+            FileOutcome::ReadError(e) | FileOutcome::ParseError(e) => {
+                MenuOutcome::FileOpenFailed {
+                    path: path.to_string_lossy().into_owned(),
+                    error: e,
+                }
+            }
+            FileOutcome::NotFound => MenuOutcome::FileOpenFailed {
+                path: path.to_string_lossy().into_owned(),
+                error: "File not found. It may have been moved or deleted.".to_string(),
+            },
+        }
+    }
+
     /// `menu-action` / `toolbar-action` / `toolbar-menu-action` entry —
     /// every id emitted by `main_window.slint`. Destructive ops are gated
     /// by [`MenuOutcome::ConfirmDiscard`]; re-dispatch with
@@ -6639,27 +6660,25 @@ impl AppState {
             // themselves.
             return MenuOutcome::Unhandled;
         }
-        // `file.open-recent:<path>` carries its payload in the id.
-        if let Some(path) = action.strip_prefix("file.open-recent:") {
-            return match self.open_recent_file(Path::new(path)) {
-                FileOutcome::Loaded { .. } => MenuOutcome::Handled,
-                // `LoadFile` lets read/parse exceptions escape as an
-                // unhandled crash; this implementation surfaces the same error
-                // dialog the file-open path uses. A missing file (deleted/
-                // moved since it was recorded) is reported too — and its
-                // stale entry pruned by `open_recent_file` — instead of
-                // the specified silent no-op dead click.
-                FileOutcome::ReadError(e) | FileOutcome::ParseError(e) => {
-                    MenuOutcome::FileOpenFailed {
-                        path: path.to_string(),
-                        error: e,
-                    }
-                }
-                FileOutcome::NotFound => MenuOutcome::FileOpenFailed {
-                    path: path.to_string(),
-                    error: "File not found. It may have been moved or deleted.".to_string(),
-                },
+        // `file.open-recent-index:<n>` carries the row index in
+        // the id: the entry itself is a verbatim path that may
+        // not be representable in an action string at all
+        // (non-UTF-8), so the pick resolves against the list
+        // the menu was built from. The legacy
+        // `file.open-recent:<path>` form still opens its path.
+        if let Some(index) = action.strip_prefix("file.open-recent-index:") {
+            let Some(path) = index
+                .parse::<usize>()
+                .ok()
+                .and_then(|i| self.recent_files.get(i).cloned())
+            else {
+                return MenuOutcome::Unhandled;
             };
+            return self.open_recent_outcome(&path);
+        }
+        if let Some(path) = action.strip_prefix("file.open-recent:") {
+            let path = PathBuf::from(path);
+            return self.open_recent_outcome(&path);
         }
         match action {
             // ---------------- File ----------------
@@ -6854,7 +6873,7 @@ pub struct MenuState {
     pub insert_toolbar_visible: bool,
     pub is_admin: bool,
     pub is_licensed: bool,
-    pub recent_files: Vec<String>,
+    pub recent_files: Vec<PathBuf>,
     /// `file-path` property — "" renders as "Untitled" in the title.
     /// Display form of the open path: one bounded escaped line
     /// (see `dialog_text::bounded_title_path_line`), never the
@@ -6879,7 +6898,7 @@ pub struct MenuState {
 /// Menu ids that pass through the `ConfirmDiscard` dirty gate — the specified
 /// `NewMacro`, `OpenFileDialog`, `LoadFile` callers and recent-file clicks.
 fn requires_discard_confirm(action: &str) -> bool {
-    action == "file.new" || action == "file.open" || action.starts_with("file.open-recent:")
+    action == "file.new" || action == "file.open" || action.starts_with("file.open-recent")
 }
 
 /// Absolutize a save path for `_strCurrentFile` storage — lexical
@@ -11694,8 +11713,8 @@ mod tests {
     /// A non-UTF-8 macro path from argv (legal on Unix) opens and
     /// saves byte-for-byte: the lossy argv used to open the
     /// U+FFFD-mangled namesake instead, and a lossy `file_path`
-    /// would save back over that namesake. Recent (JSON strings)
-    /// skips the path rather than recording the mangled name.
+    /// would save back over that namesake. Recent records the
+    /// verbatim path too.
     #[cfg(unix)]
     #[test]
     fn non_utf8_path_opens_and_saves_verbatim() {
@@ -11713,10 +11732,10 @@ mod tests {
             FileOutcome::Loaded { count: 1 }
         ));
         assert_eq!(state.file_path(), Some(path.as_path()));
-        assert!(
-            state.recent_files().iter().all(|f| !f.contains('\u{fffd}')),
-            "recent recorded a mangled name: {:?}",
-            state.recent_files()
+        assert_eq!(
+            state.recent_files(),
+            [path.clone()],
+            "recent must record the verbatim non-UTF-8 path"
         );
         // Edit + save: bytes land in the verbatim file only.
         state.set_clipboard_text("DELAY : 7\n");
@@ -11724,6 +11743,40 @@ mod tests {
         assert!(matches!(state.save(), MenuOutcome::Handled));
         assert!(fs::read_to_string(&path).unwrap().contains("DELAY : 7"));
         assert_eq!(fs::read_to_string(&mangled).unwrap(), "DELAY : 9\n");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Opening a non-UTF-8 macro records it in Recent like any
+    /// other macro — silently skipping it left the file the user
+    /// just opened missing from the Recent menu and the Welcome
+    /// list, with no indication why.
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_path_is_recorded_in_recent() {
+        use std::os::unix::ffi::OsStringExt;
+        let dir = std::env::temp_dir().join(format!("orr-ef-nonutf8-recent-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let name = std::ffi::OsString::from_vec(b"bad-\xff-name.mcr".to_vec());
+        let path = dir.join(&name);
+        fs::write(&path, "DELAY : 5\n").unwrap();
+        let mut state = AppState::new();
+        assert!(matches!(
+            state.open_file(&path),
+            FileOutcome::Loaded { count: 1 }
+        ));
+        assert_eq!(
+            state.recent_files(),
+            [path.clone()],
+            "non-UTF-8 macro was not recorded verbatim in Recent"
+        );
+        // Picking it from Recent reopens the same verbatim file.
+        let mut reopened = AppState::new();
+        reopened.recent_files = state.recent_files().to_vec();
+        assert!(matches!(
+            reopened.menu_action("file.open-recent-index:0"),
+            MenuOutcome::Handled
+        ));
+        assert_eq!(reopened.file_path(), Some(path.as_path()));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -12606,10 +12659,16 @@ mod tests {
         for p in ["a", "b", "c"] {
             state.record_recent(Path::new(p));
         }
-        assert_eq!(state.recent_files(), &["a", "b", "c"]);
+        assert_eq!(
+            state.recent_files(),
+            [PathBuf::from("a"), PathBuf::from("b"), PathBuf::from("c")]
+        );
         // Re-record "c": swap slots 0 and 2.
         state.record_recent(Path::new("c"));
-        assert_eq!(state.recent_files(), &["c", "b", "a"]);
+        assert_eq!(
+            state.recent_files(),
+            [PathBuf::from("c"), PathBuf::from("b"), PathBuf::from("a")]
+        );
         state.clear_recent_files();
         assert!(state.recent_files().is_empty());
     }
@@ -12627,7 +12686,10 @@ mod tests {
             matches!(outcome, MenuOutcome::FileOpenFailed { .. }),
             "missing recent file must notify"
         );
-        assert_eq!(state.recent_files(), &["/nonexistent/dir/other.mcr"]);
+        assert_eq!(
+            state.recent_files(),
+            [PathBuf::from("/nonexistent/dir/other.mcr")]
+        );
     }
 
     #[test]
@@ -12643,7 +12705,10 @@ mod tests {
         state.record_recent(Path::new("/nonexistent/dir/other.mcr"));
         let outcome = state.menu_action("file.open-recent:/nonexistent/dir/gone.mcr");
         assert!(matches!(outcome, MenuOutcome::FileOpenFailed { .. }));
-        assert_eq!(state.recent_files(), &["/nonexistent/dir/other.mcr"]);
+        assert_eq!(
+            state.recent_files(),
+            [PathBuf::from("/nonexistent/dir/other.mcr")]
+        );
 
         let mut state = AppState::new();
         state.record_recent(Path::new("orr-gone-relative.mcr"));
@@ -12655,7 +12720,10 @@ mod tests {
         assert_eq!(state.recent_files().len(), 3);
         let outcome = state.open_recent_file(&absolute);
         assert!(matches!(outcome, FileOutcome::NotFound));
-        assert_eq!(state.recent_files(), &["/nonexistent/dir/other.mcr"]);
+        assert_eq!(
+            state.recent_files(),
+            [PathBuf::from("/nonexistent/dir/other.mcr")]
+        );
     }
 
     // ---------- play ----------

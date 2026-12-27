@@ -5125,7 +5125,11 @@ pub fn maybe_show_welcome(ctx: &ShellCtx) {
         let weak = form.as_weak();
         let ctx2 = ctx.clone();
         let claimed = close_claimed.clone();
-        form.on_recent_picked(move |path| {
+        // Verbatim entries behind the display rows: the pick
+        // emits a row index, since a non-UTF-8 path cannot
+        // ride the form's string model.
+        let recent_entries = draft.recent_files.clone();
+        form.on_recent_picked(move |index| {
             crate::dialog_shell::guard_dialog_action(|| {
                 if !claim_once(&claimed) {
                     return;
@@ -5135,7 +5139,12 @@ pub fn maybe_show_welcome(ctx: &ShellCtx) {
                     commit_disable(&ctx2, &f);
                     let _ = f.hide();
                 }
-                let path = path.to_string();
+                let Some(path) = usize::try_from(index)
+                    .ok()
+                    .and_then(|i| recent_entries.get(i).cloned())
+                else {
+                    return;
+                };
                 // `MainForm_Shown` routes the pick through `OpenFile`,
                 // which applies the `WasChanged` "Changes are not saved!"
                 // gate. Reachable only in the dirty+empty corner —
@@ -5149,8 +5158,8 @@ pub fn maybe_show_welcome(ctx: &ShellCtx) {
                 // in the error box (and the log) verbatim — render
                 // the bounded escaped line, as the file-drop
                 // load-error path does. Opening used `path` itself.
-                let shown_path = crate::file_drop::path_notice_line(Path::new(&path));
-                match ctx2.state.borrow_mut().open_recent_file(Path::new(&path)) {
+                let shown_path = crate::file_drop::path_notice_line(&path);
+                match ctx2.state.borrow_mut().open_recent_file(&path) {
                     FileOutcome::Loaded { .. } => post_dialog_after_load(&ctx2),
                     FileOutcome::ReadError(e) | FileOutcome::ParseError(e) => {
                         // Same error surface as the recent-menu open.
@@ -11253,7 +11262,7 @@ mod tests {
                 && welcome.contains("accessible-item-selected: i == root.sel-index;")
                 && welcome.contains("accessible-enabled: root.has-recent;")
                 && welcome
-                    .contains("if (root.has-recent) { root.recent-picked(root.shown-files[i]); }"),
+                    .contains("if (root.has-recent) { root.recent-picked(i); }"),
             "Welcome recent list needs list/list-item semantics guarded by has-recent"
         );
 

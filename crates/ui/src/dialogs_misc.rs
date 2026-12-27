@@ -34,6 +34,8 @@
 //!   launcher-absent path (the specified behaviour always launched
 //!   `MacroLauncher.exe` and exited); its grid is a display-only model.
 
+use std::path::PathBuf;
+
 use chrono::{Datelike, Timelike};
 use openrecorder_engine::host::PlatformHost;
 use openrecorder_engine::primitives::{canonical_hotkey_vk, HotkeyModifiers};
@@ -1760,7 +1762,7 @@ pub enum WelcomeAction {
     /// `btnRecord` — start recording a new macro.
     Record,
     /// `listRecent` pick — open this `.mcr` (dialog already closed in C#).
-    OpenRecent(String),
+    OpenRecent(PathBuf),
     /// `btnClose` / window close.
     Closed,
 }
@@ -1769,14 +1771,14 @@ pub enum WelcomeAction {
 /// the "Don't show this at startup" checkbox.
 #[derive(Debug, Clone, PartialEq)]
 pub struct WelcomeDraft {
-    pub recent_files: Vec<String>,
+    pub recent_files: Vec<PathBuf>,
     pub disable_startup: bool,
 }
 
 impl WelcomeDraft {
     /// `WelcomeForm_Load`: seed from the recent-files store (already in
     /// menu order); the "none found" disabled row is view-side.
-    pub fn from_recent_files(files: &[String]) -> Self {
+    pub fn from_recent_files(files: &[PathBuf]) -> Self {
         Self {
             recent_files: files.iter().take(MAX_RECENT_FILES).cloned().collect(),
             disable_startup: false,
@@ -1793,10 +1795,15 @@ impl WelcomeDraft {
 // ---- Slint wrappers -------------------------------------------------------
 
 pub fn welcome_draft_from_form(form: &WelcomeForm) -> WelcomeDraft {
+    // The form model carries display spellings only; the
+    // verbatim entries live in the draft the shell seeded
+    // (a non-UTF-8 path cannot ride the string model), so
+    // this reads back display forms for callers that only
+    // need the list shape.
     let recent_files = form
         .get_recent_files()
         .iter()
-        .map(|s| s.to_string())
+        .map(|s| PathBuf::from(s.as_str()))
         .collect();
     WelcomeDraft {
         recent_files,
@@ -1805,20 +1812,26 @@ pub fn welcome_draft_from_form(form: &WelcomeForm) -> WelcomeDraft {
 }
 
 pub fn apply_welcome_draft_to_form(draft: &WelcomeDraft, form: &WelcomeForm) {
+    // Display spellings only: the verbatim entries stay in
+    // the draft (picking emits the row index, never a string
+    // a non-UTF-8 path cannot survive).
     form.set_recent_files(ModelRc::new(VecModel::from(
         draft
             .recent_files
             .iter()
-            .map(|f| SharedString::from(f.as_str()))
+            .map(|f| SharedString::from(f.to_string_lossy().as_ref()))
             .collect::<Vec<_>>(),
     )));
-    // Bounded escaped display labels parallel to the verbatim
-    // paths (picking emits the path, never the label).
+    // Bounded escaped display labels parallel to the entries.
     form.set_recent_file_labels(ModelRc::new(VecModel::from(
         draft
             .recent_files
             .iter()
-            .map(|f| SharedString::from(crate::dialog_text::bounded_title_path_line(f).as_str()))
+            .map(|f| {
+                SharedString::from(
+                    crate::dialog_text::bounded_title_path_line(&f.to_string_lossy()).as_str(),
+                )
+            })
             .collect::<Vec<_>>(),
     )));
     form.set_disable_startup(draft.disable_startup);
@@ -4199,10 +4212,12 @@ mod tests {
 
     #[test]
     fn welcome_recent_files_capped_at_five() {
-        let files: Vec<String> = (0..8).map(|i| format!("f{i}.mcr")).collect();
+        let files: Vec<PathBuf> = (0..8)
+            .map(|i| PathBuf::from(format!("f{i}.mcr")))
+            .collect();
         let draft = WelcomeDraft::from_recent_files(&files);
         assert_eq!(draft.recent_files.len(), MAX_RECENT_FILES);
-        assert_eq!(draft.recent_files[0], "f0.mcr");
+        assert_eq!(draft.recent_files[0].as_path(), std::path::Path::new("f0.mcr"));
     }
 
     #[test]

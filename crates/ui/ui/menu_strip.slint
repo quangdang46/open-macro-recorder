@@ -642,8 +642,10 @@ export component MenuRecentPanel inherits Rectangle {
     // Display labels parallel to `files`: one bounded escaped line
     // per path (Rust `bounded_title_path_line`), so a newline/bidi/
     // zero-width char or extreme length in a stored recent path
-    // cannot forge/reorder/overflow the row. `files` stays verbatim
-    // — it is the open-recent action payload.
+    // cannot forge/reorder/overflow the row. `files` carries
+    // display spellings only; picking emits the row index
+    // (`file.open-recent-index:<i>`), resolved against the
+    // verbatim entry list in Rust.
     in property <[string]> labels;
     // Keyboard highlight (MainWindow `menu-sel-mid` shared with the mid
     // level — only one sub1 popup exists at a time). Rows index as
@@ -696,13 +698,13 @@ export component MenuRecentPanel inherits Rectangle {
                                 accessible-role: button;
                 accessible-label: root.labels[i];
                 accessible-action-default => {
-                    root.item-activated("file.open-recent:" + f, 0);
+                    root.item-activated("file.open-recent-index:" + i, 0);
                 }
                 ta := TouchArea {
                     width: 100%;
                     height: 100%;
                     clicked => {
-                        root.item-activated("file.open-recent:" + f, 0);
+                        root.item-activated("file.open-recent-index:" + i, 0);
                     }
                     // the desktop UI selects the item under the mouse.
                     changed has-hover => {
