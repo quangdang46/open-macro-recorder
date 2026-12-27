@@ -1822,6 +1822,16 @@ fn clipboard_counter_enabled(portal: bool, session: LinuxSession) -> bool {
     !portal && session == LinuxSession::X11
 }
 
+/// Whether a checked key event can land on a portal session
+/// with the given keyboard grant. Without the keyboard device
+/// a press/press-release pair is known not to land (the caller
+/// reports it, so e.g. the paste chord warns instead of TYPE
+/// TEXT silently pasting nothing); a lone release is vacuous
+/// because no press could have landed through this route.
+fn portal_key_event_can_land(has_keyboard: bool, event: KeyboardEventType) -> bool {
+    has_keyboard || event == KeyboardEventType::KeyUp
+}
+
 fn portal_decision(env: Option<&str>, session: LinuxSession) -> bool {
     match env.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
         Some("1" | "true" | "yes") => true,
@@ -6445,12 +6455,21 @@ impl PlatformHost for LinuxHost {
                 return true;
             };
             self.stamp_injected();
-            // No keyboard granted is likewise vacuous; a
-            // lost/unavailable session is a real failure.
+            // No keyboard granted (a pointer-only session, which
+            // connect accepts): a press cannot land, so report
+            // it not-landed instead of vacuous success — the
+            // paste chord relies on that to warn that TYPE TEXT
+            // pasted nothing instead of carrying on silently.
+            // A release stays vacuous: nothing could be held
+            // through this route, so cleanup has no retry. A
+            // lost/unavailable session is likewise not-landed.
             return self
                 .with_portal(|p| {
+                    if !portal_key_event_can_land(p.has_keyboard(), event) {
+                        return Ok(false);
+                    }
                     if !p.has_keyboard() {
-                        return Ok(());
+                        return Ok(true);
                     }
                     match event {
                         KeyboardEventType::KeyDown => p.key_keysym(keysym, true),
@@ -6460,8 +6479,9 @@ impl PlatformHost for LinuxHost {
                             p.key_keysym(keysym, false)
                         }
                     }
+                    .map(|()| true)
                 })
-                .is_some();
+                .unwrap_or(false);
         }
         let Some(key) = vk_to_key(vk) else {
             return true;
@@ -9435,6 +9455,27 @@ mod tests {
         // Garbage falls back to the session default.
         assert!(portal_decision(Some("banana"), WaylandNative));
         assert!(!portal_decision(Some(""), X11));
+    }
+
+    #[test]
+    fn portal_key_checked_without_keyboard_grant_reports_press_not_landed() {
+        use KeyboardEventType::*;
+        // A portal session can grant pointer without keyboard
+        // (connect accepts either device alone) while the
+        // clipboard still works, so TYPE TEXT writes its text,
+        // fires the paste chord into a session with no keyboard,
+        // and restores the snapshot — nothing pasted, no
+        // warning, because the checked press reported vacuous
+        // success. A press the backend knows cannot land must
+        // report not-landed so the chord aborts with its
+        // warning; a release stays vacuous (nothing could be
+        // held through this route, so cleanup has no retry).
+        assert!(!portal_key_event_can_land(false, KeyDown));
+        assert!(!portal_key_event_can_land(false, KeyPress));
+        assert!(portal_key_event_can_land(false, KeyUp));
+        assert!(portal_key_event_can_land(true, KeyDown));
+        assert!(portal_key_event_can_land(true, KeyPress));
+        assert!(portal_key_event_can_land(true, KeyUp));
     }
 
     #[test]

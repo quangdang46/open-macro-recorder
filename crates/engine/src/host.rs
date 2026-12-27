@@ -157,7 +157,11 @@ pub trait PlatformHost: Send + Sync {
     /// retries the release instead of believing a still-held key
     /// was let go. A VK with no mapping on this backend reports
     /// `true`: its press could not have landed either, so there is
-    /// nothing to retry. The default delegates to `send_key` and
+    /// nothing to retry. A press on a session granted no keyboard
+    /// device reports `false` (the paste chord must warn that
+    /// nothing pasted, not carry on as if it had); its release
+    /// stays `true`, like the unmapped case. The default
+    /// delegates to `send_key` and
     /// reports success — headless, mock and other fire-and-forget
     /// hosts keep their no-op semantics. Real backends override to
     /// surface the injection failure (their plain path keeps its
