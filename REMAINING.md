@@ -7,6 +7,31 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-28 (merged head
+  796cc057, targeted green `-j1` flock on merged head:
+  engine lib faulted-first-start 1/0, ui lib
+  insert_cancel_after_save 1/0 under Xvfb; slice-level
+  fail-first both, playback::tests 96/0 and dirty set
+  14/0 at slice): a first playback start that faulted
+  before the worker spawned could retain a failed
+  held-modifier/block release that Drop and the
+  signal/quit interrupt cleanup both refused to retry
+  because the engine had never started, leaving input
+  stuck; both now retry retained state while an idle
+  engine still injects nothing. Cancelling an insert
+  dialog after a save landed under it restored the
+  pre-insert clean flag verbatim even though Cancel
+  removed a row the file now contains (or the Save-As
+  had failed and invalidated the snapshot), so closing
+  discarded the difference with no prompt; the restored
+  flag is now a floor against the saved snapshot.
+  Residuals: duplicate KeyUp for a macro-held fixed
+  modifier in cleanup (no-op), timer/keep-awake state
+  on a pre-finish start fault, serialization-based
+  dirty misses dormant-field-only changes a save would
+  not persist either; maintainer decisions,
+  glyph/halftone oracle.
+
+- Two more audit slices merged 2026-12-28 (merged head
   96c5f058, targeted green `-j1` flock on merged head:
   engine lib abs_coord 2/0, app lib write_launchd 5/0;
   slice-level fail-first both): Windows absolute mouse
