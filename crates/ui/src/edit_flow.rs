@@ -11852,6 +11852,33 @@ mod tests {
     }
 
     #[test]
+    fn undo_history_byte_cap_counts_snapshot_and_field_copies() {
+        // A delete entry retains three payload-sized copies of a
+        // text/image row: the serialized payload, the exact row
+        // object in `row_snapshot`, and its edit-dialog field
+        // snapshot. Counting only the payload string let two
+        // quarter-budget deletes retain roughly one and a half
+        // budgets while the estimate read half a budget, so the
+        // byte cap did not bound retained memory as documented.
+        let mut engine = UndoEngine::default();
+        let chunk = MAX_UNDO_PAYLOAD_BYTES / 4 + 1;
+        for i in 0..2 {
+            let row = mcr::parse_multiline(&format!("COMMENT : {}", "x".repeat(chunk)))
+                .unwrap()
+                .remove(0);
+            let payload = row.lock().unwrap().to_line();
+            engine.log_delete(vec![i], payload, &[row]);
+        }
+        assert!(
+            engine.payload_bytes <= MAX_UNDO_PAYLOAD_BYTES,
+            "retained {} bytes over budget",
+            engine.payload_bytes
+        );
+        assert_eq!(engine.actions.len(), 1, "oldest entry evicted");
+        assert_eq!(engine.actions[0].index, 1, "newest entry kept");
+    }
+
+    #[test]
     fn undo_history_keeps_single_oversized_entry() {
         // One entry bigger than the whole budget (delete-all of a
         // huge macro) stays undoable rather than being evicted by
