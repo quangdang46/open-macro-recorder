@@ -181,13 +181,18 @@ fn register_impl(exe: &Path) -> io::Result<()> {
     let exe = &absolutize_nonempty(exe)?;
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     let (classes, _) = hkcu.create_subkey("Software\\Classes")?;
-    let (ext, _) = classes.create_subkey(MCR_EXTENSION)?;
-    ext.set_value("", &MCR_PROG_ID)?;
+    // Write the prog-id's icon and open command before
+    // pointing the extension at it: the extension value is
+    // the commit point, so a failure part-way leaves the
+    // previous association in place instead of an extension
+    // resolving to a prog-id with a missing or stale command.
     let (prog, _) = classes.create_subkey(MCR_PROG_ID)?;
     let (icon, _) = prog.create_subkey("DefaultIcon")?;
     icon.set_value("", &icon_value(exe))?;
     let (command, _) = prog.create_subkey("shell\\open\\command")?;
     command.set_value("", &open_command_value(exe))?;
+    let (ext, _) = classes.create_subkey(MCR_EXTENSION)?;
+    ext.set_value("", &MCR_PROG_ID)?;
     Ok(())
 }
 
