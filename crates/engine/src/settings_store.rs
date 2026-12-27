@@ -10045,6 +10045,34 @@ mod tests {
         assert_eq!(doc["FutureKey"], serde_json::json!("keep"));
     }
 
+    /// Foreign/future keys are preserved verbatim — including
+    /// numbers this build's numeric types cannot represent: an
+    /// integer past `u64`, a negative past `i64`, and a decimal
+    /// with more precision than `f64` must survive a save
+    /// digit-for-digit, not be rounded through `f64` (a newer
+    /// version's id/counter would silently change value).
+    #[test]
+    fn save_preserves_foreign_numbers_beyond_f64_precision() {
+        let path = temp_file("merge-foreign-big-numbers");
+        fs::write(
+            &path,
+            br#"{"PlaybackSpeed":5,"FutureId":123456789012345678901234567890,"FutureNeg":-123456789012345678901234567890,"FutureDecimal":1.000000000000000001,"Nested":{"Counter":340282366920938463463374607431768211456}}"#,
+        )
+        .unwrap();
+        let mut ours = load_settings_from(&path);
+        ours.pause_on_mouse = true;
+        save_settings_to(&path, &ours).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        for token in [
+            "123456789012345678901234567890",
+            "-123456789012345678901234567890",
+            "1.000000000000000001",
+            "340282366920938463463374607431768211456",
+        ] {
+            assert!(text.contains(token), "{token} lost in {text}");
+        }
+    }
+
     /// W4-H1: when THIS process changes a key, our value wins even if
     /// the file holds a different (foreign) value — per-key
     /// last-writer-wins.
