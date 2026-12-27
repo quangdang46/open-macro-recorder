@@ -7,6 +7,38 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-27 (merged head
+  1d781005, targeted green `-j1` flock Xvfb on merged head:
+  engine lib resolved_landing/translated_origin 1/0+1/0,
+  app compile confirm_overwrite 4/0, ui lib
+  overwrite_confirm 1/0, Xvfb two-screen other-screen
+  geometry 1/1): compile CLI `-o` on a dangling symlink
+  created its differently-named target unprompted (read
+  as missing); it now confirms naming the target to be
+  created, decline/EOF abort, `--force` still skips.
+  Prompts that already run (CLI overwrite, UI save
+  confirm) now also name the resolved landing path when
+  a symlinked parent or `..` hides the real file
+  (shared `resolved_landing_path`); no new prompt for
+  fresh output under a symlinked parent. Linux window
+  geometry ignored translate_coordinates same_screen:
+  a window on another X screen (reachable via input
+  focus there) silently reported a rect anchored at the
+  root top-left; it now surfaces as a warn-once
+  could-not-read failure (window alive, not dead) on
+  foreground-rect and MOVE-probe surfaces. Residuals:
+  `--force` names no symlink target (by design);
+  fresh output under symlinked parent unprompted
+  (routine symlinked dirs); UI existing pick under
+  symlinked parent outside Windows relies on native
+  dialog confirm; recording pointer query_pointer
+  same_screen unchecked (other-screen pointer may
+  record bogus coords — follow-up); Windows verbatim-
+  prefix strip unverified on real Windows; real
+  multi-screen/desktop/native-picker runtime
+  unverified (DOC-20); maintainer decisions,
+  glyph/halftone oracle.
+
+- Two more audit slices merged 2026-12-27 (merged head
   9d377989, targeted green `-j1` flock Xvfb on merged head:
   ui lib overwrite_confirm/save_pick 5/0, engine lib
   linux_window_dead_error_codes 1/0 + Xvfb geometry
