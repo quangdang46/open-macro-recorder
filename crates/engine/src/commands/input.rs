@@ -636,7 +636,12 @@ impl MacroCommand for DelayCommand {
         // saturates, silently shortening playback. Pause in i32 chunks
         // instead (see `delay_pause_plan` for the randomize add-on).
         let scaled = scaled_delay_ms(self.pause_in_milliseconds, coefficient);
-        let randomize_ms = if self.randomize {
+        // Ignore-timeouts collapses the whole DELAY: the randomize
+        // add-on is part of the same timeout, so it must not still
+        // wait out a random draw while the setting promises
+        // superfast playback. (The bracketed <30ms quirk above is
+        // a separate pinned interaction and still applies.)
+        let randomize_ms = if self.randomize && !ctx.settings.playback_ignore_timeouts {
             self.randomize_milliseconds
         } else {
             0
@@ -2403,6 +2408,36 @@ mod tests {
         let start = std::time::Instant::now();
         run(&mut d, 0, &commands, &host, &mut playback, &settings);
         assert!(start.elapsed() < Duration::from_millis(25));
+    }
+
+    #[test]
+    fn delay_randomize_ignored_under_ignore_timeouts() {
+        // "Ignore timeouts entirely" must collapse the whole DELAY,
+        // not just its scaled base: the randomize add-on is part of
+        // the same timeout, so a DELAY with a large random span
+        // must not still wait out a random draw (up to the full
+        // span) while the setting promises superfast playback.
+        // (The <30ms bracketed quirk above is a separate pinned
+        // interaction and is untouched.)
+        let settings = Settings {
+            playback_ignore_timeouts: true,
+            ..Default::default()
+        };
+        let commands: Vec<_> = Vec::new();
+        let host = mock_host();
+        let mut playback = mock_playback();
+        let mut d = DelayCommand {
+            pause_in_milliseconds: 0,
+            randomize: true,
+            randomize_milliseconds: 2_000,
+        };
+        let start = std::time::Instant::now();
+        run(&mut d, 0, &commands, &host, &mut playback, &settings);
+        assert!(
+            start.elapsed() < Duration::from_millis(25),
+            "randomize add-on waited under ignore-timeouts: {:?}",
+            start.elapsed()
+        );
     }
 
     #[test]
