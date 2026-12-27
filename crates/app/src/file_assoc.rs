@@ -272,12 +272,15 @@ pub fn desktop_exec_quote(arg: &str) -> String {
 /// (single file argument, freedesktop spec) — like the quoted Windows
 /// `open_command_value`, an unquoted Linux `Exec` with spaces
 /// would split the path and break the association outright.
-/// The desktop entry is UTF-8, so `exe` must be valid UTF-8:
-/// [`register_linux_association`] rejects a non-UTF-8 exe before
-/// writing anything rather than registering a lossy path here.
+/// The desktop entry is UTF-8, so a non-UTF-8 exe path cannot be
+/// represented: this returns `None` for one rather than rendering
+/// it lossily (U+FFFD) into an `Exec` line for a program that does
+/// not exist. [`register_linux_association`] rejects such an exe
+/// before writing anything.
 #[cfg(target_os = "linux")]
-pub fn desktop_exec_value(exe: &Path) -> String {
-    format!("{} %f", desktop_exec_quote(&exe.display().to_string()))
+pub fn desktop_exec_value(exe: &Path) -> Option<String> {
+    exe.to_str()
+        .map(|exe| format!("{} %f", desktop_exec_quote(exe)))
 }
 
 /// The recorder app icon (256x256 PNG), embedded in the binary.
@@ -294,6 +297,13 @@ pub const EMBEDDED_APP_ICON_PNG: &[u8] =
 /// layout, matching the embedded PNG's 256x256 size).
 #[cfg(target_os = "linux")]
 pub const MCR_ICON_REL_PATH: &str = "icons/hicolor/256x256/apps/open-macro-recorder.png";
+
+/// Themed icon name (the stem of [`MCR_ICON_REL_PATH`]). When the
+/// data home itself is not valid UTF-8 its absolute icon path
+/// cannot be written into the UTF-8 desktop entry, but this name
+/// still resolves through the icon theme to the installed file.
+#[cfg(target_os = "linux")]
+pub const MCR_ICON_NAME: &str = "open-macro-recorder";
 
 /// Escape a plain desktop-entry string value (keyfile layer only):
 /// backslash doubles, newline/tab/CR use `\n`/`\t`/`\r`, and
@@ -322,27 +332,31 @@ fn desktop_string_escape(value: &str) -> String {
     out
 }
 
-/// Full text of the `.desktop` entry. `Icon` points at the installed
-/// embedded icon when registration wrote one; `None` (the icon write
-/// failed) omits the key and the desktop falls back to a generic
-/// icon rather than a dangling path. A non-UTF-8 icon path is
-/// likewise omitted — the entry is UTF-8 and a lossy path would
-/// point nowhere.
+/// Full text of the `.desktop` entry, or `None` when `exe` is not
+/// valid UTF-8 and so cannot be carried exactly by the UTF-8
+/// entry (see [`desktop_exec_value`]). `Icon` points at the
+/// installed embedded icon when registration wrote one; `None`
+/// (the icon write failed) omits the key and the desktop falls
+/// back to a generic icon rather than a dangling path. A
+/// non-UTF-8 icon path is likewise omitted — the entry is UTF-8
+/// and a lossy path would point nowhere; registration passes
+/// [`MCR_ICON_NAME`] instead when the installed icon's own path
+/// is the non-UTF-8 one.
 #[cfg(target_os = "linux")]
-pub fn desktop_entry_text(exe: &Path, icon: Option<&Path>) -> String {
+pub fn desktop_entry_text(exe: &Path, icon: Option<&Path>) -> Option<String> {
     let mut text = String::from(
         "[Desktop Entry]\n\
          Type=Application\n\
          Name=OpenMacroRecorder\n\
          Comment=Play OpenMacroRecorder macros (.mcr)\n",
     );
-    text.push_str(&format!("Exec={}\n", desktop_exec_value(exe)));
+    text.push_str(&format!("Exec={}\n", desktop_exec_value(exe)?));
     if let Some(icon) = icon.and_then(|p| p.to_str()) {
         text.push_str(&format!("Icon={}\n", desktop_string_escape(icon)));
     }
     text.push_str(&format!("MimeType={MCR_MIME_TYPE};\n"));
     text.push_str("Categories=Utility;\nTerminal=false\nStartupNotify=false\n");
-    text
+    Some(text)
 }
 
 /// Full text of the shared-mime-info package declaring `*.mcr`.
@@ -834,20 +848,35 @@ pub fn register_linux_association(
     )?;
 
     let icon_path = data_home.join(MCR_ICON_REL_PATH);
-    let icon = icon_path
+    let icon_installed = icon_path
         .parent()
         .map(std::fs::create_dir_all)
         .transpose()
         .and_then(|_| write_if_changed(&icon_path, EMBEDDED_APP_ICON_PNG))
-        .ok()
-        .map(|_| icon_path.as_path());
+        .is_ok();
+    // A non-UTF-8 data home makes the installed icon's absolute
+    // path unwritable in the UTF-8 entry; reference it by themed
+    // name instead of silently dropping `Icon=` to a generic
+    // icon. The name resolves through the same hicolor layout
+    // the file was just installed into.
+    let icon = if !icon_installed {
+        None
+    } else if icon_path.to_str().is_some() {
+        Some(icon_path.as_path())
+    } else {
+        Some(Path::new(MCR_ICON_NAME))
+    };
 
     let apps_dir = data_home.join("applications");
     std::fs::create_dir_all(&apps_dir)?;
-    write_if_changed(
-        &apps_dir.join(MCR_DESKTOP_FILE),
-        desktop_entry_text(exe, icon).as_bytes(),
-    )?;
+    // `exe` was checked UTF-8 above, before anything was written.
+    let entry = desktop_entry_text(exe, icon).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "executable path is not valid UTF-8",
+        )
+    })?;
+    write_if_changed(&apps_dir.join(MCR_DESKTOP_FILE), entry.as_bytes())?;
 
     if let Some(parent) = mimeapps.parent() {
         std::fs::create_dir_all(parent)?;
@@ -1041,14 +1070,17 @@ mod tests {
         #[test]
         fn desktop_exec_quotes_paths_with_spaces() {
             let exe = Path::new("/opt/My Apps/openrecorder");
-            assert_eq!(desktop_exec_value(exe), "\"/opt/My Apps/openrecorder\" %f");
             assert_eq!(
-                desktop_exec_value(Path::new("/usr/bin/openrecorder")),
+                desktop_exec_value(exe).unwrap(),
+                "\"/opt/My Apps/openrecorder\" %f"
+            );
+            assert_eq!(
+                desktop_exec_value(Path::new("/usr/bin/openrecorder")).unwrap(),
                 "/usr/bin/openrecorder %f"
             );
             // `%` is a field code in Exec — a literal percent doubles.
             assert_eq!(
-                desktop_exec_value(Path::new("/opt/100%/openrecorder")),
+                desktop_exec_value(Path::new("/opt/100%/openrecorder")).unwrap(),
                 "/opt/100%%/openrecorder %f"
             );
             // Reserved chars force quoting; `"`/`$`/backtick take the
@@ -1059,19 +1091,19 @@ mod tests {
             // rule). Two used to collapse `\\` in a directory name to
             // `\` and made `\"` unparseable by GLib.
             assert_eq!(
-                desktop_exec_value(Path::new("/opt/a\"b$c`d\\e f/openrecorder")),
+                desktop_exec_value(Path::new("/opt/a\"b$c`d\\e f/openrecorder")).unwrap(),
                 "\"/opt/a\\\\\"b\\\\$c\\\\`d\\\\\\\\e f/openrecorder\" %f"
             );
             assert_eq!(
-                desktop_exec_value(Path::new("/opt/a\\\\b f/openrecorder")),
+                desktop_exec_value(Path::new("/opt/a\\\\b f/openrecorder")).unwrap(),
                 format!("\"/opt/a{}b f/openrecorder\" %f", "\\".repeat(8))
             );
             assert_eq!(
-                desktop_exec_value(Path::new("/opt/a\\\"b f/openrecorder")),
+                desktop_exec_value(Path::new("/opt/a\\\"b f/openrecorder")).unwrap(),
                 format!("\"/opt/a{}\"b f/openrecorder\" %f", "\\".repeat(6))
             );
             assert_eq!(
-                desktop_exec_value(Path::new("/opt/a;b&c/openrecorder")),
+                desktop_exec_value(Path::new("/opt/a;b&c/openrecorder")).unwrap(),
                 "\"/opt/a;b&c/openrecorder\" %f"
             );
             // `=` and brackets/braces are not in the spec's
@@ -1083,15 +1115,15 @@ mod tests {
             // expanded to a sibling `/opt/app1/…` and launched
             // the wrong program. All of them force quoting.
             assert_eq!(
-                desktop_exec_value(Path::new("/opt/app=v2/openrecorder")),
+                desktop_exec_value(Path::new("/opt/app=v2/openrecorder")).unwrap(),
                 "\"/opt/app=v2/openrecorder\" %f"
             );
             assert_eq!(
-                desktop_exec_value(Path::new("/opt/app[1]/openrecorder")),
+                desktop_exec_value(Path::new("/opt/app[1]/openrecorder")).unwrap(),
                 "\"/opt/app[1]/openrecorder\" %f"
             );
             assert_eq!(
-                desktop_exec_value(Path::new("/opt/app{old,new}/openrecorder")),
+                desktop_exec_value(Path::new("/opt/app{old,new}/openrecorder")).unwrap(),
                 "\"/opt/app{old,new}/openrecorder\" %f"
             );
             // Newline/tab take the keyfile escapes; other control
@@ -1099,18 +1131,18 @@ mod tests {
             // arguments on vertical tab / form feed) and stay
             // literal inside the quotes.
             assert_eq!(
-                desktop_exec_value(Path::new("/opt/a\nb\tc/openrecorder")),
+                desktop_exec_value(Path::new("/opt/a\nb\tc/openrecorder")).unwrap(),
                 "\"/opt/a\\nb\\tc/openrecorder\" %f"
             );
             assert_eq!(
-                desktop_exec_value(Path::new("/opt/a\u{b}b\u{1b}c/openrecorder")),
+                desktop_exec_value(Path::new("/opt/a\u{b}b\u{1b}c/openrecorder")).unwrap(),
                 "\"/opt/a\u{b}b\u{1b}c/openrecorder\" %f"
             );
         }
 
         #[test]
         fn desktop_entry_has_mime_and_exec() {
-            let text = desktop_entry_text(Path::new("/usr/bin/openrecorder"), None);
+            let text = desktop_entry_text(Path::new("/usr/bin/openrecorder"), None).unwrap();
             assert!(text.contains("Type=Application\n"));
             assert!(text.contains("Name=OpenMacroRecorder\n"));
             assert!(text.contains("Exec=/usr/bin/openrecorder %f\n"));
@@ -1125,7 +1157,7 @@ mod tests {
             let icon = Path::new(
                 "/home/u/.local/share/icons/hicolor/256x256/apps/open-macro-recorder.png",
             );
-            let text = desktop_entry_text(Path::new("/usr/bin/openrecorder"), Some(icon));
+            let text = desktop_entry_text(Path::new("/usr/bin/openrecorder"), Some(icon)).unwrap();
             assert!(text.contains(&format!("Icon={}\n", icon.display())));
         }
 
@@ -1136,14 +1168,14 @@ mod tests {
             // newline would split the entry and inject extra keys.
             // A home/data dir containing either must still register.
             let icon = Path::new("/home/a\\b\nc/icon.png");
-            let text = desktop_entry_text(Path::new("/usr/bin/openrecorder"), Some(icon));
+            let text = desktop_entry_text(Path::new("/usr/bin/openrecorder"), Some(icon)).unwrap();
             assert!(text.contains("Icon=/home/a\\\\b\\nc/icon.png\n"), "{text}");
             // A non-UTF-8 icon path cannot be represented in the
             // UTF-8 entry; omit the key (generic icon) instead of
             // writing a lossy path that points nowhere.
             use std::os::unix::ffi::OsStrExt;
             let icon = Path::new(std::ffi::OsStr::from_bytes(b"/home/\xff/icon.png"));
-            let text = desktop_entry_text(Path::new("/usr/bin/openrecorder"), Some(icon));
+            let text = desktop_entry_text(Path::new("/usr/bin/openrecorder"), Some(icon)).unwrap();
             assert!(!text.contains("Icon="), "{text}");
         }
 
@@ -1165,6 +1197,40 @@ mod tests {
                 .join(MCR_DESKTOP_FILE)
                 .exists());
             assert!(!config_home.join("mimeapps.list").exists());
+        }
+
+        #[test]
+        fn desktop_entry_never_lossy_mangles_non_utf8_exe() {
+            // The entry builders are public: rendering a non-UTF-8
+            // exe must not silently produce a U+FFFD `Exec` line
+            // for a program that does not exist.
+            use std::os::unix::ffi::OsStrExt;
+            let exe = Path::new(std::ffi::OsStr::from_bytes(b"/opt/\xff/openrecorder"));
+            assert_eq!(desktop_entry_text(exe, None), None);
+            assert_eq!(desktop_exec_value(exe), None);
+        }
+
+        #[test]
+        fn linux_register_non_utf8_data_home_still_references_icon() {
+            // A non-UTF-8 XDG data home (legal on Linux) cannot be
+            // written as an absolute `Icon=` path in the UTF-8
+            // entry, but the icon is installed under the hicolor
+            // theme there, so the themed name resolves to it
+            // exactly. Omitting `Icon=` silently degraded every
+            // such registration to a generic icon.
+            use std::os::unix::ffi::OsStrExt;
+            let (dir, _guard) = tmp_dir("register-nonutf8-data");
+            let data_home = dir.join(std::ffi::OsStr::from_bytes(b"data-\xff"));
+            let config_home = dir.join("config");
+            let exe = dir.join("openrecorder");
+            std::fs::write(&exe, b"fake exe").unwrap();
+            register_linux_association(&exe, &data_home, &config_home).unwrap();
+            assert!(data_home.join(MCR_ICON_REL_PATH).is_file());
+            let desktop =
+                std::fs::read_to_string(data_home.join("applications").join(MCR_DESKTOP_FILE))
+                    .unwrap();
+            assert!(desktop.contains("Icon=open-macro-recorder\n"), "{desktop}");
+            assert!(!desktop.contains('\u{fffd}'), "{desktop}");
         }
 
         #[test]
@@ -1869,7 +1935,7 @@ mod tests {
                 std::fs::read_to_string(data_home.join("applications").join(MCR_DESKTOP_FILE))
                     .unwrap();
             assert!(
-                desktop.contains(&format!("Exec={}\n", desktop_exec_value(&new_exe))),
+                desktop.contains(&format!("Exec={}\n", desktop_exec_value(&new_exe).unwrap())),
                 "Exec must point at the new exe: {desktop}"
             );
             assert!(
