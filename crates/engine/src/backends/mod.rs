@@ -539,9 +539,20 @@ pub(crate) fn macos_open_file_argv(path: &str, arguments: &str) -> Vec<String> {
 /// reinterpreted by the shell. A direct executable is
 /// backgrounded with its output discarded — `do shell script`
 /// otherwise waits for it to exit, hanging playback on a
-/// long-running program; a document/app goes through
-/// `/usr/bin/open` in the foreground so a missing target or a
-/// declined password prompt still surfaces as an error.
+/// long-running program — but the shell then waits a short grace
+/// period and reports its own exec-failure statuses (126/127:
+/// missing interpreter, wrong-architecture binary, `noexec`
+/// mount) instead of exiting 0 at once while nothing ran
+/// elevated; a program still running after the grace period, or
+/// one that already exited with its own status, counts as
+/// launched, like the Linux `pkexec` reaper's 126/127 warning
+/// (a program exiting 126/127 itself within the grace period is
+/// indistinguishable and gets the same report). Entering
+/// `working_dir` failing likewise exits 126 at once instead of
+/// silently skipping the launch behind the backgrounded `&&`
+/// list. A document/app goes through `/usr/bin/open` in the
+/// foreground so a missing target or a declined password prompt
+/// still surfaces as an error.
 /// `working_dir` (the recorder's cwd) is entered first when
 /// given: `do shell script` does not inherit it, so a direct
 /// executable's relative argument paths — and any relative path
@@ -560,19 +571,34 @@ pub(crate) fn macos_admin_shell_command(
     fn quote(token: &str) -> String {
         format!("'{}'", token.replace('\'', "'\\''"))
     }
-    let prefix = match working_dir {
-        Some(dir) if !dir.is_empty() => format!("cd {} && ", quote(dir)),
-        _ => String::new(),
-    };
     if direct_executable {
-        let mut cmd = format!("{prefix}{}", quote(path));
+        let mut cmd = match working_dir {
+            Some(dir) if !dir.is_empty() => format!("cd {} || exit 126; ", quote(dir)),
+            _ => String::new(),
+        };
+        cmd.push_str(&quote(path));
         for arg in split_arguments(arguments) {
             cmd.push(' ');
             cmd.push_str(&quote(&arg));
         }
-        cmd.push_str(" >/dev/null 2>&1 &");
+        // Backgrounded so playback does not wait for the program,
+        // with the grace-period exec-failure check described
+        // above: `kill -0` distinguishes a program still running
+        // from one the shell already reaped, and `wait` then
+        // yields its remembered status.
+        cmd.push_str(
+            " >/dev/null 2>&1 & pid=$!; sleep 0.25; \
+             kill -0 $pid 2>/dev/null && exit 0; wait $pid; code=$?; \
+             if [ $code -eq 126 ] || [ $code -eq 127 ]; then \
+             echo \"the program could not be executed, or exited immediately, \
+             with status $code\" >&2; exit $code; fi; exit 0",
+        );
         cmd
     } else {
+        let prefix = match working_dir {
+            Some(dir) if !dir.is_empty() => format!("cd {} && ", quote(dir)),
+            _ => String::new(),
+        };
         let mut cmd = format!("{prefix}{}", quote("/usr/bin/open"));
         for token in macos_open_file_argv(path, arguments) {
             cmd.push(' ');
@@ -1351,7 +1377,7 @@ mod tests {
                 true,
                 None
             ),
-            "'/opt/my app/tool' '--flag' 'a b' '$HOME' 'it'\\''s' >/dev/null 2>&1 &"
+            "'/opt/my app/tool' '--flag' 'a b' '$HOME' 'it'\\''s' >/dev/null 2>&1 & pid=$!; sleep 0.25; kill -0 $pid 2>/dev/null && exit 0; wait $pid; code=$?; if [ $code -eq 126 ] || [ $code -eq 127 ]; then echo \"the program could not be executed, or exited immediately, with status $code\" >&2; exit $code; fi; exit 0"
         );
         assert_eq!(
             macos_admin_shell_command("/tmp/it's notes.txt", "--flag", false, None),
@@ -1373,7 +1399,7 @@ mod tests {
                 true,
                 Some("/home/u/my macros")
             ),
-            "cd '/home/u/my macros' && '/opt/tool' '--config' 'rel.ini' >/dev/null 2>&1 &"
+            "cd '/home/u/my macros' || exit 126; '/opt/tool' '--config' 'rel.ini' >/dev/null 2>&1 & pid=$!; sleep 0.25; kill -0 $pid 2>/dev/null && exit 0; wait $pid; code=$?; if [ $code -eq 126 ] || [ $code -eq 127 ]; then echo \"the program could not be executed, or exited immediately, with status $code\" >&2; exit $code; fi; exit 0"
         );
         assert_eq!(
             macos_admin_shell_command("/tmp/notes.txt", "", false, Some("/home/u/it's")),
@@ -1381,8 +1407,102 @@ mod tests {
         );
         assert_eq!(
             macos_admin_shell_command("/opt/tool", "", true, Some("")),
-            "'/opt/tool' >/dev/null 2>&1 &"
+            "'/opt/tool' >/dev/null 2>&1 & pid=$!; sleep 0.25; kill -0 $pid 2>/dev/null && exit 0; wait $pid; code=$?; if [ $code -eq 126 ] || [ $code -eq 127 ]; then echo \"the program could not be executed, or exited immediately, with status $code\" >&2; exit $code; fi; exit 0"
         );
+    }
+
+    /// Regression: the elevated direct-executable arm backgrounded
+    /// the program with its output discarded and the shell exited
+    /// 0 at once, so an exec failure (missing interpreter,
+    /// wrong-architecture binary, `noexec` mount) — and a failed
+    /// `cd` into the working directory — reported a successful
+    /// checked launch while nothing ran elevated. Every other
+    /// arm surfaces that failure (Windows synchronously, Linux
+    /// through the `pkexec` reaper's 126/127 warning, the macOS
+    /// document arm through `open`'s exit status). The command
+    /// must report the shell's exec-failure statuses (126/127)
+    /// after a short grace period, while a program that starts
+    /// and keeps running — or exits quickly with its own status —
+    /// still counts as launched and never blocks the shell.
+    #[cfg(unix)]
+    #[test]
+    fn macos_admin_shell_command_reports_exec_failure() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "openrecorder-macos-admin-exec-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = |name: &str, body: &str| {
+            let path = dir.join(name);
+            std::fs::write(&path, body).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path.to_string_lossy().into_owned()
+        };
+        let run = |command: String| {
+            std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg(command)
+                .output()
+                .unwrap()
+        };
+        // Missing interpreter: the shell cannot exec it (126/127),
+        // which must surface instead of silent success.
+        let bad_interp = script("bad-interp", "#!/nonexistent/interpreter\necho hi\n");
+        let out = run(macos_admin_shell_command(&bad_interp, "", true, None));
+        assert!(
+            !out.status.success(),
+            "exec failure reported as success: {out:?}"
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("could not be executed"),
+            "stderr does not name the failure: {out:?}"
+        );
+        // A working directory that cannot be entered must not
+        // silently skip the launch either.
+        let quick = script("quick", "#!/bin/sh\nexit 1\n");
+        let missing_dir = dir.join("gone").to_string_lossy().into_owned();
+        let out = run(macos_admin_shell_command(
+            &quick,
+            "",
+            true,
+            Some(&missing_dir),
+        ));
+        assert!(
+            !out.status.success(),
+            "failed cd reported as success: {out:?}"
+        );
+        // A program that starts and exits quickly with its own
+        // status was launched: success, like the other arms.
+        let out = run(macos_admin_shell_command(&quick, "", true, None));
+        assert!(out.status.success(), "quick exit misreported: {out:?}");
+        // A long-running program must not block the shell.
+        let pid_file = dir.join("pid");
+        let long = script(
+            "long",
+            &format!(
+                "#!/bin/sh\necho $$ > {}\nexec sleep 30\n",
+                pid_file.display()
+            ),
+        );
+        let started = std::time::Instant::now();
+        let out = run(macos_admin_shell_command(
+            &long,
+            "",
+            true,
+            Some(dir.to_str().unwrap()),
+        ));
+        assert!(out.status.success(), "long-running launch failed: {out:?}");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "shell blocked on the program for {:?}",
+            started.elapsed()
+        );
+        if let Ok(pid) = std::fs::read_to_string(&pid_file) {
+            let _ = std::process::Command::new("kill").arg(pid.trim()).status();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Regression: a dash-leading OPEN WEBSITE / OPEN FILE target
