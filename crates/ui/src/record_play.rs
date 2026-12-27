@@ -651,6 +651,26 @@ pub(crate) struct Inner {
     /// generation that is no longer the armed entry.
     armed_hotkeys: Mutex<Vec<(HotkeyAction, i32, HotkeyModifiers, u64)>>,
     hotkey_gen: AtomicU64,
+    /// Bumped by every teardown (`clear_armed_hotkeys` /
+    /// `disarm_chord`). A registration pass captures it up front;
+    /// a grab still in flight when a teardown lands (modal
+    /// suspend, shutdown, session hand-off) must roll back
+    /// instead of committing an armed entry the teardown's
+    /// unregister already passed — that entry would either arm
+    /// behind the modal or, when the unregister removed the
+    /// grab first, strand the action as armed-but-dead so the
+    /// next resume skips re-registering it.
+    hotkey_epoch: AtomicU64,
+    /// Serializes a registration's commit (armed-entry push /
+    /// rollback unregister) against a teardown's epoch bump +
+    /// unregister, so the two cannot interleave into either
+    /// outcome above. Held only for bookkeeping and the
+    /// rollback/teardown unregisters, never across the grab
+    /// itself, which can block on a backend round-trip.
+    hotkey_commit: Mutex<()>,
+    /// Latched by `shutdown`: no registration pass (including a
+    /// rollback retry) may arm a chord after it.
+    hotkeys_shutdown: AtomicBool,
     /// Effective-chord conflicts already diagnosed, keyed by
     /// (winner, loser, effective vk, effective mods): re-arm cycles
     /// (dialog close, settings apply, finish tails) must not repeat
@@ -815,12 +835,22 @@ impl Inner {
     /// Port of `RegisterHotkey`/`RegisterHotkeyWarn`: register without
     /// unregistering first; a failed `try_register_hotkey` is recorded
     /// in `hotkey_warning` (the specified shows a message box).
-    fn register_hotkey(&self, vk: i32, mods: HotkeyModifiers, name: &str, action: HotkeyAction) {
-        self.register_hotkey_inner(vk, mods, name, action, true);
+    fn register_hotkey(
+        &self,
+        vk: i32,
+        mods: HotkeyModifiers,
+        name: &str,
+        action: HotkeyAction,
+        epoch: u64,
+    ) {
+        self.register_hotkey_inner(vk, mods, name, action, true, epoch);
     }
 
     /// `warn_on_fail` mirrors `MainForm.RegisterHotKeys` (warns for
     /// PLAY/RECORD/STEP) vs `RecordForm_Load` (silent `_hkAbort`/`_hkPause`).
+    /// `epoch` is the registration pass's `hotkey_epoch` snapshot:
+    /// a teardown landing mid-pass (or mid-grab) supersedes the
+    /// whole pass, not just the chord in flight.
     fn register_hotkey_inner(
         &self,
         vk: i32,
@@ -828,7 +858,14 @@ impl Inner {
         name: &str,
         action: HotkeyAction,
         warn_on_fail: bool,
+        epoch: u64,
     ) {
+        if epoch != self.hotkey_epoch.load(Ordering::SeqCst)
+            || self.hotkeys_shutdown.load(Ordering::SeqCst)
+            || self.main_hotkeys_suspended()
+        {
+            return;
+        }
         // `MainForm.RegisterHotKeys` skips `KeyCode == 0` outright —
         // an empty hotkey is "not bound", not a registration failure. A
         // negative VK is NOT skipped: it reaches `RegisterHotKey`, fails,
@@ -900,6 +937,19 @@ impl Inner {
             }),
         );
         if !ok {
+            // A grab overtaken by a teardown, or beaten by a
+            // concurrent pass that armed this action first, is
+            // not a user-facing failure: the superseding state
+            // (modal suspend, shutdown, the winning arming)
+            // governs, and warning here would blame another app
+            // for our own chord.
+            if epoch != self.hotkey_epoch.load(Ordering::SeqCst)
+                || lock(&self.armed_hotkeys)
+                    .iter()
+                    .any(|(a, _, _, _)| *a == action)
+            {
+                return;
+            }
             // C# the specification warns only for the three main
             // hotkeys (PLAY/RECORD/STEP PLAYBACK); recording/playback
             // hotkey failures are silent.
@@ -934,7 +984,61 @@ impl Inner {
             }
             self.notify();
         } else {
-            lock(&self.armed_hotkeys).push((action, vk, mods, gen));
+            // Commit under `hotkey_commit`, serialized against
+            // teardown: if a teardown overtook the grab, its
+            // unregister already ran, so committing would arm
+            // behind it (or strand an armed-but-dead entry when
+            // the unregister removed this grab). Roll the grab
+            // back instead — unless a superseding pass already
+            // armed this action, in which case the live OS
+            // registration is theirs and must not be dropped —
+            // then re-arm whichever owner is current, healing a
+            // superseding pass whose own grab failed against
+            // this one while it squatted the chord.
+            let rolled_back = {
+                let _commit = lock(&self.hotkey_commit);
+                let mut armed = lock(&self.armed_hotkeys);
+                if armed.iter().any(|(a, _, _, _)| *a == action) {
+                    false
+                } else if epoch != self.hotkey_epoch.load(Ordering::SeqCst)
+                    || self.hotkeys_shutdown.load(Ordering::SeqCst)
+                {
+                    drop(armed);
+                    self.host.unregister_hotkey(vk, mods);
+                    true
+                } else {
+                    armed.push((action, vk, mods, gen));
+                    false
+                }
+            };
+            if rolled_back {
+                self.rearm_current_hotkey_owner();
+            }
+        }
+    }
+
+    /// After an overtaken grab rolled back, arm the chords of
+    /// whoever owns the slots now — the superseding pass may
+    /// have failed against the rolled-back grab while it
+    /// squatted the chord, leaving that owner silently dead.
+    /// Every arm here is idempotent (armed actions/chords skip),
+    /// so this is a no-op when the superseding pass succeeded.
+    fn rearm_current_hotkey_owner(&self) {
+        if self.hotkeys_shutdown.load(Ordering::SeqCst) || self.main_hotkeys_suspended() {
+            return;
+        }
+        if self.is_recording() {
+            self.register_recording_hotkeys();
+        } else if self.playback_blocks_recording()
+            && !self.playback_tail_done.load(Ordering::SeqCst)
+        {
+            if let Some(engine) = self.engine() {
+                if !engine.waiting_for_user() {
+                    engine.register_playback_hotkeys();
+                }
+            }
+        } else {
+            self.register_main_hotkeys();
         }
     }
 
@@ -950,6 +1054,12 @@ impl Inner {
         // the engine slots must clear too, or a later re-arm sees
         // `current == desired` and skips re-registering a chord
         // that no longer exists.)
+        // Epoch bump + unregisters under `hotkey_commit`: a grab
+        // committing concurrently either lands first (and is
+        // unregistered here) or observes the new epoch and
+        // rolls itself back.
+        let _commit = lock(&self.hotkey_commit);
+        self.hotkey_epoch.fetch_add(1, Ordering::SeqCst);
         lock(&self.armed_hotkeys).clear();
         if let Some(engine) = lock(&self.engine).as_ref() {
             engine.unregister_playback_hotkeys();
@@ -960,6 +1070,8 @@ impl Inner {
     /// Drop the armed entry for a single chord — mirrors unregistering
     /// one `Hotkey` object (RecordForm suspend / `UnregisterRecordingHotkeys`).
     fn disarm_chord(&self, vk: i32, mods: HotkeyModifiers) {
+        let _commit = lock(&self.hotkey_commit);
+        self.hotkey_epoch.fetch_add(1, Ordering::SeqCst);
         lock(&self.armed_hotkeys).retain(|(_, v, m, _)| !(*v == vk && *m == mods));
     }
 
@@ -1037,23 +1149,29 @@ impl Inner {
             return;
         }
         let s = self.settings();
+        // One epoch for the whole pass: a teardown landing
+        // between chords supersedes the remaining ones too.
+        let epoch = self.hotkey_epoch.load(Ordering::SeqCst);
         self.register_hotkey(
             s.pause_play_key,
             s.pause_play_key_mod,
             "PLAY",
             HotkeyAction::PlayAll,
+            epoch,
         );
         self.register_hotkey(
             s.record_key,
             s.record_key_mod,
             "RECORD",
             HotkeyAction::RecordToggle,
+            epoch,
         );
         self.register_hotkey(
             s.step_by_step_play_key,
             s.step_by_step_play_key_mod,
             "STEP PLAYBACK",
             HotkeyAction::StepPlayback,
+            epoch,
         );
     }
 
@@ -1181,11 +1299,13 @@ impl Inner {
             return;
         }
         let s = self.settings();
+        let epoch = self.hotkey_epoch.load(Ordering::SeqCst);
         self.register_hotkey(
             s.abort_rec_key,
             s.abort_rec_key_mod,
             "STOP RECORDING",
             HotkeyAction::AbortRecording,
+            epoch,
         );
         self.register_hotkey_inner(
             s.record_key,
@@ -1193,6 +1313,7 @@ impl Inner {
             "RECORD",
             HotkeyAction::RecordToggle,
             false,
+            epoch,
         );
     }
 
@@ -2953,6 +3074,9 @@ impl RecorderApp {
             hotkey_warning: Mutex::new(None),
             armed_hotkeys: Mutex::new(Vec::new()),
             hotkey_gen: AtomicU64::new(0),
+            hotkey_epoch: AtomicU64::new(0),
+            hotkey_commit: Mutex::new(()),
+            hotkeys_shutdown: AtomicBool::new(false),
             hotkey_conflicts_warned: Mutex::new(std::collections::HashSet::new()),
             main_hotkey_suspend: AtomicU64::new(0),
             state_listener: Mutex::new(None),
@@ -3331,7 +3455,10 @@ impl RecorderApp {
         // pause/record press dispatching during the stop below
         // must not restart playback or a recording session. The
         // second clear drops anything the finish handlers
-        // re-armed while stopping.
+        // re-armed while stopping. The shutdown latch lands
+        // first so a registration still in flight rolls back
+        // instead of arming a chord on the exiting app.
+        self.inner.hotkeys_shutdown.store(true, Ordering::SeqCst);
         self.inner.clear_armed_hotkeys();
         if let Some(engine) = self.inner.engine() {
             engine.stop();
@@ -3949,6 +4076,89 @@ mod tests {
         app.suspend_main_hotkeys_pub();
         assert!(app.resume_main_hotkeys_pub());
         assert!(!app.main_hotkeys_suspended_pub());
+    }
+
+    #[test]
+    fn modal_suspend_overtaking_in_flight_registration_rolls_it_back() {
+        // Registration is not instantaneous on the real backends
+        // (a queued pump/portal round-trip): a resume's PLAY grab
+        // can still be in flight when the next modal suspends.
+        // The suspend's unregister-all runs before that grab
+        // lands, so without a rollback the late success arms
+        // PLAY behind the dialog — pressing the chord the dialog
+        // is capturing would play instead. The overtaken
+        // registration must roll back, and the final resume must
+        // still arm the mains.
+        struct GateHost {
+            inner: Arc<MockHost>,
+            armed: AtomicBool,
+            entered: Mutex<Option<mpsc::Sender<()>>>,
+            release: Mutex<Option<mpsc::Receiver<()>>>,
+        }
+        impl PlatformHost for GateHost {
+            fn try_register_hotkey(
+                &self,
+                vk: i32,
+                mods: HotkeyModifiers,
+                on_press: Box<dyn FnMut() + Send>,
+            ) -> bool {
+                // Grab first, then hold the reply: the OS chord is
+                // ours while the caller still believes the
+                // registration is undecided.
+                let ok = self.inner.try_register_hotkey(vk, mods, on_press);
+                if self.armed.swap(false, Ordering::SeqCst) {
+                    if let Some(tx) = lock(&self.entered).take() {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = lock(&self.release).take() {
+                        let _ = rx.recv();
+                    }
+                }
+                ok
+            }
+            fn unregister_hotkey(&self, vk: i32, mods: HotkeyModifiers) {
+                self.inner.unregister_hotkey(vk, mods);
+            }
+            fn unregister_hotkeys(&self) {
+                self.inner.unregister_hotkeys();
+            }
+        }
+
+        let mut platform = MockHost::new();
+        platform.hotkey_registration_ok = true;
+        let mock = Arc::new(platform);
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let gate = Arc::new(GateHost {
+            inner: mock.clone(),
+            armed: AtomicBool::new(false),
+            entered: Mutex::new(Some(entered_tx)),
+            release: Mutex::new(Some(release_rx)),
+        });
+        let dyn_host: Arc<dyn PlatformHost> = gate.clone();
+        let app = RecorderApp::with_host(dyn_host, Settings::default());
+        let play_vk = Settings::default().pause_play_key;
+
+        app.suspend_main_hotkeys_pub();
+        gate.armed.store(true, Ordering::SeqCst);
+        let resume_app = app.clone();
+        let resume = std::thread::spawn(move || resume_app.resume_main_hotkeys_pub());
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("resume registration must reach the gate");
+        // The next modal suspends while PLAY's registration is
+        // still in flight, then the grab's reply lands.
+        app.suspend_main_hotkeys_pub();
+        release_tx.send(()).unwrap();
+        assert!(resume.join().unwrap());
+        assert!(app.main_hotkeys_suspended_pub());
+        assert!(
+            !mock.press_registered_hotkey(play_vk),
+            "overtaken registration armed PLAY behind the modal"
+        );
+        // The last resume arms the mains as usual.
+        assert!(app.resume_main_hotkeys_pub());
+        assert!(mock.press_registered_hotkey(play_vk));
     }
 
     #[test]
