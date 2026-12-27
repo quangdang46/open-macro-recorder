@@ -7,6 +7,32 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-27 (merged head
+  46251ce7, targeted green `-j1` flock on merged head:
+  engine lib settings_store 149/0, ui lib
+  elevated_relaunch 1/0; slice-level fail-first both,
+  Windows ui cross-check pass): restart-as-administrator
+  interpolated the open macro path lossily into the
+  PowerShell/AppleScript string command, so a non-UTF-8
+  macro name reached the elevated instance mangled
+  (wrong/no file) while the original exited as if the
+  hand-off succeeded; it now refuses visibly and stays
+  open on string-command platforms (Linux pkexec argv
+  relay unchanged; scheduler/recent/launcher/last-open
+  stores were already exact or guarded). Foreign/future
+  settings keys holding numbers beyond f64 precision
+  were silently rounded on any unrelated save with no
+  backup; serde_json arbitrary_precision now preserves
+  them digit-for-digit in every round-tripped store
+  (settings/license/launcher/scheduler), no format
+  break. Residuals: exe path in the elevated relays is
+  still lossy-rendered (failure surfaces via the
+  handoff verdict); number equality is now
+  spelling-sensitive (7.00 != 7.0, heal may rewrite
+  spellings, no spurious backup); real Windows/macOS
+  GUI behaviour DOC-20; maintainer decisions,
+  glyph/halftone oracle.
+
+- Two more audit slices merged 2026-12-27 (merged head
   f7dca945, targeted green `-j1` flock on merged head:
   app lib file_assoc+non_utf8 34/0; slice-level
   fail-first both): the Linux .desktop entry builders
