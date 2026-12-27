@@ -7,6 +7,26 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-28 (merged head
+  da622052, targeted green `-j1` flock on merged head:
+  engine lib 3/0; slice-level fail-first both):
+  "Ignore timeouts entirely" zeroed only the speed
+  coefficient, so a DELAY randomize span still waited
+  out a random draw up to the full span; the add-on
+  now collapses with the timeout (the pinned <30ms
+  quirk under ignore-timeouts is unchanged). A
+  settings save could spin forever at 100% CPU if a
+  non-regular entry (directory/FIFO/symlink) sat at
+  the save-lock path past the stale threshold, or a
+  stale lock could not be removed; both now degrade
+  to the unlocked save, leaving the foreign entry
+  untouched (shared by settings/recent/license).
+  Residuals: stale-lock break TOCTOU between two
+  waiters, fresh crashed-holder lock still delays up
+  to the stale threshold by design, real
+  Windows/macOS/desktop DOC-20; maintainer decisions,
+  glyph/halftone oracle.
+
+- Two more audit slices merged 2026-12-28 (merged head
   2c006a93, targeted green `-j1` flock on merged head:
   engine lib recent 31/0, ui launcher-bin 48/0 Xvfb;
   slice-level fail-first both): "Clear recent items"
