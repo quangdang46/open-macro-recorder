@@ -7,6 +7,34 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-27 (merged head
+  97775484, targeted green `-j1` flock on merged head:
+  engine lib recent+lossy 37/0, ui lib non_utf8 13/0
+  Xvfb; slice-level fail-first both): Recent entries
+  were String end-to-end and record_recent silently
+  skipped non-UTF-8 macro paths, so a just-opened macro
+  never appeared in Recent/Welcome; entries are now
+  PathBuf throughout, UTF-8 paths keep the plain-string
+  JSON form, non-UTF-8 use the platform-tagged unit
+  array (foreign tag undecodable + lossy, so the save
+  .bak-preserves instead of destroying), Windows
+  registry export/import carries raw wide units, and
+  menu/Welcome emit row indices resolved against the
+  verbatim list. The launcher, launcher-settings and
+  scheduler lossy predicates coerced numeric fields
+  through f64, so precision-distinct spellings that
+  only round onto an integer were judged
+  value-preserving and destroyed by the healing save
+  with no backup; they now judge exact decimal value
+  like the settings store (respelled-equal stays
+  preserving, precision-distinct counts lossy and
+  earns the .bak). Residuals: Windows registry/tagged
+  paths code-reviewed only, not run on Windows;
+  scheduler still visibly refuses non-UTF-8 paths
+  rather than recording verbatim; real-desktop
+  DOC-20; maintainer decisions, glyph/halftone
+  oracle.
+
+- Two more audit slices merged 2026-12-27 (merged head
   153df435, targeted green `-j1` flock on merged head:
   engine lib settings_store 152/0, ui lib
   elevated_relaunch 2/0; slice-level fail-first both,
