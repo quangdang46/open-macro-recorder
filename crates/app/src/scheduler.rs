@@ -106,7 +106,11 @@
 //!   shared advisory `flock` (see [`CRON_LOCK_SETUP`]), so two of
 //!   this app's processes (GUI, launcher heal, a firing OneTime)
 //!   cannot lose each other's update; a manual `crontab -e` does
-//!   not take that lock and can still race. Like the Windows
+//!   not take that lock and can still race the read-modify-write
+//!   itself, but a startup heal re-judges its block under the
+//!   lock (see [`cron_heal_guard`]), so a disable/delete landing
+//!   after the unlocked probe is not clobbered by the heal.
+//!   Like the Windows
 //!   backend, `apply_all` dedups through the `scheduled.applied.json`
 //!   sidecar fingerprint — a user-deleted block is not resurrected
 //!   (the recorded spec no longer matches once the entry is edited,
@@ -908,6 +912,21 @@ pub enum ApplyOutcome {
 enum ApplyStep {
     Outcome(ApplyOutcome),
     MarkerFailed(String),
+}
+
+/// Outcome of one Linux crontab upsert script
+/// ([`ScheduledMacros::write_crontab`]).
+enum CronWriteOutcome {
+    /// The block was installed.
+    Installed,
+    /// A startup heal declined under the crontab lock: the block
+    /// was disabled or deleted after the `apply_all` probe, so
+    /// the crontab was left exactly as that writer left it.
+    Declined,
+    /// The script reported failure (nonzero exit / spawn error).
+    Failed,
+    /// The exit status could not be determined.
+    Unknown,
 }
 
 impl ApplyStep {
@@ -6474,11 +6493,11 @@ impl ScheduledMacros {
         // in-process gate evaluation, so the snapshot is at most
         // that old: drift appearing after the capture is healed
         // at the next startup (the marker is untouched, so it
-        // cannot become permanent), and drift fixed or deleted
-        // externally after the capture heals through the same
-        // idempotent upsert the probe-then-apply race already
-        // allowed — the upsert re-reads the crontab under its
-        // lock and preserves every other block.
+        // cannot become permanent), and a block disabled or
+        // deleted externally after the capture is not clobbered
+        // by the heal this snapshot authorised — the heal upsert
+        // re-judges the block under its lock and declines (see
+        // [`cron_heal_guard`]), preserving every other block.
         let mut cron_snapshot: Option<Option<String>> = None;
         for (i, m) in self.all.iter().enumerate() {
             // Duplicate entries already on disk (hand-edited store,
@@ -7198,7 +7217,7 @@ impl ScheduledMacros {
                 )),
             }
         } else if cfg!(target_os = "linux") {
-            match self.write_crontab(m, hh, mm, env, onetime) {
+            match self.write_crontab(m, hh, mm, env, onetime, explicit) {
                 // The interval cannot be expressed as a cron schedule
                 // at all — fail loudly (and, via `register`, do NOT
                 // persist a phantom entry) instead of running the
@@ -7208,16 +7227,26 @@ impl ScheduledMacros {
                 // error — e.g. no cron installed): same
                 // `RegisterTaskDefinition` throw analogue as the
                 // schtasks arm.
-                Ok(Some(false)) => ApplyStep::Outcome(ApplyOutcome::Failed(
+                Ok(CronWriteOutcome::Failed) => ApplyStep::Outcome(ApplyOutcome::Failed(
                     "crontab failed to install the scheduled task (is cron installed?)".to_string(),
                 )),
                 // Status unknown: same APP-3 masking fix as the
                 // schtasks arm — fail without recording the dedup
                 // marker so the next `apply_all` retries.
-                Ok(None) => ApplyStep::Outcome(ApplyOutcome::Failed(
+                Ok(CronWriteOutcome::Unknown) => ApplyStep::Outcome(ApplyOutcome::Failed(
                     "crontab install status unknown; will retry".to_string(),
                 )),
-                Ok(Some(true)) => match self.record_cron_marker(m, env, onetime) {
+                // The heal guard declined under the lock: the
+                // block was disabled/deleted after the probe.
+                // Nothing was installed and no marker is recorded,
+                // so the next startup's probe judges the block as
+                // the user left it (disabled/deleted stays so).
+                Ok(CronWriteOutcome::Declined) => ApplyStep::Outcome(ApplyOutcome::Failed(
+                    "the scheduled task was disabled or removed in the crontab \
+                     after the startup check; leaving it as-is"
+                        .to_string(),
+                )),
+                Ok(CronWriteOutcome::Installed) => match self.record_cron_marker(m, env, onetime) {
                     Ok(()) => ApplyStep::Outcome(ApplyOutcome::Applied),
                     Err(e) => ApplyStep::MarkerFailed(crate::bounded_error_line(&e)),
                 },
@@ -7672,14 +7701,18 @@ impl ScheduledMacros {
     // `crontab -l` drift probe for a present-but-different block
     // ([`cron_os_block_mismatch`](Self::cron_os_block_mismatch)).
     //
-    // Returns the child's exit status when the runner can report one
-    // ([`CommandRunner::try_run_argv`]); `None` means "unknown" and
-    // the caller treats it as failure without the dedup marker
+    // Returns the child's outcome when the runner can report one;
+    // `Unknown` means the status could not be determined and the
+    // caller treats it as failure without the dedup marker
     // (APP-3), so the entry is retried on the next `apply_all`.
     // `Err` means the interval cannot be expressed as a cron schedule
     // at all ([`cron_schedule_exprs`]) — nothing is run, so the
     // caller can report `Failed` instead of installing a wrong
-    // cadence.
+    // cadence. A startup heal (`explicit == false`) carries the
+    // [`cron_heal_guard`] and reads the exact exit code, so a
+    // guard decline (the block was disabled/deleted after the
+    // probe) is told apart from a failed install; an explicit
+    // (re-)schedule is unguarded and keeps the boolean channel.
     fn write_crontab(
         &self,
         m: &ScheduledMacro,
@@ -7687,11 +7720,25 @@ impl ScheduledMacros {
         mm: i32,
         env: &SchedulerEnv,
         onetime: Option<NaiveDateTime>,
-    ) -> Result<Option<bool>, String> {
-        let script = cron_upsert_script_at(m, &env.exe, hh, mm, onetime)?;
-        Ok(env
-            .runner
-            .try_run_argv("/bin/sh", &["-c".to_string(), script]))
+        explicit: bool,
+    ) -> Result<CronWriteOutcome, String> {
+        let heal_guard = (!explicit).then(|| self.cron_spec_is_current(m, env));
+        let script = cron_upsert_script_at(m, &env.exe, hh, mm, onetime, heal_guard)?;
+        let args = ["-c".to_string(), script];
+        Ok(if explicit {
+            match env.runner.try_run_argv("/bin/sh", &args) {
+                Some(true) => CronWriteOutcome::Installed,
+                Some(false) => CronWriteOutcome::Failed,
+                None => CronWriteOutcome::Unknown,
+            }
+        } else {
+            match env.runner.try_run_argv_code("/bin/sh", &args) {
+                Some(0) => CronWriteOutcome::Installed,
+                Some(3) => CronWriteOutcome::Declined,
+                Some(_) => CronWriteOutcome::Failed,
+                None => CronWriteOutcome::Unknown,
+            }
+        })
     }
 
     // ---------------- Windows: applied-spec marker ----------------
@@ -11490,18 +11537,79 @@ pub fn cron_upsert_script(
     hh: i32,
     mm: i32,
 ) -> Result<String, String> {
-    cron_upsert_script_at(m, exe, hh, mm, None)
+    cron_upsert_script_at(m, exe, hh, mm, None, None)
+}
+
+/// Guard for a startup-heal (`apply_all`) upsert, run inside the
+/// script after the crontab is read under [`CRON_LOCK_SETUP`]:
+/// the `apply_all` probe snapshot that decided to heal was taken
+/// WITHOUT the lock, so a block the user disabled or deleted —
+/// or another process removed — between the probe and this
+/// write would otherwise be re-enabled/resurrected by the heal,
+/// clobbering that writer's update even though the
+/// read-modify-write itself serialises. The guard re-judges the
+/// block just read, mirroring [`cron_block_disabled`]: a
+/// commented-out job line inside a complete current/legacy
+/// block declines the heal (exit 3, crontab untouched), and
+/// when `expect_present` — the marker was already current, so
+/// the heal only ran because the probe saw a present drifted
+/// block — a block that is no longer completely present also
+/// declines instead of resurrecting a deletion. A stale-marker
+/// heal may still install over an absent block (first install /
+/// changed spec), and an explicit re-schedule carries no guard
+/// at all: it re-enables by design. An unterminated block proves
+/// no intent either way, exactly as in the probe. The
+/// commented-job shape test mirrors the `extra` classification
+/// in [`cron_block_filter`]. Any other guard failure aborts
+/// (exit 1) rather than installing on a guess.
+fn cron_heal_guard(m: &ScheduledMacro, expect_present: bool) -> String {
+    let mut markers = vec![cron_marker(m)];
+    let legacy = cron_marker_legacy(m);
+    if legacy != markers[0] {
+        markers.push(legacy);
+    }
+    let mut vars = format!(" -v z='' -v xp={}", u8::from(expect_present));
+    let mut begin_rules = String::new();
+    let mut end_conds = Vec::new();
+    for (i, marker) in markers.iter().enumerate() {
+        let n = i + 1;
+        vars.push_str(&format!(
+            " -v b{n}='# openrecorder-begin: {marker}' -v e{n}='# openrecorder-end: {marker}'"
+        ));
+        begin_rules.push_str(&format!(
+            "norm($0) == b{n} {{ skip = 1; cur = {n}; blk = 0; next }} "
+        ));
+        end_conds.push(format!("(cur == {n} && norm($0) == e{n})"));
+    }
+    format!(
+        "awk{vars} 'function norm(s) {{ sub(/^[ \\t]+/, z, s); \
+         sub(/[ \\t\\r]+$/, z, s); return s }} \
+         function disabled(s, t) {{ t = s; sub(/^[ \\t]+/, z, t); \
+         if (t !~ /^#/) return 0; sub(/^#[ \\t]*/, z, t); \
+         if (tolower(t) ~ /^@(daily|midnight|weekly|monthly|yearly|annually|hourly)[ \\t]+[^ \\t]/) return 1; \
+         if (t ~ /^([0-9*][0-9A-Za-z*,\\/-]*|[A-Za-z][A-Za-z][A-Za-z])[ \\t]+[0-9A-Za-z*,\\/-]+[ \\t]+[0-9A-Za-z*,\\/-]+[ \\t]+[0-9A-Za-z*,\\/-]+[ \\t]+[0-9A-Za-z*,\\/-]+[ \\t]+[^ \\t]/) return 1; \
+         return 0 }} {begin_rules}\
+         skip && ({}) {{ present = 1; if (blk) found = 1; skip = 0; next }} \
+         skip && disabled($0) {{ blk = 1 }} \
+         END {{ if (found || (xp && !present)) exit 3 }}' <$t; \
+         grc=$?; if [ $grc -eq 3 ]; then exit 3; elif [ $grc -ne 0 ]; then exit 1; fi; ",
+        end_conds.join(" || ")
+    )
 }
 
 /// [`cron_upsert_script`] with the effective OneTime boundary
 /// supplied by the caller (`apply` shares one computation between
-/// the block and the recorded marker; `None` computes it here).
+/// the block and the recorded marker; `None` computes it here)
+/// and the startup-heal guard: `None` is an explicit
+/// (re-)schedule, which always installs; `Some(expect_present)`
+/// is an `apply_all` heal, guarded by [`cron_heal_guard`].
 fn cron_upsert_script_at(
     m: &ScheduledMacro,
     exe: &str,
     hh: i32,
     mm: i32,
     onetime: Option<NaiveDateTime>,
+    heal_guard: Option<bool>,
 ) -> Result<String, String> {
     let lines = cron_block_lines_at(m, exe, hh, mm, onetime)?;
     // The user's comment/environment lines from the block being
@@ -11520,11 +11628,14 @@ fn cron_upsert_script_at(
     Ok(format!(
         "{CRON_PATH_SETUP}{CRON_LOCK_SETUP}{CRON_TMP_SETUP}\
          x=$(mktemp) || exit 1; y=$(mktemp) || exit 1; \
-         trap 'IFS=; rm -f $t $u $e $x $y' EXIT; {}{} <$t >$u || exit 1; \
+         trap 'IFS=; rm -f $t $u $e $x $y' EXIT; {}{}{} <$t >$u || exit 1; \
          printf '%s\\n' {} >>$u || exit 1; cat <$x >>$u || exit 1; \
          printf '%s\\n' {} >>$u || exit 1; cat <$y >>$u || exit 1; \
          printf '%s\\n' {} >>$u || exit 1; crontab - <$u",
         cron_read_current(": >$t"),
+        heal_guard.map_or_else(String::new, |expect_present| {
+            cron_heal_guard(m, expect_present)
+        }),
         cron_block_filter(m, true),
         quoted(&lines[..1]),
         quoted(&lines[1..lines.len() - 1]),
@@ -24038,6 +24149,154 @@ mod tests {
         let rescheduled = store.all[0].clone();
         assert_eq!(store.apply(&rescheduled, &env), ApplyOutcome::Applied);
         assert_eq!(probe.rec.calls().len(), 4, "explicit apply must re-enable");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Runner for the probe-then-write race: the drift probe
+    /// returns a scripted snapshot, while installs really execute
+    /// against a stub `crontab` backed by a file — so the test can
+    /// change the crontab between the probe and the write, exactly
+    /// like a concurrent `crontab -e` / remove in another process.
+    #[cfg(target_os = "linux")]
+    #[derive(Clone)]
+    struct RaceRec {
+        capture: Rc<RefCell<Option<(bool, String)>>>,
+        bin: PathBuf,
+        cron_file: PathBuf,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl RaceRec {
+        fn exec(&self, program: &str, args: &[String]) -> Option<i32> {
+            let path = format!(
+                "{}:{}",
+                self.bin.display(),
+                std::env::var("PATH").unwrap_or_default()
+            );
+            std::process::Command::new(program)
+                .args(args)
+                .env("PATH", path)
+                .env("CRON_FILE", &self.cron_file)
+                .status()
+                .ok()?
+                .code()
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl CommandRunner for RaceRec {
+        fn run(&self, _program: &str, _args: &str) {}
+        fn try_run_argv(&self, program: &str, args: &[String]) -> Option<bool> {
+            self.exec(program, args).map(|code| code == 0)
+        }
+        fn try_run_argv_code(&self, program: &str, args: &[String]) -> Option<i32> {
+            self.exec(program, args)
+        }
+        fn capture_argv(&self, _program: &str, _args: &[String]) -> Option<(bool, Vec<u8>)> {
+            self.capture
+                .borrow()
+                .clone()
+                .map(|(ok, text)| (ok, text.into_bytes()))
+        }
+    }
+
+    /// The `apply_all` probe snapshot is taken without the crontab
+    /// lock, so a block the user disables or deletes (or another
+    /// process removes) between the probe and the heal upsert must
+    /// not be re-enabled/resurrected by that upsert: the write
+    /// re-checks the block under the lock. Explicit `apply` still
+    /// re-enables.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn apply_all_linux_heal_does_not_clobber_concurrent_disable_or_delete() {
+        let dir = tmpdir("apply_linux_race");
+        let _ = fs::remove_dir_all(&dir);
+        let bin = dir.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let cron_file = dir.join("crontab.txt");
+        let stub = bin.join("crontab");
+        fs::write(
+            &stub,
+            "#!/bin/sh\nif [ \"$1\" = \"-l\" ]; then cat \"$CRON_FILE\"; \
+             else cat > \"$CRON_FILE.tmp.$$\" && mv \"$CRON_FILE.tmp.$$\" \"$CRON_FILE\"; fi\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let mcr = dir.join("test.mcr");
+        fs::write(&mcr, "DELAY : 1\n").unwrap();
+        let pm = mcr.to_string_lossy().into_owned();
+        let winner = file_entry(&pm, Frequency::Daily); // 14:30
+        let mut loser = winner.clone();
+        loser.time = "09:00".into();
+        let block = |m: &ScheduledMacro| {
+            let (hh, mm) = parse_time(&m.time);
+            cron_block_lines_at(m, "/usr/local/bin/openrecorder", hh, mm, None)
+                .unwrap()
+                .join("\n")
+        };
+        let user_job = "0 0 * * * /usr/bin/user-backup\n";
+        let race = RaceRec {
+            capture: Rc::new(RefCell::new(None)),
+            bin,
+            cron_file: cron_file.clone(),
+        };
+        let env = test_env(race.clone(), dir.join("LaunchAgents"));
+        let mut store = ScheduledMacros::at_path(dir.join("scheduled.json"));
+        store.all.push(winner.clone());
+        // Explicit apply installs and records the marker.
+        fs::write(&cron_file, user_job).unwrap();
+        assert_eq!(store.apply(&winner, &env), ApplyOutcome::Applied);
+        assert!(fs::read_to_string(&cron_file).unwrap().contains(&block(&winner)));
+
+        // Probe sees a drifted enabled block; by write time the
+        // user has commented the job out. The heal must decline.
+        let winner_block = block(&winner);
+        let mut lines = winner_block.lines();
+        let begin = lines.next().unwrap().to_string();
+        let job = lines.next().unwrap().to_string();
+        let end = lines.next().unwrap().to_string();
+        let disabled = format!("{user_job}{begin}\n# {job}\n{end}\n");
+        *race.capture.borrow_mut() = Some((true, format!("{}\n", block(&loser))));
+        fs::write(&cron_file, &disabled).unwrap();
+        store.apply_all(&env);
+        assert_eq!(
+            fs::read_to_string(&cron_file).unwrap(),
+            disabled,
+            "heal re-enabled a block disabled after the probe"
+        );
+
+        // Same race, block deleted after the probe (marker current,
+        // so the heal only ran because the probe saw a present
+        // drifted block): it must stay deleted.
+        fs::write(&cron_file, user_job).unwrap();
+        store.apply_all(&env);
+        assert_eq!(
+            fs::read_to_string(&cron_file).unwrap(),
+            user_job,
+            "heal resurrected a block deleted after the probe"
+        );
+
+        // Disabled also wins when the marker is stale (store entry
+        // changed), if the disable landed after the probe.
+        store.all[0].time = "16:00".into();
+        fs::write(&cron_file, &disabled).unwrap();
+        store.apply_all(&env);
+        assert_eq!(
+            fs::read_to_string(&cron_file).unwrap(),
+            disabled,
+            "stale-marker heal re-enabled a block disabled after the probe"
+        );
+
+        // Explicit re-scheduling still re-enables.
+        let rescheduled = store.all[0].clone();
+        assert_eq!(store.apply(&rescheduled, &env), ApplyOutcome::Applied);
+        let text = fs::read_to_string(&cron_file).unwrap();
+        assert!(text.contains(&block(&rescheduled)), "{text}");
+        assert!(!cron_block_disabled(&text, &rescheduled), "{text}");
         let _ = fs::remove_dir_all(&dir);
     }
 
