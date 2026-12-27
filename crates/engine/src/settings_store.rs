@@ -8280,10 +8280,19 @@ pub fn import_windows_launcher_hotkeys() -> Option<Vec<LauncherHotkeyRow>> {
     None
 }
 
-/// `MacroHotkeyCollection.SaveHotkeysToRegistry` — deletes
-/// `Hotkey1`–`Hotkey255` values, then writes the current entries at
-/// `Hotkey{n}` (n = index+1, `enabled` as DWORD 1/0 like C#'s int
-/// `SetValue`). No-op off Windows or when the key can't be created.
+/// Write the launcher hotkeys to the registry peer: the
+/// current entries at `Hotkey{n}` (n = index+1, `enabled` as
+/// DWORD 1/0), then removal of every stale row value still
+/// present past the end of the list — see
+/// [`hotkey_export_plan`] for why the cleanup is driven by
+/// the values actually in the key rather than a fixed row
+/// range, and why writes precede deletes. Within a row the
+/// `key` value is written last: the import stops at the
+/// first missing `Hotkey{n}key`, so a newly appearing row
+/// becomes visible only once its modifier/path/enabled are
+/// in place instead of importing with defaults. No-op off
+/// Windows or when the key can't be created; individual
+/// value errors are best-effort like the other peer exports.
 #[cfg(windows)]
 pub fn export_windows_launcher_hotkeys(rows: &[LauncherHotkeyRow]) {
     let Ok((key, _)) =
@@ -8291,32 +8300,115 @@ pub fn export_windows_launcher_hotkeys(rows: &[LauncherHotkeyRow]) {
     else {
         return;
     };
-    for num in 1..256usize {
-        for suffix in ["key", "modifier", "path", "enabled"] {
-            let _ = key.delete_value(format!("Hotkey{num}{suffix}"));
+    let mut existing: Vec<String> = Vec::new();
+    let mut enumeration_complete = true;
+    for entry in key.enum_values() {
+        match entry {
+            Ok((name, _)) => existing.push(name),
+            Err(_) => enumeration_complete = false,
         }
     }
-    for (i, (vk, mods, path, enabled)) in rows.iter().enumerate() {
-        let n = i + 1;
-        // `SetValue(name, int)` writes REG_DWORD; VK/modifier values
-        // are non-negative in practice (`as u32` preserves the bits).
-        let _ = key.set_value(format!("Hotkey{n}key"), &(*vk as u32));
-        let _ = key.set_value(format!("Hotkey{n}modifier"), &(*mods as u32));
-        // `SetValue(name, string)` infers REG_SZ; write the raw wide
-        // units so unpaired surrogates in the name survive verbatim.
-        let raw = winreg::RegValue {
-            bytes: crate::single_instance::reg_sz_bytes_from_wide_units(
-                std::os::windows::ffi::OsStrExt::encode_wide(path.as_os_str()),
-            ),
-            vtype: winreg::enums::REG_SZ,
-        };
-        let _ = key.set_raw_value(format!("Hotkey{n}path"), &raw);
-        let _ = key.set_value(format!("Hotkey{n}enabled"), &(*enabled as u32));
+    if !enumeration_complete {
+        // A value the enumeration could not name might be a
+        // stale row the plan would otherwise keep. Seed the
+        // historically cleaned range so those rows are still
+        // deleted (deleting an absent value is a no-op error);
+        // rows past it can only be found by enumeration.
+        for num in (rows.len() + 1)..256usize {
+            for suffix in ["key", "modifier", "path", "enabled"] {
+                existing.push(format!("Hotkey{num}{suffix}"));
+            }
+        }
+    }
+    for op in hotkey_export_plan(&existing, rows.len()) {
+        match op {
+            HotkeyExportOp::WriteRow(n) => {
+                let (vk, mods, path, enabled) = &rows[n - 1];
+                // `SetValue(name, int)` writes REG_DWORD; VK/modifier
+                // values are non-negative in practice (`as u32`
+                // preserves the bits).
+                let _ = key.set_value(format!("Hotkey{n}modifier"), &(*mods as u32));
+                // `SetValue(name, string)` infers REG_SZ; write the
+                // raw wide units so unpaired surrogates in the name
+                // survive verbatim.
+                let raw = winreg::RegValue {
+                    bytes: crate::single_instance::reg_sz_bytes_from_wide_units(
+                        std::os::windows::ffi::OsStrExt::encode_wide(path.as_os_str()),
+                    ),
+                    vtype: winreg::enums::REG_SZ,
+                };
+                let _ = key.set_raw_value(format!("Hotkey{n}path"), &raw);
+                let _ = key.set_value(format!("Hotkey{n}enabled"), &(*enabled as u32));
+                // Commit marker last (see the doc comment).
+                let _ = key.set_value(format!("Hotkey{n}key"), &(*vk as u32));
+            }
+            HotkeyExportOp::DeleteValue(name) => {
+                let _ = key.delete_value(name);
+            }
+        }
     }
 }
 
 #[cfg(not(windows))]
 pub fn export_windows_launcher_hotkeys(_rows: &[LauncherHotkeyRow]) {}
+
+/// One step of a launcher-hotkey registry export, in execution
+/// order. Extracted as a pure plan so the ordering and the
+/// stale-row cleanup are testable off Windows.
+#[derive(Debug, PartialEq, Eq)]
+enum HotkeyExportOp {
+    /// Write row `n` (1-based) in full.
+    WriteRow(usize),
+    /// Delete the named registry value.
+    DeleteValue(String),
+}
+
+/// Plan a hotkey export against the value names currently in
+/// the registry key: write every current row first, then
+/// delete each present `Hotkey{n}{suffix}` value whose row is
+/// past the current list (row 0 included — the import never
+/// reads it). Deleting only a fixed 1..=255 range, as this
+/// export used to, left rows past 255 behind whenever a list
+/// that large shrank: the store cap is
+/// [`MAX_LAUNCHER_ENTRIES`], so such rows are written and
+/// read back, and a later export growing past 255 again made
+/// the stale tail contiguous and resurrected deleted
+/// hotkeys on import. Writing before deleting also means a
+/// failed or interrupted export leaves the previous peer
+/// copy (or a superset of the new one) instead of the
+/// delete-first prefix the import would silently accept as
+/// the whole list. Foreign values sharing the key are never
+/// touched; name matching is case-insensitive like the
+/// registry itself, and deletions keep the original
+/// spelling.
+fn hotkey_export_plan(existing: &[String], row_count: usize) -> Vec<HotkeyExportOp> {
+    const SUFFIXES: [&str; 4] = ["key", "modifier", "path", "enabled"];
+    let mut stale: Vec<(usize, usize, String)> = existing
+        .iter()
+        .filter_map(|name| {
+            let lower = name.to_ascii_lowercase();
+            let rest = lower.strip_prefix("hotkey")?;
+            let digits_len = rest.bytes().take_while(u8::is_ascii_digit).count();
+            if digits_len == 0 {
+                return None;
+            }
+            let (digits, suffix) = rest.split_at(digits_len);
+            let suffix_idx = SUFFIXES.iter().position(|s| *s == suffix)?;
+            let row: usize = digits.parse().ok()?;
+            (row == 0 || row > row_count).then(|| (row, suffix_idx, name.clone()))
+        })
+        .collect();
+    stale.sort();
+    stale.dedup();
+    (1..=row_count)
+        .map(HotkeyExportOp::WriteRow)
+        .chain(
+            stale
+                .into_iter()
+                .map(|(_, _, name)| HotkeyExportOp::DeleteValue(name)),
+        )
+        .collect()
+}
 
 /// Launcher `Settings` static ctor (reference
 /// the specification): `_startMinimized =
@@ -12132,6 +12224,110 @@ mod tests {
         // On Windows the functions exist with the same signatures; the
         // registry path itself is verified manually (HKCU writes are
         // process-global and unsafe to scribble on in unit tests).
+    }
+
+    fn hotkey_value_names(rows: std::ops::RangeInclusive<usize>) -> Vec<String> {
+        rows.flat_map(|n| {
+            ["key", "modifier", "path", "enabled"]
+                .into_iter()
+                .map(move |suffix| format!("Hotkey{n}{suffix}"))
+        })
+        .collect()
+    }
+
+    /// Regression: the export used to delete only rows 1..=255
+    /// before writing, while the store cap (and therefore the
+    /// rows written, and the rows the import reads back) runs
+    /// to [`MAX_LAUNCHER_ENTRIES`]. Shrinking from 300 rows to
+    /// 2 left rows 256..=300 in the key; a later export growing
+    /// back past 255 made those stale rows contiguous again and
+    /// the import resurrected deleted hotkeys. The plan must
+    /// delete every stale row actually present, however large
+    /// its index, and must write the current rows before
+    /// deleting anything so a failed/interrupted export never
+    /// destroys the peer copy first.
+    #[test]
+    fn hotkey_export_plan_deletes_stale_rows_beyond_255_after_writing() {
+        let existing = hotkey_value_names(1..=300);
+        let ops = hotkey_export_plan(&existing, 2);
+        let writes: Vec<usize> = ops
+            .iter()
+            .filter_map(|op| match op {
+                HotkeyExportOp::WriteRow(n) => Some(*n),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(writes, vec![1, 2]);
+        let first_delete = ops
+            .iter()
+            .position(|op| matches!(op, HotkeyExportOp::DeleteValue(_)))
+            .expect("stale rows must be deleted");
+        assert!(
+            ops[..first_delete]
+                .iter()
+                .all(|op| matches!(op, HotkeyExportOp::WriteRow(_))),
+            "every write must precede every delete: {ops:?}"
+        );
+        let deleted: Vec<&str> = ops
+            .iter()
+            .filter_map(|op| match op {
+                HotkeyExportOp::DeleteValue(name) => Some(name.as_str()),
+                _ => None,
+            })
+            .collect();
+        for name in hotkey_value_names(3..=300) {
+            assert!(deleted.contains(&name.as_str()), "{name} not deleted");
+        }
+        for name in hotkey_value_names(1..=2) {
+            assert!(!deleted.contains(&name.as_str()), "{name} wrongly deleted");
+        }
+    }
+
+    #[test]
+    fn hotkey_export_plan_clear_grow_and_foreign_names() {
+        // Clear: every present row is stale, nothing is written.
+        let existing = hotkey_value_names(1..=5);
+        let ops = hotkey_export_plan(&existing, 0);
+        assert_eq!(ops.len(), 20);
+        assert!(ops
+            .iter()
+            .all(|op| matches!(op, HotkeyExportOp::DeleteValue(_))));
+        // Grow: no present row is stale, nothing is deleted.
+        let ops = hotkey_export_plan(&existing, 8);
+        assert_eq!(
+            ops,
+            (1..=8).map(HotkeyExportOp::WriteRow).collect::<Vec<_>>()
+        );
+        // Foreign values in the shared key are never deleted;
+        // case-variant spellings of stale rows are (registry
+        // names are case-insensitive, so the import would read
+        // them), under their original spelling. Row 0 is never
+        // imported and counts as stale.
+        let existing: Vec<String> = [
+            "Email",
+            "Code",
+            "RecentFile1",
+            "StartLauncherMinimized",
+            "csFormPosition",
+            "HotkeyXkey",
+            "Hotkey3foo",
+            "Hotkey3",
+            "HOTKEY9KEY",
+            "Hotkey0path",
+            "Hotkey1key",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        let ops = hotkey_export_plan(&existing, 1);
+        let deleted: Vec<&str> = ops
+            .iter()
+            .filter_map(|op| match op {
+                HotkeyExportOp::DeleteValue(name) => Some(name.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(deleted, vec!["Hotkey0path", "HOTKEY9KEY"]);
     }
 
     /// Same stub contract for the `csFormPosition` write-through
