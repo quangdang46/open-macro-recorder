@@ -7,6 +7,31 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-28 (merged head
+  4083dbbb, targeted green `-j1` flock on merged head:
+  engine lib license:: + capture_pairing +
+  linux_button_event_mapping + deliver_captured 40/0;
+  slice-level fail-first both, Xvfb orphan-release
+  integration pass at slice): X11 recording let a
+  key/button release whose press was never delivered
+  (pressed before record start, during pause, or on
+  another screen) into the macro as an orphan up once
+  any other press had been recorded, and side-button
+  chords / same-VK keycodes synthesized mid-chord
+  releases; capture-thread pairing now drops
+  undelivered-press releases and refcounts chords.
+  Trial marker birth time trusted verbatim: a zero
+  birth-time sentinel (statx btime 0, zero FILETIME on
+  a redirected profile) read as 1970/1601 and expired
+  a fresh trial on day one, and out-of-range
+  filesystem timestamps panicked at startup; zero/
+  out-of-range birth times now fall back to the
+  write-once marker's mtime via checked conversion.
+  Residuals: Wayland portal recording has no pairing
+  yet, zero-btime mount behaviour unit-verified only,
+  real desktop/Windows/macOS DOC-20; maintainer
+  decisions, glyph/halftone oracle.
+
+- Two more audit slices merged 2026-12-28 (merged head
   b7ac3c76, targeted green `-j1` flock on merged head:
   app lib runner_settings_compiled 1/0, engine
   aarch64-apple-darwin check --tests exit 0; slice-level
