@@ -7,6 +7,35 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-27 (merged head
+  153df435, targeted green `-j1` flock on merged head:
+  engine lib settings_store 152/0, ui lib
+  elevated_relaunch 2/0; slice-level fail-first both,
+  Windows + macOS ui cross-checks pass): restart-as-
+  administrator still interpolated the application path
+  itself lossily into the PowerShell/AppleScript string
+  command, so a non-UTF-8 (or CR/LF) install path named
+  a mangled namesake and only failed via the generic
+  handoff verdict after the auth prompt; it now refuses
+  visibly and stays open before prompting, macro paths
+  with CR/LF likewise, and a current_exe() failure shows
+  the stay-open dialog instead of only logging (Linux
+  pkexec argv relay unchanged). Settings number
+  judgements are now by exact decimal value, not
+  spelling: known keys stored as 7.00/1e2/-0 no longer
+  churn to canonical integers on a no-change save, a
+  respelled-but-equal value no longer blocks the heal
+  or counts as lost, and a precision-distinct known
+  number (7.000000000000000001) is backed up before
+  its heal instead of being judged value-preserving
+  via f64 and destroyed silently. Residuals: real
+  Windows/macOS GUI/auth behaviour DOC-20; other
+  control characters in macOS paths pass through to
+  the handoff verdict; 1e2 respells once to 1e+2 then
+  is stable; launcher/scheduler lossy predicates still
+  judge via f64; maintainer decisions, glyph/halftone
+  oracle.
+
+- Two more audit slices merged 2026-12-27 (merged head
   46251ce7, targeted green `-j1` flock on merged head:
   engine lib settings_store 149/0, ui lib
   elevated_relaunch 1/0; slice-level fail-first both,
