@@ -2252,13 +2252,17 @@ fn pick_save_path_capturing<T>(
     Some((output, snapshot))
 }
 
-/// Whether a picked path can land in a `String` command field
-/// verbatim: valid UTF-8 and free of CR/LF. A CR/LF in the name
-/// (legal on Unix) is destroyed by the single-line field (LF
-/// becomes a space) and by commit normalisation (CR is dropped),
-/// so accepting it would silently store a mangled spelling naming
-/// a different (or no) file.
-fn picked_path_usable_in_field(path: &Path) -> bool {
+/// Whether a path can land in a `String` verbatim: valid UTF-8
+/// and free of CR/LF. For a picked path headed into a command
+/// field, a CR/LF in the name (legal on Unix) is destroyed by the
+/// single-line field (LF becomes a space) and by commit
+/// normalisation (CR is dropped), so accepting it would silently
+/// store a mangled spelling naming a different (or no) file. The
+/// elevated-relaunch string commands need the same guarantee: a
+/// non-UTF-8 path would be U+FFFD-mangled by `display()` /
+/// `to_string_lossy()`, and a CR/LF cannot appear inside the
+/// AppleScript string literal the macOS relay builds.
+fn path_representable_as_string(path: &Path) -> bool {
     path.to_str().is_some_and(|s| !s.contains(['\r', '\n']))
 }
 
@@ -2279,7 +2283,7 @@ fn pick_utf8_path(
 ) -> Option<String> {
     loop {
         let path = pick()?;
-        if picked_path_usable_in_field(&path) {
+        if path_representable_as_string(&path) {
             return path.to_str().map(str::to_string);
         }
         report(&path);
@@ -2603,7 +2607,7 @@ fn pick_browse_file_with(
                     || save_pick(seed.as_deref()),
                     None,
                     |path| {
-                        if picked_path_usable_in_field(path) {
+                        if path_representable_as_string(path) {
                             OverwriteAnswer::Proceed
                         } else {
                             report(path);
@@ -7065,13 +7069,44 @@ fn finish_handoff(ctx: &ShellCtx, elevated: bool, success: bool) {
 
 /// Whether the elevated relaunch must refuse `file`: on Windows
 /// and macOS the macro path is interpolated into a `String`
-/// command (PowerShell / AppleScript), so a non-UTF-8 name would
-/// reach the elevated instance U+FFFD-mangled — it would open a
-/// different (or no) file while this instance exits as if the
-/// hand-off had succeeded. The Linux pkexec relay passes the path
-/// as argv verbatim, so it never refuses.
+/// command (PowerShell / AppleScript), so a name that is not
+/// representable as a string (non-UTF-8, or containing a line
+/// break) would reach the elevated instance U+FFFD-mangled or
+/// break the AppleScript literal — it would open a different (or
+/// no) file while this instance exits as if the hand-off had
+/// succeeded. The Linux pkexec relay passes the path as argv
+/// verbatim, so it never refuses.
 fn elevated_relaunch_refuses_file(file: Option<&Path>, via_string_command: bool) -> bool {
-    via_string_command && file.is_some_and(|f| f.to_str().is_none())
+    via_string_command && file.is_some_and(|f| !path_representable_as_string(f))
+}
+
+/// Whether the elevated relaunch must refuse to run from `exe`:
+/// the executable path is interpolated into the same Windows /
+/// macOS string command as the macro path, so an unrepresentable
+/// install path (non-UTF-8, or containing a line break) would
+/// name a U+FFFD-mangled namesake that does not exist — the
+/// failure would only surface as the relay's generic hand-off
+/// verdict after the auth prompt, instead of a clear refusal up
+/// front. The Linux pkexec relay passes the exe as argv verbatim,
+/// so it never refuses. Spaces, quotes, `$`, backticks and other
+/// shell/PowerShell metacharacters are quoted exactly by the
+/// relays and do not refuse.
+fn elevated_relaunch_refuses_exe(exe: &Path, via_string_command: bool) -> bool {
+    via_string_command && !path_representable_as_string(exe)
+}
+
+/// The shared "stay open" report for an elevated relaunch that
+/// could not even be attempted (no exe path, helper spawn
+/// failure) — a log line alone is invisible in the GUI.
+fn report_could_not_start_elevated() {
+    message_dialog()
+        .set_level(rfd::MessageLevel::Error)
+        .set_title("Restart as administrator")
+        .set_description(
+            "Could not start the elevated instance. \
+             The application will stay open.",
+        )
+        .show();
 }
 
 /// `VistaSecurity.RestartElevated(arguments, exitOriginal: true)` —
@@ -7092,7 +7127,8 @@ fn restart_elevated(ctx: &ShellCtx, file: Option<&Path>, sched: bool) {
             .set_title("Restart as administrator")
             .set_description(
                 "Cannot restart as administrator with a macro whose file name \
-                 is not valid UTF-8. The application will stay open.",
+                 is not valid UTF-8 or contains a line break. \
+                 The application will stay open.",
             )
             .show();
         return;
@@ -7104,9 +7140,28 @@ fn restart_elevated(ctx: &ShellCtx, file: Option<&Path>, sched: bool) {
                 "openrecorder: cannot relaunch as admin: {}",
                 bounded_error_line(&e)
             );
+            report_could_not_start_elevated();
             return;
         }
     };
+    // Same refusal for the executable path itself (see
+    // `elevated_relaunch_refuses_exe`): refuse before the auth
+    // prompt instead of interpolating a lossy spelling into the
+    // string command and failing only via the hand-off verdict.
+    // Past this guard the `display()` / `to_string_lossy()` calls
+    // in the Windows/macOS relays below are exact, not lossy.
+    if elevated_relaunch_refuses_exe(&exe, cfg!(any(windows, target_os = "macos"))) {
+        message_dialog()
+            .set_level(rfd::MessageLevel::Error)
+            .set_title("Restart as administrator")
+            .set_description(
+                "Cannot restart as administrator because the application path \
+                 is not valid UTF-8 or contains a line break. \
+                 The application will stay open.",
+            )
+            .show();
+        return;
+    }
     let spawned = {
         #[cfg(windows)]
         {
@@ -7209,14 +7264,7 @@ fn restart_elevated(ctx: &ShellCtx, file: Option<&Path>, sched: bool) {
         }
     };
     if matches!(spawned, HandoffSpawn::Failed) {
-        message_dialog()
-            .set_level(rfd::MessageLevel::Error)
-            .set_title("Restart as administrator")
-            .set_description(
-                "Could not start the elevated instance. \
-                 The application will stay open.",
-            )
-            .show();
+        report_could_not_start_elevated();
     }
 }
 
@@ -8639,6 +8687,57 @@ mod tests {
             true
         ));
         assert!(!elevated_relaunch_refuses_file(None, true));
+        // A line break is valid UTF-8 but cannot appear inside the
+        // AppleScript string literal the macOS relay builds (and a
+        // Windows path cannot contain one at all), so it is just as
+        // unrepresentable in the string command as a non-UTF-8 name.
+        assert!(elevated_relaunch_refuses_file(
+            Some(Path::new("/tmp/bad\nname.mcr")),
+            true
+        ));
+        assert!(elevated_relaunch_refuses_file(
+            Some(Path::new("/tmp/bad\rname.mcr")),
+            true
+        ));
+        assert!(!elevated_relaunch_refuses_file(
+            Some(Path::new("/tmp/bad\nname.mcr")),
+            false
+        ));
+    }
+
+    /// Elevated-relaunch audit: the executable path is interpolated
+    /// into the same Windows/macOS string command as the macro
+    /// path, so an unrepresentable install path must refuse up
+    /// front instead of naming a U+FFFD-mangled namesake and
+    /// failing only via the hand-off verdict. The Linux argv relay
+    /// never refuses, and paths the relays quote exactly (spaces,
+    /// apostrophes, `$`, backticks, double quotes, non-ASCII) do
+    /// not refuse either.
+    #[cfg(unix)]
+    #[test]
+    fn elevated_relaunch_refuses_unrepresentable_exe_only_for_string_commands() {
+        use std::os::unix::ffi::OsStringExt;
+        let bad = PathBuf::from(std::ffi::OsString::from_vec(
+            b"/tmp/bad-\xff/openrecorder".to_vec(),
+        ));
+        assert!(elevated_relaunch_refuses_exe(&bad, true));
+        assert!(!elevated_relaunch_refuses_exe(&bad, false));
+        assert!(elevated_relaunch_refuses_exe(
+            Path::new("/tmp/bad\nname/openrecorder"),
+            true
+        ));
+        assert!(elevated_relaunch_refuses_exe(
+            Path::new("/tmp/bad\rname/openrecorder"),
+            true
+        ));
+        assert!(!elevated_relaunch_refuses_exe(
+            Path::new("/tmp/bad\nname/openrecorder"),
+            false
+        ));
+        assert!(!elevated_relaunch_refuses_exe(
+            Path::new("/tmp/it's $(x) `y` \"z\" ü/openrecorder"),
+            true
+        ));
     }
 
     /// Edit-dialog browse audit: every browse button whose result
