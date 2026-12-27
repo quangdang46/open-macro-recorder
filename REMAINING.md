@@ -7,6 +7,30 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-28 (merged head
+  2c006a93, targeted green `-j1` flock on merged head:
+  engine lib recent 31/0, ui launcher-bin 48/0 Xvfb;
+  slice-level fail-first both): "Clear recent items"
+  could never remove a foreign entry another writer
+  added after session load - the empty merge-save kept
+  it by design, it stayed invisible in-session and
+  resurrected next launch; explicit Clear now wipes
+  the whole list under the store lock and resets the
+  merge snapshot, while ordinary record/prune saves
+  keep foreign entries. Launcher keyboard selection
+  conflated focused row with the Shift-range anchor:
+  a second Shift+Down never grew the range past one
+  row, Shift+Up ranged above the anchor instead of
+  shrinking, plain Down jumped back, and Ctrl+arrow
+  dragged the anchor; focus is now tracked apart from
+  anchor across click/marquee/delete/sort/type-ahead.
+  Residuals: foreign recent entries stay invisible
+  until next launch (Clear can now remove them),
+  Windows registry-peer emptying code-path only,
+  launcher reveal follows focus.or(anchor), real
+  Windows/macOS/desktop DOC-20; maintainer decisions,
+  glyph/halftone oracle.
+
+- Two more audit slices merged 2026-12-28 (merged head
   4083dbbb, targeted green `-j1` flock on merged head:
   engine lib license:: + capture_pairing +
   linux_button_event_mapping + deliver_captured 40/0;
