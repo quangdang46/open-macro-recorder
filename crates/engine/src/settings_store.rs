@@ -2147,9 +2147,9 @@ pub fn launcher_settings_document_is_lossy(text: &str) -> bool {
         // like the exact spelling. Ambiguous padded spellings
         // stay foreign verbatim.
         if padded.contains_key(key) {
-            return launcher_coerce_bool(value).is_none();
+            return exact_coerce_bool(value).is_none();
         }
-        (key == "AutoStart" && launcher_coerce_bool(value).is_none())
+        (key == "AutoStart" && exact_coerce_bool(value).is_none())
             || (key != "AutoStart" && key.eq_ignore_ascii_case("AutoStart"))
     })
 }
@@ -2217,31 +2217,11 @@ fn decimal_string_i64(text: &str) -> Option<i64> {
     })
 }
 
-/// Unambiguous integer coercion the launcher load applies to a
-/// hand-edited field: a JSON integer, an integral JSON float,
-/// or a decimal string, clamped to the `i32` bound when
-/// oversize (see [`decimal_string_i32`]). Anything else falls
-/// back to the field default on load. Mirrors the ui load's
-/// coercion so [`launcher_document_is_lossy`] judges exactly
-/// what it drops.
-fn launcher_coerce_i32(value: &serde_json::Value) -> Option<i32> {
-    if let Some(n) = value.as_i64() {
-        return Some(n.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32);
-    }
-    if let Some(n) = value.as_u64() {
-        return Some(n.min(i32::MAX as u64) as i32);
-    }
-    if let Some(f) = value.as_f64() {
-        return (f.is_finite() && f.fract() == 0.0)
-            .then_some(f.clamp(i32::MIN as f64, i32::MAX as f64) as i32);
-    }
-    decimal_string_i32(value.as_str()?)
-}
-
 /// Unambiguous boolean coercion the launcher load applies: a
 /// JSON bool, a registry-DWORD-style integer, an integral
-/// float, or a `"true"`/`"false"`/integer string. See
-/// [`launcher_coerce_i32`].
+/// float, or a true/false/integer string. The load itself
+/// coerces through `f64`; the lossy predicates judge the
+/// same spellings exactly via [`exact_coerce_bool`].
 fn launcher_coerce_bool(value: &serde_json::Value) -> Option<bool> {
     if let Some(b) = value.as_bool() {
         return Some(b);
@@ -2254,6 +2234,89 @@ fn launcher_coerce_bool(value: &serde_json::Value) -> Option<bool> {
     }
     if let Some(f) = value.as_f64() {
         return (f.is_finite() && f.fract() == 0.0).then_some(f != 0.0);
+    }
+    match value.as_str()?.trim() {
+        s if s.eq_ignore_ascii_case("true") => Some(true),
+        s if s.eq_ignore_ascii_case("false") => Some(false),
+        s => decimal_string_i32(s).map(|n| n != 0),
+    }
+}
+
+/// Exact integral normal form of a JSON number, or `None`
+/// when it denotes a fraction: [`normalized_decimal`] filtered
+/// to a non-negative exponent (zero is `(false, "", 0)`).
+/// The lossy predicates below judge with this, never `f64`:
+/// the loads coerce through `f64`, so a spelling that only
+/// rounds onto an integer (`88.000000000000000001`, `1e-400`)
+/// loads as that integer while denoting a distinct value the
+/// healing save destroys — lossy, earning the `.bak`, exactly
+/// as the settings store judges its known keys. A respelled
+/// but exactly equal number (`88.00`, `1e2`, `-0`) is
+/// integral here and stays value-preserving.
+fn exact_integral_number(value: &serde_json::Value) -> Option<(bool, String, i64)> {
+    let spelling = value.as_number()?.to_string();
+    match normalized_decimal(&spelling) {
+        Some((negative, digits, exponent)) => {
+            (exponent >= 0).then_some((negative, digits, exponent))
+        }
+        // The exponent literal overflows `i64` arithmetic: a
+        // zero mantissa is still zero, a huge positive exponent
+        // is integral beyond any bound below, and a huge
+        // negative one is a tiny fraction.
+        None => {
+            let (mantissa, exponent) = spelling.split_once(['e', 'E'])?;
+            if !mantissa.bytes().any(|b| (b'1'..=b'9').contains(&b)) {
+                return Some((false, String::new(), 0));
+            }
+            (!exponent.starts_with('-'))
+                .then(|| (spelling.starts_with('-'), "1".to_string(), 1_000_000))
+        }
+    }
+}
+
+/// The exact `i32` a JSON number denotes, `None` when it is
+/// fractional or outside the `i32` range.
+fn exact_integral_i32(value: &serde_json::Value) -> Option<i32> {
+    let (negative, digits, exponent) = exact_integral_number(value)?;
+    if digits.is_empty() {
+        return Some(0);
+    }
+    if digits.len() as i64 + exponent > 10 {
+        return None;
+    }
+    let magnitude: i64 = format!("{digits}{}", "0".repeat(exponent as usize))
+        .parse()
+        .ok()?;
+    i32::try_from(if negative { -magnitude } else { magnitude }).ok()
+}
+
+/// The launcher load's integer coercion judged exactly: the
+/// same spellings (JSON number, decimal string) clamped to
+/// the `i32` bound, but a number must denote an integer
+/// exactly — one that only rounds onto an integer through
+/// `f64` is garbage here so the predicate counts it lossy
+/// (see [`exact_integral_number`]).
+fn exact_coerce_i32(value: &serde_json::Value) -> Option<i32> {
+    if value.is_number() {
+        if let Some(n) = exact_integral_i32(value) {
+            return Some(n);
+        }
+        let (negative, _, _) = exact_integral_number(value)?;
+        return Some(if negative { i32::MIN } else { i32::MAX });
+    }
+    decimal_string_i32(value.as_str()?)
+}
+
+/// [`launcher_coerce_bool`] judged exactly, like
+/// [`exact_coerce_i32`]: a numeric spelling must denote an
+/// integer exactly to count as value-preserving.
+fn exact_coerce_bool(value: &serde_json::Value) -> Option<bool> {
+    if let Some(b) = value.as_bool() {
+        return Some(b);
+    }
+    if value.is_number() {
+        let (_, digits, _) = exact_integral_number(value)?;
+        return Some(!digits.is_empty());
     }
     match value.as_str()?.trim() {
         s if s.eq_ignore_ascii_case("true") => Some(true),
@@ -2337,7 +2400,8 @@ fn launcher_entry_path_decodable(value: &serde_json::Value) -> bool {
 /// document and per-entry ones ride along with their entry.
 /// Value-preserving coercions (`"88"`, `88.0`, `"88.0"`,
 /// `Enabled: 0` / `0.0` / `"0"`) are NOT lossy — the loaded
-/// value is the stored value. An oversize Key/Modifier clamps
+/// value is the stored value, judged by exact decimal value
+/// (see [`exact_integral_number`]). An oversize Key/Modifier clamps
 /// then drops/masks on load, so it stays lossy above. A
 /// non-object document is [`preserve_corrupt_store`]'s case,
 /// and a shadowed duplicate key is caught there too. `pub` so
@@ -2378,13 +2442,13 @@ pub fn launcher_document_is_lossy(text: &str) -> bool {
                             .get(field)
                             .map_or(field.as_str(), String::as_str);
                         let lossy = match effective_field {
-                            "Key" => launcher_coerce_i32(field_value)
+                            "Key" => exact_coerce_i32(field_value)
                                 .is_none_or(|vk| !(0..=255).contains(&vk) || vk == 91 || vk == 92),
                             "Modifier" => {
-                                launcher_coerce_i32(field_value).is_none_or(|mods| mods & !0xF != 0)
+                                exact_coerce_i32(field_value).is_none_or(|mods| mods & !0xF != 0)
                             }
                             "Path" => !launcher_entry_path_decodable(field_value),
-                            "Enabled" => launcher_coerce_bool(field_value).is_none(),
+                            "Enabled" => exact_coerce_bool(field_value).is_none(),
                             // Case-variant of a known field: load
                             // recognized it, the heal removes the
                             // spelling. Genuinely unknown fields
@@ -2400,7 +2464,7 @@ pub fn launcher_document_is_lossy(text: &str) -> bool {
                 }
             }
             "StartLauncherMinimized" => {
-                if launcher_coerce_bool(value).is_none() {
+                if exact_coerce_bool(value).is_none() {
                     return true;
                 }
             }
@@ -2434,9 +2498,9 @@ pub fn launcher_document_is_lossy(text: &str) -> bool {
 /// (load clamps it to the bound), or an ambiguous numeric
 /// field (`3.5`, `"Mon"` — the whole entry then fails to parse
 /// and only the loading process re-emits it). The
-/// value-preserving numeric spellings load coerces (integral
-/// float, decimal string, in range) are NOT lossy, like the
-/// launcher store's. Genuinely unknown/future
+/// value-preserving numeric spellings load coerces (exactly
+/// integral float, decimal string, in range) are NOT lossy,
+/// like the launcher store's. Genuinely unknown/future
 /// entry keys are NOT lossy — the entry carries them verbatim
 /// across load/save. Absent fields are NOT lossy either — the
 /// load defaults them and the save writes the defaults back,
@@ -2473,18 +2537,16 @@ pub fn scheduled_document_is_lossy(text: &str) -> bool {
                     Some("Daily" | "Weekly" | "Monthly" | "OneTime" | "Hourly")
                 ),
                 "DayOfWeek" | "DayOfMonth" | "IntervalHours" | "IntervalMinutes" => {
-                    // In-range integer, integral float and decimal
-                    // string all load as the value they denote;
-                    // oversize clamps and ambiguous spellings keep
-                    // the entry unparsed, so both are lossy here.
+                    // In-range integer, exactly integral float
+                    // spelling and decimal string all load as
+                    // the value they denote; oversize clamps,
+                    // ambiguous spellings and numbers that only
+                    // round onto an integer through `f64`
+                    // (`7.000000000000000001`, `1e-400`) lose
+                    // their exact value on the healing save, so
+                    // all are lossy here.
                     let in_range = |n: i64| i32::try_from(n).is_ok();
-                    !(value.as_i64().is_some_and(in_range)
-                        || value.as_u64().is_some_and(|n| i32::try_from(n).is_ok())
-                        || value.as_f64().is_some_and(|f| {
-                            f.is_finite()
-                                && f.fract() == 0.0
-                                && (i32::MIN as f64..=i32::MAX as f64).contains(&f)
-                        })
+                    !(exact_integral_i32(value).is_some()
                         || value
                             .as_str()
                             .and_then(|s| s.trim().parse::<i64>().ok())
@@ -8849,6 +8911,64 @@ mod tests {
         assert_eq!(files, ["/macros/a\0b.mcr", "/a.mcr"]);
         add_recent_file(&mut files, "/b.mcr");
         assert_eq!(files, ["/a.mcr", "/b.mcr"]);
+    }
+
+    #[test]
+    fn sibling_store_lossy_predicates_judge_numbers_exactly() {
+        // The launcher/scheduler loads coerce an integral float
+        // spelling to the integer it denotes, so a respelled but
+        // exactly equal number (`88.00`, `1e2`, `-0`) is
+        // value-preserving and must not earn a `.bak`. A number
+        // that only rounds onto an integer through `f64`
+        // (`88.000000000000000001`, `1e-400`) denotes a distinct
+        // value the healing save destroys, so it is lossy and
+        // earns the backup — the same exact-decimal judgement
+        // the settings store already makes, never `f64`.
+        assert!(!launcher_document_is_lossy(
+            r#"{"Hotkeys":[{"Key":88.00,"Modifier":3.00,"Path":"/a.mcr","Enabled":1.00}],"StartLauncherMinimized":0.00}"#
+        ));
+        assert!(!launcher_document_is_lossy(
+            r#"{"Hotkeys":[{"Key":1e2,"Modifier":-0,"Path":"/a.mcr","Enabled":-0}]}"#
+        ));
+        assert!(launcher_document_is_lossy(
+            r#"{"Hotkeys":[{"Key":88.000000000000000001,"Modifier":2,"Path":"/a.mcr","Enabled":true}]}"#
+        ));
+        assert!(launcher_document_is_lossy(
+            r#"{"Hotkeys":[{"Key":88,"Modifier":3.000000000000000001,"Path":"/a.mcr","Enabled":true}]}"#
+        ));
+        assert!(launcher_document_is_lossy(
+            r#"{"Hotkeys":[{"Key":88,"Modifier":2,"Path":"/a.mcr","Enabled":1.000000000000000001}]}"#
+        ));
+        assert!(launcher_document_is_lossy(
+            r#"{"Hotkeys":[{"Key":88,"Modifier":2,"Path":"/a.mcr","Enabled":1e-400}]}"#
+        ));
+        assert!(launcher_document_is_lossy(
+            r#"{"Hotkeys":[],"StartLauncherMinimized":1e-400}"#
+        ));
+
+        assert!(!launcher_settings_document_is_lossy(
+            r#"{"AutoStart":1.00}"#
+        ));
+        assert!(!launcher_settings_document_is_lossy(r#"{"AutoStart":-0}"#));
+        assert!(launcher_settings_document_is_lossy(
+            r#"{"AutoStart":1.000000000000000001}"#
+        ));
+        assert!(launcher_settings_document_is_lossy(
+            r#"{"AutoStart":1e-400}"#
+        ));
+
+        assert!(!scheduled_document_is_lossy(
+            r#"[{"File":"/tmp/a.mcr","DayOfMonth":7.00,"DayOfWeek":3.0,"IntervalHours":1e1,"IntervalMinutes":-0}]"#
+        ));
+        assert!(scheduled_document_is_lossy(
+            r#"[{"File":"/tmp/a.mcr","DayOfMonth":7.000000000000000001}]"#
+        ));
+        assert!(scheduled_document_is_lossy(
+            r#"[{"File":"/tmp/a.mcr","IntervalHours":1e-400}]"#
+        ));
+        assert!(scheduled_document_is_lossy(
+            r#"[{"File":"/tmp/a.mcr","DayOfMonth":2147483647.0000000001}]"#
+        ));
     }
 
     #[test]
