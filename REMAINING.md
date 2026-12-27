@@ -7,6 +7,32 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-27 (merged head
+  2d79ac85, targeted green `-j1` flock on merged head:
+  engine lib peer_/license/recent 73/0, engine
+  settings_edges 9/0; slice-level fail-first, Windows
+  engine cross-check pass): license and recent-files
+  registry peer exports swallowed every write/delete
+  error — recent deleted slots first so a failed delete
+  on shrink/clear left a tail import resurrected, and an
+  interrupted export left a silently-accepted prefix;
+  license wrote Email then Code unchecked, so one failed
+  write left a mismatched pair, and import accepted a
+  lone half and persisted it, shadowing a complete pair.
+  Exports now write current values first with checked,
+  retried writes, tombstone+delete stale slots, roll a
+  failed license overwrite back to the previous complete
+  pair (or neutralise both), and license import requires
+  a complete pair. Also the long-failing settings_edges
+  wrong-field-types test was stale after the deliberate
+  unambiguous-spelling load (string "true"/"100" coerce);
+  the test now pins coercion plus ambiguous-spelling
+  per-field fallback — no production change there.
+  Residuals: peer exports still not crash-transactional
+  if both tombstone and delete persistently fail, real
+  Windows registry DOC-20; maintainer decisions,
+  glyph/halftone oracle.
+
+- Two more audit slices merged 2026-12-27 (merged head
   17957278, targeted green `-j1` flock on merged head:
   engine lib hotkey_export_plan 2/0, app lib
   describe+file_assoc 31/0; slice-level fail-first both,
