@@ -7,6 +7,25 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-28 (merged head
+  1b92027e, targeted green `-j1` flock on merged head:
+  app compile bin 38/0, engine lib mapper_ 11/0;
+  slice-level fail-first both): `openrecorder-compile
+  -o=out.exe` reported an unknown option and suggested
+  the very `-o` flag just typed, without saying the
+  `=value` spelling was the problem; it now names the
+  accepted `-o <path>` / `--output=<path>` spellings,
+  and the usage line lists `--output`. Wayland
+  input-capture scroll banked during one capture
+  activation (whole notches awaiting a cursor seed,
+  plus sub-notch remainders) survived deactivation
+  and was recorded at the next activation's position;
+  deactivation now drops the accumulators. Residuals:
+  portal scroll remainder across recording pause,
+  EIS events queued before deactivation mapped after
+  it, real Wayland desktop DOC-20; maintainer
+  decisions, glyph/halftone oracle.
+
+- Two more audit slices merged 2026-12-28 (merged head
   c66e51e8, targeted green `-j1` flock on merged head:
   engine lib repeat_ 40/0, app lib
   schtasks_xml_mismatch 2/0; slice-level fail-first
