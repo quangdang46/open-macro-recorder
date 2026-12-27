@@ -7,6 +7,37 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-27 (merged head
+  d07585d5, targeted green `-j1` flock on merged head:
+  engine lib linux_window/macos_pure/windows_pure/
+  partial_enumeration 100/0 +2 ignored; slices also ran
+  Xvfb routing/probe/foreground failure tests 1/1 each
+  and aarch64-apple-darwin + windows-gnu checks): Linux
+  has_wm swallowed _NET_SUPPORTING_WM_CHECK read failures
+  so CLOSE/SWITCH/MOVE fell back to direct-X11 silently,
+  MOVE-probe state/rect post-match failures defaulted
+  Normal/EMPTY silently, and foreground-rect consumers
+  ignored the failure signal (strict even reported clean
+  no-foreground, turning relative moves absolute); all
+  now warn-once naming the caption with re-arm after a
+  clean read, fallback still runs degraded, undeterminable
+  strict rect withholds the move. Picker and playback
+  enumeration warnings (Windows/macOS) re-armed only
+  their own key, so a clean picker scan left a latched
+  playback warning silent on the next failure (and vice
+  versa); clean enumerations now re-arm the whole
+  window/process family, refusal keys excluded. macOS
+  MOVE probed attribute presence only, so present-but-
+  read-only AXSize/Position/Minimized/FullScreen warned
+  like a refusal; it now probes settability and skips
+  read-only writes silently. Residuals: Linux picker/
+  playback cross re-arm not yet family-treated; geometry/
+  translate and probe-disappeared paths not live-corrupted
+  under Xvfb; real Windows/macOS/Linux desktop runtime
+  unverified (DOC-20); full ui lib suite not run
+  (targeted only); maintainer decisions, glyph/halftone
+  oracle.
+
+- Two more audit slices merged 2026-12-27 (merged head
   7773df29, targeted green `-j1` flock on merged head:
   engine lib linux_window_/macos_pure/partial_enumeration
   41/0 +1 ignored; slices also ran Xvfb enumeration-failure
