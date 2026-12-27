@@ -2226,6 +2226,112 @@ mod tests {
         assert_eq!(a.input.as_os_str().as_bytes(), b"-\xff.mcr");
     }
 
+    /// A dangling symlinked `-o` prompts to create its target —
+    /// but when that target's parent directory does not exist (or
+    /// is a regular file), the compile can never land there: the
+    /// directory chain is never created. The parent check used to
+    /// stat only the LINK's parent, which exists, so the user was
+    /// asked to confirm creating the target and only then told
+    /// the directory was missing. Like every other doomed-compile
+    /// check, the resolved target's parent must be validated
+    /// before the prompt. A symlink loop is the same class: it
+    /// resolves nowhere, so it must fail before the prompt too
+    /// instead of after the template read. A dangling link into
+    /// an existing directory still prompts and compiles.
+    #[cfg(unix)]
+    #[test]
+    fn dangling_output_link_to_missing_parent_fails_before_prompt() {
+        use std::io::Cursor;
+        let dir = std::env::temp_dir().join(format!(
+            "or_compile_dangle_parent_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let input = dir.join("in.mcr");
+        std::fs::write(&input, "DELAY : 1\n").unwrap();
+        let runner = dir.join("openrecorder-run");
+        let mut template = b"MZ".to_vec();
+        template.extend_from_slice(app::RUNNER_TEMPLATE_MARKER);
+        std::fs::write(&runner, &template).unwrap();
+        let plain_file = dir.join("plain-file");
+        std::fs::write(&plain_file, b"x").unwrap();
+
+        // (link target, error fragment) — relative target pins
+        // resolution against the link's own directory.
+        let cases: [(PathBuf, &str); 3] = [
+            (
+                PathBuf::from("no-such-dir").join("created.exe"),
+                "output directory does not exist",
+            ),
+            (
+                plain_file.join("created.exe"),
+                "output parent is not a directory",
+            ),
+            (PathBuf::from("loop.exe"), "too many levels of symbolic links"),
+        ];
+        for (idx, (target, want)) in cases.into_iter().enumerate() {
+            let link = dir.join(if idx == 2 { "loop.exe" } else { "out.exe" });
+            let _ = std::fs::remove_file(&link);
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            let mut args = fresh_args();
+            args.input = input.clone();
+            args.output = Some(link.clone());
+            args.runner = Some(runner.clone());
+            args.licensed_override = Some(true);
+            let mut stdin = Cursor::new(b"y\n".as_slice());
+            let mut stderr = Vec::new();
+            let err = run_args(args, &mut stdin, &mut stderr).unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(msg.contains(want), "{target:?}: {msg}");
+            assert!(
+                stderr.is_empty(),
+                "{target:?}: prompted before failing: {}",
+                String::from_utf8_lossy(&stderr)
+            );
+            assert_eq!(stdin.position(), 0, "{target:?}: prompt answer read");
+            assert!(
+                std::fs::symlink_metadata(&link)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink(),
+                "{target:?}: link replaced"
+            );
+        }
+        assert!(
+            !dir.join("no-such-dir").exists(),
+            "directory chain created"
+        );
+
+        // A dangling link into an existing directory is not
+        // doomed: it still prompts, and accepting creates the
+        // target while keeping the link.
+        std::fs::create_dir_all(dir.join("elsewhere")).unwrap();
+        let target = dir.join("elsewhere").join("created.exe");
+        let link = dir.join("good.exe");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let mut args = fresh_args();
+        args.input = input;
+        args.output = Some(link.clone());
+        args.runner = Some(runner);
+        args.licensed_override = Some(true);
+        let mut stderr = Vec::new();
+        run_args(args, &mut Cursor::new(b"y\n".as_slice()), &mut stderr).unwrap();
+        assert!(
+            String::from_utf8_lossy(&stderr).contains("does not exist yet"),
+            "no prompt for a dangling link that can compile"
+        );
+        assert!(target.exists(), "target not created");
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "link replaced by a regular file"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn invalid_runner_template_fails_before_overwrite_prompt() {
         // Every other doomed-compile check (output directory,

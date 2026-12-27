@@ -1739,8 +1739,24 @@ pub fn ensure_compile_output_replaceable_path(output: &Path) -> Result<()> {
 /// must fail, not sprout folders and report success. A parent
 /// that cannot be stat'ed for another reason (permissions) is
 /// left to the write itself, which surfaces the real error.
+///
+/// The check runs on the symlink-resolved target, not the typed
+/// path: the rename lands on the target, so a dangling `-o` link
+/// into a missing directory (or under a regular file) is doomed
+/// even though the link's own parent exists — stat'ing only the
+/// link's parent let the overwrite prompt ask to create a target
+/// that could never be created, failing only after the user
+/// confirmed. A link that resolves nowhere (a loop) fails here
+/// for the same reason instead of after the template read.
 pub fn ensure_compile_output_parent_exists(output: &Path) -> Result<()> {
-    let Some(parent) = output.parent().filter(|p| !p.as_os_str().is_empty()) else {
+    let effective = eng::resolve_symlink_target(output).map_err(|e| {
+        anyhow::anyhow!(
+            "cannot write {}: {}",
+            bounded_path_line(output),
+            bounded_error_line(&e)
+        )
+    })?;
+    let Some(parent) = effective.parent().filter(|p| !p.as_os_str().is_empty()) else {
         return Ok(()); // bare file name: the cwd is the parent
     };
     match std::fs::metadata(parent) {
