@@ -7623,6 +7623,32 @@ evidence from the named platform before it is marked done.
   compositor/Windows/macOS/desktop behaviour remains DOC-20;
   maintainer decisions, glyph/halftone oracle.
 
+- Two more audit slices merged 2026-12-27 (merged head
+  561f9adf, targeted green `-j1` flock on merged head:
+  engine lib portal_ 10/0, app lib compile_output_ 9/0;
+  slice-level fail-first both, Windows-gnu app check
+  pass): Wayland portal partial-grant injection no
+  longer silently no-ops — mouse button/wheel on a
+  keyboard-only session now report not-landed, cursor
+  move and plain Keyboard on a pointer-only session
+  queue a warn-once partial-grant warning naming the
+  missing device (re-armed when a later session grants
+  it), closing the residual left by the TYPE/PASTE
+  paste-chord slice. Compile output name-mangling
+  checks (ADS colon, reserved device, trailing
+  dot/space) judged only the typed `-o` path, so a
+  dangling output symlink landing on `nul.exe`,
+  `real.exe:hidden` or `CON/out.exe` reported success
+  while writing to a device/stream/stripped name; the
+  guard now also judges the resolved link target on
+  CLI, UI picker and compile re-check, and runs in the
+  pre-rename re-check chain. Residuals: partial-grant
+  warning fires on first command needing the missing
+  device rather than at connect (deliberate), typed-
+  mangled-but-clean-target links remain refused, real
+  Wayland compositor/Windows behaviour DOC-20;
+  maintainer decisions, glyph/halftone oracle.
+
 ## Hard platform limits (documented, not bugs)
 
 - Wayland: window operations, `block_input`, any-input and
