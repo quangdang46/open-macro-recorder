@@ -7887,6 +7887,25 @@ evidence from the named platform before it is marked done.
   Wayland compositor/Windows behaviour DOC-20;
   maintainer decisions, glyph/halftone oracle.
 
+- Two more audit slices merged 2026-12-28 (merged head
+  d333fb70, targeted green `-j1` flock on merged head:
+  app lib cron_ 32/0, ui lib undo 62/0 Xvfb; slice-level
+  fail-first both): the Linux scheduler startup heal
+  probed crontab drift/disabled state without the lock,
+  so a block disabled or deleted between probe and heal
+  upsert was re-enabled/resurrected; heal upserts now
+  re-check the block under the flock and decline
+  untouched (explicit apply still re-enables). The undo
+  history byte budget counted only the serialized
+  payload, not the retained row/field snapshot copies,
+  so large-delete histories could hold ~3x the 32 MiB
+  budget before eviction; the estimate now counts each
+  copy. Residuals: manual `crontab -e` during the RMW
+  still races, no-flock fallback warned, undo estimate
+  remains a payload-length proxy, real cron
+  host/desktop DOC-20; maintainer decisions,
+  glyph/halftone oracle.
+
 ## Hard platform limits (documented, not bugs)
 
 - Wayland: window operations, `block_input`, any-input and
