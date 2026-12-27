@@ -2011,28 +2011,72 @@ enum OverwriteAnswer {
 
 /// Whether [`confirm_save_overwrite`] must prompt itself for an
 /// existing final path: always on Windows (no native prompt) and
-/// for the typed-path fallback (no native prompt), and on every
+/// for the typed-path fallback (no native prompt), on every
 /// platform when the default extension was appended after the
 /// picker returned — the native prompt, if any, covered the typed
-/// name, not this final path. An un-appended existing path off
-/// Windows was already confirmed by the native dialog itself.
-fn overwrite_prompt_needed(exists: bool, fallback: bool, windows: bool, appended: bool) -> bool {
-    exists && (fallback || windows || appended)
+/// name, not this final path — and whenever the final path is a
+/// symlink to a differently-named existing target: the native
+/// prompt names only the link, while the write keeps the link and
+/// replaces its target, so the user confirmed replacing one file
+/// while another was destroyed (the compile CLI prompt names the
+/// target for the same reason). An un-appended, non-symlink
+/// existing path off Windows was already confirmed by the native
+/// dialog itself.
+fn overwrite_prompt_needed(
+    exists: bool,
+    fallback: bool,
+    windows: bool,
+    appended: bool,
+    symlink_target: bool,
+) -> bool {
+    exists && (fallback || windows || appended || symlink_target)
+}
+
+/// The differently-named existing file a save through `path`
+/// actually replaces, when `path` is a symlink to one. `None` for
+/// a plain path, a dangling link (nothing exists to replace yet),
+/// or an unresolvable chain (the writer's own guard reports it).
+fn overwrite_symlink_target(path: &Path) -> Option<PathBuf> {
+    let target = eng::resolve_symlink_target(path).ok()?;
+    (target != path && target.exists()).then_some(target)
+}
+
+/// The overwrite-confirm body: the OS wording with the full path,
+/// plus the symlink target when the write replaces that instead
+/// of the named link.
+fn overwrite_confirm_message(path: &Path, target: Option<&Path>) -> String {
+    let target_note = match target {
+        Some(target) => format!(
+            " (symlink to \"{}\")",
+            crate::file_drop::path_notice_line(target)
+        ),
+        None => String::new(),
+    };
+    format!(
+        "\"{}\"{} already exists.\nDo you want to replace it?",
+        crate::file_drop::path_notice_line(path),
+        target_note
+    )
 }
 
 fn confirm_save_overwrite(path: &Path, appended: bool) -> OverwriteAnswer {
     let fallback = crate::fallback_prompt::file_fallback_needed();
-    if !overwrite_prompt_needed(path.exists(), fallback, cfg!(windows), appended) {
+    let target = overwrite_symlink_target(path);
+    if !overwrite_prompt_needed(
+        path.exists(),
+        fallback,
+        cfg!(windows),
+        appended,
+        target.is_some(),
+    ) {
         return OverwriteAnswer::Proceed;
     }
+    let message = overwrite_confirm_message(path, target.as_deref());
     if fallback {
         use crate::fallback_prompt::{show_fallback_message, FallbackButtons, FallbackResult};
         return match show_fallback_message(
             "Confirm Save As",
-            &format!(
-                "\"{}\" already exists.\nDo you want to replace it?",
-                crate::file_drop::path_notice_line(path)
-            ),
+            &message,
             FallbackButtons::YesNo,
             false,
         ) {
@@ -2044,14 +2088,7 @@ fn confirm_save_overwrite(path: &Path, appended: bool) -> OverwriteAnswer {
     // Closest rfd surface to the OS prompt: same caption and Yes/No
     // shape; the body keeps the OS wording with the full path.
     // The OS "Confirm Save As" prompt carries a warning icon.
-    if confirm_yes_no_titled_icon(
-        &format!(
-            "\"{}\" already exists.\nDo you want to replace it?",
-            crate::file_drop::path_notice_line(path)
-        ),
-        "Confirm Save As",
-        NativeMessageIcon::Warning,
-    ) {
+    if confirm_yes_no_titled_icon(&message, "Confirm Save As", NativeMessageIcon::Warning) {
         OverwriteAnswer::Proceed
     } else {
         OverwriteAnswer::Repick
@@ -9011,11 +9048,15 @@ mod tests {
         // fallback); an existing un-appended path there was already
         // confirmed natively; Windows and the typed-path fallback
         // always prompt; a missing final path never does.
-        assert!(overwrite_prompt_needed(true, false, false, true));
-        assert!(!overwrite_prompt_needed(true, false, false, false));
-        assert!(overwrite_prompt_needed(true, false, true, false));
-        assert!(overwrite_prompt_needed(true, true, false, false));
-        assert!(!overwrite_prompt_needed(false, true, true, true));
+        assert!(overwrite_prompt_needed(true, false, false, true, false));
+        assert!(!overwrite_prompt_needed(true, false, false, false, false));
+        assert!(overwrite_prompt_needed(true, false, true, false, false));
+        assert!(overwrite_prompt_needed(true, true, false, false, false));
+        assert!(!overwrite_prompt_needed(false, true, true, true, true));
+        // A symlink to an existing target prompts even where the
+        // native dialog already confirmed: it named only the
+        // link, not the target the write replaces.
+        assert!(overwrite_prompt_needed(true, false, false, false, true));
 
         // Abort (prompt helper unavailable) cancels the whole pick
         // instead of looping the picker forever.
@@ -9063,6 +9104,44 @@ mod tests {
             |_, _| panic!("confirm must not run for a rejected pick"),
         );
         assert_eq!(picked, None);
+    }
+
+    /// The native save picker confirms overwriting a symlink by
+    /// naming only the link, while the write keeps the link and
+    /// replaces its differently-named target. The app-level
+    /// confirm must therefore run for a symlink pick on every
+    /// platform and name that target; a plain path and a dangling
+    /// link (nothing to replace yet) keep the plain message.
+    #[cfg(unix)]
+    #[test]
+    fn overwrite_confirm_names_symlink_target() {
+        let dir = std::env::temp_dir().join(format!("or_overwrite_link_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("real-output.exe");
+        std::fs::write(&target, b"old").unwrap();
+        let link = dir.join("out.exe");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        assert_eq!(overwrite_symlink_target(&link), Some(target.clone()));
+        let message = overwrite_confirm_message(&link, Some(&target));
+        assert!(
+            message.contains(&format!("symlink to \"{}\"", target.display())),
+            "confirm must name the target it replaces: {message}"
+        );
+        assert!(message.contains(&link.display().to_string()), "{message}");
+
+        // Plain existing file: no target note, message unchanged.
+        assert_eq!(overwrite_symlink_target(&target), None);
+        let message = overwrite_confirm_message(&target, None);
+        assert!(!message.contains("symlink"), "{message}");
+
+        // Dangling link: nothing exists to replace, no note.
+        let dangling = dir.join("dangling.exe");
+        std::os::unix::fs::symlink(dir.join("missing.exe"), &dangling).unwrap();
+        assert_eq!(overwrite_symlink_target(&dangling), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Compile-dialog audit: the typed-path fallback picker pre-fills
