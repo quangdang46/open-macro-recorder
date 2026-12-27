@@ -7042,6 +7042,56 @@ fn save_recent_files_to_within(
     write_recent_files_to_within(path, &files, deadline, registry, canonicalize).map(|_| ())
 }
 
+/// "Clear recent items": wipe the WHOLE recent list at the
+/// platform path, including entries another writer added after
+/// this session loaded. Unlike a record/prune save — whose
+/// three-way merge deliberately keeps foreign additions — a
+/// clear is the user asking for an empty list; routing it
+/// through the merge left foreign entries on disk, invisible
+/// in this session's menu, resurrecting on the next launch,
+/// and no repeated clear could remove them (they never enter
+/// the load snapshot removals are diffed against). The
+/// registry peer is emptied too, like every Add/Clear.
+pub fn clear_recent_files() -> io::Result<()> {
+    let deadline = recent_canonicalize_deadline();
+    let canonicalize = recent_fs_canonicalizer();
+    match recent_path() {
+        Some(path) => {
+            let result = write_recent_files_to_within_mode(
+                &path,
+                &[],
+                deadline,
+                &RECENT_CANONICALIZE_REGISTRY,
+                &canonicalize,
+                true,
+            )
+            .map(|_| ());
+            export_windows_recent_files(&[]);
+            result
+        }
+        None => {
+            export_windows_recent_files(&[]);
+            Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "no platform config directory",
+            ))
+        }
+    }
+}
+
+/// [`clear_recent_files`] at an explicit path.
+pub fn clear_recent_files_to(path: &Path) -> io::Result<()> {
+    write_recent_files_to_within_mode(
+        path,
+        &[],
+        recent_canonicalize_deadline(),
+        &RECENT_CANONICALIZE_REGISTRY,
+        &recent_fs_canonicalizer(),
+        true,
+    )
+    .map(|_| ())
+}
+
 /// Persist an already-cleaned list (see
 /// [`clean_recent_files_within`]) to the JSON store, preserving
 /// a lossy/corrupt on-disk document first. Returns the list
@@ -7071,6 +7121,20 @@ fn write_recent_files_to_within(
     registry: &RecentCanonicalizeRegistry,
     canonicalize: &RecentCanonicalizer,
 ) -> io::Result<Vec<PathBuf>> {
+    write_recent_files_to_within_mode(path, files, deadline, registry, canonicalize, false)
+}
+
+/// [`write_recent_files_to_within`] with the merge optionally
+/// bypassed: `whole_list` writes `files` as the entire store
+/// (the explicit clear — see [`clear_recent_files_to`]).
+fn write_recent_files_to_within_mode(
+    path: &Path,
+    files: &[PathBuf],
+    deadline: Instant,
+    registry: &RecentCanonicalizeRegistry,
+    canonicalize: &RecentCanonicalizer,
+    whole_list: bool,
+) -> io::Result<Vec<PathBuf>> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
@@ -7093,7 +7157,7 @@ fn write_recent_files_to_within(
     }
     let snapshot = recent_snapshot(path);
     let merged = match &snapshot {
-        Some(snapshot) => {
+        Some(snapshot) if !whole_list => {
             let (disk, _raw) =
                 read_recent_files_from_within(path, deadline, registry, canonicalize);
             clean_recent_files_within(
@@ -7104,7 +7168,9 @@ fn write_recent_files_to_within(
                 false,
             )
         }
-        None => files.to_vec(),
+        // No snapshot, or a whole-list write (the explicit
+        // clear): `files` lands exactly as handed in.
+        _ => files.to_vec(),
     };
     let json = serde_json::to_string(&serde_json::Value::Array(
         merged.iter().map(|f| recent_entry_to_json(f)).collect(),
@@ -7124,10 +7190,16 @@ fn write_recent_files_to_within(
     // over, so a foreign entry the merge kept is still
     // recognised as foreign — not as a load-dropped spelling —
     // on the next save. With no prior snapshot the written
-    // list is both.
-    let raw_at_load = snapshot
-        .map(|snapshot| snapshot.raw_at_load)
-        .unwrap_or_else(|| merged.clone());
+    // list is both. A whole-list write (the explicit clear)
+    // resets both: nothing on disk predates it, so a later
+    // merge cannot resurrect a cleared entry as foreign.
+    let raw_at_load = if whole_list {
+        merged.clone()
+    } else {
+        snapshot
+            .map(|snapshot| snapshot.raw_at_load)
+            .unwrap_or_else(|| merged.clone())
+    };
     record_recent_snapshot(path, files, &raw_at_load);
     Ok(merged)
 }
@@ -9998,6 +10070,37 @@ mod tests {
         save_recent_files_to(&store, &[]).unwrap();
         let raw: Vec<String> = serde_json::from_str(&fs::read_to_string(&store).unwrap()).unwrap();
         assert_eq!(raw, ["/macros/c.mcr"]);
+    }
+
+    #[test]
+    fn clear_recent_files_wipes_foreign_entries_too() {
+        // "Clear recent items" wipes the WHOLE list, unlike a
+        // record/prune save's three-way merge: an entry another
+        // writer added after this session loaded (and that a
+        // merge save already kept on disk, invisible in this
+        // session's menu) must not survive the clear and
+        // resurrect on the next launch — repeated clears could
+        // never remove it, since it never entered the load
+        // snapshot the merge diffs removals against.
+        let store = temp_file("recent-clear-foreign");
+        fs::write(&store, r#"["/macros/a.mcr","/macros/b.mcr"]"#).unwrap();
+        let _loaded = load_recent_files_from(&store);
+        // A foreign writer adds an entry after our load, and a
+        // merge save keeps it on disk.
+        fs::write(
+            &store,
+            r#"["/macros/a.mcr","/macros/b.mcr","/macros/c.mcr"]"#,
+        )
+        .unwrap();
+        save_recent_files_to(&store, &recent_paths(&["/macros/b.mcr", "/macros/a.mcr"])).unwrap();
+        clear_recent_files_to(&store).unwrap();
+        let raw: Vec<String> = serde_json::from_str(&fs::read_to_string(&store).unwrap()).unwrap();
+        assert_eq!(raw, Vec::<String>::new());
+        // A later record must not resurrect the cleared entries
+        // from the merge snapshot either.
+        save_recent_files_to(&store, &recent_paths(&["/macros/d.mcr"])).unwrap();
+        let raw: Vec<String> = serde_json::from_str(&fs::read_to_string(&store).unwrap()).unwrap();
+        assert_eq!(raw, ["/macros/d.mcr"]);
     }
 
     #[test]

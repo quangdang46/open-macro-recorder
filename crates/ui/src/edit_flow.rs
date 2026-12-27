@@ -5993,11 +5993,13 @@ impl AppState {
         outcome
     }
 
-    /// "Clear recent items" — wipes RecentFile1..5 (the whole list).
+    /// "Clear recent items" — wipes RecentFile1..5 (the whole list,
+    /// including entries another writer added since load: the
+    /// whole-list clear, not a merge save of the empty list).
     pub fn clear_recent_files(&mut self) {
         self.recent_files.clear();
         if self.persist_recent {
-            if let Err(e) = settings_store::save_recent_files(&self.recent_files) {
+            if let Err(e) = settings_store::clear_recent_files() {
                 openrecorder_engine::err_line!("openrecorder: cannot persist recent files: {e}");
             }
         }
