@@ -1673,6 +1673,86 @@ pub fn unambiguous_padded_keys<'a>(
     recognized
 }
 
+/// Exact decimal normal form of a JSON number spelling:
+/// `(negative, digits, exponent)` with value
+/// `digits * 10^exponent`, digits stripped of leading/trailing
+/// zeros (zero itself is `(false, "", 0)`, so `-0`/`-0.0`/`0e9`
+/// all match). `None` when the exponent literal overflows
+/// `i64` — callers then fall back to spelling equality, the
+/// safe direction (judged changed/lossy, never silently equal).
+fn normalized_decimal(spelling: &str) -> Option<(bool, String, i64)> {
+    let (negative, rest) = match spelling.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, spelling),
+    };
+    let (mantissa, exponent) = match rest.split_once(['e', 'E']) {
+        Some((mantissa, exponent)) => (mantissa, exponent.parse::<i64>().ok()?),
+        None => (rest, 0),
+    };
+    let (int_digits, frac_digits) = match mantissa.split_once('.') {
+        Some((int, frac)) => (int, frac),
+        None => (mantissa, ""),
+    };
+    if int_digits.is_empty()
+        || !int_digits.bytes().all(|b| b.is_ascii_digit())
+        || !frac_digits.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let digits = format!("{int_digits}{frac_digits}");
+    let digits = digits.trim_start_matches('0');
+    if digits.is_empty() {
+        return Some((false, String::new(), 0));
+    }
+    let trimmed = digits.trim_end_matches('0');
+    let exponent = exponent
+        .checked_sub(frac_digits.len() as i64)?
+        .checked_add((digits.len() - trimmed.len()) as i64)?;
+    Some((negative, trimmed.to_string(), exponent))
+}
+
+/// Whether two JSON numbers denote exactly the same value,
+/// whatever their spellings (`7.00`, `1e2`, `-0` vs `7`, `100`,
+/// `0`). Number equality itself is spelling-sensitive since
+/// arbitrary-precision parsing keeps the stored digits, so
+/// every change/loss judgement below must compare values, not
+/// spellings — while the write side keeps the stored spelling
+/// digit-for-digit. Exact decimal comparison, never `f64`:
+/// `7.000000000000000001` is NOT `7`, however it rounds.
+fn json_numbers_equal(a: &serde_json::Value, b: &serde_json::Value) -> bool {
+    let (Some(a), Some(b)) = (a.as_number(), b.as_number()) else {
+        return false;
+    };
+    match (
+        normalized_decimal(&a.to_string()),
+        normalized_decimal(&b.to_string()),
+    ) {
+        (Some(a), Some(b)) => a == b,
+        _ => a.to_string() == b.to_string(),
+    }
+}
+
+/// [`json_numbers_equal`] lifted over whole values: numbers
+/// compare by exact value at any depth, everything else by
+/// ordinary equality (a respelled foreign counter nested in an
+/// object/array is the same value, not a lost one).
+fn json_values_equal(a: &serde_json::Value, b: &serde_json::Value) -> bool {
+    match (a, b) {
+        (serde_json::Value::Number(_), serde_json::Value::Number(_)) => json_numbers_equal(a, b),
+        (serde_json::Value::Array(a), serde_json::Value::Array(b)) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| json_values_equal(a, b))
+        }
+        (serde_json::Value::Object(a), serde_json::Value::Object(b)) => {
+            a.len() == b.len()
+                && a.iter().all(|(key, value)| {
+                    b.get(key)
+                        .is_some_and(|other| json_values_equal(value, other))
+                })
+        }
+        _ => a == b,
+    }
+}
+
 /// Known keys whose raw stored value load had to alter or drop —
 /// clamped (`PlaybackSpeed: 1000`), reset (`WindowWidth: 0`),
 /// wrong-typed (`NumberOfPlaybacks: "many"`), migrated
@@ -1731,7 +1811,17 @@ fn garbage_settings_values(
                 }
             }
             Some(_) => {
-                if loaded.get(key) != Some(value) {
+                // A numeric spelling of exactly the loaded value
+                // (`7.00`, `1e2`, `-0`) is not garbage: load
+                // altered nothing, so the merge keeps the stored
+                // spelling instead of churning it to the
+                // canonical integer on a no-change save. A
+                // wrong-typed spelling (`"7"`, `1` for a bool)
+                // still heals to the canonical JSON type.
+                if loaded
+                    .get(key)
+                    .is_none_or(|loaded_value| !json_values_equal(loaded_value, value))
+                {
                     garbage.insert(key.clone(), value.clone());
                 }
             }
@@ -1802,10 +1892,14 @@ fn settings_document_is_lossy_carried(
                     .is_some_and(|c| c == "PausePlayKey")
         })
         .any(|(_, value)| {
-            value.as_f64() == Some(19.0) || value.as_str().and_then(decimal_string_i64) == Some(19)
+            json_numbers_equal(value, &serde_json::json!(19))
+                || value.as_str().and_then(decimal_string_i64) == Some(19)
         });
     raw.iter().any(|(key, value)| {
-        if carried.is_some_and(|map| map.get(key) == Some(value)) {
+        if carried
+            .and_then(|map| map.get(key))
+            .is_some_and(|carried_value| json_values_equal(carried_value, value))
+        {
             return false;
         }
         // A recognized padded spelling heals to the canonical
@@ -1850,7 +1944,8 @@ fn stored_value_is_preserving(
     if matches!(
         key,
         "WindowTop" | "WindowLeft" | "WindowWidth" | "WindowHeight"
-    ) && (raw.as_f64() == Some(-1.0) || raw.as_str().and_then(decimal_string_i64) == Some(-1))
+    ) && (json_numbers_equal(raw, &serde_json::json!(-1))
+        || raw.as_str().and_then(decimal_string_i64) == Some(-1))
     {
         return true;
     }
@@ -1860,17 +1955,24 @@ fn stored_value_is_preserving(
     if raw == loaded {
         return true;
     }
-    // Integral-float spelling of an integer field (`7.0` loads as
-    // 7); the loaded side is always an in-range integer or bool,
-    // so the f64 comparison cannot round a distinct raw value onto
-    // it — a raw magnitude that large clamps/defaults far away.
-    if let (Some(raw_n), Some(loaded_n)) = (raw.as_f64(), loaded.as_f64()) {
-        return raw_n == loaded_n;
+    // Integral-float spelling of an integer field (`7.0` loads
+    // as 7), judged by exact decimal value: a spelling that
+    // only rounds onto the loaded value through `f64`
+    // (`7.000000000000000001`) denotes a distinct value the
+    // heal destroys, so it stays lossy and earns the `.bak`.
+    if raw.is_number() && loaded.is_number() {
+        return json_numbers_equal(raw, loaded);
     }
     // Numeric spelling of a boolean field (`0`/`1`/`2` load as
-    // false/true/true).
-    if let (Some(raw_n), Some(loaded_b)) = (raw.as_f64(), loaded.as_bool()) {
-        return raw_n.is_finite() && raw_n.fract() == 0.0 && (raw_n != 0.0) == loaded_b;
+    // false/true/true) — likewise exact: only a spelling that
+    // denotes an integer preserves its value.
+    if let Some(loaded_b) = loaded.as_bool() {
+        if let Some((_, digits, exponent)) = raw
+            .as_number()
+            .and_then(|n| normalized_decimal(&n.to_string()))
+        {
+            return exponent >= 0 && (!digits.is_empty()) == loaded_b;
+        }
     }
     // String spellings load coerces: `"false"`/`"1"` for a bool,
     // a decimal string for an integer. An oversize or
@@ -1958,7 +2060,10 @@ fn license_payload_would_lose(payload: &str, text: &str) -> bool {
         // along verbatim or its loss earns the `.bak`.
         let overwritten_pair = value.is_string()
             && (canonical_license_key(key) == Some(key.as_str()) || padded.contains_key(key));
-        !overwritten_pair && payload_map.get(key) != Some(value)
+        !overwritten_pair
+            && payload_map
+                .get(key)
+                .is_none_or(|carried| !json_values_equal(carried, value))
     })
 }
 
@@ -5926,7 +6031,15 @@ fn merge_settings_document(path: &Path, ours: &SettingsDocument) -> SettingsDocu
             // deletion (key absent) after load wins.
             let mut variant_healed: Vec<String> = Vec::new();
             for (key, raw) in &snapshot.garbage {
-                if merged.get(key) == Some(raw) {
+                // Respelled is not rewritten: a foreign writer
+                // changing only the garbage value's numeric
+                // spelling (`1000` -> `1e3`) has not edited the
+                // value, so the heal still applies; a different
+                // value (or a deletion) wins as before.
+                if merged
+                    .get(key)
+                    .is_some_and(|current| json_values_equal(current, raw))
+                {
                     // Garbage holds case-variant and recognized
                     // padded spellings; both heal the same way.
                     let variant_canonical = canonical_settings_key(key)
@@ -9892,16 +10005,19 @@ mod tests {
         // sentinel: it normalizes to 0 like the integer spelling.
         assert_eq!(s.window_top, 0);
 
-        // The next save heals the spellings to canonical JSON types.
+        // The next save heals the wrong-typed spellings to
+        // canonical JSON types (numeric booleans, the stored
+        // -1.0 origin); a numeric spelling of exactly the
+        // loaded value is not garbage and keeps its spelling.
         s.hide_play_wnd = true;
         save_settings_to(&path, &s).unwrap();
-        let doc: serde_json::Value =
-            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        let doc: serde_json::Value = serde_json::from_str(&text).unwrap();
         assert_eq!(doc["EnableKeyboardRecording"], serde_json::json!(false));
         assert_eq!(doc["BlockInputOnPlayback"], serde_json::json!(true));
-        assert_eq!(doc["RecordKey"], serde_json::json!(0));
-        assert_eq!(doc["NumberOfPlaybacks"], serde_json::json!(7));
-        assert_eq!(doc["WindowWidth"], serde_json::json!(900));
+        assert!(text.contains(r#""RecordKey":0.0"#), "{text}");
+        assert!(text.contains(r#""NumberOfPlaybacks":7.0"#), "{text}");
+        assert!(text.contains(r#""WindowWidth":900.0"#), "{text}");
         assert_eq!(doc["WindowTop"], serde_json::json!(0));
 
         // Ambiguous spellings still fall back per field.
@@ -10071,6 +10187,100 @@ mod tests {
         ] {
             assert!(text.contains(token), "{token} lost in {text}");
         }
+    }
+
+    /// A number's spelling is not its value: known keys stored as
+    /// `7.00` / `1e2` / `-0` / `900.0` load as exactly those
+    /// values, so a load + save with NO user change must not
+    /// churn them to the canonical integer spelling (the garbage
+    /// heal judged them altered because number equality is
+    /// spelling-sensitive), must not earn a `.bak`, and must be
+    /// stable across a second cycle. Foreign numbers in the
+    /// same spellings ride along digit-for-digit either way.
+    #[test]
+    fn save_preserves_numeric_spellings_without_user_change() {
+        let path = temp_file("merge-numeric-spellings");
+        fs::write(
+            &path,
+            br#"{"NumberOfPlaybacks":7.00,"UiScalePercent":1e2,"PlaybackSpeed":-0,"WindowWidth":900.0,"FutureA":7.00,"FutureB":1e2,"FutureC":-0,"FutureD":1.0,"FutureNested":[1.00,-0.0]}"#,
+        )
+        .unwrap();
+        let ours = load_settings_from(&path);
+        assert_eq!(ours.number_of_playbacks, 7);
+        assert_eq!(ours.ui_scale_percent, 100);
+        assert_eq!(ours.playback_speed, 0);
+        assert_eq!(ours.window_width, 900);
+        save_settings_to(&path, &ours).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        // (`1e2` alone respells to `1e+2`: the JSON parser
+        // normalizes the exponent sign, once and stably.)
+        for token in [
+            r#""NumberOfPlaybacks":7.00"#,
+            r#""UiScalePercent":1e+2"#,
+            r#""PlaybackSpeed":-0"#,
+            r#""WindowWidth":900.0"#,
+            r#""FutureA":7.00"#,
+            r#""FutureB":1e+2"#,
+            r#""FutureC":-0"#,
+            r#""FutureD":1.0"#,
+            "[1.00,-0.0]",
+        ] {
+            assert!(text.contains(token), "{token} churned in {text}");
+        }
+        assert!(
+            !bak_candidate(&path, 0).exists(),
+            "value-preserving spellings earned a backup"
+        );
+        // A second load + save cycle is byte-stable.
+        let ours = load_settings_from(&path);
+        save_settings_to(&path, &ours).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), text);
+    }
+
+    /// The mirror image: a known-key number that only LOOKS
+    /// equal through `f64` (`7.000000000000000001` loads as 7)
+    /// denotes a distinct value the heal destroys, so the
+    /// original earns a `.bak` like any other clamped value
+    /// instead of being judged value-preserving.
+    #[test]
+    fn precision_distinct_known_number_is_backed_up_before_heal() {
+        let path = temp_file("merge-precision-distinct");
+        fs::write(&path, br#"{"NumberOfPlaybacks":7.000000000000000001}"#).unwrap();
+        let ours = load_settings_from(&path);
+        assert_eq!(ours.number_of_playbacks, 7);
+        save_settings_to(&path, &ours).unwrap();
+        let bak = fs::read_to_string(bak_candidate(&path, 0))
+            .expect("precision-distinct original was not backed up");
+        assert!(bak.contains("7.000000000000000001"), "{bak}");
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains(r#""NumberOfPlaybacks":7"#), "{text}");
+    }
+
+    /// Respelled is not rewritten: a foreign writer changing
+    /// only a garbage value's spelling (`1000` -> `1e3`, same
+    /// value) between load and save must not block the heal,
+    /// and a payload carrying a value in a respelled-but-equal
+    /// numeric form has not lost it (no spurious `.bak`).
+    #[test]
+    fn numeric_respelling_is_not_a_value_change() {
+        let path = temp_file("merge-numeric-respelling");
+        fs::write(&path, br#"{"PlaybackSpeed":1000}"#).unwrap();
+        let mut ours = load_settings_from(&path);
+        assert_eq!(ours.playback_speed, 9);
+        fs::write(&path, br#"{"PlaybackSpeed":1e3}"#).unwrap();
+        ours.pause_on_mouse = true;
+        save_settings_to(&path, &ours).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains(r#""PlaybackSpeed":9"#), "{text}");
+
+        assert!(!settings_payload_would_lose(
+            r#"{"Email":"a@example.com","Code":"X","PlaybackSpeed":1.000e3}"#,
+            r#"{"Email":"a@example.com","Code":"X","PlaybackSpeed":1000}"#,
+        ));
+        assert!(!license_payload_would_lose(
+            r#"{"Email":"a@example.com","Code":"X","Future":{"Counter":1.00}}"#,
+            r#"{"Email":"a@example.com","Code":"X","Future":{"Counter":1.0}}"#,
+        ));
     }
 
     /// W4-H1: when THIS process changes a key, our value wins even if
@@ -10931,7 +11141,9 @@ mod tests {
         // 100 default. Wrong types keep the generic per-field
         // fallback (string-for-number drops, as pinned for
         // WindowHeight/"700" in the garbage matrix above), and the
-        // healed integer is what the next save writes.
+        // healed integer is what the next save writes — except a
+        // spelling denoting exactly the loaded value (`150.0`),
+        // which is not garbage and keeps its spelling.
         for (raw, want) in [
             ("150.0", 150),
             ("150.9", 150),
@@ -10952,13 +11164,15 @@ mod tests {
             assert_eq!(ours.ui_scale_percent, want, "stored {raw}");
             ours.pause_on_mouse = true;
             save_settings_to(&path, &ours).unwrap();
-            let doc: serde_json::Value =
-                serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
-            assert_eq!(
-                doc["UiScalePercent"],
-                serde_json::json!(want),
-                "stored {raw}"
+            let text = fs::read_to_string(&path).unwrap();
+            let doc: serde_json::Value = serde_json::from_str(&text).unwrap();
+            assert!(
+                json_values_equal(&doc["UiScalePercent"], &serde_json::json!(want)),
+                "stored {raw}: {text}"
             );
+            if raw == "150.0" {
+                assert!(text.contains(r#""UiScalePercent":150.0"#), "{text}");
+            }
         }
     }
 
