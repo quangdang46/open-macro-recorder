@@ -7,6 +7,39 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-27 (merged head
+  911d4d8e, targeted green `-j1` flock on merged head:
+  engine lib linux re-arm family 4/0, app lib
+  compiled_exe_reader_cap/capped 3/0, ui lib
+  overwrite_confirm/save_pick_confirms 7/0): Linux
+  picker/playback enumeration warnings re-armed only
+  their own key (picker clean scan left a latched
+  playback warning silent and vice versa, window and
+  process families, GUI and headless); clean
+  enumerations now re-arm the whole family, refusal
+  and foreground-determination keys excluded, mirroring
+  Windows/macOS. Compile-to-EXE: an exe compiled
+  exactly at the size cap then signed (overlay appended
+  after payload) exceeded the reader cap and was
+  refused on launch despite compile success; the
+  reader now grants executable-magic files a 16 MiB
+  overlay allowance while compile still refuses to emit
+  past the un-extended cap. UI save overwrite confirm
+  named only a picked symlink, not the differently-
+  named target it replaces (macOS/Linux native confirm
+  included); the app-level confirm now runs for
+  symlink-to-existing-target picks on every platform
+  and names the target, plain paths keep native-only
+  confirm. Residuals: overlay over 16 MiB still refused
+  by design; dangling-symlink save pick creates its
+  target with no prompt naming it; symlinked parent
+  directory not named (CLI parity); Linux picker-clean
+  direction covered via shared helper, not a live X11
+  picker scan; real Windows/macOS/Linux desktop and
+  native-picker runtime unverified (DOC-20); full ui
+  lib suite not run (targeted only); maintainer
+  decisions, glyph/halftone oracle.
+
+- Two more audit slices merged 2026-12-27 (merged head
   d07585d5, targeted green `-j1` flock on merged head:
   engine lib linux_window/macos_pure/windows_pure/
   partial_enumeration 100/0 +2 ignored; slices also ran
