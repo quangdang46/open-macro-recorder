@@ -6,6 +6,26 @@ verified on the target platform.
 
 ## Snapshot (2026-12-17)
 
+- Two more audit slices merged 2026-12-27 (merged head
+  ef52edf8, targeted green `-j1` flock on merged head:
+  engine lib linux_desktop 6/0, ui lib
+  unknown_launcher_args 1/0; slice-level launcher:: 32/0):
+  OPEN FILE macro arguments were appended after the
+  document in a Linux desktop entry's argv, so entries
+  guarding the operand with `--` (e.g. `Exec=player
+  --mode=gui -- %U`) received options like
+  `--fullscreen` as further file operands; extra
+  arguments now insert before the program's standalone
+  `--` (env-owned and shell `-c` separators excluded).
+  The launcher CLI skipped any number of leading `--` /
+  `-psn_...` prefixes, so repeated prefixes silently
+  started instead of usage error; each is now skipped at
+  most once, mirroring the main binary. Residuals:
+  `--` as an option value in an entry, `env sh -c`
+  wrapper, `--help` after `-psn_` still errors, real
+  desktop/macOS DOC-20; maintainer decisions,
+  glyph/halftone oracle.
+
 - One more audit slice merged 2026-12-27 (merged head
   c2fd8993, targeted green `-j1` flock Xvfb on merged
   head: ui launcher type_ahead/space/sorted_row_order
