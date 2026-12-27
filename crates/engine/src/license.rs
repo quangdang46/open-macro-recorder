@@ -1048,8 +1048,13 @@ fn trial_days_left_in(dir: &Path, trial_days: i32, now: NaiveDateTime) -> i32 {
     // 24h WITH its time-of-day preserved, so the threshold sits up to
     // ~24h earlier than a date-only comparison would place it.
     let today_midnight = now.date().and_time(NaiveTime::MIN);
-    if today_midnight < guard_base - Duration::days(1) {
-        return 0;
+    // Checked: a marker timestamp at the very bottom of the
+    // representable range must read as long-expired below, not
+    // panic on the guard subtraction.
+    if let Some(guard_threshold) = guard_base.checked_sub_signed(Duration::days(1)) {
+        if today_midnight < guard_threshold {
+            return 0;
+        }
     }
     // `trial_days` is caller-supplied; saturate instead of overflowing
     // `NaiveDateTime` addition on extreme values.
@@ -1068,12 +1073,67 @@ fn trial_days_left_in(dir: &Path, trial_days: i32, now: NaiveDateTime) -> i32 {
 /// that case rather than throwing.
 fn creation_local(path: &Path) -> Option<NaiveDateTime> {
     let md = fs::metadata(path).ok()?;
-    let st = md.created().or_else(|_| md.modified()).ok()?;
-    Some(
-        DateTime::<Utc>::from(st)
-            .with_timezone(&Local)
-            .naive_local(),
-    )
+    pick_creation_local(md.created().ok(), md.modified().ok())
+}
+
+/// Pick the trial-start instant from a marker's birth/mtime pair.
+///
+/// Birth time wins when it is a real timestamp (touching the
+/// write-once marker must not move the start), but two zero
+/// sentinels count as "no birth time recorded" rather than as
+/// the trial start: statx `btime` 0 (exactly the Unix epoch —
+/// a zero create-time field, or a server that carries no
+/// creation time) and a zero FILETIME (1601-01-01 UTC, e.g. a
+/// redirected profile on such a share). Trusting either would
+/// expire a fresh trial on its first launch; the mtime — the
+/// same fallback used when birth time is unsupported — is the
+/// creation instant of the write-once marker. A genuinely
+/// pre-epoch birth time is not a sentinel and is kept. A
+/// timestamp outside chrono's range (corrupt/far-future
+/// filesystem metadata) likewise falls back instead of
+/// panicking in the conversion; with nothing usable the
+/// result is `None` and the caller applies the expired floor.
+fn pick_creation_local(
+    created: Option<std::time::SystemTime>,
+    modified: Option<std::time::SystemTime>,
+) -> Option<NaiveDateTime> {
+    created
+        .and_then(usable_birth_local)
+        .or_else(|| modified.and_then(system_time_local))
+}
+
+/// [`system_time_local`] for a birth time, rejecting the zero
+/// sentinels described on [`pick_creation_local`].
+fn usable_birth_local(st: std::time::SystemTime) -> Option<NaiveDateTime> {
+    use std::time::{Duration as StdDuration, UNIX_EPOCH};
+    let zero_filetime = UNIX_EPOCH - StdDuration::from_secs(11_644_473_600);
+    if st == UNIX_EPOCH || st == zero_filetime {
+        return None;
+    }
+    system_time_local(st)
+}
+
+/// Checked `SystemTime` -> local naive conversion:
+/// `DateTime::<Utc>::from` unwraps internally and panics on a
+/// timestamp outside chrono's range.
+fn system_time_local(st: std::time::SystemTime) -> Option<NaiveDateTime> {
+    use std::time::UNIX_EPOCH;
+    let (sec, nsec) = match st.duration_since(UNIX_EPOCH) {
+        Ok(dur) => (i64::try_from(dur.as_secs()).ok()?, dur.subsec_nanos()),
+        Err(e) => {
+            let dur = e.duration();
+            let sec = i64::try_from(dur.as_secs()).ok()?;
+            let nsec = dur.subsec_nanos();
+            if nsec == 0 {
+                (sec.checked_neg()?, 0)
+            } else {
+                (sec.checked_neg()?.checked_sub(1)?, 1_000_000_000 - nsec)
+            }
+        }
+    };
+    Utc.timestamp_opt(sec, nsec)
+        .single()
+        .map(|dt| dt.with_timezone(&Local).naive_local())
 }
 
 /// [`creation_local`] with the .NET missing/unreadable-path floor:
@@ -2090,6 +2150,87 @@ mod tests {
         // which reads as long expired — never a fresh 40 days.
         let missing = Path::new("/nonexistent/openrecorder-license/config.ini");
         assert_eq!(creation_local_or_floor(missing), dt(1601, 1, 1));
+    }
+
+    #[test]
+    fn zero_birth_time_sentinel_falls_back_to_mtime() {
+        // Some filesystems report a birth time of exactly zero
+        // instead of reporting it unsupported: statx `btime` 0 on
+        // Linux (zero create-time field / server with no creation
+        // time) and a zero FILETIME (1601-01-01 UTC) on Windows
+        // (e.g. a redirected profile on a share that carries no
+        // creation time). Trusting either sentinel as the trial
+        // start expires a fresh 40-day trial on its first launch
+        // even though the write-once marker's mtime is the real
+        // creation instant — the same instant the mtime fallback
+        // already uses when birth time is unsupported.
+        use std::time::{Duration as StdDuration, UNIX_EPOCH};
+        let mtime = UNIX_EPOCH + StdDuration::from_secs(1_700_000_000);
+        let expected = DateTime::<Utc>::from(mtime)
+            .with_timezone(&Local)
+            .naive_local();
+        assert_eq!(
+            pick_creation_local(Some(UNIX_EPOCH), Some(mtime)),
+            Some(expected)
+        );
+        let zero_filetime = UNIX_EPOCH - StdDuration::from_secs(11_644_473_600);
+        assert_eq!(
+            pick_creation_local(Some(zero_filetime), Some(mtime)),
+            Some(expected)
+        );
+        // With no mtime to fall back to, a sentinel birth time is
+        // no timestamp at all (the caller applies the expired
+        // floor) — never a fresh trial.
+        assert_eq!(pick_creation_local(Some(UNIX_EPOCH), None), None);
+        assert_eq!(pick_creation_local(None, None), None);
+    }
+
+    #[test]
+    fn out_of_range_birth_time_falls_back_instead_of_panicking() {
+        // A corrupt or far-future filesystem timestamp outside
+        // chrono's range must not panic at startup (the
+        // `DateTime::<Utc>::from` conversion unwraps internally):
+        // the sane mtime answers instead, and with no usable
+        // timestamp at all the result is `None` (expired floor).
+        use std::time::{Duration as StdDuration, UNIX_EPOCH};
+        let mtime = UNIX_EPOCH + StdDuration::from_secs(1_700_000_000);
+        let expected = DateTime::<Utc>::from(mtime)
+            .with_timezone(&Local)
+            .naive_local();
+        let far_future = UNIX_EPOCH + StdDuration::from_secs(1 << 62);
+        assert_eq!(
+            pick_creation_local(Some(far_future), Some(mtime)),
+            Some(expected)
+        );
+        assert_eq!(pick_creation_local(Some(far_future), None), None);
+        assert_eq!(pick_creation_local(None, Some(far_future)), None);
+    }
+
+    #[test]
+    fn real_birth_time_still_wins_over_mtime() {
+        // The sentinel fallback must not weaken the anti-reset
+        // shape: a real birth time answers even when the marker
+        // was touched later, and a genuinely pre-epoch birth time
+        // (clock set back at first launch — not a zero sentinel)
+        // is kept as-is.
+        use std::time::{Duration as StdDuration, UNIX_EPOCH};
+        let birth = UNIX_EPOCH + StdDuration::from_secs(1_600_000_000);
+        let touched = UNIX_EPOCH + StdDuration::from_secs(1_700_000_000);
+        let expected = DateTime::<Utc>::from(birth)
+            .with_timezone(&Local)
+            .naive_local();
+        assert_eq!(
+            pick_creation_local(Some(birth), Some(touched)),
+            Some(expected)
+        );
+        let pre_epoch = UNIX_EPOCH - StdDuration::from_secs(315_532_800); // ~1960
+        let expected = DateTime::<Utc>::from(pre_epoch)
+            .with_timezone(&Local)
+            .naive_local();
+        assert_eq!(
+            pick_creation_local(Some(pre_epoch), Some(touched)),
+            Some(expected)
+        );
     }
 
     // ---------------- release-limited anchor ----------------------------
