@@ -4882,6 +4882,129 @@ fn deliver_captured(
     }
 }
 
+/// Press/release pairing for the X11 capture thread.
+///
+/// The shared `Recorder` only suppresses an orphan release in its
+/// start/resume window; that window closes on the first recorded
+/// press, so a key/button pressed before recording started (or
+/// while paused, or on another X screen where its press position
+/// is withheld) and released after some other recorded press
+/// landed in the macro as a stray release with no press to pair
+/// with — playback then fires a button/key-up the user never
+/// recorded a down for. The capture thread knows whether each
+/// press was actually delivered (gate open / drain-forced, and
+/// for buttons a usable pointer position), so it drops a release
+/// whose press never delivered. A press delivered before a pause
+/// and released after resume still pairs: the delivered flag
+/// survives the pause, and the release is processed (clearing
+/// state) even when the closed gate drops its delivery.
+///
+/// Side buttons 8/9 both record as the same inert code pair
+/// (523/524), so a back+forward chord would otherwise record
+/// down,down,up,up and the shared pairing would synthesize a
+/// release between the presses and leave the last release an
+/// orphan; delivered side presses are refcounted into one pair.
+/// Likewise two keycodes can share one VK (Return / KP_Enter):
+/// the release only emits once no delivered keycode with that VK
+/// remains down. Auto-repeat presses re-emit (the recorded stream
+/// carries repeat downs) without disturbing the pairing state.
+///
+/// Disabled when there is no accepting gate (`watch_any_input`):
+/// there any physical activity counts, including releasing a
+/// button held before the watch started.
+#[derive(Default)]
+struct CapturePairing {
+    enabled: bool,
+    /// (keycode, vk, press_delivered)
+    keys_down: Vec<(u32, i32, bool)>,
+    /// (button detail, press_delivered)
+    buttons_down: Vec<(u32, bool)>,
+}
+
+impl CapturePairing {
+    fn new(enabled: bool) -> Self {
+        Self {
+            enabled,
+            ..Default::default()
+        }
+    }
+
+    /// Record a key press; `delivered` is whether the down will
+    /// reach the handler (gate open or drain-forced). A repeat
+    /// press never clears an earlier delivered flag: the recorded
+    /// down still needs its release to pair.
+    fn key_press(&mut self, keycode: u32, vk: i32, delivered: bool) {
+        if !self.enabled {
+            return;
+        }
+        match self.keys_down.iter_mut().find(|(kc, _, _)| *kc == keycode) {
+            Some(slot) => {
+                slot.1 = vk;
+                slot.2 |= delivered;
+            }
+            None => self.keys_down.push((keycode, vk, delivered)),
+        }
+    }
+
+    /// Whether a key release should emit: only when its press
+    /// delivered and no other delivered keycode with the same VK
+    /// is still down. Clears the keycode either way.
+    fn key_release(&mut self, keycode: u32, vk: i32) -> bool {
+        if !self.enabled {
+            return true;
+        }
+        let Some(pos) = self.keys_down.iter().position(|(kc, _, _)| *kc == keycode) else {
+            return false;
+        };
+        let (_, _, delivered) = self.keys_down.remove(pos);
+        delivered
+            && !self
+                .keys_down
+                .iter()
+                .any(|(_, other_vk, other_delivered)| *other_vk == vk && *other_delivered)
+    }
+
+    /// Record a button press and whether it should emit.
+    /// `delivered` is whether the press can reach the handler
+    /// (gate open or drain-forced, pointer position usable).
+    /// A delivered side press emits only when no delivered side
+    /// press is already down (see the type docs).
+    fn button_press(&mut self, detail: u32, delivered: bool) -> bool {
+        if !self.enabled {
+            return true;
+        }
+        let side_already_down = matches!(detail, 8 | 9)
+            && self
+                .buttons_down
+                .iter()
+                .any(|(d, down_delivered)| matches!(d, 8 | 9) && *down_delivered);
+        match self.buttons_down.iter_mut().find(|(d, _)| *d == detail) {
+            Some(slot) => slot.1 |= delivered,
+            None => self.buttons_down.push((detail, delivered)),
+        }
+        delivered && !side_already_down
+    }
+
+    /// Whether a button release should emit: only when its press
+    /// delivered (and, for side buttons, it is the last delivered
+    /// side press still down). Clears the detail either way.
+    fn button_release(&mut self, detail: u32) -> bool {
+        if !self.enabled {
+            return true;
+        }
+        let Some(pos) = self.buttons_down.iter().position(|(d, _)| *d == detail) else {
+            return false;
+        };
+        let (_, delivered) = self.buttons_down.remove(pos);
+        delivered
+            && !(matches!(detail, 8 | 9)
+                && self
+                    .buttons_down
+                    .iter()
+                    .any(|(d, down_delivered)| matches!(d, 8 | 9) && *down_delivered))
+    }
+}
+
 /// Maps X server event timestamps (u32 ms, wrapping, server epoch)
 /// into the `tick_count` domain. Anchored at the first event:
 /// both clocks are monotonic milliseconds, so a fixed offset (with
@@ -5233,6 +5356,18 @@ fn capture_loop(
     // own stamp — delivery may lag it by the fold window).
     let mut pending_release: Option<(u32, u32, std::time::Instant, i64)> = None;
     let mut last_pos: Option<(i32, i32)> = None;
+    // Press/release pairing (see `CapturePairing`): only for a
+    // recording session (accepting gate present), never for
+    // `watch_any_input`.
+    let mut pairing = CapturePairing::new(accepting.is_some());
+    let accepting_ref = &accepting;
+    let will_deliver = move |force: bool| {
+        force
+            || match accepting_ref {
+                None => true,
+                Some(f) => f.load(Ordering::Acquire),
+            }
+    };
 
     // One raw event -> zero/one delivered events. A macro so the
     // normal loop, the flush drain and the stop drain share the
@@ -5249,7 +5384,9 @@ fn capture_loop(
             if !folds {
                 if let Some((keycode, _, _, event_ms)) = pending_release.take() {
                     if let Some(vk) = keymap.vk_for_keycode(keycode) {
-                        emit!(LinuxRecordedEvent::Key { vk, down: false }, force, event_ms);
+                        if pairing.key_release(keycode, vk) {
+                            emit!(LinuxRecordedEvent::Key { vk, down: false }, force, event_ms);
+                        }
                     }
                 }
             }
@@ -5259,6 +5396,7 @@ fn capture_loop(
                         pending_release = None;
                     }
                     if let Some(vk) = keymap.vk_for_keycode(e.detail) {
+                        pairing.key_press(e.detail, vk, will_deliver(force));
                         let event_ms = server_clock.map(e.time);
                         emit!(LinuxRecordedEvent::Key { vk, down: true }, force, event_ms);
                     }
@@ -5269,20 +5407,51 @@ fn capture_loop(
                         Some((e.detail, e.time, std::time::Instant::now(), event_ms));
                 }
                 Event::XinputRawButtonPress(e) => {
-                    if let Some((x, y)) = pointer(&conn) {
+                    let pos = pointer(&conn);
+                    if let Some((x, y)) = pos {
                         last_pos = Some((x, y));
-                        if let Some(ev) = linux_button_event(e.detail, true, x, y) {
-                            let event_ms = server_clock.map(e.time);
-                            emit!(ev, force, event_ms);
+                    }
+                    // Pairing is tracked even when the press cannot
+                    // emit (no usable pointer position — other X
+                    // screen or a failed query — or a closed gate),
+                    // so its later release drops instead of
+                    // recording as an orphan. Wheel presses are
+                    // scrolls, not paired buttons.
+                    let paired = matches!(
+                        linux_button_event(e.detail, true, 0, 0),
+                        Some(LinuxRecordedEvent::MouseButton { .. })
+                    );
+                    let emit_press = !paired
+                        || pairing.button_press(e.detail, pos.is_some() && will_deliver(force));
+                    if let Some((x, y)) = pos {
+                        if emit_press {
+                            if let Some(ev) = linux_button_event(e.detail, true, x, y) {
+                                let event_ms = server_clock.map(e.time);
+                                emit!(ev, force, event_ms);
+                            }
                         }
                     }
                 }
                 Event::XinputRawButtonRelease(e) => {
-                    if let Some((x, y)) = pointer(&conn) {
+                    let pos = pointer(&conn);
+                    if let Some((x, y)) = pos {
                         last_pos = Some((x, y));
-                        if let Some(ev) = linux_button_event(e.detail, false, x, y) {
-                            let event_ms = server_clock.map(e.time);
-                            emit!(ev, force, event_ms);
+                    }
+                    // Clear pairing even when this release cannot
+                    // emit (pointer on another screen): the button
+                    // is physically up, and a stale delivered flag
+                    // would pair the next press's release wrongly.
+                    let paired = matches!(
+                        linux_button_event(e.detail, false, 0, 0),
+                        Some(LinuxRecordedEvent::MouseButton { .. })
+                    );
+                    let emit_release = !paired || pairing.button_release(e.detail);
+                    if let Some((x, y)) = pos {
+                        if emit_release {
+                            if let Some(ev) = linux_button_event(e.detail, false, x, y) {
+                                let event_ms = server_clock.map(e.time);
+                                emit!(ev, force, event_ms);
+                            }
                         }
                     }
                 }
@@ -5318,7 +5487,14 @@ fn capture_loop(
                 }
             }
             if !req.deliver {
-                pending_release = None;
+                // Clear the pairing state with the discarded
+                // release, or a stale delivered flag would
+                // suppress/pair a later same-VK keycode wrongly.
+                if let Some((keycode, _, _, _)) = pending_release.take() {
+                    if let Some(vk) = keymap.vk_for_keycode(keycode) {
+                        let _ = pairing.key_release(keycode, vk);
+                    }
+                }
             }
             let _ = req.ack.send(());
             continue;
@@ -5333,7 +5509,9 @@ fn capture_loop(
                 if since.elapsed() > std::time::Duration::from_millis(30) {
                     pending_release = None;
                     if let Some(vk) = keymap.vk_for_keycode(keycode) {
-                        emit!(LinuxRecordedEvent::Key { vk, down: false }, false, event_ms);
+                        if pairing.key_release(keycode, vk) {
+                            emit!(LinuxRecordedEvent::Key { vk, down: false }, false, event_ms);
+                        }
                     }
                 }
             }
@@ -5365,7 +5543,9 @@ fn capture_loop(
     if deliver_queued {
         if let Some((keycode, _, _, event_ms)) = pending_release.take() {
             if let Some(vk) = keymap.vk_for_keycode(keycode) {
-                emit!(LinuxRecordedEvent::Key { vk, down: false }, true, event_ms);
+                if pairing.key_release(keycode, vk) {
+                    emit!(LinuxRecordedEvent::Key { vk, down: false }, true, event_ms);
+                }
             }
         }
     }
@@ -11396,6 +11576,136 @@ mod tests {
         gate.store(true, Ordering::SeqCst);
         deliver_captured(&handler, Some(&gate), false, ev, 0);
         assert_eq!(seen.lock().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn capture_pairing_drops_releases_without_delivered_press() {
+        // Orphan releases: pressed before capture started, so no
+        // press was ever seen — the release must not record.
+        let mut p = CapturePairing::new(true);
+        assert!(!p.key_release(38, 0x41)); // A up, never down
+        assert!(!p.button_release(1)); // left up, never down
+
+        // Press while paused (gate closed, not delivered), release
+        // after resume: still an orphan in the recorded stream.
+        p.key_press(38, 0x41, false);
+        assert!(!p.key_release(38, 0x41));
+        assert!(!p.button_press(1, false));
+        assert!(!p.button_release(1));
+
+        // Normal pair, with auto-repeat downs in between.
+        p.key_press(38, 0x41, true);
+        p.key_press(38, 0x41, true); // repeat
+        assert!(p.key_release(38, 0x41));
+        assert!(!p.key_release(38, 0x41)); // second up is an orphan
+        assert!(p.button_press(1, true));
+        assert!(p.button_release(1));
+
+        // Press delivered before a pause, repeat press dropped by
+        // the closed gate, release after resume: pairs with the
+        // recorded down.
+        p.key_press(50, 0xA0, true); // Shift down recorded
+        p.key_press(50, 0xA0, false); // repeat while paused
+        assert!(p.key_release(50, 0xA0));
+
+        // Two keycodes sharing one VK (Return / KP_Enter): one
+        // recorded down stream, the up waits for both releases.
+        p.key_press(36, 0x0D, true);
+        p.key_press(104, 0x0D, true);
+        assert!(!p.key_release(36, 0x0D));
+        assert!(p.key_release(104, 0x0D));
+
+        // Side-button chord: 8 and 9 record as the same code
+        // pair, so the chord is one down/up pair, not
+        // down,down,up,up with a trailing orphan.
+        assert!(p.button_press(8, true));
+        assert!(!p.button_press(9, true));
+        assert!(!p.button_release(8));
+        assert!(p.button_release(9));
+
+        // No gate (watch_any_input): pairing disabled, a release
+        // of a button held before the watch still counts.
+        let mut watch = CapturePairing::new(false);
+        assert!(watch.key_release(38, 0x41));
+        assert!(watch.button_release(1));
+        assert!(watch.button_press(8, true));
+        assert!(watch.button_press(9, true));
+    }
+
+    /// A button/key pressed before recording started and released
+    /// during it must not deliver an orphan release; a normal
+    /// click/keypress afterwards still pairs.
+    /// `xvfb-run -a cargo test -p openrecorder-engine --lib -- --ignored linux_x11_orphan_release`
+    #[test]
+    #[ignore = "needs an X11 DISPLAY (xvfb-run)"]
+    fn linux_x11_orphan_release_not_delivered() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        assert!(std::env::var_os("DISPLAY").is_some(), "DISPLAY required");
+        let host = LinuxHost::new();
+        host.set_cursor_pos(200, 150);
+        // Press and hold before the recorder exists.
+        host.send_mouse_button(MouseEventCodes::LeftButtonDown, 0);
+        host.send_key(0x41, KeyboardEventType::KeyDown);
+        std::thread::sleep(Duration::from_millis(50));
+        let (tx, rx) = mpsc::channel::<LinuxRecordedEvent>();
+        let mut recorder = LinuxInputRecorder::new();
+        recorder.set_accepting_flag(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+            true,
+        )));
+        recorder.set_event_handler(move |ev, _event_ms| {
+            let _ = tx.send(ev);
+        });
+        assert!(recorder.start(), "capture must start under Xvfb");
+        std::thread::sleep(Duration::from_millis(50));
+        // Release the pre-held button/key, then a genuine click
+        // and keypress.
+        host.send_mouse_button(MouseEventCodes::LeftButtonUp, 0);
+        host.send_key(0x41, KeyboardEventType::KeyUp);
+        std::thread::sleep(Duration::from_millis(100));
+        host.send_mouse_button(MouseEventCodes::Click, 0);
+        host.send_key(0x42, KeyboardEventType::KeyPress); // B
+        std::thread::sleep(Duration::from_millis(200));
+        recorder.stop();
+        let seen: Vec<LinuxRecordedEvent> = rx.try_iter().collect();
+        let count = |want: LinuxRecordedEvent| seen.iter().filter(|e| **e == want).count();
+        assert_eq!(
+            seen.iter()
+                .filter(|e| matches!(
+                    e,
+                    LinuxRecordedEvent::MouseButton {
+                        code: MouseEventCodes::LeftButtonUp,
+                        ..
+                    }
+                ))
+                .count(),
+            1,
+            "only the genuine click's release may deliver: {seen:?}"
+        );
+        assert_eq!(
+            count(LinuxRecordedEvent::Key {
+                vk: 0x41,
+                down: false
+            }),
+            0,
+            "orphan A release must not deliver: {seen:?}"
+        );
+        assert_eq!(
+            count(LinuxRecordedEvent::Key {
+                vk: 0x42,
+                down: true
+            }),
+            1,
+            "genuine B press must deliver: {seen:?}"
+        );
+        assert_eq!(
+            count(LinuxRecordedEvent::Key {
+                vk: 0x42,
+                down: false
+            }),
+            1,
+            "genuine B release must pair: {seen:?}"
+        );
     }
 
     #[test]
