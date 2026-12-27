@@ -11546,9 +11546,10 @@ mod tests {
             "if (root.enabled && v.is-float()) {",
             "root.value = Math.round(min(max(v.to-float(),",
             "root.min-value), root.max-value));",
-            "accessible-value: root.text.is-float()",
-            "&& root.text.to-float() >= root.min-value",
-            "&& root.text.to-float() <= root.max-value ? root.text",
+            "accessible-value: root.parseable-text().is-float()",
+            "&& root.parseable-text().to-float() >= root.min-value",
+            "&& root.parseable-text().to-float() <= root.max-value",
+            "? root.parseable-text()",
             ": root.value.to-string-unlocalized();",
         ] {
             assert!(spin.contains(needle), "WinSpinInt missing: {needle}");
