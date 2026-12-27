@@ -7,6 +7,29 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-27 (merged head
+  773ecb84, targeted green `-j1` flock on merged head:
+  engine lib linux_partial/macos_pure/partial_enumeration
+  37/0; slices also ran process 36/0 and aarch64-apple-darwin
+  check): a Linux process match collected before a partway
+  /proc scan failure was acted on silently on IF/WAIT/Test
+  legs (GUI and headless); it now counts with a warn-once
+  naming the searched process, re-armed after a clean scan
+  on both surfaces. macOS discarded sysctl ENOMEM-copied
+  process records, throwing a proven match into the
+  enumeration panic and emptying the picker; copied records
+  now count with the same warn-once/re-arm semantics, and
+  the MOVE dialog position probe no longer collapses
+  enumeration failure or withheld window names into silent
+  not-found. Residuals: Linux window enumeration still has
+  no failure signal (per-window X11 property errors and
+  query_tree/client-list failures fall back silently, so
+  match/no-match can come from an incomplete list);
+  picker clean scans re-arm only their own key; real
+  macOS/Linux desktop runtime unverified (DOC-20); full
+  ui lib suite not run (targeted only); maintainer
+  decisions, glyph/halftone oracle.
+
+- Two more audit slices merged 2026-12-27 (merged head
   b4078b02, targeted green `-j1` on merged head: engine
   lib partial_enumeration 2/0, app lib compile_ 36/0,
   ui lib compile_ 5/0; slice also ran windows-gnu
