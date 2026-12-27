@@ -65,8 +65,8 @@ export component WelcomeForm inherits DialogWindow {
     // matching WelcomeForm_Load.
     in property <[string]> recent-files: [];
     // Bounded escaped display labels parallel to `recent-files`
-    // (Rust `bounded_title_path_line`); picking still emits the
-    // verbatim path from `recent-files`.
+    // (Rust `bounded_title_path_line`); picking emits the row
+    // index, resolved against the verbatim entries in Rust.
     in property <[string]> recent-file-labels: [];
     in-out property <bool> disable-startup: false;
     // True when the listbox is disabled (no recent files).
@@ -122,9 +122,9 @@ export component WelcomeForm inherits DialogWindow {
     }
 
     callback record();
-    // Emitted with the picked path; Rust closes the dialog (C# closes on
-    // SelectedIndexChanged).
-    callback recent-picked(string);
+    // Emitted with the picked row index; Rust closes the dialog
+    // (C# closes on SelectedIndexChanged).
+    callback recent-picked(int);
     callback closed();
 
     // C# non-client X -> FormClosed -> same persist+hide path as Close.
@@ -258,7 +258,7 @@ export component WelcomeForm inherits DialogWindow {
                         root.sel-index = root.sel-index < 0
                             ? 0
                             : Math.min(root.sel-index + 1, root.shown-files.length - 1);
-                        root.recent-picked(root.shown-files[root.sel-index]);
+                        root.recent-picked(root.sel-index);
                     }
                     accept
                 } else if (event.text == Key.UpArrow) {
@@ -266,7 +266,7 @@ export component WelcomeForm inherits DialogWindow {
                         root.sel-index = root.sel-index < 0
                             ? root.shown-files.length - 1
                             : Math.max(root.sel-index - 1, 0);
-                        root.recent-picked(root.shown-files[root.sel-index]);
+                        root.recent-picked(root.sel-index);
                     }
                     accept
                 } else if (event.text == Key.Return) {
@@ -334,7 +334,7 @@ export component WelcomeForm inherits DialogWindow {
                 accessible-item-selected: i == root.sel-index;
                 accessible-enabled: root.has-recent;
                 accessible-action-default => {
-                    if (root.has-recent) { root.recent-picked(root.shown-files[i]); }
+                    if (root.has-recent) { root.recent-picked(i); }
                 }
                 pointer-event(ev) => {
                     if (ev.kind == PointerEventKind.down) {
@@ -344,7 +344,7 @@ export component WelcomeForm inherits DialogWindow {
                 scroll-event(event) => {
                     root.wheel-scroll(event.delta-y) ? accept : reject
                 }
-                clicked => { root.recent-picked(root.shown-files[i]); }
+                clicked => { root.recent-picked(i); }
             }
         }
 

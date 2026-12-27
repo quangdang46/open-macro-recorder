@@ -209,31 +209,31 @@ fn recent_files_round_trip_and_quirks() {
     let path = temp_file("recent");
     assert!(load_recent_files_from(&path).is_empty());
 
-    let files: Vec<String> = (0..MAX_RECENT_FILES + 2)
-        .map(|i| format!("/tmp/m{i}.mcr"))
+    let files: Vec<std::path::PathBuf> = (0..MAX_RECENT_FILES + 2)
+        .map(|i| std::path::PathBuf::from(format!("/tmp/m{i}.mcr")))
         .collect();
     save_recent_files_to(&path, &files).unwrap();
     let loaded = load_recent_files_from(&path);
     assert_eq!(loaded.len(), MAX_RECENT_FILES);
-    assert_eq!(loaded[0], "/tmp/m0.mcr");
+    assert_eq!(loaded[0].as_path(), std::path::Path::new("/tmp/m0.mcr"));
 
     // Swap quirk at the file level: load, record an existing mid-list
     // entry, save, reload.
     let mut files = load_recent_files_from(&path);
-    add_recent_file(&mut files, "/tmp/m2.mcr"); // was at index 2 -> swaps with index 0
+    add_recent_file(&mut files, std::path::Path::new("/tmp/m2.mcr")); // was at index 2 -> swaps with index 0
     save_recent_files_to(&path, &files).unwrap();
     let reloaded = load_recent_files_from(&path);
-    assert_eq!(reloaded[0], "/tmp/m2.mcr");
-    assert_eq!(reloaded[2], "/tmp/m0.mcr"); // swapped, not moved
+    assert_eq!(reloaded[0].as_path(), std::path::Path::new("/tmp/m2.mcr"));
+    assert_eq!(reloaded[2].as_path(), std::path::Path::new("/tmp/m0.mcr")); // swapped, not moved
 
     // New path on a full list drops the last entry and inserts at 0.
     let mut files = load_recent_files_from(&path);
-    add_recent_file(&mut files, "/tmp/new.mcr");
+    add_recent_file(&mut files, std::path::Path::new("/tmp/new.mcr"));
     save_recent_files_to(&path, &files).unwrap();
     let reloaded = load_recent_files_from(&path);
-    assert_eq!(reloaded[0], "/tmp/new.mcr");
+    assert_eq!(reloaded[0].as_path(), std::path::Path::new("/tmp/new.mcr"));
     assert_eq!(reloaded.len(), MAX_RECENT_FILES);
-    assert!(!reloaded.contains(&"/tmp/m4.mcr".to_string()));
+    assert!(!reloaded.contains(&std::path::PathBuf::from("/tmp/m4.mcr")));
 
     // Corrupt recent file -> empty list.
     fs::write(&path, b"not json").unwrap();

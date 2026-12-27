@@ -2069,8 +2069,8 @@ fn license_payload_would_lose(payload: &str, text: &str) -> bool {
 
 /// Whether a STRICT-parsed recent-files document would lose
 /// content on save: the load keeps only the first
-/// [`MAX_RECENT_FILES`] unique non-blank string entries, so a
-/// non-string element, a blank/duplicate entry, or entries past
+/// [`MAX_RECENT_FILES`] unique non-blank entries, so an
+/// undecodable element, a blank/duplicate entry, or entries past
 /// the cap would be destroyed by the next save with no trace. A
 /// non-array document is [`preserve_corrupt_store`]'s case.
 fn recent_document_is_lossy(text: &str) -> bool {
@@ -2112,10 +2112,10 @@ fn recent_document_is_lossy_within(
     };
     let mut entries = Vec::with_capacity(raw.len());
     for value in &raw {
-        let Some(entry) = value.as_str() else {
+        let Some(entry) = recent_entry_from_json(value) else {
             return true;
         };
-        entries.push(entry.to_string());
+        entries.push(entry);
     }
     clean_recent_files_within(entries.clone(), deadline, registry, canonicalize, true) != entries
 }
@@ -4309,7 +4309,7 @@ enum WriterStoreContext<'a> {
 /// `{Hotkeys, StartLauncherMinimized}` document (the launcher
 /// save, foreign keys preserved alongside), an array carrying
 /// a scheduled-macro entry (the
-/// string-array stores never carry objects), and a settings
+/// other array stores never carry scheduled-macro keys), and a settings
 /// document carrying several known settings keys
 /// (the real save writes the whole merged document; no other
 /// caller's payload carries even one settings key). Anything
@@ -4392,9 +4392,10 @@ fn known_store_document_is_lossy(
 /// ambiguity), an empty array (every array store writes one),
 /// and generic objects.
 fn payload_signature_document_is_lossy(payload: &str, text: &str) -> bool {
-    // A scheduler save is the only array-of-objects payload
-    // among this writer's callers (recent and probe-rotation
-    // write arrays of strings), and a real entry always
+    // A scheduler save is the only payload among this
+    // writer's callers carrying scheduled-macro entry objects
+    // (recent entries are strings or platform-tagged unit
+    // arrays, probe-rotation writes strings), and a real entry always
     // carries `File` + `Frequency` among its eight keys — one
     // such element identifies the save even when a verbatim
     // unparsed entry rides along in the same payload.
@@ -6354,7 +6355,7 @@ fn apply_pause_play_key_migration(settings: &mut Settings) {
 /// Recent files in menu order (`RecentFile1..5`). Missing or corrupt
 /// storage yields an empty list; entries beyond [`MAX_RECENT_FILES`] are
 /// dropped.
-pub fn load_recent_files() -> Vec<String> {
+pub fn load_recent_files() -> Vec<PathBuf> {
     load_recent_files_within(
         recent_canonicalize_deadline(),
         &RECENT_CANONICALIZE_REGISTRY,
@@ -6366,7 +6367,7 @@ fn load_recent_files_within(
     deadline: Instant,
     registry: &RecentCanonicalizeRegistry,
     canonicalize: &RecentCanonicalizer,
-) -> Vec<String> {
+) -> Vec<PathBuf> {
     sweep_config_dir_orphans_once();
     match recent_path() {
         Some(path) => {
@@ -6414,7 +6415,7 @@ fn load_recent_files_within(
     }
 }
 
-pub fn load_recent_files_from(path: &Path) -> Vec<String> {
+pub fn load_recent_files_from(path: &Path) -> Vec<PathBuf> {
     load_recent_files_from_within(
         path,
         recent_canonicalize_deadline(),
@@ -6428,24 +6429,142 @@ fn load_recent_files_from_within(
     deadline: Instant,
     registry: &RecentCanonicalizeRegistry,
     canonicalize: &RecentCanonicalizer,
-) -> Vec<String> {
+) -> Vec<PathBuf> {
     let Ok(text) = read_store_text(path) else {
         return Vec::new();
     };
     // Lenient per-element parse: the previous whole-document
-    // `Vec<String>` deserialize let ONE non-string element drop the
-    // entire list (`unwrap_or_default` -> empty). Keep the string
+    // deserialize let ONE undecodable element drop the entire
+    // list (`unwrap_or_default` -> empty). Keep the decodable
     // elements instead — the same blast-radius fix as
     // `parse_settings_lenient` (w10-settings-lenient-siblings-ftx).
-    let files: Vec<String> = parse_store_value(&text)
+    let files: Vec<PathBuf> = parse_store_value(&text)
         .and_then(|v| v.as_array().cloned())
-        .map(|arr| {
-            arr.into_iter()
-                .filter_map(|v| v.as_str().map(str::to_owned))
-                .collect()
-        })
+        .map(|arr| arr.iter().filter_map(recent_entry_from_json).collect())
         .unwrap_or_default();
     clean_recent_files_within(files, deadline, registry, canonicalize, false)
+}
+
+/// JSON spelling of one recent entry. UTF-8 paths keep the
+/// historical plain-string form, so existing stores load
+/// unchanged and ordinary entries never change format. A
+/// non-UTF-8 path (legal on Unix; an unpaired surrogate in a
+/// Windows name) cannot be a JSON string without mangling, so
+/// it is stored as a platform-tagged unit array —
+/// `{"unix": [<bytes>]}` on Unix, `{"windows": [<UTF-16
+/// units>]}` on Windows — the same encoding the launcher
+/// hotkey store uses, round-tripping verbatim on the platform
+/// that wrote it. A foreign tag (a store synced from another
+/// OS) does not decode here: the lenient load drops that entry
+/// and the lossy-store guard `.bak`-preserves the original
+/// before any save, rather than guessing at another
+/// platform's encoding or recording a U+FFFD-mangled namesake.
+fn recent_entry_to_json(path: &Path) -> serde_json::Value {
+    if let Some(text) = path.to_str() {
+        return serde_json::Value::String(text.to_string());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        serde_json::json!({ "unix": path.as_os_str().as_bytes() })
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        let units: Vec<u16> = path.as_os_str().encode_wide().collect();
+        serde_json::json!({ "windows": units })
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        // No non-UTF-8 path model on other platforms; the lossy
+        // spelling is the best available (unreachable in
+        // practice: `to_str` above already handled every
+        // representable name).
+        serde_json::Value::String(path.to_string_lossy().into_owned())
+    }
+}
+
+/// Upper bound on a tagged entry's unit count — far above any
+/// real path, so a hand-edited pathological array cannot make
+/// load allocate unboundedly.
+const MAX_RECENT_ENTRY_UNITS: usize = 1 << 20;
+
+/// Inverse of [`recent_entry_to_json`]: `None` for a
+/// wrong-typed value, a foreign platform tag, or an
+/// over-long/garbage unit array.
+fn recent_entry_from_json(value: &serde_json::Value) -> Option<PathBuf> {
+    if let Some(text) = value.as_str() {
+        return Some(PathBuf::from(text));
+    }
+    let map = value.as_object()?;
+    if map.len() != 1 {
+        return None;
+    }
+    // A padded platform tag (`{" unix ": [...]}`) is the same
+    // tag hand-edited; the lone key cannot be ambiguous.
+    let tagged = |tag: &str| {
+        map.get(tag).or_else(|| {
+            map.iter()
+                .find(|(key, _)| key.trim() == tag && key.as_str() != tag)
+                .map(|(_, value)| value)
+        })
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        let units = tagged("unix")?.as_array()?;
+        if units.len() > MAX_RECENT_ENTRY_UNITS {
+            return None;
+        }
+        let bytes: Option<Vec<u8>> = units
+            .iter()
+            .map(|u| u.as_u64().and_then(|n| u8::try_from(n).ok()))
+            .collect();
+        Some(PathBuf::from(std::ffi::OsString::from_vec(bytes?)))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStringExt;
+        let units = tagged("windows")?.as_array()?;
+        if units.len() > MAX_RECENT_ENTRY_UNITS {
+            return None;
+        }
+        let wide: Option<Vec<u16>> = units
+            .iter()
+            .map(|u| u.as_u64().and_then(|n| u16::try_from(n).ok()))
+            .collect();
+        Some(PathBuf::from(std::ffi::OsString::from_wide(&wide?)))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = tagged;
+        None
+    }
+}
+
+/// Whether an entry is blank (empty or whitespace-only) or
+/// carries an embedded NUL in its native spelling — never a
+/// real macro file either way. Judged on the native units so
+/// a non-UTF-8 name is not mistaken for blank/NUL through its
+/// lossy rendering.
+fn recent_entry_is_blank_or_nul(path: &Path) -> bool {
+    if path.as_os_str().is_empty() || path.to_str().is_some_and(|text| text.trim().is_empty()) {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        path.as_os_str().as_bytes().contains(&0)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        path.as_os_str().encode_wide().any(|u| u == 0)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        path.to_string_lossy().contains('\0')
+    }
 }
 
 /// Heal a trailing-separator spelling (`a.mcr/`, `a.mcr/.`,
@@ -6457,28 +6576,82 @@ fn load_recent_files_from_within(
 /// canonically and the pair held two slots. Roots keep their
 /// separator (`/`, `C:\`, a bare `//`): there it is the path.
 /// Purely lexical, probes nothing.
-fn heal_recent_spelling(entry: &str) -> &str {
-    let mut healed = entry;
-    loop {
-        if healed.len() > 1 && (healed.ends_with('/') || healed.ends_with('\\')) {
-            let trimmed = &healed[..healed.len() - 1];
-            // Keep a root's separator: all-separator (`//`), or a
-            // drive root (`C:` left behind by `C:\`).
-            if trimmed.chars().all(|c| c == '/' || c == '\\')
-                || (trimmed.len() == 2 && trimmed.as_bytes()[1] == b':')
-            {
-                break;
-            }
-            healed = trimmed;
-            continue;
-        }
-        if healed.len() > 2 && (healed.ends_with("/.") || healed.ends_with("\\.")) {
-            healed = &healed[..healed.len() - 2];
-            continue;
-        }
-        break;
+fn heal_recent_spelling(entry: &Path) -> PathBuf {
+    // Only the platform's own separators heal: off Windows a
+    // trailing backslash is a literal file-name character, and
+    // stripping it would retarget the entry at a different
+    // file. Work on native units so a non-UTF-8 name heals
+    // verbatim, never through its lossy rendering.
+    fn is_separator(unit: u32) -> bool {
+        unit == u32::from(b'/') || (cfg!(windows) && unit == u32::from(b'\\'))
     }
-    healed
+    fn heal_units(units: &mut Vec<u32>) {
+        loop {
+            if units.len() > 1 && is_separator(*units.last().unwrap()) {
+                let trimmed = &units[..units.len() - 1];
+                // Keep a root's separator: all-separator (`//`),
+                // or a drive root (`C:` left behind by `C:\\`).
+                if trimmed.iter().all(|&u| is_separator(u))
+                    || (trimmed.len() == 2 && trimmed[1] == u32::from(b':'))
+                {
+                    break;
+                }
+                units.pop();
+                continue;
+            }
+            if units.len() > 2
+                && *units.last().unwrap() == u32::from(b'.')
+                && is_separator(units[units.len() - 2])
+            {
+                let trimmed = &units[..units.len() - 2];
+                // A drive root's `.` (`C:\\.`) stays: healing it
+                // would leave the drive-relative `C:`.
+                if trimmed.len() == 2 && trimmed[1] == u32::from(b':') {
+                    break;
+                }
+                units.truncate(units.len() - 2);
+                continue;
+            }
+            break;
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+        let mut units: Vec<u32> = entry
+            .as_os_str()
+            .as_bytes()
+            .iter()
+            .map(|&b| u32::from(b))
+            .collect();
+        heal_units(&mut units);
+        let bytes: Vec<u8> = units.iter().map(|&u| u as u8).collect();
+        PathBuf::from(std::ffi::OsString::from_vec(bytes))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        let mut units: Vec<u32> = entry.as_os_str().encode_wide().map(u32::from).collect();
+        heal_units(&mut units);
+        let wide: Vec<u16> = units.iter().map(|&u| u as u16).collect();
+        PathBuf::from(std::ffi::OsString::from_wide(&wide))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        match entry.to_str() {
+            Some(text) => {
+                let mut units: Vec<u32> = text.chars().map(u32::from).collect();
+                heal_units(&mut units);
+                PathBuf::from(
+                    units
+                        .iter()
+                        .filter_map(|&u| char::from_u32(u))
+                        .collect::<String>(),
+                )
+            }
+            None => entry.to_path_buf(),
+        }
+    }
 }
 
 /// Drop blank entries, heal trailing-separator spellings, dedupe
@@ -6490,12 +6663,12 @@ fn heal_recent_spelling(entry: &str) -> &str {
 /// [`RecentCanonicalizeState`]): load/save dedupe must never drop
 /// an entry on a cached identity.
 fn clean_recent_files_within(
-    mut files: Vec<String>,
+    mut files: Vec<PathBuf>,
     deadline: Instant,
     registry: &RecentCanonicalizeRegistry,
     canonicalize: &RecentCanonicalizer,
     cached_fallback: bool,
-) -> Vec<String> {
+) -> Vec<PathBuf> {
     // `RecentFiles()` skips `IsNullOrEmpty` entries — a hand-edited
     // `[""]` must not produce a phantom menu row. Whitespace-only
     // entries are the same phantom (blank row, dead click): stored
@@ -6504,16 +6677,13 @@ fn clean_recent_files_within(
     // filesystem allows NUL in a path), and the missing-file prune
     // cannot drop it — probing it fails with an invalid-name
     // error, not `NotFound` — so it would hold a slot forever.
-    files.retain(|f| !f.trim().is_empty() && !f.contains('\0'));
+    files.retain(|f| !recent_entry_is_blank_or_nul(f));
     // Heal trailing-separator spellings before keying (see
     // [`heal_recent_spelling`]): the healed form canonicalises
     // onto its clean sibling instead of holding a second,
     // unopenable slot.
     for entry in &mut files {
-        let healed = heal_recent_spelling(entry);
-        if healed.len() != entry.len() {
-            *entry = healed.to_string();
-        }
+        *entry = heal_recent_spelling(entry);
     }
     // A hand-edited list can repeat a path; duplicates waste menu
     // slots and break `add_recent_file`'s uniqueness assumption.
@@ -6535,7 +6705,7 @@ fn clean_recent_files_within(
     // store, or a share that ate it), the remaining entries key
     // lexically instead of probing the filesystem further (or,
     // for the lossy check, by their cached canonical path).
-    let mut deduped: Vec<String> = Vec::with_capacity(MAX_RECENT_FILES);
+    let mut deduped: Vec<PathBuf> = Vec::with_capacity(MAX_RECENT_FILES);
     let mut deduped_keys: Vec<RecentPathKey> = Vec::with_capacity(MAX_RECENT_FILES);
     for chunk in files.chunks(MAX_RECENT_FILES) {
         if deduped.len() >= MAX_RECENT_FILES {
@@ -6562,7 +6732,7 @@ fn clean_recent_files_within(
     deduped
 }
 
-pub fn save_recent_files(files: &[String]) -> io::Result<()> {
+pub fn save_recent_files(files: &[PathBuf]) -> io::Result<()> {
     save_recent_files_within(
         files,
         recent_canonicalize_deadline(),
@@ -6572,7 +6742,7 @@ pub fn save_recent_files(files: &[String]) -> io::Result<()> {
 }
 
 fn save_recent_files_within(
-    files: &[String],
+    files: &[PathBuf],
     deadline: Instant,
     registry: &RecentCanonicalizeRegistry,
     canonicalize: &RecentCanonicalizer,
@@ -6604,7 +6774,7 @@ fn save_recent_files_within(
     }
 }
 
-pub fn save_recent_files_to(path: &Path, files: &[String]) -> io::Result<()> {
+pub fn save_recent_files_to(path: &Path, files: &[PathBuf]) -> io::Result<()> {
     save_recent_files_to_within(
         path,
         files,
@@ -6616,7 +6786,7 @@ pub fn save_recent_files_to(path: &Path, files: &[String]) -> io::Result<()> {
 
 fn save_recent_files_to_within(
     path: &Path,
-    files: &[String],
+    files: &[PathBuf],
     deadline: Instant,
     registry: &RecentCanonicalizeRegistry,
     canonicalize: &RecentCanonicalizer,
@@ -6633,7 +6803,7 @@ fn save_recent_files_to_within(
 /// a lossy/corrupt on-disk document first.
 fn write_recent_files_to_within(
     path: &Path,
-    files: &[String],
+    files: &[PathBuf],
     deadline: Instant,
     registry: &RecentCanonicalizeRegistry,
     canonicalize: &RecentCanonicalizer,
@@ -6657,8 +6827,10 @@ fn write_recent_files_to_within(
     } else {
         preserve_corrupt_store(path, StoreShape::Array);
     }
-    let json =
-        serde_json::to_string(files).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let json = serde_json::to_string(&serde_json::Value::Array(
+        files.iter().map(|f| recent_entry_to_json(f)).collect(),
+    ))
+    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     write_json_atomic_within(
         path,
         &json,
@@ -6788,8 +6960,8 @@ fn recent_file_identity(path: &Path) -> Option<(u64, u64)> {
     }
 }
 
-fn lexical_recent_key(p: &str) -> RecentPathKey {
-    RecentPathKey::Lexical(recent_path_components(Path::new(p)))
+fn lexical_recent_key(p: &Path) -> RecentPathKey {
+    RecentPathKey::Lexical(recent_path_components(p))
 }
 
 fn recent_path_components(p: &Path) -> Vec<std::ffi::OsString> {
@@ -6880,22 +7052,22 @@ pub fn same_recent_path(a: &Path, b: &Path) -> bool {
 /// file's name. Only a renamed file symlink does not, and no
 /// lexical signal can spot that one. Used by the lossy check
 /// alone to order its probes (see [`recent_path_keys_bounded`]).
-fn recent_alias_candidates(spellings: &[String]) -> Vec<bool> {
-    let mut by_name: HashMap<String, Vec<&str>> = HashMap::new();
+fn recent_alias_candidates(spellings: &[PathBuf]) -> Vec<bool> {
+    let mut by_name: HashMap<String, Vec<&Path>> = HashMap::new();
     for spelling in spellings {
-        if let Some(name) = Path::new(spelling).file_name() {
+        if let Some(name) = spelling.file_name() {
             let distinct = by_name
                 .entry(name.to_string_lossy().to_lowercase())
                 .or_default();
-            if !distinct.contains(&spelling.as_str()) {
-                distinct.push(spelling.as_str());
+            if !distinct.contains(&spelling.as_path()) {
+                distinct.push(spelling.as_path());
             }
         }
     }
     spellings
         .iter()
         .map(|spelling| {
-            Path::new(spelling).file_name().is_some_and(|name| {
+            spelling.file_name().is_some_and(|name| {
                 by_name
                     .get(&name.to_string_lossy().to_lowercase())
                     .is_some_and(|distinct| distinct.len() > 1)
@@ -6982,8 +7154,8 @@ const RECENT_CANONICAL_CACHE_MAX: usize = 64;
 /// caching that would blind the check to a file created since.
 #[derive(Default)]
 struct RecentCanonicalizeState {
-    timed_out: HashMap<String, RecentCanonicalizeSkip>,
-    canonical: HashMap<String, RecentPathKey>,
+    timed_out: HashMap<PathBuf, RecentCanonicalizeSkip>,
+    canonical: HashMap<PathBuf, RecentPathKey>,
 }
 
 type RecentCanonicalizeRegistry = Mutex<Option<RecentCanonicalizeState>>;
@@ -7006,7 +7178,7 @@ enum RecentCanonicalizeMsg {
 /// The canonicaliser seam: the real filesystem one in production,
 /// a slow stub in tests. Shared (`Arc`) so one record operation
 /// can hand the same canonicaliser to its load/add/save phases.
-type RecentCanonicalizer = Arc<dyn Fn(&str) -> Option<PathBuf> + Send + Sync>;
+type RecentCanonicalizer = Arc<dyn Fn(&Path) -> Option<PathBuf> + Send + Sync>;
 
 fn recent_fs_canonicalizer() -> RecentCanonicalizer {
     Arc::new(|p| fs::canonicalize(p).ok())
@@ -7062,7 +7234,7 @@ fn recent_canonicalize_deadline() -> Instant {
 /// normalisation alike. Load/add never take either defence, so
 /// their dedupe semantics and probe order are unchanged.
 fn recent_path_keys_bounded(
-    spellings: &[String],
+    spellings: &[PathBuf],
     budget: Duration,
     registry: &RecentCanonicalizeRegistry,
     canonicalize: RecentCanonicalizer,
@@ -7080,8 +7252,8 @@ fn recent_path_keys_bounded(
     // keys (identical spellings canonicalise once). Spellings
     // still inside their skip window are left lexical.
     let now = Instant::now();
-    let mut work: Vec<(String, Vec<usize>, Arc<AtomicBool>)> = Vec::new();
-    let mut work_pos: HashMap<&str, usize> = HashMap::new();
+    let mut work: Vec<(PathBuf, Vec<usize>, Arc<AtomicBool>)> = Vec::new();
+    let mut work_pos: HashMap<&Path, usize> = HashMap::new();
     {
         let mut state = recent_canonicalize_state(registry);
         let state = state.get_or_insert_with(RecentCanonicalizeState::default);
@@ -7103,13 +7275,13 @@ fn recent_path_keys_bounded(
         }
         for idx in order {
             let spelling = &spellings[idx];
-            if state.timed_out.contains_key(spelling.as_str()) {
+            if state.timed_out.contains_key(spelling.as_path()) {
                 continue;
             }
-            match work_pos.get(spelling.as_str()) {
+            match work_pos.get(spelling.as_path()) {
                 Some(&pos) => work[pos].1.push(idx),
                 None => {
-                    work_pos.insert(spelling.as_str(), work.len());
+                    work_pos.insert(spelling.as_path(), work.len());
                     work.push((
                         spelling.clone(),
                         vec![idx],
@@ -7158,7 +7330,7 @@ fn recent_path_keys_bounded(
     let mut budget_expired = false;
     // Successful resolutions, written to the canonical cache
     // once the batch settles (one lock, not one per spelling).
-    let mut newly_canonical: Vec<(String, RecentPathKey)> = Vec::new();
+    let mut newly_canonical: Vec<(PathBuf, RecentPathKey)> = Vec::new();
     while done < work.len() {
         let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
             budget_expired = true;
@@ -7231,7 +7403,7 @@ fn recent_path_keys_bounded(
 /// sibling it aliases. Probes nothing, so it is safe past the
 /// deadline and inside a skip window.
 fn apply_recent_lossy_fallback(
-    spellings: &[String],
+    spellings: &[PathBuf],
     resolved: &[bool],
     registry: &RecentCanonicalizeRegistry,
     cached_fallback: bool,
@@ -7248,13 +7420,13 @@ fn apply_recent_lossy_fallback(
             let state = recent_canonicalize_state(registry);
             state
                 .as_ref()
-                .and_then(|state| state.canonical.get(spelling.as_str()).cloned())
+                .and_then(|state| state.canonical.get(spelling.as_path()).cloned())
         };
         if let Some(cached_key) = cached {
             keys[idx] = cached_key;
             continue;
         }
-        let normalised = normalised_recent_components(Path::new(spelling));
+        let normalised = normalised_recent_components(spelling);
         let adopted = keys.iter().enumerate().find_map(|(other, key)| {
             if other == idx {
                 return None;
@@ -7274,7 +7446,7 @@ fn apply_recent_lossy_fallback(
 /// - present at index `idx > 0`: **swap** slots 0 and `idx`;
 /// - absent: appended at the end, or — when the list is full — the last
 ///   entry is dropped and the path inserted at index 0.
-pub fn add_recent_file(files: &mut Vec<String>, path: &str) {
+pub fn add_recent_file(files: &mut Vec<PathBuf>, path: &Path) {
     add_recent_file_within(
         files,
         path,
@@ -7285,8 +7457,8 @@ pub fn add_recent_file(files: &mut Vec<String>, path: &str) {
 }
 
 fn add_recent_file_within(
-    files: &mut Vec<String>,
-    path: &str,
+    files: &mut Vec<PathBuf>,
+    path: &Path,
     deadline: Instant,
     registry: &RecentCanonicalizeRegistry,
     canonicalize: &RecentCanonicalizer,
@@ -7294,7 +7466,7 @@ fn add_recent_file_within(
     // A blank (or NUL-bearing) path is never a real macro file;
     // recording one would surface a phantom menu row until the
     // next load cleans it.
-    if path.trim().is_empty() || path.contains('\0') {
+    if recent_entry_is_blank_or_nul(path) {
         return;
     }
     // Heal trailing-separator spellings (see
@@ -7303,18 +7475,15 @@ fn add_recent_file_within(
     // nor keys apart from its clean sibling.
     let path = heal_recent_spelling(path);
     for entry in files.iter_mut() {
-        let healed = heal_recent_spelling(entry);
-        if healed.len() != entry.len() {
-            *entry = healed.to_string();
-        }
+        *entry = heal_recent_spelling(entry);
     }
     // One bounded batch for the new spelling plus every stored
     // one: a dead-share entry already in the list must not hang
     // recording the file the user just opened (the per-entry
     // synchronous canonicalise this replaces did exactly that,
     // once per stored spelling, on every open).
-    let mut spellings: Vec<String> = Vec::with_capacity(files.len() + 1);
-    spellings.push(path.to_string());
+    let mut spellings: Vec<PathBuf> = Vec::with_capacity(files.len() + 1);
+    spellings.push(path.clone());
     spellings.extend(files.iter().cloned());
     let budget = deadline.saturating_duration_since(Instant::now());
     let keys = recent_path_keys_bounded(
@@ -7341,8 +7510,7 @@ fn add_recent_file_within(
         let mut seen: Vec<&RecentPathKey> = Vec::with_capacity(files.len());
         let mut keep: Vec<bool> = Vec::with_capacity(files.len());
         for (entry, entry_key) in files.iter().zip(existing_keys.iter()) {
-            let duplicate =
-                entry.trim().is_empty() || entry.contains('\0') || seen.contains(&entry_key);
+            let duplicate = recent_entry_is_blank_or_nul(entry) || seen.contains(&entry_key);
             if !duplicate {
                 seen.push(entry_key);
             }
@@ -7371,9 +7539,9 @@ fn add_recent_file_within(
         None => {
             if files.len() >= MAX_RECENT_FILES {
                 files.pop();
-                files.insert(0, path.to_string());
+                files.insert(0, path);
             } else {
-                files.push(path.to_string());
+                files.push(path);
             }
         }
     }
@@ -7394,7 +7562,7 @@ fn add_recent_file_within(
 /// [`recent_document_is_lossy_within`] for the residual). A
 /// blank `path` records nothing but still saves, matching the
 /// previous add-then-save sequence.
-pub fn add_and_save_recent_file(files: &mut Vec<String>, path: &str) -> io::Result<()> {
+pub fn add_and_save_recent_file(files: &mut Vec<PathBuf>, path: &Path) -> io::Result<()> {
     let deadline = recent_canonicalize_deadline();
     let canonicalize = recent_fs_canonicalizer();
     add_recent_file_within(
@@ -7416,7 +7584,7 @@ pub fn add_and_save_recent_file(files: &mut Vec<String>, path: &str) -> io::Resu
 /// under one shared canonicalisation deadline (see
 /// [`add_and_save_recent_file`]). I/O errors are swallowed like
 /// the specified `AddRecent` (the in-memory list is still updated).
-pub fn record_recent_file(path: &str) {
+pub fn record_recent_file(path: &Path) {
     let deadline = recent_canonicalize_deadline();
     let canonicalize = recent_fs_canonicalizer();
     let mut files =
@@ -7941,13 +8109,13 @@ fn import_windows_registry_license() -> Option<LicenseRecord> {
 }
 
 /// `RecentFiles.SaveToRegistry` — deletes `RecentFile1..5` then writes
-/// the current entries in order (`SetValue(name, string)` -> REG_SZ).
+/// the current entries in order (REG_SZ, raw wide units).
 /// The C# body deletes-then-sets each slot inside one loop and then
 /// sets them all again; the net effect is exactly "clear all five,
 /// write the list". No-op off Windows or when the key can't be created
 /// (same best-effort policy as `export_windows_launcher_hotkeys`).
 #[cfg(windows)]
-pub fn export_windows_recent_files(files: &[String]) {
+pub fn export_windows_recent_files(files: &[PathBuf]) {
     let Ok((key, _)) =
         winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER).create_subkey(REGISTRY_SUBKEY)
     else {
@@ -7957,28 +8125,32 @@ pub fn export_windows_recent_files(files: &[String]) {
         let _ = key.delete_value(format!("RecentFile{i}"));
     }
     for (i, file) in files.iter().take(MAX_RECENT_FILES).enumerate() {
-        let _ = key.set_value(format!("RecentFile{}", i + 1), file);
+        // Raw wide units, never through a lossy `String`, so a
+        // name with unpaired surrogates survives verbatim (same
+        // treatment as the launcher hotkey paths).
+        let raw = winreg::RegValue {
+            bytes: crate::single_instance::reg_sz_bytes_from_wide_units(
+                std::os::windows::ffi::OsStrExt::encode_wide(file.as_os_str()),
+            ),
+            vtype: winreg::enums::REG_SZ,
+        };
+        let _ = key.set_raw_value(format!("RecentFile{}", i + 1), &raw);
     }
 }
 
 #[cfg(not(windows))]
-pub fn export_windows_recent_files(_files: &[String]) {}
+pub fn export_windows_recent_files(_files: &[PathBuf]) {}
 
 /// `RecentFiles.LoadFromRegistry` — `RecentFile1..5` in order, empties
 /// skipped, cap [`MAX_RECENT_FILES`].
 #[cfg(windows)]
-fn import_windows_registry_recent_files() -> Vec<String> {
+fn import_windows_registry_recent_files() -> Vec<PathBuf> {
     let Some(key) = registry_key() else {
         return Vec::new();
     };
     (1..=MAX_RECENT_FILES as u32)
-        .filter_map(|i| {
-            // Same tolerant divergence as Hotkey{n}path above: C#
-            // `GetValue(...).ToString()` accepts non-string values.
-            key.get_value::<String, _>(&format!("RecentFile{i}"))
-                .ok()
-                .filter(|s| !s.is_empty())
-        })
+        .map(|i| reg_path_value(&key, &format!("RecentFile{i}")))
+        .filter(|path| !path.as_os_str().is_empty())
         .collect()
 }
 
@@ -7986,6 +8158,12 @@ fn import_windows_registry_recent_files() -> Vec<String> {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    /// Recent entries as paths, for asserting/constructing the
+    /// `Vec<PathBuf>` recent list from plain spellings.
+    fn recent_paths(paths: &[&str]) -> Vec<PathBuf> {
+        paths.iter().map(PathBuf::from).collect()
+    }
 
     fn temp_file(name: &str) -> PathBuf {
         // `name` must be unique per test: the dir is keyed on it so
@@ -8100,7 +8278,7 @@ mod tests {
         // Recent (array shape) and license (object shape) alike.
         let path = temp_file("corrupt-bak-recent");
         fs::write(&path, b"[\"/a.mcr\", \"/b.mcr\"").unwrap();
-        save_recent_files_to(&path, &["/c.mcr".to_string()]).unwrap();
+        save_recent_files_to(&path, &["/c.mcr".into()]).unwrap();
         assert_eq!(
             fs::read(path.with_file_name("data.json.bak")).unwrap(),
             b"[\"/a.mcr\", \"/b.mcr\""
@@ -8205,7 +8383,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             load_recent_files_from(&path),
-            ["/a\u{fffd}.mcr", "/b\u{fffd}A.mcr", "/c\u{1f600}.mcr"]
+            recent_paths(&["/a\u{fffd}.mcr", "/b\u{fffd}A.mcr", "/c\u{1f600}.mcr"])
         );
     }
 
@@ -8217,10 +8395,16 @@ mod tests {
 
         let path = temp_file("salvage-recent");
         fs::write(&path, b"[\"/a.mcr\", \"/b.mcr\",]").unwrap();
-        assert_eq!(load_recent_files_from(&path), ["/a.mcr", "/b.mcr"]);
+        assert_eq!(
+            load_recent_files_from(&path),
+            recent_paths(&["/a.mcr", "/b.mcr"])
+        );
         // Truncated array (missing `]`).
         fs::write(&path, b"[\"/a.mcr\", \"/b.mcr\"").unwrap();
-        assert_eq!(load_recent_files_from(&path), ["/a.mcr", "/b.mcr"]);
+        assert_eq!(
+            load_recent_files_from(&path),
+            recent_paths(&["/a.mcr", "/b.mcr"])
+        );
     }
 
     #[test]
@@ -8257,7 +8441,7 @@ mod tests {
         // Array stores salvage their first document too.
         let path = temp_file("salvage-concat-recent");
         fs::write(&path, b"[\"/a.mcr\"]\n[\"/b.mcr\"]").unwrap();
-        assert_eq!(load_recent_files_from(&path), ["/a.mcr"]);
+        assert_eq!(load_recent_files_from(&path), recent_paths(&["/a.mcr"]));
 
         // A first document that never completes keeps the old
         // whole-document fallback: do not jump to the second
@@ -8499,7 +8683,7 @@ mod tests {
         let original = br#"["/a.mcr",123,"/a.mcr","/b.mcr","/c.mcr","/d.mcr","/e.mcr","/f.mcr"]"#;
         fs::write(&path, original).unwrap();
         let files = load_recent_files_from(&path);
-        assert_eq!(files, ["/a.mcr", "/b.mcr", "/c.mcr", "/d.mcr", "/e.mcr"]);
+        assert_eq!(files, recent_paths(&["/a.mcr", "/b.mcr", "/c.mcr", "/d.mcr", "/e.mcr"]));
         save_recent_files_to(&path, &files).unwrap();
         assert_eq!(
             fs::read(path.with_file_name("data.json.bak")).unwrap(),
@@ -8659,13 +8843,12 @@ mod tests {
         fs::write(&path, serde_json::to_string(&entries).unwrap()).unwrap();
         assert_eq!(
             load_recent_files_from(&path),
-            vec![
+            recent_paths(&[
                 "/macros/m0.mcr",
                 "/macros/m1.mcr",
                 "/macros/m2.mcr",
                 "/macros/m3.mcr",
-                "/macros/m4.mcr"
-            ]
+                "/macros/m4.mcr"])
         );
         // Duplicates before the cap still yield the first five unique.
         fs::write(
@@ -8675,7 +8858,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             load_recent_files_from(&path),
-            vec!["/a.mcr", "/b.mcr", "/c.mcr", "/d.mcr", "/e.mcr"]
+            recent_paths(&["/a.mcr", "/b.mcr", "/c.mcr", "/d.mcr", "/e.mcr"])
         );
     }
 
@@ -8703,7 +8886,7 @@ mod tests {
         // Same for the sibling stores (recent / license).
         let path = temp_file("bom-recent");
         fs::write(&path, b"\xef\xbb\xbf[\"/a.mcr\"]").unwrap();
-        assert_eq!(load_recent_files_from(&path), ["/a.mcr"]);
+        assert_eq!(load_recent_files_from(&path), recent_paths(&["/a.mcr"]));
         let path = temp_file("bom-license");
         fs::write(&path, b"\xef\xbb\xbf{\"Email\":\"a@b.c\"}").unwrap();
         assert_eq!(load_license_from(&path).email, "a@b.c");
@@ -8801,7 +8984,10 @@ mod tests {
     fn recent_files_dedupe_on_load() {
         let path = temp_file("recent-dedupe");
         fs::write(&path, br#"["/a.mcr","/a.mcr","/b.mcr","/a.mcr"]"#).unwrap();
-        assert_eq!(load_recent_files_from(&path), ["/a.mcr", "/b.mcr"]);
+        assert_eq!(
+            load_recent_files_from(&path),
+            recent_paths(&["/a.mcr", "/b.mcr"])
+        );
     }
 
     #[test]
@@ -8813,7 +8999,10 @@ mod tests {
         // paths, so a whitespace-only string is never a real file.
         let path = temp_file("recent-whitespace");
         fs::write(&path, "[\"   \",\"/a.mcr\",\"\\t\",\"/b.mcr\"]").unwrap();
-        assert_eq!(load_recent_files_from(&path), ["/a.mcr", "/b.mcr"]);
+        assert_eq!(
+            load_recent_files_from(&path),
+            recent_paths(&["/a.mcr", "/b.mcr"])
+        );
     }
 
     #[test]
@@ -8832,23 +9021,26 @@ mod tests {
             "[\"/macros/a\\u0000b.mcr\",\"/a.mcr\",\"\\u0000\",\"/b.mcr\"]",
         )
         .unwrap();
-        assert_eq!(load_recent_files_from(&path), ["/a.mcr", "/b.mcr"]);
+        assert_eq!(
+            load_recent_files_from(&path),
+            recent_paths(&["/a.mcr", "/b.mcr"])
+        );
 
         let saved = temp_file("recent-nul-save");
         save_recent_files_to(
             &saved,
-            &["/macros/a\0b.mcr".to_string(), "/a.mcr".to_string()],
+            &["/macros/a\0b.mcr".into(), "/a.mcr".into()],
         )
         .unwrap();
-        assert_eq!(load_recent_files_from(&saved), ["/a.mcr"]);
+        assert_eq!(load_recent_files_from(&saved), recent_paths(&["/a.mcr"]));
 
         // Recording a NUL spelling records nothing, and recording
         // a real file drops a NUL entry already in the list.
-        let mut files = vec!["/macros/a\0b.mcr".to_string(), "/a.mcr".to_string()];
-        add_recent_file(&mut files, "/macros/c\0d.mcr");
-        assert_eq!(files, ["/macros/a\0b.mcr", "/a.mcr"]);
-        add_recent_file(&mut files, "/b.mcr");
-        assert_eq!(files, ["/a.mcr", "/b.mcr"]);
+        let mut files = vec!["/macros/a\0b.mcr".into(), "/a.mcr".into()];
+        add_recent_file(&mut files, Path::new("/macros/c\0d.mcr"));
+        assert_eq!(files, recent_paths(&["/macros/a\0b.mcr", "/a.mcr"]));
+        add_recent_file(&mut files, Path::new("/b.mcr"));
+        assert_eq!(files, recent_paths(&["/a.mcr", "/b.mcr"]));
     }
 
     #[test]
@@ -8896,13 +9088,13 @@ mod tests {
         .unwrap();
         assert_eq!(
             load_recent_files_from(&path),
-            ["/macros/./a.mcr", "/macros//b.mcr"]
+            recent_paths(&["/macros/./a.mcr", "/macros//b.mcr"])
         );
         // Recording the clean spelling swaps the existing entry to
         // the front instead of appending a duplicate.
-        let mut files = vec!["/macros/x.mcr".to_string(), "/macros/./a.mcr".to_string()];
-        add_recent_file(&mut files, "/macros/a.mcr");
-        assert_eq!(files, ["/macros/./a.mcr", "/macros/x.mcr"]);
+        let mut files = vec!["/macros/x.mcr".into(), "/macros/./a.mcr".into()];
+        add_recent_file(&mut files, Path::new("/macros/a.mcr"));
+        assert_eq!(files, recent_paths(&["/macros/./a.mcr", "/macros/x.mcr"]));
     }
 
     #[cfg(unix)]
@@ -8945,12 +9137,12 @@ mod tests {
         ])
         .unwrap();
         fs::write(&store, json).unwrap();
-        assert_eq!(load_recent_files_from(&store), [via_link_dir.clone()]);
+        assert_eq!(load_recent_files_from(&store), [PathBuf::from(via_link_dir.clone())]);
 
         // Recording another spelling swaps the existing entry.
-        let mut files = vec!["/macros/x.mcr".to_string(), via_link_dir.clone()];
-        add_recent_file(&mut files, &real_s);
-        assert_eq!(files, [via_link_dir, "/macros/x.mcr".to_string()]);
+        let mut files = vec!["/macros/x.mcr".into(), PathBuf::from(via_link_dir.clone())];
+        add_recent_file(&mut files, Path::new(&real_s));
+        assert_eq!(files, vec![PathBuf::from(via_link_dir), PathBuf::from("/macros/x.mcr")]);
     }
 
     #[cfg(unix)]
@@ -8985,15 +9177,15 @@ mod tests {
 
         // Recording the other name swaps the existing entry to the
         // front instead of appending a second slot for one file.
-        let mut files = vec![other_s.clone(), link_s.clone()];
-        add_recent_file(&mut files, &real_s);
-        assert_eq!(files, [link_s.clone(), other_s]);
+        let mut files = vec![PathBuf::from(other_s.clone()), PathBuf::from(link_s.clone())];
+        add_recent_file(&mut files, Path::new(&real_s));
+        assert_eq!(files, vec![PathBuf::from(link_s.clone()), PathBuf::from(other_s)]);
 
         // The stored pair is lossy: saving the cleaned list first
         // preserves the original document as `.bak`.
         let pair = serde_json::to_string(&vec![link_s.clone(), real_s]).unwrap();
         fs::write(&store, &pair).unwrap();
-        save_recent_files_to(&store, &[link_s]).unwrap();
+        save_recent_files_to(&store, &[PathBuf::from(link_s)]).unwrap();
         let bak = PathBuf::from(format!("{}.bak", store.display()));
         assert_eq!(fs::read_to_string(&bak).unwrap(), pair);
     }
@@ -9031,15 +9223,15 @@ mod tests {
 
         // Recording the clean spelling swaps the healed entry to
         // the front instead of appending a duplicate slot.
-        let mut files = vec![other_s.clone(), format!("{real_s}//")];
-        add_recent_file(&mut files, &real_s);
-        assert_eq!(files, [real_s.clone(), other_s]);
+        let mut files = vec![PathBuf::from(other_s.clone()), PathBuf::from(format!("{real_s}//"))];
+        add_recent_file(&mut files, Path::new(&real_s));
+        assert_eq!(files, vec![PathBuf::from(real_s.clone()), PathBuf::from(other_s)]);
 
         // Recording a trailing-separator spelling stores the
         // healed, openable form.
-        let mut files: Vec<String> = Vec::new();
-        add_recent_file(&mut files, &format!("{real_s}/"));
-        assert_eq!(files, [real_s]);
+        let mut files: Vec<PathBuf> = Vec::new();
+        add_recent_file(&mut files, Path::new(&format!("{real_s}/")));
+        assert_eq!(files, [PathBuf::from(real_s)]);
     }
 
     #[test]
@@ -9054,11 +9246,11 @@ mod tests {
         save_recent_files_to(
             &store,
             &[
-                "/macros/a.mcr/".to_string(),
-                "/macros/b.mcr/.".to_string(),
-                "/macros/c.mcr//".to_string(),
-                "/".to_string(),
-                "C:\\".to_string(),
+                "/macros/a.mcr/".into(),
+                "/macros/b.mcr/.".into(),
+                "/macros/c.mcr//".into(),
+                "/".into(),
+                "C:\\".into(),
             ],
         )
         .unwrap();
@@ -9089,15 +9281,15 @@ mod tests {
         save_recent_files_to(
             &store,
             &[
-                "/macros/a.mcr/".to_string(),
-                "/macros/b.mcr".to_string(),
-                "/macros/a.mcr".to_string(),
-                "   ".to_string(),
-                "/macros/b.mcr/.".to_string(),
-                "/macros/c.mcr".to_string(),
-                "/macros/d.mcr".to_string(),
-                "/macros/e.mcr".to_string(),
-                "/macros/f.mcr".to_string(),
+                "/macros/a.mcr/".into(),
+                "/macros/b.mcr".into(),
+                "/macros/a.mcr".into(),
+                "   ".into(),
+                "/macros/b.mcr/.".into(),
+                "/macros/c.mcr".into(),
+                "/macros/d.mcr".into(),
+                "/macros/e.mcr".into(),
+                "/macros/f.mcr".into(),
             ],
         )
         .unwrap();
@@ -9131,7 +9323,7 @@ mod tests {
             .join("a.mcr")
             .to_string_lossy()
             .into_owned();
-        save_recent_files_to(&store, &[alias_s.clone(), real_s]).unwrap();
+        save_recent_files_to(&store, &[PathBuf::from(alias_s.clone()), PathBuf::from(real_s)]).unwrap();
         let raw: Vec<String> = serde_json::from_str(&fs::read_to_string(&store).unwrap()).unwrap();
         assert_eq!(raw, [alias_s]);
     }
@@ -9141,38 +9333,38 @@ mod tests {
         // A blank path must never become a phantom menu row, and the
         // list invariant (at most MAX_RECENT_FILES entries) holds
         // even if the caller hands over an over-cap list.
-        let mut files: Vec<String> = (0..MAX_RECENT_FILES + 2)
-            .map(|i| format!("/m{i}.mcr"))
+        let mut files: Vec<PathBuf> = (0..MAX_RECENT_FILES + 2)
+            .map(|i| PathBuf::from(format!("/m{i}.mcr")))
             .collect();
-        add_recent_file(&mut files, "   ");
+        add_recent_file(&mut files, Path::new("   "));
         assert_eq!(files.len(), MAX_RECENT_FILES + 2);
-        add_recent_file(&mut files, "/new.mcr");
+        add_recent_file(&mut files, Path::new("/new.mcr"));
         assert_eq!(files.len(), MAX_RECENT_FILES);
-        assert_eq!(files[0], "/new.mcr");
+        assert_eq!(files[0].as_path(), Path::new("/new.mcr"));
 
         // An over-cap entry past the cap is not a visible Recent
         // row, so recording it must behave like recording a new
         // path (drop the last visible entry, insert at the front)
         // — swapping it with slot 0 and only then truncating
         // evicted the most recent entry (`/m0.mcr`) instead.
-        let mut files: Vec<String> = (0..MAX_RECENT_FILES + 2)
-            .map(|i| format!("/m{i}.mcr"))
+        let mut files: Vec<PathBuf> = (0..MAX_RECENT_FILES + 2)
+            .map(|i| PathBuf::from(format!("/m{i}.mcr")))
             .collect();
-        add_recent_file(&mut files, "/m6.mcr");
+        add_recent_file(&mut files, Path::new("/m6.mcr"));
         assert_eq!(
             files,
-            ["/m6.mcr", "/m0.mcr", "/m1.mcr", "/m2.mcr", "/m3.mcr"]
+            recent_paths(&["/m6.mcr", "/m0.mcr", "/m1.mcr", "/m2.mcr", "/m3.mcr"])
         );
 
         // A visible entry in an over-cap list still swaps with
         // slot 0 exactly as in a capped list.
-        let mut files: Vec<String> = (0..MAX_RECENT_FILES + 2)
-            .map(|i| format!("/m{i}.mcr"))
+        let mut files: Vec<PathBuf> = (0..MAX_RECENT_FILES + 2)
+            .map(|i| PathBuf::from(format!("/m{i}.mcr")))
             .collect();
-        add_recent_file(&mut files, "/m2.mcr");
+        add_recent_file(&mut files, Path::new("/m2.mcr"));
         assert_eq!(
             files,
-            ["/m2.mcr", "/m1.mcr", "/m0.mcr", "/m3.mcr", "/m4.mcr"]
+            recent_paths(&["/m2.mcr", "/m1.mcr", "/m0.mcr", "/m3.mcr", "/m4.mcr"])
         );
     }
 
@@ -9184,20 +9376,20 @@ mod tests {
         // them out instead of persisting them again — and the
         // swap-to-front quirk then applies to the cleaned list.
         let mut files = vec![
-            "/macros/a.mcr".to_string(),
-            "/macros/./a.mcr".to_string(),
-            "   ".to_string(),
-            "/macros/b.mcr".to_string(),
+            "/macros/a.mcr".into(),
+            "/macros/./a.mcr".into(),
+            "   ".into(),
+            "/macros/b.mcr".into(),
         ];
-        add_recent_file(&mut files, "/macros/b.mcr");
-        assert_eq!(files, ["/macros/b.mcr", "/macros/a.mcr"]);
+        add_recent_file(&mut files, Path::new("/macros/b.mcr"));
+        assert_eq!(files, recent_paths(&["/macros/b.mcr", "/macros/a.mcr"]));
 
         // A trailing separator is the same spelling, not a second
         // entry; recording an unrelated file still cleans up, and
         // the kept entry is healed to the openable form.
-        let mut files = vec!["/macros/a.mcr/".to_string(), "/macros/a.mcr".to_string()];
-        add_recent_file(&mut files, "/macros/c.mcr");
-        assert_eq!(files, ["/macros/a.mcr", "/macros/c.mcr"]);
+        let mut files = vec!["/macros/a.mcr/".into(), "/macros/a.mcr".into()];
+        add_recent_file(&mut files, Path::new("/macros/c.mcr"));
+        assert_eq!(files, recent_paths(&["/macros/a.mcr", "/macros/c.mcr"]));
     }
 
     #[cfg(unix)]
@@ -9220,9 +9412,13 @@ mod tests {
             .to_string_lossy()
             .into_owned();
         let real_s = real.to_string_lossy().into_owned();
-        let mut files = vec![via_dotdot.clone(), real_s, "/macros/x.mcr".to_string()];
-        add_recent_file(&mut files, "/macros/x.mcr");
-        assert_eq!(files, ["/macros/x.mcr".to_string(), via_dotdot]);
+        let mut files = vec![
+            PathBuf::from(via_dotdot.clone()),
+            PathBuf::from(real_s),
+            "/macros/x.mcr".into(),
+        ];
+        add_recent_file(&mut files, Path::new("/macros/x.mcr"));
+        assert_eq!(files, vec![PathBuf::from("/macros/x.mcr"), PathBuf::from(via_dotdot)]);
     }
 
     #[test]
@@ -9256,20 +9452,17 @@ mod tests {
         // next call neither pays the budget again nor parks
         // another worker thread in the dead filesystem.
         let registry: RecentCanonicalizeRegistry = Mutex::new(None);
-        let spellings: Vec<String> = ["fast-a", "slow", "fast-b"]
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
+        let spellings: Vec<PathBuf> = recent_paths(&["fast-a", "slow", "fast-b"]);
         let started = Instant::now();
         let keys = recent_path_keys_bounded(
             &spellings,
             Duration::from_millis(250),
             &registry,
             Arc::new(|p| {
-                if p == "slow" {
+                if p == Path::new("slow") {
                     std::thread::sleep(Duration::from_secs(3));
                 }
-                Some(PathBuf::from(format!("/canonical/{p}")))
+                Some(PathBuf::from(format!("/canonical/{}", p.display())))
             }),
             false,
         );
@@ -9282,16 +9475,16 @@ mod tests {
             keys[0],
             RecentPathKey::Canonical(PathBuf::from("/canonical/fast-a"), None)
         );
-        assert_eq!(keys[1], lexical_recent_key("slow"));
+        assert_eq!(keys[1], lexical_recent_key(Path::new("slow")));
         // Behind the stuck spelling: never attempted, lexical for
         // now — but not poisoned in the registry.
-        assert_eq!(keys[2], lexical_recent_key("fast-b"));
+        assert_eq!(keys[2], lexical_recent_key(Path::new("fast-b")));
         {
             let registry = registry.lock().unwrap();
             let registry = registry.as_ref().unwrap();
-            assert!(registry.timed_out.contains_key("slow"));
-            assert!(!registry.timed_out.contains_key("fast-b"));
-            assert!(!registry.timed_out.contains_key("fast-a"));
+            assert!(registry.timed_out.contains_key(Path::new("slow")));
+            assert!(!registry.timed_out.contains_key(Path::new("fast-b")));
+            assert!(!registry.timed_out.contains_key(Path::new("fast-a")));
         }
 
         // Next call: the stuck spelling is skipped without probing
@@ -9304,8 +9497,8 @@ mod tests {
             Duration::from_secs(5),
             &registry,
             Arc::new(move |p| {
-                probed_in_worker.lock().unwrap().push(p.to_string());
-                Some(PathBuf::from(format!("/canonical/{p}")))
+                probed_in_worker.lock().unwrap().push(p.to_string_lossy().into_owned());
+                Some(PathBuf::from(format!("/canonical/{}", p.display())))
             }),
             false,
         );
@@ -9313,7 +9506,7 @@ mod tests {
             *probed.lock().unwrap(),
             ["fast-a".to_string(), "fast-b".to_string()]
         );
-        assert_eq!(keys[1], lexical_recent_key("slow"));
+        assert_eq!(keys[1], lexical_recent_key(Path::new("slow")));
         assert_eq!(
             keys[2],
             RecentPathKey::Canonical(PathBuf::from("/canonical/fast-b"), None)
@@ -9328,7 +9521,7 @@ mod tests {
         // zero budget probes nothing at all.
         let registry: RecentCanonicalizeRegistry = Mutex::new(Some(RecentCanonicalizeState {
             timed_out: HashMap::from([(
-                "back".to_string(),
+                PathBuf::from("back"),
                 RecentCanonicalizeSkip {
                     retry_at: Instant::now() - Duration::from_secs(1),
                     worker_done: Arc::new(AtomicBool::new(true)),
@@ -9336,10 +9529,7 @@ mod tests {
             )]),
             canonical: HashMap::new(),
         }));
-        let spellings: Vec<String> = ["back", "missing", "missing", "/macros/./missing"]
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
+        let spellings: Vec<PathBuf> = recent_paths(&["back", "missing", "missing", "/macros/./missing"]);
         let probed: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let probed_in_worker = Arc::clone(&probed);
         let keys = recent_path_keys_bounded(
@@ -9347,8 +9537,8 @@ mod tests {
             Duration::from_secs(5),
             &registry,
             Arc::new(move |p| {
-                probed_in_worker.lock().unwrap().push(p.to_string());
-                (p == "back").then(|| PathBuf::from("/canonical/back"))
+                probed_in_worker.lock().unwrap().push(p.to_string_lossy().into_owned());
+                (p == Path::new("back")).then(|| PathBuf::from("/canonical/back"))
             }),
             false,
         );
@@ -9364,7 +9554,7 @@ mod tests {
             keys[0],
             RecentPathKey::Canonical(PathBuf::from("/canonical/back"), None)
         );
-        assert_eq!(keys[1], lexical_recent_key("missing"));
+        assert_eq!(keys[1], lexical_recent_key(Path::new("missing")));
         assert_eq!(keys[1], keys[2]);
 
         let keys = recent_path_keys_bounded(
@@ -9389,7 +9579,7 @@ mod tests {
         use std::sync::Condvar;
         let gate: Arc<(Mutex<bool>, Condvar)> = Arc::new((Mutex::new(false), Condvar::new()));
         let registry: RecentCanonicalizeRegistry = Mutex::new(None);
-        let spellings: Vec<String> = vec!["slow".to_string()];
+        let spellings: Vec<PathBuf> = recent_paths(&["slow"]);
 
         // First probe parks on the gate and times out.
         let gate_in_worker = Arc::clone(&gate);
@@ -9403,11 +9593,11 @@ mod tests {
                 while !*released {
                     released = cvar.wait(released).unwrap();
                 }
-                Some(PathBuf::from(format!("/canonical/{p}")))
+                Some(PathBuf::from(format!("/canonical/{}", p.display())))
             }),
             false,
         );
-        assert_eq!(keys[0], lexical_recent_key("slow"));
+        assert_eq!(keys[0], lexical_recent_key(Path::new("slow")));
 
         // Expire the skip TTL while the worker is still parked.
         let worker_done = {
@@ -9416,7 +9606,7 @@ mod tests {
                 .as_mut()
                 .unwrap()
                 .timed_out
-                .get_mut("slow")
+                .get_mut(Path::new("slow"))
                 .expect("timed-out spelling recorded");
             skip.retry_at = Instant::now() - Duration::from_secs(1);
             Arc::clone(&skip.worker_done)
@@ -9428,19 +9618,19 @@ mod tests {
         // while other spellings still resolve normally.
         let probed: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let probed_in_worker = Arc::clone(&probed);
-        let spellings: Vec<String> = vec!["slow".to_string(), "fast".to_string()];
+        let spellings: Vec<PathBuf> = recent_paths(&["slow", "fast"]);
         let keys = recent_path_keys_bounded(
             &spellings,
             Duration::from_secs(5),
             &registry,
             Arc::new(move |p| {
-                probed_in_worker.lock().unwrap().push(p.to_string());
-                Some(PathBuf::from(format!("/canonical/{p}")))
+                probed_in_worker.lock().unwrap().push(p.to_string_lossy().into_owned());
+                Some(PathBuf::from(format!("/canonical/{}", p.display())))
             }),
             false,
         );
         assert_eq!(*probed.lock().unwrap(), ["fast".to_string()]);
-        assert_eq!(keys[0], lexical_recent_key("slow"));
+        assert_eq!(keys[0], lexical_recent_key(Path::new("slow")));
         assert_eq!(
             keys[1],
             RecentPathKey::Canonical(PathBuf::from("/canonical/fast"), None)
@@ -9462,7 +9652,7 @@ mod tests {
             &spellings,
             Duration::from_secs(5),
             &registry,
-            Arc::new(|p| Some(PathBuf::from(format!("/canonical/{p}")))),
+            Arc::new(|p| Some(PathBuf::from(format!("/canonical/{}", p.display())))),
             false,
         );
         assert_eq!(
@@ -9486,21 +9676,21 @@ mod tests {
         let registry: RecentCanonicalizeRegistry = Mutex::new(None);
         let probed: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let probed_in_worker = Arc::clone(&probed);
-        let canonicalize: RecentCanonicalizer = Arc::new(move |p: &str| {
-            probed_in_worker.lock().unwrap().push(p.to_string());
-            if p.starts_with("dead") {
+        let canonicalize: RecentCanonicalizer = Arc::new(move |p: &Path| {
+            probed_in_worker.lock().unwrap().push(p.to_string_lossy().into_owned());
+            if p.to_str().is_some_and(|s| s.starts_with("dead")) {
                 std::thread::sleep(Duration::from_secs(3));
             }
-            Some(PathBuf::from(format!("/canonical/{p}")))
+            Some(PathBuf::from(format!("/canonical/{}", p.display())))
         });
         // On-disk store the save's lossy check will re-read.
         let store = temp_file("recent-record-budget");
         fs::write(&store, r#"["dead-a","dead-b"]"#).unwrap();
 
-        let mut files: Vec<String> = vec!["dead-a".to_string(), "dead-b".to_string()];
+        let mut files: Vec<PathBuf> = vec!["dead-a".into(), "dead-b".into()];
         let deadline = Instant::now() + Duration::from_millis(300);
         let started = Instant::now();
-        add_recent_file_within(&mut files, "new", deadline, &registry, &canonicalize);
+        add_recent_file_within(&mut files, Path::new("new"), deadline, &registry, &canonicalize);
         save_recent_files_to_within(&store, &files, deadline, &registry, &canonicalize).unwrap();
         assert!(
             started.elapsed() < Duration::from_millis(900),
@@ -9516,12 +9706,12 @@ mod tests {
         {
             let registry = registry.lock().unwrap();
             let registry = registry.as_ref().unwrap();
-            assert!(registry.timed_out.contains_key("dead-a"));
-            assert!(!registry.timed_out.contains_key("dead-b"));
+            assert!(registry.timed_out.contains_key(Path::new("dead-a")));
+            assert!(!registry.timed_out.contains_key(Path::new("dead-b")));
         }
         // Persist semantics unchanged: new entry recorded, both
         // dead entries kept, store round-trips.
-        assert_eq!(files, ["dead-a", "dead-b", "new"]);
+        assert_eq!(files, recent_paths(&["dead-a", "dead-b", "new"]));
         assert_eq!(
             fs::read_to_string(&store).unwrap(),
             r#"["dead-a","dead-b","new"]"#
@@ -9533,7 +9723,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_millis(300);
         let started = Instant::now();
         let mut files = load_recent_files_from_within(&store, deadline, &registry, &canonicalize);
-        add_recent_file_within(&mut files, "newer", deadline, &registry, &canonicalize);
+        add_recent_file_within(&mut files, Path::new("newer"), deadline, &registry, &canonicalize);
         assert!(
             started.elapsed() < Duration::from_millis(900),
             "load+add must share one budget: {:?}",
@@ -9545,7 +9735,7 @@ mod tests {
             probed.lock().unwrap()[probed_before..],
             ["dead-b".to_string()]
         );
-        assert_eq!(files, ["dead-a", "dead-b", "new", "newer"]);
+        assert_eq!(files, recent_paths(&["dead-a", "dead-b", "new", "newer"]));
     }
 
     #[test]
@@ -9565,15 +9755,15 @@ mod tests {
         let registry: RecentCanonicalizeRegistry = Mutex::new(None);
         let probed: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let probed_in_worker = Arc::clone(&probed);
-        let canonicalize: RecentCanonicalizer = Arc::new(move |p: &str| {
-            probed_in_worker.lock().unwrap().push(p.to_string());
-            if p.starts_with("dead") {
+        let canonicalize: RecentCanonicalizer = Arc::new(move |p: &Path| {
+            probed_in_worker.lock().unwrap().push(p.to_string_lossy().into_owned());
+            if p.to_str().is_some_and(|s| s.starts_with("dead")) {
                 std::thread::sleep(Duration::from_secs(3));
             }
-            if p.starts_with("alias") {
+            if p.to_str().is_some_and(|s| s.starts_with("alias")) {
                 Some(PathBuf::from("/canonical/same"))
             } else {
-                Some(PathBuf::from(format!("/canonical/{p}")))
+                Some(PathBuf::from(format!("/canonical/{}", p.display())))
             }
         });
         let store = temp_file("recent-alias-preserve");
@@ -9587,14 +9777,14 @@ mod tests {
             &registry,
             &canonicalize,
         );
-        assert_eq!(files, ["alias-a"]);
+        assert_eq!(files, recent_paths(&["alias-a"]));
 
         // Record a spelling on a share that has just died: the
         // add eats the shared budget, the save runs past it.
         probed.lock().unwrap().clear();
         let deadline = Instant::now() + Duration::from_millis(300);
         let started = Instant::now();
-        add_recent_file_within(&mut files, "dead-new", deadline, &registry, &canonicalize);
+        add_recent_file_within(&mut files, Path::new("dead-new"), deadline, &registry, &canonicalize);
         save_recent_files_to_within(&store, &files, deadline, &registry, &canonicalize).unwrap();
         assert!(
             started.elapsed() < Duration::from_millis(900),
@@ -9607,7 +9797,7 @@ mod tests {
         // before being overwritten.
         let bak = PathBuf::from(format!("{}.bak", store.display()));
         assert_eq!(fs::read_to_string(&bak).unwrap(), original);
-        assert_eq!(files, ["alias-a", "dead-new"]);
+        assert_eq!(files, recent_paths(&["alias-a", "dead-new"]));
         assert_eq!(
             fs::read_to_string(&store).unwrap(),
             r#"["alias-a","dead-new"]"#
@@ -9625,12 +9815,12 @@ mod tests {
         let registry: RecentCanonicalizeRegistry = Mutex::new(None);
         let probed: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let probed_in_worker = Arc::clone(&probed);
-        let canonicalize: RecentCanonicalizer = Arc::new(move |p: &str| {
-            probed_in_worker.lock().unwrap().push(p.to_string());
-            if p.starts_with("dead") {
+        let canonicalize: RecentCanonicalizer = Arc::new(move |p: &Path| {
+            probed_in_worker.lock().unwrap().push(p.to_string_lossy().into_owned());
+            if p.to_str().is_some_and(|s| s.starts_with("dead")) {
                 std::thread::sleep(Duration::from_secs(3));
             }
-            Some(PathBuf::from(format!("/canonical/{p}")))
+            Some(PathBuf::from(format!("/canonical/{}", p.display())))
         });
         let store = temp_file("recent-writer-budget")
             .parent()
@@ -9638,10 +9828,10 @@ mod tests {
             .join(RECENT_FILE);
         fs::write(&store, r#"["dead-a","dead-b"]"#).unwrap();
 
-        let mut files: Vec<String> = vec!["dead-a".to_string(), "dead-b".to_string()];
+        let mut files: Vec<PathBuf> = vec!["dead-a".into(), "dead-b".into()];
         let deadline = Instant::now() + Duration::from_millis(300);
         let started = Instant::now();
-        add_recent_file_within(&mut files, "new", deadline, &registry, &canonicalize);
+        add_recent_file_within(&mut files, Path::new("new"), deadline, &registry, &canonicalize);
         save_recent_files_to_within(&store, &files, deadline, &registry, &canonicalize).unwrap();
         assert!(
             started.elapsed() < Duration::from_millis(900),
@@ -9657,8 +9847,8 @@ mod tests {
         {
             let state = registry.lock().unwrap();
             let state = state.as_ref().unwrap();
-            assert!(state.timed_out.contains_key("dead-a"));
-            assert!(!state.timed_out.contains_key("dead-b"));
+            assert!(state.timed_out.contains_key(Path::new("dead-a")));
+            assert!(!state.timed_out.contains_key(Path::new("dead-b")));
         }
         assert_eq!(
             fs::read_to_string(&store).unwrap(),
@@ -9686,15 +9876,15 @@ mod tests {
         let probed_in_worker = Arc::clone(&probed);
         let alias_b_gone = Arc::new(AtomicBool::new(false));
         let alias_b_gone_in_worker = Arc::clone(&alias_b_gone);
-        let canonicalize: RecentCanonicalizer = Arc::new(move |p: &str| {
-            probed_in_worker.lock().unwrap().push(p.to_string());
+        let canonicalize: RecentCanonicalizer = Arc::new(move |p: &Path| {
+            probed_in_worker.lock().unwrap().push(p.to_string_lossy().into_owned());
             if p == "alias-b" && alias_b_gone_in_worker.load(Ordering::Relaxed) {
                 return None;
             }
-            if p.starts_with("alias") {
+            if p.to_str().is_some_and(|s| s.starts_with("alias")) {
                 Some(PathBuf::from("/canonical/same"))
             } else {
-                Some(PathBuf::from(format!("/canonical/{p}")))
+                Some(PathBuf::from(format!("/canonical/{}", p.display())))
             }
         });
         let text = r#"["alias-a","alias-b"]"#;
@@ -9732,7 +9922,7 @@ mod tests {
         let store = temp_file("recent-alias-cache-scope");
         fs::write(&store, text).unwrap();
         let files = load_recent_files_from_within(&store, past_deadline, &registry, &canonicalize);
-        assert_eq!(files, ["alias-a", "alias-b"]);
+        assert_eq!(files, recent_paths(&["alias-a", "alias-b"]));
 
         // A fresh resolution wins over the cache: alias-b now
         // missing means no alias pair, however the cache reads.
@@ -9766,15 +9956,15 @@ mod tests {
         let registry: RecentCanonicalizeRegistry = Mutex::new(None);
         let probed: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let probed_in_worker = Arc::clone(&probed);
-        let canonicalize: RecentCanonicalizer = Arc::new(move |p: &str| {
-            probed_in_worker.lock().unwrap().push(p.to_string());
-            if p.starts_with("dead") {
+        let canonicalize: RecentCanonicalizer = Arc::new(move |p: &Path| {
+            probed_in_worker.lock().unwrap().push(p.to_string_lossy().into_owned());
+            if p.to_str().is_some_and(|s| s.starts_with("dead")) {
                 std::thread::sleep(Duration::from_secs(3));
             }
-            if p.contains("same.mcr") {
+            if p.to_str().is_some_and(|s| s.contains("same.mcr")) {
                 Some(PathBuf::from("/canonical/same.mcr"))
             } else {
-                Some(PathBuf::from(format!("/canonical/{p}")))
+                Some(PathBuf::from(format!("/canonical/{}", p.display())))
             }
         });
 
@@ -9830,19 +10020,18 @@ mod tests {
         );
         assert_eq!(
             files,
-            [
+            recent_paths(&[
                 "dead/other.mcr",
                 "/macros/sub/../same.mcr",
-                "/macros/same.mcr"
-            ]
+                "/macros/same.mcr"])
         );
 
         // A fresh resolution proving a `..` pair distinct (the
         // `..` crosses a symlink to elsewhere) beats the lexical
         // fallback: no preserve for two genuinely distinct files.
         let registry: RecentCanonicalizeRegistry = Mutex::new(None);
-        let distinct: RecentCanonicalizer = Arc::new(|p: &str| {
-            if p.contains("sub") {
+        let distinct: RecentCanonicalizer = Arc::new(|p: &Path| {
+            if p.to_str().is_some_and(|s| s.contains("sub")) {
                 Some(PathBuf::from("/elsewhere/same.mcr"))
             } else {
                 Some(PathBuf::from("/macros/same.mcr"))
@@ -10706,32 +10895,32 @@ mod tests {
     #[test]
     fn recent_files_swap_to_front_quirk() {
         let mut files = vec![
-            "a".to_string(),
-            "b".to_string(),
-            "c".to_string(),
-            "d".to_string(),
-            "e".to_string(),
+            "a".into(),
+            "b".into(),
+            "c".into(),
+            "d".into(),
+            "e".into(),
         ];
         // Present at idx>0: swap slots 0 and idx — not a true move-to-front.
-        add_recent_file(&mut files, "d");
-        assert_eq!(files, vec!["d", "b", "c", "a", "e"]);
+        add_recent_file(&mut files, Path::new("d"));
+        assert_eq!(files, recent_paths(&["d", "b", "c", "a", "e"]));
         // Already first: no-op.
-        add_recent_file(&mut files, "d");
-        assert_eq!(files[0], "d");
+        add_recent_file(&mut files, Path::new("d"));
+        assert_eq!(files[0].as_path(), Path::new("d"));
         // Full list + new path: last entry ("e") dropped, insert at 0.
-        add_recent_file(&mut files, "new");
-        assert_eq!(files, vec!["new", "d", "b", "c", "a"]);
+        add_recent_file(&mut files, Path::new("new"));
+        assert_eq!(files, recent_paths(&["new", "d", "b", "c", "a"]));
         // Not full + new path: appended at END.
-        let mut short = vec!["x".to_string(), "y".to_string()];
-        add_recent_file(&mut short, "z");
-        assert_eq!(short, vec!["x", "y", "z"]);
+        let mut short = recent_paths(&["x", "y"]);
+        add_recent_file(&mut short, Path::new("z"));
+        assert_eq!(short, recent_paths(&["x", "y", "z"]));
     }
 
     #[test]
     fn recent_files_round_trip_and_corrupt() {
         let path = temp_file("recent");
         assert!(load_recent_files_from(&path).is_empty());
-        let files = vec!["/a.mcr".to_string(), "/b.mcr".to_string()];
+        let files = recent_paths(&["/a.mcr", "/b.mcr"]);
         save_recent_files_to(&path, &files).unwrap();
         assert_eq!(load_recent_files_from(&path), files);
         // Corrupt -> empty.
@@ -10739,21 +10928,72 @@ mod tests {
         f.write_all(b"garbage").unwrap();
         assert!(load_recent_files_from(&path).is_empty());
         // Over-cap lists are truncated to 5.
-        let many: Vec<String> = (0..8).map(|i| format!("f{i}")).collect();
+        let many: Vec<PathBuf> = (0..8).map(|i| PathBuf::from(format!("f{i}"))).collect();
         save_recent_files_to(&path, &many).unwrap();
         assert_eq!(load_recent_files_from(&path).len(), MAX_RECENT_FILES);
     }
 
-    /// w10-settings-lenient-siblings-ftx: one non-string element must not
-    /// drop the whole list — string elements survive, non-strings are
-    /// filtered out per element.
+    /// A non-UTF-8 macro path (legal on Unix) records, persists
+    /// and reloads verbatim — never as its U+FFFD-mangled
+    /// namesake, and never silently skipped. UTF-8 entries keep
+    /// the historical plain-string JSON form; the non-UTF-8 one
+    /// uses the platform-tagged unit array (the launcher
+    /// store's encoding). A foreign platform tag does not
+    /// decode here and counts as lossy, so a save preserves
+    /// the original instead of destroying it.
+    #[cfg(unix)]
+    #[test]
+    fn recent_files_non_utf8_path_round_trips_verbatim() {
+        use std::os::unix::ffi::OsStringExt;
+        let store = temp_file("recent-nonutf8");
+        let dir = store.parent().unwrap().to_path_buf();
+        let bad = dir.join(std::ffi::OsString::from_vec(b"bad-\xff-name.mcr".to_vec()));
+        let mangled = dir.join("bad-\u{fffd}-name.mcr");
+        fs::write(&bad, "DELAY : 5\n").unwrap();
+        fs::write(&mangled, "DELAY : 9\n").unwrap();
+
+        let mut files = Vec::new();
+        add_recent_file(&mut files, &bad);
+        add_recent_file(&mut files, Path::new("/plain.mcr"));
+        assert_eq!(files, vec![bad.clone(), PathBuf::from("/plain.mcr")]);
+        save_recent_files_to(&store, &files).unwrap();
+
+        // On disk: plain string for the UTF-8 entry, tagged
+        // unit array for the non-UTF-8 one, no U+FFFD anywhere.
+        let raw = fs::read_to_string(&store).unwrap();
+        assert!(raw.contains("\"/plain.mcr\""), "raw store: {raw}");
+        assert!(raw.contains("{\"unix\":["), "raw store: {raw}");
+        assert!(!raw.contains('\u{fffd}'), "raw store: {raw}");
+
+        // Reload names the verbatim file, not the namesake.
+        assert_eq!(load_recent_files_from(&store), files);
+
+        // A foreign tag is undecodable here: dropped on load,
+        // and lossy so the next save `.bak`-preserves it.
+        fs::write(&store, r#"[{"windows":[47,97]},"/b.mcr"]"#).unwrap();
+        assert_eq!(load_recent_files_from(&store), recent_paths(&["/b.mcr"]));
+        assert!(recent_document_is_lossy(
+            r#"[{"windows":[47,97]},"/b.mcr"]"#
+        ));
+        // This platform's tag with garbage units is likewise
+        // undecodable/lossy, never a mangled entry.
+        assert!(recent_document_is_lossy(r#"[{"unix":[47,999]}]"#));
+        assert!(recent_document_is_lossy(r#"[{"unix":"/a.mcr"}]"#));
+    }
+
+    /// w10-settings-lenient-siblings-ftx: one undecodable element
+    /// must not drop the whole list — decodable elements survive,
+    /// the rest are filtered out per element.
     #[test]
     fn recent_files_lenient_per_element() {
         let path = temp_file("recent-lenient");
         fs::write(&path, br#"["/a.mcr", 42, null, "/b.mcr", {"x":1}, ""]"#).unwrap();
         // `42`/`null`/`{...}` dropped per element; `""` dropped by the
         // C# IsNullOrEmpty skip; strings keep order.
-        assert_eq!(load_recent_files_from(&path), vec!["/a.mcr", "/b.mcr"]);
+        assert_eq!(
+            load_recent_files_from(&path),
+            recent_paths(&["/a.mcr", "/b.mcr"])
+        );
         // Non-array top level -> empty (same as before).
         fs::write(&path, br#"{"not":"an array"}"#).unwrap();
         assert!(load_recent_files_from(&path).is_empty());
@@ -14075,7 +14315,7 @@ mod tests {
         let link = dir.join("recent.json");
         std::os::unix::fs::symlink(&target, &link).unwrap();
         let ino_before = fs::metadata(&target).unwrap().ino();
-        assert!(save_recent_files_to(&link, &["/a.mcr".to_string()]).is_err());
+        assert!(save_recent_files_to(&link, &["/a.mcr".into()]).is_err());
         assert!(fs::symlink_metadata(&link)
             .unwrap()
             .file_type()
