@@ -96,15 +96,29 @@ pub fn keybd_event_flags(key_up: bool) -> u32 {
 }
 
 /// Normalize a pixel coordinate into SendInput absolute space (0..=65535)
-/// over a rect with the given `origin`/`extent`. `extent <= 1` yields 0.
+/// over a rect with the given `origin`/`extent`. A degenerate
+/// `extent <= 0` yields 0; positions outside the rect clamp to its
+/// nearest edge pixel.
+///
+/// Windows converts the absolute coordinate back to a pixel as
+/// `extent * abs / 65536` (integer division — the normalized space
+/// spans 0..=65536 over the full extent, not 0..=65535 over
+/// `extent - 1`). The textbook `rel * 65535 / (extent - 1)`
+/// truncation therefore lands one pixel short for many positions
+/// (x=1 on a 1920-wide screen normalized to 34, which maps back
+/// to x=0), so a recorded click replayed beside its recorded
+/// point. `ceil(rel * 65536 / extent)` is the smallest normalized
+/// value that maps back to exactly `rel` for every pixel of any
+/// extent up to 65536; past that the normalized space is coarser
+/// than the pixel grid and the clamp keeps the value in range.
 pub fn abs_coord_65535(pos: i32, origin: i32, extent: i32) -> u32 {
-    if extent <= 1 {
+    if extent <= 0 {
         return 0;
     }
-    let span = i64::from(extent) - 1;
-    let rel = i64::from(pos) - i64::from(origin);
-    let v = rel * 65535 / span;
-    v.clamp(0, 65535) as u32
+    let extent = i64::from(extent);
+    let rel = (i64::from(pos) - i64::from(origin)).clamp(0, extent - 1);
+    let v = (rel * 65536 + extent - 1) / extent;
+    v.min(65535) as u32
 }
 
 /// `RegisterHotKey` fsModifiers: HotkeyModifiers bits already equal the
@@ -1359,17 +1373,52 @@ mod tests {
 
     #[test]
     fn abs_coord_normalization() {
-        // Primary-monitor style: origin 0, width 100 -> edges map to 0/65535.
+        // Primary-monitor style: origin 0, width 100. The last
+        // pixel does not normalize to 65535 — see the fn doc: the
+        // value only has to map back to that pixel under
+        // `extent * abs / 65536`, and 64881 is the smallest that
+        // does for x=99 (65535 would too, but no in-range pixel
+        // needs it).
         assert_eq!(abs_coord_65535(0, 0, 100), 0);
-        assert_eq!(abs_coord_65535(99, 0, 100), 65535);
-        assert_eq!(abs_coord_65535(50, 0, 100), 50 * 65535 / 99);
+        assert_eq!(abs_coord_65535(99, 0, 100), 64881);
+        assert_eq!(abs_coord_65535(50, 0, 100), 32768);
         // Negative virtual origin (monitor left of primary).
         assert_eq!(abs_coord_65535(-1920, -1920, 3840), 0);
-        assert_eq!(abs_coord_65535(1919, -1920, 3840), 65535);
-        // Out-of-range clamps.
+        assert_eq!(abs_coord_65535(1919, -1920, 3840), 65519);
+        // Out-of-range clamps to the nearest edge pixel.
         assert_eq!(abs_coord_65535(-5000, 0, 100), 0);
-        assert_eq!(abs_coord_65535(99999, 0, 100), 65535);
+        assert_eq!(abs_coord_65535(99999, 0, 100), 64881);
         assert_eq!(abs_coord_65535(10, 0, 1), 0);
+        assert_eq!(abs_coord_65535(10, 0, 0), 0);
+    }
+
+    #[test]
+    fn abs_coord_lands_on_the_requested_pixel() {
+        // Windows converts an absolute coordinate back to a pixel
+        // as `extent * abs / 65536` (integer division), so the
+        // normalized value chosen here must survive that mapping
+        // for every pixel of the virtual screen — otherwise a
+        // recorded click replays one pixel left/up of where it was
+        // recorded (on a 1920-wide screen the old
+        // `rel * 65535 / (extent - 1)` truncation sent x=1 to
+        // abs=34, which maps back to x=0).
+        for (origin, extent) in [
+            (0, 100),
+            (0, 1080),
+            (0, 1920),
+            (0, 2560),
+            (-1920, 3840),
+            (-3840, 5760),
+        ] {
+            for rel in 0..extent {
+                let abs = i64::from(abs_coord_65535(origin + rel, origin, extent));
+                assert_eq!(
+                    i64::from(extent) * abs / 65536,
+                    i64::from(rel),
+                    "origin={origin} extent={extent} rel={rel} abs={abs}"
+                );
+            }
+        }
     }
 
     #[test]
