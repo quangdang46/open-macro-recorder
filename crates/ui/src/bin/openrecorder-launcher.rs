@@ -11,8 +11,9 @@
 //! Startup flow (mirrors the specified order):
 //!
 //! 1. Single-instance mutex (`{41758B52-...}` -> `InstanceKind::Launcher`
-//!    lock file). A second instance forwards `ShowMe` and exits 0 — the
-//!    `WM_SHOWME2` broadcast equivalent. Only the autostart self-heal
+//!    lock file). A second instance forwards `ShowMe` and exits 0 when
+//!    delivered, failure when it never reaches the running instance —
+//!    the `WM_SHOWME2` broadcast equivalent. Only the autostart self-heal
 //!    runs before it, so a forwarding launch still repoints a stale
 //!    logon entry at this exe.
 //! 2. `LauncherRuntime::new()` — `LauncherStore::load()`
@@ -330,6 +331,19 @@ macro_rules! apply_strip_hc {
     }};
 }
 
+/// Exit code for a second launcher instance: success only when its
+/// ShowMe forward was delivered. A failed forward brought nothing
+/// to front, and the stderr line is invisible from a GUI launch,
+/// so exiting 0 would report success for a launch that visibly
+/// did nothing (same contract as the recorder).
+fn forward_exit_code(delivered: bool) -> ExitCode {
+    if delivered {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
 fn main() -> ExitCode {
     // Linux clipboard-serve helper subprocess — see the recorder's
     // `main` and `register_clipboard_helper`.
@@ -458,18 +472,20 @@ fn main_inner() -> ExitCode {
     // the config dir path.
 
     // Named mutex -> SingleInstanceGuard; second instance broadcasts
-    // ShowMe (WM_SHOWME2) and exits 0.
+    // ShowMe (WM_SHOWME2) and exits 0 when delivered, failure when
+    // the forward never reaches the running instance.
     let guard = match LauncherRuntime::try_acquire_instance() {
         Ok(guard) => Some(guard),
-        Err(AcquireError::AlreadyRunning) => {
-            if let Err(e) = LauncherRuntime::forward_show_me() {
+        Err(AcquireError::AlreadyRunning) => match LauncherRuntime::forward_show_me() {
+            Ok(()) => return forward_exit_code(true),
+            Err(e) => {
                 openrecorder_engine::err_line!(
                     "openrecorder-launcher: cannot reach the running instance: {}",
                     bounded_error_line(&e)
                 );
+                return forward_exit_code(false);
             }
-            return ExitCode::SUCCESS;
-        }
+        },
         Err(AcquireError::Io(e)) => {
             // Same degraded-mode choice as the recorder's main.rs: an
             // FS-level lock failure must not silently duplicate a
@@ -3956,16 +3972,17 @@ fn set_dock_icon() {
 mod tests {
     use super::{
         apply_delete_remap, click_selection, delete_reveal_target, focus_changed,
-        focus_changed_anchor, focus_position, marquee_selection, marquee_started,
-        minimize_to_tray_action, recover_edit_dialog_open_failure, resize_reveal_target, row_entry,
-        should_exit_after_save, sort_reveal_target, sorted_row_order, type_ahead_active,
-        type_ahead_chars, type_ahead_extend, type_ahead_target, type_ahead_texts, view_position_of,
-        with_exit_prompt_latched, HotkeyEntry, LauncherRuntime, LauncherState,
-        MinimizeToTrayAction,
+        focus_changed_anchor, focus_position, forward_exit_code, marquee_selection,
+        marquee_started, minimize_to_tray_action, recover_edit_dialog_open_failure,
+        resize_reveal_target, row_entry, should_exit_after_save, sort_reveal_target,
+        sorted_row_order, type_ahead_active, type_ahead_chars, type_ahead_extend,
+        type_ahead_target, type_ahead_texts, view_position_of, with_exit_prompt_latched,
+        HotkeyEntry, LauncherRuntime, LauncherState, MinimizeToTrayAction,
     };
     use openrecorder_ui::launcher_runtime::GHOST_ROW_ID_BASE;
     use std::cell::RefCell;
     use std::collections::BTreeSet;
+    use std::process::ExitCode;
     use std::rc::Rc;
     use std::sync::Arc;
 
@@ -4029,6 +4046,17 @@ mod tests {
             );
             assert!(at < run, "{what} must still run before the UI runs");
         }
+    }
+
+    #[test]
+    fn second_instance_forward_failure_exits_failure_not_success() {
+        // Same contract as the recorder: a second launcher whose
+        // ShowMe forward never reached the running instance did not
+        // bring it to front, so exiting 0 would report success for
+        // a launch that visibly did nothing (the stderr line is
+        // invisible from a GUI launch).
+        assert_eq!(forward_exit_code(true), ExitCode::SUCCESS);
+        assert_eq!(forward_exit_code(false), ExitCode::FAILURE);
     }
 
     #[test]

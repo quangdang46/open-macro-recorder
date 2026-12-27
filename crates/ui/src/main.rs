@@ -18,7 +18,8 @@
 //!    mode; accepted divergence E4/F2, same flag as the reference design).
 //! 2. Single-instance guard (C# named mutex -> engine file lock). A second
 //!    instance forwards a [`ShowMeRequest`] to the running one (the
-//!    `LastOpenFile` + `WM_SHOWME` equivalent) and exits 0.
+//!    `LastOpenFile` + `WM_SHOWME` equivalent) and exits 0 when the
+//!    forward is delivered, failure when it never reaches it.
 //! 3. `.mcr` file association registration (`FileAssociate` HKCU
 //!    writes on every first-instance start — internal design notes E2).
 //! 4. Interactive shell: load the `.mcr` argument, apply
@@ -440,6 +441,14 @@ enum GuiInstanceOutcome {
     /// A running instance already exists; this process forwarded its
     /// file/flags to it and exits without running the UI.
     Forwarded,
+    /// A running instance already exists but the forward never
+    /// reached it (its server failed to bind, a foreign service
+    /// holds the loopback port, the request was oversized): the
+    /// file/flags were NOT delivered, so this process exits
+    /// without running the UI but reports failure — exiting 0
+    /// would claim success for an open that never happened, and
+    /// the stderr line is invisible from a GUI launch.
+    ForwardFailed,
     /// The instance lock was unavailable and no running instance
     /// answered the forward, so this process runs the UI unguarded
     /// (degraded mode).
@@ -458,6 +467,18 @@ fn gui_instance_should_prompt(outcome: GuiInstanceOutcome) -> bool {
         outcome,
         GuiInstanceOutcome::First | GuiInstanceOutcome::Unguarded
     )
+}
+
+/// Immediate exit code for a GUI launch that will not run the UI,
+/// or `None` for one that will. Only a delivered forward is a
+/// success; a failed forward opened nothing (see
+/// [`GuiInstanceOutcome::ForwardFailed`]).
+fn gui_instance_exit_code(outcome: GuiInstanceOutcome) -> Option<ExitCode> {
+    match outcome {
+        GuiInstanceOutcome::Forwarded => Some(ExitCode::SUCCESS),
+        GuiInstanceOutcome::ForwardFailed => Some(ExitCode::FAILURE),
+        GuiInstanceOutcome::First | GuiInstanceOutcome::Unguarded => None,
+    }
 }
 
 /// Run `.mcr` association registration for this exe, returning the
@@ -676,7 +697,9 @@ fn main_inner() -> ExitCode {
 
     // `Program.Main`: named mutex -> SingleInstanceGuard. A second
     // instance forwards the file/flags (`LastOpenFile` + `WM_SHOWME`
-    // broadcast equivalent) and exits 0. The request is built once here
+    // broadcast equivalent) and exits 0 when delivered, failure when
+    // the forward never reaches the running instance. The request is
+    // built once here
     // so BOTH failure paths forward the same payload — the Io fallback
     // below must not drop the path/flags the user passed.
     // `LastOpenFile` = raw `CmdArgsList[1]` — NOT the quote-stripped
@@ -707,13 +730,16 @@ fn main_inner() -> ExitCode {
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
         Err(eng::AcquireError::AlreadyRunning) => {
-            if let Err(e) = eng::forward_to_instance(eng::InstanceKind::Recorder, &request) {
-                openrecorder_engine::err_line!(
-                    "openrecorder: cannot reach the running instance: {}",
-                    bounded_error_line(&e)
-                );
+            match eng::forward_to_instance(eng::InstanceKind::Recorder, &request) {
+                Ok(()) => break (None, GuiInstanceOutcome::Forwarded),
+                Err(e) => {
+                    openrecorder_engine::err_line!(
+                        "openrecorder: cannot reach the running instance: {}",
+                        bounded_error_line(&e)
+                    );
+                    break (None, GuiInstanceOutcome::ForwardFailed);
+                }
             }
-            break (None, GuiInstanceOutcome::Forwarded);
         }
         Err(eng::AcquireError::Io(e)) => {
             // The C# named mutex is kernel-global — an FS-level lock
@@ -732,9 +758,11 @@ fn main_inner() -> ExitCode {
         }
     };
     if !gui_instance_should_prompt(outcome) {
-        // Forwarded to the running instance: exit without firing the
-        // macOS permission prompts this process will never use.
-        return ExitCode::SUCCESS;
+        // Second instance: exit without firing the macOS permission
+        // prompts this process will never use — success only when
+        // the forward was actually delivered.
+        return gui_instance_exit_code(outcome)
+            .expect("a non-prompting outcome is a second-instance exit");
     }
     // First (or unguarded) instance, still before any window exists:
     // prompt up front — RECORD/PLAY/screen commands silently fail
@@ -4073,6 +4101,31 @@ mod tests {
         // Forwarded second instance exits without running the UI:
         // no one-shot TCC prompt may fire.
         assert!(!gui_instance_should_prompt(GuiInstanceOutcome::Forwarded));
+        assert!(!gui_instance_should_prompt(
+            GuiInstanceOutcome::ForwardFailed
+        ));
+    }
+
+    #[test]
+    fn gui_forward_failure_exits_failure_not_success() {
+        // A second instance whose forward never reached the running
+        // one (its server failed to bind, the loopback port is held
+        // by a foreign service, the request was oversized) did NOT
+        // open the file the user double-clicked or passed: exiting
+        // 0 reports success for an open that never happened, and the
+        // stderr line is invisible from a GUI launch. Only a
+        // delivered forward exits 0; an instance that will run the
+        // UI has no immediate exit code.
+        assert_eq!(
+            gui_instance_exit_code(GuiInstanceOutcome::Forwarded),
+            Some(ExitCode::SUCCESS)
+        );
+        assert_eq!(
+            gui_instance_exit_code(GuiInstanceOutcome::ForwardFailed),
+            Some(ExitCode::FAILURE)
+        );
+        assert_eq!(gui_instance_exit_code(GuiInstanceOutcome::First), None);
+        assert_eq!(gui_instance_exit_code(GuiInstanceOutcome::Unguarded), None);
     }
 
     /// Type-ahead must survive its own shell round-trip: each typed
