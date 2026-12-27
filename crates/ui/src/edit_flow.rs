@@ -1323,6 +1323,18 @@ pub struct AppState {
     /// host is installed (tests). The C# uses the OS clipboard via
     /// `ClipboardHelper`; production installs `clipboard_host`.
     clipboard_text: String,
+    /// Exact clones of the rows the last successful copy/cut put
+    /// on the clipboard, parallel to nothing — `clipboard_text`
+    /// is their serialization. The text alone does not always
+    /// round-trip: a raw operand containing a newline (a legal
+    /// filename) spans clipboard lines, so re-parsing the text
+    /// truncates that row and invents extra ones, and dormant
+    /// editor state the line omits is lost. Paste uses these
+    /// clones while the clipboard still holds that copy's text;
+    /// any other clipboard content parses as text as before.
+    /// Empty when no copy has landed or a row could not be
+    /// cloned exactly (paste then falls back to parsing).
+    clipboard_rows: Vec<SharedCommand>,
     /// OS clipboard backing for cut/copy/paste — `Clipboard.Clear()` /
     /// `ClipboardHelper.SetClipboardValue` / `Clipboard.GetText()`. `None`
     /// in tests, where the internal `clipboard_text` buffer stands in.
@@ -1978,6 +1990,7 @@ impl AppState {
             saved_text: Some(String::new()),
             file_watch: None,
             clipboard_text: String::new(),
+            clipboard_rows: Vec::new(),
             clipboard_host: None,
             recent_files: Vec::new(),
             persist_recent: false,
@@ -2514,6 +2527,9 @@ impl AppState {
     /// clipboard host takes precedence when installed).
     pub fn set_clipboard_text(&mut self, text: impl Into<String>) {
         self.clipboard_text = text.into();
+        // Seeded text is not this app's copy — no remembered rows
+        // describe it, so paste parses it as text.
+        self.clipboard_rows.clear();
     }
 
     /// Install the OS clipboard backing used by cut/copy/paste — the app
@@ -4693,13 +4709,19 @@ impl AppState {
         if self.selection.is_empty() {
             return false;
         }
+        let rows: Vec<SharedCommand> = self
+            .selection
+            .iter()
+            .filter_map(|&i| self.collection.get(i).cloned())
+            .collect();
+        if rows.is_empty() {
+            return false;
+        }
         let mut text = String::new();
-        for &i in &self.selection {
-            if let Some(cmd) = self.collection.get(i) {
-                let c = cmd.lock().unwrap_or_else(|e| e.into_inner());
-                text.push_str(&c.to_line());
-                text.push_str("\r\n");
-            }
+        for cmd in &rows {
+            let c = cmd.lock().unwrap_or_else(|e| e.into_inner());
+            text.push_str(&c.to_line());
+            text.push_str("\r\n");
         }
         if let Some(host) = &self.clipboard_host {
             clipboard::set_clipboard_value(&text, host.as_ref());
@@ -4708,7 +4730,37 @@ impl AppState {
             }
         }
         self.clipboard_text = text;
+        // Remember the exact rows behind the text (see
+        // `clipboard_rows`): clones, so editing the originals
+        // after copying does not rewrite what a later paste
+        // inserts. A row that cannot clone exactly drops the
+        // whole snapshot — paste then parses the text, as
+        // before, rather than restoring a partial selection.
+        self.clipboard_rows = rows
+            .iter()
+            .map(Self::clone_row_exact)
+            .collect::<Option<Vec<_>>>()
+            .unwrap_or_default();
         true
+    }
+
+    /// Clone one row into a fresh object carrying its exact
+    /// state — the clipboard snapshot's building block, sharing
+    /// the undo restore's clone path (field snapshot applied
+    /// over the clone, dormant state included).
+    fn clone_row_exact(row: &SharedCommand) -> Option<SharedCommand> {
+        let fields = row
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .edit_dialog_fields();
+        let clone = Self::clone_snapshot_row(row, fields.as_ref())?;
+        if let Some(fields) = &fields {
+            clone
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .apply_edit_dialog_fields(fields);
+        }
+        Some(clone)
     }
 
     /// `OnCut` — copy then `DeleteSelected`, but only when the copy
@@ -4807,47 +4859,85 @@ impl AppState {
         let clipboard_text = clipboard_text
             .strip_prefix('\u{feff}')
             .unwrap_or(clipboard_text);
-        let mut parsed: Vec<SharedCommand> = Vec::new();
-        // CRLF, lone CR and LF all terminate a line (the file
-        // reader's splitting): a clipboard owner/manager may
-        // re-serve a copy with CR-only endings — the copy read-back
-        // verify counts that as landed and cut deletes the rows —
-        // so splitting on '\n' only merged the rows into one
-        // segment (a leading COMMENT swallowed the rest as
-        // payload; a leading DELAY aborted the whole paste).
-        // Iterated lazily: materializing every segment first would
-        // allocate a slice per line, so a clipboard of nothing but
-        // line breaks cost many times its byte size before the
-        // command cap could ever trip.
-        for (line_no, line) in clipboard_lines(clipboard_text).enumerate() {
-            if line.is_empty() {
-                continue;
+        // This app's own copy still on the clipboard: restore
+        // the exact copied rows instead of re-parsing their
+        // text, which truncates a row whose raw operand spans
+        // clipboard lines (a filename containing a newline) and
+        // invents extra rows from the fragments. The match uses
+        // the copy read-back tolerance, so an owner/manager
+        // re-serving the copy with different line endings or a
+        // trailing blank line still counts; any other clipboard
+        // content parses as text below. Fresh clones each paste,
+        // so repeated pastes never alias one row object.
+        let snapshot_rows = if !self.clipboard_rows.is_empty()
+            && clipboard_copy_landed(clipboard_text, &self.clipboard_text)
+        {
+            if self.clipboard_rows.len() > max_commands {
+                return abort(format!(
+                    "the clipboard holds more than {max_commands} commands"
+                ));
             }
-            // Trim the LEADING edge (indented clipboard text), but
-            // never trailing spaces or tabs: they can be the empty
-            // last field of a copied command (`LABEL : `,
-            // `COMMENT : `, `COPY FILE :  : `...) or payload text
-            // itself (`COMMENT : note\t` — the dialog trims, but a
-            // hand-edited `.mcr` comment can end in a tab, and copy
-            // must round-trip it). A full trim turns `LABEL : `
-            // into `LABEL :`, which the parser rejects — aborting
-            // the WHOLE paste, so copying any row with an empty
-            // trailing field made paste silently do nothing.
-            let trimmed = line.trim_start();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let cmd = match mcr::parse_command_string_auto(trimmed) {
-                Ok(Some(cmd)) => Some(cmd),
-                Ok(None) | Err(_) if trimmed.ends_with('\t') => {
-                    // External clipboard text (spreadsheet TSV, a
-                    // trailing tab after a bare keyword like `ENDIF\t`)
-                    // still parses via the old tab-trimmed retry; a
-                    // copied row never reaches here because its
-                    // payload tab already parsed above.
-                    let retry = trimmed.trim_end_matches('\t');
-                    match mcr::parse_command_string_auto(retry) {
-                        Ok(cmd) => cmd,
+            self.clipboard_rows
+                .iter()
+                .map(Self::clone_row_exact)
+                .collect::<Option<Vec<_>>>()
+        } else {
+            None
+        };
+        let parsed: Vec<SharedCommand> = match snapshot_rows {
+            Some(rows) => rows,
+            None => {
+                let mut parsed: Vec<SharedCommand> = Vec::new();
+                // CRLF, lone CR and LF all terminate a line (the file
+                // reader's splitting): a clipboard owner/manager may
+                // re-serve a copy with CR-only endings — the copy read-back
+                // verify counts that as landed and cut deletes the rows —
+                // so splitting on '\n' only merged the rows into one
+                // segment (a leading COMMENT swallowed the rest as
+                // payload; a leading DELAY aborted the whole paste).
+                // Iterated lazily: materializing every segment first would
+                // allocate a slice per line, so a clipboard of nothing but
+                // line breaks cost many times its byte size before the
+                // command cap could ever trip.
+                for (line_no, line) in clipboard_lines(clipboard_text).enumerate() {
+                    if line.is_empty() {
+                        continue;
+                    }
+                    // Trim the LEADING edge (indented clipboard text), but
+                    // never trailing spaces or tabs: they can be the empty
+                    // last field of a copied command (`LABEL : `,
+                    // `COMMENT : `, `COPY FILE :  : `...) or payload text
+                    // itself (`COMMENT : note\t` — the dialog trims, but a
+                    // hand-edited `.mcr` comment can end in a tab, and copy
+                    // must round-trip it). A full trim turns `LABEL : `
+                    // into `LABEL :`, which the parser rejects — aborting
+                    // the WHOLE paste, so copying any row with an empty
+                    // trailing field made paste silently do nothing.
+                    let trimmed = line.trim_start();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let cmd = match mcr::parse_command_string_auto(trimmed) {
+                        Ok(Some(cmd)) => Some(cmd),
+                        Ok(None) | Err(_) if trimmed.ends_with('\t') => {
+                            // External clipboard text (spreadsheet TSV, a
+                            // trailing tab after a bare keyword like `ENDIF\t`)
+                            // still parses via the old tab-trimmed retry; a
+                            // copied row never reaches here because its
+                            // payload tab already parsed above.
+                            let retry = trimmed.trim_end_matches('\t');
+                            match mcr::parse_command_string_auto(retry) {
+                                Ok(cmd) => cmd,
+                                Err(e) => {
+                                    return abort(format!(
+                                        "line {} could not be parsed ({})",
+                                        line_no + 1,
+                                        mcr::truncate_error_text(&e.message)
+                                    ));
+                                }
+                            }
+                        }
+                        Ok(None) => None,
                         Err(e) => {
                             return abort(format!(
                                 "line {} could not be parsed ({})",
@@ -4855,27 +4945,20 @@ impl AppState {
                                 mcr::truncate_error_text(&e.message)
                             ));
                         }
+                    };
+                    // `null` (unknown command) skips the line.
+                    if let Some(cmd) = cmd {
+                        if parsed.len() >= max_commands {
+                            return abort(format!(
+                                "the clipboard holds more than {max_commands} commands"
+                            ));
+                        }
+                        parsed.push(cmd);
                     }
                 }
-                Ok(None) => None,
-                Err(e) => {
-                    return abort(format!(
-                        "line {} could not be parsed ({})",
-                        line_no + 1,
-                        mcr::truncate_error_text(&e.message)
-                    ));
-                }
-            };
-            // `null` (unknown command) skips the line.
-            if let Some(cmd) = cmd {
-                if parsed.len() >= max_commands {
-                    return abort(format!(
-                        "the clipboard holds more than {max_commands} commands"
-                    ));
-                }
-                parsed.push(cmd);
+                parsed
             }
-        }
+        };
 
         if parsed.is_empty() {
             // Nothing pasteable — keep the selection (in particular do
@@ -8674,6 +8757,67 @@ mod tests {
         // Undo the delete.
         assert!(state.undo());
         assert_eq!(names(&state), vec!["DELAY", "COMMENT"]);
+    }
+
+    #[test]
+    fn copy_cut_paste_restores_rows_whose_line_spans_clipboard_lines() {
+        // A PLAY MACRO filename may contain a newline (a legal
+        // filename picked from disk); its `to_line()` writes it
+        // raw, so the clipboard text gains a line. Pasting that
+        // text back by re-parsing truncates the filename and
+        // invents a BREAKPOINT row — cut+paste silently corrupts
+        // the macro. Paste of this app's own copy must restore
+        // the exact copied rows.
+        use openrecorder_engine::command::{EditDialogFields, PlayMacroDialogFields};
+        let mut state = state_with_commands(&["ELSE", "PLAY MACRO : a.mcr", "COMMENT : x"]);
+        let cmd = state.collection().get(1).cloned().unwrap();
+        cmd.lock()
+            .unwrap()
+            .apply_edit_dialog_fields(&EditDialogFields::PlayMacro(PlayMacroDialogFields {
+                filename: "a\nBREAKPOINT".to_string(),
+            }));
+        let lines = |state: &AppState| -> Vec<String> {
+            state
+                .collection()
+                .commands()
+                .iter()
+                .map(|c| c.lock().unwrap().to_line())
+                .collect()
+        };
+        state.set_selection(&[0, 1]);
+        state.cut();
+        assert_eq!(lines(&state), vec!["COMMENT : x".to_string()]);
+        state.set_selection(&[0]);
+        state.paste();
+        assert_eq!(
+            lines(&state),
+            vec![
+                "COMMENT : x".to_string(),
+                "ELSE".to_string(),
+                "PLAY MACRO : a\nBREAKPOINT".to_string(),
+            ],
+            "paste must restore the exact cut rows, not re-parse their text"
+        );
+        // A second paste inserts fresh rows again (no aliasing of
+        // the first paste), and editing a pasted row does not
+        // rewrite the next paste.
+        let pasted = state.collection().get(2).cloned().unwrap();
+        pasted
+            .lock()
+            .unwrap()
+            .apply_edit_dialog_fields(&EditDialogFields::PlayMacro(PlayMacroDialogFields {
+                filename: "b.mcr".to_string(),
+            }));
+        state.set_selection(&[2]);
+        state.paste();
+        assert_eq!(state.collection().len(), 5);
+        assert_eq!(lines(&state)[4], "PLAY MACRO : a\nBREAKPOINT");
+        // Clipboard text replaced from outside (here via the test
+        // seam) parses as text again, not as the remembered rows.
+        state.set_clipboard_text("COMMENT : external\n");
+        state.set_selection(&[4]);
+        state.paste();
+        assert_eq!(lines(&state)[5], "COMMENT : external");
     }
 
     #[test]
