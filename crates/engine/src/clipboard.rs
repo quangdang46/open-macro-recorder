@@ -66,6 +66,8 @@ pub(crate) const WARN_SET_WRITE_FAILED: &str = "set-clipboard-write-failed";
 pub(crate) const WARN_CLEAR_FAILED: &str = "clear-clipboard-write-failed";
 pub(crate) const WARN_INCREMENT_NOT_INTEGER: &str = "increment-clipboard-not-integer";
 pub(crate) const WARN_REPEAT_NOT_INTEGER: &str = "repeat-clipboard-count-not-integer";
+pub(crate) const WARN_INCREMENT_READ_FAILED: &str = "increment-clipboard-read-failed";
+pub(crate) const WARN_REPEAT_READ_FAILED: &str = "repeat-clipboard-count-read-failed";
 pub(crate) const WARN_IF_TOO_LARGE: &str = "if-clipboard-text-too-large";
 pub(crate) const WARN_IF_READ_FAILED: &str = "if-clipboard-read-failed";
 pub(crate) const WARN_TYPE_ENV_UNDEFINED: &str = "type-environment-variable-undefined";
@@ -1344,22 +1346,35 @@ pub(crate) fn increment_clipboard_stoppable(
     if playback.is_some_and(|p| p.is_stopped()) {
         return false;
     }
-    let parsed = clipboard_integer(host);
-    let Some(result) = parsed else {
-        // The no-op itself is the specified behaviour (nothing is
-        // written), but silent it reads as a hang in a counter
-        // loop: surface it once, without the clipboard contents —
-        // unless the user stopped playback while the read was in
-        // flight, like the write-failed warning below.
-        if !playback.is_some_and(|p| p.is_stopped()) {
-            host.queue_backend_warning(
-                WARN_INCREMENT_NOT_INTEGER,
-                "INCREMENT CLIPBOARD skipped: the clipboard does not contain \
-                 an integer, so the counter was left unchanged"
-                    .to_string(),
-            );
+    let result = match clipboard_integer(host) {
+        ClipboardInteger::Value(value) => value,
+        skipped => {
+            // The no-op itself is the specified behaviour (nothing
+            // is written), but silent it reads as a hang in a
+            // counter loop: surface it once, without the clipboard
+            // contents — unless the user stopped playback while
+            // the read was in flight, like the write-failed
+            // warning below. A failed read is not a non-integer
+            // clipboard (the contents were never seen), so it
+            // warns under its own key instead of sending the user
+            // checking contents that may well be a counter.
+            if !playback.is_some_and(|p| p.is_stopped()) {
+                let (key, message) = match skipped {
+                    ClipboardInteger::ReadFailed => (
+                        WARN_INCREMENT_READ_FAILED,
+                        "INCREMENT CLIPBOARD skipped: the clipboard contents \
+                         could not be read, so the counter was left unchanged",
+                    ),
+                    _ => (
+                        WARN_INCREMENT_NOT_INTEGER,
+                        "INCREMENT CLIPBOARD skipped: the clipboard does not \
+                         contain an integer, so the counter was left unchanged",
+                    ),
+                };
+                host.queue_backend_warning(key, message.to_string());
+            }
+            return false;
         }
-        return false;
     };
     let result = (result as i32).wrapping_add(value);
     // A contended clipboard (gate give-up) or a write that never
@@ -1378,20 +1393,43 @@ pub(crate) fn increment_clipboard_stoppable(
     written
 }
 
+/// Outcome of reading the clipboard as an integer
+/// ([`clipboard_integer`]). `ReadFailed` (no clipboard backend,
+/// the clipboard would not open, advertised text undecodable)
+/// is kept apart from `NotInteger`: the contents were never
+/// seen, so reporting them as non-integer misdirects the user,
+/// the same error-vs-contents split IF CLIPBOARD already makes.
+pub(crate) enum ClipboardInteger {
+    Value(i64),
+    NotInteger,
+    ReadFailed,
+}
+
 /// The clipboard parsed as an integer (INCREMENT CLIPBOARD,
 /// REPEAT count from clipboard), read through the capped API:
 /// only a counter is wanted, so a clipboard past
 /// [`MAX_CLIPBOARD_NUMERIC_BYTES`] is refused before allocation
-/// and parses as `None`, exactly like non-integer contents.
-pub(crate) fn clipboard_integer(host: &dyn PlatformHost) -> Option<i64> {
+/// and reports [`ClipboardInteger::NotInteger`], exactly like
+/// non-integer contents.
+pub(crate) fn clipboard_integer(host: &dyn PlatformHost) -> ClipboardInteger {
     let parsed = match host.clipboard_get_text_capped(MAX_CLIPBOARD_NUMERIC_BYTES) {
-        ClipboardTextRead::Text(text) => text.and_then(|text| parse_integer(&text)),
-        ClipboardTextRead::TooLarge => None,
+        ClipboardTextRead::Text(Some(text)) => {
+            // A landed read: the clipboard is readable again, so
+            // a later read failure (INCREMENT or REPEAT count,
+            // the two readers of this helper) warns anew.
+            host.forget_backend_warning_key(WARN_INCREMENT_READ_FAILED);
+            host.forget_backend_warning_key(WARN_REPEAT_READ_FAILED);
+            match parse_integer(&text) {
+                Some(value) => ClipboardInteger::Value(value),
+                None => ClipboardInteger::NotInteger,
+            }
+        }
+        ClipboardTextRead::Text(None) => ClipboardInteger::ReadFailed,
+        ClipboardTextRead::TooLarge => ClipboardInteger::NotInteger,
     };
-    if parsed.is_some() {
+    if matches!(parsed, ClipboardInteger::Value(_)) {
         // The clipboard holds an integer again: a later
-        // non-integer skip (INCREMENT or REPEAT count, the two
-        // readers of this helper) warns anew.
+        // non-integer skip warns anew.
         host.forget_backend_warning_key(WARN_INCREMENT_NOT_INTEGER);
         host.forget_backend_warning_key(WARN_REPEAT_NOT_INTEGER);
     }
@@ -4316,6 +4354,41 @@ mod tests {
         let warnings = host.warnings();
         assert_eq!(warnings.len(), 1, "warnings {warnings:?}");
         assert_eq!(warnings[0].0, "increment-clipboard-not-integer");
+    }
+
+    #[test]
+    fn increment_clipboard_read_failure_warns_as_read_failure() {
+        // A failed read (`Text(None)` — clipboard locked or
+        // unavailable, advertised text undecodable) is not a
+        // non-integer clipboard: the contents were never seen,
+        // so warning "does not contain an integer" sends the
+        // user checking contents that may well be a counter.
+        // Surface the read failure under its own key instead,
+        // like IF CLIPBOARD does; still no write.
+        let host = MockHost::new(false).with_text("41").snapshot_unreadable();
+        assert!(!increment_clipboard(1, &host));
+        assert_eq!(host.text.lock().unwrap().clone(), "41");
+        assert_eq!(host.set_count(), 0);
+        let warnings = host.warnings();
+        assert_eq!(warnings.len(), 1, "warnings {warnings:?}");
+        assert_eq!(warnings[0].0, "increment-clipboard-read-failed");
+        assert!(
+            warnings[0].1.contains("could not be read"),
+            "warnings {warnings:?}"
+        );
+
+        // A landed read re-arms the warning: once the clipboard
+        // reads (and increments) again, a later read failure is
+        // new information and warns again instead of staying
+        // latched for the host's lifetime.
+        host.snapshot_unreadable.store(false, Ordering::Relaxed);
+        assert!(increment_clipboard(1, &host));
+        assert_eq!(host.text.lock().unwrap().clone(), "42");
+        host.snapshot_unreadable.store(true, Ordering::Relaxed);
+        assert!(!increment_clipboard(1, &host));
+        let warnings = host.warnings();
+        assert_eq!(warnings.len(), 2, "warnings {warnings:?}");
+        assert_eq!(warnings[1].0, "increment-clipboard-read-failed");
     }
 
     #[test]

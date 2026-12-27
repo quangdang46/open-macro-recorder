@@ -194,20 +194,32 @@ impl MacroCommand for RepeatCommand {
                 // resolves and warns as before.
                 if !ctx.playback.is_stopped() {
                     match parsed {
-                        Some(v) => self.repeat_count = v,
-                        None => {
+                        crate::clipboard::ClipboardInteger::Value(v) => self.repeat_count = v,
+                        skipped => {
                             // Keeping the previous count is the
                             // specified fallback, but silent it
                             // loops 0 (or a stale) times with no
                             // clue: surface it once, naming the
                             // count actually used and without
-                            // carrying the clipboard contents.
+                            // carrying the clipboard contents. A
+                            // failed read is not a non-integer
+                            // clipboard (the contents were never
+                            // seen), so it warns under its own key.
+                            let (key, reason) = match skipped {
+                                crate::clipboard::ClipboardInteger::ReadFailed => (
+                                    crate::clipboard::WARN_REPEAT_READ_FAILED,
+                                    "the clipboard contents could not be read",
+                                ),
+                                _ => (
+                                    crate::clipboard::WARN_REPEAT_NOT_INTEGER,
+                                    "the clipboard does not contain an integer",
+                                ),
+                            };
                             ctx.host.queue_backend_warning(
-                                crate::clipboard::WARN_REPEAT_NOT_INTEGER,
+                                key,
                                 format!(
-                                    "REPEAT count from clipboard skipped: the clipboard \
-                                     does not contain an integer, so the previous count \
-                                     ({}) was used",
+                                    "REPEAT count from clipboard skipped: {reason}, \
+                                     so the previous count ({}) was used",
                                     self.repeat_count
                                 ),
                             );
@@ -1928,6 +1940,30 @@ mod tests {
         cmd2.process(&mut f2.ctx());
         assert_eq!(f2.repeaters[0].repeat_count, 7);
         assert!(f2.host.backend_warnings.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn repeat_clipboard_count_read_failure_warns_as_read_failure() {
+        // A failed read (the fixture's `None` clipboard — locked,
+        // unavailable, or undecodable) is not a non-integer
+        // clipboard: the contents were never seen. Keep the
+        // previous count like the garbage case, but warn about
+        // the read failure under its own key instead of claiming
+        // the clipboard holds no integer.
+        let mut f = Fixture::new();
+        let mut cmd = RepeatCommand::new();
+        cmd.set_clipboard_number_repeats(true);
+        cmd.repeat_count = 4;
+        cmd.process(&mut f.ctx());
+        assert_eq!(f.repeaters[0].repeat_count, 4);
+        let warnings = f.host.backend_warnings.lock().unwrap();
+        assert_eq!(warnings.len(), 1, "warnings: {warnings:?}");
+        assert_eq!(warnings[0].0, "repeat-clipboard-count-read-failed");
+        assert!(
+            warnings[0].1.contains("could not be read"),
+            "warnings: {warnings:?}"
+        );
+        assert!(warnings[0].1.contains('4'), "warnings: {warnings:?}");
     }
 
     #[test]
