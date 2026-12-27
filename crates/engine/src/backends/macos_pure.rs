@@ -387,17 +387,286 @@ pub fn process_enumeration_failure(searched: Option<&str>, detail: &str) -> Stri
 }
 
 /// Warn-once `(key, message)` for the edit-dialog process-picker
-/// list when enumeration fails: an empty combo plus this warning
-/// instead of a panic escaping the UI thread or a silently empty
-/// list that looks like a machine with no processes.
+/// list when enumeration fails: the names collected before the
+/// failure plus this warning instead of a panic escaping the UI
+/// thread or a silently empty/incomplete list that looks like
+/// the whole machine.
 pub fn process_list_enumeration_failure(detail: &str) -> (&'static str, String) {
     (
         "macos-process-list-unavailable",
         format!(
             "the process list is unavailable ({detail}) — process-picker \
-             lists stay empty, so type the process name by hand"
+             lists may be incomplete, so type the process name by hand"
         ),
     )
+}
+
+/// Warn-once `(key, message)` for the MOVE dialog's get-position
+/// probe when the window enumeration fails outright: the caption
+/// was never searched, so the form zeroing its fields must not
+/// look like a not-found caption. Its own key, re-armed by a
+/// clean probe enumeration, like the picker-list warning.
+pub fn window_info_enumeration_failure_warning(caption: &str) -> (&'static str, String) {
+    (
+        "macos-window-info-unavailable",
+        format!(
+            "could not look up window {caption:?}: the window list \
+             could not be read — this is not a \"window not found\" result"
+        ),
+    )
+}
+
+/// Dedup key for the IF/WAIT FOR PROCESS partial-enumeration
+/// warning (see [`process_match_partial_enumeration_warning`]).
+pub const PROCESS_PARTIAL_ENUMERATION_KEY: &str = "macos-process-partial-enumeration";
+
+/// Re-arm callback for a partial-enumeration warning: invoked
+/// with the warning's key when an enumeration completes cleanly,
+/// so the host forgets the claimed identity and a later partial
+/// failure warns again instead of staying suppressed for the
+/// host's lifetime. `None` on surfaces with no host gate (the
+/// headless/Test stderr dedup re-arms itself, see
+/// [`forget_partial_enumeration_warning`]).
+pub type PartialEnumerationRearm<'a> = Option<&'a dyn Fn(&str)>;
+
+/// A clean enumeration ends the failure episode: re-arm the
+/// partial-enumeration warning on both surfaces — the stderr
+/// dedup slot here and, via `rearm`, the host's GUI gate — like
+/// the picker-list and window-op warnings re-arm on their clean
+/// outcomes. Repeats without an intervening clean enumeration
+/// (WAIT polls) still warn once.
+fn rearm_partial_enumeration_warning(key: &str, rearm: PartialEnumerationRearm<'_>) {
+    forget_partial_enumeration_warning(key);
+    if let Some(rearm) = rearm {
+        rearm(key);
+    }
+}
+
+/// Route a partial-enumeration warn-once: the caller's GUI sink
+/// on playback (the host gate dedupes by key + message and the
+/// caller stop-gates it), otherwise one deduplicated stderr line
+/// per key + message for the headless / edit-dialog Test
+/// surface, capped like the other pattern logs.
+pub fn warn_partial_enumeration(
+    warn: crate::dotnet_regex::RegexWarningSink<'_>,
+    key: &str,
+    msg: String,
+) {
+    match warn {
+        Some(sink) => sink(key, msg),
+        None => {
+            if warn_partial_enumeration_into(partial_enumeration_logged(), key, &msg) {
+                crate::err_line!(
+                    "openrecorder: warning: {}",
+                    crate::host::bounded_warning_line(&msg)
+                );
+            }
+        }
+    }
+}
+
+/// Process-wide stderr dedup slot for partial-enumeration
+/// warnings raised with no GUI sink (headless / edit-dialog
+/// Test). Module-level, not function-local, so a clean
+/// enumeration can re-arm it (see
+/// [`forget_partial_enumeration_warning`]).
+fn partial_enumeration_logged() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
+    static LOGGED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+        std::sync::OnceLock::new();
+    LOGGED.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
+/// Claim one partial-enumeration identity in `logged`: whether
+/// its stderr line is still owed. Capped like the other pattern
+/// logs so endless distinct subjects cannot grow the set
+/// without bound (past the cap, log every time as before).
+fn warn_partial_enumeration_into(
+    logged: &std::sync::Mutex<std::collections::HashSet<String>>,
+    key: &str,
+    msg: &str,
+) -> bool {
+    let identity = format!("{key}\0{msg}");
+    let mut logged = logged.lock().unwrap_or_else(|e| e.into_inner());
+    if logged.contains(&identity) {
+        false
+    } else {
+        if logged.len() < 128 {
+            logged.insert(identity);
+        }
+        true
+    }
+}
+
+/// Forget every claimed partial-enumeration identity under
+/// `key`: a clean enumeration proved the process list
+/// recovered, so its next partway failure logs again instead of
+/// staying suppressed for the process lifetime. Other keys stay
+/// latched.
+fn forget_partial_enumeration_warning(key: &str) {
+    forget_partial_enumeration_warning_into(partial_enumeration_logged(), key);
+}
+
+/// [`forget_partial_enumeration_warning`] over an explicit slot,
+/// for tests.
+fn forget_partial_enumeration_warning_into(
+    logged: &std::sync::Mutex<std::collections::HashSet<String>>,
+    key: &str,
+) {
+    let prefix = format!("{key}\0");
+    logged
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|identity| !identity.starts_with(&prefix));
+}
+
+/// Warn-once `(key, message)` for a process match collected
+/// before the sysctl fetch failed partway: the match proves
+/// existence, but the rest of the process list was never seen.
+pub fn process_match_partial_enumeration_warning(
+    searched: &str,
+    detail: &str,
+) -> (&'static str, String) {
+    (
+        PROCESS_PARTIAL_ENUMERATION_KEY,
+        format!(
+            "process {searched:?} matched a process already found, but \
+             enumerating the process list failed partway ({detail}) — \
+             the rest of the process list was not seen"
+        ),
+    )
+}
+
+/// Unchecked IF/WAIT FOR PROCESS decision over one enumeration
+/// (`names` collected, `failure` the stage error when the fetch
+/// failed partway or outright): a match collected before the
+/// failure still counts, with a warn-once naming the searched
+/// process; no match plus a failure panics naming it instead of
+/// reporting a not-found the scan cannot support. A total
+/// failure (no names) panics before the pattern is evaluated,
+/// so an invalid pattern never masks the enumeration failure;
+/// with names collected, the matcher's invalid-pattern panic
+/// and exact-match-first ordering are unchanged.
+pub fn process_exists_from_enumeration(
+    names: Vec<String>,
+    failure: Option<String>,
+    searched: &str,
+    treat_as_regex: bool,
+    warn: crate::dotnet_regex::RegexWarningSink<'_>,
+    rearm: PartialEnumerationRearm<'_>,
+) -> bool {
+    if failure.is_none() {
+        rearm_partial_enumeration_warning(PROCESS_PARTIAL_ENUMERATION_KEY, rearm);
+    }
+    if let Some(detail) = &failure {
+        if names.is_empty() {
+            panic!("{}", process_enumeration_failure(Some(searched), detail));
+        }
+    }
+    let found = crate::backends::process_match::process_name_matches_warned(
+        &names,
+        searched,
+        treat_as_regex,
+        warn,
+    );
+    match (found, failure) {
+        (true, Some(detail)) => {
+            let (key, msg) = process_match_partial_enumeration_warning(searched, &detail);
+            warn_partial_enumeration(warn, key, msg);
+            true
+        }
+        (false, Some(detail)) => {
+            panic!("{}", process_enumeration_failure(Some(searched), &detail))
+        }
+        (found, None) => found,
+    }
+}
+
+/// Test-button checked decision over one enumeration: `None` is
+/// could-not-determine — an invalid pattern, or a failed/partial
+/// scan with no match — distinct from a clean not-found
+/// `Some(false)` and from a match collected before a partway
+/// failure, `Some(true)` with a warn-once naming the process.
+pub fn process_exists_checked_from_enumeration(
+    names: Vec<String>,
+    failure: Option<String>,
+    searched: &str,
+    treat_as_regex: bool,
+    warn: crate::dotnet_regex::RegexWarningSink<'_>,
+    rearm: PartialEnumerationRearm<'_>,
+) -> Option<bool> {
+    if failure.is_none() {
+        rearm_partial_enumeration_warning(PROCESS_PARTIAL_ENUMERATION_KEY, rearm);
+    }
+    if failure.is_some() && names.is_empty() {
+        return None;
+    }
+    match crate::backends::process_match::process_name_matches_checked_warned(
+        &names,
+        searched,
+        treat_as_regex,
+        warn,
+    ) {
+        Some(true) => {
+            if let Some(detail) = &failure {
+                let (key, msg) = process_match_partial_enumeration_warning(searched, detail);
+                warn_partial_enumeration(warn, key, msg);
+            }
+            Some(true)
+        }
+        Some(false) if failure.is_some() => None,
+        result => result,
+    }
+}
+
+/// Checked IF PROCESS EXISTS playback decision over one
+/// enumeration: `None` means an unevaluatable pattern ONLY (the
+/// command layer reports it as an invalid regular expression).
+/// A failed/partial scan with no match must not collapse into
+/// that `None` — it panics naming the searched process, so the
+/// playback `catch_unwind` reports the real cause instead of
+/// blaming the pattern, and never as a silent not-found. A
+/// match collected before a partway failure is `Some(true)`
+/// with a warn-once naming the process. Pure seam so the
+/// distinctions are unit-tested off macOS; the sysctl fetch and
+/// the warning sink (GUI queue vs headless stderr log) stay
+/// with the caller.
+pub fn process_exists_checked_playback(
+    names: Vec<String>,
+    failure: Option<String>,
+    searched: &str,
+    treat_as_regex: bool,
+    warn: crate::dotnet_regex::RegexWarningSink<'_>,
+    rearm: PartialEnumerationRearm<'_>,
+) -> Option<bool> {
+    if failure.is_none() {
+        rearm_partial_enumeration_warning(PROCESS_PARTIAL_ENUMERATION_KEY, rearm);
+    }
+    if let Some(detail) = &failure {
+        if names.is_empty() {
+            panic!("{}", process_enumeration_failure(Some(searched), detail));
+        }
+    }
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        crate::backends::process_match::process_name_matches_checked_warned(
+            &names,
+            searched,
+            treat_as_regex,
+            warn,
+        )
+    }))
+    .ok()
+    .flatten();
+    match (result, failure) {
+        (Some(true), Some(detail)) => {
+            let (key, msg) = process_match_partial_enumeration_warning(searched, &detail);
+            warn_partial_enumeration(warn, key, msg);
+            Some(true)
+        }
+        (Some(false), Some(detail)) => {
+            panic!("{}", process_enumeration_failure(Some(searched), &detail))
+        }
+        (result, _) => result,
+    }
 }
 
 /// Quote a string as an AppleScript string literal.
@@ -1251,6 +1520,236 @@ mod tests {
         assert_eq!(key, "macos-process-list-unavailable");
         assert!(msg.contains("process-picker"), "{msg}");
         assert!(msg.contains("sysctl KERN_PROC_ALL"), "{msg}");
+        // The picker keeps the names collected before a partway
+        // failure: the warning says the list may be incomplete,
+        // not that it stays empty.
+        assert!(msg.contains("may be incomplete"), "{msg}");
+    }
+
+    #[test]
+    fn window_info_enumeration_failure_names_the_caption() {
+        // The MOVE dialog's get-position probe: a failed window
+        // enumeration is not a not-found caption — the form
+        // zeroing its fields must warn once naming the caption,
+        // under its own key so a clean probe can re-arm it.
+        let (key, msg) = window_info_enumeration_failure_warning("Admin Console");
+        assert_eq!(key, "macos-window-info-unavailable");
+        assert!(msg.contains("\"Admin Console\""), "{msg}");
+        assert!(msg.contains("could not be read"), "{msg}");
+        assert!(msg.contains("not a \"window not found\""), "{msg}");
+    }
+
+    #[test]
+    fn partial_process_enumeration_match_warns_and_still_counts() {
+        // sysctl copies as much of the process table as fits and
+        // reports ENOMEM when it grew past the buffer: a match
+        // among the records copied before that failure proves
+        // existence, so every lookup shape returns it — with a
+        // warn-once naming the searched process instead of
+        // discarding the match into the enumeration throw.
+        let detail = || {
+            Some(
+                "sysctl KERN_PROC_ALL fetch failed after retries \
+                 (the process table kept growing)"
+                    .to_string(),
+            )
+        };
+        let names = || vec!["Safari".to_string()];
+        for shape in 0..3 {
+            let warnings = std::cell::RefCell::new(Vec::new());
+            let sink = |key: &str, msg: String| {
+                warnings.borrow_mut().push((key.to_string(), msg));
+            };
+            let found = match shape {
+                0 => process_exists_from_enumeration(
+                    names(),
+                    detail(),
+                    "Safari",
+                    false,
+                    Some(&sink),
+                    None,
+                ),
+                1 => process_exists_checked_from_enumeration(
+                    names(),
+                    detail(),
+                    "Safari",
+                    false,
+                    Some(&sink),
+                    None,
+                )
+                .expect("checked match"),
+                _ => process_exists_checked_playback(
+                    names(),
+                    detail(),
+                    "Safari",
+                    false,
+                    Some(&sink),
+                    None,
+                )
+                .expect("playback match"),
+            };
+            assert!(found, "shape {shape}");
+            let seen = warnings.borrow();
+            assert_eq!(seen.len(), 1, "shape {shape}: {seen:?}");
+            assert_eq!(seen[0].0, "macos-process-partial-enumeration");
+            assert!(seen[0].1.contains("\"Safari\""), "{}", seen[0].1);
+            assert!(seen[0].1.contains("sysctl KERN_PROC_ALL"), "{}", seen[0].1);
+            assert!(seen[0].1.contains("partway"), "{}", seen[0].1);
+        }
+        // No match on a partial scan is not a trusted not-found:
+        // unchecked/playback panic naming the process, the Test
+        // variant is could-not-determine.
+        assert!(std::panic::catch_unwind(|| {
+            process_exists_from_enumeration(names(), detail(), "Finder", false, None, None)
+        })
+        .is_err());
+        assert!(std::panic::catch_unwind(|| {
+            process_exists_checked_playback(names(), detail(), "Finder", false, None, None)
+        })
+        .is_err());
+        assert_eq!(
+            process_exists_checked_from_enumeration(names(), detail(), "Finder", false, None, None),
+            None
+        );
+        // Invalid pattern on a partial scan stays the pattern
+        // outcome for the checked shapes (None), and a total
+        // failure (no names at all) stays the enumeration throw,
+        // never the invalid-pattern None.
+        assert_eq!(
+            process_exists_checked_playback(names(), detail(), "([", true, None, None),
+            None
+        );
+        assert!(std::panic::catch_unwind(|| {
+            process_exists_checked_playback(Vec::new(), detail(), "([", true, None, None)
+        })
+        .is_err());
+        // Clean scan: match and not-found with no warning.
+        let warnings = std::cell::RefCell::new(Vec::new());
+        let sink = |key: &str, msg: String| {
+            warnings.borrow_mut().push((key.to_string(), msg));
+        };
+        assert!(process_exists_from_enumeration(
+            names(),
+            None,
+            "Safari",
+            false,
+            Some(&sink),
+            None
+        ));
+        assert!(!process_exists_from_enumeration(
+            names(),
+            None,
+            "Finder",
+            false,
+            Some(&sink),
+            None
+        ));
+        assert!(warnings.borrow().is_empty());
+    }
+
+    #[test]
+    fn partial_process_enumeration_warning_rearms_after_clean_enumeration() {
+        // Warn-once is per failure episode, not per host lifetime:
+        // a partial enumeration warns, repeats (WAIT polls) stay
+        // deduplicated, a clean enumeration through any lookup
+        // shape re-arms, and the next partial enumeration warns
+        // again as a new occurrence. Simulated through the real
+        // host gate the GUI sink claims in.
+        use crate::host::{WarningClaim, WarningGate};
+        let gate = std::cell::RefCell::new(WarningGate::default());
+        let claims = std::cell::RefCell::new(Vec::new());
+        let sink = |key: &str, msg: String| {
+            let claim = gate.borrow_mut().claim(key, &msg);
+            claims.borrow_mut().push(claim);
+        };
+        let rearm = |key: &str| gate.borrow_mut().forget_key(key);
+        let detail = || Some("sysctl KERN_PROC_ALL fetch failed after retries".to_string());
+        let names = || vec!["Safari".to_string()];
+
+        assert!(process_exists_from_enumeration(
+            names(),
+            detail(),
+            "Safari",
+            false,
+            Some(&sink),
+            Some(&rearm),
+        ));
+        // WAIT-poll repeat through another shape: duplicate.
+        assert_eq!(
+            process_exists_checked_playback(
+                names(),
+                detail(),
+                "Safari",
+                false,
+                Some(&sink),
+                Some(&rearm),
+            ),
+            Some(true)
+        );
+        // A different searched process is its own warning.
+        assert!(process_exists_from_enumeration(
+            vec!["Finder".to_string()],
+            detail(),
+            "Finder",
+            false,
+            Some(&sink),
+            Some(&rearm),
+        ));
+        assert_eq!(
+            *claims.borrow(),
+            vec![
+                WarningClaim::Show { occurrence: 1 },
+                WarningClaim::Duplicate,
+                WarningClaim::Show { occurrence: 1 },
+            ]
+        );
+        // A clean enumeration (through the Test shape) ends the
+        // episode: the same partial failure warns again,
+        // occurrence 2.
+        assert_eq!(
+            process_exists_checked_from_enumeration(
+                names(),
+                None,
+                "Safari",
+                false,
+                Some(&sink),
+                Some(&rearm),
+            ),
+            Some(true)
+        );
+        assert!(process_exists_from_enumeration(
+            names(),
+            detail(),
+            "Safari",
+            false,
+            Some(&sink),
+            Some(&rearm),
+        ));
+        assert_eq!(
+            claims.borrow().last(),
+            Some(&WarningClaim::Show { occurrence: 2 })
+        );
+    }
+
+    #[test]
+    fn partial_process_enumeration_stderr_log_rearms_by_key() {
+        // The headless/Test stderr dedup slot: repeats stay
+        // silent, forgetting a different key does not re-arm, and
+        // forgetting the warning's own key (what a clean
+        // enumeration does) makes the next partial failure log
+        // again instead of staying suppressed for the process.
+        let logged = std::sync::Mutex::new(std::collections::HashSet::new());
+        let (key, msg) = process_match_partial_enumeration_warning(
+            "Safari",
+            "sysctl KERN_PROC_ALL fetch failed after retries",
+        );
+        assert_eq!(key, PROCESS_PARTIAL_ENUMERATION_KEY);
+        assert!(warn_partial_enumeration_into(&logged, key, &msg));
+        assert!(!warn_partial_enumeration_into(&logged, key, &msg));
+        forget_partial_enumeration_warning_into(&logged, "macos-process-list-unavailable");
+        assert!(!warn_partial_enumeration_into(&logged, key, &msg));
+        forget_partial_enumeration_warning_into(&logged, key);
+        assert!(warn_partial_enumeration_into(&logged, key, &msg));
     }
 
     #[test]
