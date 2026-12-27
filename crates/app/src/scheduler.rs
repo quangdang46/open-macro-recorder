@@ -706,8 +706,40 @@ pub enum ApplyOutcome {
     /// The OS backend write failed (launchd plist create/write). The C#
     /// reference has no try/catch around `File.WriteAllText`, so a failure
     /// crashes `btnOK_Click`; we propagate it so the caller can tell the
-    /// user instead of silently never firing the task (audit M1).
+    /// user instead of silently never firing the task (audit M1). Also
+    /// reported when the OS registration succeeded but recording its
+    /// applied-spec marker failed: the message says so, and the entry
+    /// is re-registered at the next startup instead of the failure
+    /// being swallowed behind a clean `Applied`.
     Failed(String),
+}
+
+/// Internal apply result distinguishing "the OS registration landed
+/// but its applied-spec marker could not be recorded" from every
+/// other outcome. `apply` collapses it to [`ApplyOutcome::Failed`];
+/// `register` must not: there the entry still has to be upserted
+/// and saved (a `Failed` early return would orphan the live OS
+/// task with no store record), so it surfaces the marker error
+/// orthogonally in [`RegisterOutcome::marker_error`], exactly like
+/// a store-save failure. `apply_all` likewise reports it without
+/// settling the entry, so a superseded duplicate behind it is not
+/// pruned on the strength of a registration whose marker is stale.
+enum ApplyStep {
+    Outcome(ApplyOutcome),
+    MarkerFailed(String),
+}
+
+impl ApplyStep {
+    fn into_outcome(self) -> ApplyOutcome {
+        match self {
+            ApplyStep::Outcome(outcome) => outcome,
+            ApplyStep::MarkerFailed(error) => ApplyOutcome::Failed(format!(
+                "the scheduled task was registered, but its applied-spec \
+                 record could not be saved ({error}); it will be \
+                 registered again at the next startup"
+            )),
+        }
+    }
 }
 
 /// What [`ScheduledMacros::register`] did: the OS-apply outcome PLUS
@@ -733,6 +765,16 @@ pub struct RegisterOutcome {
     /// `None` when `apply` is `Failed` (save is not attempted, matching
     /// the reference throw-before-save).
     pub save_error: Option<String>,
+    /// `Some(error)` when the OS registration succeeded (`apply` is
+    /// `Applied`) but recording its applied-spec marker failed. The
+    /// entry is still upserted and saved, so the next startup
+    /// re-registers it and retries the marker; reporting plain
+    /// success hid that the dedup gate had no (or a stale) record —
+    /// a task deleted meanwhile would be resurrected, and a stale
+    /// tombstone could make later heal decisions against a
+    /// registration it does not describe. The caller must surface
+    /// it like `save_error`.
+    pub marker_error: Option<String>,
 }
 
 /// Spawns OS commands. The `Run(file, args)` is
@@ -1046,8 +1088,10 @@ enum HealOutcome {
     NotExpired,
     /// Expired and confirmed gone (now, or tombstoned earlier).
     Healed,
-    /// Expired but the OS removal could not be confirmed: no
-    /// tombstone was recorded, so a later sweep/startup retries.
+    /// Expired but the removal is not fully recorded — the OS
+    /// removal could not be confirmed, or it was confirmed but
+    /// the expired tombstone could not be written: a later
+    /// sweep/startup retries.
     RemovalUnconfirmed,
 }
 
@@ -5634,7 +5678,23 @@ impl ScheduledMacros {
         spellings.push(entry.file.as_str());
         let keys = sched_file_keys_for_store(&spellings, &self.store_path);
         let presence = sched_presence(&keys, &entry.file);
-        let outcome = self.apply_with_presence(entry, env, presence);
+        // A marker-record failure is NOT a `Failed` here: the OS
+        // task exists, so the upsert+save below must still run or
+        // the live task is orphaned with no store record. It
+        // surfaces in `marker_error` instead (see [`ApplyStep`]).
+        let (outcome, marker_error) = match self.apply_step_with_presence(entry, env, presence) {
+            ApplyStep::Outcome(outcome) => (outcome, None),
+            ApplyStep::MarkerFailed(error) => {
+                openrecorder_engine::err_line!(
+                    "openrecorder: scheduled task for {} was registered, but its \
+                     applied-spec record could not be saved: {}; it will be \
+                     registered again at the next startup",
+                    crate::bounded_display_line(&entry.file),
+                    crate::bounded_display_line(&error)
+                );
+                (ApplyOutcome::Applied, Some(error))
+            }
+        };
         // `btnOK_Click` -> `Apply(m)` THROWS on a plist write failure,
         // so the upsert+`Save` below never runs and the entry is NOT
         // persisted. `SkippedMissingFile` is not an exception — the
@@ -5643,6 +5703,7 @@ impl ScheduledMacros {
             return RegisterOutcome {
                 apply: outcome,
                 save_error: None,
+                marker_error,
             };
         }
         // Upsert key is the OS task name (file basename), NOT the full
@@ -5827,6 +5888,7 @@ impl ScheduledMacros {
         RegisterOutcome {
             apply: outcome,
             save_error,
+            marker_error,
         }
     }
 
@@ -6276,24 +6338,45 @@ impl ScheduledMacros {
             // difference between "schedule works" and "macro
             // silently never runs" (see `apply_all_outcome_warning`).
             let presence = sched_presence(&keys, &m.file);
-            let outcome = self.apply_with_presence(m, env, presence);
+            let step = self.apply_step_with_presence(m, env, presence);
             // The apply may have rewritten the crontab (even a
             // failed install can have landed before reporting);
             // the next gate re-probes instead of trusting the
             // pre-apply snapshot.
             cron_snapshot = None;
             // Unknown presence already logged its own distinct
-            // line in `apply_with_presence`; the generic
-            // "macro file not found" warning would be a guess.
-            let warning = if presence.is_none() && outcome == ApplyOutcome::SkippedMissingFile {
-                None
-            } else {
-                Self::apply_all_outcome_warning(m, &outcome)
+            // line in `apply_step_with_presence`; the generic
+            // "macro file not found" warning would be a guess. A
+            // marker-record failure gets its own warning: the task
+            // WAS registered and will run, but the stale/missing
+            // marker means the next startup re-registers it (and a
+            // deletion meanwhile would be resurrected), and the
+            // entry does not settle a superseded duplicate behind
+            // it until the marker lands.
+            let (warning, is_settled) = match &step {
+                ApplyStep::MarkerFailed(error) => (
+                    Some(crate::bounded_display_line(&format!(
+                        "openrecorder: scheduled macro {} was re-registered at \
+                         startup, but its applied-spec record could not be \
+                         saved ({error}); it will be registered again at the \
+                         next startup",
+                        m.file
+                    ))),
+                    false,
+                ),
+                ApplyStep::Outcome(outcome) => (
+                    if presence.is_none() && *outcome == ApplyOutcome::SkippedMissingFile {
+                        None
+                    } else {
+                        Self::apply_all_outcome_warning(m, outcome)
+                    },
+                    *outcome == ApplyOutcome::Applied,
+                ),
             };
             if let Some(warning) = warning {
                 openrecorder_engine::err_line!("{warning}");
             }
-            settled[i] = outcome == ApplyOutcome::Applied;
+            settled[i] = is_settled;
         }
         // A superseded entry whose task name DIFFERS from the
         // winner's (the same file under a symlink/other spelling,
@@ -6562,15 +6645,37 @@ impl ScheduledMacros {
     fn remove_superseded_registration(&self, m: &ScheduledMacro, env: &SchedulerEnv) -> bool {
         let confirmed = self.remove_registration_confirmed(m, env);
         if confirmed {
-            if cfg!(any(windows, target_os = "linux")) {
-                if let Some(spec) = self.platform_spec_key(m, env) {
-                    self.record_applied_marker(
+            // The marker bookkeeping is part of the confirmation:
+            // if the tombstone (or, on macOS, the marker drop)
+            // cannot be recorded, the plain marker left behind
+            // makes an identical entry re-added later look already
+            // applied while its registration is gone, so it would
+            // never register. Report unconfirmed instead — the
+            // duplicate entry is kept and the idempotent removal
+            // is retried at the next startup.
+            let marker = if cfg!(any(windows, target_os = "linux")) {
+                match self.platform_spec_key(m, env) {
+                    Some(spec) => self.record_applied_marker(
                         &task_name(m),
                         &format!("{spec}{SUPERSEDED_REMOVED_SUFFIX}"),
-                    );
+                    ),
+                    None => Ok(()),
                 }
             } else if cfg!(target_os = "macos") {
-                self.remove_applied_marker(&task_name(m));
+                self.remove_applied_marker(&task_name(m))
+            } else {
+                Ok(())
+            };
+            if let Err(e) = marker {
+                openrecorder_engine::err_line!(
+                    "openrecorder: removed the superseded scheduled task for {}, \
+                     but could not record that in its applied-spec record: {}; \
+                     keeping the duplicate entry and will retry at the next \
+                     startup",
+                    crate::bounded_display_line(&m.file),
+                    crate::bounded_error_line(&e)
+                );
+                return false;
             }
         } else {
             openrecorder_engine::err_line!(
@@ -6696,18 +6801,34 @@ impl ScheduledMacros {
         // annual invocation — just now instead of up to a year
         // later (and, for a pre-bound block, instead of running).
         let removed = self.remove_registration_confirmed(m, env);
-        if removed {
+        // A tombstone that cannot be recorded is not healed: the
+        // plain/boundary marker left behind keeps this entry in
+        // the heal path, so report it pending — the sweep backs
+        // off and retries the idempotent removal instead of
+        // claiming a clean heal while the record still describes
+        // a live registration.
+        let marker_error = if removed {
             self.record_applied_marker(
                 &task_name(m),
                 &format!("{spec}{ONETIME_EXPIRED_SEP}{}", start_stamp(boundary)),
-            );
-        }
+            )
+            .err()
+        } else {
+            None
+        };
         openrecorder_engine::err_line!(
             "openrecorder: scheduled macro {} was set to run once at {} and that \
              time has passed; {}",
             crate::bounded_display_line(&m.file),
             boundary.format("%Y-%m-%d %H:%M"),
-            if removed {
+            if let Some(e) = &marker_error {
+                format!(
+                    "removed its scheduled task without running it, but could \
+                     not record that in its applied-spec record: {}; will \
+                     keep retrying while the app runs and at the next startup",
+                    crate::bounded_error_line(e)
+                )
+            } else if removed {
                 "removed its scheduled task without running it".to_string()
             } else {
                 "could not confirm removal of its scheduled task; \
@@ -6715,7 +6836,7 @@ impl ScheduledMacros {
                     .to_string()
             }
         );
-        if removed {
+        if removed && marker_error.is_none() {
             HealOutcome::Healed
         } else {
             HealOutcome::RemovalUnconfirmed
@@ -6726,7 +6847,8 @@ impl ScheduledMacros {
     pub fn apply(&self, m: &ScheduledMacro, env: &SchedulerEnv) -> ApplyOutcome {
         let _mutation = scheduler_mutation_lock();
         let keys = sched_file_keys(&[m.file.as_str()]);
-        self.apply_with_presence(m, env, sched_presence(&keys, &m.file))
+        self.apply_step_with_presence(m, env, sched_presence(&keys, &m.file))
+            .into_outcome()
     }
 
     /// [`apply`](Self::apply) with the macro file's presence
@@ -6739,18 +6861,18 @@ impl ScheduledMacros {
     /// untouched, so the schedule heals on a later startup once
     /// the share answers — but logged distinctly, since the file
     /// may well exist.
-    fn apply_with_presence(
+    fn apply_step_with_presence(
         &self,
         m: &ScheduledMacro,
         env: &SchedulerEnv,
         presence: Option<bool>,
-    ) -> ApplyOutcome {
+    ) -> ApplyStep {
         // `File.Exists` early-return — inherited from the reference implementation
         // (`ScheduledMacros.Apply`); false for directories, unlike
         // `Path::exists`.
         match presence {
             Some(true) => {}
-            Some(false) => return ApplyOutcome::SkippedMissingFile,
+            Some(false) => return ApplyStep::Outcome(ApplyOutcome::SkippedMissingFile),
             None => {
                 openrecorder_engine::err_line!(
                     "openrecorder: could not verify scheduled macro {} within the \
@@ -6758,7 +6880,7 @@ impl ScheduledMacros {
                      scheduled task unchanged",
                     crate::bounded_display_line(&m.file)
                 );
-                return ApplyOutcome::SkippedMissingFile;
+                return ApplyStep::Outcome(ApplyOutcome::SkippedMissingFile);
             }
         }
         // An unrepresentable exe path (the empty sentinel from
@@ -6769,11 +6891,11 @@ impl ScheduledMacros {
         // entry still saves and heals like before; any existing
         // registration is left untouched.
         if env.exe.is_empty() {
-            return ApplyOutcome::Failed(
+            return ApplyStep::Outcome(ApplyOutcome::Failed(
                 "cannot determine the executable path to schedule \
                  (non-UTF-8 install directory?)"
                     .to_string(),
-            );
+            ));
         }
         // An invalid Hourly interval installs nothing and
         // reports `Failed` (so `register` persists no phantom and
@@ -6786,7 +6908,7 @@ impl ScheduledMacros {
         // previous schedule, and the gate-skip warning covers a
         // recorded registration for the invalid entry itself.
         if let Some(error) = invalid_hourly_interval(m) {
-            return ApplyOutcome::Failed(error);
+            return ApplyStep::Outcome(ApplyOutcome::Failed(error));
         }
         // A `FirstRun` naming a date/time that does not exist
         // installs nothing and reports `Failed` for the same
@@ -6796,7 +6918,7 @@ impl ScheduledMacros {
         // [`invalid_first_run`]. Existing registrations and the
         // gate-skip warning follow the interval arm above.
         if let Some(error) = invalid_first_run(m) {
-            return ApplyOutcome::Failed(error);
+            return ApplyStep::Outcome(ApplyOutcome::Failed(error));
         }
         let (hh, mm) = parse_time(&m.time);
         // ONE effective OneTime boundary computation, shared by the
@@ -6807,35 +6929,37 @@ impl ScheduledMacros {
         let onetime = (m.frequency == Frequency::OneTime).then(|| onetime_start(m, hh, mm));
         if cfg!(target_os = "macos") {
             match self.write_launchd(m, hh, mm, env, onetime) {
-                Ok(()) => {
-                    self.record_launchd_marker(m, env, onetime);
-                    ApplyOutcome::Applied
-                }
-                Err(e) => ApplyOutcome::Failed(format!(
+                Ok(()) => match self.record_launchd_marker(m, env, onetime) {
+                    Ok(()) => ApplyStep::Outcome(ApplyOutcome::Applied),
+                    Err(e) => ApplyStep::MarkerFailed(crate::bounded_error_line(&e)),
+                },
+                Err(e) => ApplyStep::Outcome(ApplyOutcome::Failed(format!(
                     "cannot write launchd plist: {}",
                     crate::bounded_error_line(&e)
-                )),
+                ))),
             }
         } else if cfg!(windows) {
             match self.write_schtasks(m, hh, mm, env, onetime) {
-                Some(true) => {
-                    self.record_schtasks_marker(m, env, onetime);
-                    ApplyOutcome::Applied
-                }
+                Some(true) => match self.record_schtasks_marker(m, env, onetime) {
+                    Ok(()) => ApplyStep::Outcome(ApplyOutcome::Applied),
+                    Err(e) => ApplyStep::MarkerFailed(crate::bounded_error_line(&e)),
+                },
                 // schtasks reported failure (nonzero exit / spawn
                 // error) — the `RegisterTaskDefinition` throw analogue:
                 // `register` must NOT persist the entry (b2q/K13), and
                 // no marker is recorded, so `apply_all` retries.
-                Some(false) => ApplyOutcome::Failed("schtasks /create failed".to_string()),
+                Some(false) => {
+                    ApplyStep::Outcome(ApplyOutcome::Failed("schtasks /create failed".to_string()))
+                }
                 // Status unknown (runner cannot report one, or the
                 // child's status could not be reaped): the task may
                 // never have registered, so this is a failure too —
                 // recording `Applied` + the dedup marker here masked
                 // the failure forever (APP-3). No marker => retried
                 // on the next `apply_all`/startup.
-                None => {
-                    ApplyOutcome::Failed("schtasks /create status unknown; will retry".to_string())
-                }
+                None => ApplyStep::Outcome(ApplyOutcome::Failed(
+                    "schtasks /create status unknown; will retry".to_string(),
+                )),
             }
         } else if cfg!(target_os = "linux") {
             match self.write_crontab(m, hh, mm, env, onetime) {
@@ -6843,27 +6967,27 @@ impl ScheduledMacros {
                 // at all — fail loudly (and, via `register`, do NOT
                 // persist a phantom entry) instead of running the
                 // macro at the wrong cadence.
-                Err(e) => ApplyOutcome::Failed(e),
+                Err(e) => ApplyStep::Outcome(ApplyOutcome::Failed(e)),
                 // `crontab` reported failure (nonzero exit / spawn
                 // error — e.g. no cron installed): same
                 // `RegisterTaskDefinition` throw analogue as the
                 // schtasks arm.
-                Ok(Some(false)) => ApplyOutcome::Failed(
+                Ok(Some(false)) => ApplyStep::Outcome(ApplyOutcome::Failed(
                     "crontab failed to install the scheduled task (is cron installed?)".to_string(),
-                ),
+                )),
                 // Status unknown: same APP-3 masking fix as the
                 // schtasks arm — fail without recording the dedup
                 // marker so the next `apply_all` retries.
-                Ok(None) => {
-                    ApplyOutcome::Failed("crontab install status unknown; will retry".to_string())
-                }
-                Ok(Some(true)) => {
-                    self.record_cron_marker(m, env, onetime);
-                    ApplyOutcome::Applied
-                }
+                Ok(None) => ApplyStep::Outcome(ApplyOutcome::Failed(
+                    "crontab install status unknown; will retry".to_string(),
+                )),
+                Ok(Some(true)) => match self.record_cron_marker(m, env, onetime) {
+                    Ok(()) => ApplyStep::Outcome(ApplyOutcome::Applied),
+                    Err(e) => ApplyStep::MarkerFailed(crate::bounded_error_line(&e)),
+                },
             }
         } else {
-            ApplyOutcome::UnsupportedPlatform
+            ApplyStep::Outcome(ApplyOutcome::UnsupportedPlatform)
         }
     }
 
@@ -6875,9 +6999,10 @@ impl ScheduledMacros {
     /// marker made the next `apply_all` resurrect the schedule the
     /// user just removed (Windows/Linux gate is the marker).
     ///
-    /// When the OS removal cannot be confirmed (backend failure or
-    /// unknown status — the mirror of the apply-side unknown-status
-    /// rule), the entry and its marker are KEPT and an error is
+    /// When the OS removal cannot be confirmed (backend failure,
+    /// unknown status, or the applied-spec marker cannot be
+    /// dropped afterwards — the mirror of the apply-side
+    /// unknown-status rule), the entry and its marker are KEPT and an error is
     /// returned: dropping them orphaned a still-installed task
     /// firing forever, with nothing left that lists it or could
     /// retry the delete. Keeping the marker also keeps the
@@ -6987,8 +7112,22 @@ impl ScheduledMacros {
             // Drop the marker too (boundary/tombstone included): a
             // re-added identical entry must not inherit stale
             // bookkeeping from the removed registration, nor look
-            // "already applied" to the next `apply_all`.
-            self.remove_applied_marker(&task_name(m));
+            // "already applied" to the next `apply_all`. A marker
+            // drop that fails is unconfirmed, exactly like an
+            // unconfirmed OS delete: the plain marker left behind
+            // would make that re-added entry look already applied
+            // while no registration exists, so callers keep the
+            // entry and retry instead of reporting a clean removal.
+            if let Err(e) = self.remove_applied_marker(&task_name(m)) {
+                openrecorder_engine::err_line!(
+                    "openrecorder: removed the scheduled task for {}, but could \
+                     not drop its applied-spec record: {}; keeping the entry \
+                     so removal can be retried",
+                    crate::bounded_display_line(&m.file),
+                    crate::bounded_error_line(&e)
+                );
+                return false;
+            }
         }
         removed
     }
@@ -7302,9 +7441,13 @@ impl ScheduledMacros {
     /// or makes a re-added entry look already applied while its
     /// registration is gone (so it never registers), and a dropped
     /// plain marker resurrects a user-deleted OS task and resets
-    /// its repetition anchor at the next `apply_all`.
-    fn record_applied_marker(&self, task: &str, spec: &str) {
-        self.record_applied_marker_with_timeout(task, spec, SCHEDULER_LOCK_TIMEOUT);
+    /// its repetition anchor at the next `apply_all`. A failed
+    /// write is returned, never swallowed: every caller has just
+    /// changed the OS registration, and a stale or missing marker
+    /// silently misstates that change to the dedup gate and the
+    /// heal paths (see [`ApplyStep`]).
+    fn record_applied_marker(&self, task: &str, spec: &str) -> io::Result<()> {
+        self.record_applied_marker_with_timeout(task, spec, SCHEDULER_LOCK_TIMEOUT)
     }
 
     /// [`record_applied_marker`](Self::record_applied_marker) with
@@ -7315,12 +7458,12 @@ impl ScheduledMacros {
         task: &str,
         spec: &str,
         lock_timeout: StdDuration,
-    ) {
+    ) -> io::Result<()> {
         let path = self.applied_markers_path();
         if let Some(dir) = path.parent() {
             // Before the lock: on Unix the lock flocks this
             // directory, and on Windows the lockfile lives in it.
-            let _ = fs::create_dir_all(dir);
+            fs::create_dir_all(dir)?;
         }
         // Held across the load-modify-write below; `None` is the
         // unlocked fallback, not a failure. Nothing under the
@@ -7334,13 +7477,13 @@ impl ScheduledMacros {
             task.to_string(),
             serde_json::Value::String(spec.to_string()),
         );
-        if let Ok(json) = serde_json::to_string(&map) {
-            // A sidecar that is not a JSON object at all loaded as
-            // empty above; preserve its bytes before replacing it,
-            // like the main store's save does.
-            eng::preserve_corrupt_store(&path, eng::StoreShape::Object);
-            let _ = eng::write_json_atomic(&path, &json);
-        }
+        let json = serde_json::to_string(&map).map_err(io::Error::other)?;
+        // A sidecar that is not a JSON object at all loaded as
+        // empty above; preserve its bytes before replacing it,
+        // like the main store's save does. A preservation failure
+        // makes `write_json_atomic` refuse, so it surfaces here.
+        eng::preserve_corrupt_store(&path, eng::StoreShape::Object);
+        eng::write_json_atomic(&path, &json)
     }
 
     /// Generic sidecar delete: drop `task`'s marker (including a
@@ -7351,36 +7494,69 @@ impl ScheduledMacros {
     /// [`record_applied_marker`](Self::record_applied_marker), so
     /// a concurrent record of another entry cannot be lost (or
     /// resurrect this one) through the shared load-modify-write.
-    fn remove_applied_marker(&self, task: &str) {
+    /// A failed drop is returned, never swallowed: the plain
+    /// marker left behind makes a re-added identical entry look
+    /// already applied while its registration is gone. An existing
+    /// sidecar that cannot be read, or is not a JSON object, is
+    /// likewise an error rather than "no marker": what it records
+    /// is unknown, and unknown is not confirmed-removed.
+    fn remove_applied_marker(&self, task: &str) -> io::Result<()> {
         let path = self.applied_markers_path();
-        if fs::symlink_metadata(&path).is_err() {
-            // No sidecar: nothing to drop, and no lock to take
-            // (on Windows that also avoids creating the lockfile
-            // for a no-op). A record landing after this check
-            // linearises after the remove, exactly as if it had
-            // run second under the lock.
-            return;
+        match fs::symlink_metadata(&path) {
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                // No sidecar: nothing to drop, and no lock to take
+                // (on Windows that also avoids creating the lockfile
+                // for a no-op). A record landing after this check
+                // linearises after the remove, exactly as if it had
+                // run second under the lock.
+                return Ok(());
+            }
+            Err(e) => return Err(e),
         }
         let _lock = acquire_scheduler_lock(&path, SCHEDULER_LOCK_TIMEOUT);
-        let mut map = self.load_applied_markers_raw();
+        let text = match eng::read_store_text(&path) {
+            Ok(text) => text,
+            // Deleted between the metadata check and the read:
+            // the marker is gone either way.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        if text.trim().is_empty() {
+            return Ok(());
+        }
+        let mut map = match eng::parse_store_value(&text) {
+            Some(serde_json::Value::Object(map)) => map,
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "the applied-spec record is not a JSON object; \
+                     fix or delete it so removal can be confirmed",
+                ));
+            }
+        };
         let before = map.len();
         map.retain(|k, _| !task_names_same_slot(k, task));
         if map.len() == before {
-            return;
+            return Ok(());
         }
         if map.is_empty() {
             // Deleting the file would also destroy a shadowed
             // duplicate key the parsed map never showed; the guard
             // `.bak`-preserves that (and only that — a clean
-            // single-entry sidecar preserves nothing).
-            eng::preserve_corrupt_store(&path, eng::StoreShape::Object);
-            let _ = fs::remove_file(&path);
-            return;
+            // single-entry sidecar preserves nothing). If the
+            // preservation fails, keep the file and report the
+            // drop unconfirmed instead of destroying the bytes.
+            if !eng::preserve_corrupt_store(&path, eng::StoreShape::Object) {
+                return Err(io::Error::other(
+                    "could not preserve the applied-spec record before removing it",
+                ));
+            }
+            return fs::remove_file(&path);
         }
-        if let Ok(json) = serde_json::to_string(&map) {
-            eng::preserve_corrupt_store(&path, eng::StoreShape::Object);
-            let _ = eng::write_json_atomic(&path, &json);
-        }
+        let json = serde_json::to_string(&map).map_err(io::Error::other)?;
+        eng::preserve_corrupt_store(&path, eng::StoreShape::Object);
+        eng::write_json_atomic(&path, &json)
     }
 
     /// Whether the recorded marker already covers `spec` for `task`.
@@ -7418,17 +7594,17 @@ impl ScheduledMacros {
         m: &ScheduledMacro,
         env: &SchedulerEnv,
         onetime: Option<NaiveDateTime>,
-    ) {
+    ) -> io::Result<()> {
         self.record_applied_marker(
             &task_name(m),
             &marker_with_onetime_boundary(&schtasks_spec_key(m, &env.exe), onetime),
-        );
+        )
     }
 
     /// Drop `m`'s marker on `remove` — a re-added identical entry must
     /// not look "already applied" to the next `apply_all`.
-    fn remove_schtasks_marker(&self, m: &ScheduledMacro) {
-        self.remove_applied_marker(&task_name(m));
+    fn remove_schtasks_marker(&self, m: &ScheduledMacro) -> io::Result<()> {
+        self.remove_applied_marker(&task_name(m))
     }
 
     /// Whether the recorded marker already covers `m`'s CURRENT spec —
@@ -7451,11 +7627,11 @@ impl ScheduledMacros {
         m: &ScheduledMacro,
         env: &SchedulerEnv,
         onetime: Option<NaiveDateTime>,
-    ) {
+    ) -> io::Result<()> {
         self.record_applied_marker(
             &task_name(m),
             &marker_with_onetime_boundary(&cron_spec_key(m, &env.exe), onetime),
-        );
+        )
     }
 
     /// Linux analogue of [`schtasks_spec_is_current`].
@@ -7597,11 +7773,11 @@ impl ScheduledMacros {
         m: &ScheduledMacro,
         env: &SchedulerEnv,
         onetime: Option<NaiveDateTime>,
-    ) {
+    ) -> io::Result<()> {
         self.record_applied_marker(
             &task_name(m),
             &marker_with_onetime_boundary(&launchd_spec_key(m, &env.exe), onetime),
-        );
+        )
     }
 
     /// The spec fingerprint this platform's backend records for `m`,
@@ -20658,7 +20834,7 @@ mod tests {
         let mut store = ScheduledMacros::at_path(dir.join("scheduled.json"));
         store.all.push(m.clone());
         // Legacy registration: spec marker, no boundary suffix.
-        store.record_cron_marker(&m, &env, None);
+        store.record_cron_marker(&m, &env, None).unwrap();
 
         store.apply_all(&env);
         let calls = rec.calls();
@@ -20708,7 +20884,7 @@ mod tests {
         m.first_run = "2020-01-01T00:00:00".into();
         let mut store = ScheduledMacros::at_path(dir.join("scheduled.json"));
         store.all.push(m.clone());
-        store.record_cron_marker(&m, &env, None);
+        store.record_cron_marker(&m, &env, None).unwrap();
         let marker_before = store.applied_marker(&task_name(&m)).unwrap();
 
         for status in [Some(false), None] {
@@ -20769,7 +20945,7 @@ mod tests {
         let mut missed = entry(Frequency::OneTime);
         missed.file = make("missed.mcr");
         missed.first_run = "2020-01-01T00:00:00".into();
-        store.record_cron_marker(&missed, &env, None);
+        store.record_cron_marker(&missed, &env, None).unwrap();
         let marker_before = store.applied_marker(&task_name(&missed)).unwrap();
 
         let mut future = entry(Frequency::OneTime);
@@ -20778,12 +20954,14 @@ mod tests {
             .unwrap()
             .and_hms_opt(14, 30, 0)
             .unwrap();
-        store.record_cron_marker(&future, &env, Some(future_boundary));
+        store
+            .record_cron_marker(&future, &env, Some(future_boundary))
+            .unwrap();
 
         let mut daily = entry(Frequency::Daily);
         daily.file = make("daily.mcr");
         daily.first_run = "2020-01-01T00:00:00".into();
-        store.record_cron_marker(&daily, &env, None);
+        store.record_cron_marker(&daily, &env, None).unwrap();
 
         store.all = vec![missed.clone(), future.clone(), daily.clone()];
 
@@ -20859,7 +21037,7 @@ mod tests {
         missed.file = mcr.to_string_lossy().into_owned();
         missed.first_run = "2020-01-01T00:00:00".into();
         let mut store = ScheduledMacros::at_path(dir.join("scheduled.json"));
-        store.record_cron_marker(&missed, &env, None);
+        store.record_cron_marker(&missed, &env, None).unwrap();
 
         // Later Daily entry for the same file owns the slot.
         let mut daily = missed.clone();
@@ -21099,7 +21277,7 @@ mod tests {
         let mut missed = entry(Frequency::OneTime);
         missed.file = make("missed.mcr");
         missed.first_run = "2020-01-01T00:00:00".into();
-        store.record_cron_marker(&missed, &env, None); // legacy block
+        store.record_cron_marker(&missed, &env, None).unwrap(); // legacy block
 
         let mut future = entry(Frequency::OneTime); // pick 2099-06-10 14:30
         future.file = make("future.mcr");
@@ -21107,12 +21285,14 @@ mod tests {
             .unwrap()
             .and_hms_opt(14, 30, 0)
             .unwrap();
-        store.record_cron_marker(&future, &env, Some(future_boundary));
+        store
+            .record_cron_marker(&future, &env, Some(future_boundary))
+            .unwrap();
 
         let mut daily = entry(Frequency::Daily);
         daily.file = make("daily.mcr");
         daily.first_run = "2020-01-01T00:00:00".into(); // long-running
-        store.record_cron_marker(&daily, &env, None);
+        store.record_cron_marker(&daily, &env, None).unwrap();
 
         store.all = vec![missed.clone(), future.clone(), daily.clone()];
         store.apply_all(&env);
@@ -21166,7 +21346,8 @@ mod tests {
         // Seed entries the remove half will drop concurrently.
         let seed = ScheduledMacros::at_path(store_path.clone());
         for i in 0..8 {
-            seed.record_applied_marker(&format!("drop{i}.mcr - Macro"), "spec");
+            seed.record_applied_marker(&format!("drop{i}.mcr - Macro"), "spec")
+                .unwrap();
         }
         let barrier = Arc::new(std::sync::Barrier::new(16));
         let mut handles = Vec::new();
@@ -21177,10 +21358,14 @@ mod tests {
                 let store = ScheduledMacros::at_path(store_path);
                 barrier.wait();
                 for round in 0..12 {
-                    store.record_applied_marker(&format!("keep{t}_{round}.mcr - Macro"), "spec");
+                    store
+                        .record_applied_marker(&format!("keep{t}_{round}.mcr - Macro"), "spec")
+                        .unwrap();
                 }
                 if t < 8 {
-                    store.remove_applied_marker(&format!("drop{t}.mcr - Macro"));
+                    store
+                        .remove_applied_marker(&format!("drop{t}.mcr - Macro"))
+                        .unwrap();
                 }
             }));
         }
@@ -21224,11 +21409,13 @@ mod tests {
         let holder = acquire_scheduler_lock(&marker_path, StdDuration::from_secs(1))
             .expect("lock must be takeable on this platform");
         let started = Instant::now();
-        store.record_applied_marker_with_timeout(
-            "a.mcr - Macro",
-            "spec",
-            StdDuration::from_millis(50),
-        );
+        store
+            .record_applied_marker_with_timeout(
+                "a.mcr - Macro",
+                "spec",
+                StdDuration::from_millis(50),
+            )
+            .unwrap();
         assert!(
             started.elapsed() < StdDuration::from_secs(2),
             "timeout fallback must be bounded"
@@ -21239,7 +21426,9 @@ mod tests {
             "unlocked fallback still records"
         );
         drop(holder);
-        store.record_applied_marker("b.mcr - Macro", "spec");
+        store
+            .record_applied_marker("b.mcr - Macro", "spec")
+            .unwrap();
         assert_eq!(store.load_applied_markers().len(), 2);
         #[cfg(unix)]
         {
@@ -21862,7 +22051,7 @@ mod tests {
         m.first_run = "2020-01-01T00:00:00".into();
         let mut store = ScheduledMacros::at_path(dir.join("scheduled.json"));
         store.all.push(m.clone());
-        store.record_schtasks_marker(&m, &env, None); // legacy, no boundary
+        store.record_schtasks_marker(&m, &env, None).unwrap(); // legacy, no boundary
 
         store.apply_all(&env);
         let calls = rec.calls();
@@ -21912,7 +22101,9 @@ mod tests {
             .unwrap();
         let mut store = ScheduledMacros::at_path(dir.join("scheduled.json"));
         store.all.push(m.clone());
-        store.record_launchd_marker(&m, &env, Some(boundary));
+        store
+            .record_launchd_marker(&m, &env, Some(boundary))
+            .unwrap();
         let marker_before = store.applied_marker(&task_name(&m)).unwrap();
         // A directory at the plist path cannot be removed as a file.
         let plist_path = launchd.join("test.mcr - Macro.plist");
@@ -22011,7 +22202,7 @@ mod tests {
         m.first_run = "2020-01-01T00:00:00".into();
         let mut store = ScheduledMacros::at_path(dir.join("scheduled.json"));
         store.all.push(m.clone());
-        store.record_schtasks_marker(&m, &env, None);
+        store.record_schtasks_marker(&m, &env, None).unwrap();
         let marker_before = store.applied_marker(&task_name(&m)).unwrap();
 
         // Task exists, delete refused: retried, never tombstoned
@@ -27028,8 +27219,12 @@ mod tests {
 
         // Marker keys: recording under one spelling replaces /
         // removes a case-variant key only where the slot folds.
-        store.record_applied_marker("X.mcr - Macro", "spec-x");
-        store.record_applied_marker("x.mcr - Macro", "spec-y");
+        store
+            .record_applied_marker("X.mcr - Macro", "spec-x")
+            .unwrap();
+        store
+            .record_applied_marker("x.mcr - Macro", "spec-y")
+            .unwrap();
         let markers = store.load_applied_markers();
         #[cfg(any(windows, target_os = "macos"))]
         {
@@ -27039,13 +27234,13 @@ mod tests {
                 store.applied_marker("X.mcr - Macro").as_deref(),
                 Some("spec-y")
             );
-            store.remove_applied_marker("X.mcr - Macro");
+            store.remove_applied_marker("X.mcr - Macro").unwrap();
             assert!(store.load_applied_markers().is_empty());
         }
         #[cfg(not(any(windows, target_os = "macos")))]
         {
             assert_eq!(markers.len(), 2, "{markers:?}");
-            store.remove_applied_marker("X.mcr - Macro");
+            store.remove_applied_marker("X.mcr - Macro").unwrap();
             let markers = store.load_applied_markers();
             assert_eq!(markers.len(), 1, "{markers:?}");
             assert_eq!(markers["x.mcr - Macro"], "spec-y");
@@ -27067,7 +27262,7 @@ mod tests {
         let bak = dir.join("scheduled.applied.json.bak");
 
         fs::write(&sidecar, r#"{"X.mcr - Macro":"old","X.mcr - Macro":"new"}"#).unwrap();
-        store.remove_applied_marker("X.mcr - Macro");
+        store.remove_applied_marker("X.mcr - Macro").unwrap();
         assert!(!sidecar.exists());
         assert_eq!(
             fs::read_to_string(&bak).unwrap(),
@@ -27076,9 +27271,186 @@ mod tests {
 
         let _ = fs::remove_file(&bak);
         fs::write(&sidecar, r#"{"X.mcr - Macro":"spec"}"#).unwrap();
-        store.remove_applied_marker("X.mcr - Macro");
+        store.remove_applied_marker("X.mcr - Macro").unwrap();
         assert!(!sidecar.exists());
         assert!(!bak.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Make `store`'s sidecar path a directory: every marker
+    /// load-modify-write fails (and a marker drop cannot even
+    /// read what it would drop), while the OS-side operation
+    /// still succeeds. Permission bits do not work for this in
+    /// the test environment, which may run as root, and a
+    /// symlinked sidecar does not either: the atomic write
+    /// renames over the symlink itself.
+    fn make_sidecar_unwritable(store: &ScheduledMacros) {
+        fs::create_dir_all(store.applied_markers_path()).unwrap();
+    }
+
+    fn make_sidecar_writable(store: &ScheduledMacros) {
+        fs::remove_dir_all(store.applied_markers_path()).unwrap();
+    }
+
+    /// The OS registration succeeds but recording its applied-spec
+    /// marker fails (sidecar path is a directory): reporting clean
+    /// `Applied` hid that the next startup must re-register (and
+    /// would resurrect a task the user deletes meanwhile, since no
+    /// marker records that it was ever applied).
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn apply_reports_failed_when_applied_marker_cannot_be_recorded() {
+        let dir = tmpdir("marker_apply_fail");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mcr = dir.join("test.mcr");
+        fs::write(&mcr, "DELAY : 1\n").unwrap();
+        let mut m = entry(Frequency::Daily);
+        m.file = mcr.to_string_lossy().into_owned();
+        let store = ScheduledMacros::at_path(dir.join("scheduled.json"));
+        fs::create_dir_all(store.applied_markers_path()).unwrap();
+
+        let rec = Rec::default();
+        let env = test_env(rec.clone(), dir.join("LaunchAgents"));
+        match store.apply(&m, &env) {
+            ApplyOutcome::Failed(e) => {
+                assert!(e.contains("applied-spec"), "{e}");
+                assert!(e.contains("registered"), "{e}");
+            }
+            other => panic!("marker write failure must not report {other:?}"),
+        }
+        assert_eq!(rec.calls().len(), 1, "the OS registration did happen");
+
+        // `register` must still save the entry — treating this as a
+        // plain `Failed` would orphan the live OS task with no
+        // store record — and surface the marker failure in the
+        // outcome instead of claiming clean success.
+        let mut store = store;
+        let outcome = store.register(&m, &env);
+        assert_eq!(outcome.apply, ApplyOutcome::Applied);
+        assert_eq!(outcome.save_error, None);
+        assert!(
+            outcome
+                .marker_error
+                .as_deref()
+                .is_some_and(|e| !e.is_empty()),
+            "marker failure surfaced: {outcome:?}"
+        );
+        assert_eq!(store.all.len(), 1, "entry saved for the next-startup retry");
+        assert!(
+            fs::read_to_string(dir.join("scheduled.json"))
+                .unwrap()
+                .contains("test.mcr"),
+            "entry persisted despite the marker failure"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Symmetric remove path: the OS task is confirmed gone but
+    /// dropping its marker fails, leaving the plain marker behind.
+    /// Reporting success (so `remove` drops the store entry) made
+    /// a later identical entry look already applied to
+    /// `apply_all`, so its registration was skipped forever while
+    /// no OS task existed. The removal must stay unconfirmed, so
+    /// callers keep the entry and retry.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn remove_not_confirmed_when_applied_marker_cannot_be_dropped() {
+        let dir = tmpdir("marker_remove_fail");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mcr = dir.join("test.mcr");
+        fs::write(&mcr, "DELAY : 1\n").unwrap();
+        let mut m = entry(Frequency::Daily);
+        m.file = mcr.to_string_lossy().into_owned();
+        let mut store = ScheduledMacros::at_path(dir.join("scheduled.json"));
+        store.all.push(m.clone());
+        let env = test_env(Rec::default(), dir.join("LaunchAgents"));
+        make_sidecar_unwritable(&store);
+
+        assert!(
+            !store.remove_os_registration(&m, &env),
+            "marker drop failure must stay unconfirmed"
+        );
+        assert!(
+            store.applied_marker(&task_name(&m)).is_none(),
+            "the record is unreadable, so the drop is unconfirmed, \
+             not confirmed-absent"
+        );
+
+        // Once the sidecar is writable the retry completes.
+        make_sidecar_writable(&store);
+        assert!(store.remove_os_registration(&m, &env));
+        assert!(store.applied_marker(&task_name(&m)).is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A superseded entry whose OS registration is removed but
+    /// whose tombstone cannot be recorded must not be pruned: the
+    /// plain marker left behind would make an identical re-added
+    /// entry look already applied while its registration is gone.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn superseded_removal_not_confirmed_when_tombstone_cannot_be_recorded() {
+        let dir = tmpdir("marker_superseded_fail");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mcr = dir.join("test.mcr");
+        fs::write(&mcr, "DELAY : 1\n").unwrap();
+        let mut m = entry(Frequency::Daily);
+        m.file = mcr.to_string_lossy().into_owned();
+        let store = ScheduledMacros::at_path(dir.join("scheduled.json"));
+        let env = test_env(Rec::default(), dir.join("LaunchAgents"));
+        make_sidecar_unwritable(&store);
+
+        assert!(
+            !store.remove_superseded_registration(&m, &env),
+            "tombstone failure keeps the duplicate for a retry"
+        );
+
+        make_sidecar_writable(&store);
+        assert!(store.remove_superseded_registration(&m, &env));
+        assert!(
+            store
+                .applied_marker(&task_name(&m))
+                .is_some_and(|marker| marker.ends_with(SUPERSEDED_REMOVED_SUFFIX)),
+            "retry records the tombstone"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// An expired OneTime whose registration is removed but whose
+    /// expired tombstone cannot be recorded stays pending, so the
+    /// heal sweep backs off and retries instead of reporting the
+    /// entry cleanly healed while its plain marker remains.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn expired_onetime_heal_stays_pending_when_tombstone_cannot_be_recorded() {
+        let dir = tmpdir("marker_heal_fail");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mcr = dir.join("test.mcr");
+        fs::write(&mcr, "DELAY : 1\n").unwrap();
+        let mut m = entry(Frequency::OneTime);
+        m.file = mcr.to_string_lossy().into_owned();
+        m.first_run = "2020-01-01T00:00:00".into();
+        let mut store = ScheduledMacros::at_path(dir.join("scheduled.json"));
+        store.all.push(m.clone());
+        let env = test_env(Rec::default(), dir.join("LaunchAgents"));
+        make_sidecar_unwritable(&store);
+
+        assert_eq!(
+            store.heal_expired_onetime_entries(&env),
+            1,
+            "tombstone failure is still pending work"
+        );
+
+        make_sidecar_writable(&store);
+        assert_eq!(
+            store.heal_expired_onetime_entries(&env),
+            0,
+            "retry records the tombstone and settles"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -29793,7 +30165,7 @@ mod tests {
 
         // No marker -> spec is stale -> apply_all would register.
         assert!(!store.schtasks_spec_is_current(&m, &env));
-        store.record_schtasks_marker(&m, &env, None);
+        store.record_schtasks_marker(&m, &env, None).unwrap();
         assert!(dir.join("scheduled.applied.json").exists());
         assert!(store.schtasks_spec_is_current(&m, &env));
 
@@ -29831,7 +30203,7 @@ mod tests {
         let env = test_env(Rec::default(), dir.join("LaunchAgents"));
         let a = file_entry("/tmp/a.mcr", Frequency::Daily);
         let b = file_entry("/tmp/b.mcr", Frequency::Daily);
-        store.record_schtasks_marker(&a, &env, None);
+        store.record_schtasks_marker(&a, &env, None).unwrap();
         assert!(store.schtasks_spec_is_current(&a, &env));
 
         // Inject a wrong-typed sibling next to a's valid marker.
@@ -29850,14 +30222,14 @@ mod tests {
         );
 
         // Recording b preserves both a's marker and the bad entry.
-        store.record_schtasks_marker(&b, &env, None);
+        store.record_schtasks_marker(&b, &env, None).unwrap();
         assert!(store.schtasks_spec_is_current(&a, &env));
         assert!(store.schtasks_spec_is_current(&b, &env));
         let disk = fs::read_to_string(&marker_path).unwrap();
         assert!(disk.contains("\"bad.mcr - Macro\":123"), "{disk}");
 
         // Removing b likewise leaves a and the bad entry in place.
-        store.remove_schtasks_marker(&b);
+        store.remove_schtasks_marker(&b).unwrap();
         assert!(store.schtasks_spec_is_current(&a, &env));
         let disk = fs::read_to_string(&marker_path).unwrap();
         assert!(disk.contains("\"bad.mcr - Macro\":123"), "{disk}");
@@ -29877,7 +30249,7 @@ mod tests {
         let marker_path = dir.join("scheduled.applied.json");
         fs::write(&marker_path, "[1,2]").unwrap();
         let m = file_entry("/tmp/a.mcr", Frequency::Daily);
-        store.record_schtasks_marker(&m, &env, None);
+        store.record_schtasks_marker(&m, &env, None).unwrap();
         assert!(store.schtasks_spec_is_current(&m, &env));
         assert_eq!(
             fs::read(dir.join("scheduled.applied.json.bak")).unwrap(),
@@ -30059,11 +30431,11 @@ mod tests {
         let b = file_entry("/tmp/dirB/x.mcr", Frequency::Weekly);
         assert_eq!(task_name(&a), task_name(&b));
 
-        store.record_schtasks_marker(&a, &env, None);
+        store.record_schtasks_marker(&a, &env, None).unwrap();
         // B has a different spec but the SAME task name -> the recorded
         // fingerprint is A's, so B looks stale until applied.
         assert!(!store.schtasks_spec_is_current(&b, &env));
-        store.record_schtasks_marker(&b, &env, None);
+        store.record_schtasks_marker(&b, &env, None).unwrap();
         assert!(store.schtasks_spec_is_current(&b, &env));
         // ...and A now looks stale (its fingerprint was overwritten) —
         // matching the OS reality that only ONE task exists.
@@ -30071,7 +30443,7 @@ mod tests {
 
         // remove() drops the marker; removing the last entry deletes
         // the sidecar file entirely.
-        store.remove_schtasks_marker(&b);
+        store.remove_schtasks_marker(&b).unwrap();
         assert!(!dir.join("scheduled.applied.json").exists());
         assert!(!store.schtasks_spec_is_current(&b, &env));
         let _ = fs::remove_dir_all(&dir);
@@ -30153,7 +30525,9 @@ mod tests {
         // Legacy marker: fingerprint serialized with the unknown
         // keys included, as older builds recorded it.
         let legacy = serde_json::to_string(&(&env.exe, &noted)).unwrap();
-        store.record_applied_marker(&task_name(&noted), &legacy);
+        store
+            .record_applied_marker(&task_name(&noted), &legacy)
+            .unwrap();
         assert!(
             store.schtasks_spec_is_current(&renoted, &env),
             "unknown-key edit against a legacy marker stays current"
@@ -30170,14 +30544,18 @@ mod tests {
             "cron10:{}",
             serde_json::to_string(&(&env.exe, &noted)).unwrap()
         );
-        store.record_applied_marker(&task_name(&noted), &legacy_cron);
+        store
+            .record_applied_marker(&task_name(&noted), &legacy_cron)
+            .unwrap();
         assert!(store.cron_spec_is_current(&renoted, &env));
         assert!(!store.cron_spec_is_current(&changed, &env));
         let legacy_launchd = format!(
             "launchd:{}",
             serde_json::to_string(&(&env.exe, &noted)).unwrap()
         );
-        store.record_applied_marker(&task_name(&noted), &legacy_launchd);
+        store
+            .record_applied_marker(&task_name(&noted), &legacy_launchd)
+            .unwrap();
         assert!(store.launchd_spec_is_current(&renoted, &env));
         assert!(!store.launchd_spec_is_current(&changed, &env));
         let _ = fs::remove_dir_all(&dir);
