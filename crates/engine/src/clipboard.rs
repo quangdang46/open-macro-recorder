@@ -1084,8 +1084,10 @@ fn send_control_v(host: &dyn PlatformHost, playback: &mut dyn PlaybackHost) {
 /// (`DateTime.Now.ToString(FormatString)` for TYPE DATE and compiled
 /// TYPE ENVIRONMENT must read the clock ~400ms later than the command
 /// entry, not at snapshot time). A panic inside `text()` propagates like
-/// the specified `FormatException`: the clipboard is left CLEARED and the
-/// snapshot is NOT restored (the specified has no `finally` around the dance).
+/// the specified `FormatException`, but the snapshot is restored first:
+/// leaving the clipboard cleared destroyed the user's previous contents
+/// for a command that typed nothing, where every abort/write-failure
+/// path in the dance already restores.
 ///
 /// Callers keep their own guards: TYPE TEXT returns early on empty text
 /// while TYPE ENVIRONMENT pastes even an empty value (undefined and
@@ -1213,7 +1215,22 @@ pub fn type_text_via_clipboard(
         restore_or_warn(snapshot, host, expected.as_deref(), expected_counter);
         return;
     }
-    let text = text();
+    // The producer can fail (an invalid TYPE DATE format, or a
+    // compiled TYPE ENVIRONMENT value read as one): restore the
+    // snapshot before the panic propagates to the playback error
+    // dialog, like the stop-in-the-clear path above, instead of
+    // leaving the clipboard cleared. The restore itself is
+    // contained so a faulting host cannot replace the original
+    // error (or abort the process) on the unwind path.
+    let text = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(text)) {
+        Ok(text) => text,
+        Err(payload) => {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                restore_or_warn(snapshot, host, expected.as_deref(), expected_counter);
+            }));
+            std::panic::resume_unwind(payload);
+        }
+    };
     if playback.is_stopped() {
         restore_or_warn(snapshot, host, expected.as_deref(), expected_counter);
         return;
@@ -2384,6 +2401,38 @@ mod tests {
     }
 
     #[test]
+    fn type_text_producer_panic_restores_snapshot_and_repanics() {
+        // Regression: the text producer runs after the clear (a
+        // TYPE DATE format, or a compiled TYPE ENVIRONMENT value
+        // read as one, can fail there), and its panic unwound
+        // straight past the snapshot restore — the user's previous
+        // clipboard contents were destroyed by a command that
+        // typed nothing, unlike every abort/write-failure path in
+        // the dance, which restores. The error itself must still
+        // propagate for the playback error dialog.
+        let host = MockHost::new(false).with_text("keep");
+        let mut playback = MockPlayback::running();
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            type_text_via_clipboard(
+                || panic!("Input string was not in a correct format."),
+                &host,
+                &mut playback,
+            );
+        }));
+        let payload = r.expect_err("producer panic must propagate");
+        assert_eq!(
+            payload.downcast_ref::<&str>().copied(),
+            Some("Input string was not in a correct format.")
+        );
+        assert_eq!(
+            host.entries(),
+            vec!["clear".to_string(), "set_text(keep)".to_string()]
+        );
+        assert_eq!(host.text.lock().unwrap().clone(), "keep");
+        assert!(playback.noted_keys.is_empty());
+    }
+
+    #[test]
     fn type_text_write_never_lands_skips_paste_restores_and_warns() {
         // Contention gate gives up: the typed text never reaches
         // the clipboard, so firing Ctrl+V would paste the cleared
@@ -3247,8 +3296,8 @@ mod tests {
     #[test]
     fn type_text_dance_evaluates_text_after_clear_before_set() {
         // The `FnOnce` runs where the specified evaluates the SetClipboardValue
-        // argument: post-clear, pre-set — and a panic there leaves the
-        // clipboard CLEARED with no snapshot restore (no `finally`).
+        // argument: post-clear, pre-set — and a panic there restores the
+        // snapshot before propagating (see the producer-panic test above).
         let host = MockHost::new(false).with_text("old");
         let mut playback = MockPlayback::running();
         type_text_via_clipboard(
@@ -3265,18 +3314,18 @@ mod tests {
         let set_pos = entries.iter().position(|e| e == "set_text(fresh)").unwrap();
         assert!(clear_pos < set_pos);
 
-        // Panic inside the producer: propagates, clipboard stays cleared,
-        // snapshot never restored (text stays "" — no trailing set_text).
+        // Panic inside the producer: propagates, and the snapshot is
+        // restored instead of leaving the clipboard cleared.
         let host2 = MockHost::new(false).with_text("keep");
         let mut playback2 = MockPlayback::running();
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             type_text_via_clipboard(|| panic!("boom"), &host2, &mut playback2)
         }));
         assert!(r.is_err());
-        assert_eq!(host2.text.lock().unwrap().clone(), "");
+        assert_eq!(host2.text.lock().unwrap().clone(), "keep");
         assert!(
-            !host2.entries().iter().any(|e| e == "set_text(keep)"),
-            "no restore after mid-dance panic"
+            host2.entries().iter().any(|e| e == "set_text(keep)"),
+            "snapshot restored after mid-dance panic"
         );
     }
 
