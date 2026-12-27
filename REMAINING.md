@@ -7605,6 +7605,24 @@ evidence from the named platform before it is marked done.
   left open, TempDirGuard cleanup is single-attempt; real
   Windows/macOS/desktop behaviour remains DOC-20.
 
+- Two more audit slices merged 2026-12-27 (merged head a518110d,
+  targeted green `-j1` flock: engine lib portal/paste/type 40/0,
+  engine mcr_parse 53/0; slice-level fail-first both): TYPE TEXT
+  and friends no longer silently no-op on a Wayland portal session
+  granted pointer without keyboard — a checked paste-chord press
+  now reports not-landed so the existing "nothing was pasted"
+  warning fires instead of restoring the clipboard over a paste
+  that never happened; and a hand-edited macro saved as UTF-16/32
+  without BOM that opens with a comment/unknown line is rescued
+  by the encoding sniffs instead of opening empty (an edit + Save
+  would have baked that loss over the only copy). Residuals: the
+  same vacuous-success pattern remains for portal mouse
+  button/wheel on a keyboard-only session and plain Keyboard
+  commands still discard the checked result under a pointer-only
+  grant (no upfront partial-grant warning); real Wayland
+  compositor/Windows/macOS/desktop behaviour remains DOC-20;
+  maintainer decisions, glyph/halftone oracle.
+
 ## Hard platform limits (documented, not bugs)
 
 - Wayland: window operations, `block_input`, any-input and
