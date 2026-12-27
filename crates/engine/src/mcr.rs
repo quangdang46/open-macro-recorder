@@ -588,8 +588,9 @@ pub fn parse_command_string_auto(text: &str) -> Result<Option<SharedCommand>, Pa
 ///   UTF-8 and every line is unknown, so the macro opens EMPTY. When
 ///   the payload is mostly characters above U+00FF (CJK, much
 ///   Vietnamese) the NUL pattern is too weak, so a structural check
-///   (decoded text starts with an ASCII command keyword, no NUL or
-///   replacement chars) rescues those too.
+///   (an ASCII command keyword line near the top — leading
+///   comment/unknown lines the parser skips do not defeat either
+///   sniff — with no NUL or replacement chars) rescues those too.
 /// * UTF-32LE/BE without a BOM is sniffed the same way (three NUL
 ///   bytes per unit in macro text); without the rescue it also opens
 ///   EMPTY, and a later Save would bake that loss over the only copy.
@@ -874,8 +875,10 @@ fn cp1252_char(b: u8) -> char {
 /// three bytes of most units are `0x00` (BE: the bottom three).
 /// Requires no U+0000 unit, at least 3/4 of
 /// units matching one direction (the rest may be e.g. astral or
-/// high-BMP characters in TYPE TEXT), a first char a macro could start
-/// with, and either a line break or all-printable text — the same
+/// high-BMP characters in TYPE TEXT), a first char that could start
+/// a text file (a hand-edited macro may open with a `#`/`;`/non-ASCII
+/// comment line the parser then skips, like every other encoding),
+/// and either a line break or all-printable text — the same
 /// guards as the UTF-16 sniff, so a UTF-8 file would need 3/4 of its
 /// quads to be three-quarters NUL to false-positive, and such a file
 /// parses to ~nothing as UTF-8 anyway. Returns `Some(little_endian)`.
@@ -909,13 +912,13 @@ fn sniff_utf32_no_bom(bytes: &[u8]) -> Option<bool> {
         // units carry two non-zero bytes, so the NUL pattern is too
         // weak. Fall back to the structural macro-text check.
         return [true, false].into_iter().find(|&le| {
-            first_unit_is_macro_start(bytes, 4, le)
+            first_unit_is_text_start(bytes, 4, le)
                 && looks_like_macro_text(&decode_utf32(bytes, le))
         });
     };
     let text = decode_utf32(bytes, little_endian);
     let first = text.chars().next()?;
-    if !(first.is_ascii_alphanumeric() || matches!(first, ' ' | '\t' | '\r' | '\n')) {
+    if !first_char_is_text_start(first) {
         return None;
     }
     let has_break = text.contains(['\r', '\n']);
@@ -934,7 +937,9 @@ fn sniff_utf32_no_bom(bytes: &[u8]) -> Option<bool> {
 /// byte of most pairs is `0x00` (BE: the low byte). Requires no
 /// U+0000 unit, at least 3/4 of pairs matching one direction
 /// (the rest may be e.g. Vietnamese units above U+00FF, whose bytes are
-/// both non-zero), a first char a macro could start with, and either a
+/// both non-zero), a first char that could start a text file (a
+/// hand-edited macro may open with a `#`/`;`/non-ASCII comment line
+/// the parser then skips, like every other encoding), and either a
 /// line break or all-printable text. A UTF-8 file would need 3/4 of its
 /// byte pairs to end in NUL to false-positive — such a file parses to
 /// ~nothing as UTF-8 anyway. Returns `Some(little_endian)`.
@@ -968,13 +973,13 @@ fn sniff_utf16_no_bom(bytes: &[u8]) -> Option<bool> {
         // bytes of most pairs are non-zero, so the NUL pattern is
         // too weak. Fall back to the structural macro-text check.
         return [true, false].into_iter().find(|&le| {
-            first_unit_is_macro_start(bytes, 2, le)
+            first_unit_is_text_start(bytes, 2, le)
                 && looks_like_macro_text(&decode_utf16(bytes, le))
         });
     };
     let text = decode_utf16(bytes, little_endian);
     let first = text.chars().next()?;
-    if !(first.is_ascii_alphanumeric() || matches!(first, ' ' | '\t' | '\r' | '\n')) {
+    if !first_char_is_text_start(first) {
         return None;
     }
     let has_break = text.contains(['\r', '\n']);
@@ -988,21 +993,32 @@ fn sniff_utf16_no_bom(bytes: &[u8]) -> Option<bool> {
     }
 }
 
+/// Whether `c` could be the first character of a text macro file:
+/// anything printable (commands start alphanumeric, but a
+/// hand-edited file may open with a `#`/`;`/non-ASCII comment line
+/// the parser skips) plus tab/CR/LF. Control chars and U+FFFD (an
+/// invalid unit) still reject, so binary data whose units happen
+/// to match the NUL pattern is not reinterpreted as text.
+fn first_char_is_text_start(c: char) -> bool {
+    c != '\u{FFFD}' && (!c.is_control() || matches!(c, '\t' | '\r' | '\n'))
+}
+
 /// Structural rescue check for no-BOM UTF-16/32 whose payload is
 /// mostly above U+00FF, where the NUL-pattern sniff is too weak:
-/// the decoded text must look like a macro — first non-blank line
-/// starts with an ASCII keyword (or `<int>` delay prefix) followed
-/// by `" : "`, or is a bare ASCII keyword line — with no NUL, no
-/// replacement chars and no other control chars. Reinterpreting a
-/// genuine UTF-8/Windows-1252 file this way cannot pass: it has no
-/// NUL bytes, so its first unit pairs two ASCII bytes into a CJK
-/// char and no line-break unit can form. Only the matching
-/// endianness can produce the ASCII keyword, so trying LE then BE
-/// is unambiguous.
+/// the decoded text must look like a macro — one of the first few
+/// non-blank lines (a hand-edited file may open with comment lines
+/// the parser skips) starts with an ASCII keyword (or `<int>`
+/// delay prefix) followed by `" : "`, or is a bare ASCII keyword
+/// line — with no NUL, no replacement chars and no other control
+/// chars. Reinterpreting a genuine UTF-8/Windows-1252 file this
+/// way cannot pass: it has no NUL bytes, so its first unit pairs
+/// two ASCII bytes into a CJK char and no line-break unit can
+/// form. Only the matching endianness can produce the ASCII
+/// keyword, so trying LE then BE is unambiguous.
 /// Cheap pre-filter for the structural rescue: the first unit must
-/// be a character a macro can start with, so a large non-UTF-16/32
-/// file is never fully decoded just to be rejected.
-fn first_unit_is_macro_start(bytes: &[u8], unit: usize, little_endian: bool) -> bool {
+/// be a character a text file can start with, so a large
+/// non-UTF-16/32 file is never fully decoded just to be rejected.
+fn first_unit_is_text_start(bytes: &[u8], unit: usize, little_endian: bool) -> bool {
     let Some(head) = bytes.get(..unit) else {
         return false;
     };
@@ -1014,7 +1030,11 @@ fn first_unit_is_macro_start(bytes: &[u8], unit: usize, little_endian: bool) -> 
         };
         acc | (b as u32) << shift
     });
-    matches!(value, 0x09 | 0x0A | 0x0D | 0x20 | 0x30..=0x39 | 0x41..=0x5A | 0x61..=0x7A)
+    // A high surrogate opens an astral character (e.g. an emoji in
+    // a leading comment line); `looks_like_macro_text` still
+    // rejects the decode if the pair never completes (U+FFFD).
+    (0xD800..=0xDBFF).contains(&value)
+        || char::from_u32(value).is_some_and(first_char_is_text_start)
 }
 
 fn looks_like_macro_text(text: &str) -> bool {
@@ -1025,25 +1045,29 @@ fn looks_like_macro_text(text: &str) -> bool {
     {
         return false;
     }
-    let Some(first_line) = csharp_lines_iter(text).find(|l| !l.trim().is_empty()) else {
-        return false;
-    };
-    if let Some((keyword, _)) = first_line.split_once(" : ") {
-        // `TYPE TEXT`, `Mouse`, `100` (delay prefix), `LABEL`, …
-        !keyword.is_empty()
-            && keyword
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == ' ')
-            && keyword.chars().any(|c| c.is_ascii_alphanumeric())
-    } else {
-        // Bare keyword line (`ENDIF`, `ENDREPEAT`, …) — only counts
-        // with a following line, so a lone reinterpreted fragment
-        // of some other file cannot qualify on its own.
-        text.contains(['\r', '\n'])
-            && first_line
-                .chars()
-                .all(|c| c.is_ascii_alphabetic() || c == ' ')
-    }
+    // Leading comment/unknown lines are skipped by the parser in
+    // every encoding, so they must not defeat the rescue either;
+    // a keyword line within the first few non-blank lines counts.
+    csharp_lines_iter(text)
+        .filter(|l| !l.trim().is_empty())
+        .take(16)
+        .any(|line| {
+            if let Some((keyword, _)) = line.split_once(" : ") {
+                // `TYPE TEXT`, `Mouse`, `100` (delay prefix), `LABEL`, …
+                !keyword.is_empty()
+                    && keyword
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == ' ')
+                    && keyword.chars().any(|c| c.is_ascii_alphanumeric())
+            } else {
+                // Bare keyword line (`ENDIF`, `ENDREPEAT`, …) — only
+                // counts with a following line, so a lone
+                // reinterpreted fragment of some other file cannot
+                // qualify on its own.
+                text.contains(['\r', '\n'])
+                    && line.chars().all(|c| c.is_ascii_alphabetic() || c == ' ')
+            }
+        })
 }
 
 fn decode_utf16(bytes: &[u8], little_endian: bool) -> String {
