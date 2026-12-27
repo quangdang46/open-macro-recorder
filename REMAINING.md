@@ -7,6 +7,27 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-28 (merged head
+  b7ac3c76, targeted green `-j1` flock on merged head:
+  app lib runner_settings_compiled 1/0, engine
+  aarch64-apple-darwin check --tests exit 0; slice-level
+  fail-first for runopts, macOS tests compile-verified
+  only): recording started while a macOS modifier was
+  already held (e.g. the start hotkey) inverted its
+  release into a recorded KeyDown, leaving the modifier
+  stuck for every later command and inverting the next
+  genuine pair; a flagsChanged with the side flag clear
+  is now never a press. A compiled exe/.mcrpack runner
+  built isolated settings that reset the local UI scale
+  to 100, so its strip/prompts ignored the user's
+  accessibility scaling while a plain .mcr honoured it;
+  the local scale now carries into the isolated set,
+  trailer options still win. Residuals: both same-side
+  modifier variants held at record start still
+  mis-infer one release (bounded by flag-clear purge),
+  orphan modifier KeyUp recorded, real Mac/desktop
+  DOC-20; maintainer decisions, glyph/halftone oracle.
+
+- Two more audit slices merged 2026-12-28 (merged head
   796cc057, targeted green `-j1` flock on merged head:
   engine lib faulted-first-start 1/0, ui lib
   insert_cancel_after_save 1/0 under Xvfb; slice-level
