@@ -54,8 +54,9 @@ use x11rb::protocol::xproto::{
 use x11rb::rust_connection::RustConnection;
 
 use super::headless::{
-    linux_process_enumeration, linux_process_exists_checked_playback_from,
-    linux_process_exists_from, linux_process_list_enumeration_failure, HeadlessHost,
+    linux_process_enumeration, linux_process_exists_checked_from,
+    linux_process_exists_checked_playback_from, linux_process_exists_from,
+    linux_process_list_enumeration_failure, HeadlessHost,
 };
 use super::linux_wayland::{PortalInjector, PortalStream, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT};
 use super::linux_wayland_capture::{
@@ -6483,14 +6484,16 @@ impl PlatformHost for LinuxHost {
         }
         // Playback (WAIT FOR PROCESS polls this): queue the
         // warn-once GUI warning for an unevaluatable pattern
-        // instead of the headless inner host's stderr-only log.
-        // The warning is suppressed when a stop lands during
-        // enumeration/matching, like the window query above. A
-        // failed/partial `/proc` scan with no match panics naming
-        // the searched process (a command error) instead of
-        // reporting a not-found the scan cannot support — unless
-        // a stop landed during the scan, which ends the wait
-        // quietly instead.
+        // and for a match collected before a partway `/proc`
+        // failure, instead of the headless inner host's
+        // stderr-only log. The warning is suppressed when a
+        // stop lands during enumeration/matching, like the
+        // window query above. A failed/partial `/proc` scan
+        // with no match panics naming the searched process (a
+        // command error) instead of reporting a not-found the
+        // scan cannot support — unless a stop landed during
+        // the scan, which ends the wait quietly instead. A
+        // clean scan re-arms the partial-scan warning.
         let enumeration = linux_process_enumeration();
         if is_stopped() {
             return false;
@@ -6504,15 +6507,30 @@ impl PlatformHost for LinuxHost {
                     self.warn_backend(key, msg);
                 }
             }),
+            Some(&|key| self.forget_warning_keys(&[key])),
         )
     }
     fn process_exists_checked(&self, name: &str, treat_as_regex: bool) -> Option<bool> {
-        self.inner.process_exists_checked(name, treat_as_regex)
+        // Test-button variant: a match collected before a
+        // partway `/proc` failure is `Some(true)` with the
+        // deduplicated stderr warning (no GUI sink on this
+        // surface), and a clean scan re-arms the GUI gate too,
+        // so neither surface leaves the other's partial-scan
+        // warning latched.
+        linux_process_exists_checked_from(
+            linux_process_enumeration(),
+            name,
+            treat_as_regex,
+            None,
+            Some(&|key| self.forget_warning_keys(&[key])),
+        )
     }
     /// IF PROCESS EXISTS playback: checked matching, GUI warning.
     /// `None` is the pattern only; a failed/partial `/proc` scan
     /// with no match panics naming the searched process instead
-    /// of collapsing into the invalid-pattern `None`.
+    /// of collapsing into the invalid-pattern `None`, and a
+    /// match collected before a partway failure warns once. A
+    /// clean scan re-arms that warning.
     fn process_exists_checked_for_playback(
         &self,
         name: &str,
@@ -6523,6 +6541,7 @@ impl PlatformHost for LinuxHost {
             name,
             treat_as_regex,
             Some(&|key, msg| self.warn_backend(key, msg)),
+            Some(&|key| self.forget_warning_keys(&[key])),
         )
     }
     fn process_names(&self) -> Vec<String> {

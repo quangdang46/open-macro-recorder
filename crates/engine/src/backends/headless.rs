@@ -264,7 +264,13 @@ impl PlatformHost for HeadlessHost {
     }
     #[cfg(target_os = "linux")]
     fn process_exists(&self, name: &str, treat_as_regex: bool) -> bool {
-        linux_process_exists_from(linux_process_enumeration(), name, treat_as_regex, None)
+        linux_process_exists_from(
+            linux_process_enumeration(),
+            name,
+            treat_as_regex,
+            None,
+            None,
+        )
     }
     // Linux `OPEN WEBSITE`/`OPEN FILE`: the shell-launch semantics of
     // the other backends (Windows `ShellExecuteW`, macOS
@@ -501,7 +507,13 @@ impl PlatformHost for HeadlessHost {
         // Test-button variant: a failed/partial `/proc` scan with
         // no match is could-not-determine (`None`), distinct from
         // a clean not-found (`Some(false)`).
-        linux_process_exists_checked_from(linux_process_enumeration(), name, treat_as_regex)
+        linux_process_exists_checked_from(
+            linux_process_enumeration(),
+            name,
+            treat_as_regex,
+            None,
+            None,
+        )
     }
     // IF PROCESS EXISTS playback headless: the trait default would
     // delegate to the Test-button checked variant above, collapsing
@@ -519,6 +531,7 @@ impl PlatformHost for HeadlessHost {
             linux_process_enumeration(),
             name,
             treat_as_regex,
+            None,
             None,
         )
     }
@@ -2371,19 +2384,65 @@ pub(super) fn linux_process_list_enumeration_failure(detail: &str) -> (&'static 
     )
 }
 
+/// Dedup key for the IF/WAIT FOR PROCESS partial-scan warning
+/// (see [`linux_process_match_partial_enumeration_warning`]).
+#[cfg(target_os = "linux")]
+pub(super) const LINUX_PROCESS_PARTIAL_ENUMERATION_KEY: &str = "linux-process-partial-enumeration";
+
+/// Warn-once `(key, message)` for a process match collected
+/// before the `/proc` scan failed partway: the match proves
+/// existence, but the rest of the process list was never seen,
+/// so acting on it must not be silent.
+#[cfg(target_os = "linux")]
+pub(super) fn linux_process_match_partial_enumeration_warning(
+    searched: &str,
+    detail: &str,
+) -> (&'static str, String) {
+    (
+        LINUX_PROCESS_PARTIAL_ENUMERATION_KEY,
+        format!(
+            "process {searched:?} matched a process already found, but \
+             scanning the process list failed partway ({detail}) — \
+             the rest of the process list was not seen"
+        ),
+    )
+}
+
+/// A clean scan ends the failure episode: re-arm the
+/// partial-scan warning on both surfaces (the headless/Test
+/// stderr dedup and, via `rearm`, the GUI host gate), so a
+/// later partway failure warns again instead of staying
+/// suppressed for the host/process lifetime. Repeats without
+/// an intervening clean scan (WAIT polls) still warn once.
+#[cfg(target_os = "linux")]
+fn linux_rearm_process_partial_enumeration_warning(
+    rearm: super::windows_pure::PartialEnumerationRearm<'_>,
+) {
+    super::windows_pure::rearm_partial_enumeration_warning(
+        LINUX_PROCESS_PARTIAL_ENUMERATION_KEY,
+        rearm,
+    );
+}
+
 /// Unchecked lookup (WAIT FOR PROCESS polls this) over one scan: a
-/// match collected before a partway failure still counts; no match
-/// plus a failure panics naming the searched process instead of
-/// reporting a not-found the scan cannot support.
+/// match collected before a partway failure still counts, with a
+/// warn-once naming the searched process; no match plus a
+/// failure panics naming it instead of reporting a not-found
+/// the scan cannot support.
 #[cfg(target_os = "linux")]
 pub(super) fn linux_process_exists_from(
     enumeration: LinuxProcessEnumeration,
     searched: &str,
     treat_as_regex: bool,
     warn: Option<&dyn Fn(&str, String)>,
+    rearm: super::windows_pure::PartialEnumerationRearm<'_>,
 ) -> bool {
-    if let Some(detail) = &enumeration.failure {
-        if enumeration.names.is_empty() {
+    let LinuxProcessEnumeration { names, failure } = enumeration;
+    if failure.is_none() {
+        linux_rearm_process_partial_enumeration_warning(rearm);
+    }
+    if let Some(detail) = &failure {
+        if names.is_empty() {
             panic!(
                 "{}",
                 linux_process_enumeration_failure(Some(searched), detail)
@@ -2391,42 +2450,65 @@ pub(super) fn linux_process_exists_from(
         }
     }
     let found = crate::backends::process_match::process_name_matches_warned(
-        &enumeration.names,
+        &names,
         searched,
         treat_as_regex,
         warn,
     );
-    if !found {
-        if let Some(detail) = &enumeration.failure {
+    match (found, failure) {
+        (true, Some(detail)) => {
+            let (key, msg) = linux_process_match_partial_enumeration_warning(searched, &detail);
+            super::windows_pure::warn_partial_enumeration(warn, key, msg);
+            true
+        }
+        (false, Some(detail)) => {
             panic!(
                 "{}",
-                linux_process_enumeration_failure(Some(searched), detail)
-            );
+                linux_process_enumeration_failure(Some(searched), &detail)
+            )
         }
+        (found, None) => found,
     }
-    found
 }
 
 /// Test-button checked lookup over one scan: `None` is
 /// could-not-determine — an invalid pattern, or a failed/partial
 /// scan with no match — distinct from a clean not-found
 /// `Some(false)` and from a match collected before a partway
-/// failure, `Some(true)`.
+/// failure, `Some(true)` with a warn-once naming the process.
+/// The Test surface passes no GUI sink (the warning keeps the
+/// deduplicated stderr log) but still passes `rearm`, so a
+/// clean Test scan re-arms the GUI gate too and neither surface
+/// leaves the other's warning latched.
 #[cfg(target_os = "linux")]
-fn linux_process_exists_checked_from(
+pub(super) fn linux_process_exists_checked_from(
     enumeration: LinuxProcessEnumeration,
     searched: &str,
     treat_as_regex: bool,
+    warn: Option<&dyn Fn(&str, String)>,
+    rearm: super::windows_pure::PartialEnumerationRearm<'_>,
 ) -> Option<bool> {
-    if enumeration.failure.is_some() && enumeration.names.is_empty() {
+    let LinuxProcessEnumeration { names, failure } = enumeration;
+    if failure.is_none() {
+        linux_rearm_process_partial_enumeration_warning(rearm);
+    }
+    if failure.is_some() && names.is_empty() {
         return None;
     }
-    match crate::backends::process_match::process_name_matches_checked(
-        &enumeration.names,
+    match crate::backends::process_match::process_name_matches_checked_warned(
+        &names,
         searched,
         treat_as_regex,
+        warn,
     ) {
-        Some(false) if enumeration.failure.is_some() => None,
+        Some(true) => {
+            if let Some(detail) = &failure {
+                let (key, msg) = linux_process_match_partial_enumeration_warning(searched, detail);
+                super::windows_pure::warn_partial_enumeration(warn, key, msg);
+            }
+            Some(true)
+        }
+        Some(false) if failure.is_some() => None,
         result => result,
     }
 }
@@ -2435,16 +2517,23 @@ fn linux_process_exists_checked_from(
 /// an unevaluatable pattern only. A failed/partial scan with no
 /// match panics naming the searched process, so the playback
 /// error reports the real cause instead of blaming the pattern,
-/// and never as a silent not-found.
+/// and never as a silent not-found. A match collected before a
+/// partway failure is `Some(true)` with a warn-once naming the
+/// process.
 #[cfg(target_os = "linux")]
 pub(super) fn linux_process_exists_checked_playback_from(
     enumeration: LinuxProcessEnumeration,
     searched: &str,
     treat_as_regex: bool,
     warn: Option<&dyn Fn(&str, String)>,
+    rearm: super::windows_pure::PartialEnumerationRearm<'_>,
 ) -> Option<bool> {
-    if let Some(detail) = &enumeration.failure {
-        if enumeration.names.is_empty() {
+    let LinuxProcessEnumeration { names, failure } = enumeration;
+    if failure.is_none() {
+        linux_rearm_process_partial_enumeration_warning(rearm);
+    }
+    if let Some(detail) = &failure {
+        if names.is_empty() {
             panic!(
                 "{}",
                 linux_process_enumeration_failure(Some(searched), detail)
@@ -2452,13 +2541,20 @@ pub(super) fn linux_process_exists_checked_playback_from(
         }
     }
     match crate::backends::process_match::process_name_matches_checked_warned(
-        &enumeration.names,
+        &names,
         searched,
         treat_as_regex,
         warn,
     ) {
+        Some(true) => {
+            if let Some(detail) = &failure {
+                let (key, msg) = linux_process_match_partial_enumeration_warning(searched, detail);
+                super::windows_pure::warn_partial_enumeration(warn, key, msg);
+            }
+            Some(true)
+        }
         Some(false) => {
-            if let Some(detail) = &enumeration.failure {
+            if let Some(detail) = &failure {
                 panic!(
                     "{}",
                     linux_process_enumeration_failure(Some(searched), detail)
@@ -2932,7 +3028,9 @@ mod tests {
             linux_process_exists_checked_from(
                 linux_process_enumeration_in(&missing),
                 "sleep",
-                false
+                false,
+                None,
+                None
             ),
             None
         );
@@ -2943,6 +3041,7 @@ mod tests {
                 linux_process_enumeration_in(&missing),
                 "sleep",
                 false,
+                None,
                 None,
             );
         });
@@ -2956,6 +3055,7 @@ mod tests {
                 linux_process_enumeration_in(&missing),
                 "sleep",
                 false,
+                None,
                 None,
             );
         });
@@ -2998,6 +3098,7 @@ mod tests {
             linux_process_enumeration_in(&root.0),
             "alpha",
             false,
+            None,
             None
         ));
         assert_eq!(
@@ -3005,13 +3106,20 @@ mod tests {
                 linux_process_enumeration_in(&root.0),
                 "alpha",
                 false,
+                None,
                 None
             ),
             Some(true)
         );
         // No match on a partial scan: not a trusted not-found.
         assert_eq!(
-            linux_process_exists_checked_from(linux_process_enumeration_in(&root.0), "beta", false),
+            linux_process_exists_checked_from(
+                linux_process_enumeration_in(&root.0),
+                "beta",
+                false,
+                None,
+                None
+            ),
             None
         );
         let msg = linux_lookup_panic_message(|| {
@@ -3019,6 +3127,7 @@ mod tests {
                 linux_process_enumeration_in(&root.0),
                 "beta",
                 false,
+                None,
                 None,
             );
         });
@@ -3030,6 +3139,7 @@ mod tests {
                 linux_process_enumeration_in(&root.0),
                 "([",
                 true,
+                None,
                 None
             ),
             None
@@ -3048,6 +3158,7 @@ mod tests {
                 linux_process_enumeration_in(&clean.0),
                 "beta",
                 false,
+                None,
                 None
             ),
             Some(false)
@@ -3057,10 +3168,118 @@ mod tests {
                 linux_process_enumeration_in(&clean.0),
                 "([",
                 true,
+                None,
                 None
             ),
             None
         );
+    }
+
+    /// A match collected before a partway `/proc` failure still
+    /// counts, but acting on it must not be silent: the rest of
+    /// the process list was never seen. Every lookup shape warns
+    /// once naming the searched process (GUI sink here; the
+    /// headless/Test shapes share the stderr dedup), repeats
+    /// without an intervening clean scan stay deduplicated, and
+    /// a clean scan re-arms so the next partial failure warns
+    /// again as a new occurrence.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_partial_proc_match_warns_once_and_rearms_after_clean_scan() {
+        use crate::host::{WarningClaim, WarningGate};
+        let partial = || LinuxProcessEnumeration {
+            names: vec!["alpha".to_string()],
+            failure: Some("reading /proc/222/comm failed: Permission denied".to_string()),
+        };
+        let clean = || LinuxProcessEnumeration {
+            names: vec!["alpha".to_string()],
+            failure: None,
+        };
+        let gate = std::cell::RefCell::new(WarningGate::default());
+        let claims = std::cell::RefCell::new(Vec::new());
+        let messages = std::cell::RefCell::new(Vec::new());
+        let sink = |key: &str, msg: String| {
+            claims.borrow_mut().push(gate.borrow_mut().claim(key, &msg));
+            messages.borrow_mut().push((key.to_string(), msg));
+        };
+        let rearm = |key: &str| gate.borrow_mut().forget_key(key);
+
+        // WAIT shape: match counts, warning claimed once.
+        assert!(linux_process_exists_from(
+            partial(),
+            "alpha",
+            false,
+            Some(&sink),
+            Some(&rearm)
+        ));
+        // IF playback shape, same episode: duplicate, no re-warn.
+        assert_eq!(
+            linux_process_exists_checked_playback_from(
+                partial(),
+                "alpha",
+                false,
+                Some(&sink),
+                Some(&rearm)
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            *claims.borrow(),
+            vec![
+                WarningClaim::Show { occurrence: 1 },
+                WarningClaim::Duplicate,
+            ]
+        );
+        let (key, msg) = messages.borrow()[0].clone();
+        assert_eq!(key, "linux-process-partial-enumeration");
+        assert!(msg.contains("\"alpha\""), "{msg}");
+        assert!(msg.contains("/proc/222/comm"), "{msg}");
+        assert!(msg.contains("not seen"), "{msg}");
+
+        // A clean scan ends the episode; the next partial
+        // failure warns again. The clean scan here goes through
+        // the Test shape (no GUI sink, re-arm only), so neither
+        // surface leaves the other's warning latched.
+        assert_eq!(
+            linux_process_exists_checked_from(clean(), "alpha", false, None, Some(&rearm)),
+            Some(true)
+        );
+        assert!(linux_process_exists_from(
+            partial(),
+            "alpha",
+            false,
+            Some(&sink),
+            Some(&rearm)
+        ));
+        assert_eq!(
+            claims.borrow().last(),
+            Some(&WarningClaim::Show { occurrence: 2 })
+        );
+
+        // The Test shape's own partial match is `Some(true)`,
+        // not could-not-determine, and a different searched
+        // process is its own warning identity.
+        assert_eq!(
+            linux_process_exists_checked_from(partial(), "alpha", false, Some(&sink), Some(&rearm)),
+            Some(true)
+        );
+        assert_eq!(claims.borrow().last(), Some(&WarningClaim::Duplicate));
+        let partial_beta = LinuxProcessEnumeration {
+            names: vec!["beta".to_string()],
+            failure: Some("reading /proc/222/comm failed: Permission denied".to_string()),
+        };
+        assert!(linux_process_exists_from(
+            partial_beta,
+            "beta",
+            false,
+            Some(&sink),
+            Some(&rearm)
+        ));
+        assert_eq!(
+            claims.borrow().last(),
+            Some(&WarningClaim::Show { occurrence: 1 })
+        );
+        assert!(messages.borrow().last().unwrap().1.contains("\"beta\""));
     }
 
     /// `hidepid` hides other users' processes with no read error

@@ -479,8 +479,11 @@ pub type PartialEnumerationRearm<'a> = Option<&'a dyn Fn(&str)>;
 /// dedup slot here and, via `rearm`, the host's GUI gate — like
 /// the picker-list and window-op warnings re-arm on their clean
 /// outcomes. Repeats without an intervening clean enumeration
-/// (WAIT polls) still warn once.
-fn rearm_partial_enumeration_warning(key: &str, rearm: PartialEnumerationRearm<'_>) {
+/// (WAIT polls) still warn once. Shared with the Linux `/proc`
+/// lookup legs, which route their partial-scan warning the
+/// same way.
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
+pub(crate) fn rearm_partial_enumeration_warning(key: &str, rearm: PartialEnumerationRearm<'_>) {
     forget_partial_enumeration_warning(key);
     if let Some(rearm) = rearm {
         rearm(key);
