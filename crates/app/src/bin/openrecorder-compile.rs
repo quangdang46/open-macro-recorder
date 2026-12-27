@@ -58,7 +58,7 @@ struct Args {
     force: bool,
 }
 
-const USAGE: &str = "usage: openrecorder-compile <input.mcr> -o <output.exe> \
+const USAGE: &str = "usage: openrecorder-compile <input.mcr> -o|--output <output.exe> \
      [--runner <path>] [--abortkey <vk|name>] [--abortkeymod <n>] \
      [--pausekey <vk|name>] [--pausekeymod <n>] \
      [--hideplaybox[=true|false]] [--blockinput[=true|false]] \
@@ -521,8 +521,8 @@ fn parse_args_from(argv: &[OsString], mut args: Args) -> Result<Parsed> {
             i += 1;
             continue;
         };
-        // `--name=value` — only long options split on '='; `-o=x` stays
-        // an unknown option.
+        // `--name=value` — only long options split on '='; `-o=x` is
+        // rejected below with the accepted spellings named.
         let (name, inline_val) = match arg.split_once('=') {
             Some((n, v)) if n.starts_with("--") => (n, Some(v)),
             _ => (arg, None),
@@ -600,12 +600,20 @@ fn parse_args_from(argv: &[OsString], mut args: Args) -> Result<Parsed> {
             // Short spellings of the no-value flags with an `=value`
             // tail (`-h=x`): only long options split on `=` above,
             // so these reached the unknown-option arm — say they
-            // take no value, like `--help=x` does. (`-o=x` stays an
-            // unknown option: `-o` does take a value, just not in
-            // that spelling.)
+            // take no value, like `--help=x` does.
             _ if matches!(arg.split_once('='), Some(("-h" | "-V", _))) => {
                 let name = arg.split('=').next().unwrap_or(arg);
                 bail!("`{name}` does not take a value\n{USAGE}");
+            }
+            // `-o` does take a value, just not in the `=value`
+            // spelling: say so and name the accepted forms instead
+            // of the unknown-option arm, whose suggestion scan
+            // strips the tail and "suggests" `-o` back at the user.
+            _ if matches!(arg.split_once('='), Some(("-o", _))) => {
+                bail!(
+                    "`-o` does not take an `=value`; use `-o <path>` \
+                     or `--output=<path>`\n{USAGE}"
+                );
             }
             "-h" | "--help" => return Ok(Parsed::Help),
             "-V" | "--version" => return Ok(Parsed::Version),
@@ -1067,10 +1075,39 @@ mod tests {
     #[test]
     fn short_output_rejects_inline_value() {
         // Neither `-o=x` nor the attached `-ox` form is accepted;
-        // both are loud unknown options, never a silent output.
+        // both are loud errors, never a silent output. The `=`
+        // form must say so and name the accepted spellings: it
+        // used to fall into the unknown-option arm, whose
+        // suggestion scan strips the `=value` tail and reported
+        // "unknown option `-o=x` (did you mean `-o`?)" — suggesting
+        // the very flag the user typed, without saying the `=`
+        // spelling is the problem (every other `=value` misuse,
+        // `--force=true` / `-h=x`, is reported that way). The
+        // usage line must likewise name `--output`, the long
+        // spelling the error points at.
         assert!(parse(&["in.mcr", "-oout.exe"]).is_err());
-        let err = parse(&["in.mcr", "-o=x"]).unwrap_err();
-        assert!(format!("{err:#}").contains("unknown option"), "{err:#}");
+        for flag in ["-o=out.exe", "-o="] {
+            let err = parse(&["in.mcr", flag]).unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("`-o` does not take an `=value`"),
+                "{flag}: {msg}"
+            );
+            assert!(msg.contains("-o <path>"), "{flag}: {msg}");
+            assert!(msg.contains("--output=<path>"), "{flag}: {msg}");
+            assert!(!msg.contains("did you mean"), "{flag}: {msg}");
+            assert!(!msg.contains("unknown option"), "{flag}: {msg}");
+        }
+        assert!(USAGE.contains("-o|--output <output.exe>"), "{USAGE}");
+        // The accepted spellings still parse.
+        for parts in [
+            vec!["in.mcr", "-o", "out.exe"],
+            vec!["in.mcr", "--output", "out.exe"],
+            vec!["in.mcr", "--output=out.exe"],
+        ] {
+            let a = args_of(parse(&parts).unwrap());
+            assert_eq!(a.output, Some(PathBuf::from("out.exe")), "{parts:?}");
+        }
     }
 
     #[test]
