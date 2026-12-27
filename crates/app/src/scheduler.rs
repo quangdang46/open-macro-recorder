@@ -24,7 +24,10 @@
 //!   by hand — key order, indentation, entity/CDATA spellings, extra
 //!   user keys such as `WorkingDirectory`/`RunAtLoad` — is left exactly
 //!   as it stands while the fields this app owns still match, and a
-//!   user-added `Disabled` is never healed back on. Only a proven
+//!   user-added `Disabled` is never healed back on at startup; an
+//!   explicit re-schedule does clear both that key and a proven
+//!   `launchctl disable` override (kept outside the plist, so an
+//!   identical plist alone never re-enabled the agent). Only a proven
 //!   difference in an app-owned field rewrites the plist, preserving
 //!   the user's extra top-level keys. [`ScheduledMacros::apply_all`]
 //!   additionally skips entries whose plist is absent, so a
@@ -5865,7 +5868,7 @@ impl ScheduledMacros {
         // task exists, so the upsert+save below must still run or
         // the live task is orphaned with no store record. It
         // surfaces in `marker_error` instead (see [`ApplyStep`]).
-        let (outcome, marker_error) = match self.apply_step_with_presence(entry, env, presence) {
+        let (outcome, marker_error) = match self.apply_step_with_presence(entry, env, presence, true) {
             ApplyStep::Outcome(outcome) => (outcome, None),
             ApplyStep::MarkerFailed(error) => {
                 openrecorder_engine::err_line!(
@@ -6546,7 +6549,7 @@ impl ScheduledMacros {
             // difference between "schedule works" and "macro
             // silently never runs" (see `apply_all_outcome_warning`).
             let presence = sched_presence(&keys, &m.file);
-            let step = self.apply_step_with_presence(m, env, presence);
+            let step = self.apply_step_with_presence(m, env, presence, false);
             // The apply may have rewritten the crontab (even a
             // failed install can have landed before reporting);
             // the next gate re-probes instead of trusting the
@@ -7057,7 +7060,7 @@ impl ScheduledMacros {
         let owned = [scheduled_spelling_key(&m.file)];
         let spellings: Vec<&str> = owned.iter().map(String::as_str).collect();
         let keys = sched_file_keys(&spellings);
-        self.apply_step_with_presence(m, env, sched_presence(&keys, &m.file))
+        self.apply_step_with_presence(m, env, sched_presence(&keys, &m.file), true)
             .into_outcome()
     }
 
@@ -7076,6 +7079,7 @@ impl ScheduledMacros {
         m: &ScheduledMacro,
         env: &SchedulerEnv,
         presence: Option<bool>,
+        explicit: bool,
     ) -> ApplyStep {
         // `File.Exists` early-return — inherited from the reference implementation
         // (`ScheduledMacros.Apply`); false for directories, unlike
@@ -7160,7 +7164,7 @@ impl ScheduledMacros {
         // judge a boundary the OS task was never registered with.
         let onetime = (m.frequency == Frequency::OneTime).then(|| onetime_start(m, hh, mm));
         if cfg!(target_os = "macos") {
-            match self.write_launchd(m, hh, mm, env, onetime) {
+            match self.write_launchd(m, hh, mm, env, onetime, explicit) {
                 Ok(()) => match self.record_launchd_marker(m, env, onetime) {
                     Ok(()) => ApplyStep::Outcome(ApplyOutcome::Applied),
                     Err(e) => ApplyStep::MarkerFailed(crate::bounded_error_line(&e)),
@@ -7393,6 +7397,7 @@ impl ScheduledMacros {
         mm: i32,
         env: &SchedulerEnv,
         onetime: Option<NaiveDateTime>,
+        explicit: bool,
     ) -> io::Result<()> {
         // XML 1.0 cannot represent most C0 control characters at
         // all (not even as entities), and a macOS file name may
@@ -7449,6 +7454,23 @@ impl ScheduledMacros {
         };
         let p = sh_single_quote(path_str);
         fs::create_dir_all(dir)?;
+        // A `launchctl disable gui/<uid>/<label>` override lives in
+        // launchd's override database, outside the plist: the plist
+        // can be byte-identical and loadable-looking while launchd
+        // still refuses to load the agent at login or via
+        // `launchctl load`, and removing the plist does not clear
+        // it either — so a schedule removed and later re-registered
+        // (or disabled by hand, then re-scheduled in the dialog)
+        // reported `Applied` and silently never fired. An explicit
+        // (re)schedule therefore clears a proven disabled override
+        // and loads the agent, exactly as it drops a `Disabled`
+        // plist key below; the startup heal (`explicit == false`)
+        // never does — a disabled agent is user intent there. Only
+        // a proven override is cleared: an unprobeable
+        // `print-disabled` trusts the plist, like the drift probe.
+        let enable_target = explicit
+            .then(|| launchd_disabled_override_target(env, &task_name(m)))
+            .flatten();
         let plist = launchd_plist_at(m, &env.exe, hh, mm, onetime);
         // Skip the rewrite + `unload;load` when the on-disk plist is
         // already identical: `load` restarts the `StartInterval` clock
@@ -7475,6 +7497,14 @@ impl ScheduledMacros {
             .as_deref()
             .is_some_and(|bytes| bytes == plist.as_bytes())
         {
+            // Identical plist, but a disabled override kept the
+            // agent unloaded: clearing it is not enough, `enable`
+            // does not load — load explicitly (a no-op error if it
+            // was somehow loaded already).
+            if let Some(target) = &enable_target {
+                launchd_enable_override(env, target)?;
+                env.runner.run("launchctl", &format!("load {p}"));
+            }
             return Ok(());
         }
         let existing_text = existing
@@ -7485,6 +7515,10 @@ impl ScheduledMacros {
         let canonical_entries = parse_launchd_plist(&plist);
         if let (Some(entries), Some(canonical)) = (&existing_entries, &canonical_entries) {
             if !plist_is_disabled(entries) && plist_owned_matches(entries, canonical) {
+                if let Some(target) = &enable_target {
+                    launchd_enable_override(env, target)?;
+                    env.runner.run("launchctl", &format!("load {p}"));
+                }
                 return Ok(());
             }
         }
@@ -7538,6 +7572,12 @@ impl ScheduledMacros {
                 env.runner.run("launchctl", &format!("load {p}"));
             }
             return Err(e);
+        }
+        // Clear a proven disabled override before loading, or the
+        // `load` below is refused and the freshly written plist
+        // still never fires.
+        if let Some(target) = &enable_target {
+            launchd_enable_override(env, target)?;
         }
         if label_changed {
             env.runner.run("launchctl", &format!("load {p}"));
@@ -8451,6 +8491,67 @@ fn cron_spec_key(m: &ScheduledMacro, exe: &str) -> String {
 /// or cannot be parsed (see [`launchd_plist_drift`]).
 fn launchd_spec_key(m: &ScheduledMacro, exe: &str) -> String {
     format!("launchd:{}", spec_key_json(m, exe))
+}
+
+/// `gui/<uid>` launchd domain target for this user, or `None` where
+/// there is no uid to name (the launchd backend only runs on macOS;
+/// the probe then simply proves nothing).
+fn launchd_gui_domain() -> Option<String> {
+    #[cfg(unix)]
+    {
+        extern "C" {
+            fn getuid() -> u32;
+        }
+        // SAFETY: getuid has no failure mode and no preconditions.
+        Some(format!("gui/{}", unsafe { getuid() }))
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
+/// The `launchctl enable` target for `label` when launchd provably
+/// holds a disabled override for it (`launchctl disable`, kept
+/// outside the plist), else `None`: no override, an enabled
+/// override record, or an unprobeable `print-disabled` (unknown
+/// trusts the plist, like [`launchd_plist_drift`]). The output
+/// lists every explicit override, enabled ones included
+/// (`"label" => enabled`, older releases `=> false`; disabled is
+/// `=> disabled`, older `=> true`), so the whole trimmed line must
+/// match — a bare label grep would also hit the enabled record
+/// `launchctl enable` leaves behind.
+fn launchd_disabled_override_target(env: &SchedulerEnv, label: &str) -> Option<String> {
+    let domain = launchd_gui_domain()?;
+    let (true, bytes) = env
+        .runner
+        .capture_argv(
+            "launchctl",
+            &["print-disabled".to_string(), domain.clone()],
+        )?
+    else {
+        return None;
+    };
+    let disabled = String::from_utf8_lossy(&bytes).lines().any(|line| {
+        let line = line.trim();
+        line == format!("\"{label}\" => disabled") || line == format!("\"{label}\" => true")
+    });
+    disabled.then(|| format!("{domain}/{label}"))
+}
+
+/// Clear a proven disabled override. A failed or unreported enable
+/// is an error, not a silent `Applied`: the agent still will not
+/// load, so the caller must surface it and record no dedup marker.
+fn launchd_enable_override(env: &SchedulerEnv, target: &str) -> io::Result<()> {
+    match env
+        .runner
+        .try_run_argv("launchctl", &["enable".to_string(), target.to_string()])
+    {
+        Some(true) => Ok(()),
+        _ => Err(io::Error::other(format!(
+            "launchctl enable {target} failed; launchd still holds a disabled override for this schedule"
+        ))),
+    }
 }
 
 // ---------------- OS-side drift probe (pure verdicts) ----------------
@@ -18079,7 +18180,7 @@ mod tests {
         let env = test_env(rec.clone(), launchd.clone());
         let m = entry(Frequency::Daily);
         let store = ScheduledMacros::at_path(dir.join("scheduled.json"));
-        store.write_launchd(&m, 14, 30, &env, None).unwrap();
+        store.write_launchd(&m, 14, 30, &env, None, false).unwrap();
         let calls = rec.calls();
         assert_eq!(calls.len(), 1, "{calls:?}");
         assert_eq!(calls[0].0, "launchctl");
@@ -18119,7 +18220,7 @@ mod tests {
             name.len()
         );
         assert!(name.ends_with(" - Macro.plist"), "{name}");
-        store.write_launchd(&m, 14, 30, &env, None).unwrap();
+        store.write_launchd(&m, 14, 30, &env, None, false).unwrap();
         let plist = fs::read_to_string(&path).unwrap();
         assert!(
             plist.contains(&format!(
@@ -18140,7 +18241,7 @@ mod tests {
         other.file = format!("/tmp/macros/{}b.mcr", "a".repeat(249)).into();
         let other_path = ScheduledMacros::plist_path(&other, &launchd);
         assert_ne!(path, other_path);
-        store.write_launchd(&other, 14, 30, &env, None).unwrap();
+        store.write_launchd(&other, 14, 30, &env, None, false).unwrap();
         assert!(path.exists() && other_path.exists());
 
         // A case variant is the same schedule slot on the default
@@ -18179,7 +18280,7 @@ mod tests {
         let env = test_env(rec.clone(), rel.clone());
         let m = entry(Frequency::Daily);
         let store = ScheduledMacros::at_path(tmpdir("rel_launchd").join("scheduled.json"));
-        let write = store.write_launchd(&m, 14, 30, &env, None);
+        let write = store.write_launchd(&m, 14, 30, &env, None, false);
         let created = rel.exists();
         let calls = rec.calls();
         // Removal must not touch a same-named file under the cwd.
@@ -18226,7 +18327,7 @@ mod tests {
         let m = entry(Frequency::Daily);
         let store = ScheduledMacros::at_path(base.join("scheduled.json"));
 
-        let write = store.write_launchd(&m, 14, 30, &env, None);
+        let write = store.write_launchd(&m, 14, 30, &env, None, false);
         assert!(write.is_err(), "non-UTF-8 launchd dir must fail: {write:?}");
         assert!(!launchd.exists(), "failed write installed the plist dir");
         assert!(rec.calls().is_empty(), "launchctl ran: {:?}", rec.calls());
@@ -21200,7 +21301,7 @@ mod tests {
         };
         let env = test_env(rec.clone(), launchd.clone());
         let store = ScheduledMacros::at_path(dir.join("scheduled.json"));
-        store.write_launchd(&fresh, 14, 30, &env, None).unwrap();
+        store.write_launchd(&fresh, 14, 30, &env, None, false).unwrap();
 
         let calls = rec.calls.borrow().clone();
         assert_eq!(calls.len(), 2, "unload old, then load new: {calls:?}");
@@ -21222,7 +21323,7 @@ mod tests {
         rec.calls.borrow_mut().clear();
         let mut edited = fresh.clone();
         edited.time = "08:00".into();
-        store.write_launchd(&edited, 8, 0, &env, None).unwrap();
+        store.write_launchd(&edited, 8, 0, &env, None, false).unwrap();
         let calls = rec.calls.borrow().clone();
         assert_eq!(calls.len(), 1, "same label: compound reload: {calls:?}");
         assert_eq!(
@@ -22540,7 +22641,7 @@ mod tests {
                  <key>RunAtLoad</key><true/></dict></plist>",
             );
         fs::write(&plist_path, &variant).unwrap();
-        store.write_launchd(&m, 14, 30, &env, None).unwrap();
+        store.write_launchd(&m, 14, 30, &env, None, false).unwrap();
         assert!(
             rec.calls().is_empty(),
             "semantic match churned: {:?}",
@@ -22557,7 +22658,7 @@ mod tests {
                 "<key>Disabled</key><true/></dict></plist>",
             );
         fs::write(&plist_path, &drifted).unwrap();
-        store.write_launchd(&m, 14, 30, &env, None).unwrap();
+        store.write_launchd(&m, 14, 30, &env, None, false).unwrap();
         let calls = rec.calls();
         assert_eq!(calls.len(), 1, "same label, compound reload: {calls:?}");
         assert!(calls[0].1.contains("unload") && calls[0].1.contains("launchctl load"));
@@ -22573,6 +22674,95 @@ mod tests {
             launchd_plist_drift(healed.as_bytes(), &m, &env.exe, None),
             LaunchdPlistDrift::Match
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Runner whose `launchctl print-disabled` capture reports a
+    /// disabled override for one label; every other call records
+    /// like [`Rec`].
+    #[derive(Clone)]
+    struct DisabledOverrideRec {
+        rec: Rec,
+        label: String,
+    }
+
+    impl CommandRunner for DisabledOverrideRec {
+        fn run(&self, program: &str, args: &str) {
+            self.rec.run(program, args);
+        }
+
+        fn run_argv(&self, program: &str, args: &[String]) {
+            self.rec.run_argv(program, args);
+        }
+
+        fn try_run_argv(&self, program: &str, args: &[String]) -> Option<bool> {
+            self.rec.try_run_argv(program, args)
+        }
+
+        fn capture_argv(&self, program: &str, args: &[String]) -> Option<(bool, Vec<u8>)> {
+            if program == "launchctl" && args.first().map(String::as_str) == Some("print-disabled")
+            {
+                return Some((
+                    true,
+                    format!(
+                        "disabled services = {{\n\t\"{}\" => disabled\n}}",
+                        self.label
+                    )
+                    .into_bytes(),
+                ));
+            }
+            None
+        }
+    }
+
+    #[test]
+    fn write_launchd_explicit_reschedule_clears_disabled_override() {
+        // `launchctl disable gui/<uid>/<label>` records the disable
+        // in launchd's override database, outside the plist: the
+        // plist stays byte-identical and loadable-looking, but
+        // launchd refuses to load the agent at login or via
+        // `launchctl load`. An explicit re-schedule (dialog OK)
+        // must clear that override and load the agent — the
+        // identical-plist early return used to skip both, so the
+        // schedule reported Applied and silently never fired. The
+        // startup-heal path must NOT clear it: a disabled agent is
+        // user intent there, like a `Disabled` plist key.
+        let dir = tmpdir("launchd_override");
+        let _ = fs::remove_dir_all(&dir);
+        let launchd = dir.join("LaunchAgents");
+        fs::create_dir_all(&launchd).unwrap();
+        let m = entry(Frequency::Daily);
+        let rec = DisabledOverrideRec {
+            rec: Rec::default(),
+            label: task_name(&m),
+        };
+        let env = test_env(rec.clone(), launchd.clone());
+        let plist_path = launchd.join("test.mcr - Macro.plist");
+        fs::write(&plist_path, launchd_plist(&m, &env.exe, 14, 30)).unwrap();
+        let store = ScheduledMacros::at_path(dir.join("scheduled.json"));
+
+        // Heal path: identical plist, override untouched, no churn.
+        store.write_launchd(&m, 14, 30, &env, None, false).unwrap();
+        assert!(
+            rec.rec.calls().is_empty(),
+            "heal cleared a disabled override: {:?}",
+            rec.rec.calls()
+        );
+
+        // Explicit re-schedule: enable the label, then load (the
+        // agent was never loaded while disabled, and `enable`
+        // alone does not load it).
+        store.write_launchd(&m, 14, 30, &env, None, true).unwrap();
+        let calls = rec.rec.calls();
+        assert_eq!(calls.len(), 2, "{calls:?}");
+        assert_eq!(calls[0].0, "launchctl");
+        assert!(
+            calls[0].1.starts_with("enable \"gui/")
+                && calls[0].1.contains("/test.mcr - Macro\""),
+            "first call must enable the label: {calls:?}"
+        );
+        let p = plist_path.to_string_lossy();
+        assert_eq!(calls[1], ("launchctl".to_string(), format!("load '{p}'")));
         let _ = fs::remove_dir_all(&dir);
     }
 
