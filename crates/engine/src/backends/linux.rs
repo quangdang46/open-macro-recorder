@@ -2170,11 +2170,17 @@ impl X11Capture {
     /// Format-32 property values keeping the failure signal
     /// (see [`Self::prop_checked_capped`]). The 1024-unit
     /// budget is far beyond any client list / state property
-    /// we honour.
+    /// we honour. A present property in another format is
+    /// malformed (every property read here is CARD32 by
+    /// spec): it travels as a failure instead of collapsing
+    /// into an empty value list indistinguishable from a
+    /// present-but-empty property.
     fn prop_u32s_checked(&self, window: u32, atom: u32) -> Result<Option<Vec<u32>>, String> {
-        Ok(self
-            .prop_checked_capped(window, atom, 1024)?
-            .map(|(_, format, value)| parse_u32s(&value, format)))
+        match self.prop_checked_capped(window, atom, 1024)? {
+            None => Ok(None),
+            Some((_, 32, value)) => Ok(Some(parse_u32s(&value, 32))),
+            Some((_, format, _)) => Err(format!("malformed property format {format}, expected 32")),
+        }
     }
 
     /// True when an EWMH WM is actually running: the root's
@@ -2534,10 +2540,11 @@ impl X11Capture {
     /// extents (no WM) it is the exact window rect.
     /// `Ok(None)` = the window died before its geometry could
     /// be read; `Err(detail)` = the geometry/translation read
-    /// genuinely failed; a failed frame-extents read still
-    /// returns the client rect, with the failure alongside —
-    /// it may be missing the WM frame, so it must not pass as
-    /// the frame-inclusive rect silently.
+    /// genuinely failed; a failed or present-but-malformed
+    /// frame-extents read still returns the client rect, with
+    /// the failure alongside — it may be missing the WM
+    /// frame, so it must not pass as the frame-inclusive rect
+    /// silently. Absent extents (no WM) are clean.
     fn rect_of_checked(&self, window: u32) -> Result<Option<(Rect, Option<String>)>, String> {
         let Some(root) = self.root() else {
             return Ok(None);
@@ -2569,7 +2576,14 @@ impl X11Capture {
                 Ok(Some(ext)) if ext.len() >= 4 => {
                     rect = apply_frame_extents(rect, [ext[0], ext[1], ext[2], ext[3]]);
                 }
-                Ok(_) => {}
+                Ok(Some(ext)) => {
+                    failure = Some(format!(
+                        "reading _NET_FRAME_EXTENTS failed: malformed \
+                         value ({} of 4 values)",
+                        ext.len()
+                    ));
+                }
+                Ok(None) => {}
                 Err(detail) => {
                     failure = Some(format!("reading _NET_FRAME_EXTENTS failed: {detail}"));
                 }
@@ -2965,18 +2979,34 @@ fn check_void(
         .map_err(|e| e.to_string())
 }
 
+/// X11 error codes meaning the named window no longer
+/// exists: `BadWindow` (3) from the property/tree/attribute/
+/// translate requests, and `BadDrawable` (9) from
+/// `GetGeometry`, whose argument is a drawable — a window
+/// that died after being matched fails its geometry read
+/// with 9, not 3, and must still read as disappeared rather
+/// than as a geometry failure. No other checked reply
+/// request here takes a drawable, so 9 cannot mean anything
+/// else in this family.
+fn x11_error_is_dead_window(error_code: u8) -> bool {
+    matches!(error_code, 3 | 9)
+}
+
 /// Checked form of a reply X11 request for window
-/// enumeration: `Err(None)` = `BadWindow` (the window died
-/// mid-scan — excluding it is correct, the list is not
-/// incomplete for it), `Err(Some(detail))` = a genuine
-/// failure (bad atom, lost connection) that makes whatever
-/// the caller builds from the reply potentially incomplete.
+/// enumeration: `Err(None)` = the window died mid-scan
+/// (`BadWindow`/`BadDrawable` — excluding it is correct,
+/// the list is not incomplete for it), `Err(Some(detail))`
+/// = a genuine failure (bad atom, lost connection) that
+/// makes whatever the caller builds from the reply
+/// potentially incomplete.
 fn x11_reply<T: x11rb::x11_utils::TryParse>(
     cookie: Result<x11rb::cookie::Cookie<'_, RustConnection, T>, x11rb::errors::ConnectionError>,
 ) -> Result<T, Option<String>> {
     let cookie = cookie.map_err(|e| Some(e.to_string()))?;
     cookie.reply().map_err(|e| match e {
-        x11rb::errors::ReplyError::X11Error(err) if err.error_code == 3 => None,
+        x11rb::errors::ReplyError::X11Error(err) if x11_error_is_dead_window(err.error_code) => {
+            None
+        }
         x11rb::errors::ReplyError::X11Error(err) => Some(match err.request_name {
             Some(name) => format!("X11 error code {} from {name}", err.error_code),
             None => format!("X11 error code {}", err.error_code),
@@ -8693,6 +8723,189 @@ mod tests {
         sync();
     }
 
+    /// Geometry reads against a window that died after it was
+    /// matched (the MOVE probe / foreground-rect disappeared
+    /// leg) and a present-but-malformed `_NET_FRAME_EXTENTS`,
+    /// under a real X server. `GetGeometry` on a dead window
+    /// fails with `BadDrawable`, not `BadWindow`: that is the
+    /// window being gone, not a geometry failure, so it must
+    /// read as disappeared (probe fields zeroed with the
+    /// disappeared warning, strict foreground rect withheld
+    /// cleanly) instead of a could-not-read failure. A
+    /// frame-extents property that is present but unusable
+    /// (too few values, wrong format) must likewise warn once
+    /// instead of silently returning the frame-less client
+    /// rect, and re-arm after a clean read. A window that is
+    /// simply absent from the probe stays a clean not-found.
+    /// `xvfb-run -a cargo test -p openrecorder-engine --lib --
+    /// --ignored --exact
+    /// backends::linux::tests::linux_window_geometry_dead_and_malformed_extents_under_xvfb`
+    #[test]
+    #[ignore = "needs an X11 DISPLAY (xvfb-run)"]
+    fn linux_window_geometry_dead_and_malformed_extents_under_xvfb() {
+        use x11rb::protocol::xproto::{CreateWindowAux, PropMode, WindowClass};
+        assert!(std::env::var_os("DISPLAY").is_some(), "DISPLAY required");
+        let (conn, screen_num) = x11rb::connect(None).unwrap();
+        let root = conn.setup().roots[screen_num].root;
+        let atom = |name: &str| {
+            conn.intern_atom(false, name.as_bytes())
+                .unwrap()
+                .reply()
+                .unwrap()
+                .atom
+        };
+        let make_window = |x: i16, y: i16, w: u16, h: u16| {
+            let window = conn.generate_id().unwrap();
+            conn.create_window(
+                x11rb::COPY_DEPTH_FROM_PARENT,
+                window,
+                root,
+                x,
+                y,
+                w,
+                h,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                x11rb::COPY_FROM_PARENT,
+                &CreateWindowAux::new(),
+            )
+            .unwrap();
+            conn.map_window(window).unwrap();
+            window
+        };
+        let sync = || {
+            conn.get_input_focus().unwrap().reply().unwrap();
+        };
+
+        let alpha = make_window(10, 10, 100, 50);
+        conn.change_property(
+            PropMode::REPLACE,
+            alpha,
+            u32::from(AtomEnum::WM_NAME),
+            u32::from(AtomEnum::STRING),
+            8,
+            12,
+            b"Alpha Window",
+        )
+        .unwrap();
+        let set_alpha_extents = |values: &[u32]| {
+            let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_ne_bytes()).collect();
+            conn.change_property(
+                PropMode::REPLACE,
+                alpha,
+                atom("_NET_FRAME_EXTENTS"),
+                u32::from(AtomEnum::CARDINAL),
+                32,
+                values.len() as u32,
+                &bytes,
+            )
+            .unwrap();
+        };
+        set_alpha_extents(&[5, 5, 5, 5]);
+        conn.set_input_focus(InputFocus::PARENT, alpha, x11rb::CURRENT_TIME)
+            .unwrap();
+        sync();
+
+        let (host_conn, host_screen) = x11rb::connect(None).unwrap();
+        let real_atoms = intern_atoms(&host_conn).expect("intern atoms");
+        let host = LinuxHost::new();
+        *host.x11.lock().unwrap() = Some(Some(X11Capture {
+            conn: host_conn,
+            screen_num: host_screen,
+            atoms: Some(real_atoms),
+            xfixes: false,
+        }));
+        let _ = drain_warnings(&host);
+        let framed = Rect::new(5, 5, 115, 65);
+        let client = Rect::new(10, 10, 110, 60);
+        assert_eq!(host.get_foreground_window_rect(), Some(framed));
+        assert!(drain_warnings(&host).is_empty());
+
+        // Present but too few values: frame-less rect, warned
+        // once on the foreground surface (repeats dedup) and
+        // once naming the caption on the probe surface.
+        set_alpha_extents(&[5, 5]);
+        sync();
+        assert_eq!(host.get_foreground_window_rect(), Some(client));
+        let warnings = drain_warnings(&host);
+        assert_eq!(warnings.len(), 1, "warnings: {warnings:?}");
+        assert!(warnings[0].contains("_NET_FRAME_EXTENTS"), "{warnings:?}");
+        assert_eq!(host.foreground_window_rect_strict(), Some(Some(client)));
+        assert!(drain_warnings(&host).is_empty());
+        assert_eq!(host.window_info_by_title("Alpha Window"), Some((0, client)));
+        let warnings = drain_warnings(&host);
+        assert_eq!(warnings.len(), 1, "warnings: {warnings:?}");
+        assert!(warnings[0].contains("\"Alpha Window\""), "{warnings:?}");
+        assert!(warnings[0].contains("_NET_FRAME_EXTENTS"), "{warnings:?}");
+
+        // Clean extents re-arm both surfaces.
+        set_alpha_extents(&[5, 5, 5, 5]);
+        sync();
+        assert_eq!(host.get_foreground_window_rect(), Some(framed));
+        assert_eq!(host.window_info_by_title("Alpha Window"), Some((0, framed)));
+        assert!(drain_warnings(&host).is_empty());
+
+        // Present but wrong format: same malformed warning.
+        conn.change_property(
+            PropMode::REPLACE,
+            alpha,
+            atom("_NET_FRAME_EXTENTS"),
+            u32::from(AtomEnum::CARDINAL),
+            8,
+            20,
+            &[5u8; 20],
+        )
+        .unwrap();
+        sync();
+        assert_eq!(host.get_foreground_window_rect(), Some(client));
+        let warnings = drain_warnings(&host);
+        assert_eq!(warnings.len(), 1, "warnings: {warnings:?}");
+        assert!(warnings[0].contains("_NET_FRAME_EXTENTS"), "{warnings:?}");
+        set_alpha_extents(&[5, 5, 5, 5]);
+        sync();
+        assert_eq!(host.get_foreground_window_rect(), Some(framed));
+        assert!(drain_warnings(&host).is_empty());
+
+        // Dead window geometry: disappeared, not a failure.
+        // The state leg likewise stays a clean Normal (the
+        // probe's disappeared warning carries the news).
+        let beta = make_window(200, 10, 40, 40);
+        sync();
+        conn.destroy_window(beta).unwrap();
+        sync();
+        let x = connect_x11().expect("connect to Xvfb");
+        assert_eq!(x.rect_of_checked(beta), Ok(None));
+        assert_eq!(x.rect_of_checked(0x00ff_ffff), Ok(None));
+        assert_eq!(x.state_of_checked(beta), (0, None));
+
+        // A stale active-window property naming the dead
+        // window falls back to the real focus cleanly.
+        let bytes: Vec<u8> = [beta].iter().flat_map(|v| v.to_ne_bytes()).collect();
+        conn.change_property(
+            PropMode::REPLACE,
+            root,
+            atom("_NET_ACTIVE_WINDOW"),
+            u32::from(AtomEnum::CARDINAL),
+            32,
+            1,
+            &bytes,
+        )
+        .unwrap();
+        sync();
+        assert_eq!(host.get_foreground_window_rect(), Some(framed));
+        assert!(drain_warnings(&host).is_empty());
+        conn.delete_property(root, atom("_NET_ACTIVE_WINDOW"))
+            .unwrap();
+
+        // Absent from the probe: clean not-found, no warning.
+        conn.set_input_focus(InputFocus::PARENT, root, x11rb::CURRENT_TIME)
+            .unwrap();
+        conn.destroy_window(alpha).unwrap();
+        sync();
+        assert_eq!(host.window_info_by_title("Alpha Window"), None);
+        assert!(drain_warnings(&host).is_empty());
+    }
+
     #[test]
     fn window_op_refusal_warns_naming_caption_and_rearms_on_success() {
         // A found window the X server refuses (died between
@@ -9880,6 +10093,19 @@ mod tests {
         // chars (1200 UTF-8 bytes) stay intact.
         let cjk = "\u{6f22}".repeat(400);
         assert_eq!(decode_title(cjk.as_bytes(), true).as_deref(), Some(&*cjk));
+    }
+
+    #[test]
+    fn linux_window_dead_error_codes() {
+        // BadWindow (property/tree/attribute/translate) and
+        // BadDrawable (GetGeometry) both mean the matched
+        // window is gone; every other code is a real failure
+        // that must keep its failure signal.
+        assert!(x11_error_is_dead_window(3));
+        assert!(x11_error_is_dead_window(9));
+        for code in [0, 1, 2, 4, 5, 6, 7, 8, 10, 11, 255] {
+            assert!(!x11_error_is_dead_window(code), "code {code}");
+        }
     }
 
     #[test]
