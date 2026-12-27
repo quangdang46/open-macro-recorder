@@ -225,8 +225,7 @@ impl LauncherState {
     /// user action (see the `type_buf` field doc). The next typed
     /// char starts a fresh search from wherever the action left
     /// the focus. NOT called from `type_ahead`'s own selection
-    /// move or the mid-search Space extension — those are the
-    /// search itself, not an intervention.
+    /// move — that is the search itself, not an intervention.
     fn reset_type_ahead(&mut self) {
         self.type_buf.clear();
     }
@@ -2337,25 +2336,21 @@ fn key_navigate(state: &Rc<RefCell<LauncherState>>, window: &LauncherWindow, key
 }
 
 /// Whether a type-ahead buffer is live (non-empty, within the 1s
-/// incremental-search window) — mid-search Space is a search
-/// character, not the checkbox toggle (same rule as the command
-/// list, whose names do contain spaces). Slint's Space KeyBinding
-/// wins over the list's key-pressed handler, so the space never
-/// reaches `type_ahead`
-/// on its own.
+/// incremental-search window) — only a live buffer lends script
+/// context to the next key event's chars.
 fn type_ahead_active(buf: &str, at: std::time::Instant) -> bool {
     !buf.is_empty() && at.elapsed() <= std::time::Duration::from_millis(1000)
 }
 
 /// `ListView` with `CheckBoxes=true`: Space toggles the focused item's
-/// state image (`ItemChecked` -> `IsEnabled` setter).
+/// state image (`ItemChecked` -> `IsEnabled` setter). Space is never
+/// a search character here — the Hotkey column text (`Ctrl+F9`,
+/// `F10`) contains no space, unlike the command list's names — so
+/// Space right after a type-ahead jump toggles the landed row
+/// instead of extending the buffer into a needle that can never
+/// match.
 fn key_toggle(state: &Rc<RefCell<LauncherState>>, window: &LauncherWindow) {
-    if type_ahead_active(&state.borrow().type_buf, state.borrow().type_at) {
-        type_ahead(state, window, " ");
-        return;
-    }
-    // Space as the checkbox toggle (not a search character) ends
-    // any expired-but-uncleared search.
+    // The toggle is an intervening action: it ends any live search.
     state.borrow_mut().reset_type_ahead();
     let idx = {
         let st = state.borrow();
@@ -2389,22 +2384,20 @@ fn key_toggle(state: &Rc<RefCell<LauncherState>>, window: &LauncherWindow) {
 /// emits for named keys never feed it, and neither does the
 /// shared invisible set (soft hyphen, bidi marks, zero-width
 /// format chars, tag chars, Hangul fillers, the braille blank,
-/// stray variation selectors, ...) or a space lookalike (NBSP
-/// and the other Unicode spaces): the Hotkey column text carries
-/// none of them, so a typed one could only poison the prefix —
-/// every later visible char would extend a needle that can
-/// never match until the 1s timeout — and an invisible-only key
-/// would be consumed and leave a live buffer behind, so the
-/// next Space extended the search instead of toggling the
-/// checkbox. Script-context spelling stays typeable, as on the
+/// stray variation selectors, ...) or any space (plain Space,
+/// NBSP and the other Unicode spaces): the Hotkey column text
+/// carries none of them, so a typed one could only poison the
+/// prefix — every later visible char would extend a needle
+/// that can never match until the 1s timeout. (Plain Space is
+/// the checkbox-toggle key and normally never reaches here;
+/// dropping it also covers a space inside a multi-char key
+/// event.) Script-context spelling stays typeable, as on the
 /// menu type-ahead: a variation selector after its base, a
 /// filler or braille blank beside its script, a well-formed
 /// flag tag sequence, and ZWNJ/ZWJ unconditionally (typed
 /// between two letters, the following letter has not arrived
 /// yet, so joining context cannot be judged here). Neighbours
-/// are the live prefix plus this event's own chars. A plain
-/// Space stays: mid-search it is a search character (the
-/// caller decides whether it may start a buffer).
+/// are the live prefix plus this event's own chars.
 fn type_ahead_chars(text: &str, live_prefix: &str) -> Vec<char> {
     let prefix: Vec<char> = live_prefix.chars().collect();
     let combined: Vec<char> = prefix.iter().copied().chain(text.chars()).collect();
@@ -2414,7 +2407,7 @@ fn type_ahead_chars(text: &str, live_prefix: &str) -> Vec<char> {
         .enumerate()
         .filter(|(off, c)| {
             let i = prefix.len() + off;
-            (**c == ' ' || !c.is_whitespace())
+            !c.is_whitespace()
                 && !c.is_control()
                 && !matches!(
                     c,
@@ -2462,14 +2455,6 @@ fn type_ahead(state: &Rc<RefCell<LauncherState>>, window: &LauncherWindow, text:
         // extends a live one.
         return false;
     }
-    // Space joins the buffer only mid-search; a leading/standalone
-    // space is the checkbox-toggle key and must fall through
-    // unconsumed — accepting it would leave a live " " buffer that
-    // makes the next Space extend the search instead of toggling
-    // (same rule as the command list).
-    if chars.iter().all(|c| *c == ' ') && !type_ahead_active(&st.type_buf, st.type_at) {
-        return false;
-    }
     if st.view_order.is_empty() {
         return true;
     }
@@ -2503,11 +2488,12 @@ fn type_ahead(state: &Rc<RefCell<LauncherState>>, window: &LauncherWindow, text:
 /// fold-only variant (`ſ`, `ı`) must search as its regular letter
 /// (`s`, `i`) like the sort keys do. A run of
 /// the same char restarts the search so "sss" cycles S-items (the
-/// desktop UI incremental-search behaviour); a space only extends a
-/// live buffer, never starts one.
+/// desktop UI incremental-search behaviour). A space never enters
+/// the buffer (no Hotkey text contains one; it is the toggle key)
+/// — `type_ahead_chars` already drops it, this is defensive.
 fn type_ahead_extend(buf: &mut String, chars: &[char]) {
     for &c in chars {
-        if c == ' ' && buf.is_empty() {
+        if c == ' ' {
             continue;
         }
         let lc = fold_launcher_text(&c.to_string());
@@ -4081,9 +4067,9 @@ mod tests {
     }
 
     #[test]
-    fn space_extends_live_type_ahead_only() {
-        // Mid-search Space extends the buffer; standalone or
-        // expired-buffer Space keeps toggling the checkbox.
+    fn type_ahead_buffer_liveness_window() {
+        // A buffer is live only while non-empty and inside the
+        // 1s incremental-search window.
         let now = std::time::Instant::now();
         assert!(type_ahead_active("ctrl", now));
         assert!(!type_ahead_active("", now));
@@ -4091,6 +4077,50 @@ mod tests {
             "ctrl",
             now - std::time::Duration::from_secs(2)
         ));
+    }
+
+    /// Space right after a type-ahead jump must toggle the landed
+    /// row's checkbox: the Hotkey column text (`Ctrl+F9`, `F10`)
+    /// never contains a space, so feeding Space into the search
+    /// buffer only built a needle that can never match and left
+    /// the checkbox untoggled until the buffer timed out.
+    #[test]
+    fn space_after_type_ahead_toggles_checkbox() {
+        openrecorder_ui::ui_test_harness::run_on_ui_thread(
+            space_after_type_ahead_toggles_checkbox_body,
+        );
+    }
+
+    fn space_after_type_ahead_toggles_checkbox_body() {
+        use openrecorder_engine::backends::MockHost;
+        use openrecorder_engine::settings::Settings;
+        use openrecorder_ui::launcher::LauncherStore;
+        let runtime = LauncherRuntime::with_hosts(
+            LauncherStore {
+                entries: vec![entry(0x41, "a.mcr"), entry(121, "f10.mcr")],
+                start_minimized: true,
+            },
+            Arc::new(MockHost::new()),
+            Box::new(MockHost::new()),
+            Settings::default(),
+        );
+        let state = Rc::new(RefCell::new(LauncherState::new(runtime)));
+        let window = super::LauncherWindow::new().unwrap();
+        state.borrow_mut().refresh_rows(&window);
+        // Type-ahead lands on the F10 row with a live buffer.
+        assert!(super::type_ahead(&state, &window, "f"));
+        assert_eq!(state.borrow().anchor, Some(1));
+        assert_eq!(state.borrow().type_buf, "f");
+        // Space toggles that row off and ends the search.
+        super::key_toggle(&state, &window);
+        assert!(
+            !state.borrow().runtime.entries()[1].enabled,
+            "Space after a search jump must toggle the checkbox"
+        );
+        assert!(state.borrow().type_buf.is_empty());
+        // A space inside a multi-char key event likewise never
+        // enters the buffer (no Hotkey text contains one).
+        assert_eq!(type_ahead_chars(" 1", "f"), ['1']);
     }
 
     #[test]
@@ -4155,13 +4185,13 @@ mod tests {
         let mut buf = String::new();
         type_ahead_extend(&mut buf, &['C', 't', 'r']);
         assert_eq!(buf, "ctr");
-        // A leading space never starts a buffer (it is the toggle
-        // key); mid-buffer it extends like any other char.
+        // A space never enters the buffer (it is the toggle key
+        // and no Hotkey text contains one), leading or mid-buffer.
         let mut buf = String::new();
         type_ahead_extend(&mut buf, &[' ', 'c']);
         assert_eq!(buf, "c");
         type_ahead_extend(&mut buf, &[' ']);
-        assert_eq!(buf, "c ");
+        assert_eq!(buf, "c");
         // Diacritics fold case-insensitively and canonically
         // decompose, so a precomposed needle matches a decomposed
         // row spelling and vice versa; a multi-char lowercase
@@ -4223,12 +4253,10 @@ mod tests {
         // where it would poison the prefix until the timeout.
         // An event with nothing typeable yields no chars, which
         // `type_ahead` turns into an unconsumed fall-through
-        // that touches neither buffer nor timer — so it cannot
-        // leave a live buffer that makes the next Space extend
-        // a search instead of toggling the checkbox. Space
-        // lookalikes and private-use text (named keys, every
-        // plane) drop the same way; a plain Space stays for the
-        // caller's mid-search rule.
+        // that touches neither buffer nor timer. Spaces (plain
+        // and lookalikes) and private-use text (named keys, every
+        // plane) drop the same way: no Hotkey text contains a
+        // space, and plain Space is the checkbox-toggle key.
         for invisible in [
             "\u{00ad}",
             "\u{034f}",
@@ -4282,10 +4310,11 @@ mod tests {
             }
         }
         // A stray selector after a Space or a dropped zero-width
-        // char drops too, leaving only the Space for the
-        // caller's leading-space rule.
-        assert_eq!(type_ahead_chars(" \u{fe0f}", ""), [' ']);
-        assert_eq!(type_ahead_chars("\u{00ad} ", ""), [' ']);
+        // char drops too, and the Space itself never feeds the
+        // buffer.
+        assert!(type_ahead_chars(" \u{fe0f}", "").is_empty());
+        assert!(type_ahead_chars("\u{00ad} ", "").is_empty());
+        assert!(type_ahead_chars(" ", "ctrl").is_empty());
         assert_eq!(type_ahead_chars("a\u{200b}\u{fe0f}", ""), ['a']);
 
         // An invisible char inside a multi-char event drops out
