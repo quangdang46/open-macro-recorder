@@ -7,6 +7,34 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-27 (merged head
+  7773df29, targeted green `-j1` flock on merged head:
+  engine lib linux_window_/macos_pure/partial_enumeration
+  41/0 +1 ignored; slices also ran Xvfb enumeration-failure
+  and window round-trip tests and aarch64-apple-darwin
+  check): Linux X11 window enumeration swallowed every
+  failure (client-list, query_tree, per-window attrs/type/
+  title/state), so IF/WAIT/FOCUS/CLOSE/SWITCH/MOVE/picker/
+  MOVE-probe matched from incomplete lists silently; it
+  now carries a failure signal (dead-window/absent stays
+  clean), pre-failure matches count with warn-once naming
+  the caption and re-arm after a clean scan, no-match plus
+  failure is could-not-determine, not not-found. macOS
+  MOVE rect set position+size in one unprobed script (an
+  unsupported half warned like a refusal and blocked the
+  other half) and the MOVE state probe collapsed every
+  AXMinimized/AXFullScreen failure to Normal; both now
+  probe per attribute, unsupported stays silent, refusals
+  warn naming the caption, landed halves count. Residuals:
+  Linux has_wm routing fallback and MOVE-probe state/rect
+  post-match read failures still silent, foreground-rect
+  consumers ignore the signal, picker clean scans re-arm
+  only their own key; read-only-but-present macOS
+  attributes still warn once, rect halves no longer
+  atomic; real Linux/macOS desktop runtime unverified
+  (DOC-20); full ui lib suite not run (targeted only);
+  maintainer decisions, glyph/halftone oracle.
+
+- Two more audit slices merged 2026-12-27 (merged head
   773ecb84, targeted green `-j1` flock on merged head:
   engine lib linux_partial/macos_pure/partial_enumeration
   37/0; slices also ran process 36/0 and aarch64-apple-darwin
