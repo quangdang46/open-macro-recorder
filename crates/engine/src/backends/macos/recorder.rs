@@ -185,10 +185,13 @@ fn modifier_side_flag_for_keycode(keycode: u16) -> Option<CGEventFlags> {
 /// a side are down.
 ///
 /// Limitation: state is learned from observed events only. If recording
-/// starts while a modifier is already held, the first `flagsChanged`
-/// for it is mis-inferred (no press was seen); the flag reconciliation
-/// in [`Self::transition`] bounds the damage by dropping stale entries
-/// once a side's flag bit clears.
+/// starts while BOTH variants of a side are already held, releasing
+/// one still reports the side flag set, so that first `flagsChanged`
+/// is indistinguishable from a press and is mis-inferred; the flag
+/// reconciliation in [`Self::transition`] bounds the damage by
+/// dropping stale entries once the side's flag bit clears. The
+/// common single-holder case is exact: a release that clears the
+/// side flag cannot be a press, however the tracker learned state.
 #[derive(Default)]
 struct ModifierTracker {
     held: std::collections::HashSet<u16>,
@@ -199,7 +202,15 @@ impl ModifierTracker {
     /// `side_flag`) and return whether that key is now DOWN.
     fn transition(&mut self, keycode: u16, side_flag: CGEventFlags, flags: CGEventFlags) -> bool {
         let was_held = self.held.remove(&keycode);
-        let down = !was_held;
+        // A press sets the side flag, so a `flagsChanged` with
+        // the flag clear is a release even when the tracker
+        // never saw the press (recording started mid-hold, or
+        // the press was missed): inferring a press there
+        // records a modifier down that stays held for the
+        // rest of the macro, and inverts the next genuine
+        // pair. With the flag set, the per-keycode hold set
+        // decides, as before.
+        let down = !was_held && flags.contains(side_flag);
         if down {
             self.held.insert(keycode);
         }
@@ -516,11 +527,30 @@ mod tests {
         let shift = CGEventFlags::CGEventFlagShift;
         assert!(t.transition(0x3C, shift, shift)); // "press" RShift
         assert!(t.held.contains(&0x3C));
-        // LShift "release" with flag clear: LShift wasn't held so this
-        // toggles it ON (down:true) — the inherent first-event
-        // limitation — but the purge must drop the stale 0x3C entry.
-        let _ = t.transition(0x38, shift, CGEventFlags::empty());
+        // LShift release with the flag clear: a press would have
+        // set the flag, so this is a release of a press the
+        // tracker never saw — down:false, and the purge must
+        // drop the stale 0x3C entry.
+        assert!(!t.transition(0x38, shift, CGEventFlags::empty()));
         assert!(!t.held.contains(&0x3C));
+        assert!(!t.held.contains(&0x38));
+    }
+
+    #[test]
+    fn modifier_tracker_start_mid_hold_release_is_not_a_press() {
+        // Recording starts while LShift is already held (the
+        // start hotkey's modifier, say): its release is the
+        // first flagsChanged the tracker sees, with the Shift
+        // flag now clear. Inferring a press there records a
+        // modifier down that stays held for the rest of the
+        // macro, and the next genuine press then records as
+        // its release. The clear flag proves it is a release;
+        // the following genuine pair must record whole.
+        let mut t = ModifierTracker::default();
+        let shift = CGEventFlags::CGEventFlagShift;
+        assert!(!t.transition(0x38, shift, CGEventFlags::empty()));
+        assert!(t.transition(0x38, shift, shift));
+        assert!(!t.transition(0x38, shift, CGEventFlags::empty()));
     }
 
     #[test]
