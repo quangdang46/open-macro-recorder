@@ -223,7 +223,7 @@ impl PlatformHost for HeadlessHost {
     }
     #[cfg(target_os = "macos")]
     fn process_exists_checked(&self, name: &str, treat_as_regex: bool) -> Option<bool> {
-        crate::backends::macos::process::process_exists_checked(name, treat_as_regex)
+        crate::backends::macos::process::process_exists_checked(name, treat_as_regex, None)
     }
     // IF PROCESS EXISTS playback headless: the trait default would
     // delegate to the btnTest checked variant above, collapsing a

@@ -1497,7 +1497,28 @@ impl PlatformHost for MacosHost {
     /// `WinApi.GetHWndByCaption` + `GetWindowState` + `GetWndPosition`
     /// (`EditMoveWndForm.btnGetWndPos`).
     fn window_info_by_title(&self, caption: &str) -> Option<(i32, Rect)> {
-        window_info_by_title(caption)
+        match window_info_by_title(caption) {
+            Some(info) => {
+                // A clean enumeration re-arms the unavailable
+                // warning, found or not; withheld names warn
+                // once like the window-operation legs, since the
+                // probe cannot match other applications' windows
+                // by title then either.
+                self.forget_backend_warning_key("macos-window-info-unavailable");
+                self.warn_if_window_names_withheld(&|| false);
+                info
+            }
+            None => {
+                // Enumeration failed: the caption was never
+                // searched, so the form zeroing its fields must
+                // not look like a not-found caption — warn once
+                // naming it.
+                let (key, msg) =
+                    crate::backends::macos_pure::window_info_enumeration_failure_warning(caption);
+                self.queue_backend_warning(key, msg);
+                None
+            }
+        }
     }
 
     // ---- processes ----
@@ -1521,20 +1542,35 @@ impl PlatformHost for MacosHost {
             return false;
         }
         // Playback (WAIT FOR PROCESS polls this): queue the
-        // warn-once GUI warning for an unevaluatable pattern
-        // instead of the stderr-only log. The warning is
-        // suppressed when a stop lands during
-        // enumeration/matching, like the window query above.
-        process::process_exists_warned(name, treat_as_regex, &|key, msg| {
-            if !is_stopped() {
-                self.queue_backend_warning(key, msg);
-            }
-        })
+        // warn-once GUI warning for an unevaluatable pattern (or
+        // a match collected before a partway enumeration
+        // failure) instead of the stderr-only log. The warning
+        // is suppressed when a stop lands during
+        // enumeration/matching, like the window query above; a
+        // clean enumeration still re-arms the partway warning
+        // even if a stop landed during it.
+        process::process_exists_warned(
+            name,
+            treat_as_regex,
+            &|key, msg| {
+                if !is_stopped() {
+                    self.queue_backend_warning(key, msg);
+                }
+            },
+            Some(&|key| self.forget_backend_warning_key(key)),
+        )
     }
 
     /// `btnTest_Click` variant — `None` on the specified throw paths.
+    /// A clean enumeration still re-arms the partway warning on
+    /// both surfaces, so a Test after recovery does not leave
+    /// playback's warning latched (or vice versa).
     fn process_exists_checked(&self, name: &str, treat_as_regex: bool) -> Option<bool> {
-        process::process_exists_checked(name, treat_as_regex)
+        process::process_exists_checked(
+            name,
+            treat_as_regex,
+            Some(&|key| self.forget_backend_warning_key(key)),
+        )
     }
 
     /// IF PROCESS EXISTS playback: checked matching, GUI warning.
@@ -1543,28 +1579,30 @@ impl PlatformHost for MacosHost {
         name: &str,
         treat_as_regex: bool,
     ) -> Option<bool> {
-        process::process_exists_checked_warned(name, treat_as_regex, &|key, msg| {
-            self.queue_backend_warning(key, msg)
-        })
+        process::process_exists_checked_warned(
+            name,
+            treat_as_regex,
+            &|key, msg| self.queue_backend_warning(key, msg),
+            Some(&|key| self.forget_backend_warning_key(key)),
+        )
     }
 
     /// `Process.GetProcesses().Select(p => p.ProcessName)` — EditWaitProcessForm.
     fn process_names(&self) -> Vec<String> {
         // The picker combo is populated on the UI thread: an
-        // enumeration failure degrades to an empty list plus a
-        // warn-once warning instead of a panic escaping the engine
-        // or a silently empty combo.
-        match process::process_names_checked() {
-            Ok(names) => {
-                self.forget_backend_warning_key("macos-process-list-unavailable");
-                names
-            }
-            Err(detail) => {
+        // enumeration failure degrades to the names collected
+        // before it plus a warn-once warning instead of a panic
+        // escaping the engine or a silently empty/incomplete
+        // combo. A clean enumeration re-arms the warning.
+        let (names, failure) = process::process_names_checked();
+        match failure {
+            None => self.forget_backend_warning_key("macos-process-list-unavailable"),
+            Some(detail) => {
                 let (key, msg) = process::process_names_failure_warning(&detail);
                 self.queue_backend_warning(key, msg);
-                Vec::new()
             }
         }
+        names
     }
 
     // ---- misc ----
@@ -2206,11 +2244,14 @@ fn find_window(
 /// same set the title combo lists. Uses [`window_list::all_windows`]
 /// so minimized windows can be probed too (W4-M3; `EnumDesktopWindows`
 /// sees iconic windows).
-fn window_info_by_title(caption: &str) -> Option<(i32, Rect)> {
-    let w = window_list::all_windows()?.into_iter().find(|w| {
+fn window_info_by_title(caption: &str) -> Option<Option<(i32, Rect)>> {
+    // Outer `None`: enumeration failed (unavailable — the caller
+    // warns naming the caption); `Some(None)`: enumerated fine,
+    // no match (silent not-found, like every backend).
+    let found = window_list::all_windows()?.into_iter().find(|w| {
         w.layer == 0 && !w.name.is_empty() && window_title_matches(caption, &w.name, false)
-    })?;
-    Some((window_ax_state(&w), w.bounds_rect()))
+    });
+    Some(found.map(|w| (window_ax_state(&w), w.bounds_rect())))
 }
 
 /// `WinApi.GetWindowState` on macOS — System Events exposes

@@ -17,10 +17,13 @@
 
 use std::mem::{offset_of, size_of};
 
-use crate::backends::process_match::{
-    process_name_matches, process_name_matches_checked, process_name_matches_checked_warned,
-    process_name_matches_warned, restore_truncated_process_name,
+use crate::backends::macos_pure::{
+    process_exists_checked_from_enumeration, process_exists_checked_playback,
+    process_exists_from_enumeration, PartialEnumerationRearm,
 };
+#[cfg(test)]
+use crate::backends::process_match::process_name_matches;
+use crate::backends::process_match::restore_truncated_process_name;
 
 /// Mirror of XNU `struct extern_proc` (bsd/sys/proc.h) — only the
 /// layout matters; we never dereference the pointer fields. Field order
@@ -97,18 +100,27 @@ const KINFO_PROC_SIZE: usize = size_of::<KinfoProc>();
 const P_COMM_LEN: usize = size_of::<[libc::c_char; 17]>();
 
 /// All process comm names, like
-/// `Process.GetProcesses().Select(p => p.ProcessName)`, or the
-/// sysctl stage error when enumeration fails.
-pub(crate) fn process_names_checked() -> Result<Vec<String>, String> {
+/// `Process.GetProcesses().Select(p => p.ProcessName)`, plus the
+/// sysctl stage error when enumeration fails. Names from the
+/// records copied before a partway failure are kept alongside
+/// the error: a match among them still counts (with a
+/// warn-once), and the picker list shows them as possibly
+/// incomplete instead of discarding them into a silently empty
+/// combo.
+pub(crate) fn process_names_checked() -> (Vec<String>, Option<String>) {
     // sysctl MIB: CTL_KERN / KERN_PROC / KERN_PROC_ALL / 0 (all pids).
     let mut mib = [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_ALL, 0];
 
-    // The process table can grow between the size query and the fetch —
-    // more than one spawn makes sysctl fail with ENOMEM and a single
-    // retry with a fresh size query is cheap insurance (bounded at 3).
-    let mut buf = Vec::new();
-    let mut size = 0usize;
-    for _ in 0..3 {
+    // The process table can grow between the size query and the
+    // fetch: sysctl then copies as much as fits and fails with
+    // ENOMEM (`oldlenp` reports the amount copied), so a retry
+    // with a fresh size query and growing slack is cheap
+    // insurance (bounded at 3). The records an ENOMEM fetch did
+    // copy are kept: if every retry still fails partway, they
+    // travel with the stage error instead of being discarded.
+    let mut partial: Option<(Vec<u8>, usize)> = None;
+    let mut failure = "sysctl KERN_PROC_ALL fetch failed after retries".to_string();
+    for attempt_no in 0..3 {
         // First call with oldp=NULL reports the required buffer size.
         let mut qsize = 0 as libc::size_t;
         // SAFETY: mib is a valid 4-element CTL array; NULL oldp is the
@@ -125,25 +137,28 @@ pub(crate) fn process_names_checked() -> Result<Vec<String>, String> {
         };
         // `Process.GetProcesses()` throws on sysctl failure — the
         // command-error path, not a silent "no processes". The
-        // checked form returns the stage error so each caller can
-        // shape it: the lookup paths panic naming the searched
-        // process, the picker list warns once instead of panicking
-        // on the UI thread.
+        // checked form returns the names collected plus the
+        // stage error so each caller can shape it: lookup paths
+        // panic naming the searched process when no collected
+        // name matches, warn once when one does, and the picker
+        // list warns once instead of panicking on the UI thread.
         if rc != 0 || qsize == 0 {
-            return Err(format!("sysctl KERN_PROC_ALL size query failed (rc={rc})"));
+            failure = format!("sysctl KERN_PROC_ALL size query failed (rc={rc})");
+            break;
         }
-        // Round up to a whole record so the fetch has room (sysctl
-        // truncates rather than failing when the buffer is short — a
-        // partial tail record is dropped by chunks_exact below).
-        let mut attempt = vec![0u8; qsize + KINFO_PROC_SIZE];
+        // Slack for spawns between the query and the fetch,
+        // growing per retry so a spawn storm still converges on
+        // a clean enumeration instead of a partway one.
+        let slack_records = [1usize, 16, 256][attempt_no];
+        let mut attempt = vec![0u8; qsize + slack_records * KINFO_PROC_SIZE];
         // sysctl treats `oldlenp`'s incoming value as buffer CAPACITY,
         // not the required size — passing the stale query `qsize` would
         // cap the write at `qsize` bytes and truncate the tail record
-        // the `+ KINFO_PROC_SIZE` slack exists for.
+        // the slack exists for.
         let mut written = attempt.len() as libc::size_t;
         // SAFETY: `attempt` is writable for `attempt.len()` bytes;
         // sysctl writes at most `written` bytes and updates it to what
-        // it wrote.
+        // it wrote (on ENOMEM, the amount that fit).
         let rc = unsafe {
             libc::sysctl(
                 mib.as_mut_ptr(),
@@ -155,15 +170,33 @@ pub(crate) fn process_names_checked() -> Result<Vec<String>, String> {
             )
         };
         if rc == 0 {
-            buf = attempt;
-            size = written;
-            break;
+            return (names_from_records(&attempt, written), None);
+        }
+        // Capture errno before anything can clobber it. Only an
+        // ENOMEM fetch guarantees the buffer holds the records
+        // that fit; any other failure leaves its contents
+        // unspecified, so those bytes are discarded.
+        let errno = std::io::Error::last_os_error().raw_os_error();
+        if errno == Some(libc::ENOMEM) && written > 0 {
+            partial = Some((attempt, written));
+            failure =
+                "sysctl KERN_PROC_ALL fetch failed after retries (the process table kept growing)"
+                    .to_string();
+        } else {
+            failure = format!(
+                "sysctl KERN_PROC_ALL fetch failed after retries (rc={rc}, errno={})",
+                errno.map_or_else(|| "unknown".to_string(), |e| e.to_string())
+            );
         }
     }
-    if buf.is_empty() {
-        return Err("sysctl KERN_PROC_ALL fetch failed after retries".to_string());
-    }
+    let names = partial.map_or_else(Vec::new, |(buf, size)| names_from_records(&buf, size));
+    (names, Some(failure))
+}
 
+/// Process names from the whole `kinfo_proc` records in
+/// `buf[..size]`; a partial tail record (an ENOMEM fetch cut
+/// mid-record) is dropped by `as_chunks` below.
+fn names_from_records(buf: &[u8], size: usize) -> Vec<String> {
     let mut names = Vec::new();
     for record in buf[..size.min(buf.len())].as_chunks::<KINFO_PROC_SIZE>().0 {
         // A zombie (`p_stat == SZOMB`) has exited — only its exit
@@ -202,23 +235,7 @@ pub(crate) fn process_names_checked() -> Result<Vec<String>, String> {
             names.push(name);
         }
     }
-    Ok(names)
-}
-
-/// Process names for a lookup of `searched`: an enumeration failure
-/// panics naming the searched process (the specified
-/// `Process.GetProcesses()` throw, surfaced as a command error by
-/// the playback `catch_unwind`) instead of the bare sysctl stage
-/// error, and never as a silent "process not found" or — in the
-/// checked playback variant — as an invalid regular expression.
-fn process_names_for_lookup(searched: &str) -> Vec<String> {
-    match process_names_checked() {
-        Ok(names) => names,
-        Err(detail) => panic!(
-            "{}",
-            crate::backends::macos_pure::process_enumeration_failure(Some(searched), &detail)
-        ),
-    }
+    names
 }
 
 /// Warn-once `(key, message)` for a failed picker-list enumeration
@@ -231,10 +248,11 @@ pub(crate) fn process_names_failure_warning(detail: &str) -> (&'static str, Stri
 /// text when sysctl fails. Test/support surface; production
 /// callers use [`process_names_checked`] or the lookup form so the
 /// failure is shaped for their surface.
+#[cfg(test)]
 pub(crate) fn process_names() -> Vec<String> {
     match process_names_checked() {
-        Ok(names) => names,
-        Err(detail) => panic!(
+        (names, None) => names,
+        (_, Some(detail)) => panic!(
             "{}",
             crate::backends::macos_pure::process_enumeration_failure(None, &detail)
         ),
@@ -279,40 +297,60 @@ fn exe_basename(pid: libc::pid_t) -> Option<String> {
 /// `PlatformHost::process_exists` — shared three-stage matcher over the
 /// sysctl process names. `IfProcessExistsCommand.FindProcessByName`
 /// strips a trailing `.exe` ONCE up front and uses the stripped name for
-/// ALL THREE passes.
+/// ALL THREE passes. A match collected before a partway
+/// enumeration failure still counts, with a deduplicated stderr
+/// warning naming the searched process (no GUI sink on this
+/// surface); no match plus a failure panics naming it.
 pub fn process_exists(process_name: &str, treat_as_regex: bool) -> bool {
-    process_name_matches(
-        &process_names_for_lookup(process_name),
-        process_name,
-        treat_as_regex,
-    )
+    let (names, failure) = process_names_checked();
+    process_exists_from_enumeration(names, failure, process_name, treat_as_regex, None, None)
 }
 
-/// Playback variant: an unevaluatable pattern warns through the
-/// caller's GUI sink instead of the stderr-only log.
+/// Playback variant: warnings (unevaluatable pattern, partway
+/// enumeration with a match) go through the caller's GUI sink
+/// instead of the stderr-only log, and a clean enumeration
+/// re-arms the partway warning in the host gate.
 pub fn process_exists_warned(
     process_name: &str,
     treat_as_regex: bool,
     warn: &dyn Fn(&str, String),
+    rearm: PartialEnumerationRearm<'_>,
 ) -> bool {
-    process_name_matches_warned(
-        &process_names_for_lookup(process_name),
+    let (names, failure) = process_names_checked();
+    process_exists_from_enumeration(
+        names,
+        failure,
         process_name,
         treat_as_regex,
         Some(warn),
+        rearm,
     )
 }
 
 /// `PlatformHost::process_exists_checked` — the non-panicking variant
 /// for the edit dialog's Test button (`btnTest_Click` catch-all).
-/// A sysctl failure honors the `Option` contract as `None`
-/// (could-not-determine, distinguishable from not-found
-/// `Some(false)`); the matcher itself stays behind `catch_unwind`
-/// like the trait default.
-pub fn process_exists_checked(process_name: &str, treat_as_regex: bool) -> Option<bool> {
-    let names = process_names_checked().ok()?;
+/// A sysctl failure with no collected match honors the `Option`
+/// contract as `None` (could-not-determine, distinguishable from
+/// not-found `Some(false)`); a match collected before a partway
+/// failure is `Some(true)` with a deduplicated stderr warning
+/// naming the process. The matcher itself stays behind
+/// `catch_unwind` like the trait default, and a clean
+/// enumeration re-arms the partway warning.
+pub fn process_exists_checked(
+    process_name: &str,
+    treat_as_regex: bool,
+    rearm: PartialEnumerationRearm<'_>,
+) -> Option<bool> {
+    let (names, failure) = process_names_checked();
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        process_name_matches_checked(&names, process_name, treat_as_regex)
+        process_exists_checked_from_enumeration(
+            names,
+            failure,
+            process_name,
+            treat_as_regex,
+            None,
+            rearm,
+        )
     }))
     .ok()
     .flatten()
@@ -320,37 +358,39 @@ pub fn process_exists_checked(process_name: &str, treat_as_regex: bool) -> Optio
 
 /// Playback variant of [`process_exists_checked`]: `None` means an
 /// unevaluatable pattern ONLY (the command layer reports it as an
-/// invalid regular expression), GUI warning sink for that pattern.
-/// An enumeration failure must not collapse into that `None` — it
-/// panics naming the searched process, so the playback
+/// invalid regular expression), GUI warning sink for that pattern
+/// and for a partway enumeration with a collected match. An
+/// enumeration failure with no match must not collapse into that
+/// `None` — it panics naming the searched process, so the playback
 /// `catch_unwind` reports the real cause instead of blaming the
 /// pattern, and never as a silent not-found.
 pub fn process_exists_checked_warned(
     process_name: &str,
     treat_as_regex: bool,
     warn: &dyn Fn(&str, String),
+    rearm: PartialEnumerationRearm<'_>,
 ) -> Option<bool> {
-    let names = process_names_for_lookup(process_name);
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        process_name_matches_checked_warned(&names, process_name, treat_as_regex, Some(warn))
-    }))
-    .ok()
-    .flatten()
+    let (names, failure) = process_names_checked();
+    process_exists_checked_playback(
+        names,
+        failure,
+        process_name,
+        treat_as_regex,
+        Some(warn),
+        rearm,
+    )
 }
 
 /// Headless playback variant of [`process_exists_checked_warned`]:
-/// same `None`-means-pattern-only contract, but the pattern warning
-/// keeps the deduplicated stderr log (no GUI sink headless). The
-/// trait default would delegate to the btnTest checked variant,
-/// collapsing an enumeration failure into the invalid-pattern
-/// `None` — enumerate through the lookup form instead.
+/// same `None`-means-pattern-only contract, but warnings keep the
+/// deduplicated stderr log (no GUI sink headless), re-armed by a
+/// clean enumeration. The trait default would delegate to the
+/// btnTest checked variant, collapsing an enumeration failure
+/// into the invalid-pattern `None` — enumerate through the
+/// checked-playback seam instead.
 pub fn process_exists_checked_headless(process_name: &str, treat_as_regex: bool) -> Option<bool> {
-    let names = process_names_for_lookup(process_name);
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        process_name_matches_checked_warned(&names, process_name, treat_as_regex, None)
-    }))
-    .ok()
-    .flatten()
+    let (names, failure) = process_names_checked();
+    process_exists_checked_playback(names, failure, process_name, treat_as_regex, None, None)
 }
 
 #[cfg(test)]
@@ -381,21 +421,20 @@ mod tests {
     /// `Some(false)`, and the btnTest variant agrees. (An
     /// enumeration failure panics naming the searched process
     /// instead of returning `None` — see
-    /// `process_names_for_lookup`; sysctl cannot be made to fail
-    /// from a test, so that leg is pinned by the pure wording test
-    /// in `macos_pure`.)
+    /// the pure seams in `macos_pure`; sysctl cannot be made to
+    /// fail from a test, so that leg is pinned there.)
     #[test]
     fn checked_variants_distinguish_invalid_pattern_from_not_found() {
         let warn = |_: &str, _: String| {};
-        assert_eq!(process_exists_checked_warned("([", true, &warn), None);
-        assert_eq!(process_exists_checked("([", true), None);
+        assert_eq!(process_exists_checked_warned("([", true, &warn, None), None);
+        assert_eq!(process_exists_checked("([", true, None), None);
         assert_eq!(process_exists_checked_headless("([", true), None);
         assert_eq!(
-            process_exists_checked_warned("definitely-not-a-real-process-xyzzy", true, &warn),
+            process_exists_checked_warned("definitely-not-a-real-process-xyzzy", true, &warn, None),
             Some(false)
         );
         assert_eq!(
-            process_exists_checked("definitely-not-a-real-process-xyzzy", false),
+            process_exists_checked("definitely-not-a-real-process-xyzzy", false, None),
             Some(false)
         );
     }
