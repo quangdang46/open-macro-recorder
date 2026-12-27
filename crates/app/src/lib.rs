@@ -270,7 +270,7 @@ const PAYLOAD_LEN_SIZE: usize = 8;
 /// [`reject_non_regular_except_fifo`]).
 pub const MAX_RUNNER_TEMPLATE_BYTES: u64 = 512 * 1024 * 1024;
 
-/// Largest compiled-exe file the payload readers will load: a runner
+/// Largest compiled exe [`compile_commands`] will emit: a runner
 /// template (bounded above) plus a macro payload (bounded by the
 /// engine's [`eng::mcr::MAX_MACRO_FILE_BYTES`], the same cap the
 /// engine text reader applies to a plain `.mcr`), framed by
@@ -285,6 +285,26 @@ pub const MAX_COMPILED_EXE_BYTES: u64 = eng::mcr::MAX_MACRO_FILE_BYTES
     + MAX_RUNNER_TEMPLATE_BYTES
     + PAYLOAD_MAGIC.len() as u64
     + PAYLOAD_LEN_SIZE as u64;
+
+/// Extra bytes past [`MAX_COMPILED_EXE_BYTES`] the payload readers
+/// accept for a post-compile overlay: signing a compiled exe
+/// (Authenticode certificate table, Mach-O code-signature blob) or
+/// wrapping it appends data AFTER the embedded payload, which
+/// [`extract_embedded_payload`] already tolerates — but an exe
+/// compiled exactly at the cap grew past the reader cap the moment
+/// it was signed, so the runner refused a file compile had
+/// reported success for. The allowance is reader-side only:
+/// compile still refuses to EMIT past [`MAX_COMPILED_EXE_BYTES`],
+/// so the headroom cannot be spent on a larger template/payload
+/// and then signed over the read cap again. 16 MiB sits far above
+/// any real signature blob (kilobytes to tens of kilobytes) while
+/// keeping the whole-file read bounded.
+pub const COMPILED_EXE_OVERLAY_ALLOWANCE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Largest compiled-exe file the payload readers will load: the
+/// compile cap plus the post-compile overlay allowance above.
+pub const MAX_COMPILED_EXE_READ_BYTES: u64 =
+    MAX_COMPILED_EXE_BYTES + COMPILED_EXE_OVERLAY_ALLOWANCE_BYTES;
 
 fn file_too_large(path: &Path, what: &str, cap: u64, known_len: Option<u64>) -> std::io::Error {
     let size = match known_len {
@@ -379,15 +399,29 @@ fn read_macro_bytes_capped(path: &Path, cap: u64) -> std::io::Result<Vec<u8>> {
 /// Read a runnable payload file's bytes (`--play <file>`,
 /// `openrecorder-run <file>`): plain macro / `.mcrpack` text under
 /// the engine macro cap, a compiled exe under
-/// [`MAX_COMPILED_EXE_BYTES`] (template + framing + payload). The executable
+/// [`MAX_COMPILED_EXE_READ_BYTES`] (template + framing + payload,
+/// plus the post-compile signing-overlay allowance). The executable
 /// magic sniff is the same gate [`payload_from_bytes`] applies, so a
 /// text file can never claim the larger exe allowance.
 pub fn read_payload_file_bytes(path: &Path) -> std::io::Result<Vec<u8>> {
-    read_payload_bytes_capped(path, eng::mcr::MAX_MACRO_FILE_BYTES, MAX_COMPILED_EXE_BYTES)
+    read_payload_bytes_capped(
+        path,
+        eng::mcr::MAX_MACRO_FILE_BYTES,
+        MAX_COMPILED_EXE_BYTES,
+        COMPILED_EXE_OVERLAY_ALLOWANCE_BYTES,
+    )
 }
 
-/// [`read_payload_file_bytes`] with explicit caps (test seam).
-fn read_payload_bytes_capped(path: &Path, text_cap: u64, exe_cap: u64) -> std::io::Result<Vec<u8>> {
+/// [`read_payload_file_bytes`] with explicit caps (test seam):
+/// `exe_cap` is the compile-emit cap and `overlay_allowance` the
+/// reader-side headroom past it, granted only to executable-magic
+/// files — a text file never claims it.
+fn read_payload_bytes_capped(
+    path: &Path,
+    text_cap: u64,
+    exe_cap: u64,
+    overlay_allowance: u64,
+) -> std::io::Result<Vec<u8>> {
     use std::io::Read as _;
     // Same fail-fast as `read_bytes_capped`, before the sniff read:
     // a device/socket/directory must not be read (or waited on) at
@@ -408,7 +442,10 @@ fn read_payload_bytes_capped(path: &Path, text_cap: u64, exe_cap: u64) -> std::i
     }
     let is_exe = is_executable_image(&prefix[..prefix_len]);
     let (what, cap) = if is_exe {
-        ("compiled macro file", exe_cap)
+        (
+            "compiled macro file",
+            exe_cap.saturating_add(overlay_allowance),
+        )
     } else {
         ("macro file", text_cap)
     };
@@ -4096,15 +4133,34 @@ mod tests {
         // Payload reads: text gets the text cap even when the exe
         // allowance is larger; executable magic gets the exe cap
         // (template + payload) and is still bounded by it.
-        let err = read_payload_bytes_capped(&text, 10, 1_000).unwrap_err();
+        let err = read_payload_bytes_capped(&text, 10, 1_000, 0).unwrap_err();
         assert!(err.to_string().contains("limit 10 bytes"), "{err}");
         let exe = dir.join("t.exe");
         let mut exe_bytes = b"MZ".to_vec();
         exe_bytes.extend_from_slice(&vec![0u8; 98]);
         std::fs::write(&exe, &exe_bytes).unwrap();
-        assert_eq!(read_payload_bytes_capped(&exe, 10, 100).unwrap().len(), 100);
-        let err = read_payload_bytes_capped(&exe, 10, 99).unwrap_err();
+        assert_eq!(read_payload_bytes_capped(&exe, 10, 100, 0).unwrap().len(), 100);
+        let err = read_payload_bytes_capped(&exe, 10, 99, 0).unwrap_err();
         assert!(err.to_string().contains("limit 99 bytes"), "{err}");
+
+        // A compiled exe exactly at the compile cap, then signed:
+        // the overlay appended after the payload must not push it
+        // past the reader — the reader grants executable-magic
+        // files the overlay allowance past the compile cap, and
+        // only that much. Text never claims the allowance.
+        let signed = dir.join("signed.exe");
+        let mut signed_bytes = exe_bytes.clone();
+        signed_bytes.extend_from_slice(&[0x30u8; 16]); // overlay
+        std::fs::write(&signed, &signed_bytes).unwrap();
+        assert_eq!(
+            read_payload_bytes_capped(&signed, 10, 100, 16).unwrap().len(),
+            116,
+            "at-cap exe plus a signing overlay must still read"
+        );
+        let err = read_payload_bytes_capped(&signed, 10, 100, 15).unwrap_err();
+        assert!(err.to_string().contains("limit 115 bytes"), "{err}");
+        let err = read_payload_bytes_capped(&text, 10, 100, 1_000).unwrap_err();
+        assert!(err.to_string().contains("limit 10 bytes"), "{err}");
 
         // A regular file over the REAL macro cap fails from metadata
         // (sparse, so this neither writes nor reads 256 MiB), through
@@ -4163,8 +4219,19 @@ mod tests {
             + PAYLOAD_LEN_SIZE as u64;
         assert!(
             MAX_COMPILED_EXE_BYTES >= framed,
-            "reader cap {MAX_COMPILED_EXE_BYTES} < framed maximum {framed}"
+            "compile cap {MAX_COMPILED_EXE_BYTES} < framed maximum {framed}"
         );
+        // Signing that at-cap exe appends an overlay after the
+        // payload; the reader cap must leave headroom for it or
+        // the signed file is refused on launch. The allowance is
+        // reader-side only — the compile guard below still
+        // enforces the un-extended cap, so compile cannot spend
+        // the headroom and be signed over the read cap again.
+        assert_eq!(
+            MAX_COMPILED_EXE_READ_BYTES,
+            MAX_COMPILED_EXE_BYTES + COMPILED_EXE_OVERLAY_ALLOWANCE_BYTES
+        );
+        assert!(COMPILED_EXE_OVERLAY_ALLOWANCE_BYTES > 0);
 
         // The compile-side guard enforces the same bound on the
         // actual template + payload being written (an in-memory
@@ -4232,7 +4299,7 @@ mod tests {
         let err = read_macro_bytes_capped(zero, 1024).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
         assert!(err.to_string().contains("not a regular file"), "{err}");
-        let err = read_payload_bytes_capped(zero, 1024, 4096).unwrap_err();
+        let err = read_payload_bytes_capped(zero, 1024, 4096, 0).unwrap_err();
         assert!(err.to_string().contains("not a regular file"), "{err}");
         // A directory and a socket path fail the same fast way, and
         // so does a macro-named symlink repointed at a device.

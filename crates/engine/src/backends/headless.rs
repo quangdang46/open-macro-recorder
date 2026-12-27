@@ -251,10 +251,20 @@ impl PlatformHost for HeadlessHost {
         // Picker list: a failed or partial `/proc` scan degrades to
         // the names that could be read plus a warn-once warning,
         // never a silently empty/incomplete list that looks like
-        // the whole machine. A clean scan re-arms the warning.
+        // the whole machine. A clean scan re-arms the whole
+        // process-enumeration family (pending/GUI gate and the
+        // headless/Test stderr dedup), so a playback failure
+        // after this clean picker scan warns again.
         let enumeration = linux_process_enumeration();
         match &enumeration.failure {
-            None => super::linux::forget_pending_warning_key("linux-process-list-unavailable"),
+            None => super::windows_pure::rearm_partial_enumeration_warning(
+                LINUX_PROCESS_PARTIAL_ENUMERATION_KEY,
+                Some(&|_| {
+                    for key in LINUX_PROCESS_ENUMERATION_WARNING_KEYS {
+                        super::linux::forget_pending_warning_key(key);
+                    }
+                }),
+            ),
             Some(detail) => {
                 let (key, msg) = linux_process_list_enumeration_failure(detail);
                 super::linux::warn_pending_once(key, &format!("openrecorder: warning: {msg}"));
@@ -269,7 +279,11 @@ impl PlatformHost for HeadlessHost {
             name,
             treat_as_regex,
             None,
-            None,
+            Some(&|_| {
+                for key in LINUX_PROCESS_ENUMERATION_WARNING_KEYS {
+                    super::linux::forget_pending_warning_key(key);
+                }
+            }),
         )
     }
     // Linux `OPEN WEBSITE`/`OPEN FILE`: the shell-launch semantics of
@@ -512,7 +526,11 @@ impl PlatformHost for HeadlessHost {
             name,
             treat_as_regex,
             None,
-            None,
+            Some(&|_| {
+                for key in LINUX_PROCESS_ENUMERATION_WARNING_KEYS {
+                    super::linux::forget_pending_warning_key(key);
+                }
+            }),
         )
     }
     // IF PROCESS EXISTS playback headless: the trait default would
@@ -532,7 +550,11 @@ impl PlatformHost for HeadlessHost {
             name,
             treat_as_regex,
             None,
-            None,
+            Some(&|_| {
+                for key in LINUX_PROCESS_ENUMERATION_WARNING_KEYS {
+                    super::linux::forget_pending_warning_key(key);
+                }
+            }),
         )
     }
 }
@@ -2388,6 +2410,19 @@ pub(super) fn linux_process_list_enumeration_failure(detail: &str) -> (&'static 
 /// (see [`linux_process_match_partial_enumeration_warning`]).
 #[cfg(target_os = "linux")]
 pub(super) const LINUX_PROCESS_PARTIAL_ENUMERATION_KEY: &str = "linux-process-partial-enumeration";
+
+/// Every warn-once key for a failed `/proc` enumeration
+/// (picker list and playback partial match): they scan the
+/// same process list, so a clean scan on either surface ends
+/// the failure episode for both. Re-arming only the surface's
+/// own key left the other latched — a clean picker scan after
+/// a playback failure meant the next playback failure stayed
+/// silent (and vice versa).
+#[cfg(target_os = "linux")]
+pub(super) const LINUX_PROCESS_ENUMERATION_WARNING_KEYS: [&str; 2] = [
+    "linux-process-list-unavailable",
+    LINUX_PROCESS_PARTIAL_ENUMERATION_KEY,
+];
 
 /// Warn-once `(key, message)` for a process match collected
 /// before the `/proc` scan failed partway: the match proves
