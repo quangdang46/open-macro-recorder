@@ -215,31 +215,64 @@ fn parse_bool_flag(value: &str, flag: &str) -> Result<bool> {
 /// compile rename lands on the resolved path), so the prompt names
 /// that target too: naming only the link asked the user to confirm
 /// replacing `out.exe` while the file actually destroyed was the
-/// differently-named target.
+/// differently-named target. A DANGLING link prompts for the same
+/// reason one step earlier: `exists` follows the link and reads as
+/// missing, so it used to compile unprompted — silently creating
+/// the target, possibly in another directory, while the user
+/// believed the exe was written to the path they named (the UI
+/// save confirm prompts for a dangling pick the same way). A
+/// symlinked parent directory hides the landing file the same
+/// way, so a prompt that runs for another reason also names the
+/// resolved landing path when it differs; a fresh output under a
+/// symlinked parent still does not prompt, like any fresh output.
 fn confirm_overwrite<R: BufRead, W: Write>(
     output: &Path,
     force: bool,
     stdin: &mut R,
     stderr: &mut W,
 ) -> bool {
-    if force || !output.exists() {
+    if force {
         return true;
     }
-    let target_note = match eng::resolve_symlink_target(output) {
-        Ok(target) if target != output => format!(
-            " (symlink to {})",
-            app::bounded_display_line(&target.display().to_string())
+    let target = eng::resolve_symlink_target(output)
+        .ok()
+        .filter(|target| target != output);
+    if !output.exists() && target.is_none() {
+        return true;
+    }
+    let landing_note = match eng::resolved_landing_path(output) {
+        Some(landing) => format!(
+            " (resolves to {})",
+            app::bounded_display_line(&landing.display().to_string())
         ),
-        _ => String::new(),
+        None => String::new(),
     };
-    if writeln!(
-        stderr,
-        "output {}{} already exists — overwrite? [y/N] ",
-        app::bounded_display_line(&output.display().to_string()),
-        target_note
-    )
-    .and_then(|()| stderr.flush())
-    .is_err()
+    let prompt = match &target {
+        Some(target) if !target.exists() => format!(
+            "output {} is a symlink to {}{}, which does not exist yet — create it? [y/N] ",
+            app::bounded_display_line(&output.display().to_string()),
+            app::bounded_display_line(&target.display().to_string()),
+            landing_note
+        ),
+        _ => {
+            let target_note = match &target {
+                Some(target) => format!(
+                    " (symlink to {})",
+                    app::bounded_display_line(&target.display().to_string())
+                ),
+                None => String::new(),
+            };
+            format!(
+                "output {}{}{} already exists — overwrite? [y/N] ",
+                app::bounded_display_line(&output.display().to_string()),
+                target_note,
+                landing_note
+            )
+        }
+    };
+    if writeln!(stderr, "{prompt}")
+        .and_then(|()| stderr.flush())
+        .is_err()
     {
         return false;
     }
@@ -946,7 +979,7 @@ fn run_args_with_reader_cap<R: BufRead, W: Write>(
     // A non-interactive stdin (EOF) declines rather than hanging.
     if !confirm_overwrite(&output, args.force, stdin, stderr) {
         bail!(
-            "aborted: {} already exists (pass --force to overwrite)",
+            "aborted: not writing to {} (pass --force to skip the prompt)",
             app::bounded_display_line(&output.display().to_string())
         );
     }
@@ -1289,6 +1322,109 @@ mod tests {
             "prompt must name the symlink target {target:?}: {prompt}"
         );
         assert_eq!(std::fs::read(&target).unwrap(), b"IMPORTANT");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A dangling symlinked `-o` reads as missing (`exists`
+    /// follows the link), so it used to compile unprompted —
+    /// silently creating the link's target, possibly in another
+    /// directory, while the user believed the exe was written
+    /// to the path they named. The prompt must name the target
+    /// it will create, without claiming an overwrite, and a
+    /// decline (or EOF) must stop the compile. `--force` still
+    /// skips the prompt, as it does for an existing target.
+    #[cfg(unix)]
+    #[test]
+    fn confirm_overwrite_prompts_for_dangling_symlink() {
+        use std::io::Cursor;
+        let dir = std::env::temp_dir()
+            .join(format!("or_compile_confirm_dangle_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("elsewhere")).unwrap();
+        let target = dir.join("elsewhere").join("created.exe");
+        let link = dir.join("out.exe");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(!link.exists(), "dangling link reads as missing");
+
+        // Decline: prompt names the target to be created.
+        let mut err = Vec::new();
+        assert!(!confirm_overwrite(
+            &link,
+            false,
+            &mut Cursor::new(b"n\n"),
+            &mut err
+        ));
+        let prompt = String::from_utf8_lossy(&err).into_owned();
+        assert!(
+            prompt.contains(&target.display().to_string()),
+            "prompt must name the dangling target {target:?}: {prompt}"
+        );
+        assert!(prompt.contains("does not exist yet"), "{prompt}");
+        assert!(!prompt.contains("already exists"), "{prompt}");
+        assert!(!target.exists());
+
+        // EOF declines too; "y" proceeds; `--force` never asks.
+        assert!(!confirm_overwrite(
+            &link,
+            false,
+            &mut Cursor::new(b""),
+            &mut Vec::new()
+        ));
+        assert!(confirm_overwrite(
+            &link,
+            false,
+            &mut Cursor::new(b"y\n"),
+            &mut Vec::new()
+        ));
+        let mut err = Vec::new();
+        assert!(confirm_overwrite(&link, true, &mut Cursor::new(b""), &mut err));
+        assert!(err.is_empty(), "--force must not prompt");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A symlinked parent directory hides the file an existing
+    /// `-o` actually replaces: `linkdir/out.exe` destroys
+    /// `realdir/out.exe`, which a prompt naming only the typed
+    /// path never named. The prompt names the resolved landing
+    /// path too. A fresh output under the same parent still
+    /// does not prompt, like any fresh output.
+    #[cfg(unix)]
+    #[test]
+    fn confirm_overwrite_names_symlinked_parent_landing() {
+        use std::io::Cursor;
+        let dir = std::env::temp_dir()
+            .join(format!("or_compile_confirm_parent_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let realdir = dir.join("realdir");
+        std::fs::create_dir_all(&realdir).unwrap();
+        let realdir = realdir.canonicalize().unwrap();
+        let linkdir = dir.join("linkdir");
+        std::os::unix::fs::symlink(&realdir, &linkdir).unwrap();
+        std::fs::write(realdir.join("out.exe"), b"IMPORTANT").unwrap();
+
+        let mut err = Vec::new();
+        assert!(!confirm_overwrite(
+            &linkdir.join("out.exe"),
+            false,
+            &mut Cursor::new(b"n\n"),
+            &mut err
+        ));
+        let prompt = String::from_utf8_lossy(&err).into_owned();
+        assert!(
+            prompt.contains(&realdir.join("out.exe").display().to_string()),
+            "prompt must name the landing file: {prompt}"
+        );
+        assert_eq!(std::fs::read(realdir.join("out.exe")).unwrap(), b"IMPORTANT");
+
+        // Fresh output under the symlinked parent: no prompt.
+        let mut err = Vec::new();
+        assert!(confirm_overwrite(
+            &linkdir.join("new.exe"),
+            false,
+            &mut Cursor::new(b""),
+            &mut err
+        ));
+        assert!(err.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

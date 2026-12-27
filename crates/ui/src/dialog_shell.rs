@@ -2054,14 +2054,30 @@ fn overwrite_symlink_target(path: &Path) -> Option<PathBuf> {
 /// path, plus the symlink target when the write replaces that
 /// instead of the named link. A dangling link's target does not
 /// exist yet, so the body asks about creating it rather than
-/// claiming an overwrite.
+/// claiming an overwrite. A symlinked parent directory hides the
+/// landing file the same way a final link does (`linkdir/out`
+/// replaces `realdir/out`), so when this prompt runs the body
+/// also names the resolved landing path when it differs from
+/// the target spelling; it does not add a prompt of its own —
+/// an un-appended existing pick under a symlinked parent off
+/// Windows was still confirmed by the native dialog naming the
+/// typed path, and a fresh pick there prompts nowhere, like any
+/// fresh pick.
 fn overwrite_confirm_message(path: &Path, target: Option<&Path>) -> String {
+    let landing_note = match eng::resolved_landing_path(path) {
+        Some(landing) => format!(
+            " (resolves to \"{}\")",
+            crate::file_drop::path_notice_line(&landing)
+        ),
+        None => String::new(),
+    };
     if let Some(target) = target.filter(|target| !target.exists()) {
         return format!(
-            "\"{}\" is a symlink to \"{}\", which does not exist yet.\n\
+            "\"{}\" is a symlink to \"{}\"{}, which does not exist yet.\n\
              Do you want to create it?",
             crate::file_drop::path_notice_line(path),
-            crate::file_drop::path_notice_line(target)
+            crate::file_drop::path_notice_line(target),
+            landing_note
         );
     }
     let target_note = match target {
@@ -2072,9 +2088,10 @@ fn overwrite_confirm_message(path: &Path, target: Option<&Path>) -> String {
         None => String::new(),
     };
     format!(
-        "\"{}\"{} already exists.\nDo you want to replace it?",
+        "\"{}\"{}{} already exists.\nDo you want to replace it?",
         crate::file_drop::path_notice_line(path),
-        target_note
+        target_note,
+        landing_note
     )
 }
 
@@ -9188,6 +9205,38 @@ mod tests {
         assert!(message.contains("create it"), "{message}");
         assert!(!message.contains("already exists"), "{message}");
         assert!(!message.contains("replace it"), "{message}");
+        // The `..` target spelling still hides where the file
+        // lands; the body names the resolved landing path too.
+        let landing = dir
+            .join("elsewhere")
+            .canonicalize()
+            .unwrap()
+            .join("missing.exe");
+        assert!(
+            message.contains(&format!("resolves to \"{}\"", landing.display())),
+            "confirm must name the landing path: {message}"
+        );
+
+        // A symlinked parent directory hides the landing file
+        // the same way: `linkdir/out.exe` replaces
+        // `realdir/out.exe`, so a confirm that runs names both.
+        let realdir = dir.join("realdir");
+        std::fs::create_dir_all(&realdir).unwrap();
+        let realdir = realdir.canonicalize().unwrap();
+        std::fs::write(realdir.join("out.exe"), b"old").unwrap();
+        let linkdir = dir.join("linkdir");
+        std::os::unix::fs::symlink(&realdir, &linkdir).unwrap();
+        let via_parent = linkdir.join("out.exe");
+        assert_eq!(overwrite_symlink_target(&via_parent), None);
+        let message = overwrite_confirm_message(&via_parent, None);
+        assert!(
+            message.contains(&format!(
+                "resolves to \"{}\"",
+                realdir.join("out.exe").display()
+            )),
+            "confirm must name the landing file: {message}"
+        );
+        assert!(message.contains(&via_parent.display().to_string()), "{message}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

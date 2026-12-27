@@ -2662,6 +2662,64 @@ pub fn resolve_symlink_target(path: &Path) -> io::Result<PathBuf> {
     ))
 }
 
+/// The fully-resolved path a write through `path` lands on when
+/// a symlinked PARENT directory (or a `..` detour in the final
+/// link's target) makes it differ from the symlink-resolved
+/// target spelling — `linkdir/out.exe` where `linkdir` points
+/// elsewhere lands on `realdir/out.exe`, a file no prompt naming
+/// only `linkdir/out.exe` (or only a final link's target under
+/// `linkdir`) ever named. `None` when the landing path is the
+/// target spelling itself (the common case: no parent symlink),
+/// when the final link chain does not resolve (a loop — the
+/// writer's own guard reports it), or when the deepest existing
+/// ancestor cannot be canonicalized. A not-yet-existing target
+/// (dangling final link, missing parent chain) resolves through
+/// its deepest existing ancestor, so the created file is named
+/// where it will actually appear.
+pub fn resolved_landing_path(path: &Path) -> Option<PathBuf> {
+    let target = resolve_symlink_target(path).ok()?;
+    let absolute = std::path::absolute(&target).unwrap_or_else(|_| target.clone());
+    let mut ancestor = absolute.as_path();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    loop {
+        if ancestor.exists() {
+            break;
+        }
+        match ancestor.file_name() {
+            Some(name) => {
+                tail.push(name.to_os_string());
+                ancestor = ancestor.parent()?;
+            }
+            None => break,
+        }
+    }
+    let mut landing = ancestor.canonicalize().ok()?;
+    // Windows `canonicalize` returns the verbatim `\\?\` form;
+    // strip it (and map `\\?\UNC\` back to `\\`) so the prompt
+    // names the path the user recognises and the comparison
+    // below is not defeated by the prefix alone.
+    #[cfg(windows)]
+    {
+        let spelled = landing.to_string_lossy();
+        if let Some(rest) = spelled.strip_prefix(r"\\?\UNC\") {
+            landing = PathBuf::from(format!(r"\\{rest}"));
+        } else if let Some(rest) = spelled.strip_prefix(r"\\?\") {
+            landing = PathBuf::from(rest);
+        }
+    }
+    for component in tail.iter().rev() {
+        landing.push(component);
+    }
+    let same = if cfg!(windows) {
+        landing
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&absolute.to_string_lossy())
+    } else {
+        landing == absolute
+    };
+    (!same).then_some(landing)
+}
+
 /// How old an atomic-write tmp file must be before the startup
 /// sweep treats it as orphaned. A live writer holds its tmp for
 /// milliseconds (write + sync + rename); an hour is far beyond any
@@ -11229,6 +11287,63 @@ mod tests {
             fs::read_to_string(dir.join("created.json")).unwrap(),
             "{\"b\":1}"
         );
+    }
+
+    /// A symlinked parent directory hides where a write lands:
+    /// `linkdir/out` replaces `realdir/out`, which a prompt
+    /// naming only the typed path never named.
+    /// `resolved_landing_path` surfaces that landing path (for
+    /// an existing file, a not-yet-existing one, and a final
+    /// link whose target sits under the symlinked parent), and
+    /// stays `None` when the landing path is the target
+    /// spelling itself.
+    #[cfg(unix)]
+    #[test]
+    fn resolved_landing_path_names_symlinked_parent() {
+        let base = temp_file("landing-parent")
+            .parent()
+            .unwrap()
+            .canonicalize()
+            .unwrap();
+        let realdir = base.join("realdir");
+        fs::create_dir_all(&realdir).unwrap();
+        let linkdir = base.join("linkdir");
+        let _ = fs::remove_file(&linkdir);
+        std::os::unix::fs::symlink(&realdir, &linkdir).unwrap();
+
+        // Existing and missing files under the symlinked parent
+        // both land in the real directory.
+        fs::write(realdir.join("out.exe"), "old").unwrap();
+        assert_eq!(
+            resolved_landing_path(&linkdir.join("out.exe")),
+            Some(realdir.join("out.exe"))
+        );
+        assert_eq!(
+            resolved_landing_path(&linkdir.join("new.exe")),
+            Some(realdir.join("new.exe"))
+        );
+        // A final link into the symlinked parent: the target
+        // spelling still hides the real directory.
+        let link = base.join("link.exe");
+        let _ = fs::remove_file(&link);
+        std::os::unix::fs::symlink(linkdir.join("out.exe"), &link).unwrap();
+        assert_eq!(
+            resolved_landing_path(&link),
+            Some(realdir.join("out.exe"))
+        );
+        // Plain path and a final link within one real directory:
+        // the target spelling already names the landing file.
+        assert_eq!(resolved_landing_path(&realdir.join("out.exe")), None);
+        assert_eq!(resolved_landing_path(&realdir.join("new.exe")), None);
+        let same_dir_link = base.join("same-dir.exe");
+        let _ = fs::remove_file(&same_dir_link);
+        std::os::unix::fs::symlink(realdir.join("out.exe"), &same_dir_link).unwrap();
+        assert_eq!(resolved_landing_path(&same_dir_link), None);
+        // A symlink loop resolves to nothing.
+        let loop_link = base.join("loop.exe");
+        let _ = fs::remove_file(&loop_link);
+        std::os::unix::fs::symlink(&loop_link, &loop_link).unwrap();
+        assert_eq!(resolved_landing_path(&loop_link), None);
     }
 
     /// The `.bak` preserve must not follow a symlinked `.bak` (that
