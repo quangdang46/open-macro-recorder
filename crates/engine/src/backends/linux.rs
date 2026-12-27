@@ -266,12 +266,19 @@ enum WindowOpOutcome {
     /// Enumeration failed and no window matched, so the caption
     /// was never (fully) searched — not a not-found result.
     EnumerationFailed(String),
-    /// The op ran on a match collected before enumeration
-    /// failed partway; a later matching window may have been
-    /// missed, so the window acted on may not be the intended
-    /// one (last-match-wins).
-    PartialEnumeration(String),
+    /// The op ran, but degraded: on a match collected before
+    /// enumeration failed partway (a later matching window may
+    /// have been missed, so the window acted on may not be the
+    /// intended one), or through the direct X11 fallback
+    /// because whether a window manager is running could not
+    /// be determined (a running WM may override or ignore it).
+    Degraded(String),
 }
+
+/// One CLOSE/SWITCH/MOVE leg's result plus its WM-detection
+/// failure, when the leg ran through the direct X11 fallback
+/// because `has_wm` could not be determined.
+type WindowOpResult = (Result<(), String>, Option<String>);
 
 /// Dedup key for the IF/WAIT FOR WINDOW partial-enumeration
 /// warning (see [`linux_window_match_partial_enumeration_warning`]).
@@ -369,26 +376,38 @@ fn linux_window_exists_from_enumeration(
 /// CLOSE/SWITCH/MOVE WINDOW outcome from one enumeration:
 /// `found` is the last match collected (if any), `failure`
 /// the partway enumeration error, `result` the op's result
-/// when it ran on the match. A pre-failure match still runs
-/// and surfaces as [`WindowOpOutcome::PartialEnumeration`]
-/// (a refusal on it carries both facts); no match plus a
-/// failure is [`WindowOpOutcome::EnumerationFailed`], never
-/// the silent clean not-found.
+/// (with its WM-detection failure) when it ran on the match.
+/// A pre-failure match, or a leg that fell back to direct X11
+/// because WM detection failed, still runs and surfaces as
+/// [`WindowOpOutcome::Degraded`] (a refusal carries every
+/// fact); no match plus an enumeration failure is
+/// [`WindowOpOutcome::EnumerationFailed`], never the silent
+/// clean not-found.
 fn linux_window_op_outcome(
     op: &str,
     title: &str,
     found: bool,
     failure: Option<String>,
-    result: Option<Result<(), String>>,
+    result: Option<WindowOpResult>,
 ) -> WindowOpOutcome {
-    let partial = failure.as_deref().map(|detail| {
-        format!(
+    let mut notes: Vec<String> = Vec::new();
+    if let Some(detail) = failure.as_deref() {
+        notes.push(format!(
             "{op} {title:?} ran on a matching window already found, but \
              enumerating the desktop windows failed partway \
              ({detail}) — a later matching window may have been missed, \
              so the window acted on may not be the intended one"
-        )
-    });
+        ));
+    }
+    if let Some((_, Some(detail))) = &result {
+        notes.push(format!(
+            "{op} {title:?} ran through the direct X11 fallback because \
+             whether a window manager is running could not be determined \
+             ({detail}) — a running window manager may override or \
+             ignore it"
+        ));
+    }
+    let note = (!notes.is_empty()).then(|| notes.join("; also, "));
     match (found, result) {
         (false, _) => match failure {
             Some(detail) => WindowOpOutcome::EnumerationFailed(format!(
@@ -399,11 +418,11 @@ fn linux_window_op_outcome(
             )),
             None => WindowOpOutcome::NotFound,
         },
-        (true, Some(Ok(()))) => match partial {
-            Some(msg) => WindowOpOutcome::PartialEnumeration(msg),
+        (true, Some((Ok(()), _))) => match note {
+            Some(msg) => WindowOpOutcome::Degraded(msg),
             None => WindowOpOutcome::Succeeded,
         },
-        (true, Some(Err(detail))) => match partial {
+        (true, Some((Err(detail), _))) => match note {
             Some(msg) => WindowOpOutcome::Failed(format!("{detail}; also, {msg}")),
             None => WindowOpOutcome::Failed(detail),
         },
@@ -423,7 +442,7 @@ fn linux_window_op_outcome(
 fn combine_move_window_outcomes(state: WindowOpOutcome, rect: WindowOpOutcome) -> WindowOpOutcome {
     use WindowOpOutcome::*;
     let note = |outcome: &WindowOpOutcome| match outcome {
-        EnumerationFailed(msg) | PartialEnumeration(msg) => Some(msg.clone()),
+        EnumerationFailed(msg) | Degraded(msg) => Some(msg.clone()),
         _ => None,
     };
     match (&state, &rect) {
@@ -441,11 +460,11 @@ fn combine_move_window_outcomes(state: WindowOpOutcome, rect: WindowOpOutcome) -
         (Succeeded, NotFound) => {
             Failed("the window disappeared before it could be moved".to_string())
         }
-        (PartialEnumeration(msg), NotFound) => Failed(format!(
+        (Degraded(msg), NotFound) => Failed(format!(
             "the window disappeared before it could be moved; also, {msg}"
         )),
-        (EnumerationFailed(_) | PartialEnumeration(_), _) => state,
-        (_, EnumerationFailed(_) | PartialEnumeration(_)) => rect,
+        (EnumerationFailed(_) | Degraded(_), _) => state,
+        (_, EnumerationFailed(_) | Degraded(_)) => rect,
         (Succeeded, _) | (_, Succeeded) => Succeeded,
         _ => NotFound,
     }
@@ -1056,9 +1075,7 @@ impl LinuxHost {
                     );
                 }
             }
-            Some(
-                WindowOpOutcome::EnumerationFailed(msg) | WindowOpOutcome::PartialEnumeration(msg),
-            ) => {
+            Some(WindowOpOutcome::EnumerationFailed(msg) | WindowOpOutcome::Degraded(msg)) => {
                 if !is_stopped() {
                     self.warn_backend("linux-window-enumeration-unavailable", msg);
                 }
@@ -1070,6 +1087,60 @@ impl LinuxHost {
                 ]);
             }
         }
+    }
+
+    /// Surface one foreground determination's failure on one
+    /// consumer surface: warn once naming the consequence, and
+    /// a clean determination re-arms that surface's warning.
+    /// Each consumer (title/rect/special) keeps its own key, so
+    /// a clean read on one surface cannot re-arm another
+    /// surface's still-failing warning into a per-call repeat.
+    fn report_foreground_failure(&self, key: &str, consequence: &str, failure: Option<String>) {
+        match failure {
+            Some(detail) => self.warn_backend(
+                key,
+                format!(
+                    "the foreground window could not be fully \
+                     determined ({detail}) — {consequence} until \
+                     window enumeration works again"
+                ),
+            ),
+            None => self.forget_warning_keys(&[key]),
+        }
+    }
+
+    /// Foreground rect with its failure signal, in the strict
+    /// tri-state shape: outer `None` = no X11 at all (the
+    /// session warning already covers it); `Some((None, _))` =
+    /// cleanly no foreground window; `Some((Some(None), _))` =
+    /// a foreground window exists (or could not be ruled out)
+    /// but its rect could not be read, so a relative move must
+    /// not happen; `Some((Some(Some(rect)), _))` = the rect,
+    /// possibly of a fallback window or missing its frame when
+    /// the failure is present.
+    fn foreground_rect_checked(&self) -> Option<(Option<Option<Rect>>, Option<String>)> {
+        self.with_x11(|x| {
+            if !x.window_ops_available() {
+                return (
+                    Some(None),
+                    Some("window enumeration is unavailable in this session".to_string()),
+                );
+            }
+            let (window, failure) = x.foreground_window_checked();
+            let Some(window) = window else {
+                // No foreground window found: clean only when
+                // the determination itself was clean; a failed
+                // determination cannot rule one out.
+                return (failure.is_some().then_some(None), failure);
+            };
+            match x.rect_of_checked(window) {
+                Ok(Some((rect, rect_failure))) => (Some(Some(rect)), failure.or(rect_failure)),
+                // Died between determination and rect read: the
+                // window existed, its rect is simply gone.
+                Ok(None) => (Some(None), failure),
+                Err(detail) => (Some(None), failure.or(Some(detail))),
+            }
+        })
     }
 
     fn stamp_injected(&self) {
@@ -2008,27 +2079,6 @@ impl X11Capture {
         self.conn.setup().roots.get(self.screen_num).map(|s| s.root)
     }
 
-    /// Raw property value, `None` when absent or the query
-    /// fails. For consumers where a failed read degrades only
-    /// their own answer (WM detection, state/frame reads);
-    /// window enumeration uses [`Self::prop_checked`] so a
-    /// failed read travels with the list instead of silently
-    /// shrinking it.
-    fn prop(&self, window: u32, atom: u32) -> Option<(u32, u8, Vec<u8>)> {
-        // 1024 * 4 bytes is far beyond any client list / state
-        // property we honour. Titles read through `prop_title`,
-        // whose budget covers the shared title bound.
-        self.prop_capped(window, atom, 1024)
-    }
-
-    /// [`Self::prop`] with an explicit read budget, in 4-byte
-    /// units as `GetProperty` counts them.
-    fn prop_capped(&self, window: u32, atom: u32, max_units: u32) -> Option<(u32, u8, Vec<u8>)> {
-        self.prop_checked_capped(window, atom, max_units)
-            .ok()
-            .flatten()
-    }
-
     /// Checked property read: `Ok(None)` = the property is
     /// absent, or the window died mid-scan (`BadWindow` — the
     /// window is gone, so excluding it is correct, not an
@@ -2072,13 +2122,10 @@ impl X11Capture {
         self.prop_checked_capped(window, atom, TITLE_PROP_MAX_UNITS)
     }
 
-    fn prop_u32s(&self, window: u32, atom: u32) -> Option<Vec<u32>> {
-        let (_, format, value) = self.prop(window, atom)?;
-        Some(parse_u32s(&value, format))
-    }
-
-    /// [`Self::prop_u32s`] keeping the failure signal (see
-    /// [`Self::prop_checked_capped`]).
+    /// Format-32 property values keeping the failure signal
+    /// (see [`Self::prop_checked_capped`]). The 1024-unit
+    /// budget is far beyond any client list / state property
+    /// we honour.
     fn prop_u32s_checked(&self, window: u32, atom: u32) -> Result<Option<Vec<u32>>, String> {
         Ok(self
             .prop_checked_capped(window, atom, 1024)?
@@ -2088,22 +2135,37 @@ impl X11Capture {
     /// True when an EWMH WM is actually running: the root's
     /// `_NET_SUPPORTING_WM_CHECK` names a window that carries the
     /// same property pointing at itself (a stale property left by
-    /// a dead WM fails the second check).
-    fn has_wm(&self, atoms: &Atoms) -> bool {
+    /// a dead WM fails the second check). A failed read is not
+    /// "no WM": the caller still runs its direct-X11 fallback
+    /// (its requests are real), but the failure travels with
+    /// the answer so the fallback is not silent — under a WM
+    /// that is actually running, direct requests may be
+    /// overridden or ignored. An absent property, a stale
+    /// check window, and a check window that died are clean
+    /// no-WM answers.
+    fn has_wm_checked(&self, atoms: &Atoms) -> (bool, Option<String>) {
         let Some(root) = self.root() else {
-            return false;
+            return (false, None);
         };
-        let Some(check) = self
-            .prop_u32s(root, atoms.net_supporting_wm_check)
-            .and_then(|v| v.first().copied())
-        else {
-            return false;
+        let check = match self.prop_u32s_checked(root, atoms.net_supporting_wm_check) {
+            Ok(values) => values.and_then(|v| v.first().copied()),
+            Err(detail) => {
+                return (
+                    false,
+                    Some(format!("reading _NET_SUPPORTING_WM_CHECK failed: {detail}")),
+                );
+            }
         };
-        check != 0
-            && self
-                .prop_u32s(check, atoms.net_supporting_wm_check)
-                .and_then(|v| v.first().copied())
-                == Some(check)
+        let Some(check) = check.filter(|w| *w != 0) else {
+            return (false, None);
+        };
+        match self.prop_u32s_checked(check, atoms.net_supporting_wm_check) {
+            Ok(values) => (values.and_then(|v| v.first().copied()) == Some(check), None),
+            Err(detail) => (
+                false,
+                Some(format!("reading _NET_SUPPORTING_WM_CHECK failed: {detail}")),
+            ),
+        }
     }
 
     /// Window title keeping the failure signal: a failed
@@ -2136,16 +2198,11 @@ impl X11Capture {
         }
     }
 
-    /// Desktop/dock windows — the Progman/`Shell_TrayWnd` analogue
-    /// the Windows enum excludes.
-    fn is_desktop_or_dock(&self, atoms: &Atoms, window: u32) -> bool {
-        self.is_desktop_or_dock_checked(atoms, window).0
-    }
-
-    /// [`Self::is_desktop_or_dock`] keeping the failure signal:
-    /// a failed type read keeps the window listed (it may be a
-    /// desktop/dock that should have been excluded), so the
-    /// failure travels with the list.
+    /// Desktop/dock windows — the Progman/`Shell_TrayWnd`
+    /// analogue the Windows enum excludes — keeping the
+    /// failure signal: a failed type read keeps the window
+    /// listed (it may be a desktop/dock that should have been
+    /// excluded), so the failure travels with the list.
     fn is_desktop_or_dock_checked(&self, atoms: &Atoms, window: u32) -> (bool, Option<String>) {
         match self.prop_u32s_checked(window, atoms.net_wm_window_type) {
             Ok(types) => (
@@ -2341,15 +2398,11 @@ impl X11Capture {
         (found, failure)
     }
 
-    /// Foreground window: `_NET_ACTIVE_WINDOW` when a WM
-    /// maintains it, else the input-focus window walked up to the
-    /// top-level child of root. `None` = no foreground window
-    /// (focus is root/None/PointerRoot), the `HWND 0` case.
-    fn foreground_window(&self) -> Option<u32> {
-        self.foreground_window_checked().0
-    }
-
-    /// [`Self::foreground_window`] keeping the failure signal:
+    /// Foreground window keeping the failure signal:
+    /// `_NET_ACTIVE_WINDOW` when a WM maintains it, else the
+    /// input-focus window walked up to the top-level child of
+    /// root. `(None, None)` = no foreground window (focus is
+    /// root/None/PointerRoot), the `HWND 0` case;
     /// a failed `_NET_ACTIVE_WINDOW` read falls back to the
     /// input focus (which a WM may keep distinct from the
     /// active window), and a failed focus/tree read means the
@@ -2429,20 +2482,35 @@ impl X11Capture {
         )
     }
 
-    /// `GetWindowRect` analogue: client geometry translated to
-    /// root coordinates, expanded by the border and by
-    /// `_NET_FRAME_EXTENTS` so the rect covers the WM frame like
-    /// the Windows rect does. Without extents (no WM) it is the
-    /// exact window rect.
-    fn rect_of(&self, window: u32) -> Option<Rect> {
-        let root = self.root()?;
-        let geo = self.conn.get_geometry(window).ok()?.reply().ok()?;
-        let origin = self
-            .conn
-            .translate_coordinates(window, root, 0, 0)
-            .ok()?
-            .reply()
-            .ok()?;
+    /// `GetWindowRect` analogue keeping the failure signal:
+    /// client geometry translated to root coordinates, expanded
+    /// by the border and by `_NET_FRAME_EXTENTS` so the rect
+    /// covers the WM frame like the Windows rect does. Without
+    /// extents (no WM) it is the exact window rect.
+    /// `Ok(None)` = the window died before its geometry could
+    /// be read; `Err(detail)` = the geometry/translation read
+    /// genuinely failed; a failed frame-extents read still
+    /// returns the client rect, with the failure alongside —
+    /// it may be missing the WM frame, so it must not pass as
+    /// the frame-inclusive rect silently.
+    fn rect_of_checked(&self, window: u32) -> Result<Option<(Rect, Option<String>)>, String> {
+        let Some(root) = self.root() else {
+            return Ok(None);
+        };
+        let geo = match x11_reply(self.conn.get_geometry(window)) {
+            Ok(geo) => geo,
+            Err(None) => return Ok(None),
+            Err(Some(detail)) => {
+                return Err(format!("reading the window geometry failed: {detail}"));
+            }
+        };
+        let origin = match x11_reply(self.conn.translate_coordinates(window, root, 0, 0)) {
+            Ok(origin) => origin,
+            Err(None) => return Ok(None),
+            Err(Some(detail)) => {
+                return Err(format!("reading the window position failed: {detail}"));
+            }
+        };
         let border = i32::from(geo.border_width);
         let mut rect = Rect::new(
             i32::from(origin.dst_x) - border,
@@ -2450,34 +2518,59 @@ impl X11Capture {
             i32::from(origin.dst_x) + i32::from(geo.width) + border,
             i32::from(origin.dst_y) + i32::from(geo.height) + border,
         );
+        let mut failure = None;
         if let Some(atoms) = self.atoms {
-            if let Some(ext) = self.prop_u32s(window, atoms.net_frame_extents) {
-                if ext.len() >= 4 {
+            match self.prop_u32s_checked(window, atoms.net_frame_extents) {
+                Ok(Some(ext)) if ext.len() >= 4 => {
                     rect = apply_frame_extents(rect, [ext[0], ext[1], ext[2], ext[3]]);
+                }
+                Ok(_) => {}
+                Err(detail) => {
+                    failure = Some(format!("reading _NET_FRAME_EXTENTS failed: {detail}"));
                 }
             }
         }
-        Some(rect)
+        Ok(Some((rect, failure)))
     }
 
-    /// Stored state codes: 1 minimized, 2 maximized, else 0 —
+    /// Stored state codes keeping the failure signal: 1
+    /// minimized, 2 maximized, else 0 —
     /// `_NET_WM_STATE_HIDDEN` / ICCCM `WM_STATE` iconic first
     /// (a minimized maximized window reports minimized, like
-    /// `GetWindowPlacement.showCmd`), maximized needs both axes.
-    fn state_of(&self, window: u32) -> i32 {
-        let Some(atoms) = self.atoms else { return 0 };
-        let states = self
-            .prop_u32s(window, atoms.net_wm_state)
-            .unwrap_or_default();
-        let iconic = self
-            .prop_u32s(window, atoms.wm_state)
-            .and_then(|v| v.first().copied())
-            == Some(WM_STATE_ICONIC);
-        window_state_code(
-            states.contains(&atoms.net_wm_state_hidden),
-            states.contains(&atoms.net_wm_state_maximized_vert),
-            states.contains(&atoms.net_wm_state_maximized_horz),
-            iconic,
+    /// `GetWindowPlacement.showCmd`), maximized needs both
+    /// axes. A failed read defaults only its own leg (the
+    /// other may still prove minimized/maximized), but the
+    /// failure travels: a defaulted Normal must not pass as a
+    /// read Normal. Absent properties are a clean Normal.
+    fn state_of_checked(&self, window: u32) -> (i32, Option<String>) {
+        let Some(atoms) = self.atoms else {
+            return (0, None);
+        };
+        let mut failure = None;
+        let states = match self.prop_u32s_checked(window, atoms.net_wm_state) {
+            Ok(states) => states.unwrap_or_default(),
+            Err(detail) => {
+                failure = Some(format!("reading _NET_WM_STATE failed: {detail}"));
+                Vec::new()
+            }
+        };
+        let iconic = match self.prop_u32s_checked(window, atoms.wm_state) {
+            Ok(state) => state.and_then(|v| v.first().copied()) == Some(WM_STATE_ICONIC),
+            Err(detail) => {
+                if failure.is_none() {
+                    failure = Some(format!("reading WM_STATE failed: {detail}"));
+                }
+                false
+            }
+        };
+        (
+            window_state_code(
+                states.contains(&atoms.net_wm_state_hidden),
+                states.contains(&atoms.net_wm_state_maximized_vert),
+                states.contains(&atoms.net_wm_state_maximized_horz),
+                iconic,
+            ),
+            failure,
         )
     }
 
@@ -2525,9 +2618,12 @@ impl X11Capture {
         )
     }
 
-    fn close_window(&self, window: u32) -> Result<(), String> {
-        let atoms = self.atoms.ok_or("window operations unavailable")?;
-        if self.has_wm(&atoms) {
+    fn close_window(&self, window: u32) -> WindowOpResult {
+        let Some(atoms) = self.atoms else {
+            return (Err("window operations unavailable".to_string()), None);
+        };
+        let (wm, routing_failure) = self.has_wm_checked(&atoms);
+        let result = if wm {
             // _NET_CLOSE_WINDOW: [timestamp, source indication, ..]
             self.send_to_wm(window, atoms.net_close_window, [0, 1, 0, 0, 0])
         } else {
@@ -2542,7 +2638,8 @@ impl X11Capture {
                 [atoms.wm_delete_window, 0, 0, 0, 0],
                 EventMask::NO_EVENT,
             )
-        }
+        };
+        (result, routing_failure)
     }
 
     /// Stamp ICCCM `WM_STATE` (`[state, icon-window]`) — only on the
@@ -2565,9 +2662,12 @@ impl X11Capture {
         ))
     }
 
-    fn switch_to_window(&self, window: u32) -> Result<(), String> {
-        let atoms = self.atoms.ok_or("window operations unavailable")?;
-        if self.has_wm(&atoms) {
+    fn switch_to_window(&self, window: u32) -> WindowOpResult {
+        let Some(atoms) = self.atoms else {
+            return (Err("window operations unavailable".to_string()), None);
+        };
+        let (wm, routing_failure) = self.has_wm_checked(&atoms);
+        let result = if wm {
             // _NET_ACTIVE_WINDOW: [source, timestamp, active, ..];
             // the WM restores iconic windows on this request, the
             // SW_RESTORE-when-iconic leg of the Windows switch.
@@ -2593,13 +2693,16 @@ impl X11Capture {
                     x11rb::CURRENT_TIME,
                 )),
             )
-        }
+        };
+        (result, routing_failure)
     }
 
-    fn set_window_state(&self, window: u32, state: i32) -> Result<(), String> {
-        let atoms = self.atoms.ok_or("window operations unavailable")?;
-        let wm = self.has_wm(&atoms);
-        match state {
+    fn set_window_state(&self, window: u32, state: i32) -> WindowOpResult {
+        let Some(atoms) = self.atoms else {
+            return (Err("window operations unavailable".to_string()), None);
+        };
+        let (wm, routing_failure) = self.has_wm_checked(&atoms);
+        let result = match state {
             1 => {
                 if wm {
                     // ICCCM WM_CHANGE_STATE -> IconicState.
@@ -2665,12 +2768,16 @@ impl X11Capture {
                 result = first_error(result, check_void(self.conn.map_window(window)));
                 result
             }
-        }
+        };
+        (result, routing_failure)
     }
 
-    fn move_resize(&self, window: u32, rect: Rect) -> Result<(), String> {
-        let atoms = self.atoms.ok_or("window operations unavailable")?;
-        if self.has_wm(&atoms) {
+    fn move_resize(&self, window: u32, rect: Rect) -> WindowOpResult {
+        let Some(atoms) = self.atoms else {
+            return (Err("window operations unavailable".to_string()), None);
+        };
+        let (wm, routing_failure) = self.has_wm_checked(&atoms);
+        let result = if wm {
             self.send_to_wm(window, atoms.net_moveresize_window, moveresize_data(rect))
         } else {
             let mut result = self.stamp_wm_state(&atoms, window, WM_STATE_NORMAL);
@@ -2688,7 +2795,8 @@ impl X11Capture {
                     ),
                 ),
             )
-        }
+        };
+        (result, routing_failure)
     }
 }
 
@@ -6640,34 +6748,76 @@ impl PlatformHost for LinuxHost {
 
     // ---- windows (EWMH/ICCCM, see X11Capture window ops) ----
     fn get_foreground_window_rect(&self) -> Option<Rect> {
-        self.with_x11(|x| x.foreground_window().and_then(|w| x.rect_of(w)))
-            .flatten()
+        // A rect from a fallback determination, a frame-less
+        // rect, and a could-not-determine `None` must not pass
+        // silently: recording/searches would anchor to the
+        // wrong window (or absolute coordinates) with no trace.
+        let (rect, failure) = self.foreground_rect_checked()?;
+        self.report_foreground_failure(
+            "linux-foreground-rect-partial-enumeration",
+            "foreground-relative coordinates and searches may use              the wrong window or none at all",
+            failure,
+        );
+        rect.flatten()
     }
     fn foreground_window_rect_strict(&self) -> Option<Option<Rect>> {
-        self.with_x11(|x| x.foreground_window().map(|w| x.rect_of(w)))
-            .flatten()
+        let (rect, failure) = match self.foreground_rect_checked() {
+            Some(checked) => checked,
+            // No X11 at all: no foreground window, the clean
+            // absolute-move case.
+            None => return None,
+        };
+        self.report_foreground_failure(
+            "linux-foreground-rect-partial-enumeration",
+            "foreground-relative coordinates and searches may use              the wrong window or none at all",
+            failure,
+        );
+        rect
     }
     fn is_foreground_window_special(&self) -> bool {
         // No foreground window, desktop/dock, or our own process
         // (the macOS backend's pid analogue of the strip-HWND
         // check; narrowing to the strip window needs the same
-        // UI<->engine plumbing macOS lacks).
-        match self.with_x11(|x| {
-            x.foreground_window().map(|w| {
-                let special_type = x.atoms.is_some_and(|a| x.is_desktop_or_dock(&a, w));
-                let own = x.atoms.is_some_and(|a| {
-                    x.prop_u32s(w, a.net_wm_pid)
-                        .and_then(|v| v.first().copied())
-                        == Some(std::process::id())
-                });
-                special_type || own
-            })
-        }) {
-            Some(Some(special)) => special,
+        // UI<->engine plumbing macOS lacks). A determination
+        // that failed partway — or a failed type/pid read on
+        // the window it found — warns once instead of silently
+        // anchoring recording to absolute coordinates (or to
+        // our own strip); a clean determination re-arms.
+        let Some((special, failure)) = self.with_x11(|x| {
+            if !x.window_ops_available() {
+                return (
+                    true,
+                    Some("window enumeration is unavailable in this session".to_string()),
+                );
+            }
+            let atoms = x.atoms.expect("window ops available");
+            let (window, failure) = x.foreground_window_checked();
+            let Some(window) = window else {
+                return (true, failure);
+            };
+            let (special_type, type_failure) = x.is_desktop_or_dock_checked(&atoms, window);
+            let (own, pid_failure) = match x.prop_u32s_checked(window, atoms.net_wm_pid) {
+                Ok(values) => (
+                    values.and_then(|v| v.first().copied()) == Some(std::process::id()),
+                    None,
+                ),
+                Err(detail) => (false, Some(format!("reading _NET_WM_PID failed: {detail}"))),
+            };
+            (
+                special_type || own,
+                failure.or(type_failure).or(pid_failure),
+            )
+        }) else {
             // No X11 at all: no foreground window exists, which
             // the Windows check also reports as special.
-            _ => true,
-        }
+            return true;
+        };
+        self.report_foreground_failure(
+            "linux-foreground-special-partial-enumeration",
+            "recording may anchor to the wrong window or to              absolute coordinates",
+            failure,
+        );
+        special
     }
     fn window_titles(&self) -> Vec<String> {
         match self
@@ -6740,18 +6890,11 @@ impl PlatformHost for LinuxHost {
             Some((title, failure.or(title_failure)))
         }) {
             Some(Some((title, failure))) => {
-                match failure {
-                    Some(detail) => self.warn_backend(
-                        "linux-window-lookup-partial-enumeration",
-                        format!(
-                            "the foreground window could not be fully \
-                             determined ({detail}) — IF WINDOW IN FOCUS \
-                             may report the wrong result until window \
-                             enumeration works again"
-                        ),
-                    ),
-                    None => self.forget_warning_keys(&["linux-window-lookup-partial-enumeration"]),
-                }
+                self.report_foreground_failure(
+                    "linux-window-lookup-partial-enumeration",
+                    "IF WINDOW IN FOCUS may report the wrong result",
+                    failure,
+                );
                 title
             }
             Some(None) | None => {
@@ -6926,34 +7069,61 @@ impl PlatformHost for LinuxHost {
     fn window_info_by_title(&self, caption: &str) -> Option<(i32, Rect)> {
         // MOVE dialog get-position probe: a failed enumeration
         // must not collapse into a silent not-found (the form
-        // zeroing its fields), and a match collected before a
+        // zeroing its fields), a match collected before a
         // partway failure fills the fields from a window that
-        // may not be the intended one — warn once naming the
-        // caption either way, and re-arm after a clean probe.
+        // may not be the intended one, and a matched window
+        // whose state/rect reads then fail fills the fields
+        // with a defaulted Normal / empty or frame-less rect —
+        // warn once naming the caption in every case, and
+        // re-arm after a clean probe.
         let probe = self.with_x11(|x| {
             if !x.window_ops_available() {
                 return None;
             }
             let (found, failure) = x.find_window_checked(caption, false, None, &|| false);
-            let info = found.map(|w| (x.state_of(w), x.rect_of(w).unwrap_or(Rect::EMPTY)));
-            Some((info, failure))
+            let mut warnings: Vec<String> = Vec::new();
+            if let Some(detail) = failure {
+                warnings.push(if found.is_some() {
+                    linux_window_match_partial_enumeration_warning(caption, &detail).1
+                } else {
+                    linux_window_lookup_enumeration_failure(caption, &detail)
+                });
+            }
+            let info = found.map(|w| {
+                let (state, state_failure) = x.state_of_checked(w);
+                let (rect, rect_failure) = match x.rect_of_checked(w) {
+                    Ok(Some((rect, failure))) => (rect, failure),
+                    Ok(None) => (
+                        Rect::EMPTY,
+                        Some(
+                            "the window disappeared before its position                              could be read"
+                                .to_string(),
+                        ),
+                    ),
+                    Err(detail) => (Rect::EMPTY, Some(detail)),
+                };
+                let details: Vec<String> =
+                    [state_failure, rect_failure].into_iter().flatten().collect();
+                if !details.is_empty() {
+                    warnings.push(format!(
+                        "window {caption:?} matched, but its state/position                          could not be fully read ({}) — the fields shown                          may not describe that window",
+                        details.join("; ")
+                    ));
+                }
+                (state, rect)
+            });
+            Some((info, warnings))
         });
         match probe {
-            Some(Some((info, None))) => {
-                self.forget_warning_keys(&["linux-window-info-unavailable"]);
+            Some(Some((info, warnings))) => {
+                if warnings.is_empty() {
+                    self.forget_warning_keys(&["linux-window-info-unavailable"]);
+                } else {
+                    for msg in warnings {
+                        self.warn_backend("linux-window-info-unavailable", msg);
+                    }
+                }
                 info
-            }
-            Some(Some((Some(info), Some(detail)))) => {
-                let (_, msg) = linux_window_match_partial_enumeration_warning(caption, &detail);
-                self.warn_backend("linux-window-info-unavailable", msg);
-                Some(info)
-            }
-            Some(Some((None, Some(detail)))) => {
-                self.warn_backend(
-                    "linux-window-info-unavailable",
-                    linux_window_lookup_enumeration_failure(caption, &detail),
-                );
-                None
             }
             Some(None) | None => {
                 self.warn_backend(
@@ -8170,6 +8340,310 @@ mod tests {
         conn.get_input_focus().unwrap().reply().unwrap();
     }
 
+    /// Routing/probe/foreground read failures under a real X
+    /// server: corrupting the atoms behind WM detection, the
+    /// MOVE probe's state/frame-extents reads, and the
+    /// foreground determination must warn once (and re-arm
+    /// after a clean read) instead of silently falling back,
+    /// defaulting the dialog fields, or reporting a rect from
+    /// a window that may not be foreground. A foreground that
+    /// cannot be determined at all is the strict rect's
+    /// `Some(None)` (no relative move), never the clean
+    /// no-foreground `None` (absolute move). `xvfb-run -a cargo
+    /// test -p openrecorder-engine --lib -- --ignored --exact
+    /// backends::linux::tests::linux_window_routing_probe_foreground_failures_surface_under_xvfb`
+    #[test]
+    #[ignore = "needs an X11 DISPLAY (xvfb-run)"]
+    fn linux_window_routing_probe_foreground_failures_surface_under_xvfb() {
+        use x11rb::protocol::xproto::{
+            ChangeWindowAttributesAux, CreateWindowAux, PropMode, WindowClass,
+        };
+        use x11rb::protocol::Event;
+        assert!(std::env::var_os("DISPLAY").is_some(), "DISPLAY required");
+        let (conn, screen_num) = x11rb::connect(None).unwrap();
+        let root = conn.setup().roots[screen_num].root;
+        let atom = |name: &str| {
+            conn.intern_atom(false, name.as_bytes())
+                .unwrap()
+                .reply()
+                .unwrap()
+                .atom
+        };
+        let make_window = |x: i16, y: i16, w: u16, h: u16| {
+            let window = conn.generate_id().unwrap();
+            conn.create_window(
+                x11rb::COPY_DEPTH_FROM_PARENT,
+                window,
+                root,
+                x,
+                y,
+                w,
+                h,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                x11rb::COPY_FROM_PARENT,
+                &CreateWindowAux::new(),
+            )
+            .unwrap();
+            conn.map_window(window).unwrap();
+            window
+        };
+        let set_prop32 = |window: u32, name: &str, values: &[u32]| {
+            let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_ne_bytes()).collect();
+            conn.change_property(
+                PropMode::REPLACE,
+                window,
+                atom(name),
+                u32::from(AtomEnum::CARDINAL),
+                32,
+                values.len() as u32,
+                &bytes,
+            )
+            .unwrap();
+        };
+        let sync = || {
+            conn.get_input_focus().unwrap().reply().unwrap();
+        };
+        let next_client_message = || {
+            for _ in 0..200 {
+                match conn.poll_for_event().unwrap() {
+                    Some(Event::ClientMessage(e)) => return e,
+                    Some(_) => continue,
+                    None => std::thread::sleep(std::time::Duration::from_millis(10)),
+                }
+            }
+            panic!("no client message received");
+        };
+
+        let alpha = make_window(10, 10, 100, 50);
+        conn.change_property(
+            PropMode::REPLACE,
+            alpha,
+            u32::from(AtomEnum::WM_NAME),
+            u32::from(AtomEnum::STRING),
+            8,
+            12,
+            b"Alpha Window",
+        )
+        .unwrap();
+        set_prop32(alpha, "_NET_FRAME_EXTENTS", &[5, 5, 5, 5]);
+        conn.set_input_focus(InputFocus::PARENT, alpha, x11rb::CURRENT_TIME)
+            .unwrap();
+        sync();
+
+        let (host_conn, host_screen) = x11rb::connect(None).unwrap();
+        let real_atoms = intern_atoms(&host_conn).expect("intern atoms");
+        let host = LinuxHost::new();
+        *host.x11.lock().unwrap() = Some(Some(X11Capture {
+            conn: host_conn,
+            screen_num: host_screen,
+            atoms: Some(real_atoms),
+            xfixes: false,
+        }));
+        let set_atoms = |f: &dyn Fn(&mut Atoms)| {
+            let mut slot = host.x11.lock().unwrap();
+            let capture = slot.as_mut().unwrap().as_mut().unwrap();
+            f(capture.atoms.as_mut().unwrap());
+        };
+        let _ = drain_warnings(&host);
+        let framed = Rect::new(5, 5, 115, 65);
+        let client = Rect::new(10, 10, 110, 60);
+
+        // Foreground rect/special, clean: frame-inclusive rect.
+        assert_eq!(host.get_foreground_window_rect(), Some(framed));
+        assert_eq!(host.foreground_window_rect_strict(), Some(Some(framed)));
+        assert!(!host.is_foreground_window_special());
+        assert!(drain_warnings(&host).is_empty());
+
+        // Failed active-window read: the focus fallback rect
+        // still counts, with a warn-once; repeats dedup.
+        set_atoms(&|atoms: &mut Atoms| atoms.net_active_window = u32::MAX);
+        assert_eq!(host.get_foreground_window_rect(), Some(framed));
+        let warnings = drain_warnings(&host);
+        assert_eq!(warnings.len(), 1, "warnings: {warnings:?}");
+        assert!(warnings[0].contains("foreground"), "{warnings:?}");
+        assert!(warnings[0].contains("_NET_ACTIVE_WINDOW"), "{warnings:?}");
+        assert_eq!(host.get_foreground_window_rect(), Some(framed));
+        assert_eq!(host.foreground_window_rect_strict(), Some(Some(framed)));
+        assert!(drain_warnings(&host).is_empty());
+        assert!(!host.is_foreground_window_special());
+        let warnings = drain_warnings(&host);
+        assert_eq!(warnings.len(), 1, "warnings: {warnings:?}");
+        assert!(warnings[0].contains("_NET_ACTIVE_WINDOW"), "{warnings:?}");
+
+        // Clean no-foreground re-arms both surfaces.
+        set_atoms(&|atoms: &mut Atoms| atoms.net_active_window = real_atoms.net_active_window);
+        conn.set_input_focus(InputFocus::PARENT, root, x11rb::CURRENT_TIME)
+            .unwrap();
+        sync();
+        assert_eq!(host.get_foreground_window_rect(), None);
+        assert_eq!(host.foreground_window_rect_strict(), None);
+        assert!(host.is_foreground_window_special());
+        assert!(drain_warnings(&host).is_empty());
+
+        // Foreground undeterminable: strict is Some(None) (the
+        // relative move must not happen), not the clean None
+        // that moves absolutely; both surfaces warn once.
+        set_atoms(&|atoms: &mut Atoms| atoms.net_active_window = u32::MAX);
+        assert_eq!(host.foreground_window_rect_strict(), Some(None));
+        let warnings = drain_warnings(&host);
+        assert_eq!(warnings.len(), 1, "warnings: {warnings:?}");
+        assert_eq!(host.get_foreground_window_rect(), None);
+        assert!(drain_warnings(&host).is_empty());
+        assert!(host.is_foreground_window_special());
+        assert_eq!(drain_warnings(&host).len(), 1);
+        set_atoms(&|atoms: &mut Atoms| atoms.net_active_window = real_atoms.net_active_window);
+        conn.set_input_focus(InputFocus::PARENT, alpha, x11rb::CURRENT_TIME)
+            .unwrap();
+        sync();
+        assert_eq!(host.get_foreground_window_rect(), Some(framed));
+        assert!(!host.is_foreground_window_special());
+        assert!(drain_warnings(&host).is_empty());
+
+        // Failed frame-extents read: client rect only, warned.
+        set_atoms(&|atoms: &mut Atoms| atoms.net_frame_extents = u32::MAX);
+        assert_eq!(host.get_foreground_window_rect(), Some(client));
+        let warnings = drain_warnings(&host);
+        assert_eq!(warnings.len(), 1, "warnings: {warnings:?}");
+        assert!(warnings[0].contains("_NET_FRAME_EXTENTS"), "{warnings:?}");
+        set_atoms(&|atoms: &mut Atoms| atoms.net_frame_extents = real_atoms.net_frame_extents);
+        assert_eq!(host.get_foreground_window_rect(), Some(framed));
+        assert!(drain_warnings(&host).is_empty());
+
+        // MOVE probe: clean, then state reads failing (fields
+        // default to Normal, warned naming the caption),
+        // re-arm on clean, then frame-extents failing (client
+        // rect only, warned).
+        assert_eq!(host.window_info_by_title("Alpha Window"), Some((0, framed)));
+        assert!(drain_warnings(&host).is_empty());
+        set_atoms(&|atoms: &mut Atoms| {
+            atoms.net_wm_state = u32::MAX;
+            atoms.wm_state = u32::MAX;
+        });
+        assert_eq!(host.window_info_by_title("Alpha Window"), Some((0, framed)));
+        let warnings = drain_warnings(&host);
+        assert_eq!(warnings.len(), 1, "warnings: {warnings:?}");
+        assert!(warnings[0].contains("\"Alpha Window\""), "{warnings:?}");
+        assert!(warnings[0].contains("_NET_WM_STATE"), "{warnings:?}");
+        assert_eq!(host.window_info_by_title("Alpha Window"), Some((0, framed)));
+        assert!(drain_warnings(&host).is_empty());
+        set_atoms(&|atoms: &mut Atoms| {
+            atoms.net_wm_state = real_atoms.net_wm_state;
+            atoms.wm_state = real_atoms.wm_state;
+        });
+        assert_eq!(host.window_info_by_title("Alpha Window"), Some((0, framed)));
+        assert!(drain_warnings(&host).is_empty());
+        set_atoms(&|atoms: &mut Atoms| atoms.net_frame_extents = u32::MAX);
+        assert_eq!(host.window_info_by_title("Alpha Window"), Some((0, client)));
+        let warnings = drain_warnings(&host);
+        assert_eq!(warnings.len(), 1, "warnings: {warnings:?}");
+        assert!(warnings[0].contains("_NET_FRAME_EXTENTS"), "{warnings:?}");
+        set_atoms(&|atoms: &mut Atoms| atoms.net_frame_extents = real_atoms.net_frame_extents);
+        assert_eq!(host.window_info_by_title("Alpha Window"), Some((0, framed)));
+        assert!(drain_warnings(&host).is_empty());
+
+        // WM routing: simulate an EWMH WM, then corrupt the
+        // detection atom — ops fall back to direct X11 (the
+        // close reaches the window as WM_DELETE_WINDOW instead
+        // of _NET_CLOSE_WINDOW to the WM) with a warn-once; a
+        // clean WM-routed op re-arms.
+        let wm_check = make_window(0, 0, 1, 1);
+        set_prop32(wm_check, "_NET_SUPPORTING_WM_CHECK", &[wm_check]);
+        set_prop32(root, "_NET_SUPPORTING_WM_CHECK", &[wm_check]);
+        conn.change_window_attributes(
+            root,
+            &ChangeWindowAttributesAux::new()
+                .event_mask(EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY),
+        )
+        .unwrap();
+        sync();
+        host.close_window_by_title("Alpha Window", false);
+        let msg = next_client_message();
+        assert_eq!((msg.window, msg.type_), (alpha, atom("_NET_CLOSE_WINDOW")));
+        assert!(drain_warnings(&host).is_empty());
+
+        set_atoms(&|atoms: &mut Atoms| atoms.net_supporting_wm_check = u32::MAX);
+        host.close_window_by_title("Alpha Window", false);
+        let msg = next_client_message();
+        assert_eq!(msg.type_, atom("WM_PROTOCOLS"));
+        assert_eq!(msg.data.as_data32()[0], atom("WM_DELETE_WINDOW"));
+        let warnings = drain_warnings(&host);
+        assert_eq!(warnings.len(), 1, "warnings: {warnings:?}");
+        assert!(
+            warnings[0].contains("whether a window manager is running could not be determined"),
+            "{warnings:?}"
+        );
+        host.close_window_by_title("Alpha Window", false);
+        let _ = next_client_message();
+        assert!(drain_warnings(&host).is_empty());
+
+        set_atoms(&|atoms: &mut Atoms| {
+            atoms.net_supporting_wm_check = real_atoms.net_supporting_wm_check
+        });
+        host.switch_to_window_by_title("Alpha Window", false);
+        let msg = next_client_message();
+        assert_eq!((msg.window, msg.type_), (alpha, atom("_NET_ACTIVE_WINDOW")));
+        assert!(drain_warnings(&host).is_empty());
+
+        // MOVE with detection failing: both legs fall back
+        // under one warning. The fallback ConfigureWindow is
+        // redirected to this connection (it selected
+        // SubstructureRedirect as the simulated WM), exactly
+        // how a real WM intercepts it — honour the request
+        // like one, then the window really has moved.
+        set_atoms(&|atoms: &mut Atoms| atoms.net_supporting_wm_check = u32::MAX);
+        host.set_window_rect_by_title("Alpha Window", false, 0, Some(Rect::new(20, 20, 120, 70)));
+        sync();
+        let warnings = drain_warnings(&host);
+        assert_eq!(warnings.len(), 1, "warnings: {warnings:?}");
+        assert!(
+            warnings[0].contains("whether a window manager is running could not be determined"),
+            "{warnings:?}"
+        );
+        let mut configure = None;
+        for _ in 0..200 {
+            match conn.poll_for_event().unwrap() {
+                Some(Event::ConfigureRequest(e)) if e.window == alpha => {
+                    configure = Some(e);
+                    break;
+                }
+                Some(_) => continue,
+                None => std::thread::sleep(std::time::Duration::from_millis(10)),
+            }
+        }
+        let configure = configure.expect("fallback ConfigureWindow not redirected");
+        assert_eq!(
+            (configure.x, configure.y, configure.width, configure.height),
+            (20, 20, 100, 50)
+        );
+        conn.configure_window(
+            alpha,
+            &ConfigureWindowAux::new().x(20).y(20).width(100).height(50),
+        )
+        .unwrap();
+        sync();
+        assert_eq!(
+            host.window_info_by_title("Alpha Window"),
+            Some((0, Rect::new(15, 15, 125, 75)))
+        );
+        set_atoms(&|atoms: &mut Atoms| {
+            atoms.net_supporting_wm_check = real_atoms.net_supporting_wm_check
+        });
+        host.set_window_rect_by_title("Alpha Window", false, 0, Some(client));
+        // Normal-state leg sends two _NET_WM_STATE removes first.
+        let _ = next_client_message();
+        let _ = next_client_message();
+        let msg = next_client_message();
+        assert_eq!(msg.type_, atom("_NET_MOVERESIZE_WINDOW"));
+        assert!(drain_warnings(&host).is_empty());
+
+        conn.delete_property(root, atom("_NET_SUPPORTING_WM_CHECK"))
+            .unwrap();
+        conn.destroy_window(wm_check).unwrap();
+        conn.destroy_window(alpha).unwrap();
+        sync();
+    }
+
     #[test]
     fn window_op_refusal_warns_naming_caption_and_rearms_on_success() {
         // A found window the X server refuses (died between
@@ -8241,10 +8715,10 @@ mod tests {
         assert!(std::env::var_os("DISPLAY").is_some(), "DISPLAY required");
         let x = connect_x11().expect("connect to Xvfb");
         let dead = 0x00ff_ffff;
-        assert!(x.close_window(dead).is_err());
-        assert!(x.switch_to_window(dead).is_err());
-        assert!(x.set_window_state(dead, 0).is_err());
-        assert!(x.move_resize(dead, Rect::new(0, 0, 10, 10)).is_err());
+        assert!(x.close_window(dead).0.is_err());
+        assert!(x.switch_to_window(dead).0.is_err());
+        assert!(x.set_window_state(dead, 0).0.is_err());
+        assert!(x.move_resize(dead, Rect::new(0, 0, 10, 10)).0.is_err());
     }
 
     #[test]
@@ -9547,26 +10021,70 @@ mod tests {
             other => panic!("expected EnumerationFailed, got {other:?}"),
         }
         assert_eq!(
-            linux_window_op_outcome("close window", "Alpha", true, None, Some(Ok(()))),
+            linux_window_op_outcome("close window", "Alpha", true, None, Some((Ok(()), None))),
             WindowOpOutcome::Succeeded
         );
-        match linux_window_op_outcome("close window", "Alpha", true, failure(), Some(Ok(()))) {
-            WindowOpOutcome::PartialEnumeration(msg) => {
+        match linux_window_op_outcome(
+            "close window",
+            "Alpha",
+            true,
+            failure(),
+            Some((Ok(()), None)),
+        ) {
+            WindowOpOutcome::Degraded(msg) => {
                 assert!(msg.contains("ran on a matching window"), "{msg}");
                 assert!(msg.contains("may not be the intended one"), "{msg}");
             }
-            other => panic!("expected PartialEnumeration, got {other:?}"),
+            other => panic!("expected Degraded, got {other:?}"),
         }
         match linux_window_op_outcome(
             "close window",
             "Alpha",
             true,
             failure(),
-            Some(Err("BadWindow".to_string())),
+            Some((Err("BadWindow".to_string()), None)),
         ) {
             WindowOpOutcome::Failed(detail) => {
                 assert!(detail.starts_with("BadWindow"), "{detail}");
                 assert!(detail.contains("ran on a matching window"), "{detail}");
+            }
+            other => panic!("expected Failed, got {other:?}"),
+        }
+        // WM detection failing routes the leg through the
+        // direct X11 fallback: success is degraded (a running
+        // WM may override it), a refusal carries both facts,
+        // and both degradations together carry both notes.
+        let routing = || Some("reading _NET_SUPPORTING_WM_CHECK failed: BadAtom".to_string());
+        match linux_window_op_outcome(
+            "close window",
+            "Alpha",
+            true,
+            None,
+            Some((Ok(()), routing())),
+        ) {
+            WindowOpOutcome::Degraded(msg) => {
+                assert!(
+                    msg.contains("whether a window manager is running could not be determined"),
+                    "{msg}"
+                );
+                assert!(msg.contains("may override or ignore"), "{msg}");
+            }
+            other => panic!("expected Degraded, got {other:?}"),
+        }
+        match linux_window_op_outcome(
+            "close window",
+            "Alpha",
+            true,
+            failure(),
+            Some((Err("BadWindow".to_string()), routing())),
+        ) {
+            WindowOpOutcome::Failed(detail) => {
+                assert!(detail.starts_with("BadWindow"), "{detail}");
+                assert!(detail.contains("ran on a matching window"), "{detail}");
+                assert!(
+                    detail.contains("whether a window manager is running"),
+                    "{detail}"
+                );
             }
             other => panic!("expected Failed, got {other:?}"),
         }
@@ -9575,13 +10093,20 @@ mod tests {
         // and a state leg that acted on a pre-failure match
         // whose window then vanishes for the rect leg is the
         // disappeared refusal carrying the partial note.
-        let partial =
-            || linux_window_op_outcome("move window", "Alpha", true, failure(), Some(Ok(())));
+        let partial = || {
+            linux_window_op_outcome(
+                "move window",
+                "Alpha",
+                true,
+                failure(),
+                Some((Ok(()), None)),
+            )
+        };
         let enum_failed =
             || linux_window_op_outcome("move window", "Alpha", false, failure(), None);
         assert!(matches!(
             combine_move_window_outcomes(partial(), WindowOpOutcome::Succeeded),
-            WindowOpOutcome::PartialEnumeration(_)
+            WindowOpOutcome::Degraded(_)
         ));
         assert!(matches!(
             combine_move_window_outcomes(WindowOpOutcome::Succeeded, enum_failed()),
@@ -9638,7 +10163,7 @@ mod tests {
         host.report_window_op(
             "close window",
             "Alpha",
-            Some(WindowOpOutcome::PartialEnumeration(
+            Some(WindowOpOutcome::Degraded(
                 "close window \"Alpha\" ran on a matching window already found".to_string(),
             )),
             &|| false,

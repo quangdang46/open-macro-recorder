@@ -465,6 +465,31 @@ pub const WINDOW_PARTIAL_ENUMERATION_KEY: &str = "windows-window-partial-enumera
 /// warning (see [`process_match_partial_enumeration_warning`]).
 pub const PROCESS_PARTIAL_ENUMERATION_KEY: &str = "windows-process-partial-enumeration";
 
+/// Every warn-once key for a failed window enumeration, across
+/// surfaces (picker list, lookup partial match, window ops,
+/// MOVE-dialog probe): they all enumerate the same desktop
+/// windows, so a clean enumeration on any surface ends the
+/// failure episode for all of them. Re-arming only the
+/// surface's own key left the others latched — a clean picker
+/// scan after a playback failure meant the next playback
+/// failure stayed silent (and vice versa). The window-operations
+/// refusal key is not in the family: a clean enumeration proves
+/// nothing about a refused operation.
+pub const WINDOW_ENUMERATION_WARNING_KEYS: [&str; 4] = [
+    "windows-window-list-unavailable",
+    WINDOW_PARTIAL_ENUMERATION_KEY,
+    "windows-window-enumeration-unavailable",
+    "windows-window-info-unavailable",
+];
+
+/// Every warn-once key for a failed process enumeration (picker
+/// list and playback partial match): same enumeration, same
+/// cross-surface re-arm as [`WINDOW_ENUMERATION_WARNING_KEYS`].
+pub const PROCESS_ENUMERATION_WARNING_KEYS: [&str; 2] = [
+    "windows-process-list-unavailable",
+    PROCESS_PARTIAL_ENUMERATION_KEY,
+];
+
 /// Re-arm callback for a partial-enumeration warning: invoked
 /// with the warning's key when an enumeration completes cleanly,
 /// so the host forgets the claimed identity and a later partial
@@ -2369,6 +2394,58 @@ mod tests {
             claims.borrow().last(),
             Some(&WarningClaim::Show { occurrence: 2 })
         );
+    }
+
+    #[test]
+    fn clean_enumeration_rearms_picker_and_playback_warning_keys() {
+        // Picker and playback enumerate the same desktop windows
+        // / process list under different warn-once keys. A clean
+        // scan on either surface ends the episode for both:
+        // re-arming only the picker's own key left the playback
+        // key latched, so the next playback failure after a
+        // clean picker scan stayed silent (and vice versa).
+        use crate::host::{WarningClaim, WarningGate};
+        // The families cover every enumeration-failure key the
+        // warning builders emit, and no refusal key.
+        for key in [
+            window_list_enumeration_failure(5).0,
+            WINDOW_PARTIAL_ENUMERATION_KEY,
+            "windows-window-enumeration-unavailable",
+            "windows-window-info-unavailable",
+        ] {
+            assert!(WINDOW_ENUMERATION_WARNING_KEYS.contains(&key), "{key}");
+        }
+        assert!(!WINDOW_ENUMERATION_WARNING_KEYS.contains(&"windows-window-ops"));
+        for key in [
+            process_list_enumeration_failure("detail").0,
+            PROCESS_PARTIAL_ENUMERATION_KEY,
+        ] {
+            assert!(PROCESS_ENUMERATION_WARNING_KEYS.contains(&key), "{key}");
+        }
+        // Gate sequence: both surfaces warn, a clean scan
+        // re-arms the family, both warn again as occurrence 2.
+        for family in [
+            &WINDOW_ENUMERATION_WARNING_KEYS[..],
+            &PROCESS_ENUMERATION_WARNING_KEYS[..],
+        ] {
+            let mut gate = WarningGate::default();
+            for key in family {
+                assert_eq!(
+                    gate.claim(key, "failed"),
+                    WarningClaim::Show { occurrence: 1 }
+                );
+                assert_eq!(gate.claim(key, "failed"), WarningClaim::Duplicate);
+            }
+            for key in family {
+                gate.forget_key(key);
+            }
+            for key in family {
+                assert_eq!(
+                    gate.claim(key, "failed"),
+                    WarningClaim::Show { occurrence: 2 }
+                );
+            }
+        }
     }
 
     #[test]

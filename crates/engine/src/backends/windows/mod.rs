@@ -230,6 +230,36 @@ impl WindowsHost {
         }
     }
 
+    /// A clean window enumeration ends the failure episode on
+    /// every surface (picker, lookup, ops, MOVE-dialog probe):
+    /// re-arm the whole family, not just this surface's key, or
+    /// a later failure on another surface stays silent. Also
+    /// re-arms the headless/Test stderr dedup for the partial
+    /// warning.
+    fn rearm_window_enumeration_warnings(&self) {
+        pure::rearm_partial_enumeration_warning(
+            pure::WINDOW_PARTIAL_ENUMERATION_KEY,
+            Some(&|_| {
+                for key in pure::WINDOW_ENUMERATION_WARNING_KEYS {
+                    self.forget_backend_warning_key(key);
+                }
+            }),
+        );
+    }
+
+    /// [`Self::rearm_window_enumeration_warnings`] for the
+    /// process enumeration (picker list + playback partial).
+    fn rearm_process_enumeration_warnings(&self) {
+        pure::rearm_partial_enumeration_warning(
+            pure::PROCESS_PARTIAL_ENUMERATION_KEY,
+            Some(&|_| {
+                for key in pure::PROCESS_ENUMERATION_WARNING_KEYS {
+                    self.forget_backend_warning_key(key);
+                }
+            }),
+        );
+    }
+
     /// CLOSE/SWITCH/MOVE WINDOW failure surface: the window was
     /// found but the OS refused the operation (an elevated target
     /// rejecting a non-elevated macro, the foreground lock), the
@@ -258,7 +288,7 @@ impl WindowsHost {
             // warns again instead of staying latched for the
             // host's lifetime.
             self.forget_backend_warning_key("windows-window-ops");
-            self.forget_backend_warning_key("windows-window-enumeration-unavailable");
+            self.rearm_window_enumeration_warnings();
         }
         // A failure racing a stop stays silent: no warning dialog
         // for the aborted command, and the dedup slot survives
@@ -673,7 +703,7 @@ impl PlatformHost for WindowsHost {
                 let (key, msg) = window::window_titles_failure_warning(code);
                 self.queue_backend_warning(key, msg);
             }
-            None => self.forget_backend_warning_key("windows-window-list-unavailable"),
+            None => self.rearm_window_enumeration_warnings(),
         }
         titles
     }
@@ -691,7 +721,7 @@ impl PlatformHost for WindowsHost {
             title,
             treat_as_regex,
             None,
-            Some(&|key| self.forget_backend_warning_key(key)),
+            Some(&|_| self.rearm_window_enumeration_warnings()),
         )
     }
     fn window_exists_for_playback(&self, title: &str, treat_as_regex: bool) -> bool {
@@ -719,7 +749,7 @@ impl PlatformHost for WindowsHost {
             // A clean enumeration re-arms the partial warning
             // even if a stop landed during it: the recovery is
             // real either way.
-            Some(&|key| self.forget_backend_warning_key(key)),
+            Some(&|_| self.rearm_window_enumeration_warnings()),
         )
     }
     fn close_window_by_title(&self, title: &str, treat_as_regex: bool) {
@@ -814,7 +844,7 @@ impl PlatformHost for WindowsHost {
     fn window_info_by_title(&self, caption: &str) -> Option<(i32, Rect)> {
         match window::window_info_by_title(caption) {
             (info, None) => {
-                self.forget_backend_warning_key("windows-window-info-unavailable");
+                self.rearm_window_enumeration_warnings();
                 info
             }
             (Some(info), Some(code)) => {
@@ -869,7 +899,7 @@ impl PlatformHost for WindowsHost {
                     self.queue_backend_warning(key, msg);
                 }
             },
-            Some(&|key| self.forget_backend_warning_key(key)),
+            Some(&|_| self.rearm_process_enumeration_warnings()),
         )
     }
     /// `btnTest_Click` variant — `None` on the specified throw paths.
@@ -877,7 +907,7 @@ impl PlatformHost for WindowsHost {
         process::process_exists_checked(
             name,
             treat_as_regex,
-            Some(&|key| self.forget_backend_warning_key(key)),
+            Some(&|_| self.rearm_process_enumeration_warnings()),
         )
     }
     /// IF PROCESS EXISTS playback: checked matching, GUI warning.
@@ -890,7 +920,7 @@ impl PlatformHost for WindowsHost {
             name,
             treat_as_regex,
             &|key, msg| self.queue_backend_warning(key, msg),
-            Some(&|key| self.forget_backend_warning_key(key)),
+            Some(&|_| self.rearm_process_enumeration_warnings()),
         )
     }
     /// `Process.GetProcesses().Select(p => p.ProcessName)` — EditWaitProcessForm.
@@ -903,7 +933,7 @@ impl PlatformHost for WindowsHost {
         let (names, failure) = process::process_names_checked();
         match failure {
             None => {
-                self.forget_backend_warning_key("windows-process-list-unavailable");
+                self.rearm_process_enumeration_warnings();
             }
             Some(detail) => {
                 let (key, msg) = process::process_names_failure_warning(&detail);
