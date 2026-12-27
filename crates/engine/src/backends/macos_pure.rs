@@ -420,6 +420,31 @@ pub fn window_info_enumeration_failure_warning(caption: &str) -> (&'static str, 
 /// warning (see [`process_match_partial_enumeration_warning`]).
 pub const PROCESS_PARTIAL_ENUMERATION_KEY: &str = "macos-process-partial-enumeration";
 
+/// Every warn-once key for a failed window enumeration, across
+/// surfaces (lookup, window ops, picker list, MOVE-dialog
+/// probe): they all read the same window list, so a clean
+/// enumeration on any surface ends the failure episode for all
+/// of them. Re-arming only the surface's own key left the
+/// others latched — a clean picker scan after a playback
+/// failure meant the next playback failure stayed silent (and
+/// vice versa). The window-operations refusal key is not in
+/// the family: a clean enumeration proves nothing about a
+/// refused operation.
+pub const WINDOW_ENUMERATION_WARNING_KEYS: [&str; 4] = [
+    "macos-window-lookup-unavailable",
+    "macos-window-ops-unavailable",
+    "macos-window-list-unavailable",
+    "macos-window-info-unavailable",
+];
+
+/// Every warn-once key for a failed process enumeration (picker
+/// list and playback partial match): same enumeration, same
+/// cross-surface re-arm as [`WINDOW_ENUMERATION_WARNING_KEYS`].
+pub const PROCESS_ENUMERATION_WARNING_KEYS: [&str; 2] = [
+    "macos-process-list-unavailable",
+    PROCESS_PARTIAL_ENUMERATION_KEY,
+];
+
 /// Re-arm callback for a partial-enumeration warning: invoked
 /// with the warning's key when an enumeration completes cleanly,
 /// so the host forgets the claimed identity and a later partial
@@ -435,7 +460,7 @@ pub type PartialEnumerationRearm<'a> = Option<&'a dyn Fn(&str)>;
 /// the picker-list and window-op warnings re-arm on their clean
 /// outcomes. Repeats without an intervening clean enumeration
 /// (WAIT polls) still warn once.
-fn rearm_partial_enumeration_warning(key: &str, rearm: PartialEnumerationRearm<'_>) {
+pub(crate) fn rearm_partial_enumeration_warning(key: &str, rearm: PartialEnumerationRearm<'_>) {
     forget_partial_enumeration_warning(key);
     if let Some(rearm) = rearm {
         rearm(key);
@@ -758,8 +783,11 @@ pub fn window_leg_outcome(
 }
 
 /// Script for the attribute-write legs: probe the window's
-/// supported attribute names, attempt each supported write (an
-/// unsupported one must not abort the rest), and print the outcome
+/// supported attribute names, attempt each write the window
+/// actually allows (present-but-read-only counts as unsupported:
+/// attempting it errors like a refusal for a window that simply
+/// cannot be written, e.g. a fixed-size window's `AXSize`), and
+/// print the outcome
 /// marker [`window_leg_outcome`] classifies. Resolving the process
 /// or window is deliberately outside any `try`: a vanished process,
 /// an AX title that differs from the window-list name, or a denied
@@ -776,8 +804,9 @@ fn window_attribute_script(owner: &str, name: &str, writes: &[(&str, &str)]) -> 
     for (attr, value) in writes {
         body.push_str(&format!(
             "if attrNames contains \"{attr}\" then\n\
+             if settable of attribute \"{attr}\" of window {name} then\n\
              try\n\
-             set value of attribute \"{attr}\" of window {} to {value}\n\
+             set value of attribute \"{attr}\" of window {name} to {value}\n\
              set outcome to \"applied\"\n\
              on error e number n\n\
              if errNum is 0 then\n\
@@ -785,8 +814,9 @@ fn window_attribute_script(owner: &str, name: &str, writes: &[(&str, &str)]) -> 
              set errMsg to e\n\
              end if\n\
              end try\n\
+             end if\n\
              end if\n",
-            apple_script_quote(name)
+            name = apple_script_quote(name)
         ));
     }
     body.push_str(
@@ -847,7 +877,9 @@ pub fn window_state_script(owner: &str, name: &str, state: i32) -> String {
 /// probed and attempted separately (see [`WindowLegOutcome`]):
 /// setting `{position, size}` in one unprobed script warned like
 /// a refusal when one half was merely unsupported, and the other
-/// half never landed.
+/// half never landed. Present-but-read-only (a fixed-size
+/// window's `AXSize`) counts as unsupported, like the state
+/// writes.
 pub fn window_rect_script(
     owner: &str,
     name: &str,
@@ -864,6 +896,7 @@ pub fn window_rect_script(
          set errNum to 0\n\
          set errMsg to \"\"\n\
          if attrNames contains \"AXPosition\" then\n\
+         if settable of attribute \"AXPosition\" of window {name_q} then\n\
          try\n\
          set position of window {name_q} to {{{left}, {top}}}\n\
          set outcome to \"applied\"\n\
@@ -874,7 +907,9 @@ pub fn window_rect_script(
          end if\n\
          end try\n\
          end if\n\
+         end if\n\
          if attrNames contains \"AXSize\" then\n\
+         if settable of attribute \"AXSize\" of window {name_q} then\n\
          try\n\
          set size of window {name_q} to {{{width}, {height}}}\n\
          set outcome to \"applied\"\n\
@@ -884,6 +919,7 @@ pub fn window_rect_script(
          set errMsg to e\n\
          end if\n\
          end try\n\
+         end if\n\
          end if\n\
          if errNum is not 0 then return outcome & \"-error:\" & errNum & \":\" & errMsg\n\
          return outcome\n\
@@ -1922,6 +1958,56 @@ mod tests {
     }
 
     #[test]
+    fn clean_enumeration_rearms_picker_and_playback_warning_keys() {
+        // Picker and playback read the same window list / process
+        // table under different warn-once keys. A clean scan on
+        // either surface ends the episode for both: re-arming
+        // only the picker's own key left the playback key
+        // latched, so the next playback failure after a clean
+        // picker scan stayed silent (and vice versa).
+        use crate::host::{WarningClaim, WarningGate};
+        for use_ in [
+            WindowEnumerationUse::Lookup,
+            WindowEnumerationUse::Ops,
+            WindowEnumerationUse::List,
+        ] {
+            let (key, _) = window_enumeration_unavailable_warning(use_);
+            assert!(WINDOW_ENUMERATION_WARNING_KEYS.contains(&key), "{key}");
+        }
+        assert!(WINDOW_ENUMERATION_WARNING_KEYS
+            .contains(&window_info_enumeration_failure_warning("Doc").0));
+        assert!(!WINDOW_ENUMERATION_WARNING_KEYS.contains(&"macos-window-ops"));
+        for key in [
+            process_list_enumeration_failure("detail").0,
+            PROCESS_PARTIAL_ENUMERATION_KEY,
+        ] {
+            assert!(PROCESS_ENUMERATION_WARNING_KEYS.contains(&key), "{key}");
+        }
+        for family in [
+            &WINDOW_ENUMERATION_WARNING_KEYS[..],
+            &PROCESS_ENUMERATION_WARNING_KEYS[..],
+        ] {
+            let mut gate = WarningGate::default();
+            for key in family {
+                assert_eq!(
+                    gate.claim(key, "failed"),
+                    WarningClaim::Show { occurrence: 1 }
+                );
+                assert_eq!(gate.claim(key, "failed"), WarningClaim::Duplicate);
+            }
+            for key in family {
+                gate.forget_key(key);
+            }
+            for key in family {
+                assert_eq!(
+                    gate.claim(key, "failed"),
+                    WarningClaim::Show { occurrence: 2 }
+                );
+            }
+        }
+    }
+
+    #[test]
     fn partial_process_enumeration_stderr_log_rearms_by_key() {
         // The headless/Test stderr dedup slot: repeats stay
         // silent, forgetting a different key does not re-arm, and
@@ -1973,6 +2059,14 @@ mod tests {
             "{restore}"
         );
         assert!(restore.contains("contains \"AXMinimized\""), "{restore}");
+        // Present-but-read-only is unsupported for writing: the
+        // probe must check settability, not mere presence, or the
+        // write attempt errors ("can't set") and warns like a
+        // refusal for a window that simply cannot be written.
+        assert!(
+            restore.contains("settable of attribute \"AXMinimized\" of window \"Doc\""),
+            "{restore}"
+        );
         assert!(
             restore.contains("set value of attribute \"AXMinimized\" of window \"Doc\" to false"),
             "{restore}"
@@ -2062,6 +2156,17 @@ mod tests {
         );
         assert!(rect.contains("contains \"AXPosition\""), "{rect}");
         assert!(rect.contains("contains \"AXSize\""), "{rect}");
+        // A fixed-size window still lists AXSize, read-only:
+        // presence alone must not attempt the write (see the
+        // restore leg), or MOVE warns like a refusal.
+        assert!(
+            rect.contains("settable of attribute \"AXPosition\" of window \"Doc\""),
+            "{rect}"
+        );
+        assert!(
+            rect.contains("settable of attribute \"AXSize\" of window \"Doc\""),
+            "{rect}"
+        );
         assert!(
             rect.contains("set position of window \"Doc\" to {10, 20}"),
             "{rect}"

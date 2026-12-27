@@ -1135,9 +1135,7 @@ impl PlatformHost for MacosHost {
         // simply no front window stays silent.
         match window_list::front_window_checked() {
             Some(front) => {
-                self.forget_window_enumeration_warning(
-                    crate::backends::macos_pure::WindowEnumerationUse::Lookup,
-                );
+                self.rearm_window_enumeration_warnings();
                 self.warn_if_window_names_withheld(&|| false);
                 front.map(|w| w.name)
             }
@@ -1187,9 +1185,7 @@ impl PlatformHost for MacosHost {
         // window-picker combos empty; warn once instead.
         match window_list::window_titles_checked() {
             Some(titles) => {
-                self.forget_window_enumeration_warning(
-                    crate::backends::macos_pure::WindowEnumerationUse::List,
-                );
+                self.rearm_window_enumeration_warnings();
                 self.warn_if_window_names_withheld(&|| false);
                 titles
             }
@@ -1220,9 +1216,7 @@ impl PlatformHost for MacosHost {
             );
             return false;
         };
-        self.forget_window_enumeration_warning(
-            crate::backends::macos_pure::WindowEnumerationUse::Lookup,
-        );
+        self.rearm_window_enumeration_warnings();
         self.warn_if_window_names_withheld(&|| false);
         // Edit-dialog Test surface: step-limit abort keeps the
         // deduplicated stderr line, no dialog stacked on the
@@ -1257,9 +1251,7 @@ impl PlatformHost for MacosHost {
             );
             return false;
         };
-        self.forget_window_enumeration_warning(
-            crate::backends::macos_pure::WindowEnumerationUse::Lookup,
-        );
+        self.rearm_window_enumeration_warnings();
         self.warn_if_window_names_withheld(is_stopped);
         window_exists_in_titles_warned(
             titles.iter().map(String::as_str),
@@ -1308,9 +1300,7 @@ impl PlatformHost for MacosHost {
             );
             return;
         };
-        self.forget_window_enumeration_warning(
-            crate::backends::macos_pure::WindowEnumerationUse::Ops,
-        );
+        self.rearm_window_enumeration_warnings();
         // A merely not-found title stays a silent no-op, unless
         // window names are withheld (then it warns once).
         self.warn_if_window_names_withheld(is_stopped);
@@ -1378,9 +1368,7 @@ impl PlatformHost for MacosHost {
             );
             return;
         };
-        self.forget_window_enumeration_warning(
-            crate::backends::macos_pure::WindowEnumerationUse::Ops,
-        );
+        self.rearm_window_enumeration_warnings();
         // A merely not-found title stays a silent no-op, unless
         // window names are withheld (then it warns once).
         self.warn_if_window_names_withheld(is_stopped);
@@ -1453,9 +1441,7 @@ impl PlatformHost for MacosHost {
             );
             return;
         };
-        self.forget_window_enumeration_warning(
-            crate::backends::macos_pure::WindowEnumerationUse::Ops,
-        );
+        self.rearm_window_enumeration_warnings();
         // A merely not-found title stays a silent no-op, unless
         // window names are withheld (then it warns once).
         self.warn_if_window_names_withheld(is_stopped);
@@ -1505,7 +1491,7 @@ impl PlatformHost for MacosHost {
                 // once like the window-operation legs, since the
                 // probe cannot match other applications' windows
                 // by title then either.
-                self.forget_backend_warning_key("macos-window-info-unavailable");
+                self.rearm_window_enumeration_warnings();
                 self.warn_if_window_names_withheld(&|| false);
                 // A refused state read must not read as a normal
                 // window: warn once naming the caption, sharing
@@ -1568,7 +1554,7 @@ impl PlatformHost for MacosHost {
                     self.queue_backend_warning(key, msg);
                 }
             },
-            Some(&|key| self.forget_backend_warning_key(key)),
+            Some(&|_| self.rearm_process_enumeration_warnings()),
         )
     }
 
@@ -1580,7 +1566,7 @@ impl PlatformHost for MacosHost {
         process::process_exists_checked(
             name,
             treat_as_regex,
-            Some(&|key| self.forget_backend_warning_key(key)),
+            Some(&|_| self.rearm_process_enumeration_warnings()),
         )
     }
 
@@ -1594,7 +1580,7 @@ impl PlatformHost for MacosHost {
             name,
             treat_as_regex,
             &|key, msg| self.queue_backend_warning(key, msg),
-            Some(&|key| self.forget_backend_warning_key(key)),
+            Some(&|_| self.rearm_process_enumeration_warnings()),
         )
     }
 
@@ -1607,7 +1593,7 @@ impl PlatformHost for MacosHost {
         // combo. A clean enumeration re-arms the warning.
         let (names, failure) = process::process_names_checked();
         match failure {
-            None => self.forget_backend_warning_key("macos-process-list-unavailable"),
+            None => self.rearm_process_enumeration_warnings(),
             Some(detail) => {
                 let (key, msg) = process::process_names_failure_warning(&detail);
                 self.queue_backend_warning(key, msg);
@@ -2580,15 +2566,30 @@ impl MacosHost {
         }
     }
 
-    /// A successful enumeration re-arms the unavailable warning
-    /// so a later failure warns again instead of staying
-    /// deduplicated forever.
-    fn forget_window_enumeration_warning(
-        &self,
-        use_: crate::backends::macos_pure::WindowEnumerationUse,
-    ) {
-        let (key, _) = crate::backends::macos_pure::window_enumeration_unavailable_warning(use_);
-        self.forget_backend_warning_key(key);
+    /// A successful window enumeration ends the failure episode
+    /// on every surface (lookup, ops, picker list, MOVE-dialog
+    /// probe): re-arm the whole family, not just this surface's
+    /// key, or a later failure on another surface stays silent
+    /// (a clean picker scan after a playback failure, or vice
+    /// versa).
+    fn rearm_window_enumeration_warnings(&self) {
+        for key in crate::backends::macos_pure::WINDOW_ENUMERATION_WARNING_KEYS {
+            self.forget_backend_warning_key(key);
+        }
+    }
+
+    /// [`Self::rearm_window_enumeration_warnings`] for the
+    /// process enumeration (picker list + playback partial);
+    /// also re-arms the headless/Test stderr dedup.
+    fn rearm_process_enumeration_warnings(&self) {
+        crate::backends::macos_pure::rearm_partial_enumeration_warning(
+            crate::backends::macos_pure::PROCESS_PARTIAL_ENUMERATION_KEY,
+            Some(&|_| {
+                for key in crate::backends::macos_pure::PROCESS_ENUMERATION_WARNING_KEYS {
+                    self.forget_backend_warning_key(key);
+                }
+            }),
+        );
     }
 
     /// Found window, no owner name to script: warn naming the
