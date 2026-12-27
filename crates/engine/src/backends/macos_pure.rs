@@ -725,6 +725,13 @@ pub fn window_leg_outcome(
     if marker == "unsupported" {
         return WindowLegOutcome::Unsupported;
     }
+    // A multi-write leg reports "<outcome>-error:<n>:<msg>" so a
+    // half that landed is not masked by the other half: an
+    // unsupported code beside an applied half is still Applied.
+    let (applied_half, marker) = match marker.strip_prefix("applied-") {
+        Some(rest) => (true, rest),
+        None => (false, marker.strip_prefix("unsupported-").unwrap_or(marker)),
+    };
     if let Some(rest) = marker.strip_prefix("error:") {
         let (number, detail) = match rest.split_once(':') {
             Some((number, detail)) => (number.trim(), detail.trim()),
@@ -732,7 +739,11 @@ pub fn window_leg_outcome(
         };
         if let Ok(code) = number.parse::<i64>() {
             if AX_UNSUPPORTED_CODES.contains(&code) {
-                return WindowLegOutcome::Unsupported;
+                return if applied_half {
+                    WindowLegOutcome::Applied
+                } else {
+                    WindowLegOutcome::Unsupported
+                };
             }
             let detail = detail.lines().next().unwrap_or("").trim();
             return WindowLegOutcome::Refused(if detail.is_empty() {
@@ -779,7 +790,7 @@ fn window_attribute_script(owner: &str, name: &str, writes: &[(&str, &str)]) -> 
         ));
     }
     body.push_str(
-        "if errNum is not 0 then return \"error:\" & errNum & \":\" & errMsg\n\
+        "if errNum is not 0 then return outcome & \"-error:\" & errNum & \":\" & errMsg\n\
          return outcome\n",
     );
     format!(
@@ -830,6 +841,185 @@ pub fn window_state_script(owner: &str, name: &str, state: i32) -> String {
         _ => &[("AXMinimized", "false"), ("AXFullScreen", "false")],
     };
     window_attribute_script(owner, name, writes)
+}
+
+/// The rect-write script for MOVE WINDOW. Position and size are
+/// probed and attempted separately (see [`WindowLegOutcome`]):
+/// setting `{position, size}` in one unprobed script warned like
+/// a refusal when one half was merely unsupported, and the other
+/// half never landed.
+pub fn window_rect_script(
+    owner: &str,
+    name: &str,
+    left: i32,
+    top: i32,
+    width: i32,
+    height: i32,
+) -> String {
+    let name_q = apple_script_quote(name);
+    format!(
+        "tell application \"System Events\" to tell (first process whose name is {})\n\
+         set attrNames to name of every attribute of window {name_q}\n\
+         set outcome to \"unsupported\"\n\
+         set errNum to 0\n\
+         set errMsg to \"\"\n\
+         if attrNames contains \"AXPosition\" then\n\
+         try\n\
+         set position of window {name_q} to {{{left}, {top}}}\n\
+         set outcome to \"applied\"\n\
+         on error e number n\n\
+         if errNum is 0 then\n\
+         set errNum to n\n\
+         set errMsg to e\n\
+         end if\n\
+         end try\n\
+         end if\n\
+         if attrNames contains \"AXSize\" then\n\
+         try\n\
+         set size of window {name_q} to {{{width}, {height}}}\n\
+         set outcome to \"applied\"\n\
+         on error e number n\n\
+         if errNum is 0 then\n\
+         set errNum to n\n\
+         set errMsg to e\n\
+         end if\n\
+         end try\n\
+         end if\n\
+         if errNum is not 0 then return outcome & \"-error:\" & errNum & \":\" & errMsg\n\
+         return outcome\n\
+         end tell",
+        apple_script_quote(owner)
+    )
+}
+
+/// Result of the probed window-state query (the MOVE WINDOW
+/// dialog's get-position probe).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowStateQuery {
+    /// Stored state code: 1 minimized, 2 maximized/full-screen,
+    /// 0 normal (including "could not tell" — the warning, when
+    /// present, is what distinguishes a refusal from normal).
+    pub state: i32,
+    /// Warn-once message naming the caption on a refusal; `None`
+    /// for a clean read and for merely unsupported attributes.
+    pub warning: Option<String>,
+    /// At least one attribute actually answered, so the caller
+    /// may re-arm the warn-once window-operations warning.
+    pub answered: bool,
+}
+
+/// Script for the state query: each attribute is probed and read
+/// on its own, so one unsupported attribute cannot hide the
+/// other, and the marker carries both values plus the first
+/// error for [`window_state_query_outcome`] to classify.
+/// Resolving the process/window stays outside any `try`, like
+/// the write legs.
+pub fn window_state_query_script(owner: &str, name: &str) -> String {
+    let name_q = apple_script_quote(name);
+    let mut body = format!(
+        "tell application \"System Events\" to tell (first process whose name is {})\n\
+         set attrNames to name of every attribute of window {name_q}\n\
+         set errNum to 0\n\
+         set errMsg to \"\"\n",
+        apple_script_quote(owner)
+    );
+    for (var, attr) in [("minVal", "AXMinimized"), ("fullVal", "AXFullScreen")] {
+        body.push_str(&format!(
+            "set {var} to \"unsupported\"\n\
+             if attrNames contains \"{attr}\" then\n\
+             try\n\
+             if (value of attribute \"{attr}\" of window {name_q}) is true then\n\
+             set {var} to \"true\"\n\
+             else\n\
+             set {var} to \"false\"\n\
+             end if\n\
+             on error e number n\n\
+             if errNum is 0 then\n\
+             set errNum to n\n\
+             set errMsg to e\n\
+             end if\n\
+             end try\n\
+             end if\n"
+        ));
+    }
+    body.push_str(
+        "return \"state:\" & minVal & \":\" & fullVal & \":\" & errNum & \":\" & errMsg\n\
+         end tell",
+    );
+    body
+}
+
+/// Classify one state-query run. A read that landed counts even
+/// beside a refused/unsupported other half; unsupported (absent
+/// attribute or an unsupported error code racing the probe)
+/// stays silent, a refusal warns naming the caption, and a
+/// script-level failure or unfinished run warns instead of
+/// reading as a normal window. Pure so the distinction is
+/// testable off macOS.
+pub fn window_state_query_outcome(
+    caption: &str,
+    status: Option<(bool, &str)>,
+    stdout: &[u8],
+    stderr: &[u8],
+) -> WindowStateQuery {
+    if let Some(msg) =
+        apple_script_failure_message("read window state", Some(caption), status, stderr)
+    {
+        return WindowStateQuery {
+            state: 0,
+            warning: Some(msg),
+            answered: false,
+        };
+    }
+    let marker = String::from_utf8_lossy(stdout);
+    let mut parts = marker.trim().splitn(5, ':');
+    let (minimized, fullscreen, err) = match (
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+    ) {
+        (Some("state"), Some(min), Some(full), Some(num), detail) => {
+            (min, full, (num.trim(), detail.unwrap_or("").trim()))
+        }
+        // Marker-format drift on a clean exit must not manufacture
+        // a warning (same rule as the write legs).
+        _ => {
+            return WindowStateQuery {
+                state: 0,
+                warning: None,
+                answered: true,
+            }
+        }
+    };
+    let answered = minimized != "unsupported" || fullscreen != "unsupported";
+    let state = if minimized == "true" {
+        1
+    } else if fullscreen == "true" {
+        2
+    } else {
+        0
+    };
+    let (num, detail) = err;
+    let warning = match num.parse::<i64>() {
+        Ok(0) => None,
+        Ok(code) if AX_UNSUPPORTED_CODES.contains(&code) => None,
+        Ok(code) => {
+            let detail = detail.lines().next().unwrap_or("").trim();
+            Some(if detail.is_empty() {
+                format!("read window state {caption:?} failed: error {code}")
+            } else {
+                format!("read window state {caption:?} failed: {detail} ({code})")
+            })
+        }
+        Err(_) => Some(format!("read window state {caption:?} failed: error {num}")),
+    };
+    WindowStateQuery {
+        state,
+        warning,
+        answered,
+    }
 }
 
 /// Whether window names are being withheld by a denied Screen
@@ -1855,6 +2045,106 @@ mod tests {
         ));
         assert!(matches!(
             window_leg_outcome("move window", "Doc", None, b"", b""),
+            WindowLegOutcome::Refused(_)
+        ));
+    }
+
+    #[test]
+    fn window_rect_and_state_query_probe_support_per_attribute() {
+        // The MOVE WINDOW rect leg set {position, size} in one
+        // unprobed script: a window whose size is unsupported
+        // warned like a refusal and its position never landed.
+        // Each half must be probed and attempted on its own.
+        let rect = window_rect_script("TextEdit", "Doc", 10, 20, 300, 200);
+        assert!(
+            rect.contains("name of every attribute of window \"Doc\""),
+            "{rect}"
+        );
+        assert!(rect.contains("contains \"AXPosition\""), "{rect}");
+        assert!(rect.contains("contains \"AXSize\""), "{rect}");
+        assert!(
+            rect.contains("set position of window \"Doc\" to {10, 20}"),
+            "{rect}"
+        );
+        assert!(
+            rect.contains("set size of window \"Doc\" to {300, 200}"),
+            "{rect}"
+        );
+
+        // The state query read both attributes in one unprobed
+        // script and collapsed every failure to Normal: one
+        // unsupported attribute hid a minimized window, and a
+        // refusal read exactly like a normal window.
+        let query = window_state_query_script("TextEdit", "Doc");
+        assert!(query.contains("contains \"AXMinimized\""), "{query}");
+        assert!(query.contains("contains \"AXFullScreen\""), "{query}");
+    }
+
+    #[test]
+    fn window_state_query_outcome_keeps_partial_reads_and_surfaces_refusals() {
+        let ok = Some((true, "exit status: 0"));
+        // Minimized read lands even when full-screen is unsupported.
+        let q = window_state_query_outcome("Doc", ok, b"state:true:unsupported:0:\n", b"");
+        assert_eq!((q.state, q.warning.is_none(), q.answered), (1, true, true));
+        let q = window_state_query_outcome("Doc", ok, b"state:false:true:0:\n", b"");
+        assert_eq!((q.state, q.warning.is_none(), q.answered), (2, true, true));
+        // Both unsupported: Normal, silent, no re-arm.
+        let q = window_state_query_outcome("Doc", ok, b"state:unsupported:unsupported:0:\n", b"");
+        assert_eq!((q.state, q.warning.is_none(), q.answered), (0, true, false));
+        // Unsupported code racing the probe stays silent.
+        let q = window_state_query_outcome(
+            "Doc",
+            ok,
+            b"state:false:unsupported:-25205:unsupported\n",
+            b"",
+        );
+        assert_eq!((q.state, q.warning.is_none(), q.answered), (0, true, true));
+        // A refusal warns naming the caption; the read that did
+        // land still counts.
+        let q = window_state_query_outcome(
+            "Admin Console",
+            ok,
+            b"state:true:unsupported:-1743:Not authorized\n",
+            b"",
+        );
+        assert_eq!(q.state, 1);
+        let msg = q.warning.expect("refusal warns");
+        assert!(msg.contains("\"Admin Console\""), "{msg}");
+        assert!(msg.contains("-1743"), "{msg}");
+        // Script-level failure / unfinished run refuse too.
+        for status in [Some((false, "exit status: 1")), None] {
+            let q = window_state_query_outcome("Doc", status, b"", b"denied\n");
+            assert_eq!(q.state, 0);
+            assert!(q.warning.is_some(), "{status:?}");
+            assert!(!q.answered);
+        }
+    }
+
+    #[test]
+    fn window_leg_applied_half_is_not_masked_by_unsupported_half() {
+        // Normal-state restore writes two attributes: one landing
+        // and the other reporting an unsupported code is an
+        // applied leg (re-arms), not a silent unsupported one.
+        let ok = Some((true, "exit status: 0"));
+        assert_eq!(
+            window_leg_outcome(
+                "move window",
+                "Doc",
+                ok,
+                b"applied-error:-25205:unsupported\n",
+                b""
+            ),
+            WindowLegOutcome::Applied
+        );
+        // But a real refusal on the other half still warns.
+        assert!(matches!(
+            window_leg_outcome(
+                "move window",
+                "Doc",
+                ok,
+                b"applied-error:-1743:Not authorized\n",
+                b""
+            ),
             WindowLegOutcome::Refused(_)
         ));
     }
