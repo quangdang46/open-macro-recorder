@@ -7,6 +7,34 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-27 (merged head
+  17957278, targeted green `-j1` flock on merged head:
+  engine lib hotkey_export_plan 2/0, app lib
+  describe+file_assoc 31/0; slice-level fail-first both,
+  Windows engine+app cross-check pass, app lib 393/0):
+  the launcher-hotkey registry peer export deleted only
+  rows 1..255 before writing while the store cap is
+  4096, so shrinking past 255 left a stale tail that a
+  later regrowth made contiguous and import resurrected
+  deleted hotkeys, and a failed export destroyed the
+  peer into a silently-accepted prefix; export now
+  writes current rows first (each row's key value last,
+  the import commit marker), then deletes every present
+  stale Hotkey row beyond the count. File association
+  now writes the prog-id icon/open command before
+  pointing `.mcr` at it. Scheduler calendar edges
+  (monthly 29-31, Feb 29, hourly non-divisors, past
+  OneTime, 24:00, DST) were verified already pinned/
+  honestly refused on all backends; the one defect was
+  `describe()` quoting the raw store time/interval
+  ("Daily at 25:99", "Every 0h 90m") instead of the
+  effective clamped/normalised values it fires with.
+  Residuals: registry exports still best-effort and not
+  crash-transactional (license/recent swallowed-error
+  resurrection windows), real Windows registry /
+  launchd / schtasks calendar semantics DOC-20;
+  maintainer decisions, glyph/halftone oracle.
+
+- Two more audit slices merged 2026-12-27 (merged head
   e911307e, targeted green `-j1` flock on merged head:
   engine lib trial+license+macos_open+pin+spawn+launcher
   46/0; slice-level fail-first both, Windows/macOS engine
