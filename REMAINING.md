@@ -7,6 +7,40 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-27 (merged head
+  9d377989, targeted green `-j1` flock Xvfb on merged head:
+  ui lib overwrite_confirm/save_pick 5/0, engine lib
+  linux_window_dead_error_codes 1/0 + Xvfb geometry
+  dead/malformed-extents 1/1): a dangling-symlink save
+  pick (macro Save As, compile-to-EXE, COPY FILE browse,
+  incl. appended-default-extension) created its
+  differently-named target with no prompt; it now
+  confirms naming the target to be created on every
+  platform, plain paths and existing-target symlinks
+  unchanged. Linux dead-window geometry: GetGeometry on
+  a window that died after matching fails BadDrawable,
+  not BadWindow, so MOVE-probe disappeared and
+  foreground-rect clean-withhold legs were unreachable
+  and reported could-not-read instead; both codes now
+  count as dead. Present-but-malformed
+  _NET_FRAME_EXTENTS (short list / wrong format)
+  silently collapsed to the client rect; it now travels
+  as a warn-once failure on foreground + probe surfaces
+  (other CARD32 property reads likewise surface
+  malformed format), absent extents stay clean.
+  Residuals: symlinked parent directory not named
+  (CLI parity, prompting would hit routine symlinked
+  dirs); compile CLI `-o` dangling symlink creates its
+  target unprompted (explicitly typed path);
+  translate_coordinates same_screen=false unguarded/
+  untested (unreachable via per-root paths as audited);
+  probe-disappeared race not deterministically
+  interleaved (legs live-proven individually); real
+  Windows/macOS/Linux desktop and native-picker runtime
+  unverified (DOC-20); full ui lib suite not run
+  (targeted only); maintainer decisions, glyph/halftone
+  oracle.
+
+- Two more audit slices merged 2026-12-27 (merged head
   911d4d8e, targeted green `-j1` flock on merged head:
   engine lib linux re-arm family 4/0, app lib
   compiled_exe_reader_cap/capped 3/0, ui lib
