@@ -227,12 +227,9 @@ fn file_arg_index(raw: &[OsString]) -> usize {
     // a second `--` is a positional file named `--` (and a second
     // `-psn_…` is not the injected argument), so it must reach
     // `unknown_arg` instead of being silently swallowed.
-    // Byte-wise prefix/suffix checks: a non-UTF-8 file name must
-    // be classified without lossy conversion.
     let mut i = 0;
     if let Some(a) = raw.get(i) {
-        let bytes = a.as_encoded_bytes();
-        if bytes.starts_with(b"-psn_") && !bytes.ends_with(b".mcr") {
+        if a.as_encoded_bytes().starts_with(b"-psn_") && !ends_with_mcr_suffix(a) {
             i += 1;
         }
     }
@@ -411,6 +408,23 @@ pub fn env_args_lossy() -> impl Iterator<Item = String> {
     std::env::args_os().map(|a| a.to_string_lossy().into_owned())
 }
 
+/// `EndsWith(".mcr")` (CurrentCulture, case-sensitive:
+/// collation-ignorable chars are skipped, so `"x.m\u{AD}cr"` and
+/// `"x.mcr\u{200B}"` match while `"X.MCR"` does not) for an
+/// argument that may be non-UTF-8. The lossy view is used for
+/// CLASSIFICATION ONLY — the path itself stays `OsString`
+/// verbatim everywhere it is opened or forwarded. It classifies
+/// exactly: valid UTF-8 (the ASCII suffix and any ignorable
+/// chars included) survives lossy decoding unchanged, and each
+/// invalid byte sequence becomes U+FFFD, a significant character
+/// that is neither ignorable nor part of `.mcr` — so a non-UTF-8
+/// stem keeps the culture rules its UTF-8 twin gets, instead of
+/// falling back to a raw byte-suffix check that rejected
+/// ignorable-carrying names as unknown arguments.
+fn ends_with_mcr_suffix(arg: &OsStr) -> bool {
+    eng::primitives::culture_ends_with(&arg.to_string_lossy(), ".mcr")
+}
+
 /// Parse `args` (typically `std::env::args_os().skip(1)`). Path
 /// arguments stay `OsString` verbatim; only the exact-match flag
 /// checks compare against ASCII spellings, which a non-UTF-8
@@ -426,19 +440,12 @@ where
         .collect();
 
     // `CmdArgsList[1].EndsWith(".mcr")` — first arg only,
-    // case-sensitive, culture-aware (CurrentCulture: collation-ignorable
-    // chars are skipped, so `"x.m\u{AD}cr"` matches). The culture
-    // check needs text; a non-UTF-8 name falls back to the exact
-    // ASCII `.mcr` byte suffix (the suffix itself is ASCII, so a
-    // non-UTF-8 stem still classifies correctly).
+    // case-sensitive, culture-aware (see [`ends_with_mcr_suffix`]).
     // `Replace("\"", "")` happens at the LoadFile call site, so the raw arg
     // keeps its quotes for the EndsWith check.
     let file = raw
         .get(file_arg_index(&raw))
-        .filter(|a| match a.to_str() {
-            Some(text) => eng::primitives::culture_ends_with(text, ".mcr"),
-            None => a.as_encoded_bytes().ends_with(b".mcr"),
-        })
+        .filter(|a| ends_with_mcr_suffix(a))
         .map(|a| remove_quote_chars(a));
 
     // Headless: `args[0] == "--play"` and a second argument exists
@@ -1411,6 +1418,48 @@ mod tests {
         let a = parse_cli_args([bad.clone()]);
         assert_eq!(a.unknown_arg(), Some(bad.as_os_str()));
         assert_eq!(a.file, None);
+    }
+
+    /// The culture-aware `.mcr` suffix check must not stop applying
+    /// just because the stem is non-UTF-8: a name carrying a
+    /// collation-ignorable in/after the suffix (`x.mcr<ZWSP>`,
+    /// `x.m<SHY>cr`) opens when the stem is UTF-8, so its
+    /// non-UTF-8 twin must open too instead of landing in the
+    /// unknown-argument usage error — and a `-psn_…` spelling of
+    /// such a name is a real file, not the LaunchServices
+    /// argument to silently swallow. An invalid byte after the
+    /// suffix is significant, not ignorable, and the check stays
+    /// case-sensitive.
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_mcr_suffix_keeps_culture_ignorable_rules() {
+        use std::os::unix::ffi::OsStringExt;
+        // ZWSP (U+200B) after the suffix, soft hyphen (U+00AD)
+        // inside it — both collation-ignorable.
+        for raw in [
+            OsString::from_vec(b"/tmp/bad-\xff.mcr\xe2\x80\x8b".to_vec()),
+            OsString::from_vec(b"bad-\xff.m\xc2\xadcr".to_vec()),
+            OsString::from_vec(b"-psn_bad-\xff.mcr\xe2\x80\x8b".to_vec()),
+        ] {
+            let a = parse_cli_args([raw.clone()]);
+            assert_eq!(a.file.as_deref(), Some(raw.as_os_str()), "{raw:?}");
+            assert_eq!(a.unknown_arg(), None, "{raw:?}");
+        }
+        // Forwarding keeps the exact bytes, ignorable included.
+        let raw = OsString::from_vec(b"/tmp/bad-\xff.mcr\xe2\x80\x8b".to_vec());
+        let a = parse_cli_args([raw.clone()]);
+        assert_eq!(a.forwarded_file_arg(), Some(PathBuf::from(&raw)));
+        // An invalid byte after `.mcr` is a significant character,
+        // not an ignorable: still not a macro file argument.
+        let bad = OsString::from_vec(b"bad-\xff.mcr\xff".to_vec());
+        let a = parse_cli_args([bad.clone()]);
+        assert_eq!(a.file, None);
+        assert_eq!(a.unknown_arg(), Some(bad.as_os_str()));
+        // Case-sensitive even with an ignorable tail.
+        let upper = OsString::from_vec(b"bad-\xff.MCR\xe2\x80\x8b".to_vec());
+        let a = parse_cli_args([upper.clone()]);
+        assert_eq!(a.file, None);
+        assert_eq!(a.unknown_arg(), Some(upper.as_os_str()));
     }
 
     #[test]
