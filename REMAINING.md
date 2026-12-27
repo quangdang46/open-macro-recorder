@@ -7,6 +7,28 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-27 (merged head
+  2ea60ace, targeted green `-j1` flock on merged head:
+  engine lib pause_held 3/0, app compile bin
+  dangling_output_link 1/0, app lib compile_output 8/0;
+  slice-level fail-first both, engine recording:: 94/0
+  and compile bin 38/0 at slice level): recording stop
+  paired pause-held holders keys-first then buttons, so
+  a modifier-drag released during pause played back
+  releasing the modifier before the button and the drop
+  lost its modifier; synthesized releases now emit in
+  reverse press order. Compile output guard stat'ed only
+  the typed `-o` parent, so a dangling output symlink
+  into a nonexistent directory prompted "create it?" and
+  failed only after confirmation (a symlink loop failed
+  after the template read with no prompt); the guard now
+  resolves the link target and checks its parent first,
+  covering CLI, UI picker and compile re-check.
+  Residuals: dangling-link target name Windows-mangling
+  (ADS/reserved/trailing dot) checked only on the typed
+  path, real Windows/macOS symlink behaviour DOC-20;
+  maintainer decisions, glyph/halftone oracle.
+
+- Two more audit slices merged 2026-12-27 (merged head
   2d79ac85, targeted green `-j1` flock on merged head:
   engine lib peer_/license/recent 73/0, engine
   settings_edges 9/0; slice-level fail-first, Windows
