@@ -2076,7 +2076,7 @@ pub fn play_payload_with_before_playback(payload: &str, before_playback: impl Fn
 ///
 /// | behaviour | plain `.mcr` (`RawMcr`) | compiled exe / `.mcrpack` |
 /// |---|---|---|
-/// | settings | recorder's FULL persisted settings, like `--play` | extp-isolated: only `playback_speed` + `playback_ignore_timeouts` from `settings.json`, hotkeys from the trailer (or zeroed) |
+/// | settings | recorder's FULL persisted settings, like `--play` | extp-isolated: only `playback_speed` + `playback_ignore_timeouts` (+ the local accessibility `ui_scale_percent` for the strip/prompt windows) from `settings.json`, hotkeys from the trailer (or zeroed) |
 /// | empty macro | exit 1 (`Empty macro.`), like `--play` | exit 0 (extp has no empty check) |
 /// | parse failure | exit 1 | exit 1 on malformed lines (APP-4 — corrupt payload plays nothing); unknown lines still skipped |
 ///
@@ -2293,6 +2293,76 @@ pub(crate) fn play_payload_source_headless_with(
     )
 }
 
+/// Playback settings for one runner payload: the recorder's full
+/// persisted settings for a plain `.mcr`, the isolated compiled-exe
+/// set (local speed/timeout keys plus the embedded trailer) for a
+/// compiled exe / `.mcrpack`. Split out of `play_payload_impl` so
+/// the isolation contract is unit-testable without a display.
+fn runner_settings(
+    source: PayloadSource,
+    user: &eng::Settings,
+    trailer_line: Option<&str>,
+) -> eng::Settings {
+    // Specified `extp_etl` `Settings`: every playback field is a fixed
+    // const/default EXCEPT `SpeedCoefficient`, which the static ctor
+    // computes from the registry `PlaybackSpeed` +
+    // `PlaybackIgnoreTimeouts` values only. The Rust equivalent of that
+    // registry read is `settings.json`, so copy just those keys onto
+    // a default `Settings` — the recorder's other mutable settings
+    // (NumberOfPlaybacks, PauseOnMouse, DontRestore…) must NOT leak into
+    // a compiled exe.
+    //
+    // A plain `.mcr` played through the runner is the SAME recorder
+    // macro `--play` runs (cli.rs), so it does NOT get the compiled-exe
+    // isolation: it uses the recorder's full persisted settings,
+    // exactly like `play_text_headless`. Only compiled exes and
+    // `.mcrpack`s (compiled artifacts) get the extp isolation below.
+    let mut settings = match source {
+        PayloadSource::RawMcr => user.clone(),
+        _ => eng::Settings {
+            playback_speed: user.playback_speed,
+            playback_ignore_timeouts: user.playback_ignore_timeouts,
+            // Accessibility scale has no compiled-exe counterpart and
+            // is not playback semantics: the strip/prompt windows this
+            // process creates scale from the engine settings
+            // (`apply_ui_scale` below), so carry the local value or a
+            // compiled exe silently opens at native scale while every
+            // other window honours UiScalePercent.
+            ui_scale_percent: user.ui_scale_percent,
+            ..Default::default()
+        },
+    };
+    if source == PayloadSource::RawMcr {
+        // No trailer under RawMcr — `load_settings()` above already
+        // supplies the recorder's hotkeys (a stray `abortkey=` line in
+        // the file is an unknown command, not a trailer).
+    } else if let Some(line) = trailer_line {
+        // `extp_etl` `Settings` static ctor + `ReadSettings` start from
+        // `(Keys)0`/`None` and set all six fields unconditionally — a
+        // partial trailer must not inherit the recorder's Q+Ctrl/P+Ctrl
+        // defaults `Settings::default()` carries.
+        settings.abort_play_key = 0;
+        settings.pause_play_key = 0;
+        settings.abort_play_key_mod = eng::HotkeyModifiers(0);
+        settings.pause_play_key_mod = eng::HotkeyModifiers(0);
+        eng::apply_compiled_exe_trailer(&mut settings, line);
+    } else {
+        // `extp_etl` `Settings` static ctor sets AbortPlayKey/PausePlayKey
+        // to `(Keys)0` — a trailer-less compiled payload registers NO
+        // playback hotkeys, unlike the recorder defaults
+        // `Settings::default()` carries. (A plain `.mcr` never reaches
+        // this branch — it uses the full recorder settings above.)
+        settings.abort_play_key = 0;
+        settings.pause_play_key = 0;
+        // `extp_etl` `HotkeyModifiers.None` (0) — the key-0 chords can't
+        // register anyway, but zero the flags for exactness.
+        settings.abort_play_key_mod = eng::HotkeyModifiers(0);
+        settings.pause_play_key_mod = eng::HotkeyModifiers(0);
+    }
+
+    settings
+}
+
 fn play_payload_impl(
     payload: &str,
     source: PayloadSource,
@@ -2428,56 +2498,8 @@ fn play_payload_impl(
     // none of its side effects.
     before_playback();
 
-    // Specified `extp_etl` `Settings`: every playback field is a fixed
-    // const/default EXCEPT `SpeedCoefficient`, which the static ctor
-    // computes from the registry `PlaybackSpeed` +
-    // `PlaybackIgnoreTimeouts` values only. The Rust equivalent of that
-    // registry read is `settings.json`, so copy just those two keys onto
-    // a default `Settings` — the recorder's other mutable settings
-    // (NumberOfPlaybacks, PauseOnMouse, DontRestore…) must NOT leak into
-    // a compiled exe.
-    //
-    // A plain `.mcr` played through the runner is the SAME recorder
-    // macro `--play` runs (cli.rs), so it does NOT get the compiled-exe
-    // isolation: it uses the recorder's full persisted settings,
-    // exactly like `play_text_headless`. Only compiled exes and
-    // `.mcrpack`s (compiled artifacts) get the extp isolation below.
     let user = eng::load_settings();
-    let mut settings = match source {
-        PayloadSource::RawMcr => user.clone(),
-        _ => eng::Settings {
-            playback_speed: user.playback_speed,
-            playback_ignore_timeouts: user.playback_ignore_timeouts,
-            ..Default::default()
-        },
-    };
-    if source == PayloadSource::RawMcr {
-        // No trailer under RawMcr — `load_settings()` above already
-        // supplies the recorder's hotkeys (a stray `abortkey=` line in
-        // the file is an unknown command, not a trailer).
-    } else if let Some(line) = &trailer_line {
-        // `extp_etl` `Settings` static ctor + `ReadSettings` start from
-        // `(Keys)0`/`None` and set all six fields unconditionally — a
-        // partial trailer must not inherit the recorder's Q+Ctrl/P+Ctrl
-        // defaults `Settings::default()` carries.
-        settings.abort_play_key = 0;
-        settings.pause_play_key = 0;
-        settings.abort_play_key_mod = eng::HotkeyModifiers(0);
-        settings.pause_play_key_mod = eng::HotkeyModifiers(0);
-        eng::apply_compiled_exe_trailer(&mut settings, line);
-    } else {
-        // `extp_etl` `Settings` static ctor sets AbortPlayKey/PausePlayKey
-        // to `(Keys)0` — a trailer-less compiled payload registers NO
-        // playback hotkeys, unlike the recorder defaults
-        // `Settings::default()` carries. (A plain `.mcr` never reaches
-        // this branch — it uses the full recorder settings above.)
-        settings.abort_play_key = 0;
-        settings.pause_play_key = 0;
-        // `extp_etl` `HotkeyModifiers.None` (0) — the key-0 chords can't
-        // register anyway, but zero the flags for exactness.
-        settings.abort_play_key_mod = eng::HotkeyModifiers(0);
-        settings.pause_play_key_mod = eng::HotkeyModifiers(0);
-    }
+    let settings = runner_settings(source, &user, trailer_line.as_deref());
 
     // The platform host is created only now — after the parse/empty
     // checks and the playback lock — so a refused or malformed run
@@ -3584,6 +3606,51 @@ mod tests {
         assert_eq!(payload.matches("DELAY : 1").count(), TRIAL_COMMAND_LIMIT);
         assert!(payload.contains("abortkey="));
         std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    #[test]
+    fn runner_settings_compiled_keeps_local_ui_scale_and_trailer_options() {
+        // The compiled runner's strip/prompt windows are scaled from
+        // the engine settings (`apply_ui_scale(&engine.settings())`),
+        // so the isolated compiled-exe settings must carry the local
+        // accessibility scale — otherwise a compiled exe always opens
+        // at native scale however the user set UiScalePercent, while
+        // the same macro as a plain `.mcr` scales. The embedded
+        // trailer still decides hideplaybox/blockinput/hotkeys, and
+        // unrelated recorder playback settings stay isolated.
+        let mut user = eng::Settings::default();
+        user.ui_scale_percent = 150;
+        user.playback_speed = 9;
+        user.playback_ignore_timeouts = true;
+        user.number_of_playbacks = 7;
+        user.pause_on_mouse = true;
+        user.play_rec_forms_on_the_right = true;
+        user.hide_play_wnd = true;
+        user.block_input_on_playback = false;
+        let trailer =
+            "abortkey=81;abortkeymod=2;pausekey=80;pausekeymod=2;hideplaybox=0;blockinput=1";
+        for source in [PayloadSource::CompiledExe, PayloadSource::RawMcrPack] {
+            let s = runner_settings(source, &user, Some(trailer));
+            assert_eq!(s.ui_scale_percent, 150, "{source:?}");
+            assert_eq!(s.playback_speed, 9, "{source:?}");
+            assert!(s.playback_ignore_timeouts, "{source:?}");
+            assert!(!s.hide_play_wnd, "{source:?}: trailer wins");
+            assert!(s.block_input_on_playback, "{source:?}: trailer wins");
+            assert_eq!(s.abort_play_key, 81, "{source:?}");
+            assert_eq!(s.number_of_playbacks, 1, "{source:?}: isolated");
+            assert!(!s.pause_on_mouse, "{source:?}: isolated");
+            assert!(!s.play_rec_forms_on_the_right, "{source:?}: isolated");
+        }
+        // Trailer-less compiled payload: no hotkeys, scale still local.
+        let s = runner_settings(PayloadSource::CompiledExe, &user, None);
+        assert_eq!(s.ui_scale_percent, 150);
+        assert_eq!(s.abort_play_key, 0);
+        assert_eq!(s.pause_play_key, 0);
+        // Plain `.mcr`: full persisted settings, trailer ignored.
+        let s = runner_settings(PayloadSource::RawMcr, &user, Some(trailer));
+        assert_eq!(s.ui_scale_percent, 150);
+        assert_eq!(s.number_of_playbacks, 7);
+        assert!(s.hide_play_wnd);
     }
 
     #[test]
