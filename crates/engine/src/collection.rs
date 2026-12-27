@@ -189,6 +189,17 @@ pub struct MacroCommandsCollection {
     /// only. A nested PLAY MACRO re-anchors to the child file's own
     /// folder during expansion, whatever this holds.
     play_macro_base_dir: Option<PathBuf>,
+    /// Canonicalised containing macro file, when the surface named
+    /// one and it exists — seeds the PLAY MACRO cycle guard's
+    /// import stack in `add`, so a macro playing itself (or a
+    /// child playing the top-level macro back) truncates at the
+    /// row that closes the cycle instead of inlining the
+    /// top-level body a second time. `None` when no file was
+    /// named (unsaved document, payload text) or it cannot be
+    /// canonicalised (deleted since load): a PLAY MACRO naming
+    /// that same missing file then keeps the silent
+    /// optional-child behaviour.
+    play_macro_anchor_key: Option<PathBuf>,
 }
 
 impl Default for MacroCommandsCollection {
@@ -210,6 +221,7 @@ impl MacroCommandsCollection {
             play_macro_truncation_warned: false,
             play_macro_nul_warned: false,
             play_macro_base_dir: None,
+            play_macro_anchor_key: None,
         }
     }
 
@@ -236,17 +248,23 @@ impl MacroCommandsCollection {
     /// CWD-only resolution (unsaved document).
     pub fn set_play_macro_base_dir(&mut self, dir: Option<PathBuf>) {
         self.play_macro_base_dir = dir;
+        // A folder alone names no top-level file, so it seeds no
+        // cycle-guard entry.
+        self.play_macro_anchor_key = None;
     }
 
     /// [`Self::set_play_macro_base_dir`] from the containing macro
     /// file's path. A bare file name (no folder part) anchors
     /// nowhere: its folder IS the CWD, which the fallback already
-    /// covers.
+    /// covers. The file itself is also remembered (canonicalised,
+    /// when it exists) as the cycle guard's seed — see
+    /// `play_macro_anchor_key`.
     pub fn set_play_macro_anchor_file(&mut self, file: Option<&Path>) {
         self.play_macro_base_dir = file
             .and_then(|f| f.parent())
             .filter(|d| !d.as_os_str().is_empty())
             .map(Path::to_path_buf);
+        self.play_macro_anchor_key = file.and_then(|f| std::fs::canonicalize(f).ok());
     }
 
     /// `new MacroCommandsCollection(playbackForm, cmds)` —
@@ -259,6 +277,7 @@ impl MacroCommandsCollection {
         c.parser = self.parser.clone();
         c.message_handler = self.message_handler.clone();
         c.play_macro_base_dir = self.play_macro_base_dir.clone();
+        c.play_macro_anchor_key = self.play_macro_anchor_key.clone();
         for command in commands {
             c.add(command.clone());
         }
@@ -277,6 +296,7 @@ impl MacroCommandsCollection {
         let mut c = MacroCommandsCollection::new();
         c.parser = self.parser.clone();
         c.play_macro_base_dir = self.play_macro_base_dir.clone();
+        c.play_macro_anchor_key = self.play_macro_anchor_key.clone();
         c.set_message_handler(handler);
         for command in commands {
             c.add(command.clone());
@@ -296,7 +316,13 @@ impl MacroCommandsCollection {
     /// recursively inlines PLAY MACRO files with `#ext<N>` suffixes.
     pub fn add(&mut self, command: SharedCommand) {
         let base_dir = self.play_macro_base_dir.clone();
-        self.add_inner(command, 0, &mut Vec::new(), base_dir);
+        // Seed the import stack with the top-level macro file:
+        // it is already being played, so a PLAY MACRO row naming
+        // it (directly, or back from a child) is a cycle, not a
+        // fresh child. Seeding per `add` keeps a later top-level
+        // row playing the same child a fresh expansion.
+        let mut import_stack: Vec<PathBuf> = self.play_macro_anchor_key.iter().cloned().collect();
+        self.add_inner(command, 0, &mut import_stack, base_dir);
     }
 
     /// Recursion depth cap for PLAY MACRO inlining — the specified recurses
@@ -394,7 +420,7 @@ impl MacroCommandsCollection {
                 if import_stack.iter().any(|p| p == &key) {
                     self.warn_play_macro_truncated(
                         &path.to_string_lossy(),
-                        "it is already being played by an outer PLAY MACRO (a cycle)",
+                        "it is already being played (a cycle)",
                     );
                     return;
                 }
@@ -2296,6 +2322,65 @@ mod poison_tests {
         doc.set_inline_play_macro(true);
         doc.add(play("child.mcr"));
         assert_eq!(doc.len(), 2);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn play_macro_cycle_back_to_top_level_file_is_truncated() {
+        // Regression: the cycle guard only tracked files reached
+        // through a PLAY MACRO row, so the top-level macro itself
+        // was not on the import stack. A macro playing itself (or
+        // a child playing the top-level macro back) inlined the
+        // top-level body a second time — its side effects ran
+        // twice — before the guard noticed the cycle one level
+        // deeper. The anchored top-level file seeds the stack, so
+        // the cycle truncates at the row that closes it.
+        let root = anchor_temp_dir("top-cycle");
+        write_macro(
+            &root.join("main.mcr"),
+            "PLAY MACRO : main.mcr\nLABEL : body\n",
+        );
+        write_macro(&root.join("a.mcr"), "PLAY MACRO : b.mcr\nLABEL : in-a\n");
+        write_macro(&root.join("b.mcr"), "PLAY MACRO : a.mcr\nLABEL : in-b\n");
+
+        // Self-reference: the top-level rows are PLAY MACRO + LABEL;
+        // the PLAY MACRO row must not inline the file again.
+        let warnings = Arc::new(Mutex::new(Vec::new()));
+        let w = warnings.clone();
+        let mut c = real_parser_collection();
+        c.set_message_handler(move |msg| w.lock().unwrap().push(msg.to_string()));
+        c.set_play_macro_anchor_file(Some(&root.join("main.mcr")));
+        c.add(play("main.mcr"));
+        c.add(label("body"));
+        assert_eq!(c.len(), 2, "{:?}", c.to_lines());
+        assert_eq!(c.imported_commands_counter(), 0);
+        {
+            let w = warnings.lock().unwrap();
+            assert_eq!(w.len(), 1, "{w:?}");
+            assert!(w[0].contains("cycle"), "{}", w[0]);
+        }
+
+        // Mutual recursion from the top: a plays b, b plays a back.
+        // b inlines once; its PLAY MACRO a row is kept but not
+        // expanded, so a's body runs only as the top-level rows.
+        let mut c = real_parser_collection();
+        c.set_play_macro_anchor_file(Some(&root.join("a.mcr")));
+        c.add(play("b.mcr"));
+        c.add(label("in-a"));
+        // 0 PLAY b, 1 PLAY a (kept, cycle), 2 LABEL in-b#ext1,
+        // 3 LABEL in-a.
+        assert_eq!(c.len(), 4, "{:?}", c.to_lines());
+        assert!(c.label_index("in-b#ext1#1\0").is_some());
+        assert_eq!(c.label_index("in-a"), Some(3));
+        assert_eq!(c.imported_commands_counter(), 2);
+
+        // Seeding is per top-level row, not a visited set: playing
+        // the same child again from a later top-level row still
+        // inlines it again.
+        c.add(play("b.mcr"));
+        assert_eq!(c.len(), 7, "{:?}", c.to_lines());
+        assert!(c.label_index("in-b#ext2#2\0").is_some());
 
         let _ = std::fs::remove_dir_all(&root);
     }
