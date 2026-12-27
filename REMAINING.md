@@ -6,6 +6,27 @@ verified on the target platform.
 
 ## Snapshot (2026-12-17)
 
+- Two more audit slices merged 2026-12-28 (merged head
+  de462252, targeted green `-j1` flock on merged head:
+  engine lib wait_/clipboard 222/0, 9 ignored;
+  slice-level fail-first both): a pause landing during
+  a slow WAIT FOR WINDOW/PROCESS poll (or WAIT FOR
+  CURSOR query) was only noticed after the poll
+  answered, so the wait could expire or complete
+  behind the Paused status instead of freezing; it
+  now re-enters the freeze and re-polls on resume,
+  stop still wins. INCREMENT CLIPBOARD and REPEAT
+  count-from-clipboard reported an unreadable
+  clipboard (locked, no backend, undecodable) as
+  "does not contain an integer"; a failed read now
+  warns as a read failure under its own keys,
+  re-armed by the next landed read. Residuals:
+  sub-millisecond pause window before WAIT FOR
+  WINDOW's blank-caption/regex side effects, X11
+  invalid-UTF8 aborting format fallback, Linux/macOS
+  text-only clipboard snapshot, real desktop DOC-20;
+  maintainer decisions, glyph/halftone oracle.
+
 - Two more audit slices merged 2026-12-27 (merged head
   48fd8819, targeted green `-j1` flock on merged head:
   engine lib play_macro 28/0, ui bin openrecorder +
