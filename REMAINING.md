@@ -7,6 +7,27 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-28 (merged head
+  c66e51e8, targeted green `-j1` flock on merged head:
+  engine lib repeat_ 40/0, app lib
+  schtasks_xml_mismatch 2/0; slice-level fail-first
+  both): a stop landing while the REPEAT
+  prompt-for-count dialog was open still resolved the
+  answer afterwards, rewriting the displayed/saved
+  repeat_count for an already-aborted run; the prompt
+  arm now re-checks stop like the clipboard arm and
+  keeps the previous count. The Windows scheduler
+  dedup gate short-circuited on a stale applied-spec
+  marker without probing the installed task, so a
+  task the user disabled in Task Scheduler was
+  silently re-enabled by the startup heal after an
+  exe move or entry edit; disabled now wins over a
+  stale marker, matching Linux/macOS. Residuals:
+  real-Windows disabled-task gate verification
+  (DOC-20), disabled stale entries probed once per
+  startup, real desktop DOC-20; maintainer
+  decisions, glyph/halftone oracle.
+
+- Two more audit slices merged 2026-12-28 (merged head
   de462252, targeted green `-j1` flock on merged head:
   engine lib wait_/clipboard 222/0, 9 ignored;
   slice-level fail-first both): a pause landing during
