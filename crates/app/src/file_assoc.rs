@@ -37,6 +37,7 @@
 //! mime package or picking another default in their desktop
 //! environment — the same residue the Windows HKCU keys leave.
 
+use std::ffi::OsString;
 use std::io;
 use std::path::Path;
 
@@ -53,19 +54,76 @@ pub const MCR_EXTENSION: &str = ".mcr";
 /// `\\?\UNC\server\share` maps back to `\\server\share` — stripping
 /// only `\\?\` would leave `UNC\server\share`, which Explorer cannot
 /// open.
-fn registry_exe_path(exe: &Path) -> String {
-    let s = exe.display().to_string();
-    if let Some(rest) = s.strip_prefix("\\\\?\\UNC\\") {
-        return format!("\\\\{rest}");
+fn registry_exe_path(exe: &Path) -> OsString {
+    // The value stays an `OsString` end to end: registry strings
+    // are UTF-16 and can carry the exact exe path, including an
+    // install folder whose name contains unpaired surrogates
+    // (legal on NTFS, not representable in UTF-8). Formatting via
+    // `display()` lossy-mangled such a path to U+FFFD, so the
+    // association registered a command for a program that does
+    // not exist while reporting success — and every launch
+    // rewrote the same dead value. `winreg` encodes an
+    // `OsString` with `encode_wide`, preserving those units.
+    strip_verbatim_prefix(exe.as_os_str())
+}
+
+/// Strip a leading verbatim prefix at the native string-unit
+/// level (wide units on Windows, bytes on Unix) so the remainder
+/// is preserved exactly, whatever it contains.
+#[cfg(windows)]
+fn strip_verbatim_prefix(exe: &std::ffi::OsStr) -> OsString {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    let wide: Vec<u16> = exe.encode_wide().collect();
+    const UNC: &[u16] = &[
+        b'\\' as u16,
+        b'\\' as u16,
+        b'?' as u16,
+        b'\\' as u16,
+        b'U' as u16,
+        b'N' as u16,
+        b'C' as u16,
+        b'\\' as u16,
+    ];
+    const VERBATIM: &[u16] = &[b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16];
+    if let Some(rest) = wide.strip_prefix(UNC) {
+        let mut out = vec![b'\\' as u16, b'\\' as u16];
+        out.extend_from_slice(rest);
+        return OsString::from_wide(&out);
     }
-    s.strip_prefix("\\\\?\\").map(str::to_string).unwrap_or(s)
+    if let Some(rest) = wide.strip_prefix(VERBATIM) {
+        return OsString::from_wide(rest);
+    }
+    exe.to_os_string()
+}
+
+#[cfg(unix)]
+fn strip_verbatim_prefix(exe: &std::ffi::OsStr) -> OsString {
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    let bytes = exe.as_bytes();
+    if let Some(rest) = bytes.strip_prefix(b"\\\\?\\UNC\\".as_slice()) {
+        let mut out = b"\\\\".to_vec();
+        out.extend_from_slice(rest);
+        return OsString::from_vec(out);
+    }
+    if let Some(rest) = bytes.strip_prefix(b"\\\\?\\".as_slice()) {
+        return OsString::from_vec(rest.to_vec());
+    }
+    exe.to_os_string()
+}
+
+#[cfg(not(any(windows, unix)))]
+fn strip_verbatim_prefix(exe: &std::ffi::OsStr) -> OsString {
+    exe.to_os_string()
 }
 
 /// `DefaultIcon` value: the quoted exe path followed by the icon
 /// index. Quoting keeps install folders containing spaces parseable
 /// (and matches what the installer writes before first launch).
-pub fn icon_value(exe: &Path) -> String {
-    format!("\"{}\",0", registry_exe_path(exe))
+pub fn icon_value(exe: &Path) -> OsString {
+    let mut value = OsString::from("\"");
+    value.push(registry_exe_path(exe));
+    value.push("\",0");
+    value
 }
 
 /// `shell\open\command` value: the quoted exe path followed by the
@@ -73,8 +131,11 @@ pub fn icon_value(exe: &Path) -> String {
 /// value is rewritten on every launch, overwriting the installer's
 /// quoted command, and an unquoted path containing spaces makes
 /// Explorer split it and fail to find the program.
-pub fn open_command_value(exe: &Path) -> String {
-    format!("\"{}\" \"%1\"", registry_exe_path(exe))
+pub fn open_command_value(exe: &Path) -> OsString {
+    let mut value = OsString::from("\"");
+    value.push(registry_exe_path(exe));
+    value.push("\" \"%1\"");
+    value
 }
 
 /// Register `.mcr` -> `exe`. On Windows this performs the same HKCU writes
@@ -211,6 +272,9 @@ pub fn desktop_exec_quote(arg: &str) -> String {
 /// (single file argument, freedesktop spec) — like the quoted Windows
 /// `open_command_value`, an unquoted Linux `Exec` with spaces
 /// would split the path and break the association outright.
+/// The desktop entry is UTF-8, so `exe` must be valid UTF-8:
+/// [`register_linux_association`] rejects a non-UTF-8 exe before
+/// writing anything rather than registering a lossy path here.
 #[cfg(target_os = "linux")]
 pub fn desktop_exec_value(exe: &Path) -> String {
     format!("{} %f", desktop_exec_quote(&exe.display().to_string()))
@@ -879,6 +943,69 @@ mod tests {
         // leading prefix is.
         let exe2 = Path::new("C:\\dir\\\\?\\file.exe");
         assert_eq!(icon_value(exe2), "\"C:\\dir\\\\?\\file.exe\",0");
+    }
+
+    /// Registry strings are UTF-16 and can carry the exact exe
+    /// path even when it is not valid UTF-8 (an install folder
+    /// with unpaired surrogates on Windows). The values must
+    /// preserve those units instead of lossy-mangling them to
+    /// U+FFFD, which registered a dead command while reporting
+    /// success. Exercised with non-UTF-8 bytes on Unix; the
+    /// Windows wide-unit path shares the same construction.
+    #[cfg(unix)]
+    #[test]
+    fn registry_values_preserve_non_utf8_exe_path() {
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+        let exe = Path::new(std::ffi::OsStr::from_bytes(
+            b"C:\\bad-\xff\\openrecorder.exe",
+        ));
+        assert_eq!(
+            icon_value(exe),
+            OsString::from_vec(b"\"C:\\bad-\xff\\openrecorder.exe\",0".to_vec())
+        );
+        assert_eq!(
+            open_command_value(exe),
+            OsString::from_vec(b"\"C:\\bad-\xff\\openrecorder.exe\" \"%1\"".to_vec())
+        );
+        // Verbatim-prefix stripping must not mangle the remainder.
+        let verbatim = Path::new(std::ffi::OsStr::from_bytes(
+            b"\\\\?\\UNC\\server\\bad-\xff\\openrecorder.exe",
+        ));
+        assert_eq!(
+            open_command_value(verbatim),
+            OsString::from_vec(b"\"\\\\server\\bad-\xff\\openrecorder.exe\" \"%1\"".to_vec())
+        );
+    }
+
+    /// Same guarantee on Windows at the wide-unit level: an
+    /// unpaired surrogate in the install folder survives into
+    /// both registry values (and past verbatim stripping).
+    #[cfg(windows)]
+    #[test]
+    fn registry_values_preserve_unpaired_surrogate_exe_path() {
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        let exe_wide: Vec<u16> = "C:\\bad-"
+            .encode_utf16()
+            .chain([0xD800])
+            .chain("\\openrecorder.exe".encode_utf16())
+            .collect();
+        let exe = std::path::PathBuf::from(OsString::from_wide(&exe_wide));
+        let icon: Vec<u16> = icon_value(&exe).encode_wide().collect();
+        assert!(icon.contains(&0xD800), "surrogate mangled: {icon:?}");
+        assert!(!icon.contains(&0xFFFD), "lossy replacement: {icon:?}");
+        let verbatim_wide: Vec<u16> = "\\\\?\\UNC\\server\\bad-"
+            .encode_utf16()
+            .chain([0xD800])
+            .chain("\\openrecorder.exe".encode_utf16())
+            .collect();
+        let verbatim = std::path::PathBuf::from(OsString::from_wide(&verbatim_wide));
+        let command: Vec<u16> = open_command_value(&verbatim).encode_wide().collect();
+        let expected: Vec<u16> = "\"\\\\server\\bad-"
+            .encode_utf16()
+            .chain([0xD800])
+            .chain("\\openrecorder.exe\" \"%1\"".encode_utf16())
+            .collect();
+        assert_eq!(command, expected);
     }
 
     #[cfg(target_os = "macos")]
@@ -1751,7 +1878,9 @@ mod tests {
             );
             let mimeapps = std::fs::read_to_string(config_home.join("mimeapps.list")).unwrap();
             assert_eq!(
-                mimeapps.matches(&format!("{MCR_MIME_TYPE}={MCR_DESKTOP_FILE}")).count(),
+                mimeapps
+                    .matches(&format!("{MCR_MIME_TYPE}={MCR_DESKTOP_FILE}"))
+                    .count(),
                 1,
                 "exactly one default entry: {mimeapps}"
             );
