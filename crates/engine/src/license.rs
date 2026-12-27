@@ -44,6 +44,7 @@
 //! it is adopted rather than silently restarting the clock.
 
 use std::fs;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -804,6 +805,181 @@ fn mark_dir_hidden(dir: &Path) {
 #[cfg(not(windows))]
 fn mark_dir_hidden(_dir: &Path) {}
 
+/// Best-effort fsync of one directory, following the sibling
+/// stores' parent-directory sync: on unix a newly created entry is
+/// only durable once its containing directory is synced, so a
+/// power loss cannot roll the entry back. A sync failure must not
+/// fail the caller — the entry already landed. Off unix there is
+/// no directory handle to sync this way; the marker file's own
+/// `sync_all` still flushes its data and metadata.
+fn sync_dir_best_effort(dir: &Path) {
+    #[cfg(unix)]
+    {
+        if let Ok(dir_file) = fs::File::open(dir) {
+            let _ = dir_file.sync_all();
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+}
+
+/// Sync `dir` and each ancestor up to and including `ceiling`
+/// (the deepest directory that already existed before this run
+/// created the marker chain, so every entry created since is
+/// covered without syncing the whole path to the root).
+fn sync_dir_chain(dir: &Path, ceiling: Option<&Path>, sync_dir: &mut dyn FnMut(&Path)) {
+    for ancestor in dir.ancestors() {
+        if !ancestor.as_os_str().is_empty() {
+            sync_dir(ancestor);
+        }
+        if ceiling == Some(ancestor) {
+            break;
+        }
+    }
+}
+
+/// Make the trial marker at `file` (inside `dir`) exist durably.
+///
+/// The marker's creation timestamps ARE the trial state, so
+/// creation must survive a crash or power loss: a marker that
+/// vanishes on reboot restarts the trial from a fresh full term.
+/// The plain truncating write this replaces synced nothing — the
+/// file data, the file's directory entry, and the entries of any
+/// directories created for it could all roll back together.
+///
+/// - Creation is exclusive (`create_new`): two processes racing
+///   the first launch cannot truncate/rewrite each other's
+///   marker and move the mtime-fallback trial start. The loser
+///   treats the winner's marker as existing and never rewrites
+///   it (content is never read; an empty or torn marker still
+///   carries the start timestamps, the safe direction).
+/// - A newly created marker is written and `sync_all`-ed before
+///   success, like the sibling atomic stores; a sync failure is
+///   an error, not a silently non-durable trial grant. The
+///   containing directory chain is then synced best-effort up
+///   to `ceiling`.
+/// - An already-existing marker (including one created by an
+///   older build that never synced) is synced best-effort so
+///   this run makes it durable, but a sync failure there must
+///   not break a launch that previously worked.
+/// - A non-regular marker (directory, FIFO, device, socket —
+///   including through a symlink) errors without opening it: a
+///   truncating write on a FIFO would block until a reader
+///   appears, hanging startup before the trial gate.
+/// - A dangling symlink keeps its link: the target is created
+///   exclusively instead, as a plain write through the link
+///   would have created it, and the target's directory is
+///   synced as well.
+/// - Unix modes cap what a loose umask could grant: the marker
+///   is created `0644` and its directories `0755` (umask can
+///   only narrow further), never group/world-writable — a
+///   world-writable marker directory would let another local
+///   user delete the marker and restart the trial. Pre-existing
+///   directories and markers keep their permissions.
+fn ensure_trial_marker(dir: &Path, file: &Path, ceiling: Option<&Path>) -> io::Result<()> {
+    ensure_trial_marker_with(
+        dir,
+        file,
+        ceiling,
+        &mut |f| f.sync_all(),
+        &mut sync_dir_best_effort,
+    )
+}
+
+/// [`ensure_trial_marker`] with the file/dir syncs injected, so
+/// tests can observe the sync order and fail a sync without a
+/// power cut. `dir` must already exist.
+fn ensure_trial_marker_with(
+    dir: &Path,
+    file: &Path,
+    ceiling: Option<&Path>,
+    sync_file: &mut dyn FnMut(&fs::File) -> io::Result<()>,
+    sync_dir: &mut dyn FnMut(&Path),
+) -> io::Result<()> {
+    // Bounded retries for a marker that vanishes mid-check or a
+    // chain of dangling symlinks; each pass either creates the
+    // marker, accepts an existing one, follows one link, or
+    // errors.
+    let mut target = file.to_path_buf();
+    for _ in 0..16 {
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o644);
+        }
+        match opts.open(&target) {
+            Ok(mut created) => {
+                // On a write/sync failure the partial marker is
+                // left in place: its timestamps already pin the
+                // trial start, and removing it would let the
+                // next launch restart the clock.
+                created.write_all(TRIAL_MARKER_CONTENT.as_bytes())?;
+                sync_file(&created)?;
+                drop(created);
+                sync_dir_chain(dir, ceiling, sync_dir);
+                if target != file {
+                    if let Some(parent) = target.parent() {
+                        sync_dir_chain(parent, parent.parent(), sync_dir);
+                    }
+                }
+                return Ok(());
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                match fs::metadata(&target) {
+                    Ok(md) if md.is_file() => {
+                        // Existing marker (or the race winner's):
+                        // never rewrite it; just make it durable
+                        // best-effort.
+                        if let Ok(existing) = fs::File::open(&target) {
+                            let _ = sync_file(&existing);
+                        }
+                        sync_dir_chain(dir, ceiling, sync_dir);
+                        if target != file {
+                            if let Some(parent) = target.parent() {
+                                sync_dir_chain(parent, parent.parent(), sync_dir);
+                            }
+                        }
+                        return Ok(());
+                    }
+                    Ok(_) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "not a regular file",
+                        ));
+                    }
+                    Err(stat_err) => match fs::symlink_metadata(&target) {
+                        Ok(md) if md.file_type().is_symlink() => {
+                            let link = fs::read_link(&target)?;
+                            let resolved = if link.is_absolute() {
+                                link
+                            } else {
+                                target.parent().map(|p| p.join(&link)).unwrap_or(link)
+                            };
+                            if resolved == target {
+                                return Err(stat_err);
+                            }
+                            target = resolved;
+                        }
+                        // Exists but cannot be stat-ed (e.g. a
+                        // directory without execute permission):
+                        // fatal, as the write it replaces was.
+                        Ok(_) => return Err(stat_err),
+                        // Vanished between create and stat: retry.
+                        Err(_) => continue,
+                    },
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "trial marker path did not settle",
+    ))
+}
+
 /// Core of `GetTrialDaysLeft`, filesystem-injectable for tests.
 ///
 /// C# quirks preserved:
@@ -823,43 +999,45 @@ fn mark_dir_hidden(_dir: &Path) {}
 /// fresh one.
 fn trial_days_left_in(dir: &Path, trial_days: i32, now: NaiveDateTime) -> i32 {
     let file = dir.join(TRIAL_MARKER_NAME);
-    // `File.Exists` is false for directories — `Path::exists` is not;
-    // guard so a directory named `config.ini` still triggers the
-    // creation attempt (and `fs::write` then fails like C#
-    // `File.CreateText`, which throws on a directory path).
-    if !file.is_file() {
-        // C# only sets `Attributes = Hidden | Directory` inside
-        // `if (!Directory.Exists(text))` before CreateDirectory — a
-        // pre-existing trial dir keeps its attributes.
-        let dir_preexisting = dir.exists();
-        fs::create_dir_all(dir).unwrap_or_else(|e| {
-            panic!(
-                "GetTrialDaysLeft: Directory.CreateDirectory({}): {e}",
-                dir.display()
-            )
-        });
-        if !dir_preexisting {
-            mark_dir_hidden(dir);
-        }
-        // An existing non-regular marker (FIFO, device, socket —
-        // including through a symlink) must fail fast like the
-        // directory case: `fs::write` on a FIFO blocks until a
-        // reader appears, hanging startup before the trial gate
-        // with no error surface at all. A missing path (or a
-        // dangling symlink, whose target the write creates) falls
-        // through to the write as before.
-        if let Ok(md) = fs::metadata(&file) {
-            if !md.is_file() {
-                panic!(
-                    "GetTrialDaysLeft: File.CreateText({}): not a regular file",
-                    file.display()
-                );
-            }
-        }
-        fs::write(&file, TRIAL_MARKER_CONTENT).unwrap_or_else(|e| {
-            panic!("GetTrialDaysLeft: File.CreateText({}): {e}", file.display())
-        });
+    // `File.Exists` is false for directories — `Path::exists` is
+    // not; the marker ensure below still attempts creation for a
+    // directory named `config.ini` and fails on it, as a plain
+    // create would.
+    // C# only sets `Attributes = Hidden | Directory` inside
+    // `if (!Directory.Exists(text))` before CreateDirectory — a
+    // pre-existing trial dir keeps its attributes.
+    let dir_preexisting = dir.exists();
+    // Deepest ancestor that already exists: after creation, the
+    // directory chain is synced up to here so every entry this
+    // run created (marker, its dir, any missing parents) is
+    // durable. A pre-existing marker dir syncs itself and its
+    // parent, making an older build's unsynced marker durable.
+    let ceiling = if dir_preexisting {
+        dir.parent().map(Path::to_path_buf)
+    } else {
+        dir.ancestors()
+            .skip(1)
+            .find(|a| a.exists())
+            .map(Path::to_path_buf)
+    };
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o755);
     }
+    builder.create(dir).unwrap_or_else(|e| {
+        panic!(
+            "GetTrialDaysLeft: Directory.CreateDirectory({}): {e}",
+            dir.display()
+        )
+    });
+    if !dir_preexisting {
+        mark_dir_hidden(dir);
+    }
+    ensure_trial_marker(dir, &file, ceiling.as_deref())
+        .unwrap_or_else(|e| panic!("GetTrialDaysLeft: File.CreateText({}): {e}", file.display()));
     let file_ct = creation_local_or_floor(&file);
     let dir_ct = creation_local_or_floor(dir);
     let start = file_ct.min(dir_ct);
@@ -1754,6 +1932,156 @@ mod tests {
             .unwrap()
             .success());
         let _ = trial_days_left_in(&dir, 40, Local::now().naive_local());
+    }
+
+    fn trial_test_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "openrecorder-lic-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn fresh_trial_marker_syncs_file_then_dir_chain() {
+        // Durability order: the marker file is synced before the
+        // directory entries that name it, and the chain covers
+        // the marker dir plus its parent (the ceiling) — a power
+        // loss after this must not roll the marker back and
+        // restart the trial.
+        let base = trial_test_dir("durable");
+        let dir = base.join("marker-dir");
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(TRIAL_MARKER_NAME);
+        let events = std::cell::RefCell::new(Vec::new());
+        ensure_trial_marker_with(
+            &dir,
+            &file,
+            Some(&base),
+            &mut |_| {
+                events.borrow_mut().push("file".to_string());
+                Ok(())
+            },
+            &mut |d| events.borrow_mut().push(format!("dir:{}", d.display())),
+        )
+        .unwrap();
+        assert_eq!(
+            events.into_inner(),
+            vec![
+                "file".to_string(),
+                format!("dir:{}", dir.display()),
+                format!("dir:{}", base.display()),
+            ]
+        );
+        assert_eq!(fs::read_to_string(&file).unwrap(), TRIAL_MARKER_CONTENT);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn fresh_trial_marker_sync_failure_is_an_error() {
+        // A marker that could not be synced must not be reported
+        // as created: the caller panics through the fatal
+        // boundary instead of granting a trial that a power loss
+        // could erase and restart. The partial marker stays, so
+        // its timestamps still pin the start for the next launch.
+        let base = trial_test_dir("syncfail");
+        let dir = base.join("marker-dir");
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(TRIAL_MARKER_NAME);
+        let err = ensure_trial_marker_with(
+            &dir,
+            &file,
+            Some(&base),
+            &mut |_| Err(io::Error::other("sync failed")),
+            &mut |_| {},
+        )
+        .unwrap_err();
+        assert_eq!(err.to_string(), "sync failed");
+        assert!(file.is_file(), "partial marker must be left in place");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn existing_trial_marker_is_never_rewritten_and_sync_is_best_effort() {
+        // The race loser (and every later launch) must not
+        // truncate/rewrite the marker — that would move the
+        // mtime-fallback trial start — and a sync failure on an
+        // already-existing marker must not break the launch.
+        let base = trial_test_dir("existing");
+        let dir = base.join("marker-dir");
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(TRIAL_MARKER_NAME);
+        fs::write(&file, "winner marker").unwrap();
+        let synced_dirs = std::cell::RefCell::new(Vec::new());
+        ensure_trial_marker_with(
+            &dir,
+            &file,
+            Some(&base),
+            &mut |_| Err(io::Error::other("sync failed")),
+            &mut |d| synced_dirs.borrow_mut().push(d.to_path_buf()),
+        )
+        .unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "winner marker");
+        assert_eq!(synced_dirs.into_inner(), vec![dir.clone(), base.clone()]);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_symlink_trial_marker_creates_target_and_keeps_link() {
+        let base = trial_test_dir("dangling");
+        let dir = base.join("marker-dir");
+        let target_dir = base.join("elsewhere");
+        fs::create_dir_all(&dir).unwrap();
+        fs::create_dir_all(&target_dir).unwrap();
+        let target = target_dir.join("real-marker.ini");
+        let file = dir.join(TRIAL_MARKER_NAME);
+        std::os::unix::fs::symlink(&target, &file).unwrap();
+        ensure_trial_marker(&dir, &file, Some(&base)).unwrap();
+        assert!(
+            fs::symlink_metadata(&file)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "the link itself must be preserved"
+        );
+        assert_eq!(fs::read_to_string(&target).unwrap(), TRIAL_MARKER_CONTENT);
+        // And the trial reads through the link as a fresh marker.
+        let left = trial_days_left_in(&dir, 40, Local::now().naive_local());
+        assert!((39..=40).contains(&left), "left={left}");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fresh_trial_marker_and_dir_are_not_group_or_world_writable() {
+        // Even under a loose umask the created marker dir/file
+        // must not be group/world-writable: another local user
+        // who could delete the marker could restart the trial.
+        use std::os::unix::fs::PermissionsExt;
+        let base = trial_test_dir("modes");
+        let dir = base.join("a").join("b");
+        let left = trial_days_left_in(&dir, 40, Local::now().naive_local());
+        assert!((39..=40).contains(&left), "left={left}");
+        for path in [&dir, &dir.join(TRIAL_MARKER_NAME)] {
+            let mode = fs::metadata(path).unwrap().permissions().mode();
+            assert_eq!(
+                mode & 0o022,
+                0,
+                "{} mode {mode:o} is group/world-writable",
+                path.display()
+            );
+        }
+        assert_eq!(
+            fs::read_to_string(dir.join(TRIAL_MARKER_NAME)).unwrap(),
+            TRIAL_MARKER_CONTENT
+        );
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
