@@ -516,15 +516,16 @@ pub(crate) fn macos_resolve_bare_name(
 /// Windows `ShellExecuteW` parameters and the Linux direct-exec
 /// forwarding. The caller passes `path` through
 /// [`launcher_file_target`] first, so a dash-leading relative path
-/// never reaches `open` as an option. Pure and compiled everywhere
+/// never reaches `open` as an option, and `arguments` already
+/// split (and, for a document/app, relative-path-pinned — see
+/// [`pin_open_file_argument_paths`]). Pure and compiled everywhere
 /// so it is unit-testable off-macOS.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub(crate) fn macos_open_file_argv(path: &str, arguments: &str) -> Vec<String> {
-    let args = split_arguments(arguments);
+pub(crate) fn macos_open_file_argv(path: &str, arguments: &[String]) -> Vec<String> {
     let mut argv = vec![path.to_string()];
-    if !args.is_empty() {
+    if !arguments.is_empty() {
         argv.push("--args".to_string());
-        argv.extend(args);
+        argv.extend(arguments.iter().cloned());
     }
     argv
 }
@@ -559,12 +560,16 @@ pub(crate) fn macos_open_file_argv(path: &str, arguments: &str) -> Vec<String> {
 /// it opens itself — resolved against the shell's cwd instead of
 /// the directory the macro's other relative paths use (the
 /// Windows arm passes the cwd to the shell explicitly and the
-/// Linux arm passes `pkexec --keep-cwd`). Pure and compiled
+/// Linux arm passes `pkexec --keep-cwd`). That `cd` does not
+/// reach a document/app's LaunchServices working directory,
+/// though, so the caller passes `arguments` already split and,
+/// for the document arm, relative-path-pinned (see
+/// [`pin_open_file_argument_paths`]). Pure and compiled
 /// everywhere so it is unit-testable off-macOS.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn macos_admin_shell_command(
     path: &str,
-    arguments: &str,
+    arguments: &[String],
     direct_executable: bool,
     working_dir: Option<&str>,
 ) -> String {
@@ -577,9 +582,9 @@ pub(crate) fn macos_admin_shell_command(
             _ => String::new(),
         };
         cmd.push_str(&quote(path));
-        for arg in split_arguments(arguments) {
+        for arg in arguments {
             cmd.push(' ');
-            cmd.push_str(&quote(&arg));
+            cmd.push_str(&quote(arg));
         }
         // Backgrounded so playback does not wait for the program,
         // with the grace-period exec-failure check described
@@ -606,6 +611,159 @@ pub(crate) fn macos_admin_shell_command(
         }
         cmd
     }
+}
+
+/// Whether a macOS `OPEN FILE` target runs directly (spawned by
+/// us, with the recorder's working directory pinned) instead of
+/// through `/usr/bin/open`. `open` hands the target to
+/// LaunchServices, which starts the program with its own working
+/// directory (`/` for a GUI app, the home folder for a
+/// Terminal-run tool) and offers no option to pin another — so a
+/// plain executable's relative argument paths, and any relative
+/// path it opens itself, resolved against that directory instead
+/// of the macro's folder, unlike Windows (`ShellExecuteW`
+/// `lpDirectory` = cwd), Linux (direct spawn inherits the cwd,
+/// `pkexec --keep-cwd`) and the macOS admin arm (the elevated
+/// shell `cd`s first). A regular executable file therefore runs
+/// directly, like those arms; everything else (document, folder,
+/// `.app` bundle, scheme target, missing target) stays on `open`
+/// so LaunchServices picks the associated app. The one
+/// exception is a `.command`/`.tool` Terminal script: its whole
+/// point is the Terminal association (a visible, interactive
+/// window) that a detached direct spawn would silently bypass,
+/// so it keeps going through `open` — and keeps Terminal's
+/// working directory. `is_executable_file` is the caller's
+/// metadata probe (regular file with an execute bit); pure so
+/// the classification is unit-testable off-macOS.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn macos_open_file_is_direct_executable(path: &str, is_executable_file: bool) -> bool {
+    if !is_executable_file {
+        return false;
+    }
+    let lower = path.to_ascii_lowercase();
+    !lower.ends_with(".command") && !lower.ends_with(".tool")
+}
+
+/// Absolutise the relative argument tokens of a macOS
+/// document/app `OPEN FILE` that name an existing entry under
+/// `cwd`. The opened app runs with LaunchServices' working
+/// directory (see [`macos_open_file_is_direct_executable`]), and
+/// the admin arm's shell `cd` does not reach it either, so a
+/// relative argument path resolved against `/` instead of the
+/// recorder's cwd. A token naming a real entry under `cwd` is
+/// unambiguously that entry, so it is pinned to its absolute
+/// spelling; every other token — flags, absolute paths, URLs,
+/// plain words, a relative name that does not exist there yet
+/// (an output file the app is to create) — passes verbatim, as
+/// the macro authored it. The Windows-authored `sub\file`
+/// spelling pins to the translated entry when only that exists,
+/// like the target resolution; a literal backslash-named entry
+/// wins. Pure with an injected existence probe so it is
+/// unit-testable off-macOS.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn pin_open_file_argument_paths(
+    arguments: &[String],
+    cwd: &std::path::Path,
+    exists: &dyn Fn(&std::path::Path) -> bool,
+) -> Vec<String> {
+    arguments
+        .iter()
+        .map(|arg| {
+            if arg.is_empty() || !std::path::Path::new(arg).is_relative() {
+                return arg.clone();
+            }
+            let literal = cwd.join(arg);
+            if exists(&literal) {
+                return literal.to_string_lossy().into_owned();
+            }
+            #[cfg(unix)]
+            if arg.contains('\\') {
+                let translated = cwd.join(arg.replace('\\', "/"));
+                if exists(&translated) {
+                    return translated.to_string_lossy().into_owned();
+                }
+            }
+            arg.clone()
+        })
+        .collect()
+}
+
+/// Spawn an `OPEN FILE` program detached — own session, stdio on
+/// `/dev/null`, never waited on or killed by playback, a reaper
+/// thread so it does not linger as a zombie — with `cwd` pinned
+/// as its working directory, like the Linux direct arm. A
+/// shebang-less text script retries through `/bin/sh` with its
+/// arguments intact (the `execvp` ENOEXEC fallback the elevated
+/// shell arm gets for free); a binary the kernel rejects with
+/// the same ENOEXEC (wrong architecture, foreign format) must
+/// not take that retry — the shell would parse it as script
+/// text and report a launch that never happened — so it
+/// surfaces as the spawn error, like the Linux arm's gate.
+/// Compiled on every Unix so the cwd pinning is unit-testable
+/// off-macOS; only the macOS arm calls it.
+#[cfg(unix)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn spawn_open_file_program_detached(
+    program: &str,
+    arguments: &[String],
+    cwd: &std::path::Path,
+) -> std::io::Result<()> {
+    fn spawn_detached(
+        program: &std::ffi::OsStr,
+        arguments: &[String],
+        cwd: &std::path::Path,
+    ) -> std::io::Result<()> {
+        use std::os::unix::process::CommandExt as _;
+        let mut cmd = std::process::Command::new(program);
+        cmd.args(arguments)
+            .current_dir(cwd)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        // SAFETY: setsid in the forked child before exec, so a
+        // Ctrl-C/SIGHUP aimed at the recorder cannot kill the
+        // launched program, like the Linux detached arms.
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            });
+        }
+        let mut child = cmd.spawn()?;
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+        Ok(())
+    }
+    match spawn_detached(std::ffi::OsStr::new(program), arguments, cwd) {
+        Err(e) if e.raw_os_error() == Some(libc::ENOEXEC) && needs_shell_interpreter(program) => {
+            let mut shell_args = Vec::with_capacity(arguments.len() + 1);
+            shell_args.push(program.to_string());
+            shell_args.extend(arguments.iter().cloned());
+            spawn_detached(std::ffi::OsStr::new("/bin/sh"), &shell_args, cwd)
+        }
+        result => result,
+    }
+}
+
+/// Whether `program` is a shebang-less text script the shell
+/// should interpret after an ENOEXEC exec failure: no `#!` line
+/// (a shebang script's ENOEXEC means a bad interpreter line the
+/// shell cannot fix either) and no NUL byte in its head (a
+/// binary). Mirrors the Linux arm's gate of the same name.
+#[cfg(unix)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn needs_shell_interpreter(program: &str) -> bool {
+    use std::io::Read;
+    let Ok(mut file) = std::fs::File::open(program) else {
+        return false;
+    };
+    let mut head = [0u8; 8192];
+    let Ok(n) = file.read(&mut head) else {
+        return false;
+    };
+    let head = &head[..n];
+    !head.starts_with(b"#!") && !head.contains(&0)
 }
 
 /// Argv for macOS `RASCONNECT` (`scutil --nc start <name>`): the
@@ -752,21 +910,175 @@ mod tests {
         assert_eq!(split_arguments(" \t a \t b\t"), vec!["a", "b"]);
     }
 
+    /// Regression: a non-admin macOS `OPEN FILE` handed every
+    /// target to `/usr/bin/open`, so the launched program's
+    /// working directory was LaunchServices' choice (`/` for a
+    /// GUI app, the home folder for a Terminal-run tool) instead
+    /// of the recorder's — relative argument paths and the
+    /// program's own relative reads/writes missed the macro's
+    /// folder, unlike Windows (`lpDirectory` = cwd), Linux
+    /// (direct spawn inherits, `pkexec --keep-cwd`) and the macOS
+    /// admin arm (shell `cd`). A plain executable file must run
+    /// directly so its cwd can be pinned; documents, folders,
+    /// bundles and missing targets stay on `open`, and so do
+    /// `.command`/`.tool` Terminal scripts, whose whole point is
+    /// the Terminal association a direct spawn would bypass.
+    #[test]
+    fn macos_open_file_direct_executable_classification() {
+        assert!(macos_open_file_is_direct_executable(
+            "/usr/local/bin/tool",
+            true
+        ));
+        assert!(macos_open_file_is_direct_executable("sub/tool.sh", true));
+        // An executable document-extension file runs, like the
+        // Linux direct arm and the macOS admin arm.
+        assert!(macos_open_file_is_direct_executable("/tmp/notes.txt", true));
+        // Not an executable regular file: document, folder,
+        // bundle, scheme target or missing — `open` decides.
+        assert!(!macos_open_file_is_direct_executable(
+            "/tmp/notes.txt",
+            false
+        ));
+        assert!(!macos_open_file_is_direct_executable(
+            "/Applications/Foo.app",
+            false
+        ));
+        assert!(!macos_open_file_is_direct_executable("mailto:a@b.c", false));
+        // Terminal scripts keep their association.
+        assert!(!macos_open_file_is_direct_executable(
+            "/tmp/run.command",
+            true
+        ));
+        assert!(!macos_open_file_is_direct_executable("/tmp/run.TOOL", true));
+    }
+
+    /// Regression: a document/app opened through `/usr/bin/open`
+    /// runs with LaunchServices' working directory, so a relative
+    /// argument path (`OPEN FILE Foo.app : rel.ini`) resolved
+    /// against `/` instead of the recorder's cwd — the admin arm's
+    /// shell `cd` never reached the app either. Relative tokens
+    /// naming an existing entry under the cwd absolutise before
+    /// `--args`; flags, absolute paths, URLs and relative tokens
+    /// naming nothing there (a not-yet-created output name, a
+    /// plain word) pass verbatim.
+    #[test]
+    fn pin_open_file_argument_paths_absolutises_existing_relative_entries() {
+        use std::collections::HashSet;
+        use std::path::{Path, PathBuf};
+        let cwd = Path::new("/work");
+        let existing: HashSet<PathBuf> = [
+            "/work/rel.ini",
+            "/work/sub/data.txt",
+            "/work/-notes.txt",
+            "/work/sub/win.ini",
+        ]
+        .iter()
+        .map(PathBuf::from)
+        .collect();
+        let args: Vec<String> = [
+            "--config",
+            "rel.ini",
+            "sub/data.txt",
+            "missing.txt",
+            "/abs/x.txt",
+            "--flag",
+            "-notes.txt",
+            "https://example.com/x",
+            "",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(
+            pin_open_file_argument_paths(&args, cwd, &|p| existing.contains(p)),
+            vec![
+                "--config",
+                "/work/rel.ini",
+                "/work/sub/data.txt",
+                "missing.txt",
+                "/abs/x.txt",
+                "--flag",
+                "/work/-notes.txt",
+                "https://example.com/x",
+                "",
+            ]
+        );
+        // Windows-authored `sub\file` spelling pins to the real
+        // entry when only the translated spelling exists, like
+        // the target resolution.
+        #[cfg(unix)]
+        assert_eq!(
+            pin_open_file_argument_paths(&[r"sub\win.ini".to_string()], cwd, &|p| {
+                existing.contains(p)
+            }),
+            vec!["/work/sub/win.ini"]
+        );
+    }
+
+    /// Regression: the direct macOS `OPEN FILE` spawn must run
+    /// the program in the recorder's working directory (see
+    /// `macos_open_file_direct_executable_classification`), so
+    /// its relative reads land in the macro's folder. The script
+    /// is shebang-less text: the spawn must still run it (the
+    /// `/bin/sh` ENOEXEC retry, like the Linux arm) instead of
+    /// reporting a launch failure or opening an editor.
+    #[cfg(unix)]
+    #[test]
+    fn spawn_open_file_program_detached_runs_in_given_cwd() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir =
+            std::env::temp_dir().join(format!("openrecorder-open-file-cwd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("rel.txt"), "relative-content\n").unwrap();
+        let script = dir.join("tool");
+        std::fs::write(&script, "pwd > \"$1\"; cat rel.txt >> \"$1\"\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let out = dir.join("out.txt");
+        spawn_open_file_program_detached(
+            script.to_str().unwrap(),
+            &[out.to_string_lossy().into_owned()],
+            &dir,
+        )
+        .unwrap();
+        let mut content = String::new();
+        for _ in 0..100 {
+            if let Ok(text) = std::fs::read_to_string(&out) {
+                if text.contains("relative-content") {
+                    content = text;
+                    break;
+                }
+                content = text;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let canonical = std::fs::canonicalize(&dir).unwrap();
+        assert!(
+            content.starts_with(&format!("{}\n", canonical.display())),
+            "child cwd is not the given directory: {content:?}"
+        );
+        assert!(
+            content.contains("relative-content"),
+            "relative read missed the given directory: {content:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn macos_open_file_argv_forwards_arguments_after_args_flag() {
         // Regression: arguments used to be appended bare, so `open`
         // treated them as extra files to open and the target app
         // never received them.
         assert_eq!(
-            macos_open_file_argv("/Applications/Foo.app", "--flag \"a b\""),
+            macos_open_file_argv("/Applications/Foo.app", &split_arguments("--flag \"a b\"")),
             vec!["/Applications/Foo.app", "--args", "--flag", "a b"]
         );
         assert_eq!(
-            macos_open_file_argv("/tmp/notes.txt", ""),
+            macos_open_file_argv("/tmp/notes.txt", &[]),
             vec!["/tmp/notes.txt"]
         );
         assert_eq!(
-            macos_open_file_argv("/tmp/notes.txt", "   "),
+            macos_open_file_argv("/tmp/notes.txt", &split_arguments("   ")),
             vec!["/tmp/notes.txt"]
         );
     }
@@ -1373,18 +1685,23 @@ mod tests {
         assert_eq!(
             macos_admin_shell_command(
                 "/opt/my app/tool",
-                "--flag \"a b\" $HOME \"it's\"",
+                &split_arguments("--flag \"a b\" $HOME \"it's\""),
                 true,
                 None
             ),
             "'/opt/my app/tool' '--flag' 'a b' '$HOME' 'it'\\''s' >/dev/null 2>&1 & pid=$!; sleep 0.25; kill -0 $pid 2>/dev/null && exit 0; wait $pid; code=$?; if [ $code -eq 126 ] || [ $code -eq 127 ]; then echo \"the program could not be executed, or exited immediately, with status $code\" >&2; exit $code; fi; exit 0"
         );
         assert_eq!(
-            macos_admin_shell_command("/tmp/it's notes.txt", "--flag", false, None),
+            macos_admin_shell_command(
+                "/tmp/it's notes.txt",
+                &split_arguments("--flag"),
+                false,
+                None
+            ),
             "'/usr/bin/open' '/tmp/it'\\''s notes.txt' '--args' '--flag'"
         );
         assert_eq!(
-            macos_admin_shell_command("/Applications/Foo.app", "", false, None),
+            macos_admin_shell_command("/Applications/Foo.app", &[], false, None),
             "'/usr/bin/open' '/Applications/Foo.app'"
         );
         // The recorder's working directory is entered first (and
@@ -1395,18 +1712,18 @@ mod tests {
         assert_eq!(
             macos_admin_shell_command(
                 "/opt/tool",
-                "--config rel.ini",
+                &split_arguments("--config rel.ini"),
                 true,
                 Some("/home/u/my macros")
             ),
             "cd '/home/u/my macros' || exit 126; '/opt/tool' '--config' 'rel.ini' >/dev/null 2>&1 & pid=$!; sleep 0.25; kill -0 $pid 2>/dev/null && exit 0; wait $pid; code=$?; if [ $code -eq 126 ] || [ $code -eq 127 ]; then echo \"the program could not be executed, or exited immediately, with status $code\" >&2; exit $code; fi; exit 0"
         );
         assert_eq!(
-            macos_admin_shell_command("/tmp/notes.txt", "", false, Some("/home/u/it's")),
+            macos_admin_shell_command("/tmp/notes.txt", &[], false, Some("/home/u/it's")),
             "cd '/home/u/it'\\''s' && '/usr/bin/open' '/tmp/notes.txt'"
         );
         assert_eq!(
-            macos_admin_shell_command("/opt/tool", "", true, Some("")),
+            macos_admin_shell_command("/opt/tool", &[], true, Some("")),
             "'/opt/tool' >/dev/null 2>&1 & pid=$!; sleep 0.25; kill -0 $pid 2>/dev/null && exit 0; wait $pid; code=$?; if [ $code -eq 126 ] || [ $code -eq 127 ]; then echo \"the program could not be executed, or exited immediately, with status $code\" >&2; exit $code; fi; exit 0"
         );
     }
@@ -1450,7 +1767,7 @@ mod tests {
         // Missing interpreter: the shell cannot exec it (126/127),
         // which must surface instead of silent success.
         let bad_interp = script("bad-interp", "#!/nonexistent/interpreter\necho hi\n");
-        let out = run(macos_admin_shell_command(&bad_interp, "", true, None));
+        let out = run(macos_admin_shell_command(&bad_interp, &[], true, None));
         assert!(
             !out.status.success(),
             "exec failure reported as success: {out:?}"
@@ -1465,7 +1782,7 @@ mod tests {
         let missing_dir = dir.join("gone").to_string_lossy().into_owned();
         let out = run(macos_admin_shell_command(
             &quick,
-            "",
+            &[],
             true,
             Some(&missing_dir),
         ));
@@ -1475,7 +1792,7 @@ mod tests {
         );
         // A program that starts and exits quickly with its own
         // status was launched: success, like the other arms.
-        let out = run(macos_admin_shell_command(&quick, "", true, None));
+        let out = run(macos_admin_shell_command(&quick, &[], true, None));
         assert!(out.status.success(), "quick exit misreported: {out:?}");
         // A long-running program must not block the shell.
         let pid_file = dir.join("pid");
@@ -1489,7 +1806,7 @@ mod tests {
         let started = std::time::Instant::now();
         let out = run(macos_admin_shell_command(
             &long,
-            "",
+            &[],
             true,
             Some(dir.to_str().unwrap()),
         ));

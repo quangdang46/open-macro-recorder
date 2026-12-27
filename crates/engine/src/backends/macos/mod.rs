@@ -1664,6 +1664,11 @@ impl PlatformHost for MacosHost {
         }
         let target = crate::backends::launcher_url_target(&expanded, &cwd)?;
         let mut cmd = Command::new("/usr/bin/open");
+        // Pin the launcher's working directory explicitly: a
+        // relative local target resolves against it, and the
+        // recorder's cwd at launch is the directory every other
+        // relative path in the macro uses.
+        cmd.current_dir(&cwd);
         cmd.arg(&target);
         match output_with_timeout_stoppable(cmd, Duration::from_secs(5), is_stopped) {
             Some(out) if out.status.success() => Ok(()),
@@ -1808,8 +1813,31 @@ impl PlatformHost for MacosHost {
             },
         )
         .unwrap_or_else(|| crate::backends::launcher_file_target(&resolved, &cwd));
-        if run_as_admin {
+        // The arguments split once, here: the direct arm passes
+        // them verbatim (its cwd is pinned, so relative paths
+        // resolve as authored), the document/app arms pin the
+        // relative tokens that name an existing entry under the
+        // cwd (LaunchServices gives the opened app its own
+        // working directory, so they would otherwise resolve
+        // against `/` — see `pin_open_file_argument_paths`).
+        let split_args = crate::backends::split_arguments(arguments);
+        let pinned_args =
+            crate::backends::pin_open_file_argument_paths(&split_args, &cwd, &|p| p.exists());
+        // A regular executable file runs directly so its working
+        // directory can be pinned to the recorder's cwd, like the
+        // Windows/Linux arms and the admin arm below; a document,
+        // folder or `.app` bundle goes through `/usr/bin/open` so
+        // LaunchServices picks the associated app (see
+        // `macos_open_file_is_direct_executable`). The probe
+        // resolves a relative target against the process cwd,
+        // which is the `cwd` read above.
+        let is_executable_file = {
             use std::os::unix::fs::PermissionsExt;
+            std::fs::metadata(&target)
+                .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+                .unwrap_or(false)
+        };
+        if run_as_admin {
             // `do shell script` does not inherit this process's
             // working directory, so a relative target that exists
             // here would resolve against the shell's cwd instead.
@@ -1824,20 +1852,20 @@ impl PlatformHost for MacosHost {
                 }
             };
             // A regular executable runs directly (backgrounded by
-            // the shell command); a document, folder or `.app`
-            // bundle goes through `/usr/bin/open` so LaunchServices
-            // picks the associated app, elevated.
-            let direct_executable = std::fs::metadata(&target)
-                .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-                .unwrap_or(false);
-            // The shell command enters the recorder's cwd first:
-            // `do shell script` does not inherit it, so the
-            // target's relative argument paths resolved against
-            // the shell's cwd (see `macos_admin_shell_command`).
+            // the shell command, cwd entered first, arguments
+            // verbatim); a document, folder or `.app` bundle goes
+            // through `/usr/bin/open` so LaunchServices picks the
+            // associated app, elevated — with its relative
+            // argument paths pinned, since the shell's `cd` does
+            // not reach the app's working directory.
             let shell_command = crate::backends::macos_admin_shell_command(
                 &target,
-                arguments,
-                direct_executable,
+                if is_executable_file {
+                    &split_args
+                } else {
+                    &pinned_args
+                },
+                is_executable_file,
                 cwd.to_str(),
             );
             // The shell command travels as an `osascript` argv
@@ -1877,11 +1905,30 @@ impl PlatformHost for MacosHost {
                 None => Err("elevated launch did not finish".to_string()),
             };
         }
+        if crate::backends::macos_open_file_is_direct_executable(&target, is_executable_file) {
+            // Plain program: spawn it detached with the cwd
+            // pinned instead of handing it to LaunchServices,
+            // whose working directory is not the macro's folder.
+            // A spawn failure (missing interpreter, wrong
+            // architecture) surfaces as the launch error, like
+            // the Linux direct arm, instead of `open`'s
+            // associated-app detour. A stop landing during
+            // resolution launches nothing.
+            if is_stopped() {
+                return Ok(());
+            }
+            return crate::backends::spawn_open_file_program_detached(&target, &split_args, &cwd)
+                .map_err(|e| format!("could not run {target}: {e}"));
+        }
         let mut cmd = Command::new("/usr/bin/open");
+        // Pin the launcher's working directory explicitly, like
+        // `open_url_checked_stoppable`: a relative target
+        // resolves against the recorder's cwd at launch.
+        cmd.current_dir(&cwd);
         // Arguments go after `--args` so they reach the opened
         // application's argv; appended bare, `open` would treat
         // each as another file to open (see `macos_open_file_argv`).
-        cmd.args(crate::backends::macos_open_file_argv(&target, arguments));
+        cmd.args(crate::backends::macos_open_file_argv(&target, &pinned_args));
         // cross-platform design `Run` does `WaitForExit(5000)` — a bare `spawn()` drop
         // leaves `open` unreaped (zombie) and skips the bounded wait.
         match output_with_timeout_stoppable(cmd, Duration::from_secs(5), is_stopped) {
