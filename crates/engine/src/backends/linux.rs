@@ -2540,7 +2540,11 @@ impl X11Capture {
     /// extents (no WM) it is the exact window rect.
     /// `Ok(None)` = the window died before its geometry could
     /// be read; `Err(detail)` = the geometry/translation read
-    /// genuinely failed; a failed or present-but-malformed
+    /// genuinely failed, or the window sits on a different X
+    /// screen than this connection's (its position is not in
+    /// this root's coordinate space, so no rect here can
+    /// describe it — reachable via input focus on another
+    /// screen); a failed or present-but-malformed
     /// frame-extents read still returns the client rect, with
     /// the failure alongside — it may be missing the WM
     /// frame, so it must not pass as the frame-inclusive rect
@@ -2563,12 +2567,15 @@ impl X11Capture {
                 return Err(format!("reading the window position failed: {detail}"));
             }
         };
+        let (origin_x, origin_y) =
+            translated_window_origin(origin.same_screen, origin.dst_x, origin.dst_y)
+                .map_err(|detail| format!("reading the window position failed: {detail}"))?;
         let border = i32::from(geo.border_width);
         let mut rect = Rect::new(
-            i32::from(origin.dst_x) - border,
-            i32::from(origin.dst_y) - border,
-            i32::from(origin.dst_x) + i32::from(geo.width) + border,
-            i32::from(origin.dst_y) + i32::from(geo.height) + border,
+            origin_x - border,
+            origin_y - border,
+            origin_x + i32::from(geo.width) + border,
+            origin_y + i32::from(geo.height) + border,
         );
         let mut failure = None;
         if let Some(atoms) = self.atoms {
@@ -3042,6 +3049,29 @@ fn moveresize_data(rect: Rect) -> [u32; 5] {
         clamp_x11_size(rect.width()),
         clamp_x11_size(rect.height()),
     ]
+}
+
+/// Window origin from a `TranslateCoordinates` reply to this
+/// screen's root. `same_screen = false` means the window is
+/// on a different X screen and `dst_x`/`dst_y` are not
+/// coordinates in this root's space (the server replies
+/// 0, 0 in practice) — using them silently anchored the
+/// rect at the root's top-left corner. That is a failure
+/// the callers warn about, not the dead-window case: the
+/// window is alive, its position just cannot be expressed
+/// in the coordinate space capture/injection operate on.
+fn translated_window_origin(
+    same_screen: bool,
+    dst_x: i16,
+    dst_y: i16,
+) -> Result<(i32, i32), String> {
+    if same_screen {
+        Ok((i32::from(dst_x), i32::from(dst_y)))
+    } else {
+        Err("the window is on a different X screen, so its position \
+             is not in this screen's coordinates"
+            .to_string())
+    }
 }
 
 /// Expand a client rect by `_NET_FRAME_EXTENTS`
@@ -8906,6 +8936,124 @@ mod tests {
         assert!(drain_warnings(&host).is_empty());
     }
 
+    /// A window on a different X screen than the connection's
+    /// screen: `TranslateCoordinates` to this screen's root
+    /// replies `same_screen = false` with coordinates that are
+    /// not in this root's space, so the rect must surface as a
+    /// failure instead of silently anchoring foreground-
+    /// relative moves/searches (or the MOVE probe) to bogus
+    /// coordinates. The foreground route is reachable in
+    /// practice: input focus can sit on another screen while
+    /// this connection's screen is the one capture/injection
+    /// operate on. Same-screen rects stay exact, the strict
+    /// foreground rect is withheld with one warning, repeats
+    /// dedup, and a clean same-screen read re-arms.
+    /// `xvfb-run -a -s "-screen 0 800x600x24 -screen 1
+    /// 640x480x24" cargo test -p openrecorder-engine --lib --
+    /// --ignored --exact
+    /// backends::linux::tests::linux_window_geometry_other_screen_under_xvfb`
+    #[test]
+    #[ignore = "needs a two-screen X11 DISPLAY (xvfb-run -s)"]
+    fn linux_window_geometry_other_screen_under_xvfb() {
+        use x11rb::protocol::xproto::{CreateWindowAux, WindowClass};
+        assert!(std::env::var_os("DISPLAY").is_some(), "DISPLAY required");
+        let (conn, _screen_num) = x11rb::connect(None).unwrap();
+        let roots: Vec<u32> = conn.setup().roots.iter().map(|s| s.root).collect();
+        assert!(
+            roots.len() >= 2,
+            "needs two X screens, got {}: run under xvfb-run -a -s \
+             \"-screen 0 800x600x24 -screen 1 640x480x24\"",
+            roots.len()
+        );
+        let make_window = |parent: u32, x: i16, y: i16| {
+            let window = conn.generate_id().unwrap();
+            conn.create_window(
+                x11rb::COPY_DEPTH_FROM_PARENT,
+                window,
+                parent,
+                x,
+                y,
+                100,
+                50,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                x11rb::COPY_FROM_PARENT,
+                &CreateWindowAux::new(),
+            )
+            .unwrap();
+            conn.map_window(window).unwrap();
+            window
+        };
+        let sync = || {
+            conn.get_input_focus().unwrap().reply().unwrap();
+        };
+        let same = make_window(roots[0], 10, 10);
+        let other = make_window(roots[1], 30, 40);
+        sync();
+
+        let (host_conn, _host_screen) = x11rb::connect(None).unwrap();
+        let real_atoms = intern_atoms(&host_conn).expect("intern atoms");
+        let x = X11Capture {
+            conn: host_conn,
+            screen_num: 0,
+            atoms: Some(real_atoms),
+            xfixes: false,
+        };
+        // Same screen: exact client rect, no failure.
+        assert_eq!(
+            x.rect_of_checked(same),
+            Ok(Some((Rect::new(10, 10, 110, 60), None)))
+        );
+        // Other screen: a failure naming the cause, never a
+        // rect built from the meaningless translated coords,
+        // and not the dead-window `Ok(None)` either — the
+        // window is alive, its position is just not in this
+        // screen's coordinate space.
+        match x.rect_of_checked(other) {
+            Err(detail) => {
+                assert!(detail.contains("different X screen"), "{detail}");
+            }
+            other_result => panic!("expected Err for other-screen window, got {other_result:?}"),
+        }
+
+        let host = LinuxHost::new();
+        *host.x11.lock().unwrap() = Some(Some(x));
+        let _ = drain_warnings(&host);
+
+        // Focus on the other screen: strict rect withheld,
+        // warned once; the repeat dedups.
+        conn.set_input_focus(InputFocus::PARENT, other, x11rb::CURRENT_TIME)
+            .unwrap();
+        sync();
+        assert_eq!(host.foreground_window_rect_strict(), Some(None));
+        let warnings = drain_warnings(&host);
+        assert_eq!(warnings.len(), 1, "warnings: {warnings:?}");
+        assert!(warnings[0].contains("different X screen"), "{warnings:?}");
+        assert_eq!(host.foreground_window_rect_strict(), Some(None));
+        assert!(drain_warnings(&host).is_empty());
+
+        // Focus back on this screen: exact rect, re-armed.
+        conn.set_input_focus(InputFocus::PARENT, same, x11rb::CURRENT_TIME)
+            .unwrap();
+        sync();
+        assert_eq!(
+            host.foreground_window_rect_strict(),
+            Some(Some(Rect::new(10, 10, 110, 60)))
+        );
+        assert!(drain_warnings(&host).is_empty());
+        conn.set_input_focus(InputFocus::PARENT, other, x11rb::CURRENT_TIME)
+            .unwrap();
+        sync();
+        assert_eq!(host.foreground_window_rect_strict(), Some(None));
+        assert_eq!(drain_warnings(&host).len(), 1);
+
+        conn.set_input_focus(InputFocus::PARENT, roots[0], x11rb::CURRENT_TIME)
+            .unwrap();
+        conn.destroy_window(same).unwrap();
+        conn.destroy_window(other).unwrap();
+        sync();
+    }
+
     #[test]
     fn window_op_refusal_warns_naming_caption_and_rearms_on_success() {
         // A found window the X server refuses (died between
@@ -10615,6 +10763,18 @@ mod tests {
             apply_frame_extents(Rect::new(0, 0, 10, 10), [u32::MAX; 4]),
             Rect::new(i32::MIN, i32::MIN, i32::MAX, i32::MAX)
         );
+    }
+
+    #[test]
+    fn translated_origin_rejects_other_screen() {
+        assert_eq!(translated_window_origin(true, 30, 40), Ok((30, 40)));
+        assert_eq!(translated_window_origin(true, -5, 0), Ok((-5, 0)));
+        // Other screen: dst coords are meaningless here (0, 0
+        // in practice) and must not become a rect at the
+        // root's top-left corner.
+        let err = translated_window_origin(false, 0, 0).unwrap_err();
+        assert!(err.contains("different X screen"), "{err}");
+        assert!(translated_window_origin(false, 30, 40).is_err());
     }
 
     #[test]
