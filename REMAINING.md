@@ -7,6 +7,32 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-27 (merged head
+  1c8c52c5, targeted green `-j1` flock on merged head:
+  engine lib csharp_runner+recent_ 91/0; slice-level
+  fail-first both): RUN CSHARP scripts ran with the
+  throwaway temp project as working directory, so a
+  script's relative reads missed the launch folder and
+  relative writes landed in a temp folder deleted on
+  completion, silently; the run phase now inherits the
+  process working directory like every other command
+  (build stays hermetic in the temp project). The
+  recent-files store was atomic but a blind whole-list
+  replace with no merge or cross-process lock, unlike
+  every sibling store, so an entry added by another
+  writer since load was silently dropped by the next
+  record/prune/clear save; it now replays only this
+  session's delta onto the on-disk list under the
+  store lock (foreign additions survive, removals stay
+  removed). Residuals: script AppContext.BaseDirectory
+  still the temp folder, macOS OPEN FILE child cwd not
+  pinned, trial-marker creation not fsynced, Windows
+  registry peer exports not transactional, real
+  dotnet/desktop DOC-20; maintainer decisions,
+  glyph/halftone oracle. Note: engine
+  settings_edges wrong_field_types_fall_back_per_field
+  fails on base too (pre-existing, unrelated).
+
+- Two more audit slices merged 2026-12-27 (merged head
   717b04ee, targeted green `-j1` flock on merged head:
   engine lib macos_admin 2/0, app non_utf8 13/0;
   slice-level: app scheduler:: 213/0, ui schedule
