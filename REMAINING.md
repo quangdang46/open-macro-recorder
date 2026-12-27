@@ -7,6 +7,31 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-27 (merged head
+  f7dca945, targeted green `-j1` flock on merged head:
+  app lib file_assoc+non_utf8 34/0; slice-level
+  fail-first both): the Linux .desktop entry builders
+  rendered a non-UTF-8 exe path lossily into `Exec=`
+  (registration itself already rejected it, but the
+  public builders bypassed that guard), and a
+  non-UTF-8 XDG data home silently dropped `Icon=`
+  even though the embedded icon was installed under
+  it; builders now refuse non-UTF-8 exe paths instead
+  of mangling them, and registration falls back to
+  the themed icon name that resolves to the installed
+  file. The CLI's non-UTF-8 `.mcr` suffix fallback was
+  a raw byte test, so a non-UTF-8 macro name with a
+  collation-ignorable in/after the suffix was rejected
+  as unknown (or swallowed as a `-psn_` argument)
+  while its UTF-8 twin opened; classification now
+  applies the same culture suffix rules, path bytes
+  still carried exact. Residuals: themed-icon
+  resolution under a non-UTF-8 data home and Windows
+  WTF-8 behaviour are DOC-20; non-UTF-8 macro paths
+  into String-typed stores (scheduler/recent) can
+  still mangle; maintainer decisions, glyph/halftone
+  oracle.
+
+- Two more audit slices merged 2026-12-27 (merged head
   197c1948, targeted green `-j1` flock on merged head:
   app lib launchd 10/0, ui lib schedule_register_notice
   1/0; slice-level fail-first both, macOS app cross-check
