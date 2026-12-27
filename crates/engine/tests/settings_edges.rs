@@ -9,9 +9,11 @@
 //! - non-object or unparseable document -> `Settings::default()` for the
 //!   WHOLE file;
 //! - a wrong-typed FIELD falls back to THAT field's default while the
-//!   other fields still load (W4-M8 per-field tolerant parse — the specified
-//!   registry reads each value independently; one bad value must not
-//!   reset all 37 settings);
+//!   other fields still load (per-field tolerant parse — each value is
+//!   read independently; one bad value must not reset every setting),
+//!   except that an unambiguous alternative spelling of the same value
+//!   (a decimal string for an integer field, `"true"`/`1` for a boolean
+//!   field) loads as the value it denotes;
 //! - unknown keys are ignored on load; on save they are PRESERVED in the
 //!   document (W4-H1 per-key merge — `SetValue` never deletes sibling
 //!   registry values), while changed settings keys are overlaid.
@@ -90,24 +92,30 @@ fn null_playback_speed_falls_back_per_field() {
     assert!(s.pause_on_mouse);
 }
 
-/// 4) Wrong types per field are tolerated PER FIELD (W4-M8): the bad
+/// 4) Wrong types per field are tolerated PER FIELD: an ambiguous bad
 /// field falls back to its default while the sentinel valid fields
 /// (`NumberOfPlaybacks:42`, `PlaybackSpeed:9`) still load. Covers
 /// int<-string, bool<-string, bool<-null, int<-bool, and mod<-string.
-/// (bool<-int is NOT in the fallback list: a numeric 0/1 spelling
-/// coerces to the boolean it denotes, like the launcher store —
-/// `SpyMode:1` below loads as true, not the false default.)
+/// (Unambiguous alternative spellings are NOT in the fallback list: a
+/// numeric 0/1 or `"true"` spelling coerces to the boolean it denotes,
+/// like the launcher store — `SpyMode:1` and `PauseOnMouse:"true"`
+/// below load as true, not the false default — and a decimal string
+/// coerces to the integer it denotes, so `WindowTop:"100"` loads as
+/// 100. Only ambiguous spellings such as `"yes"` or `"100px"` fall
+/// back.)
 #[test]
 fn wrong_field_types_fall_back_per_field() {
     for (name, key, value) in [
         ("int-from-string", "PlaybackSpeed", r#""fast""#),
         ("int-from-float", "NumberOfPlaybacks", "2.5"),
         ("bool-from-string", "PauseOnMouse", r#""true""#),
+        ("bool-from-ambiguous-string", "PauseOnMouse", r#""yes""#),
         ("bool-from-int", "SpyMode", "1"),
         ("bool-from-null", "HidePlayWnd", "null"),
         ("mod-from-string", "AbortPlayKeyMod", r#""ctrl""#),
         ("mod-from-bool", "RecordKeyMod", "true"),
         ("window-from-string", "WindowTop", r#""100""#),
+        ("window-from-ambiguous-string", "WindowTop", r#""100px""#),
     ] {
         let path = temp_file(name);
         // Sentinel valid fields prove the good values survive; the bad
@@ -136,22 +144,29 @@ fn wrong_field_types_fall_back_per_field() {
                 "case {name}"
             );
         }
-        // The bad field itself lands on its default.
+        // The bad field itself lands on its default, unless its
+        // spelling unambiguously denotes a value, which then loads.
         let d = Settings::default();
-        match key {
-            "PlaybackSpeed" => assert_eq!(s.playback_speed, d.playback_speed, "case {name}"),
-            "NumberOfPlaybacks" => {
+        match (name, key) {
+            (_, "PlaybackSpeed") => assert_eq!(s.playback_speed, d.playback_speed, "case {name}"),
+            (_, "NumberOfPlaybacks") => {
                 assert_eq!(s.number_of_playbacks, d.number_of_playbacks, "case {name}")
             }
-            "PauseOnMouse" => assert!(!s.pause_on_mouse, "case {name}"),
+            // String bool spelling coerces ("true" -> true); the
+            // ambiguous "yes" keeps the false default.
+            ("bool-from-string", _) => assert!(s.pause_on_mouse, "case {name}"),
+            (_, "PauseOnMouse") => assert!(!s.pause_on_mouse, "case {name}"),
             // Numeric bool spelling coerces (1 -> true).
-            "SpyMode" => assert!(s.spy_mode, "case {name}"),
-            "HidePlayWnd" => assert!(!s.hide_play_wnd, "case {name}"),
-            "AbortPlayKeyMod" => {
+            (_, "SpyMode") => assert!(s.spy_mode, "case {name}"),
+            (_, "HidePlayWnd") => assert!(!s.hide_play_wnd, "case {name}"),
+            (_, "AbortPlayKeyMod") => {
                 assert_eq!(s.abort_play_key_mod, d.abort_play_key_mod, "case {name}")
             }
-            "RecordKeyMod" => assert_eq!(s.record_key_mod, d.record_key_mod, "case {name}"),
-            "WindowTop" => assert_eq!(s.window_top, d.window_top, "case {name}"),
+            (_, "RecordKeyMod") => assert_eq!(s.record_key_mod, d.record_key_mod, "case {name}"),
+            // Decimal-string spelling coerces ("100" -> 100); the
+            // ambiguous "100px" keeps the default.
+            ("window-from-string", _) => assert_eq!(s.window_top, 100, "case {name}"),
+            (_, "WindowTop") => assert_eq!(s.window_top, d.window_top, "case {name}"),
             _ => unreachable!("unlisted key {key}"),
         }
     }
