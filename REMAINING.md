@@ -7,6 +7,26 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-27 (merged head
+  48fd8819, targeted green `-j1` flock on merged head:
+  engine lib play_macro 28/0, ui bin openrecorder +
+  openrecorder-launcher forward_failure 1/0 each;
+  slice-level fail-first both): the PLAY MACRO cycle
+  guard never seeded the top-level macro file, so a
+  macro playing itself (or A<->B from the top) ran the
+  top body twice before truncation; the anchor file now
+  seeds each top-level row's import stack. A second
+  instance whose forward to the running instance failed
+  (server bind lost, port squatted, oversized request)
+  exited 0, so double-clicking a macro file opened
+  nothing yet reported success; both binaries now exit
+  failure on an undelivered forward. Residuals:
+  unnamed/payload top macro still inlines once via a
+  child, GUI double-click forward failure shows no
+  dialog (stderr + exit code only), no server rebind
+  self-heal, real desktop/macOS DOC-20; maintainer
+  decisions, glyph/halftone oracle.
+
+- Two more audit slices merged 2026-12-27 (merged head
   ef52edf8, targeted green `-j1` flock on merged head:
   engine lib linux_desktop 6/0, ui lib
   unknown_launcher_args 1/0; slice-level launcher:: 32/0):
