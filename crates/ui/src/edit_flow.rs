@@ -609,7 +609,17 @@ pub struct UndoEngine {
 impl UndoEngine {
     /// Estimated heap retained by one entry: its serialized payload
     /// (the dominant term — base64 image lines included), its row
-    /// identity vector, and the entry struct itself.
+    /// identity vector, and the entry struct itself. The exact row
+    /// objects in `row_snapshot` and their edit-dialog field
+    /// snapshots each retain another payload-sized copy of a
+    /// text/image row's content (the snapshot keeps the rows alive
+    /// once they leave the document; the fields clone the same
+    /// strings), so each present copy counts the payload length
+    /// again — counting the serialized string alone let a history
+    /// of large deletes retain roughly three times the byte
+    /// budget. Bulk-edit field snapshots need no such term: they
+    /// only cover numeric DELAY/MOUSE rows, already counted by
+    /// their struct size below.
     fn estimated_bytes(action: &UndoAction) -> usize {
         let mut bytes = action
             .commands_str
@@ -644,9 +654,25 @@ impl UndoEngine {
                     .saturating_mul(size_of::<Option<EditDialogFields>>()),
             )
             .saturating_add(std::mem::size_of::<UndoAction>());
+        if !action.row_snapshot.is_empty() {
+            bytes = bytes.saturating_add(action.commands_str.len());
+        }
+        if !action.row_fields.is_empty() {
+            bytes = bytes.saturating_add(action.commands_str.len());
+        }
         if let Some(replaced) = &action.replaced {
             bytes = bytes
                 .saturating_add(replaced.commands_str.len())
+                .saturating_add(if replaced.snapshot.is_empty() {
+                    0
+                } else {
+                    replaced.commands_str.len()
+                })
+                .saturating_add(if replaced.fields.is_empty() {
+                    0
+                } else {
+                    replaced.commands_str.len()
+                })
                 .saturating_add(
                     replaced
                         .snapshot
