@@ -1342,8 +1342,14 @@ impl ScheduleSpec {
     /// `btnOK_Click` gate: the specified menu only opens the form for a saved
     /// file, but the dialog itself never checked — we expose the check so
     /// headless callers can enforce "requires saved file" uniformly.
-    pub fn validate(&self, macro_file_path: &str) -> Result<(), ScheduleError> {
-        if macro_file_path.trim().is_empty() {
+    pub fn validate(&self, macro_file_path: &std::path::Path) -> Result<(), ScheduleError> {
+        // A non-UTF-8 path is a real macro file, not a missing
+        // one: only an empty / whitespace-only spelling fails.
+        if macro_file_path.as_os_str().is_empty()
+            || macro_file_path
+                .to_str()
+                .is_some_and(|text| text.trim().is_empty())
+        {
             return Err(ScheduleError::MissingMacroFile);
         }
         if !self.first_run.is_valid() {
@@ -3425,14 +3431,14 @@ mod tests {
     fn schedule_requires_saved_file_and_valid_date() {
         let spec = spec_for(ScheduleFrequency::Daily);
         assert_eq!(
-            spec.validate("").unwrap_err(),
+            spec.validate(std::path::Path::new("")).unwrap_err(),
             ScheduleError::MissingMacroFile
         );
         assert_eq!(
-            spec.validate("   ").unwrap_err(),
+            spec.validate(std::path::Path::new("   ")).unwrap_err(),
             ScheduleError::MissingMacroFile
         );
-        assert!(spec.validate("/tmp/x.mcr").is_ok());
+        assert!(spec.validate(std::path::Path::new("/tmp/x.mcr")).is_ok());
         // Draft with unparseable text fails; valid text round-trips.
         let mut draft = ScheduleDraft::from_spec(&spec, "/tmp/x.mcr");
         draft.first_run_text = "garbage".into();
@@ -3547,7 +3553,17 @@ mod tests {
             (F::Hourly, 2026, 3, 15, 9, 5, 0, 45),
         ];
         for (freq, y, mo, d, h, mi, ih, im) in cases {
-            let entry = ScheduledMacro::at_first_run("/tmp/x.mcr", freq, y, mo, d, h, mi, ih, im);
+            let entry = ScheduledMacro::at_first_run(
+                std::path::Path::new("/tmp/x.mcr"),
+                freq,
+                y,
+                mo,
+                d,
+                h,
+                mi,
+                ih,
+                im,
+            );
             let spec = ScheduleSpec::from_entry(&entry);
             let draft = ScheduleDraft::from_spec(&spec, "/tmp/x.mcr");
             let spec = draft.to_spec().unwrap();
@@ -3568,14 +3584,32 @@ mod tests {
         // Hand-edited day fields disagreeing with FirstRun: the
         // explicit DayOfWeek/DayOfMonth (what backends fire on)
         // win over the date.
-        let mut entry =
-            ScheduledMacro::at_first_run("/tmp/x.mcr", F::Weekly, 2026, 3, 15, 9, 5, 0, 1);
+        let mut entry = ScheduledMacro::at_first_run(
+            std::path::Path::new("/tmp/x.mcr"),
+            F::Weekly,
+            2026,
+            3,
+            15,
+            9,
+            5,
+            0,
+            1,
+        );
         entry.day_of_week = 3; // Wednesday; 2026-03-15 is a Sunday
         let spec = ScheduleSpec::from_entry(&entry);
         assert_eq!(spec.first_run.day_of_week(), 3);
         assert_eq!((spec.first_run.hour, spec.first_run.minute), (9, 5));
-        let mut entry =
-            ScheduledMacro::at_first_run("/tmp/x.mcr", F::Monthly, 2026, 2, 10, 9, 5, 0, 1);
+        let mut entry = ScheduledMacro::at_first_run(
+            std::path::Path::new("/tmp/x.mcr"),
+            F::Monthly,
+            2026,
+            2,
+            10,
+            9,
+            5,
+            0,
+            1,
+        );
         entry.day_of_month = 31;
         let spec = ScheduleSpec::from_entry(&entry);
         assert_eq!(spec.first_run.day, 31);
@@ -3588,8 +3622,17 @@ mod tests {
         // the stored entry. Weekly: stored Wed 2026-03-18 with
         // DayOfWeek=Monday first fires Mon 2026-03-23, not
         // Mon 2026-03-16.
-        let mut entry =
-            ScheduledMacro::at_first_run("/tmp/x.mcr", F::Weekly, 2026, 3, 18, 9, 5, 0, 1);
+        let mut entry = ScheduledMacro::at_first_run(
+            std::path::Path::new("/tmp/x.mcr"),
+            F::Weekly,
+            2026,
+            3,
+            18,
+            9,
+            5,
+            0,
+            1,
+        );
         entry.day_of_week = 1; // Monday; 2026-03-18 is a Wednesday
         let spec = ScheduleSpec::from_entry(&entry);
         assert_eq!(
@@ -3609,8 +3652,17 @@ mod tests {
             ((2026, 1, 31, 30), (2026, 3, 30)),
             ((2026, 2, 10, 31), (2026, 3, 31)),
         ] {
-            let mut entry =
-                ScheduledMacro::at_first_run("/tmp/x.mcr", F::Monthly, y, mo, d, 9, 5, 0, 1);
+            let mut entry = ScheduledMacro::at_first_run(
+                std::path::Path::new("/tmp/x.mcr"),
+                F::Monthly,
+                y,
+                mo,
+                d,
+                9,
+                5,
+                0,
+                1,
+            );
             entry.day_of_month = dom;
             let spec = ScheduleSpec::from_entry(&entry);
             assert_eq!(
@@ -3626,8 +3678,17 @@ mod tests {
         // At the picker bound the first firing day can be in
         // 9999, which the picker cannot show: fall back to the
         // matching day inside Dec 9998, still valid.
-        let mut entry =
-            ScheduledMacro::at_first_run("/tmp/x.mcr", F::Monthly, 9998, 12, 31, 9, 5, 0, 1);
+        let mut entry = ScheduledMacro::at_first_run(
+            std::path::Path::new("/tmp/x.mcr"),
+            F::Monthly,
+            9998,
+            12,
+            31,
+            9,
+            5,
+            0,
+            1,
+        );
         entry.day_of_month = 1;
         let spec = ScheduleSpec::from_entry(&entry);
         assert_eq!(
@@ -3645,8 +3706,17 @@ mod tests {
         // differ by a day, and an unchanged OK used to move
         // the schedule to the sliced day. Expected date comes
         // from the app parser so this holds in any timezone.
-        let mut entry =
-            ScheduledMacro::at_first_run("/tmp/x.mcr", F::OneTime, 2099, 6, 10, 0, 30, 0, 1);
+        let mut entry = ScheduledMacro::at_first_run(
+            std::path::Path::new("/tmp/x.mcr"),
+            F::OneTime,
+            2099,
+            6,
+            10,
+            0,
+            30,
+            0,
+            1,
+        );
         entry.first_run = "2099-06-10T00:30:00+14:00".into();
         let (y, mo, d) =
             openrecorder_app::scheduler::first_run_local_date(&entry.first_run).unwrap();
@@ -3666,7 +3736,17 @@ mod tests {
     fn schedule_prefill_crafted_store_values_do_not_silently_change_cadence() {
         use openrecorder_app::scheduler::{Frequency as F, ScheduledMacro};
         let entry = |freq, ih, im| {
-            ScheduledMacro::at_first_run("/tmp/x.mcr", freq, 2026, 3, 15, 9, 5, ih, im)
+            ScheduledMacro::at_first_run(
+                std::path::Path::new("/tmp/x.mcr"),
+                freq,
+                2026,
+                3,
+                15,
+                9,
+                5,
+                ih,
+                im,
+            )
         };
         // Weekly DayOfWeek outside 0..=6 fires every day on
         // every backend; prefill must keep that cadence (Daily),
@@ -3819,11 +3899,31 @@ mod tests {
         // batching, unknown = not-the-same and no verdict caching
         // across opens are pinned by the app scheduler tests.)
         let prefill = |entries: &[ScheduledMacro], path: &str| {
-            matching_scheduled_entry(entries, path).map(ScheduleSpec::from_entry)
+            matching_scheduled_entry(entries, std::path::Path::new(path))
+                .map(ScheduleSpec::from_entry)
         };
-        let other_dir =
-            ScheduledMacro::at_first_run("/other/x.mcr", F::Daily, 2026, 3, 15, 9, 5, 0, 1);
-        let mine = ScheduledMacro::at_first_run("/tmp/x.mcr", F::Weekly, 2026, 3, 18, 22, 30, 0, 1);
+        let other_dir = ScheduledMacro::at_first_run(
+            std::path::Path::new("/other/x.mcr"),
+            F::Daily,
+            2026,
+            3,
+            15,
+            9,
+            5,
+            0,
+            1,
+        );
+        let mine = ScheduledMacro::at_first_run(
+            std::path::Path::new("/tmp/x.mcr"),
+            F::Weekly,
+            2026,
+            3,
+            18,
+            22,
+            30,
+            0,
+            1,
+        );
         let entries = vec![other_dir, mine];
         // Same basename in another folder must not prefill.
         assert!(prefill(&entries[..1], "/tmp/x.mcr").is_none());
@@ -3853,7 +3953,7 @@ mod tests {
             let alias = dir.join("alias.mcr");
             std::os::unix::fs::symlink(&real, &alias).unwrap();
             let entries = vec![ScheduledMacro::at_first_run(
-                &real.to_string_lossy(),
+                &real,
                 F::Daily,
                 2026,
                 3,
@@ -3864,7 +3964,7 @@ mod tests {
                 1,
             )];
             let spec =
-                prefill(&entries, &alias.to_string_lossy()).expect("symlink spelling must prefill");
+                prefill(&entries, alias.to_str().unwrap()).expect("symlink spelling must prefill");
             assert_eq!(spec.frequency, ScheduleFrequency::Daily);
             let _ = std::fs::remove_dir_all(&dir);
         }

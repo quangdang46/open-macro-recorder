@@ -162,6 +162,27 @@
 //! `cli::parse_cli_args` switches). The headless `--play` mode exists but
 //! the reference implementation deliberately uses `/a /c`, so we match it.
 //!
+//! A macro path that is not valid UTF-8 (legal on Unix; an
+//! unpaired surrogate in a Windows name) is carried verbatim:
+//! the store keeps the plain-string `File` form for UTF-8 paths
+//! and a platform-tagged unit array (`{"unix": [<bytes>]}` /
+//! `{"windows": [<UTF-16 units>]}` — the Recent/launcher
+//! encoding) otherwise, round-tripping on the platform that
+//! wrote it; a foreign tag fails that entry's parse, so it is
+//! preserved verbatim in `unparsed` and the lossy-store guard
+//! `.bak`-preserves the document, exactly like any other
+//! undecodable entry. The Linux cron block encodes the exact
+//! bytes as a shell `printf` octal word, so the job fires the
+//! real file. A launchd plist is XML text and the schtasks
+//! argv here is `String`-typed, so those backends cannot
+//! represent such a path: `apply` reports
+//! [`ApplyOutcome::UnrepresentablePath`] and `register` still
+//! saves the entry (neighbours untouched), instead of the
+//! dialog refusing outright or a U+FFFD namesake being
+//! scheduled. The task name encodes a non-UTF-8 basename as
+//! hex of its native units, so distinct basenames keep
+//! distinct slots on every backend.
+//!
 //! Faithful quirks kept from the specified:
 //!
 //! - `Load` never clears `all` (the the desktop UI variant *did*
@@ -223,9 +244,13 @@ pub const SCHEDULED_FILE: &str = eng::settings_store::SCHEDULED_FILE;
 /// hence the PascalCase serde names).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ScheduledMacro {
-    /// Absolute path of the `.mcr` file to play.
-    #[serde(rename = "File", default, deserialize_with = "de_string_empty")]
-    pub file: String,
+    /// Absolute path of the `.mcr` file to play, byte-exact: a
+    /// non-UTF-8 name (legal on Unix; an unpaired surrogate on
+    /// Windows) round-trips through the store's tagged unit
+    /// array instead of being refused or lossy-mangled (see
+    /// the module docs).
+    #[serde(rename = "File", default, with = "scheduled_file_serde")]
+    pub file: PathBuf,
     /// `"HH:mm"` start time (parsed leniently by [`parse_time`]).
     #[serde(
         rename = "Time",
@@ -274,6 +299,149 @@ const SCHEDULED_ENTRY_KEYS: [&str; 8] = [
     "IntervalMinutes",
     "FirstRun",
 ];
+
+/// JSON spelling of one entry's `File` path. UTF-8 paths keep
+/// the historical plain-string form, so existing stores load
+/// unchanged and ordinary entries never change format. A
+/// non-UTF-8 path cannot be a JSON string without mangling, so
+/// it is stored as a platform-tagged unit array — `{"unix":
+/// [<bytes>]}` on Unix, `{"windows": [<UTF-16 units>]}` on
+/// Windows — the same encoding the Recent and launcher stores
+/// use, round-tripping verbatim on the platform that wrote it.
+fn scheduled_file_to_json(path: &Path) -> serde_json::Value {
+    if let Some(text) = path.to_str() {
+        return serde_json::Value::String(text.to_string());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        serde_json::json!({ "unix": path.as_os_str().as_bytes() })
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        let units: Vec<u16> = path.as_os_str().encode_wide().collect();
+        serde_json::json!({ "windows": units })
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        serde_json::Value::String(path.to_string_lossy().into_owned())
+    }
+}
+
+/// Upper bound on a tagged `File` unit count — far above any
+/// real path, so a hand-edited pathological array cannot make
+/// load allocate unboundedly.
+const MAX_SCHEDULED_FILE_UNITS: usize = 1 << 20;
+
+/// Inverse of [`scheduled_file_to_json`]: `None` for a
+/// wrong-typed value, a foreign platform tag, or an
+/// over-long/garbage unit array. The entry then fails to
+/// parse and is preserved verbatim (see
+/// [`ScheduledMacros::load`]), never guessed at. A padded tag
+/// (`{" unix ": [...]}`) is the same tag hand-edited — the
+/// lone key cannot be ambiguous — and decodes; the lossy
+/// predicate still `.bak`-preserves that spelling, since the
+/// next save heals it to the exact tag.
+fn scheduled_file_from_json(value: &serde_json::Value) -> Option<PathBuf> {
+    if let Some(text) = value.as_str() {
+        return Some(PathBuf::from(text));
+    }
+    let map = value.as_object()?;
+    if map.len() != 1 {
+        return None;
+    }
+    let tagged = |tag: &str| {
+        map.get(tag).or_else(|| {
+            map.iter()
+                .find(|(key, _)| key.trim() == tag && key.as_str() != tag)
+                .map(|(_, value)| value)
+        })
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        let units = tagged("unix")?.as_array()?;
+        if units.len() > MAX_SCHEDULED_FILE_UNITS {
+            return None;
+        }
+        let bytes: Option<Vec<u8>> = units
+            .iter()
+            .map(|u| u.as_u64().and_then(|n| u8::try_from(n).ok()))
+            .collect();
+        Some(PathBuf::from(std::ffi::OsString::from_vec(bytes?)))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStringExt;
+        let units = tagged("windows")?.as_array()?;
+        if units.len() > MAX_SCHEDULED_FILE_UNITS {
+            return None;
+        }
+        let wide: Option<Vec<u16>> = units
+            .iter()
+            .map(|u| u.as_u64().and_then(|n| u16::try_from(n).ok()))
+            .collect();
+        Some(PathBuf::from(std::ffi::OsString::from_wide(&wide?)))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = tagged;
+        None
+    }
+}
+
+/// Serde for [`ScheduledMacro::file`]: the plain string /
+/// tagged unit array forms of [`scheduled_file_to_json`]. A
+/// `null` loads as the empty path, like the other string
+/// fields (and counts as lossy, as before).
+mod scheduled_file_serde {
+    use std::path::PathBuf;
+
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<S: Serializer>(path: &PathBuf, ser: S) -> Result<S::Ok, S::Error> {
+        super::scheduled_file_to_json(path).serialize(ser)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(de: D) -> Result<PathBuf, D::Error> {
+        let value = serde_json::Value::deserialize(de)?;
+        if value.is_null() {
+            return Ok(PathBuf::new());
+        }
+        super::scheduled_file_from_json(&value)
+            .ok_or_else(|| serde::de::Error::custom("undecodable scheduled macro file path"))
+    }
+}
+
+/// Identity/probe-batch key for one stored spelling. The probe
+/// machinery (bounded batch, skip registry, persisted
+/// rotation) is keyed by `String`; a UTF-8 path keys as
+/// itself, exactly as before, and a non-UTF-8 path keys as a
+/// NUL-prefixed tagged-JSON spelling — a real path cannot
+/// contain NUL, so the key can never collide with a UTF-8
+/// spelling that names a file, and it persists in the
+/// rotation sidecar as an ordinary JSON string.
+fn scheduled_spelling_key(path: &Path) -> String {
+    match path.to_str() {
+        Some(text) => text.to_string(),
+        None => format!("\u{0}omr-path-units:{}", scheduled_file_to_json(path)),
+    }
+}
+
+/// Inverse of [`scheduled_spelling_key`] for the probe itself.
+fn scheduled_path_from_spelling_key(key: &str) -> PathBuf {
+    if let Some(tagged) = key.strip_prefix("\u{0}omr-path-units:") {
+        if let Some(path) = serde_json::from_str::<serde_json::Value>(tagged)
+            .ok()
+            .as_ref()
+            .and_then(scheduled_file_from_json)
+        {
+            return path;
+        }
+    }
+    PathBuf::from(key)
+}
 
 /// Parse one stored entry, recognizing a case-variant spelling
 /// of a known field (`file`, `frequency`, ...) as that field:
@@ -578,7 +746,7 @@ impl ScheduledMacro {
     /// from the first-run datetime, plus the Every-interval nudges.
     #[allow(clippy::too_many_arguments)]
     pub fn at_first_run(
-        file: &str,
+        file: impl AsRef<Path>,
         frequency: Frequency,
         year: i32,
         month: u32,
@@ -602,7 +770,7 @@ impl ScheduledMacro {
         // time anyway, so leaving it empty states that explicitly.
         let (hh, mm) = (hour.clamp(0, 23), minute.clamp(0, 59));
         Self {
-            file: file.to_string(),
+            file: file.as_ref().to_path_buf(),
             time: format!("{hh:02}:{mm:02}"),
             frequency,
             day_of_week,
@@ -627,7 +795,7 @@ impl Default for ScheduledMacro {
     /// `DayOfMonth=1`, `IntervalHours=1`, the rest zero/empty.
     fn default() -> Self {
         Self {
-            file: String::new(),
+            file: PathBuf::new(),
             time: default_time(),
             frequency: Frequency::Daily,
             day_of_week: 0,
@@ -703,6 +871,16 @@ pub enum ApplyOutcome {
     SkippedMissingFile,
     /// Neither macOS nor Windows — C# silently does nothing; we report it.
     UnsupportedPlatform,
+    /// The platform backend cannot represent this macro path
+    /// at all (a non-UTF-8 path in a launchd plist's XML text
+    /// or in the `String`-typed schtasks argv). Nothing was
+    /// installed and no marker recorded, but unlike
+    /// [`ApplyOutcome::Failed`] the entry is still upserted
+    /// and saved by `register`: the schedule the user picked
+    /// is on record verbatim (and editable on reopen), the
+    /// failure is surfaced, and no U+FFFD namesake is ever
+    /// registered in its place.
+    UnrepresentablePath(String),
     /// The OS backend write failed (launchd plist create/write). The C#
     /// reference has no try/catch around `File.WriteAllText`, so a failure
     /// crashes `btnOK_Click`; we propagate it so the caller can tell the
@@ -5674,8 +5852,13 @@ impl ScheduledMacros {
         // inside a pairwise canonicalise, and the new file's
         // presence check shares the same budget instead of probing
         // again in `apply`.
-        let mut spellings: Vec<&str> = self.all.iter().map(|e| e.file.as_str()).collect();
-        spellings.push(entry.file.as_str());
+        let mut owned: Vec<String> = self
+            .all
+            .iter()
+            .map(|e| scheduled_spelling_key(&e.file))
+            .collect();
+        owned.push(scheduled_spelling_key(&entry.file));
+        let spellings: Vec<&str> = owned.iter().map(String::as_str).collect();
         let keys = sched_file_keys_for_store(&spellings, &self.store_path);
         let presence = sched_presence(&keys, &entry.file);
         // A marker-record failure is NOT a `Failed` here: the OS
@@ -5689,7 +5872,7 @@ impl ScheduledMacros {
                     "openrecorder: scheduled task for {} was registered, but its \
                      applied-spec record could not be saved: {}; it will be \
                      registered again at the next startup",
-                    crate::bounded_display_line(&entry.file),
+                    crate::bounded_display_line(&entry.file.to_string_lossy()),
                     crate::bounded_display_line(&error)
                 );
                 (ApplyOutcome::Applied, Some(error))
@@ -5836,7 +6019,7 @@ impl ScheduledMacros {
                     "openrecorder: could not remove the previous scheduled \
                      task for {}; the macro may run at both schedules until \
                      the removal succeeds at a later startup",
-                    crate::bounded_display_line(&old.file)
+                    crate::bounded_display_line(&old.file.to_string_lossy())
                 );
                 unremoved.push(old);
             }
@@ -5856,17 +6039,22 @@ impl ScheduledMacros {
         // firing until re-scheduled is the accepted residual
         // there. An unverifiable file (`presence == None`) never
         // deletes on a guess.
-        if cfg!(any(windows, target_os = "linux"))
-            && outcome == ApplyOutcome::SkippedMissingFile
-            && presence == Some(false)
-            && replaced_same_slot
+        if replaced_same_slot
+            && ((cfg!(any(windows, target_os = "linux"))
+                && outcome == ApplyOutcome::SkippedMissingFile
+                && presence == Some(false))
+                // The backend cannot represent this path at all,
+                // so it will never heal into the slot: the
+                // replaced macro's registration (plist included)
+                // must not keep firing at its old schedule.
+                || matches!(outcome, ApplyOutcome::UnrepresentablePath(_)))
             && !self.remove_os_registration(&entry, env)
         {
             openrecorder_engine::err_line!(
                 "openrecorder: could not remove the replaced scheduled \
                  task for {}; the previous schedule may keep running \
                  until the removal succeeds at a later startup",
-                crate::bounded_display_line(&entry.file)
+                crate::bounded_display_line(&entry.file.to_string_lossy())
             );
         }
         // A save failure here must NOT collapse into plain success:
@@ -6002,7 +6190,12 @@ impl ScheduledMacros {
             return 0;
         }
         let _mutation = scheduler_mutation_lock();
-        let spellings: Vec<&str> = self.all.iter().map(|e| e.file.as_str()).collect();
+        let owned: Vec<String> = self
+            .all
+            .iter()
+            .map(|e| scheduled_spelling_key(&e.file))
+            .collect();
+        let spellings: Vec<&str> = owned.iter().map(String::as_str).collect();
         let keys = sched_file_keys_for_store(&spellings, &self.store_path);
         let mut pending = 0;
         for (i, m) in self.all.iter().enumerate() {
@@ -6041,17 +6234,22 @@ impl ScheduledMacros {
             ApplyOutcome::SkippedMissingFile => Some(format!(
                 "openrecorder: scheduled macro {} was not re-registered at startup: \
                  macro file not found; an existing scheduled task, if any, is unchanged",
-                m.file
+                m.file.to_string_lossy()
             )),
             ApplyOutcome::UnsupportedPlatform => Some(format!(
                 "openrecorder: scheduled macro {} will not run: \
                  scheduled tasks are not supported on this platform",
-                m.file
+                m.file.to_string_lossy()
             )),
             ApplyOutcome::Failed(e) => Some(format!(
                 "openrecorder: scheduled macro {} could not be re-registered \
                  at startup: {e}; it may not run until it is scheduled again",
-                m.file
+                m.file.to_string_lossy()
+            )),
+            ApplyOutcome::UnrepresentablePath(e) => Some(format!(
+                "openrecorder: scheduled macro {} will not run: {e}; \
+                 the entry is kept in scheduled.json",
+                m.file.to_string_lossy()
             )),
         };
         warning.map(|w| crate::bounded_display_line(&w))
@@ -6237,7 +6435,12 @@ impl ScheduledMacros {
         // still heals instead of starving the same tail) —
         // rather than merging two distinct entries or deleting
         // another entry's registration.
-        let spellings: Vec<&str> = self.all.iter().map(|e| e.file.as_str()).collect();
+        let owned: Vec<String> = self
+            .all
+            .iter()
+            .map(|e| scheduled_spelling_key(&e.file))
+            .collect();
+        let spellings: Vec<&str> = owned.iter().map(String::as_str).collect();
         let keys = sched_file_keys_for_store(&spellings, &self.store_path);
         // Entries whose OS slot is settled after this startup —
         // applied now, gate-skipped as already current, an expired
@@ -6360,7 +6563,7 @@ impl ScheduledMacros {
                          startup, but its applied-spec record could not be \
                          saved ({error}); it will be registered again at the \
                          next startup",
-                        m.file
+                        m.file.to_string_lossy()
                     ))),
                     false,
                 ),
@@ -6470,7 +6673,7 @@ impl ScheduledMacros {
                     "openrecorder: scheduled macro {} is superseded by a later \
                      entry for the same scheduled task; removing the duplicate \
                      entry so only the later schedule remains",
-                    crate::bounded_display_line(&m.file)
+                    crate::bounded_display_line(&m.file.to_string_lossy())
                 );
                 prune[i] = true;
                 settled[i] = true;
@@ -6480,7 +6683,7 @@ impl ScheduledMacros {
                      entry for the same scheduled task, but that entry could \
                      not be registered yet; keeping the duplicate entry so \
                      its scheduled task is not orphaned",
-                    crate::bounded_display_line(&m.file)
+                    crate::bounded_display_line(&m.file.to_string_lossy())
                 );
             } else if is_twin {
                 // A settled verbatim entry sharing this slot
@@ -6496,7 +6699,7 @@ impl ScheduledMacros {
                     "openrecorder: scheduled macro {} is superseded by the \
                      verbatim entry for the same file; removing the duplicate \
                      entry so only the verbatim schedule remains",
-                    crate::bounded_display_line(&m.file)
+                    crate::bounded_display_line(&m.file.to_string_lossy())
                 );
                 prune[i] =
                     settled_verbatim_owns_slot || self.remove_superseded_registration(m, env);
@@ -6506,7 +6709,7 @@ impl ScheduledMacros {
                     "openrecorder: scheduled macro {} is superseded by a later \
                      entry for the same file; removing its scheduled task so \
                      the macro does not run at both schedules",
-                    crate::bounded_display_line(&m.file)
+                    crate::bounded_display_line(&m.file.to_string_lossy())
                 );
                 prune[i] = self.remove_superseded_registration(m, env);
                 settled[i] = prune[i];
@@ -6566,7 +6769,7 @@ impl ScheduledMacros {
             return Some(crate::bounded_display_line(&format!(
                 "openrecorder: scheduled macro {} has an {error}; its existing \
                  scheduled task is unchanged — schedule it again with {remedy}",
-                m.file
+                m.file.to_string_lossy()
             )));
         }
         // Only a PROVEN-missing file warns: `presence` is `None`
@@ -6672,7 +6875,7 @@ impl ScheduledMacros {
                      but could not record that in its applied-spec record: {}; \
                      keeping the duplicate entry and will retry at the next \
                      startup",
-                    crate::bounded_display_line(&m.file),
+                    crate::bounded_display_line(&m.file.to_string_lossy()),
                     crate::bounded_error_line(&e)
                 );
                 return false;
@@ -6682,7 +6885,7 @@ impl ScheduledMacros {
                 "openrecorder: could not remove the superseded scheduled \
                  task for {}; keeping the duplicate entry and will retry \
                  at the next startup",
-                crate::bounded_display_line(&m.file)
+                crate::bounded_display_line(&m.file.to_string_lossy())
             );
         }
         confirmed
@@ -6819,7 +7022,7 @@ impl ScheduledMacros {
         openrecorder_engine::err_line!(
             "openrecorder: scheduled macro {} was set to run once at {} and that \
              time has passed; {}",
-            crate::bounded_display_line(&m.file),
+            crate::bounded_display_line(&m.file.to_string_lossy()),
             boundary.format("%Y-%m-%d %H:%M"),
             if let Some(e) = &marker_error {
                 format!(
@@ -6846,7 +7049,9 @@ impl ScheduledMacros {
     /// `Apply(m)`: skip missing files, then dispatch per-OS.
     pub fn apply(&self, m: &ScheduledMacro, env: &SchedulerEnv) -> ApplyOutcome {
         let _mutation = scheduler_mutation_lock();
-        let keys = sched_file_keys(&[m.file.as_str()]);
+        let owned = [scheduled_spelling_key(&m.file)];
+        let spellings: Vec<&str> = owned.iter().map(String::as_str).collect();
+        let keys = sched_file_keys(&spellings);
         self.apply_step_with_presence(m, env, sched_presence(&keys, &m.file))
             .into_outcome()
     }
@@ -6878,7 +7083,7 @@ impl ScheduledMacros {
                     "openrecorder: could not verify scheduled macro {} within the \
                      probe budget (unresponsive filesystem?); leaving any existing \
                      scheduled task unchanged",
-                    crate::bounded_display_line(&m.file)
+                    crate::bounded_display_line(&m.file.to_string_lossy())
                 );
                 return ApplyStep::Outcome(ApplyOutcome::SkippedMissingFile);
             }
@@ -6919,6 +7124,28 @@ impl ScheduledMacros {
         // gate-skip warning follow the interval arm above.
         if let Some(error) = invalid_first_run(m) {
             return ApplyStep::Outcome(ApplyOutcome::Failed(error));
+        }
+        // A non-UTF-8 macro path is carried verbatim in the
+        // store and the cron block encodes its exact bytes,
+        // but a launchd plist is XML text and the schtasks
+        // argv is `String`-typed: those backends cannot
+        // represent it, and installing a U+FFFD namesake would
+        // fire the wrong file (or none) while reporting
+        // `Applied`. Report it distinctly so `register` still
+        // saves the entry and the dialog surfaces the failure;
+        // any existing registration is left for `register`'s
+        // same-slot removal to settle. Checked after presence,
+        // like the exe sentinel, so a missing file still saves
+        // and heals as `SkippedMissingFile`.
+        if m.file.to_str().is_none() && cfg!(any(target_os = "macos", windows)) {
+            return ApplyStep::Outcome(ApplyOutcome::UnrepresentablePath(
+                if cfg!(target_os = "macos") {
+                    "launchd cannot schedule a macro whose path is not valid UTF-8"
+                } else {
+                    "Task Scheduler cannot schedule a macro whose path is not valid UTF-8"
+                }
+                .to_string(),
+            ));
         }
         let (hh, mm) = parse_time(&m.time);
         // ONE effective OneTime boundary computation, shared by the
@@ -7025,8 +7252,13 @@ impl ScheduledMacros {
         // Identity comes from the same bounded probe batch as
         // `register`/`apply_all`; an unverifiable spelling is
         // conservatively not the same file and is kept.
-        let mut spellings: Vec<&str> = self.all.iter().map(|e| e.file.as_str()).collect();
-        spellings.push(m.file.as_str());
+        let mut owned: Vec<String> = self
+            .all
+            .iter()
+            .map(|e| scheduled_spelling_key(&e.file))
+            .collect();
+        owned.push(scheduled_spelling_key(&m.file));
+        let spellings: Vec<&str> = owned.iter().map(String::as_str).collect();
         let keys = sched_file_keys_for_store(&spellings, &self.store_path);
         let name = task_name(m);
         let is_target = |e: &ScheduledMacro| {
@@ -7088,7 +7320,7 @@ impl ScheduledMacros {
             Err(io::Error::other(format!(
                 "could not confirm removal of the scheduled task for {}; \
                  entry kept so removal can be retried",
-                crate::bounded_display_line(&m.file)
+                crate::bounded_display_line(&m.file.to_string_lossy())
             )))
         }
     }
@@ -7123,7 +7355,7 @@ impl ScheduledMacros {
                     "openrecorder: removed the scheduled task for {}, but could \
                      not drop its applied-spec record: {}; keeping the entry \
                      so removal can be retried",
-                    crate::bounded_display_line(&m.file),
+                    crate::bounded_display_line(&m.file.to_string_lossy()),
                     crate::bounded_error_line(&e)
                 );
                 return false;
@@ -7164,9 +7396,19 @@ impl ScheduledMacros {
         // record the dedup marker, so the dead schedule would
         // never be retried or reported. Fail loudly instead, like
         // the cron backend does for newline paths.
-        if ![&env.exe, &m.file, &task_name(m)]
-            .iter()
-            .all(|s| xml_text_is_valid(s))
+        if m.file.to_str().is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "launchd cannot schedule a macro whose path is not valid UTF-8",
+            ));
+        }
+        if ![
+            env.exe.as_str(),
+            m.file.to_str().unwrap_or_default(),
+            &task_name(m),
+        ]
+        .iter()
+        .all(|s| xml_text_is_valid(s))
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -7360,6 +7602,12 @@ impl ScheduledMacros {
         env: &SchedulerEnv,
         onetime: Option<NaiveDateTime>,
     ) -> Option<bool> {
+        // `apply` intercepts this as `UnrepresentablePath`
+        // before dispatch; a direct caller must still never
+        // emit a lossy-mangled `/tr` path.
+        if m.file.to_str().is_none() {
+            return Some(false);
+        }
         let args = schtasks_create_argv_at(m, &env.exe, hh, mm, onetime);
         let status = env.runner.try_run_argv("schtasks", &args);
         if status == Some(true) {
@@ -9386,7 +9634,11 @@ fn schtasks_xml_mismatch(
                 .iter()
                 .map(|t| t.to_lowercase())
                 .collect();
-            let mut want = vec![m.file.to_lowercase(), "/a".to_string(), "/c".to_string()];
+            let mut want = vec![
+                m.file.to_string_lossy().to_lowercase(),
+                "/a".to_string(),
+                "/c".to_string(),
+            ];
             // Forward slashes in the stored file path name the
             // same file on Windows.
             if let Some(first) = got.first() {
@@ -10930,6 +11182,64 @@ fn cron_read_current(no_crontab: &str) -> String {
 /// embedded end text as the range end. The deletion is defined
 /// once as a shell function and called from both guard branches
 /// instead of embedding the whole script twice.
+/// Shell word naming the macro file in the cron command. A
+/// UTF-8 path single-quotes as before. A non-UTF-8 path
+/// (legal on Unix) cannot ride the crontab text or the
+/// runner's `String` script verbatim, so its exact bytes are
+/// spelled as a `printf` octal word: `"$(printf
+/// '\\057tmp\\057caf\\351.mcr')"` — double-quoted, so no
+/// word splitting or globbing, and command substitution only
+/// strips trailing newlines, which the newline-path
+/// rejection in [`cron_block_lines_at`] already excludes.
+/// The drift probe compares the installed block against the
+/// same generated word, so the encoding is self-consistent.
+fn cron_file_shell_word(file: &Path) -> String {
+    if let Some(text) = file.to_str() {
+        return sh_single_quote(text);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let mut octal = String::new();
+        for byte in file.as_os_str().as_bytes() {
+            octal.push_str(&format!("\\{byte:03o}"));
+        }
+        format!("\"$(printf '{octal}')\"")
+    }
+    #[cfg(not(unix))]
+    {
+        // Unreachable through `cron_block_lines_at`, which
+        // rejects a non-UTF-8 path off Unix (no byte spelling
+        // for a Windows wide-unit path in a POSIX shell word).
+        sh_single_quote(&file.to_string_lossy())
+    }
+}
+
+/// Whether the path's native units contain CR/LF, judged on
+/// the units so a non-UTF-8 name is not read through its
+/// lossy rendering.
+fn scheduled_path_has_newline(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        path.as_os_str()
+            .as_bytes()
+            .iter()
+            .any(|b| matches!(b, b'\n' | b'\r'))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        path.as_os_str()
+            .encode_wide()
+            .any(|u| matches!(u, 0x0A | 0x0D))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        path.to_string_lossy().contains(['\n', '\r'])
+    }
+}
+
 #[cfg(test)]
 fn cron_command(m: &ScheduledMacro, exe: &str, marker: &str) -> String {
     let (hh, mm) = parse_time(&m.time);
@@ -10957,7 +11267,7 @@ fn cron_command_at(m: &ScheduledMacro, exe: &str, marker: &str, start: NaiveDate
     let base = format!(
         "{} {} /a /c",
         sh_single_quote(exe),
-        sh_single_quote(&m.file)
+        cron_file_shell_word(&m.file)
     );
     let inner = if m.frequency == Frequency::OneTime {
         // Run window: [picked minute, picked minute + 1 day]. The
@@ -11108,8 +11418,12 @@ fn cron_block_lines_at(
     // line at all — it would split the entry and inject the remainder
     // as further crontab lines. Fail loudly (like an inexpressible
     // interval) instead of installing a corrupt/injectable block.
-    if exe.contains(['\n', '\r']) || m.file.contains(['\n', '\r']) {
+    if exe.contains(['\n', '\r']) || scheduled_path_has_newline(&m.file) {
         return Err("cron cannot schedule a macro whose path contains a newline".to_string());
+    }
+    #[cfg(not(unix))]
+    if m.file.to_str().is_none() {
+        return Err("cron cannot schedule a macro whose path is not valid UTF-8".to_string());
     }
     let marker = cron_marker(m);
     // One boundary computation shared by fields + guard (see
@@ -11152,8 +11466,88 @@ pub fn task_name(m: &ScheduledMacro) -> String {
     // char on unix and must NOT split there. A trailing separator
     // yields "" (unlike `Path::file_name`'s None -> whole-path
     // fallback), matching `GetFileName("/a/b/") == ""`.
-    let file_name = platform_file_name(m.file.as_str());
-    format!("{file_name} - Macro")
+    // A non-UTF-8 basename cannot ride the task name (schtasks
+    // `/tn`, launchd Label/plist file, cron marker) verbatim,
+    // so it is encoded as hex of its native units: distinct
+    // basenames keep distinct slots, and a directory-only
+    // non-UTF-8 component keeps the ordinary basename name.
+    // A literal UTF-8 basename spelling the encoded form
+    // shares the slot — the same same-basename collision the
+    // dialog already confirms before replacing.
+    match scheduled_file_name(&m.file) {
+        Some(name) => format!("{name} - Macro"),
+        None => format!("nonutf8-{} - Macro", scheduled_file_name_hex(&m.file)),
+    }
+}
+
+/// The basename of `path` when it is valid UTF-8 (platform
+/// separators only, trailing separator yields `Some("")`).
+fn scheduled_file_name(path: &Path) -> Option<&str> {
+    path.to_str().map(platform_file_name).or_else(|| {
+        // Directory may be non-UTF-8 while the basename is
+        // plain: split on the native separator units.
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let bytes = path.as_os_str().as_bytes();
+            let start = bytes.iter().rposition(|b| *b == b'/').map_or(0, |i| i + 1);
+            std::str::from_utf8(&bytes[start..]).ok()
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStrExt;
+            let units: Vec<u16> = path.as_os_str().encode_wide().collect();
+            let start = units
+                .iter()
+                .rposition(|u| matches!(u, 0x2F | 0x5C))
+                .map_or(0, |i| i + 1);
+            // Leak-free check only: a surrogate-free basename
+            // still needs its text, which cannot borrow from
+            // the temporary units — report `None` and let the
+            // hex form name the slot. (Windows apply refuses
+            // non-UTF-8 paths anyway; the name only keys the
+            // store/marker identity there.)
+            let _ = start;
+            None
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            None
+        }
+    })
+}
+
+/// Hex of the basename's native units (bytes on Unix,
+/// UTF-16LE on Windows) for [`task_name`]'s non-UTF-8 form.
+fn scheduled_file_name_hex(path: &Path) -> String {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let bytes = path.as_os_str().as_bytes();
+        let start = bytes.iter().rposition(|b| *b == b'/').map_or(0, |i| i + 1);
+        bytes[start..].iter().map(|b| format!("{b:02x}")).collect()
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        let units: Vec<u16> = path.as_os_str().encode_wide().collect();
+        let start = units
+            .iter()
+            .rposition(|u| matches!(u, 0x2F | 0x5C))
+            .map_or(0, |i| i + 1);
+        units[start..]
+            .iter()
+            .flat_map(|u| u.to_le_bytes())
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        path.to_string_lossy()
+            .bytes()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
 }
 
 /// Whether two task names occupy the same OS schedule slot. The
@@ -11243,11 +11637,11 @@ struct SchedFileKey {
 /// must only ever run on the bounded worker thread in
 /// [`sched_file_keys_bounded`], never on a startup/dialog path.
 fn probe_sched_file(spelling: &str) -> SchedFileKey {
-    let path = Path::new(spelling);
+    let path = scheduled_path_from_spelling_key(spelling);
     SchedFileKey {
         is_file: path.is_file(),
-        hard: crate::file_hard_identity(path),
-        resolved: crate::normalized_symlink_aware(path),
+        hard: crate::file_hard_identity(&path),
+        resolved: crate::normalized_symlink_aware(&path),
     }
 }
 
@@ -14276,9 +14670,21 @@ fn next_probe_rotation(
 /// `None` unknown (unverifiable within the budget, or never
 /// probed). Callers must not collapse `None` into either
 /// verdict where the distinction is user-visible.
-fn sched_presence(keys: &HashMap<String, Option<SchedFileKey>>, spelling: &str) -> Option<bool> {
-    keys.get(spelling)
-        .and_then(|key| key.as_ref().map(|k| k.is_file))
+fn sched_key_for<'a>(
+    keys: &'a HashMap<String, Option<SchedFileKey>>,
+    path: &Path,
+) -> Option<&'a Option<SchedFileKey>> {
+    match path.to_str() {
+        Some(text) => keys.get(text),
+        None => keys.get(&scheduled_spelling_key(path)),
+    }
+}
+
+fn sched_presence(
+    keys: &HashMap<String, Option<SchedFileKey>>,
+    path: impl AsRef<Path>,
+) -> Option<bool> {
+    sched_key_for(keys, path.as_ref()).and_then(|key| key.as_ref().map(|k| k.is_file))
 }
 
 /// Whether two spellings name the same scheduled file, given a
@@ -14297,16 +14703,17 @@ fn sched_presence(keys: &HashMap<String, Option<SchedFileKey>>, spelling: &str) 
 /// to the cwd, which is not a macro file).
 fn same_sched_file_with_keys(
     keys: &HashMap<String, Option<SchedFileKey>>,
-    a: &str,
-    b: &str,
+    a: impl AsRef<Path>,
+    b: impl AsRef<Path>,
 ) -> bool {
-    if a.is_empty() || b.is_empty() {
+    let (a, b) = (a.as_ref(), b.as_ref());
+    if a.as_os_str().is_empty() || b.as_os_str().is_empty() {
         return false;
     }
     if a == b {
         return true;
     }
-    match (keys.get(a), keys.get(b)) {
+    match (sched_key_for(keys, a), sched_key_for(keys, b)) {
         (Some(Some(x)), Some(Some(y))) => {
             (x.hard.is_some() && x.hard == y.hard) || crate::paths_eq(&x.resolved, &y.resolved)
         }
@@ -14344,16 +14751,25 @@ fn same_sched_file_with_keys(
 /// [`ScheduledMacros::register`].
 fn healed_schedule_twin(
     keys: &HashMap<String, Option<SchedFileKey>>,
-    stored: &str,
-    verbatim: &str,
+    stored: impl AsRef<Path>,
+    verbatim: impl AsRef<Path>,
 ) -> bool {
-    if stored.is_empty() || verbatim.is_empty() || stored == verbatim {
+    let (stored, verbatim) = (stored.as_ref(), verbatim.as_ref());
+    // The healed spelling is a text transformation; a
+    // non-UTF-8 path was refused by older builds, never
+    // healed into a stored twin, so it has none.
+    let (Some(stored), Some(verbatim_text)) = (stored.to_str(), verbatim.to_str()) else {
+        return false;
+    };
+    if stored.is_empty() || verbatim_text.is_empty() || stored == verbatim_text {
         return false;
     }
-    if sched_presence(keys, verbatim) != Some(true) || sched_presence(keys, stored) != Some(false) {
+    if sched_presence(keys, verbatim) != Some(true)
+        || sched_presence(keys, Path::new(stored)) != Some(false)
+    {
         return false;
     }
-    let single: String = verbatim
+    let single: String = verbatim_text
         .chars()
         .filter_map(|c| match c {
             '\r' => None,
@@ -14389,14 +14805,17 @@ fn healed_schedule_twin(
 /// batch form ([`scheduled_files_match`]) so the whole comparison
 /// set probes once instead of pairwise. Empty spellings never
 /// match.
-pub fn same_scheduled_file(a: &str, b: &str) -> bool {
-    if a.is_empty() || b.is_empty() {
+pub fn same_scheduled_file(a: impl AsRef<Path>, b: impl AsRef<Path>) -> bool {
+    let (a, b) = (a.as_ref(), b.as_ref());
+    if a.as_os_str().is_empty() || b.as_os_str().is_empty() {
         return false;
     }
     if a == b {
         return true;
     }
-    let keys = sched_file_keys(&[a, b]);
+    let owned = [scheduled_spelling_key(a), scheduled_spelling_key(b)];
+    let spellings: Vec<&str> = owned.iter().map(String::as_str).collect();
+    let keys = sched_file_keys(&spellings);
     same_sched_file_with_keys(&keys, a, b) || healed_schedule_twin(&keys, a, b)
 }
 
@@ -14422,7 +14841,10 @@ pub fn same_scheduled_file(a: &str, b: &str) -> bool {
 /// Input order is the probe priority (subject to the rotation
 /// putting previously starved spellings first), so callers that
 /// prefer one end of the set under truncation order it first.
-pub fn scheduled_files_match(candidate: &str, spellings: &[&str]) -> Vec<bool> {
+pub fn scheduled_files_match<S: AsRef<Path>>(
+    candidate: impl AsRef<Path>,
+    spellings: &[S],
+) -> Vec<bool> {
     scheduled_files_match_with(candidate, spellings, sched_file_keys, true)
 }
 
@@ -14432,16 +14854,19 @@ pub fn scheduled_files_match(candidate: &str, spellings: &[&str]) -> Vec<bool> {
 /// exact-spelling entry exists: that entry outranks its healed
 /// twin wherever the twin sits (see
 /// [`matching_scheduled_entry`]), so the twin must not match.
-fn scheduled_files_match_with<F>(
-    candidate: &str,
-    spellings: &[&str],
+fn scheduled_files_match_with<F, S: AsRef<Path>>(
+    candidate: impl AsRef<Path>,
+    spellings: &[S],
     batch: F,
     include_twin: bool,
 ) -> Vec<bool>
 where
     F: FnOnce(&[&str]) -> HashMap<String, Option<SchedFileKey>>,
 {
-    if candidate.is_empty() {
+    let candidate = candidate.as_ref();
+    let spellings: Vec<&Path> = spellings.iter().map(|s| s.as_ref()).collect();
+    let spellings = &spellings[..];
+    if candidate.as_os_str().is_empty() {
         return vec![false; spellings.len()];
     }
     // Distinct spellings needing a probe, first-seen order, the
@@ -14450,18 +14875,19 @@ where
     // deadline without probing spellings whose verdicts are
     // already decided (unknown candidate = not-the-same). Exact
     // and empty spellings never enter the batch.
-    let mut probe: Vec<&str> = vec![candidate];
-    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut owned: Vec<String> = vec![scheduled_spelling_key(candidate)];
+    let mut seen: std::collections::HashSet<&Path> = std::collections::HashSet::new();
     seen.insert(candidate);
     for spelling in spellings {
-        if !spelling.is_empty() && seen.insert(spelling) {
-            probe.push(spelling);
+        if !spelling.as_os_str().is_empty() && seen.insert(spelling) {
+            owned.push(scheduled_spelling_key(spelling));
         }
     }
-    if probe.len() == 1 {
+    if owned.len() == 1 {
         // Every spelling is the exact candidate or empty.
         return spellings.iter().map(|s| *s == candidate).collect();
     }
+    let probe: Vec<&str> = owned.iter().map(String::as_str).collect();
     let keys = batch(&probe);
     spellings
         .iter()
@@ -14507,7 +14933,7 @@ where
 /// effective last one.
 pub fn matching_scheduled_entry<'a>(
     entries: &'a [ScheduledMacro],
-    candidate: &str,
+    candidate: impl AsRef<Path>,
 ) -> Option<&'a ScheduledMacro> {
     matching_scheduled_entry_with(entries, candidate, sched_file_keys)
 }
@@ -14515,19 +14941,20 @@ pub fn matching_scheduled_entry<'a>(
 /// [`matching_scheduled_entry`] with the probe batch injected.
 fn matching_scheduled_entry_with<'a, F>(
     entries: &'a [ScheduledMacro],
-    candidate: &str,
+    candidate: impl AsRef<Path>,
     batch: F,
 ) -> Option<&'a ScheduledMacro>
 where
     F: FnOnce(&[&str]) -> HashMap<String, Option<SchedFileKey>>,
 {
-    if candidate.is_empty() {
+    let candidate = candidate.as_ref();
+    if candidate.as_os_str().is_empty() {
         return None;
     }
     let exact = entries.iter().rposition(|e| e.file == candidate);
     let start = exact.unwrap_or(0);
     let considered = &entries[start..];
-    let spellings: Vec<&str> = considered.iter().rev().map(|e| e.file.as_str()).collect();
+    let spellings: Vec<&Path> = considered.iter().rev().map(|e| e.file.as_path()).collect();
     // An exact entry outranks its healed twin in either order
     // (see above), so with one present the twin does not match
     // at all; a later same-file alias still wins by identity.
@@ -14569,10 +14996,11 @@ where
 /// overwritten on a guess.
 pub fn colliding_schedule_entry<'a>(
     entries: &'a [ScheduledMacro],
-    macro_file_path: &str,
+    macro_file_path: impl AsRef<Path>,
 ) -> Option<&'a ScheduledMacro> {
+    let macro_file_path = macro_file_path.as_ref();
     let probe = ScheduledMacro {
-        file: macro_file_path.to_string(),
+        file: macro_file_path.to_path_buf(),
         ..ScheduledMacro::default()
     };
     let name = task_name(&probe);
@@ -14581,7 +15009,7 @@ pub fn colliding_schedule_entry<'a>(
         .rev()
         .filter(|e| task_names_same_slot(&task_name(e), &name))
         .collect();
-    let spellings: Vec<&str> = considered.iter().map(|e| e.file.as_str()).collect();
+    let spellings: Vec<&Path> = considered.iter().map(|e| e.file.as_path()).collect();
     let verdicts = scheduled_files_match(macro_file_path, &spellings);
     considered
         .into_iter()
@@ -15021,7 +15449,8 @@ pub fn describe(m: &ScheduledMacro) -> String {
         Frequency::Hourly => format!("Every {}h {}m", m.interval_hours, m.interval_minutes),
         Frequency::Daily => format!("Daily at {}", m.time),
     };
-    let file_name = platform_file_name(m.file.as_str());
+    let file_name = task_name(m);
+    let file_name = file_name.strip_suffix(" - Macro").unwrap_or(&file_name);
     // `m.time`/`m.file` come from the store: one bounded escaped
     // line for the UI/log summary, ordinary entries unchanged.
     crate::bounded_display_line(&format!("{when}  →  {file_name}"))
@@ -15275,7 +15704,7 @@ fn launchd_plist_at(
          </dict></plist>",
         label = xml_escape(&task_name(m)),
         exe = xml_escape(exe),
-        file = xml_escape(&m.file),
+        file = xml_escape(&m.file.to_string_lossy()),
         keys = schedule_keys_at(m, hh, mm, onetime),
     )
 }
@@ -15303,7 +15732,7 @@ fn schtasks_create_argv_at(
 ) -> Vec<String> {
     // The `/tr` VALUE keeps the inner quotes verbatim — `tr` is
     // `"exe" "file" /a /c` and schtasks re-parses it as the action line.
-    let tr = format!("\"{exe}\" \"{}\" /a /c", m.file);
+    let tr = format!("\"{exe}\" \"{}\" /a /c", m.file.to_string_lossy());
     // `/sd`+`/st`: OneTime rolls a missed StartBoundary forward like the
     // specified TimeTrigger's run-ASAP-once; recurring frequencies keep
     // `hh:mm` and only clamp a past `/sd` date to today.
@@ -15548,7 +15977,7 @@ fn schtasks_delete_confirmed(code: Option<i32>) -> bool {
 /// `"Launch macro - <file>"` on the `TaskService` registration
 /// (internal design notes I22(e), DEFECT-INDEX M2).
 pub fn schtasks_description(m: &ScheduledMacro) -> String {
-    format!("Launch macro - {}", m.file)
+    format!("Launch macro - {}", m.file.to_string_lossy())
 }
 
 /// PowerShell single-quoted literal: `'` is escaped by doubling
@@ -15738,7 +16167,7 @@ mod tests {
 
     fn file_entry(path: &str, frequency: Frequency) -> ScheduledMacro {
         let mut m = entry(frequency);
-        m.file = path.to_string();
+        m.file = path.to_string().into();
         m
     }
 
@@ -15764,7 +16193,7 @@ mod tests {
         let mut loaded = ScheduledMacros::at_path(path.clone());
         loaded.load();
         assert_eq!(loaded.all.len(), 1);
-        assert_eq!(loaded.all[0].file, "/tmp/macros/test.mcr");
+        assert_eq!(loaded.all[0].file, Path::new("/tmp/macros/test.mcr"));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -15795,6 +16224,54 @@ mod tests {
         let mut loaded = ScheduledMacros::at_path(path);
         loaded.load();
         assert_eq!(loaded.all, vec![entry(Frequency::Weekly)]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_file_entry_loads_saves_and_cron_encodes_verbatim() {
+        // A macro whose name is not valid UTF-8 (legal on Unix)
+        // must schedule like any other: the store carries the
+        // path as a platform-tagged unit array (the Recent /
+        // launcher encoding), a save preserves it and its
+        // neighbours byte-for-byte in value, and the cron block
+        // encodes the exact bytes for the shell instead of a
+        // U+FFFD-mangled namesake.
+        let dir = tmpdir("non_utf8_file");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("scheduled.json");
+        // "/tmp/caf\xe9.mcr" as raw bytes.
+        let units: Vec<u8> = b"/tmp/caf\xe9.mcr".to_vec();
+        let doc = serde_json::json!([
+            {"File": {"unix": units}, "Time": "14:30", "Frequency": "Daily",
+             "DayOfWeek": 3, "DayOfMonth": 15, "IntervalHours": 2,
+             "IntervalMinutes": 30, "FirstRun": "2099-06-10T09:15:00"},
+            {"File": "/tmp/macros/test.mcr", "Time": "14:30", "Frequency": "Weekly",
+             "DayOfWeek": 3, "DayOfMonth": 15, "IntervalHours": 2,
+             "IntervalMinutes": 30, "FirstRun": "2099-06-10T09:15:00"}
+        ]);
+        fs::write(&path, doc.to_string()).unwrap();
+
+        let mut loaded = ScheduledMacros::at_path(path.clone());
+        loaded.load();
+        assert_eq!(
+            loaded.all.len(),
+            2,
+            "tagged entry must load: {:?}",
+            loaded.all
+        );
+        loaded.save().unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved[0]["File"], serde_json::json!({"unix": units}));
+        assert_eq!(saved[1]["File"], "/tmp/macros/test.mcr");
+
+        let script = cron_upsert_script(&loaded.all[0], "/usr/local/bin/openrecorder", 14, 30)
+            .expect("cron script for non-UTF-8 path");
+        assert!(!script.contains('\u{fffd}'), "mangled path in: {script}");
+        // The exact byte 0xe9 reaches the shell as a printf octal.
+        assert!(script.contains("\\351"), "octal byte missing in: {script}");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -15840,7 +16317,7 @@ mod tests {
         let mut store = ScheduledMacros::at_path(path.clone());
         store.load();
         assert_eq!(store.all.len(), 1);
-        assert_eq!(store.all[0].file, "x.mcr");
+        assert_eq!(store.all[0].file, Path::new("x.mcr"));
         // Still corrupt on disk: save preserves the original as .bak.
         store.save().unwrap();
         assert_eq!(
@@ -15883,8 +16360,8 @@ mod tests {
         let mut store = ScheduledMacros::at_path(path.clone());
         store.load();
         assert_eq!(store.all.len(), 2, "valid entries survive a bad sibling");
-        assert_eq!(store.all[0].file, "/tmp/a.mcr");
-        assert_eq!(store.all[1].file, "/tmp/c.mcr");
+        assert_eq!(store.all[0].file, Path::new("/tmp/a.mcr"));
+        assert_eq!(store.all[1].file, Path::new("/tmp/c.mcr"));
 
         store.save().unwrap();
         let disk = fs::read_to_string(&path).unwrap();
@@ -16017,7 +16494,7 @@ mod tests {
         let mut store = ScheduledMacros::at_path(path.clone());
         store.load();
         assert_eq!(store.all.len(), 1);
-        assert_eq!(store.all[0].file, "/tmp/a.mcr");
+        assert_eq!(store.all[0].file, Path::new("/tmp/a.mcr"));
         assert_eq!(store.all[0].time, "07:30");
         assert_eq!(store.all[0].frequency, Frequency::Weekly);
         assert_eq!(store.all[0].day_of_week, 3);
@@ -16046,7 +16523,7 @@ mod tests {
         let mut store = ScheduledMacros::at_path(path.clone());
         store.load();
         assert_eq!(store.all.len(), 1);
-        assert_eq!(store.all[0].file, "/tmp/exact.mcr");
+        assert_eq!(store.all[0].file, Path::new("/tmp/exact.mcr"));
         assert_eq!(store.all[0].frequency, Frequency::Daily);
         let _ = fs::remove_dir_all(&dir);
     }
@@ -16073,7 +16550,7 @@ mod tests {
         let mut store = ScheduledMacros::at_path(path.clone());
         store.load();
         assert_eq!(store.all.len(), 1);
-        assert_eq!(store.all[0].file, "/tmp/a.mcr");
+        assert_eq!(store.all[0].file, Path::new("/tmp/a.mcr"));
         assert_eq!(store.all[0].frequency, Frequency::Weekly);
         assert_eq!(store.all[0].day_of_week, 3);
         store.save().unwrap();
@@ -16094,7 +16571,7 @@ mod tests {
         let mut store = ScheduledMacros::at_path(path.clone());
         store.load();
         assert_eq!(store.all.len(), 1);
-        assert_eq!(store.all[0].file, "/tmp/exact.mcr");
+        assert_eq!(store.all[0].file, Path::new("/tmp/exact.mcr"));
         assert_eq!(store.all[0].frequency, Frequency::Daily);
         assert_eq!(
             store.all[0].extra.get(" File "),
@@ -16133,7 +16610,7 @@ mod tests {
         let mut store = ScheduledMacros::at_path(path.clone());
         store.load();
         assert_eq!(store.all.len(), 1, "padded wrapper loads");
-        assert_eq!(store.all[0].file, "/tmp/a.mcr");
+        assert_eq!(store.all[0].file, Path::new("/tmp/a.mcr"));
         store.save().unwrap();
         let doc: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
@@ -16149,7 +16626,7 @@ mod tests {
         let mut store = ScheduledMacros::at_path(path.clone());
         store.load();
         assert_eq!(store.all.len(), 1, "lone padded entry loads");
-        assert_eq!(store.all[0].file, "/tmp/only.mcr");
+        assert_eq!(store.all[0].file, Path::new("/tmp/only.mcr"));
         assert_eq!(store.all[0].frequency, Frequency::Weekly);
         let _ = fs::remove_dir_all(&dir);
     }
@@ -16176,8 +16653,8 @@ mod tests {
         let mut store = ScheduledMacros::at_path(path.clone());
         store.load();
         assert_eq!(store.all.len(), 2, "wrapped entries load");
-        assert_eq!(store.all[0].file, "/tmp/a.mcr");
-        assert_eq!(store.all[1].file, "/tmp/b.mcr");
+        assert_eq!(store.all[0].file, Path::new("/tmp/a.mcr"));
+        assert_eq!(store.all[1].file, Path::new("/tmp/b.mcr"));
         store.save().unwrap();
         let disk = fs::read_to_string(&path).unwrap();
         let doc: serde_json::Value = serde_json::from_str(&disk).unwrap();
@@ -16211,7 +16688,7 @@ mod tests {
         let mut store = ScheduledMacros::at_path(path.clone());
         store.load();
         assert_eq!(store.all.len(), 1, "lone entry object loads");
-        assert_eq!(store.all[0].file, "/tmp/only.mcr");
+        assert_eq!(store.all[0].file, Path::new("/tmp/only.mcr"));
         assert_eq!(store.all[0].time, "07:30");
         store.save().unwrap();
         let disk = fs::read_to_string(&path).unwrap();
@@ -16233,7 +16710,7 @@ mod tests {
         let mut store = ScheduledMacros::at_path(path.clone());
         store.load();
         assert_eq!(store.all.len(), 1);
-        assert_eq!(store.all[0].file, "/tmp/c.mcr");
+        assert_eq!(store.all[0].file, Path::new("/tmp/c.mcr"));
         store.save().unwrap();
         let disk = fs::read_to_string(&path).unwrap();
         assert!(disk.contains(r#""Entries":["#), "key spelling kept: {disk}");
@@ -17488,7 +17965,7 @@ mod tests {
         let rec = Rec::default();
         let env = test_env(rec.clone(), launchd.clone());
         let mut m = entry(Frequency::Daily);
-        m.file = mcr.to_string_lossy().into_owned();
+        m.file = mcr.to_string_lossy().into_owned().into();
 
         let store = ScheduledMacros::at_path(dir.join("scheduled.json"));
         assert_eq!(store.apply(&m, &env), ApplyOutcome::Applied);
@@ -17560,7 +18037,7 @@ mod tests {
         let store = ScheduledMacros::at_path(dir.join("scheduled.json"));
 
         let mut m = entry(Frequency::Daily);
-        m.file = format!("/tmp/macros/{}.mcr", "a".repeat(250));
+        m.file = format!("/tmp/macros/{}.mcr", "a".repeat(250)).into();
         let path = ScheduledMacros::plist_path(&m, &launchd);
         let name = path.file_name().unwrap().to_string_lossy().into_owned();
         assert!(
@@ -17578,13 +18055,16 @@ mod tests {
             )),
             "label keeps the full task name"
         );
-        assert!(plist.contains(&m.file), "program argument keeps full path");
+        assert!(
+            plist.contains(&*m.file.to_string_lossy()),
+            "program argument keeps full path"
+        );
 
         // A second long name sharing the whole kept prefix must not
         // collide with the first: the shortening carries a digest
         // of the full name.
         let mut other = entry(Frequency::Daily);
-        other.file = format!("/tmp/macros/{}b.mcr", "a".repeat(249));
+        other.file = format!("/tmp/macros/{}b.mcr", "a".repeat(249)).into();
         let other_path = ScheduledMacros::plist_path(&other, &launchd);
         assert_ne!(path, other_path);
         store.write_launchd(&other, 14, 30, &env, None).unwrap();
@@ -17594,7 +18074,7 @@ mod tests {
         // case-insensitive volume, so its shortened name must fold
         // to the same filename, not mint a second agent.
         let mut upper = entry(Frequency::Daily);
-        upper.file = format!("/tmp/macros/{}.MCR", "A".repeat(250));
+        upper.file = format!("/tmp/macros/{}.MCR", "A".repeat(250)).into();
         let upper_name = ScheduledMacros::plist_path(&upper, &launchd)
             .file_name()
             .unwrap()
@@ -17710,7 +18190,7 @@ mod tests {
         let rec = Rec::default();
         let env = test_env(rec.clone(), launchd);
         let mut m = entry(Frequency::Daily);
-        m.file = mcr.to_string_lossy().into_owned();
+        m.file = mcr.to_string_lossy().into_owned().into();
 
         let store = ScheduledMacros::at_path(dir.join("scheduled.json"));
         match store.apply(&m, &env) {
@@ -17738,7 +18218,7 @@ mod tests {
         let rec = Rec::default();
         let env = test_env(rec.clone(), launchd.clone());
         let mut m = entry(Frequency::Hourly); // StartInterval — clock matters
-        m.file = mcr.to_string_lossy().into_owned();
+        m.file = mcr.to_string_lossy().into_owned().into();
         let plist_path = launchd.join("test.mcr - Macro.plist");
 
         let mut store = ScheduledMacros::at_path(dir.join("scheduled.json"));
@@ -17792,7 +18272,7 @@ mod tests {
         let rec = Rec::default();
         let env = test_env(rec.clone(), launchd.clone());
         let mut m = entry(Frequency::OneTime);
-        m.file = mcr.to_string_lossy().into_owned();
+        m.file = mcr.to_string_lossy().into_owned().into();
         m.first_run = "2020-01-01T00:00:00".into(); // long past -> rolls
         let plist_path = launchd.join("test.mcr - Macro.plist");
 
@@ -17845,7 +18325,7 @@ mod tests {
         let rec = Rec::default();
         let env = test_env(rec.clone(), launchd.clone());
         let mut m = entry(Frequency::OneTime); // first_run 2099 — future
-        m.file = mcr.to_string_lossy().into_owned();
+        m.file = mcr.to_string_lossy().into_owned().into();
         m.time = "10:00".into();
 
         let mut store = ScheduledMacros::at_path(dir.join("scheduled.json"));
@@ -17874,7 +18354,7 @@ mod tests {
         let rec = Rec::default();
         let env = test_env(rec.clone(), dir.join("LaunchAgents"));
         let mut m = entry(Frequency::Daily);
-        m.file = mcr.to_string_lossy().into_owned();
+        m.file = mcr.to_string_lossy().into_owned().into();
 
         let store = ScheduledMacros::at_path(dir.join("scheduled.json"));
         assert_eq!(store.apply(&m, &env), ApplyOutcome::Applied);
@@ -17898,7 +18378,7 @@ mod tests {
         let rec = Rec::default();
         let env = test_env(rec.clone(), dir.join("LaunchAgents"));
         let mut m = entry(Frequency::Daily);
-        m.file = mcr.to_string_lossy().into_owned();
+        m.file = mcr.to_string_lossy().into_owned().into();
 
         let store = ScheduledMacros::at_path(dir.join("scheduled.json"));
         assert_eq!(store.apply(&m, &env), ApplyOutcome::UnsupportedPlatform);
@@ -20007,7 +20487,7 @@ mod tests {
         // resurrected its stale schedule if the winner ever left
         // the store.
         assert_eq!(store.all.len(), 1, "duplicate pruned: {:?}", store.all);
-        assert_eq!(store.all[0].file, fb.to_string_lossy());
+        assert_eq!(store.all[0].file, fb.as_path());
         let disk = fs::read_to_string(dir.join("scheduled.json")).unwrap();
         assert!(
             disk.contains("09:30") && !disk.contains("08:00"),
@@ -20053,7 +20533,7 @@ mod tests {
         assert!(rec.calls()[0].1.contains("30 9 * * *"), "{:?}", rec.calls());
         assert_eq!(rec.calls()[1].1, cron_remove_script(&stale));
         assert_eq!(store.all.len(), 1, "superseded spelling pruned");
-        assert_eq!(store.all[0].file, alias.to_string_lossy());
+        assert_eq!(store.all[0].file, alias.as_path());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -20787,7 +21267,7 @@ mod tests {
         let rec = Rec::default();
         let env = test_env(rec.clone(), dir.join("LaunchAgents"));
         let mut m = entry(Frequency::Daily);
-        m.file = mcr.to_string_lossy().into_owned();
+        m.file = mcr.to_string_lossy().into_owned().into();
 
         let store = ScheduledMacros::at_path(dir.join("scheduled.json"));
         assert_eq!(store.apply(&m, &env), ApplyOutcome::Applied);
@@ -20820,7 +21300,7 @@ mod tests {
         let rec = Rec::default();
         let env = test_env(rec.clone(), dir.join("LaunchAgents"));
         let mut m = entry(Frequency::Daily);
-        m.file = mcr.to_string_lossy().into_owned();
+        m.file = mcr.to_string_lossy().into_owned().into();
         m.extra.insert("Note".into(), serde_json::json!("first"));
 
         let store = ScheduledMacros::at_path(dir.join("scheduled.json"));
@@ -20860,7 +21340,7 @@ mod tests {
         let rec = Rec::default();
         let env = test_env(rec.clone(), dir.join("LaunchAgents"));
         let mut m = entry(Frequency::Daily);
-        m.file = mcr.to_string_lossy().into_owned();
+        m.file = mcr.to_string_lossy().into_owned().into();
 
         let store = ScheduledMacros::at_path(dir.join("scheduled.json"));
         assert_eq!(store.apply(&m, &env), ApplyOutcome::Applied);
@@ -20906,7 +21386,7 @@ mod tests {
         let rec = Rec::default();
         let env = test_env(rec.clone(), dir.join("LaunchAgents"));
         let mut m = entry(Frequency::OneTime);
-        m.file = mcr.to_string_lossy().into_owned();
+        m.file = mcr.to_string_lossy().into_owned().into();
         m.first_run = "2020-01-01T00:00:00".into(); // candidate 2020-01-01 14:30
         let mut store = ScheduledMacros::at_path(dir.join("scheduled.json"));
         store.all.push(m.clone());
@@ -20957,7 +21437,7 @@ mod tests {
         let rec = Rec::default();
         let env = test_env(rec.clone(), dir.join("LaunchAgents"));
         let mut m = entry(Frequency::OneTime);
-        m.file = mcr.to_string_lossy().into_owned();
+        m.file = mcr.to_string_lossy().into_owned().into();
         m.first_run = "2020-01-01T00:00:00".into();
         let mut store = ScheduledMacros::at_path(dir.join("scheduled.json"));
         store.all.push(m.clone());
@@ -21020,13 +21500,13 @@ mod tests {
         let mut store = ScheduledMacros::at_path(dir.join("scheduled.json"));
 
         let mut missed = entry(Frequency::OneTime);
-        missed.file = make("missed.mcr");
+        missed.file = make("missed.mcr").into();
         missed.first_run = "2020-01-01T00:00:00".into();
         store.record_cron_marker(&missed, &env, None).unwrap();
         let marker_before = store.applied_marker(&task_name(&missed)).unwrap();
 
         let mut future = entry(Frequency::OneTime);
-        future.file = make("future.mcr");
+        future.file = make("future.mcr").into();
         let future_boundary = NaiveDate::from_ymd_opt(2099, 6, 10)
             .unwrap()
             .and_hms_opt(14, 30, 0)
@@ -21036,7 +21516,7 @@ mod tests {
             .unwrap();
 
         let mut daily = entry(Frequency::Daily);
-        daily.file = make("daily.mcr");
+        daily.file = make("daily.mcr").into();
         daily.first_run = "2020-01-01T00:00:00".into();
         store.record_cron_marker(&daily, &env, None).unwrap();
 
@@ -21111,7 +21591,7 @@ mod tests {
         let rec = Rec::default();
         let env = test_env(rec.clone(), dir.join("LaunchAgents"));
         let mut missed = entry(Frequency::OneTime);
-        missed.file = mcr.to_string_lossy().into_owned();
+        missed.file = mcr.to_string_lossy().into_owned().into();
         missed.first_run = "2020-01-01T00:00:00".into();
         let mut store = ScheduledMacros::at_path(dir.join("scheduled.json"));
         store.record_cron_marker(&missed, &env, None).unwrap();
@@ -21251,7 +21731,7 @@ mod tests {
         let rec = Rec::default();
         let env = test_env(rec.clone(), dir.join("LaunchAgents"));
         let mut m = entry(Frequency::OneTime);
-        m.file = mcr.to_string_lossy().into_owned();
+        m.file = mcr.to_string_lossy().into_owned().into();
         m.first_run = "2020-01-01T00:00:00".into();
         let mut store = ScheduledMacros::at_path(dir.join("scheduled.json"));
         store.all.push(m.clone());
@@ -21307,7 +21787,7 @@ mod tests {
         let pick = |ago: Duration| {
             let dt = Local::now().naive_local() - ago;
             let mut m = entry(Frequency::OneTime);
-            m.file = mcr.to_string_lossy().into_owned();
+            m.file = mcr.to_string_lossy().into_owned().into();
             m.time = format!("{:02}:{:02}", dt.hour(), dt.minute());
             m.first_run = dt.format("%Y-%m-%dT%H:%M:%S").to_string();
             m
@@ -21352,12 +21832,12 @@ mod tests {
         let mut store = ScheduledMacros::at_path(dir.join("scheduled.json"));
 
         let mut missed = entry(Frequency::OneTime);
-        missed.file = make("missed.mcr");
+        missed.file = make("missed.mcr").into();
         missed.first_run = "2020-01-01T00:00:00".into();
         store.record_cron_marker(&missed, &env, None).unwrap(); // legacy block
 
         let mut future = entry(Frequency::OneTime); // pick 2099-06-10 14:30
-        future.file = make("future.mcr");
+        future.file = make("future.mcr").into();
         let future_boundary = NaiveDate::from_ymd_opt(2099, 6, 10)
             .unwrap()
             .and_hms_opt(14, 30, 0)
@@ -21367,7 +21847,7 @@ mod tests {
             .unwrap();
 
         let mut daily = entry(Frequency::Daily);
-        daily.file = make("daily.mcr");
+        daily.file = make("daily.mcr").into();
         daily.first_run = "2020-01-01T00:00:00".into(); // long-running
         store.record_cron_marker(&daily, &env, None).unwrap();
 
@@ -21551,7 +22031,11 @@ mod tests {
         first.register(&c, &env);
         let mut reloaded = ScheduledMacros::at_path(path.clone());
         reloaded.load();
-        let files: Vec<&str> = reloaded.all.iter().map(|e| e.file.as_str()).collect();
+        let files: Vec<&str> = reloaded
+            .all
+            .iter()
+            .map(|e| e.file.to_str().unwrap())
+            .collect();
         assert_eq!(
             files,
             ["/tmp/a.mcr", "/tmp/b.mcr", "/tmp/c.mcr"],
@@ -21573,11 +22057,15 @@ mod tests {
         other.register(&a_new, &env);
         let d = file_entry("/tmp/d.mcr", Frequency::Daily);
         other.register(&d, &env);
-        remover.all.retain(|e| e.file != "/tmp/a.mcr");
+        remover.all.retain(|e| e.file != Path::new("/tmp/a.mcr"));
         remover.save().unwrap();
         let mut reloaded = ScheduledMacros::at_path(path.clone());
         reloaded.load();
-        let files: Vec<&str> = reloaded.all.iter().map(|e| e.file.as_str()).collect();
+        let files: Vec<&str> = reloaded
+            .all
+            .iter()
+            .map(|e| e.file.to_str().unwrap())
+            .collect();
         assert_eq!(
             files,
             ["/tmp/a.mcr", "/tmp/b.mcr", "/tmp/c.mcr", "/tmp/d.mcr"],
@@ -22091,7 +22579,7 @@ mod tests {
         let rec = Rec::default();
         let env = test_env(rec.clone(), launchd.clone());
         let mut m = entry(Frequency::OneTime);
-        m.file = mcr.to_string_lossy().into_owned();
+        m.file = mcr.to_string_lossy().into_owned().into();
         m.first_run = "2020-01-01T00:00:00".into();
         // Legacy plist registered for the picked date itself.
         let plist = launchd_plist(&entry(Frequency::OneTime), &env.exe, 14, 30)
@@ -22124,7 +22612,7 @@ mod tests {
         let rec = Rec::default();
         let env = test_env(rec.clone(), dir.join("LaunchAgents"));
         let mut m = entry(Frequency::OneTime);
-        m.file = mcr.to_string_lossy().into_owned();
+        m.file = mcr.to_string_lossy().into_owned().into();
         m.first_run = "2020-01-01T00:00:00".into();
         let mut store = ScheduledMacros::at_path(dir.join("scheduled.json"));
         store.all.push(m.clone());
@@ -22170,7 +22658,7 @@ mod tests {
         let rec = Rec::default();
         let env = test_env(rec.clone(), launchd.clone());
         let mut m = entry(Frequency::OneTime);
-        m.file = mcr.to_string_lossy().into_owned();
+        m.file = mcr.to_string_lossy().into_owned().into();
         m.first_run = "2020-01-01T00:00:00".into();
         let boundary = NaiveDate::from_ymd_opt(2020, 1, 1)
             .unwrap()
@@ -22275,7 +22763,7 @@ mod tests {
         let rec = Rec::default();
         let env = test_env(rec.clone(), dir.join("LaunchAgents"));
         let mut m = entry(Frequency::OneTime);
-        m.file = mcr.to_string_lossy().into_owned();
+        m.file = mcr.to_string_lossy().into_owned().into();
         m.first_run = "2020-01-01T00:00:00".into();
         let mut store = ScheduledMacros::at_path(dir.join("scheduled.json"));
         store.all.push(m.clone());
@@ -22356,7 +22844,7 @@ mod tests {
         let rec = Rec::default();
         let env = test_env(rec.clone(), dir.join("LaunchAgents"));
         let mut m = entry(Frequency::Daily);
-        m.file = mcr.to_string_lossy().into_owned();
+        m.file = mcr.to_string_lossy().into_owned().into();
 
         let mut store = ScheduledMacros::at_path(dir.join("scheduled.json"));
         assert_eq!(store.register(&m, &env).apply, ApplyOutcome::Applied);
@@ -22406,7 +22894,7 @@ mod tests {
         let mcr = dir.join("test.mcr");
         fs::write(&mcr, "DELAY : 1\n").unwrap();
         let mut m = entry(Frequency::Daily);
-        m.file = mcr.to_string_lossy().into_owned();
+        m.file = mcr.to_string_lossy().into_owned().into();
 
         let rec = Rec::default();
         let env = test_env(rec.clone(), dir.join("LaunchAgents"));
@@ -24930,7 +25418,7 @@ mod tests {
         ];
         let hit = colliding_schedule_entry(&entries, "/b/x.mcr")
             .expect("same basename in another folder must collide");
-        assert_eq!(hit.file, "/a/x.mcr");
+        assert_eq!(hit.file, Path::new("/a/x.mcr"));
         assert!(
             colliding_schedule_entry(&entries, "/a/x.mcr").is_none(),
             "re-scheduling the same file edits its own entry"
@@ -24945,7 +25433,7 @@ mod tests {
         ];
         assert_eq!(
             colliding_schedule_entry(&dup, "/b/x.mcr").unwrap().file,
-            "/c/x.mcr"
+            Path::new("/c/x.mcr")
         );
     }
 
@@ -25258,12 +25746,12 @@ mod tests {
         let hard = dir.join("hard.mcr");
         fs::hard_link(dir.join("real.mcr"), &hard).unwrap();
         assert!(
-            same_scheduled_file(&real, &hard.to_string_lossy()),
+            same_scheduled_file(&real, &*hard.to_string_lossy()),
             "hard-link spelling"
         );
         assert!(same_scheduled_file(
             &real,
-            &dir.join(".").join("real.mcr").to_string_lossy()
+            &*dir.join(".").join("real.mcr").to_string_lossy()
         ));
         assert!(same_scheduled_file(
             &real,
@@ -25271,16 +25759,17 @@ mod tests {
                 .join("..")
                 .join("real.mcr")
                 .to_string_lossy()
+                .as_ref()
         ));
         // Deleted file: normalized-spelling fallback, no crash.
         let ghost = dir.join("ghost.mcr").to_string_lossy().into_owned();
         assert!(same_scheduled_file(
             &ghost,
-            &dir.join(".").join("ghost.mcr").to_string_lossy()
+            dir.join(".").join("ghost.mcr").to_string_lossy().as_ref()
         ));
         assert!(!same_scheduled_file(
             &ghost,
-            &dir.join("other.mcr").to_string_lossy()
+            dir.join("other.mcr").to_string_lossy().as_ref()
         ));
         assert!(!same_scheduled_file(&real, &ghost));
         assert!(!same_scheduled_file("", &real));
@@ -25296,7 +25785,7 @@ mod tests {
         std::os::unix::fs::symlink(&ax, &bx).unwrap();
         let entries = vec![file_entry(&ax.to_string_lossy(), Frequency::Daily)];
         assert!(
-            colliding_schedule_entry(&entries, &bx.to_string_lossy()).is_none(),
+            colliding_schedule_entry(&entries, &*bx.to_string_lossy()).is_none(),
             "symlink spelling of the stored file edits its own entry"
         );
         assert!(
@@ -26728,7 +27217,7 @@ mod tests {
 
         assert_eq!(outcome.apply, ApplyOutcome::Applied);
         assert_eq!(store.all.len(), 1, "no duplicate entry: {:?}", store.all);
-        assert_eq!(store.all[0].file, alias.to_string_lossy());
+        assert_eq!(store.all[0].file, alias.as_path());
         assert_eq!(store.all[0].frequency, Frequency::Weekly);
         #[cfg(target_os = "linux")]
         assert!(
@@ -26838,7 +27327,7 @@ mod tests {
 
         assert_eq!(outcome.apply, ApplyOutcome::Applied);
         assert_eq!(store.all.len(), 1, "no duplicate entry: {:?}", store.all);
-        assert_eq!(store.all[0].file, verbatim.to_string_lossy());
+        assert_eq!(store.all[0].file, verbatim.as_path());
         assert_eq!(store.all[0].frequency, Frequency::Weekly);
         #[cfg(target_os = "linux")]
         assert!(
@@ -26879,7 +27368,7 @@ mod tests {
         assert_eq!(outcome.apply, ApplyOutcome::Applied);
         assert_eq!(store.all.len(), 2, "namesake kept: {:?}", store.all);
         assert!(
-            store.all.iter().any(|e| e.file == healed.to_string_lossy()),
+            store.all.iter().any(|e| e.file == healed.as_path()),
             "namesake entry kept: {:?}",
             store.all
         );
@@ -27173,7 +27662,7 @@ mod tests {
                 Frequency::Weekly,
                 "exact entry wins over its twin: {entries:?}"
             );
-            assert_eq!(hit.file, "/tmp/a\nb.mcr");
+            assert_eq!(hit.file, Path::new("/tmp/a\nb.mcr"));
         }
     }
 
@@ -27383,7 +27872,7 @@ mod tests {
         let mcr = dir.join("test.mcr");
         fs::write(&mcr, "DELAY : 1\n").unwrap();
         let mut m = entry(Frequency::Daily);
-        m.file = mcr.to_string_lossy().into_owned();
+        m.file = mcr.to_string_lossy().into_owned().into();
         let store = ScheduledMacros::at_path(dir.join("scheduled.json"));
         fs::create_dir_all(store.applied_markers_path()).unwrap();
 
@@ -27439,7 +27928,7 @@ mod tests {
         let mcr = dir.join("test.mcr");
         fs::write(&mcr, "DELAY : 1\n").unwrap();
         let mut m = entry(Frequency::Daily);
-        m.file = mcr.to_string_lossy().into_owned();
+        m.file = mcr.to_string_lossy().into_owned().into();
         let mut store = ScheduledMacros::at_path(dir.join("scheduled.json"));
         store.all.push(m.clone());
         let env = test_env(Rec::default(), dir.join("LaunchAgents"));
@@ -27475,7 +27964,7 @@ mod tests {
         let mcr = dir.join("test.mcr");
         fs::write(&mcr, "DELAY : 1\n").unwrap();
         let mut m = entry(Frequency::Daily);
-        m.file = mcr.to_string_lossy().into_owned();
+        m.file = mcr.to_string_lossy().into_owned().into();
         let store = ScheduledMacros::at_path(dir.join("scheduled.json"));
         let env = test_env(Rec::default(), dir.join("LaunchAgents"));
         make_sidecar_unwritable(&store);
@@ -27509,7 +27998,7 @@ mod tests {
         let mcr = dir.join("test.mcr");
         fs::write(&mcr, "DELAY : 1\n").unwrap();
         let mut m = entry(Frequency::OneTime);
-        m.file = mcr.to_string_lossy().into_owned();
+        m.file = mcr.to_string_lossy().into_owned().into();
         m.first_run = "2020-01-01T00:00:00".into();
         let mut store = ScheduledMacros::at_path(dir.join("scheduled.json"));
         store.all.push(m.clone());
@@ -27620,7 +28109,7 @@ mod tests {
             assert!(args.contains("/f"), "{args}");
         }
         assert_eq!(store.all.len(), 1, "phantom entries must not persist (F5)");
-        assert_eq!(store.all[0].file, fb.to_string_lossy().into_owned());
+        assert_eq!(store.all[0].file, fb.as_path().into_owned());
         let _ = fs::remove_dir_all(&dir);
     }
 

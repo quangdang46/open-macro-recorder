@@ -2490,7 +2490,10 @@ pub fn launcher_document_is_lossy(text: &str) -> bool {
 /// write destroys it), a case-variant spelling of a known
 /// entry key (load recognizes it as that field and the save
 /// heals it to the canonical spelling, dropping any variant
-/// shadow of an exact key), a `Frequency` that is not one of
+/// shadow of an exact key), a `File` that is neither a string
+/// nor this platform's exact tagged unit array for a
+/// non-UTF-8 path (a foreign tag does not decode here), a
+/// `Frequency` that is not one of
 /// the five stored spellings (a case-variant loads as that
 /// frequency and heals; anything else loads as `Daily`), a
 /// `null`/wrong-typed `File`/`Time`/`FirstRun` (loads as the
@@ -2509,6 +2512,58 @@ pub fn launcher_document_is_lossy(text: &str) -> bool {
 /// key is caught there too. `pub` so the app caller's preserve
 /// step and this module's writer share the one predicate, like
 /// [`launcher_document_is_lossy`].
+/// Whether a scheduler entry `File` value is in the exact
+/// form the save re-emits: a plain string, or this platform's
+/// tagged unit array (`{"unix": [<bytes>]}` / `{"windows":
+/// [<UTF-16 units>]}`) spelling a path that is NOT valid
+/// UTF-8 (a UTF-8 spelling heals to the plain string, a
+/// padded/foreign tag or garbage units do not decode — all
+/// lossy, so the original is `.bak`-preserved).
+fn scheduled_file_value_is_canonical(value: &serde_json::Value) -> bool {
+    if value.is_string() {
+        return true;
+    }
+    let Some(map) = value.as_object() else {
+        return false;
+    };
+    if map.len() != 1 {
+        return false;
+    }
+    const MAX_UNITS: usize = 1 << 20;
+    #[cfg(unix)]
+    {
+        let Some(units) = map.get("unix").and_then(|v| v.as_array()) else {
+            return false;
+        };
+        if units.len() > MAX_UNITS {
+            return false;
+        }
+        let bytes: Option<Vec<u8>> = units
+            .iter()
+            .map(|u| u.as_u64().and_then(|n| u8::try_from(n).ok()))
+            .collect();
+        bytes.is_some_and(|b| std::str::from_utf8(&b).is_err())
+    }
+    #[cfg(windows)]
+    {
+        let Some(units) = map.get("windows").and_then(|v| v.as_array()) else {
+            return false;
+        };
+        if units.len() > MAX_UNITS {
+            return false;
+        }
+        let wide: Option<Vec<u16>> = units
+            .iter()
+            .map(|u| u.as_u64().and_then(|n| u16::try_from(n).ok()))
+            .collect();
+        wide.is_some_and(|w| String::from_utf16(&w).is_err())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        false
+    }
+}
+
 pub fn scheduled_document_is_lossy(text: &str) -> bool {
     let Ok(serde_json::Value::Array(entries)) = serde_json::from_str::<serde_json::Value>(text)
     else {
@@ -2531,7 +2586,14 @@ pub fn scheduled_document_is_lossy(text: &str) -> bool {
         let padded = unambiguous_padded_keys(fields.keys().map(String::as_str), &KNOWN_KEYS);
         fields.iter().any(|(key, value)| {
             match padded.get(key).map_or(key.as_str(), String::as_str) {
-                "File" | "Time" | "FirstRun" => !value.is_string(),
+                // `File` also accepts this platform's tagged
+                // unit array for a non-UTF-8 path, but only in
+                // the exact canonical form the save re-emits:
+                // a foreign/padded tag, garbage units, or units
+                // spelling a UTF-8 path (healed to the plain
+                // string) lose their spelling on save.
+                "File" => !scheduled_file_value_is_canonical(value),
+                "Time" | "FirstRun" => !value.is_string(),
                 "Frequency" => !matches!(
                     value.as_str(),
                     Some("Daily" | "Weekly" | "Monthly" | "OneTime" | "Hourly")
@@ -9161,6 +9223,41 @@ mod tests {
         assert!(scheduled_document_is_lossy(
             r#"[{"File":"/tmp/a.mcr","DayOfMonth":2147483647.0000000001}]"#
         ));
+        // A non-UTF-8 scheduled path in this platform's exact
+        // tagged unit array is canonical (the save re-emits it
+        // verbatim), so it must not count as lossy; a foreign
+        // tag, a padded tag, garbage units, or units spelling
+        // a UTF-8 path (healed to the plain string) all do.
+        #[cfg(unix)]
+        {
+            assert!(!scheduled_document_is_lossy(
+                r#"[{"File":{"unix":[47,116,109,112,47,99,97,102,233,46,109,99,114]}}]"#
+            ));
+            assert!(scheduled_document_is_lossy(
+                r#"[{"File":{"windows":[47,233]}}]"#
+            ));
+            assert!(scheduled_document_is_lossy(
+                r#"[{"File":{" unix ":[47,233]}}]"#
+            ));
+            assert!(scheduled_document_is_lossy(
+                r#"[{"File":{"unix":[47,256]}}]"#
+            ));
+            assert!(scheduled_document_is_lossy(
+                r#"[{"File":{"unix":[47,97]}}]"#
+            ));
+        }
+        #[cfg(windows)]
+        {
+            assert!(!scheduled_document_is_lossy(
+                r#"[{"File":{"windows":[67,58,92,55296,46,109,99,114]}}]"#
+            ));
+            assert!(scheduled_document_is_lossy(
+                r#"[{"File":{"unix":[47,233]}}]"#
+            ));
+            assert!(scheduled_document_is_lossy(
+                r#"[{"File":{"windows":[67,58,92,97]}}]"#
+            ));
+        }
     }
 
     #[test]
