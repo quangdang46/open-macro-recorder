@@ -1169,10 +1169,8 @@ impl Shared {
     /// holding. Pause still cleans up (a mid-drag pause holds the
     /// button down).
     fn interrupt_cleanup(&self) {
-        if !self.has_started.load(Ordering::SeqCst) {
-            return;
-        }
-        if self.finished.load(Ordering::SeqCst)
+        if (self.finished.load(Ordering::SeqCst)
+            || !self.has_started.load(Ordering::SeqCst))
             && self
                 .held_input
                 .lock()
@@ -1184,7 +1182,12 @@ impl Shared {
             // finished run whose cleanup release faulted still has
             // registry entries (or a pending input-block release)
             // — fall through so the signal path retries them
-            // before the process exits.
+            // before the process exits. The same applies to a
+            // first start that faulted before `has_started`: its
+            // finish cleanup may have retained a failed release
+            // (or a pending input-block release), and this path
+            // is the last retry before exit, exactly like the
+            // never-played arm of `stop()`.
             return;
         }
         self.is_stopped.store(true, Ordering::SeqCst);
@@ -3538,9 +3541,6 @@ impl Drop for PlaybackEngine {
     /// cannot park the ownerless run with input held.
     fn drop(&mut self) {
         let shared = &self.shared;
-        if !shared.has_started.load(Ordering::SeqCst) {
-            return;
-        }
         // Snapshot under `pause_gate`: `pause()` checks
         // `abandoned` and sets `is_paused` under the same gate, so
         // a pause racing this drop either lands first (seen here
@@ -3552,7 +3552,19 @@ impl Drop for PlaybackEngine {
             !shared.starting.load(Ordering::SeqCst)
                 && (shared.is_paused.load(Ordering::SeqCst)
                     || shared.is_stopped.load(Ordering::SeqCst)
-                    || shared.finished.load(Ordering::SeqCst))
+                    || shared.finished.load(Ordering::SeqCst)
+                    // A first start that faulted before
+                    // `has_started` (and possibly before its
+                    // finish cleanup) can retain a failed
+                    // release / pending input-block release
+                    // with none of the flags above set; with
+                    // no start in flight there is no live
+                    // worker to own it, so the drop is the
+                    // last retry, like `stop()`'s never-played
+                    // arm. A never-started engine with nothing
+                    // retained still injects nothing (the
+                    // held/block check below).
+                    || !shared.has_started.load(Ordering::SeqCst))
                 && (!shared
                     .held_input
                     .lock()
@@ -6208,6 +6220,55 @@ mod tests {
                 "send_key:65:KeyUp",
             ]
         );
+    }
+
+    #[test]
+    fn dropping_or_interrupting_faulted_first_start_retries_retained_release() {
+        // A first start that faults before the worker spawns
+        // (here hotkey registration) runs the finish cleanup with
+        // `has_started` still false. When that cleanup's fixed
+        // LCONTROL release also fails, the modifier is retained
+        // in the held registry — but the drop and interrupt
+        // cleanups both early-returned on `!has_started`, so
+        // abandoning the engine (or quitting / a signal) lost
+        // the only retry and left the modifier possibly stuck,
+        // unlike `stop()`, whose never-played arm already
+        // retries retained state from exactly this fault.
+        for interrupt in [false, true] {
+            let f = fixture(settings(), vec![kb(65)]);
+            f.host
+                .panic_on_hotkey_register
+                .store(true, Ordering::SeqCst);
+            // LCONTROL fails the fixed release AND the
+            // same-cleanup drain retry, so it stays retained.
+            *f.host.fail_next_key_up_checked.lock().unwrap() = vec![162, 162];
+            let result =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f.engine.start()));
+            assert!(result.is_err());
+            assert!(
+                !f.host.has_call("send_key:162:KeyUp"),
+                "retained modifier unexpectedly released: {:?}",
+                send_keys(&f.host)
+            );
+            if interrupt {
+                f.engine.shared.interrupt_cleanup();
+                assert!(
+                    f.host.has_call("send_key:162:KeyUp"),
+                    "interrupt after faulted first start did not retry \
+                     the retained release: {:?}",
+                    send_keys(&f.host)
+                );
+            } else {
+                let Fixture { engine, host, .. } = f;
+                drop(engine);
+                assert!(
+                    host.has_call("send_key:162:KeyUp"),
+                    "dropping after faulted first start did not retry \
+                     the retained release: {:?}",
+                    send_keys(&host)
+                );
+            }
+        }
     }
 
     #[test]
