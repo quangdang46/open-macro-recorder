@@ -3074,6 +3074,27 @@ fn translated_window_origin(
     }
 }
 
+/// Warning kind/message for a pointer on a different X screen,
+/// shared by recording (pending stash — no host reachable on
+/// the capture thread) and `get_cursor_pos` (host gate) so the
+/// two surfaces dedup against each other instead of warning
+/// twice for one episode.
+const POINTER_OTHER_SCREEN_KEY: &str = "x11-pointer-other-screen";
+const POINTER_OTHER_SCREEN_MSG: &str = "The pointer is on a different X screen, so its \
+     position is not in this screen's coordinates — mouse input there will not be \
+     recorded and cursor-relative commands cannot use its position";
+
+/// Pointer position from a `QueryPointer` reply against this
+/// screen's root. `same_screen = false` means the pointer is
+/// on a different X screen and `root_x`/`root_y` are that
+/// screen's coordinates, not this root's — reporting them
+/// recorded other-screen clicks at bogus positions on this
+/// screen and anchored cursor-relative moves there. `None`
+/// withholds the position; callers warn once per episode.
+fn pointer_position(same_screen: bool, root_x: i16, root_y: i16) -> Option<(i32, i32)> {
+    same_screen.then_some((i32::from(root_x), i32::from(root_y)))
+}
+
 /// Expand a client rect by `_NET_FRAME_EXTENTS`
 /// `[left, right, top, bottom]`. The extents come from a window
 /// property any client can set, so they can be up to u32::MAX:
@@ -5093,9 +5114,33 @@ fn capture_loop(
             deliver_captured(&*handler, accepting.as_deref(), $force, $ev, $event_ms)
         };
     }
-    let pointer = |conn: &RustConnection| -> Option<(i32, i32)> {
+    // Raw events arrive for input on other X screens too, but
+    // their coordinates are not in this root's space (see
+    // `pointer_position`): skip those events instead of
+    // recording bogus positions, warning once per other-screen
+    // episode and re-arming when the pointer returns. A failed
+    // query keeps the old silent skip and neither warns nor
+    // re-arms — it says nothing about which screen the pointer
+    // is on.
+    let mut pointer_other_screen = false;
+    let mut pointer = |conn: &RustConnection| -> Option<(i32, i32)> {
         let r = conn.query_pointer(root).ok()?.reply().ok()?;
-        Some((i32::from(r.root_x), i32::from(r.root_y)))
+        match pointer_position(r.same_screen, r.root_x, r.root_y) {
+            Some(pos) => {
+                if pointer_other_screen {
+                    pointer_other_screen = false;
+                    forget_pending_warning_key(POINTER_OTHER_SCREEN_KEY);
+                }
+                Some(pos)
+            }
+            None => {
+                if !pointer_other_screen {
+                    pointer_other_screen = true;
+                    warn_pending_once(POINTER_OTHER_SCREEN_KEY, POINTER_OTHER_SCREEN_MSG);
+                }
+                None
+            }
+        }
     };
 
     // Auto-repeat: without XKB detectable-auto-repeat the server
@@ -6260,7 +6305,36 @@ impl PlatformHost for LinuxHost {
             // never establish a session just to answer this).
             return self.portal_if_established(|p| p.last_pos()).flatten();
         }
-        self.with_enigo(|e| e.location().ok()).flatten()
+        // Not enigo's `location()`: it returns the query's
+        // root_x/root_y unchecked, which are the other
+        // screen's coordinates when the pointer is not on this
+        // screen (see `pointer_position`). Query on the capture
+        // connection and withhold the position instead, warning
+        // once per episode and re-arming on a same-screen read
+        // (including a not-yet-drained recording warning for
+        // the same kind, so a recurrence warns afresh).
+        let queried = self.with_x11(|x| {
+            let root = x.root()?;
+            let r = x.conn.query_pointer(root).ok()?.reply().ok()?;
+            Some(pointer_position(r.same_screen, r.root_x, r.root_y))
+        });
+        match queried {
+            Some(Some(Some(pos))) => {
+                self.forget_warning_keys(&[POINTER_OTHER_SCREEN_KEY]);
+                forget_pending_warning_key(POINTER_OTHER_SCREEN_KEY);
+                Some(pos)
+            }
+            Some(Some(None)) => {
+                self.warn_backend(
+                    POINTER_OTHER_SCREEN_KEY,
+                    POINTER_OTHER_SCREEN_MSG.to_string(),
+                );
+                None
+            }
+            // No usable display / query failed: the connect
+            // warning (if any) already covers it.
+            _ => None,
+        }
     }
     fn send_mouse_button(&self, code: MouseEventCodes, delta: i32) {
         let _ = self.send_mouse_button_checked(code, delta);
@@ -9054,6 +9128,130 @@ mod tests {
         sync();
     }
 
+    /// Pointer on a different X screen than this connection's:
+    /// `QueryPointer` against this screen's root replies
+    /// `same_screen = false` with `root_x`/`root_y` still
+    /// carrying the other screen's coordinates, so recording
+    /// and `get_cursor_pos` must not report them as positions
+    /// on this screen. Recording skips the event, the cursor
+    /// query withholds the position with one warning (repeats
+    /// dedup), and a same-screen read stays exact and re-arms.
+    /// `xvfb-run -a -s "-screen 0 800x600x24 -screen 1
+    /// 640x480x24" cargo test -p openrecorder-engine --lib --
+    /// --ignored --exact
+    /// backends::linux::tests::linux_pointer_other_screen_under_xvfb`
+    #[test]
+    #[ignore = "needs a two-screen X11 DISPLAY (xvfb-run -s)"]
+    fn linux_pointer_other_screen_under_xvfb() {
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+        use x11rb::protocol::xtest::ConnectionExt as _;
+        assert!(std::env::var_os("DISPLAY").is_some(), "DISPLAY required");
+        let (conn, _screen_num) = x11rb::connect(None).unwrap();
+        let roots: Vec<u32> = conn.setup().roots.iter().map(|s| s.root).collect();
+        assert!(
+            roots.len() >= 2,
+            "needs two X screens, got {}: run under xvfb-run -a -s \
+             \"-screen 0 800x600x24 -screen 1 640x480x24\"",
+            roots.len()
+        );
+        let sync = || {
+            conn.get_input_focus().unwrap().reply().unwrap();
+        };
+        let warp = |root: u32, x: i16, y: i16| {
+            conn.warp_pointer(0u32, root, 0, 0, 0, 0, x, y).unwrap();
+            sync();
+        };
+        let click = |root: u32, x: i16, y: i16| {
+            // XTest ButtonPress/ButtonRelease, button 1.
+            conn.xtest_fake_input(4, 1, 0, root, x, y, 0).unwrap();
+            conn.xtest_fake_input(5, 1, 0, root, x, y, 0).unwrap();
+            sync();
+        };
+
+        // Recording with the pointer on the other screen: no
+        // move/button event may carry the other screen's
+        // coordinates as if they were this screen's.
+        warp(roots[0], 200, 150);
+        let (tx, rx) = mpsc::channel::<LinuxRecordedEvent>();
+        let mut recorder = LinuxInputRecorder::new();
+        recorder.set_event_handler(move |ev, _event_ms| {
+            let _ = tx.send(ev);
+        });
+        assert!(recorder.start(), "capture must start under Xvfb");
+        warp(roots[1], 123, 45);
+        click(roots[1], 123, 45);
+        std::thread::sleep(Duration::from_millis(300));
+        let bogus: Vec<LinuxRecordedEvent> = rx
+            .try_iter()
+            .filter(|ev| {
+                matches!(
+                    ev,
+                    LinuxRecordedEvent::MouseMove { .. }
+                        | LinuxRecordedEvent::MouseButton { .. }
+                        | LinuxRecordedEvent::Scroll { .. }
+                )
+            })
+            .collect();
+        assert!(
+            bogus.is_empty(),
+            "other-screen pointer input recorded with bogus coords: {bogus:?}"
+        );
+
+        // Back on this screen, recording stays exact.
+        warp(roots[0], 200, 150);
+        click(roots[0], 200, 150);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut seen: Vec<LinuxRecordedEvent> = Vec::new();
+        while Instant::now() < deadline
+            && !seen.iter().any(|e| {
+                matches!(
+                    e,
+                    LinuxRecordedEvent::MouseButton {
+                        code: MouseEventCodes::LeftButtonDown,
+                        x: 200,
+                        y: 150
+                    }
+                )
+            })
+        {
+            if let Ok(ev) = rx.recv_timeout(Duration::from_millis(200)) {
+                seen.push(ev);
+            }
+        }
+        recorder.stop();
+        assert!(
+            seen.iter().any(|e| matches!(
+                e,
+                LinuxRecordedEvent::MouseButton {
+                    code: MouseEventCodes::LeftButtonDown,
+                    x: 200,
+                    y: 150
+                }
+            )),
+            "same-screen click not recorded exactly: {seen:?}"
+        );
+
+        // Cursor query: other screen withholds the position
+        // and warns once; same screen is exact and re-arms.
+        let host = LinuxHost::new();
+        let _ = drain_warnings(&host);
+        warp(roots[1], 123, 45);
+        assert_eq!(host.get_cursor_pos(), None);
+        let warnings = drain_warnings(&host);
+        assert_eq!(warnings.len(), 1, "warnings: {warnings:?}");
+        assert!(warnings[0].contains("different X screen"), "{warnings:?}");
+        assert_eq!(host.get_cursor_pos(), None);
+        assert!(drain_warnings(&host).is_empty());
+        warp(roots[0], 200, 150);
+        assert_eq!(host.get_cursor_pos(), Some((200, 150)));
+        assert!(drain_warnings(&host).is_empty());
+        warp(roots[1], 123, 45);
+        assert_eq!(host.get_cursor_pos(), None);
+        assert_eq!(drain_warnings(&host).len(), 1);
+        warp(roots[0], 200, 150);
+    }
+
     #[test]
     fn window_op_refusal_warns_naming_caption_and_rearms_on_success() {
         // A found window the X server refuses (died between
@@ -9460,6 +9658,18 @@ mod tests {
             (-MAX_WHEEL_CLICKS, i32::MIN % 120)
         );
         assert_eq!(wheel_clicks(119, i32::MAX).0, MAX_WHEEL_CLICKS);
+    }
+
+    #[test]
+    fn pointer_position_withholds_other_screen_coords() {
+        // Same screen: exact, including negative/edge values.
+        assert_eq!(pointer_position(true, 123, 45), Some((123, 45)));
+        assert_eq!(pointer_position(true, -1, 0), Some((-1, 0)));
+        // Other screen: root_x/root_y are that screen's
+        // coordinates — withheld, never reported as this
+        // screen's position.
+        assert_eq!(pointer_position(false, 123, 45), None);
+        assert_eq!(pointer_position(false, 0, 0), None);
     }
 
     #[test]
@@ -11605,13 +11815,18 @@ mod tests {
         assert!(host
             .capture_screen_rgb24_located(Rect::new(0, 0, 10, 10))
             .is_none());
+        // The cursor query rides the capture connection (its
+        // failure is the capture warning above); the injector
+        // warning needs an injection call.
         assert_eq!(host.get_cursor_pos(), None);
+        host.set_cursor_pos(10, 10);
         // Repeats retry the connect but must not re-warn.
         assert_eq!(host.clipboard_get_text(), None);
         assert!(host
             .capture_screen_rgb24_located(Rect::new(0, 0, 10, 10))
             .is_none());
         assert_eq!(host.get_cursor_pos(), None);
+        host.set_cursor_pos(10, 10);
         std::env::set_var("DISPLAY", &real_display);
         let warnings = drain_warnings(&host);
         assert_eq!(warnings.len(), 3, "warnings: {warnings:?}");
