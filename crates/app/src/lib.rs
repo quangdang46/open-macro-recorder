@@ -1442,7 +1442,9 @@ fn compile_commands_inner(
     // overwrite prompt too, and neither `--force` nor a prompt
     // "yes" overrides it.
     ensure_compile_output_not_app_binary(output)?;
-    // A name Windows would mangle (alternate data stream,
+    // A name Windows would mangle — the typed path or, for a
+    // symlinked output, the resolved target it lands on
+    // (alternate data stream,
     // stripped trailing space/dot) or that names a reserved
     // device (`nul.exe`) must not report success for a file
     // that is not where the user named it.
@@ -1590,13 +1592,16 @@ fn compile_commands_inner(
     // the write would otherwise be silently broken / destroyed
     // by the rename below. The application-binary guard re-runs
     // for the same reason (output swapped for a symlink onto
-    // the running executable during the write), and the
-    // overwrite snapshot is re-verified so a file that appeared,
+    // the running executable during the write), as does the
+    // mangled-name guard (output swapped for a symlink onto a
+    // target name Windows would mangle), and the overwrite
+    // snapshot is re-verified so a file that appeared,
     // was swapped, or changed during the write is not clobbered
     // on the strength of the earlier check. On rejection the
     // tmp is removed and the current output is untouched.
     let no_replace = match ensure_compile_output_replaceable(output, &effective_output)
         .and_then(|()| ensure_compile_output_not_app_binary(output))
+        .and_then(|()| ensure_compile_output_name_not_mangled(output))
         .and_then(|()| expectation.verify(output))
     {
         Ok((_, no_replace)) => no_replace,
@@ -3107,15 +3112,49 @@ fn compile_output_mangled_reason(output: &Path) -> Option<&'static str> {
     eng::windows_mangled_write_path_reason(output)
 }
 
+/// The symlink-resolved target of a compile output and why
+/// Windows would mangle ITS name, or `None` when the output is
+/// not a link, the link does not resolve (a loop — the
+/// parent-existence guard reports that), or the target name is
+/// clean. A symlinked output keeps the link and the compile
+/// rename lands on the resolved target spelled out in full, so
+/// a dangling link with a clean typed name (`out.exe` ->
+/// `nul.exe`, `real.exe:hidden`, `real.exe `, `CON/out.exe`)
+/// would otherwise land the exe on a device, in an alternate
+/// data stream, or under the stripped name while reporting
+/// success — the typed-name check alone never sees the name
+/// the file actually lands at. A symlinked parent directory
+/// needs no such check: the rename spells only the clean typed
+/// path and traversal through the reparse point uses the
+/// stored target verbatim, never re-normalized. Pure verdict,
+/// pinned by tests everywhere; only the refusal in
+/// [`ensure_compile_output_name_not_mangled`] is Windows-gated.
+#[cfg(any(windows, test))]
+fn compile_output_link_target_mangled_reason(
+    output: &Path,
+) -> Option<(std::path::PathBuf, &'static str)> {
+    let resolved = eng::resolve_symlink_target(output).ok()?;
+    if resolved == output {
+        return None;
+    }
+    compile_output_mangled_reason(&resolved).map(|reason| (resolved, reason))
+}
+
 /// Reject a compile output whose name Windows would silently
 /// mangle (alternate data streams, stripped trailing space/dot)
 /// or that names a reserved Windows device (`nul.exe`, `CON`,
 /// `dir/com1/out.exe`); see [`compile_output_mangled_reason`].
-/// Off Windows these are ordinary file names — colons, trailing
+/// Both spellings are judged: the typed path (a reserved or
+/// stream typed name never reaches a link behind it on
+/// Windows) and, for a symlinked output, the resolved target
+/// the rename actually lands on (see
+/// [`compile_output_link_target_mangled_reason`]). Off Windows
+/// these are ordinary file names — colons, trailing
 /// spaces/dots and device-like stems are legal and preserved —
 /// so the guard is a no-op there. [`compile_commands`] applies
-/// this for every caller; the compile CLI also calls it before
-/// its overwrite prompt.
+/// this for every caller, before writing and again immediately
+/// before the rename; the compile CLI and the UI save picker
+/// also call it before their overwrite prompt.
 pub fn ensure_compile_output_name_not_mangled(output: &Path) -> Result<()> {
     #[cfg(windows)]
     {
@@ -3123,6 +3162,14 @@ pub fn ensure_compile_output_name_not_mangled(output: &Path) -> Result<()> {
             bail!(
                 "output path {} {reason} — choose a different output path",
                 bounded_path_line(output)
+            );
+        }
+        if let Some((resolved, reason)) = compile_output_link_target_mangled_reason(output) {
+            bail!(
+                "output path {} resolves to {}, which {reason} — \
+                 choose a different output path",
+                bounded_path_line(output),
+                bounded_path_line(&resolved)
             );
         }
     }
@@ -5653,6 +5700,84 @@ mod tests {
                 "{bad:?} is a legal name off Windows"
             );
         }
+    }
+
+    /// A symlinked compile output keeps the link and the rename
+    /// lands on the resolved target spelled out in full, so a
+    /// dangling link whose TARGET name Windows would mangle
+    /// (`out.exe` -> `nul.exe`, `real.exe:hidden`, `real.exe `,
+    /// `CON/out.exe`) must be refused on Windows even though the
+    /// typed `-o` name is clean — checking only the typed path
+    /// let the exe land on a device, in an alternate data
+    /// stream, or under the stripped name while reporting
+    /// success. The verdict helper is pinned on every host; only
+    /// the refusal is Windows-gated, like the typed-name check.
+    #[cfg(unix)]
+    #[test]
+    fn compile_output_symlink_target_mangled_names_rejected() {
+        let tmp =
+            std::env::temp_dir().join(format!("or_compile_linkmangled_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        for (i, target) in [
+            "nul.exe",
+            "real.exe:hidden",
+            "real.exe ",
+            "real.exe.",
+            "CON/out.exe",
+            "dir /out.exe",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let link = tmp.join(format!("out{i}.exe"));
+            std::os::unix::fs::symlink(target, &link).unwrap();
+            // The typed name is clean; only the target is mangled.
+            assert_eq!(compile_output_mangled_reason(&link), None, "{target:?}");
+            let (resolved, _reason) = compile_output_link_target_mangled_reason(&link)
+                .unwrap_or_else(|| panic!("link to {target:?} must be flagged"));
+            assert_eq!(resolved, tmp.join(target), "{target:?}");
+            #[cfg(windows)]
+            assert!(
+                ensure_compile_output_name_not_mangled(&link).is_err(),
+                "link to {target:?} must be rejected on Windows"
+            );
+            #[cfg(not(windows))]
+            assert!(
+                ensure_compile_output_name_not_mangled(&link).is_ok(),
+                "link to {target:?} is a legal name off Windows"
+            );
+        }
+        // A chain of links is followed to the final target.
+        std::os::unix::fs::symlink("nul.exe", tmp.join("mid.exe")).unwrap();
+        std::os::unix::fs::symlink("mid.exe", tmp.join("chain.exe")).unwrap();
+        assert!(
+            compile_output_link_target_mangled_reason(&tmp.join("chain.exe")).is_some(),
+            "chained link to a reserved name must be flagged"
+        );
+        // A link to an ordinary target, a regular file, a missing
+        // path and a symlink loop (reported by the parent guard,
+        // not here) all pass this check.
+        std::os::unix::fs::symlink("real.exe", tmp.join("clean.exe")).unwrap();
+        assert_eq!(
+            compile_output_link_target_mangled_reason(&tmp.join("clean.exe")),
+            None
+        );
+        std::fs::write(tmp.join("plain.exe"), b"x").unwrap();
+        assert_eq!(
+            compile_output_link_target_mangled_reason(&tmp.join("plain.exe")),
+            None
+        );
+        assert_eq!(
+            compile_output_link_target_mangled_reason(&tmp.join("missing.exe")),
+            None
+        );
+        std::os::unix::fs::symlink("loop.exe", tmp.join("loop.exe")).unwrap();
+        assert_eq!(
+            compile_output_link_target_mangled_reason(&tmp.join("loop.exe")),
+            None
+        );
+        std::fs::remove_dir_all(&tmp).ok();
     }
 
     /// Off Windows, special characters in the input and output
