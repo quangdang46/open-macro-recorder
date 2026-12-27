@@ -2415,7 +2415,10 @@ fn fallback_initial_path(
 ) -> PathBuf {
     let mut initial = directory
         .map(Path::to_path_buf)
-        .or_else(|| home.filter(|h| Path::new(h).is_absolute()).map(PathBuf::from))
+        .or_else(|| {
+            home.filter(|h| Path::new(h).is_absolute())
+                .map(PathBuf::from)
+        })
         .unwrap_or_default();
     if let Some(name) = file_name {
         initial.push(name);
@@ -3608,35 +3611,20 @@ fn open_settings_dialog(ctx: &ShellCtx) {
 /// lives in one place. Port of `shedulerToolStripMenuItem_Click` ->
 /// `ScheduleForm.ShowDialog` -> `SchedulerDialog` OK.
 fn open_schedule_dialog(ctx: &ShellCtx) {
-    // The scheduler store and the generated task command lines are
-    // `String`-typed: scheduling a non-UTF-8 macro path would
-    // record (and later play) a U+FFFD-mangled namesake. Refuse
-    // visibly instead.
-    if ctx
-        .state
-        .borrow()
-        .file_path()
-        .is_some_and(|p| p.to_str().is_none())
-    {
-        message_dialog()
-            .set_title("Error")
-            .set_level(rfd::MessageLevel::Error)
-            .set_description("Cannot schedule a macro whose file name is not valid UTF-8.")
-            .show();
-        return;
-    }
-    let file_path = ctx
-        .state
-        .borrow()
-        .file_path()
-        .and_then(|p| p.to_str().map(str::to_string));
+    // The path is carried verbatim (`PathBuf`) through the
+    // dialog: a non-UTF-8 macro name schedules like any other
+    // (the store's tagged unit array, the cron block's byte
+    // encoding), and a backend that cannot represent it
+    // reports `UnrepresentablePath` at register time with the
+    // entry saved — the form's string field is display only.
+    let file_path: Option<PathBuf> = ctx.state.borrow().file_path().map(Path::to_path_buf);
     // `shedulerToolStripMenuItem_Click`: non-admin relaunches elevated as
     // `" <file>" /sched` and exits (`Environment.Exit(0)`) — the elevated
     // instance then opens the scheduler itself. Windows-only in C#.
     #[cfg(windows)]
     if !ctx.state.borrow().is_admin {
         if let Some(f) = &file_path {
-            restart_elevated(ctx, Some(Path::new(f)), true);
+            restart_elevated(ctx, Some(f), true);
         }
         return;
     }
@@ -3670,7 +3658,10 @@ fn open_schedule_dialog(ctx: &ShellCtx) {
         .unwrap_or_else(dialogs_misc::ScheduleSpec::new);
     let draft = dialogs_misc::ScheduleDraft::from_spec(
         &spec,
-        &file_path.clone().unwrap_or_default(),
+        &file_path
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default(),
     );
     dialogs_misc::apply_schedule_draft_to_form(&draft, &form);
     // Once-guard (see Settings): a queued second OK must not
@@ -3681,6 +3672,9 @@ fn open_schedule_dialog(ctx: &ShellCtx) {
         let weak = form.as_weak();
         let ctx2 = ctx.clone();
         let claimed_ok = close_claimed.clone();
+        // Verbatim seeded path for OK — never the form's
+        // display string, which lossy-renders a non-UTF-8 name.
+        let macro_file_path = file_path.clone().unwrap_or_default();
         form.on_ok(move || {
             crate::dialog_shell::guard_dialog_action(|| {
                 if claimed_ok.get() {
@@ -3700,7 +3694,7 @@ fn open_schedule_dialog(ctx: &ShellCtx) {
                         // action/quit is refused.
                         let created =
                             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                create_scheduled_task(&spec, form.get_macro_file_path().as_ref())
+                                create_scheduled_task(&spec, &macro_file_path)
                             }));
                         // `false` = the user declined replacing a
                         // same-basename macro's schedule, or the
@@ -7323,7 +7317,7 @@ fn scheduler_frequency(f: dialogs_misc::ScheduleFrequency) -> app::scheduler::Fr
 /// the entry was stored under.
 fn scheduled_macro_entry(
     spec: &dialogs_misc::ScheduleSpec,
-    macro_file_path: &str,
+    macro_file_path: &Path,
 ) -> app::scheduler::ScheduledMacro {
     let fr = spec.first_run;
     app::scheduler::ScheduledMacro::at_first_run(
@@ -7349,7 +7343,7 @@ fn scheduled_macro_entry(
 /// over a registration the app could not fully record.
 fn schedule_register_notice(
     outcome: &app::scheduler::RegisterOutcome,
-    entry_file: &str,
+    entry_file: &Path,
     store_path: &str,
 ) -> Option<(rfd::MessageLevel, String, String)> {
     use app::scheduler::ApplyOutcome;
@@ -7415,7 +7409,7 @@ fn schedule_register_notice(
             "Cannot schedule macro".into(),
             format!(
                 "The macro file was not found:\n{}\n\n{}{extra}",
-                bounded_display_line(entry_file),
+                bounded_display_line(&entry_file.to_string_lossy()),
                 if save_note.is_some() {
                     "No scheduled task was created."
                 } else {
@@ -7439,6 +7433,28 @@ fn schedule_register_notice(
                      The entry was saved to scheduled.json, but it will never run.{extra}"
                 )
             },
+        )),
+        // The backend cannot represent this path (non-UTF-8 in
+        // a launchd plist / schtasks argv): no task was
+        // created, but the entry WAS saved verbatim, so
+        // reopening the dialog edits it and a later build /
+        // platform can register it. Say both halves.
+        ApplyOutcome::UnrepresentablePath(e) => Some((
+            rfd::MessageLevel::Error,
+            "Cannot schedule macro".into(),
+            format!(
+                "The scheduled task could not be registered:\n{}\n\n{}\n\n\
+                 The macro file is:\n{}{extra}",
+                bounded_error_line(e),
+                if save_note.is_some() {
+                    "The entry could not be saved either."
+                } else {
+                    "The entry was saved to scheduled.json, but no \
+                     scheduled task was created and the macro will not run \
+                     on this platform."
+                },
+                bounded_display_line(&entry_file.to_string_lossy())
+            ),
         )),
         // `register` early-returns on `Failed` WITHOUT
         // upserting/saving scheduled.json, so nothing was
@@ -7465,7 +7481,7 @@ fn schedule_register_notice(
 /// one-time pick right away, or the final validation gate
 /// rejects the spec, so the caller keeps the dialog open; every
 /// other outcome closes it as before.
-fn create_scheduled_task(spec: &dialogs_misc::ScheduleSpec, macro_file_path: &str) -> bool {
+fn create_scheduled_task(spec: &dialogs_misc::ScheduleSpec, macro_file_path: &Path) -> bool {
     use app::scheduler::{ApplyOutcome, ScheduledMacros, SchedulerEnv};
 
     if let Err(e) = spec.validate(macro_file_path) {
@@ -7536,8 +7552,8 @@ fn create_scheduled_task(spec: &dialogs_misc::ScheduleSpec, macro_file_path: &st
                  (ignoring letter case):\n\n{}\n\n\
                  Only one schedule can exist per file name, so scheduling\n{}\n\
                  will replace that schedule.\n\nReplace it?",
-                bounded_display_line(&other.file),
-                bounded_display_line(&entry.file)
+                bounded_display_line(&other.file.to_string_lossy()),
+                bounded_display_line(&entry.file.to_string_lossy())
             ),
             "Schedule",
         );
@@ -7551,7 +7567,7 @@ fn create_scheduled_task(spec: &dialogs_misc::ScheduleSpec, macro_file_path: &st
         ApplyOutcome::SkippedMissingFile => {
             openrecorder_engine::err_line!(
                 "openrecorder: cannot schedule {}: file not found",
-                bounded_display_line(&entry.file)
+                bounded_display_line(&entry.file.to_string_lossy())
             );
         }
         ApplyOutcome::UnsupportedPlatform => {
@@ -7559,10 +7575,10 @@ fn create_scheduled_task(spec: &dialogs_misc::ScheduleSpec, macro_file_path: &st
                 "openrecorder: scheduled tasks unsupported on this platform"
             );
         }
-        ApplyOutcome::Failed(e) => {
+        ApplyOutcome::Failed(e) | ApplyOutcome::UnrepresentablePath(e) => {
             openrecorder_engine::err_line!(
                 "openrecorder: cannot schedule {}: {}",
-                bounded_display_line(&entry.file),
+                bounded_display_line(&entry.file.to_string_lossy()),
                 bounded_error_line(e)
             );
         }
@@ -7776,8 +7792,8 @@ mod tests {
             "\"/tmp/quoted.mcr\"",
         ] {
             assert_eq!(
-                scheduled_macro_entry(&spec, path).file,
-                path,
+                scheduled_macro_entry(&spec, Path::new(path)).file,
+                Path::new(path),
                 "path {path:?} must register verbatim"
             );
         }
@@ -7793,7 +7809,7 @@ mod tests {
             marker_error,
         };
         let notice = |o: &RegisterOutcome| {
-            schedule_register_notice(o, "/tmp/job.mcr", "/cfg/scheduled.json")
+            schedule_register_notice(o, Path::new("/tmp/job.mcr"), "/cfg/scheduled.json")
         };
 
         // Clean success stays silent.
@@ -10657,10 +10673,9 @@ mod tests {
             let lines: Vec<&str> = slint.lines().collect();
             for (i, line) in lines.iter().enumerate() {
                 let trimmed = line.trim();
-                let Some(comp) = FIELDS
-                    .iter()
-                    .find(|c| trimmed.contains(&format!("{c} {{")) && !trimmed.contains("component"))
-                else {
+                let Some(comp) = FIELDS.iter().find(|c| {
+                    trimmed.contains(&format!("{c} {{")) && !trimmed.contains("component")
+                }) else {
                     continue;
                 };
                 // Brace-count (string-aware) to the end of this usage.
