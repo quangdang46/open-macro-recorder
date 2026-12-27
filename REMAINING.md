@@ -6,6 +6,26 @@ verified on the target platform.
 
 ## Snapshot (2026-12-17)
 
+- One more audit slice merged 2026-12-27 (merged head
+  c2fd8993, targeted green `-j1` flock Xvfb on merged
+  head: ui launcher type_ahead/space/sorted_row_order
+  13/0; slice-level fail-first, full launcher-bin
+  46/0): Space pressed within 1s after a launcher
+  type-ahead jump extended the search buffer instead
+  of toggling the landed row's checkbox — a rule
+  copied from the command list, but launcher hotkey
+  column text (`Ctrl+F9`, `F10`) never contains a
+  space, so the needle could never match and repeat
+  Space stayed dead until the buffer timed out.
+  Space is now always the checkbox toggle in the
+  launcher and resets the buffer. A parallel
+  playback-timing audit (DELAY fixed/random, speed
+  scaling, pause-freeze, stop latency, recorded-delay
+  accounting, WAIT timeouts) found everything pinned
+  (51 targeted tests green) and landed no commit.
+  Residuals: real-desktop keyboard interplay DOC-20;
+  maintainer decisions, glyph/halftone oracle.
+
 - Two more audit slices merged 2026-12-27 (merged head
   2ea60ace, targeted green `-j1` flock on merged head:
   engine lib pause_held 3/0, app compile bin
