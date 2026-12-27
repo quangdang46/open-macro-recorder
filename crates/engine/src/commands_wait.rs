@@ -786,7 +786,17 @@ fn wait_loop(
         // condition that turned true during the sleep (including
         // one that turned true during a pause ending past the
         // deadline, above).
-        if check(host) == target {
+        let matched = check(host) == target;
+        if playback.is_paused() && !playback.is_stopped() {
+            // A pause landing while the poll blocked (enumeration,
+            // a regex step budget) is only noticed here, possibly
+            // already past the deadline: freeze like the sleep
+            // path instead of expiring — or consuming a match —
+            // behind the "Paused" status. The loop top shifts
+            // `start` by the frozen span and re-polls on resume.
+            continue;
+        }
+        if matched {
             return;
         }
         if timeout != 0 && host.tick_count() - start >= timeout {
@@ -1191,7 +1201,14 @@ impl MacroCommand for WaitForCursorCommand {
                 ctx.pause(50, 0);
                 continue;
             }
-            if !ctx.host.is_wait_cursor() {
+            let idle = !ctx.host.is_wait_cursor();
+            if ctx.playback.is_paused() && !ctx.playback.is_stopped() {
+                // A pause landing while the query ran: freeze at
+                // the loop top instead of completing the wait
+                // behind the "Paused" status, like `wait_loop`.
+                continue;
+            }
+            if idle {
                 return None;
             }
             // <=50 ms chunks like `wait_loop`, so a pause landing
@@ -1285,6 +1302,16 @@ mod tests {
         /// queues its real warn-once warning through the gated
         /// sink, like the GUI backends.
         process_regex_warning: AtomicBool,
+        /// When set, the first window poll sleeps
+        /// `window_poll_delay_ms` (a slow enumeration / regex
+        /// step budget) and flips this pause flag before
+        /// answering — a pause landing while the poll is in
+        /// flight.
+        pause_on_window_poll: Mutex<Option<Arc<AtomicBool>>>,
+        window_poll_delay_ms: u64,
+        /// When set, the first wait-cursor query flips this pause
+        /// flag before answering.
+        pause_on_cursor_poll: Mutex<Option<Arc<AtomicBool>>>,
     }
 
     impl MockHost {
@@ -1316,6 +1343,9 @@ mod tests {
                 clipboard_reads: AtomicUsize::new(0),
                 stop_on_process_poll: Mutex::new(None),
                 process_regex_warning: AtomicBool::new(false),
+                pause_on_window_poll: Mutex::new(None),
+                window_poll_delay_ms: 0,
+                pause_on_cursor_poll: Mutex::new(None),
             }
         }
     }
@@ -1374,6 +1404,14 @@ mod tests {
 
         fn window_exists(&self, _title: &str, treat_as_regex: bool) -> bool {
             let calls = self.window_exists_calls.fetch_add(1, Ordering::SeqCst) + 1;
+            if calls == 1 {
+                if self.window_poll_delay_ms > 0 {
+                    std::thread::sleep(Duration::from_millis(self.window_poll_delay_ms));
+                }
+                if let Some(flag) = self.pause_on_window_poll.lock().unwrap().as_ref() {
+                    flag.store(true, Ordering::SeqCst);
+                }
+            }
             self.last_window_regex
                 .store(treat_as_regex, Ordering::SeqCst);
             self.window_exists_result
@@ -1422,6 +1460,9 @@ mod tests {
         }
 
         fn is_wait_cursor(&self) -> bool {
+            if let Some(flag) = self.pause_on_cursor_poll.lock().unwrap().take() {
+                flag.store(true, Ordering::SeqCst);
+            }
             self.wait_cursor_remaining
                 .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
                 .is_ok()
@@ -3786,6 +3827,67 @@ mod tests {
         assert!(elapsed < Duration::from_millis(2500), "elapsed {elapsed:?}");
         // Entry poll, ~500 ms poll, and the post-resume final poll.
         assert_eq!(f.host.window_exists_calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn wait_pause_landing_during_slow_poll_does_not_expire_while_paused() {
+        // A poll can block (window/process enumeration, a regex
+        // step budget): a pause landing while it runs was only
+        // noticed after it answered, by which time the deadline
+        // had passed during the poll — expiry then ended the wait
+        // behind the "Paused" status instead of freezing it, the
+        // same hole the final-sleep-chunk freeze closed for the
+        // sleep path. The freeze must win: after resume the wait
+        // polls once more and only then expires.
+        let mut f = Fixture::new();
+        f.host.window_exists_result = false; // never appears
+        f.host.window_poll_delay_ms = 400;
+        *f.host.pause_on_window_poll.lock().unwrap() = Some(Arc::clone(&f.playback.paused));
+        let paused = Arc::clone(&f.playback.paused);
+        let flipper = std::thread::spawn(move || {
+            // The poll flips pause at ~400 ms, past the 300 ms
+            // deadline; resume well after it.
+            std::thread::sleep(Duration::from_millis(900));
+            paused.store(false, Ordering::SeqCst);
+        });
+        let mut cmd = WaitForWindowCommand::new();
+        cmd.window_caption = "Ghost".to_string();
+        cmd.pause_in_milliseconds = 300;
+        let start = Instant::now();
+        cmd.process(&mut f.ctx());
+        let elapsed = start.elapsed();
+        flipper.join().unwrap();
+        assert!(
+            elapsed >= Duration::from_millis(800),
+            "wait expired while paused: {elapsed:?}"
+        );
+        assert!(elapsed < Duration::from_millis(2500), "elapsed {elapsed:?}");
+        // The slow entry poll and the post-resume final poll.
+        assert_eq!(f.host.window_exists_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn wait_for_cursor_pause_landing_during_query_does_not_complete_while_paused() {
+        // Same hole on the cursor path: a pause landing while the
+        // query runs must not let the (already idle) answer
+        // complete the wait behind the "Paused" status.
+        let mut f = Fixture::new();
+        f.host.wait_cursor_remaining.store(0, Ordering::SeqCst);
+        *f.host.pause_on_cursor_poll.lock().unwrap() = Some(Arc::clone(&f.playback.paused));
+        let paused = Arc::clone(&f.playback.paused);
+        let flipper = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            paused.store(false, Ordering::SeqCst);
+        });
+        let start = Instant::now();
+        WaitForCursorCommand::new().process(&mut f.ctx());
+        let elapsed = start.elapsed();
+        flipper.join().unwrap();
+        assert!(
+            elapsed >= Duration::from_millis(400),
+            "cursor wait completed while paused: {elapsed:?}"
+        );
+        assert!(elapsed < Duration::from_millis(2500), "elapsed {elapsed:?}");
     }
 
     #[test]
