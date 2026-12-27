@@ -807,6 +807,64 @@ fn utf16_32_no_bom_cjk_payload_rescued_structurally() {
     assert_eq!(names(&cmds), vec!["TYPE TEXT", "DELAY"]);
 }
 
+/// A hand-edited macro saved as UTF-16/32 without a BOM may start
+/// with a comment/unknown line (`#`, `;`, non-ASCII text) before the
+/// first command — the parser skips such lines in every other
+/// encoding. The no-BOM sniff must not reject the whole file for
+/// that first character: it opened EMPTY, and an edit + Save then
+/// baked the loss over the only copy. Genuine UTF-8/Windows-1252
+/// files starting the same way stay untouched.
+#[test]
+fn utf16_32_no_bom_leading_comment_line_rescued() {
+    let u16_bytes = |src: &str, be: bool| -> Vec<u8> {
+        src.encode_utf16()
+            .flat_map(|u| if be { u.to_be_bytes() } else { u.to_le_bytes() })
+            .collect()
+    };
+    let u32_bytes = |src: &str, be: bool| -> Vec<u8> {
+        src.chars()
+            .flat_map(|c| {
+                if be {
+                    (c as u32).to_be_bytes()
+                } else {
+                    (c as u32).to_le_bytes()
+                }
+            })
+            .collect()
+    };
+    for src in [
+        "# hand note\n; another\nDELAY : 5\nENDIF\n",
+        "\u{1ebf} note\nDELAY : 5\nENDIF\n",
+    ] {
+        for bytes in [
+            u16_bytes(src, false),
+            u16_bytes(src, true),
+            u32_bytes(src, false),
+            u32_bytes(src, true),
+        ] {
+            let text = mcr::decode_csharp_bytes(&bytes);
+            assert_eq!(text, src);
+            let cmds = mcr::parse_commands(&text).unwrap();
+            assert_eq!(names(&cmds), vec!["DELAY", "END IF"]);
+        }
+    }
+    // CJK-heavy payload (structural rescue) behind a comment line.
+    let src = "# x\nTYPE TEXT : \
+               \u{3053}\u{3093}\u{306b}\u{3061}\u{306f}\u{4e16}\u{754c}\
+               \u{3053}\u{3093}\u{306b}\u{3061}\u{306f}\u{4e16}\u{754c}\
+               \u{3053}\u{3093}\u{306b}\u{3061}\u{306f}\u{4e16}\u{754c}\nDELAY : 5\n";
+    for bytes in [u16_bytes(src, false), u16_bytes(src, true)] {
+        assert_eq!(mcr::decode_csharp_bytes(&bytes), src);
+    }
+    // Guards: UTF-8 / Windows-1252 with the same leading comment.
+    let utf8 = "# hand note\nDELAY : 5\nENDIF\n";
+    assert_eq!(mcr::decode_csharp_bytes(utf8.as_bytes()), utf8);
+    assert_eq!(
+        mcr::decode_csharp_bytes(b"# caf\xe9\nDELAY : 5\n"),
+        "# caf\u{e9}\nDELAY : 5\n"
+    );
+}
+
 /// Repeated leading BOMs (editor prepending its BOM to a file that
 /// already had one): keeping the extra U+FEFF silently dropped the
 /// first command — and shifted a `LABEL` payload so its `GOTO` no
