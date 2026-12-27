@@ -7,6 +7,30 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-27 (merged head
+  197c1948, targeted green `-j1` flock on merged head:
+  app lib launchd 10/0, ui lib schedule_register_notice
+  1/0; slice-level fail-first both, macOS app cross-check
+  pass): the scheduler dialog never read
+  RegisterOutcome::marker_error, so an applied task whose
+  applied-spec record failed to write closed exactly like
+  clean success; the dialog now shows a warning naming
+  the record failure and the next-startup re-register,
+  and marker detail is appended on every other outcome
+  instead of dropped. launchd load/unload passed the
+  plist's own path through to_string_lossy, so a non-UTF-8
+  home directory wrote the plist exactly but handed
+  launchctl a U+FFFD-mangled path (silent unload/load
+  failure, or a different directory) while apply reported
+  Applied with the dedup marker recorded; write now fails
+  loudly before installing anything, remove deletes the
+  exact plist without ever unloading a mangled path.
+  Residuals: dialog rendering on a real desktop and real
+  launchd behaviour are DOC-20; a non-UTF-8 home cannot
+  schedule via launchd at all (loud failure by design,
+  exact bytes would need an OsString argv runner);
+  maintainer decisions, glyph/halftone oracle.
+
+- Two more audit slices merged 2026-12-27 (merged head
   91aea37e, targeted green `-j1` flock on merged head:
   app lib file_assoc+marker 48/0; slice-level fail-first
   both, scheduler module 211/0, file_assoc 28/0,
