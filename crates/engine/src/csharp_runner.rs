@@ -4,7 +4,10 @@
 //! Roslyn) and invokes `Program.Main`. There is no Roslyn equivalent in
 //! Rust, so when a .NET SDK is present this module shells out to it:
 //! a throwaway SDK-style project is built in a temp dir and the produced
-//! DLL is run, with stdin inherited and stdout/stderr piped through
+//! DLL is run from this process's working directory (so the script's
+//! relative file paths resolve like the in-process `Main` and every
+//! other file command, not inside the throwaway project), with stdin
+//! inherited and stdout/stderr piped through
 //! tee drains (live to our own stdout/stderr, bounded tail kept) so
 //! `Console` output behaves like the in-process specified on a
 //! terminal and is not silently lost in the GUI, which has no
@@ -126,11 +129,11 @@ pub enum RunCSharpOutcome {
 /// machines where one is installed in the standard location. When
 /// `PATH` has no usable `dotnet`, the standard install locations
 /// are tried before giving up. Resolving once to an absolute path
-/// also pins the same executable across phases: the build and run
-/// children run with the throwaway project as their working
-/// directory, so a relative override or a relative `PATH` entry
-/// would otherwise be reinterpreted against that directory and
-/// fail (or find something else) after the probe succeeded.
+/// also pins the same executable across phases: the build child
+/// runs with the throwaway project as its working directory, so a
+/// relative override or a relative `PATH` entry would otherwise be
+/// reinterpreted against that directory and fail (or find
+/// something else) after the probe succeeded.
 fn dotnet_exe() -> String {
     let override_var = std::env::var(DOTNET_ENV_VAR).ok();
     let path_var = std::env::var_os("PATH");
@@ -293,9 +296,9 @@ fn dotnet_candidates() -> Vec<PathBuf> {
 /// `USERPROFILE`), or `None` when the value is unset, empty or
 /// relative. A relative base would name an executable under
 /// whatever directory the probe happens to run from — and the
-/// resolved candidate is handed to build/run children whose
-/// working directory is the throwaway project, so it could
-/// execute a namesake planted there instead of the installed
+/// resolved candidate is handed to the build child, whose working
+/// directory is the throwaway project, so it could execute a
+/// namesake planted there instead of the installed
 /// SDK (the same rule the base-dir lookups apply to `HOME`).
 fn env_rooted_candidate(root: Option<std::ffi::OsString>, parts: &[&str]) -> Option<PathBuf> {
     let mut candidate = root.map(PathBuf::from).filter(|p| p.is_absolute())?;
@@ -3011,7 +3014,18 @@ pub fn run_csharp(code: &str, is_stopped: &dyn Fn() -> bool) -> RunCSharpOutcome
         // that version is installed; let the newer runtime run it.
         run.env("DOTNET_ROLL_FORWARD", "LatestMajor");
     }
-    run.current_dir(&dir);
+    // No `current_dir`: the script inherits this process's working
+    // directory, like the in-process `Main` and every other file
+    // command (relative paths resolve against the process CWD on
+    // every surface — see `macro_path`). Running it in the
+    // throwaway project instead made a relative read miss the file
+    // in the launch folder and a relative write land in a temp
+    // folder deleted on completion, silently. The DLL path above
+    // is absolute, and its runtimeconfig/deps sit beside it, so
+    // the host needs no particular working directory. Inheriting
+    // (rather than naming the captured CWD) also keeps a working
+    // directory deleted mid-build behaving like the in-process
+    // call instead of failing the spawn as a missing SDK.
     // Stdout and stderr are both piped through tee drains: live to
     // our own streams (terminal users see exactly what full
     // inheritance showed) with a bounded tail kept. The stderr tail
@@ -3615,8 +3629,8 @@ mod tests {
         // so a bare "dotnet" reported a missing SDK where one is
         // installed. Resolution must search PATH, then the
         // standard locations, and pin an absolute path so the
-        // build/run phases (working directory = throwaway
-        // project) cannot reinterpret a relative entry.
+        // build phase (working directory = throwaway project)
+        // cannot reinterpret a relative entry.
         let cwd = PathBuf::from("/work");
         let exe_name = if cfg!(windows) {
             "dotnet.exe"
@@ -3659,7 +3673,7 @@ mod tests {
 
         // A relative override path is pinned against the
         // recorder's working directory, not the throwaway
-        // project's (where the build/run children run).
+        // project's (where the build child runs).
         let found = resolve_dotnet_exe(
             Some("tools/dotnet"),
             Some(&path_var),
@@ -4082,7 +4096,7 @@ case "$1" in
     ;;
   build)
     tfm=$(sed -n 's/.*<TargetFramework>\([^<]*\)<.*/\1/p' run.csproj)
-    echo "build tfm=$tfm args=$* MSBUILDDISABLENODEREUSE=${MSBUILDDISABLENODEREUSE:-}" >> "$STUB_MARKER.build"
+    echo "build tfm=$tfm args=$* MSBUILDDISABLENODEREUSE=${MSBUILDDISABLENODEREUSE:-} cwd=$(pwd -P)" >> "$STUB_MARKER.build"
     echo "globaljson=$(tr -d ' \n' < global.json 2>/dev/null) dirprops=$(test -f Directory.Build.props && echo yes) editorconfig=$(tr -d ' \n' < .editorconfig 2>/dev/null)" >> "$STUB_MARKER.build"
     echo "nugetconfig=$(tr -d ' \n' < nuget.config 2>/dev/null) nugetpackages=${NUGET_PACKAGES:-} nugethttpcache=${NUGET_HTTP_CACHE_PATH:-}" >> "$STUB_MARKER.build"
     case "$STUB_MODE" in
@@ -4185,7 +4199,7 @@ case "$1" in
         ;;
       signal) kill -TERM $$ ;;
     esac
-    echo "ran $1 rollforward=${DOTNET_ROLL_FORWARD:-}" >> "$STUB_MARKER"
+    echo "ran $1 rollforward=${DOTNET_ROLL_FORWARD:-} cwd=$(pwd -P)" >> "$STUB_MARKER"
     ;;
   *) exit 2 ;;
 esac
@@ -4263,6 +4277,40 @@ esac
             let out = run_csharp("class Program { static void Main() {} }", &|| false);
             assert_eq!(out, RunCSharpOutcome::Executed);
             assert!(stub.marker_contents().contains("run.dll"));
+        }
+
+        #[test]
+        fn stub_dotnet_run_phase_keeps_process_working_directory() {
+            // The script's `Main` ran in-process in the specified
+            // design, so its relative file paths resolved against
+            // the recorder's working directory — like every other
+            // file command. The build must stay in the throwaway
+            // project, but the run phase must not move the script
+            // there: a relative read missed the file beside the
+            // launch folder and a relative write landed in a temp
+            // folder deleted on completion.
+            let stub = StubDotnet::new("ok");
+            let out = run_csharp("class Program { static void Main() {} }", &|| false);
+            assert_eq!(out, RunCSharpOutcome::Executed);
+            let cwd_of = |text: &str| {
+                text.split_whitespace()
+                    .find_map(|tok| tok.strip_prefix("cwd="))
+                    .map(|cwd| std::fs::canonicalize(cwd).unwrap_or_else(|_| PathBuf::from(cwd)))
+                    .expect("cwd recorded")
+            };
+            let process_cwd = std::fs::canonicalize(std::env::current_dir().unwrap()).unwrap();
+            assert_eq!(
+                cwd_of(&stub.marker_contents()),
+                process_cwd,
+                "run phase moved the script out of the process working directory: {}",
+                stub.marker_contents()
+            );
+            assert_ne!(
+                cwd_of(&stub.build_contents()),
+                process_cwd,
+                "build phase must stay in the throwaway project: {}",
+                stub.build_contents()
+            );
         }
 
         #[test]
