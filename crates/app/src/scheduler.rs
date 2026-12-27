@@ -938,6 +938,10 @@ impl CommandRunner for ProcessRunner {
 /// directory and the command runner (injected for tests).
 pub struct SchedulerEnv {
     /// `Application.ExecutablePath` / `Environment.ProcessPath` equivalent.
+    /// Empty when the exe path cannot be represented exactly
+    /// (see [`SchedulerEnv::platform_default`]): applying then
+    /// fails loudly instead of installing a registration that
+    /// fires a mangled path.
     pub exe: String,
     /// `~/Library/LaunchAgents` (macOS only).
     pub launchd_dir: PathBuf,
@@ -948,9 +952,20 @@ impl SchedulerEnv {
     /// Production environment: current exe, the real LaunchAgents dir,
     /// [`ProcessRunner`].
     pub fn platform_default() -> Self {
+        // The exe string is baked into the OS registration
+        // (crontab command, schtasks action, launchd plist) and
+        // the applied-spec fingerprint, so it must be the exact
+        // path: a non-UTF-8 install directory (legal on Unix)
+        // lossy-mangled to U+FFFD — or the old bare-name
+        // fallback when `current_exe` failed — installed a task
+        // firing a path that does not exist, reported `Applied`
+        // and recorded the dedup marker, so the dead schedule
+        // was never retried or reported. The empty string is
+        // the unrepresentable sentinel `apply` rejects.
         let exe = std::env::current_exe()
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_else(|_| "openrecorder".to_string());
+            .ok()
+            .and_then(|p| p.to_str().map(str::to_string))
+            .unwrap_or_default();
         // A relative home (or none) must not root LaunchAgents
         // under the launch cwd; the empty path is the missing
         // sentinel `write_launchd`/`remove_launchd` reject.
@@ -6746,6 +6761,20 @@ impl ScheduledMacros {
                 return ApplyOutcome::SkippedMissingFile;
             }
         }
+        // An unrepresentable exe path (the empty sentinel from
+        // `SchedulerEnv::platform_default`) installs nothing and
+        // reports `Failed` for the same reason: the registration
+        // would fire a path that does not exist while reporting
+        // `Applied`. Checked after presence, so a missing-file
+        // entry still saves and heals like before; any existing
+        // registration is left untouched.
+        if env.exe.is_empty() {
+            return ApplyOutcome::Failed(
+                "cannot determine the executable path to schedule \
+                 (non-UTF-8 install directory?)"
+                    .to_string(),
+            );
+        }
         // An invalid Hourly interval installs nothing and
         // reports `Failed` (so `register` persists no phantom and
         // `apply_all` warns and moves on to the next entry)
@@ -7838,15 +7867,22 @@ fn heal_retry_exe() -> Option<String> {
 }
 
 fn heal_retry_exe_for(current: &Path, exists: impl Fn(&Path) -> bool) -> Option<String> {
-    let stem = current.file_stem()?.to_string_lossy();
+    // Exact strings only: the sweep judges spec fingerprints
+    // recorded against the recorder exe, and a non-UTF-8 path
+    // lossy-mangled to U+FFFD matches no recorded spec — not
+    // sweeping (like the absent-sibling case) beats misjudging
+    // a pending rolled-forward OneTime.
+    let stem = current.file_stem()?.to_str()?;
     if stem != "openrecorder-launcher" {
-        return Some(current.to_string_lossy().into_owned());
+        return current.to_str().map(str::to_string);
     }
     let mut sibling = current.with_file_name("openrecorder");
     if let Some(ext) = current.extension() {
         sibling.set_extension(ext);
     }
-    exists(&sibling).then(|| sibling.to_string_lossy().into_owned())
+    exists(&sibling)
+        .then(|| sibling.to_str().map(str::to_string))
+        .flatten()
 }
 
 /// The `(exe, entry)` fingerprint payload shared by every
@@ -20892,6 +20928,54 @@ mod tests {
             heal_retry_exe_for(recorder, |_| false).as_deref(),
             Some("/opt/app/openrecorder")
         );
+    }
+
+    /// An exe path the scheduler cannot represent exactly (a
+    /// non-UTF-8 install directory, or `current_exe` failing)
+    /// must not be lossy-mangled into the OS registration: the
+    /// task would fire a path that does not exist while `apply`
+    /// reported `Applied` and recorded the dedup marker, so the
+    /// dead schedule was never retried or reported. The empty
+    /// exe is that unrepresentable sentinel — applying with it
+    /// fails loudly and installs nothing.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn apply_with_unrepresentable_exe_fails_without_installing() {
+        let dir = tmpdir("exe_unrepresentable");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mcr = dir.join("test.mcr");
+        fs::write(&mcr, "DELAY : 1\n").unwrap();
+        let rec = Rec::default();
+        let mut env = test_env(rec.clone(), dir.join("LaunchAgents"));
+        env.exe = String::new();
+        let store = ScheduledMacros::at_path(dir.join("scheduled.json"));
+        let m = file_entry(&mcr.to_string_lossy(), Frequency::Daily);
+        assert!(
+            matches!(store.apply(&m, &env), ApplyOutcome::Failed(_)),
+            "empty exe must fail, not install a dead registration"
+        );
+        assert!(rec.calls().is_empty(), "nothing may be installed");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The heal sweep judges markers recorded against the exact
+    /// exe string; a non-UTF-8 exe path lossy-mangled to U+FFFD
+    /// matches no recorded spec, so the sweep must not run at
+    /// all (like the absent-sibling case) instead of misjudging
+    /// a pending rolled-forward OneTime.
+    #[cfg(unix)]
+    #[test]
+    fn heal_retry_exe_rejects_non_utf8_path() {
+        use std::os::unix::ffi::OsStringExt;
+        let recorder = PathBuf::from(std::ffi::OsString::from_vec(
+            b"/opt/bad-\xff/openrecorder".to_vec(),
+        ));
+        assert_eq!(heal_retry_exe_for(&recorder, |_| true), None);
+        let launcher = PathBuf::from(std::ffi::OsString::from_vec(
+            b"/opt/bad-\xff/openrecorder-launcher".to_vec(),
+        ));
+        assert_eq!(heal_retry_exe_for(&launcher, |_| true), None);
     }
 
     /// The heal must NOT cancel a rolled-forward OneTime that is
