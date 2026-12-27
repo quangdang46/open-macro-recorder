@@ -6282,11 +6282,15 @@ impl ScheduledMacros {
     ///   still re-registers — the heal path is preserved. The marker
     ///   cannot see the OS side, though: a same-slot race between
     ///   two processes can leave the task holding the loser's
-    ///   schedule while store+marker agree on the winner, so an
-    ///   unchanged spec additionally probes the installed task
-    ///   ([`schtasks_os_task_mismatch`](Self::schtasks_os_task_mismatch))
-    ///   and re-registers only on a PROVEN difference; absent or
-    ///   unreadable still trusts the marker.
+    ///   schedule while store+marker agree on the winner, so the
+    ///   installed task is probed
+    ///   ([`schtasks_os_task_probe`](Self::schtasks_os_task_probe))
+    ///   and re-registers only on a PROVEN difference or a stale
+    ///   spec; absent or unreadable still trusts the marker. A
+    ///   task the user disabled in Task Scheduler is user intent
+    ///   and never re-registers here, whatever else drifted or
+    ///   changed in the store — the probe therefore runs even
+    ///   when the spec is stale, like the Linux/macOS arms.
     /// - **Linux**: same shape as Windows — the cron-spec marker
     ///   ([`cron_spec_is_current`]) plus the installed-block probe
     ///   ([`cron_os_block_mismatch`](Self::cron_os_block_mismatch)):
@@ -6367,7 +6371,8 @@ impl ScheduledMacros {
                 Err(_) => path.exists() && !self.launchd_spec_is_current(m, env),
             }
         } else if cfg!(windows) {
-            !self.schtasks_spec_is_current(m, env) || self.schtasks_os_task_mismatch(m, env)
+            let (disabled, mismatch) = self.schtasks_os_task_probe(m, env);
+            schtasks_apply_all_gate(self.schtasks_spec_is_current(m, env), disabled, mismatch)
         } else if cfg!(target_os = "linux") {
             // Disabled (commented-out job line) wins over a stale
             // marker too, exactly like the macOS arm above: the
@@ -7656,7 +7661,7 @@ impl ScheduledMacros {
     // `/create`-d with — the Windows analogue of the macOS
     // identical-plist skip (b2q); a present task provably differing
     // from the entry still heals via the `/query /xml` drift probe
-    // (`schtasks_os_task_mismatch`). It lives next to `scheduled.json` as
+    // (`schtasks_os_task_probe`). It lives next to `scheduled.json` as
     // `scheduled.applied.json` (`{ "<task name>": "<spec fingerprint>" }`)
     // so it never pollutes the specified-shaped store schema.
 
@@ -7922,8 +7927,10 @@ impl ScheduledMacros {
             .and_then(|marker| marker_onetime_stamp(&marker, ONETIME_BOUNDARY_SEP))
     }
 
-    /// OS-side drift probe (Windows): does the installed task
-    /// PROVABLY differ from `m`'s current spec? The applied marker
+    /// OS-side probe (Windows): `(disabled, mismatch)` for the
+    /// installed task — whether the user disabled it, and
+    /// whether it PROVABLY differs from `m`'s current spec.
+    /// The applied marker
     /// alone cannot see a same-slot race — two processes
     /// registering the same slot interleave OS write / marker /
     /// store save, and one ordering leaves store+marker agreeing
@@ -7937,15 +7944,18 @@ impl ScheduledMacros {
     /// unreadable/unparseable probe is unknown, not a mismatch —
     /// a false positive would `/create /f` on every launch and
     /// reset the repetition anchor the dedup exists to protect.
-    fn schtasks_os_task_mismatch(&self, m: &ScheduledMacro, env: &SchedulerEnv) -> bool {
+    fn schtasks_os_task_probe(&self, m: &ScheduledMacro, env: &SchedulerEnv) -> (bool, bool) {
         let args = schtasks_query_xml_args(m);
         let Some((true, bytes)) = env.runner.capture_argv("schtasks", &args) else {
-            return false;
+            return (false, false);
         };
         let Some(xml) = decode_schtasks_xml(&bytes) else {
-            return false;
+            return (false, false);
         };
-        schtasks_xml_mismatch(&xml, m, &env.exe, self.recorded_onetime_boundary(m))
+        (
+            schtasks_xml_disabled(&xml),
+            schtasks_xml_mismatch(&xml, m, &env.exe, self.recorded_onetime_boundary(m)),
+        )
     }
 
     /// The `apply_all`-shared `crontab -l` capture (see
@@ -7989,7 +7999,7 @@ impl ScheduledMacros {
     }
 
     /// OS-side drift probe (Linux): the crontab analogue of
-    /// [`schtasks_os_task_mismatch`](Self::schtasks_os_task_mismatch).
+    /// [`schtasks_os_task_probe`](Self::schtasks_os_task_probe).
     /// A present block (current or legacy marker) whose job lines
     /// provably differ from the block this entry would install —
     /// the same-slot race loser, a hand-edited time/file/command,
@@ -9562,6 +9572,31 @@ fn xml_boundary_instant(text: &str) -> Option<(NaiveDateTime, bool)> {
     }
 }
 
+/// Whether the installed task's XML says the user disabled it
+/// (task-level or trigger-level `Enabled` false/0).
+fn schtasks_xml_disabled(xml: &str) -> bool {
+    let triggers = xml_element_inner(xml, "Triggers").unwrap_or(xml);
+    let settings = xml_element_inner(xml, "Settings").unwrap_or(xml);
+    let disabled = |scope: &str| {
+        xml_all_element_texts(scope, "Enabled")
+            .into_iter()
+            .flatten()
+            .any(|v| v.eq_ignore_ascii_case("false") || v == "0")
+    };
+    disabled(settings) || disabled(triggers)
+}
+
+/// Windows `apply_all` gate decision from the marker and probe.
+/// A disabled task is user intent and wins over a stale marker
+/// too, exactly like the Linux/macOS gates: without this, an exe
+/// move or entry edit made the spec stale and the startup heal
+/// `/create /f`-ed over the task, silently re-enabling a schedule
+/// the user had turned off in Task Scheduler. Explicit
+/// re-scheduling (`register`/`apply`) still re-enables it.
+fn schtasks_apply_all_gate(spec_current: bool, disabled: bool, mismatch: bool) -> bool {
+    !disabled && (!spec_current || mismatch)
+}
+
 /// Whether the installed task's XML provably differs from `m`'s
 /// current spec (see the section comment). Only fields that parse
 /// cleanly can prove a difference: the action command/arguments,
@@ -9591,13 +9626,7 @@ fn schtasks_xml_mismatch(
     // Disabled (task-level or trigger-level, `false`/`0` in the
     // schema's boolean spelling) is user intent: never drift,
     // whatever else differs.
-    let disabled = |scope: &str| {
-        xml_all_element_texts(scope, "Enabled")
-            .into_iter()
-            .flatten()
-            .any(|v| v.eq_ignore_ascii_case("false") || v == "0")
-    };
-    if disabled(settings) || disabled(triggers) {
+    if schtasks_xml_disabled(xml) {
         return false;
     }
 
@@ -25008,6 +25037,28 @@ mod tests {
             );
             assert!(verdict(&xml, &m), "enabled={enabled} still heals");
         }
+
+        // A disabled task stays disabled at startup even when the
+        // recorded spec is stale (exe moved, entry edited): the
+        // gate must not `/create /f` over it and silently
+        // re-enable a schedule the user turned off, exactly as
+        // the Linux/macOS gates already behave. An enabled task
+        // with a stale spec still heals, and a current spec with
+        // no drift still skips.
+        let disabled_xml = doc(&drifted, exe, good_args).replace(
+            "</Task>",
+            "<Settings><Enabled>false</Enabled></Settings></Task>",
+        );
+        assert!(schtasks_xml_disabled(&disabled_xml));
+        assert!(!schtasks_xml_disabled(&doc(&drifted, exe, good_args)));
+        assert!(
+            !schtasks_apply_all_gate(false, true, false),
+            "disabled task must not re-register on a stale marker"
+        );
+        assert!(!schtasks_apply_all_gate(true, true, true));
+        assert!(schtasks_apply_all_gate(false, false, false));
+        assert!(schtasks_apply_all_gate(true, false, true));
+        assert!(!schtasks_apply_all_gate(true, false, false));
 
         // Present-but-broken actions prove drift; absent sections
         // stay unknown.
