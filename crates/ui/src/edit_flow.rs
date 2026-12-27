@@ -609,7 +609,17 @@ pub struct UndoEngine {
 impl UndoEngine {
     /// Estimated heap retained by one entry: its serialized payload
     /// (the dominant term — base64 image lines included), its row
-    /// identity vector, and the entry struct itself.
+    /// identity vector, and the entry struct itself. The exact row
+    /// objects in `row_snapshot` and their edit-dialog field
+    /// snapshots each retain another payload-sized copy of a
+    /// text/image row's content (the snapshot keeps the rows alive
+    /// once they leave the document; the fields clone the same
+    /// strings), so each present copy counts the payload length
+    /// again — counting the serialized string alone let a history
+    /// of large deletes retain roughly three times the byte
+    /// budget. Bulk-edit field snapshots need no such term: they
+    /// only cover numeric DELAY/MOUSE rows, already counted by
+    /// their struct size below.
     fn estimated_bytes(action: &UndoAction) -> usize {
         let mut bytes = action
             .commands_str
@@ -644,9 +654,25 @@ impl UndoEngine {
                     .saturating_mul(size_of::<Option<EditDialogFields>>()),
             )
             .saturating_add(std::mem::size_of::<UndoAction>());
+        if !action.row_snapshot.is_empty() {
+            bytes = bytes.saturating_add(action.commands_str.len());
+        }
+        if !action.row_fields.is_empty() {
+            bytes = bytes.saturating_add(action.commands_str.len());
+        }
         if let Some(replaced) = &action.replaced {
             bytes = bytes
                 .saturating_add(replaced.commands_str.len())
+                .saturating_add(if replaced.snapshot.is_empty() {
+                    0
+                } else {
+                    replaced.commands_str.len()
+                })
+                .saturating_add(if replaced.fields.is_empty() {
+                    0
+                } else {
+                    replaced.commands_str.len()
+                })
                 .saturating_add(
                     replaced
                         .snapshot
@@ -11849,6 +11875,33 @@ mod tests {
         assert_eq!(action.index, 5);
         let (_, action) = engine.redo().unwrap();
         assert_eq!(action.index, 5);
+    }
+
+    #[test]
+    fn undo_history_byte_cap_counts_snapshot_and_field_copies() {
+        // A delete entry retains three payload-sized copies of a
+        // text/image row: the serialized payload, the exact row
+        // object in `row_snapshot`, and its edit-dialog field
+        // snapshot. Counting only the payload string let two
+        // quarter-budget deletes retain roughly one and a half
+        // budgets while the estimate read half a budget, so the
+        // byte cap did not bound retained memory as documented.
+        let mut engine = UndoEngine::default();
+        let chunk = MAX_UNDO_PAYLOAD_BYTES / 4 + 1;
+        for i in 0..2 {
+            let row = mcr::parse_multiline(&format!("COMMENT : {}", "x".repeat(chunk)))
+                .unwrap()
+                .remove(0);
+            let payload = row.lock().unwrap().to_line();
+            engine.log_delete(vec![i], payload, &[row]);
+        }
+        assert!(
+            engine.payload_bytes <= MAX_UNDO_PAYLOAD_BYTES,
+            "retained {} bytes over budget",
+            engine.payload_bytes
+        );
+        assert_eq!(engine.actions.len(), 1, "oldest entry evicted");
+        assert_eq!(engine.actions[0].index, 1, "newest entry kept");
     }
 
     #[test]
