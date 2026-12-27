@@ -173,7 +173,20 @@ impl MacroCommand for RepeatCommand {
                 // The integer prompt always opens at Value=1 and the
                 // dialog result is ignored — OK-without-edit yields
                 // 1, not 0.
-                self.repeat_count = ctx.playback.prompt_int(&self.prompt_text, 1) as i64;
+                let prompted = ctx.playback.prompt_int(&self.prompt_text, 1) as i64;
+                // Re-check after the prompt, like the clipboard
+                // arm's re-check after its read: the prompt blocks
+                // until dismissed, so a stop can land while it is
+                // open and the answer arrive only afterwards.
+                // Resolving it then rewrites the count the document
+                // displays and saves for a run that was already
+                // aborted (the loop body itself never runs — the
+                // worker boundary check finishes the run first).
+                // The next unstopped run prompts and resolves as
+                // before.
+                if !ctx.playback.is_stopped() {
+                    self.repeat_count = prompted;
+                }
             }
         } else if self.clipboard_number_repeats {
             // Entry stop check like the prompt arm above: already
@@ -1625,6 +1638,10 @@ mod tests {
         /// landing after the bracket is claimed but before the
         /// watch/chords arm.
         stop_on_claim: Cell<bool>,
+        /// Flip the stop flag inside `prompt_int` — an abort
+        /// landing while the REPEAT count prompt is open, before
+        /// the user dismisses it with an answer.
+        stop_on_prompt: Cell<bool>,
     }
 
     impl MockPlayback {
@@ -1639,6 +1656,7 @@ mod tests {
                 resume_wait_calls: Cell::new(0),
                 stop_calls: Cell::new(0),
                 stop_on_claim: Cell::new(false),
+                stop_on_prompt: Cell::new(false),
             }
         }
     }
@@ -1678,6 +1696,9 @@ mod tests {
             self.resume_wait_calls.set(self.resume_wait_calls.get() + 1);
         }
         fn prompt_int(&self, _text: &str, default_value: i32) -> i32 {
+            if self.stop_on_prompt.get() {
+                self.stopped_flag.store(true, Ordering::SeqCst);
+            }
             self.prompt_value.max(default_value)
         }
         fn show_message(&self, text: &str) {
@@ -1859,6 +1880,37 @@ mod tests {
         assert_eq!(cmd.repeat_count, 0);
         assert_eq!(f.repeaters.len(), 1);
         assert_eq!(f.repeaters[0].repeat_count, 0);
+    }
+
+    #[test]
+    fn repeat_prompt_stop_during_prompt_keeps_previous_count() {
+        // The count prompt blocks until dismissed, so a stop can
+        // land while it is open (abort chord / strip stop / Ctrl+C
+        // on a terminal) and the answer arrives only afterwards.
+        // Like the clipboard arm's re-check after its read, the
+        // answer must then be discarded: resolving it rewrites the
+        // count the document displays and saves for a run that was
+        // already aborted, even though the loop body never runs.
+        // The stack entry is still pushed so the loop structure
+        // stays consistent, and the next unstopped run prompts and
+        // resolves as before.
+        let mut f = Fixture::new();
+        f.playback.prompt_value = 9;
+        f.playback.stop_on_prompt.set(true);
+        let mut cmd = RepeatCommand::new();
+        cmd.set_prompt_number_repeats(true);
+        cmd.repeat_count = 4;
+        assert!(cmd.process(&mut f.ctx()).is_none());
+        assert_eq!(cmd.repeat_count, 4);
+        assert_eq!(f.repeaters.len(), 1);
+        assert_eq!(f.repeaters[0].repeat_count, 4);
+
+        // Unstopped again, the same prompt answer resolves.
+        f.playback.stop_on_prompt.set(false);
+        f.playback.stopped_flag.store(false, Ordering::SeqCst);
+        assert!(cmd.process(&mut f.ctx()).is_none());
+        assert_eq!(cmd.repeat_count, 9);
+        assert_eq!(f.repeaters[1].repeat_count, 9);
     }
 
     #[test]
