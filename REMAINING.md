@@ -7,6 +7,32 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-27 (merged head
+  b4078b02, targeted green `-j1` on merged head: engine
+  lib partial_enumeration 2/0, app lib compile_ 36/0,
+  ui lib compile_ 5/0; slice also ran windows-gnu
+  check): compile-to-EXE `--force` did not pin the
+  resolved symlink target, so a link retargeted during
+  the write reported success while the exe landed on
+  the old target; force now pins and refuses a
+  retarget, the CLI overwrite prompt names the symlink
+  target it will replace, and the UI validate step
+  mirrors the CLI pre-prompt output guards (runner/
+  app identity, mangled name, non-regular/hard-linked,
+  missing directory) instead of confirming then
+  failing. Windows IF/WAIT partial-enumeration warnings
+  never re-armed: after the first partway failure every
+  later one stayed silent for host/process lifetime
+  even after clean enumerations; a clean enumeration
+  now forgets the warning on both GUI-dialog and
+  headless-stderr surfaces, repeats without recovery
+  still warn once. Residuals: real Windows/GUI-picker
+  runtime unverified (DOC-20); native picker confirm
+  still names only the link, not its target; Linux
+  process partial-match still silent; full ui lib
+  suite not run (targeted only); maintainer decisions,
+  glyph/halftone oracle.
+
+- Two more audit slices merged 2026-12-27 (merged head
   d357c7d0, targeted green `-j1` on merged head: engine
   lib partial_/enumeration 13/0, ui lib compile_ 5/0;
   slices also ran windows-gnu check + tests): UI
