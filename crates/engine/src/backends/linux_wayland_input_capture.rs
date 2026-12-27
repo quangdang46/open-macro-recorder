@@ -1210,10 +1210,19 @@ impl EiMapper {
     /// re-activation whose `Activated` carried no
     /// `cursor_position`. The desktop cursor moves freely while
     /// capture is inactive, so the previous activation's last
-    /// point is not an anchor for the next one.
+    /// point is not an anchor for the next one. Banked scroll
+    /// goes with it: whole notches accumulated while the cursor
+    /// was unknown, and sub-notch remainders, would otherwise
+    /// emit at the next activation's first point, recording
+    /// scroll the user made before releasing capture (or a
+    /// notch neither activation scrolled on its own).
     fn clear_cursor(&mut self) {
         self.cursor = None;
         self.last_emitted_pos = None;
+        self.scroll_acc_x = 0.0;
+        self.scroll_acc_y = 0.0;
+        self.discrete_acc_x = 0;
+        self.discrete_acc_y = 0;
     }
 
     /// Mouse input arrived with no known position (no `Activated`
@@ -2285,6 +2294,59 @@ mod tests {
             mapper.map(EiInput::ScrollDiscrete { dx: 0, dy: 60 }),
             vec![scroll(-120, false)]
         );
+    }
+
+    /// Scroll accumulated in one activation must not emit in the
+    /// next: whole notches banked while the cursor was unknown,
+    /// and sub-notch remainders, are previous-activation state
+    /// like the cursor anchor `clear_cursor` already drops.
+    /// Otherwise releasing capture (Esc) and re-activating at a
+    /// new point records the old scroll there on the first step
+    /// of the new activation.
+    #[test]
+    fn mapper_scroll_accumulation_does_not_cross_deactivation() {
+        let mut mapper = EiMapper::default();
+        mapper.set_zones(vec![Zone {
+            x: 0,
+            y: 0,
+            width: 800,
+            height: 600,
+        }]);
+        // Unknown cursor: two discrete notches and two smooth
+        // notches bank up without emitting.
+        assert!(mapper
+            .map(EiInput::ScrollDiscrete { dx: 0, dy: 240 })
+            .is_empty());
+        assert!(mapper
+            .map(EiInput::ScrollDelta { dx: 0.0, dy: 30.0 })
+            .is_empty());
+        // Deactivation, then a seeded re-activation elsewhere:
+        // a zero step must not flush the previous activation's
+        // scroll at the new point.
+        mapper.clear_cursor();
+        mapper.seed_cursor(100.0, 100.0);
+        assert!(mapper
+            .map(EiInput::ScrollDiscrete { dx: 0, dy: 0 })
+            .is_empty());
+        assert!(mapper
+            .map(EiInput::ScrollDelta { dx: 0.0, dy: 0.0 })
+            .is_empty());
+        // A sub-notch remainder likewise must not combine with
+        // the first step after a deactivation.
+        assert!(mapper
+            .map(EiInput::ScrollDiscrete { dx: 0, dy: 60 })
+            .is_empty());
+        assert!(mapper
+            .map(EiInput::ScrollDelta { dx: 0.0, dy: 7.0 })
+            .is_empty());
+        mapper.clear_cursor();
+        mapper.seed_cursor(100.0, 100.0);
+        assert!(mapper
+            .map(EiInput::ScrollDiscrete { dx: 0, dy: 60 })
+            .is_empty());
+        assert!(mapper
+            .map(EiInput::ScrollDelta { dx: 0.0, dy: 8.0 })
+            .is_empty());
     }
 
     /// Smooth steps coalesce their whole notches into one event
