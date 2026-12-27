@@ -7,6 +7,29 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-27 (merged head
+  097c2fe5, targeted green `-j1` flock on merged head:
+  engine lib pointer_position 1/0, app lib scheduler
+  unrepresentable-exe/heal-retry 3/0; slice-level
+  fail-first both, incl. Xvfb two-screen): Linux
+  recording/cursor query ignored query_pointer
+  same_screen, so a pointer on another X screen
+  recorded that screen's coords as bogus local ones;
+  other-screen move/button/scroll events now skip with
+  a warn-once that re-arms on return, and cursor query
+  withholds (None) instead. Scheduler baked the exe
+  path into OS registrations lossily, so a non-UTF-8
+  install dir installed a mangled dead path yet
+  reported Applied with a dedup marker; unrepresentable
+  exe now fails apply installing nothing, and heal
+  sweeps skip instead of judging a mangled spec.
+  Residuals: real multi-screen desktop unverified
+  (Xvfb only, DOC-20); launchd plist-path quoting and
+  Windows file-association exe path still lossy
+  (untestable here); applied-marker sidecar write
+  failures swallowed (mostly self-healing); maintainer
+  decisions, glyph/halftone oracle.
+
+- Two more audit slices merged 2026-12-27 (merged head
   1d781005, targeted green `-j1` flock Xvfb on merged head:
   engine lib resolved_landing/translated_origin 1/0+1/0,
   app compile confirm_overwrite 4/0, ui lib
