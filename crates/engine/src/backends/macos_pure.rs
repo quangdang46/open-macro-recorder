@@ -1299,6 +1299,35 @@ pub fn pasteboard_utf8_text_capped(
     }
 }
 
+/// Whether an advertised pasteboard type carries non-text
+/// content a text-only snapshot cannot retain: images and
+/// other media, rich text, file/URL lists. Plain-text types
+/// and app metadata beside the text do not count — warning on
+/// every editor copy's metadata would drown the real
+/// image/file loss this exists to surface. Pure so the
+/// classification is testable off macOS.
+pub fn pasteboard_type_is_non_text_content(type_name: &str) -> bool {
+    matches!(
+        type_name,
+        "public.image"
+            | "public.tiff"
+            | "public.png"
+            | "public.jpeg"
+            | "public.gif"
+            | "public.heic"
+            | "public.heif"
+            | "public.bmp"
+            | "public.movie"
+            | "public.audio"
+            | "public.html"
+            | "public.rtf"
+            | "public.file-url"
+            | "public.url"
+            | "NSFilenamesPboardType"
+            | "Apple PDF pasteboard type"
+    )
+}
+
 /// Standard tool locations searched after `PATH` itself when
 /// resolving a bare-name `OPEN FILE` target (see
 /// `macos_resolve_bare_name`): Homebrew on Apple silicon and
@@ -2385,6 +2414,28 @@ mod tests {
             invalid_window_pattern_warning("(?(a|b)c|d)Notepad", true),
             None
         );
+    }
+
+    #[test]
+    fn pasteboard_type_non_text_content_classification() {
+        for t in [
+            "public.tiff",
+            "public.png",
+            "public.html",
+            "public.rtf",
+            "public.file-url",
+            "NSFilenamesPboardType",
+        ] {
+            assert!(pasteboard_type_is_non_text_content(t), "{t}");
+        }
+        for t in [
+            "public.utf8-plain-text",
+            "public.plain-text",
+            "NSStringPboardType",
+            "com.microsoft.VSCodeEditorData",
+        ] {
+            assert!(!pasteboard_type_is_non_text_content(t), "{t}");
+        }
     }
 
     #[test]

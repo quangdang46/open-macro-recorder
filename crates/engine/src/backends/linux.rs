@@ -6906,6 +6906,21 @@ impl PlatformHost for LinuxHost {
             .unwrap_or_else(|e| e.into_inner())
             .counter()
     }
+    /// Non-text content beside/instead of the text channel,
+    /// for the text-only snapshot's loss warning: the portal
+    /// owner's advertised MIME types, or the X11 owner's
+    /// `TARGETS`. Unknown (no owner signal yet, `TARGETS`
+    /// refused, no backend) is `None` — no evidence, so the
+    /// snapshot keeps its quiet text fallback.
+    fn clipboard_has_non_text_content(&self) -> Option<bool> {
+        if portal_enabled() {
+            return self
+                .with_portal(|p| Ok::<_, String>(p.clipboard_has_non_text_content()))
+                .and_then(|result| result.ok())
+                .flatten();
+        }
+        super::linux_x11_clipboard::clipboard_has_non_text_content()
+    }
 
     // ---- screen geometry + capture ----
     fn screen_coords_physical(&self) -> bool {

@@ -49,6 +49,33 @@ pub const MAX_CLIPBOARD_SNAPSHOT_BYTES: usize = 32 * 1024 * 1024;
 /// of being copied just to fail `int.TryParse`.
 pub(crate) const MAX_CLIPBOARD_NUMERIC_BYTES: usize = 64 * 1024;
 
+/// Whether an advertised clipboard format name (X11 target /
+/// Wayland MIME type) carries non-text content a text-only
+/// snapshot cannot retain: images and other media, rich text,
+/// file lists. Plain-text spellings and owner metadata beside
+/// the text (source-url, editor-data, …) are not content the
+/// restore would visibly lose, so they do not count — warning
+/// on every rich-editor copy's metadata would drown the real
+/// image/file loss this exists to surface.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn clipboard_format_is_non_text_content(format: &str) -> bool {
+    let format = format.to_ascii_lowercase();
+    format.starts_with("image/")
+        || format.starts_with("audio/")
+        || format.starts_with("video/")
+        || format.starts_with("x-special/")
+        || matches!(
+            format.as_str(),
+            "pixmap"
+                | "bitmap"
+                | "text/html"
+                | "text/rtf"
+                | "application/rtf"
+                | "application/pdf"
+                | "text/uri-list"
+        )
+}
+
 /// Warning keys for the clipboard failures outside the
 /// snapshot/restore dance (whose loss warnings re-arm in
 /// [`restore_or_warn`]). Each warns once per failure stretch:
@@ -123,7 +150,9 @@ pub enum ClipboardSnapshot {
     /// The all-formats snapshot could not be taken faithfully
     /// (clipboard would not open, enumeration failed part-way,
     /// or a format could not be copied —
-    /// [`ClipboardFormatsSnapshot::Partial`]), so no partial
+    /// [`ClipboardFormatsSnapshot::Partial`] — or this backend
+    /// snapshots text only while the clipboard provably holds
+    /// non-text content), so no partial
     /// format list was retained: `restore` puts back only
     /// `fallback_text` (the text channel, when it could be read)
     /// and reports `false`, so the dance warns that non-text
@@ -184,6 +213,21 @@ fn snapshot_all_capped_with_baseline(
         },
         ClipboardFormatsSnapshot::Unsupported => {
             match baseline.unwrap_or_else(|| host.clipboard_get_text_capped(max_bytes)) {
+                // Text-only backend, but the clipboard provably
+                // holds non-text content (an image beside or
+                // instead of the text — image-only reads as
+                // empty text): retaining only the text channel
+                // and restoring it cleanly would silently
+                // replace that content, so degrade like a
+                // partial all-formats snapshot. Unknown
+                // (`None`) keeps the quiet text snapshot.
+                ClipboardTextRead::Text(text)
+                    if host.clipboard_has_non_text_content() == Some(true) =>
+                {
+                    ClipboardSnapshot::Incomplete {
+                        fallback_text: text,
+                    }
+                }
                 ClipboardTextRead::Text(text) => ClipboardSnapshot::Text(text),
                 ClipboardTextRead::TooLarge => ClipboardSnapshot::TooLarge {
                     fallback_text: None,
@@ -1740,6 +1784,10 @@ mod tests {
         /// (`Text(None)` — no backend / the read failed), whatever
         /// `text` holds.
         snapshot_unreadable: AtomicBool,
+        /// When set, the clipboard also holds non-text content
+        /// (an image beside/instead of the text) that a
+        /// text-only snapshot cannot retain.
+        non_text_content: AtomicBool,
         /// `(key, message)` pairs that survived the warning gate
         /// in `queue_backend_warning` (mirroring the real hosts:
         /// exact repeats stay silent until re-armed).
@@ -1784,6 +1832,7 @@ mod tests {
                 formats_partial: AtomicBool::new(false),
                 text_too_large: AtomicBool::new(false),
                 snapshot_unreadable: AtomicBool::new(false),
+                non_text_content: AtomicBool::new(false),
                 warnings: Mutex::new(Vec::new()),
                 warning_gate: Mutex::new(crate::host::WarningGate::default()),
                 counter: Mutex::new(None),
@@ -1860,6 +1909,10 @@ mod tests {
         }
         fn snapshot_unreadable(self) -> Self {
             self.snapshot_unreadable.store(true, Ordering::Relaxed);
+            self
+        }
+        fn non_text_content(self) -> Self {
+            self.non_text_content.store(true, Ordering::Relaxed);
             self
         }
         fn fail_keybd_up_checked(self, vk: i32) -> Self {
@@ -1970,6 +2023,9 @@ mod tests {
         }
         fn clipboard_change_counter(&self) -> Option<u64> {
             *self.counter.lock().unwrap()
+        }
+        fn clipboard_has_non_text_content(&self) -> Option<bool> {
+            Some(self.non_text_content.load(Ordering::Relaxed))
         }
         /// `SetDataObject` attempt: logs like `clipboard_set_text` (the
         /// dance tests pin that tag), returns `false` for the next
@@ -3764,6 +3820,67 @@ mod tests {
             keys,
             vec!["type-text-clipboard-snapshot-incomplete".to_string()]
         );
+    }
+
+    #[test]
+    fn clipboard_format_non_text_content_classification() {
+        for format in [
+            "image/png",
+            "IMAGE/JPEG",
+            "text/html",
+            "text/uri-list",
+            "x-special/gnome-copied-files",
+            "PIXMAP",
+        ] {
+            assert!(clipboard_format_is_non_text_content(format), "{format}");
+        }
+        for format in [
+            "UTF8_STRING",
+            "text/plain;charset=utf-8",
+            "text/plain",
+            "STRING",
+            "TARGETS",
+            "chromium/x-source-url",
+            "application/x-qt-selection",
+        ] {
+            assert!(!clipboard_format_is_non_text_content(format), "{format}");
+        }
+    }
+
+    #[test]
+    fn type_text_non_text_clipboard_on_text_only_backend_warns() {
+        // Backends without an all-formats snapshot (Linux/
+        // macOS) retain only the text channel: an image-only
+        // clipboard reads as empty text and a caption+image
+        // copy as just the caption, so the dance used to
+        // restore ""/the caption over the image with no sign
+        // anything was lost. Positive non-text evidence must
+        // degrade the snapshot to Incomplete: the text still
+        // comes back, and the possible loss warns once.
+        for (before, restored) in [("", ""), ("caption", "caption")] {
+            let host = MockHost::new(false).with_text(before).non_text_content();
+            let snap = snapshot_all(&host);
+            assert!(
+                matches!(
+                    &snap,
+                    ClipboardSnapshot::Incomplete { fallback_text }
+                        if fallback_text.as_deref() == Some(before)
+                ),
+                "snapshot for {before:?} must be degraded, not clean text"
+            );
+            let mut playback = MockPlayback::running();
+            type_text_via_clipboard(|| "typed".to_string(), &host, &mut playback);
+            assert_eq!(host.text.lock().unwrap().clone(), restored);
+            let warnings = host.warnings();
+            assert_eq!(warnings.len(), 1, "warnings {warnings:?}");
+            assert_eq!(warnings[0].0, "type-text-clipboard-snapshot-incomplete");
+        }
+        // Positively text-only stays the quiet clean restore.
+        let host = MockHost::new(false).with_text("keep");
+        assert!(matches!(
+            snapshot_all(&host),
+            ClipboardSnapshot::Text(Some(_))
+        ));
     }
 
     #[test]

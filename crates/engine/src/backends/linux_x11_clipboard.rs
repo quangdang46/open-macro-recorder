@@ -102,10 +102,22 @@ pub(crate) fn clipboard_get_text_capped(max_bytes: usize) -> Result<ClipboardTex
     Ok(reader.read_capped(max_bytes))
 }
 
+/// Whether the `CLIPBOARD` owner offers non-text content
+/// (image/rich/file targets) a text-only snapshot cannot
+/// retain, from its `TARGETS` list. No owner is positively
+/// empty (`Some(false)`); a refused/slow/malformed `TARGETS`
+/// answer, or no X11 backend at all, is no evidence (`None`)
+/// — the snapshot then keeps its quiet text fallback instead
+/// of warning on a guess.
+pub(crate) fn clipboard_has_non_text_content() -> Option<bool> {
+    Reader::new().ok()?.has_non_text_content()
+}
+
 struct Reader {
     conn: RustConnection,
     win: u32,
     clipboard: u32,
+    targets: u32,
     incr: u32,
     property: u32,
     formats: Vec<(u32, bool)>,
@@ -123,6 +135,16 @@ enum FormatOutcome {
     TimedOut,
     /// Transfer failed; the whole read is a failed read
     /// (`Text(None)`), not empty text.
+    Failed,
+}
+
+/// Outcome of asking the owner for one conversion target.
+enum Conversion {
+    /// The property holds the converted value (or an `INCR`
+    /// announcement of it).
+    Ready,
+    Refused,
+    TimedOut,
     Failed,
 }
 
@@ -212,6 +234,7 @@ impl Reader {
                 .map_err(|e| format!("X11 atom intern failed: {e}"))
         };
         let clipboard = intern("CLIPBOARD")?;
+        let targets = intern("TARGETS")?;
         let incr = intern("INCR")?;
         let property = intern("OPENRECORDER_CLIPBOARD")?;
         let mut formats = Vec::with_capacity(TEXT_FORMATS.len());
@@ -223,6 +246,7 @@ impl Reader {
             conn,
             win,
             clipboard,
+            targets,
             incr,
             property,
             formats,
@@ -238,6 +262,20 @@ impl Reader {
     }
 
     fn read_format(&self, format: u32, latin1: bool, max_bytes: usize) -> FormatOutcome {
+        match self.request_conversion(format, NOTIFY_TIMEOUT) {
+            Conversion::Ready => self.read_selection_value(format, latin1, max_bytes),
+            Conversion::Refused => FormatOutcome::Refused,
+            // No answer for this format; move on to the next
+            // format, but flag it: if none answers, this was
+            // a stalled owner, not an empty clipboard.
+            Conversion::TimedOut => FormatOutcome::TimedOut,
+            Conversion::Failed => FormatOutcome::Failed,
+        }
+    }
+
+    /// Ask the owner to convert the selection to `target` onto
+    /// the requestor property and wait for its answer.
+    fn request_conversion(&self, target: u32, timeout: Duration) -> Conversion {
         // Clear any stale value so the owner's write is the one
         // observed, then ask for the conversion.
         let _ = self.conn.delete_property(self.win, self.property);
@@ -246,22 +284,19 @@ impl Reader {
             .convert_selection(
                 self.win,
                 self.clipboard,
-                format,
+                target,
                 self.property,
                 Time::CURRENT_TIME,
             )
             .is_err()
             || self.conn.flush().is_err()
         {
-            return FormatOutcome::Failed;
+            return Conversion::Failed;
         }
-        let deadline = Instant::now() + NOTIFY_TIMEOUT;
+        let deadline = Instant::now() + timeout;
         loop {
             if Instant::now() >= deadline {
-                // No answer for this format; move on to the next
-                // format, but flag it: if none answers, this was
-                // a stalled owner, not an empty clipboard.
-                return FormatOutcome::TimedOut;
+                return Conversion::TimedOut;
             }
             let event = match self.conn.poll_for_event() {
                 Ok(Some(event)) => event,
@@ -269,7 +304,7 @@ impl Reader {
                     std::thread::sleep(Duration::from_millis(1));
                     continue;
                 }
-                Err(_) => return FormatOutcome::Failed,
+                Err(_) => return Conversion::Failed,
             };
             let Event::SelectionNotify(event) = event else {
                 continue;
@@ -277,10 +312,68 @@ impl Reader {
             if event.requestor != self.win || event.selection != self.clipboard {
                 continue;
             }
-            if event.property == u32::from(AtomEnum::NONE) || event.target != format {
-                return FormatOutcome::Refused;
+            if event.property == u32::from(AtomEnum::NONE) || event.target != target {
+                return Conversion::Refused;
             }
-            return self.read_selection_value(format, latin1, max_bytes);
+            return Conversion::Ready;
+        }
+    }
+
+    /// [`clipboard_has_non_text_content`] on this connection:
+    /// the owner's `TARGETS` names decide. At most 256 targets
+    /// are read; an oversize/`INCR`/wrong-typed list is no
+    /// evidence, like a refused or slow answer.
+    fn has_non_text_content(&self) -> Option<bool> {
+        let owner = self
+            .conn
+            .get_selection_owner(self.clipboard)
+            .ok()?
+            .reply()
+            .ok()?
+            .owner;
+        if owner == u32::from(AtomEnum::NONE) {
+            return Some(false);
+        }
+        match self.request_conversion(self.targets, Duration::from_secs(1)) {
+            Conversion::Ready => {}
+            Conversion::Refused | Conversion::TimedOut | Conversion::Failed => return None,
+        }
+        let atom_type = u32::from(AtomEnum::ATOM);
+        let bytes = match self.read_property(atom_type, 256 * 4) {
+            PropertyOutcome::Value(bytes) => bytes,
+            PropertyOutcome::TooLarge
+            | PropertyOutcome::WrongType { .. }
+            | PropertyOutcome::Failed => return None,
+        };
+        let _ = self.conn.delete_property(self.win, self.property);
+        let _ = self.conn.flush();
+        if bytes.len() % 4 != 0 {
+            return None;
+        }
+        let mut unknown_name = false;
+        for chunk in bytes.chunks_exact(4) {
+            let atom = u32::from_ne_bytes(chunk.try_into().expect("4-byte chunk"));
+            match self
+                .conn
+                .get_atom_name(atom)
+                .ok()
+                .and_then(|c| c.reply().ok())
+            {
+                Some(reply) => {
+                    let name = String::from_utf8_lossy(&reply.name);
+                    if crate::clipboard::clipboard_format_is_non_text_content(&name) {
+                        return Some(true);
+                    }
+                }
+                // A target whose name cannot be read might be
+                // the image: no clean verdict either way.
+                None => unknown_name = true,
+            }
+        }
+        if unknown_name {
+            None
+        } else {
+            Some(false)
         }
     }
 
@@ -4530,11 +4623,16 @@ mod tests {
                         .atom
                 };
                 let clipboard = intern("CLIPBOARD");
+                let targets = intern("TARGETS");
                 let incr = intern("INCR");
                 let serves: HashMap<u32, Arc<Serve>> = serves
                     .into_iter()
                     .map(|(name, serve)| (intern(name), Arc::new(serve)))
                     .collect();
+                // A real owner answers TARGETS with every format
+                // it serves, itself included, typed ATOM.
+                let mut target_atoms: Vec<u32> = serves.keys().copied().collect();
+                target_atoms.push(targets);
                 let win = conn.generate_id().unwrap();
                 conn.create_window(
                     x11rb::COPY_DEPTH_FROM_PARENT,
@@ -4579,7 +4677,16 @@ mod tests {
                     match event {
                         Event::SelectionRequest(event) => {
                             let mut property = u32::from(AtomEnum::NONE);
-                            if let Some(serve) = serves.get(&event.target) {
+                            if event.target == targets {
+                                let _ = conn.change_property32(
+                                    PropMode::REPLACE,
+                                    event.requestor,
+                                    event.property,
+                                    AtomEnum::ATOM,
+                                    &target_atoms,
+                                );
+                                property = event.property;
+                            } else if let Some(serve) = serves.get(&event.target) {
                                 match &**serve {
                                     Serve::Data(bytes) => {
                                         let _ = conn.change_property8(
@@ -4757,6 +4864,20 @@ mod tests {
         assert_eq!(read(8), ClipboardTextRead::Text(None));
         assert_eq!(read(0), ClipboardTextRead::TooLarge);
         owner.stop();
+
+        // Non-text detection from TARGETS: an image beside the
+        // text is positive evidence a text-only snapshot would
+        // lose it; text-only and no owner are positively clean.
+        let owner = FakeOwner::spawn(vec![
+            ("UTF8_STRING", Serve::Data(b"caption".to_vec())),
+            ("image/png", Serve::Data(vec![0x89, b'P', b'N', b'G'])),
+        ]);
+        assert_eq!(clipboard_has_non_text_content(), Some(true));
+        owner.stop();
+        let owner = FakeOwner::spawn(vec![("UTF8_STRING", Serve::Data(b"text".to_vec()))]);
+        assert_eq!(clipboard_has_non_text_content(), Some(false));
+        owner.stop();
+        assert_eq!(clipboard_has_non_text_content(), Some(false));
 
         // No owner at all: empty-but-readable, never an error.
         assert_eq!(read(10), ClipboardTextRead::Text(Some(String::new())));

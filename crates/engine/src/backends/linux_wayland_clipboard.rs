@@ -277,6 +277,24 @@ impl PortalClipboard {
         SelectionReadOutcome::Read(ClipboardTextRead::Text(Some(text)))
     }
 
+    /// Whether the current owner offers non-text content
+    /// (image/rich/file formats) a text-only snapshot cannot
+    /// retain, for `PlatformHost::clipboard_has_non_text_content`.
+    /// Our own selection is text by construction; another
+    /// owner's advertised MIME types decide; no owner signal
+    /// yet is no evidence (`None`), never a guessed warning.
+    pub fn has_non_text_content(&self) -> Option<bool> {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.session_is_owner {
+            return Some(false);
+        }
+        state.owner_mime_types.as_ref().map(|types| {
+            types
+                .iter()
+                .any(|t| crate::clipboard::clipboard_format_is_non_text_content(t))
+        })
+    }
+
     /// Advertise `text` as the clipboard selection. The bytes are
     /// served later, on `SelectionTransfer`, for as long as this
     /// session lives.
