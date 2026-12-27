@@ -7254,6 +7254,123 @@ fn scheduled_macro_entry(
     )
 }
 
+/// The dialog (level, title, body) a `register` outcome must show,
+/// or `None` for clean success. `save_error` and `marker_error`
+/// are orthogonal to the apply outcome — the OS task may exist
+/// while `scheduled.json` could not be written, and the entry may
+/// be saved while its applied-spec record could not be — so both
+/// details ride every branch: dropping either closed the dialog
+/// exactly like plain success (or claimed "the entry was saved")
+/// over a registration the app could not fully record.
+fn schedule_register_notice(
+    outcome: &app::scheduler::RegisterOutcome,
+    entry_file: &str,
+    store_path: &str,
+) -> Option<(rfd::MessageLevel, String, String)> {
+    use app::scheduler::ApplyOutcome;
+
+    let save_note = outcome.save_error.as_ref().map(|e| {
+        format!(
+            "\n\nThe entry could NOT be saved to {store_path}:\n{}",
+            bounded_error_line(e)
+        )
+    });
+    let marker_note = outcome.marker_error.as_ref().map(|e| {
+        format!(
+            "\n\nIts applied-spec record (next to {store_path}) could NOT be saved:\n{}",
+            bounded_error_line(e)
+        )
+    });
+    let extra = format!(
+        "{}{}",
+        save_note.as_deref().unwrap_or_default(),
+        marker_note.as_deref().unwrap_or_default()
+    );
+    match &outcome.apply {
+        ApplyOutcome::Applied => match (save_note, marker_note) {
+            (None, None) => None,
+            (Some(note), marker) => Some((
+                rfd::MessageLevel::Error,
+                "Scheduled task created but not saved".into(),
+                // Orphan task: it will run, but without the store
+                // entry the app cannot list, heal, or remove it.
+                // Not rolled back (see RegisterOutcome): scheduling
+                // again after fixing the store overwrites the same
+                // task and records the entry.
+                format!(
+                    "The scheduled task was created and will run, but \
+                     OpenMacroRecorder has no record of it:{note}{}\n\n\
+                     Until it is saved, the app cannot list, update, \
+                     or remove this task. Fix the problem above \
+                     (disk space / permissions), then schedule the \
+                     macro again to record it.",
+                    marker.as_deref().unwrap_or_default()
+                ),
+            )),
+            (None, Some(note)) => Some((
+                rfd::MessageLevel::Warning,
+                "Scheduled task created, record incomplete".into(),
+                format!(
+                    "The scheduled task was created and will run, and \
+                     the entry was saved, but OpenMacroRecorder could \
+                     not record that this exact schedule was applied:{note}\n\n\
+                     It will be registered again at the next startup. \
+                     Fix the problem above (disk space / permissions), \
+                     then schedule the macro again — or restart the \
+                     app — to record it."
+                ),
+            )),
+        },
+        // `register` still upserts + saves the entry, but no OS
+        // task was created because the .mcr file is missing
+        // (deleted/moved after the dialog opened). Surface it
+        // instead of closing as if the schedule had succeeded.
+        ApplyOutcome::SkippedMissingFile => Some((
+            rfd::MessageLevel::Warning,
+            "Cannot schedule macro".into(),
+            format!(
+                "The macro file was not found:\n{}\n\n{}{extra}",
+                bounded_display_line(entry_file),
+                if save_note.is_some() {
+                    "No scheduled task was created."
+                } else {
+                    "The entry was saved to scheduled.json, but no \
+                     scheduled task was created."
+                }
+            ),
+        )),
+        // `register` still upserts + saves the entry on this
+        // outcome (only `Failed` early-returns), so the dialog
+        // "succeeds" but the task can never fire — tell the user
+        // instead of only logging to stderr.
+        ApplyOutcome::UnsupportedPlatform => Some((
+            rfd::MessageLevel::Warning,
+            "Cannot schedule macro".into(),
+            if save_note.is_some() {
+                format!("Scheduled tasks are not supported on this platform.{extra}")
+            } else {
+                format!(
+                    "Scheduled tasks are not supported on this platform.\n\n\
+                     The entry was saved to scheduled.json, but it will never run.{extra}"
+                )
+            },
+        )),
+        // `register` early-returns on `Failed` WITHOUT
+        // upserting/saving scheduled.json, so nothing was
+        // persisted; surface the failure instead of silently
+        // reporting success.
+        ApplyOutcome::Failed(e) => Some((
+            rfd::MessageLevel::Error,
+            "Cannot schedule macro".into(),
+            format!(
+                "The scheduled task could not be registered:\n{}\n\n\
+                 The entry was NOT saved to scheduled.json.{extra}",
+                bounded_error_line(e)
+            ),
+        )),
+    }
+}
+
 /// Create the scheduled task for `spec`: build the
 /// [`app::scheduler::ScheduledMacro`] entry (the `SchedulerDialog`
 /// OK-click mapping), then `register` it — upsert into `scheduled.json`
@@ -7345,104 +7462,37 @@ fn create_scheduled_task(spec: &dialogs_misc::ScheduleSpec, macro_file_path: &st
     }
     let store_path = crate::file_drop::path_notice_line(store.store_path());
     let outcome = store.register(&entry, &SchedulerEnv::platform_default());
-    // `save_error` is orthogonal to the apply outcome: the OS task may
-    // exist while scheduled.json could not be written. Never claim
-    // "the entry was saved" (or plain success) in that case.
-    let save_note = outcome
-        .save_error
-        .as_ref()
-        .map(|e| {
-            format!(
-                "\n\nThe entry could NOT be saved to {store_path}:\n{}",
-                bounded_error_line(e)
-            )
-        });
-    match outcome.apply {
-        ApplyOutcome::Applied => {
-            if let Some(note) = save_note {
-                // Orphan task: it will run, but without the store entry
-                // the app cannot list, heal, or remove it. Not rolled
-                // back (see RegisterOutcome): scheduling again after
-                // fixing the store overwrites the same task and records
-                // the entry.
-                message_dialog()
-                    .set_level(rfd::MessageLevel::Error)
-                    .set_title("Scheduled task created but not saved")
-                    .set_description(format!(
-                        "The scheduled task was created and will run, but \
-                         OpenMacroRecorder has no record of it:{note}\n\n\
-                         Until it is saved, the app cannot list, update, \
-                         or remove this task. Fix the problem above \
-                         (disk space / permissions), then schedule the \
-                         macro again to record it."
-                    ))
-                    .show();
-            }
-        }
+    match &outcome.apply {
         ApplyOutcome::SkippedMissingFile => {
-            // Audit U5: `register` still upserts + saves the entry, but
-            // no OS task was created because the .mcr file is missing
-            // (deleted/moved after the dialog opened). Surface it like
-            // the Unsupported/Failed branches instead of closing as if
-            // the schedule had succeeded.
             openrecorder_engine::err_line!(
                 "openrecorder: cannot schedule {}: file not found",
                 bounded_display_line(&entry.file)
             );
-            message_dialog()
-                .set_level(rfd::MessageLevel::Warning)
-                .set_title("Cannot schedule macro")
-                .set_description(format!(
-                    "The macro file was not found:\n{}\n\n{}",
-                    bounded_display_line(&entry.file),
-                    match &save_note {
-                        Some(note) => format!("No scheduled task was created.{note}"),
-                        None => "The entry was saved to scheduled.json, but no \
-                                 scheduled task was created."
-                            .to_string(),
-                    }
-                ))
-                .show();
         }
         ApplyOutcome::UnsupportedPlatform => {
-            // Audit W4-M4: `register` still upserts + saves the entry to
-            // scheduled.json on this outcome (only `Failed` early-returns),
-            // so the schedule dialog "succeeds" but the task can never
-            // fire — tell the user instead of only logging to stderr.
-            openrecorder_engine::err_line!("openrecorder: scheduled tasks unsupported on this platform");
-            message_dialog()
-                .set_level(rfd::MessageLevel::Warning)
-                .set_title("Cannot schedule macro")
-                .set_description(match &save_note {
-                    Some(note) => {
-                        format!("Scheduled tasks are not supported on this platform.{note}")
-                    }
-                    None => "Scheduled tasks are not supported on this platform.\n\n\
-                             The entry was saved to scheduled.json, but it will never run."
-                        .to_string(),
-                })
-                .show();
-        }
-        // Audit M1: the specified crashes btnOK_Click here (no try/catch around
-        // File.WriteAllText); we surface the failure instead of silently
-        // reporting success. `register` early-returns on `Failed`
-        // WITHOUT upserting/saving scheduled.json — matching the reference's
-        // throw-before-save, so nothing was persisted.
-        ApplyOutcome::Failed(e) => {
-            let error = bounded_error_line(&e);
             openrecorder_engine::err_line!(
-                "openrecorder: cannot schedule {}: {error}",
-                bounded_display_line(&entry.file)
+                "openrecorder: scheduled tasks unsupported on this platform"
             );
-            message_dialog()
-                .set_level(rfd::MessageLevel::Error)
-                .set_title("Cannot schedule macro")
-                .set_description(format!(
-                    "The scheduled task could not be registered:\n{error}\n\n\
-                     The entry was NOT saved to scheduled.json."
-                ))
-                .show();
         }
+        ApplyOutcome::Failed(e) => {
+            openrecorder_engine::err_line!(
+                "openrecorder: cannot schedule {}: {}",
+                bounded_display_line(&entry.file),
+                bounded_error_line(e)
+            );
+        }
+        ApplyOutcome::Applied => {}
+    }
+    // Every non-clean outcome — including an applied task whose
+    // store save or applied-spec record failed — shows its detail
+    // instead of closing exactly like success.
+    if let Some((level, title, body)) = schedule_register_notice(&outcome, &entry.file, &store_path)
+    {
+        message_dialog()
+            .set_level(level)
+            .set_title(title)
+            .set_description(body)
+            .show();
     }
     true
 }
@@ -7645,6 +7695,66 @@ mod tests {
                 path,
                 "path {path:?} must register verbatim"
             );
+        }
+    }
+
+    #[test]
+    fn schedule_register_notice_surfaces_marker_error() {
+        use app::scheduler::{ApplyOutcome, RegisterOutcome};
+
+        let outcome = |apply, save_error, marker_error| RegisterOutcome {
+            apply,
+            save_error,
+            marker_error,
+        };
+        let notice = |o: &RegisterOutcome| {
+            schedule_register_notice(o, "/tmp/job.mcr", "/cfg/scheduled.json")
+        };
+
+        // Clean success stays silent.
+        assert!(notice(&outcome(ApplyOutcome::Applied, None, None)).is_none());
+
+        // Marker failure alone: the task exists and the entry was
+        // saved, but the dialog used to close exactly like clean
+        // success — the detail and the next-startup retry must show.
+        let (level, _title, body) = notice(&outcome(
+            ApplyOutcome::Applied,
+            None,
+            Some("sidecar is a directory".into()),
+        ))
+        .expect("marker failure must not close silently");
+        assert!(matches!(level, rfd::MessageLevel::Warning), "{level:?}");
+        assert!(body.contains("sidecar is a directory"), "{body}");
+        assert!(body.contains("applied-spec record"), "{body}");
+        assert!(
+            body.contains("registered again at the next startup"),
+            "{body}"
+        );
+        assert!(!body.contains("entry could NOT be saved"), "{body}");
+
+        // Marker + save failure: neither detail may swallow the
+        // other, and the orphan-task save failure keeps Error level.
+        let (level, _title, body) = notice(&outcome(
+            ApplyOutcome::Applied,
+            Some("disk full".into()),
+            Some("sidecar is a directory".into()),
+        ))
+        .expect("save+marker failure must show");
+        assert!(matches!(level, rfd::MessageLevel::Error), "{level:?}");
+        assert!(body.contains("disk full"), "{body}");
+        assert!(body.contains("sidecar is a directory"), "{body}");
+
+        // Defensive: a marker error riding a non-Applied outcome
+        // (not produced today) is still appended, never dropped.
+        for apply in [
+            ApplyOutcome::SkippedMissingFile,
+            ApplyOutcome::UnsupportedPlatform,
+            ApplyOutcome::Failed("backend refused".into()),
+        ] {
+            let (_level, _title, body) =
+                notice(&outcome(apply, None, Some("sidecar is a directory".into())))
+                    .expect("non-Applied outcome must show");
+            assert!(body.contains("sidecar is a directory"), "{body}");
         }
     }
 

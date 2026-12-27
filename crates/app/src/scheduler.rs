@@ -7181,9 +7181,28 @@ impl ScheduledMacros {
                 "no home directory; cannot locate LaunchAgents",
             ));
         }
+        let path = Self::plist_path(m, dir);
+        // The plist body carries the exe/macro paths as exact
+        // strings, but the plist's own path reaches `launchctl`
+        // through the runner's shell string below. A non-UTF-8
+        // home directory (legal on Unix) would lossy-mangle that
+        // path to U+FFFD there: the plist would be written to the
+        // exact path, the `load` of the mangled path would fail
+        // silently (fire-and-forget runner) — or name a different
+        // real directory literally containing U+FFFD — yet
+        // `apply` would report `Applied` and record the dedup
+        // marker, leaving the agent unloaded until the next login
+        // with no retry. Fail loudly before installing anything,
+        // like the XML-unrepresentable check above.
+        let Some(path_str) = path.to_str() else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "launchd cannot schedule from a non-UTF-8 home directory",
+            ));
+        };
+        let p = sh_single_quote(path_str);
         fs::create_dir_all(dir)?;
         let plist = launchd_plist_at(m, &env.exe, hh, mm, onetime);
-        let path = Self::plist_path(m, dir);
         // Skip the rewrite + `unload;load` when the on-disk plist is
         // already identical: `load` restarts the `StartInterval` clock
         // (and re-anchors `StartCalendarInterval` jobs), and `apply_all`
@@ -7235,7 +7254,6 @@ impl ScheduledMacros {
             (Some(text), Some(entries)) => plist_with_preserved_user_keys(&plist, text, entries),
             _ => plist,
         };
-        let p = sh_single_quote(&path.to_string_lossy());
         // launchd identity is the plist `Label`, and `unload`
         // resolves it from the file at unload time. When the
         // label changes — a case-variant re-registration
@@ -7293,9 +7311,18 @@ impl ScheduledMacros {
             return;
         }
         let p = Self::plist_path(m, &env.launchd_dir);
-        let quoted = sh_single_quote(&p.to_string_lossy());
-        env.runner
-            .run("launchctl", &format!("unload {quoted} 2>/dev/null"));
+        // A non-UTF-8 plist path cannot reach `launchctl` through
+        // the runner's shell string without lossy-mangling it to
+        // U+FFFD, which could unload a different agent whose path
+        // literally contains that character. Skip the unload in
+        // that case (a loaded agent then dies at logout) but
+        // still delete the exact plist file below, so it cannot
+        // reload at the next login.
+        if let Some(path_str) = p.to_str() {
+            let quoted = sh_single_quote(path_str);
+            env.runner
+                .run("launchctl", &format!("unload {quoted} 2>/dev/null"));
+        }
         let _ = fs::remove_file(&p);
     }
 
@@ -17614,6 +17641,56 @@ mod tests {
         assert!(!created, "relative launchd dir was created under cwd");
         assert!(calls.is_empty(), "launchctl ran for a relative dir: {calls:?}");
         assert!(stray_kept, "relative launchd removal deleted a cwd file");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_launchd_dir_fails_loudly_and_never_unloads_a_mangled_path() {
+        // The exe/macro paths baked into the plist are exact
+        // `String`s (an unrepresentable exe is the empty sentinel
+        // `apply` rejects), but the plist's own path comes from the
+        // home directory as a `PathBuf`. A non-UTF-8 home (legal on
+        // Unix, e.g. an NFS/SMB-mounted home) lossy-mangled that
+        // path to U+FFFD in the `launchctl unload;load` shell
+        // string: the plist was written to the exact path, the
+        // load of the mangled path failed silently (fire-and-
+        // forget runner), and `apply` still reported `Applied`
+        // and recorded the dedup marker, so the agent stayed
+        // unloaded until the next login with no retry or report.
+        // The mangled path could even name a different real
+        // directory (one literally containing U+FFFD), unloading
+        // or loading another agent. Writing must fail loudly
+        // before installing anything; removal must still delete
+        // the exact plist file (so it cannot reload at login)
+        // without issuing a mangled unload.
+        use std::os::unix::ffi::OsStrExt;
+        let base = tmpdir("launchd_non_utf8");
+        let _ = fs::remove_dir_all(&base);
+        let bad_home = base.join(std::ffi::OsStr::from_bytes(b"home-\xff"));
+        let launchd = bad_home.join("Library").join("LaunchAgents");
+        let rec = Rec::default();
+        let env = test_env(rec.clone(), launchd.clone());
+        let m = entry(Frequency::Daily);
+        let store = ScheduledMacros::at_path(base.join("scheduled.json"));
+
+        let write = store.write_launchd(&m, 14, 30, &env, None);
+        assert!(write.is_err(), "non-UTF-8 launchd dir must fail: {write:?}");
+        assert!(!launchd.exists(), "failed write installed the plist dir");
+        assert!(rec.calls().is_empty(), "launchctl ran: {:?}", rec.calls());
+
+        // Removal of a pre-existing plist under the same dir:
+        // exact file deleted, no mangled unload issued.
+        fs::create_dir_all(&launchd).unwrap();
+        let plist = ScheduledMacros::plist_path(&m, &launchd);
+        fs::write(&plist, "x").unwrap();
+        store.remove_launchd(&m, &env);
+        assert!(!plist.exists(), "exact plist file not removed");
+        assert!(
+            rec.calls().is_empty(),
+            "mangled unload issued: {:?}",
+            rec.calls()
+        );
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[cfg(target_os = "macos")]
