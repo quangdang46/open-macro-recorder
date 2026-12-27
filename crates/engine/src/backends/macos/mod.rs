@@ -1477,19 +1477,20 @@ impl PlatformHost for MacosHost {
             is_stopped,
         );
         let Some(r) = rect else { return };
-        self.apple_script_stoppable(
-            &format!(
-                "tell application \"System Events\" to tell (first process whose name is {}) \
-                 to tell window {} to set {{position, size}} to {{{{{}, {}}}, {{{}, {}}}}}",
-                quote(&w.owner),
-                quote(&w.name),
+        // Probed per half like the state write: an unsupported
+        // position/size stays silent and does not block the other
+        // half, a refused half warns naming the caption.
+        self.window_leg_stoppable(
+            &crate::backends::macos_pure::window_rect_script(
+                &w.owner,
+                &w.name,
                 r.left,
                 r.top,
                 r.width(),
                 r.height(),
             ),
             "move window",
-            Some(title),
+            title,
             is_stopped,
         );
     }
@@ -1498,7 +1499,7 @@ impl PlatformHost for MacosHost {
     /// (`EditMoveWndForm.btnGetWndPos`).
     fn window_info_by_title(&self, caption: &str) -> Option<(i32, Rect)> {
         match window_info_by_title(caption) {
-            Some(info) => {
+            Some((info, state_warning, state_answered)) => {
                 // A clean enumeration re-arms the unavailable
                 // warning, found or not; withheld names warn
                 // once like the window-operation legs, since the
@@ -1506,6 +1507,16 @@ impl PlatformHost for MacosHost {
                 // by title then either.
                 self.forget_backend_warning_key("macos-window-info-unavailable");
                 self.warn_if_window_names_withheld(&|| false);
+                // A refused state read must not read as a normal
+                // window: warn once naming the caption, sharing
+                // the window-operations dedup key; a read that
+                // answered re-arms it.
+                if state_answered {
+                    self.forget_backend_warning_key("macos-window-ops");
+                }
+                if let Some(msg) = state_warning {
+                    self.queue_window_ops_warning(msg);
+                }
                 info
             }
             None => {
@@ -2244,53 +2255,67 @@ fn find_window(
 /// same set the title combo lists. Uses [`window_list::all_windows`]
 /// so minimized windows can be probed too (W4-M3; `EnumDesktopWindows`
 /// sees iconic windows).
-fn window_info_by_title(caption: &str) -> Option<Option<(i32, Rect)>> {
+fn window_info_by_title(caption: &str) -> Option<(Option<(i32, Rect)>, Option<String>, bool)> {
     // Outer `None`: enumeration failed (unavailable — the caller
-    // warns naming the caption); `Some(None)`: enumerated fine,
-    // no match (silent not-found, like every backend).
+    // warns naming the caption); `Some((None, ..))`: enumerated
+    // fine, no match (silent not-found, like every backend). The
+    // warning/answered pair carries the state query's outcome so
+    // a refused read warns instead of posing as a normal window.
     let found = window_list::all_windows()?.into_iter().find(|w| {
         w.layer == 0 && !w.name.is_empty() && window_title_matches(caption, &w.name, false)
     });
-    Some(found.map(|w| (window_ax_state(&w), w.bounds_rect())))
+    Some(match found {
+        None => (None, None, false),
+        Some(w) => {
+            let query = window_ax_state(&w, caption);
+            (
+                Some((query.state, w.bounds_rect())),
+                query.warning,
+                query.answered,
+            )
+        }
+    })
 }
 
 /// `WinApi.GetWindowState` on macOS — System Events exposes
 /// `AXMinimized`/`AXFullScreen`, mapped onto the stored
 /// `MoveWindowCommand.state` codes (1 minimized, 2 maximized).
-/// Any query failure reports Normal (0), the specified `switch` default.
-fn window_ax_state(w: &window_list::WindowEntry) -> i32 {
+/// Each attribute is probed and read separately: an unsupported
+/// one stays silent without hiding the other, while a refused
+/// read (vanished/renamed window, denied permission) warns
+/// naming the caption instead of collapsing to Normal (0) like
+/// the old single unprobed script.
+fn window_ax_state(
+    w: &window_list::WindowEntry,
+    caption: &str,
+) -> crate::backends::macos_pure::WindowStateQuery {
+    use crate::backends::macos_pure::WindowStateQuery;
     if w.owner.is_empty() || w.name.is_empty() {
-        return 0;
+        return WindowStateQuery {
+            state: 0,
+            warning: Some(crate::backends::macos_pure::window_owner_missing_warning(
+                "read window state",
+                caption,
+            )),
+            answered: false,
+        };
     }
-    let script = format!(
-        "tell application \"System Events\" to tell (first process whose name is {}) \
-         to tell window {} to get {{value of attribute \"AXMinimized\", \
-         value of attribute \"AXFullScreen\"}}",
-        quote(&w.owner),
-        quote(&w.name),
-    );
+    let script = crate::backends::macos_pure::window_state_query_script(&w.owner, &w.name);
     let mut cmd = Command::new("/usr/bin/osascript");
     cmd.arg("-e").arg(script);
+    cmd.stdin(Stdio::null());
     // `wait_with_output` only captures piped stdout — without this the
     // AX query result is always empty and state reports Normal (0).
-    cmd.stdout(std::process::Stdio::piped());
-    let out = output_with_timeout(cmd, Duration::from_secs(5));
-    let Some(out) = out else {
-        return 0;
-    };
-    if !out.status.success() {
-        return 0;
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
-    let mut parts = text.split(',');
-    let minimized = parts.next().is_some_and(|p| p.trim() == "true");
-    let fullscreen = parts.next().is_some_and(|p| p.trim() == "true");
-    if minimized {
-        1
-    } else if fullscreen {
-        2
-    } else {
-        0
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::piped());
+    match output_with_timeout(cmd, Duration::from_secs(5)) {
+        Some(out) => crate::backends::macos_pure::window_state_query_outcome(
+            caption,
+            Some((out.status.success(), &out.status.to_string())),
+            &out.stdout,
+            &out.stderr,
+        ),
+        None => crate::backends::macos_pure::window_state_query_outcome(caption, None, &[], &[]),
     }
 }
 
