@@ -4078,8 +4078,19 @@ impl AppState {
                 // (a record merge ran while the dialog was open — legal in
                 // C#), `dirty` may have been set by that merge; restoring
                 // the stale `was_dirty` would silently drop the flag and
-                // lose data on close without a prompt.
-                self.dirty = was_dirty;
+                // lose data on close without a prompt. The restore is a
+                // floor, not the whole answer: a save landing under the
+                // dialog re-anchors the saved snapshot on the pending
+                // row (or invalidates it, when the write fails), so
+                // removing the row can leave the document differing
+                // from disk even when it was clean before the insert.
+                // Keep the flag set whenever the surviving content no
+                // longer matches the snapshot; `was_dirty` still wins
+                // on its own, so a rejected OK followed by Cancel
+                // keeps its deliberate prompt.
+                self.dirty = was_dirty
+                    || self.saved_text.as_deref()
+                        != Some(Self::serialize_commands(self.collection.commands()).as_str());
             }
             // `AddNewCommandToList` runs its
             // indent tail UNCONDITIONALLY — on Cancel the `val` write is
@@ -7628,6 +7639,51 @@ mod tests {
         assert!(state.dirty(), "edit: failed validation still prompts");
         assert_eq!(state.selection(), &[0, 1]);
         assert!(!state.undo_engine().undo_enabled());
+    }
+
+    #[test]
+    fn insert_cancel_after_save_under_dialog_stays_dirty() {
+        // A save can land while an insert dialog is pending (the
+        // stale-pending heal lets menu actions run, and `save_file`
+        // itself has no pending guard): it writes the pending row
+        // too and re-anchors the saved snapshot on it. Cancelling
+        // the insert then removes that row, so the document no
+        // longer matches the file — restoring the pre-insert dirty
+        // flag verbatim read clean and closing discarded the
+        // removal with no prompt.
+        let dir = std::env::temp_dir().join(format!("orr-ef-ins-save-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.mcr");
+
+        let mut state = state_with_commands(&["DELAY : 1"]);
+        mark_saved(&mut state);
+        let _ = state.insert_command("CommentCommand");
+        state.save_file(&path).unwrap();
+        assert!(!state.dirty(), "the save wrote the pending row too");
+        assert!(matches!(state.cancel_dialog(), MenuOutcome::Handled));
+        assert_eq!(delay_values(&state), vec![1]);
+        assert!(
+            state.dirty(),
+            "cancel removed a row the file now contains: must prompt"
+        );
+
+        // The mirror: a failed Save-As under the dialog invalidates
+        // the saved snapshot, so the cancelled insert must not
+        // restore a clean flag over a document its current path
+        // never received.
+        let mut state = state_with_commands(&["DELAY : 1"]);
+        mark_saved(&mut state);
+        let _ = state.insert_command("CommentCommand");
+        let bad = dir.join("missing").join("b.mcr");
+        assert!(state.save_as_file(&bad).is_err());
+        assert!(matches!(state.cancel_dialog(), MenuOutcome::Handled));
+        assert_eq!(delay_values(&state), vec![1]);
+        assert!(
+            state.dirty(),
+            "failed save-as under the dialog: cancel must not read clean"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
