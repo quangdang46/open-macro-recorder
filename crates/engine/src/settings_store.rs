@@ -6231,10 +6231,12 @@ fn merge_settings_document(path: &Path, ours: &SettingsDocument) -> SettingsDocu
 /// merge+write+snapshot (milliseconds), so contention is a brief
 /// spin, never a hang: a lock older than the stale threshold is
 /// broken (its holder crashed mid-save), a lock that cannot be
-/// created at all (read-only config dir) degrades to the unlocked
-/// save so the real write error still surfaces, and a hard deadline
-/// caps the wait. The file carries a unique token so a holder whose
-/// lock was stale-broken never deletes the next holder's lock.
+/// created at all (read-only config dir), a non-regular entry at
+/// the lock path (never a live holder), or a stale lock that
+/// cannot be removed degrades to the unlocked save so the real
+/// write error still surfaces, and a hard deadline caps the wait.
+/// The file carries a unique token so a holder whose lock was
+/// stale-broken never deletes the next holder's lock.
 struct SettingsSaveLock {
     path: PathBuf,
     token: String,
@@ -6271,18 +6273,43 @@ fn acquire_settings_save_lock(path: &Path) -> SettingsSaveLock {
                 };
             }
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                // A live holder's lock is the regular file
+                // `create_new` made above. Anything else at the
+                // lock path — a directory, FIFO or symlink
+                // (dangling included) left by a sync tool or a
+                // stray mkdir — can never be a live holder, so
+                // proceed unlocked at once instead of waiting
+                // for it to go stale and then failing to remove
+                // it forever. `symlink_metadata`, so a symlink
+                // is judged as itself, not its target.
+                let entry = fs::symlink_metadata(&lock_path);
+                if entry.as_ref().is_ok_and(|md| !md.file_type().is_file()) {
+                    break;
+                }
                 // Break a stale lock (holder crashed mid-save; a
                 // live holder finishes in milliseconds, far under
-                // the threshold even on a slow disk).
-                let stale = fs::metadata(&lock_path)
+                // the threshold even on a slow disk). A stale
+                // lock that cannot be removed (another user's
+                // entry in a shared/sticky directory, an
+                // immutable file) degrades to the unlocked save
+                // like every other lock failure — retrying the
+                // removal would spin without ever reaching the
+                // deadline check below.
+                let stale = entry
                     .and_then(|md| md.modified())
                     .map(|mtime| {
                         mtime.elapsed().unwrap_or_default() > std::time::Duration::from_secs(5)
                     })
                     .unwrap_or(false);
                 if stale {
-                    let _ = fs::remove_file(&lock_path);
-                    continue;
+                    match fs::remove_file(&lock_path) {
+                        Ok(()) => continue,
+                        // The holder released it between the
+                        // metadata read and the removal: retry
+                        // the create.
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                        Err(_) => break,
+                    }
                 }
                 if std::time::Instant::now() >= deadline {
                     break;
@@ -12434,6 +12461,34 @@ mod tests {
         assert_eq!(loaded.playback_speed, 9);
         assert!(loaded.pause_on_mouse, "concurrent writer's key was lost");
         assert!(!lock.exists(), "lock file must be cleaned up after save");
+    }
+
+    #[test]
+    fn settings_save_does_not_hang_on_non_regular_lock_entry() {
+        // A directory (or FIFO, or dangling symlink) sitting at the
+        // lock path can never be a live writer — holders create a
+        // regular file — so it must not block the save. The old
+        // acquire loop waited for it to go stale, failed to remove
+        // it, and retried without ever checking its deadline: once
+        // stale, the save spun forever instead of proceeding
+        // unlocked like every other lock failure.
+        let path = temp_file("save-lock-non-regular");
+        save_settings_to(&path, &Settings::default()).unwrap();
+        let lock = path.with_extension("json.lock");
+        fs::create_dir(&lock).unwrap();
+        let started = std::time::Instant::now();
+        let s = Settings {
+            playback_speed: 9,
+            ..Settings::default()
+        };
+        save_settings_to(&path, &s).unwrap();
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "save blocked on a non-regular lock entry for {:?}",
+            started.elapsed()
+        );
+        assert_eq!(load_settings_from(&path).playback_speed, 9);
+        assert!(lock.is_dir(), "the foreign lock entry must be left alone");
     }
 
     #[test]
