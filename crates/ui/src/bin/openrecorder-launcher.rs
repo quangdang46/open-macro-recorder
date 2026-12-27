@@ -129,13 +129,24 @@ struct LauncherState {
     sort_asc: bool,
     /// Selected ENTRY indices (not row indices — survives re-sort).
     selection: BTreeSet<usize>,
-    /// Shift-range anchor (entry index), `ListView` anchor item.
+    /// Shift-range anchor (entry id), the `ListView` selection mark:
+    /// where a Shift+click/Shift+arrow range starts. Kept apart
+    /// from `focus` — conflating the two made Shift+arrow
+    /// re-derive its step from the anchor, so the range never
+    /// extended past one row and Ctrl+arrow dragged the anchor.
     anchor: Option<usize>,
+    /// Focused row id, the `ListView` `FocusedItem`: where
+    /// arrows/Space/type-ahead start and the end a Shift+arrow
+    /// extends or shrinks. Moves with every click, Ctrl+arrow
+    /// (focus-only), Shift+arrow and type-ahead jump; the anchor
+    /// only moves on plain/Ctrl click, plain arrow, marquee,
+    /// right-click and add/drop.
+    focus: Option<usize>,
     /// Selection/anchor snapshot taken on empty-area mouse-down for a
     /// possible marquee (selection-rectangle) drag: Ctrl-marquee
     /// unions against it and Escape restores it. Taken BEFORE the
     /// plain-click sentinel (`selection-changed(-1)`) clears it.
-    marquee_snapshot: Option<(BTreeSet<usize>, Option<usize>)>,
+    marquee_snapshot: Option<(BTreeSet<usize>, Option<usize>, Option<usize>)>,
     /// Store indices whose `MacroHotkey` survived `btnDelete_Click` but
     /// whose `ListViewItem` was removed — the sorted-delete orphan.
     /// `HotkeyCollection.RemoveAt(val.Index)` removes the store entry
@@ -207,6 +218,7 @@ impl LauncherState {
             pending_show: None,
             selection: BTreeSet::new(),
             anchor: None,
+            focus: None,
             marquee_snapshot: None,
             hidden: BTreeSet::new(),
             ghosts: Vec::new(),
@@ -323,8 +335,8 @@ macro_rules! apply_strip_hc {
             strip.set_hc_window_text(strips::caption_slint_color(client.window_text));
             strip.set_hc_highlight(strips::caption_slint_color(client.highlight));
             strip.set_hc_highlight_text(
-                strips::caption_slint_color(client.highlight_text),
-            );
+            strips::caption_slint_color(client.highlight_text),
+        );
             strip.set_hc_gray_text(strips::caption_slint_color(client.gray_text));
             strip.set_hc_border(strips::caption_slint_color(client.border));
         }
@@ -1400,7 +1412,9 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
                 // instead of leaving it outside the viewport, where
                 // Edit/Delete/Play/Space would act on it invisibly.
                 // Minimum scroll: no movement when it stays visible.
-                if let Some(id) = sort_reveal_target(&st.view_order, &st.selection, st.anchor) {
+                if let Some(id) =
+                    sort_reveal_target(&st.view_order, &st.selection, st.focus.or(st.anchor))
+                {
                     scroll_to_row_id(&win, &st.view_order, id);
                 }
             });
@@ -1726,7 +1740,7 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
                             if let Some(id) = resize_reveal_target(
                                 &st.view_order,
                                 &st.selection,
-                                st.anchor,
+                                st.focus.or(st.anchor),
                                 old_h,
                                 viewport_h,
                                 win.get_list_scroll_y(),
@@ -2051,13 +2065,24 @@ fn selection_changed(
         click_selection(&st.view_order, &st.selection, st.anchor, row, ctrl, shift);
     st.selection = selection;
     st.anchor = anchor;
+    // The clicked row becomes the focused item (Shift+click
+    // included — the next Shift+arrow extends from here, not
+    // from the anchor). The plain empty-area sentinel clears
+    // focus with the selection/anchor; Ctrl/Shift sentinel and
+    // out-of-range rows keep it, like the selection.
+    if let Ok(row) = usize::try_from(row) {
+        if let Some(&id) = st.view_order.get(row) {
+            st.focus = Some(id);
+        }
+    } else if row == -1 && !ctrl && !shift {
+        st.focus = None;
+    }
     st.refresh_rows(window);
 }
 
 /// Right click on an already-selected row — the multi-selection is
-/// kept, but the focused item follows the click. The anchor doubles
-/// as the focused item (Shift range origin, arrow/Space/type-ahead
-/// position), so it moves to the clicked row; leaving it on the
+/// kept, but the focused item follows the click, and the anchor
+/// (Shift range origin) moves with it; leaving it on the
 /// last plain/Ctrl-clicked row made a following Shift+click /
 /// Shift+arrow range from the wrong row, and Delete/Play then acted
 /// on entries the user never ranged over. Same rule as the
@@ -2067,6 +2092,7 @@ fn focus_changed(state: &Rc<RefCell<LauncherState>>, row: i32) {
     let mut st = state.borrow_mut();
     st.reset_type_ahead();
     st.anchor = focus_changed_anchor(&st.view_order, st.anchor, row);
+    st.focus = st.anchor;
 }
 
 /// Pure anchor transition for [`focus_changed`] — split out for unit
@@ -2151,8 +2177,8 @@ fn click_selection(
         // clicked row — it starts a new range, so a following
         // Shift+click/Shift+arrow ranges from here, not from a stale
         // plain-click anchor (or no anchor, when Ctrl+click is the
-        // first interaction). The anchor doubles as the focused item
-        // for Space/arrow/type-ahead, which is also the clicked row.
+        // first interaction). `selection_changed` likewise moves
+        // the focused item to the clicked row.
         // Same rule as the recorder's `command_list::click_selection`.
         // Stale selected ids with no row in the current view drop
         // here too, for the same reason as the Ctrl+Shift union
@@ -2227,7 +2253,7 @@ fn marquee_started(state: &Rc<RefCell<LauncherState>>) {
     st.marquee_snapshot = if st.dialog_open {
         None
     } else {
-        Some((st.selection.clone(), st.anchor))
+        Some((st.selection.clone(), st.anchor, st.focus))
     };
 }
 
@@ -2243,13 +2269,14 @@ fn marquee_changed(
     if st.dialog_open {
         return;
     }
-    let Some((base, base_anchor)) = st.marquee_snapshot.clone() else {
+    let Some((base, base_anchor, _base_focus)) = st.marquee_snapshot.clone() else {
         return;
     };
     let (selection, anchor) =
         marquee_selection(&st.view_order, &base, base_anchor, first, last, additive);
     st.selection = selection;
     st.anchor = anchor;
+    st.focus = anchor;
     st.refresh_rows(window);
 }
 
@@ -2261,15 +2288,17 @@ fn marquee_finished(state: &Rc<RefCell<LauncherState>>) {
 /// Escape / pointer-cancel mid-marquee — restore the snapshot.
 fn marquee_cancelled(state: &Rc<RefCell<LauncherState>>, window: &LauncherWindow) {
     let mut st = state.borrow_mut();
-    if let Some((selection, anchor)) = st.marquee_snapshot.take() {
+    if let Some((selection, anchor, focus)) = st.marquee_snapshot.take() {
         st.selection = selection;
         st.anchor = anchor;
+        st.focus = focus;
         st.refresh_rows(window);
     }
 }
 
-/// View position keyboard actions start from: the anchor (focused
-/// item) when it still has a row, else the first selected row in
+/// View position keyboard actions start from: the focused item
+/// (callers pass `focus.or(anchor)`) when it still has a row, else
+/// the first selected row in
 /// VIEW order — the same pick Play/Edit and the sort reveal make.
 /// The anchor can be gone while a multi-selection survives (the
 /// anchored row was deleted, or a marquee selected rows without
@@ -2288,10 +2317,11 @@ fn focus_position(
 
 /// `ListView` keyboard navigation (`lstHotKeys` has no KeyDown handler —
 /// the grid's native arrow/space processing applies): plain arrows collapse
-/// the selection onto the moved item, Shift extends the range from the
-/// anchor, Ctrl moves only the focus item. We have no separate focus rect,
-/// so Ctrl+arrow moves the anchor (selection untouched) — the closest
-/// observable equivalent. PageUp/PageDown step by the visible row count.
+/// the selection onto the moved item, Shift extends/shrinks the range
+/// between the anchor and the moved focused item, Ctrl moves only the
+/// focused item. Focus and anchor are tracked apart (`focus`/`anchor`)
+/// so repeated Shift+arrows keep extending from the focused end.
+/// PageUp/PageDown step by the visible row count.
 fn key_navigate(state: &Rc<RefCell<LauncherState>>, window: &LauncherWindow, key: i32, mods: i32) {
     // Arrow/Page/Home/End ends any live search, even clamped at
     // the edge with no visible move.
@@ -2304,7 +2334,7 @@ fn key_navigate(state: &Rc<RefCell<LauncherState>>, window: &LauncherWindow, key
         // Focus position = anchor, else first selected. With neither,
         // the desktop UI has no focused item yet: the first arrow press lands
         // ON row 0 (not row 1) — model that with `has_focus` below.
-        let focus_pos = focus_position(&st.view_order, &st.selection, st.anchor);
+        let focus_pos = focus_position(&st.view_order, &st.selection, st.focus.or(st.anchor));
         let has_focus = focus_pos.is_some();
         let cur = focus_pos.unwrap_or(0) as i32;
         // Page step = visible rows (17px pitch — the desktop UI ListView
@@ -2343,11 +2373,35 @@ fn key_navigate(state: &Rc<RefCell<LauncherState>>, window: &LauncherWindow, key
     };
     window.set_scroll_request(new_row);
     if ctrl {
-        // Focus-rect-only move: shift the anchor, leave the selection alone.
+        // Focus-rect-only move: shift the focused item, leave the
+        // selection AND the anchor alone — a following
+        // Shift+arrow ranges from the original anchor through
+        // this row, not from this row.
         let idx = state.borrow().view_order[new_row as usize];
-        state.borrow_mut().anchor = Some(idx);
+        state.borrow_mut().focus = Some(idx);
         return;
     }
+    if shift {
+        // A missing/stale anchor (its row was deleted while the
+        // selection survived) resolves to the focused row / first
+        // selected row and is recorded, like the recorder's
+        // `shift_anchor` — collapsing onto the target would lose
+        // the surviving selection, and leaving it unset would
+        // re-resolve from the row focus just moved to.
+        let mut st = state.borrow_mut();
+        let anchor_live = st.anchor.is_some_and(|a| st.view_order.contains(&a));
+        if !anchor_live {
+            st.anchor = st.focus.filter(|f| st.view_order.contains(f)).or_else(|| {
+                st.view_order
+                    .iter()
+                    .copied()
+                    .find(|id| st.selection.contains(id))
+            });
+        }
+    }
+    // `selection_changed` moves `focus` to the target row (the
+    // range end Shift+arrow extends/shrinks from next press);
+    // the anchor only moves on the plain path.
     selection_changed(state, window, new_row, false, shift);
 }
 
@@ -2370,7 +2424,7 @@ fn key_toggle(state: &Rc<RefCell<LauncherState>>, window: &LauncherWindow) {
     state.borrow_mut().reset_type_ahead();
     let idx = {
         let st = state.borrow();
-        let pos = focus_position(&st.view_order, &st.selection, st.anchor);
+        let pos = focus_position(&st.view_order, &st.selection, st.focus.or(st.anchor));
         pos.and_then(|p| st.view_order.get(p).copied())
     };
     let Some(idx) = idx else { return };
@@ -2484,7 +2538,7 @@ fn type_ahead(state: &Rc<RefCell<LauncherState>>, window: &LauncherWindow, text:
     // Start searching AFTER the focused/anchored row, wrap around.
     // No anchor/selection stays `None`: the search then starts AT
     // the first row instead of after it.
-    let cur = focus_position(&st.view_order, &st.selection, st.anchor);
+    let cur = focus_position(&st.view_order, &st.selection, st.focus.or(st.anchor));
     let texts = type_ahead_texts(&entries, &st.ghosts, &st.view_order);
     if let Some(row) = type_ahead_target(&texts, &needle, cur) {
         drop(st);
@@ -2705,8 +2759,9 @@ fn scroll_to_row_id(window: &LauncherWindow, view_order: &[usize], id: usize) {
     }
 }
 
-/// Row id a re-sort should reveal: the anchor (focused item) when it
-/// still has a row, else the first selected row in VIEW order, else
+/// Row id a re-sort should reveal: the focused item (callers pass
+/// `focus.or(anchor)`) when it still has a row, else the first
+/// selected row in VIEW order, else
 /// `None` (nothing selected — keep the viewport where the user left
 /// it). Selection/anchor are entry ids, so they survive the sort,
 /// but their view positions move: without a reveal the selected row
@@ -3044,6 +3099,7 @@ fn handle_launcher_file_drop(
         let first_added = added.first().copied();
         st.selection = added.into_iter().collect();
         st.anchor = st.selection.iter().next().copied();
+        st.focus = st.anchor;
         st.refresh_rows(window);
         if let Some(id) = first_added {
             scroll_to_row_id(window, &st.view_order, id);
@@ -3115,6 +3171,7 @@ fn delete_selected(state: &Rc<RefCell<LauncherState>>, window: &LauncherWindow) 
         ghosts,
         selection,
         anchor,
+        focus,
         ..
     } = &mut *st;
     // `HotkeyCollection.RemoveAt(val.Index)` throws
@@ -3158,6 +3215,7 @@ fn delete_selected(state: &Rc<RefCell<LauncherState>>, window: &LauncherWindow) 
             ghosts,
             selection,
             anchor,
+            focus,
             pos,
             after,
             Some(&deleted),
@@ -3184,7 +3242,7 @@ fn delete_selected(state: &Rc<RefCell<LauncherState>>, window: &LauncherWindow) 
     if let Some(id) = delete_reveal_target(
         &st.view_order,
         &st.selection,
-        st.anchor,
+        st.focus.or(st.anchor),
         &deleted_positions,
         window.get_list_scroll_y(),
         window.get_list_viewport_h(),
@@ -3248,6 +3306,7 @@ fn apply_delete_remap(
     ghosts: &mut Vec<HotkeyEntry>,
     selection: &mut BTreeSet<usize>,
     anchor: &mut Option<usize>,
+    focus: &mut Option<usize>,
     pos: usize,
     store_len: usize,
     deleted: Option<&HotkeyEntry>,
@@ -3313,17 +3372,24 @@ fn apply_delete_remap(
         }
     }
     *selection = next_selection;
-    *anchor = anchor.and_then(|a| {
-        if a == victim {
-            None
-        } else if a == pos {
-            ghost_row
-        } else if a < GHOST_ROW_ID_BASE && a > pos {
-            Some(a - 1)
-        } else {
-            Some(a)
-        }
-    });
+    // Anchor and focus remap identically: the removed row's id
+    // leaves, the deleted store id follows its ghost row (or
+    // leaves), live ids above the deleted slot shift down.
+    let remap_id = |id: Option<usize>| {
+        id.and_then(|a| {
+            if a == victim {
+                None
+            } else if a == pos {
+                ghost_row
+            } else if a < GHOST_ROW_ID_BASE && a > pos {
+                Some(a - 1)
+            } else {
+                Some(a)
+            }
+        })
+    };
+    *anchor = remap_id(*anchor);
+    *focus = remap_id(*focus);
     // The row at view position `pos` lost its ListViewItem. If its entry
     // isn't the store entry just deleted (`victim != pos`), is a live
     // store id, and still exists in the store (`victim' < store_len`),
@@ -3600,6 +3666,7 @@ fn edit_dialog_modal(
                                 st.selection.clear();
                                 st.selection.insert(index);
                                 st.anchor = Some(index);
+                                st.focus = Some(index);
                             }
                             if let Some(win) = window_weak.upgrade() {
                                 st.refresh_rows(&win);
@@ -3786,6 +3853,12 @@ fn cancel_new_entry(
     let mut st = state.borrow_mut();
     st.runtime.remove_entry(index);
     st.selection.retain(|&i| i != index);
+    if st.anchor == Some(index) {
+        st.anchor = None;
+    }
+    if st.focus == Some(index) {
+        st.focus = None;
+    }
     if let Some(win) = window_weak.upgrade() {
         st.refresh_rows(&win);
     }
@@ -4534,6 +4607,7 @@ mod tests {
             &mut ghosts,
             &mut selection,
             &mut anchor,
+            &mut None,
             4,
             4,
             None,
@@ -4562,6 +4636,7 @@ mod tests {
             &mut ghosts,
             &mut selection,
             &mut anchor,
+            &mut None,
             2,
             4,
             Some(&entry(0x58, "a.mcr")),
@@ -4602,6 +4677,7 @@ mod tests {
             &mut ghosts,
             &mut selection,
             &mut anchor,
+            &mut None,
             1,
             4,
             Some(&entry(0x59, "gone.mcr")),
@@ -4631,6 +4707,7 @@ mod tests {
             &mut ghosts,
             &mut selection,
             &mut anchor,
+            &mut None,
             2,
             3,
             Some(&entry(0x5A, "x.mcr")),
@@ -4663,6 +4740,7 @@ mod tests {
             &mut ghosts,
             &mut selection,
             &mut anchor,
+            &mut None,
             0,
             2,
             Some(&deleted),
@@ -4702,6 +4780,7 @@ mod tests {
             &mut ghosts,
             &mut selection,
             &mut anchor,
+            &mut None,
             1,
             2,
             Some(&entry(0x59, "g1.mcr")),
@@ -5109,9 +5188,75 @@ mod tests {
             .and_then(|rest| rest.split(concat!("fn type", "_ahead_active(")).next())
             .expect("key_navigate fn body");
         assert!(
-            nav.contains("focus_position(&st.view_order, &st.selection, st.anchor)"),
-            "key_navigate must derive its focus position from the anchor"
+            nav.contains("focus_position(&st.view_order, &st.selection, st.focus.or(st.anchor))"),
+            "key_navigate must derive its focus position from the focused row"
         );
+    }
+
+    /// Shift+arrow must extend/shrink the range from the FOCUSED
+    /// end, not re-derive the step from the anchor: the focused
+    /// item and the selection anchor are different ListView state
+    /// (the recorder keeps `current` and `selection_anchor`
+    /// apart). With only the anchor tracked, the second
+    /// Shift+Down recomputed anchor+1 and the range never grew
+    /// past one row, Shift+Up then ranged ABOVE the anchor
+    /// instead of shrinking, a plain Down jumped back to
+    /// anchor+1, and Ctrl+Down (focus-only move) dragged the
+    /// anchor along so the next Shift+Down ranged from the
+    /// focused row instead of the original anchor — Delete/Play
+    /// then acted on a different set than the user ranged over.
+    #[test]
+    fn shift_arrow_extends_and_shrinks_from_focused_end() {
+        openrecorder_ui::ui_test_harness::run_on_ui_thread(
+            shift_arrow_extends_and_shrinks_from_focused_end_body,
+        );
+    }
+
+    fn shift_arrow_extends_and_shrinks_from_focused_end_body() {
+        use openrecorder_engine::backends::MockHost;
+        use openrecorder_engine::settings::Settings;
+        use openrecorder_ui::launcher::LauncherStore;
+        let runtime = LauncherRuntime::with_hosts(
+            LauncherStore {
+                entries: (0..5)
+                    .map(|i| entry(0x41 + i, &format!("m{i}.mcr")))
+                    .collect(),
+                start_minimized: true,
+            },
+            Arc::new(MockHost::new()),
+            Box::new(MockHost::new()),
+            Settings::default(),
+        );
+        let state = Rc::new(RefCell::new(LauncherState::new(runtime)));
+        let window = super::LauncherWindow::new().unwrap();
+        state.borrow_mut().refresh_rows(&window);
+        // Plain click row 1, then Shift+Down twice: rows 1..=3.
+        super::selection_changed(&state, &window, 1, false, false);
+        super::key_navigate(&state, &window, 1, 2);
+        assert_eq!(state.borrow().selection, BTreeSet::from([1, 2]));
+        super::key_navigate(&state, &window, 1, 2);
+        assert_eq!(
+            state.borrow().selection,
+            BTreeSet::from([1, 2, 3]),
+            "second Shift+Down must extend past the first"
+        );
+        assert_eq!(state.borrow().anchor, Some(1));
+        // Shift+Up shrinks back toward the anchor.
+        super::key_navigate(&state, &window, 0, 2);
+        assert_eq!(state.borrow().selection, BTreeSet::from([1, 2]));
+        // Plain Down steps from the focused end (row 2), not the anchor.
+        super::key_navigate(&state, &window, 1, 0);
+        assert_eq!(state.borrow().selection, BTreeSet::from([3]));
+        // Ctrl+Down moves only the focus; the following Shift+Down
+        // still ranges from the anchor (row 1) through the new
+        // focused end (row 3).
+        super::selection_changed(&state, &window, 1, false, false);
+        super::key_navigate(&state, &window, 1, 1);
+        assert_eq!(state.borrow().selection, BTreeSet::from([1]));
+        assert_eq!(state.borrow().anchor, Some(1));
+        super::key_navigate(&state, &window, 1, 2);
+        assert_eq!(state.borrow().selection, BTreeSet::from([1, 2, 3]));
+        assert_eq!(state.borrow().anchor, Some(1));
     }
 
     /// Marquee (selection rectangle) drag from the empty client area —
