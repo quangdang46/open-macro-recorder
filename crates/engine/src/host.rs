@@ -130,10 +130,14 @@ pub trait PlatformHost: Send + Sync {
     /// failed) so the caller keeps the button in its held registry
     /// and a later cleanup pass retries the release instead of
     /// believing a still-held button was let go. Codes that inject
-    /// nothing on this backend (move/other, a device the session
-    /// never granted) report `true`: the matching press could not
-    /// have landed through this route either, so there is nothing
-    /// to retry. The default delegates to `send_mouse_button` and
+    /// nothing on this backend (move/other) report `true`: there
+    /// is nothing to retry. A press/click/wheel step on a session
+    /// granted no pointer device reports `false` (it is known not
+    /// to have landed, and the plain path queues a partial-grant
+    /// warning instead of silently no-opping); its release stays
+    /// `true`, since the matching press could not have landed
+    /// through this route either. The default delegates to
+    /// `send_mouse_button` and
     /// reports success — headless, mock and other fire-and-forget
     /// hosts keep their no-op semantics. Real backends override to
     /// surface the injection failure (their plain path keeps its

@@ -787,6 +787,15 @@ impl LinuxHost {
         }
     }
 
+    /// Queue the partial-grant warning a portal injection path
+    /// captured inside `with_portal` (warned after the call, so
+    /// the portal lock is not held while logging/queueing).
+    fn warn_portal_partial_grant(&self, warning: Option<(&'static str, &'static str)>) {
+        if let Some((key, msg)) = warning {
+            self.warn_backend(key, msg.to_string());
+        }
+    }
+
     /// A clean window enumeration ends the failure episode on
     /// every surface (picker, lookup, ops, MOVE-dialog probe):
     /// re-arm the whole family, not just this surface's key,
@@ -1427,6 +1436,16 @@ impl LinuxHost {
             *slot = Some(match PortalInjector::connect(token_path) {
                 Ok(injector) => {
                     self.forget_warning_keys(&["portal-injection"]);
+                    // A re-established session granting a device
+                    // the previous one lacked ends that partial-
+                    // grant episode: if a later session drops it
+                    // again, the warning fires afresh.
+                    if injector.has_keyboard() {
+                        self.forget_warning_keys(&["portal-injection-pointer-only"]);
+                    }
+                    if injector.has_pointer() {
+                        self.forget_warning_keys(&["portal-injection-keyboard-only"]);
+                    }
                     Some(injector)
                 }
                 Err(e) => {
@@ -1830,6 +1849,56 @@ fn clipboard_counter_enabled(portal: bool, session: LinuxSession) -> bool {
 /// because no press could have landed through this route.
 fn portal_key_event_can_land(has_keyboard: bool, event: KeyboardEventType) -> bool {
     has_keyboard || event == KeyboardEventType::KeyUp
+}
+
+/// Whether a checked mouse event can land on a portal session
+/// with the given pointer grant. Without the pointer device a
+/// press/click/wheel step is known not to land (the caller
+/// reports it and queues the partial-grant warning, so a plain
+/// MOUSE command is not a silent no-op); a lone release is
+/// vacuous because no press could have landed through this
+/// route, as are the codes that inject nothing anywhere.
+fn portal_mouse_event_can_land(has_pointer: bool, code: MouseEventCodes) -> bool {
+    has_pointer
+        || matches!(
+            code,
+            MouseEventCodes::LeftButtonUp
+                | MouseEventCodes::RightButtonUp
+                | MouseEventCodes::MiddleButtonUp
+                | MouseEventCodes::Move
+                | MouseEventCodes::Other(_)
+        )
+}
+
+/// Warn-once key + message for a portal session granted only
+/// one of the two input devices (connect accepts either alone),
+/// mirroring the input-capture partial-grant warnings. Queued
+/// when a command first needs the missing device — the plain
+/// Keyboard/MOUSE/move paths discard the checked result, so
+/// without this the degradation is a silent no-op. A full
+/// grant (and the neither-granted case connect rejects) stays
+/// silent here; the connect failure warning covers the latter.
+fn portal_partial_grant_warning(
+    has_keyboard: bool,
+    has_pointer: bool,
+) -> Option<(&'static str, &'static str)> {
+    match (has_keyboard, has_pointer) {
+        (false, true) => Some((
+            "portal-injection-pointer-only",
+            "Wayland portal granted pointer-only input injection — \
+             keyboard commands will not land (including the TYPE \
+             TEXT paste chord); enable XWayland or use an X11 \
+             session for full function",
+        )),
+        (true, false) => Some((
+            "portal-injection-keyboard-only",
+            "Wayland portal granted keyboard-only input injection — \
+             mouse move/button/wheel commands will not land; \
+             enable XWayland or use an X11 session for full \
+             function",
+        )),
+        _ => None,
+    }
 }
 
 fn portal_decision(env: Option<&str>, session: LinuxSession) -> bool {
@@ -6285,13 +6354,21 @@ impl PlatformHost for LinuxHost {
     fn set_cursor_pos(&self, x: i32, y: i32) {
         self.stamp_injected();
         if portal_enabled() {
+            // No pointer granted (a keyboard-only session):
+            // the move cannot land and there is no checked
+            // result to report it through, so queue the
+            // partial-grant warning instead of silently
+            // leaving the cursor where it was.
+            let mut partial = None;
             self.with_portal(|p| {
                 if p.has_pointer() {
                     p.pointer_move_absolute(x, y)
                 } else {
+                    partial = portal_partial_grant_warning(p.has_keyboard(), p.has_pointer());
                     Ok(())
                 }
             });
+            self.warn_portal_partial_grant(partial);
             return;
         }
         // enigo's X11 transport rejects coordinates outside i16
@@ -6376,19 +6453,26 @@ impl PlatformHost for LinuxHost {
                     // positive = right.
                     let steps = if vertical { -clicks } else { clicks };
                     let axis = if vertical { 0 } else { 1 };
-                    // No pointer granted: the press could not
-                    // have landed either — vacuous success. A
-                    // lost/unavailable session is a real failure
-                    // the held-input cleanup must retry.
-                    return self
+                    // No pointer granted (a keyboard-only
+                    // session, which connect accepts): the step
+                    // cannot land, so report it not-landed and
+                    // queue the partial-grant warning instead of
+                    // vacuous success — the plain MOUSE path
+                    // discards this result. A lost/unavailable
+                    // session is likewise not-landed.
+                    let mut partial = None;
+                    let landed = self
                         .with_portal(|p| {
-                            if p.has_pointer() {
-                                p.pointer_axis_discrete(axis, steps)
-                            } else {
-                                Ok(())
+                            if !portal_mouse_event_can_land(p.has_pointer(), code) {
+                                partial =
+                                    portal_partial_grant_warning(p.has_keyboard(), p.has_pointer());
+                                return Ok(false);
                             }
+                            p.pointer_axis_discrete(axis, steps).map(|()| true)
                         })
-                        .is_some();
+                        .unwrap_or(false);
+                    self.warn_portal_partial_grant(partial);
+                    return landed;
                 }
                 let (length, axis) = if vertical {
                     (-clicks, Axis::Vertical)
@@ -6417,10 +6501,25 @@ impl PlatformHost for LinuxHost {
                         Button::Middle => BTN_MIDDLE,
                         _ => return true,
                     };
-                    return self
+                    // No pointer granted: a press/click cannot
+                    // land, so report it not-landed and queue
+                    // the partial-grant warning instead of
+                    // vacuous success (the plain MOUSE path
+                    // discards this result). A release stays
+                    // vacuous: nothing could be held through
+                    // this route, so cleanup has no retry. A
+                    // lost/unavailable session is likewise
+                    // not-landed.
+                    let mut partial = None;
+                    let landed = self
                         .with_portal(|p| {
+                            if !portal_mouse_event_can_land(p.has_pointer(), code) {
+                                partial =
+                                    portal_partial_grant_warning(p.has_keyboard(), p.has_pointer());
+                                return Ok(false);
+                            }
                             if !p.has_pointer() {
-                                return Ok(());
+                                return Ok(true);
                             }
                             match direction {
                                 Direction::Press => p.pointer_button(btn, true),
@@ -6430,8 +6529,11 @@ impl PlatformHost for LinuxHost {
                                     p.pointer_button(btn, false)
                                 }
                             }
+                            .map(|()| true)
                         })
-                        .is_some();
+                        .unwrap_or(false);
+                    self.warn_portal_partial_grant(partial);
+                    return landed;
                 }
                 self.with_enigo(|e| e.button(button, direction).is_ok()) == Some(true)
             }
@@ -6463,9 +6565,16 @@ impl PlatformHost for LinuxHost {
             // A release stays vacuous: nothing could be held
             // through this route, so cleanup has no retry. A
             // lost/unavailable session is likewise not-landed.
-            return self
+            // The partial-grant warning queues alongside the
+            // not-landed result: the paste chord surfaces its
+            // own warning from that result, but a plain
+            // Keyboard command discards it, so without this
+            // its press is still a silent no-op.
+            let mut partial = None;
+            let landed = self
                 .with_portal(|p| {
                     if !portal_key_event_can_land(p.has_keyboard(), event) {
+                        partial = portal_partial_grant_warning(p.has_keyboard(), p.has_pointer());
                         return Ok(false);
                     }
                     if !p.has_keyboard() {
@@ -6482,6 +6591,8 @@ impl PlatformHost for LinuxHost {
                     .map(|()| true)
                 })
                 .unwrap_or(false);
+            self.warn_portal_partial_grant(partial);
+            return landed;
         }
         let Some(key) = vk_to_key(vk) else {
             return true;
@@ -9476,6 +9587,60 @@ mod tests {
         assert!(portal_key_event_can_land(true, KeyDown));
         assert!(portal_key_event_can_land(true, KeyPress));
         assert!(portal_key_event_can_land(true, KeyUp));
+    }
+
+    #[test]
+    fn portal_mouse_checked_without_pointer_grant_reports_press_not_landed() {
+        use MouseEventCodes::*;
+        // Mirror of the keyboard case: a keyboard-only portal
+        // session accepts the connect, so a mouse press, click
+        // or wheel step the backend knows cannot land must
+        // report not-landed instead of vacuous success — the
+        // plain MOUSE path discards the checked result, so
+        // vacuous success there is a silent no-op. A lone
+        // release stays vacuous (nothing could be held through
+        // this route, so cleanup has no retry), as do the
+        // codes that inject nothing on any backend.
+        for code in [
+            LeftButtonDown,
+            RightButtonDown,
+            MiddleButtonDown,
+            Click,
+            RightClick,
+            Wheel,
+            HorizontalWheel,
+        ] {
+            assert!(!portal_mouse_event_can_land(false, code), "{code:?}");
+            assert!(portal_mouse_event_can_land(true, code), "{code:?}");
+        }
+        for code in [
+            LeftButtonUp,
+            RightButtonUp,
+            MiddleButtonUp,
+            Move,
+            Other(999),
+        ] {
+            assert!(portal_mouse_event_can_land(false, code), "{code:?}");
+            assert!(portal_mouse_event_can_land(true, code), "{code:?}");
+        }
+    }
+
+    #[test]
+    fn portal_partial_grant_warning_names_the_missing_device() {
+        // The plain Keyboard/MOUSE/move paths discard the
+        // checked result, so a partial grant must surface as a
+        // warn-once backend warning naming what will not land,
+        // like the input-capture partial-grant warnings. A
+        // full grant stays silent.
+        assert_eq!(portal_partial_grant_warning(true, true), None);
+        let (key, msg) = portal_partial_grant_warning(false, true).unwrap();
+        assert_eq!(key, "portal-injection-pointer-only");
+        assert!(msg.contains("pointer-only"), "{msg}");
+        assert!(msg.contains("keyboard"), "{msg}");
+        let (key, msg) = portal_partial_grant_warning(true, false).unwrap();
+        assert_eq!(key, "portal-injection-keyboard-only");
+        assert!(msg.contains("keyboard-only"), "{msg}");
+        assert!(msg.contains("mouse"), "{msg}");
     }
 
     #[test]
