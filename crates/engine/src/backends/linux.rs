@@ -56,7 +56,8 @@ use x11rb::rust_connection::RustConnection;
 use super::headless::{
     linux_process_enumeration, linux_process_exists_checked_from,
     linux_process_exists_checked_playback_from, linux_process_exists_from,
-    linux_process_list_enumeration_failure, HeadlessHost,
+    linux_process_list_enumeration_failure, HeadlessHost, LINUX_PROCESS_ENUMERATION_WARNING_KEYS,
+    LINUX_PROCESS_PARTIAL_ENUMERATION_KEY,
 };
 use super::linux_wayland::{PortalInjector, PortalStream, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT};
 use super::linux_wayland_capture::{
@@ -284,6 +285,30 @@ type WindowOpResult = (Result<(), String>, Option<String>);
 /// warning (see [`linux_window_match_partial_enumeration_warning`]).
 const LINUX_WINDOW_PARTIAL_ENUMERATION_KEY: &str = "linux-window-partial-enumeration";
 
+/// Every warn-once key for a failed window enumeration, across
+/// surfaces (picker list, lookup partial match, window ops,
+/// MOVE-dialog probe, and the no-X11 lookup/ops unavailable
+/// warnings): they all enumerate the same desktop windows, so a
+/// clean enumeration on any surface ends the failure episode
+/// for all of them. Re-arming only the surface's own key left
+/// the others latched — a clean picker scan after a playback
+/// failure meant the next playback failure stayed silent (and
+/// vice versa). The window-operations refusal key
+/// (`linux-window-ops`) is not in the family: a clean
+/// enumeration proves nothing about a refused operation. The
+/// foreground-determination keys are not either: they read the
+/// active window/focus, not the window list, so a clean list
+/// proves nothing about a still-failing foreground read (and a
+/// clean foreground read must not re-arm a list warning).
+pub(super) const LINUX_WINDOW_ENUMERATION_WARNING_KEYS: [&str; 6] = [
+    "window-list-unavailable",
+    LINUX_WINDOW_PARTIAL_ENUMERATION_KEY,
+    "linux-window-enumeration-unavailable",
+    "linux-window-info-unavailable",
+    "window-lookup-unavailable",
+    "window-ops-unavailable",
+];
+
 /// Warn-once `(key, message)` for a window match collected
 /// before X11 enumeration failed partway: the match counts,
 /// but a later matching window may have been missed.
@@ -315,8 +340,9 @@ fn linux_window_lookup_enumeration_failure(title: &str, detail: &str) -> String 
 /// Warn-once `(key, message)` for the edit-dialog window-picker
 /// list when enumeration fails partway: the combo keeps
 /// whatever titles were collected instead of silently looking
-/// like the whole desktop. Shares the unavailable list's key,
-/// so a clean list re-arms both.
+/// like the whole desktop. Shares the unavailable list's key;
+/// a clean enumeration on any surface re-arms the whole
+/// family (see [`LINUX_WINDOW_ENUMERATION_WARNING_KEYS`]).
 fn linux_window_list_enumeration_failure(detail: &str) -> (&'static str, String) {
     (
         "window-list-unavailable",
@@ -761,6 +787,28 @@ impl LinuxHost {
         }
     }
 
+    /// A clean window enumeration ends the failure episode on
+    /// every surface (picker, lookup, ops, MOVE-dialog probe):
+    /// re-arm the whole family, not just this surface's key,
+    /// or a later failure on another surface stays silent.
+    /// Also re-arms the headless/Test stderr dedup for the
+    /// partial-enumeration warning.
+    fn rearm_window_enumeration_warnings(&self) {
+        super::windows_pure::rearm_partial_enumeration_warning(
+            LINUX_WINDOW_PARTIAL_ENUMERATION_KEY,
+            Some(&|_| self.forget_warning_keys(&LINUX_WINDOW_ENUMERATION_WARNING_KEYS)),
+        );
+    }
+
+    /// [`Self::rearm_window_enumeration_warnings`] for the
+    /// process enumeration (picker list + playback partial).
+    fn rearm_process_enumeration_warnings(&self) {
+        super::windows_pure::rearm_partial_enumeration_warning(
+            LINUX_PROCESS_PARTIAL_ENUMERATION_KEY,
+            Some(&|_| self.forget_warning_keys(&LINUX_PROCESS_ENUMERATION_WARNING_KEYS)),
+        );
+    }
+
     fn claim_warning(&self, key: &str, msg: &str) -> WarningClaim {
         self.warning_gate
             .lock()
@@ -1081,10 +1129,11 @@ impl LinuxHost {
                 }
             }
             Some(WindowOpOutcome::Succeeded | WindowOpOutcome::NotFound) => {
-                self.forget_warning_keys(&[
-                    "linux-window-ops",
-                    "linux-window-enumeration-unavailable",
-                ]);
+                // The clean enumeration re-arms the whole
+                // enumeration family; the clean outcome also
+                // re-arms the refusal key (existing behaviour).
+                self.rearm_window_enumeration_warnings();
+                self.forget_warning_keys(&["linux-window-ops"]);
             }
         }
     }
@@ -1347,12 +1396,8 @@ impl LinuxHost {
                     *slot = Some(Some(capture));
                     // X11 enumeration/capture works again: the
                     // availability warnings re-arm.
-                    self.forget_warning_keys(&[
-                        "x11-capture-unavailable",
-                        "window-lookup-unavailable",
-                        "window-list-unavailable",
-                        "window-ops-unavailable",
-                    ]);
+                    self.forget_warning_keys(&["x11-capture-unavailable"]);
+                    self.rearm_window_enumeration_warnings();
                 }
                 Err(warning) => {
                     if let Some(msg) = warning {
@@ -6006,7 +6051,7 @@ impl LinuxHost {
             failure,
             title,
             warn,
-            Some(&|key| self.forget_warning_keys(&[key])),
+            Some(&|_| self.rearm_window_enumeration_warnings()),
             is_stopped,
         )
     }
@@ -6837,13 +6882,15 @@ impl PlatformHost for LinuxHost {
                 // collected before it plus a warn-once, instead
                 // of a silently incomplete combo that looks like
                 // the whole desktop. A clean list re-arms the
-                // warning (the picker's own key only).
+                // whole enumeration-warning family, so a
+                // playback failure after this clean picker scan
+                // warns again instead of staying latched.
                 match failure {
                     Some(detail) => {
                         let (key, msg) = linux_window_list_enumeration_failure(&detail);
                         self.warn_backend(key, msg);
                     }
-                    None => self.forget_warning_keys(&["window-list-unavailable"]),
+                    None => self.rearm_window_enumeration_warnings(),
                 }
                 titles
             }
@@ -7117,7 +7164,7 @@ impl PlatformHost for LinuxHost {
         match probe {
             Some(Some((info, warnings))) => {
                 if warnings.is_empty() {
-                    self.forget_warning_keys(&["linux-window-info-unavailable"]);
+                    self.rearm_window_enumeration_warnings();
                 } else {
                     for msg in warnings {
                         self.warn_backend("linux-window-info-unavailable", msg);
@@ -7178,7 +7225,7 @@ impl PlatformHost for LinuxHost {
                     self.warn_backend(key, msg);
                 }
             }),
-            Some(&|key| self.forget_warning_keys(&[key])),
+            Some(&|_| self.rearm_process_enumeration_warnings()),
         )
     }
     fn process_exists_checked(&self, name: &str, treat_as_regex: bool) -> Option<bool> {
@@ -7193,7 +7240,7 @@ impl PlatformHost for LinuxHost {
             name,
             treat_as_regex,
             None,
-            Some(&|key| self.forget_warning_keys(&[key])),
+            Some(&|_| self.rearm_process_enumeration_warnings()),
         )
     }
     /// IF PROCESS EXISTS playback: checked matching, GUI warning.
@@ -7212,7 +7259,7 @@ impl PlatformHost for LinuxHost {
             name,
             treat_as_regex,
             Some(&|key, msg| self.warn_backend(key, msg)),
-            Some(&|key| self.forget_warning_keys(&[key])),
+            Some(&|_| self.rearm_process_enumeration_warnings()),
         )
     }
     fn process_names(&self) -> Vec<String> {
@@ -7220,10 +7267,12 @@ impl PlatformHost for LinuxHost {
         // failed/partial `/proc` scan degrades to the names that
         // could be read plus a warn-once warning instead of a
         // silently empty/incomplete list. A clean scan re-arms
-        // the warning.
+        // the whole process-enumeration family, so a playback
+        // partial-scan failure after this clean picker scan
+        // warns again instead of staying latched.
         let enumeration = linux_process_enumeration();
         match &enumeration.failure {
-            None => self.forget_warning_keys(&["linux-process-list-unavailable"]),
+            None => self.rearm_process_enumeration_warnings(),
             Some(detail) => {
                 let (key, msg) = linux_process_list_enumeration_failure(detail);
                 self.warn_backend(key, msg);
@@ -10174,6 +10223,108 @@ mod tests {
             warnings[0].contains("ran on a matching window"),
             "{warnings:?}"
         );
+    }
+
+    /// Picker, lookup, ops and MOVE-probe enumerate the same
+    /// desktop windows under different warn-once keys: a clean
+    /// enumeration on one surface ends the failure episode for
+    /// the whole family, or the next failure on another surface
+    /// stays silent (a clean picker scan after a playback
+    /// failure, and vice versa). The refusal key and the
+    /// foreground-determination keys are not enumeration keys:
+    /// a clean list proves nothing about a refused op or a
+    /// still-failing foreground read.
+    #[test]
+    fn linux_clean_enumeration_rearms_window_warning_family() {
+        let host = LinuxHost::new();
+        let _ = drain_warnings(&host);
+        let family = [
+            "window-list-unavailable",
+            "linux-window-partial-enumeration",
+            "linux-window-enumeration-unavailable",
+            "linux-window-info-unavailable",
+            "window-lookup-unavailable",
+            "window-ops-unavailable",
+        ];
+        for key in family {
+            host.warn_backend(key, format!("{key} failed"));
+        }
+        host.warn_backend("linux-window-ops", "refused".to_string());
+        host.warn_backend(
+            "linux-window-lookup-partial-enumeration",
+            "foreground failed".to_string(),
+        );
+        assert_eq!(drain_warnings(&host).len(), family.len() + 2);
+        // Same episode: repeats stay latched.
+        for key in family {
+            host.warn_backend(key, format!("{key} failed"));
+        }
+        assert!(drain_warnings(&host).is_empty());
+        // A clean enumeration (genuine not-found after a clean
+        // scan) re-arms the whole family.
+        host.report_window_op(
+            "close window",
+            "Alpha",
+            Some(WindowOpOutcome::NotFound),
+            &|| false,
+        );
+        for key in family {
+            host.warn_backend(key, format!("{key} failed"));
+        }
+        assert_eq!(drain_warnings(&host).len(), family.len());
+        // The family is exactly those keys: no refusal, no
+        // foreground-determination key.
+        assert_eq!(LINUX_WINDOW_ENUMERATION_WARNING_KEYS, family);
+        assert!(!LINUX_WINDOW_ENUMERATION_WARNING_KEYS.contains(&"linux-window-ops"));
+        assert!(!LINUX_WINDOW_ENUMERATION_WARNING_KEYS
+            .contains(&"linux-window-lookup-partial-enumeration"));
+        // A clean enumeration re-arm (the picker/lookup/probe
+        // legs call the same helper) leaves the refusal and
+        // foreground warnings latched: repeats stay silent.
+        // (The clean op above also re-armed the refusal key,
+        // so latch both again first.)
+        host.warn_backend("linux-window-ops", "refused".to_string());
+        host.warn_backend(
+            "linux-window-lookup-partial-enumeration",
+            "foreground failed".to_string(),
+        );
+        let _ = drain_warnings(&host);
+        host.rearm_window_enumeration_warnings();
+        host.warn_backend("linux-window-ops", "refused".to_string());
+        host.warn_backend(
+            "linux-window-lookup-partial-enumeration",
+            "foreground failed".to_string(),
+        );
+        assert!(drain_warnings(&host).is_empty());
+    }
+
+    /// Process picker and playback enumerate the same `/proc`
+    /// list under different keys: a clean scan on either
+    /// surface re-arms both.
+    #[test]
+    fn linux_clean_scan_rearms_process_warning_family() {
+        let host = LinuxHost::new();
+        let _ = drain_warnings(&host);
+        assert_eq!(
+            LINUX_PROCESS_ENUMERATION_WARNING_KEYS,
+            [
+                "linux-process-list-unavailable",
+                "linux-process-partial-enumeration",
+            ]
+        );
+        for key in LINUX_PROCESS_ENUMERATION_WARNING_KEYS {
+            host.warn_backend(key, format!("{key} failed"));
+        }
+        assert_eq!(drain_warnings(&host).len(), 2);
+        for key in LINUX_PROCESS_ENUMERATION_WARNING_KEYS {
+            host.warn_backend(key, format!("{key} failed"));
+        }
+        assert!(drain_warnings(&host).is_empty());
+        host.rearm_process_enumeration_warnings();
+        for key in LINUX_PROCESS_ENUMERATION_WARNING_KEYS {
+            host.warn_backend(key, format!("{key} failed"));
+        }
+        assert_eq!(drain_warnings(&host).len(), 2);
     }
 
     #[test]
