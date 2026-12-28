@@ -1925,10 +1925,21 @@ fn find_row_segments(collection: &MacroCommandsCollection) -> (Vec<String>, Vec<
         let describe = command.describe();
         let mut columns: Vec<String> = vec![command.command_name().to_string()];
         for detail in describe.iter().skip(1).take(3) {
-            columns.push(single_line_detail(detail.clone()).to_string());
-        }
-        while columns.len() > 1 && columns.last().is_some_and(|c| c.is_empty()) {
-            columns.pop();
+            // An empty detail column still leaves the later
+            // columns on show (a wait with no caption, an
+            // open/copy with only the second path filled in), and
+            // a detail starting or ending with a blank shows that
+            // blank as part of the column gap. Joining either
+            // verbatim put two spaces between the name and the
+            // visible text, so typing the row as it reads — one
+            // space — matched nothing. Trim each column's blank
+            // edges and skip columns left empty; blanks inside a
+            // column stay significant.
+            let detail = single_line_detail(detail.clone());
+            let detail = detail.trim_matches(|c| c == ' ' || is_space_lookalike(c));
+            if !detail.is_empty() {
+                columns.push(detail.to_string());
+            }
         }
         display.push(columns.join(" "));
         serialized.push(command.to_line());
@@ -10293,6 +10304,39 @@ mod tests {
         assert_eq!(state.find("rasconnect"), Some(0));
         assert_eq!(state.find("rasconnect"), Some(1));
         assert_eq!(state.find("rasconnect"), Some(0));
+    }
+
+    #[test]
+    fn find_display_text_skips_empty_detail_columns() {
+        // A row whose first detail column is empty still shows
+        // its later columns (a wait with no caption, an open/copy
+        // with only the second path filled in), and a detail that
+        // starts with a space shows that space as part of the
+        // column gap. Joining the columns verbatim put two spaces
+        // between the name and the visible text, so typing the
+        // row as it reads — one space — matched neither the
+        // display text nor the serialization.
+        let mut state = state_with_commands(&[
+            "DELAY : 5",
+            "WAIT FOR :  : appear : 0 : 0",
+            "OPEN FILE :  : needle-args : 0",
+            "COPY FILE :  : dest-needle.txt",
+            "COMMENT :  leading-needle",
+        ]);
+        for (query, row) in [
+            ("WAIT FOR WINDOW appear", 1),
+            ("OPEN FILE needle-args", 2),
+            ("COPY FILE dest-needle.txt", 3),
+            ("COMMENT leading-needle", 4),
+        ] {
+            state.set_selection(&[0]);
+            assert_eq!(state.find(query), Some(row), "{query:?}");
+        }
+        // Only the column edges are trimmed: a double space
+        // inside one detail stays significant.
+        let mut state = state_with_commands(&["COMMENT : a  b"]);
+        assert_eq!(state.find("a  b"), Some(0));
+        assert_eq!(state.find("a b"), None);
     }
 
     #[test]
