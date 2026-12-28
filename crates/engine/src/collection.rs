@@ -159,6 +159,15 @@ pub struct MacroCommandsCollection {
     label_commands: HashMap<String, usize>,
     /// `ImportedCommandsCounter` — total commands inlined via PLAY MACRO.
     imported_commands_counter: usize,
+    /// Per-row companion to `imported_commands_counter`: `true` for
+    /// rows inlined from a PLAY MACRO child, `false` for top-level
+    /// (document) rows. Parallel to `commands`; every mutation
+    /// keeps the two in sync. `last_cmd_played` needs the imported
+    /// rows BEFORE the stop point, not the total — subtracting the
+    /// total also subtracted children of PLAY MACRO rows the run
+    /// never reached, pushing the selection restore to 0/negative
+    /// (no restore) when aborting between two PLAY MACROs.
+    imported_rows: Vec<bool>,
     /// `_nestedPlayMacroCounter` — `#ext<N>` suffix serial number.
     nested_play_macro_counter: usize,
     parser: Option<Arc<dyn MacroFileParser>>,
@@ -214,6 +223,7 @@ impl MacroCommandsCollection {
             commands: Vec::new(),
             label_commands: HashMap::new(),
             imported_commands_counter: 0,
+            imported_rows: Vec::new(),
             nested_play_macro_counter: 0,
             parser: None,
             message_handler: None,
@@ -370,6 +380,7 @@ impl MacroCommandsCollection {
         }
 
         self.commands.push(command);
+        self.imported_rows.push(depth > 0);
 
         // The command was pushed above, so over-budget PLAY MACRO rows
         // are kept but never expanded — bounding total inlined commands.
@@ -636,6 +647,7 @@ impl MacroCommandsCollection {
         // panicking in `Vec::insert`.
         let index = index.min(self.commands.len());
         self.commands.insert(index, command);
+        self.imported_rows.insert(index, false);
         for i in self.label_commands.values_mut() {
             if *i >= index {
                 *i += 1;
@@ -667,6 +679,8 @@ impl MacroCommandsCollection {
             }
         }
         self.commands.splice(index..index, new);
+        self.imported_rows
+            .splice(index..index, std::iter::repeat_n(false, count));
     }
 
     /// Batched [`Self::remove_at`] for an arbitrary index set
@@ -687,6 +701,15 @@ impl MacroCommandsCollection {
         }
         let (mut pos, mut next) = (0usize, 0usize);
         self.commands.retain(|_| {
+            let keep = removed.get(next) != Some(&pos);
+            if !keep {
+                next += 1;
+            }
+            pos += 1;
+            keep
+        });
+        let (mut pos, mut next) = (0usize, 0usize);
+        self.imported_rows.retain(|_| {
             let keep = removed.get(next) != Some(&pos);
             if !keep {
                 next += 1;
@@ -745,6 +768,7 @@ impl MacroCommandsCollection {
             return;
         }
         self.commands.remove(index);
+        self.imported_rows.remove(index);
         let mut dropped_labels = Vec::new();
         self.label_commands.retain(|name, i| {
             if *i == index {
@@ -767,6 +791,7 @@ impl MacroCommandsCollection {
         }
         let removed = end - start;
         self.commands.drain(start..end);
+        self.imported_rows.drain(start..end);
         let mut dropped_labels = Vec::new();
         self.label_commands.retain(|name, i| {
             if *i >= start && *i < end {
@@ -786,6 +811,7 @@ impl MacroCommandsCollection {
     /// fresh collection per macro.
     pub fn clear(&mut self) {
         self.commands.clear();
+        self.imported_rows.clear();
         self.label_commands.clear();
         self.imported_commands_counter = 0;
         self.nested_play_macro_counter = 0;
@@ -833,17 +859,31 @@ impl MacroCommandsCollection {
         self.imported_commands_counter
     }
 
-    /// `lastCmdPlayed = _currCmdNumber - ImportedCommandsCounter`
-    /// (PlaybackEngine.Finish / PlaybackForm) — SIGNED int math that can
-    /// go negative inside an inlined PLAY MACRO region; consumers clamp
-    /// (`startIdx + lastCmdPlayed - 1`). Matches the engine's isize path.
+    /// Per-row imported flags, parallel to `commands()` — `true`
+    /// for rows inlined from a PLAY MACRO child. The playback
+    /// snapshot carries this so `last_cmd_played` can subtract
+    /// only the imported rows before the stop point.
+    pub fn imported_rows(&self) -> &[bool] {
+        &self.imported_rows
+    }
+
+    /// Document rows played when the flat playback position is
+    /// `curr_index` — `curr_index` minus the PLAY MACRO rows
+    /// inlined before it. The specified formula subtracts the
+    /// TOTAL `ImportedCommandsCounter`, which also subtracts
+    /// children of PLAY MACRO rows after the stop point: aborting
+    /// between two PLAY MACROs (or inside the first child) made
+    /// the result 0/negative and the selection restore
+    /// (`startIdx + lastCmdPlayed - 1`) landed nowhere instead of
+    /// on the row playback stopped at. Stopping inside a child
+    /// reports the PLAY MACRO row itself as the last document row.
     pub fn last_cmd_played(&self, curr_index: usize) -> isize {
-        // Clamp before the cast: an extreme index (usize::MAX from a
-        // stale caller, like the other index APIs here tolerate)
-        // would otherwise wrap to a negative count.
-        let curr = curr_index.min(isize::MAX as usize) as isize;
-        let imported = self.imported_commands_counter.min(isize::MAX as usize) as isize;
-        curr.saturating_sub(imported)
+        let curr = curr_index.min(self.commands.len());
+        let imported_before = self.imported_rows[..curr]
+            .iter()
+            .filter(|&&imported| imported)
+            .count();
+        (curr - imported_before) as isize
     }
 
     // ---------- play-special slices (MainForm ReplaySelection/FromCursor/ToCursor) ----------
@@ -1689,10 +1729,14 @@ mod tests {
         c.add(play("child.mcr")); // inlines 3 -> list: STUB, PLAY, x3
         assert_eq!(c.imported_commands_counter(), 3);
         assert_eq!(c.len(), 5);
-        // curr index 6 -> 6 - 3 = 3; 2 - 3 = -1 (C# signed int math —
-        // can go negative inside an inlined PLAY MACRO).
-        assert_eq!(c.last_cmd_played(6), 3);
-        assert_eq!(c.last_cmd_played(2), -1);
+        // Only imported rows BEFORE the position subtract: past the
+        // end clamps to the 2 document rows; at the first child row
+        // (curr 2) both document rows have played; inside the child
+        // (curr 3) the PLAY MACRO row is still the last document
+        // row. Subtracting the total counter reported -1 at curr 2.
+        assert_eq!(c.last_cmd_played(6), 2);
+        assert_eq!(c.last_cmd_played(2), 2);
+        assert_eq!(c.last_cmd_played(3), 2);
     }
 
     #[test]
@@ -1782,9 +1826,9 @@ mod tests {
         assert_eq!(to_line_of(&c, 3), "COMMENT : tail");
         assert_eq!(to_line_of(&c, 4), "COMMENT : tail2");
         assert_eq!(c.label_index("a"), Some(0));
-        // The signed reporting math saturates instead of wrapping a
-        // huge index to a negative count.
-        assert_eq!(c.last_cmd_played(usize::MAX), isize::MAX);
+        // A huge index clamps to the end instead of wrapping: all
+        // 5 rows are document rows here.
+        assert_eq!(c.last_cmd_played(usize::MAX), 5);
     }
 
     /// Boundary shapes the stale-index test does not cover: inserts

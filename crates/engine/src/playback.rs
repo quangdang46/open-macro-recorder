@@ -27,7 +27,7 @@
 //! ## Deviations from the specified
 //!
 //! - The command list is SNAPSHOT at `load_*` time (`Vec<SharedCommand>` +
-//!   label map + `ImportedCommandsCounter`), not the live collection. The
+//!   label map + imported-row flags), not the live collection. The
 //!   `Arc<Mutex<dyn MacroCommand>>` slots still share command state with the
 //!   UI, but insert/remove during playback is not observed (the specified would
 //!   see it). This keeps `CommandContext` borrows simple and panic-safe.
@@ -215,7 +215,9 @@ struct LoadedCommands {
     /// (quadratic in nesting depth across a playback).
     structure: Arc<StructureIndex>,
     label_commands: HashMap<String, usize>,
-    imported_commands_counter: usize,
+    /// Per-row PLAY MACRO-imported flags, parallel to `commands`
+    /// (see `MacroCommandsCollection::imported_rows`).
+    imported_rows: Vec<bool>,
 }
 
 /// `PlaybackHost` proxy handed to commands via `CommandContext` — locks the
@@ -2723,20 +2725,27 @@ impl Shared {
     /// The post-claim half of `finish()` — `finished` (and
     /// `is_stopped`/`mouse_poll_stop`) is already stored by the caller.
     fn finish_tail(&self) {
-        // lastCmdPlayed = _currCmdNumber - ImportedCommandsCounter.
-        // (C# int math can go negative when playback ends inside an
-        // inlined PLAY MACRO region before its imported count.)
-        let imported = self
+        // lastCmdPlayed = document rows played: the flat position
+        // minus the PLAY MACRO rows inlined BEFORE it. Subtracting
+        // the total imported count (the specified formula) also
+        // subtracted children of PLAY MACRO rows after the stop
+        // point, so aborting between two PLAY MACROs — or inside
+        // the first child — reported 0/negative and the selection
+        // restore (`startIdx + lastCmdPlayed - 1`) landed nowhere
+        // instead of on the row playback stopped at (the PLAY
+        // MACRO row itself when stopping inside its child).
+        let curr = self.curr_cmd_number.load(Ordering::SeqCst);
+        let imported_before = self
             .loaded_lock()
             .as_ref()
-            .map(|l| l.imported_commands_counter)
+            .map(|l| {
+                l.imported_rows[..curr.min(l.imported_rows.len())]
+                    .iter()
+                    .filter(|&&imported| imported)
+                    .count()
+            })
             .unwrap_or(0);
-        let curr = self.curr_cmd_number.load(Ordering::SeqCst);
-        // `_currCmdNumber - ImportedCommandsCounter` is SIGNED int and
-        // can go negative (finishing inside an inlined PLAY MACRO) —
-        // MainForm's `startIdx + lastCmdPlayed - 1` then selects an
-        // earlier row. Keep the signed value; consumers clamp.
-        let last_cmd_played = curr as isize - imported as isize;
+        let last_cmd_played = curr.saturating_sub(imported_before) as isize;
         self.last_cmd_played
             .store(last_cmd_played, Ordering::SeqCst);
 
@@ -3693,7 +3702,7 @@ impl PlaybackEngine {
 
     /// Port of setting `PlaybackEngine.Commands` from a
     /// `MacroCommandsCollection`: snapshots the command list, the LABEL map
-    /// and `ImportedCommandsCounter` (used for `last_cmd_played`).
+    /// and the imported-row flags (used for `last_cmd_played`).
     ///
     /// The snapshot takes effect at the next `start()`: loading
     /// while a run is live or paused neither blocks on nor
@@ -3712,7 +3721,7 @@ impl PlaybackEngine {
             commands,
             structure,
             label_commands: collection.label_commands().clone(),
-            imported_commands_counter: collection.imported_commands_counter(),
+            imported_rows: collection.imported_rows().to_vec(),
         });
     }
 
@@ -3734,6 +3743,7 @@ impl PlaybackEngine {
             }
         }
         let structure = Arc::new(StructureIndex::build(&commands));
+        let imported_rows = vec![false; commands.len()];
         *self
             .shared
             .pending_loaded
@@ -3742,7 +3752,7 @@ impl PlaybackEngine {
             commands,
             structure,
             label_commands,
-            imported_commands_counter: 0,
+            imported_rows,
         });
     }
 
@@ -8158,6 +8168,55 @@ mod tests {
         // Playback stopped at the BREAKPOINT — last_cmd_played counts the
         // commands actually processed (DELAY + BREAKPOINT = index 1).
         assert_eq!(engine.last_cmd_played(), 2);
+    }
+
+    /// `last_cmd_played` maps the flat playback position back to a
+    /// document row for the selection restore. Only the PLAY MACRO
+    /// rows inlined BEFORE the stop point may be subtracted: with a
+    /// second PLAY MACRO later in the macro, subtracting the total
+    /// imported count pushed the result to 0/negative, so aborting
+    /// (here BREAKPOINT) between the two children restored no
+    /// selection at all instead of landing on the BREAKPOINT row.
+    #[test]
+    fn last_cmd_played_ignores_play_macro_rows_after_the_stop() {
+        use crate::collection::FileMacroParser;
+        use crate::commands::flow::PlayMacroCommand;
+        let dir = std::env::temp_dir().join(format!(
+            "openrecorder-lastcmd-playmacro-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let child = dir.join("child.mcr");
+        std::fs::write(&child, "Keyboard : A : KeyDown\nKeyboard : A : KeyUp\n").unwrap();
+        let play_child = || {
+            sc(PlayMacroCommand {
+                filename: child.to_string_lossy().to_string(),
+            })
+        };
+        let mut collection = MacroCommandsCollection::new();
+        collection.set_parser(FileMacroParser::new(|text: &str| {
+            crate::mcr::parse_commands_lossy(text)
+        }));
+        // Document rows: PLAY MACRO, BREAKPOINT, PLAY MACRO, B.
+        // Flat rows: PM, A-down, A-up, BREAKPOINT, PM, A-down, A-up, B.
+        collection.add(play_child());
+        collection.add(sc(BreakpointCommand));
+        collection.add(play_child());
+        collection.add(kb(66));
+        assert_eq!(collection.len(), 8);
+        assert_eq!(collection.imported_commands_counter(), 4);
+
+        let f = fixture(settings(), vec![]);
+        f.engine.load_collection(&collection);
+        f.engine.start();
+        assert!(wait_for(
+            || f.engine.is_stopped() && !f.engine.worker_alive(),
+            3000
+        ));
+        // Stopped at the BREAKPOINT (document row 1): two document
+        // rows played, so the restore index is 0 + 2 - 1 = 1.
+        assert_eq!(f.engine.last_cmd_played(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Regression: a panic in the post-`time_begin_period` section of
