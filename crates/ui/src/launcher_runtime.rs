@@ -2479,6 +2479,8 @@ impl Inner {
                     };
                     let action = if message == crate::launcher::RECORD_CHORD_CONFLICT_MESSAGE {
                         "Record"
+                    } else if message == crate::launcher::ABORT_REC_CHORD_CONFLICT_MESSAGE {
+                        "Abort record"
                     } else {
                         "Step-by-step play"
                     };

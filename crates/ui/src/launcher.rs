@@ -288,6 +288,12 @@ pub const STEP_CHORD_CONFLICT_MESSAGE: &str =
     "Sorry, you can't assign the same hotkey to a launcher entry and 'Step-by-step play'. \
      Choose a different hotkey, or change the 'Step-by-step play' hotkey in Settings first.";
 
+/// Same rejection for a distinct Abort-record chord (see
+/// [`main_hotkey_conflict`] for when that chord is exempt).
+pub const ABORT_REC_CHORD_CONFLICT_MESSAGE: &str =
+    "Sorry, you can't assign the same hotkey to a launcher entry and 'Abort record'. \
+     Choose a different hotkey, or change the 'Abort record' hotkey in Settings first.";
+
 /// Why an enabled launcher entry must not arm `(vk, modifier)`, if
 /// it collides with a main-window hotkey: Record and Step-by-step
 /// are armed by the recorder whenever its window is open and are
@@ -296,12 +302,18 @@ pub const STEP_CHORD_CONFLICT_MESSAGE: &str =
 /// never fires, or the macro launches where Record/step was meant.
 /// Play/Pause and Abort-playback are deliberately exempt: launcher
 /// entries unregister for a launcher run, so reusing those chords
-/// is the idle-launches / playing-pauses-or-aborts behaviour (and
-/// Abort-record shares the Abort-playback default chord, so it
-/// cannot be told apart from that dual use). Chords compare by
-/// effective form (alias VK spellings and stray modifier bits
-/// collide, the Win bit distinguishes), and an unbound chord
-/// conflicts with nothing.
+/// is the idle-launches / playing-pauses-or-aborts behaviour.
+/// Abort-record shares the Abort-playback default chord, so while
+/// the two coincide an entry on that chord is the same dual use
+/// and stays exempt; once Abort-record is moved to a distinct
+/// chord there is no dual use left — the entry would hold the
+/// chord the recorder arms to stop recording, so pressing it
+/// would launch the macro mid-recording instead of stopping, and
+/// the stop hotkey would silently never fire. A distinct
+/// Abort-record chord therefore conflicts like Record. Chords
+/// compare by effective form (alias VK spellings and stray
+/// modifier bits collide, the Win bit distinguishes), and an
+/// unbound chord conflicts with nothing.
 pub fn main_hotkey_conflict(vk: i32, modifier: i32, settings: &Settings) -> Option<&'static str> {
     let mods = HotkeyModifiers(modifier);
     if hotkey_chords_collide(vk, mods, settings.record_key, settings.record_key_mod) {
@@ -313,6 +325,15 @@ pub fn main_hotkey_conflict(vk: i32, modifier: i32, settings: &Settings) -> Opti
         settings.step_by_step_play_key_mod,
     ) {
         Some(STEP_CHORD_CONFLICT_MESSAGE)
+    } else if hotkey_chords_collide(vk, mods, settings.abort_rec_key, settings.abort_rec_key_mod)
+        && !hotkey_chords_collide(
+            settings.abort_rec_key,
+            settings.abort_rec_key_mod,
+            settings.abort_play_key,
+            settings.abort_play_key_mod,
+        )
+    {
+        Some(ABORT_REC_CHORD_CONFLICT_MESSAGE)
     } else {
         None
     }

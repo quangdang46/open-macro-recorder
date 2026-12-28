@@ -38,7 +38,9 @@ use std::path::PathBuf;
 
 use chrono::{Datelike, Timelike};
 use openrecorder_engine::host::PlatformHost;
-use openrecorder_engine::primitives::{canonical_hotkey_vk, HotkeyModifiers};
+use openrecorder_engine::primitives::{
+    canonical_hotkey_vk, hotkey_chords_collide, HotkeyModifiers,
+};
 use openrecorder_engine::settings::Settings;
 use openrecorder_engine::settings_store::MAX_RECENT_FILES;
 use slint::{Model as _, ModelRc, SharedString, VecModel};
@@ -343,9 +345,14 @@ impl SettingsDraft {
     /// disabled or unbound entries never conflict, and chords
     /// compare by effective form (alias VK spellings and stray
     /// modifier bits collide, the Win bit distinguishes).
-    /// Play/Pause, Abort-playback and Abort-record stay exempt,
-    /// matching the launcher side's dual-use policy for those
-    /// chords. `entries` is `(vk, modifier, enabled)` per stored
+    /// Play/Pause and Abort-playback stay exempt, matching the
+    /// launcher side's dual-use policy for those chords.
+    /// Abort-record is exempt only while it shares the
+    /// Abort-playback chord (that same dual use); a distinct
+    /// Abort-record chord conflicts like Record, whether this
+    /// dialog moves Abort-record onto an entry or moves
+    /// Abort-playback away and strands a distinct Abort-record
+    /// on one. `entries` is `(vk, modifier, enabled)` per stored
     /// launcher entry, as currently persisted.
     pub fn validate_launcher_entry_conflicts(
         &self,
@@ -394,6 +401,55 @@ impl SettingsDraft {
             }) {
                 return Err(HotkeyConflict { message, field });
             }
+        }
+        // Distinct Abort-record (see the doc comment): reject a
+        // change that leaves it on an enabled entry's chord. A
+        // stored distinct Abort-record already on the chord is a
+        // pre-existing conflict and stays saveable while
+        // untouched; a stored chord shared with Abort-playback
+        // was dual use, so stranding it by moving Abort-playback
+        // away is a new conflict and rejects on that field.
+        let stored_rec =
+            HotkeyChord::from_settings(settings.abort_rec_key, settings.abort_rec_key_mod);
+        let stored_abort_play =
+            HotkeyChord::from_settings(settings.abort_play_key, settings.abort_play_key_mod);
+        let rec_unchanged = canonical_hotkey_vk(self.abort_rec.vk)
+            == canonical_hotkey_vk(stored_rec.vk)
+            && self.abort_rec.mods.canonical() == stored_rec.mods.canonical();
+        let preexisting = rec_unchanged
+            && !hotkey_chords_collide(
+                stored_rec.vk,
+                stored_rec.mods,
+                stored_abort_play.vk,
+                stored_abort_play.mods,
+            );
+        if !preexisting
+            && !hotkey_chords_collide(
+                self.abort_rec.vk,
+                self.abort_rec.mods,
+                self.abort_play.vk,
+                self.abort_play.mods,
+            )
+            && entries.iter().any(|&(vk, modifier, enabled)| {
+                enabled
+                    && hotkey_chords_collide(
+                        vk,
+                        HotkeyModifiers(modifier),
+                        self.abort_rec.vk,
+                        self.abort_rec.mods,
+                    )
+            })
+        {
+            return Err(HotkeyConflict {
+                message: "Sorry, you can't assign the same hotkey to 'Abort record' and \
+                          an enabled launcher entry. Choose a different hotkey, or \
+                          change or disable the launcher entry first.",
+                field: if rec_unchanged {
+                    SettingsErrorField::AbortPlayHotkey
+                } else {
+                    SettingsErrorField::AbortRecHotkey
+                },
+            });
         }
         Ok(())
     }
@@ -3156,6 +3212,45 @@ mod tests {
         assert!(d
             .validate_launcher_entry_conflicts(&stored, [entry])
             .is_err());
+
+        // Abort-record moved onto the entry while it differs from
+        // Abort-playback: no dual use covers it, and the entry
+        // would hold the stop-recording chord. Reject on that
+        // field. Moving Abort-playback onto the same chord too
+        // restores the shared dual-use spelling and stays allowed.
+        let mut d = SettingsDraft::from_settings(&s);
+        d.abort_rec = chord(0x71, HotkeyModifiers::CONTROL);
+        let err = d
+            .validate_launcher_entry_conflicts(&s, [entry])
+            .unwrap_err();
+        assert_eq!(err.field, SettingsErrorField::AbortRecHotkey);
+        assert!(err.message.contains("'Abort record'"), "{}", err.message);
+        d.abort_play = chord(0x71, HotkeyModifiers::CONTROL);
+        assert!(d.validate_launcher_entry_conflicts(&s, [entry]).is_ok());
+
+        // Entry on the shared Ctrl+Q dual-use chord: moving only
+        // Abort-playback away strands Abort-record distinct on
+        // the entry's chord — that change rejects too, on the
+        // field that moved.
+        let shared_entry = (0x51, HotkeyModifiers::CONTROL.0, true);
+        let mut d = SettingsDraft::from_settings(&s);
+        d.abort_play = chord(0x55, HotkeyModifiers::CONTROL);
+        let err = d
+            .validate_launcher_entry_conflicts(&s, [shared_entry])
+            .unwrap_err();
+        assert_eq!(err.field, SettingsErrorField::AbortPlayHotkey);
+        assert!(err.message.contains("'Abort record'"), "{}", err.message);
+
+        // A stored distinct Abort-record already on the entry's
+        // chord does not wedge unrelated edits while untouched.
+        let mut stored = Settings::default();
+        stored.abort_rec_key = 0x71;
+        stored.abort_rec_key_mod = HotkeyModifiers::CONTROL;
+        let mut d = SettingsDraft::from_settings(&stored);
+        d.spy_mode = !d.spy_mode;
+        assert!(d
+            .validate_launcher_entry_conflicts(&stored, [entry])
+            .is_ok());
     }
 
     #[test]
