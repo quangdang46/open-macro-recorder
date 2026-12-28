@@ -7,6 +7,24 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-29 (merged head
+  74109b56, targeted green `-j1` flock Xvfb on merged
+  head: ui lib repeat_ 15/0, app lib schtasks_xml
+  11/0; slice-level fail-first both): the Windows
+  scheduler drift probe never judged `RestartOnFailure`,
+  so a task edited to retry a failed start kept reading
+  current and could fire long after the picked time;
+  a complete in-schema policy now re-registers at
+  startup, absence/incomplete still trusts the marker.
+  A stored REPEAT count (or random upper limit) of 0
+  was rejected on untouched OK although playback
+  honours it; the stored zero now survives, newly
+  entered zeros still reject. Residuals: schtasks
+  AllowHardTerminate/Priority/AllowStartOnDemand
+  unjudged, regex off-on toggle cycle spelling
+  hypothesis unverified, real Windows/macOS/desktop
+  DOC-20; maintainer decisions, glyph/halftone oracle.
+
+- Two more audit slices merged 2026-12-29 (merged head
   0846de68, targeted green `-j1` flock Xvfb on merged
   head: ui lib regex_toggle 2/0, app lib schtasks_xml
   10/0; slice-level fail-first both): toggling regex on
