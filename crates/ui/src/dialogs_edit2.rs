@@ -413,13 +413,17 @@ const SLINT_STATE_MAXIMIZE: i32 = 0;
 const SLINT_STATE_MINIMIZE: i32 = 1;
 const SLINT_STATE_NORMAL: i32 = 2;
 
-/// Stored `MoveWindowCommand.state` -> dialog radio (C#
-/// `EditMoveWndForm_Load`: 2->Maximize, 1->Minimize, else Normal).
+/// Stored `MoveWindowCommand.state` -> dialog radio: 2->Maximize,
+/// 1->Minimize, 0->Normal. A stored value outside 0..=2 names no
+/// radio, so it shows no selection (-1) instead of Normal:
+/// showing Normal made an untouched OK write Normal back,
+/// turning the unknown value into a real move/resize.
 fn stored_state_to_dialog(state: i32) -> i32 {
     match state {
         2 => SLINT_STATE_MAXIMIZE,
         1 => SLINT_STATE_MINIMIZE,
-        _ => SLINT_STATE_NORMAL,
+        0 => SLINT_STATE_NORMAL,
+        _ => -1,
     }
 }
 
@@ -1152,7 +1156,8 @@ impl WindowTitleDraft {
 pub struct MoveWndDraft {
     pub window_title_text: String,
     pub treat_as_regex: bool,
-    /// `.slint` `window-state`: 0 maximize, 1 minimize, 2 normal.
+    /// `.slint` `window-state`: 0 maximize, 1 minimize, 2 normal,
+    /// -1 no selection (stored state outside 0..=2).
     pub window_state: i32,
     pub x_text: String,
     pub y_text: String,
@@ -1315,7 +1320,16 @@ impl MoveWndDraft {
             openrecorder_engine::command::MoveWindowDialogFields {
                 window_caption: caption.stored,
                 treat_as_regex: self.treat_as_regex,
-                state: dialog_state_to_stored(self.window_state),
+                // No selection (-1) is how load shows a stored
+                // state outside 0..=2; keep that value verbatim
+                // while it is untouched instead of writing Normal
+                // over it. Picking a radio opts back into the
+                // radio -> stored mapping.
+                state: if (0..=2).contains(&self.window_state) {
+                    dialog_state_to_stored(self.window_state)
+                } else {
+                    prev.state
+                },
                 // Wrapping edges, like the file parser: edited
                 // fields are clamped (±100000 / 0..=100000), but a
                 // preserved or fallback stored component can sit at
@@ -4562,10 +4576,69 @@ mod tests {
         assert_eq!(stored_state_to_dialog(2), 0);
         assert_eq!(stored_state_to_dialog(1), 1);
         assert_eq!(stored_state_to_dialog(0), 2);
-        assert_eq!(stored_state_to_dialog(9), 2);
+        // Out-of-range stored state shows no selection, not Normal.
+        assert_eq!(stored_state_to_dialog(9), -1);
         assert_eq!(dialog_state_to_stored(0), 2);
         assert_eq!(dialog_state_to_stored(1), 1);
         assert_eq!(dialog_state_to_stored(2), 0);
+    }
+
+    #[test]
+    fn move_wnd_out_of_range_state_survives_untouched_ok() {
+        // A stored state outside 0..=2 names no radio. Showing it
+        // as Normal and writing Normal back on an untouched OK
+        // turned the unknown value into a real move/resize and
+        // lost it with no undo entry. It shows no selection
+        // instead, an untouched (or caption-only) OK keeps the
+        // stored value and rect verbatim, and picking a radio
+        // writes exactly that state.
+        for stored in [9, 3, -1, i32::MIN, i32::MAX] {
+            let cmd = shared(MoveWindowCommand {
+                window_caption: "w".into(),
+                treat_as_regex: false,
+                state: stored,
+                rect: Rect::new(10, 20, 110, 120),
+            });
+            let mut d = MoveWndDraft::load(&*lock_command(&cmd).unwrap()).unwrap();
+            assert_eq!(d.window_state, -1, "stored {stored}");
+            d.window_title_text = "renamed".into();
+            d.commit(&cmd).unwrap();
+            assert!(
+                matches!(
+                    fields(&cmd),
+                    EditDialogFields::MoveWindow(ref f)
+                        if f.state == stored && f.rect == Rect::new(10, 20, 110, 120)
+                ),
+                "stored {stored} must survive an untouched OK"
+            );
+        }
+        // Picking a radio opts back into writing that state.
+        let cmd = shared(MoveWindowCommand {
+            window_caption: "w".into(),
+            treat_as_regex: false,
+            state: 9,
+            rect: Rect::new(10, 20, 110, 120),
+        });
+        let mut d = MoveWndDraft::load(&*lock_command(&cmd).unwrap()).unwrap();
+        d.window_state = 1; // minimize radio
+        d.commit(&cmd).unwrap();
+        assert!(matches!(
+            fields(&cmd),
+            EditDialogFields::MoveWindow(ref f) if f.state == 1
+        ));
+        let cmd = shared(MoveWindowCommand {
+            window_caption: "w".into(),
+            treat_as_regex: false,
+            state: -5,
+            rect: Rect::new(10, 20, 110, 120),
+        });
+        let mut d = MoveWndDraft::load(&*lock_command(&cmd).unwrap()).unwrap();
+        d.window_state = 2; // normal radio
+        d.commit(&cmd).unwrap();
+        assert!(matches!(
+            fields(&cmd),
+            EditDialogFields::MoveWindow(ref f) if f.state == 0
+        ));
     }
 
     #[test]
