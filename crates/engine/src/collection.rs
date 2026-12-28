@@ -545,9 +545,9 @@ fn resolve_play_macro_path(path: &str, base_dir: Option<&Path>) -> PathBuf {
             // spelled `sub\child.mcr/` ahead of its translated
             // sibling), then `\` -> `/` for a Windows-authored
             // `sub\child.mcr` on Unix and that spelling's heal
-            // (`sub\child.mcr\`). A directory spelling never reaches
-            // its heal: it names a real entry as spelled, so it
-            // stays a directory and inlines nothing.
+            // (`sub\child.mcr\`). Only a regular file anchors (see
+            // below), so a directory spelling anchors nothing and
+            // the CWD fallback decides.
             let unquoted = crate::macro_path::unquote_pasted_path(path);
             let mut spellings: Vec<std::borrow::Cow<'_, str>> =
                 vec![std::borrow::Cow::Borrowed(path)];
@@ -576,8 +576,14 @@ fn resolve_play_macro_path(path: &str, base_dir: Option<&Path>) -> PathBuf {
                 // Verbatim `Path` throughout: a non-UTF-8 anchor
                 // folder still names its sibling child, instead of
                 // falling back to a same-named CWD file (or silently
-                // dropping the child when the CWD has none).
-                if std::fs::symlink_metadata(&candidate).is_ok() {
+                // dropping the child when the CWD has none). Only a
+                // regular file anchors (following symlinks): a
+                // directory, dangling link or device beside the
+                // parent can never be read as a macro, so it must
+                // not shadow a real child reachable from the CWD —
+                // the fallback applies whenever no such *file*
+                // exists beside the parent.
+                if std::fs::metadata(&candidate).is_ok_and(|m| m.is_file()) {
                     return candidate;
                 }
             }
@@ -2625,6 +2631,45 @@ mod poison_tests {
         c.add(play("linkfile.mcr/"));
         assert_eq!(c.len(), 2, "{:?}", c.to_lines());
         assert!(c.label_index("inner#ext1#1\0").is_some());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Regression: a non-file entry beside the parent (a directory,
+    /// a dangling symlink, a symlink to a directory or device)
+    /// anchored the relative path even though it can never be read
+    /// as a macro, so a real child reachable from the CWD was
+    /// silently shadowed and never played. Anchoring is documented
+    /// to apply when a *file* exists beside the parent, with the
+    /// CWD spelling as fallback otherwise — a directory or dangling
+    /// link is not that file. A regular file (or a symlink to one)
+    /// beside the parent still anchors.
+    #[cfg(unix)]
+    #[test]
+    fn play_macro_non_file_beside_parent_does_not_shadow_cwd_fallback() {
+        let root = anchor_temp_dir("nonfile-shadow");
+        let home = root.join("home");
+        std::fs::create_dir_all(home.join("dir.mcr")).unwrap();
+        std::os::unix::fs::symlink(home.join("gone.mcr"), home.join("dangling.mcr")).unwrap();
+        std::os::unix::fs::symlink(home.join("dir.mcr"), home.join("linkdir.mcr")).unwrap();
+        std::os::unix::fs::symlink("/dev/null", home.join("device.mcr")).unwrap();
+        write_macro(&home.join("real.mcr"), "LABEL : inner\n");
+        std::os::unix::fs::symlink(home.join("real.mcr"), home.join("linkfile.mcr")).unwrap();
+
+        for spelling in ["dir.mcr", "dangling.mcr", "linkdir.mcr", "device.mcr"] {
+            assert_eq!(
+                resolve_play_macro_path(spelling, Some(&home)),
+                PathBuf::from(spelling),
+                "{spelling:?} must fall back to the CWD spelling"
+            );
+        }
+        for spelling in ["real.mcr", "linkfile.mcr"] {
+            assert_eq!(
+                resolve_play_macro_path(spelling, Some(&home)),
+                home.join(spelling),
+                "{spelling:?} must anchor beside the parent"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&root);
     }
