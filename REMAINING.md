@@ -7,6 +7,30 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-28 (merged head
+  12c44f78, targeted green `-j1` flock on merged head:
+  engine lib mapper_/capture_pairing/type_text_/fake-portal
+  55/0; slice-level fail-first both): Wayland portal
+  recording emitted every key/button release
+  unconditionally, so a press held before activation,
+  pressed while paused, or dropped while the cursor was
+  unknown landed in the macro as an orphan up once any
+  other press recorded; the portal mapper now owns the
+  shared capture pairing plus the accepting gate and
+  clears pairing on deactivation. TYPE TEXT via clipboard
+  evaluated its text producer after clearing the
+  clipboard, so a producer failure (bad TYPE DATE format,
+  environment value read as a date format) destroyed the
+  user's previous clipboard for a command that typed
+  nothing; the snapshot is now restored before the
+  original error propagates. Residuals: gate race parity
+  with X11 (pause between mapper and handler checks),
+  press delivered then deactivation while held leaves a
+  dangling down, panic after the clipboard write still
+  leaves typed text unrestored, real
+  compositor/Windows/macOS/desktop DOC-20; maintainer
+  decisions, glyph/halftone oracle.
+
+- Two more audit slices merged 2026-12-28 (merged head
   da622052, targeted green `-j1` flock on merged head:
   engine lib 3/0; slice-level fail-first both):
   "Ignore timeouts entirely" zeroed only the speed
