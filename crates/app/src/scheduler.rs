@@ -9789,7 +9789,8 @@ fn schtasks_apply_all_gate(spec_current: bool, disabled: bool, mismatch: bool) -
 
 /// Whether the installed task's XML provably differs from `m`'s
 /// current spec (see the section comment). Only fields that parse
-/// cleanly can prove a difference: the action command/arguments,
+/// cleanly can prove a difference: the principal's logon type /
+/// run level, the action command/arguments,
 /// the trigger kind, the start-boundary wall time (full date for
 /// OneTime, against the recorded boundary when there is one), the
 /// weekly day set and week interval, the monthly day/month sets,
@@ -9818,6 +9819,31 @@ fn schtasks_xml_mismatch(
     // whatever else differs.
     if schtasks_xml_disabled(xml) {
         return false;
+    }
+
+    // Principal: registration always creates `/it` + `/rl
+    // HIGHEST` (interactive token, highest run level — see
+    // `schtasks_create_argv_at`). A present-and-different value
+    // is foreign: another logon type (`S4U`, `Password`, …)
+    // fires the macro in a non-interactive session where it
+    // cannot inject into the user's desktop, and
+    // `LeastPrivilege` cannot inject into elevated windows —
+    // both while the marker still reads applied. Only a real
+    // `Principals` section proves it (a fragment without one,
+    // an absent element, or an empty/unreadable value stays
+    // unknown, like every other field), and any principal
+    // carrying a foreign value counts: registration creates
+    // exactly one.
+    if let Some(principals) = xml_element_inner(xml, "Principals") {
+        let foreign = |tag: &str, want: &str| {
+            xml_all_element_texts(principals, tag)
+                .iter()
+                .flatten()
+                .any(|text| !text.trim().is_empty() && !text.trim().eq_ignore_ascii_case(want))
+        };
+        if foreign("LogonType", "InteractiveToken") || foreign("RunLevel", "HighestAvailable") {
+            return true;
+        }
     }
 
     // Action: `/tr "<exe>" "<file>" /a /c` lands as Command=<exe>,
@@ -25505,6 +25531,56 @@ mod tests {
         )
         .replace("<Enabled>true</Enabled>", "<Enabled>false</Enabled>");
         assert!(!verdict(&disabled, &m), "disabled");
+    }
+
+    /// The principal registration always creates (`/it` +
+    /// `/rl HIGHEST`): interactive token, highest run level. A
+    /// task edited to another logon type runs the macro in a
+    /// non-interactive session where it cannot inject into the
+    /// user's desktop, and a least-privilege task cannot inject
+    /// into elevated windows — both while the marker reads
+    /// applied, so a present-and-different value is drift. An
+    /// absent element (a serialisation that omits it) and a
+    /// disabled task stay trusted, like every other field.
+    #[test]
+    fn schtasks_xml_mismatch_principal_drift() {
+        let exe = r"C:\Program Files\OpenMacroRecorder\openrecorder.exe";
+        let mut m = entry(Frequency::Daily);
+        m.file = r"C:\macros\test.mcr".into();
+        let doc = |principal: &str| {
+            format!(
+                "<Task><Triggers><CalendarTrigger>\
+                 <StartBoundary>2099-06-10T14:30:00</StartBoundary>\
+                 <ScheduleByDay><DaysInterval>1</DaysInterval></ScheduleByDay>\
+                 </CalendarTrigger></Triggers>\
+                 <Principals><Principal id=\"Author\">{principal}</Principal></Principals>\
+                 <Actions><Exec><Command>{exe}</Command>\
+                 <Arguments>&quot;C:\\macros\\test.mcr&quot; /a /c</Arguments>\
+                 </Exec></Actions></Task>"
+            )
+        };
+        let verdict = |xml: &str| schtasks_xml_mismatch(xml, &m, exe, None);
+        // The shape registration creates, and absent elements.
+        assert!(!verdict(&doc("<LogonType>InteractiveToken</LogonType>\
+             <RunLevel>HighestAvailable</RunLevel>")));
+        assert!(!verdict(&doc("<UserId>DOMAIN\\user</UserId>")));
+        assert!(!verdict(&doc("")));
+        // Non-interactive logon types: the macro fires where
+        // nobody can see or receive its input.
+        for logon in ["S4U", "Password", "InteractiveTokenOrPassword", "None"] {
+            assert!(
+                verdict(&doc(&format!("<LogonType>{logon}</LogonType>"))),
+                "logon type {logon}"
+            );
+        }
+        // Least privilege cannot drive elevated windows.
+        assert!(verdict(&doc("<RunLevel>LeastPrivilege</RunLevel>")));
+        // Disabled is user intent even with a foreign principal.
+        let disabled = doc("<LogonType>S4U</LogonType>").replace(
+            "</Task>",
+            "<Settings><Enabled>false</Enabled></Settings></Task>",
+        );
+        assert!(!verdict(&disabled), "disabled");
     }
 
     /// Real-world Task Scheduler XML variants (the shapes a
