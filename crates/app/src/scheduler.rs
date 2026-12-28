@@ -9417,10 +9417,19 @@ fn xml_element_text(xml: &str, tag: &str) -> Option<String> {
 /// All `<tag>` element texts in `xml`, in document order; an
 /// entry is `None` when that element's text is unknown.
 fn xml_all_element_texts(xml: &str, tag: &str) -> Vec<Option<String>> {
-    let mut texts = Vec::new();
+    xml_all_element_inners(xml, tag)
+        .into_iter()
+        .map(xml_inner_text)
+        .collect()
+}
+
+/// Inner XML of every `<tag>...</tag>` element in `xml`, in
+/// document order (a self-closing element has empty inner XML).
+fn xml_all_element_inners<'a>(xml: &'a str, tag: &str) -> Vec<&'a str> {
+    let mut inners = Vec::new();
     let mut rest = xml;
     while let Some(inner) = xml_element_inner(rest, tag) {
-        texts.push(xml_inner_text(inner));
+        inners.push(inner);
         // Advance past this element: its inner XML ends where
         // the close tag starts, so resume after that close tag.
         // `inner` is a subslice of `rest`; locate its end.
@@ -9447,7 +9456,7 @@ fn xml_all_element_texts(xml: &str, tag: &str) -> Vec<Option<String>> {
             break;
         }
     }
-    texts
+    inners
 }
 
 /// The character-data content of a leaf element's inner XML:
@@ -9905,8 +9914,9 @@ fn schtasks_xml_mismatch(
 /// the hourly repetition interval, the expiry bounds
 /// (`EndBoundary`, repetition `Duration`) registration never
 /// sets, the random delay / execution-time limits, the
-/// run-only-if-idle/network conditions and the
-/// multiple-instances policy (see below). A disabled
+/// run-only-if-idle/network conditions, the
+/// multiple-instances policy and the restart-on-failure
+/// policy (see below). A disabled
 /// task is user intent, like a deleted one, and
 /// is never drift — healing it with `/create /f` would silently
 /// re-enable it.
@@ -10271,6 +10281,47 @@ fn schtasks_xml_mismatch_for_user(
                     .any(|policy| text.eq_ignore_ascii_case(policy))
             })
         {
+            return true;
+        }
+    }
+
+    // Restart-on-failure policy. Registration never sets one
+    // (the create argv has no such option), so a task this app
+    // creates that fails to start — a start condition unmet,
+    // the action unable to launch — is simply dropped. A
+    // complete edited policy retries that firing at the
+    // stored interval up to the stored count, so the macro
+    // can fire long after the picked time while the marker
+    // reads applied. Both children must be present to specify
+    // a policy, and only the schema's ranges are judged
+    // (interval 1 minute..=31 days, count 1..=255): absent,
+    // incomplete, empty and unreadable values trust the
+    // marker, as does a fragment with no real `Settings`
+    // section. Any duplicate carrying a complete policy
+    // counts.
+    if let Some(settings_scope) = xml_element_inner(xml, "Settings") {
+        let restart_policy_set = xml_all_element_inners(settings_scope, "RestartOnFailure")
+            .iter()
+            .any(|policy| {
+                let interval_set = xml_all_element_texts(policy, "Interval")
+                    .iter()
+                    .flatten()
+                    .any(|text| {
+                        xml_duration_value(text).is_some_and(|(calendar, seconds)| {
+                            !calendar && (60.0..=31.0 * 86_400.0).contains(&seconds)
+                        })
+                    });
+                let count_set =
+                    xml_all_element_texts(policy, "Count")
+                        .iter()
+                        .flatten()
+                        .any(|text| {
+                            text.parse::<i64>()
+                                .is_ok_and(|count| (1..=255).contains(&count))
+                        });
+                interval_set && count_set
+            });
+        if restart_policy_set {
             return true;
         }
     }
@@ -25895,6 +25946,108 @@ mod tests {
         // Disabled stays user intent.
         let disabled = doc("<MultipleInstancesPolicy>Parallel</MultipleInstancesPolicy>")
             .replace("<Enabled>true</Enabled>", "<Enabled>false</Enabled>");
+        assert!(!verdict(&disabled, &m), "disabled");
+    }
+
+    /// Registration never sets a restart-on-failure policy
+    /// (the create argv has no such option), so a task this app
+    /// creates that fails to start — a start condition unmet,
+    /// the action unable to launch — is simply dropped. An
+    /// edited `RestartOnFailure` retries that firing at the
+    /// stored interval, so the macro can fire long after the
+    /// picked time while the marker reads applied. Only a
+    /// complete in-schema policy (both children, interval
+    /// 1 minute..=31 days, count 1..=255) is judged: absent,
+    /// incomplete, empty and unreadable values trust the
+    /// marker, as does a fragment with no real `Settings`
+    /// section.
+    #[test]
+    fn schtasks_xml_restart_on_failure_is_drift_checked() {
+        let exe = r"C:\Program Files\OpenMacroRecorder\openrecorder.exe";
+        let mut m = entry(Frequency::Daily);
+        m.file = r"C:\macros\test.mcr".into();
+        let doc = |settings: &str| {
+            format!(
+                "<Task><Triggers><CalendarTrigger>\
+                 <StartBoundary>2099-06-10T14:30:00</StartBoundary>\
+                 <ScheduleByDay><DaysInterval>1</DaysInterval></ScheduleByDay>\
+                 </CalendarTrigger></Triggers>\
+                 <Settings><Enabled>true</Enabled>{settings}</Settings>\
+                 <Actions><Exec><Command>{exe}</Command>\
+                 <Arguments>&quot;C:\\macros\\test.mcr&quot; /a /c</Arguments>\
+                 </Exec></Actions></Task>"
+            )
+        };
+        let verdict = |xml: &str, m: &ScheduledMacro| schtasks_xml_mismatch(xml, m, exe, None);
+
+        // Self-created shapes read current: the policy absent,
+        // and incomplete / inert / unreadable spellings the
+        // service does not store as an active policy.
+        for settings in [
+            "",
+            "<RestartOnFailure/>",
+            "<RestartOnFailure></RestartOnFailure>",
+            "<RestartOnFailure><Interval>PT1M</Interval></RestartOnFailure>",
+            "<RestartOnFailure><Count>3</Count></RestartOnFailure>",
+            "<RestartOnFailure><Interval>PT0S</Interval>\
+             <Count>3</Count></RestartOnFailure>",
+            "<RestartOnFailure><Interval>PT30S</Interval>\
+             <Count>3</Count></RestartOnFailure>",
+            "<RestartOnFailure><Interval>P32D</Interval>\
+             <Count>3</Count></RestartOnFailure>",
+            "<RestartOnFailure><Interval>garbage</Interval>\
+             <Count>3</Count></RestartOnFailure>",
+            "<RestartOnFailure><Interval>PT1M</Interval>\
+             <Count>0</Count></RestartOnFailure>",
+            "<RestartOnFailure><Interval>PT1M</Interval>\
+             <Count>256</Count></RestartOnFailure>",
+            "<RestartOnFailure><Interval>PT1M</Interval>\
+             <Count>garbage</Count></RestartOnFailure>",
+            "<!-- <RestartOnFailure><Interval>PT1M</Interval>\
+             <Count>3</Count></RestartOnFailure> -->",
+        ] {
+            assert!(!verdict(&doc(settings), &m), "settings {settings}");
+        }
+        // Quoted outside Settings, or with no Settings section
+        // at all, the element is not the task's policy.
+        let outside = doc("").replace(
+            "</Task>",
+            "<RegistrationInfo><RestartOnFailure>\
+             <Interval>PT1M</Interval><Count>3</Count>\
+             </RestartOnFailure></RegistrationInfo></Task>",
+        );
+        assert!(!verdict(&outside, &m), "outside Settings");
+        let no_settings = doc("<RestartOnFailure><Interval>PT1M</Interval>\
+             <Count>3</Count></RestartOnFailure>")
+        .replace("<Settings>", "<RegistrationInfo>")
+        .replace("</Settings>", "</RegistrationInfo>");
+        assert!(!verdict(&no_settings, &m), "no Settings section");
+
+        // A complete policy is drift, at either schema bound,
+        // in either child order — including a duplicate element
+        // hiding behind an incomplete one.
+        for settings in [
+            "<RestartOnFailure><Interval>PT1M</Interval>\
+             <Count>1</Count></RestartOnFailure>",
+            "<RestartOnFailure><Interval>PT10M</Interval>\
+             <Count>3</Count></RestartOnFailure>",
+            "<RestartOnFailure><Count>255</Count>\
+             <Interval>P31D</Interval></RestartOnFailure>",
+            "<t:RestartOnFailure><t:Interval>PT1M</t:Interval>\
+             <t:Count>3</t:Count></t:RestartOnFailure>",
+            "<RestartOnFailure><Interval><![CDATA[PT1M]]></Interval>\
+             <Count><![CDATA[3]]></Count></RestartOnFailure>",
+            "<RestartOnFailure><Interval>PT1M</Interval></RestartOnFailure>\
+             <RestartOnFailure><Interval>PT1M</Interval>\
+             <Count>3</Count></RestartOnFailure>",
+        ] {
+            assert!(verdict(&doc(settings), &m), "settings {settings}");
+        }
+
+        // Disabled stays user intent.
+        let disabled = doc("<RestartOnFailure><Interval>PT1M</Interval>\
+             <Count>3</Count></RestartOnFailure>")
+        .replace("<Enabled>true</Enabled>", "<Enabled>false</Enabled>");
         assert!(!verdict(&disabled, &m), "disabled");
     }
 
