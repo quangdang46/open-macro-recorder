@@ -450,9 +450,23 @@ const MAX_MESSAGE_DISPLAY_CHARS: usize = 16_384;
 const MAX_PROMPT_TITLE_CHARS: usize = 96;
 
 /// Integer prompt answer: the GUI numeric field's grammar + clamp
-/// (0..=100000), falling back to the engine default on invalid text.
+/// (0..=100000), falling back to the engine default on invalid
+/// text. The only integer prompt is REPEAT prompt-for-count,
+/// where 0 repeats deliberately skips the loop, so a typed
+/// negative or a fraction truncating to 0 is invalid — never the
+/// clamped 0. OK rejects it outright ([`int_answer_valid`]);
+/// this fallback is the caption-X read-back, reverting to the
+/// default like the GUI prompt's dismiss.
 fn parse_int_answer(raw: &str, default_value: i32) -> i32 {
-    eng::parse_updown_int(raw, 0, 100_000).unwrap_or(default_value)
+    eng::parse_updown_int_zero_is_value(raw, 100_000).unwrap_or(default_value)
+}
+
+/// Whether an integer prompt's OK may accept the typed text —
+/// the GUI prompt's OK validation: garbage, a typed negative or
+/// a fraction truncating to 0 keep the dialog open instead of
+/// silently becoming 0 repeats; an explicit 0 still skips.
+fn int_answer_valid(raw: &str) -> bool {
+    eng::parse_updown_int_zero_is_value(raw, 100_000).is_some()
 }
 
 /// Estimated wrapped line count of `text` at
@@ -901,9 +915,11 @@ impl PromptService {
             // PromptForm Integer — parse + clamp like the specified
             // NumericUpDown (Min=0, Max=100000) with the GUI field's
             // text grammar, so a count typed into a compiled macro
-            // resolves as it would in the GUI; an unparsable entry
-            // falls back to the engine default like an unanswered
-            // headless prompt.
+            // resolves as it would in the GUI; an invalid entry
+            // (incl. a negative / fraction-to-zero, which must not
+            // become the deliberate 0 repeats) falls back to the
+            // engine default on this read-any-close path — OK
+            // rejects it before closing instead.
             2 => PromptReply::Int(parse_int_answer(
                 dlg.get_int_text().as_ref(),
                 match fallback {
@@ -973,6 +989,21 @@ impl PromptService {
             let weak = dlg.as_weak();
             dlg.on_answered(move |affirmative| {
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    // Integer prompt OK validation, like the GUI
+                    // prompt: an invalid count (garbage, negative,
+                    // fraction truncating to 0) keeps the dialog
+                    // open for correction instead of silently
+                    // becoming 0 repeats; the caption X still
+                    // read-backs the default.
+                    if mode == 2 && affirmative {
+                        let valid = weak
+                            .upgrade()
+                            .map(|d| int_answer_valid(d.get_int_text().as_ref()))
+                            .unwrap_or(true);
+                        if !valid {
+                            return;
+                        }
+                    }
                     let answer = match mode {
                         1 => PromptReply::Yes(affirmative),
                         _ => weak
@@ -1363,22 +1394,29 @@ mod tests {
     }
 
     /// `answer_for` clamps like the specified NumericUpDown (0..=100000) and
-    /// falls back to the engine default on unparsable input.
+    /// falls back to the engine default on invalid input.
     #[test]
     fn int_answer_parse_and_clamp() {
         assert_eq!(parse_int_answer("42", 7), 42);
+        // Explicit 0 is deliberate: zero repeats, skip the loop.
+        assert_eq!(parse_int_answer("0", 7), 0);
         assert_eq!(parse_int_answer("100001", 7), 100_000);
-        assert_eq!(parse_int_answer("-5", 7), 0);
-        // GUI-field grammar: separators, fraction, trailing sign and
-        // past-i32 magnitudes parse + clamp instead of reverting to
-        // the default (the old plain `i32` parse did).
+        // A typed negative or fraction truncating to 0 must not
+        // silently become the deliberate 0 repeats: OK rejects it
+        // (dialog stays open) and the caption-X read-back reverts
+        // to the default.
+        for bad in ["-5", "-1", "0.5", "-0.5", "5-", "", "abc", "1e3"] {
+            assert!(!int_answer_valid(bad), "input {bad:?}");
+            assert_eq!(parse_int_answer(bad, 7), 7, "input {bad:?}");
+        }
+        // GUI-field grammar: separators, fraction and past-i32
+        // magnitudes parse + clamp instead of reverting to the
+        // default (the old plain `i32` parse did).
         assert_eq!(parse_int_answer("1,000", 7), 1_000);
         assert_eq!(parse_int_answer("2.9", 7), 2);
-        assert_eq!(parse_int_answer("5-", 7), 0);
         assert_eq!(parse_int_answer("9999999999", 7), 100_000);
-        assert_eq!(parse_int_answer("", 7), 7);
-        assert_eq!(parse_int_answer("abc", 7), 7);
-        assert_eq!(parse_int_answer("1e3", 7), 7);
+        assert!(int_answer_valid("0"));
+        assert!(int_answer_valid("2.9"));
     }
 
     /// APP-10: the centring size must match `runner_prompt.slint`

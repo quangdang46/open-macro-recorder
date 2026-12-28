@@ -180,14 +180,42 @@ fn parse_yes_no(line: &str) -> bool {
     matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes")
 }
 
-/// `PromptForm` Integer mode clamps to its `NumericUpDown` range
-/// (Min=0, Max=100000); an empty line keeps the engine default and an
-/// unparsable line falls back to it too, like an unanswered headless
-/// prompt. The text grammar is the GUI field's
-/// ([`crate::command::parse_updown_int`]) so a count typed here
-/// resolves exactly as it would in the GUI or compiled runner.
-fn parse_prompt_int(line: &str, default_value: i32) -> i32 {
-    crate::command::parse_updown_int(line, 0, 100_000).unwrap_or(default_value)
+/// `PromptForm` Integer mode (the REPEAT prompt-for-count, the
+/// only caller) clamps to its `NumericUpDown` range (Min=0,
+/// Max=100000); an empty line keeps the engine default. The text
+/// grammar is the GUI field's
+/// ([`crate::command::parse_updown_int_zero_is_value`]) so a count
+/// typed here resolves exactly as it would in the GUI or compiled
+/// runner: 0 repeats is a deliberate value (skip the loop), so a
+/// typed negative or a fraction truncating to 0 is invalid
+/// (`None` — the caller re-prompts) instead of silently skipping
+/// the loop, like unparsable text.
+fn parse_prompt_int(line: &str, default_value: i32) -> Option<i32> {
+    if line
+        .trim_matches(crate::command::is_dotnet_white)
+        .is_empty()
+    {
+        return Some(default_value);
+    }
+    crate::command::parse_updown_int_zero_is_value(line, 100_000)
+}
+
+/// Terminal REPEAT prompt loop: re-prompt on an invalid count
+/// (negative / fraction-to-zero / unparsable) like the GUI prompt
+/// keeping its dialog open; EOF keeps the engine default, like a
+/// dismissed dialog. Injected `stdin` for tests.
+fn prompt_int_from(stdin: &mut dyn BufRead, text: &str, default_value: i32) -> i32 {
+    loop {
+        match read_prompt_line(&format!("{text} [{default_value}]: "), stdin) {
+            None => return default_value,
+            Some(line) => match parse_prompt_int(&line, default_value) {
+                Some(value) => return value,
+                None => {
+                    let _ = writeln!(std::io::stderr().lock(), "Invalid number.");
+                }
+            },
+        }
+    }
 }
 
 impl PlatformHost for HeadlessHost {
@@ -2809,19 +2837,17 @@ impl PlaybackHost for HeadlessHost {
         read_prompt_line(&format!("{text} "), &mut lock).unwrap_or_default()
     }
 
-    /// `PromptForm` Integer mode — on a terminal read one line and
-    /// parse + clamp it (0..=100000, like the specified `NumericUpDown`);
-    /// empty / unparsable / non-TTY keeps `default_value`.
+    /// `PromptForm` Integer mode — on a terminal read lines until
+    /// a valid count (0..=100000, like the specified
+    /// `NumericUpDown`); empty / EOF / non-TTY keeps
+    /// `default_value`, an invalid count re-prompts.
     fn prompt_int(&self, text: &str, default_value: i32) -> i32 {
         if !terminal_stdin() {
             return default_value;
         }
         let stdin = std::io::stdin();
         let mut lock = stdin.lock();
-        match read_prompt_line(&format!("{text} [{default_value}]: "), &mut lock) {
-            Some(line) => parse_prompt_int(&line, default_value),
-            None => default_value,
-        }
+        prompt_int_from(&mut lock, text, default_value)
     }
 
     /// `RunOnUiThread(action) => action()` — there is no UI thread.
@@ -2964,31 +2990,52 @@ mod tests {
 
     #[test]
     fn prompt_int_parsing_and_clamping() {
-        assert_eq!(parse_prompt_int("42", 7), 42);
-        assert_eq!(parse_prompt_int("0", 7), 0);
-        // Empty line keeps the default (C# NumericUpDown keeps Value).
-        assert_eq!(parse_prompt_int("", 7), 7);
-        assert_eq!(parse_prompt_int("   ", 7), 7);
+        assert_eq!(parse_prompt_int("42", 7), Some(42));
+        // Explicit 0 is deliberate: zero repeats, skip the loop.
+        assert_eq!(parse_prompt_int("0", 7), Some(0));
+        // Empty line keeps the default (NumericUpDown keeps Value).
+        assert_eq!(parse_prompt_int("", 7), Some(7));
+        assert_eq!(parse_prompt_int("   ", 7), Some(7));
         // PromptForm NumericUpDown range 0..=100000.
-        assert_eq!(parse_prompt_int("100001", 7), 100_000);
-        assert_eq!(parse_prompt_int("-5", 7), 0);
+        assert_eq!(parse_prompt_int("100001", 7), Some(100_000));
+        // A typed negative or fraction truncating to 0 must not
+        // silently become the deliberate 0 repeats — invalid, so
+        // the terminal prompt asks again (GUI/runner reject too).
+        for bad in ["-5", "-1", "0.5", "-0.5", "5-"] {
+            assert_eq!(parse_prompt_int(bad, 7), None, "input {bad:?}");
+        }
         // Same text grammar as the GUI prompt's numeric field:
         // thousands separators, a fractional part (truncated toward
-        // zero), a trailing sign, and magnitudes past i32 all parse
-        // and clamp instead of silently reverting to the default —
-        // a REPEAT count typed the same way must resolve the same in
+        // zero) and magnitudes past i32 all parse and clamp — a
+        // REPEAT count typed the same way must resolve the same in
         // the GUI, the compiled runner and this terminal prompt.
-        assert_eq!(parse_prompt_int("1,000", 7), 1_000);
-        assert_eq!(parse_prompt_int("2.9", 7), 2);
-        assert_eq!(parse_prompt_int("5-", 7), 0);
-        assert_eq!(parse_prompt_int("9999999999", 7), 100_000);
-        assert_eq!(parse_prompt_int("99999999999999999999", 7), 100_000);
+        assert_eq!(parse_prompt_int("1,000", 7), Some(1_000));
+        assert_eq!(parse_prompt_int("2.9", 7), Some(2));
+        assert_eq!(parse_prompt_int("9999999999", 7), Some(100_000));
+        assert_eq!(parse_prompt_int("99999999999999999999", 7), Some(100_000));
         // Past the numeric field's decimal range the text is invalid
-        // and the previous/default value stands, like the GUI.
-        assert_eq!(parse_prompt_int("79228162514264337593543950336", 7), 7);
-        assert_eq!(parse_prompt_int("abc", 7), 7);
-        assert_eq!(parse_prompt_int("12x", 7), 7);
-        assert_eq!(parse_prompt_int("1e3", 7), 7);
+        // and the prompt asks again, like the GUI.
+        assert_eq!(parse_prompt_int("79228162514264337593543950336", 7), None);
+        assert_eq!(parse_prompt_int("abc", 7), None);
+        assert_eq!(parse_prompt_int("12x", 7), None);
+        assert_eq!(parse_prompt_int("1e3", 7), None);
+    }
+
+    #[test]
+    fn prompt_int_reprompts_until_valid_count() {
+        // Invalid counts ask again instead of becoming 0 repeats;
+        // the first valid count wins.
+        let mut input: &[u8] = b"-5\n0.5\nabc\n3\n";
+        assert_eq!(prompt_int_from(&mut input, "count?", 1), 3);
+        // Explicit 0 still means zero repeats.
+        let mut input: &[u8] = b"0\n";
+        assert_eq!(prompt_int_from(&mut input, "count?", 1), 0);
+        // Empty line and EOF (even after an invalid count) keep
+        // the default, like a dismissed dialog.
+        let mut input: &[u8] = b"\n";
+        assert_eq!(prompt_int_from(&mut input, "count?", 1), 1);
+        let mut input: &[u8] = b"-5\n";
+        assert_eq!(prompt_int_from(&mut input, "count?", 1), 1);
     }
 
     #[test]
