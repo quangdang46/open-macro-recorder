@@ -7,6 +7,24 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-28 (merged head
+  a5ace3d0, targeted green `-j1` flock on merged head:
+  engine lib paste_ 29/0, app scheduler 217/0;
+  slice-level fail-first both): TYPE TEXT/DATE/ENV and
+  PASTE re-pressed a macro-held 'V' after the Ctrl+V
+  chord, typing a stray `v` (or a second paste under
+  held Ctrl); a held 'V' now stays released with a
+  warn-once. A commented-out crontab job line beside
+  an active one counted as disabled intent and blocked
+  every startup heal forever (duplicate blocks never
+  deduped, stale spec never installed); disabled now
+  requires no active job line left in any complete
+  block, awk heal guard mirrored. Residuals: awk
+  commented-shape broader than Rust probe, partial
+  hourly comment-out healed back, real Windows/macOS/
+  desktop DOC-20; maintainer decisions, glyph/halftone
+  oracle.
+
+- Two more audit slices merged 2026-12-28 (merged head
   19f69b34, targeted green `-j1` flock on merged head:
   ui lib undo/redo 74/0 Xvfb, engine lib settings_store
   166/0; slice-level fail-first both): a single-row
