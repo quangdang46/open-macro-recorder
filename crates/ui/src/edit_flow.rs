@@ -4814,9 +4814,13 @@ impl AppState {
     /// `OnCut` — copy then `DeleteSelected`, but only when the copy
     /// actually landed on the clipboard (see [`Self::copy`]): deleting
     /// after a failed copy would leave the rows nowhere pasteable.
-    pub fn cut(&mut self) {
+    /// Returns whether the copy landed (and the rows were deleted).
+    pub fn cut(&mut self) -> bool {
         if self.copy() {
             self.delete_selected(false);
+            true
+        } else {
+            false
         }
     }
 
@@ -6839,13 +6843,41 @@ impl AppState {
                 MenuOutcome::Handled
             }
             "edit.edit-selected" => self.edit_selected(),
+            // A copy/cut whose clipboard write never landed (another
+            // process holds the clipboard, or overwrote it during
+            // the read-back) must say so, like a paste abort:
+            // silently returning `Handled` left the user pasting
+            // the previous clipboard contents elsewhere believing
+            // the rows were copied, and a failed cut (rows kept,
+            // by design) looked like a dead command. No selection
+            // stays a silent no-op.
             "edit.cut" => {
-                self.cut();
-                MenuOutcome::Handled
+                if self.selection.is_empty() || self.cut() {
+                    MenuOutcome::Handled
+                } else {
+                    MenuOutcome::Notify(NotifyMsg::boxed(
+                        "The selected commands were not cut: the clipboard \
+                         could not be updated (another application may be \
+                         holding it). The previous clipboard contents were \
+                         left unchanged.",
+                        "Cut",
+                        NotifyIcon::Warning,
+                    ))
+                }
             }
             "edit.copy" => {
-                self.copy();
-                MenuOutcome::Handled
+                if self.selection.is_empty() || self.copy() {
+                    MenuOutcome::Handled
+                } else {
+                    MenuOutcome::Notify(NotifyMsg::boxed(
+                        "The selected commands were not copied: the clipboard \
+                         could not be updated (another application may be \
+                         holding it). The previous clipboard contents were \
+                         left unchanged.",
+                        "Copy",
+                        NotifyIcon::Warning,
+                    ))
+                }
             }
             "edit.paste" => self.paste(),
             "edit.move-up" => self.move_selected(-1),
@@ -8958,6 +8990,73 @@ mod tests {
             host.clipboard_get_text().as_deref(),
             Some("previous clipboard")
         );
+    }
+
+    #[test]
+    fn failed_copy_and_cut_notify_instead_of_silent_noop() {
+        // A copy that never lands (another process holds the
+        // clipboard) used to return `Handled` silently: the user
+        // then pasted the PREVIOUS clipboard contents elsewhere
+        // believing the rows were copied, and a failed cut looked
+        // like a dead command. Both must tell the user, like a
+        // paste abort does; a copy/cut with no selection stays a
+        // silent no-op, and a landed copy stays `Handled`.
+        use openrecorder_engine::PlatformHost;
+        struct ContendedHost {
+            text: Mutex<String>,
+        }
+        impl PlatformHost for ContendedHost {
+            fn clipboard_get_text(&self) -> Option<String> {
+                Some(self.text.lock().unwrap().clone())
+            }
+            fn clipboard_set_text(&self, text: &str) {
+                *self.text.lock().unwrap() = text.to_string();
+            }
+            fn clipboard_wait_for_free(&self) -> bool {
+                false
+            }
+        }
+        let host = Arc::new(ContendedHost {
+            text: Mutex::new("previous clipboard".to_string()),
+        });
+        let mut state = state_with_commands(&["DELAY : 100", "COMMENT : hi"]);
+        state.set_clipboard_host(host.clone());
+        state.set_selection(&[0]);
+        match state.menu_action("edit.copy") {
+            MenuOutcome::Notify(msg) => {
+                assert!(msg.text.contains("not copied"), "msg: {}", msg.text);
+                assert_eq!(msg.title.as_deref(), Some("Copy"));
+            }
+            _ => panic!("failed copy must notify the user"),
+        }
+        match state.menu_action("edit.cut") {
+            MenuOutcome::Notify(msg) => {
+                assert!(msg.text.contains("not cut"), "msg: {}", msg.text);
+                assert_eq!(msg.title.as_deref(), Some("Cut"));
+            }
+            _ => panic!("failed cut must notify the user"),
+        }
+        assert_eq!(names(&state), vec!["DELAY", "COMMENT"], "cut keeps rows");
+        assert_eq!(
+            host.clipboard_get_text().as_deref(),
+            Some("previous clipboard")
+        );
+        // No selection: still a silent no-op, no dialog.
+        state.set_selection(&[]);
+        assert!(matches!(
+            state.menu_action("edit.copy"),
+            MenuOutcome::Handled
+        ));
+        assert!(matches!(
+            state.menu_action("edit.cut"),
+            MenuOutcome::Handled
+        ));
+        // Landed copy/cut: Handled, no dialog.
+        let mut ok = state_with_commands(&["DELAY : 100", "COMMENT : hi"]);
+        ok.set_selection(&[0]);
+        assert!(matches!(ok.menu_action("edit.copy"), MenuOutcome::Handled));
+        assert!(matches!(ok.menu_action("edit.cut"), MenuOutcome::Handled));
+        assert_eq!(names(&ok), vec!["COMMENT"]);
     }
 
     #[test]
@@ -15135,7 +15234,9 @@ mod tests {
                         state.set_current_index(sel.first().copied());
                     }
                     1 => state.delete_selected(false),
-                    2 => state.cut(),
+                    2 => {
+                        state.cut();
+                    }
                     3 => { state.copy(); }
                     4 => { state.paste(); }
                     5 => { let _ = state.move_selected(if rnd() % 2 == 0 { -1 } else { 1 }); }
