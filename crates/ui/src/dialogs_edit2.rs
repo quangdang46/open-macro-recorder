@@ -103,11 +103,13 @@ use crate::dialogs_edit1::{
     caption_trailing_colon_preservable, escaped_trailing_colon_preservable, multiline_text,
     notify_reject_focus, preserved_caption_field, preserved_path_field,
     preserved_single_line_field, preserved_trimmed_field, process_combo_index_for_text,
+    process_combo_refresh_index,
     process_names_for_dialog, raw_trailing_colon_preservable, reject_caption_nul,
     reject_caption_unrepresentable, reject_escaped_field_unrepresentable,
     reject_escaped_last_field_unrepresentable, reject_field_separator, reject_last_field_separator,
     reject_unmatchable_regex, single_line_text, window_combo_index_for_text,
-    window_titles_for_dialog, DialogReject, EditDialogHooks, FocusField, NotifyRequest,
+    window_combo_refresh_index, window_titles_for_dialog, DialogReject, EditDialogHooks,
+    FocusField, NotifyRequest,
 };
 /// `BaseEditIfForm` chrome texts — re-exported from `dialogs_edit3`
 /// (same C# base form).
@@ -2380,6 +2382,7 @@ pub fn open_edit_close_window(
     {
         let weak = form.as_weak();
         let host = host.clone();
+        let loaded_treat_as_regex = draft.treat_as_regex;
         form.on_refresh_list(move || {
             crate::dialog_shell::guard_dialog_action(|| {
                 if let Some(f) = weak.upgrade() {
@@ -2387,9 +2390,10 @@ pub fn open_edit_close_window(
                         return;
                     }
                     let titles = window_titles_for_dialog(&*host);
-                    let idx = window_combo_index_for_text(
+                    let idx = window_combo_refresh_index(
                         &titles,
                         &f.get_window_title_text(),
+                        loaded_treat_as_regex,
                         f.get_treat_as_regex(),
                     );
                     f.set_window_titles(string_model(titles));
@@ -2428,6 +2432,7 @@ pub fn open_edit_switch_to_window(
     {
         let weak = form.as_weak();
         let host = host.clone();
+        let loaded_treat_as_regex = draft.treat_as_regex;
         form.on_refresh_list(move || {
             crate::dialog_shell::guard_dialog_action(|| {
                 if let Some(f) = weak.upgrade() {
@@ -2435,9 +2440,10 @@ pub fn open_edit_switch_to_window(
                         return;
                     }
                     let titles = window_titles_for_dialog(&*host);
-                    let idx = window_combo_index_for_text(
+                    let idx = window_combo_refresh_index(
                         &titles,
                         &f.get_window_title_text(),
+                        loaded_treat_as_regex,
                         f.get_treat_as_regex(),
                     );
                     f.set_window_titles(string_model(titles));
@@ -2475,6 +2481,7 @@ pub fn open_edit_if_window_exists(
     {
         let weak = form.as_weak();
         let host = host.clone();
+        let loaded_treat_as_regex = draft.treat_as_regex;
         form.on_refresh_list(move || {
             crate::dialog_shell::guard_dialog_action(|| {
                 if let Some(f) = weak.upgrade() {
@@ -2482,9 +2489,10 @@ pub fn open_edit_if_window_exists(
                         return;
                     }
                     let titles = window_titles_for_dialog(&*host);
-                    let idx = window_combo_index_for_text(
+                    let idx = window_combo_refresh_index(
                         &titles,
                         &f.get_window_title_text(),
+                        loaded_treat_as_regex,
                         f.get_treat_as_regex(),
                     );
                     f.set_window_titles(string_model(titles));
@@ -2522,6 +2530,7 @@ pub fn open_edit_if_wnd_in_focus(
     {
         let weak = form.as_weak();
         let host = host.clone();
+        let loaded_treat_as_regex = draft.treat_as_regex;
         form.on_refresh_list(move || {
             crate::dialog_shell::guard_dialog_action(|| {
                 if let Some(f) = weak.upgrade() {
@@ -2529,9 +2538,10 @@ pub fn open_edit_if_wnd_in_focus(
                         return;
                     }
                     let titles = window_titles_for_dialog(&*host);
-                    let idx = window_combo_index_for_text(
+                    let idx = window_combo_refresh_index(
                         &titles,
                         &f.get_window_title_text(),
+                        loaded_treat_as_regex,
                         f.get_treat_as_regex(),
                     );
                     f.set_window_titles(string_model(titles));
@@ -2588,6 +2598,7 @@ pub fn open_edit_move_wnd(
     {
         let weak = form.as_weak();
         let host = host.clone();
+        let loaded_treat_as_regex = draft.treat_as_regex;
         form.on_refresh_list(move || {
             crate::dialog_shell::guard_dialog_action(|| {
                 if let Some(f) = weak.upgrade() {
@@ -2595,9 +2606,10 @@ pub fn open_edit_move_wnd(
                         return;
                     }
                     let titles = window_titles_for_dialog(&*host);
-                    let idx = window_combo_index_for_text(
+                    let idx = window_combo_refresh_index(
                         &titles,
                         &f.get_window_title_text(),
+                        loaded_treat_as_regex,
                         f.get_treat_as_regex(),
                     );
                     f.set_window_titles(string_model(titles));
@@ -2671,6 +2683,7 @@ pub fn open_edit_if_process(
     {
         let weak = form.as_weak();
         let host = host.clone();
+        let loaded_treat_as_regex = draft.treat_as_regex;
         form.on_refresh_list(move || {
             crate::dialog_shell::guard_dialog_action(|| {
                 if let Some(f) = weak.upgrade() {
@@ -2678,9 +2691,10 @@ pub fn open_edit_if_process(
                         return;
                     }
                     let names = process_names_for_dialog(&*host);
-                    let idx = process_combo_index_for_text(
+                    let idx = process_combo_refresh_index(
                         &names,
                         &f.get_process_name_text(),
+                        loaded_treat_as_regex,
                         f.get_treat_as_regex(),
                     );
                     f.set_process_names(string_model(names));
