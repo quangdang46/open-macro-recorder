@@ -2418,6 +2418,107 @@ mod tests {
         );
     }
 
+    /// An untouched Settings OK through the real form (seed, show,
+    /// pump the `changed` handlers, read back, commit) must keep
+    /// every stored value the dialog can represent, including the
+    /// unusual combinations no single control shows faithfully:
+    /// auto-close checked while auto-play is off (the coupling
+    /// handler clears it on a user toggle, never on seed),
+    /// pause-on-mouse checked while input blocking disables its
+    /// box, mouse-recording options set while mouse recording is
+    /// off, relative-coords and offsets both on, ignore-timeouts
+    /// with the speed slider disabled at its slowest end
+    /// (speed 0), infinite playbacks (0), the scale spin at both
+    /// bounds, an unbound chord still carrying modifiers, alias
+    /// and boundary VK spellings, and the fields the dialog does
+    /// not edit at all (toolbars, update check, maximized flag,
+    /// window geometry) riding through the commit candidate.
+    #[test]
+    fn settings_form_untouched_ok_preserves_unusual_values() {
+        crate::ui_test_harness::run_on_ui_thread(
+            settings_form_untouched_ok_preserves_unusual_values_body,
+        );
+    }
+
+    fn settings_form_untouched_ok_preserves_unusual_values_body() {
+        use slint::ComponentHandle as _;
+        fn pump() {
+            for _ in 0..5 {
+                slint::platform::update_timers_and_animations();
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            slint::platform::update_timers_and_animations();
+        }
+        let cases = [
+            Settings {
+                auto_play_shell_open: false,
+                auto_close_shell_open: true,
+                disable_startup_screen: true,
+                play_rec_forms_on_the_right: true,
+                hide_recording_confirmation: true,
+                ui_scale_percent: 50,
+                enable_mouse_recording: false,
+                enable_keyboard_recording: false,
+                spy_mode: true,
+                record_mouse_moves: false,
+                record_relative_mouse_coords: true,
+                record_mouse_offsets: true,
+                invert_mouse_buttons: true,
+                hide_play_wnd: true,
+                block_input_on_playback: true,
+                pause_on_mouse: true,
+                dont_restore_mouse_position_after_playback: true,
+                playback_ignore_timeouts: true,
+                playback_speed: 0,
+                number_of_playbacks: 0,
+                pause_play_key: 0,
+                pause_play_key_mod: HotkeyModifiers::CONTROL,
+                abort_play_key: 160,
+                abort_play_key_mod: HotkeyModifiers::SHIFT | HotkeyModifiers::WIN,
+                record_key: 19,
+                record_key_mod: HotkeyModifiers::ALT,
+                abort_rec_key: 255,
+                abort_rec_key_mod: HotkeyModifiers(15),
+                step_by_step_play_key: 1,
+                step_by_step_play_key_mod: HotkeyModifiers::NONE,
+                standart_toolbar: false,
+                insert_toolbar: false,
+                check_for_updates: false,
+                start_maximized: true,
+                window_top: 12345,
+                window_left: 23456,
+                window_width: 32767,
+                window_height: 1,
+                ..Default::default()
+            },
+            Settings {
+                auto_play_shell_open: true,
+                auto_close_shell_open: false,
+                ui_scale_percent: 300,
+                playback_speed: 9,
+                number_of_playbacks: 99999,
+                window_top: 0,
+                window_left: 0,
+                window_width: 1,
+                window_height: 32767,
+                ..Default::default()
+            },
+        ];
+        for s in cases {
+            let form = SettingsForm::new().unwrap();
+            load_settings_form(&form, &s);
+            form.show().unwrap();
+            pump();
+            let mut back = s.clone();
+            settings_draft_from_form(&form).commit(&mut back).unwrap();
+            form.hide().unwrap();
+            assert_eq!(
+                serde_json::to_string(&s).unwrap(),
+                serde_json::to_string(&back).unwrap()
+            );
+        }
+    }
+
     #[test]
     fn ui_scale_percent_commits_clamped_and_rejects_garbage() {
         // Typed values clamp to 50..=300 on OK; garbage text rejects
