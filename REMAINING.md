@@ -8168,6 +8168,24 @@ evidence from the named platform before it is marked done.
   Residuals: real desktop/hotkey behaviour DOC-20;
   maintainer decisions, glyph/halftone oracle.
 
+- One more audit slice merged 2026-12-28 (merged head
+  a866c901, targeted green `-j1` flock Xvfb on merged
+  head: ui lib launcher-conflict 3/0; slice-level
+  fail-first): Abort-record was exempt from launcher
+  hotkey conflicts unconditionally because it shares
+  Abort-playback's default chord; once moved to a
+  distinct chord, an enabled launcher entry could take
+  it with no warning and the stop-recording hotkey
+  silently never fired. A distinct Abort-record chord
+  now conflicts like Record/Step in both directions
+  (entry edit/enable and Settings moves, including
+  stranding it by moving Abort-playback away); the
+  shared dual-use chord stays allowed. Residuals:
+  stored entries already on a distinct Abort-record
+  chord warn once at startup rather than unregister,
+  real desktop hotkey behaviour DOC-20; maintainer
+  decisions, glyph/halftone oracle.
+
 ## Hard platform limits (documented, not bugs)
 
 - Wayland: window operations, `block_input`, any-input and
