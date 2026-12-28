@@ -305,6 +305,26 @@ fn preserved_updown(
     updown_value(text, min, max, field)
 }
 
+/// [`preserved_updown`] for a field whose minimum is 0 and
+/// where 0 is a deliberate value (the image similarity's
+/// near-exact tolerance): edited negative or sub-1-fraction
+/// text rejects instead of clamping/truncating into that 0,
+/// while an untouched out-of-range stored value still
+/// survives and over-max still clamps.
+fn preserved_updown_zero_is_value(
+    text: &str,
+    max: i32,
+    field: &'static str,
+    stored: Option<i32>,
+) -> Result<i32, DialogReject> {
+    if let Some(stored) = stored {
+        if !(0..=max).contains(&stored) && updown_text_value(text) == Some(stored) {
+            return Ok(stored);
+        }
+    }
+    crate::dialogs_edit1::parse_clamped_zero_is_value(text, max as i64, field).map(|v| v as i32)
+}
+
 /// Colour twin of [`preserved_updown`]: a stored colour above
 /// `0xFFFFFF` loads as its verbatim hex text, which the typed-input
 /// gate rejects — so an untouched OK (or one editing only X/Y, the
@@ -1415,9 +1435,8 @@ impl FindImageDraft {
             });
         }
         // Parse before mutating — rejected save leaves cmd untouched.
-        let similarity = preserved_updown(
+        let similarity = preserved_updown_zero_is_value(
             &self.similarity_text,
-            0,
             SIMILARITY_MAX,
             "Similarity",
             self.stored_similarity.or(Some(cmd.similarity)),
@@ -1604,9 +1623,8 @@ impl IfImageDraft {
         Ok(IfImageDialogFields {
             image_bytes: self.image_bytes.clone(),
             position_mouse_to_img: self.position_mouse,
-            similarity: preserved_updown(
+            similarity: preserved_updown_zero_is_value(
                 &self.similarity_text,
-                0,
                 SIMILARITY_MAX,
                 "Similarity",
                 stored_similarity,
@@ -4360,8 +4378,10 @@ mod tests {
         assert_eq!(out2.similarity, 100);
         d.similarity_text = "-7".into();
         let mut out2 = FindImageCommand::default();
-        d.apply_to(&mut out2).unwrap();
-        assert_eq!(out2.similarity, 0);
+        assert_eq!(
+            d.apply_to(&mut out2),
+            Err(DialogReject::InvalidNumber("Similarity"))
+        );
 
         // IF IMAGE shares `ImageRegionFields` + `numSimilarity`.
         let cmd = IfImageCommand {
@@ -4385,6 +4405,69 @@ mod tests {
         d.apply_to(&mut out).unwrap();
         assert_eq!(out.similarity, -3, "untouched stored similarity kept");
         assert_eq!(out.search_region, Some(Rect::new(0, 0, 99_999, 5)));
+    }
+
+    #[test]
+    fn similarity_negative_or_sub_one_fraction_rejects_instead_of_zero() {
+        // Similarity 0 is the deliberate near-exact tolerance, so
+        // a typed negative clamping to 0 (or a fraction in (0, 1)
+        // truncating to 0) silently tightened the match instead
+        // of rejecting like garbage — in both image dialogs.
+        // Explicit 0 still saves, fractions at or above 1 still
+        // truncate, over-max still clamps, and an untouched
+        // out-of-range stored similarity still survives.
+        let bytes = test_bmp();
+        let cmd = FindImageCommand {
+            image_bytes: Some(bytes.clone()),
+            foreground_window_only: false,
+            similarity: 10,
+            search_region: None,
+        };
+        for bad in ["-7", "0.5"] {
+            let mut d = FindImageDraft::load(&cmd);
+            d.similarity_text = bad.into();
+            let mut out = FindImageCommand {
+                image_bytes: Some(bytes.clone()),
+                foreground_window_only: false,
+                similarity: 10,
+                search_region: None,
+            };
+            assert_eq!(
+                d.apply_to(&mut out),
+                Err(DialogReject::InvalidNumber("Similarity")),
+                "input {bad:?}"
+            );
+            assert_eq!(out.similarity, 10);
+        }
+        let mut d = FindImageDraft::load(&cmd);
+        d.similarity_text = "0".into();
+        assert_eq!(d.build().unwrap().similarity, 0);
+        d.similarity_text = "12.9".into();
+        assert_eq!(d.build().unwrap().similarity, 12);
+        d.similarity_text = "151".into();
+        assert_eq!(d.build().unwrap().similarity, 100);
+
+        let cmd = IfImageCommand {
+            image_bytes: Some(bytes),
+            position_mouse_to_img: false,
+            similarity: -3,
+            not_found: false,
+            search_region: None,
+        };
+        // Untouched stored -3 survives; editing it to a different
+        // negative rejects instead of clamping to 0.
+        let mut d = IfImageDraft::load(&cmd);
+        assert_eq!(d.build().unwrap().similarity, -3);
+        d.similarity_text = "-7".into();
+        assert_eq!(
+            d.build().map(|c| c.similarity),
+            Err(DialogReject::InvalidNumber("Similarity"))
+        );
+        d.similarity_text = "0.5".into();
+        assert_eq!(
+            d.build().map(|c| c.similarity),
+            Err(DialogReject::InvalidNumber("Similarity"))
+        );
     }
 
     #[test]
