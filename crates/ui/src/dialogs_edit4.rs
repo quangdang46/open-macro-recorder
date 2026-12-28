@@ -6888,7 +6888,10 @@ mod tests {
         )
         .unwrap();
         // Production code only (the tests register dummy callbacks).
-        let src = src.split("#[cfg(test)]").next().unwrap();
+        // Split on the test module, not the first `#[cfg(test)]`:
+        // a test-only helper above the production code would
+        // otherwise truncate the pin to the file header.
+        let src = src.split("#[cfg(test)]\nmod tests").next().unwrap();
         // 13 OK + 3 Test + 3 Help + browse + URL Test + min + max
         // + code-editor Cancel + X = 25 guarded sites.
         assert_eq!(

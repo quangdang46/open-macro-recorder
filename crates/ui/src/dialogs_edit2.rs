@@ -6321,7 +6321,10 @@ mod tests {
         )
         .unwrap();
         // Production code only (the tests above call the guard too).
-        let src = src.split("#[cfg(test)]").next().unwrap();
+        // Split on the test module, not the first `#[cfg(test)]`:
+        // a test-only helper above the production code would
+        // otherwise truncate the pin to the file header.
+        let src = src.split("#[cfg(test)]\nmod tests").next().unwrap();
         // 4 IF Test + browse open/write-back (2) + Test launch +
         // 6 refresh + title-picked + get-size = 15 guarded sites.
         assert_eq!(
