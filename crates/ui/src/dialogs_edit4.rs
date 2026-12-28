@@ -1683,7 +1683,10 @@ impl RepeatDraft {
     /// prompt > clipboard > random order. Show that effective mode:
     /// picking a different radio here made the dialog describe a
     /// mode playback never runs, and an unchanged OK then silently
-    /// rewrote the command to that other mode.
+    /// rewrote the command to that other mode. While that radio
+    /// stays selected, [`RepeatDraft::apply`] keeps the stored
+    /// flag combination verbatim instead of clearing the flags
+    /// the radio group cannot show.
     pub fn load(cmd: &dyn MacroCommand) -> Option<Self> {
         let EditDialogFields::Repeat(f) = cmd.edit_dialog_fields()? else {
             return None;
@@ -1794,6 +1797,40 @@ impl RepeatDraft {
                 },
             });
         }
+        // The radio group shows only the effective mode playback
+        // resolves (prompt > clipboard > random), so a stored
+        // combination of several flags cannot be displayed.
+        // While the selected radio still names that effective
+        // mode, keep the stored flags verbatim: writing back
+        // only the shown mode silently cleared the others on an
+        // untouched OK (or one editing only the prompt text),
+        // dirtying a no-op edit and losing them with no undo
+        // entry, like the other dialogs' out-of-range
+        // preservation. Picking a different radio opts back
+        // into the single-mode write.
+        let prev_effective_mode = if prev.prompt_number_repeats {
+            1
+        } else if prev.clipboard_number_repeats {
+            2
+        } else if prev.random_number_repeats {
+            3
+        } else {
+            0
+        };
+        let (prompt_number_repeats, clipboard_number_repeats, random_number_repeats) =
+            if self.repeat_mode == prev_effective_mode {
+                (
+                    prev.prompt_number_repeats,
+                    prev.clipboard_number_repeats,
+                    prev.random_number_repeats,
+                )
+            } else {
+                (
+                    self.repeat_mode == 1,
+                    self.repeat_mode == 2,
+                    self.repeat_mode == 3,
+                )
+            };
         // Prompt text is a raw middle field: a trailing separator
         // or a tail mimicking the random flag/upper limit pair
         // corrupts it (and flips the mode) on reload, whatever
@@ -1801,9 +1838,11 @@ impl RepeatDraft {
         let prompt = preserved_text_field(&prev.prompt_text, &self.prompt_text);
         // A preserved trailing " :" is carried by the writer's
         // sacrificial form while the random tail stays at its
-        // load defaults (random off, upper limit 0).
+        // load defaults (random off, upper limit 0) — judged on
+        // the flag actually written, which a preserved stored
+        // combination may keep set under another effective mode.
         let preservable = prompt.preserved
-            && self.repeat_mode != 3
+            && !random_number_repeats
             && random_upper_limit == 0
             && raw_trailing_colon_preservable(&prompt.stored);
         if prompt.needs_representability_check() && !preservable {
@@ -1811,10 +1850,10 @@ impl RepeatDraft {
         }
         cmd.apply_edit_dialog_fields(&EditDialogFields::Repeat(RepeatDialogFields {
             repeat_count,
-            prompt_number_repeats: self.repeat_mode == 1,
-            clipboard_number_repeats: self.repeat_mode == 2,
+            prompt_number_repeats,
+            clipboard_number_repeats,
             prompt_text: prompt.stored,
-            random_number_repeats: self.repeat_mode == 3,
+            random_number_repeats,
             random_repeats_upper_limit: random_upper_limit,
         }));
         Ok(())
@@ -5648,9 +5687,11 @@ mod tests {
 
         // Several mode flags at once (hand-edited file): the dialog
         // shows the mode playback actually resolves — prompt first,
-        // then clipboard, then random — so an unchanged OK keeps
-        // that effective mode instead of silently switching to
-        // another one. Saving still zeroes RepeatCount.
+        // then clipboard, then random — and an unchanged OK keeps
+        // the stored flag combination verbatim instead of silently
+        // clearing the flags the radio group cannot show (see
+        // `repeat_multiple_mode_flags_survive_untouched_ok`).
+        // Saving still zeroes RepeatCount.
         let mut cmd = RepeatCommand::new();
         cmd.repeat_count = 9;
         cmd.set_prompt_number_repeats(true);
@@ -5668,14 +5709,14 @@ mod tests {
             guard.edit_dialog_fields(),
             Some(EditDialogFields::Repeat(ref f))
                 if f.prompt_number_repeats
-                    && !f.clipboard_number_repeats
-                    && !f.random_number_repeats
+                    && f.clipboard_number_repeats
+                    && f.random_number_repeats
                     && f.repeat_count == 0 // setter zeroed it
                     && f.random_repeats_upper_limit == 42
         ));
         assert_eq!(
             guard.to_line(),
-            "REPEAT : 0 : 1 : 0 : Enter the number of iterations: : 0 : 42"
+            "REPEAT : 0 : 1 : 1 : Enter the number of iterations: : 1 : 42"
         );
         drop(guard);
 
@@ -5694,7 +5735,7 @@ mod tests {
             EditDialogFields::Repeat(ref f)
                 if f.clipboard_number_repeats
                     && !f.prompt_number_repeats
-                    && !f.random_number_repeats
+                    && f.random_number_repeats
                     && f.random_repeats_upper_limit == 7
         ));
     }
@@ -5754,6 +5795,52 @@ mod tests {
             .commit(&cmd),
             Err(DialogReject::Message(_))
         ));
+    }
+
+    #[test]
+    fn repeat_multiple_mode_flags_survive_untouched_ok() {
+        // A hand-edited file can set several mode flags at once;
+        // the loader carries them all and playback resolves one
+        // (prompt > clipboard > random). The radio group can only
+        // show that effective mode, so an untouched OK — or one
+        // editing only the prompt text — must not silently clear
+        // the other stored flags: that rewrote the serialized
+        // line (no-op edit reads dirty) and lost them with no
+        // undo entry. Picking a different radio still writes
+        // exactly that one mode.
+        let line = "REPEAT : 0 : 1 : 1 : How many? : 1 : 42";
+        let cmd = mcr::parse_commands(&format!("{line}\n")).unwrap().remove(0);
+        let mut d = RepeatDraft::load(&*lock_command(&cmd).unwrap()).unwrap();
+        assert_eq!(d.repeat_mode, 1);
+        d.commit(&cmd).unwrap();
+        assert_eq!(lock_command(&cmd).unwrap().to_line(), line);
+
+        d.prompt_text = "Iterations?".into();
+        d.commit(&cmd).unwrap();
+        assert_eq!(
+            lock_command(&cmd).unwrap().to_line(),
+            "REPEAT : 0 : 1 : 1 : Iterations? : 1 : 42"
+        );
+
+        // Switching the radio opts back into the single-mode write.
+        d.repeat_mode = 2;
+        d.commit(&cmd).unwrap();
+        assert!(matches!(
+            fields(&cmd),
+            EditDialogFields::Repeat(ref f)
+                if !f.prompt_number_repeats
+                    && f.clipboard_number_repeats
+                    && !f.random_number_repeats
+        ));
+
+        // Clipboard + random (no prompt): clipboard is effective
+        // and both flags survive an untouched OK.
+        let line = "REPEAT : 0 : 0 : 1 : How many? : 1 : 7";
+        let cmd = mcr::parse_commands(&format!("{line}\n")).unwrap().remove(0);
+        let d = RepeatDraft::load(&*lock_command(&cmd).unwrap()).unwrap();
+        assert_eq!(d.repeat_mode, 2);
+        d.commit(&cmd).unwrap();
+        assert_eq!(lock_command(&cmd).unwrap().to_line(), line);
     }
 
     #[test]
