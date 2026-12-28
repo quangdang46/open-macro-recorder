@@ -688,19 +688,32 @@ pub(crate) fn pin_open_file_argument_paths(
         .collect()
 }
 
-/// Spawn an `OPEN FILE` program detached — own session, stdio on
-/// `/dev/null`, never waited on or killed by playback, a reaper
-/// thread so it does not linger as a zombie — with `cwd` pinned
-/// as its working directory, like the Linux direct arm. A
+/// Spawn an `OPEN FILE` program detached — detached from the
+/// recorder's session/process group, stdio on `/dev/null`,
+/// never waited on or killed by playback, a reaper thread so
+/// it does not linger as a zombie — with `cwd` pinned as its
+/// working directory, like the Linux direct arm. A
 /// shebang-less text script retries through `/bin/sh` with its
-/// arguments intact (the `execvp` ENOEXEC fallback the elevated
-/// shell arm gets for free); a binary the kernel rejects with
-/// the same ENOEXEC (wrong architecture, foreign format) must
-/// not take that retry — the shell would parse it as script
-/// text and report a launch that never happened — so it
-/// surfaces as the spawn error, like the Linux arm's gate.
-/// Compiled on every Unix so the cwd pinning is unit-testable
-/// off-macOS; only the macOS arm calls it.
+/// arguments intact; a binary the kernel rejects with the
+/// same ENOEXEC (wrong architecture, foreign format) must not
+/// take that retry — the shell would parse it as script text
+/// and report a launch that never happened — so it surfaces
+/// as the spawn error, like the Linux arm's gate. That gate
+/// needs the exec failure itself, which `Command` cannot
+/// report here: with a `pre_exec` hook its forked child execs
+/// through `execvp`, whose POSIX ENOEXEC fallback hands the
+/// file to `/bin/sh` and spawns successfully, so the binary
+/// was shell-parsed and the checked launch reported success
+/// while nothing ran. `posix_spawnp` reports the exec failure
+/// itself (and still searches `PATH` for a bare name), like
+/// the Linux arm's spawn. Detach is a new session where
+/// `posix_spawn` offers one (Linux `POSIX_SPAWN_SETSID`);
+/// macOS `posix_spawn` has no setsid flag, so there the child
+/// gets its own process group instead — a terminal Ctrl-C /
+/// hangup aimed at the recorder's foreground group still
+/// cannot reach it. Compiled on every Unix so the cwd
+/// pinning and the ENOEXEC gate are unit-testable off-macOS;
+/// only the macOS arm calls it.
 #[cfg(unix)]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn spawn_open_file_program_detached(
@@ -713,25 +726,129 @@ pub(crate) fn spawn_open_file_program_detached(
         arguments: &[String],
         cwd: &std::path::Path,
     ) -> std::io::Result<()> {
-        use std::os::unix::process::CommandExt as _;
-        let mut cmd = std::process::Command::new(program);
-        cmd.args(arguments)
-            .current_dir(cwd)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
-        // SAFETY: setsid in the forked child before exec, so a
-        // Ctrl-C/SIGHUP aimed at the recorder cannot kill the
-        // launched program, like the Linux detached arms.
-        unsafe {
-            cmd.pre_exec(|| {
-                libc::setsid();
-                Ok(())
-            });
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let nul_error = || {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "launch argument contains a NUL character",
+            )
+        };
+        let mut c_argv: Vec<CString> = Vec::with_capacity(arguments.len() + 1);
+        c_argv.push(CString::new(program.as_bytes()).map_err(|_| nul_error())?);
+        for argument in arguments {
+            c_argv.push(CString::new(argument.as_bytes()).map_err(|_| nul_error())?);
         }
-        let mut child = cmd.spawn()?;
+        let c_cwd = CString::new(cwd.as_os_str().as_bytes()).map_err(|_| nul_error())?;
+        // Environment snapshot for `envp`: `environ` is not a
+        // portable symbol to extern on macOS, and the snapshot
+        // is the environment `Command` would have inherited.
+        let c_env: Vec<CString> = std::env::vars_os()
+            .filter_map(|(key, value)| {
+                let mut entry = key.as_bytes().to_vec();
+                entry.push(b'=');
+                entry.extend_from_slice(value.as_bytes());
+                CString::new(entry).ok()
+            })
+            .collect();
+        let mut argv_ptrs: Vec<*mut libc::c_char> =
+            c_argv.iter().map(|arg| arg.as_ptr() as *mut _).collect();
+        argv_ptrs.push(std::ptr::null_mut());
+        let mut env_ptrs: Vec<*mut libc::c_char> =
+            c_env.iter().map(|entry| entry.as_ptr() as *mut _).collect();
+        env_ptrs.push(std::ptr::null_mut());
+        #[cfg(target_os = "linux")]
+        let detach_flag = libc::POSIX_SPAWN_SETSID;
+        #[cfg(not(target_os = "linux"))]
+        let detach_flag = libc::POSIX_SPAWN_SETPGROUP;
+        // SAFETY: every pointer handed to libc below outlives
+        // the call (`c_argv`/`c_env`/`c_cwd` and the pointer
+        // vectors are owned here), and the attr/actions
+        // objects are initialised before use and destroyed on
+        // every path after; a nonzero return is the errno
+        // itself, including the exec failure `posix_spawnp`
+        // reports synchronously.
+        let pid = unsafe {
+            let mut attr = std::mem::MaybeUninit::<libc::posix_spawnattr_t>::uninit();
+            let rc = libc::posix_spawnattr_init(attr.as_mut_ptr());
+            if rc != 0 {
+                return Err(std::io::Error::from_raw_os_error(rc));
+            }
+            let mut actions = std::mem::MaybeUninit::<libc::posix_spawn_file_actions_t>::uninit();
+            let rc = libc::posix_spawn_file_actions_init(actions.as_mut_ptr());
+            if rc != 0 {
+                libc::posix_spawnattr_destroy(attr.as_mut_ptr());
+                return Err(std::io::Error::from_raw_os_error(rc));
+            }
+            let dev_null = c"/dev/null";
+            let mut rc = libc::posix_spawnattr_setflags(attr.as_mut_ptr(), detach_flag as _);
+            #[cfg(not(target_os = "linux"))]
+            if rc == 0 {
+                // Own process group (pgroup 0 = the child's
+                // pid): the detach macOS `posix_spawn` offers.
+                rc = libc::posix_spawnattr_setpgroup(attr.as_mut_ptr(), 0);
+            }
+            if rc == 0 {
+                rc = libc::posix_spawn_file_actions_addopen(
+                    actions.as_mut_ptr(),
+                    libc::STDIN_FILENO,
+                    dev_null.as_ptr(),
+                    libc::O_RDONLY,
+                    0,
+                );
+            }
+            if rc == 0 {
+                rc = libc::posix_spawn_file_actions_addopen(
+                    actions.as_mut_ptr(),
+                    libc::STDOUT_FILENO,
+                    dev_null.as_ptr(),
+                    libc::O_WRONLY,
+                    0,
+                );
+            }
+            if rc == 0 {
+                rc = libc::posix_spawn_file_actions_addopen(
+                    actions.as_mut_ptr(),
+                    libc::STDERR_FILENO,
+                    dev_null.as_ptr(),
+                    libc::O_WRONLY,
+                    0,
+                );
+            }
+            if rc == 0 {
+                rc = libc::posix_spawn_file_actions_addchdir_np(
+                    actions.as_mut_ptr(),
+                    c_cwd.as_ptr(),
+                );
+            }
+            let mut pid: libc::pid_t = 0;
+            if rc == 0 {
+                rc = libc::posix_spawnp(
+                    &mut pid,
+                    argv_ptrs[0],
+                    actions.as_ptr(),
+                    attr.as_ptr(),
+                    argv_ptrs.as_ptr(),
+                    env_ptrs.as_ptr(),
+                );
+            }
+            libc::posix_spawn_file_actions_destroy(actions.as_mut_ptr());
+            libc::posix_spawnattr_destroy(attr.as_mut_ptr());
+            if rc != 0 {
+                return Err(std::io::Error::from_raw_os_error(rc));
+            }
+            pid
+        };
         std::thread::spawn(move || {
-            let _ = child.wait();
+            let mut status: libc::c_int = 0;
+            // SAFETY: `pid` is our spawned child and `status`
+            // is a valid out-pointer; EINTR simply retries.
+            loop {
+                let rc = unsafe { libc::waitpid(pid, &mut status, 0) };
+                if rc >= 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                    break;
+                }
+            }
         });
         Ok(())
     }
@@ -1060,6 +1177,46 @@ mod tests {
         assert!(
             content.contains("relative-content"),
             "relative read missed the given directory: {content:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Regression: a binary the kernel rejects with ENOEXEC
+    /// (wrong architecture, foreign format, corrupted) must
+    /// surface as the spawn error, not be shell-parsed. The
+    /// `Command` spawn this used to go through searches with
+    /// `execvp`, whose POSIX ENOEXEC fallback hands the file to
+    /// `/bin/sh` as a script: the spawn reported success, the
+    /// shell exited 127 on the binary bytes, and the checked
+    /// launch (Test launch / playback warning queue) called a
+    /// program that never ran launched. The Linux arm already
+    /// avoids `execvp` for exactly this; the marker line after
+    /// the binary head proves the shell ran the file pre-fix.
+    #[cfg(unix)]
+    #[test]
+    fn spawn_open_file_program_detached_rejects_enoexec_binary() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "openrecorder-open-file-enoexec-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("shell-ran-this");
+        let program = dir.join("foreign-binary");
+        let mut bytes = b"\x7fELF\x00garbage\x00\x01\x02\n".to_vec();
+        bytes.extend_from_slice(format!("touch {}\n", marker.display()).as_bytes());
+        std::fs::write(&program, bytes).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let result = spawn_open_file_program_detached(program.to_str().unwrap(), &[], &dir);
+        assert_eq!(
+            result.map_err(|e| e.raw_os_error()),
+            Err(Some(libc::ENOEXEC)),
+            "an ENOEXEC binary must surface as a spawn error"
+        );
+        assert!(
+            !marker.exists(),
+            "the binary was shell-parsed instead of rejected"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
