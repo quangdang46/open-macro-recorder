@@ -9915,8 +9915,9 @@ fn schtasks_xml_mismatch(
 /// (`EndBoundary`, repetition `Duration`) registration never
 /// sets, the random delay / execution-time limits, the
 /// run-only-if-idle/network conditions, the
-/// multiple-instances policy and the restart-on-failure
-/// policy (see below). A disabled
+/// multiple-instances policy, the restart-on-failure
+/// policy and the termination / on-demand / volatile /
+/// remote-session / priority settings (see below). A disabled
 /// task is user intent, like a deleted one, and
 /// is never drift — healing it with `/create /f` would silently
 /// re-enable it.
@@ -10322,6 +10323,61 @@ fn schtasks_xml_mismatch_for_user(
                 interval_set && count_set
             });
         if restart_policy_set {
+            return true;
+        }
+    }
+
+    // Termination, on-demand, volatile, remote-session and
+    // priority settings. Registration never sets any of them
+    // (the create argv has no such options), so a task this
+    // app creates carries the service defaults: hard
+    // termination and on-demand start allowed, not volatile,
+    // allowed in a remote-app session, and priority 7. An
+    // edited non-default value changes what the user can do
+    // with the task while the marker reads applied —
+    // `AllowHardTerminate=false` leaves a runaway macro
+    // unstoppable from Task Scheduler when it ignores the
+    // close request, `AllowStartOnDemand=false` blocks the
+    // manual Run command, `Volatile=true` disables the task
+    // at the next Windows startup,
+    // `DisallowStartOnRemoteAppSession=true` suppresses
+    // firings in a remote-app session, and any other
+    // in-schema priority (0..=10) runs the macro above or
+    // below the registered CPU priority. Only those proven
+    // directions are judged: absent, default, empty,
+    // unreadable and out-of-schema values trust the marker,
+    // as does a fragment with no real `Settings` section.
+    // `IdleSettings` (only gates idle starts, and
+    // `RunOnlyIfIdle` itself is judged above) and
+    // `DeleteExpiredTaskAfter` (only acts after an expiry
+    // registration never sets, and an edited `EndBoundary`
+    // itself is judged above) are deliberately not judged.
+    // Any duplicate carrying a foreign value counts.
+    if let Some(settings_scope) = xml_element_inner(xml, "Settings") {
+        let boolean_is = |tag: &str, want_true: bool| {
+            xml_all_element_texts(settings_scope, tag)
+                .iter()
+                .flatten()
+                .any(|text| {
+                    if want_true {
+                        text.eq_ignore_ascii_case("true") || text == "1"
+                    } else {
+                        text.eq_ignore_ascii_case("false") || text == "0"
+                    }
+                })
+        };
+        if boolean_is("AllowHardTerminate", false)
+            || boolean_is("AllowStartOnDemand", false)
+            || boolean_is("Volatile", true)
+            || boolean_is("DisallowStartOnRemoteAppSession", true)
+            || xml_all_element_texts(settings_scope, "Priority")
+                .iter()
+                .flatten()
+                .any(|text| {
+                    text.parse::<i64>()
+                        .is_ok_and(|priority| (0..=10).contains(&priority) && priority != 7)
+                })
+        {
             return true;
         }
     }
@@ -26048,6 +26104,133 @@ mod tests {
         let disabled = doc("<RestartOnFailure><Interval>PT1M</Interval>\
              <Count>3</Count></RestartOnFailure>")
         .replace("<Enabled>true</Enabled>", "<Enabled>false</Enabled>");
+        assert!(!verdict(&disabled, &m), "disabled");
+    }
+
+    /// Registration never sets these settings either (the create
+    /// argv has no such options), so a task this app creates
+    /// carries the service defaults: hard termination and
+    /// on-demand start allowed, not volatile, allowed in a
+    /// remote-app session, and priority 7. An edited value
+    /// changes what the user can do with the task while the
+    /// marker reads applied — `AllowHardTerminate=false` leaves
+    /// a runaway macro unstoppable from Task Scheduler when it
+    /// ignores the close request, `AllowStartOnDemand=false`
+    /// blocks the manual Run command, `Volatile=true` disables
+    /// the task at the next Windows startup,
+    /// `DisallowStartOnRemoteAppSession=true` suppresses
+    /// firings in a remote-app session, and any other priority
+    /// runs the macro above or below the registered CPU
+    /// priority — so a present in-schema non-default value is
+    /// drift. Absent, empty and unreadable values trust the
+    /// marker, as does a fragment with no real `Settings`
+    /// section. `IdleSettings` (only gates idle starts, and
+    /// `RunOnlyIfIdle` itself is judged above) and
+    /// `DeleteExpiredTaskAfter` (only acts after an expiry
+    /// registration never sets, and an edited `EndBoundary`
+    /// itself is judged above) stay unjudged.
+    #[test]
+    fn schtasks_xml_termination_demand_and_priority_are_drift_checked() {
+        let exe = r"C:\Program Files\OpenMacroRecorder\openrecorder.exe";
+        let mut m = entry(Frequency::Daily);
+        m.file = r"C:\macros\test.mcr".into();
+        let doc = |settings: &str| {
+            format!(
+                "<Task><Triggers><CalendarTrigger>\
+                 <StartBoundary>2099-06-10T14:30:00</StartBoundary>\
+                 <ScheduleByDay><DaysInterval>1</DaysInterval></ScheduleByDay>\
+                 </CalendarTrigger></Triggers>\
+                 <Settings><Enabled>true</Enabled>{settings}</Settings>\
+                 <Actions><Exec><Command>{exe}</Command>\
+                 <Arguments>&quot;C:\\macros\\test.mcr&quot; /a /c</Arguments>\
+                 </Exec></Actions></Task>"
+            )
+        };
+        let verdict = |xml: &str, m: &ScheduledMacro| schtasks_xml_mismatch(xml, m, exe, None);
+
+        // Self-created shapes read current: every setting absent
+        // or at its materialised default in either boolean
+        // spelling, alongside empty/unreadable/out-of-schema
+        // values, a commented-out foreign value, and the
+        // deliberately unjudged idle/expiry settings.
+        for settings in [
+            "",
+            "<AllowHardTerminate>true</AllowHardTerminate>\
+             <AllowStartOnDemand>true</AllowStartOnDemand>\
+             <Volatile>false</Volatile>\
+             <DisallowStartOnRemoteAppSession>false\
+             </DisallowStartOnRemoteAppSession>\
+             <Priority>7</Priority>",
+            "<AllowHardTerminate>1</AllowHardTerminate>\
+             <AllowStartOnDemand> TRUE </AllowStartOnDemand>\
+             <Volatile>0</Volatile>\
+             <DisallowStartOnRemoteAppSession>0\
+             </DisallowStartOnRemoteAppSession>\
+             <Priority> 07 </Priority>",
+            "<AllowHardTerminate/>\
+             <AllowStartOnDemand>garbage</AllowStartOnDemand>\
+             <Volatile>garbage</Volatile>\
+             <Priority>garbage</Priority>",
+            "<Priority>11</Priority>",
+            "<Priority>-1</Priority>",
+            "<Priority/>",
+            "<!-- <AllowHardTerminate>false</AllowHardTerminate>\
+             <Priority>0</Priority> -->",
+            "<IdleSettings><StopOnIdleEnd>true</StopOnIdleEnd>\
+             <RestartOnIdle>false</RestartOnIdle></IdleSettings>\
+             <DeleteExpiredTaskAfter>PT0S</DeleteExpiredTaskAfter>\
+             <UseUnifiedSchedulingEngine>true\
+             </UseUnifiedSchedulingEngine>",
+        ] {
+            assert!(!verdict(&doc(settings), &m), "settings {settings}");
+        }
+        // Quoted outside Settings, or with no Settings section
+        // at all, the elements are not the task's settings.
+        let outside = doc("").replace(
+            "</Task>",
+            "<RegistrationInfo><AllowHardTerminate>false\
+             </AllowHardTerminate><Priority>0</Priority>\
+             </RegistrationInfo></Task>",
+        );
+        assert!(!verdict(&outside, &m), "outside Settings");
+        let no_settings = doc(
+            "<AllowStartOnDemand>false</AllowStartOnDemand>\
+             <Volatile>true</Volatile>",
+        )
+        .replace("<Settings>", "<RegistrationInfo>")
+        .replace("</Settings>", "</RegistrationInfo>");
+        assert!(!verdict(&no_settings, &m), "no Settings section");
+
+        // Every in-schema non-default value is drift — including
+        // a duplicate element hiding behind the default.
+        for settings in [
+            "<AllowHardTerminate>false</AllowHardTerminate>",
+            "<AllowHardTerminate>0</AllowHardTerminate>",
+            "<AllowHardTerminate> FALSE </AllowHardTerminate>",
+            "<AllowStartOnDemand>false</AllowStartOnDemand>",
+            "<AllowStartOnDemand>0</AllowStartOnDemand>",
+            "<Volatile>true</Volatile>",
+            "<Volatile>1</Volatile>",
+            "<DisallowStartOnRemoteAppSession>true\
+             </DisallowStartOnRemoteAppSession>",
+            "<DisallowStartOnRemoteAppSession>1\
+             </DisallowStartOnRemoteAppSession>",
+            "<Priority>0</Priority>",
+            "<Priority>6</Priority>",
+            "<Priority>10</Priority>",
+            "<Priority> 5 </Priority>",
+            "<t:AllowHardTerminate>false</t:AllowHardTerminate>",
+            "<Priority><![CDATA[0]]></Priority>",
+            "<AllowHardTerminate>true</AllowHardTerminate>\
+             <AllowHardTerminate>false</AllowHardTerminate>",
+            "<Priority>7</Priority><Priority>0</Priority>",
+        ] {
+            assert!(verdict(&doc(settings), &m), "settings {settings}");
+        }
+
+        // Disabled stays user intent.
+        let disabled = doc("<Priority>0</Priority>")
+            .replace("<Enabled>true</Enabled>", "<Enabled>false</Enabled>");
         assert!(!verdict(&disabled, &m), "disabled");
     }
 
