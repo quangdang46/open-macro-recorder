@@ -7,6 +7,28 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-28 (merged head
+  3148e34b, targeted green `-j1` flock on merged head:
+  ui lib dialogs_edit1/dialogs_edit3/record_play 188/0
+  Xvfb; slice-level fail-first both): the remaining
+  zero-is-a-value edit-dialog fields (mouse randomize,
+  DELAY components/randomize, FIND/IF IMAGE similarity)
+  clamped negative/sub-1 fraction input to the
+  deliberate `0` (exact coords, no delay, near-exact
+  match), and the delay live resync rewrote the typed
+  text to a displayed `0` before OK; they now reject,
+  explicit `0` keeping its meaning. Changing
+  Record/Abort-record chords mid-recording left the old
+  STOP chord OS-registered forever and the new RECORD
+  chord never armed, because the finish tail
+  unregistered by new settings values; teardown now
+  drops the chords actually armed, by action.
+  Residuals: runtime REPEAT prompt still clamps `-5`
+  to 0 repeats, record pause-toggle trim still keys on
+  current settings chord, stopped-strip settings
+  reachability unverified, real desktop DOC-20;
+  maintainer decisions, glyph/halftone oracle.
+
+- Two more audit slices merged 2026-12-28 (merged head
   63671572, targeted green `-j1` flock on merged head:
   engine lib recording 100/0, recording_flow 16/0,
   ui lib dialog-number filters 6/0 Xvfb; slice-level
