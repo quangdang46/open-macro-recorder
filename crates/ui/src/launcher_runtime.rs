@@ -1528,13 +1528,19 @@ impl LauncherRuntime {
     /// Whether the strip should be visible right now — the specified
     /// `PlaybackForm.Visible` rules folded into one predicate:
     /// hidden while running under `HidePlayWnd`, always visible when
-    /// paused/stopped (StopPlayback forces `Visible = true`).
+    /// paused/stopped (StopPlayback forces `Visible = true`) and
+    /// while WAIT FOR USER blocks on the user, so the waiting status
+    /// and the Stop button stay reachable like the paused state;
+    /// the resume hides it again under `HidePlayWnd`.
     pub fn playback_strip_visible(&self) -> bool {
         if !self.inner.playing.load(Ordering::SeqCst) {
             return false;
         }
         let env = self.playback_env();
-        env.is_paused || env.is_stopped || !env.hide_play_wnd
+        env.is_paused
+            || env.is_stopped
+            || self.inner.engine.waiting_for_user()
+            || !env.hide_play_wnd
     }
 
     /// `Settings.PlayRecFormsOnTheRight` for strip positioning.
@@ -4085,6 +4091,62 @@ mod tests {
         assert!(rt.playback_strip_close_requested());
         wait_until_stopped(&rt);
         assert!(!rt.is_playing());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn playback_strip_shows_during_wait_for_user_under_hide_play_wnd() {
+        // HidePlayWnd hides the launcher strip while running, but
+        // WAIT FOR USER blocks on the user: the waiting status and
+        // the Stop button must show (like the paused state), or the
+        // macro looks hung with no stop control. The tick keys the
+        // window off this predicate, so it must include the wait;
+        // once the wait times out and playback resumes into the
+        // delay, the strip hides again.
+        let dir = std::env::temp_dir().join(format!("launcher-waitstrip-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mcr = dir.join("wfu.mcr");
+        std::fs::write(
+            &mcr,
+            "WAIT FOR USER : 88 : 3 : 1 : 1500\nDELAY : 30000\n",
+        )
+        .unwrap();
+        let (rt, host) = runtime_with(vec![entry(0x58, 0, &mcr.to_string_lossy(), true)]);
+        let mut settings = Settings::default();
+        settings.hide_play_wnd = true;
+        rt.apply_engine_settings(&settings);
+
+        assert!(rt.replay_index(0));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !rt.inner.engine.waiting_for_user() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "WAIT FOR USER never engaged"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(
+            rt.playback_strip_visible(),
+            "waiting strip stayed hidden under HidePlayWnd"
+        );
+        // Wait timeout resumes into the delay: hidden again. The
+        // mock clock is frozen, so advance it past the timeout.
+        host.advance_tick_ms(10_000);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while rt.inner.engine.waiting_for_user() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "WAIT FOR USER never resumed"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(rt.is_playing());
+        assert!(
+            !rt.playback_strip_visible(),
+            "strip stayed up after the wait resumed"
+        );
+        rt.play_stop();
+        wait_until_stopped(&rt);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
