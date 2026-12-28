@@ -2290,10 +2290,21 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                 // OS-delivered open on the other platforms. Edit
                 // dialogs and transport do NOT defer: a forwarded
                 // load there is the established behaviour (see
-                // `AppState::open_file`).
+                // `AppState::open_file`). A queued forwarded
+                // `/sched` is the exception: its scheduler dispatch
+                // is refused behind a counted modal dialog, so it
+                // waits for the dialog to close instead of being
+                // drained and dropped.
+                let scheduler_blocked = pending
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .iter()
+                    .any(|req| req.scheduler)
+                    && state.borrow_mut().pending_dialog_blocks();
                 let reqs: Vec<eng::ShowMeRequest> = if !should_drain_show_me(
                     blocking_dialog,
                     dialog_shell::welcome_dialog_open(),
+                    scheduler_blocked,
                 ) {
                     Vec::new()
                 } else {
@@ -3459,9 +3470,29 @@ fn cannot_load_description(path: &Path, error: &str) -> String {
 /// double-clicked. Mirrors the Finder open-documents deferral
 /// (`open_documents::should_drain_open_documents`) for the
 /// Welcome case; counted edit dialogs and transport deliberately
-/// do not defer a forwarded load.
-fn should_drain_show_me(blocking_dialog: bool, welcome_open: bool) -> bool {
-    !blocking_dialog && !welcome_open
+/// do not defer a forwarded load. The one exception is a queued
+/// forwarded `/sched` (`scheduler_blocked`): dispatching
+/// `tools.schedule` behind a counted modal dialog is refused as
+/// `Unhandled`, so draining then would drop the flag the second
+/// instance already exited 0 for — defer until the dialog closes,
+/// like the first-instance `/sched` timer does.
+fn should_drain_show_me(
+    blocking_dialog: bool,
+    welcome_open: bool,
+    scheduler_blocked: bool,
+) -> bool {
+    !blocking_dialog && !welcome_open && !scheduler_blocked
+}
+
+/// Whether a forwarded `/sched` dispatches the scheduler action:
+/// always for a bare `/sched` (against the current document, whose
+/// dirty/Untitled guards answer as they do for a first-instance
+/// launch), and with a forwarded path only once that path actually
+/// loaded — after a declined discard prompt or a load error the
+/// scheduler must not open for the previous document the user
+/// never asked to schedule.
+fn forwarded_schedule_dispatch(scheduler: bool, has_path: bool, loaded: bool) -> bool {
+    scheduler && (!has_path || loaded)
 }
 
 /// Not-found notice for a forwarded second-instance open, if the
@@ -3510,8 +3541,11 @@ fn startup_open_error_notice(path: &Path, outcome: &FileOutcome) -> Option<Strin
 /// Second-instance `ShowMe`:
 /// restore a minimised window (`WindowState = Normal`), pulse
 /// TopMost/foreground, then `OpenFile(LastOpenFile)`. It does NOT call
-/// `Show()` — a window hidden by playback/recording stays hidden — and
-/// it ignores the second instance's `/sched` flag entirely.
+/// `Show()` — a window hidden by playback/recording stays hidden.
+/// A forwarded `/sched` then opens the scheduler (see
+/// [`forwarded_schedule_dispatch`]) instead of being silently
+/// dropped after the second instance exited 0; forwarded `/a`/`/c`
+/// still never autoplay or autoclose the running instance.
 ///
 /// The "pulse" is the non-activating `pulse_topmost` TopMost flicker,
 /// not `foreground_window`: the reference `ShowMe` only sets
@@ -3533,6 +3567,9 @@ fn handle_show_me(req: eng::ShowMeRequest, ctx: &ShellCtx, window: &ui::MainWind
     if ctx.recorder.main_window_visible() {
         ui::strips::pulse_topmost(w);
     }
+    let scheduler = req.scheduler;
+    let has_path = req.path.is_some();
+    let mut loaded = false;
     if let Some(path) = req.path {
         // A forwarded path that is not there is named before the
         // dirty gate (see `forwarded_open_not_found_notice`): the
@@ -3556,6 +3593,7 @@ fn handle_show_me(req: eng::ShowMeRequest, ctx: &ShellCtx, window: &ui::MainWind
             let outcome = ctx.state.borrow_mut().open_file(&path);
             match outcome {
                 FileOutcome::Loaded { .. } => {
+                    loaded = true;
                     dialog_shell::sync_recorder_collection_after_load(&ctx.state, &ctx.recorder);
                     ctx.refresh.set(true);
                 }
@@ -3592,6 +3630,14 @@ fn handle_show_me(req: eng::ShowMeRequest, ctx: &ShellCtx, window: &ui::MainWind
                 }
             }
         }
+    }
+    // Forwarded `/sched`: the same menu action (and dirty/Untitled
+    // guards) the first-instance `/sched` timer fires, once the
+    // forwarded file is the loaded document — or against the
+    // current document for a bare `/sched`.
+    if forwarded_schedule_dispatch(scheduler, has_path, loaded) {
+        let outcome = ctx.state.borrow_mut().menu_action("tools.schedule");
+        dialog_shell::handle_menu_outcome(ctx, outcome, "tools.schedule");
     }
 }
 
@@ -3828,10 +3874,56 @@ mod tests {
     /// untouched either way and retries on a later tick.
     #[test]
     fn show_me_drain_defers_behind_welcome_or_blocking_dialog() {
-        assert!(should_drain_show_me(false, false));
-        assert!(!should_drain_show_me(true, false));
-        assert!(!should_drain_show_me(false, true));
-        assert!(!should_drain_show_me(true, true));
+        assert!(should_drain_show_me(false, false, false));
+        assert!(!should_drain_show_me(true, false, false));
+        assert!(!should_drain_show_me(false, true, false));
+        assert!(!should_drain_show_me(true, true, false));
+        // A queued forwarded `/sched` behind a counted modal
+        // dialog defers too: dispatching then would be refused
+        // and the flag dropped.
+        assert!(!should_drain_show_me(false, false, true));
+    }
+
+    /// A forwarded `/sched` must open the scheduler in the running
+    /// instance, like a first-instance `/sched` launch does: the
+    /// flag is already carried on the wire, so dropping it at
+    /// dispatch left `openrecorder file.mcr /sched` (or a bare
+    /// `/sched`) silently doing nothing beyond bringing the window
+    /// forward while the second instance exited 0. With a path the
+    /// scheduler opens only for the file that actually loaded —
+    /// never for the previous document after a declined discard
+    /// prompt or a load error — and without a path it dispatches
+    /// against the current document, whose dirty/Untitled guards
+    /// answer exactly as they do for a first-instance launch.
+    #[test]
+    fn forwarded_sched_opens_scheduler_instead_of_being_dropped() {
+        // Decision table: (scheduler flag, forwarded path present,
+        // that path loaded) -> dispatch `tools.schedule`.
+        assert!(forwarded_schedule_dispatch(true, true, true));
+        assert!(forwarded_schedule_dispatch(true, false, false));
+        assert!(!forwarded_schedule_dispatch(true, true, false));
+        assert!(!forwarded_schedule_dispatch(false, true, true));
+        assert!(!forwarded_schedule_dispatch(false, false, false));
+
+        // Wiring: the handler consults the forwarded flag and
+        // dispatches the same menu action the first-instance
+        // `/sched` timer fires.
+        let src = include_str!("main.rs");
+        let handler = src
+            .split("fn handle_show_me(")
+            .nth(1)
+            .expect("handle_show_me body")
+            .split("\nfn handle_file_drop(")
+            .next()
+            .expect("handle_show_me body end");
+        assert!(
+            handler.contains("forwarded_schedule_dispatch("),
+            "handle_show_me must act on the forwarded /sched flag"
+        );
+        assert!(
+            handler.contains("menu_action(\"tools.schedule\")"),
+            "forwarded /sched must dispatch the scheduler action"
+        );
     }
 
     /// A forwarded open naming a file that is not there (a typo'd
