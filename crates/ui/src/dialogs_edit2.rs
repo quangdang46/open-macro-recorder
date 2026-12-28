@@ -1215,38 +1215,64 @@ impl MoveWndDraft {
                 Err(e) => Err(e),
             }
         };
-        let x = coord(
+        // A stored rect component past its field bound (hand-edited
+        // file; the loader carries it verbatim and playback clamps
+        // it when applying) loads verbatim into the field. Keep it
+        // while the field is untouched — the same out-of-range
+        // preservation the other edit dialogs apply — instead of
+        // rewriting it to the bound on an untouched OK, a
+        // caption-only edit, or an OK while Maximize/Minimize
+        // disables the fields: that rewrite changed the serialized
+        // line, so a no-op edit read as dirty and the stored
+        // values were lost with no undo entry. Edited text still
+        // parse-and-clamps. A stored non-positive size is kept the
+        // same way (the read-back clamp to 0 also made the Normal
+        // check below reject an untouched OK, trapping the command
+        // until a size was invented), except that switching a
+        // stored Maximize/Minimize to Normal still requires a real
+        // size, and an edited zero still rejects.
+        let untouched_out_of_range = |text: &str, prev: i32, min: i32, max: i32| {
+            (prev < min || prev > max) && text == prev.to_string()
+        };
+        let x = if untouched_out_of_range(
             &self.x_text,
-            MOVE_WND_POS_MIN,
-            MOVE_WND_POS_MAX,
-            "X",
             prev.rect.left,
-        )?;
-        let y = coord(
-            &self.y_text,
             MOVE_WND_POS_MIN,
             MOVE_WND_POS_MAX,
-            "Y",
+        ) {
+            prev.rect.left
+        } else {
+            coord(
+                &self.x_text,
+                MOVE_WND_POS_MIN,
+                MOVE_WND_POS_MAX,
+                "X",
+                prev.rect.left,
+            )?
+        };
+        let y = if untouched_out_of_range(
+            &self.y_text,
             prev.rect.top,
-        )?;
-        // A stored non-positive size (hand-edited file; the loader
-        // carries it verbatim and playback clamps it up to 1) loads
-        // verbatim into the field, but the 0..=100000 read-back
-        // clamped it to 0 and the Normal check below then rejected
-        // an untouched OK — or one editing only the caption — so
-        // the command could not be saved at all without inventing
-        // a size. Keep the stored size while its field is
-        // untouched, like the IF dialogs' out-of-range
-        // preservation; switching a stored Maximize/Minimize to
-        // Normal still requires a real size, and an edited zero
-        // still rejects.
+            MOVE_WND_POS_MIN,
+            MOVE_WND_POS_MAX,
+        ) {
+            prev.rect.top
+        } else {
+            coord(
+                &self.y_text,
+                MOVE_WND_POS_MIN,
+                MOVE_WND_POS_MAX,
+                "Y",
+                prev.rect.top,
+            )?
+        };
         let newly_normal = normal && prev.state != 0;
-        let keep_w = !newly_normal
-            && prev.rect.width() <= 0
-            && self.width_text == prev.rect.width().to_string();
-        let keep_h = !newly_normal
-            && prev.rect.height() <= 0
-            && self.height_text == prev.rect.height().to_string();
+        let keep_w = self.width_text == prev.rect.width().to_string()
+            && (prev.rect.width() > MOVE_WND_SIZE_MAX
+                || (prev.rect.width() <= 0 && !newly_normal));
+        let keep_h = self.height_text == prev.rect.height().to_string()
+            && (prev.rect.height() > MOVE_WND_SIZE_MAX
+                || (prev.rect.height() <= 0 && !newly_normal));
         let w = if keep_w {
             prev.rect.width()
         } else {
@@ -1290,12 +1316,11 @@ impl MoveWndDraft {
                 window_caption: caption.stored,
                 treat_as_regex: self.treat_as_regex,
                 state: dialog_state_to_stored(self.window_state),
-                // Wrapping edges, like the file parser: parsed
-                // fields are clamped (±100000 / 0..=100000) so this
-                // cannot overflow, but the non-Normal garbage
-                // fallback above can hand back a stored rect at i32
-                // extremes, where plain `x + w` panicked in debug
-                // builds instead of keeping the stored rect.
+                // Wrapping edges, like the file parser: edited
+                // fields are clamped (±100000 / 0..=100000), but a
+                // preserved or fallback stored component can sit at
+                // i32 extremes, where plain `x + w` panicked in
+                // debug builds instead of keeping the stored rect.
                 rect: Rect::new(x, y, x.wrapping_add(w), y.wrapping_add(h)),
             },
         ));
@@ -4663,6 +4688,57 @@ mod tests {
     }
 
     #[test]
+    fn move_wnd_out_of_range_rect_survives_untouched_ok() {
+        // A hand-edited file can store a rect past the dialog's
+        // field bounds; playback clamps it when applying, but the
+        // stored values round-trip verbatim. An untouched OK (or a
+        // caption-only edit, or OK while Maximize disables the
+        // fields) must not rewrite them to the bounds: that
+        // changes the serialized line, so the document reads dirty
+        // after a no-op edit and the original values are lost
+        // with no undo entry for a plain edit. Editing a field
+        // opts that field back into parse-and-clamp while its
+        // untouched siblings keep their stored values.
+        for state in [0, 2] {
+            // Stored Normal, then stored maximized (fields disabled).
+            let cmd = shared(MoveWindowCommand {
+                window_caption: "w".into(),
+                treat_as_regex: false,
+                state,
+                rect: Rect::new(200_000, -200_000, 400_000, 0),
+            });
+            let mut d = MoveWndDraft::load(&*lock_command(&cmd).unwrap()).unwrap();
+            assert_eq!(d.x_text, "200000");
+            assert_eq!(d.width_text, "200000");
+            assert_eq!(d.height_text, "200000");
+            d.window_title_text = "renamed".into();
+            d.commit(&cmd).unwrap();
+            assert!(matches!(
+                fields(&cmd),
+                EditDialogFields::MoveWindow(ref f)
+                    if f.rect == Rect::new(200_000, -200_000, 400_000, 0)
+                        && f.state == state
+            ));
+        }
+
+        // Editing one field clamps only that field.
+        let cmd = shared(MoveWindowCommand {
+            window_caption: "w".into(),
+            treat_as_regex: false,
+            state: 0,
+            rect: Rect::new(200_000, -200_000, 400_000, 0),
+        });
+        let mut d = MoveWndDraft::load(&*lock_command(&cmd).unwrap()).unwrap();
+        d.x_text = "300000".into();
+        d.commit(&cmd).unwrap();
+        assert!(matches!(
+            fields(&cmd),
+            EditDialogFields::MoveWindow(ref f)
+                if f.rect == Rect::new(100_000, -200_000, 300_000, 0)
+        ));
+    }
+
+    #[test]
     fn move_wnd_ignores_garbage_rect_when_maximized() {
         // Audit E4: rect fields disabled unless Normal — garbage
         // keeps the stored rect instead of trapping OK; Normal with
@@ -4721,12 +4797,12 @@ mod tests {
     }
 
     #[test]
-    fn move_wnd_extreme_stored_rect_clamps_or_survives() {
-        // A hand-edited file can store i32 extremes. Normal OK
-        // clamps every field to the dialog ranges (±100000
-        // position, 0..=100000 size); Maximize with unparseable
-        // (disabled) fields keeps the stored rect verbatim without
-        // overflowing the edge arithmetic.
+    fn move_wnd_extreme_stored_rect_survives_untouched_ok() {
+        // A hand-edited file can store i32 extremes. An untouched
+        // Normal OK keeps the stored rect verbatim (playback
+        // clamps when applying); Maximize with unparseable
+        // (disabled) fields does the same, without overflowing
+        // the edge arithmetic.
         let cmd = shared(MoveWindowCommand {
             window_caption: "w".into(),
             treat_as_regex: false,
@@ -4740,7 +4816,7 @@ mod tests {
         assert!(matches!(
             fields(&cmd),
             EditDialogFields::MoveWindow(ref f)
-                if f.rect == Rect::new(100_000, -100_000, 100_001, -50_000)
+                if f.rect == Rect::new(i32::MAX, i32::MIN, i32::MIN, i32::MIN + 50_000)
         ));
 
         let cmd = shared(MoveWindowCommand {
@@ -4768,14 +4844,14 @@ mod tests {
     }
 
     #[test]
-    fn move_wnd_maximized_load_commit_clamps_extreme_rect_to_dialog_bound() {
-        // Pin the ±100000 dialog bound end to end: a stored rect
-        // past the bound loads verbatim into the draft, but OK
-        // clamps every field to the NumericUpDown ranges even when
-        // Maximize leaves the fields disabled (the .slint spins
-        // carry the same min/max and rewrite the text the same
-        // way). Playback clamps identically, so the applied rect
-        // never changes — only the stored one normalizes.
+    fn move_wnd_maximized_load_commit_keeps_extreme_rect() {
+        // A stored rect past the ±100000 dialog bound loads
+        // verbatim into the draft, and an untouched OK keeps it
+        // verbatim even when Maximize leaves the fields disabled
+        // (the .slint spins leave out-of-range text untouched for
+        // the OK parser). Playback clamps identically when
+        // applying, so preserving the stored rect changes no
+        // applied position — it only avoids a dirty no-op edit.
         let cmd = shared(MoveWindowCommand {
             window_caption: "w".into(),
             treat_as_regex: false,
@@ -4789,7 +4865,7 @@ mod tests {
         assert!(matches!(
             fields(&cmd),
             EditDialogFields::MoveWindow(ref f)
-                if f.rect == Rect::new(100_000, -100_000, 200_000, 0) && f.state == 2
+                if f.rect == Rect::new(200_000, -200_000, 400_000, 0) && f.state == 2
         ));
 
         // A typed number past the decimal parser's range is not a
