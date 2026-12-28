@@ -3464,6 +3464,26 @@ fn should_drain_show_me(blocking_dialog: bool, welcome_open: bool) -> bool {
     !blocking_dialog && !welcome_open
 }
 
+/// Not-found notice for a forwarded second-instance open, if the
+/// named path cannot be a macro file at all (missing, a directory,
+/// or unstatable — the same probe `load_file` maps to
+/// `FileOutcome::NotFound`). Checked BEFORE the dirty-document
+/// prompt: a typo'd CLI path forwarded to the running instance
+/// used to ask the user to discard unsaved changes and then
+/// silently do nothing (the second instance had already exited
+/// 0), where the drop/recent/picker opens all name the missing
+/// file. An existing file returns `None` even if unreadable or
+/// unparseable — those keep the load-error surface below.
+fn forwarded_open_not_found_notice(path: &Path) -> Option<String> {
+    match std::fs::metadata(path) {
+        Ok(md) if !md.is_dir() => None,
+        _ => Some(format!(
+            "Cannot load {}:\nFile not found. It may have been moved or deleted.",
+            ui::file_drop::path_notice_line(path)
+        )),
+    }
+}
+
 /// Second-instance `ShowMe`:
 /// restore a minimised window (`WindowState = Normal`), pulse
 /// TopMost/foreground, then `OpenFile(LastOpenFile)`. It does NOT call
@@ -3491,6 +3511,21 @@ fn handle_show_me(req: eng::ShowMeRequest, ctx: &ShellCtx, window: &ui::MainWind
         ui::strips::pulse_topmost(w);
     }
     if let Some(path) = req.path {
+        // A forwarded path that is not there is named before the
+        // dirty gate (see `forwarded_open_not_found_notice`): the
+        // user must not be asked to discard unsaved changes for a
+        // file that cannot open, nor left with a silent no-op.
+        if let Some(notice) = forwarded_open_not_found_notice(&path) {
+            openrecorder_engine::err_line!(
+                "openrecorder: cannot load {}: not found",
+                ui::file_drop::path_notice_line(&path)
+            );
+            dialog_shell::message_dialog()
+                .set_level(rfd::MessageLevel::Error)
+                .set_description(notice)
+                .show();
+            return;
+        }
         // `OpenFile(filepath)`: the same dirty "Changes are not saved!"
         // Yes/No gate as the File>Open menu path.
         let proceed = !ctx.state.borrow().dirty() || dialog_shell::confirm_discard_open();
@@ -3516,7 +3551,26 @@ fn handle_show_me(req: eng::ShowMeRequest, ctx: &ShellCtx, window: &ui::MainWind
                         .set_description(cannot_load_description(&path, &e))
                         .show();
                 }
-                FileOutcome::NotFound => {}
+                // Deleted between the probe above and the load —
+                // name it like every other open path instead of
+                // the silent no-op.
+                FileOutcome::NotFound => {
+                    openrecorder_engine::err_line!(
+                        "openrecorder: cannot load {}: not found",
+                        ui::file_drop::path_notice_line(&path)
+                    );
+                    dialog_shell::message_dialog()
+                        .set_level(rfd::MessageLevel::Error)
+                        .set_description(
+                            forwarded_open_not_found_notice(&path).unwrap_or_else(|| {
+                                format!(
+                                    "Cannot load {}:\nFile not found. It may have been moved or deleted.",
+                                    ui::file_drop::path_notice_line(&path)
+                                )
+                            }),
+                        )
+                        .show();
+                }
             }
         }
     }
@@ -3759,6 +3813,66 @@ mod tests {
         assert!(!should_drain_show_me(true, false));
         assert!(!should_drain_show_me(false, true));
         assert!(!should_drain_show_me(true, true));
+    }
+
+    /// A forwarded open naming a file that is not there (a typo'd
+    /// CLI path while the recorder is already running, a file
+    /// deleted between double-click and drain, a directory named
+    /// `*.mcr`) must surface the same not-found error as the
+    /// drop/recent/picker opens instead of silently doing nothing
+    /// after the second instance exited 0 — and it must be known
+    /// before the dirty-document prompt, so the user is never asked
+    /// to discard unsaved changes for a file that cannot open.
+    #[test]
+    fn forwarded_open_of_missing_file_is_named_before_dirty_prompt() {
+        let dir = std::env::temp_dir().join(format!(
+            "omr-show-me-missing-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let missing = dir.join("gone.mcr");
+        let notice = forwarded_open_not_found_notice(&missing)
+            .expect("missing forwarded file must be named");
+        assert!(notice.contains("gone.mcr"), "{notice}");
+        assert!(notice.contains("File not found"), "{notice}");
+        // A directory named *.mcr is not openable either.
+        let folder = dir.join("folder.mcr");
+        std::fs::create_dir_all(&folder).unwrap();
+        assert!(forwarded_open_not_found_notice(&folder).is_some());
+        // A real file (even an unreadable/parse-broken one — those
+        // keep their existing load-error surface) passes the probe.
+        let real = dir.join("real.mcr");
+        std::fs::write(&real, "COMMENT : x\n").unwrap();
+        assert_eq!(forwarded_open_not_found_notice(&real), None);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Wiring: the probe runs before the discard prompt, and a
+        // file deleted between probe and load still surfaces
+        // instead of the old silent `NotFound => {}`.
+        let src = include_str!("main.rs");
+        let handler = src
+            .split("fn handle_show_me(")
+            .nth(1)
+            .expect("handle_show_me body")
+            .split("\nfn handle_file_drop(")
+            .next()
+            .expect("handle_show_me body end");
+        let probe_at = handler
+            .find("forwarded_open_not_found_notice(&path)")
+            .expect("handle_show_me must probe the forwarded path");
+        let prompt_at = handler
+            .find("confirm_discard_open()")
+            .expect("handle_show_me dirty prompt");
+        assert!(
+            probe_at < prompt_at,
+            "missing-file probe must precede the dirty prompt"
+        );
+        assert!(
+            !handler.contains("FileOutcome::NotFound => {}"),
+            "forwarded NotFound must not be silent"
+        );
     }
 
     // ---- zau: refresh_window rebuild decision ---------------------------
