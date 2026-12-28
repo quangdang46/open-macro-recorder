@@ -8130,6 +8130,24 @@ evidence from the named platform before it is marked done.
   host/desktop DOC-20; maintainer decisions,
   glyph/halftone oracle.
 
+- Two more audit slices merged 2026-12-28 (merged head
+  7eedd3f6, targeted green `-j1` flock on merged head:
+  app write_launchd 6/0, ui compile_preflight 3/0 Xvfb;
+  slice-level fail-first both): a macOS launchd agent
+  unloaded with no disable record (manual `launchctl
+  unload`, failed login load) left an identical plist on
+  disk, so an explicit re-schedule reported Applied
+  without loading it and the task never fired until next
+  login; explicit re-schedule now bare-`load`s it
+  (no-op when already loaded, startup heal unchanged).
+  A duplicate abort/pause chord in live Settings doomed
+  UI compile-to-EXE only after the save picker and
+  overwrite confirm; compile preflight now rejects it
+  before the pick, matching the CLI. Residuals: real
+  launchd/GUI picker DOC-20, duplicate chord still loads
+  into Settings by design; maintainer decisions,
+  glyph/halftone oracle.
+
 ## Hard platform limits (documented, not bugs)
 
 - Wayland: window operations, `block_input`, any-input and
