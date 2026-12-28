@@ -908,7 +908,7 @@ fn preserve_store_backup_bytes(path: &Path, bytes: &[u8], reason: &'static str, 
 /// `serde_json` produces (duplicate keys last-wins, unknown keys
 /// verbatim) and never goes through repair. Only when strict parsing
 /// fails — a torn write missing the final `}`/`]`, a trailing comma,
-/// a hand-edited `NaN`/`Infinity`/`1e999` in one field, JSONC
+/// a hand-edited `NaN`/`Infinity` in one field, JSONC
 /// comments (`//`/`/* */` outside strings), an
 /// unterminated last string, a lone-surrogate `\u` escape — is the
 /// text run through the bounded
@@ -1076,10 +1076,14 @@ fn close_frame(out: &mut Vec<u8>, stack: &mut Vec<Frame>, top_done: &mut bool) {
     complete_value(stack, top_done);
 }
 
-/// Strict JSON number grammar with a finite value. `1e999` matches
-/// the grammar but overflows `f64`, which is exactly why serde_json
-/// rejected the whole document; such a token salvages to `null`.
-fn is_finite_json_number(token: &str) -> bool {
+/// Strict JSON number grammar. Magnitude is not judged here:
+/// `1e999` overflows `f64` but is a valid JSON number (the
+/// arbitrary-precision parse keeps its spelling), and the
+/// per-field load coercions clamp it exactly like the strict
+/// path does — nulling it in salvage would make the same
+/// stored value heal differently depending on unrelated
+/// syntax damage elsewhere in the document.
+fn is_json_number_token(token: &str) -> bool {
     let bytes = token.as_bytes();
     let mut i = 0;
     if bytes.get(i) == Some(&b'-') {
@@ -1115,7 +1119,7 @@ fn is_finite_json_number(token: &str) -> bool {
             i += 1;
         }
     }
-    i == bytes.len() && token.parse::<f64>().is_ok_and(f64::is_finite)
+    i == bytes.len()
 }
 
 /// Bounded syntax repair for [`parse_store_value`]. One linear scan
@@ -1430,12 +1434,11 @@ fn repair_store_json(text: &str) -> Option<String> {
                         }
                     }
                     TokenPos::Value => {
-                        if matches!(token, "true" | "false" | "null")
-                            || is_finite_json_number(token)
+                        if matches!(token, "true" | "false" | "null") || is_json_number_token(token)
                         {
                             out.extend_from_slice(token.as_bytes());
                         } else {
-                            // `NaN`/`Infinity`/`1e999`, a torn literal
+                            // `NaN`/`Infinity`, a torn literal
                             // (`tru`), or a garbage word: this field
                             // defaults, siblings survive.
                             out.extend_from_slice(b"null");
@@ -2640,7 +2643,18 @@ pub fn scheduled_document_is_lossy(text: &str) -> bool {
 /// [`sanitize_loaded_settings`], so `3000000000` (or its string
 /// spelling) must not fall back to the default 5, and a hotkey
 /// VK that large must drop to unbound there, not resurrect the
-/// default chord. Anything ambiguous passes through untouched
+/// default chord. A magnitude that overflows `f64` (`1e999`,
+/// a several-hundred digit integer) is still an out-of-range
+/// integer and clamps the same way, judged exactly. The
+/// mirror spelling underflows `f64` to 0.0 (`1e-999`): it is
+/// a fraction, not the integer 0 — coercing it minted the
+/// infinite-playback sentinel for `NumberOfPlaybacks` and
+/// switched keyboard recording off, so it keeps the per-field
+/// fallback like `0.5`. (A fraction that merely rounds onto
+/// a nonzero integer through `f64`, `7.000000000000000001`,
+/// still loads as that integer; the lossy-document check
+/// `.bak`-preserves the precision-distinct original.)
+/// Anything ambiguous passes through untouched
 /// and keeps the per-field fallback: non-integral floats,
 /// non-decimal strings (`"700px"`, `"yes"`), booleans in
 /// numeric fields, and unknown keys.
@@ -2656,35 +2670,27 @@ fn coerce_stored_spelling(
             "WindowTop" | "WindowLeft" | "WindowWidth" | "WindowHeight"
         );
     if is_bool_field {
-        if let Some(b) = launcher_coerce_bool(&value) {
+        if let Some(b) = exact_coerce_bool(&value) {
             return serde_json::json!(b);
         }
-    } else if is_int_field {
-        if let Some(text) = value.as_str() {
-            if let Some(n) = decimal_string_i32(text) {
-                return serde_json::json!(n);
+        // A fraction rounding onto a nonzero integer through
+        // `f64` still coerces (see the doc comment); one that
+        // underflows to 0.0 must not mint `false`.
+        if let Some(n) = value.as_f64() {
+            if n.is_finite() && n != 0.0 && n.fract() == 0.0 {
+                return serde_json::json!(true);
             }
-        } else if let Some(n) = value.as_f64() {
-            if n.is_finite() && n.fract() == 0.0 {
-                // Integral but outside `i32`: clamp to the bound
-                // so the probe passes and the load sanitize
-                // applies the field's own range rule (see the
-                // doc comment). `as_f64` covers big-integer and
-                // float spellings alike; at this magnitude its
-                // precision loss cannot move the value back
-                // inside the range.
-                if n < i32::MIN as f64 {
-                    return serde_json::json!(i32::MIN);
-                }
-                if n > i32::MAX as f64 {
-                    return serde_json::json!(i32::MAX);
-                }
-                // Plain integers already pass the probe; only the
-                // float spelling needs rewriting. `as_i64` is
-                // `None` for a float even when integral.
-                if value.as_i64().is_none() && value.as_u64().is_none() {
-                    return serde_json::json!(n as i64);
-                }
+        }
+    } else if is_int_field {
+        if let Some(n) = exact_coerce_i32(&value) {
+            return serde_json::json!(n);
+        }
+        // Same rounding rule as the boolean arm: onto a
+        // nonzero integer coerces, underflow to 0.0 does not
+        // mint the integer 0.
+        if let Some(n) = value.as_f64() {
+            if n.is_finite() && n != 0.0 && n.fract() == 0.0 {
+                return serde_json::json!(n.clamp(i32::MIN as f64, i32::MAX as f64) as i64);
             }
         }
     }
@@ -2706,6 +2712,48 @@ fn coerce_stored_spelling(
 /// them) and are ignored by the final parse as before. A non-object
 /// top level still yields pure defaults, matching the old corrupt-file
 /// fallback.
+/// The clamped `UiScalePercent` a stored JSON number denotes:
+/// truncate toward zero, then clamp to 50..=300, judged by
+/// exact decimal value — `as_f64` yields nothing for a
+/// magnitude that overflows `f64` (`1e999`), which dropped
+/// the field to the 100 default instead of clamping to 300
+/// like `10000` does. `None` for a non-number.
+fn ui_scale_percent_number(value: &serde_json::Value) -> Option<i64> {
+    let spelling = value.as_number()?.to_string();
+    let Some((negative, digits, exponent)) = normalized_decimal(&spelling) else {
+        // The exponent literal overflows `i64` arithmetic: a
+        // zero mantissa is still zero, anything else is a
+        // magnitude beyond either bound, clamped by sign.
+        let (mantissa, _) = spelling.split_once(['e', 'E'])?;
+        if !mantissa.bytes().any(|b| (b'1'..=b'9').contains(&b)) {
+            return Some(50);
+        }
+        return Some(if spelling.starts_with('-') { 50 } else { 300 });
+    };
+    if digits.is_empty() {
+        return Some(50);
+    }
+    // Integer digits of the truncated magnitude: the value is
+    // `digits * 10^exponent` with no trailing zeros in
+    // `digits`, so this count decides the clamp without ever
+    // materializing the number.
+    let integer_digits = digits.len() as i64 + exponent;
+    if negative || integer_digits <= 0 {
+        return Some(50);
+    }
+    if integer_digits > 3 {
+        return Some(300);
+    }
+    let magnitude: i64 = if exponent >= 0 {
+        format!("{digits}{}", "0".repeat(exponent as usize))
+            .parse()
+            .ok()?
+    } else {
+        digits[..integer_digits as usize].parse().ok()?
+    };
+    Some(magnitude.clamp(50, 300))
+}
+
 fn parse_settings_lenient(text: &str) -> Settings {
     let Some(serde_json::Value::Object(map)) = parse_store_value(text) else {
         return Settings::default();
@@ -2758,18 +2806,21 @@ fn parse_settings_lenient(text: &str) -> Settings {
         // 50..=300 here instead of letting the i32 probe below drop
         // `150.0` / `3000000000` to the 100 default while an
         // in-i32 `10000` clamps to 300; a decimal-string spelling
-        // (`"150"`) is the same percent. Wrong types (bool/null,
-        // a non-decimal string) still drop to the default like
-        // every other field.
+        // (`"150"`) is the same percent. A magnitude that
+        // overflows `f64` (`1e999`) clamps to the same bound by
+        // sign instead of dropping to the default. Wrong types
+        // (bool/null, a non-decimal string) still drop to the
+        // default like every other field.
         let value = if key == "UiScalePercent" {
-            let numeric = value.as_f64().filter(|n| n.is_finite()).or_else(|| {
+            let numeric = ui_scale_percent_number(&value).or_else(|| {
                 value
                     .as_str()
                     .filter(|text| decimal_string_parts(text).is_some())
                     .and_then(|text| text.trim().parse::<f64>().ok())
+                    .map(|n| n.trunc().clamp(50.0, 300.0) as i64)
             });
             match numeric {
-                Some(n) => serde_json::json!(n.trunc().clamp(50.0, 300.0) as i64),
+                Some(n) => serde_json::json!(n),
                 None => value,
             }
         } else {
@@ -8967,11 +9018,14 @@ mod tests {
 
     #[test]
     fn salvage_bad_number_token_only_kills_that_field() {
-        // `NaN`/`Infinity`/`1e999` are not JSON numbers: serde_json
+        // `NaN`/`Infinity` are not JSON numbers: serde_json
         // rejects the WHOLE document, so one bad field used to reset
-        // every setting. Only the bad field may fall back.
+        // every setting. Only the bad field may fall back. (A
+        // `1e999` spelling IS a JSON number — an integer far
+        // outside `i32` — and clamps like any other out-of-range
+        // value; see `f64_overflow_and_underflow_spellings_heal_exactly`.)
         let path = temp_file("salvage-nan");
-        for bad in ["NaN", "Infinity", "-Infinity", "1e999", "-1e999"] {
+        for bad in ["NaN", "Infinity", "-Infinity"] {
             fs::write(
                 &path,
                 format!("{{\"PlaybackSpeed\": {bad}, \"NumberOfPlaybacks\": 7}}"),
@@ -9618,6 +9672,77 @@ mod tests {
         assert_eq!(loaded.playback_speed, 9);
         save_settings_to(&path, &loaded).unwrap();
         assert_eq!(load_settings_from(&path).playback_speed, 9);
+    }
+
+    #[test]
+    fn f64_overflow_and_underflow_spellings_heal_exactly() {
+        // A JSON number whose magnitude overflows `f64`
+        // (`1e999`, a several-hundred-digit integer) is still a
+        // valid stored integer far outside `i32`: it must clamp
+        // like `3000000000` does, not fail the per-field probe
+        // and resurrect the field default (a garbage hotkey VK
+        // came back as the default chord). The mirror image
+        // underflows `f64` to 0.0 (`1e-999`): that spelling is
+        // a fraction, so it must fall back to the field default
+        // like `0.5` does — coercing it to the integer 0 turned
+        // `NumberOfPlaybacks` into the infinite-playback
+        // sentinel and switched keyboard recording off.
+        let path = temp_file("clamp-f64-overflow");
+        fs::write(
+            &path,
+            br#"{"PlaybackSpeed":1e999,"NumberOfPlaybacks":1e999,"RecordKey":1e999,"PausePlayKey":-1e999,"RecordKeyMod":1e999,"SpyMode":1e999,"UiScalePercent":1e999}"#,
+        )
+        .unwrap();
+        let loaded = load_settings_from(&path);
+        assert_eq!(loaded.playback_speed, 9);
+        assert_eq!(loaded.number_of_playbacks, 99_999);
+        assert_eq!(loaded.record_key, 0, "garbage VK drops to unbound");
+        assert_eq!(loaded.pause_play_key, 0, "garbage VK drops to unbound");
+        assert_eq!(loaded.record_key_mod.0, i32::MAX & 0xF);
+        assert!(loaded.spy_mode);
+        assert_eq!(loaded.ui_scale_percent, 300);
+
+        let path = temp_file("clamp-f64-overflow-digits");
+        fs::write(
+            &path,
+            format!(
+                "{{\"PlaybackSpeed\":{},\"RecordKey\":{}}}",
+                "9".repeat(400),
+                "9".repeat(400)
+            ),
+        )
+        .unwrap();
+        let loaded = load_settings_from(&path);
+        assert_eq!(loaded.playback_speed, 9);
+        assert_eq!(loaded.record_key, 0, "garbage VK drops to unbound");
+
+        // The same spelling in a document that needs syntax
+        // salvage (trailing comma) heals identically — repair
+        // must not null a valid JSON number token merely
+        // because its magnitude overflows `f64`.
+        let path = temp_file("clamp-f64-overflow-salvage");
+        fs::write(&path, br#"{"PlaybackSpeed":1e999,"NumberOfPlaybacks":7,}"#).unwrap();
+        let loaded = load_settings_from(&path);
+        assert_eq!(loaded.playback_speed, 9);
+        assert_eq!(loaded.number_of_playbacks, 7);
+
+        let path = temp_file("clamp-f64-underflow");
+        fs::write(
+            &path,
+            br#"{"NumberOfPlaybacks":1e-999,"EnableKeyboardRecording":1e-999,"RecordKey":82.000000000000000001,"UiScalePercent":-1e999}"#,
+        )
+        .unwrap();
+        let loaded = load_settings_from(&path);
+        // NOT 0: 0 is the deliberate infinite-playback sentinel,
+        // and a fraction must not mint it through underflow.
+        assert_eq!(loaded.number_of_playbacks, 1);
+        assert!(loaded.enable_keyboard_recording);
+        // A fraction that merely rounds onto a nonzero integer
+        // through `f64` keeps loading as that integer (the
+        // precision-distinct original is `.bak`-preserved on
+        // the healing save).
+        assert_eq!(loaded.record_key, 82);
+        assert_eq!(loaded.ui_scale_percent, 50);
     }
 
     #[test]
