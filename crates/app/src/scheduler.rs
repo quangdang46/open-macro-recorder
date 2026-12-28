@@ -124,10 +124,13 @@
 //!   idempotent upsert. The probe is semantic, like the launchd
 //!   one: whitespace/order/`@daily`-style serialisation variants
 //!   and user lines inside the block (comments, environment
-//!   assignments) are not drift, a commented-out job line is user
-//!   intent (the `Disabled` analogue) and is never healed back
-//!   on by `apply_all`, and a heal/re-schedule preserves the
-//!   user's comment/environment lines inside the block. That
+//!   assignments) are not drift, a commented-out job line with
+//!   nothing active left is user intent (the `Disabled`
+//!   analogue) and is never healed back on by `apply_all`
+//!   (beside an active line it is drift: cron still fires the
+//!   active line, so the pair cannot be a disable), and a
+//!   heal/re-schedule preserves the user's comment/environment
+//!   lines inside the block. That
 //!   drift probe reads
 //!   the crontab once per `apply_all` pass (one shared `crontab
 //!   -l` snapshot for every marker-current entry, refreshed
@@ -6323,8 +6326,9 @@ impl ScheduledMacros {
     ///   an unchanged spec with a matching (or absent/unreadable)
     ///   block is skipped and a user-deleted block stays deleted; a
     ///   present block that provably differs heals. A block whose
-    ///   job line the user commented out is disabled intent, like
-    ///   the macOS `Disabled` agent: it never heals back on here,
+    ///   job lines the user commented out (none active left) is
+    ///   disabled intent, like the macOS `Disabled` agent: it
+    ///   never heals back on here,
     ///   whatever else drifted or changed in the store — explicit
     ///   re-scheduling (`register`/`apply`) still re-enables it.
     ///   Unlike Windows
@@ -8702,9 +8706,10 @@ enum CronBlockLine {
     /// drift, and preserved across a heal/re-schedule by the
     /// upsert script.
     Extra,
-    /// A commented-out job line: the user disabled this
-    /// schedule in the crontab, the analogue of a launchd
-    /// `Disabled` agent / a disabled scheduled task.
+    /// A commented-out job line: a disable only when no active
+    /// job line remains (see [`cron_block_disabled`]), the
+    /// analogue of a launchd `Disabled` agent / a disabled
+    /// scheduled task.
     CommentedJob,
     /// An active job line, as its normalised semantic key
     /// ([`cron_job_key`]).
@@ -8751,21 +8756,33 @@ fn cron_block_line(line: &str, onetime: bool) -> CronBlockLine {
 }
 
 /// Whether the user disabled `m`'s installed block by commenting
-/// out its job line. Any commented job line inside a complete
-/// block counts, even beside an active line or real drift —
-/// exactly like a launchd `Disabled` key beside drifted fields.
-/// An absent or hand-broken (unterminated) block proves no
-/// intent and reports `false`.
+/// out its job line(s): a commented job line inside a complete
+/// block, with no active job line left in any complete block.
+/// The no-active half is what makes this the launchd `Disabled`
+/// / disabled-task analogue — those states stop the schedule
+/// firing, while a commented line beside an active one does
+/// not: cron still fires the active line, so reading the pair
+/// as disabled left it firing forever while blocking every
+/// heal (duplicate blocks never deduped, a stale spec never
+/// installed). That pair is drift instead (see
+/// [`cron_block_mismatch`]). An absent or hand-broken
+/// (unterminated) block proves no intent and reports `false`.
 fn cron_block_disabled(crontab: &str, m: &ScheduledMacro) -> bool {
     let onetime = m.frequency == Frequency::OneTime;
     let Some(blocks) = cron_blocks(crontab, m) else {
         return false;
     };
-    blocks.iter().any(|(_, lines)| {
-        lines[1..lines.len() - 1]
-            .iter()
-            .any(|line| matches!(cron_block_line(line, onetime), CronBlockLine::CommentedJob))
-    })
+    let mut commented = false;
+    for (_, lines) in &blocks {
+        for line in &lines[1..lines.len() - 1] {
+            match cron_block_line(line, onetime) {
+                CronBlockLine::CommentedJob => commented = true,
+                CronBlockLine::Job(_) | CronBlockLine::Garbage => return false,
+                CronBlockLine::Blank | CronBlockLine::Extra => {}
+            }
+        }
+    }
+    commented
 }
 
 /// Whether the crontab text holds a present block for `m` that
@@ -8778,8 +8795,11 @@ fn cron_block_disabled(crontab: &str, m: &ScheduledMacro) -> bool {
 /// reordered hourly lines, CRLF, trailing blanks, a trailing
 /// shell comment — are the same schedule and do not rewrite.
 /// User comment/environment lines inside the block are not
-/// drift either, and a commented-out job line is disabled
-/// intent, never drift. No block at all (deleted / never
+/// drift either, and a commented-out job line with nothing
+/// active left is disabled intent, never drift; beside an
+/// active line it is drift (the active line still fires, so
+/// the pair cannot be a disable — see [`cron_block_disabled`]).
+/// No block at all (deleted / never
 /// installed), an unterminated block (hand-broken; the upsert
 /// preserves it verbatim, so it can never converge), and a spec
 /// cron cannot express all report `false`. A hand-edited
@@ -8814,8 +8834,9 @@ fn cron_block_mismatch(
         match cron_block_line(line, is_onetime) {
             CronBlockLine::Blank | CronBlockLine::Extra => {}
             CronBlockLine::Job(key) => got.push(key),
-            // CommentedJob was handled above; Garbage is proven
-            // drift.
+            // A CommentedJob reaching here sits beside an active
+            // line (the all-commented case returned above), so
+            // it is drift like Garbage, not a disable.
             CronBlockLine::CommentedJob | CronBlockLine::Garbage => return true,
         }
     }
@@ -11571,7 +11592,10 @@ pub fn cron_upsert_script(
 /// read-modify-write itself serialises. The guard re-judges the
 /// block just read, mirroring [`cron_block_disabled`]: a
 /// commented-out job line inside a complete current/legacy
-/// block declines the heal (exit 3, crontab untouched), and
+/// block with no active job line left in any complete block
+/// declines the heal (exit 3, crontab untouched) — beside an
+/// active line cron still fires, so the pair is drift the heal
+/// may clean, not a disable — and
 /// when `expect_present` — the marker was already current, so
 /// the heal only ran because the probe saw a present drifted
 /// block — a block that is no longer completely present also
@@ -11598,7 +11622,7 @@ fn cron_heal_guard(m: &ScheduledMacro, expect_present: bool) -> String {
             " -v b{n}='# openrecorder-begin: {marker}' -v e{n}='# openrecorder-end: {marker}'"
         ));
         begin_rules.push_str(&format!(
-            "norm($0) == b{n} {{ skip = 1; cur = {n}; blk = 0; next }} "
+            "norm($0) == b{n} {{ skip = 1; cur = {n}; blk = 0; act = 0; next }} "
         ));
         end_conds.push(format!("(cur == {n} && norm($0) == e{n})"));
     }
@@ -11609,10 +11633,15 @@ fn cron_heal_guard(m: &ScheduledMacro, expect_present: bool) -> String {
          if (t !~ /^#/) return 0; sub(/^#[ \\t]*/, z, t); \
          if (tolower(t) ~ /^@(daily|midnight|weekly|monthly|yearly|annually|hourly)[ \\t]+[^ \\t]/) return 1; \
          if (t ~ /^([0-9*][0-9A-Za-z*,\\/-]*|[A-Za-z][A-Za-z][A-Za-z])[ \\t]+[0-9A-Za-z*,\\/-]+[ \\t]+[0-9A-Za-z*,\\/-]+[ \\t]+[0-9A-Za-z*,\\/-]+[ \\t]+[0-9A-Za-z*,\\/-]+[ \\t]+[^ \\t]/) return 1; \
-         return 0 }} {begin_rules}\
-         skip && ({}) {{ present = 1; if (blk) found = 1; skip = 0; next }} \
+         return 0 }} \
+         function active(s, t) {{ t = s; sub(/^[ \\t]+/, z, t); \
+         if (t == z || t ~ /^#/) return 0; \
+         if (t ~ /^[A-Za-z_][A-Za-z0-9_]*[ \\t]*=/) return 0; return 1 }} {begin_rules}\
+         skip && ({}) {{ present = 1; if (blk) found = 1; \
+         if (act) anyact = 1; skip = 0; next }} \
          skip && disabled($0) {{ blk = 1 }} \
-         END {{ if (found || (xp && !present)) exit 3 }}' <$t; \
+         skip && active($0) {{ act = 1 }} \
+         END {{ if ((found && !anyact) || (xp && !present)) exit 3 }}' <$t; \
          grc=$?; if [ $grc -eq 3 ]; then exit 3; elif [ $grc -ne 0 ]; then exit 1; fi; ",
         end_conds.join(" || ")
     )
@@ -24657,12 +24686,34 @@ mod tests {
             None
         ));
 
-        // Commented-out job line: disabled intent, never drift —
-        // even beside a drifted active line. A plain comment is
+        // Commented-out job line with nothing active left:
+        // disabled intent, never drift. A plain comment is
         // not a disable.
         for commented in [
             format!("{}\n# {}\n{}\n", lines[0], lines[1], lines[2]),
             format!("{}\n#  {}\n{}\n", lines[0], lines[1], lines[2]),
+            // Duplicate blocks, every copy commented out.
+            format!(
+                "{}\n# {}\n{}\n{}\n# {}\n{}\n",
+                lines[0], lines[1], lines[2], lines[0], lines[1], lines[2]
+            ),
+        ] {
+            assert!(cron_block_disabled(&commented, &m), "{commented}");
+            assert!(!cron_block_mismatch(&commented, &m, exe, None));
+        }
+        // A commented line beside an ACTIVE line is not a
+        // disable: cron still fires the active line, unlike a
+        // launchd `Disabled` agent or a disabled scheduled
+        // task. Treating it as disabled left that active line
+        // firing forever while blocking every heal — duplicate
+        // blocks never deduped and a stale spec (moved exe,
+        // edited entry) never installed. It is drift instead:
+        // the heal removes the comment / duplicate and leaves
+        // exactly the stored schedule firing.
+        for beside_active in [
+            // Commented copy beside the correct active line.
+            format!("{}\n# {}\n{}\n{}\n", lines[0], lines[1], lines[1], lines[2]),
+            // Commented copy beside a drifted active line.
             format!(
                 "{}\n# {}\n{}\n{}\n",
                 lines[0],
@@ -24670,9 +24721,17 @@ mod tests {
                 lines[1].replacen("30 14", "0 9", 1),
                 lines[2]
             ),
+            // Duplicate blocks: one commented, one active.
+            format!(
+                "{}\n# {}\n{}\n{}\n{}\n{}\n",
+                lines[0], lines[1], lines[2], lines[0], lines[1], lines[2]
+            ),
         ] {
-            assert!(cron_block_disabled(&commented, &m), "{commented}");
-            assert!(!cron_block_mismatch(&commented, &m, exe, None));
+            assert!(!cron_block_disabled(&beside_active, &m), "{beside_active}");
+            assert!(
+                cron_block_mismatch(&beside_active, &m, exe, None),
+                "{beside_active}"
+            );
         }
         let note = format!(
             "{}\n# off for holidays\n{}\n{}\n",
@@ -24713,6 +24772,53 @@ mod tests {
             assert!(cron_block_mismatch(&drifted, &m, exe, None), "{drifted}");
             assert!(!cron_block_disabled(&drifted, &m), "{drifted}");
         }
+    }
+
+    /// The under-lock heal guard mirrors `cron_block_disabled`:
+    /// it declines only when a commented job line is all that is
+    /// left (nothing active still firing). A commented line
+    /// beside an active line must not decline — cron fires the
+    /// active line either way, and declining would block the
+    /// dedup/stale-spec heal forever.
+    #[cfg(unix)]
+    #[test]
+    fn cron_heal_guard_declines_only_when_nothing_active_remains() {
+        let m = entry(Frequency::Daily);
+        let (hh, mm) = parse_time(&m.time);
+        let lines = cron_block_lines_at(&m, "/usr/local/bin/openrecorder", hh, mm, None).unwrap();
+        let dir = tmpdir("cron_heal_guard");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("crontab.txt");
+        let verdict = |text: &str, expect_present: bool| {
+            fs::write(&file, text).unwrap();
+            std::process::Command::new("/bin/sh")
+                .args([
+                    "-c",
+                    &format!(
+                        "t={}; {}",
+                        sh_single_quote(&file.to_string_lossy()),
+                        cron_heal_guard(&m, expect_present)
+                    ),
+                ])
+                .status()
+                .unwrap()
+                .code()
+        };
+        let commented_only = format!("{}\n# {}\n{}\n", lines[0], lines[1], lines[2]);
+        assert_eq!(verdict(&commented_only, true), Some(3), "disabled declines");
+        let beside_active = format!("{}\n# {}\n{}\n{}\n", lines[0], lines[1], lines[1], lines[2]);
+        assert_eq!(verdict(&beside_active, true), Some(0), "active still fires");
+        let duplicate = format!(
+            "{}\n# {}\n{}\n{}\n{}\n{}\n",
+            lines[0], lines[1], lines[2], lines[0], lines[1], lines[2]
+        );
+        assert_eq!(verdict(&duplicate, true), Some(0), "duplicate active fires");
+        let active_only = format!("{}\n", lines.join("\n"));
+        assert_eq!(verdict(&active_only, true), Some(0));
+        assert_eq!(verdict("", true), Some(3), "deleted after probe declines");
+        assert_eq!(verdict("", false), Some(0), "stale-marker install proceeds");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// Pure schtasks-XML verdict (the Windows probe's brain,
