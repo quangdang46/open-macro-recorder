@@ -9904,8 +9904,9 @@ fn schtasks_xml_mismatch(
 /// weekly day set and week interval, the monthly day/month sets,
 /// the hourly repetition interval, the expiry bounds
 /// (`EndBoundary`, repetition `Duration`) registration never
-/// sets, and the random delay / execution-time limits (see
-/// below). A disabled task is user intent, like a deleted one, and
+/// sets, the random delay / execution-time limits, and the
+/// run-only-if-idle/network conditions (see below). A disabled
+/// task is user intent, like a deleted one, and
 /// is never drift — healing it with `/create /f` would silently
 /// re-enable it.
 fn schtasks_xml_mismatch_for_user(
@@ -10214,6 +10215,36 @@ fn schtasks_xml_mismatch_for_user(
         })
     {
         return true;
+    }
+
+    // Run-only-if conditions. Registration never asks for
+    // either (the create argv has no idle/network condition
+    // option) and both settings default to false, so a task
+    // this app creates fires at the picked time whether or
+    // not the machine is idle or a network is available. A
+    // present `true`/`1` is therefore foreign: the macro
+    // waits for an idle machine / a network that may never
+    // come while the marker reads applied. Only that harmful
+    // direction is judged — absent, `false`/`0`, empty and
+    // unreadable values trust the marker, as does a fragment
+    // with no real `Settings` section (the `settings`
+    // fallback above is the whole document, where a quoted
+    // element is not the task's condition). Settings whose
+    // edited value can only help or is cosmetic (`WakeToRun`,
+    // `StartWhenAvailable`, `Hidden`, running on batteries)
+    // are deliberately not judged, and neither are the
+    // battery settings registration's own defaults already
+    // restrict. Any duplicate carrying `true` counts.
+    if let Some(settings_scope) = xml_element_inner(xml, "Settings") {
+        let condition_set = |tag: &str| {
+            xml_all_element_texts(settings_scope, tag)
+                .iter()
+                .flatten()
+                .any(|text| text.eq_ignore_ascii_case("true") || text == "1")
+        };
+        if condition_set("RunOnlyIfIdle") || condition_set("RunOnlyIfNetworkAvailable") {
+            return true;
+        }
     }
 
     // Start boundary.
@@ -25658,6 +25689,107 @@ mod tests {
             "<ExecutionTimeLimit>PT5M</ExecutionTimeLimit>",
         )
         .replace("<Enabled>true</Enabled>", "<Enabled>false</Enabled>");
+        assert!(!verdict(&disabled, &m), "disabled");
+    }
+
+    /// Run-only-if conditions registration never sets: the
+    /// create argv carries no idle/network condition option and
+    /// both settings default to false, so a task edited to
+    /// `RunOnlyIfIdle` or `RunOnlyIfNetworkAvailable` waits for
+    /// an idle machine / a network that may never come instead
+    /// of firing at the picked time, while the marker reads
+    /// applied. Only the harmful `true` direction is judged:
+    /// absent/`false` is this app's own shape, and settings
+    /// whose edited value can only help or is cosmetic
+    /// (`WakeToRun`, `StartWhenAvailable`, `Hidden`, running on
+    /// batteries) are not drift.
+    #[test]
+    fn schtasks_xml_run_only_if_conditions_are_drift_checked() {
+        let exe = r"C:\Program Files\OpenMacroRecorder\openrecorder.exe";
+        let mut m = entry(Frequency::Daily);
+        m.file = r"C:\macros\test.mcr".into();
+        let doc = |settings: &str| {
+            format!(
+                "<Task><Triggers><CalendarTrigger>\
+                 <StartBoundary>2099-06-10T14:30:00</StartBoundary>\
+                 <ScheduleByDay><DaysInterval>1</DaysInterval></ScheduleByDay>\
+                 </CalendarTrigger></Triggers>\
+                 <Settings><Enabled>true</Enabled>{settings}</Settings>\
+                 <Actions><Exec><Command>{exe}</Command>\
+                 <Arguments>&quot;C:\\macros\\test.mcr&quot; /a /c</Arguments>\
+                 </Exec></Actions></Task>"
+            )
+        };
+        let verdict = |xml: &str, m: &ScheduledMacro| schtasks_xml_mismatch(xml, m, exe, None);
+
+        // Self-created shapes read current: both conditions
+        // absent or false in either boolean spelling, alongside
+        // the other materialised defaults and harmless edits.
+        for settings in [
+            "",
+            "<RunOnlyIfIdle>false</RunOnlyIfIdle>\
+             <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>",
+            "<RunOnlyIfIdle>0</RunOnlyIfIdle>\
+             <RunOnlyIfNetworkAvailable>0</RunOnlyIfNetworkAvailable>",
+            "<RunOnlyIfIdle/>",
+            "<RunOnlyIfNetworkAvailable>garbage</RunOnlyIfNetworkAvailable>",
+            "<!-- <RunOnlyIfIdle>true</RunOnlyIfIdle> -->",
+            "<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\
+             <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\
+             <WakeToRun>true</WakeToRun>\
+             <StartWhenAvailable>true</StartWhenAvailable>\
+             <Hidden>true</Hidden>",
+        ] {
+            assert!(!verdict(&doc(settings), &m), "settings {settings}");
+        }
+        // Quoted outside Settings, or with no Settings section
+        // at all, the element is not the task's condition.
+        let outside = doc("").replace(
+            "</Task>",
+            "<RegistrationInfo><RunOnlyIfIdle>true</RunOnlyIfIdle>\
+             </RegistrationInfo></Task>",
+        );
+        assert!(!verdict(&outside, &m), "outside Settings");
+        let no_settings = doc("<RunOnlyIfIdle>true</RunOnlyIfIdle>")
+            .replace("<Settings>", "<RegistrationInfo>")
+            .replace("</Settings>", "</RegistrationInfo>");
+        assert!(!verdict(&no_settings, &m), "no Settings section");
+
+        // Either condition set true, in any spelling the schema
+        // stores, is drift — including a duplicate element
+        // hiding behind a false one.
+        for settings in [
+            "<RunOnlyIfIdle>true</RunOnlyIfIdle>",
+            "<RunOnlyIfIdle>1</RunOnlyIfIdle>",
+            "<RunOnlyIfIdle> TRUE </RunOnlyIfIdle>",
+            "<RunOnlyIfNetworkAvailable>true</RunOnlyIfNetworkAvailable>",
+            "<RunOnlyIfNetworkAvailable>1</RunOnlyIfNetworkAvailable>",
+            "<t:RunOnlyIfIdle>true</t:RunOnlyIfIdle>",
+            "<RunOnlyIfIdle><![CDATA[true]]></RunOnlyIfIdle>",
+            "<RunOnlyIfIdle>false</RunOnlyIfIdle>\
+             <RunOnlyIfIdle>true</RunOnlyIfIdle>",
+            "<RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>\
+             <RunOnlyIfNetworkAvailable>true</RunOnlyIfNetworkAvailable>",
+        ] {
+            assert!(verdict(&doc(settings), &m), "settings {settings}");
+        }
+
+        // Frequency-independent, and disabled stays user intent.
+        m.frequency = Frequency::Hourly;
+        let hourly = doc("<RunOnlyIfNetworkAvailable>true</RunOnlyIfNetworkAvailable>")
+            .replace(
+                "<CalendarTrigger>",
+                "<TimeTrigger><Repetition><Interval>PT2H30M</Interval></Repetition>",
+            )
+            .replace("</CalendarTrigger>", "</TimeTrigger>")
+            .replace(
+                "<ScheduleByDay><DaysInterval>1</DaysInterval></ScheduleByDay>",
+                "",
+            );
+        assert!(verdict(&hourly, &m), "hourly");
+        m.frequency = Frequency::Daily;
+        let disabled = doc("<RunOnlyIfIdle>true</RunOnlyIfIdle>")
+            .replace("<Enabled>true</Enabled>", "<Enabled>false</Enabled>");
         assert!(!verdict(&disabled, &m), "disabled");
     }
 
