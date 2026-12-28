@@ -7,6 +7,26 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-29 (merged head
+  b389abf9, targeted green `-j1` flock on merged head:
+  app lib schtasks_xml_ 13/0, engine lib single_instance
+  42/0; slice-level fail-first both): a Windows task
+  externally edited to carry MaintenanceSettings (Period
+  >= 1 day) additionally fired during Automatic
+  Maintenance while reading current; proven drift now
+  heals at startup, UseUnifiedSchedulingEngine and
+  NetworkSettings pinned unjudged (no firing change
+  alone). A forwarded `/sched` over the Windows
+  registry+broadcast fallback (socket unanswered) was
+  still silently dropped after the second instance
+  exited 0; the flag now rides a sibling hand-off value,
+  written every broadcast and consumed on read.
+  Residuals: broadcast registry write failures still
+  swallowed (pre-existing, own slice), forwarded
+  `/a`/`/c` maintainer decision, real Windows/macOS/
+  desktop DOC-20; maintainer decisions, glyph/halftone
+  oracle.
+
+- Two more audit slices merged 2026-12-29 (merged head
   e89b43cd, targeted green `-j1` flock Xvfb on merged
   head: ui lib close_paths_are_single_shot 5/0, ui bin
   forwarded/show_me 3/0; slice-level fail-first both):
