@@ -1015,6 +1015,42 @@ pub(crate) fn window_combo_index_for_text(
     }
 }
 
+/// Refresh-time preselect for a process-name combo. Stricter
+/// than [`process_combo_index_for_text`] on the current checkbox
+/// alone: a dialog that loaded in regex mode keeps the exact
+/// preselect on refresh even while the checkbox is toggled off,
+/// so refreshing mid-cycle cannot sync the field to a listed
+/// case-variant spelling that toggling back on would then store
+/// as the (case-sensitive) pattern. A dialog that loaded with
+/// regex off keeps the case-insensitive preselect; toggling
+/// regex on afterwards restores the stored spelling at apply
+/// time (see [`preserved_caption_field`]).
+pub(crate) fn process_combo_refresh_index(
+    items: &[String],
+    text: &str,
+    loaded_treat_as_regex: bool,
+    treat_as_regex: bool,
+) -> i32 {
+    process_combo_index_for_text(items, text, loaded_treat_as_regex || treat_as_regex)
+}
+
+/// Refresh-time preselect for a window-title combo; the
+/// window-caption counterpart of [`process_combo_refresh_index`].
+/// Without it, load regex-on (`report \d` beside a listed
+/// `Report \D`, exact preselect, field untouched), toggle
+/// regex off, refresh (case-insensitive preselect syncs the
+/// field to the listed spelling), toggle back on and OK stored
+/// the listed spelling as the pattern — the apply-time restore
+/// only covers regex newly enabled against the stored flag.
+pub(crate) fn window_combo_refresh_index(
+    items: &[String],
+    text: &str,
+    loaded_treat_as_regex: bool,
+    treat_as_regex: bool,
+) -> i32 {
+    window_combo_index_for_text(items, text, loaded_treat_as_regex || treat_as_regex)
+}
+
 // ===========================================================================
 // EditMouseForm
 // ===========================================================================
@@ -2735,6 +2771,7 @@ pub fn open_edit_wait_for_window(
         let weak = form.as_weak();
         let session = session.clone();
         let host = host.clone();
+        let loaded_treat_as_regex = draft.treat_as_regex;
         form.on_refresh_list(move || {
             crate::dialog_shell::guard_dialog_action(|| {
                 if session_finished(&session) {
@@ -2743,9 +2780,10 @@ pub fn open_edit_wait_for_window(
                 if let Some(f) = weak.upgrade() {
                     // C# FillWindowsList clears items but keeps cmbWindows.Text.
                     let titles = window_titles_for_dialog(&*host);
-                    let idx = window_combo_index_for_text(
+                    let idx = window_combo_refresh_index(
                         &titles,
                         &f.get_window_title_text(),
+                        loaded_treat_as_regex,
                         f.get_treat_as_regex(),
                     );
                     f.set_window_titles(string_model(titles));
@@ -2927,6 +2965,7 @@ pub fn open_edit_wait_process(
         let weak = form.as_weak();
         let session = session.clone();
         let host = host.clone();
+        let loaded_treat_as_regex = draft.treat_as_regex;
         form.on_refresh_list(move || {
             crate::dialog_shell::guard_dialog_action(|| {
                 if session_finished(&session) {
@@ -2934,9 +2973,10 @@ pub fn open_edit_wait_process(
                 }
                 if let Some(f) = weak.upgrade() {
                     let names = process_names_for_dialog(&*host);
-                    let idx = process_combo_index_for_text(
+                    let idx = process_combo_refresh_index(
                         &names,
                         &f.get_process_name_text(),
+                        loaded_treat_as_regex,
                         f.get_treat_as_regex(),
                     );
                     f.set_process_names(string_model(names));
@@ -3809,6 +3849,102 @@ mod tests {
         draft.apply(&mut cmd).unwrap();
         assert_eq!(cmd.window_caption, "Report \\D");
         assert!(cmd.treat_as_regex);
+    }
+
+    #[test]
+    fn regex_toggle_cycle_refresh_keeps_stored_spelling() {
+        // Toggle cycle: the dialog loads with regex ON and a
+        // stored `report \d` beside a listed `Report \D`, so the
+        // exact preselect leaves the field untouched. Toggling
+        // regex OFF and refreshing the list must not preselect
+        // case-insensitively then — the combo syncs its text
+        // from the index, and toggling back ON + OK would store
+        // the listed spelling as the pattern (the apply-time
+        // restore only covers regex newly enabled against the
+        // stored flag, which is already on here), flipping the
+        // escape. The refresh preselect therefore stays exact
+        // whenever the dialog loaded in regex mode, whatever the
+        // checkbox currently says. Same for process names, whose
+        // regex compiles case-sensitively.
+        let titles = vec!["Report \\D".to_string(), "Notepad".to_string()];
+        assert_eq!(
+            window_combo_refresh_index(&titles, "report \\d", true, false),
+            -1
+        );
+        assert_eq!(
+            window_combo_refresh_index(&titles, "report \\d", true, true),
+            -1
+        );
+        // An exact spelling still preselects on refresh, and a
+        // dialog that loaded with regex off keeps the equivalent
+        // case-insensitive preselect (toggling on afterwards is
+        // covered by the apply-time restore above).
+        assert_eq!(
+            window_combo_refresh_index(&titles, "Report \\D", true, false),
+            0
+        );
+        assert_eq!(
+            window_combo_refresh_index(&titles, "report \\d", false, false),
+            0
+        );
+        assert_eq!(
+            window_combo_refresh_index(&titles, "report \\d", false, true),
+            -1
+        );
+
+        let names = vec!["Notepad".to_string(), "svchost".to_string()];
+        assert_eq!(
+            process_combo_refresh_index(&names, "notepad", true, false),
+            -1
+        );
+        assert_eq!(
+            process_combo_refresh_index(&names, "Notepad", true, false),
+            0
+        );
+        assert_eq!(
+            process_combo_refresh_index(&names, "notepad", false, false),
+            0
+        );
+
+        // End to end: refresh left the field untouched, so the
+        // cycle OFF -> refresh -> ON -> OK stores the loaded
+        // pattern verbatim.
+        let mut cmd = WaitForWindowCommand::new();
+        cmd.window_caption = "report \\d".to_string();
+        cmd.treat_as_regex = true;
+        let draft = WaitForWindowDraft::load(&cmd).unwrap();
+        draft.apply(&mut cmd).unwrap();
+        assert_eq!(cmd.window_caption, "report \\d");
+        assert!(cmd.treat_as_regex);
+
+        let mut cmd = WaitForProcessCommand::new();
+        cmd.process_name = "notepad".to_string();
+        cmd.treat_as_regex = true;
+        let draft = WaitForProcessDraft::load(&cmd).unwrap();
+        draft.apply(&mut cmd).unwrap();
+        assert_eq!(cmd.process_name, "notepad");
+        assert!(cmd.treat_as_regex);
+
+        // Source pin (the callbacks need a live window): every
+        // refresh handler in the window/process family goes
+        // through the refresh preselect — WAIT FOR WINDOW /
+        // WAIT FOR PROCESS here (plus the two definitions), and
+        // CLOSE / SWITCH / MOVE WINDOW, IF WINDOW EXISTS / IN
+        // FOCUS and IF PROCESS EXISTS in dialogs_edit2.
+        for (file, expected) in [("dialogs_edit1.rs", 4), ("dialogs_edit2.rs", 6)] {
+            let src = std::fs::read_to_string(
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("src")
+                    .join(file),
+            )
+            .unwrap();
+            let src = src.split("\n#[cfg(test)]\nmod tests").next().unwrap();
+            assert_eq!(
+                src.matches("_combo_refresh_index(").count(),
+                expected,
+                "{file} refresh handlers must use the refresh preselect"
+            );
+        }
     }
 
     // ----- Delay -----
