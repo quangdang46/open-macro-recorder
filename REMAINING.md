@@ -7,6 +7,30 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-28 (merged head
+  0376fb80, targeted green `-j1` flock Xvfb on merged
+  head: ui lib process_combo 1/0, app lib schtasks
+  24/0; slice-level fail-first both): WAIT FOR PROCESS
+  and IF PROCESS EXISTS preselected the listed process
+  name case-insensitively even in regex mode, where
+  playback matching is case-sensitive, so untouched OK
+  rewrote a stored spelling and changed the matched
+  process set; preselect is now case-exact in regex
+  mode (window combos stay case-insensitive, matching
+  playback). The Windows scheduler drift probe never
+  judged principal `UserId`/`GroupId`, so a task edited
+  to another user, a group or a service account kept
+  reading current and never healed; proven user drift
+  now re-registers at startup, SID/UPN/cloud-account
+  spellings and absence still trust the marker.
+  Residuals: window regex escape-case rewrite, regex
+  toggled after dialog open, schtasks same-name other
+  domain / SID principals / RunOnlyIfIdle /
+  RunOnlyIfNetworkAvailable / MultipleInstancesPolicy /
+  duplicate elements unjudged, real Windows/macOS/
+  desktop DOC-20; maintainer decisions, glyph/halftone
+  oracle.
+
+- Two more audit slices merged 2026-12-28 (merged head
   f2d03c13, targeted green `-j1` flock Xvfb on merged
   head: ui lib ras_ 17/0, app lib schtasks_xml 7/0;
   slice-level fail-first both): the DIAL-UP/VPN dialog
