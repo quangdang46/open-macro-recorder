@@ -6889,7 +6889,7 @@ impl AppState {
         if self.transport_live && action != "tools.schedule" {
             return MenuOutcome::Unhandled;
         }
-        if self.dirty && requires_discard_confirm(action) {
+        if self.dirty && requires_discard_confirm(action) && !self.recent_pick_cannot_load(action) {
             return MenuOutcome::ConfirmDiscard(action.to_string());
         }
         self.dispatch(action)
@@ -6899,6 +6899,36 @@ impl AppState {
     /// dirty gate.
     pub fn menu_action_confirmed(&mut self, action: &str) -> MenuOutcome {
         self.dispatch(action)
+    }
+
+    /// Whether a recent-file pick provably cannot replace the
+    /// document, so the dirty gate must not prompt before it: the
+    /// row no longer resolves, or the target fails the same
+    /// existence probe `load_file` starts with (deleted/moved, a
+    /// directory, or otherwise unstat-able). Such a pick only
+    /// surfaces the not-found error (and prunes a genuinely missing
+    /// entry); prompting "Changes are not saved!" first would read
+    /// as a discard on Yes and suppress the error entirely on No.
+    /// Non-recent actions return `false` (gate as usual).
+    fn recent_pick_cannot_load(&self, action: &str) -> bool {
+        let path = if let Some(index) = action.strip_prefix("file.open-recent-index:") {
+            match index
+                .parse::<usize>()
+                .ok()
+                .and_then(|i| self.recent_files.get(i).cloned())
+            {
+                Some(path) => path,
+                None => return true,
+            }
+        } else if let Some(path) = action.strip_prefix("file.open-recent:") {
+            PathBuf::from(path)
+        } else {
+            return false;
+        };
+        match std::fs::metadata(resolve_path(&path)) {
+            Ok(md) => md.is_dir(),
+            Err(_) => true,
+        }
     }
 
     /// `toolbar-action` — "record"/"play"/"settings" buttons.
@@ -7246,7 +7276,10 @@ pub struct MenuState {
 /// Menu ids that pass through the `ConfirmDiscard` dirty gate — the specified
 /// `NewMacro`, `OpenFileDialog`, `LoadFile` callers and recent-file clicks.
 fn requires_discard_confirm(action: &str) -> bool {
-    action == "file.new" || action == "file.open" || action.starts_with("file.open-recent")
+    action == "file.new"
+        || action == "file.open"
+        || action.starts_with("file.open-recent-index:")
+        || action.starts_with("file.open-recent:")
 }
 
 /// Absolutize a save path for `_strCurrentFile` storage — lexical
@@ -13409,6 +13442,55 @@ mod tests {
             state.recent_files(),
             [PathBuf::from("/nonexistent/dir/other.mcr")]
         );
+    }
+
+    #[test]
+    fn dirty_gate_not_prompted_for_unloadable_recent_pick() {
+        // A recent pick whose target was deleted/moved (or replaced
+        // by a directory) since listing cannot replace the document,
+        // so the dirty gate must not ask "Changes are not saved!"
+        // first: Yes would then only produce the not-found error,
+        // reading as a discard that never happened, and No would
+        // suppress the error (and the stale-entry prune) entirely.
+        // The pick must go straight to the not-found surface with
+        // the dirty document untouched.
+        let dir = std::env::temp_dir().join(format!("orr-ef-recent-gone-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut state = state_with_commands(&["DELAY : 100"]);
+        assert!(state.dirty());
+        state.record_recent(&dir.join("gone.mcr"));
+        let outcome = state.menu_action("file.open-recent-index:0");
+        assert!(
+            matches!(outcome, MenuOutcome::FileOpenFailed { .. }),
+            "missing recent pick must report not-found, not prompt discard"
+        );
+        assert_eq!(state.collection().len(), 1);
+        assert!(state.dirty());
+        assert!(state.recent_files().is_empty(), "stale entry pruned");
+
+        // Same for a target that became a directory: kept in the
+        // list (it may come back), still no discard prompt.
+        let mut state = state_with_commands(&["DELAY : 100"]);
+        state.record_recent(&dir);
+        let outcome = state.menu_action("file.open-recent-index:0");
+        assert!(matches!(outcome, MenuOutcome::FileOpenFailed { .. }));
+        assert_eq!(state.collection().len(), 1);
+        assert!(state.dirty());
+        assert_eq!(state.recent_files(), [dir.clone()]);
+
+        // A loadable recent target still passes the dirty gate.
+        let present = dir.join("present.mcr");
+        fs::write(&present, "DELAY : 5\n").unwrap();
+        let mut state = state_with_commands(&["DELAY : 100"]);
+        state.record_recent(&present);
+        assert!(matches!(
+            state.menu_action("file.open-recent-index:0"),
+            MenuOutcome::ConfirmDiscard(_)
+        ));
+        assert_eq!(state.collection().len(), 1);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     // ---------- play ----------
