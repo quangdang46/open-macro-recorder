@@ -1115,15 +1115,21 @@ impl MouseDraft {
             mouse_event_code,
             wheel_delta,
             // A Move that ignores its coordinates does nothing at
-            // playback, and the dialog disables the ignore checkbox
-            // for Move — so a checked box carried over from another
-            // event (or loaded from a file) could not be unchecked
-            // there, and X/Y stayed disabled with it. Saving Move
-            // clears the flag; the coordinates above already fell
-            // back to the stored ones when their disabled fields
-            // held unparseable text.
+            // playback, so switching another event to Move clears
+            // a checked ignore box carried over from that event
+            // (X/Y stayed disabled with it); the coordinates above
+            // already fell back to the stored ones when their
+            // disabled fields held unparseable text. A stored
+            // Move that already carries the flag is different:
+            // the dialog shows the box checked and keeps it
+            // uncheckable, so while it stays checked an untouched
+            // OK (or a sibling-only edit) keeps the stored flag
+            // instead of silently turning the inert command into
+            // a real cursor move. Explicitly unchecking it still
+            // clears the flag.
             use_current_position_ignore_xy: self.use_current_coords
-                && mouse_event_code != MouseEventCodes::Move,
+                && (mouse_event_code != MouseEventCodes::Move
+                    || prev.mouse_event_code == MouseEventCodes::Move),
             coordinates_mode,
             randomize_coordinates_by: resolve_randomize(
                 &self.randomize_text,
@@ -3499,6 +3505,44 @@ mod tests {
         let draft = MouseDraft::load(&cmd).unwrap();
         draft.apply(&mut cmd).unwrap();
         assert!(cmd.use_current_position_ignore_xy);
+    }
+
+    #[test]
+    fn mouse_stored_move_ignore_coordinates_survives_untouched_ok() {
+        // A hand-edited file can store Move with the ignore flag
+        // set; playback then does nothing (Move only positions
+        // the cursor, and positioning is skipped). The dialog
+        // shows the box checked and keeps it uncheckable, so an
+        // untouched OK — or one editing only a sibling field —
+        // must not silently clear the flag and turn the inert
+        // command into a real cursor move. Explicitly unchecking
+        // the box still clears it, and switching another event
+        // to Move still clears it (see
+        // `mouse_apply_move_clears_ignore_coordinates`).
+        let line = "Mouse : 100 : -50 : Move : 0 : 1 : 0";
+        let mut cmd = MouseCommand {
+            mouse_x: 100,
+            mouse_y: -50,
+            mouse_event_code: MouseEventCodes::Move,
+            use_current_position_ignore_xy: true,
+            ..Default::default()
+        };
+        assert_eq!(cmd.to_line(), line);
+        let mut draft = MouseDraft::load(&cmd).unwrap();
+        assert!(draft.use_current_coords);
+        draft.apply(&mut cmd).unwrap();
+        assert_eq!(cmd.to_line(), line);
+
+        // A sibling-only edit keeps the stored flag too.
+        draft.randomize_text = "5".to_string();
+        draft.apply(&mut cmd).unwrap();
+        assert!(cmd.use_current_position_ignore_xy);
+        assert_eq!(cmd.randomize_coordinates_by, 5);
+
+        // Explicitly unchecking opts back into the clearing write.
+        draft.use_current_coords = false;
+        draft.apply(&mut cmd).unwrap();
+        assert!(!cmd.use_current_position_ignore_xy);
     }
 
     #[test]
