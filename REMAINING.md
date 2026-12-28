@@ -8148,6 +8148,26 @@ evidence from the named platform before it is marked done.
   into Settings by design; maintainer decisions,
   glyph/halftone oracle.
 
+- Two more audit slices merged 2026-12-28 (merged head
+  0472e71e, targeted green `-j1` flock on merged head:
+  engine lib prompt_int 2/0 + updown 1/0, app lib
+  runner_prompt 15/0, ui lib pause_toggle_trim 2/0
+  Xvfb; slice-level fail-first both): the runtime
+  REPEAT prompt-for-count clamped/truncated a typed
+  `-5`/`0.5` into the deliberate `0` (skip loop) on
+  all three hosts (GUI, compiled runner, terminal);
+  a shared zero-is-value parse now rejects
+  negative/fraction-to-zero (GUI/runner OK keeps the
+  dialog open, dismiss reverts, terminal re-prompts),
+  explicit `0` still skips. The recording pause trim
+  keyed on the current settings RECORD chord, so a
+  mid-recording settings push left the real armed
+  pause-chord keystrokes in the macro; the trim now
+  identifies the trigger from the armed RecordToggle
+  entry (peeked, stays registered for resume).
+  Residuals: real desktop/hotkey behaviour DOC-20;
+  maintainer decisions, glyph/halftone oracle.
+
 ## Hard platform limits (documented, not bugs)
 
 - Wayland: window operations, `block_input`, any-input and
