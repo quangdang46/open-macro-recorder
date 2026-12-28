@@ -1087,6 +1087,21 @@ impl Inner {
         Some((vk, mods))
     }
 
+    /// The chord currently armed for `action`, without dropping
+    /// it — for paths that must identify the chord that fired
+    /// while it stays registered (the record pause trim: the
+    /// chord must survive to resume). Like teardown, this keys
+    /// on the armed entry, not the current settings chord: a
+    /// settings snapshot pushed mid-session names a chord that
+    /// was never armed, while the armed chord is the one whose
+    /// keystrokes were recorded.
+    fn armed_hotkey(&self, action: HotkeyAction) -> Option<(i32, HotkeyModifiers)> {
+        lock(&self.armed_hotkeys)
+            .iter()
+            .find(|(a, _, _, _)| *a == action)
+            .map(|(_, vk, mods, _)| (*vk, *mods))
+    }
+
     /// Whether `gen` is still the armed generation of `action`.
     /// Checked at dispatch AND again inside each action's own
     /// critical section (record lifecycle / play entry): a press
@@ -2398,10 +2413,19 @@ impl Inner {
                 // unhook), THEN RemoveLastKeyEvent — with the
                 // record chord that fired identified, so a
                 // genuine key queued after its press survives.
-                let trigger = TriggerChord {
-                    key: settings.record_key,
-                    modifiers: settings.record_key_mod,
-                };
+                // The chord that fired is the one armed for the
+                // session, not the current settings chord: a
+                // mid-session settings push moves `record_key`
+                // without cycling the registration, so trimming
+                // by settings left the real trigger keystrokes
+                // in the macro (and could eat a genuine press
+                // of the new chord instead). Falls back to the
+                // settings chord when nothing was armed (the
+                // pause path reached without a registration).
+                let (key, modifiers) = self
+                    .armed_hotkey(HotkeyAction::RecordToggle)
+                    .unwrap_or((settings.record_key, settings.record_key_mod));
+                let trigger = TriggerChord { key, modifiers };
                 rec.trim_last_key_event_for_trigger(&settings, Some(trigger));
             } else {
                 // `RecordForm.TogglePause` (button): PauseRecording,
@@ -4735,6 +4759,50 @@ mod tests {
             ]
         );
         assert_eq!(app.command_count(), 2);
+    }
+
+    #[test]
+    fn pause_toggle_trim_uses_armed_chord_after_settings_change() {
+        // `set_settings` mid-recording swaps the snapshot without
+        // cycling the session's chords, so the pause chord that
+        // actually fires (and whose keystrokes were recorded) is
+        // the one armed at session start. The pause trim must key
+        // on that armed chord, not the new settings chord:
+        // trimming by the new value left the real trigger
+        // keystrokes in the macro (and could eat a genuine press
+        // of the new chord instead).
+        let (app, _host) = test_app();
+        app.record_start_replace();
+        app.record_key_event(0x41, KeyboardEventType::KeyDown);
+        app.record_key_event(0x41, KeyboardEventType::KeyUp);
+        // Move the RECORD chord (default Ctrl+R) to Ctrl+T while
+        // the session is live; Ctrl+R stays the armed pause chord.
+        let mut settings = Settings::default();
+        settings.record_key = 0x54; // T
+        app.set_settings(settings);
+        // The armed chord fires: its keystrokes land in the list,
+        // then the pause toggle trims them.
+        app.record_key_event(0x11, KeyboardEventType::KeyDown); // Ctrl
+        app.record_key_event(0x52, KeyboardEventType::KeyDown); // R
+        app.record_pause_toggle_hotkey();
+        assert!(app.record_state().paused);
+        app.record_pause_toggle_hotkey();
+        assert!(!app.record_state().paused);
+        app.record_stop_from_strip();
+        let keys = app.with_collection(|c| {
+            c.commands()
+                .iter()
+                .filter_map(|cmd| cmd.lock().unwrap().keyboard_key_info())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(
+            keys,
+            vec![
+                (0x41, KeyboardEventType::KeyDown),
+                (0x41, KeyboardEventType::KeyUp),
+            ],
+            "armed pause chord keystrokes survived the trim"
+        );
     }
 
     #[test]
