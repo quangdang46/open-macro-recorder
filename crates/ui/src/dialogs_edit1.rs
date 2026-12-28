@@ -800,6 +800,25 @@ pub(crate) fn parse_clamped(
         .ok_or(DialogReject::InvalidNumber(field))
 }
 
+/// [`parse_clamped`] for a field whose minimum is 0 and where 0
+/// is a deliberate value in its own right (no delay, no
+/// coordinate randomization, near-exact image tolerance): a
+/// typed negative — or a fraction in (0, 1) that truncates to
+/// 0 — rejects like garbage instead of silently clamping/
+/// truncating into that 0. An explicit 0 still applies, a
+/// fraction at or above 1 still truncates, and over-max still
+/// clamps. Same rule the WAIT timeout and bulk delay apply.
+pub(crate) fn parse_clamped_zero_is_value(
+    text: &str,
+    max: i64,
+    field: &'static str,
+) -> Result<i64, DialogReject> {
+    openrecorder_engine::parse_updown_decimal(text)
+        .filter(|v| *v == 0.0 || *v >= 1.0)
+        .map(|v| v.trunc().clamp(0.0, max as f64) as i64)
+        .ok_or(DialogReject::InvalidNumber(field))
+}
+
 fn notify_reject(hooks: &EditDialogHooks, reject: &DialogReject) {
     let Some(notify) = &hooks.notify else {
         return;
@@ -1014,6 +1033,20 @@ impl MouseDraft {
             }
             parse_clamped(text, min, max, field).map(|v| v as i32)
         };
+        // Randomize 0 is the deliberate exact-coordinate value,
+        // so edited text goes through the zero-is-value rule
+        // instead of the plain clamp (a typed negative or a
+        // sub-1 fraction silently dropped the randomization);
+        // an untouched out-of-range stored amount still survives
+        // via its clamped display text, as above.
+        let resolve_randomize = |text: &str, stored: i32| {
+            if !(0..=RANDOMIZE_MAX).contains(&(stored as i64))
+                && text == (stored as i64).clamp(0, RANDOMIZE_MAX).to_string()
+            {
+                return Ok(stored);
+            }
+            parse_clamped_zero_is_value(text, RANDOMIZE_MAX, "Randomize").map(|v| v as i32)
+        };
         let wheel_delta = if matches!(
             mouse_event_code,
             MouseEventCodes::Wheel | MouseEventCodes::HorizontalWheel
@@ -1092,12 +1125,9 @@ impl MouseDraft {
             use_current_position_ignore_xy: self.use_current_coords
                 && mouse_event_code != MouseEventCodes::Move,
             coordinates_mode,
-            randomize_coordinates_by: resolve_bounded(
+            randomize_coordinates_by: resolve_randomize(
                 &self.randomize_text,
                 prev.randomize_coordinates_by,
-                0,
-                RANDOMIZE_MAX,
-                "Randomize",
             )?,
         };
         cmd.apply_edit_dialog_fields(&EditDialogFields::Mouse(fields));
@@ -1538,6 +1568,27 @@ pub fn delay_resync(cur: &mut DelayDraft, prev: &DelayDraft) -> bool {
     let Some(field) = delay_changed_field(prev, cur) else {
         return false;
     };
+    // A negative or sub-1 fraction in any synced field would
+    // clamp/truncate to the deliberate 0 (no delay / a zero
+    // component): leave the text in place for OK to reject
+    // (see `parse_clamped_zero_is_value`) instead of rewriting
+    // it to a displayed "0" within one poll tick.
+    let collapses_to_zero = |text: &str| {
+        openrecorder_engine::parse_updown_decimal(text)
+            .is_some_and(|v| v < 0.0 || (v > 0.0 && v < 1.0))
+    };
+    if [
+        &cur.ms_text,
+        &cur.hh_text,
+        &cur.mm_text,
+        &cur.ss_text,
+        &cur.mss_text,
+    ]
+    .iter()
+    .any(|text| collapses_to_zero(text))
+    {
+        return false;
+    }
     match field {
         DelayField::Milliseconds => {
             let Some(ms) = parse_num(&cur.ms_text) else {
@@ -1680,7 +1731,7 @@ impl DelayDraft {
             Some(EditDialogFields::Delay(f)) => f,
             _ => return Err(DialogReject::WrongCommand),
         };
-        let ms = parse_clamped(&self.ms_text, 0, DELAY_MS_MAX, "Milliseconds")?;
+        let ms = parse_clamped_zero_is_value(&self.ms_text, DELAY_MS_MAX, "Milliseconds")?;
         // The milliseconds field (max 1e9) and HH=100/MM=60 can combine
         // into a total `load` then refuses (hour component > 100, i.e.
         // ms >= 363_600_000) — saving it would trap the row
@@ -1698,7 +1749,7 @@ impl DelayDraft {
             (&self.ss_text, DELAY_SS_MAX, "Seconds"),
             (&self.mss_text, DELAY_MSS_MAX, "Milliseconds part"),
         ] {
-            parse_clamped(text, 0, max, field)?;
+            parse_clamped_zero_is_value(text, max, field)?;
         }
         // The inactive randomize amount survives untouched: while
         // Randomize stays unchecked and the field still holds the
@@ -1716,9 +1767,8 @@ impl DelayDraft {
         {
             stored_rand
         } else {
-            match parse_clamped(
+            match parse_clamped_zero_is_value(
                 &self.randomize_ms_text,
-                0,
                 DELAY_RAND_MAX,
                 "Random milliseconds",
             ) {
@@ -3391,9 +3441,16 @@ mod tests {
         assert_eq!(cmd.randomize_coordinates_by, 250);
         draft.wheel_delta_text = "5000".to_string();
         draft.randomize_text = "-5".to_string();
+        assert_eq!(
+            draft.apply(&mut cmd),
+            Err(DialogReject::InvalidNumber("Randomize"))
+        );
+        assert_eq!(cmd.wheel_delta, -3);
+        assert_eq!(cmd.randomize_coordinates_by, 250);
+        draft.randomize_text = "42".to_string();
         draft.apply(&mut cmd).unwrap();
         assert_eq!(cmd.wheel_delta, 1_000);
-        assert_eq!(cmd.randomize_coordinates_by, 0);
+        assert_eq!(cmd.randomize_coordinates_by, 42);
 
         // Fresh insert (stored values in range): typed out-of-bound
         // text still clamps to the field bounds.
@@ -3678,6 +3735,129 @@ mod tests {
             draft.apply(&mut cmd),
             Err(DialogReject::InvalidNumber(_))
         ));
+    }
+
+    #[test]
+    fn mouse_randomize_negative_or_sub_one_fraction_rejects() {
+        // 0 randomize is the deliberate exact-coordinate value, so
+        // a typed negative clamping to 0 (or a fraction in (0, 1)
+        // truncating to 0) silently dropped the randomization
+        // instead of rejecting like garbage. Explicit 0 still
+        // saves, fractions at or above 1 still truncate, and
+        // over-max still clamps.
+        let mut cmd = MouseCommand {
+            randomize_coordinates_by: 5,
+            ..Default::default()
+        };
+        for bad in ["-5", "-0.5", "0.5"] {
+            let mut draft = MouseDraft::load(&cmd).unwrap();
+            draft.randomize_text = bad.to_string();
+            assert_eq!(
+                draft.apply(&mut cmd),
+                Err(DialogReject::InvalidNumber("Randomize")),
+                "input {bad:?}"
+            );
+            assert_eq!(cmd.randomize_coordinates_by, 5);
+        }
+        let mut draft = MouseDraft::load(&cmd).unwrap();
+        draft.randomize_text = "0".to_string();
+        draft.apply(&mut cmd).unwrap();
+        assert_eq!(cmd.randomize_coordinates_by, 0);
+        draft.randomize_text = "1.9".to_string();
+        draft.apply(&mut cmd).unwrap();
+        assert_eq!(cmd.randomize_coordinates_by, 1);
+        draft.randomize_text = "250".to_string();
+        draft.apply(&mut cmd).unwrap();
+        assert_eq!(cmd.randomize_coordinates_by, 100);
+    }
+
+    #[test]
+    fn delay_negative_or_sub_one_fraction_rejects_instead_of_zero() {
+        // 0 is the deliberate no-delay / no-randomize value (the
+        // bulk-delay field already rejects this), so a typed
+        // negative or a fraction in (0, 1) in the delay, a synced
+        // component, or the randomize amount must reject like
+        // garbage instead of silently storing 0. The live resync
+        // must not rewrite such text to "0" before OK either.
+        let mut cmd = DelayCommand {
+            pause_in_milliseconds: 1500,
+            randomize: true,
+            randomize_milliseconds: 500,
+        };
+        for bad in ["-5", "0.5"] {
+            let mut draft = DelayDraft::load(&cmd).unwrap();
+            draft.ms_text = bad.to_string();
+            assert_eq!(
+                draft.apply(&mut cmd),
+                Err(DialogReject::InvalidNumber("Milliseconds")),
+                "ms {bad:?}"
+            );
+            let mut draft = DelayDraft::load(&cmd).unwrap();
+            draft.randomize_ms_text = bad.to_string();
+            assert_eq!(
+                draft.apply(&mut cmd),
+                Err(DialogReject::InvalidNumber("Random milliseconds")),
+                "randomize {bad:?}"
+            );
+            assert_eq!(cmd.pause_in_milliseconds, 1500);
+            assert_eq!(cmd.randomize_milliseconds, 500);
+        }
+        let mut draft = DelayDraft::load(&cmd).unwrap();
+        draft.hh_text = "-1".to_string();
+        assert_eq!(
+            draft.apply(&mut cmd),
+            Err(DialogReject::InvalidNumber("Hours"))
+        );
+        let mut draft = DelayDraft::load(&cmd).unwrap();
+        draft.ss_text = "0.5".to_string();
+        assert_eq!(
+            draft.apply(&mut cmd),
+            Err(DialogReject::InvalidNumber("Seconds"))
+        );
+
+        // Resync leaves the offending text in place for OK to
+        // reject, instead of clamping it to a displayed 0.
+        let prev = DelayDraft::load(&cmd).unwrap();
+        for (edit, text) in [("ms", "-5"), ("ms", "0.5"), ("hh", "-1"), ("ss", "0.5")] {
+            let mut cur = prev.clone();
+            match edit {
+                "ms" => cur.ms_text = text.to_string(),
+                "hh" => cur.hh_text = text.to_string(),
+                _ => cur.ss_text = text.to_string(),
+            }
+            assert!(!delay_resync(&mut cur, &prev), "{edit} {text:?}");
+            let kept = match edit {
+                "ms" => &cur.ms_text,
+                "hh" => &cur.hh_text,
+                _ => &cur.ss_text,
+            };
+            assert_eq!(kept, text);
+        }
+
+        // Explicit 0 still saves; fractions at or above 1 truncate.
+        let mut draft = DelayDraft::load(&cmd).unwrap();
+        draft.ms_text = "0".to_string();
+        draft.hh_text = "0".to_string();
+        draft.mm_text = "0".to_string();
+        draft.ss_text = "0".to_string();
+        draft.mss_text = "0".to_string();
+        draft.randomize_ms_text = "5.9".to_string();
+        draft.apply(&mut cmd).unwrap();
+        assert_eq!(cmd.pause_in_milliseconds, 0);
+        assert_eq!(cmd.randomize_milliseconds, 5);
+
+        // The disabled randomize field still cannot wedge OK:
+        // leftover negative text falls back to the stored amount,
+        // like leftover garbage.
+        let mut cmd = DelayCommand {
+            pause_in_milliseconds: 100,
+            randomize: false,
+            randomize_milliseconds: 500,
+        };
+        let mut draft = DelayDraft::load(&cmd).unwrap();
+        draft.randomize_ms_text = "-5".to_string();
+        draft.apply(&mut cmd).unwrap();
+        assert_eq!(cmd.randomize_milliseconds, 500);
     }
 
     // ----- WaitForWindow -----
