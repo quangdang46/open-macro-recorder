@@ -6,6 +6,20 @@ verified on the target platform.
 
 ## Snapshot (2026-12-17)
 
+- One more audit slice merged 2026-12-28 (merged head
+  b75eaf63, targeted green `-j1` flock on merged head:
+  engine lib play_macro 30/0; slice-level fail-first):
+  PLAY MACRO relative anchoring accepted any filesystem
+  entry beside the parent macro, so a directory,
+  dangling symlink, symlink-to-directory or device named
+  like the child silently shadowed a real child reachable
+  from the CWD, which then never played; anchoring now
+  requires a regular file (symlinks followed, so a
+  symlink to a real child still anchors). Residuals: a
+  corrupt/unreadable regular sibling still anchors with
+  no CWD fallback (deliberate), real Windows/macOS
+  DOC-20; maintainer decisions, glyph/halftone oracle.
+
 - Two more audit slices merged 2026-12-28 (merged head
   3148e34b, targeted green `-j1` flock on merged head:
   ui lib dialogs_edit1/dialogs_edit3/record_play 188/0
