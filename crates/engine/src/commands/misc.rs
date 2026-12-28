@@ -975,8 +975,8 @@ impl MacroCommand for MoveWindowCommand {
             self.window_caption.clone(),
             format!(
                 "{} : {} : {} : {}",
-                self.rect.top,
                 self.rect.left,
+                self.rect.top,
                 self.rect.width(),
                 self.rect.height()
             ),
@@ -2037,6 +2037,21 @@ mod tests {
             c.to_line(),
             "MOVE WINDOW : Untitled :: - Notepad : 1 : 0 : 200 : 200 : 400 : 300"
         );
+    }
+
+    #[test]
+    fn move_window_describe_reports_left_top_width_height() {
+        // The command-list detail must use the same L : T : W : H
+        // order as the file line and the edit dialog's X/Y fields;
+        // transposing left/top misreports where the window will go
+        // whenever x != y (including negative off-primary positions).
+        let c = MoveWindowCommand {
+            window_caption: "Notepad".into(),
+            treat_as_regex: false,
+            state: 0,
+            rect: Rect::new(-1920, 50, -1120, 650),
+        };
+        assert_eq!(c.describe()[2], "-1920 : 50 : 800 : 600");
     }
 
     #[test]
