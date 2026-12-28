@@ -7,6 +7,28 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-28 (merged head
+  7734f6e7, targeted green `-j1` flock on merged head:
+  engine lib last_cmd_played/collection/breakpoint 55/0,
+  ui lib spin_text_invalid 2/0 Xvfb; slice-level
+  fail-first both): stopping or hitting BREAKPOINT
+  between two PLAY MACROs (or inside the first child)
+  mapped the stop position back by subtracting every
+  imported row in the document, including children of
+  PLAY MACRO rows after the stop, so selection restore
+  landed nowhere; only imported rows before the stop
+  are subtracted now, and stopping inside a child
+  reports the PLAY MACRO row itself. The Play-X-times
+  prompt clamped `-5`/`0.5` to the `0` infinite-playback
+  sentinel, silently starting infinite playback; it now
+  rejects negative/fraction-to-zero like the Settings
+  spin, explicit `0` still means infinite. Residuals:
+  GUI selection restore and prompt click-through not
+  exercised (unit-level only), future collection
+  mutation paths must maintain the imported-rows vec,
+  real Windows/macOS/desktop DOC-20; maintainer
+  decisions, glyph/halftone oracle.
+
+- Two more audit slices merged 2026-12-28 (merged head
   cb12802d, targeted green `-j1` flock on merged head:
   app lib strip_state_ 4/0, ui lib playback_strip 7/0,
   ui bin startup_open + forwarded_open 2/0, Xvfb;
