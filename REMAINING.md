@@ -7,6 +7,25 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-28 (merged head
+  d4330854, targeted green `-j1` flock on merged head:
+  ui lib dialogs_edit1 59/0 Xvfb, engine lib macos_pure
+  39/0; slice-level fail-first both): the WAIT FOR
+  WINDOW/PROCESS/USER timeout clamped `-5`/`0.5` to the
+  `0` wait-forever sentinel, silently storing a timeout
+  that can hang playback indefinitely; negative and
+  fraction-to-zero now reject like the Settings spin,
+  explicit `0` still means unbounded. The macOS playback
+  click tracker kept a completed double-click's press
+  count after release, so a later orphan button-up
+  re-stamped count 2/3 instead of 1; the count is now
+  stamped only while the press is held and cleared on
+  release. Residuals: Keyboard dialog KeyCode and
+  scheduler Every negative components still clamp,
+  relative-to-foreground-window drag recording needs
+  press-anchored coordinates, real macOS/desktop
+  DOC-20; maintainer decisions, glyph/halftone oracle.
+
+- Two more audit slices merged 2026-12-28 (merged head
   7734f6e7, targeted green `-j1` flock on merged head:
   engine lib last_cmd_played/collection/breakpoint 55/0,
   ui lib spin_text_invalid 2/0 Xvfb; slice-level
