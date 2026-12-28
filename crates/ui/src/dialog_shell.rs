@@ -2515,7 +2515,98 @@ fn dotnet_has_extension(path: &Path) -> bool {
     }
 }
 
+/// Why the document save must refuse `path`, or `None` to
+/// proceed. Runs as the save picker's `validate` step, before
+/// the overwrite confirm, so a pick the guarded writer certainly
+/// refuses is reported and re-picked without first asking the
+/// user to confirm replacing the existing file — Yes there only
+/// produced the write error, reading as a confirmed overwrite
+/// that never happened, after the Save-As tail had already
+/// re-pointed the document at the unwritable target (the same
+/// pre-prompt guards the compile picker runs in
+/// [`compile_output_rejection`]). The certain refusals mirror
+/// `write_file_guarded` / the engine atomic writer: a name
+/// Windows would mangle (the pick and its resolved target), a
+/// symlink chain that resolves nowhere, an existing non-regular
+/// node (FIFO/device/socket — a directory already re-picks in
+/// [`pick_save_path`]) or read-only file, and a target directory
+/// that does not exist or is not a directory, including a
+/// dangling link into one, whose overwrite confirm would
+/// otherwise ask to create a file that can never land. Anything
+/// merely likely to fail (permissions on the directory, a full
+/// disk) is left to the write, which surfaces the real error;
+/// the writer re-checks every shape before writing regardless,
+/// so a target swapped after validation is still refused there.
+fn save_output_rejection(path: &Path) -> Option<String> {
+    fn reject(result: std::io::Result<()>) -> Option<String> {
+        result.err().map(|e| bounded_display_line(&e.to_string()))
+    }
+    if let Some(msg) = reject(eng::ensure_not_mangled_windows_write_path(path)) {
+        return Some(msg);
+    }
+    let effective = match eng::resolve_symlink_target(path) {
+        Ok(effective) => effective,
+        Err(e) => return Some(bounded_display_line(&e.to_string())),
+    };
+    if let Some(msg) = reject(eng::ensure_not_mangled_windows_write_path(&effective)) {
+        return Some(msg);
+    }
+    if let Ok(md) = std::fs::metadata(&effective) {
+        if !md.is_file() {
+            return Some(format!(
+                "{} is not a regular file",
+                crate::file_drop::path_notice_line(&effective)
+            ));
+        }
+        if md.permissions().readonly() {
+            return Some(format!(
+                "{} is read-only",
+                crate::file_drop::path_notice_line(&effective)
+            ));
+        }
+        return None;
+    }
+    let Some(parent) = effective.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return None; // bare file name: the cwd is the parent
+    };
+    match std::fs::metadata(parent) {
+        Ok(md) if md.is_dir() => None,
+        Ok(_) => Some(format!(
+            "Save directory is not a directory: {}",
+            crate::file_drop::path_notice_line(parent)
+        )),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(format!(
+            "Save directory does not exist: {}",
+            crate::file_drop::path_notice_line(parent)
+        )),
+        // Unstat-able for another reason (permissions): the write
+        // itself surfaces the real error.
+        Err(_) => None,
+    }
+}
+
 fn pick_save_file() -> Option<(PathBuf, crate::file_watch::DiskSnapshot)> {
+    pick_save_file_with(
+        || save_file_dialog(&[("Macro files", &["mcr"])], None, None, "Save As"),
+        confirm_save_overwrite,
+        |msg| {
+            message_dialog()
+                .set_title("Error")
+                .set_description(msg)
+                .set_level(rfd::MessageLevel::Error)
+                .show();
+        },
+    )
+}
+
+/// [`pick_save_file`] with injectable picker/confirm/report, so
+/// the validate-before-overwrite-confirm ordering is testable
+/// without a native dialog.
+fn pick_save_file_with(
+    pick: impl FnMut() -> Option<PathBuf>,
+    confirm: impl FnMut(&Path, bool) -> OverwriteAnswer,
+    mut report: impl FnMut(&str),
+) -> Option<(PathBuf, crate::file_watch::DiskSnapshot)> {
     // `saveMacroDialog.DefaultExt = "mcr"` appends the extension when
     // the typed name has none; the overwrite confirm then runs on
     // that final path (see `pick_save_path`). The snapshot is
@@ -2524,12 +2615,21 @@ fn pick_save_file() -> Option<(PathBuf, crate::file_watch::DiskSnapshot)> {
     // while the prompt is open refuses instead of being
     // clobbered unasked (see `pick_save_path_capturing`).
     pick_save_path_capturing(
-        || save_file_dialog(&[("Macro files", &["mcr"])], None, None, "Save As"),
+        pick,
         Some("mcr"),
-        // The document path is kept verbatim, non-UTF-8 included —
-        // no certain rejection beyond the directory-like check.
-        |_| OverwriteAnswer::Proceed,
-        confirm_save_overwrite,
+        // The document path is kept verbatim, non-UTF-8 included;
+        // the only certain rejections are the writer's own
+        // refusal shapes (see `save_output_rejection`), reported
+        // and re-picked before the overwrite confirm, like the
+        // directory-like pick and the confirm's "No".
+        |path| match save_output_rejection(path) {
+            Some(msg) => {
+                report(&msg);
+                OverwriteAnswer::Repick
+            }
+            None => OverwriteAnswer::Proceed,
+        },
+        confirm,
         crate::file_watch::capture_disk_snapshot,
     )
 }
@@ -9734,6 +9834,97 @@ mod tests {
         .unwrap();
         assert_eq!(output, accepted);
         assert!(snapshot.matches_current(&accepted));
+        std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    /// Save-As gate ordering: a pick the guarded writer certainly
+    /// refuses — an existing read-only file, a non-regular node, a
+    /// target whose directory does not exist (including a dangling
+    /// link into one) — must be reported and re-picked at the
+    /// picker's validate step, BEFORE the overwrite confirm. Asking
+    /// "replace it?" first and only then failing the write reads as
+    /// a confirmed overwrite that never happened, and the failed
+    /// Save-As tail has already re-pointed the document at the
+    /// unwritable target. Writable existing and fresh picks still
+    /// reach the confirm unchanged.
+    #[test]
+    fn save_pick_rejects_unwritable_targets_before_overwrite_confirm() {
+        let tmp = std::env::temp_dir().join(format!("or_save_pick_reject_{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let read_only = tmp.join("read-only.mcr");
+        std::fs::write(&read_only, b"LOCKED").unwrap();
+        let mut perms = std::fs::metadata(&read_only).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&read_only, perms).unwrap();
+        let missing_dir = tmp.join("no-such-dir").join("out.mcr");
+        let good = tmp.join("good.mcr");
+        std::fs::write(&good, b"GOOD").unwrap();
+
+        let mut picks = vec![
+            Some(read_only.clone()),
+            Some(missing_dir.clone()),
+            Some(good.clone()),
+        ]
+        .into_iter();
+        let mut confirmed: Vec<PathBuf> = Vec::new();
+        let mut reports: Vec<String> = Vec::new();
+        let picked = pick_save_file_with(
+            || picks.next().flatten(),
+            |path, _| {
+                confirmed.push(path.to_path_buf());
+                OverwriteAnswer::Proceed
+            },
+            |msg| reports.push(msg.to_string()),
+        );
+        assert_eq!(picked.map(|(path, _)| path), Some(good.clone()));
+        // The overwrite confirm only ever sees the writable pick.
+        assert_eq!(confirmed, vec![good]);
+        assert_eq!(reports.len(), 2, "{reports:?}");
+        assert!(reports[0].contains("read-only"), "{}", reports[0]);
+        assert!(reports[1].contains("does not exist"), "{}", reports[1]);
+        // The refused file is untouched.
+        assert_eq!(std::fs::read(&read_only).unwrap(), b"LOCKED");
+
+        #[cfg(unix)]
+        {
+            // A dangling link into a missing directory prompts
+            // "create it?" at the overwrite confirm (symlink picks
+            // always confirm) — the create can never land, so it
+            // is refused before that question, like a FIFO node
+            // the writer will not replace.
+            let dangling = tmp.join("dangling.mcr");
+            std::os::unix::fs::symlink(&missing_dir, &dangling).unwrap();
+            let fifo = tmp.join("fifo.mcr");
+            assert!(
+                std::process::Command::new("mkfifo")
+                    .arg(&fifo)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            let fresh = tmp.join("fresh.mcr");
+            let mut picks = vec![Some(dangling), Some(fifo), Some(fresh.clone())].into_iter();
+            let mut confirmed: Vec<PathBuf> = Vec::new();
+            let mut reports: Vec<String> = Vec::new();
+            let picked = pick_save_file_with(
+                || picks.next().flatten(),
+                |path, _| {
+                    confirmed.push(path.to_path_buf());
+                    OverwriteAnswer::Proceed
+                },
+                |msg| reports.push(msg.to_string()),
+            );
+            assert_eq!(picked.map(|(path, _)| path), Some(fresh.clone()));
+            assert_eq!(confirmed, vec![fresh]);
+            assert_eq!(reports.len(), 2, "{reports:?}");
+            assert!(reports[0].contains("does not exist"), "{}", reports[0]);
+            assert!(reports[1].contains("not a regular file"), "{}", reports[1]);
+        }
+
+        let mut perms = std::fs::metadata(&read_only).unwrap().permissions();
+        perms.set_readonly(false);
+        std::fs::set_permissions(&read_only, perms).unwrap();
         std::fs::remove_dir_all(&tmp).ok();
     }
 
