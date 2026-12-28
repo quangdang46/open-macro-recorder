@@ -6,6 +6,23 @@ verified on the target platform.
 
 ## Snapshot (2026-12-17)
 
+- Two more audit slices merged 2026-12-28 (merged head
+  19f69b34, targeted green `-j1` flock on merged head:
+  ui lib undo/redo 74/0 Xvfb, engine lib settings_store
+  166/0; slice-level fail-first both): a single-row
+  dialog edit logged no undo entry, so undoing then
+  redoing a bulk paste/delete/bulk-edit/paste-replace
+  restored the rows as logged and silently lost the
+  later dialog edit; removal-time rows are now captured
+  so undo+redo round-trips exactly. Settings load judged
+  stored numbers through f64, so overflow spellings
+  (`1e999`) resurrected field defaults (a garbage
+  RecordKey came back as Ctrl+R) and underflow (`1e-999`)
+  coerced to 0 (NumberOfPlaybacks became the infinite
+  sentinel); coercion now uses exact decimal value.
+  Residuals: real Windows/macOS/desktop DOC-20;
+  maintainer decisions, glyph/halftone oracle.
+
 - One more audit slice merged 2026-12-28 (merged head
   b75eaf63, targeted green `-j1` flock on merged head:
   engine lib play_macro 30/0; slice-level fail-first):
