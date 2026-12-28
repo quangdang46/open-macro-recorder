@@ -1797,11 +1797,40 @@ impl RepeatDraft {
         } else {
             self.random_upper_limit
         };
+        // The radio group shows only the effective mode playback
+        // resolves (prompt > clipboard > random).
+        let prev_effective_mode = if prev.prompt_number_repeats {
+            1
+        } else if prev.clipboard_number_repeats {
+            2
+        } else if prev.random_number_repeats {
+            3
+        } else {
+            0
+        };
+        // A stored 0 in the mode playback already resolves is a
+        // real loop (zero iterations; a random draw of 0), and a
+        // stored negative already survives untouched above.
+        // While its field still shows the loaded "0", keeping it
+        // must not wedge OK — or a sibling prompt-text edit —
+        // into rewriting it to a different loop, like the stored
+        // INCREMENT CLIPBOARD 0. Switching into a zero mode from
+        // another stored mode, or typing a zero spelling, is a
+        // newly entered zero and still rejects below.
+        let stored_zero_kept = (self.repeat_mode == 0
+            && prev_effective_mode == 0
+            && prev.repeat_count == 0
+            && self.repeat_count_text == "0")
+            || (self.repeat_mode == 3
+                && prev_effective_mode == 3
+                && prev.random_repeats_upper_limit == 0
+                && self.random_upper_limit_text == "0");
         // Zero gate on the PARSED value: checking the raw text
         // (`Text == "0"`) let "0.0"/"00"/" 0 "/"-5" slip through and
         // store 0 — the exact value the gate exists to reject.
-        if (self.repeat_mode == 0 && repeat_count == 0)
-            || (self.repeat_mode == 3 && random_upper_limit == 0)
+        if !stored_zero_kept
+            && ((self.repeat_mode == 0 && repeat_count == 0)
+                || (self.repeat_mode == 3 && random_upper_limit == 0))
         {
             // C# focuses txtRepeatCount for rbNumber and
             // txtRandomRepeatNumberUpperLimit for rbRandom.
@@ -1814,26 +1843,15 @@ impl RepeatDraft {
                 },
             });
         }
-        // The radio group shows only the effective mode playback
-        // resolves (prompt > clipboard > random), so a stored
-        // combination of several flags cannot be displayed.
-        // While the selected radio still names that effective
-        // mode, keep the stored flags verbatim: writing back
-        // only the shown mode silently cleared the others on an
-        // untouched OK (or one editing only the prompt text),
-        // dirtying a no-op edit and losing them with no undo
-        // entry, like the other dialogs' out-of-range
-        // preservation. Picking a different radio opts back
-        // into the single-mode write.
-        let prev_effective_mode = if prev.prompt_number_repeats {
-            1
-        } else if prev.clipboard_number_repeats {
-            2
-        } else if prev.random_number_repeats {
-            3
-        } else {
-            0
-        };
+        // A stored combination of several flags cannot be
+        // displayed by the radio group. While the selected radio
+        // still names the stored effective mode, keep the stored
+        // flags verbatim: writing back only the shown mode
+        // silently cleared the others on an untouched OK (or one
+        // editing only the prompt text), dirtying a no-op edit
+        // and losing them with no undo entry, like the other
+        // dialogs' out-of-range preservation. Picking a different
+        // radio opts back into the single-mode write.
         let (prompt_number_repeats, clipboard_number_repeats, random_number_repeats) =
             if self.repeat_mode == prev_effective_mode {
                 (
@@ -5890,7 +5908,12 @@ mod tests {
 
     #[test]
     fn repeat_rejects_zero_in_active_mode() {
-        let shared_cmd = shared(RepeatCommand::new());
+        // Newly entered zeros reject: the stored values here are
+        // nonzero, unlike the stored 0 kept untouched in
+        // `repeat_stored_zero_survives_untouched_ok`.
+        let mut cmd = RepeatCommand::new();
+        cmd.repeat_count = 5;
+        let shared_cmd = shared(cmd);
         // mode 0 with count 0.
         assert_eq!(
             RepeatDraft {
@@ -5905,6 +5928,10 @@ mod tests {
                 focus: "count",
             })
         );
+        let mut cmd = RepeatCommand::new();
+        cmd.set_random_number_repeats(true);
+        cmd.random_repeats_upper_limit = 5;
+        let shared_cmd = shared(cmd);
         // mode 3 with upper 0.
         assert_eq!(
             RepeatDraft {
@@ -6142,6 +6169,73 @@ mod tests {
             EditDialogFields::Repeat(ref f)
                 if f.random_repeats_upper_limit == REPEAT_UPPER_MAX
         ));
+    }
+
+    #[test]
+    fn repeat_stored_zero_survives_untouched_ok() {
+        // A stored count / random upper limit of exactly 0 is a
+        // real loop the loader accepts and playback honours (zero
+        // iterations; a random draw of 0), and a stored negative
+        // already survives untouched above. The zero gate wedged
+        // an untouched OK — and a sibling prompt-text edit — on
+        // the stored 0, forcing a rewrite to a different loop,
+        // like the stored INCREMENT CLIPBOARD 0. Keeping the
+        // stored 0 while its field still shows the loaded "0"
+        // must save; switching into a zero mode from another
+        // stored mode, or typing a zero spelling, still rejects.
+        let mut cmd = RepeatCommand::new();
+        cmd.prompt_text = "How many?".into();
+        let shared_cmd = shared(cmd);
+        let mut d = RepeatDraft::load(&*lock_command(&shared_cmd).unwrap()).unwrap();
+        assert_eq!(d.repeat_mode, 0);
+        assert_eq!(d.repeat_count_text, "0");
+        d.prompt_text = "Iterations?".into();
+        d.commit(&shared_cmd).unwrap();
+        assert!(matches!(
+            fields(&shared_cmd),
+            EditDialogFields::Repeat(ref f)
+                if f.repeat_count == 0 && f.prompt_text == "Iterations?"
+        ));
+
+        let mut cmd = RepeatCommand::new();
+        cmd.set_random_number_repeats(true);
+        cmd.random_repeats_upper_limit = 0;
+        let shared_cmd = shared(cmd);
+        let mut d = RepeatDraft::load(&*lock_command(&shared_cmd).unwrap()).unwrap();
+        assert_eq!(d.repeat_mode, 3);
+        assert_eq!(d.random_upper_limit_text, "0");
+        d.prompt_text = "Iterations?".into();
+        d.commit(&shared_cmd).unwrap();
+        assert!(matches!(
+            fields(&shared_cmd),
+            EditDialogFields::Repeat(ref f)
+                if f.random_number_repeats
+                    && f.random_repeats_upper_limit == 0
+                    && f.prompt_text == "Iterations?"
+        ));
+
+        // Switching a stored prompt-mode command (count 0) into
+        // fixed-count mode is a newly entered zero, not a kept
+        // one, and likewise for switching into random mode with
+        // a stored upper limit of 0.
+        let mut cmd = RepeatCommand::new();
+        cmd.set_prompt_number_repeats(true);
+        let shared_cmd = shared(cmd);
+        let mut d = RepeatDraft::load(&*lock_command(&shared_cmd).unwrap()).unwrap();
+        d.repeat_mode = 0;
+        assert!(d.commit(&shared_cmd).is_err());
+
+        let shared_cmd = shared(RepeatCommand::new());
+        let mut d = RepeatDraft::load(&*lock_command(&shared_cmd).unwrap()).unwrap();
+        d.repeat_mode = 3;
+        assert!(d.commit(&shared_cmd).is_err());
+
+        // A typed zero spelling on a stored 0 opts back into the
+        // gate, like the other preserved fields.
+        let shared_cmd = shared(RepeatCommand::new());
+        let mut d = RepeatDraft::load(&*lock_command(&shared_cmd).unwrap()).unwrap();
+        d.repeat_count_text = "0.0".into();
+        assert!(d.commit(&shared_cmd).is_err());
     }
 
     // -- SHUTDOWN ---------------------------------------------------------------
