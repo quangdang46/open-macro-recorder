@@ -5155,8 +5155,15 @@ pub fn maybe_show_welcome(ctx: &ShellCtx) {
                 // which applies the `WasChanged` "Changes are not saved!"
                 // gate. Reachable only in the dirty+empty corner —
                 // Welcome requires an empty list but `dirty` survives
-                // clearing all rows.
-                if ctx2.state.borrow().dirty() && !confirm_discard_open() {
+                // clearing all rows. An unloadable pick skips the
+                // prompt (same probe as the recent-menu gate): Yes
+                // would only produce the load error below, and No
+                // would suppress it and the stale-entry prune.
+                let needs_prompt = {
+                    let state = ctx2.state.borrow();
+                    state.dirty() && !state.picked_file_cannot_load(&path)
+                };
+                if needs_prompt && !confirm_discard_open() {
                     return;
                 }
                 // Display only: a recorded path may contain a
@@ -6294,6 +6301,22 @@ fn handle_menu_outcome_inner(ctx: &ShellCtx, outcome: MenuOutcome, _action: &str
             // Unix) opens verbatim, like the argv path. Only the
             // error text below renders it lossily, for display.
             if let Some(path) = pick_open_file() {
+                // The discard prompt comes after the picker, and
+                // only for a pick that can actually load (same
+                // probe as the recent-menu gate): prompting first
+                // meant No kept the picker from ever opening, and
+                // Yes followed by cancelling the picker — or
+                // picking an unloadable file — read as a discard
+                // that never happened. An unloadable pick falls
+                // through to `open_file` so its load error surfaces.
+                let needs_prompt = {
+                    let state = ctx.state.borrow();
+                    state.dirty() && !state.picked_file_cannot_load(&path)
+                };
+                if needs_prompt && !confirm_discard_open() {
+                    ctx.refresh.set(true);
+                    return;
+                }
                 // Bounded escaped line for the error text/log only
                 // (see the Welcome recent pick); `open_file` still
                 // receives the verbatim `path`.

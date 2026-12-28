@@ -1239,7 +1239,9 @@ pub enum MenuOutcome {
     /// [`AppState::menu_action_confirmed`] (or calls the operation
     /// directly — the payload is the specified behaviour action id / recent path).
     ConfirmDiscard(String),
-    /// Show the `.mcr` open dialog, then call `open_file(path)`.
+    /// Show the `.mcr` open dialog; the shell then prompts about
+    /// discarding unsaved changes only if the picked file can
+    /// actually load, and calls `open_file(path)`.
     PickOpenFile,
     /// A file open (recent list / welcome screen) failed to read or
     /// parse — the shell shows the same error dialog as `PickOpenFile`.
@@ -6931,7 +6933,22 @@ impl AppState {
         } else {
             return false;
         };
-        let resolved = resolve_path(&path);
+        self.picked_file_cannot_load(&path)
+    }
+
+    /// Whether `path` provably cannot replace the document, by
+    /// mirroring every step `load_file` runs before replacing it —
+    /// the existence probe (deleted/moved, a directory, or
+    /// otherwise unstat-able), the capped read (unreadable, a
+    /// FIFO/device, past the size cap), and the parse. Shared by
+    /// the recent-pick dirty gate and the shell's File > Open /
+    /// Welcome recent picks, which prompt about discarding unsaved
+    /// changes only once a loadable file is actually in hand: an
+    /// unloadable pick surfaces its load error instead, and a
+    /// cancelled picker prompts about nothing. Side-effect free;
+    /// the loader re-reads on dispatch.
+    pub fn picked_file_cannot_load(&self, path: &Path) -> bool {
+        let resolved = resolve_path(path);
         match std::fs::metadata(&resolved) {
             Ok(md) if md.is_dir() => return true,
             Ok(_) => {}
@@ -7285,11 +7302,13 @@ pub struct MenuState {
     pub hk_step: String,
 }
 
-/// Menu ids that pass through the `ConfirmDiscard` dirty gate — the specified
-/// `NewMacro`, `OpenFileDialog`, `LoadFile` callers and recent-file clicks.
+/// Menu ids that pass through the `ConfirmDiscard` dirty gate before
+/// dispatch — `NewMacro` and recent-file clicks. `file.open` is NOT
+/// gated here: the picker must come first (cancelling it, or picking
+/// a file that cannot load, must not prompt about discarding), so
+/// the shell prompts after a loadable pick instead.
 fn requires_discard_confirm(action: &str) -> bool {
     action == "file.new"
-        || action == "file.open"
         || action.starts_with("file.open-recent-index:")
         || action.starts_with("file.open-recent:")
 }
@@ -7638,6 +7657,40 @@ mod tests {
             state.menu_action("file.new"),
             MenuOutcome::ConfirmDiscard(_)
         ));
+    }
+
+    #[test]
+    fn dirty_file_open_shows_picker_before_discard_prompt() {
+        // File > Open must not ask "Changes are not saved!" before
+        // the picker: No would keep the picker from ever opening,
+        // and Yes followed by cancelling the picker (or picking a
+        // file that cannot load) reads as a discard that never
+        // happened. The picker comes first; the shell prompts only
+        // once a loadable file is actually picked (probe below).
+        let mut state = state_with_commands(&["DELAY : 100"]);
+        assert!(state.dirty());
+        assert!(matches!(
+            state.menu_action("file.open"),
+            MenuOutcome::PickOpenFile
+        ));
+        assert_eq!(state.collection().len(), 1);
+        assert!(state.dirty());
+
+        // The post-pick probe mirrors the loader: missing and
+        // unparseable picks skip the prompt (their load error
+        // surfaces instead), a loadable pick still prompts.
+        let dir = std::env::temp_dir().join(format!("orr-ef-open-gate-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        assert!(state.picked_file_cannot_load(&dir.join("gone.mcr")));
+        assert!(state.picked_file_cannot_load(&dir));
+        let unparseable = dir.join("unparseable.mcr");
+        fs::write(&unparseable, "DELAY : notanint\n").unwrap();
+        assert!(state.picked_file_cannot_load(&unparseable));
+        let loadable = dir.join("loadable.mcr");
+        fs::write(&loadable, "DELAY : 5\n").unwrap();
+        assert!(!state.picked_file_cannot_load(&loadable));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     // ---------- insert ----------
@@ -13313,7 +13366,7 @@ mod tests {
         let other_str = other.to_str().unwrap().to_string();
 
         let mut state = state_with_commands(&["DELAY : 5"]);
-        state.touch(); // dirty -> file.open would hit ConfirmDiscard
+        state.touch(); // dirty document behind the pending dialog
         assert!(matches!(
             state.edit_command(0),
             MenuOutcome::ShowEditDialog { .. }
