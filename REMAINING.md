@@ -6,6 +6,25 @@ verified on the target platform.
 
 ## Snapshot (2026-12-17)
 
+- Two more audit slices merged 2026-12-29 (merged head
+  0846de68, targeted green `-j1` flock Xvfb on merged
+  head: ui lib regex_toggle 2/0, app lib schtasks_xml
+  10/0; slice-level fail-first both): toggling regex on
+  after a window/process dialog opened stored the
+  case-insensitive preselect's listed spelling as the
+  pattern, flipping escape-letter case (`\d` to `\D`);
+  the stored spelling now wins when the field differs
+  only by case. The Windows scheduler drift probe never
+  judged `MultipleInstancesPolicy`, so a task edited to
+  Parallel/Queue/StopExisting kept reading current and
+  never healed; proven drift now re-registers at
+  startup, absence/default still trust the marker.
+  Residuals: case-only edit in the same session as the
+  regex toggle is indistinguishable from preselect sync,
+  schtasks duplicate elements / other Settings fields
+  unjudged, real Windows/macOS/desktop DOC-20;
+  maintainer decisions, glyph/halftone oracle.
+
 - Two more audit slices merged 2026-12-28 (merged head
   9f942650, targeted green `-j1` flock Xvfb on merged
   head: ui lib window_combo 1/0, app lib schtasks_xml
