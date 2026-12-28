@@ -7,6 +7,24 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-28 (merged head
+  f2d03c13, targeted green `-j1` flock Xvfb on merged
+  head: ui lib ras_ 17/0, app lib schtasks_xml 7/0;
+  slice-level fail-first both): the DIAL-UP/VPN dialog
+  preselected the listed connection case-insensitively,
+  so a stored name differing only in case was rewritten
+  to the listed spelling on untouched OK — inert under
+  exact-name Linux/macOS dial lookup, active after;
+  preselect is now case-exact. The Windows scheduler
+  drift probe ignored `<Principals>`, so a task edited
+  to a non-interactive logon type or LeastPrivilege
+  kept reading current and never healed; proven
+  principal drift now re-registers at startup, absence
+  still trusts the marker. Residuals: window/process
+  combo spelling-only rewrite, schtasks UserId/other
+  Settings fields unjudged, real Windows/macOS/desktop
+  DOC-20; maintainer decisions, glyph/halftone oracle.
+
+- Two more audit slices merged 2026-12-28 (merged head
   2ea68467, targeted green `-j1` flock Xvfb on merged
   head: ui lib move_wnd/ignore_coordinates 15/0;
   slice-level fail-first both): the MOVE WINDOW dialog
