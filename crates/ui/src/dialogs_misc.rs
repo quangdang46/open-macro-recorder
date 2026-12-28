@@ -830,6 +830,14 @@ pub struct PromptSpec {
     /// (Find prefill: typing replaces, Enter repeats the search).
     /// Other prompts keep the plain caret-at-focus behaviour.
     pub select_all_on_focus: bool,
+    /// The result feeds `NumberOfPlaybacks`, where 0 is the
+    /// deliberate infinite-playback sentinel (Play-X-times only):
+    /// OK validation must reject a typed negative or a fraction
+    /// truncating to 0 instead of clamping/truncating it into
+    /// infinite playback, like the Settings spin. Not a form
+    /// property — the shell restores it onto the read-back spec
+    /// from the spec it showed.
+    pub zero_is_sentinel: bool,
 }
 
 impl PromptSpec {
@@ -846,6 +854,7 @@ impl PromptSpec {
             int_text: String::new(),
             string_value: String::new(),
             select_all_on_focus: false,
+            zero_is_sentinel: false,
         }
     }
 
@@ -883,11 +892,14 @@ impl PromptSpec {
     }
 
     /// `MainForm.PlayNTimes` — integer, OK button reads "Play".
+    /// The count lands in `NumberOfPlaybacks`, so 0 is the
+    /// infinite sentinel (see [`Self::zero_is_sentinel`]).
     pub fn for_play_count() -> Self {
         Self {
             mode: PromptMode::Integer,
             prompt_text: "Enter the number of playbacks".to_string(),
             ok_button_text: "Play".to_string(),
+            zero_is_sentinel: true,
             ..Self::new(PromptMode::Integer)
         }
     }
@@ -929,6 +941,19 @@ impl PromptSpec {
     /// paths keep using [`Self::int_result`] (C# reads `Value`
     /// after any close, and invalid text reverts there).
     pub fn validated_int_result(&self) -> Option<i32> {
+        if self.zero_is_sentinel {
+            // Not `parse_spin_text`'s plain clamp: it turned a
+            // typed "-5" (clamp) or "0.5" (truncate) into the
+            // infinite-playback 0. Mirror the Settings
+            // NumberOfPlaybacks rule — explicit 0 still means
+            // infinite, over-max still clamps.
+            return openrecorder_engine::parse_updown_decimal(&self.int_text)
+                .filter(|v| *v == 0.0 || *v >= 1.0)
+                .map(|v| {
+                    v.trunc()
+                        .clamp(self.min_value as f64, self.max_value as f64) as i32
+                });
+        }
         parse_spin_text(&self.int_text, self.min_value, self.max_value)
     }
 
@@ -959,6 +984,9 @@ pub fn prompt_spec_from_form(form: &PromptForm) -> PromptSpec {
         int_text: form.get_int_value_text().to_string(),
         string_value: form.get_string_value().to_string(),
         select_all_on_focus: form.get_select_all_on_focus(),
+        // Not a form property; the shell restores it from the
+        // spec it showed before validating the read-back.
+        zero_is_sentinel: false,
     }
 }
 
@@ -3255,6 +3283,29 @@ mod tests {
         assert_eq!(spec.validated_int_result(), None);
         spec.int_text = "3".into();
         assert_eq!(spec.validated_int_result(), Some(3));
+
+        // Play-X-times writes NumberOfPlaybacks, where 0 is the
+        // deliberate infinite-playback sentinel: a typed negative
+        // or a fraction truncating to 0 must reject like the
+        // Settings spin does, not clamp/truncate into infinite
+        // playback. An explicit 0 still means infinite.
+        for bad in ["-5", "-1", "0.5", "-0.5"] {
+            spec.int_text = bad.into();
+            assert_eq!(
+                spec.validated_int_result(),
+                None,
+                "{bad:?} must reject instead of becoming infinite (0)"
+            );
+        }
+        spec.int_text = "0".into();
+        assert_eq!(spec.validated_int_result(), Some(0));
+        spec.int_text = "2.9".into();
+        assert_eq!(spec.validated_int_result(), Some(2));
+        // Other integer prompts keep plain clamp semantics: a
+        // negative bulk-coord delta is a real value, not a sentinel.
+        let mut bulk = PromptSpec::for_bulk_coord_delta(true);
+        bulk.int_text = "-5".into();
+        assert_eq!(bulk.validated_int_result(), Some(-5));
 
         // Schedule Every interval; invalid text in a non-Every mode
         // (fields disabled) must not wedge OK.
