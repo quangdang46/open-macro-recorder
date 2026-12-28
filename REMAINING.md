@@ -7,6 +7,30 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-29 (merged head
+  c0f8312f, targeted green `-j1` flock on merged head:
+  app lib schtasks_xml 12/0, ui lib regex_toggle/
+  combo_preselect 5/0 Xvfb; slice-level fail-first
+  both): the Windows scheduler drift probe never judged
+  `AllowHardTerminate`/`AllowStartOnDemand`/`Priority`
+  (nor same-shape `Volatile`/
+  `DisallowStartOnRemoteAppSession`), so a task edited
+  to be unstoppable, un-runnable on demand, reprioritised,
+  auto-disabled at startup or suppressed in remote-app
+  sessions kept reading current; proven drift now
+  re-registers at startup, absence/default/out-of-schema
+  still trusts the marker. A window/process dialog loaded
+  in regex mode, toggled off, refreshed, then toggled
+  back on stored the listed spelling, flipping escape
+  case (`\d` to `\D`); refresh now preselects exact-only
+  whenever the dialog loaded in regex mode, all 8 family
+  dialogs. Residuals: schtasks MaintenanceSettings/
+  UseUnifiedSchedulingEngine unjudged, pre-existing
+  failing ui test batch2_close_paths_are_single_shot
+  (source-split pin, own slice), real Windows/macOS/
+  desktop DOC-20; maintainer decisions, glyph/halftone
+  oracle.
+
+- Two more audit slices merged 2026-12-29 (merged head
   74109b56, targeted green `-j1` flock Xvfb on merged
   head: ui lib repeat_ 15/0, app lib schtasks_xml
   11/0; slice-level fail-first both): the Windows
