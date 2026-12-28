@@ -27,7 +27,11 @@
 //!   user-added `Disabled` is never healed back on at startup; an
 //!   explicit re-schedule does clear both that key and a proven
 //!   `launchctl disable` override (kept outside the plist, so an
-//!   identical plist alone never re-enabled the agent). Only a proven
+//!   identical plist alone never re-enabled the agent) and loads
+//!   the agent even when the plist is unchanged, since it can be
+//!   unloaded with no disable record at all (`launchctl unload`,
+//!   a failed login load) — a bare `load` is a no-op when already
+//!   loaded and does not reset the interval clock. Only a proven
 //!   difference in an app-owned field rewrites the plist, preserving
 //!   the user's extra top-level keys. [`ScheduledMacros::apply_all`]
 //!   additionally skips entries whose plist is absent, so a
@@ -7521,19 +7525,39 @@ impl ScheduledMacros {
         // (re)schedule or a proven-drift heal the gate let through,
         // and the rewrite drops `Disabled` (re-enabling the agent);
         // the startup gate itself never lets a disabled agent here.
+        // An explicit (re)schedule must also leave the agent
+        // LOADED, not merely written: it can be unloaded with no
+        // disable record at all (`launchctl unload` by hand, a
+        // load that failed at login), and the identical/semantic
+        // early returns below used to skip the load entirely, so
+        // dialog OK reported Applied while the agent stayed
+        // unloaded and never fired until the next login — the
+        // same silent-never-fires shape as the `Disabled` key /
+        // disable override the explicit path already clears. A
+        // bare `load` is a no-op error when the agent is already
+        // loaded (silenced, since that is the expected case) and
+        // does not restart the `StartInterval` clock the way
+        // `unload;load` would. The startup heal never loads: an
+        // unloaded agent there is user intent, and every app
+        // start would churn it.
+        let load_if_explicit = |env: &SchedulerEnv| -> io::Result<()> {
+            if let Some(target) = &enable_target {
+                // Clearing a disabled override is not enough,
+                // `enable` does not load — load explicitly.
+                launchd_enable_override(env, target)?;
+                env.runner.run("launchctl", &format!("load {p}"));
+            } else if explicit {
+                env.runner
+                    .run("launchctl", &format!("load {p} 2>/dev/null"));
+            }
+            Ok(())
+        };
         let existing = fs::read(&path).ok();
         if existing
             .as_deref()
             .is_some_and(|bytes| bytes == plist.as_bytes())
         {
-            // Identical plist, but a disabled override kept the
-            // agent unloaded: clearing it is not enough, `enable`
-            // does not load — load explicitly (a no-op error if it
-            // was somehow loaded already).
-            if let Some(target) = &enable_target {
-                launchd_enable_override(env, target)?;
-                env.runner.run("launchctl", &format!("load {p}"));
-            }
+            load_if_explicit(env)?;
             return Ok(());
         }
         let existing_text = existing
@@ -7544,10 +7568,7 @@ impl ScheduledMacros {
         let canonical_entries = parse_launchd_plist(&plist);
         if let (Some(entries), Some(canonical)) = (&existing_entries, &canonical_entries) {
             if !plist_is_disabled(entries) && plist_owned_matches(entries, canonical) {
-                if let Some(target) = &enable_target {
-                    launchd_enable_override(env, target)?;
-                    env.runner.run("launchctl", &format!("load {p}"));
-                }
+                load_if_explicit(env)?;
                 return Ok(());
             }
         }
@@ -22874,6 +22895,69 @@ mod tests {
         );
         let p = plist_path.to_string_lossy();
         assert_eq!(calls[1], ("launchctl".to_string(), format!("load '{p}'")));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_launchd_explicit_reschedule_loads_unloaded_agent() {
+        // An agent can be unloaded without any disable record:
+        // `launchctl unload` by hand, or a load that failed at
+        // login. The plist on disk is then byte-identical (or a
+        // semantic match carrying user keys), so the
+        // identical-plist early return used to skip the load
+        // entirely — an explicit re-schedule (dialog OK, the
+        // user's repair action, exactly as it clears a
+        // `Disabled` key / disable override) reported Applied
+        // while the agent stayed unloaded and never fired until
+        // the next login. Explicit re-schedule must therefore
+        // `launchctl load` (a no-op error, silenced, when the
+        // agent is already loaded — no `unload`, so the
+        // `StartInterval` clock is not reset); the startup heal
+        // must not, since an unloaded agent there is user intent
+        // and every app start would churn it.
+        let dir = tmpdir("launchd_unloaded");
+        let _ = fs::remove_dir_all(&dir);
+        let launchd = dir.join("LaunchAgents");
+        fs::create_dir_all(&launchd).unwrap();
+        let m = entry(Frequency::Daily);
+        let rec = Rec::default();
+        let env = test_env(rec.clone(), launchd.clone());
+        let plist_path = launchd.join("test.mcr - Macro.plist");
+        let p = plist_path.to_string_lossy().into_owned();
+        let store = ScheduledMacros::at_path(dir.join("scheduled.json"));
+
+        // Byte-identical plist: heal stays silent, explicit loads.
+        fs::write(&plist_path, launchd_plist(&m, &env.exe, 14, 30)).unwrap();
+        store.write_launchd(&m, 14, 30, &env, None, false).unwrap();
+        assert!(
+            rec.calls().is_empty(),
+            "heal loaded an unloaded agent: {:?}",
+            rec.calls()
+        );
+        store.write_launchd(&m, 14, 30, &env, None, true).unwrap();
+        assert_eq!(
+            rec.calls(),
+            vec![(
+                "launchctl".to_string(),
+                format!("load '{p}' 2>/dev/null")
+            )],
+            "explicit re-schedule must load the agent without unloading it"
+        );
+
+        // Semantic match (user key preserved): same contract, and
+        // the plist stays byte-for-byte as the user left it.
+        let variant = launchd_plist(&m, &env.exe, 14, 30).replace(
+            "</dict></plist>",
+            "<key>WorkingDirectory</key><string>/tmp</string></dict></plist>",
+        );
+        fs::write(&plist_path, &variant).unwrap();
+        store.write_launchd(&m, 14, 30, &env, None, true).unwrap();
+        assert_eq!(rec.calls().len(), 2, "{:?}", rec.calls());
+        assert_eq!(
+            rec.calls()[1],
+            ("launchctl".to_string(), format!("load '{p}' 2>/dev/null"))
+        );
+        assert_eq!(fs::read_to_string(&plist_path).unwrap(), variant);
         let _ = fs::remove_dir_all(&dir);
     }
 
