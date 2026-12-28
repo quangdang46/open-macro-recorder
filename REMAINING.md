@@ -7,6 +7,31 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-28 (merged head
+  63671572, targeted green `-j1` flock on merged head:
+  engine lib recording 100/0, recording_flow 16/0,
+  ui lib dialog-number filters 6/0 Xvfb; slice-level
+  fail-first both): Keyboard KeyCode, scheduler Every
+  hours/minutes and bulk-edit delay fields clamped
+  negative/sub-1 fraction input to the deliberate `0`
+  value (unbound key, silently shortened interval,
+  reset-all zeroing every selected delay); they now
+  reject like the WAIT timeout, explicit `0` keeping
+  its meaning. Recording chose the mouse coordinate
+  frame per event, so a drag crossing the foreground
+  rect boundary mixed relative press with absolute
+  move/release (or the reverse) and the drop landed
+  in the wrong frame at playback; the frame is now
+  pinned at the first recorded press until the last
+  held button releases, relative coords still using
+  the per-event foreground origin playback adds back.
+  Residuals: other spin fields where `0` is deliberate
+  not yet audited, foreground-window identity change
+  mid-drag still re-bases relative coords, title-bar
+  drags record a steady relative point, real
+  desktop DOC-20; maintainer decisions,
+  glyph/halftone oracle.
+
+- Two more audit slices merged 2026-12-28 (merged head
   d4330854, targeted green `-j1` flock on merged head:
   ui lib dialogs_edit1 59/0 Xvfb, engine lib macos_pure
   39/0; slice-level fail-first both): the WAIT FOR
