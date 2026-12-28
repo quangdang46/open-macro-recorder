@@ -3989,7 +3989,12 @@ struct CompilePreflight {
 /// against the exact template bytes) moves that failure ahead
 /// of the question, like the compile CLI. A missing or invalid
 /// runner template is likewise reported before the picker
-/// instead of after it. `cap` is explicit so tests can pin the
+/// instead of after it, as is an abort/pause pair on the same
+/// chord — the live Settings can carry that pair (hand-edited
+/// or older store), `compile_commands` rejects it because the
+/// runner arms abort first and pause would silently never
+/// fire, and the compile CLI likewise rejects it before its
+/// overwrite prompt. `cap` is explicit so tests can pin the
 /// boundary without hundreds of megabytes; production passes
 /// [`app::MAX_COMPILED_EXE_BYTES`], and the compile re-checks
 /// against the real cap before writing regardless.
@@ -4003,6 +4008,12 @@ fn compile_preflight(
     let Some(runner) = runner else {
         return Err("Template file extp.etl is missing.".to_string());
     };
+    // Same order as the compile CLI: runner resolved, then the
+    // duplicate-chord rejection, then the template read — all
+    // before anything is asked. `compile_commands` re-checks
+    // before writing regardless.
+    app::ensure_compile_hotkeys_distinct(settings)
+        .map_err(|e| bounded_display_line(&format!("{e:#}")))?;
     let template =
         app::read_runner_template(&runner).map_err(|e| bounded_display_line(&format!("{e:#}")))?;
     // No output path exists yet — the picker has not run — so the
@@ -4021,7 +4032,8 @@ fn compile_preflight(
 }
 
 /// Run the compile `preflight` before the save `pick`: a compile
-/// that cannot proceed (missing/invalid runner template, framed
+/// that cannot proceed (missing/invalid runner template, abort
+/// and pause on the same chord, framed
 /// exe over the reader cap) is rejected without showing the save
 /// picker or its overwrite confirm, while a cancelled pick stays
 /// a silent `None` exactly as before. The pick receives the
@@ -9922,6 +9934,62 @@ mod tests {
         .unwrap();
         assert_eq!(preflight.runner, runner);
         assert_eq!(preflight.template, std::fs::read(&runner).unwrap());
+        std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    /// Compile-options audit: abort and pause on the same chord
+    /// can never compile (`compile_commands` rejects the pair,
+    /// because the runner arms abort first and pause would
+    /// silently never fire), and the live Settings can carry
+    /// that pair — a hand-edited or older store loads it
+    /// unchanged, and the Settings dialog lets an unchanged
+    /// conflicting pair ride along on an unrelated save. The
+    /// compile CLI rejects the pair before its overwrite
+    /// prompt, but the UI preflight did not: the user picked a
+    /// destination, possibly confirmed replacing it, and only
+    /// then learned the compile could not proceed. The
+    /// preflight must reject before the pick runs; distinct
+    /// chords (the defaults) still reach it.
+    #[test]
+    fn compile_preflight_rejects_duplicate_hotkeys_before_pick() {
+        let tmp = std::env::temp_dir().join(format!(
+            "or_compile_preflight_hotkeys_{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let runner = compile_pick_test_runner(&tmp);
+        let commands = eng::mcr::parse_commands("DELAY : 1\n").unwrap();
+        // Pause moved onto the default abort chord (Ctrl+Q).
+        let mut settings = eng::CompiledExeSettings::default();
+        settings.pause_play_key = settings.abort_play_key;
+        settings.pause_play_key_mod = settings.abort_play_key_mod;
+
+        let picked = Cell::new(false);
+        let err = preflight_then_pick(
+            || compile_preflight(&commands, &settings, true, Some(runner.clone()), u64::MAX),
+            |_| {
+                picked.set(true);
+                Some(())
+            },
+        )
+        .unwrap_err();
+        assert!(
+            !picked.get(),
+            "picker ran for a duplicate-hotkey compile"
+        );
+        assert!(
+            err.contains("same hotkey"),
+            "unexpected error: {err}"
+        );
+
+        // Distinct chords still reach the pick.
+        let settings = eng::CompiledExeSettings::default();
+        let ok = preflight_then_pick(
+            || compile_preflight(&commands, &settings, true, Some(runner.clone()), u64::MAX),
+            |_| Some(()),
+        )
+        .unwrap();
+        assert!(ok.is_some());
         std::fs::remove_dir_all(&tmp).ok();
     }
 
