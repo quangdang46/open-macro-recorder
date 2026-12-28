@@ -135,6 +135,20 @@ pub(crate) fn parse_spin_text(text: &str, min: i32, max: i32) -> Option<i32> {
         .map(|v| v.trunc().clamp(min as f64, max as f64) as i32)
 }
 
+/// [`parse_spin_text`] for a field whose minimum is 0 and where 0
+/// is a deliberate value in its own right (a bulk delay of 0, one
+/// component of a schedule interval): a typed negative — or a
+/// fraction in (0, 1) that truncates to 0 — rejects like garbage
+/// instead of silently clamping/truncating into that 0. An
+/// explicit 0 still applies, a fraction at or above 1 still
+/// truncates, and over-max still clamps. Same rule the Settings
+/// playback count and the WAIT timeout already apply inline.
+pub(crate) fn parse_spin_text_zero_is_value(text: &str, max: i32) -> Option<i32> {
+    openrecorder_engine::parse_updown_decimal(text)
+        .filter(|v| *v == 0.0 || *v >= 1.0)
+        .map(|v| v.trunc().clamp(0.0, max as f64) as i32)
+}
+
 /// The in-out properties of `misc_settings.slint` as plain Rust state —
 /// the editable half of `SettingsForm`. Window-geometry fields are NOT
 /// part of the dialog (C# doesn't edit them either).
@@ -1693,11 +1707,15 @@ impl ScheduleDraft {
         // validate their text only there so a stale invalid text
         // can't wedge OK in other modes (E4 principle).
         let (hours, minutes) = if self.frequency == ScheduleFrequency::Every {
-            let hours = parse_spin_text(&self.hours_text, 0, 23)
+            // A negative or sub-1 fraction in either field must
+            // reject, not clamp/truncate to 0 and silently shorten
+            // the interval ("-5" hours + 1 minute ran every
+            // minute).
+            let hours = parse_spin_text_zero_is_value(&self.hours_text, 23)
                 .ok_or(ScheduleError::InvalidNumber("Hours"))?;
             // Minutes may be 0 (exact-hour interval); only a zero
             // TOTAL is invalid.
-            let minutes = parse_spin_text(&self.minutes_text, 0, 59)
+            let minutes = parse_spin_text_zero_is_value(&self.minutes_text, 59)
                 .ok_or(ScheduleError::InvalidNumber("Minutes"))?;
             if hours == 0 && minutes == 0 {
                 return Err(ScheduleError::InvalidInterval);
@@ -2044,8 +2062,12 @@ impl BulkTimeoutsDraft {
 
     /// OK-path validation (U2): parse the verbatim text; `None`
     /// keeps the dialog open instead of applying the stale value.
+    /// A negative or sub-1 fraction also rejects: 0 is a
+    /// deliberate "reset all to no delay" value, so clamping/
+    /// truncating into it would silently zero every selected
+    /// delay.
     pub fn validated_result(&self) -> Option<(DelayResetMode, i32)> {
-        parse_spin_text(&self.milliseconds_text, 0, BULK_MAX_MILLISECONDS)
+        parse_spin_text_zero_is_value(&self.milliseconds_text, BULK_MAX_MILLISECONDS)
             .map(|ms| (delay_mode_from_dialog(self.mode), ms))
     }
 }
@@ -3320,6 +3342,80 @@ mod tests {
         assert_eq!(draft.to_spec().unwrap().minutes, 59); // clamped
         let mut draft = ScheduleDraft::from_spec(&spec_for(ScheduleFrequency::Daily), "/tmp/x.mcr");
         draft.hours_text = "garbage".into();
+        assert!(draft.to_spec().is_ok());
+    }
+
+    #[test]
+    fn schedule_every_and_bulk_delay_negative_or_fraction_reject() {
+        // Bulk delays: 0 is a deliberate value ("reset all" to no
+        // delay), so a typed negative (clamped to 0) or a fraction
+        // in (0, 1) (truncated to 0) must reject instead of
+        // silently zeroing every selected delay. An explicit 0
+        // still applies, a fraction at or above 1 still truncates,
+        // and over-max still clamps.
+        for bad in ["-500", "-1", "0.5", "-0.5"] {
+            let bulk = BulkTimeoutsDraft {
+                mode: 0,
+                milliseconds: 500,
+                milliseconds_text: bad.into(),
+            };
+            assert_eq!(
+                bulk.validated_result(),
+                None,
+                "bulk delay {bad:?} must reject instead of becoming 0"
+            );
+        }
+        let bulk = |text: &str| BulkTimeoutsDraft {
+            mode: 0,
+            milliseconds: 500,
+            milliseconds_text: text.into(),
+        };
+        assert_eq!(bulk("0").validated_result(), Some((DelayResetMode::All, 0)));
+        assert_eq!(
+            bulk("250.9").validated_result(),
+            Some((DelayResetMode::All, 250))
+        );
+        assert_eq!(
+            bulk("99999999").validated_result(),
+            Some((DelayResetMode::All, BULK_MAX_MILLISECONDS))
+        );
+
+        // Schedule Every interval: a negative or sub-1 fraction in
+        // either field clamped/truncated to 0, silently shortening
+        // the interval (e.g. "-5" hours + 1 minute ran every
+        // minute). Reject like garbage; explicit zeros, fractions
+        // at or above 1, and over-max clamping keep their meanings,
+        // and non-Every modes still ignore the disabled fields.
+        for (hours, minutes, field) in [
+            ("-5", "1", "Hours"),
+            ("0.5", "1", "Hours"),
+            ("-0.5", "30", "Hours"),
+            ("1", "-30", "Minutes"),
+            ("1", "0.5", "Minutes"),
+            ("2", "-0.5", "Minutes"),
+        ] {
+            let mut draft =
+                ScheduleDraft::from_spec(&spec_for(ScheduleFrequency::Every), "/tmp/x.mcr");
+            draft.hours_text = hours.into();
+            draft.minutes_text = minutes.into();
+            assert_eq!(
+                draft.to_spec().unwrap_err(),
+                ScheduleError::InvalidNumber(field),
+                "interval {hours:?}h {minutes:?}m must reject"
+            );
+        }
+        let mut draft = ScheduleDraft::from_spec(&spec_for(ScheduleFrequency::Every), "/tmp/x.mcr");
+        draft.hours_text = "2.9".into();
+        draft.minutes_text = "0".into();
+        let spec = draft.to_spec().unwrap();
+        assert_eq!((spec.hours, spec.minutes), (2, 0));
+        draft.hours_text = "100".into();
+        draft.minutes_text = "90".into();
+        let spec = draft.to_spec().unwrap();
+        assert_eq!((spec.hours, spec.minutes), (23, 59)); // clamped
+        let mut draft = ScheduleDraft::from_spec(&spec_for(ScheduleFrequency::Daily), "/tmp/x.mcr");
+        draft.hours_text = "-5".into();
+        draft.minutes_text = "0.5".into();
         assert!(draft.to_spec().is_ok());
     }
 
