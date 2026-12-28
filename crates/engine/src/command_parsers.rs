@@ -360,14 +360,68 @@ impl CommandParser for InputParser {
                 // CRLF, then ` :: ` -> ` : `) and `to_line` escapes
                 // symmetrically, so separator text round-trips.
                 "SET CLIPBOARD" => {
-                    let mut c = SetClipboardCommand::new(crate::unescape_text(field(&fields, 1)?));
-                    c.set_prompt_for_value(flag_field(&fields, 2));
-                    // The prompt text is the last field and is
-                    // emitted raw, so re-join its tail: a prompt
-                    // containing `" : "` was silently cut at the
-                    // first separator on load.
-                    if fields.len() > 3 {
-                        c.prompt_text = fields[3..].join(" : ");
+                    // The stored text is a middle field: a raw
+                    // `" : "` inside it (hand-edited/pasted macro
+                    // text, where the escaped `" :: "` form was
+                    // not used) shifts the flag/prompt tail, and
+                    // the writer's own line for a text ending in
+                    // `" :"` with a non-default tail re-splits the
+                    // same way. The flag field only ever holds
+                    // `0`/`1`, so when the positional flag field
+                    // is neither, the text ran past it: anchor to
+                    // the first flag-like field after it (the
+                    // prompt after that flag is the raw last
+                    // field, re-joined) and re-join the text
+                    // between, instead of truncating it. A text
+                    // ending in `" :"` merges its colon into the
+                    // flag field (`a : : 0 : note` splits to
+                    // `a`, `: 0`, `note`), so a `: 0`/`: 1` field
+                    // anchors too, with the colon returned to
+                    // the text. With no flag-like field at all
+                    // the whole tail is the text. Canonical
+                    // lines (flag-like positional field, prompt
+                    // separators included) parse exactly as
+                    // before.
+                    let flag_like = |f: &str| matches!(f, "0" | "1");
+                    let colon_flag = |f: &str| match f {
+                        ": 0" => Some("0"),
+                        ": 1" => Some("1"),
+                        _ => None,
+                    };
+                    let (text, flag, prompt) = if fields.len() > 2 && !flag_like(fields[2]) {
+                        match (2..fields.len()).find(|&i| {
+                            colon_flag(fields[i]).is_some() || (i > 2 && flag_like(fields[i]))
+                        }) {
+                            Some(i) => {
+                                let colon = colon_flag(fields[i]);
+                                let mut text = fields[1..i].join(" : ");
+                                if colon.is_some() {
+                                    text.push_str(" :");
+                                }
+                                (
+                                    text,
+                                    colon.unwrap_or(fields[i]) == "1",
+                                    (i + 1 < fields.len()).then(|| fields[i + 1..].join(" : ")),
+                                )
+                            }
+                            None => (fields[1..].join(" : "), false, None),
+                        }
+                    } else {
+                        (
+                            field(&fields, 1)?.to_string(),
+                            flag_field(&fields, 2),
+                            // The prompt text is the last field and
+                            // is emitted raw, so re-join its tail:
+                            // a prompt containing `" : "` was
+                            // silently cut at the first separator
+                            // on load.
+                            (fields.len() > 3).then(|| fields[3..].join(" : ")),
+                        )
+                    };
+                    let mut c = SetClipboardCommand::new(crate::unescape_text(&text));
+                    c.set_prompt_for_value(flag);
+                    if let Some(prompt) = prompt {
+                        c.prompt_text = prompt;
                     }
                     mcr::shared_command(c)
                 }
@@ -606,23 +660,84 @@ impl CommandParser for IfParser {
             // sequential, so a present `array[2]` survives a missing
             // `array[3]`.
             "IF CLIPBOARD EQUALS" => {
+                // The compared text is a middle field, like SET
+                // CLIPBOARD's stored text: a raw `" : "` inside
+                // it (or the writer's own line for a text ending
+                // in `" :"` with a non-default tail) shifts the
+                // notEquals/compareType tail. That tail only ever
+                // holds `0`/`1` then `0`..=`3`, so past the
+                // canonical four fields anchor it to the last
+                // two fields and re-join the text between when
+                // they look like the tail and the positional
+                // fields do not (the REPEAT prompt anchoring);
+                // extra trailing fields after a positional tail
+                // stay ignored. A text ending in `" :"` merges
+                // its colon into the flag field (`a : : 1 : 2`
+                // splits to `a`, `: 1`, `2`), so a `: 0`/`: 1`
+                // flag anchors too, with the colon returned to
+                // the text — including at the canonical length.
+                // With no tail-like pair anywhere and a non-flag
+                // positional field, the whole tail is the
+                // compared text at the defaults.
+                let flag_like = |f: &str| matches!(f, "0" | "1");
+                let compare_like = |f: &str| matches!(f, "0" | "1" | "2" | "3");
+                let pair_like = |a: &str, b: &str| flag_like(a) && compare_like(b);
+                let colon_flag = |f: &str| match f {
+                    ": 0" => Some("0"),
+                    ": 1" => Some("1"),
+                    _ => None,
+                };
+                let anchored = fields.len() >= 4
+                    && (pair_like(fields[fields.len() - 2], fields[fields.len() - 1])
+                        || (colon_flag(fields[fields.len() - 2]).is_some()
+                            && compare_like(fields[fields.len() - 1])))
+                    && !pair_like(fields[2], fields[3]);
+                let rejoined = !anchored
+                    && fields.len() > 2
+                    && !flag_like(fields[2])
+                    && (fields.len() == 3
+                        || (fields.len() == 4 && !compare_like(fields[3]))
+                        || (fields.len() > 4
+                            && !pair_like(fields[fields.len() - 2], fields[fields.len() - 1])));
+                let (text, tail) = if anchored {
+                    let colon = colon_flag(fields[fields.len() - 2]);
+                    let mut text = fields[1..fields.len() - 2].join(" : ");
+                    if colon.is_some() {
+                        text.push_str(" :");
+                    }
+                    (
+                        text,
+                        Some((
+                            colon.unwrap_or(fields[fields.len() - 2]),
+                            fields[fields.len() - 1],
+                        )),
+                    )
+                } else if rejoined {
+                    (fields[1..].join(" : "), None)
+                } else {
+                    (
+                        field(&fields, 1)?.to_string(),
+                        match (fields.get(2), fields.get(3)) {
+                            (Some(f2), f3) => Some((*f2, f3.copied().unwrap_or(""))),
+                            _ => None,
+                        },
+                    )
+                };
                 let mut not_equals = false;
                 let mut contains = false;
                 let mut compare_type = ClipboardCompareType::Equals;
-                if let Ok(f2) = field(&fields, 2) {
+                if let Some((f2, f3)) = tail {
                     not_equals = f2 == "1";
-                    if let Ok(f3) = field(&fields, 3) {
-                        contains = f3 == "1";
-                        compare_type = match f3 {
-                            "1" => ClipboardCompareType::Contains,
-                            "2" => ClipboardCompareType::GreaterThan,
-                            "3" => ClipboardCompareType::Empty,
-                            _ => ClipboardCompareType::Equals,
-                        };
-                    }
+                    contains = f3 == "1";
+                    compare_type = match f3 {
+                        "1" => ClipboardCompareType::Contains,
+                        "2" => ClipboardCompareType::GreaterThan,
+                        "3" => ClipboardCompareType::Empty,
+                        _ => ClipboardCompareType::Equals,
+                    };
                 }
                 mcr::shared_command(IfClipboardCommand {
-                    compared_text: crate::unescape_text(field(&fields, 1)?),
+                    compared_text: crate::unescape_text(&text),
                     contains,
                     not_equals,
                     compare_type,
@@ -959,6 +1074,87 @@ mod tests {
     }
 
     #[test]
+    fn set_and_if_clipboard_separator_text_not_truncated() {
+        // SET CLIPBOARD's stored text and IF CLIPBOARD's compared
+        // text are middle fields, so a raw `" : "` inside the text
+        // (hand-edited/pasted macro text, where the escaped
+        // `" :: "` form was not used) used to truncate the text at
+        // the first separator and shift the flag/compare tail into
+        // the wrong fields: the macro stored/compared a shorter
+        // value than the file says. The same shift hit the
+        // writer's own output for a text ending in `" :"` with a
+        // non-default tail (`SET CLIPBOARD : a : : 0 : note`
+        // reloaded as text `a`, its colon and flag swallowed into
+        // one field). When the
+        // positional tail does not look like the flag/compare
+        // tail, anchor to the real tail and re-join the text, like
+        // the REPEAT prompt anchoring; canonical and short forms
+        // parse exactly as before.
+        let round_trip = |line: &str| -> String {
+            let cmds =
+                crate::mcr::parse_commands(line).unwrap_or_else(|e| panic!("parse `{line}`: {e}"));
+            assert_eq!(cmds.len(), 1, "`{line}`");
+            let line = cmds[0].lock().unwrap().to_line();
+            line
+        };
+        // Raw separator in the stored/compared text, with and
+        // without an explicit tail.
+        assert_eq!(
+            round_trip("SET CLIPBOARD : hello : world"),
+            "SET CLIPBOARD : hello :: world : 0 : \
+             Please enter the text to store in clipboard:"
+        );
+        assert_eq!(
+            round_trip("SET CLIPBOARD : hello : world : 0 : note"),
+            "SET CLIPBOARD : hello :: world : 0 : note"
+        );
+        assert_eq!(
+            round_trip("IF CLIPBOARD EQUALS : hello : world"),
+            "IF CLIPBOARD EQUALS : hello :: world : 0 : 0"
+        );
+        assert_eq!(
+            round_trip("IF CLIPBOARD EQUALS : hello : world : 1 : 2"),
+            "IF CLIPBOARD EQUALS : hello :: world : 1 : 2"
+        );
+        // The writer's own line for a text ending in `" :"` with a
+        // non-default tail is a fixed point.
+        for line in [
+            "SET CLIPBOARD : a : : 0 : note",
+            "IF CLIPBOARD EQUALS : a : : 1 : 2",
+        ] {
+            assert_eq!(round_trip(line), line, "`{line}`");
+        }
+        // Canonical, short, and extra-trailing-field forms are
+        // unchanged.
+        for line in [
+            "SET CLIPBOARD : x : 0 : Enter : value : now",
+            "IF CLIPBOARD EQUALS : a :: b : 1 : 2",
+        ] {
+            assert_eq!(round_trip(line), line, "`{line}`");
+        }
+        // Short forms keep their positional reading and expand to
+        // the canonical tail on save, as before.
+        assert_eq!(
+            round_trip("SET CLIPBOARD : text : 0"),
+            "SET CLIPBOARD : text : 0 : \
+             Please enter the text to store in clipboard:"
+        );
+        assert_eq!(
+            round_trip("SET CLIPBOARD : text"),
+            "SET CLIPBOARD : text : 0 : \
+             Please enter the text to store in clipboard:"
+        );
+        assert_eq!(
+            round_trip("IF CLIPBOARD EQUALS : x : 1"),
+            "IF CLIPBOARD EQUALS : x : 1 : 0"
+        );
+        assert_eq!(
+            round_trip("IF CLIPBOARD EQUALS : x : 0 : 0 : extra"),
+            "IF CLIPBOARD EQUALS : x : 0 : 0"
+        );
+    }
+
+    #[test]
     fn type_text_and_set_clipboard_prompt_separator_text_not_truncated() {
         // TYPE TEXT is a single-text-field command and SET
         // CLIPBOARD's prompt text is its last field, so authored
@@ -1035,9 +1231,11 @@ mod tests {
             "MESSAGE BOX : hello :: world"
         );
         assert_eq!(round_trip("IF MESSAGE : plain"), "IF MESSAGE : plain");
-        // IF CLIPBOARD's compared text is a MIDDLE field, so it
-        // relies on escaping instead of re-joining: "a : b" is
-        // stored as "a :: b" and the flag fields stay in place.
+        // IF CLIPBOARD's compared text is a MIDDLE field: the
+        // canonical form escapes it ("a : b" stored as "a :: b")
+        // and the flag fields stay in place; a raw separator
+        // anchors to the tail instead (see
+        // `set_and_if_clipboard_separator_text_not_truncated`).
         assert_eq!(
             round_trip("IF CLIPBOARD EQUALS : a :: b : 1 : 2"),
             "IF CLIPBOARD EQUALS : a :: b : 1 : 2"
