@@ -9904,8 +9904,9 @@ fn schtasks_xml_mismatch(
 /// weekly day set and week interval, the monthly day/month sets,
 /// the hourly repetition interval, the expiry bounds
 /// (`EndBoundary`, repetition `Duration`) registration never
-/// sets, the random delay / execution-time limits, and the
-/// run-only-if-idle/network conditions (see below). A disabled
+/// sets, the random delay / execution-time limits, the
+/// run-only-if-idle/network conditions and the
+/// multiple-instances policy (see below). A disabled
 /// task is user intent, like a deleted one, and
 /// is never drift — healing it with `/create /f` would silently
 /// re-enable it.
@@ -10243,6 +10244,33 @@ fn schtasks_xml_mismatch_for_user(
                 .any(|text| text.eq_ignore_ascii_case("true") || text == "1")
         };
         if condition_set("RunOnlyIfIdle") || condition_set("RunOnlyIfNetworkAvailable") {
+            return true;
+        }
+    }
+
+    // Multiple-instances policy. Registration never sets one
+    // (the create argv has no such option), so a task this app
+    // creates carries the service default `IgnoreNew`: a
+    // firing that lands while the macro is still running is
+    // dropped. A known non-default policy is therefore
+    // foreign — `Parallel` lets two runs inject at once,
+    // `Queue` fires a stale run as soon as the current one
+    // ends, and `StopExisting` kills the running macro
+    // mid-flight — all while the marker reads applied. Only
+    // the schema's known values are judged: absent, empty
+    // and unreadable values trust the marker, as does a
+    // fragment with no real `Settings` section. Any
+    // duplicate carrying a foreign policy counts.
+    if let Some(settings_scope) = xml_element_inner(xml, "Settings") {
+        if xml_all_element_texts(settings_scope, "MultipleInstancesPolicy")
+            .iter()
+            .flatten()
+            .any(|text| {
+                ["Parallel", "Queue", "StopExisting"]
+                    .iter()
+                    .any(|policy| text.eq_ignore_ascii_case(policy))
+            })
+        {
             return true;
         }
     }
@@ -25789,6 +25817,83 @@ mod tests {
         assert!(verdict(&hourly, &m), "hourly");
         m.frequency = Frequency::Daily;
         let disabled = doc("<RunOnlyIfIdle>true</RunOnlyIfIdle>")
+            .replace("<Enabled>true</Enabled>", "<Enabled>false</Enabled>");
+        assert!(!verdict(&disabled, &m), "disabled");
+    }
+
+    /// Registration never sets a multiple-instances policy, so
+    /// a task this app creates carries the service default
+    /// `IgnoreNew`: a firing that lands while the macro is
+    /// still running is dropped. An edited policy changes that
+    /// materially — `Parallel` lets two runs inject at once,
+    /// `Queue` fires a stale run as soon as the current one
+    /// ends, and `StopExisting` kills the running macro
+    /// mid-flight — while the marker reads applied, so a
+    /// present known non-default value is drift. Absent,
+    /// empty and unreadable values trust the marker, as does
+    /// a fragment with no real `Settings` section.
+    #[test]
+    fn schtasks_xml_multiple_instances_policy_is_drift_checked() {
+        let exe = r"C:\Program Files\OpenMacroRecorder\openrecorder.exe";
+        let mut m = entry(Frequency::Daily);
+        m.file = r"C:\macros\test.mcr".into();
+        let doc = |settings: &str| {
+            format!(
+                "<Task><Triggers><CalendarTrigger>\
+                 <StartBoundary>2099-06-10T14:30:00</StartBoundary>\
+                 <ScheduleByDay><DaysInterval>1</DaysInterval></ScheduleByDay>\
+                 </CalendarTrigger></Triggers>\
+                 <Settings><Enabled>true</Enabled>{settings}</Settings>\
+                 <Actions><Exec><Command>{exe}</Command>\
+                 <Arguments>&quot;C:\\macros\\test.mcr&quot; /a /c</Arguments>\
+                 </Exec></Actions></Task>"
+            )
+        };
+        let verdict = |xml: &str, m: &ScheduledMacro| schtasks_xml_mismatch(xml, m, exe, None);
+
+        // Self-created shapes read current: the policy absent
+        // or at its default, alongside empty/unreadable values
+        // and a commented-out foreign value.
+        for settings in [
+            "",
+            "<MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>",
+            "<MultipleInstancesPolicy> ignorenew </MultipleInstancesPolicy>",
+            "<MultipleInstancesPolicy/>",
+            "<MultipleInstancesPolicy>garbage</MultipleInstancesPolicy>",
+            "<!-- <MultipleInstancesPolicy>Parallel</MultipleInstancesPolicy> -->",
+        ] {
+            assert!(!verdict(&doc(settings), &m), "settings {settings}");
+        }
+        // Quoted outside Settings, or with no Settings section
+        // at all, the element is not the task's policy.
+        let outside = doc("").replace(
+            "</Task>",
+            "<RegistrationInfo><MultipleInstancesPolicy>Parallel\
+             </MultipleInstancesPolicy></RegistrationInfo></Task>",
+        );
+        assert!(!verdict(&outside, &m), "outside Settings");
+        let no_settings = doc("<MultipleInstancesPolicy>Queue</MultipleInstancesPolicy>")
+            .replace("<Settings>", "<RegistrationInfo>")
+            .replace("</Settings>", "</RegistrationInfo>");
+        assert!(!verdict(&no_settings, &m), "no Settings section");
+
+        // Every known non-default policy is drift — including
+        // a duplicate element hiding behind the default.
+        for settings in [
+            "<MultipleInstancesPolicy>Parallel</MultipleInstancesPolicy>",
+            "<MultipleInstancesPolicy>Queue</MultipleInstancesPolicy>",
+            "<MultipleInstancesPolicy>StopExisting</MultipleInstancesPolicy>",
+            "<MultipleInstancesPolicy> parallel </MultipleInstancesPolicy>",
+            "<t:MultipleInstancesPolicy>Queue</t:MultipleInstancesPolicy>",
+            "<MultipleInstancesPolicy><![CDATA[StopExisting]]></MultipleInstancesPolicy>",
+            "<MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\
+             <MultipleInstancesPolicy>Parallel</MultipleInstancesPolicy>",
+        ] {
+            assert!(verdict(&doc(settings), &m), "settings {settings}");
+        }
+
+        // Disabled stays user intent.
+        let disabled = doc("<MultipleInstancesPolicy>Parallel</MultipleInstancesPolicy>")
             .replace("<Enabled>true</Enabled>", "<Enabled>false</Enabled>");
         assert!(!verdict(&disabled, &m), "disabled");
     }
