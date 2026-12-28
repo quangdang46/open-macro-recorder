@@ -1777,15 +1777,22 @@ const WAIT_TIMEOUT_MAX: i64 = 1_000_000;
 /// honours them, but load shows such a value clamped — while the
 /// field still holds exactly that clamped text, OK keeps the
 /// stored timeout instead of silently rewriting it to the bound
-/// (an edit to any other field included). Edited text goes
-/// through the usual parse-and-clamp.
+/// (an edit to any other field included). Edited text parses
+/// and clamps, except that 0 is the deliberate wait-forever
+/// value: a typed negative or a fraction in (0, 1) must reject
+/// like garbage instead of clamping/truncating into an
+/// unbounded wait. An explicit 0 still means wait forever, and
+/// over-max still clamps.
 fn resolve_wait_timeout(text: &str, stored: i64) -> Result<i64, DialogReject> {
     if !(0..=WAIT_TIMEOUT_MAX).contains(&stored)
         && text == stored.clamp(0, WAIT_TIMEOUT_MAX).to_string()
     {
         return Ok(stored);
     }
-    parse_clamped(text, 0, WAIT_TIMEOUT_MAX, "Wait timeout")
+    openrecorder_engine::parse_updown_decimal(text)
+        .filter(|v| *v == 0.0 || *v >= 1.0)
+        .map(|v| v.trunc().clamp(0.0, WAIT_TIMEOUT_MAX as f64) as i64)
+        .ok_or(DialogReject::InvalidNumber("Wait timeout"))
 }
 
 /// `ComboBox.Sorted = true` approximation — the desktop UI sorts with the
@@ -4624,6 +4631,63 @@ mod tests {
         draft.timeout_text = "0".to_string();
         draft.apply(&mut cmd).unwrap();
         assert_eq!(cmd.pause_in_milliseconds, 0);
+    }
+
+    #[test]
+    fn wait_timeout_negative_or_fraction_rejects_instead_of_waiting_forever() {
+        // A timeout of 0 is the deliberate wait-forever value in
+        // all three WAIT dialogs, so a typed negative (clamped to
+        // 0) or a fraction in (0, 1) (truncated to 0) must reject
+        // like garbage instead of silently storing an unbounded
+        // wait. An explicit 0 still means wait forever, a
+        // fraction at or above 1 still truncates, and over-max
+        // still clamps.
+        for bad in ["-5", "-1", "0.5", "-0.5", ""] {
+            let mut cmd = WaitForWindowCommand::new();
+            cmd.window_caption = "x".to_string();
+            cmd.pause_in_milliseconds = 5000;
+            let mut draft = WaitForWindowDraft::load(&cmd).unwrap();
+            draft.timeout_text = bad.to_string();
+            assert_eq!(
+                draft.apply(&mut cmd),
+                Err(DialogReject::InvalidNumber("Wait timeout")),
+                "window timeout {bad:?} must reject"
+            );
+            assert_eq!(cmd.pause_in_milliseconds, 5000);
+
+            let mut cmd = WaitForProcessCommand::new();
+            cmd.process_name = "proc".to_string();
+            cmd.pause_in_milliseconds = 5000;
+            let mut draft = WaitForProcessDraft::load(&cmd).unwrap();
+            draft.timeout_text = bad.to_string();
+            assert_eq!(
+                draft.apply(&mut cmd),
+                Err(DialogReject::InvalidNumber("Wait timeout")),
+                "process timeout {bad:?} must reject"
+            );
+            assert_eq!(cmd.pause_in_milliseconds, 5000);
+
+            let mut cmd = WaitForUserCommand::new();
+            cmd.pause_in_milliseconds = 5000;
+            let mut draft = WaitForUserDraft::load(&cmd).unwrap();
+            draft.timeout_text = bad.to_string();
+            assert_eq!(
+                draft.apply(&mut cmd),
+                Err(DialogReject::InvalidNumber("Wait timeout")),
+                "user timeout {bad:?} must reject"
+            );
+            assert_eq!(cmd.pause_in_milliseconds, 5000);
+        }
+
+        // Explicit values keep their established meanings.
+        assert_eq!(resolve_wait_timeout("0", 5000), Ok(0));
+        assert_eq!(resolve_wait_timeout("0.0", 5000), Ok(0));
+        assert_eq!(resolve_wait_timeout("250.9", 5000), Ok(250));
+        assert_eq!(resolve_wait_timeout("99999999", 5000), Ok(1_000_000));
+        // An untouched out-of-range stored timeout still survives
+        // via its clamped display text, negative included.
+        assert_eq!(resolve_wait_timeout("0", -5000), Ok(-5000));
+        assert_eq!(resolve_wait_timeout("1000000", 5_000_000), Ok(5_000_000));
     }
 
     #[test]
