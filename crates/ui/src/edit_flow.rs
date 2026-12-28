@@ -1323,7 +1323,6 @@ enum PendingDialog {
     /// selects + undo-logs, Cancel removes the row and restores dirty.
     Insert {
         id: u64,
-        index: usize,
         command: SharedCommand,
         was_dirty: bool,
         /// `AddNewCommandToList`'s `num` — `FocusedItem.Index + 1`,
@@ -3957,7 +3956,7 @@ impl AppState {
             // Non-editable (or PropertyGrid-fallback): C# treats the
             // immediate `cmd` return as OK — select + undo-log now.
             None => {
-                self.finish_insert(at, &command, num);
+                self.finish_insert(&command, num);
                 MenuOutcome::Handled
             }
             Some(kind) => {
@@ -3965,7 +3964,6 @@ impl AppState {
                 self.next_dialog_id += 1;
                 self.pending_dialog = Some(PendingDialog::Insert {
                     id: dialog_id,
-                    index: at,
                     command,
                     was_dirty,
                     num,
@@ -3981,17 +3979,15 @@ impl AppState {
     }
 
     /// InsertCommand OK path: select the new row and log `AddCommands`.
-    fn finish_insert(&mut self, at: usize, command: &SharedCommand, num: i64) {
+    fn finish_insert(&mut self, command: &SharedCommand, num: i64) {
         // Inserting moves the selection to the new row; the dialog
         // path already reset on open/close, the immediate
         // (non-editable) insert has no dialog to do it.
         self.reset_type_ahead();
-        // C# the specification selects the row ONLY when
-        // `IndexOf(final) >= 0` — a command that already left the
-        // collection (record merge, file load while the modeless
-        // dialog was open) leaves the selection untouched. The
-        // `AddCommands` undo entry is still logged unconditionally at
-        // the insert index.
+        // The row is selected ONLY when it is still in the
+        // collection — a command that already left it (a record
+        // merge ran while the modeless dialog was open) leaves
+        // the selection untouched.
         let live = self.index_of_command(command);
         if let Some(index) = live {
             self.selection = vec![index];
@@ -4005,19 +4001,24 @@ impl AppState {
             self.pending_ensure_visible = Some(index);
         }
         self.refresh_dirty_from_saved();
-        // C# logs `macroCommand.ToString()` — the (possibly dialog-edited)
-        // inserted command itself. `PendingDialog::Insert.command` is the
-        // live Arc for batches 1/2/4 (commit mutates in place) and is
-        // synced to the replacement by `replace_command` for batch-3, so
-        // serializing it is correct even if the row already left the
-        // collection (record-Replace, file load).
-        let payload = Self::serialize_commands(std::slice::from_ref(command));
-        self.undo.log(
-            UndoActionKind::AddCommands,
-            at,
-            payload,
-            std::slice::from_ref(command),
-        );
+        // Log the (possibly dialog-edited) inserted command
+        // itself: the pending command is the live object for
+        // in-place commits and is synced to the replacement by
+        // `replace_command` otherwise. A row that already left
+        // the collection inserted nothing into this document,
+        // so it logs nothing either — a phantom entry would
+        // consume the next undo as a no-op, truncate a pending
+        // redo tail, and let redo resurrect the orphaned row
+        // into a document it was never part of.
+        if let Some(index) = live {
+            let payload = Self::serialize_commands(std::slice::from_ref(command));
+            self.undo.log(
+                UndoActionKind::AddCommands,
+                index,
+                payload,
+                std::slice::from_ref(command),
+            );
+        }
         // `AddNewCommandToList` tail: the
         // inserted row's `IndentCount` comes from the PREVIOUS item's
         // stored value (+1 for IF/REPEAT/END IF/END REPEAT), and only a
@@ -4200,27 +4201,13 @@ impl AppState {
         };
         self.reset_type_ahead();
         match pending {
-            PendingDialog::Insert {
-                index,
-                command,
-                num,
-                ..
-            } => {
-                // The stored `index` was captured at dialog-open; a
-                // record merge can shift/remove rows while the
-                // modeless dialog is pending, leaving it stale. C#
-                // `InsertCommand` logs `AddCommands` at that stale `at`
-                // unconditionally, but undoing at a
-                // shifted position would delete an innocent row —
-                // resolve the undo index from the pending command's
-                // LIVE position (the same Arc-identity lookup
-                // `finish_insert` uses for selection). When the Arc is
-                // gone entirely (a Replace merge removed it), C# still
-                // logs at `at` — keep the stored index for compatibility; the
-                // `AddCommands` undo bounds-check (`index + count <=
-                // len`) makes an out-of-range index a safe no-op.
-                let at = self.index_of_command(&command).unwrap_or(index);
-                self.finish_insert(at, &command, num);
+            PendingDialog::Insert { command, num, .. } => {
+                // Rows can shift or vanish while the modeless
+                // dialog is pending (a record merge), so
+                // `finish_insert` resolves selection and the undo
+                // entry from the pending command's live position —
+                // and logs nothing when the row is gone entirely.
+                self.finish_insert(&command, num);
             }
             PendingDialog::Edit { command, .. } => {
                 // `EditCommandAt` marks dirty on OK, then
@@ -4352,10 +4339,9 @@ impl AppState {
         // (overwriting it) and the unedited pending row survives. A
         // Replace merge removes the Arc entirely: skip the collection
         // write but still sync `pending_command` below so
-        // `finish_insert` serializes the edited command (`final =
-        // edited` still logs for undo) and `confirm_dialog` can tell
-        // the edited row is gone. Only a standalone replace with no
-        // pending dialog keeps the caller's positional index.
+        // `confirm_dialog` resolves the edited command (and can
+        // tell the edited row is gone). Only a standalone replace
+        // with no pending dialog keeps the caller's positional index.
         let target = match &self.pending_dialog {
             Some(PendingDialog::Insert {
                 command: pending, ..
@@ -4381,9 +4367,9 @@ impl AppState {
             }
         }
         // Keep the pending command in sync with the replacement so
-        // `finish_insert`/`confirm_dialog` serialize and resolve the
-        // EDITED command, not the stale pre-edit Arc (`macroCommand`
-        // is the post-edit object).
+        // `finish_insert`/`confirm_dialog` resolve (and, for a live
+        // insert row, serialize) the EDITED command, not the stale
+        // pre-edit object.
         match &mut self.pending_dialog {
             Some(PendingDialog::Insert {
                 command: pending_command,
@@ -15388,8 +15374,8 @@ mod tests {
     /// the collection, so the pending INSERT Arc is gone entirely.
     /// `replace_command` must skip the collection write (the passed
     /// index may name a live, innocent row) but STILL sync
-    /// `pending_command` — `finish_insert` serializes the edited
-    /// command into the undo payload exactly like `final = edited`.
+    /// `pending_command`, so confirm resolves the edited command
+    /// and can tell its row is gone.
     #[test]
     fn replace_command_with_pending_arc_removed_skips_write_but_syncs() {
         let mut state = state_with_commands(&["DELAY : 1"]);
@@ -15421,16 +15407,60 @@ mod tests {
         assert!(!row0.contains("edited"), "row0 = {row0}");
 
         // confirm_dialog still runs finish_insert: the command isn't in
-        // the collection so selection is untouched, but the undo
-        // payload is the EDITED command (pending_command was synced).
+        // the collection so selection is untouched, and no undo
+        // entry is logged for a row this document never gained —
+        // the recording's entry stays the newest (and only) one.
         state.set_selection(&[0]);
         assert!(matches!(state.confirm_dialog(), MenuOutcome::Handled));
         assert_eq!(state.selection(), &[0]);
-        let expected = AppState::serialize_commands(std::slice::from_ref(&replacement));
-        let last = state.undo_engine().actions.last().unwrap();
-        assert_eq!(last.kind, UndoActionKind::AddCommands);
-        assert_eq!(last.commands_str, expected);
-        assert!(last.commands_str.contains("edited"));
+        let actions = &state.undo_engine().actions;
+        assert_eq!(actions.len(), 1);
+        assert_eq!(actions[0].kind, UndoActionKind::AddCommands);
+        assert_eq!(actions[0].commands_str, "DELAY : 9\n");
+    }
+
+    /// Confirming an insert whose row already left the document
+    /// (a record-replace merge ran while the dialog was open)
+    /// inserts nothing, so it must log no undo entry either: a
+    /// phantom `AddCommands` entry made the next Ctrl+Z a no-op
+    /// that consumed the recording's undo step, and Ctrl+Y then
+    /// resurrected the orphaned insert row into the recorded
+    /// document. Undo/redo after the confirm must walk the
+    /// recording entry only.
+    #[test]
+    fn insert_confirm_after_row_left_document_logs_no_phantom_undo() {
+        let mut state = state_with_commands(&["DELAY : 1"]);
+        assert!(matches!(
+            state.insert_command("DelayCommand"),
+            MenuOutcome::ShowEditDialog { .. }
+        ));
+        let merged = mcr::parse_multiline("DELAY : 9").unwrap();
+        state.adopt_recording(
+            merged,
+            0,
+            "DELAY : 9\n".to_string(),
+            RecordMergeMode::Replace,
+            1,
+        );
+        let replacement = mcr::parse_multiline("COMMENT : edited").unwrap().remove(0);
+        state.replace_command(0, replacement);
+        assert!(matches!(state.confirm_dialog(), MenuOutcome::Handled));
+        assert_eq!(state.collection().to_lines(), "DELAY : 9\n");
+
+        // The only undoable step is the recording itself.
+        assert!(state.undo(), "undo removes the recorded row");
+        assert_eq!(
+            state.collection().to_lines(),
+            "",
+            "undo must not be consumed by a phantom insert entry"
+        );
+        assert!(state.redo(), "redo restores the recorded row");
+        assert_eq!(
+            state.collection().to_lines(),
+            "DELAY : 9\n",
+            "redo must not resurrect the orphaned insert row"
+        );
+        assert!(!state.undo_engine().redo_enabled());
     }
 
     /// Mirror of the pending-INSERT live-index rule for a pending EDIT
