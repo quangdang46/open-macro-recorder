@@ -7,6 +7,30 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-28 (merged head
+  d2f0270c, targeted green `-j1` flock on merged head:
+  ui lib file_drop:: + copy/cut filters 37/0 Xvfb;
+  slice-level fail-first both): a readable but unloadable
+  dropped `.mcr` (malformed line, past the size cap)
+  claimed the single open slot, so dropping
+  `[broken.mcr, good.mcr]` ran the dirty-discard prompt,
+  failed to load, and turned the good file away; the
+  would-be opener is now probed with the loader's own
+  bounded read + parse, unloadable files are named with
+  their load error, and planning continues (also covers
+  Finder open-documents; launcher planning unchanged).
+  Copy/cut that failed to land on the clipboard (another
+  process holding or overwriting it) was silent, so a
+  later paste inserted the previous clipboard contents
+  and a failed cut looked dead; both now notify that the
+  clipboard could not be updated (no-selection stays a
+  silent no-op). Residuals: no real desktop drop gesture
+  or contended OS clipboard exercised, probe/loader
+  TOCTOU surfaces via the loader error path, unloadable
+  drops no longer land in Recent, real
+  Windows/macOS/desktop DOC-20; maintainer decisions,
+  glyph/halftone oracle.
+
+- Two more audit slices merged 2026-12-28 (merged head
   5bb3fb4d, targeted green `-j1` flock on merged head:
   engine lib wheel 17/0, ui bin forwarded_open 1/0 Xvfb;
   slice-level fail-first both): high-resolution wheel
