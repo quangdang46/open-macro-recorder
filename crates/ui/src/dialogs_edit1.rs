@@ -342,6 +342,51 @@ pub(crate) fn preserved_text_field(prev: &str, field: &str) -> SingleLineField {
     preserved_single_line_field(prev, field, single_line_text)
 }
 
+/// [`preserved_text_field`] for a window-caption / process-name
+/// combo field, additionally undoing the regex-off preselect
+/// sync when regex mode is switched on in the same edit.
+///
+/// With regex off the combo preselects case-insensitively (see
+/// [`window_combo_index_for_text`]) and syncs its text from the
+/// preselected index, so opening the dialog on a stored
+/// `report \d` beside a listed `Report \D` already shows the
+/// listed spelling. That rewrite is behaviour-equivalent while
+/// regex stays off, but toggling the regex checkbox after open
+/// then made an otherwise untouched OK store the listed
+/// spelling as the pattern — flipping escape-letter case
+/// (`\d` digit vs `\D` non-digit), and for process names the
+/// case-sensitive pattern itself. When regex is newly enabled
+/// and the field differs from the stored value only by letter
+/// case (the preselect's own fold), the stored spelling wins,
+/// like the normalised-spelling rule in
+/// [`preserved_single_line_field`]: a case-only edit in the
+/// same session is indistinguishable from the preselect sync.
+/// Editing the case after reopening (regex already on, exact
+/// preselect) still stores the edited spelling, as does any
+/// genuinely different text. `normalized` reports the stored
+/// spelling so the representability rejects still run for the
+/// value actually stored under the now-non-default regex flag.
+pub(crate) fn preserved_caption_field(
+    prev: &str,
+    field: &str,
+    prev_treat_as_regex: bool,
+    treat_as_regex: bool,
+) -> SingleLineField {
+    let resolved = preserved_text_field(prev, field);
+    if !prev_treat_as_regex
+        && treat_as_regex
+        && !resolved.preserved
+        && resolved.normalized.to_lowercase() == single_line_text(prev).to_lowercase()
+    {
+        return SingleLineField {
+            stored: prev.to_string(),
+            normalized: prev.to_string(),
+            preserved: true,
+        };
+    }
+    resolved
+}
+
 /// [`preserved_single_line_field`] for a path field.
 pub(crate) fn preserved_path_field(prev: &str, field: &str) -> SingleLineField {
     preserved_single_line_field(prev, field, path_field_text)
@@ -915,7 +960,9 @@ fn combo_index_for_text(items: &[String], text: &str) -> i32 {
 /// explicitly picking the listed item still stores it. With regex
 /// off, playback matching is case-insensitive (exact-name fold
 /// plus the wildcard matcher), so the case-insensitive preselect
-/// is behaviour-equivalent and stays.
+/// is behaviour-equivalent and stays; toggling regex on after
+/// open restores the stored spelling at apply time (see
+/// [`preserved_caption_field`]).
 pub(crate) fn process_combo_index_for_text(
     items: &[String],
     text: &str,
@@ -949,7 +996,9 @@ pub(crate) fn process_combo_index_for_text(
 /// listed item still stores it. With regex off, playback
 /// matching is case-insensitive (exact-title fold plus the
 /// wildcard matcher, escapes read as literal text), so the
-/// case-insensitive preselect is behaviour-equivalent and stays.
+/// case-insensitive preselect is behaviour-equivalent and stays;
+/// toggling regex on after open restores the stored spelling at
+/// apply time (see [`preserved_caption_field`]).
 pub(crate) fn window_combo_index_for_text(
     items: &[String],
     text: &str,
@@ -1988,7 +2037,12 @@ impl WaitForWindowDraft {
             Some(EditDialogFields::WaitForWindow(f)) => f,
             _ => return Err(DialogReject::WrongCommand),
         };
-        let caption = preserved_text_field(&prev.window_caption, &self.window_title_text);
+        let caption = preserved_caption_field(
+            &prev.window_caption,
+            &self.window_title_text,
+            prev.treat_as_regex,
+            self.treat_as_regex,
+        );
         if wait_window_caption_is_blank(&caption.normalized) {
             return Err(DialogReject::MessageFocused {
                 text: "Enter a window title please",
@@ -2084,7 +2138,12 @@ impl WaitForProcessDraft {
             Some(EditDialogFields::WaitForProcess(f)) => f,
             _ => return Err(DialogReject::WrongCommand),
         };
-        let name = preserved_text_field(&prev.process_name, &self.process_name_text);
+        let name = preserved_caption_field(
+            &prev.process_name,
+            &self.process_name_text,
+            prev.treat_as_regex,
+            self.treat_as_regex,
+        );
         if wait_process_name_is_blank(&name.normalized) {
             return Err(DialogReject::MessageFocused {
                 text: "Enter a process name please",
@@ -3691,6 +3750,65 @@ mod tests {
         // preselect is equivalent and stays.
         assert_eq!(window_combo_index_for_text(&items, "report \\d", false), 0);
         assert_eq!(window_combo_index_for_text(&items, "missing", false), -1);
+    }
+
+    #[test]
+    fn regex_toggle_after_open_keeps_stored_spelling() {
+        // The regex-off preselect is case-insensitive and the
+        // combo syncs its text from the preselected index, so
+        // opening WAIT FOR WINDOW on a stored `report \d` beside
+        // a listed `Report \D` already shows the listed spelling.
+        // Toggling regex on after open must apply to the stored
+        // spelling the user loaded, not flip the escape to the
+        // listed one on an otherwise untouched OK. Same for the
+        // process dialog, whose regex compiles case-sensitively.
+        let mut cmd = WaitForWindowCommand::new();
+        cmd.window_caption = "report \\d".to_string();
+        let mut draft = WaitForWindowDraft::load(&cmd).unwrap();
+        draft.window_title_text = "Report \\D".to_string(); // preselect sync
+        draft.treat_as_regex = true; // toggled after open
+        draft.apply(&mut cmd).unwrap();
+        assert_eq!(cmd.window_caption, "report \\d");
+        assert!(cmd.treat_as_regex);
+
+        let mut cmd = WaitForProcessCommand::new();
+        cmd.process_name = "notepad".to_string();
+        let mut draft = WaitForProcessDraft::load(&cmd).unwrap();
+        draft.process_name_text = "Notepad".to_string(); // preselect sync
+        draft.treat_as_regex = true;
+        draft.apply(&mut cmd).unwrap();
+        assert_eq!(cmd.process_name, "notepad");
+        assert!(cmd.treat_as_regex);
+
+        // Regex staying off keeps the equivalent listed spelling,
+        // a genuinely different text still wins when regex is
+        // switched on, and a case-only edit made while regex was
+        // already on (exact preselect, so no sync rewrite to
+        // undo) still stores the edited spelling.
+        let mut cmd = WaitForWindowCommand::new();
+        cmd.window_caption = "report \\d".to_string();
+        let mut draft = WaitForWindowDraft::load(&cmd).unwrap();
+        draft.window_title_text = "Report \\D".to_string();
+        draft.apply(&mut cmd).unwrap();
+        assert_eq!(cmd.window_caption, "Report \\D");
+        assert!(!cmd.treat_as_regex);
+
+        let mut cmd = WaitForWindowCommand::new();
+        cmd.window_caption = "report \\d".to_string();
+        let mut draft = WaitForWindowDraft::load(&cmd).unwrap();
+        draft.window_title_text = "summary \\d".to_string();
+        draft.treat_as_regex = true;
+        draft.apply(&mut cmd).unwrap();
+        assert_eq!(cmd.window_caption, "summary \\d");
+
+        let mut cmd = WaitForWindowCommand::new();
+        cmd.window_caption = "report \\d".to_string();
+        cmd.treat_as_regex = true;
+        let mut draft = WaitForWindowDraft::load(&cmd).unwrap();
+        draft.window_title_text = "Report \\D".to_string();
+        draft.apply(&mut cmd).unwrap();
+        assert_eq!(cmd.window_caption, "Report \\D");
+        assert!(cmd.treat_as_regex);
     }
 
     // ----- Delay -----
