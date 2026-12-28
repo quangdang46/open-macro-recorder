@@ -932,6 +932,40 @@ pub(crate) fn process_combo_index_for_text(
     }
 }
 
+/// Preselect index for a window-title combo (WAIT FOR WINDOW /
+/// CLOSE / SWITCH / MOVE WINDOW, IF WINDOW EXISTS / IN FOCUS).
+/// The combo syncs its text from the preselected index, so the
+/// match rule decides whether opening the dialog (or refreshing
+/// the list) rewrites the stored spelling to the listed one.
+/// Window-caption regex compiles case-insensitively, but that
+/// folding covers literal letters only: escape-letter case is
+/// syntax (`\d` digit vs `\D` non-digit, `\b` vs `\B`, `\A` vs
+/// `\a`, `\p{Lu}` vs `\p{lu}`), and an inline `(?-i)` group makes
+/// even literal case significant. A stored `report \d` beside a
+/// listed `Report \D` therefore matches different titles than
+/// the listed spelling, so the case-insensitive preselect would
+/// silently flip the pattern on an untouched OK. Preselect only
+/// an exact spelling in regex mode; explicitly picking the
+/// listed item still stores it. With regex off, playback
+/// matching is case-insensitive (exact-title fold plus the
+/// wildcard matcher, escapes read as literal text), so the
+/// case-insensitive preselect is behaviour-equivalent and stays.
+pub(crate) fn window_combo_index_for_text(
+    items: &[String],
+    text: &str,
+    treat_as_regex: bool,
+) -> i32 {
+    if treat_as_regex {
+        items
+            .iter()
+            .position(|t| t == text)
+            .map(|i| i as i32)
+            .unwrap_or(-1)
+    } else {
+        combo_index_for_text(items, text)
+    }
+}
+
 // ===========================================================================
 // EditMouseForm
 // ===========================================================================
@@ -2628,13 +2662,10 @@ pub fn open_edit_wait_for_window(
     draft.apply_to_form(&form);
     let titles = window_titles_for_dialog(&*host);
     // `cmbWindows.Text = caption` selects the matching item — mirror
-    // `SelectedIndex` (the desktop UI text matching ignores case) so the
-    // dropdown highlights it on open.
-    let idx = titles
-        .iter()
-        .position(|t| t.to_lowercase() == draft.window_title_text.to_lowercase())
-        .map(|i| i as i32)
-        .unwrap_or(-1);
+    // `SelectedIndex` so the dropdown highlights it on open, exact-only
+    // in regex mode (see `window_combo_index_for_text`).
+    let idx =
+        window_combo_index_for_text(&titles, &draft.window_title_text, draft.treat_as_regex);
     form.set_window_titles(string_model(titles));
     form.set_window_title_index(idx);
     let session = Rc::new(RefCell::new(DialogSession {
@@ -2653,7 +2684,11 @@ pub fn open_edit_wait_for_window(
                 if let Some(f) = weak.upgrade() {
                     // C# FillWindowsList clears items but keeps cmbWindows.Text.
                     let titles = window_titles_for_dialog(&*host);
-                    let idx = combo_index_for_text(&titles, &f.get_window_title_text());
+                    let idx = window_combo_index_for_text(
+                        &titles,
+                        &f.get_window_title_text(),
+                        f.get_treat_as_regex(),
+                    );
                     f.set_window_titles(string_model(titles));
                     f.set_window_title_index(idx);
                 }
@@ -3622,6 +3657,40 @@ mod tests {
         // case-insensitive preselect is equivalent and stays.
         assert_eq!(process_combo_index_for_text(&items, "notepad", false), 0);
         assert_eq!(process_combo_index_for_text(&items, "missing", false), -1);
+    }
+
+    #[test]
+    fn window_combo_preselect_is_case_exact_in_regex_mode() {
+        // Window-caption regex compiles case-insensitively, but
+        // that folding covers literal letters only: escape-letter
+        // case is syntax (`\d` digit vs `\D` non-digit, `\b` vs
+        // `\B`, `\A` vs `\a`), and an inline `(?-i)` group makes
+        // even literal case significant. A stored pattern
+        // `report \d` beside a listed title `Report \D` therefore
+        // matches different titles than the listed spelling. The
+        // combo syncs its text from the preselected index, so the
+        // old case-insensitive preselect rewrote the pattern on
+        // open (and on list refresh) and an untouched OK stored
+        // the listed spelling, flipping the escape. Regex mode
+        // preselects exact only.
+        let items = vec!["Report \\D".to_string(), "Notepad".to_string()];
+        assert_eq!(combo_index_for_text(&items, "report \\d"), 0);
+        assert_eq!(window_combo_index_for_text(&items, "report \\d", true), -1);
+        // Plain-letter case is folded by the matcher, but the
+        // preselect cannot tell a plain pattern from one whose
+        // case is syntax, so regex mode stays exact-only there
+        // too; explicitly picking the listed item still stores it.
+        assert_eq!(window_combo_index_for_text(&items, "notepad", true), -1);
+        // An exact spelling still preselects in regex mode, and a
+        // stored value absent from the list stays unselected.
+        assert_eq!(window_combo_index_for_text(&items, "Report \\D", true), 0);
+        assert_eq!(window_combo_index_for_text(&items, "missing", true), -1);
+        // Regex off: playback matching is case-insensitive
+        // (exact-title fold plus the wildcard matcher, escapes
+        // included as literal text), so the case-insensitive
+        // preselect is equivalent and stays.
+        assert_eq!(window_combo_index_for_text(&items, "report \\d", false), 0);
+        assert_eq!(window_combo_index_for_text(&items, "missing", false), -1);
     }
 
     // ----- Delay -----

@@ -106,7 +106,8 @@ use crate::dialogs_edit1::{
     raw_trailing_colon_preservable,
     reject_caption_nul, reject_caption_unrepresentable, reject_escaped_field_unrepresentable,
     reject_escaped_last_field_unrepresentable, reject_field_separator, reject_last_field_separator,
-    reject_unmatchable_regex, single_line_text, window_titles_for_dialog, DialogReject,
+    reject_unmatchable_regex, single_line_text, window_combo_index_for_text,
+    window_titles_for_dialog, DialogReject,
     EditDialogHooks, FocusField, NotifyRequest,
 };
 /// `BaseEditIfForm` chrome texts — re-exported from `dialogs_edit3`
@@ -191,7 +192,11 @@ pub fn string_model(items: Vec<String>) -> ModelRc<SharedString> {
 /// the current text is not in the new list. Refresh handlers must
 /// recompute this after replacing the model: leaving the old
 /// current-index in place highlights (and Enter-selects) whatever
-/// unrelated entry now sits at that position.
+/// unrelated entry now sits at that position. The window/process
+/// refresh handlers now go through the regex-aware preselect
+/// helpers in `dialogs_edit1`; this plain form remains for the
+/// lookalike-spelling pin below.
+#[cfg(test)]
 fn combo_index_for_text(items: &[String], text: &str) -> i32 {
     items
         .iter()
@@ -2352,12 +2357,10 @@ pub fn open_edit_close_window(
     draft.apply_to_close_window_form(&form);
     let titles = window_titles_for_dialog(&**host);
     // `cmbWindows.Text = caption` selects the matching item — mirror
-    // `SelectedIndex` (the desktop UI text matching ignores case).
-    let idx = titles
-        .iter()
-        .position(|t| t.to_lowercase() == draft.window_title_text.to_lowercase())
-        .map(|i| i as i32)
-        .unwrap_or(-1);
+    // `SelectedIndex`, exact-only in regex mode (see
+    // `window_combo_index_for_text`).
+    let idx =
+        window_combo_index_for_text(&titles, &draft.window_title_text, draft.treat_as_regex);
     form.set_window_titles(string_model(titles));
     form.set_window_title_index(idx);
     {
@@ -2370,7 +2373,11 @@ pub fn open_edit_close_window(
                         return;
                     }
                     let titles = window_titles_for_dialog(&*host);
-                    let idx = combo_index_for_text(&titles, &f.get_window_title_text());
+                    let idx = window_combo_index_for_text(
+                        &titles,
+                        &f.get_window_title_text(),
+                        f.get_treat_as_regex(),
+                    );
                     f.set_window_titles(string_model(titles));
                     f.set_window_title_index(idx);
                 }
@@ -2400,11 +2407,8 @@ pub fn open_edit_switch_to_window(
     draft.apply_to_switch_to_window_form(&form);
     let titles = window_titles_for_dialog(&**host);
     // Same `ComboBox.Text` -> `SelectedIndex` mirror as wait-for-window.
-    let idx = titles
-        .iter()
-        .position(|t| t.to_lowercase() == draft.window_title_text.to_lowercase())
-        .map(|i| i as i32)
-        .unwrap_or(-1);
+    let idx =
+        window_combo_index_for_text(&titles, &draft.window_title_text, draft.treat_as_regex);
     form.set_window_titles(string_model(titles));
     form.set_window_title_index(idx);
     {
@@ -2417,7 +2421,11 @@ pub fn open_edit_switch_to_window(
                         return;
                     }
                     let titles = window_titles_for_dialog(&*host);
-                    let idx = combo_index_for_text(&titles, &f.get_window_title_text());
+                    let idx = window_combo_index_for_text(
+                        &titles,
+                        &f.get_window_title_text(),
+                        f.get_treat_as_regex(),
+                    );
                     f.set_window_titles(string_model(titles));
                     f.set_window_title_index(idx);
                 }
@@ -2446,11 +2454,8 @@ pub fn open_edit_if_window_exists(
     draft.apply_to_if_window_exists_form(&form);
     let titles = window_titles_for_dialog(&**host);
     // Same `ComboBox.Text` -> `SelectedIndex` mirror as wait-for-window.
-    let idx = titles
-        .iter()
-        .position(|t| t.to_lowercase() == draft.window_title_text.to_lowercase())
-        .map(|i| i as i32)
-        .unwrap_or(-1);
+    let idx =
+        window_combo_index_for_text(&titles, &draft.window_title_text, draft.treat_as_regex);
     form.set_window_titles(string_model(titles));
     form.set_window_title_index(idx);
     {
@@ -2463,7 +2468,11 @@ pub fn open_edit_if_window_exists(
                         return;
                     }
                     let titles = window_titles_for_dialog(&*host);
-                    let idx = combo_index_for_text(&titles, &f.get_window_title_text());
+                    let idx = window_combo_index_for_text(
+                        &titles,
+                        &f.get_window_title_text(),
+                        f.get_treat_as_regex(),
+                    );
                     f.set_window_titles(string_model(titles));
                     f.set_window_title_index(idx);
                 }
@@ -2492,11 +2501,8 @@ pub fn open_edit_if_wnd_in_focus(
     draft.apply_to_if_wnd_in_focus_form(&form);
     let titles = window_titles_for_dialog(&**host);
     // Same `ComboBox.Text` -> `SelectedIndex` mirror as wait-for-window.
-    let idx = titles
-        .iter()
-        .position(|t| t.to_lowercase() == draft.window_title_text.to_lowercase())
-        .map(|i| i as i32)
-        .unwrap_or(-1);
+    let idx =
+        window_combo_index_for_text(&titles, &draft.window_title_text, draft.treat_as_regex);
     form.set_window_titles(string_model(titles));
     form.set_window_title_index(idx);
     {
@@ -2509,7 +2515,11 @@ pub fn open_edit_if_wnd_in_focus(
                         return;
                     }
                     let titles = window_titles_for_dialog(&*host);
-                    let idx = combo_index_for_text(&titles, &f.get_window_title_text());
+                    let idx = window_combo_index_for_text(
+                        &titles,
+                        &f.get_window_title_text(),
+                        f.get_treat_as_regex(),
+                    );
                     f.set_window_titles(string_model(titles));
                     f.set_window_title_index(idx);
                 }
@@ -2557,11 +2567,8 @@ pub fn open_edit_move_wnd(
     );
     // `cmbWindows.Text` also selects the matching item — mirror
     // `SelectedIndex` alongside the `matched` caption check above.
-    let idx = titles
-        .iter()
-        .position(|t| t.to_lowercase() == draft.window_title_text.to_lowercase())
-        .map(|i| i as i32)
-        .unwrap_or(-1);
+    let idx =
+        window_combo_index_for_text(&titles, &draft.window_title_text, draft.treat_as_regex);
     form.set_window_titles(string_model(titles));
     form.set_window_title_index(idx);
     {
@@ -2574,7 +2581,11 @@ pub fn open_edit_move_wnd(
                         return;
                     }
                     let titles = window_titles_for_dialog(&*host);
-                    let idx = combo_index_for_text(&titles, &f.get_window_title_text());
+                    let idx = window_combo_index_for_text(
+                        &titles,
+                        &f.get_window_title_text(),
+                        f.get_treat_as_regex(),
+                    );
                     f.set_window_titles(string_model(titles));
                     f.set_window_title_index(idx);
                 }

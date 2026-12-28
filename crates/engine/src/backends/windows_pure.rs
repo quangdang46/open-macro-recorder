@@ -1630,6 +1630,23 @@ mod tests {
     }
 
     #[test]
+    fn title_matcher_regex_escape_letter_case_is_syntax() {
+        // IgnoreCase folds literal letters only: escape-letter
+        // case stays syntax, so `report \d` and `Report \D` match
+        // disjoint titles. The edit dialogs rely on this when
+        // they preselect a listed title case-exactly in regex
+        // mode — a case-insensitive preselect syncing the field
+        // text from the list would flip the escape on an
+        // untouched OK.
+        let digit = build_matcher(r"report \d", true);
+        assert!(digit.is_match("Report 7"));
+        assert!(!digit.is_match("Report x"));
+        let non_digit = build_matcher(r"Report \D", true);
+        assert!(non_digit.is_match("report x"));
+        assert!(!non_digit.is_match("report 7"));
+    }
+
+    #[test]
     fn title_matcher_invalid_regex_flags_instead_of_matching() {
         // `Regex.IsMatch` throws ArgumentException on the first titled
         // window — the matcher must flag `invalid_regex` (the enum proc
