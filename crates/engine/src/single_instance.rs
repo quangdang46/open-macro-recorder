@@ -1517,6 +1517,43 @@ pub(crate) fn scheduler_from_handoff_units(units: &[u16]) -> bool {
     units == [b'1' as u16]
 }
 
+/// Stage the broadcast hand-off pair (path slot + scheduler slot)
+/// for one recorder broadcast, reporting whether BOTH values
+/// landed. `write_file(true)` writes the forwarded path,
+/// `write_file(false)` clears the slot; `write_scheduler` writes
+/// or clears the flag slot. Each returns whether the write
+/// succeeded.
+///
+/// The caller must post the broadcast only on `true`: the two
+/// values are separate registry writes with no transaction, so
+/// posting after a failed or partial stage would make the
+/// receiver consume a stale path and/or a stale `"1"` left by an
+/// earlier hand-off — loading the wrong file or opening the
+/// scheduler unasked — while the second instance exits 0.
+///
+/// Order matters for the same reason: the flag slot is
+/// invalidated first, so no intermediate state pairs a leftover
+/// `"1"` with the new path (a concurrent broadcast's receiver
+/// reading mid-stage sees no scheduler request, never a spurious
+/// one), and the requested flag is written last. On any failure
+/// both slots are cleared best-effort, so a later bare broadcast
+/// cannot resurrect half of this hand-off either. Kept outside
+/// the Windows module so the sequence is testable everywhere.
+#[cfg(any(windows, test))]
+pub(crate) fn stage_broadcast_handoff(
+    scheduler: bool,
+    mut write_scheduler: impl FnMut(bool) -> bool,
+    mut write_file: impl FnMut(bool) -> bool,
+) -> bool {
+    let staged =
+        write_scheduler(false) && write_file(true) && (!scheduler || write_scheduler(true));
+    if !staged {
+        let _ = write_scheduler(false);
+        let _ = write_file(false);
+    }
+    staged
+}
+
 #[cfg(windows)]
 mod win32 {
     use std::ffi::OsString;
@@ -1542,8 +1579,8 @@ mod win32 {
 
     use super::{
         dispatch_request, reg_sz_bytes_from_wide_units, scheduler_from_handoff_units,
-        scheduler_handoff_units, wide_units_from_reg_sz_bytes, AcquireError, InstanceKind,
-        RequestHandler, ShowMeRequest,
+        scheduler_handoff_units, stage_broadcast_handoff, wide_units_from_reg_sz_bytes,
+        AcquireError, InstanceKind, RequestHandler, ShowMeRequest,
     };
 
     /// `HKCU\Software\OpenMacroRecorder` — same subkey
@@ -1638,32 +1675,36 @@ mod win32 {
     /// path's wide units go to the registry verbatim via
     /// `encode_wide`, so a name holding unpaired surrogates
     /// survives the hand-off instead of being mangled to U+FFFD.
-    pub fn write_last_open_file(value: &Path) {
+    /// Returns whether the write landed — the broadcast sender
+    /// must not post over a failed write, or the receiver would
+    /// consume whatever stale path the slot still holds.
+    pub fn write_last_open_file(value: &Path) -> bool {
         write_registry_sz(
             LAST_OPEN_FILE,
             value.as_os_str().encode_wide().collect::<Vec<u16>>(),
-        );
+        )
     }
 
     /// Write the forwarded-`/sched` hand-off slot. Called on
     /// EVERY recorder broadcast (and cleared at first-instance
     /// startup), so a stale `"1"` from a dead second instance
-    /// cannot replay on a later plain bring-to-front.
-    pub fn write_last_open_scheduler(scheduler: bool) {
-        write_registry_sz(LAST_OPEN_SCHEDULER, scheduler_handoff_units(scheduler));
+    /// cannot replay on a later plain bring-to-front. Returns
+    /// whether the write landed, like [`write_last_open_file`].
+    pub fn write_last_open_scheduler(scheduler: bool) -> bool {
+        write_registry_sz(LAST_OPEN_SCHEDULER, scheduler_handoff_units(scheduler))
     }
 
-    fn write_registry_sz(name: &str, units: Vec<u16>) {
+    fn write_registry_sz(name: &str, units: Vec<u16>) -> bool {
         let Ok((key, _)) =
             winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER).create_subkey(REGISTRY_SUBKEY)
         else {
-            return;
+            return false;
         };
         let raw = winreg::RegValue {
             bytes: reg_sz_bytes_from_wide_units(units),
             vtype: winreg::enums::REG_SZ,
         };
-        let _ = key.set_raw_value(name, &raw);
+        key.set_raw_value(name, &raw).is_ok()
     }
 
     /// Read the hand-off path back — `None` for a missing, empty,
@@ -1717,12 +1758,24 @@ mod win32 {
             // is that raw arg (or absent -> `""`), except a relative
             // spelling arrives absolutized against the forwarding
             // process's cwd so the receiver opens the same file.
-            write_last_open_file(request.path.as_deref().unwrap_or(Path::new("")));
             // The path slot cannot express `/sched`; without the
             // sibling slot this fallback silently dropped a
             // scheduler request the TCP path would have honoured,
-            // after this process exits 0.
-            write_last_open_scheduler(request.scheduler);
+            // after this process exits 0. Both slots are staged
+            // through the checked sequence: posting after a failed
+            // or partial write would hand the receiver a stale
+            // path and/or stale scheduler flag instead, so a
+            // failed stage errors out (non-zero exit) unposted.
+            let path = request.path.as_deref().unwrap_or(Path::new(""));
+            let staged =
+                stage_broadcast_handoff(request.scheduler, write_last_open_scheduler, |present| {
+                    write_last_open_file(if present { path } else { Path::new("") })
+                });
+            if !staged {
+                return Err(io::Error::other(
+                    "could not stage the broadcast hand-off values",
+                ));
+            }
         }
         let name = match kind {
             InstanceKind::Recorder => "WM_SHOWME",
@@ -2951,7 +3004,8 @@ mod tests {
             .expect("broadcast_showme exists");
         let broadcast = &broadcast[..broadcast.find("\n    // ---").unwrap_or(broadcast.len())];
         assert!(
-            broadcast.contains("write_last_open_scheduler(request.scheduler)"),
+            broadcast.contains("stage_broadcast_handoff(")
+                && broadcast.contains("request.scheduler"),
             "broadcast fallback must hand off the /sched flag, not only the path"
         );
         // Receiver: the broadcast request carries the consumed flag.
@@ -2985,6 +3039,148 @@ mod tests {
         assert!(!scheduler_from_handoff_units(&[]));
         assert!(!scheduler_from_handoff_units(&[b'0' as u16]));
         assert!(!scheduler_from_handoff_units(&[b'1' as u16, b'1' as u16]));
+    }
+
+    /// Staging the two hand-off values must gate the broadcast:
+    /// if either registry write fails (or only one of the pair
+    /// lands), posting anyway makes the receiver consume a stale
+    /// path and/or a stale `"1"` from an earlier hand-off — the
+    /// wrong file loads, or the scheduler opens unasked — while
+    /// the second instance still exits 0. The write helpers must
+    /// therefore report success, and a failed stage must return
+    /// an error before any `PostMessage`. Wiring is source-checked
+    /// because the broadcast half is Windows-only; the staging
+    /// sequence itself is unit-tested below on every platform.
+    #[test]
+    fn broadcast_handoff_write_failure_must_not_post_stale_pair() {
+        // Exclude this test module so the literals below cannot
+        // satisfy their own assertions.
+        let src = include_str!("single_instance.rs")
+            .split("\nmod tests {")
+            .next()
+            .expect("source before tests");
+        assert!(
+            src.contains("fn write_registry_sz(name: &str, units: Vec<u16>) -> bool"),
+            "hand-off writes must report failure instead of swallowing it"
+        );
+        let broadcast = src
+            .split("pub fn broadcast_showme")
+            .nth(1)
+            .expect("broadcast_showme exists");
+        let broadcast = &broadcast[..broadcast.find("\n    // ---").unwrap_or(broadcast.len())];
+        let staged_at = broadcast
+            .find("stage_broadcast_handoff")
+            .expect("broadcast must stage both hand-off values through the checked sequence");
+        let post_at = broadcast
+            .find("PostMessageW")
+            .expect("broadcast posts the show-me message");
+        assert!(
+            staged_at < post_at,
+            "hand-off values must be staged before the broadcast is posted"
+        );
+        assert!(
+            broadcast[staged_at..post_at].contains("return Err"),
+            "a failed hand-off stage must error out instead of posting a stale pair"
+        );
+    }
+
+    /// The staging sequence itself, against fake slots seeded
+    /// with a stale pair (`old.mcr` + scheduler `"1"`) and
+    /// per-operation write failures. A failed stage must report
+    /// `false` (the caller then posts nothing) and leave both
+    /// slots cleared whenever the clears themselves land, so no
+    /// later bare broadcast can resurrect half the hand-off.
+    #[test]
+    fn stage_broadcast_handoff_never_leaves_a_stale_pair() {
+        use std::cell::RefCell;
+
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Op {
+            Scheduler(bool),
+            File(bool),
+        }
+
+        // Runs one stage; `fail` picks the operations whose
+        // writes do not land. Returns (staged, ops attempted,
+        // final (file slot, scheduler slot)).
+        fn run(
+            scheduler: bool,
+            fail: impl Fn(Op) -> bool,
+        ) -> (bool, Vec<Op>, (Option<&'static str>, bool)) {
+            let state = RefCell::new((Vec::new(), Some("old.mcr"), true));
+            let apply = |op: Op| {
+                let mut state = state.borrow_mut();
+                state.0.push(op);
+                if fail(op) {
+                    return false;
+                }
+                match op {
+                    Op::Scheduler(value) => state.2 = value,
+                    Op::File(present) => state.1 = present.then_some("new.mcr"),
+                }
+                true
+            };
+            let staged = stage_broadcast_handoff(
+                scheduler,
+                |value| apply(Op::Scheduler(value)),
+                |present| apply(Op::File(present)),
+            );
+            let (ops, file, flag) = state.into_inner();
+            (staged, ops, (file, flag))
+        }
+
+        // Happy path with /sched: flag invalidated first, path
+        // written, requested flag written last.
+        let (staged, ops, slots) = run(true, |_| false);
+        assert!(staged);
+        assert_eq!(
+            ops,
+            [Op::Scheduler(false), Op::File(true), Op::Scheduler(true)]
+        );
+        assert_eq!(slots, (Some("new.mcr"), true));
+
+        // Happy path without /sched: the invalidated flag slot
+        // is already the final state, no second flag write.
+        let (staged, ops, slots) = run(false, |_| false);
+        assert!(staged);
+        assert_eq!(ops, [Op::Scheduler(false), Op::File(true)]);
+        assert_eq!(slots, (Some("new.mcr"), false));
+
+        // Path write fails after the flag was invalidated: no
+        // post, and the stale path is cleared rather than left
+        // for a later bare broadcast to load.
+        let (staged, _, slots) = run(true, |op| op == Op::File(true));
+        assert!(!staged);
+        assert_eq!(slots, (None, false));
+
+        // Final flag write fails: the new path must not stay
+        // staged for a later broadcast to pair with whatever
+        // flag then holds.
+        let (staged, _, slots) = run(true, |op| op == Op::Scheduler(true));
+        assert!(!staged);
+        assert_eq!(slots, (None, false));
+
+        // The initial invalidation fails once (transient): the
+        // stage aborts before writing the path, and the rollback
+        // clears still land.
+        let attempts = RefCell::new(0);
+        let (staged, ops, slots) = run(true, |op| {
+            op == Op::Scheduler(false) && {
+                let mut attempts = attempts.borrow_mut();
+                *attempts += 1;
+                *attempts == 1
+            }
+        });
+        assert!(!staged);
+        assert!(!ops.contains(&Op::File(true)), "path written: {ops:?}");
+        assert_eq!(slots, (None, false));
+
+        // Every write fails (registry unreachable): the stale
+        // pair unavoidably remains, but the stage reports
+        // failure so the caller posts nothing over it.
+        let (staged, _, slots) = run(true, |_| true);
+        assert!(!staged);
+        assert_eq!(slots, (Some("old.mcr"), true));
     }
 
     /// The `held` marker inside the lock directory is only an
