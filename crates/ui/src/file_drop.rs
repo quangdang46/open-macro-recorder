@@ -20,8 +20,10 @@
 //!   `PathBuf`-typed. Nothing dropped is ever silently swallowed
 //!   (paths past the queue bound are counted and named in a
 //!   notice, like the open-documents queue), and a drop with no
-//!   openable `.mcr` never touches the document — the
-//!   dirty-document prompt only runs when a file will actually open.
+//!   loadable `.mcr` (missing, unreadable, malformed, oversized)
+//!   never touches the document — the dirty-document prompt only
+//!   runs when a file will actually open, and an unloadable macro
+//!   never blocks a loadable one behind it in the same drop.
 //! - Delivery on every platform goes through the winit event filter:
 //!   winit 0.30 already implements the OS side (XDND with
 //!   `text/uri-list` parsing on X11, `NSDraggingDestination` +
@@ -339,7 +341,7 @@ pub fn main_drop_refusal(
     }
 }
 
-/// Main-window drop plan: open the FIRST openable `.mcr`; every other
+/// Main-window drop plan: open the FIRST loadable `.mcr`; every other
 /// dropped path gets a notice (extra macros are named, never silently
 /// ignored, and never opened over the first).
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -349,12 +351,30 @@ pub struct MainDropPlan {
 }
 
 pub fn plan_main_drop(paths: &[PathBuf]) -> MainDropPlan {
-    plan_main_drop_with(paths, &mut |p| std::fs::File::open(p).map(drop))
+    plan_main_drop_with(
+        paths,
+        &mut |p| std::fs::File::open(p).map(drop),
+        &mut probe_macro_loadable,
+    )
+}
+
+/// Would the main window's loader actually load this macro? The
+/// same bounded read + parse `open_file` runs, so a malformed or
+/// oversized file is known unloadable at plan time instead of
+/// after the dirty-document prompt. The loader re-reads the file
+/// when it opens it; a change in between still surfaces through
+/// its own error path.
+fn probe_macro_loadable(path: &Path) -> Result<(), String> {
+    let text = openrecorder_engine::mcr::read_text_csharp_path(path).map_err(|e| e.to_string())?;
+    openrecorder_engine::mcr::parse_commands(&text)
+        .map(drop)
+        .map_err(|e| e.to_string())
 }
 
 fn plan_main_drop_with(
     paths: &[PathBuf],
     probe_readable: &mut dyn FnMut(&Path) -> std::io::Result<()>,
+    probe_loadable: &mut dyn FnMut(&Path) -> Result<(), String>,
 ) -> MainDropPlan {
     let mut plan = MainDropPlan::default();
     for path in paths {
@@ -367,7 +387,22 @@ fn plan_main_drop_with(
             // which is idempotent on an already-escaped line.
             plan.notices.push(notice_line(&reason));
         } else if plan.open.is_none() {
-            plan.open = Some(path.clone());
+            // A readable but unloadable macro (malformed line, past
+            // the size cap) must not claim the open slot either —
+            // same reasoning as the missing/unreadable probes in
+            // [`reject_reason_with`]: the dirty prompt would run,
+            // the load would fail, and a loadable macro behind it
+            // would be turned away even though nothing opened.
+            // Name it with its load error and keep planning. Only
+            // the would-be opener is probed; extras past it keep
+            // the plain "only the first" notice without a read.
+            match probe_loadable(path) {
+                Ok(()) => plan.open = Some(path.clone()),
+                Err(error) => plan.notices.push(notice_line(&format!(
+                    "{} could not be loaded and was not opened: {error}",
+                    path.display()
+                ))),
+            }
         } else {
             plan.notices.push(notice_line(&format!(
                 "{} was not opened; only the first dropped macro opens.",
@@ -942,7 +977,8 @@ mod tests {
                 Ok(())
             }
         };
-        let plan = plan_main_drop_with(&[locked.clone(), real.clone()], &mut probe);
+        let plan =
+            plan_main_drop_with(&[locked.clone(), real.clone()], &mut probe, &mut |_| Ok(()));
         assert_eq!(plan.open, Some(real.clone()));
         assert_eq!(plan.notices.len(), 1, "{:?}", plan.notices);
         assert!(
@@ -953,6 +989,37 @@ mod tests {
         // The launcher likewise never adds an unreadable path.
         let plan = plan_launcher_drop_with(&[locked.clone(), real.clone()], &[], &mut probe);
         assert_eq!(plan.add, vec![real]);
+        assert_eq!(plan.notices.len(), 1, "{:?}", plan.notices);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unloadable_mcr_does_not_block_a_later_loadable_one() {
+        // A readable but unloadable macro (malformed line, past the
+        // size cap) used to claim the single open slot just like a
+        // missing/unreadable one once did: the dirty-document prompt
+        // ran, the load then failed, and the loadable macro behind
+        // it was turned away with "only the first dropped macro
+        // opens" even though nothing had opened. Name the unloadable
+        // file with its load error and let the next macro open; a
+        // drop of only unloadable macros opens nothing, so it never
+        // prompts about unsaved changes either.
+        let dir = temp_dir("main-unloadable");
+        let broken = dir.join("broken.mcr");
+        let real = dir.join("real.mcr");
+        fs::write(&broken, "LABEL\n").unwrap();
+        fs::write(&real, "COMMENT : x\n").unwrap();
+        let plan = plan_main_drop(&[broken.clone(), real.clone()]);
+        assert_eq!(plan.open, Some(real));
+        assert_eq!(plan.notices.len(), 1, "{:?}", plan.notices);
+        assert!(
+            plan.notices[0].contains("broken.mcr")
+                && plan.notices[0].contains("could not be loaded"),
+            "{:?}",
+            plan.notices
+        );
+        let plan = plan_main_drop(&[broken]);
+        assert_eq!(plan.open, None);
         assert_eq!(plan.notices.len(), 1, "{:?}", plan.notices);
         let _ = fs::remove_dir_all(&dir);
     }
