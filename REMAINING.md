@@ -7,6 +7,25 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-28 (merged head
+  9f942650, targeted green `-j1` flock Xvfb on merged
+  head: ui lib window_combo 1/0, app lib schtasks_xml
+  9/0, engine lib title_matcher_regex 2/0): window
+  dialogs preselected the listed title case-insensitively
+  even in regex mode, where escape-letter case is syntax
+  (`\d` vs `\D`), so untouched OK could rewrite a stored
+  pattern into a different matcher; preselect is now
+  case-exact in regex mode. The Windows scheduler drift
+  probe never judged `RunOnlyIfIdle` /
+  `RunOnlyIfNetworkAvailable`, so a task edited to wait
+  for idle/network kept reading current and never healed;
+  proven condition drift now re-registers at startup,
+  absence still trusts the marker. Residuals: regex
+  toggled after dialog open, schtasks
+  MultipleInstancesPolicy / duplicate elements / other
+  Settings fields unjudged, real Windows/macOS/desktop
+  DOC-20; maintainer decisions, glyph/halftone oracle.
+
+- Two more audit slices merged 2026-12-28 (merged head
   0376fb80, targeted green `-j1` flock Xvfb on merged
   head: ui lib process_combo 1/0, app lib schtasks
   24/0; slice-level fail-first both): WAIT FOR PROCESS
