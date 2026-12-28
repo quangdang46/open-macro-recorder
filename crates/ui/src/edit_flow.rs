@@ -905,6 +905,72 @@ impl UndoEngine {
         }
     }
 
+    /// Refresh an entry's snapshot/fields/payload from the rows
+    /// as they are at removal time. A single-row dialog edit
+    /// logs no entry of its own, so the logged snapshot can lag
+    /// the live row: undoing a paste removed the edited row but
+    /// redoing it restored the pasted value, silently losing
+    /// the edit (and symmetrically for a delete's redo/undo and
+    /// both halves of a paste-replace). Capturing the removal-
+    /// time state makes undo+redo an exact round-trip.
+    pub fn capture_snapshot(
+        &mut self,
+        action_pos: usize,
+        replaced_half: bool,
+        snapshot: Vec<SharedCommand>,
+        fields: Vec<Option<EditDialogFields>>,
+        payload: String,
+    ) {
+        if let Some(action) = self.actions.get_mut(action_pos) {
+            self.payload_bytes = self
+                .payload_bytes
+                .saturating_sub(Self::estimated_bytes(action));
+            if replaced_half {
+                if let Some(replaced) = &mut action.replaced {
+                    replaced.snapshot = snapshot;
+                    replaced.fields = fields;
+                    replaced.commands_str = payload;
+                }
+            } else {
+                action.row_snapshot = snapshot;
+                action.row_fields = fields;
+                action.commands_str = payload;
+            }
+            self.payload_bytes = self
+                .payload_bytes
+                .saturating_add(Self::estimated_bytes(action));
+        }
+    }
+
+    /// [`Self::capture_snapshot`] for a bulk-edit entry: refresh
+    /// the side being left (`after` on undo, the pre-edit side
+    /// on redo) from the rows as they are now, so a dialog edit
+    /// made after the bulk edit survives the undo+redo cycle
+    /// instead of reverting to the bulk value.
+    pub fn capture_edit_side(
+        &mut self,
+        action_pos: usize,
+        after: bool,
+        payload: String,
+        fields: Vec<Option<EditDialogFields>>,
+    ) {
+        if let Some(action) = self.actions.get_mut(action_pos) {
+            self.payload_bytes = self
+                .payload_bytes
+                .saturating_sub(Self::estimated_bytes(action));
+            if after {
+                action.edit_after = payload;
+                action.edit_after_fields = fields;
+            } else {
+                action.commands_str = payload;
+                action.edit_before_fields = fields;
+            }
+            self.payload_bytes = self
+                .payload_bytes
+                .saturating_add(Self::estimated_bytes(action));
+        }
+    }
+
     /// An undo/redo re-inserted fresh row objects (`restored`)
     /// for the rows the applied action previously pointed at
     /// (`previous`, in payload order). Other entries logged
@@ -3327,6 +3393,117 @@ impl AppState {
         None
     }
 
+    /// Capture the entry's rows as they are now, before a
+    /// removal-only undo/redo takes them out of the document
+    /// (see [`UndoEngine::capture_snapshot`]). Slots whose row
+    /// is no longer in the document keep their logged snapshot.
+    fn capture_removed_rows(
+        &mut self,
+        action_pos: usize,
+        action: &UndoAction,
+        replaced_half: bool,
+    ) {
+        let (rows, snapshot, fields) = if replaced_half {
+            match &action.replaced {
+                Some(replaced) => (
+                    &replaced.rows,
+                    replaced.snapshot.clone(),
+                    replaced.fields.clone(),
+                ),
+                None => return,
+            }
+        } else {
+            (
+                &action.rows,
+                action.row_snapshot.clone(),
+                action.row_fields.clone(),
+            )
+        };
+        if snapshot.is_empty() {
+            return;
+        }
+        let live: std::collections::HashSet<usize> = self
+            .collection
+            .commands()
+            .iter()
+            .map(|cmd| Arc::as_ptr(cmd) as *const () as usize)
+            .collect();
+        let mut snapshot = snapshot;
+        let mut fields = fields;
+        fields.resize_with(snapshot.len(), || None);
+        fields.truncate(snapshot.len());
+        for (slot, row) in rows.iter().enumerate() {
+            if slot >= snapshot.len() {
+                break;
+            }
+            if let Some(cmd) = row.upgrade() {
+                if live.contains(&(Arc::as_ptr(&cmd) as *const () as usize)) {
+                    fields[slot] = cmd
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .edit_dialog_fields();
+                    snapshot[slot] = cmd;
+                }
+            }
+        }
+        // Keep each payload's logged format: adds (and the added
+        // half of a replace) serialize with a trailing newline
+        // per row, deletes (and the replaced half) join without.
+        let payload = if replaced_half || action.kind == UndoActionKind::DeleteCommands {
+            Self::serialize_joined(&snapshot)
+        } else {
+            Self::serialize_commands(&snapshot)
+        };
+        self.undo
+            .capture_snapshot(action_pos, replaced_half, snapshot, fields, payload);
+    }
+
+    /// Capture a bulk-edit entry's side being left from the
+    /// rows as they are now (see [`UndoEngine::capture_edit_side`]).
+    /// A slot whose row changed type since the bulk edit keeps
+    /// its recorded side — the apply fallback re-parses that
+    /// line, and a foreign line could span payload lines.
+    fn capture_bulk_edit_side(&mut self, action_pos: usize, action: &UndoAction, after: bool) {
+        let (recorded, recorded_fields) = if after {
+            (&action.edit_after, &action.edit_after_fields)
+        } else {
+            (&action.commands_str, &action.edit_before_fields)
+        };
+        let mut lines: Vec<String> = recorded.split('\n').map(str::to_string).collect();
+        lines.resize_with(action.rows.len(), String::new);
+        lines.truncate(action.rows.len());
+        let mut fields = recorded_fields.clone();
+        fields.resize_with(action.rows.len(), || None);
+        fields.truncate(action.rows.len());
+        let live: std::collections::HashSet<usize> = self
+            .collection
+            .commands()
+            .iter()
+            .map(|cmd| Arc::as_ptr(cmd) as *const () as usize)
+            .collect();
+        for (slot, row) in action.rows.iter().enumerate() {
+            let Some(cmd) = row.upgrade() else { continue };
+            if !live.contains(&(Arc::as_ptr(&cmd) as *const () as usize)) {
+                continue;
+            }
+            let (line, current) = {
+                let c = cmd.lock().unwrap_or_else(|e| e.into_inner());
+                (c.to_line(), c.edit_dialog_fields())
+            };
+            let same_variant = match (&current, &fields[slot]) {
+                (Some(a), Some(b)) => std::mem::discriminant(a) == std::mem::discriminant(b),
+                (None, None) => true,
+                _ => false,
+            };
+            if same_variant {
+                lines[slot] = line;
+                fields[slot] = current;
+            }
+        }
+        self.undo
+            .capture_edit_side(action_pos, after, lines.join("\n"), fields);
+    }
+
     /// Port of `UndoEngine.Undo` + `MainForm.UndoBulkAdd`/`UndoDeleteAt`.
     /// Returns true when an action was applied.
     pub fn undo(&mut self) -> bool {
@@ -3346,6 +3523,7 @@ impl AppState {
             // `refresh_dirty_from_saved` then recomputes the
             // exact flag against the saved content.
             UndoActionKind::AddCommands => {
+                self.capture_removed_rows(action_pos, &action, false);
                 if let Some(at) = self.remove_payload_rows(&action) {
                     self.dirty = true;
                     self.select_neighbour_after_removal(at);
@@ -3401,6 +3579,7 @@ impl AppState {
             // into the surviving rows rebuild the exact prior
             // document, non-contiguous selection included.
             UndoActionKind::ReplaceCommands => {
+                self.capture_removed_rows(action_pos, &action, false);
                 let removed_at = self.remove_payload_rows(&action);
                 if removed_at.is_some() {
                     self.dirty = true;
@@ -3454,6 +3633,7 @@ impl AppState {
             // Undo of a bulk edit: rows return to their pre-edit
             // serialization.
             UndoActionKind::EditCommands => {
+                self.capture_bulk_edit_side(action_pos, &action, true);
                 let payload = action.commands_str.clone();
                 let fields = action.edit_before_fields.clone();
                 self.apply_logged_edit(&action, &payload, &fields);
@@ -3492,6 +3672,7 @@ impl AppState {
         self.reset_type_ahead();
         match action.kind {
             UndoActionKind::DeleteCommands => {
+                self.capture_removed_rows(action_pos, &action, false);
                 // Same saved-state hazard as undo-of-add: delete ->
                 // undo -> save -> redo removes the restored rows from
                 // a clean document; without dirty the deletion is
@@ -3540,6 +3721,7 @@ impl AppState {
             // Redo of a replace: remove the rows its undo
             // restored, then re-insert the pasted rows.
             UndoActionKind::ReplaceCommands => {
+                self.capture_removed_rows(action_pos, &action, true);
                 let mut removed_at = None;
                 if let Some(replaced) = &action.replaced {
                     let first = replaced.indices.first().copied().unwrap_or(action.index);
@@ -3597,6 +3779,7 @@ impl AppState {
             // Redo of a bulk edit: rows return to their post-edit
             // serialization.
             UndoActionKind::EditCommands => {
+                self.capture_bulk_edit_side(action_pos, &action, false);
                 let payload = action.edit_after.clone();
                 let fields = action.edit_after_fields.clone();
                 self.apply_logged_edit(&action, &payload, &fields);
@@ -9780,6 +9963,110 @@ mod tests {
         assert_eq!(
             state.collection().to_lines(),
             "COMMENT : a\nDELAY : 99\nDELAY : 99\n"
+        );
+    }
+
+    /// Edit one row through the replace-Arc dialog path (a single
+    /// edit logs no undo entry of its own).
+    fn edit_row_to(state: &mut AppState, index: usize, line: &str) {
+        let _ = state.edit_command(index);
+        let edited = mcr::parse_multiline(line).unwrap().remove(0);
+        state.replace_command(index, edited);
+        state.confirm_dialog();
+    }
+
+    #[test]
+    fn paste_many_then_edit_one_undo_redo_keeps_the_edit() {
+        // Paste logs the rows as pasted; editing one afterwards
+        // logs nothing, so undoing the paste removes the edited
+        // row — redoing it must bring back the row as it was when
+        // removed, not silently revert it to the pasted value.
+        let mut state = state_with_commands(&["COMMENT : a"]);
+        state.set_clipboard_text("DELAY : 10\nDELAY : 20\nDELAY : 30\n");
+        state.paste();
+        edit_row_to(&mut state, 2, "DELAY : 500");
+        assert_eq!(
+            state.collection().to_lines(),
+            "COMMENT : a\nDELAY : 10\nDELAY : 500\nDELAY : 30\n"
+        );
+        assert!(state.undo(), "undo paste");
+        assert_eq!(state.collection().to_lines(), "COMMENT : a\n");
+        assert!(state.redo(), "redo paste");
+        assert_eq!(
+            state.collection().to_lines(),
+            "COMMENT : a\nDELAY : 10\nDELAY : 500\nDELAY : 30\n",
+            "redo must restore the edited row, not the pasted value"
+        );
+    }
+
+    #[test]
+    fn delete_many_undo_edit_redo_undo_keeps_the_edit() {
+        // Mirror: delete a multi-selection, undo, edit a restored
+        // row, redo the delete — undoing it again must restore
+        // the edited row, not the value it had when first deleted.
+        let mut state = state_with_commands(&["DELAY : 10", "COMMENT : mid", "DELAY : 30"]);
+        state.set_selection(&[0, 2]);
+        state.delete_selected(false);
+        assert!(state.undo(), "undo delete");
+        edit_row_to(&mut state, 2, "DELAY : 700");
+        assert!(state.redo(), "redo delete");
+        assert_eq!(state.collection().to_lines(), "COMMENT : mid\n");
+        assert!(state.undo(), "undo delete again");
+        assert_eq!(
+            state.collection().to_lines(),
+            "DELAY : 10\nCOMMENT : mid\nDELAY : 700\n",
+            "undo must restore the edited row, not the deleted value"
+        );
+    }
+
+    #[test]
+    fn bulk_edit_then_edit_one_undo_redo_keeps_the_edit() {
+        // Bulk-set delays, then edit one row in its dialog:
+        // undoing the bulk edit reverts both rows, redoing it
+        // must re-apply the bulk value to the untouched row and
+        // keep the dialog edit on the other.
+        let mut state = state_with_commands(&["DELAY : 10", "DELAY : 20"]);
+        state.set_selection(&[0, 1]);
+        state.bulk_set_delays(DelayResetMode::All, 99);
+        edit_row_to(&mut state, 1, "DELAY : 500");
+        assert!(state.undo(), "undo bulk edit");
+        assert_eq!(state.collection().to_lines(), "DELAY : 10\nDELAY : 20\n");
+        assert!(state.redo(), "redo bulk edit");
+        assert_eq!(
+            state.collection().to_lines(),
+            "DELAY : 99\nDELAY : 500\n",
+            "redo must keep the dialog edit on the edited row"
+        );
+    }
+
+    #[test]
+    fn paste_replace_edit_both_halves_undo_redo_keeps_the_edits() {
+        // Paste over a multi-selection, edit a pasted row, undo
+        // the replace, edit a restored row: redo/undo of the
+        // replace must keep both edits instead of reverting each
+        // half to the values logged at paste time.
+        let mut state = state_with_commands(&["COMMENT : a", "DELAY : 10", "COMMENT : b"]);
+        state.set_selection(&[0, 1]);
+        state.set_clipboard_text("DELAY : 1\nDELAY : 2\n");
+        state.paste();
+        edit_row_to(&mut state, 0, "DELAY : 111");
+        assert!(state.undo(), "undo replace");
+        assert_eq!(
+            state.collection().to_lines(),
+            "COMMENT : a\nDELAY : 10\nCOMMENT : b\n"
+        );
+        edit_row_to(&mut state, 1, "DELAY : 222");
+        assert!(state.redo(), "redo replace");
+        assert_eq!(
+            state.collection().to_lines(),
+            "DELAY : 111\nDELAY : 2\nCOMMENT : b\n",
+            "redo must restore the edited pasted row"
+        );
+        assert!(state.undo(), "undo replace again");
+        assert_eq!(
+            state.collection().to_lines(),
+            "COMMENT : a\nDELAY : 222\nCOMMENT : b\n",
+            "undo must restore the edited replaced row"
         );
     }
 
