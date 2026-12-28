@@ -7,6 +7,26 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-28 (merged head
+  5bb3fb4d, targeted green `-j1` flock on merged head:
+  engine lib wheel 17/0, ui bin forwarded_open 1/0 Xvfb;
+  slice-level fail-first both): high-resolution wheel
+  steps below one notch (e.g. 60 of 120 units) truncated
+  to `Wheel: 0` on every step on the generic/Windows
+  recording feed, so playback scrolled nothing; sub-notch
+  remainders now accumulate per axis (cleared on
+  start/pause/clear), zero-delta timing preserved.
+  Forwarded open (second instance / file association) of
+  a missing macro or a `*.mcr` directory was a silent
+  no-op after a needless dirty-discard prompt; the file
+  is now named in an error before the prompt, and the
+  delete-between-probe-and-load race surfaces the same
+  notice. Residuals: X11 wheel capture is button-per-notch
+  (no hi-res valuator path), first-instance CLI open of a
+  missing file stays silent, real hi-res
+  Windows/desktop DOC-20; maintainer decisions,
+  glyph/halftone oracle.
+
+- Two more audit slices merged 2026-12-28 (merged head
   df34d174, targeted green `-j1` flock on merged head:
   ui lib find_ 27/0 Xvfb, engine lib command_parsers::
   18/0, corpus_roundtrip 7/0; slice-level fail-first
