@@ -24,6 +24,16 @@
 //!   when the fg window is not desktop/taskbar/self) → absolute.
 //! - Left/right button codes are swapped when the OS reports swapped buttons
 //!   or `Settings.InvertMouseButtons` is on.
+//! - A drag keeps the coordinate frame chosen at its recorded press
+//!   for its moves, wheel ticks and release: crossing the foreground
+//!   rect boundary mid-drag (or toggling the coordinate settings)
+//!   must not switch frames, or the drop point lands in a different
+//!   frame from the grab point at playback. The frame resets when
+//!   the last held button releases. Relative coordinates still
+//!   subtract the foreground origin at each event, matching
+//!   playback, which adds the then-current origin back — a window
+//!   moving with the cursor mid-drag records a steady relative
+//!   point instead of a jump.
 //! - A holder released during a pause leaves no orphan: a
 //!   re-press of a button whose recorded press is still
 //!   unmatched synthesizes the missing release first, and a
@@ -88,6 +98,18 @@ pub struct RecordingMouse {
     last_y: Option<i32>,
 }
 
+/// Coordinate frame pinned for one drag gesture (see the module
+/// docs). `fallback_origin` is the last foreground rect origin
+/// seen while relative: if the foreground window turns special
+/// or its rect query fails mid-drag, later events keep
+/// subtracting that origin instead of falling back to absolute
+/// coordinates in the middle of the gesture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DragFrame {
+    mode: CoordinatesMode,
+    fallback_origin: Option<(i32, i32)>,
+}
+
 impl RecordingMouse {
     pub fn new() -> Self {
         Self::default()
@@ -124,8 +146,69 @@ impl RecordingMouse {
         host: &dyn PlatformHost,
         settings: &Settings,
     ) -> MouseCommand {
+        self.create_in_frame(x, y, code, wheel_delta, host, settings, None)
+            .0
+    }
+
+    /// [`RecordingMouse::create`] inside a pinned drag frame.
+    /// `frame` is the frame chosen at the drag's recorded press;
+    /// `None` chooses per the usual precedence. Returns the
+    /// command plus the frame actually used, so the caller can
+    /// pin it at a press and refresh the relative fallback
+    /// origin as the foreground window moves. A pinned relative
+    /// frame subtracts the current foreground origin whether or
+    /// not the point is still inside the rect; a pinned absolute
+    /// frame stays absolute inside it; a pinned offsets frame
+    /// keeps delta-ing from the last recorded point. Settings
+    /// toggled mid-drag do not switch the frame.
+    pub(crate) fn create_in_frame(
+        &mut self,
+        x: i32,
+        y: i32,
+        code: MouseEventCodes,
+        wheel_delta: i32,
+        host: &dyn PlatformHost,
+        settings: &Settings,
+        frame: Option<DragFrame>,
+    ) -> (MouseCommand, DragFrame) {
         let mut cmd = MouseCommand::default();
-        if settings.record_mouse_offsets && self.last_x.is_some() && self.last_y.is_some() {
+        let mut fallback_origin = frame.and_then(|f| f.fallback_origin);
+        let pinned = frame.map(|f| f.mode);
+        if pinned == Some(CoordinatesMode::Absolute) {
+            cmd.mouse_x = x;
+            cmd.mouse_y = y;
+            cmd.coordinates_mode = CoordinatesMode::Absolute;
+        } else if pinned == Some(CoordinatesMode::RelativeToForegroundWnd) {
+            let fg = if host.is_foreground_window_special() {
+                None
+            } else {
+                host.get_foreground_window_rect()
+            };
+            match fg {
+                Some(rect) => {
+                    fallback_origin = Some((rect.left, rect.top));
+                    cmd.mouse_x = x.saturating_sub(rect.left);
+                    cmd.mouse_y = y.saturating_sub(rect.top);
+                    cmd.coordinates_mode = CoordinatesMode::RelativeToForegroundWnd;
+                }
+                None => match fallback_origin {
+                    Some((left, top)) => {
+                        cmd.mouse_x = x.saturating_sub(left);
+                        cmd.mouse_y = y.saturating_sub(top);
+                        cmd.coordinates_mode = CoordinatesMode::RelativeToForegroundWnd;
+                    }
+                    None => {
+                        cmd.mouse_x = x;
+                        cmd.mouse_y = y;
+                        cmd.coordinates_mode = CoordinatesMode::Absolute;
+                    }
+                },
+            }
+        } else if (pinned == Some(CoordinatesMode::RelativeToCurrentMousePosition)
+            || settings.record_mouse_offsets)
+            && self.last_x.is_some()
+            && self.last_y.is_some()
+        {
             // last_x/last_y are set/cleared together; unwrap is safe.
             // Saturating: extreme coordinates from a misbehaving
             // backend must not overflow-panic / wrap to the opposite
@@ -141,6 +224,7 @@ impl RecordingMouse {
             };
             match fg {
                 Some(rect) if rect.contains(x, y) => {
+                    fallback_origin = Some((rect.left, rect.top));
                     cmd.mouse_x = x.saturating_sub(rect.left);
                     cmd.mouse_y = y.saturating_sub(rect.top);
                     cmd.coordinates_mode = CoordinatesMode::RelativeToForegroundWnd;
@@ -167,7 +251,15 @@ impl RecordingMouse {
         cmd.wheel_delta = wheel_delta;
         self.last_x = Some(x);
         self.last_y = Some(y);
-        cmd
+        let used = DragFrame {
+            mode: cmd.coordinates_mode,
+            fallback_origin: if cmd.coordinates_mode == CoordinatesMode::RelativeToForegroundWnd {
+                fallback_origin
+            } else {
+                None
+            },
+        };
+        (cmd, used)
     }
 }
 
@@ -1573,6 +1665,17 @@ pub struct Recorder {
     /// playback leaves the pressed button down and fires a stray
     /// release of the other button.
     recorded_buttons_down: Vec<(MouseEventCodes, MouseEventCodes)>,
+    /// Coordinate frame pinned at the first recorded press of
+    /// the current drag, and the raw (double-click-folded) press
+    /// codes still held in it. Moves, wheel ticks, further
+    /// presses and releases record in the pinned frame until the
+    /// last held button releases (see the module docs), so a
+    /// drag crossing the foreground rect boundary does not mix
+    /// relative and absolute coordinates. Survives pause/resume
+    /// like the recorded press it belongs to; cleared at start,
+    /// on `clear()`, and when a trim removes the pinned press.
+    drag_frame: Option<DragFrame>,
+    drag_buttons: Vec<MouseEventCodes>,
     /// Most recent primary-button press and how it was treated.
     /// The pause/stop trim qualifies the trigger click by the
     /// effective L/R swap at that press — the side the press
@@ -1694,6 +1797,8 @@ impl Recorder {
             pause_held_keys: Vec::new(),
             pause_held_buttons: Vec::new(),
             recorded_buttons_down: Vec::new(),
+            drag_frame: None,
+            drag_buttons: Vec::new(),
             last_primary_click: None,
             last_key_press_recorded: None,
             observed_keys_down: Vec::new(),
@@ -2573,6 +2678,28 @@ impl Recorder {
         self.add_key_command(vk, event, origin);
     }
 
+    /// Create a mouse command in the pinned drag frame (if a
+    /// drag is in progress), refreshing the frame's relative
+    /// fallback origin from the foreground rect just seen.
+    /// Returns the frame actually used, for pinning at a press.
+    fn create_mouse(
+        &mut self,
+        x: i32,
+        y: i32,
+        code: MouseEventCodes,
+        wheel_delta: i32,
+        host: &dyn PlatformHost,
+        settings: &Settings,
+    ) -> (MouseCommand, DragFrame) {
+        let (cmd, used) =
+            self.mouse
+                .create_in_frame(x, y, code, wheel_delta, host, settings, self.drag_frame);
+        if self.drag_frame.is_some() && used.mode == CoordinatesMode::RelativeToForegroundWnd {
+            self.drag_frame = Some(used);
+        }
+        (cmd, used)
+    }
+
     /// Mouse move — recorded only when `Settings.RecordMouseMoves` (the specified
     /// checks this per hook message, so moves are opt-in while clicks are not).
     pub fn on_mouse_move(&mut self, x: i32, y: i32, host: &dyn PlatformHost, settings: &Settings) {
@@ -2608,9 +2735,7 @@ impl Recorder {
             return;
         }
         self.add_delay(host, hook_ms);
-        let cmd = self
-            .mouse
-            .create(x, y, MouseEventCodes::Move, 0, host, settings);
+        let (cmd, _) = self.create_mouse(x, y, MouseEventCodes::Move, 0, host, settings);
         self.add(shared(cmd));
     }
 
@@ -2801,9 +2926,15 @@ impl Recorder {
             if let Some(pinned_up) = pinned {
                 if self.has_unmatched_button_down(pinned_up) {
                     self.add_delay(host, hook_ms);
-                    let mut cmd = self.mouse.create(x, y, pinned_up, 0, host, settings);
+                    let (mut cmd, _) = self.create_mouse(x, y, pinned_up, 0, host, settings);
                     cmd.mouse_event_code = pinned_up;
                     self.recorded_buttons_down.retain(|(p, _)| *p != press);
+                    // The synthesized release closes the old drag:
+                    // the re-press below chooses a fresh frame.
+                    self.drag_buttons.retain(|b| *b != press);
+                    if self.drag_buttons.is_empty() {
+                        self.drag_frame = None;
+                    }
                     self.add(shared(cmd));
                 }
             }
@@ -2913,7 +3044,7 @@ impl Recorder {
             // the keyboard filter dropped before it.
             self.synthesize_filtered_modifiers(None);
         }
-        let mut cmd = self.mouse.create(x, y, code, 0, host, settings);
+        let (mut cmd, used_frame) = self.create_mouse(x, y, code, 0, host, settings);
         if let Some(pinned) = pinned_up {
             // `create` applied the live swap; the release pairs
             // with the side pinned at the recorded press.
@@ -2921,6 +3052,40 @@ impl Recorder {
         }
         if let Some(press) = release_press_code {
             self.recorded_buttons_down.retain(|(p, _)| *p != press);
+            // The release recorded in the pinned frame; the frame
+            // resets once no recorded button is still held. An
+            // orphan release (no held press of its own) leaves a
+            // frame other held buttons still need.
+            self.drag_buttons.retain(|b| *b != press);
+            if self.drag_buttons.is_empty() {
+                self.drag_frame = None;
+            }
+        }
+        if let Some(press) = press_code {
+            if settings.enable_mouse_recording {
+                if !self.drag_buttons.contains(&press) {
+                    self.drag_buttons.push(press);
+                }
+                // Pin the frame for the rest of the drag: the
+                // frame this press recorded in, except in
+                // offsets mode, where the chain's frame is the
+                // delta frame even when this press was the
+                // first-event fallthrough (no last point yet, so
+                // it recorded absolute/relative) — pinning the
+                // fallthrough mode would break the delta chain,
+                // and toggling offsets off mid-drag must not
+                // switch the release out of it either.
+                if self.drag_frame.is_none() {
+                    self.drag_frame = Some(if settings.record_mouse_offsets {
+                        DragFrame {
+                            mode: CoordinatesMode::RelativeToCurrentMousePosition,
+                            fallback_origin: None,
+                        }
+                    } else {
+                        used_frame
+                    });
+                }
+            }
         }
         self.add(shared(cmd));
     }
@@ -3000,8 +3165,8 @@ impl Recorder {
                 ..Default::default()
             }
         } else {
-            self.mouse
-                .create(x, y, scroll.code, wheel_delta, host, settings)
+            self.create_mouse(x, y, scroll.code, wheel_delta, host, settings)
+                .0
         };
         self.add(shared(cmd));
     }
@@ -3209,6 +3374,8 @@ impl InputRecorder for Recorder {
         self.pause_held_keys.clear();
         self.pause_held_buttons.clear();
         self.recorded_buttons_down.clear();
+        self.drag_frame = None;
+        self.drag_buttons.clear();
         self.last_primary_click = None;
         self.last_key_press_recorded = None;
         self.observed_keys_down.clear();
@@ -3324,6 +3491,12 @@ impl InputRecorder for Recorder {
         // would gain a synthesized orphan release.
         self.pause_held_keys.clear();
         self.pause_held_buttons.clear();
+        // The pinned drag frame belongs to presses the clear
+        // just emptied out; a later release has nothing in the
+        // fresh list to pair with, and the next drag must choose
+        // its frame afresh instead of inheriting the stale one.
+        self.drag_frame = None;
+        self.drag_buttons.clear();
         self.press_origins.clear();
         self.macos_scroll_remainder = (0, 0);
         self.wheel_remainder = [(0, 0); 2];
@@ -3421,6 +3594,14 @@ impl InputRecorder for Recorder {
             // this is inert (the session is over); at pause it is
             // what keeps the post-resume chain landing correctly.
             self.mouse.clear();
+            // A trimmed primary press still awaiting its release
+            // must not keep the drag frame pinned for the next
+            // gesture; other buttons still held keep theirs.
+            self.drag_buttons
+                .retain(|b| *b != MouseEventCodes::LeftButtonDown);
+            if self.drag_buttons.is_empty() {
+                self.drag_frame = None;
+            }
         }
     }
 
@@ -3706,6 +3887,141 @@ mod tests {
         let cmd = mouse.create(30, 40, MouseEventCodes::Move, 0, &host, &settings);
         assert_eq!(cmd.coordinates_mode, CoordinatesMode::Absolute);
         assert_eq!((cmd.mouse_x, cmd.mouse_y), (30, 40));
+    }
+
+    /// A drag is one gesture in one coordinate frame: the frame
+    /// chosen at the recorded press holds for its moves and
+    /// release even when the point leaves the foreground rect
+    /// (relative press, absolute release would land the drop at
+    /// the recorded screen point wherever the window sits at
+    /// playback) or enters it (absolute press, relative release
+    /// teleports the drop onto the window). The frame resets at
+    /// the release, so the next drag chooses afresh.
+    #[test]
+    fn relative_drag_keeps_press_frame_across_rect_boundary() {
+        let (mut rec, mut host, mut settings) = started_recorder(0);
+        settings.record_relative_mouse_coords = true;
+        host.foreground_rect = Some(Rect::new(100, 100, 300, 300));
+        // Press inside (relative), drag out, release outside.
+        rec.on_mouse_button(150, 150, MouseEventCodes::LeftButtonDown, &host, &settings);
+        rec.on_mouse_move(350, 160, &host, &settings);
+        rec.on_mouse_button(400, 90, MouseEventCodes::LeftButtonUp, &host, &settings);
+        // Press outside (absolute), drag in, release inside.
+        rec.on_mouse_button(500, 500, MouseEventCodes::LeftButtonDown, &host, &settings);
+        rec.on_mouse_move(150, 150, &host, &settings);
+        rec.on_mouse_button(160, 160, MouseEventCodes::LeftButtonUp, &host, &settings);
+        // Frame reset: a fresh press inside is relative again.
+        rec.on_mouse_button(150, 150, MouseEventCodes::LeftButtonDown, &host, &settings);
+        rec.on_mouse_button(150, 150, MouseEventCodes::LeftButtonUp, &host, &settings);
+        assert_eq!(
+            lines(&rec),
+            vec![
+                "Mouse : R50 : R50 : LeftButtonDown : 0 : 0 : 0",
+                "Mouse : R250 : R60 : Move : 0 : 0 : 0",
+                "Mouse : R300 : R-10 : LeftButtonUp : 0 : 0 : 0",
+                "Mouse : 500 : 500 : LeftButtonDown : 0 : 0 : 0",
+                "Mouse : 150 : 150 : Move : 0 : 0 : 0",
+                "Mouse : 160 : 160 : LeftButtonUp : 0 : 0 : 0",
+                "Mouse : R50 : R50 : LeftButtonDown : 0 : 0 : 0",
+                "Mouse : R50 : R50 : LeftButtonUp : 0 : 0 : 0",
+            ]
+        );
+    }
+
+    /// The window itself moving mid-drag (title-bar drag) keeps
+    /// the recorded point steady in the relative frame: each
+    /// event subtracts the rect origin at that event, matching
+    /// playback, which adds the then-current origin back.
+    #[test]
+    fn relative_drag_window_moving_mid_drag_stays_relative() {
+        let (mut rec, mut host, mut settings) = started_recorder(0);
+        settings.record_relative_mouse_coords = true;
+        host.foreground_rect = Some(Rect::new(100, 100, 300, 300));
+        rec.on_mouse_button(150, 150, MouseEventCodes::LeftButtonDown, &host, &settings);
+        host.foreground_rect = Some(Rect::new(200, 100, 400, 300));
+        rec.on_mouse_move(250, 150, &host, &settings);
+        host.foreground_rect = Some(Rect::new(210, 110, 410, 310));
+        rec.on_mouse_button(260, 160, MouseEventCodes::LeftButtonUp, &host, &settings);
+        assert_eq!(
+            lines(&rec),
+            vec![
+                "Mouse : R50 : R50 : LeftButtonDown : 0 : 0 : 0",
+                "Mouse : R50 : R50 : Move : 0 : 0 : 0",
+                "Mouse : R50 : R50 : LeftButtonUp : 0 : 0 : 0",
+            ]
+        );
+    }
+
+    /// A second button pressed mid-drag joins the pinned frame,
+    /// and releasing the first button does not reset it while
+    /// the second is still held.
+    #[test]
+    fn relative_drag_frame_held_until_last_button_releases() {
+        let (mut rec, mut host, mut settings) = started_recorder(0);
+        settings.record_relative_mouse_coords = true;
+        host.foreground_rect = Some(Rect::new(100, 100, 300, 300));
+        rec.on_mouse_button(150, 150, MouseEventCodes::LeftButtonDown, &host, &settings);
+        rec.on_mouse_button(500, 500, MouseEventCodes::RightButtonDown, &host, &settings);
+        rec.on_mouse_button(500, 500, MouseEventCodes::LeftButtonUp, &host, &settings);
+        rec.on_mouse_move(160, 160, &host, &settings);
+        rec.on_mouse_button(160, 160, MouseEventCodes::RightButtonUp, &host, &settings);
+        rec.on_mouse_move(500, 500, &host, &settings);
+        assert_eq!(
+            lines(&rec),
+            vec![
+                "Mouse : R50 : R50 : LeftButtonDown : 0 : 0 : 0",
+                "Mouse : R400 : R400 : RightButtonDown : 0 : 0 : 0",
+                "Mouse : R400 : R400 : LeftButtonUp : 0 : 0 : 0",
+                "Mouse : R60 : R60 : Move : 0 : 0 : 0",
+                "Mouse : R60 : R60 : RightButtonUp : 0 : 0 : 0",
+                "Mouse : 500 : 500 : Move : 0 : 0 : 0",
+            ]
+        );
+    }
+
+    /// The pinned frame also survives the foreground window
+    /// turning special (desktop/taskbar) and the relative
+    /// setting toggling off mid-drag: the release keeps
+    /// subtracting the last foreground origin instead of
+    /// switching to absolute coordinates for the drop.
+    #[test]
+    fn relative_drag_frame_survives_special_foreground_and_setting_toggle() {
+        let (mut rec, mut host, mut settings) = started_recorder(0);
+        settings.record_relative_mouse_coords = true;
+        host.foreground_rect = Some(Rect::new(100, 100, 300, 300));
+        rec.on_mouse_button(150, 150, MouseEventCodes::LeftButtonDown, &host, &settings);
+        host.foreground_special = true;
+        settings.record_relative_mouse_coords = false;
+        rec.on_mouse_button(400, 90, MouseEventCodes::LeftButtonUp, &host, &settings);
+        assert_eq!(
+            lines(&rec),
+            vec![
+                "Mouse : R50 : R50 : LeftButtonDown : 0 : 0 : 0",
+                "Mouse : R300 : R-10 : LeftButtonUp : 0 : 0 : 0",
+            ]
+        );
+    }
+
+    /// Offsets mode: the press may be the first-event
+    /// fallthrough (relative here), but the drag's frame is the
+    /// delta chain — toggling offsets off mid-drag does not
+    /// switch the release back to relative/absolute.
+    #[test]
+    fn offsets_drag_frame_survives_setting_toggle() {
+        let (mut rec, mut host, mut settings) = started_recorder(0);
+        settings.record_mouse_offsets = true;
+        settings.record_relative_mouse_coords = true;
+        host.foreground_rect = Some(Rect::new(100, 100, 300, 300));
+        rec.on_mouse_button(150, 150, MouseEventCodes::LeftButtonDown, &host, &settings);
+        settings.record_mouse_offsets = false;
+        rec.on_mouse_button(400, 90, MouseEventCodes::LeftButtonUp, &host, &settings);
+        assert_eq!(
+            lines(&rec),
+            vec![
+                "Mouse : R50 : R50 : LeftButtonDown : 0 : 0 : 0",
+                "Mouse : C250 : C-60 : LeftButtonUp : 0 : 0 : 0",
+            ]
+        );
     }
 
     #[test]
