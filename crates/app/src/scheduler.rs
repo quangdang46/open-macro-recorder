@@ -9916,7 +9916,8 @@ fn schtasks_xml_mismatch(
 /// sets, the random delay / execution-time limits, the
 /// run-only-if-idle/network conditions, the
 /// multiple-instances policy, the restart-on-failure
-/// policy and the termination / on-demand / volatile /
+/// policy, the maintenance settings and the termination /
+/// on-demand / volatile /
 /// remote-session / priority settings (see below). A disabled
 /// task is user intent, like a deleted one, and
 /// is never drift — healing it with `/create /f` would silently
@@ -10323,6 +10324,44 @@ fn schtasks_xml_mismatch_for_user(
                 interval_set && count_set
             });
         if restart_policy_set {
+            return true;
+        }
+    }
+
+    // Maintenance settings. Registration never sets them
+    // (the create argv has no such option), so a task this
+    // app creates fires only at its trigger. An edited
+    // `MaintenanceSettings` carrying a schema-valid `Period`
+    // (the schema's minimum is one day) additionally starts
+    // the task during Automatic Maintenance at that
+    // periodicity, so the macro injects at a time the user
+    // never picked while the marker reads applied; the
+    // optional `Deadline`/`Exclusive` children only shape
+    // that extra firing. Only a period the schema accepts
+    // is judged: absent, empty, unreadable and
+    // below-minimum values trust the marker, as does a
+    // fragment with no real `Settings` section.
+    // `UseUnifiedSchedulingEngine` alone changes no firing
+    // time — the service materialises it and it is only the
+    // gate a maintenance task must also carry — and
+    // `NetworkSettings` only narrows a
+    // `RunOnlyIfNetworkAvailable` condition judged above,
+    // so neither is judged on its own. Any duplicate
+    // carrying a valid period counts.
+    if let Some(settings_scope) = xml_element_inner(xml, "Settings") {
+        let maintenance_set = xml_all_element_inners(settings_scope, "MaintenanceSettings")
+            .iter()
+            .any(|maintenance| {
+                xml_all_element_texts(maintenance, "Period")
+                    .iter()
+                    .flatten()
+                    .any(|text| {
+                        xml_duration_value(text).is_some_and(|(calendar, seconds)| {
+                            calendar || seconds >= 86_400.0
+                        })
+                    })
+            });
+        if maintenance_set {
             return true;
         }
     }
@@ -26231,6 +26270,129 @@ mod tests {
         // Disabled stays user intent.
         let disabled = doc("<Priority>0</Priority>")
             .replace("<Enabled>true</Enabled>", "<Enabled>false</Enabled>");
+        assert!(!verdict(&disabled, &m), "disabled");
+    }
+
+    /// Registration never sets maintenance settings (the create
+    /// argv has no such option), so a task this app creates
+    /// fires only at its trigger. An edited
+    /// `MaintenanceSettings` with a schema-valid `Period`
+    /// (at least one day) additionally starts the task during
+    /// Automatic Maintenance at that periodicity — the macro
+    /// injects at a time the user never picked, while the
+    /// marker reads applied — so it is drift, with or without
+    /// the optional `Deadline`/`Exclusive` children.
+    /// `UseUnifiedSchedulingEngine` on its own changes no
+    /// firing time (the service materialises it, and it is
+    /// only the gate a maintenance task must also carry), and
+    /// `NetworkSettings` only narrows a
+    /// `RunOnlyIfNetworkAvailable` condition that is judged
+    /// above, so both stay unjudged alone. Absent, empty,
+    /// unreadable and below-minimum periods trust the marker,
+    /// as does a fragment with no real `Settings` section.
+    #[test]
+    fn schtasks_xml_maintenance_settings_are_drift_checked() {
+        let exe = r"C:\Program Files\OpenMacroRecorder\openrecorder.exe";
+        let mut m = entry(Frequency::Daily);
+        m.file = r"C:\macros\test.mcr".into();
+        let doc = |settings: &str| {
+            format!(
+                "<Task><Triggers><CalendarTrigger>\
+                 <StartBoundary>2099-06-10T14:30:00</StartBoundary>\
+                 <ScheduleByDay><DaysInterval>1</DaysInterval></ScheduleByDay>\
+                 </CalendarTrigger></Triggers>\
+                 <Settings><Enabled>true</Enabled>{settings}</Settings>\
+                 <Actions><Exec><Command>{exe}</Command>\
+                 <Arguments>&quot;C:\\macros\\test.mcr&quot; /a /c</Arguments>\
+                 </Exec></Actions></Task>"
+            )
+        };
+        let verdict = |xml: &str, m: &ScheduledMacro| schtasks_xml_mismatch(xml, m, exe, None);
+
+        // Self-created shapes read current: maintenance absent,
+        // the unified-engine flag in either spelling, a network
+        // profile with no network condition, and maintenance
+        // shapes the service does not store as an active
+        // policy (no period, or a period below the schema's
+        // one-day minimum / unreadable).
+        for settings in [
+            "",
+            "<UseUnifiedSchedulingEngine>true\
+             </UseUnifiedSchedulingEngine>",
+            "<UseUnifiedSchedulingEngine>false\
+             </UseUnifiedSchedulingEngine>",
+            "<UseUnifiedSchedulingEngine>0\
+             </UseUnifiedSchedulingEngine>",
+            "<NetworkSettings><Name>Home</Name>\
+             <Id>{2D8F33DC-614D-425E-8334-DBCDF7468BBD}</Id>\
+             </NetworkSettings>",
+            "<MaintenanceSettings/>",
+            "<MaintenanceSettings></MaintenanceSettings>",
+            "<MaintenanceSettings><Deadline>P15D</Deadline>\
+             <Exclusive>true</Exclusive></MaintenanceSettings>",
+            "<MaintenanceSettings><Period>PT12H</Period>\
+             </MaintenanceSettings>",
+            "<MaintenanceSettings><Period>P0D</Period>\
+             </MaintenanceSettings>",
+            "<MaintenanceSettings><Period>garbage</Period>\
+             </MaintenanceSettings>",
+            "<!-- <MaintenanceSettings><Period>P1D</Period>\
+             </MaintenanceSettings> -->",
+        ] {
+            assert!(!verdict(&doc(settings), &m), "settings {settings}");
+        }
+        // Quoted outside Settings, or with no Settings section
+        // at all, the element is not the task's policy.
+        let outside = doc("").replace(
+            "</Task>",
+            "<RegistrationInfo><MaintenanceSettings>\
+             <Period>P1D</Period></MaintenanceSettings>\
+             </RegistrationInfo></Task>",
+        );
+        assert!(!verdict(&outside, &m), "outside Settings");
+        let no_settings = doc(
+            "<MaintenanceSettings><Period>P1D</Period>\
+             </MaintenanceSettings>",
+        )
+        .replace("<Settings>", "<RegistrationInfo>")
+        .replace("</Settings>", "</RegistrationInfo>");
+        assert!(!verdict(&no_settings, &m), "no Settings section");
+
+        // A schema-valid period is drift — at the one-day
+        // minimum, in calendar spellings, with the optional
+        // children, and behind an inert duplicate.
+        for settings in [
+            "<MaintenanceSettings><Period>P1D</Period>\
+             </MaintenanceSettings>",
+            "<UseUnifiedSchedulingEngine>true\
+             </UseUnifiedSchedulingEngine>\
+             <MaintenanceSettings><Period>P5D</Period>\
+             <Deadline>P15D</Deadline><Exclusive>true</Exclusive>\
+             </MaintenanceSettings>",
+            "<MaintenanceSettings><Period>P1M</Period>\
+             </MaintenanceSettings>",
+            "<MaintenanceSettings><Period>P1W</Period>\
+             </MaintenanceSettings>",
+            "<MaintenanceSettings><Period> P7D </Period>\
+             </MaintenanceSettings>",
+            "<t:MaintenanceSettings><t:Period>P2D</t:Period>\
+             </t:MaintenanceSettings>",
+            "<MaintenanceSettings><Period><![CDATA[P3D]]></Period>\
+             </MaintenanceSettings>",
+            "<MaintenanceSettings><Deadline>P15D</Deadline>\
+             </MaintenanceSettings>\
+             <MaintenanceSettings><Period>P1D</Period>\
+             </MaintenanceSettings>",
+        ] {
+            assert!(verdict(&doc(settings), &m), "settings {settings}");
+        }
+
+        // Disabled stays user intent.
+        let disabled = doc(
+            "<MaintenanceSettings><Period>P1D</Period>\
+             </MaintenanceSettings>",
+        )
+        .replace("<Enabled>true</Enabled>", "<Enabled>false</Enabled>");
         assert!(!verdict(&disabled, &m), "disabled");
     }
 
