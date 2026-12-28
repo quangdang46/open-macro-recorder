@@ -1650,6 +1650,12 @@ pub struct Recorder {
     /// mouse-recording filter is off, so a remainder never
     /// combines with an unrelated later gesture.
     macos_scroll_remainder: (i32, i32),
+    /// Carried sub-notch wheel remainders (vertical, horizontal)
+    /// as `(remainder, units_per_notch)` in raw platform units —
+    /// see [`Recorder::on_mouse_wheel`]. Cleared wherever
+    /// `macos_scroll_remainder` is, so a remainder never combines
+    /// across a pause, clear, or filter-off gap.
+    wheel_remainder: [(i32, i32); 2],
     commands_changed: Option<Box<dyn FnMut() + Send>>,
     /// Hook-time mirror of [`Recorder::accepts_events`] — `true` iff
     /// `recording && !paused`, re-synced by every flag mutation below.
@@ -1696,6 +1702,7 @@ impl Recorder {
             press_origin_resolved_keys: Vec::new(),
             press_origins: Vec::new(),
             macos_scroll_remainder: (0, 0),
+            wheel_remainder: [(0, 0); 2],
             commands_changed: None,
             accepting: Arc::new(AtomicBool::new(false)),
         }
@@ -2920,9 +2927,14 @@ impl Recorder {
 
     /// Mouse wheel / horizontal wheel. `SysHook_MouseEvent` adds the
     /// command unconditionally — even a zero `WheelDelta` is recorded.
-    /// The stored `WheelDelta` is `raw_delta / units_per_notch` (see
-    /// [`wheel_delta_units`]). See [`WheelScroll`] for the platform split on
-    /// coordinate recording.
+    /// The stored `WheelDelta` is whole notches: a high-resolution
+    /// wheel reports fractions of a notch per step (e.g. 60 of 120
+    /// units), so the sub-notch remainder carries per axis into the
+    /// next step instead of truncating every step to zero and
+    /// losing the scroll. A step that completes no notch still
+    /// records its zero-delta command, keeping the event timing.
+    /// See [`WheelScroll`] for the platform split on coordinate
+    /// recording.
     pub fn on_mouse_wheel(
         &mut self,
         x: i32,
@@ -2957,15 +2969,21 @@ impl Recorder {
         settings: &Settings,
     ) {
         if !self.accepts_direct_feed(hook_ms) {
+            if hook_ms.is_none() {
+                // Scroll while paused / not recording must not
+                // combine with the next recorded gesture.
+                self.wheel_remainder = [(0, 0); 2];
+            }
             return;
         }
         if !settings.enable_mouse_recording {
+            self.wheel_remainder = [(0, 0); 2];
             // A filtered chord partner: recorded modifiers still
             // held must not remain as bare taps when released.
             self.mark_split_chord_modifiers();
             return;
         }
-        let wheel_delta = wheel_delta_units(scroll.raw_delta, scroll.units_per_notch);
+        let wheel_delta = self.accumulate_wheel_delta(scroll);
         // `RecordForm.SysHook_MouseEvent` calls `AddDelay` before the
         // `MouseCommand` constructor for every mouse event — the delay
         // clock is sampled before the coordinate/foreground-window work.
@@ -2986,6 +3004,35 @@ impl Recorder {
                 .create(x, y, scroll.code, wheel_delta, host, settings)
         };
         self.add(shared(cmd));
+    }
+
+    /// Whole notches in `scroll`, carrying the sub-notch
+    /// remainder per axis (see [`Recorder::on_mouse_wheel`]).
+    /// The remainder is tagged with its `units_per_notch` scale:
+    /// a step arriving on a different scale starts fresh rather
+    /// than mixing units. A degenerate scale keeps the plain
+    /// [`wheel_delta_units`] result and banks nothing.
+    fn accumulate_wheel_delta(&mut self, scroll: WheelScroll) -> i32 {
+        if scroll.units_per_notch <= 0 {
+            self.wheel_remainder = [(0, 0); 2];
+            return wheel_delta_units(scroll.raw_delta, scroll.units_per_notch);
+        }
+        let slot = usize::from(scroll.code == MouseEventCodes::HorizontalWheel);
+        let (remainder, scale) = self.wheel_remainder[slot];
+        let carried = if scale == scroll.units_per_notch {
+            i64::from(remainder)
+        } else {
+            0
+        };
+        let total = carried + i64::from(scroll.raw_delta);
+        let units = i64::from(scroll.units_per_notch);
+        // Truncation toward zero, like the plain division: a
+        // reversal first unwinds the banked remainder.
+        let notches = total / units;
+        self.wheel_remainder[slot] = ((total - notches * units) as i32, scroll.units_per_notch);
+        // `notches` fits i32: it is bounded by the raw delta
+        // plus a sub-notch remainder, divided by at least 1.
+        notches as i32
     }
 
     /// macOS scroll feed — `delta_y` / `delta_x` are raw scroll
@@ -3016,6 +3063,7 @@ impl Recorder {
             // Scroll during a pause / with the filter off must not
             // accumulate into the next recorded gesture.
             self.macos_scroll_remainder = (0, 0);
+            self.wheel_remainder = [(0, 0); 2];
             if self.accepts_events() && (delta_y != 0 || delta_x != 0) {
                 // A filtered chord partner: recorded modifiers
                 // still held must not remain as bare taps when
@@ -3168,6 +3216,7 @@ impl InputRecorder for Recorder {
         self.reopen_press_origin_gate();
         self.press_origins.clear();
         self.macos_scroll_remainder = (0, 0);
+        self.wheel_remainder = [(0, 0); 2];
         self.commands.clear();
         self.recording = true;
         self.sync_accepting();
@@ -3184,6 +3233,7 @@ impl InputRecorder for Recorder {
         // A sub-notch scroll remainder from before the pause must
         // not combine with the first scroll after resume.
         self.macos_scroll_remainder = (0, 0);
+        self.wheel_remainder = [(0, 0); 2];
         // Mark holders now, not only at resume: stopping while
         // still paused must pair a holder released during the
         // pause (see `pause_held_keys` / `pause_held_buttons`).
@@ -3237,6 +3287,11 @@ impl InputRecorder for Recorder {
             self.mark_pause_held_keys();
             self.mark_pause_held_buttons();
             self.reopen_press_origin_gate();
+            // A hook-channel wheel step queued before the pause
+            // may have banked a sub-notch remainder while paused
+            // (pause() cleared it, the tail dispatch re-banked);
+            // it must not combine with post-resume scroll.
+            self.wheel_remainder = [(0, 0); 2];
         }
         self.paused = false;
         self.just_resumed = true;
@@ -3271,6 +3326,7 @@ impl InputRecorder for Recorder {
         self.pause_held_buttons.clear();
         self.press_origins.clear();
         self.macos_scroll_remainder = (0, 0);
+        self.wheel_remainder = [(0, 0); 2];
         // The offsets anchor points into the emptied list: reset it
         // so the next mouse event is a fresh first event (absolute /
         // relative fallthrough) instead of a delta from a point that
@@ -4422,6 +4478,85 @@ mod tests {
         assert_eq!(m.mouse_event_code(), Some(MouseEventCodes::Wheel));
         // Wheel describe column is "Wheel: <delta>".
         assert_eq!(m.describe()[2], "Wheel: 2");
+    }
+
+    #[test]
+    fn mouse_wheel_sub_notch_deltas_accumulate_per_axis() {
+        // High-resolution wheels report fractions of a notch
+        // (e.g. 60 of 120 units per step). Truncating each step
+        // on its own records a zero-delta command per step and
+        // loses the scroll entirely on playback; the remainder
+        // must carry per axis until a whole notch completes.
+        let (mut rec, mut host, settings) = started_recorder(0);
+        let mut tick = 0;
+        let mut feed = |rec: &mut Recorder, host: &mut MockHost, code, raw| {
+            tick += 5;
+            host.tick_ms = tick;
+            rec.on_mouse_wheel(
+                1,
+                2,
+                WheelScroll {
+                    code,
+                    raw_delta: raw,
+                    units_per_notch: WINDOWS_WHEEL_DELTA,
+                    use_current_position: false,
+                },
+                host,
+                &settings,
+            );
+        };
+        // Axes accumulate independently.
+        feed(&mut rec, &mut host, MouseEventCodes::Wheel, 60);
+        feed(&mut rec, &mut host, MouseEventCodes::HorizontalWheel, 60);
+        feed(&mut rec, &mut host, MouseEventCodes::Wheel, 60);
+        feed(&mut rec, &mut host, MouseEventCodes::HorizontalWheel, 60);
+        // Negative steps complete a notch the same way.
+        feed(&mut rec, &mut host, MouseEventCodes::Wheel, -40);
+        feed(&mut rec, &mut host, MouseEventCodes::Wheel, -40);
+        feed(&mut rec, &mut host, MouseEventCodes::Wheel, -40);
+        // A direction reversal unwinds the banked remainder
+        // instead of completing a notch in the old direction.
+        feed(&mut rec, &mut host, MouseEventCodes::Wheel, 100);
+        feed(&mut rec, &mut host, MouseEventCodes::Wheel, -100);
+        feed(&mut rec, &mut host, MouseEventCodes::Wheel, 100);
+        feed(&mut rec, &mut host, MouseEventCodes::Wheel, 20);
+        // A pause drops the banked remainder: scroll during the
+        // pause records nothing and must not combine with the
+        // first scroll after resume.
+        feed(&mut rec, &mut host, MouseEventCodes::Wheel, 60);
+        rec.pause();
+        feed(&mut rec, &mut host, MouseEventCodes::Wheel, 60);
+        rec.resume(&host);
+        feed(&mut rec, &mut host, MouseEventCodes::Wheel, 60);
+        feed(&mut rec, &mut host, MouseEventCodes::Wheel, 60);
+
+        let deltas: Vec<String> = rec
+            .commands()
+            .iter()
+            .filter_map(|cmd| {
+                let cmd = cmd.lock().unwrap();
+                cmd.mouse_event_code().map(|_| cmd.describe()[2].clone())
+            })
+            .collect();
+        assert_eq!(
+            deltas,
+            vec![
+                "Wheel: 0",
+                "HorizontalWheel: 0",
+                "Wheel: 1",
+                "HorizontalWheel: 1",
+                "Wheel: 0",
+                "Wheel: 0",
+                "Wheel: -1",
+                "Wheel: 0",
+                "Wheel: 0",
+                "Wheel: 0",
+                "Wheel: 1",
+                "Wheel: 0",
+                "Wheel: 0",
+                "Wheel: 1",
+            ]
+        );
     }
 
     #[test]
