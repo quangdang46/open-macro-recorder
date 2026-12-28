@@ -8235,6 +8235,27 @@ evidence from the named platform before it is marked done.
   real desktop hotkey behaviour DOC-20; maintainer
   decisions, glyph/halftone oracle.
 
+- Two more audit slices merged 2026-12-28 (merged head
+  48ea6b30, targeted green `-j1` flock on merged head:
+  engine lib move_window 5/0; ui lib dirty_gate/
+  open_recent/recent_files_swap 6/0 Xvfb; slice-level
+  fail-first both): the MOVE WINDOW command-list detail
+  printed `top : left : width : height`, transposing
+  the position against the file format, edit dialog
+  and playback whenever x != y (e.g. -1920,50 showed
+  as 50:-1920); it now reports left-first. Clicking a
+  Recent entry whose file was deleted/moved or replaced
+  by a directory prompted discard-unsaved-changes before
+  discovering the target was gone, and answering No
+  suppressed the not-found error and stale-entry prune;
+  unloadable picks now go straight to the not-found
+  surface, loadable picks still pass the dirty gate.
+  Residuals: existing-but-unreadable/unparseable recent
+  files still prompt first (metadata-only probe),
+  untouched MOVE WINDOW dialog OK clamps stored
+  out-of-range rect (playback clamps identically),
+  DOC-20; maintainer decisions, glyph/halftone oracle.
+
 ## Hard platform limits (documented, not bugs)
 
 - Wayland: window operations, `block_input`, any-input and
