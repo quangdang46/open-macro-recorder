@@ -102,7 +102,8 @@ use crate::dialogs_edit1::impl_focus_field;
 use crate::dialogs_edit1::{
     caption_trailing_colon_preservable, escaped_trailing_colon_preservable, multiline_text,
     notify_reject_focus, preserved_path_field, preserved_single_line_field, preserved_text_field,
-    preserved_trimmed_field, process_names_for_dialog, raw_trailing_colon_preservable,
+    preserved_trimmed_field, process_combo_index_for_text, process_names_for_dialog,
+    raw_trailing_colon_preservable,
     reject_caption_nul, reject_caption_unrepresentable, reject_escaped_field_unrepresentable,
     reject_escaped_last_field_unrepresentable, reject_field_separator, reject_last_field_separator,
     reject_unmatchable_regex, single_line_text, window_titles_for_dialog, DialogReject,
@@ -2636,12 +2637,10 @@ pub fn open_edit_if_process(
     crate::bind_chrome_dark!(form);
     draft.apply_to_form(&form);
     let names = process_names_for_dialog(&**host);
-    // Same `ComboBox.Text` -> `SelectedIndex` mirror as wait-process.
-    let idx = names
-        .iter()
-        .position(|t| t.to_lowercase() == draft.process_name_text.to_lowercase())
-        .map(|i| i as i32)
-        .unwrap_or(-1);
+    // `ComboBox.Text` -> `SelectedIndex` mirror, exact-only in
+    // regex mode (see `process_combo_index_for_text`).
+    let idx =
+        process_combo_index_for_text(&names, &draft.process_name_text, draft.treat_as_regex);
     form.set_process_names(string_model(names));
     form.set_process_name_index(idx);
     {
@@ -2654,7 +2653,11 @@ pub fn open_edit_if_process(
                         return;
                     }
                     let names = process_names_for_dialog(&*host);
-                    let idx = combo_index_for_text(&names, &f.get_process_name_text());
+                    let idx = process_combo_index_for_text(
+                        &names,
+                        &f.get_process_name_text(),
+                        f.get_treat_as_regex(),
+                    );
                     f.set_process_names(string_model(names));
                     f.set_process_name_index(idx);
                 }

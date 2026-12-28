@@ -903,6 +903,35 @@ fn combo_index_for_text(items: &[String], text: &str) -> i32 {
         .unwrap_or(-1)
 }
 
+/// Preselect index for a process-name combo (WAIT FOR PROCESS /
+/// IF PROCESS EXISTS). The combo syncs its text from the
+/// preselected index, so the match rule decides whether opening
+/// the dialog (or refreshing the list) rewrites the stored
+/// spelling to the listed one. In regex mode that rewrite changes
+/// playback: the process matcher compiles the pattern
+/// case-sensitively, so a stored `notepad` beside a listed
+/// `Notepad` substring-matches different process names than the
+/// listed spelling would. Preselect only an exact spelling then;
+/// explicitly picking the listed item still stores it. With regex
+/// off, playback matching is case-insensitive (exact-name fold
+/// plus the wildcard matcher), so the case-insensitive preselect
+/// is behaviour-equivalent and stays.
+pub(crate) fn process_combo_index_for_text(
+    items: &[String],
+    text: &str,
+    treat_as_regex: bool,
+) -> i32 {
+    if treat_as_regex {
+        items
+            .iter()
+            .position(|t| t == text)
+            .map(|i| i as i32)
+            .unwrap_or(-1)
+    } else {
+        combo_index_for_text(items, text)
+    }
+}
+
 // ===========================================================================
 // EditMouseForm
 // ===========================================================================
@@ -2790,12 +2819,10 @@ pub fn open_edit_wait_process(
     crate::bind_chrome_dark!(form);
     draft.apply_to_form(&form);
     let names = process_names_for_dialog(&*host);
-    // Same `ComboBox.Text` -> `SelectedIndex` mirror as wait-for-window.
-    let idx = names
-        .iter()
-        .position(|t| t.to_lowercase() == draft.process_name_text.to_lowercase())
-        .map(|i| i as i32)
-        .unwrap_or(-1);
+    // `ComboBox.Text` -> `SelectedIndex` mirror, exact-only in
+    // regex mode (see `process_combo_index_for_text`).
+    let idx =
+        process_combo_index_for_text(&names, &draft.process_name_text, draft.treat_as_regex);
     form.set_process_names(string_model(names));
     form.set_process_name_index(idx);
     let session = Rc::new(RefCell::new(DialogSession {
@@ -2813,7 +2840,11 @@ pub fn open_edit_wait_process(
                 }
                 if let Some(f) = weak.upgrade() {
                     let names = process_names_for_dialog(&*host);
-                    let idx = combo_index_for_text(&names, &f.get_process_name_text());
+                    let idx = process_combo_index_for_text(
+                        &names,
+                        &f.get_process_name_text(),
+                        f.get_treat_as_regex(),
+                    );
                     f.set_process_names(string_model(names));
                     f.set_process_name_index(idx);
                 }
@@ -3565,6 +3596,32 @@ mod tests {
         assert_eq!(combo_index_for_text(&items, "Cafe\u{301}"), -1);
         assert_eq!(combo_index_for_text(&items, "Log\u{200b} Off"), -1);
         assert_eq!(combo_index_for_text(&items, "log off"), 0);
+    }
+
+    #[test]
+    fn process_combo_preselect_is_case_exact_in_regex_mode() {
+        // The process matcher compiles a regex pattern
+        // case-sensitively (unanchored), unlike window captions
+        // whose regex is case-insensitive. A stored `notepad`
+        // beside a listed `Notepad` therefore substring-matches
+        // different process names (`notepad-helper`, not
+        // `Notepad-helper`) than the listed spelling. The combo
+        // syncs its text from the preselected index, so the old
+        // case-insensitive preselect rewrote the pattern on open
+        // (and on list refresh) and an untouched OK stored the
+        // listed spelling. Regex mode preselects exact only.
+        let items = vec!["Notepad".to_string(), "svchost".to_string()];
+        assert_eq!(combo_index_for_text(&items, "notepad"), 0);
+        assert_eq!(process_combo_index_for_text(&items, "notepad", true), -1);
+        // An exact spelling still preselects in regex mode, and a
+        // stored value absent from the list stays unselected.
+        assert_eq!(process_combo_index_for_text(&items, "Notepad", true), 0);
+        assert_eq!(process_combo_index_for_text(&items, "missing", true), -1);
+        // Regex off: playback matching is case-insensitive
+        // (exact-name fold plus wildcard), so the
+        // case-insensitive preselect is equivalent and stays.
+        assert_eq!(process_combo_index_for_text(&items, "notepad", false), 0);
+        assert_eq!(process_combo_index_for_text(&items, "missing", false), -1);
     }
 
     // ----- Delay -----
