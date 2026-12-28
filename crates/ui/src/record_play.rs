@@ -652,7 +652,7 @@ pub(crate) struct Inner {
     armed_hotkeys: Mutex<Vec<(HotkeyAction, i32, HotkeyModifiers, u64)>>,
     hotkey_gen: AtomicU64,
     /// Bumped by every teardown (`clear_armed_hotkeys` /
-    /// `disarm_chord`). A registration pass captures it up front;
+    /// `take_armed_hotkey`). A registration pass captures it up front;
     /// a grab still in flight when a teardown lands (modal
     /// suspend, shutdown, session hand-off) must roll back
     /// instead of committing an armed entry the teardown's
@@ -1067,12 +1067,24 @@ impl Inner {
         self.host.unregister_hotkeys();
     }
 
-    /// Drop the armed entry for a single chord — mirrors unregistering
-    /// one `Hotkey` object (RecordForm suspend / `UnregisterRecordingHotkeys`).
-    fn disarm_chord(&self, vk: i32, mods: HotkeyModifiers) {
+    /// Drop the armed entry for `action`, returning the chord that
+    /// was actually registered for it — mirrors unregistering one
+    /// `Hotkey` object. Teardown must key on the armed entry, not
+    /// the current settings chord: a settings snapshot pushed
+    /// mid-session (`set_settings` swaps it without cycling the
+    /// live session's chords) makes the settings chord a chord
+    /// that was never armed, so unregistering by settings left
+    /// the old chord registered and tracked as armed forever —
+    /// the re-arm then skipped that action and the new chord
+    /// never fired, while the stray unregister could drop a
+    /// foreign registration of the new chord.
+    fn take_armed_hotkey(&self, action: HotkeyAction) -> Option<(i32, HotkeyModifiers)> {
         let _commit = lock(&self.hotkey_commit);
         self.hotkey_epoch.fetch_add(1, Ordering::SeqCst);
-        lock(&self.armed_hotkeys).retain(|(_, v, m, _)| !(*v == vk && *m == mods));
+        let mut armed = lock(&self.armed_hotkeys);
+        let pos = armed.iter().position(|(a, _, _, _)| *a == action)?;
+        let (_, vk, mods, _) = armed.remove(pos);
+        Some((vk, mods))
     }
 
     /// Whether `gen` is still the armed generation of `action`.
@@ -1317,14 +1329,19 @@ impl Inner {
         );
     }
 
-    /// `UnregisterRecordingHotkeys`.
+    /// `UnregisterRecordingHotkeys` — drop the session's armed
+    /// stop/pause pair by action (see `take_armed_hotkey` for why
+    /// the current settings chords must not key this). Disarm
+    /// first: a queued dispatch must observe the stale generation
+    /// before the OS unregister runs. A chord that never armed
+    /// (conflict loser, failed grab, modal suspend) unregisters
+    /// nothing.
     fn unregister_recording_hotkeys(&self) {
-        let s = self.settings();
-        // Disarm first: a queued dispatch must observe the stale
-        // generation before the OS unregister runs.
-        self.disarm_chord(s.abort_rec_key, s.abort_rec_key_mod);
-        self.host
-            .unregister_hotkey(s.abort_rec_key, s.abort_rec_key_mod);
+        for action in [HotkeyAction::AbortRecording, HotkeyAction::RecordToggle] {
+            if let Some((vk, mods)) = self.take_armed_hotkey(action) {
+                self.host.unregister_hotkey(vk, mods);
+            }
+        }
     }
 
     /// PLAY hotkey callback: `!_recording && _commands.Count > 0 &&
@@ -1368,17 +1385,22 @@ impl Inner {
         slot.as_mut().map(f)
     }
 
-    /// Trim the abort chord (`abort_rec_key`) that fired —
-    /// identified, so a genuine key queued after its press
-    /// is not eaten in its place.
-    fn trim_last_key_event(&self) {
+    /// Trim the abort chord that fired — identified, so a
+    /// genuine key queued after its press is not eaten in its
+    /// place. `armed` is the chord actually registered for the
+    /// session (captured at teardown): a mid-session settings
+    /// push can move `abort_rec_key` while the old chord stays
+    /// the one that fires, and trimming by the new settings
+    /// chord would leave the trigger event in the macro. Falls
+    /// back to the settings chord when nothing was armed (the
+    /// abort path reached without a registration).
+    fn trim_last_key_event(&self, armed: Option<(i32, HotkeyModifiers)>) {
         let settings = self.settings();
-        let trigger = TriggerChord {
-            key: settings.abort_rec_key,
-            modifiers: settings.abort_rec_key_mod,
-        };
-        let _ = self
-            .with_recorder(|rec| rec.trim_last_key_event_for_trigger(&settings, Some(trigger)));
+        let (key, modifiers) =
+            armed.unwrap_or((settings.abort_rec_key, settings.abort_rec_key_mod));
+        let trigger = TriggerChord { key, modifiers };
+        let _ =
+            self.with_recorder(|rec| rec.trim_last_key_event_for_trigger(&settings, Some(trigger)));
     }
 
     /// Trim the Alt+F4 chord that closed the record strip (see
@@ -1967,14 +1989,18 @@ impl Inner {
         // generations before the session slot below makes
         // `is_recording()` true, so a queued main press cannot
         // dispatch against the newborn session.
-        let s = self.settings();
-        for (vk, m) in [
-            (s.pause_play_key, s.pause_play_key_mod),
-            (s.step_by_step_play_key, s.step_by_step_play_key_mod),
-            (s.record_key, s.record_key_mod),
+        // By action, not by settings chord: a snapshot pushed
+        // without the hotkey cycle can name chords that differ
+        // from the armed entries, and the armed entries are what
+        // must come down (see `take_armed_hotkey`).
+        for action in [
+            HotkeyAction::PlayAll,
+            HotkeyAction::StepPlayback,
+            HotkeyAction::RecordToggle,
         ] {
-            self.disarm_chord(vk, m);
-            self.host.unregister_hotkey(vk, m);
+            if let Some((vk, m)) = self.take_armed_hotkey(action) {
+                self.host.unregister_hotkey(vk, m);
+            }
         }
 
         *lock(&self.recorder) = Some(recorder);
@@ -2028,22 +2054,21 @@ impl Inner {
                     // the session slot is taken below: a queued
                     // pause-toggle press dispatching in between
                     // would find no session and start a new one
-                    // once the lifecycle frees.
+                    // once the lifecycle frees. Both recording
+                    // chords come down before `RegisterHotKeys`,
+                    // exactly like the finish path: when PLAY and
+                    // RECORD share a chord (hand-edited store; idle
+                    // first-wins gives it to PLAY), leaving the
+                    // pause registration armed makes the rollback's
+                    // PLAY registration fail against it — spurious
+                    // PLAY warning, and the chord silently
+                    // dispatches RECORD until the next settings
+                    // cycle.
                     self.unregister_recording_hotkeys();
-                    self.disarm_chord(s.record_key, s.record_key_mod);
                     lock(&self.recorder).take();
                     *lock(&self.record_mode) = RecordMergeMode::Replace;
                     *lock(&self.pending_record_at) = None;
                     self.host.time_end_period(2);
-                    // The RECORD pause chord armed above must also come
-                    // down before `RegisterHotKeys`, exactly like the
-                    // finish path: when PLAY and RECORD share a chord
-                    // (hand-edited store; idle first-wins gives it to
-                    // PLAY), leaving the pause registration armed makes
-                    // the rollback's PLAY registration fail against it
-                    // — spurious PLAY warning, and the chord silently
-                    // dispatches RECORD until the next settings cycle.
-                    self.host.unregister_hotkey(s.record_key, s.record_key_mod);
                     // Restore the idle hotkey set the unregister above
                     // removed (the session never started).
                     self.register_main_hotkeys();
@@ -2135,12 +2160,18 @@ impl Inner {
         // (slot taken) and START a new recording once the
         // lifecycle frees. Only when a session actually exists —
         // an idle strip close must not disarm the main RECORD
-        // chord. The OS unregisters stay at the tail, before the
-        // mains re-register.
+        // chord. Taken by action, not by settings chord (a
+        // mid-session settings push names chords that were never
+        // armed — see `take_armed_hotkey`); the captured chords
+        // are what the tail unregisters and what the key trim
+        // identifies as the trigger. The OS unregisters stay at
+        // the tail, before the mains re-register.
+        let mut recording_chords: Vec<(i32, HotkeyModifiers)> = Vec::new();
+        let mut abort_chord = None;
         if lock(&self.recorder).is_some() {
-            let s = self.settings();
-            self.disarm_chord(s.abort_rec_key, s.abort_rec_key_mod);
-            self.disarm_chord(s.record_key, s.record_key_mod);
+            abort_chord = self.take_armed_hotkey(HotkeyAction::AbortRecording);
+            recording_chords.extend(abort_chord);
+            recording_chords.extend(self.take_armed_hotkey(HotkeyAction::RecordToggle));
         }
         // `UninstallHooks` detaches the managed handlers BEFORE
         // unhooking, so input during teardown is dropped, not recorded.
@@ -2181,7 +2212,7 @@ impl Inner {
         // event was recorded, so there is nothing to trim.
         if !was_paused {
             match trim {
-                StopTrim::KeyEvent => self.trim_last_key_event(),
+                StopTrim::KeyEvent => self.trim_last_key_event(abort_chord),
                 StopTrim::MouseClicks => self.trim_last_mouse_clicks(),
                 StopTrim::WindowClose => self.trim_window_close_chord(),
             }
@@ -2296,10 +2327,12 @@ impl Inner {
         // recording pause hotkey — before RegisterHotKeys; leaving it
         // armed would win chord collisions over PLAY where C# gives
         // PLAY the chord (RECORD then fails + warns).
-        self.unregister_recording_hotkeys();
-        let s = self.settings();
-        self.disarm_chord(s.record_key, s.record_key_mod);
-        self.host.unregister_hotkey(s.record_key, s.record_key_mod);
+        // The chords captured at teardown (the ones actually
+        // armed for this session), not the current settings
+        // chords — see `take_armed_hotkey`.
+        for (vk, mods) in recording_chords {
+            self.host.unregister_hotkey(vk, mods);
+        }
         self.register_main_hotkeys();
         self.main_window_visible.store(true, Ordering::SeqCst);
         self.set_status(format!("Recorded {recorded_len} commands"));
@@ -5783,6 +5816,45 @@ mod tests {
             warning.contains("triggers STOP RECORDING only"),
             "{warning}"
         );
+        app.record_stop_from_strip();
+    }
+
+    #[test]
+    fn settings_change_mid_recording_rearms_new_chords_on_stop() {
+        // `set_settings` during a recording swaps the snapshot
+        // without cycling hotkeys (the session's stop/pause pair
+        // stays armed until the finish tail re-arms the mains).
+        // The finish tail must therefore drop the chords that
+        // were actually armed at session start, not the new
+        // settings chords: unregistering by the new values left
+        // the old STOP RECORDING chord registered (and tracked
+        // as armed) forever and kept the old RECORD entry armed,
+        // so `register_main_hotkeys` skipped RECORD and the new
+        // RECORD chord never fired.
+        let mut settings = Settings::default();
+        settings.hide_recording_confirmation = true;
+        let (app, host) = test_app();
+        app.set_settings(settings.clone());
+        app.record_start_replace();
+        assert!(app.is_recording());
+        // Move both recording chords while the session is live.
+        settings.record_key = 0x54; // T
+        settings.abort_rec_key = 0x55; // U
+        app.set_settings(settings);
+        app.record_stop_from_strip();
+        assert!(!app.is_recording());
+        // The old stop chord (Ctrl+Q) is dead, not squatted.
+        assert!(
+            !host.press_registered_hotkey_chord(0x51, HotkeyModifiers::CONTROL),
+            "old STOP RECORDING chord stayed registered after stop"
+        );
+        // The new RECORD chord (Ctrl+T) armed on stop and starts
+        // a fresh session.
+        assert!(
+            host.press_registered_hotkey_chord(0x54, HotkeyModifiers::CONTROL),
+            "new RECORD chord was never armed after stop"
+        );
+        assert!(app.is_recording());
         app.record_stop_from_strip();
     }
 
