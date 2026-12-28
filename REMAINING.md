@@ -8516,6 +8516,26 @@ evidence from the named platform before it is marked done.
   untouched (accepted precedent), DOC-20; maintainer
   decisions, glyph/halftone oracle.
 
+- Two more audit slices merged 2026-12-29 (merged head
+  84bc57a5, targeted green `-j1` flock Xvfb on merged
+  head: engine spawn_open_file 2/0, ui phantom-undo
+  1/0; slice-level fail-first both): macOS OPEN FILE
+  direct-executable spawn went through execvp, whose
+  ENOEXEC fallback shell-parsed a kernel-rejected
+  binary and reported success for a program that never
+  ran; it now uses posix_spawnp like Linux (own process
+  group on macOS, shebang-less scripts still retry via
+  /bin/sh). Confirming an insert dialog after a
+  record-replace removed its row logged a phantom undo
+  entry: next undo was a no-op consuming the recording
+  step, redo tail truncated, redo resurrected the
+  orphan row; the entry is now logged only when the
+  row is still in the document. Residuals: real-macOS
+  OPEN FILE runtime DOC-20; pre-existing ui test
+  failed_save_of_clean_document_stays_dirty fails on
+  clean 01b1b515 too (root env?), worth a look;
+  maintainer decisions, glyph/halftone oracle.
+
 ## Hard platform limits (documented, not bugs)
 
 - Wayland: window operations, `block_input`, any-input and
