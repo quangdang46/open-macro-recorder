@@ -716,10 +716,16 @@ struct PasteChordGuard<'a> {
     mod_vk: i32,
     mod_down: bool,
     v_down: bool,
-    /// Macro-held keys released for the chord (interfering
-    /// modifiers and 'V' itself), in press order, still to be
-    /// re-pressed once the chord is done.
+    /// Macro-held modifiers released for the chord, in press
+    /// order, still to be re-pressed once the chord is done.
     suspended: Vec<i32>,
+    /// A macro-held 'V' was released for the chord. Unlike a
+    /// modifier it is never re-pressed: a fresh 'V' key-down is
+    /// input in the target (a literal "v", or a second paste /
+    /// Alt+V / Win+V under a restored or still-held modifier),
+    /// so it stays released and the lost hold warns once from
+    /// `restore_suspended`.
+    released_held_v: bool,
 }
 
 impl PasteChordGuard<'_> {
@@ -793,9 +799,10 @@ impl PasteChordGuard<'_> {
     /// Ctrl+Alt+V — paste-special or nothing in many apps — and a
     /// held 'V' would be released by the chord's own KeyUp).
     /// Released in reverse press order through `send_key`, the
-    /// path that pressed them, and remembered for
+    /// path that pressed them; modifiers are remembered for
     /// [`restore_suspended`](Self::restore_suspended) so the
-    /// macro's chord state survives the paste.
+    /// macro's chord state survives the paste, while 'V' stays
+    /// released (see `released_held_v`).
     /// `false` = an interfering key could not be released, so it
     /// is still physically held and the chord would not mean
     /// plain paste (Ctrl+Shift+V / Ctrl+Alt+V, or the chord's
@@ -811,7 +818,11 @@ impl PasteChordGuard<'_> {
             }
             self.playback
                 .note_injected_key(vk, KeyboardEventType::KeyUp);
-            self.suspended.insert(0, vk);
+            if vk == 0x56 {
+                self.released_held_v = true;
+            } else {
+                self.suspended.insert(0, vk);
+            }
         }
         true
     }
@@ -864,6 +875,22 @@ impl PasteChordGuard<'_> {
             self.suspended.remove(0);
             restored_any = true;
         }
+        if self.released_held_v {
+            self.released_held_v = false;
+            failed_any = true;
+            // Silent when playback stopped while the modifiers
+            // were being restored (the abandon path above): the
+            // macro is not continuing, so the lost hold needs no
+            // dialog and the dedup slot survives.
+            if !self.playback.is_stopped() {
+                self.host.queue_backend_warning(
+                    WARN_PASTE_HELD_KEY_RESTORE_FAILED,
+                    "PASTE/TYPE TEXT released a 'V' key the macro was \
+                     holding, so it is no longer held"
+                        .to_string(),
+                );
+            }
+        }
         // Every suspended key went back down: the held-key
         // restore works again, so a later failure warns anew.
         if restored_any && !failed_any {
@@ -877,6 +904,7 @@ impl PasteChordGuard<'_> {
     /// their KeyUps.
     fn abandon_suspended(&mut self) {
         self.suspended.clear();
+        self.released_held_v = false;
     }
 }
 
@@ -989,6 +1017,7 @@ fn send_control_v(host: &dyn PlatformHost, playback: &mut dyn PlaybackHost) {
         mod_down: false,
         v_down: false,
         suspended: Vec::new(),
+        released_held_v: false,
     };
     // A chord step the backend reports as not landed (suspend,
     // modifier or 'V' press) aborts the chord with a one-time
@@ -3034,8 +3063,10 @@ mod tests {
     fn paste_suspends_held_alt_and_v_in_reverse_and_restores_in_order() {
         // Alt held turns the chord into Ctrl+Alt+V; 'V' itself held
         // would be released by the chord's KeyUp. Both are
-        // suspended (reverse press order) and restored (press
-        // order) around a plain Ctrl+V.
+        // suspended (reverse press order) around a plain Ctrl+V;
+        // only the Alt is restored afterwards — re-pressing 'V'
+        // under it would fire Alt+V in the target (see
+        // `paste_held_v_is_not_repressed_after_chord`).
         let host = MockHost::new(false);
         let mut playback = MockPlayback::running();
         playback.note_injected_key(164, KeyboardEventType::KeyDown);
@@ -3044,8 +3075,51 @@ mod tests {
         let mut expected = vec!["key(86,KeyUp)".to_string(), "key(164,KeyUp)".to_string()];
         expected.extend(ctrl_v_keys());
         expected.push("key(164,KeyDown)".to_string());
-        expected.push("key(86,KeyDown)".to_string());
         assert_eq!(host.entries(), expected);
+        assert_eq!(playback.held_injected_keys(), vec![164]);
+        let warnings = host.warnings();
+        assert_eq!(warnings.len(), 1, "warnings {warnings:?}");
+        assert_eq!(warnings[0].0, WARN_PASTE_HELD_KEY_RESTORE_FAILED);
+    }
+
+    #[test]
+    fn paste_held_v_is_not_repressed_after_chord() {
+        // A macro holding 'V' around TYPE TEXT/PASTE: suspending it
+        // for the chord and re-pressing it afterwards is a fresh
+        // 'V' key-down in the target — a literal "v" when bare,
+        // a second paste under a held paste modifier, Alt+V /
+        // Win+V under those. Unlike a modifier, 'V' cannot be
+        // re-pressed silently, so it stays released (the macro's
+        // later KeyUp is a harmless extra release) and the lost
+        // hold warns once instead of typing into the target.
+        for held in [vec![86], vec![162, 86]] {
+            let host = MockHost::new(false);
+            let mut playback = MockPlayback::running();
+            for &vk in &held {
+                playback.note_injected_key(vk, KeyboardEventType::KeyDown);
+            }
+            paste(&host, &mut playback);
+            let mut expected = vec!["key(86,KeyUp)".to_string()];
+            if held.contains(&162) {
+                // Paste modifier already held: only 'V' is pressed.
+                expected.push("keybd_event(86,KeyDown)".to_string());
+                expected.push("keybd_event(86,KeyUp)".to_string());
+            } else {
+                expected.extend(ctrl_v_keys());
+            }
+            assert_eq!(host.entries(), expected, "held {held:?}");
+            assert_eq!(
+                playback.held_injected_keys(),
+                held.iter()
+                    .copied()
+                    .filter(|&vk| vk != 86)
+                    .collect::<Vec<_>>(),
+                "held {held:?}"
+            );
+            let warnings = host.warnings();
+            assert_eq!(warnings.len(), 1, "held {held:?} warnings {warnings:?}");
+            assert_eq!(warnings[0].0, WARN_PASTE_HELD_KEY_RESTORE_FAILED);
+        }
     }
 
     #[test]
