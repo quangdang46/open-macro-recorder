@@ -6903,13 +6903,19 @@ impl AppState {
 
     /// Whether a recent-file pick provably cannot replace the
     /// document, so the dirty gate must not prompt before it: the
-    /// row no longer resolves, or the target fails the same
-    /// existence probe `load_file` starts with (deleted/moved, a
-    /// directory, or otherwise unstat-able). Such a pick only
-    /// surfaces the not-found error (and prunes a genuinely missing
+    /// row no longer resolves, or the target fails any step
+    /// `load_file` runs before replacing the document — the
+    /// existence probe (deleted/moved, a directory, or otherwise
+    /// unstat-able), the capped read (unreadable, a FIFO/device,
+    /// past the size cap), or the parse. Such a pick only
+    /// surfaces the load error (and prunes a genuinely missing
     /// entry); prompting "Changes are not saved!" first would read
     /// as a discard on Yes and suppress the error entirely on No.
-    /// Non-recent actions return `false` (gate as usual).
+    /// The probe is side-effect free (the read/parse helpers are
+    /// capped and reject special files, exactly as in the loader)
+    /// and runs only for a dirty recent pick, which then reads
+    /// once more on dispatch/confirm. Non-recent actions return
+    /// `false` (gate as usual).
     fn recent_pick_cannot_load(&self, action: &str) -> bool {
         let path = if let Some(index) = action.strip_prefix("file.open-recent-index:") {
             match index
@@ -6925,8 +6931,14 @@ impl AppState {
         } else {
             return false;
         };
-        match std::fs::metadata(resolve_path(&path)) {
-            Ok(md) => md.is_dir(),
+        let resolved = resolve_path(&path);
+        match std::fs::metadata(&resolved) {
+            Ok(md) if md.is_dir() => return true,
+            Ok(_) => {}
+            Err(_) => return true,
+        }
+        match mcr::read_text_csharp_path(&resolved) {
+            Ok(text) => mcr::parse_commands(&text).is_err(),
             Err(_) => true,
         }
     }
@@ -13490,6 +13502,52 @@ mod tests {
             MenuOutcome::ConfirmDiscard(_)
         ));
         assert_eq!(state.collection().len(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dirty_gate_not_prompted_for_unreadable_or_unparseable_recent_pick() {
+        // Same hazard as a deleted target, one step later in the
+        // load: the file exists but cannot be read (here: past the
+        // macro size cap, the deterministic stand-in for an
+        // unreadable file) or cannot be parsed. Neither outcome
+        // replaces the document, so prompting "Changes are not
+        // saved!" first reads as a discard on Yes and suppresses
+        // the load error entirely on No. The pick must surface
+        // the error straight away, dirty document untouched.
+        let dir = std::env::temp_dir().join(format!("orr-ef-recent-bad-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let unparseable = dir.join("unparseable.mcr");
+        fs::write(&unparseable, "DELAY : notanint\n").unwrap();
+        let mut state = state_with_commands(&["DELAY : 100"]);
+        assert!(state.dirty());
+        state.record_recent(&unparseable);
+        let outcome = state.menu_action("file.open-recent-index:0");
+        assert!(
+            matches!(outcome, MenuOutcome::FileOpenFailed { .. }),
+            "unparseable recent pick must report the load error, not prompt discard"
+        );
+        assert_eq!(state.collection().len(), 1);
+        assert!(state.dirty());
+
+        // Sparse file one byte past the read cap: exists and stats
+        // fine, but the loader's read fails before any replace.
+        let oversized = dir.join("oversized.mcr");
+        let file = fs::File::create(&oversized).unwrap();
+        file.set_len(mcr::MAX_MACRO_FILE_BYTES + 1).unwrap();
+        drop(file);
+        let mut state = state_with_commands(&["DELAY : 100"]);
+        assert!(state.dirty());
+        state.record_recent(&oversized);
+        let outcome = state.menu_action("file.open-recent-index:0");
+        assert!(
+            matches!(outcome, MenuOutcome::FileOpenFailed { .. }),
+            "unreadable recent pick must report the load error, not prompt discard"
+        );
+        assert_eq!(state.collection().len(), 1);
+        assert!(state.dirty());
         let _ = fs::remove_dir_all(&dir);
     }
 
