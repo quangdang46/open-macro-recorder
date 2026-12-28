@@ -7,6 +7,24 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-29 (merged head
+  7132765c, targeted green `-j1` flock Xvfb on merged
+  head: engine lib broadcast/stage/scheduler_handoff
+  4/0, ui lib settings untouched-OK/round-trip 2/0;
+  fail-first on the fix slice): a failed or partial
+  Windows broadcast hand-off registry write was swallowed
+  and WM_SHOWME posted anyway, so the running instance
+  could consume a stale file path and/or stale `/sched`
+  flag from an earlier hand-off; staging is now checked
+  (invalidate flag, write path, write flag last) and a
+  failed stage posts nothing and exits non-zero.
+  Settings untouched-OK audit found no defect: unusual
+  stored values already round-trip, now pinned by a
+  form-level test. Residuals: concurrent-sender slot
+  interleaving and consume-clear race inherent to the
+  registry slot protocol, real Windows/macOS/desktop
+  DOC-20; maintainer decisions, glyph/halftone oracle.
+
+- Two more audit slices merged 2026-12-29 (merged head
   b389abf9, targeted green `-j1` flock on merged head:
   app lib schtasks_xml_ 13/0, engine lib single_instance
   42/0; slice-level fail-first both): a Windows task
