@@ -7,6 +7,25 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-28 (merged head
+  2ea68467, targeted green `-j1` flock Xvfb on merged
+  head: ui lib move_wnd/ignore_coordinates 15/0;
+  slice-level fail-first both): the MOVE WINDOW dialog
+  mapped a stored state outside 0..=2 to the Normal
+  radio, so untouched OK rewrote it to a real Normal
+  move; it now shows no selection and survives
+  untouched OK verbatim (file-layer parse/serialize
+  still normalizes unknown codes to Normal, pinned
+  deliberate). A stored Mouse Move with the
+  ignore-coordinates flag set is inert, but the Mouse
+  dialog cleared the flag on any OK, turning it into
+  a real cursor move; the stored flag now survives
+  while the box stays checked on an already-Move
+  command. Residuals: native picker overwrite prompt
+  can still precede Save As rejection (macOS/Linux),
+  real Windows/macOS/desktop DOC-20; maintainer
+  decisions, glyph/halftone oracle.
+
+- Two more audit slices merged 2026-12-28 (merged head
   d79402d0, targeted green `-j1` flock Xvfb on merged
   head: ui lib save_pick/repeat_ 19/0; slice-level
   fail-first both): Save As was the only save flow with
