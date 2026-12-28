@@ -52,6 +52,10 @@
 //!   instance's `ShowMe()` only calls `OpenFile` — forwarded opens NEVER
 //!   autoplay or autoclose. The `_bAutoPlayAlreadyLaunched` guard also
 //!   means a file opened later through the UI never auto-plays either.
+//!   A forwarded `/sched` is the deliberate exception: it opens the
+//!   scheduler in the running instance (for the forwarded file once
+//!   loaded, or the current document for a bare `/sched`) instead of
+//!   silently doing nothing after the second instance exits 0.
 
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
