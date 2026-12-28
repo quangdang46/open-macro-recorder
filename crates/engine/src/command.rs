@@ -2129,7 +2129,7 @@ pub fn is_integer(s: &str) -> bool {
 /// skips around a number: space and `\t`..=`\r`. Unicode whitespace
 /// such as NBSP is junk there (the NaN/Infinity symbol check in
 /// `parse_numeric` is the exception: it goes through `String.Trim()`).
-fn is_dotnet_white(c: char) -> bool {
+pub(crate) fn is_dotnet_white(c: char) -> bool {
     c == ' ' || ('\t'..='\r').contains(&c)
 }
 
@@ -2382,6 +2382,20 @@ pub fn parse_updown_decimal(text: &str) -> Option<f64> {
 /// prompt-for-count field is Min=0 / Max=100000 in every host).
 pub fn parse_updown_int(text: &str, min: i32, max: i32) -> Option<i32> {
     parse_updown_decimal(text).map(|v| v.trunc().clamp(min as f64, max as f64) as i32)
+}
+
+/// [`parse_updown_int`] for a field whose minimum is 0 and where 0
+/// is a deliberate value in its own right (the REPEAT
+/// prompt-for-count: 0 repeats skips the loop): a typed negative
+/// — or a fraction in (0, 1) that truncates to 0 — is invalid
+/// (`None`, so the host rejects / re-prompts / keeps its default)
+/// instead of silently clamping/truncating into that 0. An
+/// explicit 0 still applies, a fraction at or above 1 still
+/// truncates, and over-max still clamps.
+pub fn parse_updown_int_zero_is_value(text: &str, max: i32) -> Option<i32> {
+    parse_updown_decimal(text)
+        .filter(|v| *v == 0.0 || *v >= 1.0)
+        .map(|v| v.trunc().clamp(0.0, max as f64) as i32)
 }
 
 /// Escape a text payload for `to_line()` — the chain used by
@@ -3850,6 +3864,24 @@ mod tests {
         assert_eq!(parse_updown_int("-5", 0, 100_000), Some(0));
         assert_eq!(parse_updown_int("abc", 0, 100_000), None);
         assert_eq!(parse_updown_int("", 0, 100_000), None);
+
+        // Zero-is-a-value read-back (REPEAT prompt): negative and
+        // fraction-to-zero reject instead of becoming the
+        // deliberate 0; explicit 0, truncation and over-max clamp
+        // keep working.
+        for bad in ["-5", "-1", "0.5", "-0.5", "5-", "abc", ""] {
+            assert_eq!(
+                parse_updown_int_zero_is_value(bad, 100_000),
+                None,
+                "input {bad:?}"
+            );
+        }
+        assert_eq!(parse_updown_int_zero_is_value("0", 100_000), Some(0));
+        assert_eq!(parse_updown_int_zero_is_value("2.9", 100_000), Some(2));
+        assert_eq!(
+            parse_updown_int_zero_is_value("9999999999", 100_000),
+            Some(100_000)
+        );
     }
 
     #[test]

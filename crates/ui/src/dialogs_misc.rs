@@ -844,13 +844,14 @@ pub struct PromptSpec {
     /// (Find prefill: typing replaces, Enter repeats the search).
     /// Other prompts keep the plain caret-at-focus behaviour.
     pub select_all_on_focus: bool,
-    /// The result feeds `NumberOfPlaybacks`, where 0 is the
-    /// deliberate infinite-playback sentinel (Play-X-times only):
-    /// OK validation must reject a typed negative or a fraction
-    /// truncating to 0 instead of clamping/truncating it into
-    /// infinite playback, like the Settings spin. Not a form
-    /// property — the shell restores it onto the read-back spec
-    /// from the spec it showed.
+    /// 0 is a deliberate value for this prompt (Play-X-times:
+    /// infinite playback; REPEAT prompt-for-count: zero repeats,
+    /// skip the loop): OK validation must reject a typed negative
+    /// or a fraction truncating to 0 instead of
+    /// clamping/truncating it into that 0, like the Settings spin,
+    /// and a dismiss read-back reverts to the previous value
+    /// instead of the clamped 0. Not a form property — the shell
+    /// passes it to the read-back from the spec it showed.
     pub zero_is_sentinel: bool,
 }
 
@@ -918,7 +919,10 @@ impl PromptSpec {
         }
     }
 
-    /// `PlaybackForm.PromptInt` — integer with a caller-chosen default.
+    /// `PlaybackForm.PromptInt` — integer with a caller-chosen
+    /// default; its only caller is the REPEAT prompt-for-count,
+    /// where 0 repeats deliberately skips the loop (see
+    /// [`Self::zero_is_sentinel`]).
     /// NOTE: C# reads `IntValue` even when the dialog is dismissed; the
     /// shell should read [`PromptSpec::int_result`] before closing.
     pub fn for_playback_int(prompt_text: &str, default: i32) -> Self {
@@ -926,6 +930,7 @@ impl PromptSpec {
             mode: PromptMode::Integer,
             prompt_text: prompt_text.to_string(),
             int_value: default,
+            zero_is_sentinel: true,
             ..Self::new(PromptMode::Integer)
         }
     }
@@ -958,15 +963,10 @@ impl PromptSpec {
         if self.zero_is_sentinel {
             // Not `parse_spin_text`'s plain clamp: it turned a
             // typed "-5" (clamp) or "0.5" (truncate) into the
-            // infinite-playback 0. Mirror the Settings
-            // NumberOfPlaybacks rule — explicit 0 still means
-            // infinite, over-max still clamps.
-            return openrecorder_engine::parse_updown_decimal(&self.int_text)
-                .filter(|v| *v == 0.0 || *v >= 1.0)
-                .map(|v| {
-                    v.trunc()
-                        .clamp(self.min_value as f64, self.max_value as f64) as i32
-                });
+            // deliberate 0 (infinite playback / zero repeats).
+            // Mirror the Settings NumberOfPlaybacks rule —
+            // explicit 0 still applies, over-max still clamps.
+            return parse_spin_text_zero_is_value(&self.int_text, self.max_value);
         }
         parse_spin_text(&self.int_text, self.min_value, self.max_value)
     }
@@ -978,8 +978,24 @@ impl PromptSpec {
 }
 
 /// Read the live form into a spec (values already clamped by the widget;
-/// re-clamped here for headless callers).
-pub fn prompt_spec_from_form(form: &PromptForm) -> PromptSpec {
+/// re-clamped here for headless callers). `zero_is_sentinel` is not
+/// a form property — the shell passes it from the spec it showed,
+/// so OK validation and the dismiss read-back both see it: with
+/// the flag, a typed negative / fraction-to-zero reverts to the
+/// widget's previous value on dismiss instead of the clamped 0
+/// (the widget int only syncs for in-range text, so it still
+/// holds that previous value).
+pub fn prompt_spec_from_form(form: &PromptForm, zero_is_sentinel: bool) -> PromptSpec {
+    let int_text = form.get_int_value_text();
+    let parsed = if zero_is_sentinel {
+        parse_spin_text_zero_is_value(int_text.as_ref(), form.get_max_value())
+    } else {
+        parse_spin_text(
+            int_text.as_ref(),
+            form.get_min_value(),
+            form.get_max_value(),
+        )
+    };
     PromptSpec {
         mode: PromptMode::from_i32(form.get_mode()),
         prompt_text: form.get_prompt_text().to_string(),
@@ -989,18 +1005,11 @@ pub fn prompt_spec_from_form(form: &PromptForm) -> PromptSpec {
         max_value: form.get_max_value(),
         // Parseable text (incl. `1,000`) wins over the widget int,
         // which only syncs for plain-float text (U2).
-        int_value: parse_spin_text(
-            form.get_int_value_text().as_ref(),
-            form.get_min_value(),
-            form.get_max_value(),
-        )
-        .unwrap_or_else(|| form.get_int_value()),
-        int_text: form.get_int_value_text().to_string(),
+        int_value: parsed.unwrap_or_else(|| form.get_int_value()),
+        int_text: int_text.to_string(),
         string_value: form.get_string_value().to_string(),
         select_all_on_focus: form.get_select_all_on_focus(),
-        // Not a form property; the shell restores it from the
-        // spec it showed before validating the read-back.
-        zero_is_sentinel: false,
+        zero_is_sentinel,
     }
 }
 
@@ -3323,6 +3332,24 @@ mod tests {
         assert_eq!(spec.validated_int_result(), Some(0));
         spec.int_text = "2.9".into();
         assert_eq!(spec.validated_int_result(), Some(2));
+        // REPEAT prompt-for-count: 0 repeats is a deliberate
+        // value (skip the loop), so a typed negative or fraction
+        // truncating to 0 must reject instead of silently
+        // skipping the loop. Explicit 0 still skips.
+        let mut repeat = PromptSpec::for_playback_int("how many?", 1);
+        for bad in ["-5", "-1", "0.5", "-0.5", "5-"] {
+            repeat.int_text = bad.into();
+            assert_eq!(
+                repeat.validated_int_result(),
+                None,
+                "{bad:?} must reject instead of becoming 0 repeats"
+            );
+        }
+        repeat.int_text = "0".into();
+        assert_eq!(repeat.validated_int_result(), Some(0));
+        repeat.int_text = "2.9".into();
+        assert_eq!(repeat.validated_int_result(), Some(2));
+
         // Other integer prompts keep plain clamp semantics: a
         // negative bulk-coord delta is a real value, not a sentinel.
         let mut bulk = PromptSpec::for_bulk_coord_delta(true);
