@@ -7,6 +7,27 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-29 (merged head
+  e89b43cd, targeted green `-j1` flock Xvfb on merged
+  head: ui lib close_paths_are_single_shot 5/0, ui bin
+  forwarded/show_me 3/0; slice-level fail-first both):
+  a forwarded `/sched` (second instance while recorder
+  running) was silently dropped instead of opening the
+  scheduler like a first-instance launch; it now
+  dispatches the schedule action after the forwarded
+  file loads (or on the current document bare), deferring
+  behind counted modals, and opens nothing after a
+  declined discard/missing/load error. The pre-existing
+  failing `batch2_close_paths_are_single_shot` pin was
+  stale (split on first `#[cfg(test)]` after a test-helper
+  demotion), not a behaviour regression; pin repaired and
+  batch4 hardened the same way. Residuals: forwarded
+  `/a`/`/c` still silently no-op by documented design
+  (maintainer decision to honour or refuse), schtasks
+  MaintenanceSettings/UseUnifiedSchedulingEngine
+  unjudged, real Windows/macOS/desktop DOC-20;
+  maintainer decisions, glyph/halftone oracle.
+
+- Two more audit slices merged 2026-12-29 (merged head
   c0f8312f, targeted green `-j1` flock on merged head:
   app lib schtasks_xml 12/0, ui lib regex_toggle/
   combo_preselect 5/0 Xvfb; slice-level fail-first
