@@ -101,14 +101,13 @@ use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 use crate::dialogs_edit1::impl_focus_field;
 use crate::dialogs_edit1::{
     caption_trailing_colon_preservable, escaped_trailing_colon_preservable, multiline_text,
-    notify_reject_focus, preserved_path_field, preserved_single_line_field, preserved_text_field,
-    preserved_trimmed_field, process_combo_index_for_text, process_names_for_dialog,
-    raw_trailing_colon_preservable,
-    reject_caption_nul, reject_caption_unrepresentable, reject_escaped_field_unrepresentable,
+    notify_reject_focus, preserved_caption_field, preserved_path_field,
+    preserved_single_line_field, preserved_trimmed_field, process_combo_index_for_text,
+    process_names_for_dialog, raw_trailing_colon_preservable, reject_caption_nul,
+    reject_caption_unrepresentable, reject_escaped_field_unrepresentable,
     reject_escaped_last_field_unrepresentable, reject_field_separator, reject_last_field_separator,
     reject_unmatchable_regex, single_line_text, window_combo_index_for_text,
-    window_titles_for_dialog, DialogReject,
-    EditDialogHooks, FocusField, NotifyRequest,
+    window_titles_for_dialog, DialogReject, EditDialogHooks, FocusField, NotifyRequest,
 };
 /// `BaseEditIfForm` chrome texts — re-exported from `dialogs_edit3`
 /// (same C# base form).
@@ -972,7 +971,12 @@ impl WindowTitleDraft {
             Some(EditDialogFields::WindowCaption(f)) => f,
             _ => return Err(DialogReject::WrongCommand),
         };
-        let caption = preserved_text_field(&prev.window_caption, &self.window_title_text);
+        let caption = preserved_caption_field(
+            &prev.window_caption,
+            &self.window_title_text,
+            prev.treat_as_regex,
+            self.treat_as_regex,
+        );
         if window_caption_is_blank(&caption.normalized) {
             return Err(DialogReject::MessageFocused {
                 text: INVALID_WINDOW_TITLE_MESSAGE,
@@ -1205,7 +1209,12 @@ impl MoveWndDraft {
             Some(EditDialogFields::MoveWindow(f)) => f,
             _ => return Err(DialogReject::WrongCommand),
         };
-        let caption = preserved_text_field(&prev.window_caption, &self.window_title_text);
+        let caption = preserved_caption_field(
+            &prev.window_caption,
+            &self.window_title_text,
+            prev.treat_as_regex,
+            self.treat_as_regex,
+        );
         if window_caption_is_blank(&caption.normalized) {
             return Err(DialogReject::MessageFocused {
                 text: INVALID_WINDOW_TITLE_MESSAGE,
@@ -1429,7 +1438,12 @@ impl IfProcessDraft {
                 focus: "processes",
             });
         }
-        let name = preserved_text_field(&prev.process_name, &self.process_name_text);
+        let name = preserved_caption_field(
+            &prev.process_name,
+            &self.process_name_text,
+            prev.treat_as_regex,
+            self.treat_as_regex,
+        );
         reject_caption_nul(&name.stored, self.treat_as_regex)?;
         if name.needs_representability_check() {
             // A preserved trailing " :" is carried by the
@@ -3915,6 +3929,72 @@ mod tests {
                 text: INVALID_WINDOW_TITLE_MESSAGE,
                 focus: "windows",
             })
+        );
+    }
+
+    #[test]
+    fn regex_toggle_after_open_keeps_stored_spelling() {
+        // As in the WAIT dialogs: the regex-off combo preselect
+        // is case-insensitive and syncs the field text to the
+        // listed spelling, so toggling regex on after open must
+        // not flip the stored pattern's escape-letter case (or
+        // the case-sensitive process spelling) on an untouched
+        // OK. Covers the shared window-title draft, MOVE WINDOW
+        // and IF PROCESS EXISTS.
+        let cmd = shared(SwitchToWindowCommand {
+            window_caption: "report \\d".into(),
+            treat_as_regex: false,
+        });
+        WindowTitleDraft {
+            window_title_text: "Report \\D".into(), // preselect sync
+            treat_as_regex: true,                   // toggled after open
+        }
+        .commit(&cmd)
+        .unwrap();
+        assert_eq!(
+            lock_command(&cmd).unwrap().to_line(),
+            "SWITCH TO WINDOW : report \\d : 1"
+        );
+
+        let cmd = shared(MoveWindowCommand {
+            window_caption: "report \\d".into(),
+            treat_as_regex: false,
+            state: 0,
+            rect: Rect::new(0, 0, 10, 10),
+        });
+        MoveWndDraft {
+            window_title_text: "Report \\D".into(),
+            treat_as_regex: true,
+            window_state: 0,
+            x_text: "0".into(),
+            y_text: "0".into(),
+            width_text: "10".into(),
+            height_text: "10".into(),
+        }
+        .commit(&cmd)
+        .unwrap();
+        assert!(
+            lock_command(&cmd)
+                .unwrap()
+                .to_line()
+                .starts_with("MOVE WINDOW : report \\d : 1"),
+            "{}",
+            lock_command(&cmd).unwrap().to_line()
+        );
+
+        let cmd = shared(IfProcessExistsCommand {
+            process_name: "notepad".into(),
+            treat_as_regex: false,
+        });
+        IfProcessDraft {
+            process_name_text: "Notepad".into(), // preselect sync
+            treat_as_regex: true,
+        }
+        .commit(&cmd)
+        .unwrap();
+        assert_eq!(
+            lock_command(&cmd).unwrap().to_line(),
+            "IF PROCESS EXISTS : notepad : 1"
         );
     }
 
