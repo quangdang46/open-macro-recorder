@@ -5470,6 +5470,11 @@ fn show_prompt_form(
     };
     crate::bind_chrome_dark!(form);
     dialogs_misc::apply_prompt_spec_to_form(spec, &form);
+    // Not a form property: restore it onto every read-back spec
+    // so OK validation sees the shown prompt's sentinel rule
+    // (Play-X-times: typed negative/fraction must not become
+    // the infinite-playback 0).
+    let zero_is_sentinel = spec.zero_is_sentinel;
     let on_result = std::sync::Arc::new(on_result);
     // Once-guard: the three close paths (native X / drawn X / OK) all
     // hide the window — a queued second event must not
@@ -5499,7 +5504,8 @@ fn show_prompt_form(
                     return slint::CloseRequestResponse::HideWindow;
                 };
                 if respond_on_close {
-                    let spec = dialogs_misc::prompt_spec_from_form(&f);
+                    let mut spec = dialogs_misc::prompt_spec_from_form(&f);
+                    spec.zero_is_sentinel = zero_is_sentinel;
                     let _ = f.hide();
                     on_result(spec, false);
                 }
@@ -5520,7 +5526,8 @@ fn show_prompt_form(
                 let Some(f) = weak.upgrade() else {
                     return;
                 };
-                let spec = dialogs_misc::prompt_spec_from_form(&f);
+                let mut spec = dialogs_misc::prompt_spec_from_form(&f);
+                spec.zero_is_sentinel = zero_is_sentinel;
                 // U2: cleared/garbage integer text keeps the prompt
                 // open (before consuming the modal once-guard)
                 // instead of silently returning the previous value.
@@ -5561,7 +5568,8 @@ fn show_prompt_form(
                     return;
                 };
                 if respond_on_close {
-                    let spec = dialogs_misc::prompt_spec_from_form(&f);
+                    let mut spec = dialogs_misc::prompt_spec_from_form(&f);
+                    spec.zero_is_sentinel = zero_is_sentinel;
                     let _ = f.hide();
                     on_result(spec, false);
                 } else {
@@ -5578,7 +5586,8 @@ fn show_prompt_form(
         report_dialog_failure("show prompt dialog", &e);
         // Same hang guard as the `PromptForm::new` failure above: no
         // window means no OK/close event will ever fire `on_result`.
-        let spec = dialogs_misc::prompt_spec_from_form(&form);
+        let mut spec = dialogs_misc::prompt_spec_from_form(&form);
+        spec.zero_is_sentinel = zero_is_sentinel;
         on_result.as_ref()(spec, false);
     } else {
         // `ActiveControl` = numericUpDown1 (Integer) / textBox1 (String*).
