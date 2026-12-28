@@ -61,7 +61,7 @@ export component EditMoveWndForm inherits EditDialogBase {
     /// the matching item), else -1.
     in-out property <int> window-title-index: -1;
     in-out property <bool> treat-as-regex: false;
-    in-out property <int> window-state: 2;   // 0 maximize, 1 minimize, 2 normal
+    in-out property <int> window-state: 2;   // 0 maximize, 1 minimize, 2 normal, -1 none
     in-out property <string> x-text;
     in-out property <string> y-text;
     in-out property <string> width-text;
@@ -338,7 +338,9 @@ export component EditMoveWndForm inherits EditDialogBase {
             y: 17px;
             text: "Maximize";
             checked: root.window-state == 0;
-            tab-stop: root.window-state == 0;
+            // window-state -1 (no selection) keeps the group
+            // keyboard-reachable via the first radio.
+            tab-stop: root.window-state == 0 || root.window-state == -1;
             clicked => { root.window-state = 0; }
             arrow-prev => { root.window-state = 2; rb-normal.focus-control(); }
             arrow-next => { root.window-state = 1; rb-minimize.focus-control(); }
