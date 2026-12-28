@@ -7,6 +7,27 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-28 (merged head
+  cb12802d, targeted green `-j1` flock on merged head:
+  app lib strip_state_ 4/0, ui lib playback_strip 7/0,
+  ui bin startup_open + forwarded_open 2/0, Xvfb;
+  slice-level fail-first both): the launcher strip and
+  the compiled-runner strip still ignored WAIT FOR USER
+  under HidePlayWnd/hideplaybox, so the waiting status
+  stayed invisible and Stop unreachable in those hosts
+  (main strip fixed in the previous batch); both now
+  show for the wait and hide again on resume. A
+  first-instance CLI open of a missing, directory, or
+  unloadable macro was a silent empty GUI (hanging
+  scheduled launches) or an unnamed error dialog with
+  exit 0; it now names the file on stderr and in the
+  dialog and exits as failure, matching forwarded
+  open. Residuals: startup dialog still precedes the
+  trial gate, one-tick launcher pause-disable race
+  (clicks dropped engine-side), real
+  Windows/macOS/desktop DOC-20; maintainer decisions,
+  glyph/halftone oracle.
+
+- Two more audit slices merged 2026-12-28 (merged head
   8125eb2c, targeted green `-j1` flock on merged head:
   ui lib wait_for_user + tray:: 21/0, launcher bin tray
   5/0, Xvfb): with HidePlayWnd on, the playback strip
