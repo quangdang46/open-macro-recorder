@@ -887,24 +887,24 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
         let _ = eng::trial_days_left(ui::dialogs_misc::TRIAL_LENGTH_DAYS);
     }
     if let Some(file) = &launch.file {
-        match state.open_file_startup(Path::new(file)) {
-            // `LoadFile` returns silently on a missing file.
-            FileOutcome::Loaded { .. } | FileOutcome::NotFound => {}
-            FileOutcome::ReadError(e) | FileOutcome::ParseError(e) => {
-                // `LoadFile` throws out of `MainForm_Load` into
-                // `Program.Main`'s catch -> modal `ExceptionForm` ->
-                // process exits. (Ordering note: C# reaches this only
-                // after the trial gate; this implementation parses early because
-                // the autoplay decision needs the collection, so the
-                // exception dialog precedes TrialForm here.)
-                dialog_shell::show_exception_dialog(&format!(
-                    "System.Exception: {}",
-                    bounded_display_line(&e)
-                ));
-                // `LoadFile` throws into `Program.Main`'s catch ->
-                // `ExceptionForm.ShowDialog` -> `return` -> exit 0.
-                return ExitCode::SUCCESS;
-            }
+        let path = Path::new(file);
+        let outcome = state.open_file_startup(path);
+        if let Some(notice) = startup_open_error_notice(path, &outcome) {
+            // The named startup file could not be opened (missing,
+            // a directory, unreadable, unparseable): name it on
+            // stderr and in a dialog, then exit as a failure.
+            // Opening an empty window instead hid a typo'd path,
+            // and with autoplay+autoclose the empty window hung a
+            // scheduled launch; exiting 0 claimed an open that
+            // never happened. (Ordering note: the dialog precedes
+            // the trial gate because the autoplay decision needs
+            // the loaded collection.)
+            openrecorder_engine::err_line!(
+                "openrecorder: {}",
+                bounded_display_line(&notice.replace('\n', ": "))
+            );
+            dialog_shell::show_exception_dialog(&notice);
+            return ExitCode::FAILURE;
         }
     }
     // `Rc<RefCell>`: every consumer (menu callback, timers) runs on the
@@ -3477,10 +3477,33 @@ fn should_drain_show_me(blocking_dialog: bool, welcome_open: bool) -> bool {
 fn forwarded_open_not_found_notice(path: &Path) -> Option<String> {
     match std::fs::metadata(path) {
         Ok(md) if !md.is_dir() => None,
-        _ => Some(format!(
-            "Cannot load {}:\nFile not found. It may have been moved or deleted.",
-            ui::file_drop::path_notice_line(path)
-        )),
+        _ => Some(not_found_notice(path)),
+    }
+}
+
+/// The shared not-found notice wording for every open path that
+/// names a missing macro (forwarded, startup, recent, drop).
+fn not_found_notice(path: &Path) -> String {
+    format!(
+        "Cannot load {}:\nFile not found. It may have been moved or deleted.",
+        ui::file_drop::path_notice_line(path)
+    )
+}
+
+/// Named error for a first-instance startup open that did not
+/// load, or `None` when it loaded. The outcome is already known
+/// here, so unlike the forwarded-open probe this never re-stats
+/// the path: a `NotFound` outcome (missing file, `*.mcr`
+/// directory, unstatable path) gets the same not-found wording,
+/// and a read/parse failure names the file alongside its error
+/// instead of showing the bare error text.
+fn startup_open_error_notice(path: &Path, outcome: &FileOutcome) -> Option<String> {
+    match outcome {
+        FileOutcome::Loaded { .. } => None,
+        FileOutcome::NotFound => Some(not_found_notice(path)),
+        FileOutcome::ReadError(e) | FileOutcome::ParseError(e) => {
+            Some(cannot_load_description(path, e))
+        }
     }
 }
 
@@ -3562,12 +3585,8 @@ fn handle_show_me(req: eng::ShowMeRequest, ctx: &ShellCtx, window: &ui::MainWind
                     dialog_shell::message_dialog()
                         .set_level(rfd::MessageLevel::Error)
                         .set_description(
-                            forwarded_open_not_found_notice(&path).unwrap_or_else(|| {
-                                format!(
-                                    "Cannot load {}:\nFile not found. It may have been moved or deleted.",
-                                    ui::file_drop::path_notice_line(&path)
-                                )
-                            }),
+                            forwarded_open_not_found_notice(&path)
+                                .unwrap_or_else(|| not_found_notice(&path)),
                         )
                         .show();
                 }
@@ -3872,6 +3891,78 @@ mod tests {
         assert!(
             !handler.contains("FileOutcome::NotFound => {}"),
             "forwarded NotFound must not be silent"
+        );
+    }
+
+    /// First-instance startup open (the `.mcr` command-line
+    /// argument): a missing file or a `*.mcr` directory used to
+    /// open an empty window silently — and with `/a` + `/c` the
+    /// empty window then hung a scheduled launch forever — while
+    /// an unreadable/unparseable file showed an error that never
+    /// named the file and still exited 0. Every non-loaded
+    /// startup outcome must name the file with the same wording
+    /// the forwarded open uses, log it, and exit as a failure;
+    /// a loaded file (and no file at all, which never reaches
+    /// this) starts normally.
+    #[test]
+    fn startup_open_failure_is_named_and_exits_as_failure() {
+        let missing = Path::new("gone-startup.mcr");
+        let notice = startup_open_error_notice(missing, &FileOutcome::NotFound)
+            .expect("missing startup file must be named");
+        assert!(notice.contains("gone-startup.mcr"), "{notice}");
+        assert!(notice.contains("File not found"), "{notice}");
+        // A directory named *.mcr reaches startup as NotFound too
+        // (the loader probe maps it there), so it gets the same
+        // named notice rather than an empty window.
+        let folder = Path::new("folder.mcr");
+        assert!(startup_open_error_notice(folder, &FileOutcome::NotFound)
+            .is_some_and(|n| n.contains("folder.mcr")));
+        // Unreadable / unparseable: the file is named alongside
+        // the underlying error.
+        for outcome in [
+            FileOutcome::ReadError("Permission denied (os error 13)".to_string()),
+            FileOutcome::ParseError("line 1: bad".to_string()),
+        ] {
+            let notice = startup_open_error_notice(missing, &outcome)
+                .expect("unloadable startup file must be named");
+            assert!(notice.contains("gone-startup.mcr"), "{notice}");
+        }
+        // A loaded file starts normally: no notice.
+        assert_eq!(
+            startup_open_error_notice(missing, &FileOutcome::Loaded { count: 1 }),
+            None
+        );
+
+        // Wiring: run_ui routes every startup outcome through the
+        // notice, logs it, and exits as a failure instead of the
+        // old silent-empty / exit-0 arms.
+        let src = include_str!("main.rs");
+        let run_ui = src
+            .split("fn run_ui(")
+            .nth(1)
+            .expect("run_ui body")
+            .split("\nfn refresh_window(")
+            .next()
+            .expect("run_ui body end");
+        let startup = run_ui
+            .split("open_file_startup")
+            .nth(1)
+            .expect("startup open call")
+            .split("let startup_settings")
+            .next()
+            .expect("startup open block end");
+        assert!(
+            startup.contains("startup_open_error_notice"),
+            "startup open must surface the named notice"
+        );
+        assert!(
+            startup.contains("ExitCode::FAILURE"),
+            "unloadable startup file must exit as a failure"
+        );
+        assert!(
+            !startup.contains("FileOutcome::NotFound => {}")
+                && !startup.contains("Loaded { .. } | FileOutcome::NotFound"),
+            "startup NotFound must not be silent"
         );
     }
 
