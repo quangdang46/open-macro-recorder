@@ -7,6 +7,25 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-28 (merged head
+  d79402d0, targeted green `-j1` flock Xvfb on merged
+  head: ui lib save_pick/repeat_ 19/0; slice-level
+  fail-first both): Save As was the only save flow with
+  no validate step, so picking a read-only file,
+  non-regular node or missing-directory target asked
+  to confirm the overwrite first, then failed in the
+  guarded writer and left the document re-pointed at
+  the unwritable file; certain-rejection picks are now
+  refused and re-picked before the confirm. A stored
+  REPEAT with several mode flags set (hand-edited)
+  lost all but the effective mode on untouched OK;
+  the stored flag combination now survives verbatim
+  while the radio still names the effective mode.
+  Residuals: native picker overwrite prompt can still
+  precede rejection (macOS/Linux), MOVE WINDOW stored
+  state outside 0..=2 still normalizes on OK, DOC-20;
+  maintainer decisions, glyph/halftone oracle.
+
+- Two more audit slices merged 2026-12-28 (merged head
   ca56487d, targeted green `-j1` flock Xvfb on merged
   head: ui lib dirty_file_open/dirty_gate/shutdown_
   7/0; slice-level fail-first both, opengate red was
