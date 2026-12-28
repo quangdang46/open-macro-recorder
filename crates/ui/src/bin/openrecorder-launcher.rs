@@ -666,11 +666,21 @@ fn minimize_to_tray_action(dialog_open: bool, have_tray: bool) -> MinimizeToTray
 /// only the startup failure and the eventual recovery are logged.
 const TRAY_CREATION_RETRY_TICKS: u32 = 100;
 
-/// Whether the tick should attempt tray creation again: only
-/// while no tray exists, and only once per
+/// Whether the tick should attempt tray creation again: while no
+/// tray exists, or while the existing tray's service is gone (the
+/// Linux StatusNotifier service thread ended — that tray can
+/// never show an icon again, so keeping it in the slot would
+/// degrade minimise-to-tray to a plain minimise for the whole
+/// session despite this retry loop), and only once per
 /// [`TRAY_CREATION_RETRY_TICKS`] ticks since the last attempt.
-fn tray_creation_retry_due(have_tray: bool, ticks_since_attempt: u32) -> bool {
-    !have_tray && ticks_since_attempt >= TRAY_CREATION_RETRY_TICKS
+/// A merely unavailable tray (watcher offline, transient icon
+/// show failure) is NOT recreated: it recovers in place.
+fn tray_creation_retry_due(
+    have_tray: bool,
+    service_gone: bool,
+    ticks_since_attempt: u32,
+) -> bool {
+    (!have_tray || service_gone) && ticks_since_attempt >= TRAY_CREATION_RETRY_TICKS
 }
 
 /// The `confirm` prompt for [`should_exit_after_save`] — Yes exits
@@ -1560,28 +1570,56 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
                 // transiently (no StatusNotifierWatcher / Explorer
                 // yet) while the host appears seconds later — retry
                 // at a throttled cadence instead of running
-                // tray-less for the whole session. The recovered
-                // icon starts with the same visibility rule as
-                // startup (`Visible = hidden`); retry failures stay
-                // silent (the startup failure already logged).
+                // tray-less for the whole session. A tray whose
+                // service died mid-session (Linux) is recreated the
+                // same way; the tick counter keeps counting while a
+                // healthy tray exists, so that recreation is due on
+                // the first tick after the death, not 5s later. The
+                // recovered icon starts with the same visibility
+                // rule as startup (`Visible = hidden`); retry
+                // failures stay silent (the startup failure already
+                // logged).
                 #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
                 {
                     tray_retry_ticks = tray_retry_ticks.saturating_add(1);
-                    if tray_creation_retry_due(tray.borrow().is_some(), tray_retry_ticks) {
+                    let service_gone =
+                        tray.borrow().as_ref().is_some_and(|t| t.is_service_gone());
+                    if tray_creation_retry_due(
+                        tray.borrow().is_some(),
+                        service_gone,
+                        tray_retry_ticks,
+                    ) {
                         tray_retry_ticks = 0;
-                        if let Ok(t) = openrecorder_ui::tray::LauncherTray::new() {
-                            let icon_ready = t.set_visible(win.get_hidden());
-                            *tray.borrow_mut() = Some(t);
-                            openrecorder_engine::err_line!(
-                                "openrecorder-launcher: tray icon available"
-                            );
-                            if win.get_hidden() && !icon_ready {
-                                // Hidden window, but the recovered
-                                // icon cannot be shown — restore
-                                // rather than strand it.
+                        match openrecorder_ui::tray::LauncherTray::new() {
+                            Ok(t) => {
+                                let icon_ready = t.set_visible(win.get_hidden());
+                                *tray.borrow_mut() = Some(t);
+                                openrecorder_engine::err_line!(
+                                    "openrecorder-launcher: tray icon available"
+                                );
+                                if win.get_hidden() && !icon_ready {
+                                    // Hidden window, but the recovered
+                                    // icon cannot be shown — restore
+                                    // rather than strand it.
+                                    let dialog_open = state.borrow().dialog_open;
+                                    show_window(&win, &tray, false, dialog_open, &state);
+                                }
+                            }
+                            Err(_) if win.get_hidden() => {
+                                // The tray service died while the
+                                // window was hidden to it and
+                                // recreation failed (watcher gone
+                                // too): restore the window instead
+                                // of stranding it behind an icon
+                                // that no longer exists. The dead
+                                // tray stays in the slot, so the
+                                // retry cadence keeps trying and a
+                                // later recovery re-arms
+                                // minimise-to-tray.
                                 let dialog_open = state.borrow().dialog_open;
                                 show_window(&win, &tray, false, dialog_open, &state);
                             }
+                            Err(_) => {}
                         }
                     }
                 }
@@ -4048,9 +4086,10 @@ mod tests {
         focus_changed_anchor, focus_position, forward_exit_code, marquee_selection,
         marquee_started, minimize_to_tray_action, recover_edit_dialog_open_failure,
         resize_reveal_target, row_entry, should_exit_after_save, sort_reveal_target,
-        sorted_row_order, type_ahead_active, type_ahead_chars, type_ahead_extend,
-        type_ahead_target, type_ahead_texts, view_position_of, with_exit_prompt_latched,
-        HotkeyEntry, LauncherRuntime, LauncherState, MinimizeToTrayAction,
+        sorted_row_order, tray_creation_retry_due, type_ahead_active, type_ahead_chars,
+        type_ahead_extend, type_ahead_target, type_ahead_texts, view_position_of,
+        with_exit_prompt_latched, HotkeyEntry, LauncherRuntime, LauncherState,
+        MinimizeToTrayAction, TRAY_CREATION_RETRY_TICKS,
     };
     use openrecorder_ui::launcher_runtime::GHOST_ROW_ID_BASE;
     use std::cell::RefCell;
@@ -5359,6 +5398,37 @@ mod tests {
             text.contains(concat!("fn tray_creation_retry_", "due")),
             "tick never checks whether a tray-creation retry is due"
         );
+    }
+
+    /// A tray whose service died mid-session (the Linux
+    /// StatusNotifier service thread ended) can never show an
+    /// icon again: if the creation retry only fired while the
+    /// slot was empty, that dead tray would sit in the slot and
+    /// minimise-to-tray would stay degraded to a plain minimise
+    /// for the whole session — and a window already hidden to
+    /// the tray would be stranded behind an icon that no longer
+    /// exists. Recreation must be due for a dead tray at the
+    /// same cadence as for a missing one, while a healthy tray
+    /// is never recreated (a watcher-offline tray recovers in
+    /// place and must not churn registrations).
+    #[test]
+    fn tray_creation_retry_covers_dead_service() {
+        // Missing tray: due once the cadence elapses.
+        assert!(!tray_creation_retry_due(false, false, 0));
+        assert!(tray_creation_retry_due(
+            false,
+            false,
+            TRAY_CREATION_RETRY_TICKS
+        ));
+        // Dead tray in the slot: same cadence, not never.
+        assert!(!tray_creation_retry_due(true, true, 0));
+        assert!(tray_creation_retry_due(
+            true,
+            true,
+            TRAY_CREATION_RETRY_TICKS
+        ));
+        // Healthy tray: never recreated, however long it lives.
+        assert!(!tray_creation_retry_due(true, false, u32::MAX));
     }
 
     /// Save-on-exit failure must not silently quit and drop every

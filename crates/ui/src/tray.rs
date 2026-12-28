@@ -50,7 +50,8 @@
 //! i-slint-core already pulls into the lockfile). [`LauncherTray`]
 //! is therefore `cfg(any(windows, target_os = "macos",
 //! target_os = "linux"))` with the same `new`/`set_visible`/
-//! `is_available`/`poll_events` surface on every platform; the menu model above is
+//! `is_available`/`is_service_gone`/`poll_events` surface on
+//! every platform; the menu model above is
 //! platform-free so it stays unit-testable everywhere. On Linux the
 //! icon only exists while a StatusNotifier host is running —
 //! `LauncherTray::new` fails without one and the launcher keeps its
@@ -468,6 +469,18 @@ mod imp {
             !super::tray_show_failure_blocks(self.show_failure_elapsed())
         }
 
+        /// Whether the tray service itself is gone and the icon can
+        /// only come back by recreating the tray (the host's
+        /// creation-retry path). Never on Windows/macOS: the shell
+        /// tray/status item is owned by this process, Explorer
+        /// restarts re-add the icon (see the module docs), and a
+        /// failed show is the transient `show_failed` latch above,
+        /// which expires on its own. The Linux backend reports its
+        /// StatusNotifier service thread ending instead.
+        pub fn is_service_gone(&self) -> bool {
+            false
+        }
+
         /// Drain pending tray-icon + menu events. Call on the UI thread
         /// (e.g. from a `slint::Timer` tick); each returned event maps to
         /// one `LauncherRuntime::request_show`/`request_exit`.
@@ -837,7 +850,19 @@ mod linux_imp {
         /// service (its update channel closed) is likewise
         /// unavailable even if no `watcher_offline` ever fired.
         pub fn is_available(&self) -> bool {
-            self.online.load(Ordering::Relaxed) && !self.handle.is_closed()
+            self.online.load(Ordering::Relaxed) && !self.is_service_gone()
+        }
+
+        /// Whether the StatusNotifier service thread has ended, so
+        /// this tray can never display an icon again and the host
+        /// must recreate it (its creation-retry path) instead of
+        /// waiting for a watcher to return. Distinct from watcher
+        /// offline (`online == false` with the service alive):
+        /// that recovers in place via `watcher_online`, and
+        /// recreating then would churn registrations on every
+        /// shell restart.
+        pub fn is_service_gone(&self) -> bool {
+            self.handle.is_closed()
         }
 
         /// Icon shown iff the launcher window is hidden to the tray.
