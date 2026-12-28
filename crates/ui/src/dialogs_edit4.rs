@@ -1646,6 +1646,23 @@ impl RasDraft {
         self.apply(&mut *guard)
     }
 
+    /// ComboBox preselection on dialog load: index of the item
+    /// matching the stored connection name, or -1 when no listed
+    /// connection carries it. The match must be EXACT: the dial
+    /// backends pass the stored name verbatim to tools that look
+    /// connections up by exact name (`nmcli connection up id
+    /// <name>`, `scutil --nc start <name>`), and the combo syncs
+    /// its text from the preselected index, so a case-insensitive
+    /// preselect would silently rewrite a stored spelling that
+    /// dials nothing into the listed one on a no-op OK.
+    pub fn preselect(&mut self, values: &[String]) {
+        self.connection_index = values
+            .iter()
+            .position(|v| v == &self.connection_name)
+            .map(|i| i as i32)
+            .unwrap_or(-1);
+    }
+
     pub fn from_form(form: &EditRasForm) -> Self {
         Self {
             connection_name: form.get_connection_name().to_string(),
@@ -3241,11 +3258,7 @@ pub fn open_edit_ras(
     form.set_ras_values(string_model(values.clone()));
     // ComboBox semantics: preselect the item matching the stored text.
     let mut draft = draft;
-    draft.connection_index = values
-        .iter()
-        .position(|v| v.eq_ignore_ascii_case(&draft.connection_name))
-        .map(|i| i as i32)
-        .unwrap_or(-1);
+    draft.preselect(&values);
     draft.apply_to_form(&form);
     let session = new_session(on_closed);
     {
@@ -5636,6 +5649,38 @@ mod tests {
             fields(&cmd),
             EditDialogFields::Ras(ref f) if f.connection_name == " VPN "
         ));
+    }
+
+    #[test]
+    fn ras_preselect_matches_connection_name_case_exactly() {
+        // The dial backends pass the stored name verbatim to tools
+        // that look connections up by exact name (`nmcli connection
+        // up id <name>`, `scutil --nc start <name>`), so a stored
+        // "vpn" beside a listed "VPN" does not dial that connection.
+        // The combo syncs its text from the preselected index
+        // (`changed current-index`), so a case-insensitive preselect
+        // rewrote the stored name to the listed spelling on open and
+        // an untouched OK silently turned the non-dialing command
+        // into a real dial (and dirtied a no-op edit). Only an exact
+        // spelling preselects, like the GOTO label preselect;
+        // explicitly picking the listed item still stores it.
+        let values = vec!["Office".to_string(), "VPN".to_string()];
+
+        let mut d = RasDraft {
+            connection_name: "vpn".into(),
+            connection_index: -1,
+        };
+        d.preselect(&values);
+        assert_eq!(d.connection_index, -1);
+        assert_eq!(d.connection_name, "vpn");
+
+        // An exact spelling still preselects its item.
+        let mut d = RasDraft {
+            connection_name: "VPN".into(),
+            connection_index: -1,
+        };
+        d.preselect(&values);
+        assert_eq!(d.connection_index, 1);
     }
 
     #[test]
