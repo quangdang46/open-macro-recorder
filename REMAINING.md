@@ -8256,6 +8256,29 @@ evidence from the named platform before it is marked done.
   out-of-range rect (playback clamps identically),
   DOC-20; maintainer decisions, glyph/halftone oracle.
 
+- Two more audit slices merged 2026-12-28 (merged head
+  93afea57, targeted green `-j1` flock Xvfb on merged
+  head: ui lib dirty_gate_not_prompted + move_wnd_
+  15/0; slice-level fail-first for movedlg, recentbad
+  red run lost to flock SIGTERM): an existing-but-
+  unreadable or unparseable Recent pick still prompted
+  discard-unsaved-changes first, and answering No
+  suppressed the load error; the probe now mirrors
+  every pre-replace loader step (existence, capped
+  read, parse) so such picks surface the error
+  directly, loadable picks still pass the dirty gate.
+  The MOVE WINDOW dialog clamped a stored out-of-range
+  rect on untouched OK (even caption-only, even with
+  fields disabled under Maximize/Minimize), marking
+  the document dirty with no undo entry to recover
+  the stored values; untouched components now survive
+  verbatim, edited fields still clamp individually,
+  playback clamping unchanged. Residuals: probe/
+  confirm TOCTOU, file.open picker gate ordering,
+  retyping identical out-of-range text reads as
+  untouched (accepted precedent), DOC-20; maintainer
+  decisions, glyph/halftone oracle.
+
 ## Hard platform limits (documented, not bugs)
 
 - Wayland: window operations, `block_input`, any-input and
