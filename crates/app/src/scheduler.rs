@@ -1194,7 +1194,25 @@ pub struct SchedulerEnv {
     pub exe: String,
     /// `~/Library/LaunchAgents` (macOS only).
     pub launchd_dir: PathBuf,
+    /// Bare account name of the user running this process
+    /// (Windows only; `None` elsewhere or when it cannot be
+    /// determined). Registration creates the task for this user
+    /// (no `/ru`), so the drift probe judges a principal naming
+    /// somebody else against it.
+    pub current_user: Option<String>,
     pub runner: Box<dyn CommandRunner>,
+}
+
+/// A bare account name usable for principal comparison: trimmed,
+/// non-empty, and carrying no domain/UPN spelling or control
+/// characters (those shapes cannot be compared against a
+/// principal's `UserId` without guessing, so they read as
+/// unknown and the probe trusts the marker).
+#[cfg(any(windows, test))]
+fn valid_current_user(name: &str) -> Option<String> {
+    let name = name.trim();
+    (!name.is_empty() && !name.contains(['\\', '@']) && !name.chars().any(char::is_control))
+        .then(|| name.to_string())
 }
 
 impl SchedulerEnv {
@@ -1223,9 +1241,20 @@ impl SchedulerEnv {
                 .map(|b| b.home_dir().join("Library").join("LaunchAgents")),
         )
         .unwrap_or_default();
+        // Windows sets `USERNAME` in every logon session; it is
+        // the same identity source the single-instance scope
+        // uses. Unset or unusable reads as unknown, never as a
+        // guessed user the probe could heal against.
+        #[cfg(windows)]
+        let current_user = std::env::var("USERNAME")
+            .ok()
+            .and_then(|name| valid_current_user(&name));
+        #[cfg(not(windows))]
+        let current_user = None;
         Self {
             exe,
             launchd_dir,
+            current_user,
             runner: Box::new(ProcessRunner),
         }
     }
@@ -8066,7 +8095,13 @@ impl ScheduledMacros {
         };
         (
             schtasks_xml_disabled(&xml),
-            schtasks_xml_mismatch(&xml, m, &env.exe, self.recorded_onetime_boundary(m)),
+            schtasks_xml_mismatch_for_user(
+                &xml,
+                m,
+                &env.exe,
+                self.recorded_onetime_boundary(m),
+                env.current_user.as_deref(),
+            ),
         )
     }
 
@@ -9787,10 +9822,83 @@ fn schtasks_apply_all_gate(spec_current: bool, disabled: bool, mismatch: bool) -
     !disabled && (!spec_current || mismatch)
 }
 
+/// Whether a principal `UserId` provably names somebody other
+/// than the user registration creates the task for (no `/ru`:
+/// the registering user). The well-known service accounts are
+/// foreign whoever is asking. Otherwise only the account-name
+/// part of a `DOMAIN\name` / bare-`name` spelling is judged,
+/// against `current_user`: the domain part is not judged (the
+/// machine, domain and `.` spellings of one account cannot be
+/// told apart here), and a SID, a UPN (`name@domain`), and the
+/// `MicrosoftAccount\` / `AzureAD\` forms stay unknown — their
+/// name part need not be the bare account name, so judging
+/// them would heal on every launch for those accounts. An
+/// empty value or an unknown current user proves nothing.
+fn schtasks_user_id_is_foreign(text: &str, current_user: Option<&str>) -> bool {
+    let text = text.trim();
+    if text.is_empty() {
+        return false;
+    }
+    const SERVICE_ACCOUNTS: [&str; 11] = [
+        "SYSTEM",
+        "NT AUTHORITY\\SYSTEM",
+        "LOCAL SERVICE",
+        "NT AUTHORITY\\LOCAL SERVICE",
+        "NETWORK SERVICE",
+        "NT AUTHORITY\\NETWORK SERVICE",
+        "BUILTIN\\Administrators",
+        "BUILTIN\\Users",
+        "S-1-5-18",
+        "S-1-5-19",
+        "S-1-5-20",
+    ];
+    if SERVICE_ACCOUNTS
+        .iter()
+        .any(|service| text.eq_ignore_ascii_case(service))
+    {
+        return true;
+    }
+    let is_sid = text
+        .get(..4)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("S-1-"))
+        && text[4..].bytes().all(|b| b.is_ascii_digit() || b == b'-')
+        && text.len() > 4;
+    if is_sid || text.contains('@') {
+        return false;
+    }
+    let (domain, name) = match text.rsplit_once('\\') {
+        Some((domain, name)) => (Some(domain.trim()), name.trim()),
+        None => (None, text),
+    };
+    if domain.is_some_and(|domain| {
+        domain.eq_ignore_ascii_case("MicrosoftAccount")
+            || domain.eq_ignore_ascii_case("AzureAD")
+    }) || name.is_empty()
+    {
+        return false;
+    }
+    match current_user {
+        Some(me) if !me.trim().is_empty() => !name.eq_ignore_ascii_case(me.trim()),
+        _ => false,
+    }
+}
+
+/// [`schtasks_xml_mismatch_for_user`] with no known current user:
+/// every field except a named other user is still judged.
+#[cfg(test)]
+fn schtasks_xml_mismatch(
+    xml: &str,
+    m: &ScheduledMacro,
+    exe: &str,
+    onetime: Option<NaiveDateTime>,
+) -> bool {
+    schtasks_xml_mismatch_for_user(xml, m, exe, onetime, None)
+}
+
 /// Whether the installed task's XML provably differs from `m`'s
 /// current spec (see the section comment). Only fields that parse
-/// cleanly can prove a difference: the principal's logon type /
-/// run level, the action command/arguments,
+/// cleanly can prove a difference: the principal's user/group,
+/// logon type / run level, the action command/arguments,
 /// the trigger kind, the start-boundary wall time (full date for
 /// OneTime, against the recorded boundary when there is one), the
 /// weekly day set and week interval, the monthly day/month sets,
@@ -9800,11 +9908,12 @@ fn schtasks_apply_all_gate(spec_current: bool, disabled: bool, mismatch: bool) -
 /// below). A disabled task is user intent, like a deleted one, and
 /// is never drift — healing it with `/create /f` would silently
 /// re-enable it.
-fn schtasks_xml_mismatch(
+fn schtasks_xml_mismatch_for_user(
     xml: &str,
     m: &ScheduledMacro,
     exe: &str,
     onetime: Option<NaiveDateTime>,
+    current_user: Option<&str>,
 ) -> bool {
     // Scope the searches to their schema sections when present,
     // so e.g. a `<Command>` quoted inside the description cannot
@@ -9823,12 +9932,15 @@ fn schtasks_xml_mismatch(
 
     // Principal: registration always creates `/it` + `/rl
     // HIGHEST` (interactive token, highest run level — see
-    // `schtasks_create_argv_at`). A present-and-different value
+    // `schtasks_create_argv_at`) and no `/ru`, so the principal
+    // is the registering user. A present-and-different value
     // is foreign: another logon type (`S4U`, `Password`, …)
     // fires the macro in a non-interactive session where it
-    // cannot inject into the user's desktop, and
-    // `LeastPrivilege` cannot inject into elevated windows —
-    // both while the marker still reads applied. Only a real
+    // cannot inject into the user's desktop, `LeastPrivilege`
+    // cannot inject into elevated windows, and another user
+    // (or a group / service account) fires it in that
+    // session — or never, while they are logged off — all
+    // while the marker still reads applied. Only a real
     // `Principals` section proves it (a fragment without one,
     // an absent element, or an empty/unreadable value stays
     // unknown, like every other field), and any principal
@@ -9842,6 +9954,21 @@ fn schtasks_xml_mismatch(
                 .any(|text| !text.trim().is_empty() && !text.trim().eq_ignore_ascii_case(want))
         };
         if foreign("LogonType", "InteractiveToken") || foreign("RunLevel", "HighestAvailable") {
+            return true;
+        }
+        // A group principal is never the registering user.
+        if xml_all_element_texts(principals, "GroupId")
+            .iter()
+            .flatten()
+            .any(|text| !text.trim().is_empty())
+        {
+            return true;
+        }
+        if xml_all_element_texts(principals, "UserId")
+            .iter()
+            .flatten()
+            .any(|text| schtasks_user_id_is_foreign(text, current_user))
+        {
             return true;
         }
     }
@@ -16478,6 +16605,7 @@ mod tests {
         SchedulerEnv {
             exe: "/usr/local/bin/openrecorder".into(),
             launchd_dir,
+            current_user: None,
             runner: Box::new(rec),
         }
     }
@@ -25583,6 +25711,109 @@ mod tests {
         assert!(!verdict(&disabled), "disabled");
     }
 
+    /// Registration passes no `/ru`, so the principal is the
+    /// user who registered the schedule. A task edited to run
+    /// as somebody else fires in that user's session (or never,
+    /// while they are logged off) and cannot drive this user's
+    /// desktop, while the marker still reads applied. Only the
+    /// account-name part is judged, and only in the spellings
+    /// whose name part is the account name: a SID, a UPN, and
+    /// the `MicrosoftAccount\`/`AzureAD\` forms can legitimately
+    /// differ from the bare account name, so they stay unknown
+    /// rather than healing on every launch. A group principal
+    /// and the well-known service accounts are foreign whoever
+    /// is asking. Absent/empty elements, an unknown current
+    /// user, and a disabled task stay trusted.
+    #[test]
+    fn schtasks_xml_mismatch_principal_user_drift() {
+        let exe = r"C:\Program Files\OpenMacroRecorder\openrecorder.exe";
+        let mut m = entry(Frequency::Daily);
+        m.file = r"C:\macros\test.mcr".into();
+        let doc = |principal: &str| {
+            format!(
+                "<Task><Triggers><CalendarTrigger>\
+                 <StartBoundary>2099-06-10T14:30:00</StartBoundary>\
+                 <ScheduleByDay><DaysInterval>1</DaysInterval></ScheduleByDay>\
+                 </CalendarTrigger></Triggers>\
+                 <Principals><Principal id=\"Author\">{principal}</Principal></Principals>\
+                 <Actions><Exec><Command>{exe}</Command>\
+                 <Arguments>&quot;C:\\macros\\test.mcr&quot; /a /c</Arguments>\
+                 </Exec></Actions></Task>"
+            )
+        };
+        let verdict = |xml: &str, user: Option<&str>| {
+            schtasks_xml_mismatch_for_user(xml, &m, exe, None, user)
+        };
+        // This user, in every account-name spelling (the domain
+        // part is not judged: machine, domain and `.` forms of
+        // the same account name cannot be told apart here).
+        for own in [
+            "<UserId>DOMAIN\\alice</UserId>",
+            "<UserId>MACHINE\\ALICE</UserId>",
+            "<UserId>alice</UserId>",
+            "<UserId>.\\alice</UserId>",
+            "<UserId>DOMAIN\\alice</UserId><LogonType>InteractiveToken</LogonType>",
+        ] {
+            assert!(!verdict(&doc(own), Some("alice")), "own {own}");
+        }
+        // Somebody else's account name.
+        for other in [
+            "<UserId>DOMAIN\\bob</UserId>",
+            "<UserId>MACHINE\\bob</UserId>",
+            "<UserId>bob</UserId>",
+            "<t:UserId>DOMAIN\\bob</t:UserId>",
+            "<UserId>€€</UserId>",
+        ] {
+            assert!(verdict(&doc(other), Some("alice")), "other {other}");
+        }
+        // Service accounts and group principals are foreign
+        // even with no known current user to compare against.
+        for foreign in [
+            "<UserId>SYSTEM</UserId>",
+            "<UserId>NT AUTHORITY\\SYSTEM</UserId>",
+            "<UserId>NT AUTHORITY\\LOCAL SERVICE</UserId>",
+            "<UserId>NT AUTHORITY\\NETWORK SERVICE</UserId>",
+            "<UserId>S-1-5-18</UserId>",
+            "<GroupId>BUILTIN\\Users</GroupId>",
+            "<GroupId>S-1-5-32-545</GroupId>",
+        ] {
+            assert!(verdict(&doc(foreign), Some("alice")), "foreign {foreign}");
+            assert!(verdict(&doc(foreign), None), "foreign, no user {foreign}");
+        }
+        // Spellings whose name part need not be the account
+        // name, absent/empty elements, and a quoted fake: all
+        // unknown, never drift.
+        for unknown in [
+            "<UserId>S-1-5-21-1111111111-2222222222-3333333333-1001</UserId>",
+            "<UserId>alice@contoso.example</UserId>",
+            "<UserId>bob@contoso.example</UserId>",
+            "<UserId>MicrosoftAccount\\bob@example.com</UserId>",
+            "<UserId>AzureAD\\Bob Smith</UserId>",
+            "<UserId></UserId>",
+            "<UserId/>",
+            "<GroupId></GroupId>",
+            "<!-- <UserId>DOMAIN\\bob</UserId> -->",
+            "",
+        ] {
+            assert!(!verdict(&doc(unknown), Some("alice")), "unknown {unknown}");
+        }
+        // No known current user: a named other account proves
+        // nothing on its own.
+        assert!(!verdict(&doc("<UserId>DOMAIN\\bob</UserId>"), None));
+        // Disabled is user intent even under another user.
+        let disabled = doc("<UserId>DOMAIN\\bob</UserId>").replace(
+            "</Task>",
+            "<Settings><Enabled>false</Enabled></Settings></Task>",
+        );
+        assert!(!verdict(&disabled, Some("alice")), "disabled");
+        // The identity fed to the probe: only a bare account
+        // name is usable; anything else reads as unknown.
+        assert_eq!(valid_current_user(" alice "), Some("alice".into()));
+        assert_eq!(valid_current_user(""), None);
+        assert_eq!(valid_current_user("DOMAIN\\alice"), None);
+        assert_eq!(valid_current_user("alice@example.com"), None);
+    }
+
     /// Real-world Task Scheduler XML variants (the shapes a
     /// `schtasks /query /xml` capture or a re-serialisation by
     /// another tool can legitimately take): namespace prefixes,
@@ -31554,6 +31785,7 @@ mod tests {
         let env_moved = SchedulerEnv {
             exe: "/other/openrecorder".into(),
             launchd_dir: env.launchd_dir.clone(),
+            current_user: env.current_user.clone(),
             runner: Box::new(Rec::default()),
         };
         assert!(!store.schtasks_spec_is_current(&m, &env_moved));
