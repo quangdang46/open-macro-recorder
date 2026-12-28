@@ -138,6 +138,9 @@ fn first_keyup_after_start_is_suppressed() {
 
 /// `record_relative_mouse_coords`: inside the foreground rect the command
 /// gets `R`-prefixed relative coords; outside it falls back to absolute.
+/// A drag keeps the frame chosen at its press, so releasing outside the
+/// rect stays relative (the drop lands relative to the window at
+/// playback, like the grab); the next press outside is absolute again.
 #[test]
 fn relative_coords_inside_and_outside_foreground_rect() {
     let (mut rec, mut host, mut settings) = started(0);
@@ -150,8 +153,12 @@ fn relative_coords_inside_and_outside_foreground_rect() {
     host.tick_ms = 20;
     rec.on_mouse_button(150, 160, MouseEventCodes::LeftButtonDown, &host, &settings);
     host.tick_ms = 30;
-    // Outside the fg rect -> absolute coords.
+    // Outside the fg rect, but the drag's frame was pinned
+    // relative at the press -> still relative coords.
     rec.on_mouse_button(500, 600, MouseEventCodes::LeftButtonUp, &host, &settings);
+    host.tick_ms = 40;
+    // A fresh press outside the fg rect -> absolute coords.
+    rec.on_mouse_button(500, 600, MouseEventCodes::LeftButtonDown, &host, &settings);
 
     let ls = lines(&rec);
     assert!(
@@ -161,7 +168,12 @@ fn relative_coords_inside_and_outside_foreground_rect() {
     );
     assert!(
         ls.iter()
-            .any(|l| l == "Mouse : 500 : 600 : LeftButtonUp : 0 : 0 : 0"),
+            .any(|l| l == "Mouse : R400 : R500 : LeftButtonUp : 0 : 0 : 0"),
+        "{ls:?}"
+    );
+    assert!(
+        ls.iter()
+            .any(|l| l == "Mouse : 500 : 600 : LeftButtonDown : 0 : 0 : 0"),
         "{ls:?}"
     );
 }
