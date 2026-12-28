@@ -1379,10 +1379,18 @@ impl KeyboardDraft {
             return Err(DialogReject::WrongCommand);
         }
         let key = if self.key_index == KEYCODE_ENTRY_INDEX {
-            format!(
-                "KeyCode{}",
-                parse_clamped(&self.keycode_text, 0, 1000, "Key code")?
-            )
+            // Not `parse_clamped`'s plain clamp: key code 0 is the
+            // deliberate unbound value, so a typed negative — or a
+            // fraction in (0, 1) that truncates to 0 — must reject
+            // like garbage instead of silently storing an unbound
+            // key (the combo-text "KeyCode-5" already rejects). An
+            // explicit 0 still means unbound, and over-max still
+            // clamps.
+            let code = openrecorder_engine::parse_updown_decimal(&self.keycode_text)
+                .filter(|v| *v == 0.0 || *v >= 1.0)
+                .map(|v| v.trunc().clamp(0.0, KEYCODE_EDITABLE_MAX as f64) as i64)
+                .ok_or(DialogReject::InvalidNumber("Key code"))?;
+            format!("KeyCode{code}")
         } else {
             // Combo text may carry padding (paste/type-ahead); the
             // mouse combo trims too (" Wheel " is accepted there).
@@ -3043,6 +3051,47 @@ mod tests {
         draft.key_text = "B".to_string();
         draft.apply(&mut cmd).unwrap();
         assert_eq!(cmd.key_code, 66);
+    }
+
+    #[test]
+    fn keyboard_keycode_negative_or_fraction_rejects_instead_of_unbound() {
+        // Key code 0 is the deliberate unbound ("none") value, so a
+        // typed negative (clamped to 0) or a fraction in (0, 1)
+        // (truncated to 0) in the keycode field must reject like
+        // garbage instead of silently storing an unbound key — the
+        // combo-text spelling "KeyCode-5" already rejects. An
+        // explicit 0 still means unbound, a fraction at or above 1
+        // still truncates, and over-max still clamps.
+        for bad in ["-5", "-1", "0.5", "-0.5", ""] {
+            let mut cmd = KeyboardCommand {
+                key_code: 65,
+                ..Default::default()
+            };
+            let mut draft = KeyboardDraft::load(&cmd).unwrap();
+            draft.key_index = 0;
+            draft.keycode_text = bad.to_string();
+            assert_eq!(
+                draft.apply(&mut cmd),
+                Err(DialogReject::InvalidNumber("Key code")),
+                "keycode {bad:?} must reject"
+            );
+            assert_eq!(cmd.key_code, 65, "rejected keycode {bad:?} mutated cmd");
+        }
+        let mut cmd = KeyboardCommand {
+            key_code: 65,
+            ..Default::default()
+        };
+        let mut draft = KeyboardDraft::load(&cmd).unwrap();
+        draft.key_index = 0;
+        draft.keycode_text = "0".to_string();
+        draft.apply(&mut cmd).unwrap();
+        assert_eq!(cmd.key_code, 0);
+        draft.keycode_text = "65.9".to_string();
+        draft.apply(&mut cmd).unwrap();
+        assert_eq!(cmd.key_code, 65);
+        draft.keycode_text = "99999".to_string();
+        draft.apply(&mut cmd).unwrap();
+        assert_eq!(cmd.key_code, 1000);
     }
 
     #[test]
