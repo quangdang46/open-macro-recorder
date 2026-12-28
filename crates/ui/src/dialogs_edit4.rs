@@ -1861,35 +1861,49 @@ pub struct ShutdownDraft {
 }
 
 impl ShutdownDraft {
-    /// `EditShutdownForm_Load` — `SelectedIndex = ShutType - 1`.
-    /// Out-of-range stored values clamp to -1..=3 (the specified would throw on
-    /// `SelectedIndex = 4`; documented divergence).
+    /// `EditShutdownForm_Load` — `SelectedIndex = ShutType - 1`
+    /// for the representable discriminants 1..=4. A stored value
+    /// outside 0..=4 (hand-edited file; the loader carries it
+    /// verbatim and playback treats it as inert) shows the empty
+    /// selection instead of clamping onto the nearest item:
+    /// clamping 9 onto the last item displayed Lock for an inert
+    /// line, and the matching write-back turned it into a real
+    /// lock command on an untouched OK.
     pub fn load(cmd: &dyn MacroCommand) -> Option<Self> {
         let EditDialogFields::Shutdown(f) = cmd.edit_dialog_fields()? else {
             return None;
         };
         Some(Self {
-            // Saturating: a stored i32::MIN (parseable from file)
-            // must clamp to the empty selection like other
-            // out-of-range values, not underflow — a wrap would
-            // land on Lock and an OK would rewrite the inert line
-            // into a real lock command.
-            shut_index: f.shut_type.saturating_sub(1).clamp(-1, SHUTDOWN_INDEX_MAX),
+            shut_index: if (1..=SHUTDOWN_INDEX_MAX + 1).contains(&f.shut_type) {
+                f.shut_type - 1
+            } else {
+                -1
+            },
         })
     }
 
     /// `SaveCommand` — `ShutType = SelectedIndex + 1`; an empty selection
     /// (-1) stores 0 exactly like the specified arithmetic. Combo text edits
     /// are ignored (the specified `DropDownList` is non-editable).
+    /// The one exception is the untouched empty selection load
+    /// shows for a stored value outside 0..=4: OK keeps that
+    /// stored value verbatim, like the other edit dialogs'
+    /// out-of-range preservation, instead of rewriting it to 0
+    /// (dirtying a no-op edit and losing the value with no undo
+    /// entry). Picking an item opts back into the write above.
     pub fn apply(&self, cmd: &mut dyn MacroCommand) -> Result<(), DialogReject> {
-        if !matches!(
-            cmd.edit_dialog_fields(),
-            Some(EditDialogFields::Shutdown(_))
-        ) {
-            return Err(DialogReject::WrongCommand);
-        }
+        let prev = match cmd.edit_dialog_fields() {
+            Some(EditDialogFields::Shutdown(f)) => f,
+            _ => return Err(DialogReject::WrongCommand),
+        };
+        let shut_type =
+            if self.shut_index == -1 && !(0..=SHUTDOWN_INDEX_MAX + 1).contains(&prev.shut_type) {
+                prev.shut_type
+            } else {
+                self.shut_index.saturating_add(1)
+            };
         cmd.apply_edit_dialog_fields(&EditDialogFields::Shutdown(ShutdownDialogFields {
-            shut_type: self.shut_index + 1,
+            shut_type,
         }));
         Ok(())
     }
@@ -6012,11 +6026,14 @@ mod tests {
                 EditDialogFields::Shutdown(ref f) if f.shut_type == shut_type
             ));
         }
-        // Out-of-range stored value clamps to -1 (empty selection).
+        // Out-of-range stored value shows the empty selection, not
+        // the clamped last item (Lock).
         let cmd = shared(ShutdownCommand { shut_type: 9 });
         let d = ShutdownDraft::load(&*lock_command(&cmd).unwrap()).unwrap();
-        assert_eq!(d.shut_index, SHUTDOWN_INDEX_MAX);
-        // Index -1 stores ShutType 0 like the specified SelectedIndex arithmetic.
+        assert_eq!(d.shut_index, -1);
+        // Index -1 on a stored 0 stores ShutType 0 like the
+        // specified SelectedIndex arithmetic.
+        let cmd = shared(ShutdownCommand { shut_type: 0 });
         ShutdownDraft { shut_index: -1 }.commit(&cmd).unwrap();
         assert!(matches!(
             fields(&cmd),
@@ -6025,41 +6042,46 @@ mod tests {
     }
 
     #[test]
-    fn shutdown_clamped_load_writes_back_on_ok() {
-        // T4 clamp sweep (audit w4 §4.4 / w3-edit-flow-e2e F1): the specified
-        // `cmbShutdownType.SelectedIndex = ShutType - 1` THROWS for a
-        // stored ShutType outside 0..=4 and the dialog fails to open;
-        // this implementation clamps to -1..=3 on load and a later OK writes
-        // `index + 1` back — a silent .mcr rewrite.
-        // Stored 9 -> index clamps to 3 -> OK stores ShutType 4.
+    fn shutdown_out_of_range_survives_untouched_ok() {
+        // A hand-edited file can store a ShutType outside 0..=4;
+        // the loader carries it verbatim and playback treats it
+        // as inert. Opening the dialog must not show it clamped
+        // onto the last item (Lock) and an untouched OK must not
+        // rewrite it to that item: that changed the serialized
+        // line (no-op edit reads dirty, stored value lost with
+        // no undo entry) and turned an inert line into a real
+        // lock command. It shows the empty selection instead,
+        // like a stored 0; picking an item opts back into the
+        // index + 1 write.
+        for stored in [9, 5, -5, i32::MIN, i32::MAX] {
+            let cmd = shared(ShutdownCommand { shut_type: stored });
+            let d = ShutdownDraft::load(&*lock_command(&cmd).unwrap()).unwrap();
+            assert_eq!(d.shut_index, -1, "stored {stored}");
+            d.commit(&cmd).unwrap();
+            assert!(
+                matches!(
+                    fields(&cmd),
+                    EditDialogFields::Shutdown(ref f) if f.shut_type == stored
+                ),
+                "stored {stored} must survive an untouched OK"
+            );
+        }
+        // Editing the selection writes the picked discriminant.
         let cmd = shared(ShutdownCommand { shut_type: 9 });
-        let d = ShutdownDraft::load(&*lock_command(&cmd).unwrap()).unwrap();
-        assert_eq!(d.shut_index, SHUTDOWN_INDEX_MAX);
+        let mut d = ShutdownDraft::load(&*lock_command(&cmd).unwrap()).unwrap();
+        d.shut_index = SHUTDOWN_INDEX_MAX;
         d.commit(&cmd).unwrap();
         assert!(matches!(
             fields(&cmd),
             EditDialogFields::Shutdown(ref f) if f.shut_type == 4
         ));
-        // Stored i32::MIN -> index -1 (empty selection), never a
-        // wrapped Lock index; OK stores the inert 0 back.
-        let cmd = shared(ShutdownCommand {
-            shut_type: i32::MIN,
-        });
-        let d = ShutdownDraft::load(&*lock_command(&cmd).unwrap()).unwrap();
-        assert_eq!(d.shut_index, -1);
+        let cmd = shared(ShutdownCommand { shut_type: -5 });
+        let mut d = ShutdownDraft::load(&*lock_command(&cmd).unwrap()).unwrap();
+        d.shut_index = 0;
         d.commit(&cmd).unwrap();
         assert!(matches!(
             fields(&cmd),
-            EditDialogFields::Shutdown(ref f) if f.shut_type == 0
-        ));
-        // Stored 0 -> index -1 (empty selection) -> OK stores 0 back.
-        let cmd = shared(ShutdownCommand { shut_type: 0 });
-        let d = ShutdownDraft::load(&*lock_command(&cmd).unwrap()).unwrap();
-        assert_eq!(d.shut_index, -1);
-        d.commit(&cmd).unwrap();
-        assert!(matches!(
-            fields(&cmd),
-            EditDialogFields::Shutdown(ref f) if f.shut_type == 0
+            EditDialogFields::Shutdown(ref f) if f.shut_type == 1
         ));
     }
 
