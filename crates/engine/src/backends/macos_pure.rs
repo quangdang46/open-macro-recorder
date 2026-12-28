@@ -121,10 +121,19 @@ impl MacMouseTracker {
             self.last_press = Some((idx, x, y, now_ms, count));
             Some(count)
         } else {
-            self.held[idx] = false;
             // The release carries its press's count; an orphan
-            // release (no press through this tracker) stamps 1.
-            Some(self.press_count[idx].max(1))
+            // release (no press currently held through this
+            // tracker — an extra button-up after the click
+            // already completed) stamps 1, not the completed
+            // click's stale multi-click count.
+            let count = if self.held[idx] {
+                self.press_count[idx].max(1)
+            } else {
+                1
+            };
+            self.held[idx] = false;
+            self.press_count[idx] = 0;
+            Some(count)
         }
     }
 
@@ -1498,6 +1507,24 @@ mod tests {
         assert_eq!(t.note_button(C::LeftButtonDown, 10, 10, 150), Some(1));
         assert_eq!(t.move_event(), (MacMoveKind::LeftDragged, 1));
         assert_eq!(t.note_button(C::LeftButtonUp, 10, 10, 200), Some(1));
+        assert_eq!(t.move_event(), (MacMoveKind::Moved, 0));
+    }
+
+    #[test]
+    fn orphan_release_after_double_click_stamps_single_count() {
+        let mut t = MacMouseTracker::new();
+        // A full double-click: the second press/release stamp 2.
+        assert_eq!(t.note_button(C::LeftButtonDown, 50, 50, 0), Some(1));
+        assert_eq!(t.note_button(C::LeftButtonUp, 50, 50, 80), Some(1));
+        assert_eq!(t.note_button(C::LeftButtonDown, 50, 50, 160), Some(2));
+        assert_eq!(t.note_button(C::LeftButtonUp, 50, 50, 240), Some(2));
+        // A further release with no press behind it (an extra
+        // button-up command, a cleanup retry after the release
+        // already landed) is an orphan: it must not re-stamp the
+        // double-click count, or apps that act on a mouse-up
+        // click count see a second double-click that never
+        // happened.
+        assert_eq!(t.note_button(C::LeftButtonUp, 50, 50, 320), Some(1));
         assert_eq!(t.move_event(), (MacMoveKind::Moved, 0));
     }
 
