@@ -5940,6 +5940,35 @@ mod tests {
             commit_edit(&runtime, 0, &draft(0x52, MOD_CTRL), &settings),
             Err(crate::launcher::RECORD_CHORD_CONFLICT_MESSAGE)
         );
+
+        // Abort-record moved off the Abort-playback chord (Ctrl+U
+        // vs Ctrl+Q): it is no longer the dual-use chord, so an
+        // enabled entry on it would hold the chord the recorder
+        // arms to stop recording — pressing it would launch the
+        // macro mid-recording instead of stopping. Reject like
+        // Record; the shared Ctrl+Q spelling above stays allowed,
+        // and a stored entry already on Ctrl+U stays saveable
+        // while its chord is untouched.
+        let mut abort_rec_settings = Settings::default();
+        abort_rec_settings.abort_rec_key = 0x55; // U
+        abort_rec_settings.abort_rec_key_mod = HotkeyModifiers(MOD_CTRL);
+        let runtime = make_runtime(vec![base.clone()]);
+        let err =
+            commit_edit(&runtime, 0, &draft(0x55, MOD_CTRL), &abort_rec_settings).unwrap_err();
+        assert!(err.contains("'Abort record'"), "{err}");
+        assert_eq!(
+            runtime.entries()[0].vk,
+            0x58,
+            "rejection leaves store untouched"
+        );
+        let runtime = make_runtime(vec![HotkeyEntry {
+            vk: 0x55,
+            ..base.clone()
+        }]);
+        assert_eq!(
+            commit_edit(&runtime, 0, &draft(0x55, MOD_CTRL), &abort_rec_settings),
+            Ok(())
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
