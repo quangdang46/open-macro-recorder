@@ -1536,6 +1536,10 @@ impl StripEnv {
     }
 }
 
+/// Status text while a WAIT FOR USER command blocks — set by the host
+/// wait callback and re-emitted engine-side as a `StatusChanged`.
+const WAITING_FOR_USER_STATUS: &str = "Waiting for user...";
+
 /// Every dynamic `PlaybackStrip` property — mirrors the fields
 /// `PlaybackForm` mutates. Feed it to the `.slint` component's in-properties.
 #[derive(Debug, Clone, PartialEq)]
@@ -1605,9 +1609,16 @@ impl PlaybackStripState {
 
     /// `IPlaybackHost.PausePlayWaitForUser` — status text, pause button and
     /// playback hotkeys disabled while a WAIT FOR USER command blocks.
+    /// The strip shows even under `HidePlayWnd`, like the paused state:
+    /// playback is blocked on the user, so the "Waiting for user..."
+    /// status and the still-enabled Stop button must be reachable —
+    /// hidden, the macro just looks hung with no stop control. The
+    /// resume path hides it again via the following playing
+    /// `StatusChanged` (`Visible = !HidePlayWnd`).
     pub fn pause_play_wait_for_user(&mut self) {
-        self.status_text = "Waiting for user...".to_string();
+        self.status_text = WAITING_FOR_USER_STATUS.to_string();
         self.pause_enabled = false;
+        self.visible = true;
     }
 
     /// `IPlaybackHost.ResumePlayWaitForUser`.
@@ -1669,8 +1680,10 @@ impl PlaybackStripState {
                 // C# PausePlayback sets Visible = true, ResumePlayback sets
                 // Visible = !HidePlayWnd — StatusChanged is the engine-side
                 // signal for both (pause() emits PauseStatus, resume() emits
-                // PlayStatus).
-                self.visible = if env.is_paused {
+                // PlayStatus). The waiting status is emitted right after
+                // the host wait callback and must not re-hide the strip
+                // that callback just showed under HidePlayWnd.
+                self.visible = if env.is_paused || status == WAITING_FOR_USER_STATUS {
                     true
                 } else {
                     !env.hide_play_wnd
@@ -3586,6 +3599,37 @@ mod tests {
         st.resume_play_wait_for_user("Playing...");
         assert_eq!(st.status_text, "Playing...");
         assert!(st.pause_enabled);
+    }
+
+    #[test]
+    fn wait_for_user_shows_strip_hidden_by_hide_play_wnd() {
+        // HidePlayWnd hides the strip while running, but WAIT FOR
+        // USER blocks on the user: the status and the Stop button
+        // must show (like the paused state), or the macro looks
+        // hung with no stop control. The engine re-emits the
+        // waiting status right after the host callback — that
+        // StatusChanged must not re-hide the strip — and the
+        // playing status after the resume callback hides it again.
+        let mut st = PlaybackStripState::default();
+        st.notify_started("Playing...", true);
+        assert!(!st.visible);
+        let env = StripEnv {
+            hide_play_wnd: true,
+            ..StripEnv::new()
+        };
+        st.pause_play_wait_for_user();
+        assert!(st.visible, "waiting strip stayed hidden");
+        assert!(!st.pause_enabled && st.abort_enabled);
+        st.apply_event(
+            &PlaybackEvent::StatusChanged("Waiting for user...".into()),
+            &env,
+        );
+        assert!(st.visible, "waiting status re-hid the strip");
+        assert!(!st.pause_enabled);
+        st.resume_play_wait_for_user("Playing...");
+        assert!(st.pause_enabled);
+        st.apply_event(&PlaybackEvent::StatusChanged("Playing...".into()), &env);
+        assert!(!st.visible, "strip stayed up after the wait resumed");
     }
 
     #[test]
