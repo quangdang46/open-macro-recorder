@@ -7,6 +7,31 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-28 (merged head
+  df34d174, targeted green `-j1` flock on merged head:
+  ui lib find_ 27/0 Xvfb, engine lib command_parsers::
+  18/0, corpus_roundtrip 7/0; slice-level fail-first
+  both): Find's display search text joined command name
+  and detail columns with a space but kept empty middle
+  columns (and leading blanks), so a row shown as
+  e.g. `WAIT FOR WINDOW appear` carried two spaces and
+  the as-displayed query matched neither display nor
+  serialization; blank-edged/empty detail columns are
+  now trimmed/skipped, interior blanks preserved. SET
+  CLIPBOARD text and IF CLIPBOARD compared text are
+  middle fields: raw ` : ` in the text (hand-edited
+  macro, or the writer's own output when text ends
+  ` :` with a non-default tail) truncated the value at
+  the first separator and shifted flag/compare tail
+  into the wrong fields, silently; both parsers now
+  anchor on the flag/compare tail and re-join the
+  text, canonical forms unchanged. Residuals: no
+  Replace feature exists (Find only); format ambiguity
+  keeps the positional reading when a text segment is
+  itself `0`/`1` at the flag position or a non-0/1
+  flag spelling now reads as text; real GUI/desktop
+  DOC-20; maintainer decisions, glyph/halftone oracle.
+
+- Two more audit slices merged 2026-12-28 (merged head
   12c44f78, targeted green `-j1` flock on merged head:
   engine lib mapper_/capture_pairing/type_text_/fake-portal
   55/0; slice-level fail-first both): Wayland portal
