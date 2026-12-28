@@ -43,7 +43,10 @@
 //!   tried as a forward-only fallback while an old build is running).
 //!   The payload is a small line-based [`ShowMeRequest`]; the first instance
 //!   runs [`InstanceServer`] on a background thread and dispatches each
-//!   request to a UI callback (un-minimise/foreground + load file).
+//!   request to a UI callback (un-minimise/foreground + load file;
+//!   a forwarded `/sched` also opens the scheduler — on Windows the
+//!   broadcast fallback carries it in a sibling hand-off value, see
+//!   `write_last_open_scheduler`).
 //!   Windows `RegisterWindowMessage`/`PostMessage` cannot be reproduced
 //!   portably from Rust, so the socket is the documented equivalent —
 //!   on Windows it remains as the Rust<->Rust fast path (and for older
@@ -1114,11 +1117,11 @@ const FORWARD_GREETING_TIMEOUT: Duration = Duration::from_millis(500);
 ///
 /// The UI layer should translate each request into "un-minimise,
 /// foreground, then load `path` if present (with the dirty-confirm)".
-/// The `autoplay`/`autoclose`/`scheduler` flag fields are carried on the
-/// wire for forward compatibility but are DELIBERATELY ignored by the
-/// receiver: `LastOpenFile` forwards only the path and `ShowMe()`
-/// never autoplays or opens the scheduler — matching that is compatibility,
-/// not an omission (see docs/internal design notes U8).
+/// The `autoplay`/`autoclose` flag fields are carried on the wire
+/// but DELIBERATELY ignored by the receiver (a forwarded open
+/// never autoplays or autocloses); `scheduler` IS acted on — a
+/// forwarded `/sched` opens the scheduler for the forwarded file
+/// once loaded, or for the current document when bare.
 
 /// Shared request handler — boxed so the TCP accept loop and the
 /// Windows broadcast listener can dispatch into the same UI callback.
@@ -1171,6 +1174,7 @@ impl InstanceServer {
             // because the deterministic port was squatted.
             if kind == InstanceKind::Recorder {
                 win32::write_last_open_file(Path::new(""));
+                win32::write_last_open_scheduler(false);
             }
             // A squatted TCP port must not take the broadcast
             // listener down with it — `forward_to_instance`'s
@@ -1490,6 +1494,29 @@ pub(crate) fn wide_units_from_reg_sz_bytes(bytes: &[u8]) -> Vec<u16> {
     units
 }
 
+/// Encode the forwarded-`/sched` hand-off value: `"1"` when the
+/// second instance asked for the scheduler, empty otherwise. The
+/// broadcast protocol's path slot has no room for flags, so the
+/// flag rides a sibling registry value (see
+/// `win32::write_last_open_scheduler`); kept outside the Windows
+/// module so the encoding is testable on every platform.
+#[cfg(any(windows, test))]
+pub(crate) fn scheduler_handoff_units(scheduler: bool) -> Vec<u16> {
+    if scheduler {
+        vec![b'1' as u16]
+    } else {
+        Vec::new()
+    }
+}
+
+/// Decode the forwarded-`/sched` hand-off value. Only the exact
+/// `"1"` the sender writes counts — a missing, empty, or foreign
+/// value is no scheduler request, never a guess.
+#[cfg(any(windows, test))]
+pub(crate) fn scheduler_from_handoff_units(units: &[u16]) -> bool {
+    units == [b'1' as u16]
+}
+
 #[cfg(windows)]
 mod win32 {
     use std::ffi::OsString;
@@ -1514,14 +1541,22 @@ mod win32 {
     };
 
     use super::{
-        dispatch_request, reg_sz_bytes_from_wide_units, wide_units_from_reg_sz_bytes, AcquireError,
-        InstanceKind, RequestHandler, ShowMeRequest,
+        dispatch_request, reg_sz_bytes_from_wide_units, scheduler_from_handoff_units,
+        scheduler_handoff_units, wide_units_from_reg_sz_bytes, AcquireError, InstanceKind,
+        RequestHandler, ShowMeRequest,
     };
 
     /// `HKCU\Software\OpenMacroRecorder` — same subkey
     /// `settings_store` uses for the E1 import/export.
     const REGISTRY_SUBKEY: &str = r"Software\OpenMacroRecorder";
     const LAST_OPEN_FILE: &str = "LastOpenFile";
+    /// Sibling hand-off value carrying a forwarded `/sched` over
+    /// the broadcast fallback (`"1"` or empty — see
+    /// [`scheduler_handoff_units`]). The path slot alone cannot
+    /// express it, and a broadcast second instance exits 0, so
+    /// without this slot the scheduler request was silently
+    /// dropped whenever the TCP forward never answered.
+    const LAST_OPEN_SCHEDULER: &str = "LastOpenFileScheduler";
 
     /// Window class for the hidden broadcast-receiver window. One per
     /// process is enough — a process is either the recorder or the
@@ -1604,16 +1639,31 @@ mod win32 {
     /// `encode_wide`, so a name holding unpaired surrogates
     /// survives the hand-off instead of being mangled to U+FFFD.
     pub fn write_last_open_file(value: &Path) {
+        write_registry_sz(
+            LAST_OPEN_FILE,
+            value.as_os_str().encode_wide().collect::<Vec<u16>>(),
+        );
+    }
+
+    /// Write the forwarded-`/sched` hand-off slot. Called on
+    /// EVERY recorder broadcast (and cleared at first-instance
+    /// startup), so a stale `"1"` from a dead second instance
+    /// cannot replay on a later plain bring-to-front.
+    pub fn write_last_open_scheduler(scheduler: bool) {
+        write_registry_sz(LAST_OPEN_SCHEDULER, scheduler_handoff_units(scheduler));
+    }
+
+    fn write_registry_sz(name: &str, units: Vec<u16>) {
         let Ok((key, _)) =
             winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER).create_subkey(REGISTRY_SUBKEY)
         else {
             return;
         };
         let raw = winreg::RegValue {
-            bytes: reg_sz_bytes_from_wide_units(value.as_os_str().encode_wide()),
+            bytes: reg_sz_bytes_from_wide_units(units),
             vtype: winreg::enums::REG_SZ,
         };
-        let _ = key.set_raw_value(LAST_OPEN_FILE, &raw);
+        let _ = key.set_raw_value(name, &raw);
     }
 
     /// Read the hand-off path back — `None` for a missing, empty,
@@ -1624,19 +1674,36 @@ mod win32 {
     /// by older builds are ordinary UTF-16 `REG_SZ` and read back
     /// unchanged.
     fn read_last_open_file() -> Option<PathBuf> {
-        let key = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
-            .open_subkey(REGISTRY_SUBKEY)
-            .ok()?;
-        let raw = key.get_raw_value(LAST_OPEN_FILE).ok()?;
-        if raw.vtype != winreg::enums::REG_SZ && raw.vtype != winreg::enums::REG_EXPAND_SZ {
-            return None;
-        }
-        let units = wide_units_from_reg_sz_bytes(&raw.bytes);
+        let units = read_registry_sz_units(LAST_OPEN_FILE)?;
         if units.is_empty() {
             None
         } else {
             Some(PathBuf::from(OsString::from_wide(&units)))
         }
+    }
+
+    /// Consume the forwarded-`/sched` hand-off slot: read it and
+    /// clear it, so one broadcast's scheduler request cannot
+    /// replay on the next plain bring-to-front (whose sender
+    /// rewrites the slot anyway, but a sender that only writes
+    /// the path slot must not resurrect it either).
+    fn take_last_open_scheduler() -> bool {
+        let units = read_registry_sz_units(LAST_OPEN_SCHEDULER);
+        if units.is_some() {
+            write_last_open_scheduler(false);
+        }
+        units.is_some_and(|units| scheduler_from_handoff_units(&units))
+    }
+
+    fn read_registry_sz_units(name: &str) -> Option<Vec<u16>> {
+        let key = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
+            .open_subkey(REGISTRY_SUBKEY)
+            .ok()?;
+        let raw = key.get_raw_value(name).ok()?;
+        if raw.vtype != winreg::enums::REG_SZ && raw.vtype != winreg::enums::REG_EXPAND_SZ {
+            return None;
+        }
+        Some(wide_units_from_reg_sz_bytes(&raw.bytes))
     }
 
     // ---------------- second-instance broadcast ----------------
@@ -1651,6 +1718,11 @@ mod win32 {
             // spelling arrives absolutized against the forwarding
             // process's cwd so the receiver opens the same file.
             write_last_open_file(request.path.as_deref().unwrap_or(Path::new("")));
+            // The path slot cannot express `/sched`; without the
+            // sibling slot this fallback silently dropped a
+            // scheduler request the TCP path would have honoured,
+            // after this process exits 0.
+            write_last_open_scheduler(request.scheduler);
         }
         let name = match kind {
             InstanceKind::Recorder => "WM_SHOWME",
@@ -1683,12 +1755,14 @@ mod win32 {
     impl ListenerCtx {
         /// `MainForm.ShowMe` / launcher `ShowMe` reduced to a request:
         /// recorder reads `LastOpenFile` (empty -> plain bring-to-front,
-        /// exactly the specified `IsNullOrEmpty` branch); the launcher carries
+        /// exactly the specified `IsNullOrEmpty` branch) plus the
+        /// forwarded-`/sched` slot; the launcher carries
         /// no payload (`WM_SHOWME2` has none either).
         fn make_request(&self) -> ShowMeRequest {
             match self.kind {
                 InstanceKind::Recorder => ShowMeRequest {
                     path: read_last_open_file(),
+                    scheduler: take_last_open_scheduler(),
                     ..ShowMeRequest::default()
                 },
                 InstanceKind::Launcher => ShowMeRequest::default(),
@@ -2854,6 +2928,63 @@ mod tests {
         assert_eq!(reg_sz_bytes_from_wide_units([]), vec![0, 0]);
         assert!(wide_units_from_reg_sz_bytes(&[0, 0]).is_empty());
         assert!(wide_units_from_reg_sz_bytes(&[]).is_empty());
+    }
+
+    /// A forwarded `/sched` must survive the Windows broadcast
+    /// fallback, not just the TCP path: when the running instance's
+    /// socket never answers (bind failed, foreign service on the
+    /// port) the second instance broadcasts and exits 0, so a
+    /// broadcast payload carrying only the path silently drops the
+    /// scheduler request. The flag rides its own hand-off value,
+    /// written on every recorder broadcast (so a stale `1` cannot
+    /// replay), consumed by the receiver, and cleared at startup
+    /// alongside the path. Wiring is source-checked because the
+    /// broadcast half is Windows-only; the value encoding itself
+    /// is round-tripped below on every platform.
+    #[test]
+    fn broadcast_handoff_carries_forwarded_scheduler_flag() {
+        let src = include_str!("single_instance.rs");
+        // Sender: every recorder broadcast writes the flag.
+        let broadcast = src
+            .split("pub fn broadcast_showme")
+            .nth(1)
+            .expect("broadcast_showme exists");
+        let broadcast = &broadcast[..broadcast.find("\n    // ---").unwrap_or(broadcast.len())];
+        assert!(
+            broadcast.contains("write_last_open_scheduler(request.scheduler)"),
+            "broadcast fallback must hand off the /sched flag, not only the path"
+        );
+        // Receiver: the broadcast request carries the consumed flag.
+        let make_request = src
+            .split("fn make_request")
+            .nth(1)
+            .expect("make_request exists");
+        let make_request =
+            &make_request[..make_request.find("\n    }").unwrap_or(make_request.len())];
+        assert!(
+            make_request.contains("scheduler: take_last_open_scheduler()"),
+            "broadcast receiver must surface the forwarded /sched flag"
+        );
+        // Startup: a stale flag from a dead second instance is
+        // cleared with the stale path.
+        assert!(
+            src.contains("win32::write_last_open_scheduler(false)"),
+            "first instance must clear a stale scheduler hand-off at startup"
+        );
+    }
+
+    /// The scheduler hand-off encoding round-trips through the
+    /// `REG_SZ` byte form, and only the exact `"1"` counts.
+    #[test]
+    fn scheduler_handoff_units_round_trip() {
+        for scheduler in [true, false] {
+            let bytes = reg_sz_bytes_from_wide_units(scheduler_handoff_units(scheduler));
+            let units = wide_units_from_reg_sz_bytes(&bytes);
+            assert_eq!(scheduler_from_handoff_units(&units), scheduler);
+        }
+        assert!(!scheduler_from_handoff_units(&[]));
+        assert!(!scheduler_from_handoff_units(&[b'0' as u16]));
+        assert!(!scheduler_from_handoff_units(&[b'1' as u16, b'1' as u16]));
     }
 
     /// The `held` marker inside the lock directory is only an
