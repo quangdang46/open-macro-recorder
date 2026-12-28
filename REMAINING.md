@@ -7,6 +7,28 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-28 (merged head
+  8125eb2c, targeted green `-j1` flock on merged head:
+  ui lib wait_for_user + tray:: 21/0, launcher bin tray
+  5/0, Xvfb): with HidePlayWnd on, the playback strip
+  stayed hidden while a macro blocked in WAIT FOR USER,
+  so the waiting status was invisible and the enabled
+  Stop button unreachable; the strip now shows for the
+  wait (the engine's waiting status no longer re-hides
+  it) and hides again on resume. On Linux a tray whose
+  StatusNotifier service died mid-session stayed in the
+  slot forever, so minimise-to-tray silently degraded
+  for the session and a tray-hidden window was stranded
+  behind a dead icon; the creation retry now also fires
+  for a dead service, and a failed recreation restores
+  a tray-hidden window instead of stranding it.
+  Residuals: launcher strip visibility still ignores
+  the wait state under HidePlayWnd, compiled-runner
+  strip wait visibility unchecked, Windows/macOS tray
+  service-gone stub not compile-verified here, real
+  desktop DOC-20; maintainer decisions,
+  glyph/halftone oracle.
+
+- Two more audit slices merged 2026-12-28 (merged head
   d2f0270c, targeted green `-j1` flock on merged head:
   ui lib file_drop:: + copy/cut filters 37/0 Xvfb;
   slice-level fail-first both): a readable but unloadable
