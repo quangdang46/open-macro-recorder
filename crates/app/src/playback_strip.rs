@@ -232,8 +232,12 @@ impl StripState {
                 // forces Visible=!HidePlayWnd
                 // — the hideplaybox pause-reveal (UI-4 finding 2): the
                 // strip exists hidden while `hideplaybox=1` and pops
-                // back on pause.
-                self.visible = if engine.is_paused() {
+                // back on pause. WAIT FOR USER pops it back the same
+                // way: playback blocks on the user, so the waiting
+                // status and the still-enabled Stop button must be
+                // reachable; the flag clears before the resume
+                // status, which hides it again.
+                self.visible = if engine.is_paused() || engine.waiting_for_user() {
                     true
                 } else {
                     !self.hide_play_wnd
@@ -1191,6 +1195,84 @@ mod tests {
         assert_eq!(st.status_text, "Stopped.");
         assert!(st.exit_enabled && st.pause_enabled);
         assert_eq!(st.pause_verb, PauseVerb::Play);
+    }
+
+    #[test]
+    fn strip_state_shows_during_wait_for_user_under_hideplaybox() {
+        // hideplaybox=1 hides the runner strip while running, but
+        // WAIT FOR USER blocks on the user: the waiting status and
+        // the Stop button must show (like the paused state), pause
+        // stays disabled, and the resume status after the wait
+        // times out hides the strip again.
+        let engine = engine();
+        let mut settings = Settings::default();
+        settings.hide_play_wnd = true;
+        engine.set_settings(settings);
+        let cmds =
+            eng::mcr::parse_commands("WAIT FOR USER : 88 : 3 : 1 : 1500\nDELAY : 60000\n").unwrap();
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let events2 = std::sync::Arc::clone(&events);
+        engine.add_event_handler(move |e| events2.lock().unwrap().push(e));
+        engine.load_commands(cmds);
+        let mut st = StripState::started(engine.as_ref());
+        assert!(!st.visible, "hideplaybox strip starts hidden");
+        engine.start();
+        assert!(
+            wait_for(
+                || engine.waiting_for_user()
+                    && events.lock().unwrap().iter().any(|e| matches!(
+                        e,
+                        PlaybackEvent::StatusChanged(t) if t == "Waiting for user..."
+                    )),
+                3000
+            ),
+            "WAIT FOR USER never engaged"
+        );
+        // Stage 1 — apply while waiting so the flag reads true.
+        let applied: usize;
+        {
+            let evs = events.lock().unwrap().clone();
+            for e in &evs {
+                st.apply_event(e, engine.as_ref());
+            }
+            applied = evs.len();
+        }
+        assert_eq!(st.status_text, "Waiting for user...");
+        assert!(st.visible, "waiting strip stayed hidden");
+        assert!(!st.pause_enabled && st.abort_enabled);
+        // Stage 2 — wait timeout resumes into the delay; apply the
+        // new events while the flag reads false.
+        assert!(
+            wait_for(
+                || !engine.waiting_for_user()
+                    && events.lock().unwrap()[applied..].iter().any(|e| matches!(
+                        e,
+                        PlaybackEvent::StatusChanged(t) if t.starts_with("Playing...")
+                    )),
+                5000
+            ),
+            "WAIT FOR USER never resumed"
+        );
+        {
+            let evs = events.lock().unwrap().clone();
+            for e in &evs[applied..] {
+                st.apply_event(e, engine.as_ref());
+            }
+        }
+        assert!(!st.visible, "strip stayed up after the wait resumed");
+        assert!(st.pause_enabled);
+        engine.stop();
+        assert!(
+            wait_for(
+                || events
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|e| matches!(e, PlaybackEvent::Finished { .. })),
+                5000
+            ),
+            "no Finished event after stop"
+        );
     }
 
     #[test]
