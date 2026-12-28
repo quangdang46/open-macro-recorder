@@ -7,6 +7,24 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-28 (merged head
+  ca56487d, targeted green `-j1` flock Xvfb on merged
+  head: ui lib dirty_file_open/dirty_gate/shutdown_
+  7/0; slice-level fail-first both, opengate red was
+  compile-level): File > Open with unsaved changes
+  prompted discard before the picker, so No kept the
+  picker closed and Yes+cancel/unloadable pick read as
+  a discard that never happened; the picker now shows
+  first and discard prompts only for a pick that can
+  load (shared probe, Welcome recent pick included).
+  The SHUTDOWN dialog clamped a stored out-of-range
+  type to Lock, so untouched OK turned an inert line
+  into a real lock-workstation command; out-of-range
+  now shows no selection and survives untouched OK
+  verbatim. Residuals: shell prompt ordering compile-
+  verified only, probe/confirm TOCTOU, DOC-20;
+  maintainer decisions, glyph/halftone oracle.
+
+- Two more audit slices merged 2026-12-28 (merged head
   a5ace3d0, targeted green `-j1` flock on merged head:
   engine lib paste_ 29/0, app scheduler 217/0;
   slice-level fail-first both): TYPE TEXT/DATE/ENV and
