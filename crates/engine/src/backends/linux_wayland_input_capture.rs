@@ -60,7 +60,7 @@ use zbus::blocking::{Connection, MessageIterator};
 use zbus::zvariant::{OwnedFd, OwnedObjectPath, OwnedValue, Value};
 use zbus::MatchRule;
 
-use super::linux::LinuxRecordedEvent;
+use super::linux::{CapturePairing, LinuxRecordedEvent};
 use super::linux_wayland::{
     handle_token, load_restore_token, portal_request, save_restore_token, PortalResult,
     PORTAL_DEST, PORTAL_PATH,
@@ -171,12 +171,21 @@ impl PortalInputCapture {
     /// until the portal's consent verdict is known. `Err` carries
     /// the denial/failure reason; nothing is captured in that case
     /// and no session is left behind.
-    pub fn start(handler: Handler, token_path: Option<PathBuf>) -> PortalResult<Self> {
-        Self::start_inner(handler, None, token_path, CONSENT_TIMEOUT)
+    /// `accepting` is the recording session gate (recording &&
+    /// !paused), also checked by the caller's handler wrapper:
+    /// the mapper needs it so a press dropped while paused does
+    /// not pair with its release after resume.
+    pub fn start(
+        handler: Handler,
+        accepting: Option<Arc<AtomicBool>>,
+        token_path: Option<PathBuf>,
+    ) -> PortalResult<Self> {
+        Self::start_inner(handler, accepting, None, token_path, CONSENT_TIMEOUT)
     }
 
     fn start_inner(
         handler: Handler,
+        accepting: Option<Arc<AtomicBool>>,
         address: Option<String>,
         token_path: Option<PathBuf>,
         consent_timeout: Duration,
@@ -202,7 +211,7 @@ impl PortalInputCapture {
             conn: None,
             session: None,
             activation_id: None,
-            mapper: Arc::new(Mutex::new(EiMapper::default())),
+            mapper: Arc::new(Mutex::new(EiMapper::with_accepting(accepting))),
             eis_join: None,
         };
         let join = std::thread::Builder::new()
@@ -1143,8 +1152,7 @@ const SCROLL_DELTA_PER_NOTCH: f32 = 15.0;
 /// Stateful libei -> recorded-event mapping: synthetic cursor
 /// position (seeded at `Activated`, accumulated from relative
 /// motion, clamped to the zone union), smooth- and discrete-scroll
-/// accumulation.
-#[derive(Default)]
+/// accumulation, and press/release pairing.
 struct EiMapper {
     zones: Vec<Zone>,
     cursor: Option<(f32, f32)>,
@@ -1172,9 +1180,49 @@ struct EiMapper {
     /// recorder, so its time accumulates into the next recorded
     /// event's DELAY and total timing is preserved.
     last_emitted_pos: Option<(i32, i32)>,
+    /// Press/release pairing, shared with the X11 capture: a
+    /// release whose press never recorded (held before
+    /// activation, pressed while paused or while the cursor was
+    /// unknown) drops instead of landing in the macro as a
+    /// stray up. Always enabled here — this path only ever
+    /// records, never `watch_any_input`.
+    pairing: CapturePairing,
+    /// Recording session gate, for the pairing `delivered`
+    /// verdict (see `PortalInputCapture::start`). `None`
+    /// delivers everything.
+    accepting: Option<Arc<AtomicBool>>,
+}
+
+impl Default for EiMapper {
+    fn default() -> Self {
+        Self::with_accepting(None)
+    }
 }
 
 impl EiMapper {
+    fn with_accepting(accepting: Option<Arc<AtomicBool>>) -> Self {
+        Self {
+            zones: Vec::new(),
+            cursor: None,
+            scroll_acc_x: 0.0,
+            scroll_acc_y: 0.0,
+            discrete_acc_x: 0,
+            discrete_acc_y: 0,
+            warned_unknown_cursor: false,
+            last_emitted_pos: None,
+            pairing: CapturePairing::new(true),
+            accepting,
+        }
+    }
+
+    /// Whether a press emitted now would reach the recording
+    /// session (the handler wrapper applies the same gate).
+    fn gate_open(&self) -> bool {
+        self.accepting
+            .as_ref()
+            .is_none_or(|f| f.load(Ordering::Acquire))
+    }
+
     fn set_zones(&mut self, zones: Vec<Zone>) {
         self.zones = zones;
     }
@@ -1217,6 +1265,10 @@ impl EiMapper {
     /// scroll the user made before releasing capture (or a
     /// notch neither activation scrolled on its own).
     fn clear_cursor(&mut self) {
+        // Pairing state is previous-activation state too: while
+        // capture was released, releases went to the desktop
+        // unseen, so a banked delivered flag is stale.
+        self.pairing.clear();
         self.cursor = None;
         self.last_emitted_pos = None;
         self.scroll_acc_x = 0.0;
@@ -1332,9 +1384,18 @@ impl EiMapper {
 
     fn map(&mut self, input: EiInput) -> Vec<LinuxRecordedEvent> {
         match input {
-            EiInput::Key { evdev, down } => evdev_to_vk(evdev)
-                .map(|vk| vec![LinuxRecordedEvent::Key { vk, down }])
-                .unwrap_or_default(),
+            EiInput::Key { evdev, down } => match evdev_to_vk(evdev) {
+                Some(vk) if down => {
+                    self.pairing.key_press(evdev, vk, self.gate_open());
+                    vec![LinuxRecordedEvent::Key { vk, down }]
+                }
+                // Release: emit only when its press recorded
+                // (and no same-VK key is still down).
+                Some(vk) if self.pairing.key_release(evdev, vk) => {
+                    vec![LinuxRecordedEvent::Key { vk, down }]
+                }
+                _ => Vec::new(),
+            },
             EiInput::RelMotion { dx, dy } => {
                 // Accumulate from the fractional cursor, NOT the
                 // rounded one: sub-pixel deltas (slow drags) would
@@ -1381,12 +1442,33 @@ impl EiMapper {
                 self.emit_move(next)
             }
             EiInput::Button { button, down } => {
-                let Some((x, y)) = self.cursor_i32() else {
-                    self.warn_unknown_cursor();
+                // Pairing is tracked even when the press cannot
+                // record (cursor unknown, gate closed), so its
+                // later release drops instead of recording as an
+                // orphan; a release clears pairing even when it
+                // cannot emit. Detail numbering matches the X11
+                // capture the pairing logic is shared with.
+                let Some(detail) = evdev_button_detail(button) else {
                     return Vec::new();
                 };
-                let out: Vec<_> = evdev_button_event(button, down, x, y).into_iter().collect();
+                let pos = self.cursor_i32();
+                if pos.is_none() {
+                    self.warn_unknown_cursor();
+                }
+                let emit = if down {
+                    self.pairing
+                        .button_press(detail, pos.is_some() && self.gate_open())
+                } else {
+                    self.pairing.button_release(detail)
+                };
+                let out: Vec<_> = match (emit, pos) {
+                    (true, Some((x, y))) => {
+                        evdev_button_event(button, down, x, y).into_iter().collect()
+                    }
+                    _ => Vec::new(),
+                };
                 if !out.is_empty() {
+                    let (x, y) = pos.unwrap();
                     // The click already records this point; a
                     // following motion report rounding to it is not
                     // a move (mirrors the X11 capture's `last_pos`).
@@ -1529,6 +1611,19 @@ fn take_smooth_notches(acc: &mut f32) -> i64 {
 /// bounded by [`MAX_SMOOTH_NOTCHES`].
 fn smooth_scroll_delta(notches: i64) -> i32 {
     (notches * 120) as i32
+}
+
+/// evdev button code -> X11 button detail, the numbering
+/// `CapturePairing` keys on (side/extra are 8/9 there).
+fn evdev_button_detail(button: u32) -> Option<u32> {
+    Some(match button {
+        0x110 => 1, // BTN_LEFT
+        0x111 => 3, // BTN_RIGHT
+        0x112 => 2, // BTN_MIDDLE
+        0x113 => 8, // BTN_SIDE
+        0x114 => 9, // BTN_EXTRA
+        _ => return None,
+    })
 }
 
 /// evdev button code -> recorded event shape, mirroring the X11
@@ -1837,19 +1932,37 @@ mod tests {
             .is_empty());
         assert_eq!(mapper.cursor(), Some((-1000.0, -490.0)));
         // Infinite relative motion is a direction: it lands on
-        // the zone edge it points at, and the release records
-        // there — not at the origin.
+        // the zone edge it points at — not at the origin. The
+        // button press above was dropped while the cursor was
+        // unknown, so its release is an orphan and drops too; a
+        // genuine pair records at the edge point.
         let out = mapper.map(EiInput::RelMotion {
             dx: f32::INFINITY,
             dy: f32::NEG_INFINITY,
         });
         assert_eq!(out, vec![LinuxRecordedEvent::MouseMove { x: -1, y: -1080 }]);
-        let out = mapper.map(EiInput::Button {
-            button: 0x110,
-            down: false,
-        });
+        assert!(mapper
+            .map(EiInput::Button {
+                button: 0x110,
+                down: false,
+            })
+            .is_empty());
         assert_eq!(
-            out,
+            mapper.map(EiInput::Button {
+                button: 0x110,
+                down: true,
+            }),
+            vec![LinuxRecordedEvent::MouseButton {
+                code: MouseEventCodes::LeftButtonDown,
+                x: -1,
+                y: -1080
+            }]
+        );
+        assert_eq!(
+            mapper.map(EiInput::Button {
+                button: 0x110,
+                down: false,
+            }),
             vec![LinuxRecordedEvent::MouseButton {
                 code: MouseEventCodes::LeftButtonUp,
                 x: -1,
@@ -2347,6 +2460,115 @@ mod tests {
         assert!(mapper
             .map(EiInput::ScrollDelta { dx: 0.0, dy: 8.0 })
             .is_empty());
+    }
+
+    /// A release whose press never recorded must not record
+    /// either: a key/button held while the pointer crossed the
+    /// barrier (press before activation), or pressed while the
+    /// cursor was still unknown (press dropped), and released
+    /// after some other recorded press landed in the macro as a
+    /// stray up with no down to pair with — the portal
+    /// counterpart of the X11 capture pairing. Same-VK keys and
+    /// the side-button pair (both record as 523/524) collapse to
+    /// one pair, and pairing state does not bank across a
+    /// deactivation (the release may have gone to the desktop
+    /// while capture was released).
+    #[test]
+    fn mapper_drops_releases_without_recorded_press() {
+        let mut mapper = EiMapper::default();
+        mapper.set_zones(vec![Zone {
+            x: 0,
+            y: 0,
+            width: 800,
+            height: 600,
+        }]);
+        let key = |evdev: u32, down: bool| EiInput::Key { evdev, down };
+        let button = |button: u32, down: bool| EiInput::Button { button, down };
+        let key_ev = |vk: i32, down: bool| vec![LinuxRecordedEvent::Key { vk, down }];
+        let btn_ev = |code: MouseEventCodes| {
+            vec![LinuxRecordedEvent::MouseButton {
+                code,
+                x: 100,
+                y: 100,
+            }]
+        };
+
+        // Pressed while the cursor was unknown (dropped), seed
+        // lands, then released: orphan, must not record. A
+        // genuine click afterwards still pairs.
+        assert!(mapper.map(button(0x110, true)).is_empty());
+        mapper.seed_cursor(100.0, 100.0);
+        assert!(mapper.map(button(0x110, false)).is_empty());
+        assert_eq!(
+            mapper.map(button(0x110, true)),
+            btn_ev(MouseEventCodes::LeftButtonDown)
+        );
+        assert_eq!(
+            mapper.map(button(0x110, false)),
+            btn_ev(MouseEventCodes::LeftButtonUp)
+        );
+
+        // Held before activation: only the release is seen.
+        assert!(mapper.map(key(30, false)).is_empty()); // A up
+        assert!(mapper.map(button(0x111, false)).is_empty()); // right up
+        assert_eq!(mapper.map(key(30, true)), key_ev(0x41, true));
+        assert_eq!(mapper.map(key(30, false)), key_ev(0x41, false));
+        assert!(mapper.map(key(30, false)).is_empty()); // second up
+
+        // Two evdev keys sharing one VK (Enter / KP Enter): the
+        // up waits for both releases.
+        assert_eq!(mapper.map(key(28, true)), key_ev(0x0D, true));
+        assert_eq!(mapper.map(key(96, true)), key_ev(0x0D, true));
+        assert!(mapper.map(key(28, false)).is_empty());
+        assert_eq!(mapper.map(key(96, false)), key_ev(0x0D, false));
+
+        // Side-button chord: BTN_SIDE + BTN_EXTRA both record as
+        // 523/524, so the chord is one down/up pair.
+        assert_eq!(
+            mapper.map(button(0x113, true)),
+            btn_ev(MouseEventCodes::Other(523))
+        );
+        assert!(mapper.map(button(0x114, true)).is_empty());
+        assert!(mapper.map(button(0x113, false)).is_empty());
+        assert_eq!(
+            mapper.map(button(0x114, false)),
+            btn_ev(MouseEventCodes::Other(524))
+        );
+
+        // Deactivation banks nothing: Enter pressed, capture
+        // released (its release goes to the desktop unseen),
+        // re-activation — a KP Enter pair must still emit its
+        // up, and the stale Enter release must not record.
+        assert_eq!(mapper.map(key(28, true)), key_ev(0x0D, true));
+        mapper.clear_cursor();
+        mapper.seed_cursor(100.0, 100.0);
+        assert_eq!(mapper.map(key(96, true)), key_ev(0x0D, true));
+        assert_eq!(mapper.map(key(96, false)), key_ev(0x0D, false));
+        assert!(mapper.map(key(28, false)).is_empty());
+
+        // Pressed while paused (the session gate drops the
+        // press at delivery), released after resume: orphan.
+        // Pressed before the pause and released after resume
+        // still pairs, repeat presses during the pause included.
+        let gate = Arc::new(AtomicBool::new(false));
+        let mut mapper = EiMapper::with_accepting(Some(gate.clone()));
+        mapper.set_zones(vec![Zone {
+            x: 0,
+            y: 0,
+            width: 800,
+            height: 600,
+        }]);
+        mapper.seed_cursor(100.0, 100.0);
+        let _ = mapper.map(key(30, true)); // A down, gate-dropped
+        assert!(mapper.map(button(0x110, true)).is_empty());
+        gate.store(true, Ordering::SeqCst); // resume
+        assert!(mapper.map(key(30, false)).is_empty());
+        assert!(mapper.map(button(0x110, false)).is_empty());
+        assert_eq!(mapper.map(key(42, true)), key_ev(0xA0, true)); // Shift
+        gate.store(false, Ordering::SeqCst); // pause
+        let _ = mapper.map(key(42, true)); // repeat, gate-dropped
+        gate.store(true, Ordering::SeqCst); // resume
+        assert_eq!(mapper.map(key(42, false)), key_ev(0xA0, false));
     }
 
     /// Smooth steps coalesce their whole notches into one event
@@ -3030,6 +3252,7 @@ mod tests {
         // Phase A: grant — full v2 lifecycle in spec order.
         let mut client = PortalInputCapture::start_inner(
             handler.clone(),
+            None,
             Some(address.clone()),
             Some(token_path.clone()),
             Duration::from_secs(30),
@@ -3166,6 +3389,7 @@ mod tests {
             .count();
         let err = PortalInputCapture::start_inner(
             handler.clone(),
+            None,
             Some(address.clone()),
             Some(token_path.clone()),
             Duration::from_secs(30),
@@ -3190,6 +3414,7 @@ mod tests {
         *mode.lock().unwrap() = FakeMode::Grant;
         let mut client = PortalInputCapture::start_inner(
             handler,
+            None,
             Some(address.clone()),
             Some(token_path.clone()),
             Duration::from_secs(30),

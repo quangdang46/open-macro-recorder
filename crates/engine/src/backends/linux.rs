@@ -4882,7 +4882,9 @@ fn deliver_captured(
     }
 }
 
-/// Press/release pairing for the X11 capture thread.
+/// Press/release pairing for the Linux capture paths (the X11
+/// capture thread and the Wayland portal mapper, which
+/// normalizes evdev buttons to the X11 detail numbering).
 ///
 /// The shared `Recorder` only suppresses an orphan release in its
 /// start/resume window; that window closes on the first recorded
@@ -4913,7 +4915,7 @@ fn deliver_captured(
 /// there any physical activity counts, including releasing a
 /// button held before the watch started.
 #[derive(Default)]
-struct CapturePairing {
+pub(super) struct CapturePairing {
     enabled: bool,
     /// (keycode, vk, press_delivered)
     keys_down: Vec<(u32, i32, bool)>,
@@ -4922,7 +4924,7 @@ struct CapturePairing {
 }
 
 impl CapturePairing {
-    fn new(enabled: bool) -> Self {
+    pub(super) fn new(enabled: bool) -> Self {
         Self {
             enabled,
             ..Default::default()
@@ -4933,7 +4935,7 @@ impl CapturePairing {
     /// reach the handler (gate open or drain-forced). A repeat
     /// press never clears an earlier delivered flag: the recorded
     /// down still needs its release to pair.
-    fn key_press(&mut self, keycode: u32, vk: i32, delivered: bool) {
+    pub(super) fn key_press(&mut self, keycode: u32, vk: i32, delivered: bool) {
         if !self.enabled {
             return;
         }
@@ -4949,7 +4951,7 @@ impl CapturePairing {
     /// Whether a key release should emit: only when its press
     /// delivered and no other delivered keycode with the same VK
     /// is still down. Clears the keycode either way.
-    fn key_release(&mut self, keycode: u32, vk: i32) -> bool {
+    pub(super) fn key_release(&mut self, keycode: u32, vk: i32) -> bool {
         if !self.enabled {
             return true;
         }
@@ -4969,7 +4971,7 @@ impl CapturePairing {
     /// (gate open or drain-forced, pointer position usable).
     /// A delivered side press emits only when no delivered side
     /// press is already down (see the type docs).
-    fn button_press(&mut self, detail: u32, delivered: bool) -> bool {
+    pub(super) fn button_press(&mut self, detail: u32, delivered: bool) -> bool {
         if !self.enabled {
             return true;
         }
@@ -4988,7 +4990,7 @@ impl CapturePairing {
     /// Whether a button release should emit: only when its press
     /// delivered (and, for side buttons, it is the last delivered
     /// side press still down). Clears the detail either way.
-    fn button_release(&mut self, detail: u32) -> bool {
+    pub(super) fn button_release(&mut self, detail: u32) -> bool {
         if !self.enabled {
             return true;
         }
@@ -5002,6 +5004,17 @@ impl CapturePairing {
                     .buttons_down
                     .iter()
                     .any(|(d, down_delivered)| matches!(d, 8 | 9) && *down_delivered))
+    }
+
+    /// Forget every tracked press: the portal capture was
+    /// deactivated, so releases may have gone to the desktop
+    /// unseen and the tracked state is stale (a banked delivered
+    /// flag would suppress a later same-VK/side release, and a
+    /// still-held key's release after re-activation would pair
+    /// with a press from before the desktop interlude).
+    pub(super) fn clear(&mut self) {
+        self.keys_down.clear();
+        self.buttons_down.clear();
     }
 }
 
@@ -5126,13 +5139,17 @@ impl LinuxInputRecorder {
             // the session. (No drain barrier on this path — see
             // `flush_deliver`.)
             let accepting = self.accepting.clone();
+            // The mapper also needs the gate: a press the gate
+            // drops (paused) must not pair with its release
+            // after resume (see `CapturePairing`).
+            let mapper_accepting = accepting.clone();
             let handler: std::sync::Arc<dyn Fn(LinuxRecordedEvent, i64) + Send + Sync> =
                 std::sync::Arc::new(move |ev, event_ms| {
                     deliver_captured(&*inner, accepting.as_deref(), false, ev, event_ms)
                 });
             let token_path = crate::settings_store::config_dir()
                 .map(|d| d.join("wayland-inputcapture-restore-token"));
-            return match PortalInputCapture::start(handler, token_path) {
+            return match PortalInputCapture::start(handler, mapper_accepting, token_path) {
                 Ok(portal) => {
                     forget_pending_warning_key("portal-input-capture-start");
                     self.portal = Some(portal);
