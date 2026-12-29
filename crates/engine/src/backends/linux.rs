@@ -784,7 +784,11 @@ impl LinuxHost {
     fn forget_warning_keys(&self, keys: &[&str]) {
         let mut gate = self.warning_gate.lock().unwrap_or_else(|e| e.into_inner());
         for key in keys {
-            gate.forget_key(key);
+            // Judge the bounded form the pending stash
+            // retains, so a re-arm naming an overlong raw key
+            // clears a claim the drain made under its fold
+            // (and vice versa); short keys pass through.
+            gate.forget_key(&bounded_pending_warning_key(key));
         }
     }
 
@@ -820,10 +824,16 @@ impl LinuxHost {
     }
 
     fn claim_warning(&self, key: &str, msg: &str) -> WarningClaim {
+        // Claim under the bounded form the pending stash
+        // retains: the same overlong key arriving directly
+        // and via a pending drain must be one gate identity,
+        // not two dialogs. The fold is idempotent (a drained
+        // key is already bounded), and short keys — every
+        // current caller — pass through verbatim.
         self.warning_gate
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .claim(key, msg)
+            .claim(&bounded_pending_warning_key(key), msg)
     }
 
     fn push_backend_warning(&self, msg: String) {
@@ -992,10 +1002,7 @@ impl LinuxHost {
             // operation warns again instead of staying latched
             // (the failure message embeds the OS error, so
             // re-arm by key).
-            self.warning_gate
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .forget_key(key);
+            self.forget_warning_keys(&[key]);
         }
         if let Some(Err(e)) = result {
             self.warn_backend(
@@ -6577,16 +6584,16 @@ impl PlatformHost for LinuxHost {
         self.warn_backend(key, msg);
     }
     fn forget_backend_warning(&self, key: &str, msg: &str) {
+        // Bounded form, matching `claim_warning`: a re-arm
+        // naming the raw overlong key clears the folded
+        // claim a pending drain made.
         self.warning_gate
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .forget(key, msg);
+            .forget(&bounded_pending_warning_key(key), msg);
     }
     fn forget_backend_warning_key(&self, key: &str) {
-        self.warning_gate
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .forget_key(key);
+        self.forget_warning_keys(&[key]);
     }
     fn take_backend_warnings(&self) -> Vec<String> {
         // Async portal verdicts land in client status, not in a
@@ -8771,6 +8778,63 @@ mod tests {
         );
         drop(forgets);
         assert!(stash_pending_into(&slot, &key, "boom"));
+    }
+
+    #[test]
+    fn pending_and_direct_warning_keys_match_when_overlong() {
+        // The pending stash folds an overlong key before the
+        // drain claims it in the host gate; a direct queue or
+        // re-arm naming the same raw key must land on that
+        // same gate identity, or the warning dialogs twice
+        // and a re-arm on one surface never clears the other.
+        let host = LinuxHost::new();
+        let key = format!("unmatchable-pattern:{}", "x".repeat(1000));
+        let slot: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+        let drain_stash = |host: &LinuxHost| {
+            let pending = std::mem::take(&mut *slot.lock().unwrap());
+            host.queue_pending_backend_warnings(pending);
+        };
+        // Direct first, pending drain second: one dialog.
+        host.warn_backend(&key, "boom".to_string());
+        assert!(stash_pending_into(&slot, &key, "boom"));
+        drain_stash(&host);
+        assert_eq!(drain_warnings(&host), vec!["boom"]);
+        // A direct re-arm clears the claim, so a recurrence
+        // arriving via the pending stash dialogs again.
+        host.forget_warning_keys(&[&key]);
+        assert!(stash_pending_into(&slot, &key, "boom"));
+        drain_stash(&host);
+        assert_eq!(
+            drain_warnings(&host),
+            vec!["boom (occurrence 2 in this session)"]
+        );
+        // A pending re-arm (applied at drain as a gate
+        // forget of the retained key) clears the claim for a
+        // direct recurrence.
+        let forgets: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        forget_pending_warning_key_into(&slot, &forgets, &key);
+        for retained in forgets.lock().unwrap().iter() {
+            host.forget_warning_keys(&[retained]);
+        }
+        host.warn_backend(&key, "boom".to_string());
+        assert_eq!(
+            drain_warnings(&host),
+            vec!["boom (occurrence 3 in this session)"]
+        );
+        // The trait re-arm surfaces name the raw key too.
+        host.forget_backend_warning(&key, "boom");
+        host.warn_backend(&key, "boom".to_string());
+        assert_eq!(
+            drain_warnings(&host),
+            vec!["boom (occurrence 4 in this session)"]
+        );
+        host.forget_backend_warning_key(&key);
+        assert!(stash_pending_into(&slot, &key, "boom"));
+        drain_stash(&host);
+        assert_eq!(
+            drain_warnings(&host),
+            vec!["boom (occurrence 5 in this session)"]
+        );
     }
 
     #[test]
