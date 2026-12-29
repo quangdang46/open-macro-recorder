@@ -28,7 +28,9 @@
 //! arguments (input, `-o`/`--output`, `--runner`) strip one
 //! surrounding quote pair, like `--play` and the runner
 //! positional, so a quoted spelling copied from a script or
-//! task definition names the same file on every surface.
+//! task definition names the same file on every surface;
+//! the key/modifier/bool option values strip one pair too,
+//! so a definition that quotes every value parses whole.
 //! Defaults come from `CompiledExeSettings::default()` (Q+Ctrl abort,
 //! P+Ctrl pause).
 //!
@@ -189,9 +191,27 @@ fn parse_mod(value: &str, flag: &str) -> Result<i32> {
 /// caller (they mean `true`); only the `=value` form reaches here, and
 /// only `true`/`false` (any case) are accepted — `--hideplaybox=1`
 /// errors instead of silently meaning something else.
+/// Strip one surrounding quote pair from a non-path option
+/// value, like the path arguments do: a script or task
+/// definition that quotes every value (`--abortkey '"81"'`,
+/// `--hideplaybox='"true"'`) names the same value here
+/// instead of failing as an unrecognised spelling, and the
+/// quoted-empty spelling becomes the empty value it names.
+/// Surrounding whitespace is trimmed first, as the numeric
+/// and bool parsers already allow it; only one pair goes.
+fn unquote_value(value: &str) -> &str {
+    app::cli::strip_surrounding_quote_pair(OsStr::new(value.trim()))
+        .to_str()
+        .unwrap_or(value)
+}
+
 fn parse_bool_flag(value: &str, flag: &str) -> Result<bool> {
     // Trim like the numeric parsers (`.NET bool.Parse` allows
     // surrounding whitespace): `--hideplaybox=" true "` is accepted.
+    let value = unquote_value(value);
+    if value.trim().is_empty() {
+        bail!("{flag} requires a non-empty value\n{USAGE}");
+    }
     match value.trim().to_ascii_lowercase().as_str() {
         "true" => Ok(true),
         "false" => Ok(false),
@@ -448,7 +468,11 @@ fn parse_args_from(argv: &[OsString], mut args: Args) -> Result<Parsed> {
                     }
                 }
             };
-            if v.is_empty() {
+            // One surrounding quote pair goes, like the path
+            // values: `--abortkey '"81"'` names VK 81 and the
+            // quoted-empty spelling is the empty value.
+            let v = unquote_value(&v).to_string();
+            if v.trim().is_empty() {
                 bail!("{} requires a non-empty value\n{USAGE}", $flag);
             }
             v
@@ -1167,6 +1191,59 @@ mod tests {
         ] {
             assert!(parse(&parts).is_err(), "{parts:?} must be rejected");
         }
+    }
+
+    #[test]
+    fn quoted_non_path_option_values_strip_one_quote_pair() {
+        // Path arguments strip one surrounding quote pair (a
+        // quoted spelling copied from a script or task
+        // definition), but the key/modifier/bool values took
+        // theirs verbatim: `--abortkey '"81"'` failed as an
+        // unrecognised key name and `--hideplaybox='"true"'`
+        // as neither true nor false, while the quoted-empty
+        // spelling got those same misleading errors instead
+        // of the non-empty-value error a bare empty value
+        // gets. Every value-taking option must agree.
+        let a = args_of(
+            parse(&[
+                "in.mcr",
+                "-o",
+                "out.exe",
+                "--abortkey",
+                "\"81\"",
+                "--abortkeymod=\"2\"",
+                "--pausekey",
+                "\"F9\"",
+                "--pausekeymod",
+                "\"0\"",
+                "--hideplaybox=\"true\"",
+                "--blockinput=\"false\"",
+            ])
+            .unwrap(),
+        );
+        assert_eq!(a.settings.abort_play_key, 81);
+        assert_eq!(a.settings.abort_play_key_mod.0, 2);
+        assert_eq!(a.settings.pause_play_key, eng::vk_by_key_name("F9"));
+        assert_eq!(a.settings.pause_play_key_mod.0, 0);
+        assert!(a.settings.hide_play_wnd);
+        assert!(!a.settings.block_input_on_playback);
+        // Quoted-empty is the non-empty-value error, in both
+        // the space and `=value` spellings.
+        for parts in [
+            vec!["in.mcr", "-o", "out.exe", "--abortkey", "\"\""],
+            vec!["in.mcr", "-o", "out.exe", "--abortkeymod=\"\""],
+            vec!["in.mcr", "-o", "out.exe", "--hideplaybox=\"\""],
+        ] {
+            let err = parse(&parts).unwrap_err();
+            assert!(
+                format!("{err:#}").contains("requires a non-empty value"),
+                "{parts:?}: {err:#}"
+            );
+        }
+        // Only ONE pair goes: a double-quoted value stays an
+        // unrecognised spelling, not silently unquoted twice.
+        assert!(parse(&["in.mcr", "-o", "out.exe", "--abortkey", "\"\"81\"\""]).is_err());
+        assert!(parse(&["in.mcr", "-o", "out.exe", "--hideplaybox=\"\"true\"\""]).is_err());
     }
 
     #[test]
