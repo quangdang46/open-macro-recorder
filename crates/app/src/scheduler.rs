@@ -10795,6 +10795,7 @@ fn plist_onetime_boundary(plist: &str) -> Option<NaiveDateTime> {
 // `ProgramArguments`, `StartCalendarInterval`/`StartInterval`, and
 // the absence of a competing `Program`, an extra launch or
 // demand-activation trigger such as `RunAtLoad`/`KeepAlive`/
+// `OnDemand`/`WaitForDebugger`/`LaunchOnlyOnce`/
 // `WatchPaths`/`Sockets`/`LaunchEvents`, or a
 // load restriction that can keep the agent from loading) is
 // drift; a disabled agent is user intent; anything unparseable
@@ -10814,7 +10815,7 @@ const LAUNCHD_PLIST_PROBE_MAX_BYTES: usize = 4 * 1024 * 1024;
 /// [`plist_activation_or_restriction_is_inert`]) is preserved
 /// like a user key, while an activating/restricting spelling is
 /// drift and is dropped.
-const LAUNCHD_OWNED_KEYS: [&str; 19] = [
+const LAUNCHD_OWNED_KEYS: [&str; 22] = [
     "Label",
     "Program",
     "ProgramArguments",
@@ -10828,6 +10829,18 @@ const LAUNCHD_OWNED_KEYS: [&str; 19] = [
     // [`plist_activation_or_restriction_is_inert`]).
     "RunAtLoad",
     "KeepAlive",
+    // Execution control beside the trigger: `OnDemand=false`
+    // is documented as equivalent to `KeepAlive=true` (respawn
+    // after exit; only `true` is inert, the inverted
+    // polarity), `WaitForDebugger=true` launches the job
+    // suspended awaiting a debugger so the macro never
+    // executes, and `LaunchOnlyOnce=true` lets the job run
+    // once only, so a recurring schedule stops after its
+    // first firing. Only the inert spellings are preserved
+    // (see [`plist_activation_or_restriction_is_inert`]).
+    "OnDemand",
+    "WaitForDebugger",
+    "LaunchOnlyOnce",
     // Extra launch triggers: beside the canonical calendar /
     // interval trigger these fire the macro at unscheduled
     // times (a watched path changes, a queue directory becomes
@@ -10967,7 +10980,9 @@ fn plist_last_value<'a>(entries: &'a [PlistEntry], key: &str) -> Option<&'a Plis
 /// advertising/restricting nothing count: `RunAtLoad`/
 /// `KeepAlive` as `false` (a `KeepAlive` condition dict
 /// restarts on the exits it names, so no dict spelling is
-/// proven inert), an empty `Sockets`
+/// proven inert), `OnDemand` as `true` (documented as doing
+/// nothing; `false` is `KeepAlive=true`), `WaitForDebugger`/
+/// `LaunchOnlyOnce` as `false`, an empty `Sockets`
 /// dict, a `MachServices` dict whose entries are all `false`
 /// (an entry must be true or a dict to be advertised), a
 /// `LaunchEvents` dict whose event streams are all empty
@@ -10984,7 +10999,10 @@ fn plist_last_value<'a>(entries: &'a [PlistEntry], key: &str) -> Option<&'a Plis
 /// calendar trigger.
 fn plist_activation_or_restriction_is_inert(key: &str, value: &PlistValue) -> Option<bool> {
     let inert = match key {
-        "RunAtLoad" | "KeepAlive" => matches!(value, PlistValue::Bool(false)),
+        "RunAtLoad" | "KeepAlive" | "WaitForDebugger" | "LaunchOnlyOnce" => {
+            matches!(value, PlistValue::Bool(false))
+        }
+        "OnDemand" => matches!(value, PlistValue::Bool(true)),
         "Sockets" => matches!(value, PlistValue::Dict(dict) if dict.is_empty()),
         "MachServices" => matches!(
             value,
@@ -11055,8 +11073,11 @@ fn plist_owned_matches(entries: &[PlistEntry], canonical: &[PlistEntry]) -> bool
     }
     // Demand activation and load restrictions are drift the
     // same way, unless the spelling is proven inert:
-    // `RunAtLoad` fires it at load/login and `KeepAlive`
-    // respawns it after exit, a
+    // `RunAtLoad` fires it at load/login, `KeepAlive` (and its
+    // `OnDemand=false` alias) respawns it after exit,
+    // `WaitForDebugger` launches it suspended so it never
+    // executes, `LaunchOnlyOnce` stops a recurring schedule
+    // after one firing, a
     // `Sockets`/`MachServices` entry fires the macro on a
     // connection/lookup, a `LaunchEvents` entry on a matching
     // event, and a restricting `LimitLoad*` value
@@ -11156,8 +11177,9 @@ fn plist_calendar_matches(got: &PlistValue, want: &PlistValue) -> bool {
 /// own formatting survive). App-owned keys and `Disabled` are not
 /// preserved — the canonical registration replaces them — except
 /// a sole proven-inert demand-activation/load-restriction entry
-/// (`RunAtLoad=false`, an `Aqua`-only session restriction, an
-/// empty `Sockets` dict): it changes nothing about when the
+/// (`RunAtLoad=false`, `OnDemand=true`, an `Aqua`-only session
+/// restriction, an empty `Sockets` dict): it changes nothing
+/// about when the
 /// macro fires, so healing an unrelated drift must not delete
 /// it. A duplicated
 /// such key is dropped whole, like any duplicated app-owned
@@ -23331,6 +23353,11 @@ mod tests {
         for (name, extra) in [
             ("RunAtLoad false", "<key>RunAtLoad</key><false/>"),
             ("KeepAlive false", "<key>KeepAlive</key><false/>"),
+            // `OnDemand` polarity is inverted: `true` does
+            // nothing, `false` is `KeepAlive=true`.
+            ("OnDemand true", "<key>OnDemand</key><true/>"),
+            ("WaitForDebugger false", "<key>WaitForDebugger</key><false/>"),
+            ("LaunchOnlyOnce false", "<key>LaunchOnlyOnce</key><false/>"),
             ("empty Sockets", "<key>Sockets</key><dict/>"),
             ("empty MachServices", "<key>MachServices</key><dict/>"),
             (
@@ -23470,6 +23497,51 @@ mod tests {
                 canonical.replace(
                     "</dict></plist>",
                     "<key>RunAtLoad</key><integer>1</integer></dict></plist>",
+                ),
+            ),
+            // Execution-control keys beside the trigger:
+            // `OnDemand=false` is documented as equivalent to
+            // `KeepAlive=true` (respawn after exit),
+            // `WaitForDebugger=true` launches the job suspended
+            // awaiting a debugger (the macro never executes),
+            // and `LaunchOnlyOnce=true` lets the job run once
+            // only, so a recurring schedule silently stops
+            // after its first firing. Only the inert spellings
+            // above are exempt; non-boolean spellings are not
+            // proven inert.
+            (
+                "extra OnDemand false",
+                canonical.replace(
+                    "</dict></plist>",
+                    "<key>OnDemand</key><false/></dict></plist>",
+                ),
+            ),
+            (
+                "extra WaitForDebugger",
+                canonical.replace(
+                    "</dict></plist>",
+                    "<key>WaitForDebugger</key><true/></dict></plist>",
+                ),
+            ),
+            (
+                "extra LaunchOnlyOnce",
+                canonical.replace(
+                    "</dict></plist>",
+                    "<key>LaunchOnlyOnce</key><true/></dict></plist>",
+                ),
+            ),
+            (
+                "OnDemand not a bool",
+                canonical.replace(
+                    "</dict></plist>",
+                    "<key>OnDemand</key><integer>0</integer></dict></plist>",
+                ),
+            ),
+            (
+                "WaitForDebugger not a bool",
+                canonical.replace(
+                    "</dict></plist>",
+                    "<key>WaitForDebugger</key><integer>1</integer></dict></plist>",
                 ),
             ),
             // Demand-activation keys fire the macro when a socket
@@ -23752,6 +23824,9 @@ mod tests {
                 "</dict></plist>",
                 "<key>WorkingDirectory</key><string>/tmp</string>\
                  <key>RunAtLoad</key><false/>\
+                 <key>OnDemand</key><true/>\
+                 <key>WaitForDebugger</key><false/>\
+                 <key>LaunchOnlyOnce</key><false/>\
                  <key>LimitLoadToSessionType</key><string>Aqua</string>\
                  <key>LaunchEvents</key><dict>\
                  <key>com.apple.notifyd.matching</key><dict/></dict>\
@@ -23800,6 +23875,15 @@ mod tests {
             "{healed}"
         );
         assert!(healed.contains("<key>RunAtLoad</key><false/>"), "{healed}");
+        assert!(healed.contains("<key>OnDemand</key><true/>"), "{healed}");
+        assert!(
+            healed.contains("<key>WaitForDebugger</key><false/>"),
+            "{healed}"
+        );
+        assert!(
+            healed.contains("<key>LaunchOnlyOnce</key><false/>"),
+            "{healed}"
+        );
         assert!(
             healed.contains(
                 "<key>LimitLoadToSessionType</key><string>Aqua</string>"
@@ -23870,6 +23954,39 @@ mod tests {
         let rehealed = fs::read_to_string(&plist_path).unwrap();
         assert!(!rehealed.contains("RunAtLoad"), "{rehealed}");
         assert!(!rehealed.contains("KeepAlive"), "{rehealed}");
+        assert!(
+            rehealed.contains("<key>WorkingDirectory</key><string>/tmp</string>"),
+            "{rehealed}"
+        );
+        assert_eq!(
+            launchd_plist_drift(rehealed.as_bytes(), &m, &env.exe, None),
+            LaunchdPlistDrift::Match
+        );
+
+        // Activating execution-control spellings alone are
+        // proven drift the same way: `OnDemand=false` respawns
+        // like `KeepAlive=true`, `WaitForDebugger=true` never
+        // executes, and `LaunchOnlyOnce=true` stops the
+        // recurring schedule after one firing — the next write
+        // heals all three away instead of preserving them as
+        // user keys, while the genuine user keys survive.
+        let suspended = rehealed
+            .replace("<key>OnDemand</key><true/>", "<key>OnDemand</key><false/>")
+            .replace(
+                "<key>WaitForDebugger</key><false/>",
+                "<key>WaitForDebugger</key><true/>",
+            )
+            .replace(
+                "<key>LaunchOnlyOnce</key><false/>",
+                "<key>LaunchOnlyOnce</key><true/>",
+            );
+        assert_ne!(suspended, rehealed);
+        fs::write(&plist_path, &suspended).unwrap();
+        store.write_launchd(&m, 14, 30, &env, None, false).unwrap();
+        let rehealed = fs::read_to_string(&plist_path).unwrap();
+        assert!(!rehealed.contains("OnDemand"), "{rehealed}");
+        assert!(!rehealed.contains("WaitForDebugger"), "{rehealed}");
+        assert!(!rehealed.contains("LaunchOnlyOnce"), "{rehealed}");
         assert!(
             rehealed.contains("<key>WorkingDirectory</key><string>/tmp</string>"),
             "{rehealed}"
