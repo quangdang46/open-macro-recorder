@@ -26,6 +26,7 @@ use anyhow::{bail, Context, Result};
 use openrecorder_engine as eng;
 
 pub mod cli;
+pub(crate) mod config_dir;
 pub mod file_assoc;
 mod playback_strip;
 pub(crate) mod runner_prompt;

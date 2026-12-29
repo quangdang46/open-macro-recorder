@@ -5657,7 +5657,7 @@ impl ScheduledMacros {
     fn save_with_lock_timeout(&mut self, lock_timeout: StdDuration) -> io::Result<()> {
         if let Some(dir) = self.store_path.parent() {
             if !dir.as_os_str().is_empty() {
-                fs::create_dir_all(dir)?;
+                crate::config_dir::ensure_app_config_dir(dir)?;
             }
         }
         // Held across the re-read/merge/write below; `None` is
@@ -7921,7 +7921,7 @@ impl ScheduledMacros {
         if let Some(dir) = path.parent() {
             // Before the lock: on Unix the lock flocks this
             // directory, and on Windows the lockfile lives in it.
-            fs::create_dir_all(dir)?;
+            crate::config_dir::ensure_app_config_dir(dir)?;
         }
         // Held across the load-modify-write below; `None` is the
         // unlocked fallback, not a failure. Nothing under the
@@ -7997,6 +7997,13 @@ impl ScheduledMacros {
         map.retain(|k, _| !task_names_same_slot(k, task));
         if map.len() == before {
             return Ok(());
+        }
+        // This removal rewrites/deletes scheduler state in the
+        // config dir: tighten a legacy wide-open one like the
+        // record path does (best-effort; the sidecar exists, so
+        // the parent does too and nothing is created here).
+        if let Some(dir) = path.parent() {
+            let _ = crate::config_dir::ensure_app_config_dir(dir);
         }
         if map.is_empty() {
             // Deleting the file would also destroy a shadowed
@@ -15560,6 +15567,13 @@ fn save_probe_rotation(store_path: &Path, rotation: &[String]) {
         // slot frees up.
         match fs::symlink_metadata(&path) {
             Ok(md) if md.file_type().is_file() || md.file_type().is_symlink() => {
+                // Deleting scheduler state from the config dir:
+                // tighten a legacy wide-open one like the
+                // non-empty save does (best-effort; the sidecar
+                // exists, so nothing is created here).
+                if let Some(dir) = path.parent() {
+                    let _ = crate::config_dir::ensure_app_config_dir(dir);
+                }
                 if !eng::preserve_corrupt_store(&path, eng::StoreShape::Array) {
                     openrecorder_engine::err_line!(
                         "openrecorder: could not preserve probe-rotation sidecar {} \
@@ -15596,7 +15610,7 @@ fn save_probe_rotation(store_path: &Path, rotation: &[String]) {
     match serde_json::to_string(&bounded) {
         Ok(json) => {
             if let Some(dir) = path.parent() {
-                let _ = fs::create_dir_all(dir);
+                let _ = crate::config_dir::ensure_app_config_dir(dir);
             }
             // The result needs no branch here: a failed
             // preserve is recorded for `write_json_atomic`,
@@ -30526,6 +30540,125 @@ mod tests {
         assert_eq!(load_probe_rotation(&store_path), ["rot-5".to_string()]);
         assert!(dir.join("scheduled.probe-rotation.json.bak").exists());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Scheduler writes can be the first write of a launch (a
+    /// schedule registered before any settings save), so they
+    /// must not mint the app config dir group/world-traversable
+    /// or leave a legacy wide-open one that way: the stores
+    /// inside are owner-only, but a traversable dir lets another
+    /// local user enumerate entries and reach anything wider (a
+    /// legacy store, a backup slot, a macro saved there). The
+    /// engine and UI ensures already do this; the scheduler
+    /// store save, applied-marker record and probe-rotation
+    /// save used plain `create_dir_all`. An unrelated
+    /// (user/test-chosen) parent and a symlinked config dir's
+    /// target keep their mode.
+    #[cfg(unix)]
+    #[test]
+    fn scheduler_writes_keep_app_config_dir_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tmpdir("configdir_owner_only");
+        let _ = fs::remove_dir_all(&root);
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+
+        // Fresh store save: config dir created owner-only.
+        let fresh = root.join("fresh").join("OpenMacroRecorder");
+        ScheduledMacros::at_path(fresh.join("scheduled.json"))
+            .save()
+            .unwrap();
+        assert_eq!(mode(&fresh), 0o700, "fresh config dir must be owner-only");
+
+        // Legacy wide-open: tightened on store save.
+        let legacy = root.join("legacy").join("OpenMacroRecorder");
+        fs::create_dir_all(&legacy).unwrap();
+        fs::set_permissions(&legacy, fs::Permissions::from_mode(0o755)).unwrap();
+        ScheduledMacros::at_path(legacy.join("scheduled.json"))
+            .save()
+            .unwrap();
+        assert_eq!(mode(&legacy), 0o700, "legacy config dir must be tightened");
+
+        // Applied-marker record as the first write: fresh
+        // owner-only, legacy tightened.
+        let marker_fresh = root.join("marker-fresh").join("OpenMacroRecorder");
+        ScheduledMacros::at_path(marker_fresh.join("scheduled.json"))
+            .record_applied_marker("a.mcr - Macro", "spec")
+            .unwrap();
+        assert_eq!(mode(&marker_fresh), 0o700);
+        let marker_legacy = root.join("marker-legacy").join("OpenMacroRecorder");
+        fs::create_dir_all(&marker_legacy).unwrap();
+        fs::set_permissions(&marker_legacy, fs::Permissions::from_mode(0o755)).unwrap();
+        ScheduledMacros::at_path(marker_legacy.join("scheduled.json"))
+            .record_applied_marker("a.mcr - Macro", "spec")
+            .unwrap();
+        assert_eq!(mode(&marker_legacy), 0o700);
+
+        // Probe-rotation save as the first write.
+        let probe_fresh = root.join("probe-fresh").join("OpenMacroRecorder");
+        save_probe_rotation(
+            &probe_fresh.join("scheduled.json"),
+            &["a.mcr".to_string()],
+        );
+        assert_eq!(mode(&probe_fresh), 0o700);
+        let probe_legacy = root.join("probe-legacy").join("OpenMacroRecorder");
+        fs::create_dir_all(&probe_legacy).unwrap();
+        fs::set_permissions(&probe_legacy, fs::Permissions::from_mode(0o755)).unwrap();
+        save_probe_rotation(
+            &probe_legacy.join("scheduled.json"),
+            &["a.mcr".to_string()],
+        );
+        assert_eq!(mode(&probe_legacy), 0o700);
+
+        // Marker removal and probe-rotation empty-delete write
+        // state into an existing legacy dir: tightened too.
+        let remove_legacy = root.join("remove-legacy").join("OpenMacroRecorder");
+        fs::create_dir_all(&remove_legacy).unwrap();
+        fs::write(
+            remove_legacy.join("scheduled.applied.json"),
+            r#"{"a.mcr - Macro":"spec"}"#,
+        )
+        .unwrap();
+        fs::set_permissions(&remove_legacy, fs::Permissions::from_mode(0o755)).unwrap();
+        ScheduledMacros::at_path(remove_legacy.join("scheduled.json"))
+            .remove_applied_marker("a.mcr - Macro")
+            .unwrap();
+        assert_eq!(mode(&remove_legacy), 0o700);
+        let probe_empty = root.join("probe-empty").join("OpenMacroRecorder");
+        fs::create_dir_all(&probe_empty).unwrap();
+        fs::write(
+            probe_empty.join("scheduled.probe-rotation.json"),
+            r#"["a.mcr"]"#,
+        )
+        .unwrap();
+        fs::set_permissions(&probe_empty, fs::Permissions::from_mode(0o755)).unwrap();
+        save_probe_rotation(&probe_empty.join("scheduled.json"), &[]);
+        assert_eq!(mode(&probe_empty), 0o700);
+        assert!(!probe_empty
+            .join("scheduled.probe-rotation.json")
+            .exists());
+
+        // Symlinked config dir: target never chmod-ed.
+        let target = root.join("elsewhere");
+        fs::create_dir_all(&target).unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
+        let link_parent = root.join("link");
+        fs::create_dir_all(&link_parent).unwrap();
+        let link = link_parent.join("OpenMacroRecorder");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        ScheduledMacros::at_path(link.join("scheduled.json"))
+            .save()
+            .unwrap();
+        assert_eq!(mode(&target), 0o755, "symlink target keeps its mode");
+
+        // Unrelated parent: created, never chmod-ed.
+        let other = root.join("user-chosen");
+        fs::create_dir_all(&other).unwrap();
+        fs::set_permissions(&other, fs::Permissions::from_mode(0o755)).unwrap();
+        ScheduledMacros::at_path(other.join("scheduled.json"))
+            .save()
+            .unwrap();
+        assert_eq!(mode(&other), 0o755, "unrelated dir keeps its mode");
+        let _ = fs::remove_dir_all(&root);
     }
 
     /// The rotation sidecar is a regenerable cache in a

@@ -1716,47 +1716,59 @@ pub fn absolute_base_dir(dir: Option<PathBuf>) -> Option<PathBuf> {
 /// Create the app config directory (or a store/lock directory
 /// handed to the `*_to`/`*_in` seams, which production always
 /// roots at [`config_dir`]) owner-only on unix, tightening a
-/// wide-open one an older build left behind.
-///
-/// The stores inside are already owner-only, but the directory
-/// itself was created `0755` under a typical umask: another
-/// local user could enumerate its entries and reach anything
-/// whose own mode is wider — a legacy store, a backup slot, a
-/// macro saved there. A directory this call creates is `0700`
-/// (missing ancestors keep the default mode; only the leaf is
-/// the app's). An existing directory is tightened best-effort
-/// only when it is recognisably the app's own — leaf name
-/// [`APP_DIR_NAME`], a real directory (never chmod through a
-/// symlink: a dotfiles-managed config dir keeps its target's
-/// mode), owned by the effective user — and the chmod goes
-/// through an opened fd whose identity is re-checked against
-/// the named entry, so a swap between the check and the chmod
-/// cannot redirect it. Owner bits are preserved, so a
-/// read-only config dir stays read-only. An unrelated existing
-/// directory is never chmod-ed. Tightening failure is ignored:
-/// it must never turn a save or a lock acquire into an error.
-/// Off unix this is plain `create_dir_all`, as before.
+/// wide-open one an older build left behind. See
+/// [`ensure_owner_only_dir`].
 pub(crate) fn ensure_config_dir(dir: &Path) -> io::Result<()> {
+    ensure_owner_only_dir(dir, &[APP_DIR_NAME])
+}
+
+/// Create `dir` owner-only on unix, tightening a wide-open one
+/// an older build left behind.
+///
+/// The stores/markers inside such a directory are already
+/// owner-only, but the directory itself was created `0755`
+/// under a typical umask: another local user could enumerate
+/// its entries and reach anything whose own mode is wider — a
+/// legacy store, a backup slot, a macro saved there, the trial
+/// marker. A directory this call creates is `0700` (missing
+/// ancestors are capped at `0755`, never group/world-writable
+/// even under a loose umask, so another user cannot delete the
+/// leaf out from under us). An existing directory is tightened
+/// best-effort only when it is recognisably the app's own —
+/// leaf name in `owned_leaf_names`, a real directory (never
+/// chmod through a symlink: a dotfiles-managed config dir
+/// keeps its target's mode), owned by the effective user — and
+/// the chmod goes through an opened fd whose identity is
+/// re-checked against the named entry, so a swap between the
+/// check and the chmod cannot redirect it. Owner bits are
+/// preserved, so a read-only directory stays read-only. An
+/// unrelated existing directory is never chmod-ed. Tightening
+/// failure is ignored: it must never turn a save or a lock
+/// acquire into an error. Off unix this is plain
+/// `create_dir_all`, as before.
+pub(crate) fn ensure_owner_only_dir(dir: &Path, owned_leaf_names: &[&str]) -> io::Result<()> {
     match fs::symlink_metadata(dir) {
         Ok(md) if md.file_type().is_dir() => {
-            tighten_config_dir_mode(dir, &md);
+            tighten_owner_only_dir_mode(dir, &md, owned_leaf_names);
             Ok(())
         }
         // Symlink (followed, as `create_dir_all` always did),
         // regular file, FIFO, …: keep the old behaviour and
         // its errors exactly.
         Ok(_) => fs::create_dir_all(dir),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => create_config_dir(dir),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            create_owner_only_dir(dir, owned_leaf_names)
+        }
         Err(e) => Err(e),
     }
 }
 
-/// Create `dir` and any missing ancestors: ancestors at the
-/// default mode, the leaf owner-only on unix. A concurrent
-/// creator winning the race for the leaf leaves an existing
-/// directory behind, which then goes through the same
-/// best-effort tightening as a legacy one.
-fn create_config_dir(dir: &Path) -> io::Result<()> {
+/// Create `dir` and any missing ancestors: ancestors capped at
+/// `0755` on unix, the leaf owner-only. A concurrent creator
+/// winning the race for the leaf leaves an existing directory
+/// behind, which then goes through the same best-effort
+/// tightening as a legacy one.
+fn create_owner_only_dir(dir: &Path, owned_leaf_names: &[&str]) -> io::Result<()> {
     let mut missing: Vec<&Path> = Vec::new();
     let mut cursor = Some(dir);
     while let Some(path) = cursor {
@@ -1772,9 +1784,9 @@ fn create_config_dir(dir: &Path) -> io::Result<()> {
         #[cfg_attr(not(unix), allow(unused_mut))]
         let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
-        if is_leaf {
+        {
             use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
+            builder.mode(if is_leaf { 0o700 } else { 0o755 });
         }
         match builder.create(path) {
             Ok(()) => {}
@@ -1785,7 +1797,7 @@ fn create_config_dir(dir: &Path) -> io::Result<()> {
                 if is_leaf {
                     if let Ok(md) = fs::symlink_metadata(path) {
                         if md.file_type().is_dir() {
-                            tighten_config_dir_mode(path, &md);
+                            tighten_owner_only_dir_mode(path, &md, owned_leaf_names);
                         }
                     }
                 }
@@ -1797,12 +1809,16 @@ fn create_config_dir(dir: &Path) -> io::Result<()> {
 }
 
 /// Best-effort strip of group/other access from an existing
-/// config directory; see [`ensure_config_dir`] for the guards.
-fn tighten_config_dir_mode(dir: &Path, named: &fs::Metadata) {
+/// app-owned directory; see [`ensure_owner_only_dir`] for the
+/// guards.
+fn tighten_owner_only_dir_mode(dir: &Path, named: &fs::Metadata, owned_leaf_names: &[&str]) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        if dir.file_name() != Some(OsStr::new(APP_DIR_NAME)) {
+        let Some(leaf) = dir.file_name() else {
+            return;
+        };
+        if !owned_leaf_names.iter().any(|name| leaf == OsStr::new(name)) {
             return;
         }
         // SAFETY: geteuid has no preconditions.
@@ -1832,7 +1848,7 @@ fn tighten_config_dir_mode(dir: &Path, named: &fs::Metadata) {
     }
     #[cfg(not(unix))]
     {
-        let _ = (dir, named);
+        let _ = (dir, named, owned_leaf_names);
     }
 }
 
