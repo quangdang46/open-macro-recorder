@@ -1516,23 +1516,40 @@ fn compile_commands_inner(
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     eng::sweep_orphan_tmp_files_for(&effective_output, sweep_now);
-    if compile_output_name_is_long(&effective_output) {
-        // Long-name outputs use the short tmp base (see
-        // `create_compile_tmp`), whose orphans the sweep above
-        // cannot match — sweep that base in the same directory too.
-        // The stale-stamp + stale-mtime guards still protect a
-        // concurrent compile's live tmp.
-        if let Some(dir) = effective_output.parent() {
-            let dir = if dir.as_os_str().is_empty() {
-                Path::new(".")
-            } else {
-                dir
-            };
-            eng::sweep_orphan_tmp_files_for(&dir.join(COMPILE_TMP_SHORT_BASE), sweep_now);
-        }
+    // Long-name outputs use the short tmp base (see
+    // `create_compile_tmp`), whose orphans the sweep above cannot
+    // match. That base names no output, so sweep it on EVERY
+    // compile in the directory, not only long-named ones: an
+    // orphan left by a killed long-name compile otherwise stayed
+    // in the user's directory forever once the next compile there
+    // used a short name. The sweep's stale-stamp + stale-mtime +
+    // dead-pid guards still protect a concurrent compile's live
+    // tmp, and the base is unambiguously this app's own staging
+    // shape, so no other file can be reached.
+    if let Some(dir) = effective_output.parent() {
+        let dir = if dir.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            dir
+        };
+        eng::sweep_orphan_tmp_files_for(&dir.join(COMPILE_TMP_SHORT_BASE), sweep_now);
     }
+    // Declared before the tmp file handle so the handle drops
+    // first on unwind and the guard's removal never races an
+    // open file (Windows).
+    let mut tmp_guard = CompileTmpGuard::new_empty();
     let (tmp, mut tmp_file) = create_compile_tmp(&effective_output)
         .with_context(|| format!("cannot write {}", bounded_path_line(output)))?;
+    // RAII cleanup for every exit between creation and the rename
+    // — errors AND panic unwind. The error paths used to remove
+    // the tmp by hand, but a panic (in the attribute copy, a
+    // guard, the rename) orphaned it in the user's directory,
+    // possibly already widened past owner-only with the macro
+    // payload inside; the sweep above cannot reclaim it until it
+    // is an hour stale, its pid is foreign and dead, and the same
+    // output is compiled again. A hard kill still orphans it —
+    // only the sweep can reclaim that, on its stated terms.
+    tmp_guard.arm(tmp.clone());
     // Permissions of a previous output, captured before the rename
     // replaces it: recompiling must not widen them (see the mode
     // computation in the write closure below).
@@ -1585,7 +1602,7 @@ fn compile_commands_inner(
     })();
     drop(tmp_file);
     if let Err(e) = write_result {
-        let _ = std::fs::remove_file(&tmp);
+        // `tmp_guard` removes the tmp on return.
         return Err(e).with_context(|| format!("cannot write {}", bounded_path_line(output)));
     }
     // Re-check immediately before the rename: the guards above
@@ -1607,10 +1624,8 @@ fn compile_commands_inner(
         .and_then(|()| expectation.verify(output))
     {
         Ok((_, no_replace)) => no_replace,
-        Err(e) => {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(e);
-        }
+        // `tmp_guard` removes the tmp on return.
+        Err(e) => return Err(e),
     };
     // `std::fs::rename` maps to MoveFileExW(REPLACE_EXISTING|COPY_ALLOWED|
     // WRITE_THROUGH) on Windows — it DOES replace an existing file
@@ -1627,7 +1642,7 @@ fn compile_commands_inner(
         std::fs::rename(&tmp, &effective_output)
     };
     if let Err(e) = rename_result {
-        let _ = std::fs::remove_file(&tmp);
+        // `tmp_guard` removes the tmp on return.
         if no_replace && e.kind() == std::io::ErrorKind::AlreadyExists {
             bail!(
                 "output already exists: {} — it appeared after \
@@ -1638,6 +1653,8 @@ fn compile_commands_inner(
         }
         return Err(e).with_context(|| format!("cannot write {}", bounded_path_line(output)));
     }
+    // The tmp IS the output now; the guard must not remove it.
+    tmp_guard.disarm();
     sync_parent_dir(&effective_output);
 
     Ok(CompileReport {
@@ -1970,6 +1987,42 @@ fn compile_output_name_is_long(output: &Path) -> bool {
     output
         .file_name()
         .is_some_and(|n| n.as_encoded_bytes().len() > COMPILE_TMP_LONG_NAME)
+}
+
+/// RAII cleanup for the compile tmp: removes it on drop — error
+/// return or panic unwind alike — unless disarmed after the
+/// rename lands it on the output. Best-effort: a failed removal
+/// leaves the orphan for the stale sweep, exactly as the manual
+/// removals this replaces did.
+struct CompileTmpGuard {
+    path: Option<std::path::PathBuf>,
+}
+
+impl CompileTmpGuard {
+    #[cfg(test)]
+    fn new(path: std::path::PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn new_empty() -> Self {
+        Self { path: None }
+    }
+
+    fn arm(&mut self, path: std::path::PathBuf) {
+        self.path = Some(path);
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for CompileTmpGuard {
+    fn drop(&mut self) {
+        if let Some(path) = &self.path {
+            let _ = std::fs::remove_file(path);
+        }
+    }
 }
 
 /// Create the compile tmp sibling exclusively: unique name (pid +
@@ -5560,6 +5613,116 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
             .collect();
         assert!(litter.is_empty(), "tmp litter: {litter:?}");
+        std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    /// A compile killed mid-write orphans its tmp. The next compile
+    /// to the same output sweeps a stale orphan of that output, but
+    /// a long-name compile's orphan carries the short
+    /// `.omr-compile` base, which names no output: sweeping it only
+    /// when the NEXT output is also long-named left it in the
+    /// user's directory forever once they compiled a short name
+    /// there instead. The short base is unambiguously this app's
+    /// own staging shape, so every compile sweeps it in the output
+    /// directory — still only when stale-stamped, stale-mtime and
+    /// foreign-dead-pid, so a concurrent compile's live tmp and
+    /// another output's orphan are left alone.
+    #[cfg(unix)]
+    #[test]
+    fn compile_sweeps_stale_short_base_orphan_for_short_output() {
+        let tmp = std::env::temp_dir().join(format!("or_compile_sweep_{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let runner = fake_runner_template(&tmp);
+        // A reaped child's pid: foreign and dead, so only the
+        // age/mtime guards decide.
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let dead_pid = child.id();
+        child.wait().unwrap();
+        let now = std::time::SystemTime::now();
+        let now_nanos = now
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let stale_nanos = now_nanos - 2 * 3_600_000_000_000;
+        let plant = |name: String, mtime: std::time::SystemTime| {
+            let path = tmp.join(name);
+            let file = std::fs::File::create(&path).unwrap();
+            file.set_modified(mtime).unwrap();
+            drop(file);
+            path
+        };
+        let stale_short = plant(
+            format!("{COMPILE_TMP_SHORT_BASE}.tmp.{dead_pid}.0.{stale_nanos}"),
+            now - std::time::Duration::from_secs(2 * 3600),
+        );
+        let fresh_short = plant(
+            format!("{COMPILE_TMP_SHORT_BASE}.tmp.{dead_pid}.1.{now_nanos}"),
+            now,
+        );
+        let stale_other = plant(
+            format!("other.exe.tmp.{dead_pid}.0.{stale_nanos}"),
+            now - std::time::Duration::from_secs(2 * 3600),
+        );
+        let out = tmp.join("out.exe");
+        let commands = eng::mcr::parse_commands("DELAY : 1\n").unwrap();
+        compile_commands(
+            &commands,
+            &out,
+            &runner,
+            &eng::CompiledExeSettings::default(),
+            true,
+        )
+        .unwrap();
+        assert!(
+            !stale_short.exists(),
+            "stale short-base orphan must be swept by any compile in its directory"
+        );
+        assert!(fresh_short.exists(), "fresh tmp may be a live compile's");
+        assert!(
+            stale_other.exists(),
+            "another output's orphan is not this compile's to sweep"
+        );
+        std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    /// The compile tmp must not survive a panic between creation
+    /// and the rename: the manual error-path removals never ran
+    /// on unwind, orphaning a possibly already-widened copy of
+    /// the macro payload in the user's directory, where the
+    /// stale sweep could not reclaim it for an hour (and never
+    /// in the same process, whose pid the sweep skips). The
+    /// guard removes it on drop; disarming after the rename
+    /// keeps the landed output.
+    #[test]
+    fn compile_tmp_guard_removes_on_panic_drop_and_keeps_when_disarmed() {
+        let tmp = std::env::temp_dir().join(format!("or_compile_guard_{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let out = tmp.join("out.exe");
+
+        // Panic unwind past the guard.
+        let (panicked_tmp, file) = create_compile_tmp(&out).unwrap();
+        drop(file);
+        let guard_path = panicked_tmp.clone();
+        let result = std::panic::catch_unwind(move || {
+            let _guard = CompileTmpGuard::new(guard_path);
+            panic!("simulated compile panic");
+        });
+        assert!(result.is_err());
+        assert!(!panicked_tmp.exists(), "panic orphaned the compile tmp");
+
+        // Plain drop (the error-return shape).
+        let (dropped_tmp, file) = create_compile_tmp(&out).unwrap();
+        drop(file);
+        drop(CompileTmpGuard::new(dropped_tmp.clone()));
+        assert!(!dropped_tmp.exists());
+
+        // Disarmed (the landed-output shape).
+        let (kept_tmp, file) = create_compile_tmp(&out).unwrap();
+        drop(file);
+        let mut guard = CompileTmpGuard::new(kept_tmp.clone());
+        guard.disarm();
+        drop(guard);
+        assert!(kept_tmp.exists());
         std::fs::remove_dir_all(&tmp).ok();
     }
 
