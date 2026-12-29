@@ -7,6 +7,24 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-29 (merged head
+  61417933, targeted `-j1` flock on merged head: engine
+  mcr_roundtrip_losses 14/0, ui keyboard 11/0 Xvfb;
+  broader ui dialogs_edit 251 passed / 3 failed, all 3
+  the known VM libxkbcommon-x11 load failure; both
+  slices fail-first): caption/process/clipboard values
+  over 512 chars ending in overlapping separator
+  "... : :" corrupted on save because the writer
+  encoding search was skipped past 512; long values now
+  try literal and right-greedy encodings, each used only
+  when parse-back reloads exact. Keyboard edit dialog
+  rejected event-name case variants (`keyup`, `KEYDOWN`,
+  `systemkeydown`) the engine loads exact; validator now
+  matches case-insensitively, unknown names still reject.
+  Residuals: bare literal " :: " and long shapes needing
+  other encodings keep standard encoding, culture strip
+  not simulated, DOC-20, maintainer decisions,
+  glyph/halftone oracle.
+- Two more audit slices merged 2026-12-29 (merged head
   0011a508, targeted green `-j1` flock on merged head:
   engine mcr_roundtrip_losses 13/0, ui dialogs_edit
   253/0 under Xvfb; both slices fail-first): window/
