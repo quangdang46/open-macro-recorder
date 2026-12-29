@@ -838,6 +838,72 @@ fn sync_dir_chain(dir: &Path, ceiling: Option<&Path>, sync_dir: &mut dyn FnMut(&
     }
 }
 
+/// Open an already-existing marker for the best-effort sync,
+/// stripping its group/other permission bits on unix first.
+///
+/// Only fresh markers were created `0600`; a marker an older
+/// build left `0644`/`0666` kept that mode forever, so wherever
+/// the leaf directory could not be tightened (a symlinked leaf
+/// keeps its target's mode) another local user could still
+/// reach — and with `0666`, write — the marker whose
+/// timestamps are the trial state. The tightening mirrors the
+/// leaf directory's guards: best-effort, owner bits preserved
+/// (a read-only marker stays read-only), and only for a real
+/// regular file owned by the effective user — never through a
+/// symlink and never a hard-linked marker, whose other name is
+/// not ours to chmod. The chmod goes through the opened fd,
+/// whose identity is re-checked against the named entry, so a
+/// swap between the check and the chmod cannot redirect it;
+/// `O_NONBLOCK` keeps a swap to a FIFO from blocking the open
+/// (the caller already proved a regular file, but only a
+/// moment ago). A marker with no owner read/write bit cannot
+/// be opened and so is left as-is. Content and timestamps are
+/// untouched: neither open mode truncates, and chmod moves
+/// neither mtime nor birth time.
+fn open_existing_trial_marker(target: &Path) -> Option<fs::File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+        let open = |write: bool| {
+            let mut opts = fs::OpenOptions::new();
+            if write {
+                opts.write(true);
+            } else {
+                opts.read(true);
+            }
+            opts.custom_flags(libc::O_NONBLOCK).open(target)
+        };
+        // Read first (the historical sync open); a write-only
+        // marker still opens for the sync and the tightening.
+        let opened = open(false).or_else(|_| open(true)).ok()?;
+        if let Ok(named) = fs::symlink_metadata(target) {
+            // SAFETY: geteuid has no preconditions.
+            if named.file_type().is_file()
+                && named.uid() == unsafe { libc::geteuid() }
+                && named.nlink() == 1
+            {
+                if let Ok(current) = opened.metadata() {
+                    if current.dev() == named.dev()
+                        && current.ino() == named.ino()
+                        && current.uid() == named.uid()
+                    {
+                        let mode = current.permissions().mode() & 0o777;
+                        if mode & 0o077 != 0 {
+                            let _ =
+                                opened.set_permissions(fs::Permissions::from_mode(mode & 0o700));
+                        }
+                    }
+                }
+            }
+        }
+        Some(opened)
+    }
+    #[cfg(not(unix))]
+    {
+        fs::File::open(target).ok()
+    }
+}
+
 /// Make the trial marker at `file` (inside `dir`) exist durably.
 ///
 /// The marker's creation timestamps ARE the trial state, so
@@ -876,8 +942,9 @@ fn sync_dir_chain(dir: &Path, ceiling: Option<&Path>, sync_dir: &mut dyn FnMut(&
 ///   — never group/world-writable, since a world-writable
 ///   marker directory would let another local user delete the
 ///   marker and restart the trial, and a traversable one lets
-///   them reach it. A pre-existing marker keeps its
-///   permissions (it is never rewritten); a pre-existing
+///   them reach it. A pre-existing marker is never rewritten,
+///   but its group/other bits are stripped best-effort (see
+///   [`open_existing_trial_marker`]), as a pre-existing
 ///   app-owned leaf directory is tightened best-effort.
 fn ensure_trial_marker(dir: &Path, file: &Path, ceiling: Option<&Path>) -> io::Result<()> {
     ensure_trial_marker_with(
@@ -933,9 +1000,9 @@ fn ensure_trial_marker_with(
                 match fs::metadata(&target) {
                     Ok(md) if md.is_file() => {
                         // Existing marker (or the race winner's):
-                        // never rewrite it; just make it durable
-                        // best-effort.
-                        if let Ok(existing) = fs::File::open(&target) {
+                        // never rewrite it; tighten its mode and
+                        // make it durable, both best-effort.
+                        if let Some(existing) = open_existing_trial_marker(&target) {
                             let _ = sync_file(&existing);
                         }
                         sync_dir_chain(dir, ceiling, sync_dir);
@@ -2232,6 +2299,78 @@ mod tests {
         let left = trial_days_left_in(&unrelated, 40, Local::now().naive_local());
         assert!((39..=40).contains(&left), "left={left}");
         assert_eq!(mode(&unrelated), 0o755, "unrelated dir was chmod-ed");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn existing_trial_marker_mode_is_tightened_without_moving_trial_start() {
+        // A marker an older build created `0644`/`0666` stays
+        // group/world-accessible forever: only fresh markers
+        // are created `0600`, and the existing-marker path
+        // never rewrites it. Where the leaf cannot be
+        // tightened (a symlinked leaf keeps its target's mode)
+        // another local user can still reach and write the
+        // marker. An existing regular marker owned by us must
+        // lose its group/other bits best-effort, without
+        // touching its content or the timestamps that are the
+        // trial start — and never through a symlink or a
+        // hard link, whose other name is not ours to chmod.
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let base = trial_test_dir("existing-marker-mode");
+
+        let dir = base.join("legacy").join(TRIAL_APP_GUID);
+        fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join(TRIAL_MARKER_NAME);
+        fs::write(&marker, "existing marker").unwrap();
+        fs::set_permissions(&marker, fs::Permissions::from_mode(0o666)).unwrap();
+        let mtime_before = fs::metadata(&marker).unwrap().modified().unwrap();
+        let left = trial_days_left_in(&dir, 40, Local::now().naive_local());
+        assert!((39..=40).contains(&left), "left={left}");
+        assert_eq!(mode(&marker), 0o600, "existing marker not tightened");
+        assert_eq!(fs::read_to_string(&marker).unwrap(), "existing marker");
+        assert_eq!(
+            fs::metadata(&marker).unwrap().modified().unwrap(),
+            mtime_before,
+            "tightening moved the trial start"
+        );
+
+        // Owner bits are preserved, as with the leaf directory:
+        // a read-only marker stays read-only.
+        let ro_dir = base.join("read-only").join(TRIAL_DIR_NAME);
+        fs::create_dir_all(&ro_dir).unwrap();
+        let ro_marker = ro_dir.join(TRIAL_MARKER_NAME);
+        fs::write(&ro_marker, "existing marker").unwrap();
+        fs::set_permissions(&ro_marker, fs::Permissions::from_mode(0o444)).unwrap();
+        let left = trial_days_left_in(&ro_dir, 40, Local::now().naive_local());
+        assert!((39..=40).contains(&left), "left={left}");
+        assert_eq!(mode(&ro_marker), 0o400, "owner bits not preserved");
+
+        // A symlinked marker keeps its target's mode, exactly
+        // like a symlinked leaf directory.
+        let target = base.join("shared-marker.ini");
+        fs::write(&target, "existing marker").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o666)).unwrap();
+        let link_dir = base.join("linked").join(TRIAL_APP_GUID);
+        fs::create_dir_all(&link_dir).unwrap();
+        std::os::unix::fs::symlink(&target, link_dir.join(TRIAL_MARKER_NAME)).unwrap();
+        let left = trial_days_left_in(&link_dir, 40, Local::now().naive_local());
+        assert!((39..=40).contains(&left), "left={left}");
+        assert_eq!(mode(&target), 0o666, "symlink target was chmod-ed");
+
+        // A hard-linked marker's other name is not ours to
+        // chmod either.
+        let hard_dir = base.join("hard").join(TRIAL_APP_GUID);
+        fs::create_dir_all(&hard_dir).unwrap();
+        let hard_marker = hard_dir.join(TRIAL_MARKER_NAME);
+        fs::write(&hard_marker, "existing marker").unwrap();
+        fs::hard_link(&hard_marker, base.join("marker-alias.ini")).unwrap();
+        fs::set_permissions(&hard_marker, fs::Permissions::from_mode(0o666)).unwrap();
+        let left = trial_days_left_in(&hard_dir, 40, Local::now().naive_local());
+        assert!((39..=40).contains(&left), "left={left}");
+        assert_eq!(mode(&hard_marker), 0o666, "hard-linked marker was chmod-ed");
 
         let _ = fs::remove_dir_all(&base);
     }
