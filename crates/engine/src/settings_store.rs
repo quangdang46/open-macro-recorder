@@ -1713,6 +1713,129 @@ pub fn absolute_base_dir(dir: Option<PathBuf>) -> Option<PathBuf> {
     dir.filter(|dir| dir.is_absolute())
 }
 
+/// Create the app config directory (or a store/lock directory
+/// handed to the `*_to`/`*_in` seams, which production always
+/// roots at [`config_dir`]) owner-only on unix, tightening a
+/// wide-open one an older build left behind.
+///
+/// The stores inside are already owner-only, but the directory
+/// itself was created `0755` under a typical umask: another
+/// local user could enumerate its entries and reach anything
+/// whose own mode is wider — a legacy store, a backup slot, a
+/// macro saved there. A directory this call creates is `0700`
+/// (missing ancestors keep the default mode; only the leaf is
+/// the app's). An existing directory is tightened best-effort
+/// only when it is recognisably the app's own — leaf name
+/// [`APP_DIR_NAME`], a real directory (never chmod through a
+/// symlink: a dotfiles-managed config dir keeps its target's
+/// mode), owned by the effective user — and the chmod goes
+/// through an opened fd whose identity is re-checked against
+/// the named entry, so a swap between the check and the chmod
+/// cannot redirect it. Owner bits are preserved, so a
+/// read-only config dir stays read-only. An unrelated existing
+/// directory is never chmod-ed. Tightening failure is ignored:
+/// it must never turn a save or a lock acquire into an error.
+/// Off unix this is plain `create_dir_all`, as before.
+pub(crate) fn ensure_config_dir(dir: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(dir) {
+        Ok(md) if md.file_type().is_dir() => {
+            tighten_config_dir_mode(dir, &md);
+            Ok(())
+        }
+        // Symlink (followed, as `create_dir_all` always did),
+        // regular file, FIFO, …: keep the old behaviour and
+        // its errors exactly.
+        Ok(_) => fs::create_dir_all(dir),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => create_config_dir(dir),
+        Err(e) => Err(e),
+    }
+}
+
+/// Create `dir` and any missing ancestors: ancestors at the
+/// default mode, the leaf owner-only on unix. A concurrent
+/// creator winning the race for the leaf leaves an existing
+/// directory behind, which then goes through the same
+/// best-effort tightening as a legacy one.
+fn create_config_dir(dir: &Path) -> io::Result<()> {
+    let mut missing: Vec<&Path> = Vec::new();
+    let mut cursor = Some(dir);
+    while let Some(path) = cursor {
+        if path.as_os_str().is_empty() || fs::symlink_metadata(path).is_ok() {
+            break;
+        }
+        missing.push(path);
+        cursor = path.parent();
+    }
+    // `missing` is leaf-first; create root-first, leaf last.
+    for (index, path) in missing.iter().rev().enumerate() {
+        let is_leaf = index + 1 == missing.len();
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        if is_leaf {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(path) {
+            Ok(()) => {}
+            // Another creator got there first (or an ancestor
+            // is a symlink to a directory): fine as long as a
+            // directory is there now.
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && path.is_dir() => {
+                if is_leaf {
+                    if let Ok(md) = fs::symlink_metadata(path) {
+                        if md.file_type().is_dir() {
+                            tighten_config_dir_mode(path, &md);
+                        }
+                    }
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// Best-effort strip of group/other access from an existing
+/// config directory; see [`ensure_config_dir`] for the guards.
+fn tighten_config_dir_mode(dir: &Path, named: &fs::Metadata) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if dir.file_name() != Some(OsStr::new(APP_DIR_NAME)) {
+            return;
+        }
+        // SAFETY: geteuid has no preconditions.
+        if named.uid() != unsafe { libc::geteuid() } {
+            return;
+        }
+        let mode = named.permissions().mode() & 0o777;
+        if mode & 0o077 == 0 {
+            return;
+        }
+        let Ok(opened) = fs::File::open(dir) else {
+            return;
+        };
+        let Ok(current) = opened.metadata() else {
+            return;
+        };
+        if current.dev() != named.dev()
+            || current.ino() != named.ino()
+            || current.uid() != named.uid()
+        {
+            return;
+        }
+        let current_mode = current.permissions().mode() & 0o777;
+        if current_mode & 0o077 != 0 {
+            let _ = opened.set_permissions(fs::Permissions::from_mode(current_mode & 0o700));
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (dir, named);
+    }
+}
+
 pub fn settings_path() -> Option<PathBuf> {
     config_dir().map(|d| d.join(SETTINGS_FILE))
 }
@@ -7033,7 +7156,7 @@ impl Drop for SettingsSaveLock {
 /// changed keys (or vice versa).
 pub fn save_settings_to(path: &Path, settings: &Settings) -> io::Result<()> {
     if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir)?;
+        ensure_config_dir(dir)?;
     }
     preserve_store_before_save(path, StoreShape::Object, settings_document_is_lossy);
     let _save_lock = acquire_settings_save_lock(path);
@@ -7847,7 +7970,7 @@ fn write_recent_files_to_within_mode(
     whole_list: bool,
 ) -> io::Result<Vec<PathBuf>> {
     if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir)?;
+        ensure_config_dir(dir)?;
     }
     let _save_lock = acquire_settings_save_lock(path);
     // Same preserve step as `preserve_store_before_save`, but the
@@ -9036,7 +9159,7 @@ pub fn export_windows_license(_record: &LicenseRecord) {}
 /// this one just read, or vice versa.
 pub fn save_license_to(path: &Path, record: &LicenseRecord) -> io::Result<()> {
     if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir)?;
+        ensure_config_dir(dir)?;
     }
     preserve_store_before_save(path, StoreShape::Object, license_document_is_lossy);
     let _save_lock = acquire_settings_save_lock(path);
@@ -9527,6 +9650,67 @@ mod tests {
         let absolute = std::env::temp_dir().join("OpenMacroRecorder");
         assert!(absolute.is_absolute());
         assert_eq!(absolute_base_dir(Some(absolute.clone())), Some(absolute));
+    }
+
+    /// The config directory itself must be owner-only on unix.
+    /// The stores inside it are already owner-only, but a
+    /// group/world-traversable directory still lets another
+    /// local user enumerate its entries and reach anything
+    /// whose own mode is wider (a legacy store, a backup slot,
+    /// a macro the user saved there). A freshly created config
+    /// dir is made `0700`, and a wide-open one left by an older
+    /// build is tightened on save — but only the app's own
+    /// directory: a symlinked config dir (dotfiles-managed)
+    /// keeps its target's mode, and an unrelated existing
+    /// directory a store path happens to point into is never
+    /// chmod-ed.
+    #[cfg(unix)]
+    #[test]
+    fn config_dir_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |path: &Path| fs::symlink_metadata(path).unwrap().permissions().mode() & 0o777;
+        let root = std::env::temp_dir().join(format!(
+            "openrecorder-engine-test-{}-config-dir-mode",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+
+        // Fresh config dir (with a missing parent chain): the
+        // leaf is owner-only, ancestors keep the default mode.
+        let fresh = root.join("fresh").join(APP_DIR_NAME);
+        save_settings_to(&fresh.join(SETTINGS_FILE), &Settings::default()).unwrap();
+        assert_eq!(mode(&fresh) & 0o077, 0, "fresh config dir is traversable");
+        assert_eq!(mode(&fresh), 0o700);
+
+        // Wide-open config dir left by an older build: tightened
+        // on save, owner bits kept.
+        let legacy = root.join("legacy").join(APP_DIR_NAME);
+        fs::create_dir_all(&legacy).unwrap();
+        fs::set_permissions(&legacy, fs::Permissions::from_mode(0o755)).unwrap();
+        save_settings_to(&legacy.join(SETTINGS_FILE), &Settings::default()).unwrap();
+        assert_eq!(mode(&legacy), 0o700, "legacy config dir not tightened");
+
+        // A symlinked config dir is followed for the save, but
+        // its target's mode is never tightened through the link.
+        let target = root.join("shared-target");
+        fs::create_dir_all(&target).unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
+        let link_parent = root.join("linked");
+        fs::create_dir_all(&link_parent).unwrap();
+        let link = link_parent.join(APP_DIR_NAME);
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        save_settings_to(&link.join(SETTINGS_FILE), &Settings::default()).unwrap();
+        assert_eq!(mode(&target), 0o755, "symlink target was chmod-ed");
+
+        // An unrelated existing directory is not the app's to
+        // chmod, even when a store is saved into it directly.
+        let unrelated = root.join("unrelated");
+        fs::create_dir_all(&unrelated).unwrap();
+        fs::set_permissions(&unrelated, fs::Permissions::from_mode(0o755)).unwrap();
+        save_settings_to(&unrelated.join(SETTINGS_FILE), &Settings::default()).unwrap();
+        assert_eq!(mode(&unrelated), 0o755, "unrelated dir was chmod-ed");
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

@@ -15550,10 +15550,24 @@ fn save_probe_rotation(store_path: &Path, rotation: &[String]) {
         // delete, and `exists()` would also miss a dangling
         // symlink. A corrupt regular file's bytes are
         // preserved as `.bak` first, like the applied-spec
-        // sidecar's empty-map delete.
+        // sidecar's empty-map delete — and when that preserve
+        // fails, the file stays: this delete bypasses
+        // `write_json_atomic`, whose unpreserved-original
+        // refusal protects the non-empty save below, so
+        // ignoring the result here destroyed the only copy
+        // the preserve step had just reported it could not
+        // back up. A later empty save retries once a backup
+        // slot frees up.
         match fs::symlink_metadata(&path) {
             Ok(md) if md.file_type().is_file() || md.file_type().is_symlink() => {
-                eng::preserve_corrupt_store(&path, eng::StoreShape::Array);
+                if !eng::preserve_corrupt_store(&path, eng::StoreShape::Array) {
+                    openrecorder_engine::err_line!(
+                        "openrecorder: could not preserve probe-rotation sidecar {} \
+                         before removing it; leaving it in place",
+                        crate::bounded_path_line(&path)
+                    );
+                    return;
+                }
                 if let Err(e) = fs::remove_file(&path) {
                     openrecorder_engine::err_line!(
                         "openrecorder: could not remove stale probe-rotation sidecar {}: {}",
@@ -15566,23 +15580,45 @@ fn save_probe_rotation(store_path: &Path, rotation: &[String]) {
                 "openrecorder: probe-rotation sidecar {} is not a regular file; leaving it in place",
                 crate::bounded_path_line(&path)
             ),
-            Err(_) => {}
+            // Already gone is the goal state; any other stat
+            // failure leaves a possibly-stale sidecar behind,
+            // which must not pass silently (see the fn doc).
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => openrecorder_engine::err_line!(
+                "openrecorder: could not check stale probe-rotation sidecar {}: {}; \
+                 leaving it in place",
+                crate::bounded_path_line(&path),
+                crate::bounded_error_line(&e)
+            ),
         }
         return;
     }
-    if let Ok(json) = serde_json::to_string(&bounded) {
-        if let Some(dir) = path.parent() {
-            let _ = fs::create_dir_all(dir);
+    match serde_json::to_string(&bounded) {
+        Ok(json) => {
+            if let Some(dir) = path.parent() {
+                let _ = fs::create_dir_all(dir);
+            }
+            // The result needs no branch here: a failed
+            // preserve is recorded for `write_json_atomic`,
+            // which then refuses and surfaces below with the
+            // remedy — unlike the delete above, this path
+            // cannot destroy the unpreserved original.
+            eng::preserve_corrupt_store(&path, eng::StoreShape::Array);
+            if let Err(e) = eng::write_json_atomic(&path, &json) {
+                openrecorder_engine::err_line!(
+                    "openrecorder: could not persist probe rotation to {}: {}; \
+                     starved spellings may probe last again next launch",
+                    crate::bounded_path_line(&path),
+                    crate::bounded_error_line(&e)
+                );
+            }
         }
-        eng::preserve_corrupt_store(&path, eng::StoreShape::Array);
-        if let Err(e) = eng::write_json_atomic(&path, &json) {
-            openrecorder_engine::err_line!(
-                "openrecorder: could not persist probe rotation to {}: {}; \
-                 starved spellings may probe last again next launch",
-                crate::bounded_path_line(&path),
-                crate::bounded_error_line(&e)
-            );
-        }
+        Err(e) => openrecorder_engine::err_line!(
+            "openrecorder: could not persist probe rotation to {}: {}; \
+             starved spellings may probe last again next launch",
+            crate::bounded_path_line(&path),
+            crate::bounded_error_line(&e)
+        ),
     }
 }
 
@@ -30596,6 +30632,56 @@ mod tests {
                 "empty save must not remove a FIFO"
             );
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A corrupt sidecar whose `.bak` preservation cannot land
+    /// (every backup slot blocked by a directory) must survive
+    /// BOTH save shapes: the non-empty save is refused by the
+    /// atomic writer, and the empty-rotation delete must not
+    /// bypass that guard by removing the only copy outright.
+    /// Once a slot frees up, the empty save preserves the
+    /// original bytes there and only then removes the sidecar.
+    #[test]
+    fn sched_probe_rotation_empty_save_keeps_unpreservable_corrupt_sidecar() {
+        let dir = tmpdir("rotation_unpreservable");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let store_path = dir.join("scheduled.json");
+        let sidecar = probe_rotation_path(&store_path);
+        let corrupt = "not json { hand-edited rotation";
+        fs::write(&sidecar, corrupt).unwrap();
+        // Block every backup slot the preserve step may use
+        // (`.bak`, `.bak.1` ..= `.bak.15`) with a directory: a
+        // non-regular node is never renamed over or removed.
+        let bak = dir.join("scheduled.probe-rotation.json.bak");
+        fs::create_dir(&bak).unwrap();
+        for slot in 1..16 {
+            fs::create_dir(dir.join(format!("scheduled.probe-rotation.json.bak.{slot}"))).unwrap();
+        }
+
+        save_probe_rotation(&store_path, &["a".to_string()]);
+        assert_eq!(
+            fs::read_to_string(&sidecar).unwrap(),
+            corrupt,
+            "non-empty save must refuse rather than replace an unpreserved sidecar"
+        );
+        save_probe_rotation(&store_path, &[]);
+        assert_eq!(
+            fs::read_to_string(&sidecar).unwrap(),
+            corrupt,
+            "empty save must not delete a corrupt sidecar it could not preserve"
+        );
+
+        // Freeing one slot lets the next empty save preserve
+        // the original bytes and remove the sidecar.
+        fs::remove_dir(&bak).unwrap();
+        save_probe_rotation(&store_path, &[]);
+        assert!(
+            !sidecar.exists(),
+            "empty save removes the sidecar once preservation lands"
+        );
+        assert_eq!(fs::read_to_string(&bak).unwrap(), corrupt);
         let _ = fs::remove_dir_all(&dir);
     }
 
