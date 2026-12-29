@@ -372,7 +372,7 @@ fn strip_ascii_prefix_os(value: &OsStr, prefix: &str) -> Option<OsString> {
 
 fn parse_args_from(argv: &[OsString], mut args: Args) -> Result<Parsed> {
     let mut positional: Vec<OsString> = Vec::new();
-    // A `true`/`false` token immediately after a BARE
+    // A boolean-value token immediately after a BARE
     // `--flag[=true|false]` option almost certainly came from
     // the space form (`--hideplaybox false`), which only the
     // `=false` spelling accepts. Remember it so the error can
@@ -382,13 +382,20 @@ fn parse_args_from(argv: &[OsString], mut args: Args) -> Result<Parsed> {
     // `--hideplaybox false -o out.exe` in a directory holding a
     // file named `false` would compile that file with the flag
     // set, the opposite of what was asked. `--force` takes no
-    // value at all, so a separate `true`/`false` after it is the
+    // value at all, so a separate boolean token after it is the
     // same mistake with worse stakes (`--force false` compiled a
-    // same-named file WITH the overwrite prompt skipped). An
-    // input genuinely named `true`/`false` still parses before
-    // the flag, after `--`, or after the `=value` spelling. The
-    // flag is remembered with the token so the error can give
-    // the right spelling for each (`=false` vs no value at all).
+    // same-named file WITH the overwrite prompt skipped). The
+    // recognised spellings are the ones a boolean value is
+    // commonly typed in — `true`/`false`, `1`/`0` (this app's
+    // own settings/trailer spelling, `hideplaybox=1`), `yes`/`no`
+    // and `on`/`off` — the `=value` forms of the latter three
+    // pairs are already rejected, so their space forms must not
+    // silently become the input either (`--licensed 0` compiled
+    // a same-named file licensed). An input genuinely named
+    // e.g. `false`/`0`/`on` still parses before the flag, after
+    // `--`, or after the `=value` spelling. The flag is
+    // remembered with the token so the error can give the right
+    // spelling for each (`=false` vs no value at all).
     let mut stray_bool_value: Option<(String, &'static str)> = None;
     let mut i = 0;
     // Option values must not swallow a following flag (`-o --runner x`
@@ -538,7 +545,10 @@ fn parse_args_from(argv: &[OsString], mut args: Args) -> Result<Parsed> {
             if let Some(flag) = stray_flag {
                 if let Some(next) = argv.get(i + 1).and_then(|v| v.to_str()) {
                     let next = next.trim();
-                    if next.eq_ignore_ascii_case("true") || next.eq_ignore_ascii_case("false") {
+                    if ["true", "false", "1", "0", "yes", "no", "on", "off"]
+                        .iter()
+                        .any(|spelling| next.eq_ignore_ascii_case(spelling))
+                    {
                         stray_bool_value = Some((next.to_string(), flag));
                     }
                 }
@@ -2109,6 +2119,67 @@ mod tests {
             let a = args_of(parse(&parts).unwrap());
             assert_eq!(a.input, PathBuf::from("false"), "{parts:?}");
             assert!(a.force, "{parts:?}");
+        }
+    }
+
+    #[test]
+    fn bare_bool_flag_other_space_values_are_not_the_input() {
+        // The stray-value guard only recognised `true`/`false`, so
+        // the other spellings a boolean value is commonly typed in
+        // — `1`/`0` (this app's own settings/trailer spelling,
+        // `hideplaybox=1`), `yes`/`no`, `on`/`off` — still became
+        // the input as the only positional: `--licensed 0` compiled
+        // a same-named file LICENSED (the bare flag set), the
+        // opposite of what was asked, and `--force 1` compiled one
+        // with the overwrite prompt skipped. The `=value` forms of
+        // these spellings are already rejected (`--hideplaybox=1`
+        // expects true/false), so the space forms must not silently
+        // mean something else either.
+        for parts in [
+            vec!["--licensed", "0", "-o", "out.exe"],
+            vec!["--hideplaybox", "1", "-o", "out.exe"],
+            vec!["--blockinput", "off", "-o", "out.exe"],
+            vec!["--hideplaybox", "YES", "-o", "out.exe"],
+        ] {
+            let err = parse(&parts).unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(msg.contains("=true/=false"), "{parts:?}: {msg}");
+            assert!(msg.contains("missing <input.mcr>"), "{parts:?}: {msg}");
+        }
+        for parts in [
+            vec!["--force", "1", "-o", "out.exe"],
+            vec!["--force", "no", "-o", "out.exe"],
+        ] {
+            let err = parse(&parts).unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("`--force` does not take a value"),
+                "{parts:?}: {msg}"
+            );
+            assert!(msg.contains("missing <input.mcr>"), "{parts:?}: {msg}");
+        }
+        // With the real input after it, the stray token — not the
+        // input — is the extra argument named.
+        let err = parse(&["--hideplaybox", "0", "in.mcr", "-o", "out.exe"]).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("unexpected extra argument `0`"), "{msg}");
+        assert!(msg.contains("=true/=false"), "{msg}");
+        // An input genuinely named `0`/`on` still parses before
+        // the flag, after `--`, and after the `=value` spelling.
+        for parts in [
+            vec!["0", "--licensed", "-o", "out.exe"],
+            vec!["--licensed", "-o", "out.exe", "--", "0"],
+            vec!["--hideplaybox=false", "on", "-o", "out.exe"],
+            vec!["--force", "-o", "out.exe", "--", "1"],
+        ] {
+            let a = args_of(parse(&parts).unwrap());
+            assert!(
+                a.input == PathBuf::from("0")
+                    || a.input == PathBuf::from("on")
+                    || a.input == PathBuf::from("1"),
+                "{parts:?}: {:?}",
+                a.input
+            );
         }
     }
 
