@@ -65,9 +65,16 @@ const TEXT_MIME_TYPES: [&str; 2] = ["text/plain;charset=utf-8", "text/plain"];
 
 /// Text MIME types we will read from another owner, best first.
 /// The last three are the legacy X11 target names some owners
-/// still advertise through the portal.
-const READABLE_TEXT_MIME_TYPES: [&str; 5] = [
+/// still advertise through the portal. MIME types and charset
+/// values are case-insensitive and real owners advertise the
+/// uppercase-charset spelling (the X11 reader tries it too), so
+/// matching against this list is case-insensitive and the
+/// owner's exact spelling is what gets asked for — an owner
+/// offering only `text/plain;charset=UTF-8` used to read as an
+/// empty clipboard here.
+const READABLE_TEXT_MIME_TYPES: [&str; 6] = [
     "text/plain;charset=utf-8",
+    "text/plain;charset=UTF-8",
     "text/plain",
     "UTF8_STRING",
     "STRING",
@@ -212,8 +219,11 @@ impl PortalClipboard {
         let candidates: Vec<&str> = match &mime_types {
             // Owner known: only ask for a type it advertised.
             Some(types) => pick_read_mime(types).into_iter().collect(),
-            // No owner signal yet: probe the two canonical types.
-            None => TEXT_MIME_TYPES.to_vec(),
+            // No owner signal yet: probe every readable spelling,
+            // best first — an owner offering only a legacy or
+            // uppercase-charset type is still text, and a refused
+            // probe folds into the empty case below.
+            None => READABLE_TEXT_MIME_TYPES.to_vec(),
         };
         if candidates.is_empty() {
             // Another owner, but it offers no text format.
@@ -455,12 +465,17 @@ fn resolve_selection_reads(
     Ok(ClipboardTextRead::Text(None))
 }
 
-/// Pick the MIME type to read from an owner's advertised list.
-/// Pure, for unit tests.
-fn pick_read_mime<'a>(owner_mime_types: &[String]) -> Option<&'a str> {
-    READABLE_TEXT_MIME_TYPES
-        .into_iter()
-        .find(|mime| owner_mime_types.iter().any(|t| t == mime))
+/// Pick the MIME type to read from an owner's advertised list:
+/// the best readable type the owner offers, in the owner's own
+/// spelling (that is what `SelectionRead` must ask for), matched
+/// case-insensitively. Pure, for unit tests.
+fn pick_read_mime<'a>(owner_mime_types: &'a [String]) -> Option<&'a str> {
+    READABLE_TEXT_MIME_TYPES.into_iter().find_map(|mime| {
+        owner_mime_types
+            .iter()
+            .find(|t| t.eq_ignore_ascii_case(mime))
+            .map(String::as_str)
+    })
 }
 
 /// Clipboard bytes -> text, with one trailing NUL stripped
@@ -473,12 +488,17 @@ fn pick_read_mime<'a>(owner_mime_types: &[String]) -> Option<&'a str> {
 /// `text/plain` owner may not be UTF-8 in practice.
 fn decode_clipboard_text(bytes: &[u8], mime: &str) -> Option<String> {
     let bytes = bytes.strip_suffix(b"\0").unwrap_or(bytes);
-    match mime {
-        "text/plain;charset=utf-8" | "UTF8_STRING" => {
-            std::str::from_utf8(bytes).ok().map(str::to_owned)
-        }
-        "STRING" => Some(bytes.iter().map(|&b| b as char).collect()),
-        _ => Some(String::from_utf8_lossy(bytes).into_owned()),
+    // Case-insensitive, like the pick that produced this
+    // spelling: `charset=UTF-8` promises UTF-8 just the same,
+    // so it decodes strictly instead of lossy-replacing.
+    if mime.eq_ignore_ascii_case("text/plain;charset=utf-8")
+        || mime.eq_ignore_ascii_case("UTF8_STRING")
+    {
+        std::str::from_utf8(bytes).ok().map(str::to_owned)
+    } else if mime.eq_ignore_ascii_case("STRING") {
+        Some(bytes.iter().map(|&b| b as char).collect())
+    } else {
+        Some(String::from_utf8_lossy(bytes).into_owned())
     }
 }
 
@@ -665,7 +685,11 @@ fn serve_transfer(
     mime: &str,
     serial: u32,
 ) {
-    let text = if alive.load(Ordering::SeqCst) && READABLE_TEXT_MIME_TYPES.contains(&mime) {
+    let text = if alive.load(Ordering::SeqCst)
+        && READABLE_TEXT_MIME_TYPES
+            .iter()
+            .any(|t| t.eq_ignore_ascii_case(mime))
+    {
         let state = state.lock().unwrap_or_else(|e| e.into_inner());
         if state.session_is_owner {
             state.own_text.clone()
@@ -733,6 +757,31 @@ mod tests {
     }
 
     #[test]
+    fn pick_read_mime_accepts_case_variant_spellings() {
+        // MIME types and charset values are case-insensitive, and
+        // real owners advertise the uppercase-charset spelling
+        // (the X11 reader already tries it): an owner offering
+        // only that spelling must not read as an empty clipboard.
+        // The owner's exact spelling is returned, since
+        // `SelectionRead` asks for the advertised type.
+        assert_eq!(
+            pick_read_mime(&["text/plain;charset=UTF-8".to_owned()]),
+            Some("text/plain;charset=UTF-8")
+        );
+        assert_eq!(
+            pick_read_mime(&["Text/Plain".to_owned()]),
+            Some("Text/Plain")
+        );
+        // The UTF-8 spelling still outranks the unqualified one,
+        // whatever case either arrives in.
+        let types = vec![
+            "text/plain".to_owned(),
+            "text/plain;charset=UTF-8".to_owned(),
+        ];
+        assert_eq!(pick_read_mime(&types), Some("text/plain;charset=UTF-8"));
+    }
+
+    #[test]
     fn decode_clipboard_text_strips_one_trailing_nul_and_splits_by_mime() {
         let utf8 = "text/plain;charset=utf-8";
         assert_eq!(
@@ -749,6 +798,12 @@ mod tests {
         // corrupted; the unqualified spelling stays lossy and
         // STRING expands as Latin-1.
         assert_eq!(decode_clipboard_text(&[0xff, b'a'], utf8), None);
+        // The uppercase-charset spelling promises UTF-8 just the
+        // same: strict, not lossy.
+        assert_eq!(
+            decode_clipboard_text(&[0xff, b'a'], "text/plain;charset=UTF-8"),
+            None
+        );
         assert_eq!(decode_clipboard_text(&[0xff, b'a'], "UTF8_STRING"), None);
         assert_eq!(
             decode_clipboard_text(&[0xff, b'a'], "text/plain").as_deref(),
