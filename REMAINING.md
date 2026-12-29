@@ -9067,6 +9067,27 @@ evidence from the named platform before it is marked done.
   still positional, real Windows/macOS/desktop DOC-20;
   maintainer decisions, glyph/halftone oracle.
 
+- Two more audit slices merged 2026-12-29 (merged head
+  4829614a, targeted green `-j1` flock on merged head:
+  engine lib overlapping_separator 3/0, app runner
+  quoted_positional 1/0; both slices fail-first):
+  SET CLIPBOARD / IF CLIPBOARD middle-field text with
+  overlapping separators (e.g. `a : : 1`) was written
+  through the plain escape chain and re-split on reload,
+  flipping prompt/notEquals flags and losing text; the
+  writer now searches alternative encodings verified by
+  parse-back, standard encodings byte-identical. The
+  compiled runner did not strip one surrounding quote
+  pair from its positional path like `--play` does, so a
+  quoted spelling from a script/task failed to read; it
+  now strips exactly one pair, non-UTF-8 preserved.
+  Residuals: edit dialogs still refuse overlapping-
+  separator clipboard text (stricter than needed, UI
+  follow-up), texts >512 units keep standard encoding,
+  compile CLI quoted path not stripped, real Windows/
+  macOS/desktop DOC-20; maintainer decisions,
+  glyph/halftone oracle.
+
 ## Hard platform limits (documented, not bugs)
 
 - Wayland: window operations, `block_input`, any-input and
