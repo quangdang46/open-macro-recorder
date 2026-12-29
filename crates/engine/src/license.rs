@@ -746,7 +746,12 @@ fn legacy_trial_dir() -> Option<PathBuf> {
 /// catch → `ExceptionForm` + exit. `panic!` routes through the same
 /// fatal boundary (`dialog_shell` installs the ExceptionForm panic
 /// path); silently granting a fresh trial on IO failure would let an
-/// unwritable config dir bypass expiry entirely.
+/// unwritable config dir bypass expiry entirely. The one exception is
+/// a symlinked trial leaf whose target denies access: the target is
+/// never chmod-ed (it may be an unrelated directory linked in), so
+/// that permission damage cannot be healed the way a real app-owned
+/// leaf's can, and the trial reads as expired instead of panicking
+/// startup on every launch — see [`trial_days_left_in`].
 pub fn trial_days_left(trial_days: i32) -> i32 {
     // When the primary location is unresolvable (e.g. relative
     // `HOME` but an absolute `XDG_CONFIG_HOME`), the legacy
@@ -1091,6 +1096,17 @@ fn ensure_trial_marker_with(
     ))
 }
 
+/// Whether `dir` is a symlink to a directory — a relocated
+/// trial leaf whose target must never be chmod-ed, so a
+/// permission failure through it degrades instead of
+/// panicking (see [`trial_days_left_in`]).
+fn trial_leaf_is_symlinked_dir(dir: &Path) -> bool {
+    fs::symlink_metadata(dir)
+        .map(|md| md.file_type().is_symlink())
+        .unwrap_or(false)
+        && dir.is_dir()
+}
+
 /// Core of `GetTrialDaysLeft`, filesystem-injectable for tests.
 ///
 /// C# quirks preserved:
@@ -1107,7 +1123,17 @@ fn ensure_trial_marker_with(
 /// failures panic (the specified behaviour throws → ExceptionForm). Timestamp
 /// reads never throw in the specified — missing/unreadable paths yield the
 /// 1601-01-01 file-time floor, i.e. a long-expired trial, never a
-/// fresh one.
+/// fresh one. A permission failure through a symlinked leaf is the
+/// one degraded case: the link is followed (a dotfiles-managed
+/// relocation), but its target is never chmod-ed, so a target that
+/// lost owner write (no marker yet) or owner execute (marker
+/// unreachable) cannot be healed like a real app-owned leaf, and
+/// panicking would brick every launch with no in-app recovery —
+/// not even entering a license. It reads as an expired trial (the
+/// safe direction, like the timestamp floor: never a fresh grant
+/// an unwritable leaf could renew), with a warning naming the
+/// leaf; the target's mode and any existing marker are untouched,
+/// so fixing the target's permissions resumes the real answer.
 fn trial_days_left_in(dir: &Path, trial_days: i32, now: NaiveDateTime) -> i32 {
     let file = dir.join(TRIAL_MARKER_NAME);
     // `File.Exists` is false for directories — `Path::exists` is
@@ -1141,7 +1167,10 @@ fn trial_days_left_in(dir: &Path, trial_days: i32, now: NaiveDateTime) -> i32 {
     // capped at `0755`. A read-only leaf stays read-only
     // while its marker exists, but with no marker inside it
     // the owner write bit is restored too, or the marker
-    // create below would panic startup on every launch. The
+    // create below would panic startup on every launch. A
+    // symlinked leaf is never healed (its target may be
+    // unrelated); permission damage there degrades to an
+    // expired trial at the marker ensure below instead. The
     // marker's timestamps are the trial state, so another
     // local user must not be able to traverse in and reach
     // it, exactly like the config directory's stores.
@@ -1161,8 +1190,20 @@ fn trial_days_left_in(dir: &Path, trial_days: i32, now: NaiveDateTime) -> i32 {
     if !dir_preexisting {
         mark_dir_hidden(dir);
     }
-    ensure_trial_marker(dir, &file, ceiling.as_deref())
-        .unwrap_or_else(|e| panic!("GetTrialDaysLeft: File.CreateText({}): {e}", file.display()));
+    if let Err(e) = ensure_trial_marker(dir, &file, ceiling.as_deref()) {
+        if e.kind() == io::ErrorKind::PermissionDenied && trial_leaf_is_symlinked_dir(dir) {
+            crate::err_line!(
+                "openrecorder: warning: trial marker {} is not accessible \
+                 through the symlinked trial directory {} ({e}); treating \
+                 the trial as expired — fix the linked directory's \
+                 permissions or enter a license",
+                file.display(),
+                dir.display()
+            );
+            return 0;
+        }
+        panic!("GetTrialDaysLeft: File.CreateText({}): {e}", file.display());
+    }
     let file_ct = creation_local_or_floor(&file);
     let dir_ct = creation_local_or_floor(dir);
     let start = file_ct.min(dir_ct);
@@ -2583,6 +2624,98 @@ mod tests {
             // Restore full access so cleanup can remove the tree
             // on a non-root test host too.
             fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_trial_leaf_without_owner_access_degrades_instead_of_panicking() {
+        // A symlinked trial leaf (a dotfiles-managed relocation)
+        // is followed, but its target is never chmod-ed: the
+        // target may be an unrelated directory that merely
+        // happens to be linked in, exactly as with a symlinked
+        // config dir. So when the target lost its owner write
+        // bit (no marker yet: the exclusive create answers
+        // EACCES) or its owner execute bit (even an existing
+        // marker answers EACCES instead of AlreadyExists), the
+        // leaf cannot be healed the way a real app-owned leaf
+        // is — and panicking startup on every launch leaves no
+        // in-app recovery, not even entering a license. The
+        // safe degradation is an expired trial (never a fresh
+        // grant an unwritable leaf could renew) with the target
+        // mode and any existing marker untouched, so fixing the
+        // target's permissions resumes the real trial answer.
+        // A read-only target whose marker already exists needs
+        // no write and must keep answering normally. Root masks
+        // EACCES, so the degraded assertions only bite on a
+        // non-root test host; the mode-unchanged pin holds
+        // either way.
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: geteuid has no preconditions.
+        let root = unsafe { libc::geteuid() } == 0;
+        let mode = |path: &Path| fs::symlink_metadata(path).unwrap().permissions().mode() & 0o777;
+        let base = trial_test_dir("symlinked-leaf-no-owner-access");
+        for (tag, leaf, target_mode, with_marker, degraded) in [
+            ("no-write-no-marker", TRIAL_APP_GUID, 0o555, false, true),
+            ("no-execute-with-marker", TRIAL_DIR_NAME, 0o644, true, true),
+            ("no-access-with-marker", TRIAL_APP_GUID, 0o000, true, true),
+            ("execute-only-no-marker", TRIAL_DIR_NAME, 0o100, false, true),
+            ("read-only-with-marker", TRIAL_APP_GUID, 0o500, true, false),
+            (
+                "write-execute-no-marker",
+                TRIAL_DIR_NAME,
+                0o300,
+                false,
+                false,
+            ),
+        ] {
+            let case = base.join(tag);
+            let target = case.join("relocated-target");
+            fs::create_dir_all(&target).unwrap();
+            let marker = target.join(TRIAL_MARKER_NAME);
+            let mtime_before = if with_marker {
+                fs::write(&marker, "existing marker").unwrap();
+                Some(fs::metadata(&marker).unwrap().modified().unwrap())
+            } else {
+                None
+            };
+            let link = case.join(leaf);
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            fs::set_permissions(&target, fs::Permissions::from_mode(target_mode)).unwrap();
+            for run in 0..2 {
+                let left = trial_days_left_in(&link, 40, Local::now().naive_local());
+                if degraded && !root {
+                    assert_eq!(left, 0, "{tag} run {run}: expected expired trial");
+                } else {
+                    assert!((39..=40).contains(&left), "{tag} run {run} left={left}");
+                }
+                assert_eq!(
+                    mode(&target),
+                    target_mode,
+                    "{tag} run {run}: symlink target was chmod-ed"
+                );
+            }
+            // Restore access, then verify nothing was created or
+            // rewritten behind the degraded answer, and that
+            // the real trial answer resumes once the target is
+            // reachable again.
+            fs::set_permissions(&target, fs::Permissions::from_mode(0o700)).unwrap();
+            if let Some(mtime_before) = mtime_before {
+                assert_eq!(
+                    fs::metadata(&marker).unwrap().modified().unwrap(),
+                    mtime_before,
+                    "{tag}: degradation moved the trial start"
+                );
+            } else if degraded && !root {
+                assert!(
+                    !marker.exists(),
+                    "{tag}: marker created despite no owner write"
+                );
+            }
+            let left = trial_days_left_in(&link, 40, Local::now().naive_local());
+            assert!((39..=40).contains(&left), "{tag} recovered left={left}");
+            assert_eq!(mode(&target), 0o700, "{tag}: recovered target chmod-ed");
         }
         let _ = fs::remove_dir_all(&base);
     }
