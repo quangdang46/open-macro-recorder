@@ -8623,6 +8623,30 @@ evidence from the named platform before it is marked done.
   desktop DOC-20; maintainer decisions, glyph/halftone
   oracle.
 
+- Two more audit slices merged 2026-12-29 (merged head
+  f8c586d3, targeted green `-j1` flock on merged head:
+  app lib launchd 12/0, engine lib clipboard_warnings/
+  paste_stuck/type_text 46/0; slice-level fail-first
+  both): an externally edited LaunchAgent plist
+  carrying `LaunchEvents` entries fired the macro on
+  matching system events while the drift probe read
+  current and a heal preserved the key; event entries
+  and malformed shapes are now proven drift dropped
+  on heal, inert empty spellings still match and
+  survive. The long-failing clipboard_warnings test
+  was a real defect: a paste-chord key stuck down
+  after failed release was read by the next paste as
+  macro-held, emitting a spurious held-key warning
+  (consuming its dedup slot) and leaving a stuck
+  modifier down; chord keys now carry their origin
+  in the held registry, stop cleanup still releases
+  them, macro-held suspend/restore unchanged.
+  Residuals: trait-default hosts still share one
+  registry (no macro-held tracking there), RunAtLoad/
+  KeepAlive preserved user keys by precedent, real
+  Windows/macOS/desktop DOC-20; maintainer decisions,
+  glyph/halftone oracle.
+
 ## Hard platform limits (documented, not bugs)
 
 - Wayland: window operations, `block_input`, any-input and
