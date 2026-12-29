@@ -2368,7 +2368,7 @@ fn write_csharp_form_size_file(
     outer_h: i32,
 ) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
+        crate::config_dir::ensure_app_config_dir(dir)?;
     }
     openrecorder_engine::write_json_atomic(path, &format!("{outer_w},{outer_h}"))
 }

@@ -4527,7 +4527,7 @@ fn save_launcher_settings_to_with_lock_timeout(
 ) -> io::Result<bool> {
     if let Some(dir) = path.parent() {
         if !dir.as_os_str().is_empty() {
-            fs::create_dir_all(dir)?;
+            crate::config_dir::ensure_app_config_dir(dir)?;
         }
     }
     // Same cross-process discipline as `launcher.json`: the
