@@ -1843,3 +1843,132 @@ fn empty_macro_saves_as_empty_file_and_reloads() {
     assert!(mcr::parse_commands(&text).unwrap().is_empty());
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// Comment/blank-line round-trip matrix: opening and re-saving a
+/// macro must not drop, duplicate, reorder, or corrupt `COMMENT`
+/// rows, nor turn one into an executable command (or vice versa).
+/// The only lines that do not survive are the documented ones —
+/// blank/whitespace-only lines, hand-written comment markers
+/// (`#`, `//`, `;` — the format has no such syntax), and indented
+/// or lowercase `comment` lines, which are unknown lines because
+/// lines are parsed untrimmed and keywords are case-sensitive.
+/// Every case also asserts the second save is byte-identical to
+/// the first, so normalization happens at most once.
+#[test]
+fn comment_and_blank_lines_round_trip_without_loss_or_duplication() {
+    // (source, exact first save)
+    let cases: &[(&str, &str)] = &[
+        // Comment payloads are verbatim: trailing spaces/tabs,
+        // leading spaces, empty and spaces-only payloads, and a
+        // payload that itself contains the field separator.
+        ("COMMENT : x   \n", "COMMENT : x   \n"),
+        ("COMMENT : x\t\n", "COMMENT : x\t\n"),
+        ("COMMENT :    x\n", "COMMENT :    x\n"),
+        ("COMMENT : \n", "COMMENT : \n"),
+        ("COMMENT :    \n", "COMMENT :    \n"),
+        ("COMMENT : : :\n", "COMMENT : : :\n"),
+        ("COMMENT : x :\n", "COMMENT : x :\n"),
+        // Blank/whitespace-only lines between comments are the
+        // documented drop; the comments keep their order and are
+        // neither duplicated nor merged. NBSP/VT/FF lines are
+        // whitespace-only; a ZWSP-only line is unknown, also
+        // dropped; a BOM-only line is stripped to blank.
+        (
+            "COMMENT : a\n\n   \n\t\n\u{a0}\n\u{b}\n\u{c}\n\u{200b}\n\u{feff}\nCOMMENT : b\n",
+            "COMMENT : a\nCOMMENT : b\n",
+        ),
+        // Hand-written comment markers and indented/lowercase
+        // comment lines are unknown lines: dropped on save, and
+        // crucially never executed or resurrected as commands.
+        ("# hello\nDELAY : 5\n", "DELAY : 5\n"),
+        ("// hello\nDELAY : 5\n", "DELAY : 5\n"),
+        ("; hello\nDELAY : 5\n", "DELAY : 5\n"),
+        (" COMMENT : x\nDELAY : 5\n", "DELAY : 5\n"),
+        ("\tCOMMENT : x\nDELAY : 5\n", "DELAY : 5\n"),
+        ("\u{a0}COMMENT : x\nDELAY : 5\n", "DELAY : 5\n"),
+        ("comment : x\n", ""),
+        // Line endings normalize to LF exactly once: CRLF, lone
+        // CR, mixed endings, and a missing final newline all keep
+        // every comment, in order, with payloads intact.
+        (
+            "COMMENT : a\r\n\r\nCOMMENT : b\r\n",
+            "COMMENT : a\nCOMMENT : b\n",
+        ),
+        ("COMMENT : a\r\rCOMMENT : b\r", "COMMENT : a\nCOMMENT : b\n"),
+        (
+            "COMMENT : a\r\nCOMMENT : b\rCOMMENT : c\nCOMMENT : d",
+            "COMMENT : a\nCOMMENT : b\nCOMMENT : c\nCOMMENT : d\n",
+        ),
+        ("COMMENT : a", "COMMENT : a\n"),
+        // A BOM before the first comment (or on its own first
+        // line) does not hide or shift the comment.
+        ("\u{feff}COMMENT : a\n", "COMMENT : a\n"),
+        ("\u{feff}\nCOMMENT : a\n", "COMMENT : a\n"),
+        // Delay prefixes in front of a comment: non-positive
+        // prefixes are consumed with no delay emitted, a positive
+        // one becomes a real DELAY row before the comment, and
+        // surrounding whitespace on the number is accepted. A
+        // missing space before the colon makes the whole line
+        // unknown (comment dropped, no delay invented), while a
+        // doubled space after it leaves the delay but drops the
+        // comment — the documented unknown-line behaviour.
+        ("0 : COMMENT : x\n", "COMMENT : x\n"),
+        ("-5 : COMMENT : x\n", "COMMENT : x\n"),
+        (" 100 : COMMENT : x\n", "DELAY : 100\nCOMMENT : x\n"),
+        ("\t100 : COMMENT : x\n", "DELAY : 100\nCOMMENT : x\n"),
+        ("100: COMMENT : x\n", ""),
+        ("100 :  COMMENT : x\n", "DELAY : 100\n"),
+        // Unicode line/paragraph separators inside a payload are
+        // not line terminators and survive verbatim.
+        ("COMMENT : a\u{2028}b\n", "COMMENT : a\u{2028}b\n"),
+        ("COMMENT : a\u{85}b\n", "COMMENT : a\u{85}b\n"),
+    ];
+    for (src, expected) in cases {
+        let cmds = mcr::parse_commands(src).unwrap();
+        let saved = openrecorder_engine::mcr_write::serialize_commands(&cmds);
+        assert_eq!(&saved, expected, "first save of {src:?}");
+        let reloaded = mcr::parse_commands(&saved).unwrap();
+        assert_eq!(
+            openrecorder_engine::mcr_write::serialize_commands(&reloaded),
+            saved,
+            "second save of {src:?} must be identical"
+        );
+        assert_eq!(names(&reloaded), names(&cmds), "rows changed for {src:?}");
+    }
+
+    // A bare/short COMMENT after a delay prefix is the same
+    // substring-out-of-range error as a bare COMMENT line: the
+    // whole load fails loudly instead of silently dropping the
+    // comment (or the delay) and saving over the file.
+    for src in ["100 : COMMENT\n", "100 : COMMENT:x\n"] {
+        assert!(mcr::parse_commands(src).is_err(), "{src:?}");
+    }
+
+    // The delay-folding serializer folds a DELAY row into the
+    // following COMMENT line, and that folded form reloads as
+    // the same two rows (no duplicated or lost delay/comment).
+    let cmds = mcr::parse_commands("DELAY : 100\nCOMMENT : x\n").unwrap();
+    let folded = openrecorder_engine::mcr_write::serialize_commands_with_delay_prefixes(&cmds);
+    assert_eq!(folded, "100 : COMMENT : x\n");
+    let reloaded = mcr::parse_commands(&folded).unwrap();
+    assert_eq!(names(&reloaded), vec!["DELAY", "COMMENT"]);
+    assert_eq!(
+        openrecorder_engine::mcr_write::serialize_commands(&reloaded),
+        "DELAY : 100\nCOMMENT : x\n"
+    );
+
+    // Pasted CRLF text through the multiline entry point keeps
+    // the raw segment's trailing CR in the comment payload (the
+    // documented no-trim behaviour); saving and reloading as a
+    // file then normalizes it away, with the comment itself
+    // retained and no extra row appearing.
+    let pasted = mcr::parse_multiline("COMMENT : a\r\n\r\nCOMMENT : b\r\n").unwrap();
+    assert_eq!(names(&pasted), vec!["COMMENT", "COMMENT"]);
+    let saved = openrecorder_engine::mcr_write::serialize_commands(&pasted);
+    assert_eq!(saved, "COMMENT : a\r\nCOMMENT : b\r\n");
+    let reloaded = mcr::parse_commands(&saved).unwrap();
+    assert_eq!(
+        openrecorder_engine::mcr_write::serialize_commands(&reloaded),
+        "COMMENT : a\nCOMMENT : b\n"
+    );
+}
