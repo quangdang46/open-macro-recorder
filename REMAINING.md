@@ -7,6 +7,21 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-29 (merged head
+  55604c52, targeted green `-j1` flock on merged head:
+  app lib launchd 12/0, engine lib clipboard paste/type
+  + host 67/0; slice-level fail-first both): externally
+  added launchd RunAtLoad/KeepAlive activating spellings
+  read as current and survived heals, firing at load or
+  respawning the macro; proven drift now heals, sole
+  false spellings preserved. Trait-default playback
+  hosts with a single held-key registry read stuck
+  paste-chord keys as macro-held; chord noting is now
+  untracked by default, pairing contract documented.
+  Residuals: default hosts cannot drain stuck chord
+  keys on stop, real Windows/macOS/desktop DOC-20;
+  maintainer decisions, glyph/halftone oracle.
+
+- Two more audit slices merged 2026-12-29 (merged head
   3937d4bf, targeted green `-j1` flock on merged head:
   app lib launchd 12/0, engine lib type_text 33/0;
   slice-level fail-first both): externally added
