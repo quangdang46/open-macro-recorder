@@ -2407,6 +2407,101 @@ pub fn escape_text(s: &str) -> String {
         .replace(" : ", " :: ")
 }
 
+/// [`escape_text`] for a text payload that is a MIDDLE field of
+/// its command line (SET CLIPBOARD, IF CLIPBOARD), where flag
+/// fields follow it.
+///
+/// The plain chain replaces only the first, non-overlapping
+/// `" : "`, so a text with overlapping separators keeps a raw
+/// `" : "` in the written field (`"a : : 1"` -> `"a :: : 1"`).
+/// That raw separator re-splits the line on reload and shifts
+/// the following flag fields — for SET CLIPBOARD the text's own
+/// trailing `1` lands in the prompt-flag position, flipping
+/// the command to prompt mode and clearing the text. Such a
+/// text is reachable by loading a hand-authored line (the
+/// parser anchors the flag field and re-joins the text), so a
+/// plain load/save cycle silently corrupted it.
+///
+/// When the standard encoding carries that hazard and does not
+/// reload exact, search the other encodings of the same text
+/// (each `" : "` written literally or as a `" :: "` block, CRLF
+/// as `"{#crlf#}"`) for one the caller confirms reloads exact:
+/// `round_trips` receives a candidate field text and reports
+/// whether the full written line parses back to the same
+/// command fields, tail included. Texts with no exact encoding
+/// (a literal `"{#crlf#}"` / `" :: "`, a lone CR/LF, or a
+/// search past the bounds below) keep the standard encoding,
+/// exactly as before.
+pub fn escape_text_middle_field(s: &str, round_trips: impl Fn(&str) -> bool) -> String {
+    let standard = escape_text(s);
+    if !standard.contains(" : ") && !standard.ends_with(" :") {
+        return standard;
+    }
+    if round_trips(&standard) {
+        return standard;
+    }
+    // Units: a char, or CRLF as one unit. A lone CR/LF has no
+    // exact line encoding (the standard chain normalizes it),
+    // and a long text's encoding space is not searched — both
+    // keep the standard encoding.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Unit {
+        Char(char),
+        Crlf,
+    }
+    let mut units: Vec<Unit> = Vec::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\r' if chars.peek() == Some(&'\n') => {
+                chars.next();
+                units.push(Unit::Crlf);
+            }
+            '\r' | '\n' => return standard,
+            c => units.push(Unit::Char(c)),
+        }
+    }
+    if units.len() > 512 {
+        return standard;
+    }
+    // Depth-first over the encoding choices, literal-first (the
+    // block-first greedy path is the standard encoding, already
+    // known not to reload exact). Bounded node budget: each
+    // leaf that unescapes to `s` costs the caller one parse.
+    let mut budget = 8192usize;
+    let mut stack: Vec<(usize, String)> = vec![(0, String::new())];
+    while let Some((i, mut candidate)) = stack.pop() {
+        if budget == 0 {
+            break;
+        }
+        budget -= 1;
+        if i == units.len() {
+            if candidate != standard && unescape_text(&candidate) == s && round_trips(&candidate) {
+                return candidate;
+            }
+            continue;
+        }
+        let separator = matches!(
+            units.get(i..i + 3),
+            Some([Unit::Char(' '), Unit::Char(':'), Unit::Char(' ')])
+        );
+        if separator {
+            let mut blocked = candidate.clone();
+            blocked.push_str(" :: ");
+            stack.push((i + 3, blocked));
+            candidate.push(' ');
+            stack.push((i + 1, candidate));
+        } else {
+            match units[i] {
+                Unit::Char(c) => candidate.push(c),
+                Unit::Crlf => candidate.push_str("{#crlf#}"),
+            }
+            stack.push((i + 1, candidate));
+        }
+    }
+    standard
+}
+
 /// [`escape_text`] for a text payload that is the LAST field of its
 /// command line (TYPE TEXT, MESSAGE BOX, IF MESSAGE).
 ///

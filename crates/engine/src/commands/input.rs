@@ -12,8 +12,9 @@ use crate::clipboard::{
     type_text_via_clipboard,
 };
 use crate::command::{
-    escape_text, escape_text_last_field, middle_field_needs_sacrificial_tail, pause_execution,
-    raw_last_field, CommandContext, CommandKind, ItemColor, MacroCommand,
+    escape_text, escape_text_last_field, escape_text_middle_field,
+    middle_field_needs_sacrificial_tail, pause_execution, raw_last_field, CommandContext,
+    CommandKind, ItemColor, MacroCommand,
 };
 use crate::primitives::{key_name_by_vk, CoordinatesMode, KeyboardEventType, MouseEventCodes};
 
@@ -1608,21 +1609,37 @@ impl MacroCommand for SetClipboardCommand {
         // the matching unescape, so emitting " : " raw re-split the
         // fields on reload and shifted flag/prompt into the text.
         // A prompted value is never serialised (see `stored_text`).
-        let text = escape_text(self.stored_text());
+        let standard = escape_text(self.stored_text());
         // Text ending in " :" with the default prompt tail:
         // sacrificial form, or the canonical tail re-splits it.
         if !self.prompt_for_value
             && self.prompt_text == "Please enter the text to store in clipboard:"
-            && middle_field_needs_sacrificial_tail(&text)
+            && middle_field_needs_sacrificial_tail(&standard)
         {
-            return format!("SET CLIPBOARD : {text} :");
+            return format!("SET CLIPBOARD : {standard} :");
         }
-        format!(
-            "SET CLIPBOARD : {} : {} : {}",
-            text,
-            if self.prompt_for_value { "1" } else { "0" },
-            raw_last_field(&self.prompt_text)
-        )
+        let flag = if self.prompt_for_value { "1" } else { "0" };
+        let prompt = raw_last_field(&self.prompt_text);
+        let line = |text: &str| format!("SET CLIPBOARD : {text} : {flag} : {prompt}");
+        // Overlapping separators ("a : : 1") survive the plain
+        // chain as a raw " : " that re-splits on reload and
+        // shifts flag/prompt; pick an encoding of the same text
+        // that parses back to these exact fields.
+        let expected = crate::command::SetClipboardDialogFields {
+            text: self.stored_text().to_string(),
+            prompt_for_value: self.prompt_for_value,
+            prompt_text: self.prompt_text.clone(),
+        };
+        let text = escape_text_middle_field(self.stored_text(), |candidate| {
+            crate::mcr::parse_commands(&line(candidate)).is_ok_and(|cmds| {
+                cmds.len() == 1
+                    && matches!(
+                        cmds[0].lock().unwrap_or_else(|e| e.into_inner()).edit_dialog_fields(),
+                        Some(crate::command::EditDialogFields::SetClipboard(f)) if f == expected
+                    )
+            })
+        });
+        line(&text)
     }
 
     // ---- EditSetClipForm dialog accessors (batch 2) ----
@@ -3387,8 +3404,7 @@ mod tests {
     fn set_clipboard_lone_colon_middle_field_round_trips() {
         // Same middle-field shape as IF CLIPBOARD: a lone ":"
         // re-splits to itself and the flag/prompt fields after it
-        // stay put. A trailing " :" or overlapping " : : " would
-        // shift those fields, so the edit dialog refuses those.
+        // stay put.
         let c = SetClipboardCommand::new(":");
         let line = c.to_line();
         let cmds = crate::mcr::parse_commands(&line).unwrap();
@@ -3398,6 +3414,52 @@ mod tests {
             vec!["SET CLIPBOARD".to_string(), ":".to_string()]
         );
         assert_eq!(cmds[0].lock().unwrap().to_line(), line);
+    }
+
+    #[test]
+    fn set_clipboard_overlapping_separator_text_survives_save_reload() {
+        // A hand-authored line can load a stored text carrying
+        // overlapping separators ("a : : 1"): the parser anchors
+        // the flag field and re-joins the text. The plain escape
+        // chain writes it back as "a :: : 1", which re-splits
+        // with the text's own "1" in the flag position — the
+        // reload flips to prompt mode, clears the text and
+        // shifts the prompt. The writer must pick an encoding
+        // of the same text that reloads with flag/prompt intact.
+        let loaded = crate::mcr::parse_commands("SET CLIPBOARD : a : :: 1 : 0 : note\n").unwrap();
+        assert_eq!(
+            loaded[0].lock().unwrap().describe(),
+            vec!["SET CLIPBOARD".to_string(), "a : : 1".to_string()]
+        );
+        for (text, prompt) in [
+            ("a : : 1", "note"),
+            ("a : : 0", "note"),
+            ("x : : 1", "Please enter the text to store in clipboard:"),
+            ("a : : 1", "0 : x"),
+            ("a : : b : : 1", "note"),
+        ] {
+            let mut c = SetClipboardCommand::new(text);
+            c.prompt_text = prompt.to_string();
+            let line = c.to_line();
+            let cmds =
+                crate::mcr::parse_commands(&line).unwrap_or_else(|e| panic!("parse `{line}`: {e}"));
+            assert_eq!(cmds.len(), 1, "text {text:?} line `{line}`");
+            let reloaded = cmds[0].lock().unwrap();
+            assert_eq!(
+                reloaded.describe(),
+                vec!["SET CLIPBOARD".to_string(), text.to_string()],
+                "text {text:?} line `{line}`"
+            );
+            match reloaded.edit_dialog_fields() {
+                Some(crate::command::EditDialogFields::SetClipboard(f)) => {
+                    assert!(!f.prompt_for_value, "text {text:?} line `{line}`");
+                    assert_eq!(f.prompt_text, prompt, "text {text:?} line `{line}`");
+                }
+                other => panic!("unexpected fields {other:?} for line `{line}`"),
+            }
+            // Re-saving the reloaded command is a fixed point.
+            assert_eq!(reloaded.to_line(), line, "text {text:?}");
+        }
     }
 
     #[test]
