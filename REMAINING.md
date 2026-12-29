@@ -7,6 +7,26 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-29 (merged head
+  222288a7, targeted green `-j1` flock on merged head:
+  app lib compile_ 40/0, engine lib settings_store::
+  168/0; both slices fail-first): a panic between
+  compile tmp creation and rename orphaned the tmp
+  (possibly already widened, macro payload inside) and
+  a killed long-name compile's short-base orphan was
+  never swept by later short-name compiles; an RAII
+  guard now removes the tmp on panic/error and the
+  short-base sweep runs on every compile in the dir.
+  JSON stores (settings/recent/license, owner-only)
+  landed 0640 when the previous file carried a POSIX
+  ACL grant, because the attribute copy set group bits
+  to the ACL mask; intended mode is now re-applied
+  after the copy. Macro save over 0666 deliberately
+  preserves mode (pinned). Residuals: hard-kill compile
+  tmp until sweep terms met, macOS ACL grant not
+  revoked by chmod (DOC-20), masked ACL entries revive
+  on manual chmod, real Windows/macOS/desktop DOC-20;
+  maintainer decisions, glyph/halftone oracle.
+- Two more audit slices merged 2026-12-29 (merged head
   124f89d8, targeted green `-j1` flock on merged head:
   app lib compile_output 10/0, engine lib warning
   66/0 +1 ignored; both slices fail-first): the Linux
