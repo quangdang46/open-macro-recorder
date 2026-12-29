@@ -7,6 +7,25 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-29 (merged head
+  0011a508, targeted green `-j1` flock on merged head:
+  engine mcr_roundtrip_losses 13/0, ui dialogs_edit
+  253/0 under Xvfb; both slices fail-first): window/
+  process titles ending in overlapping separator
+  "a : :" with a non-default tail corrupted on save
+  (writer escape merged last colon into flag field, so
+  e.g. CLOSE WINDOW reloaded a different title); title
+  writer now searches parse-back-verified encodings for
+  all 8 caption commands, sacrificial forms only when
+  exact (also fixing OPEN FILE/REPEAT/clipboard
+  sacrificial hazards). UI dialogs still rejected fresh
+  trailing-" :" REPEAT prompts and SET/IF CLIPBOARD
+  "a : : b"/"foo :" the engine stores exact; validators
+  now round-trip the real command with the stored tail.
+  Residuals: titles >512 chars or bare literal " :: "
+  keep standard encoding, culture-sensitive trailing
+  strip not simulated, DOC-20, maintainer decisions,
+  glyph/halftone oracle.
+- Two more audit slices merged 2026-12-29 (merged head
   2c1acb58, targeted green `-j1` flock on merged head:
   engine mcr_roundtrip_losses 12/0, ui dialogs_edit
   253/0 under Xvfb; both slices fail-first): UI edit
