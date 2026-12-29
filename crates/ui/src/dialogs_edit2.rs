@@ -100,16 +100,15 @@ use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
 use crate::dialogs_edit1::impl_focus_field;
 use crate::dialogs_edit1::{
-    caption_trailing_colon_preservable, escaped_trailing_colon_preservable, multiline_text,
-    notify_reject_focus, preserved_caption_field, preserved_path_field,
-    preserved_single_line_field, preserved_trimmed_field, process_combo_index_for_text,
-    process_combo_refresh_index,
+    escaped_trailing_colon_preservable, multiline_text, notify_reject_focus,
+    preserved_caption_field, preserved_path_field, preserved_single_line_field,
+    preserved_trimmed_field, process_combo_index_for_text, process_combo_refresh_index,
     process_names_for_dialog, raw_trailing_colon_preservable, reject_caption_nul,
     reject_caption_unrepresentable, reject_escaped_field_unrepresentable,
     reject_escaped_last_field_unrepresentable, reject_field_separator, reject_last_field_separator,
-    reject_unmatchable_regex, single_line_text, window_combo_index_for_text,
-    window_combo_refresh_index, window_titles_for_dialog, DialogReject, EditDialogHooks,
-    FocusField, NotifyRequest,
+    reject_open_file_arguments_unrepresentable, reject_unmatchable_regex, single_line_text,
+    window_combo_index_for_text, window_combo_refresh_index, window_titles_for_dialog, CaptionTail,
+    DialogReject, EditDialogHooks, FocusField, NotifyRequest,
 };
 /// `BaseEditIfForm` chrome texts — re-exported from `dialogs_edit3`
 /// (same C# base form).
@@ -513,25 +512,29 @@ impl FileOpenDraft {
                 single_line_text(text)
             }
         });
-        // A preserved trailing " :" in either field is carried by
+        // A preserved trailing " :" in the path is carried by
         // the writer's sacrificial form while the tail stays at
-        // its load defaults (no arguments / admin off for the
-        // path; admin off and a separator-free path for the
-        // arguments); any other combination still rejects.
+        // its load defaults (no arguments / admin off); any
+        // other combination still rejects. The arguments need
+        // no such exemption: their validator simulates the
+        // sacrificial and anchored forms directly.
         let path_preservable = path.preserved
             && !self.run_as_admin
             && params.stored.is_empty()
             && raw_trailing_colon_preservable(&path.stored);
-        let params_preservable = params.preserved
-            && !self.run_as_admin
-            && !path.stored.contains(" : ")
-            && !path.stored.ends_with(" :")
-            && raw_trailing_colon_preservable(&params.stored);
         if path.needs_representability_check() && !path_preservable {
             reject_field_separator(&path.stored)?;
         }
-        if params.needs_representability_check() && !params_preservable {
-            reject_field_separator(&params.stored)?;
+        if params.needs_representability_check() {
+            // The arguments anchor on the admin flag, so an
+            // interior " : " reloads exact there (unlike the
+            // filename above); only a flag-mimicking segment
+            // still rejects.
+            reject_open_file_arguments_unrepresentable(
+                &path.stored,
+                &params.stored,
+                self.run_as_admin,
+            )?;
         }
         // A NUL in either field round-trips (both are middle
         // fields) but can never launch as written: the Unix spawn
@@ -988,14 +991,11 @@ impl WindowTitleDraft {
         reject_caption_nul(&caption.stored, self.treat_as_regex)?;
         if caption.needs_representability_check() {
             reject_caption_line_break(&self.window_title_text)?;
-            // A preserved trailing " :" is carried by the
-            // writer's sacrificial form while regex stays off.
-            let preservable = caption.preserved
-                && !self.treat_as_regex
-                && caption_trailing_colon_preservable(&caption.stored);
-            if !preservable {
-                reject_caption_unrepresentable(&caption.stored, self.treat_as_regex)?;
-            }
+            reject_caption_unrepresentable(
+                &caption.stored,
+                self.treat_as_regex,
+                CaptionTail::Flag,
+            )?;
         }
         reject_unmatchable_regex(
             &caption.stored,
@@ -1323,7 +1323,11 @@ impl MoveWndDraft {
         reject_caption_nul(&caption.stored, self.treat_as_regex)?;
         if caption.needs_representability_check() {
             reject_caption_line_break(&self.window_title_text)?;
-            reject_caption_unrepresentable(&caption.stored, self.treat_as_regex)?;
+            reject_caption_unrepresentable(
+                &caption.stored,
+                self.treat_as_regex,
+                CaptionTail::Move,
+            )?;
         }
         reject_unmatchable_regex(
             &caption.stored,
@@ -1448,14 +1452,7 @@ impl IfProcessDraft {
         );
         reject_caption_nul(&name.stored, self.treat_as_regex)?;
         if name.needs_representability_check() {
-            // A preserved trailing " :" is carried by the
-            // writer's sacrificial form while regex stays off.
-            let preservable = name.preserved
-                && !self.treat_as_regex
-                && caption_trailing_colon_preservable(&name.stored);
-            if !preservable {
-                reject_caption_unrepresentable(&name.stored, self.treat_as_regex)?;
-            }
+            reject_caption_unrepresentable(&name.stored, self.treat_as_regex, CaptionTail::Flag)?;
         }
         reject_unmatchable_regex(
             &name.stored,
@@ -3183,23 +3180,19 @@ mod tests {
         // Raw `.mcr` fields store " :: " literally, so a typed
         // " : " would re-split on save/reload and truncate/shift.
         // Every batch-2 raw-field draft rejects it and leaves the
-        // command untouched; literal " :: " stays accepted.
+        // command untouched; literal " :: " stays accepted. (OPEN
+        // FILE arguments are the exception now: they anchor on
+        // the admin flag — see
+        // `caption_and_open_file_separator_accepted_when_engine_exact`.)
         let cmd = shared(FileOpenCommand {
             filename: "orig".into(),
             arguments: String::new(),
             run_as_administrator: false,
         });
-        for draft in [
-            FileOpenDraft {
-                path_text: "a : b.exe".into(),
-                ..Default::default()
-            },
-            FileOpenDraft {
-                path_text: "app.exe".into(),
-                parameters_text: "--opt : value".into(),
-                ..Default::default()
-            },
-        ] {
+        for draft in [FileOpenDraft {
+            path_text: "a : b.exe".into(),
+            ..Default::default()
+        }] {
             assert!(matches!(draft.commit(&cmd), Err(DialogReject::Message(_))));
         }
         assert!(matches!(
@@ -4016,12 +4009,15 @@ mod tests {
     fn caption_drafts_reject_unrepresentable_spellings() {
         // Every caption/process title escapes only " : " -> " :: "
         // on write and unescapes on load, so a literal " :: " would
-        // match a different window/process after save/reload, a
-        // trailing " :" merges with the flag separator, and the
-        // overlapping " : : " re-splits and shifts the tail. All
-        // three title drafts refuse those, leaving the command
-        // untouched; representable neighbours stay accepted.
-        for bad in ["a :: b", "foo :", "a : : b"] {
+        // match a different window/process after save/reload, and
+        // a segment mimicking the flag ("a : : 1") resolves
+        // positionally and truncates. All three title drafts
+        // refuse those, leaving the command untouched;
+        // representable neighbours stay accepted. (The
+        // overlapping separator itself and a trailing " :" reload
+        // exact now — see
+        // `caption_and_open_file_separator_accepted_when_engine_exact`.)
+        for bad in ["a :: b", "a : : 1"] {
             let cmd = shared(CloseWindowCommand {
                 window_caption: "orig".into(),
                 treat_as_regex: false,
@@ -4076,7 +4072,16 @@ mod tests {
                 "IF PROCESS EXISTS : orig : 0"
             );
         }
-        for ok in ["a : b", "a ::", ":: b", ":", "a : :: b", "x{#crlf#}y"] {
+        for ok in [
+            "a : b",
+            "a ::",
+            ":: b",
+            ":",
+            "a : :: b",
+            "x{#crlf#}y",
+            "a : : b",
+            "foo :",
+        ] {
             let cmd = shared(SwitchToWindowCommand {
                 window_caption: "orig".into(),
                 treat_as_regex: false,
@@ -4100,10 +4105,12 @@ mod tests {
         // the sacrificial " :" (following fields at their defaults)
         // and the writer re-emits that form, so the value round-trips
         // exactly. The representability rejects must not refuse an
-        // untouched OK for it — but a sibling edit that makes the
-        // tail non-default (regex on, admin on, a changed prompt)
-        // would re-split the value on reload, so that OK still
-        // rejects, as does typing the spelling in fresh.
+        // untouched OK for it. For the caption and OPEN FILE
+        // arguments fields the loader also returns the merged
+        // colon at a non-default tail, so a sibling edit (regex
+        // on, admin on) and typing the spelling fresh are exact
+        // too; the OPEN FILE filename and SET CLIPBOARD text
+        // still reject a non-default tail.
         for line in [
             "CLOSE WINDOW : Notepad : :",
             "SWITCH TO WINDOW : Notepad : :",
@@ -4115,27 +4122,33 @@ mod tests {
             assert_eq!(draft.window_title_text, "Notepad :");
             draft.commit(&cmd).unwrap();
             assert_eq!(lock_command(&cmd).unwrap().to_line(), line);
-            // Switching regex on breaks the sacrificial tail.
+            // Switching regex on: the canonical tail's merged
+            // colon is returned to the caption on reload.
             let draft = WindowTitleDraft {
                 treat_as_regex: true,
                 ..draft
             };
-            assert!(matches!(draft.commit(&cmd), Err(DialogReject::Message(_))));
-            assert_eq!(lock_command(&cmd).unwrap().to_line(), line);
+            draft.commit(&cmd).unwrap();
+            let line = lock_command(&cmd).unwrap().to_line();
+            assert!(line.ends_with("Notepad : : 1"), "{line}");
+            let back = mcr::parse_commands(&format!("{line}\n")).unwrap();
+            assert_eq!(lock_command(&back[0]).unwrap().to_line(), line);
         }
-        // Freshly typed trailing colon still rejects (regex off too).
+        // Freshly typed trailing colon is exact too.
         let cmd = shared(CloseWindowCommand {
             window_caption: "orig".into(),
             treat_as_regex: false,
         });
-        assert!(matches!(
-            WindowTitleDraft {
-                window_title_text: "Notepad :".into(),
-                treat_as_regex: false,
-            }
-            .commit(&cmd),
-            Err(DialogReject::Message(_))
-        ));
+        WindowTitleDraft {
+            window_title_text: "Notepad :".into(),
+            treat_as_regex: false,
+        }
+        .commit(&cmd)
+        .unwrap();
+        assert_eq!(
+            lock_command(&cmd).unwrap().to_line(),
+            "CLOSE WINDOW : Notepad : :"
+        );
 
         let line = "IF PROCESS EXISTS : notepad : :";
         let cmd = mcr::parse_commands(&format!("{line}\n")).unwrap().remove(0);
@@ -4147,25 +4160,41 @@ mod tests {
             treat_as_regex: true,
             ..draft
         };
+        draft.commit(&cmd).unwrap();
+        let line = lock_command(&cmd).unwrap().to_line();
+        assert_eq!(line, "IF PROCESS EXISTS : notepad : : 1");
+        let back = mcr::parse_commands(&format!("{line}\n")).unwrap();
+        assert_eq!(lock_command(&back[0]).unwrap().to_line(), line);
+
+        // Arguments ending in " :": admin on is exact (the
+        // merged colon is returned on reload).
+        let line = "OPEN FILE : tool.exe : args : :";
+        let cmd = mcr::parse_commands(&format!("{line}\n")).unwrap().remove(0);
+        let draft = FileOpenDraft::load(&*lock_command(&cmd).unwrap()).unwrap();
+        draft.commit(&cmd).unwrap();
+        assert_eq!(lock_command(&cmd).unwrap().to_line(), line);
+        let draft = FileOpenDraft {
+            run_as_admin: true,
+            ..draft
+        };
+        draft.commit(&cmd).unwrap();
+        let line = lock_command(&cmd).unwrap().to_line();
+        assert_eq!(line, "OPEN FILE : tool.exe : args : : 1");
+        let back = mcr::parse_commands(&format!("{line}\n")).unwrap();
+        assert_eq!(lock_command(&back[0]).unwrap().to_line(), line);
+        // Filename ending in " :": admin on still breaks the
+        // sacrificial tail (no anchor before the filename).
+        let line = "OPEN FILE : tool.exe : :";
+        let cmd = mcr::parse_commands(&format!("{line}\n")).unwrap().remove(0);
+        let draft = FileOpenDraft::load(&*lock_command(&cmd).unwrap()).unwrap();
+        draft.commit(&cmd).unwrap();
+        assert_eq!(lock_command(&cmd).unwrap().to_line(), line);
+        let draft = FileOpenDraft {
+            run_as_admin: true,
+            ..draft
+        };
         assert!(matches!(draft.commit(&cmd), Err(DialogReject::Message(_))));
         assert_eq!(lock_command(&cmd).unwrap().to_line(), line);
-
-        for line in [
-            "OPEN FILE : tool.exe : args : :",
-            "OPEN FILE : tool.exe : :",
-        ] {
-            let cmd = mcr::parse_commands(&format!("{line}\n")).unwrap().remove(0);
-            let draft = FileOpenDraft::load(&*lock_command(&cmd).unwrap()).unwrap();
-            draft.commit(&cmd).unwrap();
-            assert_eq!(lock_command(&cmd).unwrap().to_line(), line);
-            // Admin on breaks the sacrificial tail.
-            let draft = FileOpenDraft {
-                run_as_admin: true,
-                ..draft
-            };
-            assert!(matches!(draft.commit(&cmd), Err(DialogReject::Message(_))));
-            assert_eq!(lock_command(&cmd).unwrap().to_line(), line);
-        }
 
         let line = "SET CLIPBOARD : text : :";
         let cmd = mcr::parse_commands(&format!("{line}\n")).unwrap().remove(0);
@@ -4180,6 +4209,103 @@ mod tests {
         };
         assert!(matches!(draft.commit(&cmd), Err(DialogReject::Message(_))));
         assert_eq!(lock_command(&cmd).unwrap().to_line(), line);
+    }
+
+    #[test]
+    fn caption_and_open_file_separator_accepted_when_engine_exact() {
+        // The engine anchors the flag tail / OPEN FILE admin flag
+        // to the last field and re-joins the caption/arguments,
+        // so these spellings reload exact and must be enterable.
+        // Segments mimicking the flag ("a : : 1" caption,
+        // "x : 1" arguments) resolve positionally in the engine
+        // and stay refused, as does " : " in the OPEN FILE
+        // filename (no anchor exists before it).
+        for ok in ["a : : b", "a : : appear", "foo :"] {
+            let cmd = shared(CloseWindowCommand {
+                window_caption: "orig".into(),
+                treat_as_regex: false,
+            });
+            WindowTitleDraft {
+                window_title_text: ok.into(),
+                treat_as_regex: true,
+            }
+            .commit(&cmd)
+            .unwrap();
+            let line = lock_command(&cmd).unwrap().to_line();
+            let back = mcr::parse_commands(&format!("{line}\n")).unwrap();
+            assert_eq!(lock_command(&back[0]).unwrap().to_line(), line, "{ok:?}");
+        }
+        let cmd = shared(CloseWindowCommand {
+            window_caption: "orig".into(),
+            treat_as_regex: false,
+        });
+        assert!(matches!(
+            WindowTitleDraft {
+                window_title_text: "a : : 1".into(),
+                treat_as_regex: true,
+            }
+            .commit(&cmd),
+            Err(DialogReject::Message(_))
+        ));
+
+        // MOVE WINDOW's six-field tail anchors the same way.
+        let cmd = shared(MoveWindowCommand {
+            window_caption: "orig".into(),
+            treat_as_regex: false,
+            state: 0,
+            rect: Rect::new(0, 0, 10, 10),
+        });
+        let mut d = MoveWndDraft::load(&*lock_command(&cmd).unwrap()).unwrap();
+        d.window_title_text = "a : : b".into();
+        d.treat_as_regex = true;
+        d.commit(&cmd).unwrap();
+        let line = lock_command(&cmd).unwrap().to_line();
+        let back = mcr::parse_commands(&format!("{line}\n")).unwrap();
+        assert_eq!(lock_command(&back[0]).unwrap().to_line(), line);
+
+        for (args, admin) in [
+            ("--opt : value", true),
+            ("--opt : value", false),
+            ("args :", true),
+            ("a : b :", true),
+        ] {
+            let cmd = shared(FileOpenCommand {
+                filename: "orig".into(),
+                arguments: String::new(),
+                run_as_administrator: false,
+            });
+            FileOpenDraft {
+                path_text: "tool.exe".into(),
+                parameters_text: args.into(),
+                run_as_admin: admin,
+            }
+            .commit(&cmd)
+            .unwrap();
+            let line = lock_command(&cmd).unwrap().to_line();
+            let back = mcr::parse_commands(&format!("{line}\n")).unwrap();
+            assert_eq!(lock_command(&back[0]).unwrap().to_line(), line, "{args:?}");
+            assert!(matches!(
+                fields(&back[0]),
+                EditDialogFields::FileOpen(ref f)
+                    if f.arguments == args && f.run_as_administrator == admin
+            ));
+        }
+        for (path, args) in [("tool.exe", "x : 1"), ("a : b.exe", "--opt : value")] {
+            let cmd = shared(FileOpenCommand {
+                filename: "orig".into(),
+                arguments: String::new(),
+                run_as_administrator: false,
+            });
+            assert!(matches!(
+                FileOpenDraft {
+                    path_text: path.into(),
+                    parameters_text: args.into(),
+                    run_as_admin: true,
+                }
+                .commit(&cmd),
+                Err(DialogReject::Message(_))
+            ));
+        }
     }
 
     #[test]

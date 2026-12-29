@@ -415,13 +415,6 @@ pub(crate) fn raw_trailing_colon_preservable(stored: &str) -> bool {
     middle_field_needs_sacrificial_tail(stored)
 }
 
-/// [`raw_trailing_colon_preservable`] for a caption/process title
-/// (only `" : "` -> `" :: "` escapes on write).
-pub(crate) fn caption_trailing_colon_preservable(stored: &str) -> bool {
-    let written = stored.replace(" : ", " :: ");
-    middle_field_needs_sacrificial_tail(&written) && written.replace(" :: ", " : ") == stored
-}
-
 /// [`raw_trailing_colon_preservable`] for an escaped text field
 /// (SET CLIPBOARD / IF CLIPBOARD).
 pub(crate) fn escaped_trailing_colon_preservable(stored: &str) -> bool {
@@ -435,7 +428,7 @@ pub(crate) fn escaped_trailing_colon_preservable(stored: &str) -> bool {
 /// The loader splits command lines on `" : "`. Escaped text fields
 /// (TYPE TEXT, MESSAGE BOX, captions, SET CLIPBOARD text) write
 /// `" :: "` and unescape on load, but the raw MIDDLE fields — OPEN
-/// FILE filename/arguments, COPY FILE source (the raw LAST fields
+/// FILE filename, COPY FILE source (the raw LAST fields
 /// whose loader re-joins the tail —
 /// GOTO, PLAY MACRO, IF FILE EXISTS, TYPE DATE/ENVIRONMENT, SET
 /// CLIPBOARD prompt, RUN CSHARP code — need no separator check:
@@ -707,53 +700,312 @@ pub(crate) fn reject_caption_nul(stored: &str, treat_as_regex: bool) -> Result<(
     Ok(())
 }
 
+/// The fields a caption command writes after the title, for
+/// [`reject_caption_unrepresentable`]: the loader anchors a
+/// different tail per command family, so representability is
+/// judged against the tail the dialog will actually store.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum CaptionTail {
+    /// CLOSE/SWITCH/IF WINDOW EXISTS/IN FOCUS, IF PROCESS
+    /// EXISTS: the regex flag alone (sacrificial form at the
+    /// flag-off default for a trailing `" :"`).
+    Flag,
+    /// MOVE WINDOW: flag/state/rect, always written in full.
+    Move,
+    /// WAIT FOR / WAIT FOR PROCESS: mode/timeout/flag
+    /// (sacrificial form at the appear/0/off default).
+    Wait { exists: bool, timeout_ms: i64 },
+}
+
 /// Reject a window caption / process name the `.mcr` title escape
-/// cannot represent. Titles escape only `" : "` -> `" :: "` on write
-/// and unescape `" :: "` -> `" : "` on load (`{#crlf#}` is literal
-/// here, unlike the text fields above), and every title command
-/// carries fields after the title, so it is always a middle field.
+/// cannot represent under the tail being stored. Titles escape
+/// only `" : "` -> `" :: "` on write and unescape `" :: "` ->
+/// `" : "` on load (`{#crlf#}` is literal here, unlike the text
+/// fields above), and every title command carries fields after
+/// the title, so it is always a middle field.
 ///
-/// A literal `" :: "` therefore reads back as `" : "` — the reloaded
-/// command matches a different window/process than the one picked —
-/// a trailing `" :"` merges with a written following separator
-/// (truncating the title and shifting the flag/tail fields; a
-/// preserved one with the flag at its load default is exempted
-/// by callers whose writer has the sacrificial form — see
-/// [`caption_trailing_colon_preservable`]), and the overlapping
-/// `" : : "` re-splits the same way. No alternative encoding exists
-/// without changing what existing files containing those spellings
-/// mean, so the dialog refuses them up front, like the checks above.
+/// The loader anchors that tail to the last fields and re-joins
+/// the title between, so the overlapping `" : : "` (`"a : : b"`
+/// writes `"a :: : b"`, still carrying a raw separator) and a
+/// trailing `" :"` (its colon merges into the following field,
+/// which the loader returns to the title) now reload exact —
+/// the dialog must not refuse what the engine round-trips. What
+/// still corrupts: a literal `" :: "` (reads back as `" : "`,
+/// matching a different window/process), and a title segment
+/// that mimics the tail the loader anchors on (`"a : : 1"` for
+/// the flag commands, `"a : : appear"` for WAIT), which resolves
+/// positionally and truncates. No alternative encoding exists
+/// without changing what existing files containing those
+/// spellings mean, so the dialog refuses them up front, like
+/// the checks above. (The anchoring itself is this engine's
+/// preservation rule for hand-edited files; representability
+/// here follows the engine's write -> load round trip, not a
+/// purely positional split.)
 ///
-/// The check simulates the exact write -> split -> unescape round
-/// trip against a sentinel tail instead of substring-matching:
-/// some spellings containing `" :: "` do round-trip (`"a : :: b"`
-/// writes `"a :: :: b"`, whose first `" :: "` unescapes back), a
-/// lone `":"` re-splits to itself in a middle field, and `"a : : b"`
-/// corrupts despite containing no `" :: "` at all. A title loaded
-/// from disk passes that simulation except for a trailing `" :"`
-/// loaded from the sacrificial line ending, exempted as above,
-/// so it never traps an unchanged command.
-/// Callers pass the exact value that will be stored.
+/// The check simulates that exact round trip — writer form for
+/// the stored tail (sacrificial at the load defaults, canonical
+/// otherwise), the loader's trailing-`" :"` strip, split, tail
+/// anchoring and unescape — instead of substring-matching, so
+/// per-family mimics are judged correctly (`"a : : 1"` is exact
+/// for WAIT, `"a : : appear"` for the flag commands). A title
+/// loaded from disk passes, so it never traps an unchanged
+/// command. Callers pass the exact value that will be stored.
 ///
 /// A NUL is refused too (see [`reject_caption_nul`]).
 pub(crate) fn reject_caption_unrepresentable(
     stored: &str,
     treat_as_regex: bool,
+    tail: CaptionTail,
 ) -> Result<(), DialogReject> {
     reject_caption_nul(stored, treat_as_regex)?;
-    let escaped = stored.replace(" : ", " :: ");
-    let line = format!("CAPTION : {escaped} : 1");
-    let mut fields = line.split(" : ");
-    let round_trips = matches!(
-        (fields.next(), fields.next(), fields.next(), fields.next()),
-        (Some("CAPTION"), Some(field), Some("1"), None)
-            if field.replace(" :: ", " : ") == stored
-    );
+    let written = stored.replace(" : ", " :: ");
+    let flag = if treat_as_regex { "1" } else { "0" };
+    let round_trips = match tail {
+        CaptionTail::Flag => {
+            let line = if !treat_as_regex && middle_field_needs_sacrificial_tail(&written) {
+                format!("CAPTION : {written} :")
+            } else {
+                format!("CAPTION : {written} : {flag}")
+            };
+            let fields = split_mcr_line(&line);
+            matches!(parse_caption_flag_tail(&fields, 1), Some((caption, regex, _)) if caption == stored && regex == treat_as_regex)
+        }
+        CaptionTail::Move => {
+            // Sentinel state/rect: anchoring only needs the
+            // six-field tail to be flag + integers, and the
+            // parsed tail must come back as written.
+            let line = format!("MOVE WINDOW : {written} : {flag} : 0 : 10 : 20 : 300 : 200");
+            let fields = split_mcr_line(&line);
+            match parse_caption_flag_tail(&fields, 6) {
+                Some((caption, regex, tail_start))
+                    if caption == stored && regex == treat_as_regex =>
+                {
+                    // The state/rect the loader reads (from
+                    // wherever it anchored) must be the sentinel
+                    // tail, not title segments.
+                    fields.len() > tail_start + 5
+                        && fields[tail_start + 1..]
+                            .iter()
+                            .map(|f| f.parse::<i64>().ok())
+                            .collect::<Vec<_>>()
+                            == [Some(0), Some(10), Some(20), Some(300), Some(200)]
+                }
+                _ => false,
+            }
+        }
+        CaptionTail::Wait { exists, timeout_ms } => {
+            let line = if exists
+                && timeout_ms == 0
+                && !treat_as_regex
+                && middle_field_needs_sacrificial_tail(&written)
+            {
+                format!("WAIT FOR : {written} :")
+            } else {
+                format!(
+                    "WAIT FOR : {written} : {} : {timeout_ms} : {flag}",
+                    if exists { "appear" } else { "disappear" }
+                )
+            };
+            let fields = split_mcr_line(&line);
+            match parse_wait_tail(&fields) {
+                Some((caption, got_exists, got_ms, got_regex)) => {
+                    caption == stored
+                        && got_exists == exists
+                        && got_regex == treat_as_regex
+                        // A preserved negative timeout reloads as
+                        // its magnitude (engine rule); that loss
+                        // is not the caption's to refuse.
+                        && (timeout_ms < 0 || got_ms == timeout_ms)
+                }
+                None => false,
+            }
+        }
+    };
     if round_trips {
         Ok(())
     } else {
         Err(DialogReject::Message(
-            "This text cannot be stored exactly — the macro file format uses \" :: \" to store \" : \", so spellings such as \" :: \", \" : : \" or a trailing \" :\" would change when the macro is saved and reloaded. Please remove one of the colons or the surrounding spaces.",
+            "This text cannot be stored exactly — the macro file format uses \" :: \" to store \" : \", so a literal \" :: \", or \" : : \" followed by a value that looks like the following setting, would change when the macro is saved and reloaded. Please remove one of the colons or the surrounding spaces.",
+        ))
+    }
+}
+
+/// The loader's per-line field split: strip one trailing
+/// `" :"` (the sacrificial ending), then split on `" : "`.
+fn split_mcr_line(line: &str) -> Vec<&str> {
+    line.strip_suffix(" :")
+        .unwrap_or(line)
+        .split(" : ")
+        .collect()
+}
+
+/// Mirror of the engine's caption + regex-flag tail parse
+/// (`caption_and_tail_start`): past the canonical length, a
+/// non-flag positional segment with a canonical last-`tail_len`
+/// tail anchors the tail there and re-joins the caption; a
+/// `": 0"`/`": 1"` tail returns its colon to the caption.
+/// Returns the caption, regex flag and where the tail starts,
+/// or `None` for a line too
+/// short to carry the caption (never for a writer line here).
+fn parse_caption_flag_tail(fields: &[&str], tail_len: usize) -> Option<(String, bool, usize)> {
+    let flag_like = |f: &str| matches!(f, "0" | "1");
+    let colon_flag = |f: &str| match f {
+        ": 0" => Some(false),
+        ": 1" => Some(true),
+        _ => None,
+    };
+    if fields.len() > 2 + tail_len {
+        let start = fields.len() - tail_len;
+        let positional = fields[2];
+        let anchored_flag = if flag_like(fields[start]) {
+            Some((fields[start] == "1", false))
+        } else {
+            colon_flag(fields[start]).map(|flag| (flag, true))
+        };
+        if !flag_like(positional)
+            && colon_flag(positional).is_none()
+            && anchored_flag.is_some()
+            && fields[start + 1..].iter().all(|f| f.parse::<i64>().is_ok())
+        {
+            let (regex, colon) = anchored_flag.unwrap();
+            let mut written = fields[1..start].join(" : ");
+            if colon {
+                written.push_str(" :");
+            }
+            return Some((written.replace(" :: ", " : "), regex, start));
+        }
+    }
+    let caption = fields.get(1)?.replace(" :: ", " : ");
+    let (caption, regex) = match fields.get(2).copied() {
+        Some(": 0") => (format!("{caption} :"), false),
+        Some(": 1") => (format!("{caption} :"), true),
+        Some(f) => (caption, f == "1"),
+        None => (caption, false),
+    };
+    Some((caption, regex, 2))
+}
+
+/// Mirror of the engine's WAIT tail parse (`wait_tail`):
+/// sacrificial two-field form, tail anchoring past the
+/// canonical length when the positional segment is not a mode,
+/// and a merged `": appear"`/`": disappear"` colon returned to
+/// the caption. Returns caption/exists/timeout/regex.
+fn parse_wait_tail(fields: &[&str]) -> Option<(String, bool, i64, bool)> {
+    if fields.len() == 2 && fields[1].ends_with(" :") {
+        return Some((fields[1].replace(" :: ", " : "), true, 0, false));
+    }
+    let mode_like = |f: &str| matches!(f, "appear" | "disappear" | ": appear" | ": disappear");
+    let anchored = if fields.len() > 5
+        && !mode_like(fields[2])
+        && mode_like(fields[fields.len() - 3])
+        && fields[fields.len() - 2].parse::<i64>().is_ok()
+        && matches!(fields[fields.len() - 1], "0" | "1")
+    {
+        Some(fields.len() - 3)
+    } else {
+        None
+    };
+    let start = anchored.unwrap_or(2);
+    let written_caption = if anchored.is_some() {
+        fields[1..start].join(" : ")
+    } else {
+        fields.get(1)?.to_string()
+    };
+    let (caption, mode) = match *fields.get(start)? {
+        ": appear" => (
+            format!("{} :", written_caption.replace(" :: ", " : ")),
+            "appear",
+        ),
+        ": disappear" => (
+            format!("{} :", written_caption.replace(" :: ", " : ")),
+            "disappear",
+        ),
+        mode => (written_caption.replace(" :: ", " : "), mode),
+    };
+    let mut ms = 0i64;
+    let mut regex = false;
+    if let Some(Ok(v)) = fields.get(start + 1).map(|f| f.parse::<i64>()) {
+        ms = v.saturating_abs();
+        if let Some(f) = fields.get(start + 2) {
+            regex = *f == "1";
+        }
+    }
+    Some((caption, mode == "appear", ms, regex))
+}
+
+/// Reject OPEN FILE arguments the raw middle field cannot
+/// represent under the filename/admin flag being stored.
+///
+/// Unlike the filename (a positional field with no anchor
+/// before it — [`reject_field_separator`] still refuses
+/// `" : "` there), the arguments are followed only by the
+/// `0`/`1` run-as-administrator flag, and the loader anchors
+/// that flag to the last field and re-joins the arguments
+/// between, returning a merged trailing colon. So an interior
+/// `" : "` (`--title a : b`) and a trailing `" :"` reload
+/// exact and must be enterable. What still corrupts is a
+/// segment mimicking the flag (`"x : 1"`, `"x : : 1"`): it
+/// resolves positionally, truncating the arguments and
+/// flipping the flag. The check simulates the exact writer
+/// form (sacrificial at the admin-off default, canonical
+/// otherwise) -> loader strip/split/anchor round trip for the
+/// whole line, filename included, instead of substring-matching.
+pub(crate) fn reject_open_file_arguments_unrepresentable(
+    filename: &str,
+    arguments: &str,
+    run_as_administrator: bool,
+) -> Result<(), DialogReject> {
+    let line = if !run_as_administrator
+        && middle_field_needs_sacrificial_tail(arguments)
+        && !filename.contains(" : ")
+        && !filename.ends_with(" :")
+    {
+        format!("OPEN FILE : {filename} : {arguments} :")
+    } else if arguments.is_empty()
+        && !run_as_administrator
+        && middle_field_needs_sacrificial_tail(filename)
+    {
+        format!("OPEN FILE : {filename} :")
+    } else {
+        format!(
+            "OPEN FILE : {filename} : {arguments} : {}",
+            if run_as_administrator { "1" } else { "0" }
+        )
+    };
+    let fields = split_mcr_line(&line);
+    let flag_like = |f: &str| matches!(f, "0" | "1");
+    let colon_flag = |f: &str| match f {
+        ": 0" => Some(false),
+        ": 1" => Some(true),
+        _ => None,
+    };
+    let last = fields[fields.len() - 1];
+    let (got_arguments, got_admin) = if fields.len() == 4 && colon_flag(last).is_some() {
+        (format!("{} :", fields[2]), colon_flag(last).unwrap())
+    } else if fields.len() > 4
+        && !flag_like(fields[3])
+        && colon_flag(fields[3]).is_none()
+        && (flag_like(last) || colon_flag(last).is_some())
+    {
+        let mut got = fields[2..fields.len() - 1].join(" : ");
+        if colon_flag(last).is_some() {
+            got.push_str(" :");
+        }
+        (got, colon_flag(last).unwrap_or(last == "1"))
+    } else {
+        (
+            fields.get(2).copied().unwrap_or("").to_string(),
+            fields.get(3).is_some_and(|f| *f == "1"),
+        )
+    };
+    if fields.get(1).copied() == Some(filename)
+        && got_arguments == arguments
+        && got_admin == run_as_administrator
+    {
+        Ok(())
+    } else {
+        Err(DialogReject::Message(
+            "This text cannot contain \" : 0\" or \" : 1\" here — the macro file format would read that part as the run-as-administrator setting when the macro is saved and reloaded, cutting the arguments off. Please change it (for example, add a word after the colon).",
         ))
     }
 }
@@ -2088,19 +2340,14 @@ impl WaitForWindowDraft {
         let timeout = resolve_wait_timeout(&self.timeout_text, prev.pause_in_milliseconds)?;
         reject_caption_nul(&caption.stored, self.treat_as_regex)?;
         if caption.needs_representability_check() {
-            // A preserved trailing `" :"` is carried by the
-            // writer's sacrificial form while the tail stays at
-            // its defaults (appear, timeout 0, regex off); a
-            // sibling edit making the tail non-default would
-            // re-split it on reload, so the reject still runs.
-            let preservable = caption.preserved
-                && self.wait_index == 0
-                && timeout == 0
-                && !self.treat_as_regex
-                && caption_trailing_colon_preservable(&caption.stored);
-            if !preservable {
-                reject_caption_unrepresentable(&caption.stored, self.treat_as_regex)?;
-            }
+            reject_caption_unrepresentable(
+                &caption.stored,
+                self.treat_as_regex,
+                CaptionTail::Wait {
+                    exists: self.wait_index == 0,
+                    timeout_ms: timeout,
+                },
+            )?;
         }
         reject_unmatchable_regex(
             &caption.stored,
@@ -2189,18 +2436,14 @@ impl WaitForProcessDraft {
         let timeout = resolve_wait_timeout(&self.timeout_text, prev.pause_in_milliseconds)?;
         reject_caption_nul(&name.stored, self.treat_as_regex)?;
         if name.needs_representability_check() {
-            // A preserved trailing `" :"` is carried by the
-            // writer's sacrificial form while the tail stays at
-            // its defaults (appear, timeout 0, regex off), like
-            // the window draft above.
-            let preservable = name.preserved
-                && self.wait_index == 0
-                && timeout == 0
-                && !self.treat_as_regex
-                && caption_trailing_colon_preservable(&name.stored);
-            if !preservable {
-                reject_caption_unrepresentable(&name.stored, self.treat_as_regex)?;
-            }
+            reject_caption_unrepresentable(
+                &name.stored,
+                self.treat_as_regex,
+                CaptionTail::Wait {
+                    exists: self.wait_index == 0,
+                    timeout_ms: timeout,
+                },
+            )?;
         }
         reject_unmatchable_regex(
             &name.stored,
@@ -4472,11 +4715,13 @@ mod tests {
     fn wait_caption_rejects_unrepresentable_spellings() {
         // Titles escape only " : " -> " :: ": a literal " :: " reads
         // back as " : " (matching a different window/process after
-        // reload), a trailing " :" merges with the tail separator,
-        // and the overlapping " : : " re-splits and shifts the tail.
+        // reload), and a segment mimicking the WAIT mode
+        // ("a : : appear") resolves positionally and truncates.
         // Both WAIT drafts must refuse those and leave the command
-        // untouched.
-        for bad in ["a :: b", "foo :", "a : : b", "a ::\nb"] {
+        // untouched. (The overlapping separator itself and a
+        // trailing " :" reload exact now — see
+        // `wait_caption_overlapping_separator_accepted_when_engine_exact`.)
+        for bad in ["a :: b", "a : : appear", "a ::\nb"] {
             let mut cmd = WaitForWindowCommand::new();
             cmd.window_caption = "orig".to_string();
             let mut draft = WaitForWindowDraft::load(&cmd).unwrap();
@@ -4513,13 +4758,44 @@ mod tests {
     }
 
     #[test]
-    fn wait_preserved_trailing_colon_ok_at_default_tail_only() {
+    fn wait_caption_overlapping_separator_accepted_when_engine_exact() {
+        // The engine anchors the WAIT tail to the last fields and
+        // re-joins the caption, so "a : : b" (and a trailing " :"
+        // at a non-default tail) reload exact and must be
+        // enterable; a segment that mimics the mode field
+        // ("a : : appear") still resolves positionally in the
+        // engine and stays refused.
+        for ok in ["a : : b", "a : : 1", "foo :"] {
+            let mut cmd = WaitForWindowCommand::new();
+            cmd.window_caption = "orig".to_string();
+            let mut draft = WaitForWindowDraft::load(&cmd).unwrap();
+            draft.window_title_text = ok.to_string();
+            draft.timeout_text = "5000".to_string();
+            draft.apply(&mut cmd).unwrap();
+            assert_eq!(cmd.window_caption, ok);
+            let line = cmd.to_line();
+            let back = openrecorder_engine::mcr::parse_commands(&format!("{line}\n")).unwrap();
+            assert_eq!(back[0].lock().unwrap().to_line(), line, "{ok:?}");
+        }
+        let mut cmd = WaitForWindowCommand::new();
+        cmd.window_caption = "orig".to_string();
+        let mut draft = WaitForWindowDraft::load(&cmd).unwrap();
+        draft.window_title_text = "a : : appear".to_string();
+        assert!(matches!(
+            draft.apply(&mut cmd),
+            Err(DialogReject::Message(_))
+        ));
+        assert_eq!(cmd.window_caption, "orig");
+    }
+
+    #[test]
+    fn wait_trailing_colon_ok_at_any_tail() {
         // A caption/name ending in `" :"` loaded from the
-        // sacrificial line ending is carried exactly while the
-        // tail stays at its defaults (appear, timeout 0, regex
-        // off), so an untouched OK must not trap the dialog.
-        // Making the tail non-default would re-split the value
-        // on reload, so those edits still reject.
+        // sacrificial line ending is carried exactly at the
+        // default tail (appear, timeout 0, regex off), and the
+        // loader returns the merged colon at a non-default tail
+        // too, so neither an untouched OK nor a tail edit traps
+        // the dialog; the written line reloads as itself.
         let mut cmd = WaitForWindowCommand::new();
         cmd.window_caption = "Notepad :".to_string();
         let draft = WaitForWindowDraft::load(&cmd).unwrap();
@@ -4535,12 +4811,11 @@ mod tests {
                 "disappear" => draft.wait_index = 1,
                 _ => draft.treat_as_regex = true,
             }
-            assert!(
-                matches!(draft.apply(&mut cmd), Err(DialogReject::Message(_))),
-                "{edit} edit must be rejected"
-            );
-            assert_eq!(cmd.window_caption, "Notepad :");
-            assert!(cmd.exists && cmd.pause_in_milliseconds == 0 && !cmd.treat_as_regex);
+            draft.apply(&mut cmd).unwrap();
+            assert_eq!(cmd.window_caption, "Notepad :", "{edit}");
+            let line = cmd.to_line();
+            let back = openrecorder_engine::mcr::parse_commands(&format!("{line}\n")).unwrap();
+            assert_eq!(back[0].lock().unwrap().to_line(), line, "{edit}");
         }
 
         let mut cmd = WaitForProcessCommand::new();
