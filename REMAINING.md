@@ -7,6 +7,23 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-29 (merged head
+  16977224, targeted green `-j1` flock on merged head:
+  app lib launchd 12/0, engine lib type_text 48/0; both
+  slices fail-first): remaining documented launchd keys
+  (EnableGlobbing/EnableTransactions/EnablePressuredExit/
+  AbandonProcessGroup/SessionCreate/LegacyTimers,
+  POSIXSpawnType, BundleProgram, inetdCompatibility,
+  ExitTimeOut, MaterializeDatalessFiles, SpawnConstraint)
+  read as current and survived heals; proven drift now
+  heals, inert spellings preserved. A backend fault
+  during TYPE TEXT's clipboard restore write propagated
+  as a command error / silently lost the snapshot; it is
+  now contained as a failed restore with the existing
+  loss warning, original fault preserved. Residuals:
+  ServiceIPC + undocumented launchd keys unowned,
+  warning-queue tail panic, real Windows/macOS/desktop
+  DOC-20; maintainer decisions, glyph/halftone oracle.
+- Two more audit slices merged 2026-12-29 (merged head
   91992284, targeted green `-j1` flock on merged head:
   app lib launchd 12/0, engine mcr_parse 54/0; launchd
   slice fail-first): externally added launchd UID/GID,
