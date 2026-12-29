@@ -18,7 +18,7 @@ use crate::commands::input::{
     PasteCommand, SetClipboardCommand, TypeDateCommand, TypeEnvironmentCommand, TypeTextCommand,
 };
 use crate::commands::misc::{
-    self, field, flag_field, parse_int, parse_int64_saturating, parse_uint,
+    self, caption_and_regex_flag, field, flag_field, parse_int, parse_int64_saturating, parse_uint,
 };
 use crate::commands_if::{
     IfClipboardCommand, IfCurIterCommand, IfFileExistsCommand, IfImageCommand, IfMessageCommand,
@@ -75,7 +75,8 @@ fn key_code_strict(key: &str) -> Result<i32, String> {
     Ok(vk_by_key_name(key))
 }
 
-/// `WAIT FOR`/`WAIT FOR PROCESS` shared tail: `<appear|disappear> : <ms> : <regex>`.
+/// `WAIT FOR`/`WAIT FOR PROCESS` caption (field 1) + shared tail:
+/// `<appear|disappear> : <ms> : <regex>`.
 ///
 /// The appear/disappear field is read unguarded, then the ms and regex
 /// fields are read sequentially inside one guarded step: a malformed ms
@@ -85,7 +86,7 @@ fn key_code_strict(key: &str) -> Result<i32, String> {
 /// grammar the other `i64` fields use: a finite value past `i32`
 /// stays finite (and keeps its regex flag) instead of flipping to
 /// the wait-forever 0, and a magnitude past `i64` saturates.
-fn wait_tail(fields: &[&str], start: usize) -> Result<(bool, i64, bool), String> {
+fn wait_tail(fields: &[&str], start: usize) -> Result<(String, bool, i64, bool), String> {
     // Sacrificial form: a caption/name ending in `" :"` at the
     // default tail (appear, timeout 0, regex off) loads from a
     // line ending in the `" :"` the loader strips
@@ -95,10 +96,28 @@ fn wait_tail(fields: &[&str], start: usize) -> Result<(bool, i64, bool), String>
     // Notepad`) has no trailing colon and stays a parse error
     // below instead of becoming a silent appear-forever wait.
     if fields.len() == start && fields[start - 1].ends_with(" :") {
-        return Ok((true, 0, false));
+        return Ok((mcr::unescape_title(fields[start - 1]), true, 0, false));
     }
+    // A caption/name ending in `" :"` with a non-default tail has
+    // no sacrificial form: the writer's canonical tail merges the
+    // trailing colon into the mode field (`WAIT FOR : Notepad : :
+    // appear : 5000 : 0` splits to caption `Notepad`, mode
+    // `: appear`). Return the colon to the caption and read the
+    // mode after it — otherwise the caption loses its colon and
+    // an appear wait flips to disappear on reload.
+    let (caption, mode) = match field(fields, start)? {
+        ": appear" => (
+            format!("{} :", mcr::unescape_title(field(fields, 1)?)),
+            "appear",
+        ),
+        ": disappear" => (
+            format!("{} :", mcr::unescape_title(field(fields, 1)?)),
+            "disappear",
+        ),
+        mode => (mcr::unescape_title(field(fields, 1)?), mode),
+    };
     // Outside the specified try: a missing field here is a real parse error.
-    let exists = field(fields, start)? == "appear";
+    let exists = mode == "appear";
     let mut ms = 0i64;
     let mut regex = false;
     // Inside the guarded step: first the ms field must index and
@@ -115,7 +134,7 @@ fn wait_tail(fields: &[&str], start: usize) -> Result<(bool, i64, bool), String>
             }
         }
     }
-    Ok((exists, ms, regex))
+    Ok((caption, exists, ms, regex))
 }
 
 // ---------------------------------------------------------------------------
@@ -537,18 +556,18 @@ impl CommandParser for WaitParser {
                     mcr::shared_command(c)
                 }
                 "WAIT FOR" => {
-                    let (exists, ms, regex) = wait_tail(&fields, 2)?;
+                    let (window_caption, exists, ms, regex) = wait_tail(&fields, 2)?;
                     mcr::shared_command(WaitForWindowCommand {
-                        window_caption: mcr::unescape_title(field(&fields, 1)?),
+                        window_caption,
                         exists,
                         pause_in_milliseconds: ms,
                         treat_as_regex: regex,
                     })
                 }
                 "WAIT FOR PROCESS" => {
-                    let (exists, ms, regex) = wait_tail(&fields, 2)?;
+                    let (process_name, exists, ms, regex) = wait_tail(&fields, 2)?;
                     mcr::shared_command(WaitForProcessCommand {
-                        process_name: mcr::unescape_title(field(&fields, 1)?),
+                        process_name,
                         exists,
                         pause_in_milliseconds: ms,
                         treat_as_regex: regex,
@@ -743,19 +762,28 @@ impl CommandParser for IfParser {
                     compare_type,
                 })
             }
-            "IF WINDOW EXISTS" => mcr::shared_command(IfWindowExistsCommand {
-                window_name: mcr::unescape_title(field(&fields, 1)?),
-                treat_as_regex: flag_field(&fields, 2),
-            }),
-            "IF WINDOW IN FOCUS" => mcr::shared_command(IfWindowInFocusCommand {
-                window_name: mcr::unescape_title(field(&fields, 1)?),
-                treat_as_regex: flag_field(&fields, 2),
-            }),
+            "IF WINDOW EXISTS" => {
+                let (window_name, treat_as_regex) = caption_and_regex_flag(&fields, false)?;
+                mcr::shared_command(IfWindowExistsCommand {
+                    window_name,
+                    treat_as_regex,
+                })
+            }
+            "IF WINDOW IN FOCUS" => {
+                let (window_name, treat_as_regex) = caption_and_regex_flag(&fields, false)?;
+                mcr::shared_command(IfWindowInFocusCommand {
+                    window_name,
+                    treat_as_regex,
+                })
+            }
             // Regex flag in field 2 (older files may omit it).
-            "IF PROCESS EXISTS" => mcr::shared_command(IfProcessExistsCommand {
-                process_name: mcr::unescape_title(field(&fields, 1)?),
-                treat_as_regex: flag_field(&fields, 2),
-            }),
+            "IF PROCESS EXISTS" => {
+                let (process_name, treat_as_regex) = caption_and_regex_flag(&fields, false)?;
+                mcr::shared_command(IfProcessExistsCommand {
+                    process_name,
+                    treat_as_regex,
+                })
+            }
             "IF ITERATION EQUALS" => mcr::shared_command(IfCurIterCommand {
                 iteration_number: parse_int64_saturating(field(&fields, 1)?)?,
                 mod_flag: flag_field(&fields, 2),

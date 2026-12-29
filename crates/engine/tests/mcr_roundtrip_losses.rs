@@ -346,3 +346,59 @@ fn middle_field_trailing_colon_survives_save() {
         assert_eq!(reloaded.lock().unwrap().to_line(), line, "{line:?}");
     }
 }
+
+/// A caption/process name ending in `" :"` with a NON-default tail
+/// (regex on, a WAIT timeout/mode, MOVE WINDOW's state/rect) has no
+/// sacrificial form: the writer emits the canonical tail, which
+/// merges the caption's trailing colon into the next field
+/// (`... : Notepad : : 1` splits to caption `Notepad`, flag
+/// `: 1`). Reloading used to lose the colon and flip the tail —
+/// regex off, and WAIT FOR appear became disappear. The parser
+/// must return the colon to the caption and read the tail value
+/// after it, like the IF/SET CLIPBOARD colon-flag anchoring.
+#[test]
+fn caption_trailing_colon_with_non_default_tail_survives_save() {
+    for line in [
+        "CLOSE WINDOW : Notepad : : 1",
+        "SWITCH TO WINDOW : Notepad : : 1",
+        "IF WINDOW EXISTS : Notepad : : 1",
+        "IF WINDOW IN FOCUS : Notepad : : 1",
+        "IF PROCESS EXISTS : notepad : : 1",
+        "WAIT FOR : Notepad : : appear : 5000 : 0",
+        "WAIT FOR : Notepad : : disappear : 5000 : 1",
+        "WAIT FOR PROCESS : notepad : : appear : 5000 : 0",
+        "MOVE WINDOW : Notepad : : 1 : 0 : 10 : 20 : 300 : 200",
+    ] {
+        let cmd = parse_one(line);
+        assert_eq!(cmd.lock().unwrap().to_line(), line, "{line:?}");
+        let reloaded = roundtrip(line);
+        assert_eq!(reloaded.lock().unwrap().to_line(), line, "{line:?}");
+        assert_eq!(
+            format!("{:?}", reloaded.lock().unwrap().edit_dialog_fields()),
+            format!("{:?}", cmd.lock().unwrap().edit_dialog_fields()),
+            "{line:?}"
+        );
+    }
+    // The loaded values really carry the trailing colon and tail.
+    assert_eq!(
+        window_fields(&parse_one("CLOSE WINDOW : Notepad : : 1")),
+        ("Notepad :".to_string(), true)
+    );
+    assert_eq!(
+        process_fields(&parse_one("IF PROCESS EXISTS : notepad : : 1")),
+        ("notepad :".to_string(), true)
+    );
+    match parse_one("WAIT FOR : Notepad : : appear : 5000 : 0")
+        .lock()
+        .unwrap()
+        .edit_dialog_fields()
+    {
+        Some(EditDialogFields::WaitForWindow(f)) => {
+            assert_eq!(f.window_caption, "Notepad :");
+            assert!(f.exists, "appear must not flip to disappear");
+            assert_eq!(f.pause_in_milliseconds, 5000);
+            assert!(!f.treat_as_regex);
+        }
+        other => panic!("expected WaitForWindow dialog fields, got {other:?}"),
+    }
+}
