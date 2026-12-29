@@ -9244,6 +9244,29 @@ evidence from the named platform before it is marked done.
   macOS/desktop DOC-20; maintainer decisions,
   glyph/halftone oracle.
 
+- Two more audit slices merged 2026-12-29 (merged head
+  b8897ac2, targeted green `-j1` flock on merged head:
+  engine lib trial 16/0, app compile-bin space 8/0;
+  both slices fail-first): an existing trial marker left
+  0644/0666 by an older build kept that mode forever
+  (fresh markers already 0600, leaf 0700); the existing
+  marker is now opened (nonblocking, fd identity
+  re-checked) and group/other bits stripped best-effort,
+  owner bits/content/timestamps preserved, symlink and
+  hard-link targets never chmod-ed. Compile CLI stray
+  space-form `enabled`/`disabled` after a bare boolean
+  flag became the input (`--licensed disabled` compiled
+  a file named disabled licensed); they now error like
+  the other bool spellings, genuine such filenames still
+  parse before the flag, after `--`, or after `=value`.
+  Residuals: marker with no owner bit (0066) not
+  tightened, POSIX ACLs, `enable`/`disable` verb forms
+  still positional, cross-host pending re-arm, app-
+  specific clipboard flavors, above-block cron
+  directives with no UI warning, real Windows/macOS/
+  desktop DOC-20; maintainer decisions, glyph/halftone
+  oracle.
+
 ## Hard platform limits (documented, not bugs)
 
 - Wayland: window operations, `block_input`, any-input and
