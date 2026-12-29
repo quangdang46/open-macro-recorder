@@ -7,6 +7,23 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-29 (merged head
+  124f89d8, targeted green `-j1` flock on merged head:
+  app lib compile_output 10/0, engine lib warning
+  66/0 +1 ignored; both slices fail-first): the Linux
+  pending-warning drain took re-arms and warnings under
+  separate locks, so a recovery+recurrence between the
+  two takes claimed as Duplicate (dialog lost) and a
+  late recovery still dialoged stale; stash+forgets now
+  share one lock and drain linearizes warn/forget.
+  Recompiling over a world-writable output preserved
+  other-write, emitting a 0777 exe anyone could patch;
+  compile output now drops other-write (0666->0775),
+  other classes preserved. Residuals: panic-orphaned
+  compile tmp until next compile sweeps it, Windows
+  compile ACL inheritance, group-write preserved by
+  design, real Windows/macOS/desktop DOC-20;
+  maintainer decisions, glyph/halftone oracle.
+- Two more audit slices merged 2026-12-29 (merged head
   cbe1511a, targeted green `-j1` flock on merged head:
   app cron_ 35/0, engine warning 60/0 +1 ignored; both
   slices fail-first): remaining cron-consumed names
