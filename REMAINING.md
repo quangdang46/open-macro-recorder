@@ -7,6 +7,25 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-30 (merged head
+  3e75702a, targeted green `-j1` flock on merged head:
+  app file_assoc 32/0, ui line_break 3/0 under Xvfb;
+  both slices fail-first): Linux file-association
+  registration rewrote an existing desktop entry it
+  could not read back (oversize/unreadable), silently
+  wiping menu-editor customisation; such an entry is
+  now left byte-for-byte, the rest of registration
+  still completes, and the error is reported. WAIT FOR
+  WINDOW, WAIT FOR PROCESS and IF PROCESS EXISTS
+  silently rewrote picked titles/process names carrying
+  a line break (LF to space, lone CR stripped), storing
+  a different pattern than picked; they now reject
+  line breaks like the caption drafts, while stored
+  values on untouched OK and the pasted-CRLF artefact
+  keep prior behaviour. Residuals: other single-line
+  fields still drop lone CR, readable desktop entries
+  over preservation-merge caps still canonical-rewrite,
+  DOC-20, maintainer decisions, glyph/halftone oracle.
+- Two more audit slices merged 2026-12-30 (merged head
   dfb2fd7b, targeted green `-j1` flock on merged head:
   engine license:: 48/0, ui dialogs_edit2:: 71/0 under
   Xvfb; both slices fail-first): trial ancestors
