@@ -2016,12 +2016,22 @@ pub fn nominimize_arg(args: &[String]) -> bool {
 /// no sign anything was wrong. Leading `--`/`-psn_…` are skipped
 /// (see [`launcher_arg_index`]); `-h`/`--help`/`-V`/`--version` are
 /// only honoured as the very first argument by the caller, so they
-/// are unknown anywhere else.
+/// are unknown anywhere else. A quoted-empty argument (`'""'` —
+/// nested quoting copied from a script/task definition) is reported
+/// as the empty argument it names, so the caller prints its
+/// empty-argument line instead of naming an unknown argument `""`,
+/// as the GUI/runner/compile/`--play` surfaces already do; only one
+/// quote pair is the empty spelling, so `'""""'`, a lone quote, a
+/// quoted path and a quoted `nominimize` stay verbatim.
 pub fn unknown_launcher_arg(args: &[String]) -> Option<&str> {
     let start = launcher_arg_index(args);
     for (i, arg) in args.iter().enumerate().skip(start) {
         if i == start && arg == "nominimize" {
             continue;
+        }
+        if openrecorder_app::cli::strip_surrounding_quote_pair(std::ffi::OsStr::new(arg)).is_empty()
+        {
+            return Some("");
         }
         return Some(arg);
     }
@@ -2563,6 +2573,49 @@ mod tests {
             &store,
             &argv(&["-psn_0_12345", "--", "nominimize"])
         ));
+    }
+
+    #[test]
+    fn quoted_empty_launcher_arg_is_the_empty_argument_error() {
+        fn argv(parts: &[&str]) -> Vec<String> {
+            parts.iter().map(|s| s.to_string()).collect()
+        }
+        // The quoted-empty spelling (`openrecorder-launcher '""'`,
+        // nested quoting copied from a script/task definition) is
+        // the same expanded-away variable as a bare empty argument:
+        // the GUI, runner, compile and `--play` surfaces already
+        // report it as the empty/missing argument, and the launcher
+        // caller prints its "empty argument" line for an empty
+        // `unknown_launcher_arg`. It used to be reported as an
+        // unknown argument literally named `""`, in every position
+        // — first, extra after `nominimize`, after `--`, and after
+        // a `-psn_…` prefix.
+        for args in [
+            vec!["\"\""],
+            vec!["nominimize", "\"\""],
+            vec!["--", "\"\""],
+            vec!["-psn_0_12345", "\"\""],
+            vec!["-psn_0_12345", "--", "\"\""],
+        ] {
+            assert_eq!(unknown_launcher_arg(&argv(&args)), Some(""), "{args:?}");
+        }
+        // Only ONE quote pair is the empty spelling: a
+        // double-quoted empty name, a lone quote, a quoted real
+        // path (the launcher takes no path argument) and a quoted
+        // `nominimize` stay unknown arguments named verbatim.
+        for args in [
+            vec!["\"\"\"\""],
+            vec!["\""],
+            vec!["\"x.mcr\""],
+            vec!["\"nominimize\""],
+            vec!["nominimize", "\"x.mcr\""],
+        ] {
+            assert_eq!(
+                unknown_launcher_arg(&argv(&args)),
+                Some(args[args.len() - 1]),
+                "{args:?}"
+            );
+        }
     }
 
     #[test]
