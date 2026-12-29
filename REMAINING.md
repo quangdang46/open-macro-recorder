@@ -7,6 +7,26 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-29 (merged head
+  bc2a141f, targeted green `-j1` flock on merged head:
+  engine lib config_dir_is_owner_only 1/0, app lib
+  sched_probe_rotation 10/0; both slices fail-first):
+  the config directory was created traversable (0755)
+  while stores/locks inside are owner-only, so another
+  local user could enumerate entries and reach wider
+  legacy files; app-created config dir is now 0700 and
+  an existing app-owned real `OpenMacroRecorder` dir is
+  tightened best-effort via fd with identity re-check
+  (symlinked config dirs keep target mode). The
+  probe-rotation sidecar empty-rotation delete ignored
+  a failed corrupt-preserve and removed the only copy;
+  it now leaves the sidecar in place and retries on a
+  later save, and stat/serialize failures are logged.
+  Residuals: UI-only config-dir creation path can still
+  mint 0755 until next engine ensure, trial data-local
+  dir traversable (timestamps only), POSIX ACL entries
+  not stripped by chmod, real Windows/macOS/desktop
+  DOC-20; maintainer decisions, glyph/halftone oracle.
+- Two more audit slices merged 2026-12-29 (merged head
   1710c35f, targeted green `-j1` flock on merged head:
   engine lib single_instance:: 45/0, app lib file_assoc
   31/0; both slices fail-first): single-instance lock
