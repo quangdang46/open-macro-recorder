@@ -70,6 +70,7 @@ use super::screen_iface::capture_rect_within_limits;
 use crate::host::{
     bounded_warning_line, monotonic_tick_ms, warning_line, ClipboardTextRead, InputWatch,
     PlatformHost, ScreenCapture, ScreenCaptureRgb24, WarningClaim, WarningGate,
+    MAX_WARNING_DIALOGS_PER_KIND,
 };
 use crate::primitives::{
     canonical_hotkey_vk, HotkeyModifiers, KeyboardEventType, MouseEventCodes, Rect,
@@ -3526,6 +3527,36 @@ fn raise_session_diagnostic(
 /// must not log again.
 static PENDING_BACKEND_WARNINGS: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
 
+/// Most pending warnings stashed across all kinds. The stash is
+/// only drained by a GUI host, so a headless run raising one
+/// distinct subject after another (a failing path per macro
+/// iteration) would otherwise retain every one for the process
+/// lifetime — the other backends have no such stash and queue
+/// only gate-claimed dialogs. The cap sits comfortably above
+/// the gate's total dialog budget, so a burst before a drain
+/// still saturates the dialogs and their summary even if some
+/// stashed entries dedup at the drain; past it, new warnings
+/// are log-only, like the gate's tracking cap.
+const MAX_PENDING_BACKEND_WARNINGS: usize = 64;
+/// Most pending warnings stashed per kind: the gate's per-kind
+/// dialog cap plus one, so the drain can still claim the
+/// summary that reports the cap. One kind naming endless
+/// subjects must not crowd every other kind out of the stash.
+const MAX_PENDING_BACKEND_WARNINGS_PER_KIND: usize = MAX_WARNING_DIALOGS_PER_KIND + 1;
+/// Most chars of a pending warning's message retained. The
+/// rendered log/dialog line elides to a few hundred chars, so
+/// keeping a macro-supplied path or OS error string whole
+/// would retain unbounded text per entry; subjects differing
+/// only past the bound coalesce, as their rendered lines are
+/// identical anyway.
+const MAX_PENDING_WARNING_CHARS: usize = 1024;
+/// Most pending re-arms retained (see
+/// [`PENDING_WARNING_FORGETS`]). Every current caller passes a
+/// static kind, so this only bounds a future dynamic key;
+/// dropping a re-arm past the cap leaves that kind latched
+/// rather than growing the stash.
+const MAX_PENDING_WARNING_FORGETS: usize = 64;
+
 /// Pending re-arms for warnings raised where no host is
 /// reachable: the degradation recovered, so the host gate must
 /// forget the kind on the next drain (and any not-yet-drained
@@ -3551,25 +3582,56 @@ fn forget_pending_warning_key_into(
         .unwrap_or_else(|e| e.into_inner())
         .retain(|(k, _)| k != key);
     let mut forgets = forgets.lock().unwrap_or_else(|e| e.into_inner());
-    if !forgets.iter().any(|k| k == key) {
+    if forgets.len() < MAX_PENDING_WARNING_FORGETS && !forgets.iter().any(|k| k == key) {
         forgets.push(key.to_string());
     }
 }
 
+/// The kind a pending-warning key counts against for the
+/// per-kind stash cap — the host gate's rule: the key up to
+/// its first `:` (dynamic subjects follow it), or the whole
+/// key when it has none.
+fn pending_warning_kind(key: &str) -> &str {
+    match key.split(':').next() {
+        Some(kind) if !kind.is_empty() => kind,
+        _ => key,
+    }
+}
+
+/// Stash one pending warning, bounded by
+/// [`MAX_PENDING_BACKEND_WARNINGS`] /
+/// [`MAX_PENDING_BACKEND_WARNINGS_PER_KIND`] /
+/// [`MAX_PENDING_WARNING_CHARS`]. Returns whether the caller
+/// should log the raise-time stderr line: `true` for a new
+/// kind+subject, whether it was stashed or dropped past a cap
+/// (log-only, like the host gate's tracking cap — a repeat of
+/// a dropped warning logs again, since nothing retained it),
+/// and `false` for a repeat of a stashed warning.
 fn stash_pending_into(slot: &Mutex<Vec<(String, String)>>, key: &str, msg: &str) -> bool {
     // Queued dialogs carry the bare message; the raise-time
     // stderr line keeps its prefix.
-    let msg = msg
-        .strip_prefix("openrecorder: warning: ")
-        .unwrap_or(msg)
-        .to_string();
+    let msg = msg.strip_prefix("openrecorder: warning: ").unwrap_or(msg);
+    let msg: String = if msg.len() > MAX_PENDING_WARNING_CHARS {
+        msg.chars().take(MAX_PENDING_WARNING_CHARS).collect()
+    } else {
+        msg.to_string()
+    };
     let mut pending = slot.lock().unwrap_or_else(|e| e.into_inner());
     // Dedup by kind+subject like the host gate: the same kind
     // naming a different subject is a different warning.
     if pending.iter().any(|(k, m)| k == key && m == &msg) {
         return false;
     }
-    pending.push((key.to_string(), msg));
+    let kind = pending_warning_kind(key);
+    let same_kind = pending
+        .iter()
+        .filter(|(k, _)| pending_warning_kind(k) == kind)
+        .count();
+    if pending.len() < MAX_PENDING_BACKEND_WARNINGS
+        && same_kind < MAX_PENDING_BACKEND_WARNINGS_PER_KIND
+    {
+        pending.push((key.to_string(), msg));
+    }
     true
 }
 
@@ -3580,14 +3642,16 @@ fn stash_pending_into(slot: &Mutex<Vec<(String, String)>>, key: &str, msg: &str)
 /// pending — the host gate keeps the GUI dialog warn-once after
 /// the drain, and headless runs keep the stderr line only. Each
 /// kind gets its own key so one failure cannot swallow another
-/// for the whole process.
+/// for the whole process. Past the stash caps a new warning is
+/// log-only (see [`stash_pending_into`]).
 pub(super) fn warn_pending_once(key: &str, msg: &str) {
     warn_pending_once_into(&PENDING_BACKEND_WARNINGS, key, msg);
 }
 
 /// [`warn_pending_once`] over an explicit slot, for tests.
 /// Returns whether this call claimed the kind+subject (and so
-/// logged); a repeat while still pending stays silent.
+/// logged, including log-only past the stash caps); a repeat
+/// while still pending stays silent.
 fn warn_pending_once_into(slot: &Mutex<Vec<(String, String)>>, key: &str, msg: &str) -> bool {
     if stash_pending_into(slot, key, msg) {
         // The stash keeps the raw message for dedup/gate
@@ -8447,6 +8511,118 @@ mod tests {
         let pending = slot.lock().unwrap();
         assert_eq!(pending.len(), 3, "pending: {pending:?}");
         assert!(pending.iter().all(|(_, m)| !m.starts_with("openrecorder:")));
+    }
+
+    #[test]
+    fn pending_warning_stash_caps_distinct_subjects() {
+        // The stash is process-wide and only drained by a GUI
+        // host's `take_backend_warnings`: headless runs never
+        // drain it, so distinct subjects (one failing path or
+        // chord after another) must not accumulate without
+        // bound. Keep the first few per kind — enough for the
+        // host gate's per-kind dialogs plus its summary — and
+        // cap the total across kinds, mirroring the gate.
+        let slot: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+        for i in 0..100 {
+            stash_pending_into(&slot, "open-file-xdg-open-fallback", &format!("path {i}"));
+        }
+        {
+            let pending = slot.lock().unwrap();
+            assert_eq!(pending.len(), 6, "pending: {pending:?}");
+            assert_eq!(pending[0].1, "path 0", "first subjects are kept");
+            assert_eq!(pending[5].1, "path 5", "pending: {pending:?}");
+        }
+        // One kind filling its share must not starve other
+        // kinds, but the total still caps.
+        for kind in 0..100 {
+            stash_pending_into(&slot, &format!("kind-{kind}"), "boom");
+        }
+        let pending = slot.lock().unwrap();
+        assert_eq!(pending.len(), 64, "pending len {}", pending.len());
+        assert!(
+            pending.iter().any(|(k, _)| k == "kind-0"),
+            "later kinds still stash: {pending:?}"
+        );
+    }
+
+    #[test]
+    fn pending_warning_past_stash_cap_still_logs() {
+        // Past the stash cap a new distinct warning is log-only
+        // (the host gate's tracking-cap rule): it still claims
+        // the log line — headless stderr is its only surface —
+        // and a repeat logs again because nothing retained it,
+        // while a repeat of a stashed warning stays silent.
+        let slot: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+        for i in 0..6 {
+            assert!(warn_pending_once_into(
+                &slot,
+                "open-file-elevated-failed",
+                &format!("openrecorder: warning: path {i}"),
+            ));
+        }
+        assert!(!warn_pending_once_into(
+            &slot,
+            "open-file-elevated-failed",
+            "openrecorder: warning: path 0",
+        ));
+        assert!(warn_pending_once_into(
+            &slot,
+            "open-file-elevated-failed",
+            "openrecorder: warning: path 99",
+        ));
+        assert!(warn_pending_once_into(
+            &slot,
+            "open-file-elevated-failed",
+            "openrecorder: warning: path 99",
+        ));
+        assert_eq!(slot.lock().unwrap().len(), 6);
+    }
+
+    #[test]
+    fn pending_warning_stash_bounds_stored_message() {
+        // A subject can be arbitrarily long (a macro-supplied
+        // path, an OS error string); the rendered line elides
+        // to a few hundred chars, so retaining the raw message
+        // whole would keep unbounded text per stashed entry.
+        // Subjects differing only past the stored bound
+        // coalesce — their rendered lines are identical.
+        let slot: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+        let long = format!("{}tail-a", "x".repeat(100_000));
+        assert!(stash_pending_into(
+            &slot,
+            "open-file-xdg-open-fallback",
+            &long
+        ));
+        let other = format!("{}tail-b", "x".repeat(100_000));
+        assert!(!stash_pending_into(
+            &slot,
+            "open-file-xdg-open-fallback",
+            &other
+        ));
+        let pending = slot.lock().unwrap();
+        assert_eq!(pending.len(), 1, "pending: {pending:?}");
+        assert!(
+            pending[0].1.chars().count() <= 1024,
+            "stored {} chars",
+            pending[0].1.chars().count()
+        );
+    }
+
+    #[test]
+    fn pending_warning_forgets_are_capped() {
+        // Pending re-arms are the other process-wide stash:
+        // distinct keys must not accumulate without bound
+        // either. Dropping a re-arm past the cap only leaves
+        // that kind latched; removing its pending copy still
+        // happens.
+        let slot: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+        let forgets: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        stash_pending_into(&slot, "kind-199", "boom");
+        for kind in 0..200 {
+            forget_pending_warning_key_into(&slot, &forgets, &format!("kind-{kind}"));
+        }
+        assert!(slot.lock().unwrap().is_empty());
+        assert_eq!(forgets.lock().unwrap().len(), 64);
     }
 
     #[test]
