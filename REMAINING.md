@@ -9266,6 +9266,26 @@ evidence from the named platform before it is marked done.
   directives with no UI warning, real Windows/macOS/
   desktop DOC-20; maintainer decisions, glyph/halftone
   oracle.
+- Two more audit slices merged 2026-12-29 (merged head
+  240d84b7, targeted green `-j1` flock on merged head:
+  engine lib license 40/0, app compile-bin 44/0; both
+  slices fail-first): a trial marker with no owner bit
+  (0066/0044) could not be opened, so tightening left it
+  group/world-accessible forever; it is now chmod-ed by
+  path under the same regular-file/owner/nlink guards,
+  owner bits/content/timestamps preserved. Compile CLI
+  detached `=value` after a bare boolean flag became the
+  input (`--licensed =false` compiled a file named
+  `=false` licensed) and `enable`/`disable` verb forms
+  were positional; both now error like the other bool
+  spellings, genuine such filenames still parse before
+  the flag, after `--`, or after `=value`.
+  Residuals: trial leaf dir without owner execute
+  panics at startup, wide-open trial ancestors, POSIX
+  ACLs, cross-host pending re-arm, app-specific
+  clipboard flavors, above-block cron directives with
+  no UI warning, real Windows/macOS/desktop DOC-20;
+  maintainer decisions, glyph/halftone oracle.
 
 ## Hard platform limits (documented, not bugs)
 
