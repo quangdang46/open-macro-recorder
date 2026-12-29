@@ -731,6 +731,68 @@ pub(crate) fn reject_escaped_last_field_unrepresentable(stored: &str) -> Result<
     }
 }
 
+/// Whether `text` carries a real line break: a `\n`, or a lone
+/// `\r` not followed by the space the single-line editor
+/// substitutes for `\n` in a pasted CRLF (that artefact collapses
+/// to the one space in [`single_line_text`]).
+pub(crate) fn text_has_line_break(text: &str) -> bool {
+    let mut chars = text.chars().peekable();
+    loop {
+        match chars.next() {
+            None => break false,
+            Some('\n') => break true,
+            Some('\r') if chars.peek() != Some(&' ') => break true,
+            Some(_) => {}
+        }
+    }
+}
+
+/// Reject a window caption / process name carrying a real line
+/// break. A title or name picked from the combo can contain one
+/// (the backends report them verbatim), but the macro file is
+/// line-based and the caption escape has no line-break spelling,
+/// so it cannot be stored exactly: [`single_line_text`] would
+/// silently rewrite `\n` to a space and strip a lone `\r`, and
+/// the stored pattern could then match a different window or
+/// process than the one picked (for CLOSE WINDOW, close it; for
+/// WAIT FOR WINDOW with timeout 0, wait forever). The one `\r`
+/// spelling that stays accepted is the pasted-CRLF artefact —
+/// `\r` plus the space the single-line editor substituted for
+/// `\n` — which keeps collapsing to the one space. Callers skip
+/// this for a preserved (untouched) stored value: that value is
+/// already stored, and refusing it would trap an unrelated edit.
+fn reject_name_line_break(
+    text: &str,
+    message: &'static str,
+    focus: &'static str,
+) -> Result<(), DialogReject> {
+    if text_has_line_break(text) {
+        return Err(DialogReject::MessageFocused {
+            text: message,
+            focus,
+        });
+    }
+    Ok(())
+}
+
+/// [`reject_name_line_break`] for a window caption.
+pub(crate) fn reject_caption_line_break(text: &str) -> Result<(), DialogReject> {
+    reject_name_line_break(
+        text,
+        "This window title contains a line break, which the macro file format cannot store — the title would change when the macro is saved and reloaded. Please match part of the title instead, or use a regular expression with \\s for the line break.",
+        "windows",
+    )
+}
+
+/// [`reject_name_line_break`] for a process name.
+pub(crate) fn reject_process_name_line_break(text: &str) -> Result<(), DialogReject> {
+    reject_name_line_break(
+        text,
+        "This process name contains a line break, which the macro file format cannot store — the name would change when the macro is saved and reloaded. Please match part of the name instead, or use a regular expression with \\s for the line break.",
+        "processes",
+    )
+}
+
 /// Reject a literal NUL in a window caption / process name that
 /// can never match, for the OPEN FILE / TYPE ENVIRONMENT reason
 /// rather than a file-format one: as a middle field it
@@ -2403,6 +2465,7 @@ impl WaitForWindowDraft {
         let timeout = resolve_wait_timeout(&self.timeout_text, prev.pause_in_milliseconds)?;
         reject_caption_nul(&caption.stored, self.treat_as_regex)?;
         if caption.needs_representability_check() {
+            reject_caption_line_break(&self.window_title_text)?;
             reject_caption_unrepresentable(
                 &caption.stored,
                 self.treat_as_regex,
@@ -2499,6 +2562,7 @@ impl WaitForProcessDraft {
         let timeout = resolve_wait_timeout(&self.timeout_text, prev.pause_in_milliseconds)?;
         reject_caption_nul(&name.stored, self.treat_as_regex)?;
         if name.needs_representability_check() {
+            reject_process_name_line_break(&self.process_name_text)?;
             reject_caption_unrepresentable(
                 &name.stored,
                 self.treat_as_regex,
@@ -4756,6 +4820,80 @@ mod tests {
     }
 
     #[test]
+    fn wait_window_and_process_reject_line_break_names() {
+        // A title/process name picked from the combo can carry a
+        // real line break, which the line-based macro file cannot
+        // store: `single_line_text` silently rewrote `\n` to a
+        // space and stripped a lone `\r`, so the stored pattern
+        // could wait on a different window/process than the one
+        // picked (with timeout 0, forever). Reject it like the
+        // other caption drafts, leaving the command untouched;
+        // the pasted-CRLF artefact (`\r` + the space the editor
+        // substituted for `\n`) still collapses, and a stored
+        // value already carrying a lone `\r` stays verbatim on an
+        // untouched OK.
+        for bad in ["a\nb", "a\r\nb", "title\n", "a\rb", "title\r", "\rtitle"] {
+            let mut cmd = WaitForWindowCommand::new();
+            cmd.window_caption = "orig".to_string();
+            let mut draft = WaitForWindowDraft::load(&cmd).unwrap();
+            draft.window_title_text = bad.to_string();
+            assert!(
+                matches!(
+                    draft.apply(&mut cmd),
+                    Err(DialogReject::MessageFocused {
+                        focus: "windows",
+                        ..
+                    })
+                ),
+                "caption {bad:?} must be rejected"
+            );
+            assert_eq!(cmd.window_caption, "orig");
+
+            let mut cmd = WaitForProcessCommand::new();
+            cmd.process_name = "orig".to_string();
+            let mut draft = WaitForProcessDraft::load(&cmd).unwrap();
+            draft.process_name_text = bad.to_string();
+            assert!(
+                matches!(
+                    draft.apply(&mut cmd),
+                    Err(DialogReject::MessageFocused {
+                        focus: "processes",
+                        ..
+                    })
+                ),
+                "process {bad:?} must be rejected"
+            );
+            assert_eq!(cmd.process_name, "orig");
+        }
+
+        let mut cmd = WaitForWindowCommand::new();
+        cmd.window_caption = "orig".to_string();
+        let mut draft = WaitForWindowDraft::load(&cmd).unwrap();
+        draft.window_title_text = "My\r App".to_string();
+        draft.apply(&mut cmd).unwrap();
+        assert_eq!(cmd.window_caption, "My App");
+
+        let mut cmd = WaitForProcessCommand::new();
+        cmd.process_name = "orig".to_string();
+        let mut draft = WaitForProcessDraft::load(&cmd).unwrap();
+        draft.process_name_text = "note\r pad".to_string();
+        draft.apply(&mut cmd).unwrap();
+        assert_eq!(cmd.process_name, "note pad");
+
+        let mut cmd = WaitForWindowCommand::new();
+        cmd.window_caption = "My\rApp".to_string();
+        let draft = WaitForWindowDraft::load(&cmd).unwrap();
+        draft.apply(&mut cmd).unwrap();
+        assert_eq!(cmd.window_caption, "My\rApp");
+
+        let mut cmd = WaitForProcessCommand::new();
+        cmd.process_name = "note\rpad".to_string();
+        let draft = WaitForProcessDraft::load(&cmd).unwrap();
+        draft.apply(&mut cmd).unwrap();
+        assert_eq!(cmd.process_name, "note\rpad");
+    }
+
+    #[test]
     fn wait_pasted_crlf_survives_save_reload() {
         // Pasting CRLF text into the single-line caption/process combo:
         // Slint turns `\n` into a space but keeps the `\r`. A stored raw
@@ -4830,7 +4968,10 @@ mod tests {
             let mut draft = WaitForWindowDraft::load(&cmd).unwrap();
             draft.window_title_text = bad.to_string();
             assert!(
-                matches!(draft.apply(&mut cmd), Err(DialogReject::Message(_))),
+                matches!(
+                    draft.apply(&mut cmd),
+                    Err(DialogReject::Message(_) | DialogReject::MessageFocused { .. })
+                ),
                 "title {bad:?} must be rejected"
             );
             assert_eq!(cmd.window_caption, "orig");
@@ -4840,7 +4981,10 @@ mod tests {
             let mut draft = WaitForProcessDraft::load(&cmd).unwrap();
             draft.process_name_text = bad.to_string();
             assert!(
-                matches!(draft.apply(&mut cmd), Err(DialogReject::Message(_))),
+                matches!(
+                    draft.apply(&mut cmd),
+                    Err(DialogReject::Message(_) | DialogReject::MessageFocused { .. })
+                ),
                 "process {bad:?} must be rejected"
             );
             assert_eq!(cmd.process_name, "orig");

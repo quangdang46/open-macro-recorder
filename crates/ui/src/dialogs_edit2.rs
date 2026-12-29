@@ -103,12 +103,13 @@ use crate::dialogs_edit1::{
     multiline_text, notify_reject_focus, preserved_caption_field, preserved_path_field,
     preserved_single_line_field, preserved_trimmed_field, process_combo_index_for_text,
     process_combo_refresh_index, process_names_for_dialog, raw_trailing_colon_preservable,
-    reject_caption_nul, reject_caption_unrepresentable, reject_escaped_last_field_unrepresentable,
-    reject_field_separator, reject_last_field_separator,
-    reject_open_file_arguments_unrepresentable, reject_set_clipboard_text_unrepresentable,
-    reject_unmatchable_regex, single_line_text, window_combo_index_for_text,
-    window_combo_refresh_index, window_titles_for_dialog, CaptionTail, DialogReject,
-    EditDialogHooks, FocusField, NotifyRequest,
+    reject_caption_line_break, reject_caption_nul, reject_caption_unrepresentable,
+    reject_escaped_last_field_unrepresentable, reject_field_separator, reject_last_field_separator,
+    reject_open_file_arguments_unrepresentable, reject_process_name_line_break,
+    reject_set_clipboard_text_unrepresentable, reject_unmatchable_regex, single_line_text,
+    text_has_line_break, window_combo_index_for_text, window_combo_refresh_index,
+    window_titles_for_dialog, CaptionTail, DialogReject, EditDialogHooks, FocusField,
+    NotifyRequest,
 };
 /// `BaseEditIfForm` chrome texts — re-exported from `dialogs_edit3`
 /// (same C# base form).
@@ -301,49 +302,6 @@ pub const INVALID_TEXT_MESSAGE: &str = "Enter some text please";
 pub const INVALID_CLIP_TEXT_MESSAGE: &str = "Enter valid text please";
 pub const INVALID_VALUE_MESSAGE: &str = "Enter a valid value please";
 pub const INVALID_SIZE_MESSAGE: &str = "Enter a valid width/height please";
-
-/// Whether `text` carries a real line break: a `\n`, or a lone
-/// `\r` not followed by the space the single-line editor
-/// substitutes for `\n` in a pasted CRLF (that artefact collapses
-/// to the one space in `single_line_text`).
-fn text_has_line_break(text: &str) -> bool {
-    let mut chars = text.chars().peekable();
-    loop {
-        match chars.next() {
-            None => break false,
-            Some('\n') => break true,
-            Some('\r') if chars.peek() != Some(&' ') => break true,
-            Some(_) => {}
-        }
-    }
-}
-
-/// Reject a window caption carrying a real line break. A title
-/// picked from the combo can contain one (the backends report
-/// titles verbatim), but the macro file is line-based and the
-/// caption escape has no line-break spelling, so the caption
-/// cannot be stored exactly: `single_line_text` would silently
-/// rewrite the break to a space, and the stored pattern could
-/// then match a different window than the one picked (for CLOSE
-/// WINDOW, close it). A lone `\r` is rejected the same way:
-/// `single_line_text` strips it outright, so a picked title
-/// carrying one was stored as a different pattern even though
-/// the loader and playback honour an interior `\r` verbatim.
-/// The one `\r` spelling that stays accepted is the pasted-CRLF
-/// artefact — `\r` plus the space the single-line editor
-/// substituted for `\n` — which keeps collapsing to the one
-/// space. Callers skip this for a preserved (untouched) stored
-/// value: that value is already stored, and refusing it would
-/// trap an unrelated edit.
-fn reject_caption_line_break(text: &str) -> Result<(), DialogReject> {
-    if text_has_line_break(text) {
-        return Err(DialogReject::MessageFocused {
-            text: "This window title contains a line break, which the macro file format cannot store — the title would change when the macro is saved and reloaded. Please match part of the title instead, or use a regular expression with \\s for the line break.",
-            focus: "windows",
-        });
-    }
-    Ok(())
-}
 
 /// `bool.ToString()` for the Test result box.
 pub fn if_test_result_text(ok: bool) -> &'static str {
@@ -1459,6 +1417,7 @@ impl IfProcessDraft {
         );
         reject_caption_nul(&name.stored, self.treat_as_regex)?;
         if name.needs_representability_check() {
+            reject_process_name_line_break(&self.process_name_text)?;
             reject_caption_unrepresentable(&name.stored, self.treat_as_regex, CaptionTail::Flag)?;
         }
         reject_unmatchable_regex(
@@ -4616,6 +4575,67 @@ mod tests {
             "CLOSE WINDOW : My\rApp : 0"
         );
     }
+
+    #[test]
+    fn if_process_draft_rejects_line_break_names() {
+        // Same line-break rule as the caption drafts, for the
+        // process-name combo: a picked name carrying `\n` or a
+        // lone `\r` was silently stored with the break rewritten
+        // to a space / stripped, so the IF tested a different
+        // process than the one picked. The pasted-CRLF artefact
+        // still collapses and a stored lone-`\r` name stays
+        // verbatim on an untouched OK.
+        for bad in ["a\nb", "a\r\nb", "name\n", "a\rb", "name\r", "\rname"] {
+            let cmd = shared(IfProcessExistsCommand {
+                process_name: "orig".into(),
+                treat_as_regex: false,
+            });
+            assert!(
+                matches!(
+                    IfProcessDraft {
+                        process_name_text: bad.into(),
+                        treat_as_regex: false,
+                    }
+                    .commit(&cmd),
+                    Err(DialogReject::MessageFocused {
+                        focus: "processes",
+                        ..
+                    })
+                ),
+                "process {bad:?} must be rejected"
+            );
+            assert_eq!(
+                lock_command(&cmd).unwrap().to_line(),
+                "IF PROCESS EXISTS : orig : 0"
+            );
+        }
+        let cmd = shared(IfProcessExistsCommand {
+            process_name: "orig".into(),
+            treat_as_regex: false,
+        });
+        IfProcessDraft {
+            process_name_text: "note\r pad".into(),
+            treat_as_regex: false,
+        }
+        .commit(&cmd)
+        .unwrap();
+        assert_eq!(
+            lock_command(&cmd).unwrap().to_line(),
+            "IF PROCESS EXISTS : note pad : 0"
+        );
+
+        let cmd = shared(IfProcessExistsCommand {
+            process_name: "note\rpad".into(),
+            treat_as_regex: false,
+        });
+        let d = IfProcessDraft::load(&*lock_command(&cmd).unwrap()).unwrap();
+        d.commit(&cmd).unwrap();
+        assert_eq!(
+            lock_command(&cmd).unwrap().to_line(),
+            "IF PROCESS EXISTS : note\rpad : 0"
+        );
+    }
+
 
     #[test]
     fn window_caption_drafts_reject_ignorable_only_titles() {
