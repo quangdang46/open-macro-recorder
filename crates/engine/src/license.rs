@@ -870,12 +870,15 @@ fn sync_dir_chain(dir: &Path, ceiling: Option<&Path>, sync_dir: &mut dyn FnMut(&
 ///   exclusively instead, as a plain write through the link
 ///   would have created it, and the target's directory is
 ///   synced as well.
-/// - Unix modes cap what a loose umask could grant: the marker
-///   is created `0644` and its directories `0755` (umask can
-///   only narrow further), never group/world-writable — a
-///   world-writable marker directory would let another local
-///   user delete the marker and restart the trial. Pre-existing
-///   directories and markers keep their permissions.
+/// - Unix modes cap what a loose umask could grant: a fresh
+///   marker is created `0600` and its leaf directory `0700`
+///   (see [`trial_days_left_in`]), ancestors capped at `0755`
+///   — never group/world-writable, since a world-writable
+///   marker directory would let another local user delete the
+///   marker and restart the trial, and a traversable one lets
+///   them reach it. A pre-existing marker keeps its
+///   permissions (it is never rewritten); a pre-existing
+///   app-owned leaf directory is tightened best-effort.
 fn ensure_trial_marker(dir: &Path, file: &Path, ceiling: Option<&Path>) -> io::Result<()> {
     ensure_trial_marker_with(
         dir,
@@ -907,7 +910,7 @@ fn ensure_trial_marker_with(
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o644);
+            opts.mode(0o600);
         }
         match opts.open(&target) {
             Ok(mut created) => {
@@ -1020,19 +1023,22 @@ fn trial_days_left_in(dir: &Path, trial_days: i32, now: NaiveDateTime) -> i32 {
             .find(|a| a.exists())
             .map(Path::to_path_buf)
     };
-    let mut builder = fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o755);
-    }
-    builder.create(dir).unwrap_or_else(|e| {
-        panic!(
-            "GetTrialDaysLeft: Directory.CreateDirectory({}): {e}",
-            dir.display()
-        )
-    });
+    // Owner-only leaf on unix (fresh `0700`; a wide-open
+    // GUID/`.trial` leaf an older build left at `0755` is
+    // tightened best-effort when it is a real directory owned
+    // by us — never through a symlink, never an unrelated
+    // directory), ancestors capped at `0755`. The marker's
+    // timestamps are the trial state, so another local user
+    // must not be able to traverse in and reach it, exactly
+    // like the config directory's stores.
+    settings_store::ensure_owner_only_dir(dir, &[TRIAL_APP_GUID, TRIAL_DIR_NAME]).unwrap_or_else(
+        |e| {
+            panic!(
+                "GetTrialDaysLeft: Directory.CreateDirectory({}): {e}",
+                dir.display()
+            )
+        },
+    );
     if !dir_preexisting {
         mark_dir_hidden(dir);
     }
@@ -2141,6 +2147,92 @@ mod tests {
             fs::read_to_string(dir.join(TRIAL_MARKER_NAME)).unwrap(),
             TRIAL_MARKER_CONTENT
         );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn trial_dir_is_owner_only() {
+        // The trial leaf (reference GUID dir, or the legacy
+        // `.trial` dir) holds the marker whose timestamps are the
+        // trial state. Created `0755` (and left that way by older
+        // builds) it is group/world-traversable, so another local
+        // user can enumerate it and reach the marker. A fresh leaf
+        // must be `0700` with a fresh marker `0600`, and a
+        // wide-open legacy leaf owned by us must be tightened --
+        // but a symlinked leaf keeps its target's mode, and an
+        // unrelated existing directory is never chmod-ed.
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |path: &Path| fs::symlink_metadata(path).unwrap().permissions().mode() & 0o777;
+        let base = trial_test_dir("owner-only");
+
+        // Fresh reference chain: leaf owner-only, marker
+        // owner-only, ancestors capped non-writable by others.
+        let fresh = base
+            .join("Microsoft.Windows")
+            .join("Installer")
+            .join(TRIAL_APP_GUID);
+        let left = trial_days_left_in(&fresh, 40, Local::now().naive_local());
+        assert!((39..=40).contains(&left), "left={left}");
+        assert_eq!(mode(&fresh), 0o700, "fresh trial dir is traversable");
+        assert_eq!(
+            mode(&fresh.join(TRIAL_MARKER_NAME)),
+            0o600,
+            "fresh trial marker is readable by others"
+        );
+        for ancestor in [
+            base.join("Microsoft.Windows"),
+            base.join("Microsoft.Windows").join("Installer"),
+        ] {
+            assert_eq!(
+                mode(&ancestor) & 0o022,
+                0,
+                "ancestor {} group/world-writable",
+                ancestor.display()
+            );
+        }
+
+        // Wide-open legacy leaves (reference GUID and `.trial`)
+        // with an existing marker: tightened, marker untouched.
+        for (tag, leaf) in [
+            ("legacy-guid", TRIAL_APP_GUID),
+            ("legacy-dot", TRIAL_DIR_NAME),
+        ] {
+            let dir = base.join(tag).join(leaf);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join(TRIAL_MARKER_NAME), "existing marker").unwrap();
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+            let left = trial_days_left_in(&dir, 40, Local::now().naive_local());
+            assert!((39..=40).contains(&left), "{tag} left={left}");
+            assert_eq!(mode(&dir), 0o700, "{tag} trial dir not tightened");
+            assert_eq!(
+                fs::read_to_string(dir.join(TRIAL_MARKER_NAME)).unwrap(),
+                "existing marker"
+            );
+        }
+
+        // A symlinked trial leaf is followed, but its target's
+        // mode is never tightened through the link.
+        let target = base.join("shared-target");
+        fs::create_dir_all(&target).unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
+        let link_parent = base.join("linked");
+        fs::create_dir_all(&link_parent).unwrap();
+        let link = link_parent.join(TRIAL_APP_GUID);
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let left = trial_days_left_in(&link, 40, Local::now().naive_local());
+        assert!((39..=40).contains(&left), "left={left}");
+        assert_eq!(mode(&target), 0o755, "symlink target was chmod-ed");
+
+        // An unrelated existing directory is not ours to chmod,
+        // even when the marker seam is pointed into it directly.
+        let unrelated = base.join("unrelated");
+        fs::create_dir_all(&unrelated).unwrap();
+        fs::set_permissions(&unrelated, fs::Permissions::from_mode(0o755)).unwrap();
+        let left = trial_days_left_in(&unrelated, 40, Local::now().naive_local());
+        assert!((39..=40).contains(&left), "left={left}");
+        assert_eq!(mode(&unrelated), 0o755, "unrelated dir was chmod-ed");
+
         let _ = fs::remove_dir_all(&base);
     }
 
