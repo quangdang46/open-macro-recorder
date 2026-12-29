@@ -64,10 +64,18 @@
 //! must not redirect restore to another source (network traffic, a
 //! substituted reference pack, a poisoned shared cache) or break it
 //! by clearing sources itself. The project declares no package
-//! references — script code has no way to add one — and the
-//! framework reference packs ship with the SDK, so restore needs no
-//! source at all; a machine missing its reference pack now fails
-//! locally instead of fetching one from a parent-configured source.
+//! references — script code has no way to add one — but restore
+//! can still need a source: the selected target may be older than
+//! the SDK (a newer SDK beside only an older WindowsDesktop
+//! runtime targets that runtime), and the SDK bundles reference
+//! and host packs only for its own version, so stock `dotnet
+//! build` downloads the older targeting packs during restore.
+//! Clearing every source made that machine fail NU1101 on every
+//! script. The config therefore re-adds exactly one source — the
+//! stock nuget.org feed — mapped to just the known framework
+//! reference/host pack ids, so a parent-configured source still
+//! cannot substitute a pack, and restore contacts the network
+//! only when a targeting pack is actually missing.
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -2230,11 +2238,14 @@ fn csproj(tfm: &str, use_windows_forms: bool) -> String {
 /// re-enabled in case an inherited config disabled it, and the
 /// global packages folder is pinned inside the throwaway
 /// project so restore neither reads a cache another config
-/// redirected it to nor writes into a shared one. Safe because
-/// the project declares no package references (see the module
-/// docs); the build command additionally points the package and
-/// http caches at the project folder via the environment, which
-/// overrides config values outright.
+/// redirected it to nor writes into a shared one. After the
+/// clear, the stock nuget.org source is re-added with source
+/// mapping limited to the framework reference/host packs: the
+/// project declares no package references, but a target older
+/// than the SDK needs its targeting packs downloaded (see the
+/// module docs). The build command additionally points the
+/// package and http caches at the project folder via the
+/// environment, which overrides config values outright.
 fn write_throwaway_project(
     dir: &std::path::Path,
     code: &str,
@@ -2257,10 +2268,18 @@ fn write_throwaway_project(
         dir.join("nuget.config"),
         "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n\
          <configuration>\n  \
-           <packageSources>\n    <clear />\n  </packageSources>\n  \
+           <packageSources>\n    <clear />\n    \
+             <add key=\"nuget.org\" value=\"https://api.nuget.org/v3/index.json\" />\n  \
+           </packageSources>\n  \
            <fallbackPackageFolders>\n    <clear />\n  </fallbackPackageFolders>\n  \
            <auditSources>\n    <clear />\n  </auditSources>\n  \
-           <packageSourceMapping>\n    <clear />\n  </packageSourceMapping>\n  \
+           <packageSourceMapping>\n    <clear />\n    \
+             <packageSource key=\"nuget.org\">\n      \
+               <package pattern=\"Microsoft.NETCore.App.Ref\" />\n      \
+               <package pattern=\"Microsoft.WindowsDesktop.App.Ref\" />\n      \
+               <package pattern=\"Microsoft.NETCore.App.Host.*\" />\n    \
+             </packageSource>\n  \
+           </packageSourceMapping>\n  \
            <packageRestore>\n    \
              <add key=\"enabled\" value=\"True\" />\n    \
              <add key=\"automatic\" value=\"True\" />\n  \
@@ -2644,9 +2663,9 @@ fn dotnet_base(cmd: &str) -> Command {
     let mut c = Command::new(dotnet_exe());
     c.arg(cmd);
     // Keep a first-run SDK from stalling on telemetry / first-run
-    // experience work; the build must stay local and offline (no
-    // package references, and the project's own `nuget.config`
-    // clears inherited restore sources — see
+    // experience work; restore stays pinned to the project's own
+    // `nuget.config` (inherited sources cleared, only the stock
+    // feed for missing targeting packs — see
     // `write_throwaway_project`).
     c.env("DOTNET_CLI_TELEMETRY_OPTOUT", "1");
     c.env("DOTNET_NOLOGO", "1");
@@ -3750,9 +3769,11 @@ mod tests {
         );
         // NuGet's upward `nuget.config` search must be closed the
         // same way: inherited package sources and fallback folders
-        // cleared, package cache pinned inside the project. This
-        // is safe only while the project declares no package
-        // references for restore to fetch — pin that too.
+        // cleared, package cache pinned inside the project. The
+        // source mapping re-added after the clear covers only the
+        // known targeting packs, which is safe only while the
+        // project declares no package references of its own —
+        // pin that too.
         let nuget = std::fs::read_to_string(dir.join("nuget.config"))
             .unwrap_or_else(|e| panic!("nuget.config missing: {e}"));
         for needle in [
@@ -3788,8 +3809,57 @@ mod tests {
         let project = std::fs::read_to_string(dir.join("run.csproj")).unwrap();
         assert!(
             !project.contains("PackageReference"),
-            "project gained a package reference; cleared restore \
-             sources would break it: {project}"
+            "project gained a package reference; the mapped \
+             restore sources would not cover it: {project}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn throwaway_project_restore_can_fetch_missing_targeting_pack() {
+        // The selected target can be older than the SDK: a newer
+        // SDK with only an older WindowsDesktop runtime installed
+        // targets that runtime's version (see
+        // `select_target_framework_prefers_windowsdesktop`), and
+        // the SDK bundles reference/host packs only for its own
+        // version. Stock `dotnet build` downloads the older
+        // targeting packs during restore; with every source
+        // cleared and the package cache redirected into the empty
+        // throwaway folder, restore instead failed NU1101 and
+        // every RUN CSHARP died as a bogus compile error. The
+        // generated config must keep inherited sources cleared
+        // but re-add the one stock source, mapped to just the
+        // known framework/host pack ids restore may request for
+        // this package-reference-free project.
+        let dir = fresh_temp_dir().expect("temp dir");
+        write_throwaway_project(
+            &dir,
+            "class Program {}",
+            "net8.0-windows",
+            true,
+            Some("9.0.100"),
+        )
+        .expect("write project");
+        let nuget = std::fs::read_to_string(dir.join("nuget.config"))
+            .unwrap_or_else(|e| panic!("nuget.config missing: {e}"));
+        for needle in [
+            "<add key=\"nuget.org\" value=\"https://api.nuget.org/v3/index.json\" />",
+            "<packageSource key=\"nuget.org\">",
+            "<package pattern=\"Microsoft.NETCore.App.Ref\" />",
+            "<package pattern=\"Microsoft.WindowsDesktop.App.Ref\" />",
+            "<package pattern=\"Microsoft.NETCore.App.Host.*\" />",
+        ] {
+            assert!(
+                nuget.contains(needle),
+                "nuget.config lacks {needle}: {nuget}"
+            );
+        }
+        // Inherited configuration stays cleared: the stock source
+        // above is the only one, added after the clear.
+        assert_eq!(
+            nuget.matches("<clear />").count(),
+            4,
+            "inherited sources/fallback/audit/mapping not all cleared: {nuget}"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -5506,15 +5576,28 @@ esac
             // redirect restore to another source, break it, or
             // point the package cache at a shared/poisoned folder),
             // and the cache environment points inside the
-            // throwaway project. The project declares no package
-            // references, so clearing sources cannot starve a
-            // package the script needs.
+            // throwaway project. The one source re-added after the
+            // clear is the stock feed, mapped to just the known
+            // targeting-pack ids a target older than the SDK
+            // needs downloaded.
             assert!(
                 build.contains("nugetconfig=")
-                    && build.contains("<packageSources><clear/></packageSources>")
+                    && build.contains(
+                        "<packageSources><clear/>\
+                         <addkey=\"nuget.org\"\
+                         value=\"https://api.nuget.org/v3/index.json\"/>\
+                         </packageSources>"
+                    )
                     && build.contains("<fallbackPackageFolders><clear/></fallbackPackageFolders>")
                     && build.contains("<auditSources><clear/></auditSources>")
-                    && build.contains("<packageSourceMapping><clear/></packageSourceMapping>"),
+                    && build.contains(
+                        "<packageSourceMapping><clear/>\
+                         <packageSourcekey=\"nuget.org\">\
+                         <packagepattern=\"Microsoft.NETCore.App.Ref\"/>\
+                         <packagepattern=\"Microsoft.WindowsDesktop.App.Ref\"/>\
+                         <packagepattern=\"Microsoft.NETCore.App.Host.*\"/>\
+                         </packageSource></packageSourceMapping>"
+                    ),
                 "nuget.config does not clear inherited sources: {build}"
             );
             assert!(
