@@ -819,9 +819,29 @@ impl PromptService {
         let _ = reply.send(fallback);
     }
 
-    /// Build and show the dialog for one request. Any failure (Slint
-    /// component error, show() error) answers with the fallback so the
-    /// worker never wedges.
+    /// Abandon a dialog that could not be created or shown while
+    /// playback is still live: drop the reply sender instead of
+    /// delivering the fallback answer. The worker's `ask` treats
+    /// a dropped sender as "no UI can answer" and falls back to
+    /// the headless surface (terminal prompt / print), so a
+    /// MESSAGE BOX is not silently swallowed and an IF MESSAGE
+    /// is not forced to No by a dialog nobody saw. The fallback
+    /// answer itself is only for teardown (`shutdown`), where
+    /// playback has already ended and a terminal prompt would
+    /// block the runner's exit for a dead macro.
+    fn abandon_unshown_dialog(
+        slot: &Rc<RefCell<Option<mpsc::Sender<PromptReply>>>>,
+        done: &Rc<Cell<bool>>,
+    ) {
+        drop(slot.borrow_mut().take());
+        done.set(true);
+    }
+
+    /// Build and show the dialog for one request. A creation or
+    /// `show()` failure abandons the dialog (see
+    /// [`Self::abandon_unshown_dialog`]) so the worker falls back
+    /// to the headless surface instead of receiving an answer
+    /// nobody gave.
     fn spawn(&self, req: RunnerPromptRequest) {
         let sound = alert_sound_for(&req);
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -949,10 +969,12 @@ impl PromptService {
         fallback: PromptReply,
         sound: AlertSound,
     ) {
+        let done = Rc::new(Cell::new(false));
+        let slot = Rc::new(RefCell::new(Some(reply)));
         let dlg = match RunnerPromptDialog::new() {
             Ok(d) => d,
             Err(_) => {
-                let _ = reply.send(fallback);
+                Self::abandon_unshown_dialog(&slot, &done);
                 return;
             }
         };
@@ -975,8 +997,6 @@ impl PromptService {
         dlg.set_int_text(int_text.into());
         dlg.set_string_value(string_value.into());
 
-        let done = Rc::new(Cell::new(false));
-        let slot = Rc::new(RefCell::new(Some(reply)));
         // C# close semantics per mode: modes 0/2/3/4 treat the caption X
         // like their accept control (PromptForm reads values on ANY
         // close; MessageBox's X = OK); mode 1 (Yes/No) resolves to No.
@@ -1048,13 +1068,12 @@ impl PromptService {
         }
 
         if dlg.show().is_err() {
-            Self::deliver(&slot, fallback);
-            done.set(true);
+            Self::abandon_unshown_dialog(&slot, &done);
             return;
         }
         // The box is on screen: ding like the native message box
         // it stands in for (once, here — never on a failed show,
-        // whose fallback answer must stay silent, and never again
+        // which abandons the dialog above, and never again
         // on later drain ticks).
         play_alert_sound(sound);
         // Centre on the primary working area (PromptForm is
@@ -1264,6 +1283,29 @@ mod tests {
         // unset (strip-less until proven otherwise).
         let host = RunnerPlaybackHost::headless();
         assert!(!host.strip_pause_flag().load(Ordering::SeqCst));
+    }
+
+    /// Regression: a prompt dialog that could not be created or
+    /// shown answered with the fallback (MESSAGE BOX silently
+    /// swallowed, IF MESSAGE forced to No, prompts forced to
+    /// empty/default) even though playback was still live and a
+    /// terminal could have answered — unlike a dropped reply
+    /// sender, which `ask` already routes to the headless
+    /// surface. Abandoning an unshown dialog must therefore drop
+    /// the reply sender (disconnecting the worker, which then
+    /// falls back) and mark the dialog done, never deliver an
+    /// answer nobody gave.
+    #[test]
+    fn unshown_dialog_drops_reply_for_headless_fallback() {
+        let (tx, rx) = mpsc::channel::<PromptReply>();
+        let slot = Rc::new(RefCell::new(Some(tx)));
+        let done = Rc::new(Cell::new(false));
+        PromptService::abandon_unshown_dialog(&slot, &done);
+        assert!(done.get());
+        assert!(
+            matches!(rx.recv(), Err(mpsc::RecvError)),
+            "unshown dialog must disconnect the reply, not answer it"
+        );
     }
 
     /// With a channel attached but the receiver dropped, `ask` falls
