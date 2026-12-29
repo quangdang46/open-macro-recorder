@@ -100,15 +100,15 @@ use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
 use crate::dialogs_edit1::impl_focus_field;
 use crate::dialogs_edit1::{
-    escaped_trailing_colon_preservable, multiline_text, notify_reject_focus,
-    preserved_caption_field, preserved_path_field, preserved_single_line_field,
-    preserved_trimmed_field, process_combo_index_for_text, process_combo_refresh_index,
-    process_names_for_dialog, raw_trailing_colon_preservable, reject_caption_nul,
-    reject_caption_unrepresentable, reject_escaped_field_unrepresentable,
-    reject_escaped_last_field_unrepresentable, reject_field_separator, reject_last_field_separator,
-    reject_open_file_arguments_unrepresentable, reject_unmatchable_regex, single_line_text,
-    window_combo_index_for_text, window_combo_refresh_index, window_titles_for_dialog, CaptionTail,
-    DialogReject, EditDialogHooks, FocusField, NotifyRequest,
+    multiline_text, notify_reject_focus, preserved_caption_field, preserved_path_field,
+    preserved_single_line_field, preserved_trimmed_field, process_combo_index_for_text,
+    process_combo_refresh_index, process_names_for_dialog, raw_trailing_colon_preservable,
+    reject_caption_nul, reject_caption_unrepresentable, reject_escaped_last_field_unrepresentable,
+    reject_field_separator, reject_last_field_separator,
+    reject_open_file_arguments_unrepresentable, reject_set_clipboard_text_unrepresentable,
+    reject_unmatchable_regex, single_line_text, window_combo_index_for_text,
+    window_combo_refresh_index, window_titles_for_dialog, CaptionTail, DialogReject,
+    EditDialogHooks, FocusField, NotifyRequest,
 };
 /// `BaseEditIfForm` chrome texts — re-exported from `dialogs_edit3`
 /// (same C# base form).
@@ -1604,13 +1604,11 @@ impl SetClipDraft {
             normalized.clone()
         };
         let prompt = preserved_trimmed_field(&prev.prompt_text, &self.prompt_text);
-        // A preserved trailing " :" is carried by the writer's
-        // sacrificial form while the prompt tail stays default.
-        let preservable = text == prev.text
-            && prompt.stored == "Please enter the text to store in clipboard:"
-            && escaped_trailing_colon_preservable(&text);
-        if !self.prompt_for_value && text == normalized && !preservable {
-            reject_escaped_field_unrepresentable(&text)?;
+        // Judged against the prompt tail actually stored: a
+        // trailing " :" and an overlapping " : : " reload exact
+        // at the default prompt and at a changed one alike.
+        if !self.prompt_for_value && text == normalized {
+            reject_set_clipboard_text_unrepresentable(&text, &prompt.stored)?;
         }
         // Raw last field, loader re-joins the tail and the writer
         // carries a trailing " :" / lone ":" and shields a
@@ -4109,8 +4107,8 @@ mod tests {
         // arguments fields the loader also returns the merged
         // colon at a non-default tail, so a sibling edit (regex
         // on, admin on) and typing the spelling fresh are exact
-        // too; the OPEN FILE filename and SET CLIPBOARD text
-        // still reject a non-default tail.
+        // too; only the OPEN FILE filename still rejects a
+        // non-default tail.
         for line in [
             "CLOSE WINDOW : Notepad : :",
             "SWITCH TO WINDOW : Notepad : :",
@@ -4202,13 +4200,18 @@ mod tests {
         assert_eq!(draft.clip_text, "text :");
         draft.commit(&cmd).unwrap();
         assert_eq!(lock_command(&cmd).unwrap().to_line(), line);
-        // A changed prompt breaks the sacrificial tail.
+        // A changed prompt breaks the sacrificial tail, but the
+        // loader returns the merged colon to the text at the
+        // canonical tail too, so the sibling edit is exact.
         let draft = SetClipDraft {
             prompt_text: "Enter:".into(),
             ..draft
         };
-        assert!(matches!(draft.commit(&cmd), Err(DialogReject::Message(_))));
-        assert_eq!(lock_command(&cmd).unwrap().to_line(), line);
+        draft.commit(&cmd).unwrap();
+        let line = lock_command(&cmd).unwrap().to_line();
+        assert_eq!(line, "SET CLIPBOARD : text : : 0 : Enter:");
+        let back = mcr::parse_commands(&format!("{line}\n")).unwrap();
+        assert_eq!(lock_command(&back[0]).unwrap().to_line(), line);
     }
 
     #[test]
@@ -5418,13 +5421,16 @@ mod tests {
 
     #[test]
     fn set_clip_rejects_unrepresentable_spellings() {
-        // SET CLIPBOARD text is an escaped MIDDLE field: a trailing
-        // " :" merges with the flag separator (shifting flag/prompt),
-        // the overlapping " : : " re-splits the same way, and
-        // literal " :: " / "{#crlf#}" unescape to other text. A lone
-        // ":" re-splits to itself and is representable.
+        // SET CLIPBOARD text is an escaped MIDDLE field: literal
+        // " :: " / "{#crlf#}" unescape to other text and stay
+        // refused. A trailing " :" and the overlapping " : : "
+        // reload exact now (the loader returns the merged colon
+        // to the text, and the writer picks an encoding of an
+        // overlapping text verified against the flag/prompt tail),
+        // so they are enterable below; a lone ":" re-splits to
+        // itself and is representable.
         let cmd = shared(SetClipboardCommand::new("orig"));
-        for bad in ["foo :", "a : : b", "a :: b", "x{#crlf#}y"] {
+        for bad in ["a :: b", "x{#crlf#}y"] {
             assert!(
                 matches!(
                     SetClipDraft {
@@ -5458,6 +5464,35 @@ mod tests {
                 fields(&cmd),
                 EditDialogFields::SetClipboard(ref f) if f.text == ok
             ));
+        }
+        // Trailing-colon and overlapping-separator texts are
+        // exact at the default prompt tail and at a changed one,
+        // including a prompt that itself carries a separator.
+        for (ok, prompt) in [
+            ("foo :", "Please enter the text to store in clipboard:"),
+            ("foo :", "Enter : value"),
+            ("a : : b", "note"),
+            ("a : : 1", "note"),
+            ("a : : 1", "0 : x"),
+            ("a : b :", "note"),
+            ("a : : b :", "note"),
+        ] {
+            let cmd = shared(SetClipboardCommand::new("orig"));
+            SetClipDraft {
+                clip_text: ok.into(),
+                prompt_for_value: false,
+                prompt_text: prompt.into(),
+            }
+            .commit(&cmd)
+            .unwrap_or_else(|e| panic!("SET CLIPBOARD {ok:?} rejected: {e:?}"));
+            assert!(matches!(
+                fields(&cmd),
+                EditDialogFields::SetClipboard(ref f)
+                    if f.text == ok && f.prompt_text == prompt
+            ));
+            let line = lock_command(&cmd).unwrap().to_line();
+            let back = mcr::parse_commands(&format!("{line}\n")).unwrap();
+            assert_eq!(lock_command(&back[0]).unwrap().to_line(), line, "{ok:?}");
         }
         // Prompt mode clears the stored text, so a stale
         // unrepresentable value must not block saving the prompt.
