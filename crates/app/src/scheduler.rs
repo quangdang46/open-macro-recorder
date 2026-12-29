@@ -7616,9 +7616,11 @@ impl ScheduledMacros {
         // scope, and healing the schedule must not delete a
         // `WorkingDirectory`/`EnvironmentVariables`/`KeepAlive` the
         // user added on purpose. App-owned keys and `Disabled` are
-        // replaced by the canonical registration. An unparseable
-        // existing plist preserves nothing — there is no shape we
-        // can splice into safely.
+        // replaced by the canonical registration (a proven-inert
+        // activation/restriction spelling is preserved with the
+        // user keys — see [`plist_with_preserved_user_keys`]).
+        // An unparseable existing plist preserves nothing —
+        // there is no shape we can splice into safely.
         let plist = match (&existing_text, &existing_entries) {
             (Some(text), Some(entries)) => plist_with_preserved_user_keys(&plist, text, entries),
             _ => plist,
@@ -10791,10 +10793,12 @@ fn plist_onetime_boundary(plist: &str) -> Option<NaiveDateTime> {
 // conservative shape as the Windows/Linux probes: only a PROVEN
 // difference in a field this app owns (`Label`,
 // `ProgramArguments`, `StartCalendarInterval`/`StartInterval`, and
-// the absence of a competing `Program` or extra launch trigger
-// such as `WatchPaths`) is drift; a disabled agent
-// is user intent; anything unparseable (garbage, a binary plist,
-// an oversized file) is unknown and trusts the recorded marker.
+// the absence of a competing `Program`, an extra launch or
+// demand-activation trigger such as `WatchPaths`/`Sockets`, or a
+// load restriction that can keep the agent from loading) is
+// drift; a disabled agent is user intent; anything unparseable
+// (garbage, a binary plist, an oversized file) is unknown and
+// trusts the recorded marker.
 
 /// Largest on-disk plist the semantic probe will parse. The
 /// canonical registration is ~1 KB; user extras can grow it, but a
@@ -10804,7 +10808,12 @@ const LAUNCHD_PLIST_PROBE_MAX_BYTES: usize = 4 * 1024 * 1024;
 /// Top-level keys this app owns in the LaunchAgent plist. A rewrite
 /// replaces these (plus `Disabled`, whose removal is what
 /// re-enabling means) and preserves every other top-level key.
-const LAUNCHD_OWNED_KEYS: [&str; 9] = [
+/// The demand-activation and load-restricting keys below are the
+/// one refinement: a proven inert/default spelling of one (see
+/// [`plist_activation_or_restriction_is_inert`]) is preserved
+/// like a user key, while an activating/restricting spelling is
+/// drift and is dropped.
+const LAUNCHD_OWNED_KEYS: [&str; 16] = [
     "Label",
     "Program",
     "ProgramArguments",
@@ -10819,6 +10828,23 @@ const LAUNCHD_OWNED_KEYS: [&str; 9] = [
     "WatchPaths",
     "QueueDirectories",
     "StartOnMount",
+    // Demand activation: launchd runs the job when a listed
+    // socket connects or a listed Mach service is looked up —
+    // unscheduled firings the same way.
+    "Sockets",
+    "MachServices",
+    // Load restrictions: these can keep the agent from loading
+    // in the GUI session, on this host, or on this hardware at
+    // all, so the schedule reads current while it silently
+    // never fires. Unlike `Disabled` — the supported way to
+    // turn an agent off, and user intent the startup heal
+    // honours — a restriction is not a state the schedule UI
+    // can show, so a restricting spelling is drift to heal.
+    "LimitLoadToSessionType",
+    "LimitLoadToHosts",
+    "LimitLoadFromHosts",
+    "LimitLoadToHardware",
+    "LimitLoadFromHardware",
     "Disabled",
 ];
 
@@ -10922,6 +10948,61 @@ fn plist_last_value<'a>(entries: &'a [PlistEntry], key: &str) -> Option<&'a Plis
         .map(|e| &e.value)
 }
 
+/// Whether a demand-activation or load-restricting key's value is
+/// proven inert — it neither activates the job nor restricts
+/// where it loads — as opposed to drift. `None` for keys outside
+/// that family. Only the spellings launchd documents as
+/// advertising/restricting nothing count: an empty `Sockets`
+/// dict, a `MachServices` dict whose entries are all `false`
+/// (an entry must be true or a dict to be advertised),
+/// `LimitLoadToSessionType` naming only `Aqua` (the GUI session
+/// a LaunchAgent loads in; naming another session beside it
+/// would also load the agent there), and empty
+/// `LimitLoadFrom*` exclusions. `LimitLoadToHosts` has no inert
+/// spelling (an empty list applies to no host), and a non-empty
+/// `LimitLoadToHardware` restricts to the listed hardware
+/// whether or not this machine matches — the probe cannot prove
+/// it does. Any other shape, malformed ones included, is not
+/// proven inert and reads as drift, like a string `Hour` in the
+/// calendar trigger.
+fn plist_activation_or_restriction_is_inert(key: &str, value: &PlistValue) -> Option<bool> {
+    let inert = match key {
+        "Sockets" => matches!(value, PlistValue::Dict(dict) if dict.is_empty()),
+        "MachServices" => matches!(
+            value,
+            PlistValue::Dict(dict)
+                if dict.iter().all(|(_, v)| matches!(v, PlistValue::Bool(false)))
+        ),
+        "LimitLoadToSessionType" => match value {
+            PlistValue::Str(session) => session == "Aqua",
+            PlistValue::Array(sessions) => {
+                !sessions.is_empty()
+                    && sessions
+                        .iter()
+                        .all(|s| matches!(s, PlistValue::Str(s) if s == "Aqua"))
+            }
+            _ => false,
+        },
+        "LimitLoadToHosts" => false,
+        "LimitLoadFromHosts" => {
+            matches!(value, PlistValue::Array(hosts) if hosts.is_empty())
+        }
+        "LimitLoadToHardware" => {
+            matches!(value, PlistValue::Dict(dict) if dict.is_empty())
+        }
+        "LimitLoadFromHardware" => matches!(
+            value,
+            PlistValue::Dict(dict)
+                if dict.iter().all(|(_, v)| matches!(
+                    v,
+                    PlistValue::Array(values) if values.is_empty()
+                ))
+        ),
+        _ => return None,
+    };
+    Some(inert)
+}
+
 /// Whether the app-owned fields of `entries` match the canonical
 /// registration. Extra user keys are ignored; a duplicated
 /// app-owned key never matches (which copy launchd honours is not
@@ -10944,6 +11025,17 @@ fn plist_owned_matches(entries: &[PlistEntry], canonical: &[PlistEntry]) -> bool
             .iter()
             .any(|key| plist_last_value(entries, key).is_some())
     {
+        return false;
+    }
+    // Demand activation and load restrictions are drift the
+    // same way, unless the spelling is proven inert: a
+    // `Sockets`/`MachServices` entry fires the macro on a
+    // connection/lookup, and a restricting `LimitLoad*` value
+    // can keep the agent from ever loading while the calendar
+    // trigger beside it reads current.
+    if entries.iter().any(|entry| {
+        plist_activation_or_restriction_is_inert(&entry.key, &entry.value) == Some(false)
+    }) {
         return false;
     }
     if plist_last_value(entries, "Label") != plist_last_value(canonical, "Label") {
@@ -11033,7 +11125,14 @@ fn plist_calendar_matches(got: &PlistValue, want: &PlistValue) -> bool {
 /// the existing plist spliced in verbatim (raw source spans, so
 /// nested dicts/arrays, comments inside an entry and the user's
 /// own formatting survive). App-owned keys and `Disabled` are not
-/// preserved — the canonical registration replaces them.
+/// preserved — the canonical registration replaces them — except
+/// a sole proven-inert demand-activation/load-restriction entry
+/// (an `Aqua`-only session restriction, an empty `Sockets`
+/// dict): it changes nothing about when the macro fires, so
+/// healing an unrelated drift must not delete it. A duplicated
+/// such key is dropped whole, like any duplicated app-owned
+/// key, so the healed plist converges instead of re-reading as
+/// drift at the next startup.
 fn plist_with_preserved_user_keys(
     canonical: &str,
     existing_text: &str,
@@ -11041,7 +11140,12 @@ fn plist_with_preserved_user_keys(
 ) -> String {
     let preserved: Vec<&str> = entries
         .iter()
-        .filter(|e| !LAUNCHD_OWNED_KEYS.contains(&e.key.as_str()))
+        .filter(|e| {
+            !LAUNCHD_OWNED_KEYS.contains(&e.key.as_str())
+                || (plist_activation_or_restriction_is_inert(&e.key, &e.value)
+                    == Some(true)
+                    && entries.iter().filter(|o| o.key == e.key).count() == 1)
+        })
         .map(|e| &existing_text[e.start..e.end])
         .collect();
     if preserved.is_empty() {
@@ -23182,6 +23286,51 @@ mod tests {
             "Disabled=false"
         );
 
+        // Inert/default spellings of the activation and
+        // load-restricting keys are not drift: an empty
+        // `Sockets`/`MachServices` advertises nothing (a
+        // `MachServices` entry must be true or a dict to be
+        // advertised), `LimitLoadToSessionType` naming only the
+        // GUI (`Aqua`) session an agent loads in anyway restricts
+        // nothing away, and empty `LimitLoadFrom*` lists exclude
+        // nothing.
+        for (name, extra) in [
+            ("empty Sockets", "<key>Sockets</key><dict/>"),
+            ("empty MachServices", "<key>MachServices</key><dict/>"),
+            (
+                "MachServices all false",
+                "<key>MachServices</key><dict>\
+                 <key>com.example.x</key><false/></dict>",
+            ),
+            (
+                "session Aqua",
+                "<key>LimitLoadToSessionType</key><string>Aqua</string>",
+            ),
+            (
+                "session [Aqua]",
+                "<key>LimitLoadToSessionType</key>\
+                 <array><string>Aqua</string></array>",
+            ),
+            (
+                "empty LimitLoadFromHosts",
+                "<key>LimitLoadFromHosts</key><array/>",
+            ),
+            (
+                "empty LimitLoadToHardware",
+                "<key>LimitLoadToHardware</key><dict/>",
+            ),
+            (
+                "empty LimitLoadFromHardware",
+                "<key>LimitLoadFromHardware</key><dict/>",
+            ),
+        ] {
+            let plist = canonical.replace(
+                "</dict></plist>",
+                &format!("{extra}</dict></plist>"),
+            );
+            assert_eq!(verdict(&plist), LaunchdPlistDrift::Match, "{name}");
+        }
+
         // Proven app-owned drift heals.
         for (name, plist) in [
             (
@@ -23235,6 +23384,109 @@ mod tests {
                 canonical.replace(
                     "</dict></plist>",
                     "<key>StartOnMount</key><true/></dict></plist>",
+                ),
+            ),
+            // Demand-activation keys fire the macro when a socket
+            // connects or a Mach service is looked up, exactly
+            // like the extra triggers above.
+            (
+                "extra Sockets",
+                canonical.replace(
+                    "</dict></plist>",
+                    "<key>Sockets</key><dict><key>Listener</key><dict>\
+                     <key>SockServiceName</key><string>9999</string>\
+                     </dict></dict></dict></plist>",
+                ),
+            ),
+            (
+                "extra MachServices",
+                canonical.replace(
+                    "</dict></plist>",
+                    "<key>MachServices</key><dict>\
+                     <key>com.example.x</key><true/></dict></dict></plist>",
+                ),
+            ),
+            (
+                "extra MachServices dict value",
+                canonical.replace(
+                    "</dict></plist>",
+                    "<key>MachServices</key><dict><key>com.example.x</key>\
+                     <dict/></dict></dict></plist>",
+                ),
+            ),
+            // Load-restricting keys can keep the agent from ever
+            // loading in the GUI session (or on this host /
+            // hardware) while the schedule still reads current:
+            // the silent-never-fires shape, not a user key. Only
+            // the inert spellings above are exempt; a restriction
+            // naming `Aqua` beside another session also loads
+            // the agent outside the GUI session.
+            (
+                "session Background",
+                canonical.replace(
+                    "</dict></plist>",
+                    "<key>LimitLoadToSessionType</key>\
+                     <string>Background</string></dict></plist>",
+                ),
+            ),
+            (
+                "session [Aqua, Background]",
+                canonical.replace(
+                    "</dict></plist>",
+                    "<key>LimitLoadToSessionType</key><array>\
+                     <string>Aqua</string><string>Background</string>\
+                     </array></dict></plist>",
+                ),
+            ),
+            (
+                "session empty array",
+                canonical.replace(
+                    "</dict></plist>",
+                    "<key>LimitLoadToSessionType</key><array/>\
+                     </dict></plist>",
+                ),
+            ),
+            (
+                "LimitLoadToHosts",
+                canonical.replace(
+                    "</dict></plist>",
+                    "<key>LimitLoadToHosts</key>\
+                     <array><string>otherhost</string></array>\
+                     </dict></plist>",
+                ),
+            ),
+            (
+                "LimitLoadToHosts empty",
+                canonical.replace(
+                    "</dict></plist>",
+                    "<key>LimitLoadToHosts</key><array/></dict></plist>",
+                ),
+            ),
+            (
+                "LimitLoadFromHosts",
+                canonical.replace(
+                    "</dict></plist>",
+                    "<key>LimitLoadFromHosts</key>\
+                     <array><string>somehost</string></array>\
+                     </dict></plist>",
+                ),
+            ),
+            (
+                "LimitLoadToHardware",
+                canonical.replace(
+                    "</dict></plist>",
+                    "<key>LimitLoadToHardware</key><dict>\
+                     <key>model</key><array><string>MacBookPro4,2</string>\
+                     </array></dict></dict></plist>",
+                ),
+            ),
+            (
+                "LimitLoadFromHardware",
+                canonical.replace(
+                    "</dict></plist>",
+                    "<key>LimitLoadFromHardware</key><dict>\
+                     <key>model</key><array><string>MacBookPro4,2</string>\
+                     </array></dict></dict></plist>",
                 ),
             ),
             (
@@ -23357,7 +23609,9 @@ mod tests {
             .replace(
                 "</dict></plist>",
                 "<key>WorkingDirectory</key><string>/tmp</string>\
-                 <key>RunAtLoad</key><true/></dict></plist>",
+                 <key>RunAtLoad</key><true/>\
+                 <key>LimitLoadToSessionType</key><string>Aqua</string>\
+                 </dict></plist>",
             );
         fs::write(&plist_path, &variant).unwrap();
         store.write_launchd(&m, 14, 30, &env, None, false).unwrap();
@@ -23368,15 +23622,25 @@ mod tests {
         );
         assert_eq!(fs::read_to_string(&plist_path).unwrap(), variant);
 
-        // Drifted hour + Disabled + an extra launch trigger +
-        // user keys, explicit write: heals the hour, re-enables,
-        // drops the trigger, preserves the user keys.
+        // Drifted hour + Disabled + extra launch/demand triggers
+        // + a load restriction + user keys, explicit write:
+        // heals the hour, re-enables, drops the triggers and the
+        // restriction, preserves the user keys and the inert
+        // `Aqua` session restriction.
         let drifted = variant
             .replace("<integer>14</integer>", "<integer>9</integer>")
             .replace(
                 "</dict></plist>",
                 "<key>Disabled</key><true/>\
                  <key>WatchPaths</key><array><string>/tmp</string></array>\
+                 <key>Sockets</key><dict><key>Listener</key><dict>\
+                 <key>SockServiceName</key><string>9999</string>\
+                 </dict></dict>\
+                 <key>MachServices</key><dict>\
+                 <key>com.example.x</key><true/></dict>\
+                 <key>LimitLoadToHardware</key><dict>\
+                 <key>model</key><array><string>MacBookPro4,2</string>\
+                 </array></dict>\
                  </dict></plist>",
             );
         fs::write(&plist_path, &drifted).unwrap();
@@ -23391,8 +23655,17 @@ mod tests {
             "{healed}"
         );
         assert!(healed.contains("<key>RunAtLoad</key><true/>"), "{healed}");
+        assert!(
+            healed.contains(
+                "<key>LimitLoadToSessionType</key><string>Aqua</string>"
+            ),
+            "{healed}"
+        );
         assert!(!healed.contains("Disabled"), "{healed}");
         assert!(!healed.contains("WatchPaths"), "{healed}");
+        assert!(!healed.contains("Sockets"), "{healed}");
+        assert!(!healed.contains("MachServices"), "{healed}");
+        assert!(!healed.contains("LimitLoadToHardware"), "{healed}");
         assert_eq!(
             launchd_plist_drift(healed.as_bytes(), &m, &env.exe, None),
             LaunchdPlistDrift::Match
