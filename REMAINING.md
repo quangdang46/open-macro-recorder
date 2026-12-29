@@ -9358,6 +9358,29 @@ evidence from the named platform before it is marked done.
   no UI warning, real Windows/macOS/desktop DOC-20;
   maintainer decisions, glyph/halftone oracle.
 
+- Two more audit slices merged 2026-12-30 (merged head
+  292c5a27, targeted green `-j1` flock on merged head:
+  engine trial 21/0, app compile-bin 45/0; both slices
+  fail-first, engine as nobody): permission damage on a
+  trial ancestor (config dir / Installer chain losing
+  owner execute, or owner write while the leaf is
+  missing) panicked startup on every launch, unhealable
+  in-app since ancestors are never chmod-ed; a
+  PermissionDenied at leaf-ensure or marker-ensure now
+  degrades to an expired trial with a warning, modes
+  and marker untouched, fixing permissions resumes.
+  Compile CLI path arguments stripped one surrounding
+  quote pair but key/modifier/bool option values took
+  theirs verbatim, so a task definition quoting every
+  value broke only on non-path options; they now strip
+  one pair too, quoted-empty giving the non-empty-value
+  error. Residuals: trial target on a read-only
+  filesystem (EROFS), wide-open trial ancestors, POSIX
+  ACLs, cross-host pending re-arm, app-specific
+  clipboard flavors, above-block cron directives with
+  no UI warning, real Windows/macOS/desktop DOC-20;
+  maintainer decisions, glyph/halftone oracle.
+
 ## Hard platform limits (documented, not bugs)
 
 - Wayland: window operations, `block_input`, any-input and
