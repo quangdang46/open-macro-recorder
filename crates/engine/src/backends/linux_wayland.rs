@@ -666,7 +666,7 @@ pub(crate) fn load_restore_token(path: &std::path::Path) -> Option<String> {
 
 pub(crate) fn save_restore_token(path: &std::path::Path, token: &str) {
     if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+        let _ = crate::settings_store::ensure_config_dir(parent);
     }
     // Atomic tmp+rename with the tmp created `0600`: a plain
     // `fs::write` truncated the previous token before writing (a

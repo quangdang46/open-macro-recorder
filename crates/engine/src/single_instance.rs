@@ -68,7 +68,7 @@ use std::time::{Duration, Instant};
 
 use fd_lock::RwLock;
 
-use crate::settings_store::config_dir;
+use crate::settings_store::{config_dir, ensure_config_dir};
 
 /// Specified recorder mutex name (`Program._mutex` / `Program.Main`).
 pub const RECORDER_MUTEX_NAME: &str = "{F30BEA7B-EE07-4E01-BEED-7EBFE1A40097}";
@@ -262,7 +262,7 @@ impl SingleInstanceGuard {
     /// Acquire the lock with the lock file placed directly at `dir`
     /// (tests pass a temp dir; production passes `config_dir()`).
     pub fn try_acquire_in(kind: InstanceKind, dir: &Path) -> Result<Self, AcquireError> {
-        std::fs::create_dir_all(dir)?;
+        ensure_config_dir(dir)?;
         let dir_lock = Self::acquire_dir_lock(dir, kind.lock_file_name())?;
         Self::acquire_file_lock(&dir.join(kind.lock_file_name()), dir_lock)
     }
@@ -310,7 +310,7 @@ impl SingleInstanceGuard {
     /// Acquire the playback lock with the lock file placed directly at
     /// `dir` (tests pass a temp dir; production passes `config_dir()`).
     pub fn try_acquire_playback_in(dir: &Path) -> Result<Self, AcquireError> {
-        std::fs::create_dir_all(dir)?;
+        ensure_config_dir(dir)?;
         let dir_lock = Self::acquire_dir_lock(dir, Self::PLAYBACK_LOCK_FILE)?;
         Self::acquire_file_lock(&dir.join(Self::PLAYBACK_LOCK_FILE), dir_lock)
     }
