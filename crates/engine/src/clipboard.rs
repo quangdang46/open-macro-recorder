@@ -1391,9 +1391,31 @@ pub fn type_text_via_clipboard(
     // superseded dance warns again instead of staying
     // latched for the host's lifetime.
     host.forget_backend_warning_key(WARN_TYPE_TEXT_SUPERSEDED);
-    send_control_v(host, playback);
-    pause_execution(1000, 0, None);
-    restore_or_warn(snapshot, host, expected.as_deref(), expected_counter);
+    // A backend fault inside the chord (a panicking injection,
+    // contained key releases in the chord guard) must not unwind
+    // past the restore either, like the producer panic above:
+    // the typed text is already on the clipboard, so skipping
+    // the restore would leave the user's previous contents
+    // replaced while playback continues after the command
+    // error. The post-paste wait still runs first on the panic
+    // path — the 'V' may have landed before the fault, and a
+    // slow target must read the typed text, not the restored
+    // snapshot — and the restore is contained so a faulting
+    // host cannot replace the original error on the unwind path.
+    let chord = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        send_control_v(host, playback);
+        pause_execution(1000, 0, None);
+    }));
+    match chord {
+        Ok(()) => restore_or_warn(snapshot, host, expected.as_deref(), expected_counter),
+        Err(payload) => {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                pause_execution(1000, 0, None);
+                restore_or_warn(snapshot, host, expected.as_deref(), expected_counter);
+            }));
+            std::panic::resume_unwind(payload);
+        }
+    }
 }
 
 /// Port of `PasteCommand.ProcessCommand` — just the Ctrl+V sequence.
@@ -2459,6 +2481,31 @@ mod tests {
         );
         assert_eq!(host.text.lock().unwrap().clone(), "keep");
         assert!(playback.noted_keys.is_empty());
+    }
+
+    #[test]
+    fn type_text_chord_panic_restores_snapshot_and_repanics() {
+        // A backend fault inside the paste chord (here the 'V'
+        // KeyDown panics after the typed text is already on the
+        // clipboard) unwound straight past the snapshot restore:
+        // the chord guard released the keys, but the user's
+        // previous clipboard contents stayed replaced by the
+        // typed text while playback continued after the command
+        // error — unlike the producer-panic path above, which
+        // restores. The fault itself must still propagate.
+        let host = MockHost::new(false).with_text("keep").panic_on_v_down();
+        let mut playback = MockPlayback::running();
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            type_text_via_clipboard(|| "typed".to_string(), &host, &mut playback);
+        }));
+        assert!(r.is_err(), "chord panic must propagate");
+        assert_eq!(host.text.lock().unwrap().clone(), "keep");
+        let entries = host.entries();
+        assert_eq!(
+            entries.last().map(String::as_str),
+            Some("set_text(keep)"),
+            "entries {entries:?}"
+        );
     }
 
     #[test]
