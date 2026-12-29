@@ -7,6 +7,25 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-29 (merged head
+  955e05dc, targeted green `-j1` flock on merged head:
+  app lib launchd drift/preserves 2/0, engine lib
+  type_text_/paste_panic 45/0; slice-level fail-first
+  both): extra launchd launch triggers (WatchPaths,
+  QueueDirectories, StartOnMount) in a LaunchAgent plist
+  read as current and survived rewrites, firing the
+  macro at unscheduled times; they are now proven drift
+  and dropped on heal, genuine user keys still preserved.
+  A backend fault inside TYPE TEXT's paste chord left the
+  typed text on the clipboard instead of restoring the
+  prior contents; the chord tail now restores the
+  snapshot (after the post-paste wait) and re-raises.
+  Residuals: launchd Sockets/MachServices and load-
+  restricting keys still user extras, TYPE dance faults
+  before the chord can still skip restore, real
+  Windows/macOS/desktop DOC-20; maintainer decisions,
+  glyph/halftone oracle.
+
+- Two more audit slices merged 2026-12-29 (merged head
   7132765c, targeted green `-j1` flock Xvfb on merged
   head: engine lib broadcast/stage/scheduler_handoff
   4/0, ui lib settings untouched-OK/round-trip 2/0;
