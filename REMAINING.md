@@ -8724,6 +8724,24 @@ evidence from the named platform before it is marked done.
   Windows/macOS/desktop DOC-20; maintainer decisions,
   glyph/halftone oracle.
 
+- Two more audit slices merged 2026-12-29 (merged head
+  79ed45b0, targeted green `-j1` flock on merged head:
+  app lib launchd 12/0, engine lib type_text 46/0;
+  fail-first on the fix slice): launchd Sockets/
+  MachServices/LimitLoad* drift was already healed
+  (stale residual), now pinned across inert, activating,
+  malformed and duplicate-key shapes plus heal survival.
+  TYPE TEXT restore-check faults (text/counter reads in
+  restore_or_warn) were uncontained, so a faulting check
+  skipped the snapshot restore and left typed text or the
+  cleared state on the clipboard; each check half is now
+  contained separately, a faulting read counts as no
+  evidence of a newer copy, and the original fault still
+  propagates. Residuals: fault inside the restore write
+  itself (snapshot consumed, no retry), real Windows/
+  macOS/desktop DOC-20; maintainer decisions,
+  glyph/halftone oracle.
+
 ## Hard platform limits (documented, not bugs)
 
 - Wayland: window operations, `block_input`, any-input and
