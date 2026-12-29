@@ -392,12 +392,13 @@ fn parse_args_from(argv: &[OsString], mut args: Args) -> Result<Parsed> {
     // recognised spellings are the ones a boolean value is
     // commonly typed in — `true`/`false`, `1`/`0` (this app's
     // own settings/trailer spelling, `hideplaybox=1`), `yes`/`no`,
-    // `on`/`off` and the single-letter `y`/`n` (`y` is this
-    // binary's own overwrite-prompt spelling) and `t`/`f` — the
-    // `=value` forms of the latter pairs are already rejected,
-    // so their space forms must not silently become the input
-    // either (`--licensed 0` compiled a same-named file
-    // licensed, `--licensed n` likewise). An input genuinely
+    // `on`/`off`, the single-letter `y`/`n` (`y` is this
+    // binary's own overwrite-prompt spelling) and `t`/`f`, and
+    // `enabled`/`disabled` — the `=value` forms of the latter
+    // spellings are already rejected, so their space forms must
+    // not silently become the input either (`--licensed 0`
+    // compiled a same-named file licensed, `--licensed n` and
+    // `--licensed disabled` likewise). An input genuinely
     // named e.g. `false`/`0`/`on`/`y` still parses before the
     // flag, after `--`, or after the `=value` spelling. The flag is
     // remembered with the token so the error can give the right
@@ -577,6 +578,7 @@ fn parse_args_from(argv: &[OsString], mut args: Args) -> Result<Parsed> {
                         .trim();
                     if [
                         "true", "false", "1", "0", "yes", "no", "on", "off", "y", "n", "t", "f",
+                        "enabled", "disabled",
                     ]
                     .iter()
                     .any(|spelling| next.eq_ignore_ascii_case(spelling))
@@ -2304,6 +2306,58 @@ mod tests {
             let a = args_of(parse(&parts).unwrap());
             assert!(
                 ["y", "f", "n"].contains(&a.input.to_str().unwrap_or_default()),
+                "{parts:?}: {:?}",
+                a.input
+            );
+        }
+    }
+
+    #[test]
+    fn bare_bool_flag_enabled_disabled_space_values_are_not_the_input() {
+        // The stray-value guard recognised the common boolean
+        // spellings but not `enabled`/`disabled` — as the only
+        // positional they became the input: `--licensed disabled`
+        // compiled a same-named file LICENSED (the bare flag set),
+        // the opposite of what was asked, and `--force disabled`
+        // compiled one with the overwrite prompt skipped. Their
+        // `=value` forms are already rejected
+        // (`--hideplaybox=disabled` expects true/false), so the
+        // space forms must not silently mean something else either.
+        for parts in [
+            vec!["--licensed", "disabled", "-o", "out.exe"],
+            vec!["--hideplaybox", "ENABLED", "-o", "out.exe"],
+            vec!["--blockinput", "\"disabled\"", "-o", "out.exe"],
+        ] {
+            let err = parse(&parts).unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(msg.contains("=true/=false"), "{parts:?}: {msg}");
+            assert!(msg.contains("missing <input.mcr>"), "{parts:?}: {msg}");
+        }
+        let err = parse(&["--force", "disabled", "-o", "out.exe"]).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("`--force` does not take a value"), "{msg}");
+        assert!(msg.contains("missing <input.mcr>"), "{msg}");
+        // With the real input after it, the stray token — not the
+        // input — is the extra argument named.
+        let err = parse(&["--hideplaybox", "disabled", "in.mcr", "-o", "out.exe"]).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("unexpected extra argument `disabled`"),
+            "{msg}"
+        );
+        assert!(msg.contains("=true/=false"), "{msg}");
+        // An input genuinely named `enabled`/`disabled` still
+        // parses before the flag, after `--`, and after the
+        // `=value` spelling.
+        for parts in [
+            vec!["enabled", "--hideplaybox", "-o", "out.exe"],
+            vec!["--licensed", "-o", "out.exe", "--", "disabled"],
+            vec!["--hideplaybox=false", "disabled", "-o", "out.exe"],
+            vec!["--force", "-o", "out.exe", "--", "enabled"],
+        ] {
+            let a = args_of(parse(&parts).unwrap());
+            assert!(
+                ["enabled", "disabled"].contains(&a.input.to_str().unwrap_or_default()),
                 "{parts:?}: {:?}",
                 a.input
             );
