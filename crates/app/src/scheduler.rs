@@ -10796,8 +10796,9 @@ fn plist_onetime_boundary(plist: &str) -> Option<NaiveDateTime> {
 // the absence of a competing `Program`, an extra launch or
 // demand-activation trigger such as `RunAtLoad`/`KeepAlive`/
 // `OnDemand`/`WaitForDebugger`/`LaunchOnlyOnce`/
-// `WatchPaths`/`Sockets`/`LaunchEvents`, or a
-// load restriction that can keep the agent from loading) is
+// `WatchPaths`/`Sockets`/`LaunchEvents`, a load restriction
+// that can keep the agent from loading, or a throttling /
+// resource-limit key that can delay or kill the job) is
 // drift; a disabled agent is user intent; anything unparseable
 // (garbage, a binary plist, an oversized file) is unknown and
 // trusts the recorded marker.
@@ -10810,12 +10811,13 @@ const LAUNCHD_PLIST_PROBE_MAX_BYTES: usize = 4 * 1024 * 1024;
 /// Top-level keys this app owns in the LaunchAgent plist. A rewrite
 /// replaces these (plus `Disabled`, whose removal is what
 /// re-enabling means) and preserves every other top-level key.
-/// The demand-activation and load-restricting keys below are the
-/// one refinement: a proven inert/default spelling of one (see
+/// The demand-activation, load-restricting and
+/// throttling/resource keys below are the one refinement: a
+/// proven inert/default spelling of one (see
 /// [`plist_activation_or_restriction_is_inert`]) is preserved
 /// like a user key, while an activating/restricting spelling is
 /// drift and is dropped.
-const LAUNCHD_OWNED_KEYS: [&str; 22] = [
+const LAUNCHD_OWNED_KEYS: [&str; 26] = [
     "Label",
     "Program",
     "ProgramArguments",
@@ -10841,6 +10843,19 @@ const LAUNCHD_OWNED_KEYS: [&str; 22] = [
     "OnDemand",
     "WaitForDebugger",
     "LaunchOnlyOnce",
+    // Throttling and resource limits beside the trigger: a
+    // `ThrottleInterval` above the documented 10s default
+    // holds back spawns the schedule asks for, a
+    // non-`Standard` `ProcessType` moves the job out of the
+    // canonical scheduling class (`Background` is throttled
+    // and resource-limited), and a soft/hard resource limit
+    // can kill or starve the macro mid-run. Only the
+    // inert spellings are preserved (see
+    // [`plist_activation_or_restriction_is_inert`]).
+    "ThrottleInterval",
+    "ProcessType",
+    "SoftResourceLimits",
+    "HardResourceLimits",
     // Extra launch triggers: beside the canonical calendar /
     // interval trigger these fire the macro at unscheduled
     // times (a watched path changes, a queue directory becomes
@@ -10973,16 +10988,26 @@ fn plist_last_value<'a>(entries: &'a [PlistEntry], key: &str) -> Option<&'a Plis
         .map(|e| &e.value)
 }
 
-/// Whether a demand-activation or load-restricting key's value is
-/// proven inert — it neither activates the job nor restricts
-/// where it loads — as opposed to drift. `None` for keys outside
-/// that family. Only the spellings launchd documents as
+/// Whether a demand-activation, load-restricting or
+/// throttling/resource key's value is proven inert — it neither
+/// activates the job, restricts where it loads, nor delays or
+/// limits its execution — as opposed to drift. `None` for keys
+/// outside that family. Only the spellings launchd documents as
 /// advertising/restricting nothing count: `RunAtLoad`/
 /// `KeepAlive` as `false` (a `KeepAlive` condition dict
 /// restarts on the exits it names, so no dict spelling is
 /// proven inert), `OnDemand` as `true` (documented as doing
 /// nothing; `false` is `KeepAlive=true`), `WaitForDebugger`/
-/// `LaunchOnlyOnce` as `false`, an empty `Sockets`
+/// `LaunchOnlyOnce` as `false`, a `ThrottleInterval` of
+/// 0..=10 (the documented default is 10s; a smaller value only
+/// lowers the minimum between spawns and creates no trigger,
+/// while a larger one holds scheduled spawns back),
+/// `ProcessType` as `Standard` (the default scheduling class;
+/// `Background`/`Adaptive` are throttled and `Interactive`
+/// changes the class the other way, so no other spelling is
+/// proven inert), an empty soft/hard resource-limit dict (any
+/// listed limit can kill or starve the macro, and a generous
+/// value cannot be proven generous enough), an empty `Sockets`
 /// dict, a `MachServices` dict whose entries are all `false`
 /// (an entry must be true or a dict to be advertised), a
 /// `LaunchEvents` dict whose event streams are all empty
@@ -11003,6 +11028,15 @@ fn plist_activation_or_restriction_is_inert(key: &str, value: &PlistValue) -> Op
             matches!(value, PlistValue::Bool(false))
         }
         "OnDemand" => matches!(value, PlistValue::Bool(true)),
+        "ThrottleInterval" => {
+            matches!(value, PlistValue::Int(n) if (0..=10).contains(n))
+        }
+        "ProcessType" => {
+            matches!(value, PlistValue::Str(kind) if kind == "Standard")
+        }
+        "SoftResourceLimits" | "HardResourceLimits" => {
+            matches!(value, PlistValue::Dict(dict) if dict.is_empty())
+        }
         "Sockets" => matches!(value, PlistValue::Dict(dict) if dict.is_empty()),
         "MachServices" => matches!(
             value,
@@ -11071,18 +11105,20 @@ fn plist_owned_matches(entries: &[PlistEntry], canonical: &[PlistEntry]) -> bool
     {
         return false;
     }
-    // Demand activation and load restrictions are drift the
-    // same way, unless the spelling is proven inert:
-    // `RunAtLoad` fires it at load/login, `KeepAlive` (and its
-    // `OnDemand=false` alias) respawns it after exit,
-    // `WaitForDebugger` launches it suspended so it never
-    // executes, `LaunchOnlyOnce` stops a recurring schedule
-    // after one firing, a
+    // Demand activation, load restrictions and
+    // throttling/resource keys are drift the same way, unless
+    // the spelling is proven inert: `RunAtLoad` fires it at
+    // load/login, `KeepAlive` (and its `OnDemand=false` alias)
+    // respawns it after exit, `WaitForDebugger` launches it
+    // suspended so it never executes, `LaunchOnlyOnce` stops a
+    // recurring schedule after one firing, a
     // `Sockets`/`MachServices` entry fires the macro on a
     // connection/lookup, a `LaunchEvents` entry on a matching
-    // event, and a restricting `LimitLoad*` value
-    // can keep the agent from ever loading while the calendar
-    // trigger beside it reads current.
+    // event, a restricting `LimitLoad*` value can keep the
+    // agent from ever loading, and a throttling
+    // `ThrottleInterval`/`ProcessType` or a resource limit can
+    // delay or kill the job, all while the calendar trigger
+    // beside it reads current.
     if entries.iter().any(|entry| {
         plist_activation_or_restriction_is_inert(&entry.key, &entry.value) == Some(false)
     }) {
@@ -11176,10 +11212,10 @@ fn plist_calendar_matches(got: &PlistValue, want: &PlistValue) -> bool {
 /// nested dicts/arrays, comments inside an entry and the user's
 /// own formatting survive). App-owned keys and `Disabled` are not
 /// preserved — the canonical registration replaces them — except
-/// a sole proven-inert demand-activation/load-restriction entry
-/// (`RunAtLoad=false`, `OnDemand=true`, an `Aqua`-only session
-/// restriction, an empty `Sockets` dict): it changes nothing
-/// about when the
+/// a sole proven-inert demand-activation/load-restriction/
+/// throttling entry (`RunAtLoad=false`, `OnDemand=true`, an
+/// `Aqua`-only session restriction, an empty `Sockets` dict,
+/// `ProcessType=Standard`): it changes nothing about when the
 /// macro fires, so healing an unrelated drift must not delete
 /// it. A duplicated
 /// such key is dropped whole, like any duplicated app-owned
@@ -23358,6 +23394,33 @@ mod tests {
             ("OnDemand true", "<key>OnDemand</key><true/>"),
             ("WaitForDebugger false", "<key>WaitForDebugger</key><false/>"),
             ("LaunchOnlyOnce false", "<key>LaunchOnlyOnce</key><false/>"),
+            // Throttling/resource spellings at or above the
+            // canonical defaults delay and kill nothing: the
+            // documented `ThrottleInterval` default is 10s (a
+            // smaller value only lowers the minimum between
+            // spawns, it creates no trigger), `Standard` is the
+            // default `ProcessType`, and an empty resource-limit
+            // dict limits nothing.
+            (
+                "ThrottleInterval default",
+                "<key>ThrottleInterval</key><integer>10</integer>",
+            ),
+            (
+                "ThrottleInterval zero",
+                "<key>ThrottleInterval</key><integer>0</integer>",
+            ),
+            (
+                "ProcessType Standard",
+                "<key>ProcessType</key><string>Standard</string>",
+            ),
+            (
+                "empty SoftResourceLimits",
+                "<key>SoftResourceLimits</key><dict/>",
+            ),
+            (
+                "empty HardResourceLimits",
+                "<key>HardResourceLimits</key><dict/>",
+            ),
             ("empty Sockets", "<key>Sockets</key><dict/>"),
             ("empty MachServices", "<key>MachServices</key><dict/>"),
             (
@@ -23542,6 +23605,91 @@ mod tests {
                 canonical.replace(
                     "</dict></plist>",
                     "<key>WaitForDebugger</key><integer>1</integer></dict></plist>",
+                ),
+            ),
+            // Throttling/resource keys beside the trigger: a
+            // `ThrottleInterval` above the 10s default holds
+            // back spawns the schedule asks for (an hourly or
+            // minute-cadence macro silently fires late or not
+            // at all), a non-`Standard` `ProcessType` moves the
+            // job out of the canonical scheduling class
+            // (`Background` is throttled and resource-limited,
+            // `Adaptive` may be treated the same), and a
+            // resource limit can kill or starve the macro
+            // mid-run (a 1s `CPU` limit, a process cap the
+            // playback children cannot fit under). Only the
+            // inert spellings above are exempt; malformed
+            // shapes are not proven inert.
+            (
+                "extra ThrottleInterval",
+                canonical.replace(
+                    "</dict></plist>",
+                    "<key>ThrottleInterval</key><integer>3600</integer>\
+                     </dict></plist>",
+                ),
+            ),
+            (
+                "ThrottleInterval negative",
+                canonical.replace(
+                    "</dict></plist>",
+                    "<key>ThrottleInterval</key><integer>-1</integer>\
+                     </dict></plist>",
+                ),
+            ),
+            (
+                "ThrottleInterval not an integer",
+                canonical.replace(
+                    "</dict></plist>",
+                    "<key>ThrottleInterval</key><string>3600</string>\
+                     </dict></plist>",
+                ),
+            ),
+            (
+                "ProcessType Background",
+                canonical.replace(
+                    "</dict></plist>",
+                    "<key>ProcessType</key><string>Background</string>\
+                     </dict></plist>",
+                ),
+            ),
+            (
+                "ProcessType Adaptive",
+                canonical.replace(
+                    "</dict></plist>",
+                    "<key>ProcessType</key><string>Adaptive</string>\
+                     </dict></plist>",
+                ),
+            ),
+            (
+                "ProcessType Interactive",
+                canonical.replace(
+                    "</dict></plist>",
+                    "<key>ProcessType</key><string>Interactive</string>\
+                     </dict></plist>",
+                ),
+            ),
+            (
+                "SoftResourceLimits CPU",
+                canonical.replace(
+                    "</dict></plist>",
+                    "<key>SoftResourceLimits</key><dict>\
+                     <key>CPU</key><integer>1</integer></dict></dict></plist>",
+                ),
+            ),
+            (
+                "HardResourceLimits NumberOfProcesses",
+                canonical.replace(
+                    "</dict></plist>",
+                    "<key>HardResourceLimits</key><dict>\
+                     <key>NumberOfProcesses</key><integer>1</integer>\
+                     </dict></dict></plist>",
+                ),
+            ),
+            (
+                "SoftResourceLimits not a dict",
+                canonical.replace(
+                    "</dict></plist>",
+                    "<key>SoftResourceLimits</key><array/></dict></plist>",
                 ),
             ),
             // Demand-activation keys fire the macro when a socket
@@ -23827,6 +23975,9 @@ mod tests {
                  <key>OnDemand</key><true/>\
                  <key>WaitForDebugger</key><false/>\
                  <key>LaunchOnlyOnce</key><false/>\
+                 <key>ThrottleInterval</key><integer>10</integer>\
+                 <key>ProcessType</key><string>Standard</string>\
+                 <key>SoftResourceLimits</key><dict/>\
                  <key>LimitLoadToSessionType</key><string>Aqua</string>\
                  <key>LaunchEvents</key><dict>\
                  <key>com.apple.notifyd.matching</key><dict/></dict>\
@@ -23882,6 +24033,18 @@ mod tests {
         );
         assert!(
             healed.contains("<key>LaunchOnlyOnce</key><false/>"),
+            "{healed}"
+        );
+        assert!(
+            healed.contains("<key>ThrottleInterval</key><integer>10</integer>"),
+            "{healed}"
+        );
+        assert!(
+            healed.contains("<key>ProcessType</key><string>Standard</string>"),
+            "{healed}"
+        );
+        assert!(
+            healed.contains("<key>SoftResourceLimits</key><dict/>"),
             "{healed}"
         );
         assert!(
@@ -23987,6 +24150,44 @@ mod tests {
         assert!(!rehealed.contains("OnDemand"), "{rehealed}");
         assert!(!rehealed.contains("WaitForDebugger"), "{rehealed}");
         assert!(!rehealed.contains("LaunchOnlyOnce"), "{rehealed}");
+        assert!(
+            rehealed.contains("<key>WorkingDirectory</key><string>/tmp</string>"),
+            "{rehealed}"
+        );
+        assert_eq!(
+            launchd_plist_drift(rehealed.as_bytes(), &m, &env.exe, None),
+            LaunchdPlistDrift::Match
+        );
+
+        // Harmful throttling/resource spellings alone are
+        // proven drift the same way: a `ThrottleInterval` far
+        // above the default holds back scheduled spawns,
+        // `ProcessType=Background` throttles the job, and a
+        // 1s soft `CPU` limit kills the macro mid-run — the
+        // next write heals all three away instead of
+        // preserving them as user keys, while the genuine
+        // user keys survive.
+        let throttled = rehealed
+            .replace(
+                "<key>ThrottleInterval</key><integer>10</integer>",
+                "<key>ThrottleInterval</key><integer>3600</integer>",
+            )
+            .replace(
+                "<key>ProcessType</key><string>Standard</string>",
+                "<key>ProcessType</key><string>Background</string>",
+            )
+            .replace(
+                "<key>SoftResourceLimits</key><dict/>",
+                "<key>SoftResourceLimits</key><dict>\
+                 <key>CPU</key><integer>1</integer></dict>",
+            );
+        assert_ne!(throttled, rehealed);
+        fs::write(&plist_path, &throttled).unwrap();
+        store.write_launchd(&m, 14, 30, &env, None, false).unwrap();
+        let rehealed = fs::read_to_string(&plist_path).unwrap();
+        assert!(!rehealed.contains("ThrottleInterval"), "{rehealed}");
+        assert!(!rehealed.contains("ProcessType"), "{rehealed}");
+        assert!(!rehealed.contains("SoftResourceLimits"), "{rehealed}");
         assert!(
             rehealed.contains("<key>WorkingDirectory</key><string>/tmp</string>"),
             "{rehealed}"
