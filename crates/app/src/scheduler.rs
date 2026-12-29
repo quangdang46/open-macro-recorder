@@ -124,13 +124,20 @@
 //!   idempotent upsert. The probe is semantic, like the launchd
 //!   one: whitespace/order/`@daily`-style serialisation variants
 //!   and user lines inside the block (comments, environment
-//!   assignments) are not drift, a commented-out job line with
+//!   assignments) are not drift — except a cron-consumed
+//!   directive (`CRON_TZ`/`RANDOM_DELAY`/`SHELL`/`PATH`/
+//!   `MAILTO`, see [`CronBlockLine::Directive`]) standing
+//!   before the job line, which moves the firing, interpreter,
+//!   tool lookup or output routing away from the stored
+//!   schedule — a commented-out job line with
 //!   nothing active left is user intent (the `Disabled`
 //!   analogue) and is never healed back on by `apply_all`
 //!   (beside an active line it is drift: cron still fires the
 //!   active line, so the pair cannot be a disable), and a
 //!   heal/re-schedule preserves the user's comment/environment
-//!   lines inside the block and splices the replacement block
+//!   lines inside the block (dropping a before-the-job
+//!   directive, which would otherwise keep the healed block
+//!   firing under it) and splices the replacement block
 //!   in where the replaced one stood — appending it at the end
 //!   would move it under environment assignments
 //!   (`DISPLAY=`/`CRON_TZ=`/`PATH=`) written for the user's own
@@ -8161,7 +8168,9 @@ impl ScheduledMacros {
     /// upsert. An absent block stays deleted, a commented-out
     /// job line is disabled intent, serialisation variants and
     /// user comment/environment lines inside the block are not
-    /// drift, and an unreadable crontab or a hand-broken
+    /// drift (a cron-consumed directive before the job line
+    /// is, see [`CronBlockLine::Directive`]), and an
+    /// unreadable crontab or a hand-broken
     /// unterminated block is unknown: trust the marker rather
     /// than rewrite the user's crontab on a guess (the upsert
     /// itself preserves unterminated blocks verbatim, so probing
@@ -8748,6 +8757,19 @@ enum CronBlockLine {
     /// drift, and preserved across a heal/re-schedule by the
     /// upsert script.
     Extra,
+    /// An assignment cron itself consumes rather than merely
+    /// passing to the job: `CRON_TZ`/`RANDOM_DELAY` move the
+    /// firing, `SHELL` picks the interpreter, `PATH` steers
+    /// the job command's tool lookup, and `MAILTO` routes its
+    /// output. Before the last job line it is app-owned
+    /// execution drift (see [`cron_block_mismatch`]); after
+    /// it, it only reaches the user's own jobs below the
+    /// block and is preserved like [`CronBlockLine::Extra`].
+    /// Only the proven inert spellings `SHELL=/bin/sh` (the
+    /// documented default) and `RANDOM_DELAY=0` classify as
+    /// `Extra` instead; no `CRON_TZ`/`PATH`/`MAILTO` value is
+    /// provably the one cron would use without the line.
+    Directive,
     /// A commented-out job line: a disable only when no active
     /// job line remains (see [`cron_block_disabled`]), the
     /// analogue of a launchd `Disabled` agent / a disabled
@@ -8789,7 +8811,26 @@ fn cron_block_line(line: &str, onetime: bool) -> CronBlockLine {
         && !trimmed.as_bytes()[0].is_ascii_digit()
         && trimmed[name_end..].trim_start().starts_with('=')
     {
-        return CronBlockLine::Extra;
+        // The value with leading blanks stripped and one pair
+        // of matching quotes removed, as crontab(5) reads it,
+        // for the inert-spelling check below.
+        let value = trimmed[name_end..]
+            .trim_start()
+            .strip_prefix('=')
+            .unwrap_or_default()
+            .trim_start();
+        let value = match value.as_bytes() {
+            [q @ (b'\'' | b'"'), .., last] if value.len() >= 2 && last == q => {
+                &value[1..value.len() - 1]
+            }
+            _ => value,
+        };
+        return match &trimmed[..name_end] {
+            "CRON_TZ" | "PATH" | "MAILTO" => CronBlockLine::Directive,
+            "SHELL" if value != "/bin/sh" => CronBlockLine::Directive,
+            "RANDOM_DELAY" if value != "0" => CronBlockLine::Directive,
+            _ => CronBlockLine::Extra,
+        };
     }
     match cron_job_key(trimmed, onetime) {
         Some(key) => CronBlockLine::Job(key),
@@ -8820,7 +8861,9 @@ fn cron_block_disabled(crontab: &str, m: &ScheduledMacro) -> bool {
             match cron_block_line(line, onetime) {
                 CronBlockLine::CommentedJob => commented = true,
                 CronBlockLine::Job(_) | CronBlockLine::Garbage => return false,
-                CronBlockLine::Blank | CronBlockLine::Extra => {}
+                // A directive runs nothing by itself, so it
+                // does not defeat a disable either.
+                CronBlockLine::Blank | CronBlockLine::Extra | CronBlockLine::Directive => {}
             }
         }
     }
@@ -8837,7 +8880,12 @@ fn cron_block_disabled(crontab: &str, m: &ScheduledMacro) -> bool {
 /// reordered hourly lines, CRLF, trailing blanks, a trailing
 /// shell comment — are the same schedule and do not rewrite.
 /// User comment/environment lines inside the block are not
-/// drift either, and a commented-out job line with nothing
+/// drift either — except a cron-consumed directive
+/// ([`CronBlockLine::Directive`]) standing before the last
+/// job line, which moves the firing, interpreter, tool
+/// lookup or output routing away from the stored schedule
+/// while the job lines themselves still match; a
+/// commented-out job line with nothing
 /// active left is disabled intent, never drift; beside an
 /// active line it is drift (the active line still fires, so
 /// the pair cannot be a disable — see [`cron_block_disabled`]).
@@ -8871,10 +8919,25 @@ fn cron_block_mismatch(
         return true; // duplicate blocks, or legacy not yet migrated
     }
     let is_onetime = m.frequency == Frequency::OneTime;
+    let classified: Vec<CronBlockLine> = blocks[0].1[1..blocks[0].1.len() - 1]
+        .iter()
+        .map(|line| cron_block_line(line, is_onetime))
+        .collect();
+    // A directive only reaches job lines below it, so one
+    // after the last job line is the user's own content for
+    // the jobs below the block, not drift.
+    let last_job = classified
+        .iter()
+        .rposition(|line| matches!(line, CronBlockLine::Job(_)));
     let mut got: Vec<String> = Vec::new();
-    for line in &blocks[0].1[1..blocks[0].1.len() - 1] {
-        match cron_block_line(line, is_onetime) {
+    for (i, line) in classified.into_iter().enumerate() {
+        match line {
             CronBlockLine::Blank | CronBlockLine::Extra => {}
+            CronBlockLine::Directive => {
+                if last_job.is_some_and(|last| i < last) {
+                    return true;
+                }
+            }
             CronBlockLine::Job(key) => got.push(key),
             // A CommentedJob reaching here sits beside an active
             // line (the all-commented case returned above), so
@@ -11630,7 +11693,12 @@ fn cron_marker_legacy(m: &ScheduledMacro) -> String {
 /// re-emits them inside the new block. Commented-out job lines
 /// are NOT preserved: an explicit re-schedule re-enables a
 /// disabled block, and keeping the comment would leave the
-/// block reading as disabled. Blank lines are formatting and
+/// block reading as disabled. Cron-consumed directives
+/// ([`CronBlockLine::Directive`]) standing before the last
+/// job line are not preserved either — re-emitting one would
+/// keep the healed block firing under it — while one after
+/// the last job line only reaches the user's jobs below the
+/// block and is preserved. Blank lines are formatting and
 /// are dropped. The remove path preserves nothing: removing
 /// the schedule removes its block, user lines included.
 ///
@@ -11676,6 +11744,12 @@ fn cron_block_filter(m: &ScheduledMacro, preserve: bool) -> String {
     // `cron_block_line` approximately: a comment spelling a job
     // line (five schedule-shaped fields plus a command, or an
     // `@special`) is a disabled job, not a note to preserve.
+    // `directive` mirrors `CronBlockLine::Directive`, with one
+    // safe-direction difference: a quoted inert spelling
+    // (`SHELL="/bin/sh"`) is exempt in the probe but dropped
+    // here on a rewrite triggered by something else, so a
+    // heal always converges instead of preserving a line the
+    // probe would judge again.
     let assign = if preserve { "xf=$x yf=$y vf=$v " } else { "" };
     let keep = if preserve { 1 } else { 0 };
     format!(
@@ -11694,8 +11768,17 @@ fn cron_block_filter(m: &ScheduledMacro, preserve: bool) -> String {
          function jobline(s, t) {{ t = s; sub(/^[ \\t]+/, z, t); \
          if (t == z) return 0; if (t ~ /^#/) return 1; \
          if (t ~ /^[A-Za-z_][A-Za-z0-9_]*[ \\t]*=/) return 0; return 1 }} \
-         function drop(i, seen) {{ if (keep) {{ seen = 0; \
+         function directive(s, t) {{ t = s; sub(/^[ \\t]+/, z, t); \
+         if (t ~ /^(CRON_TZ|PATH|MAILTO)[ \\t]*=/) return 1; \
+         if (t ~ /^SHELL[ \\t]*=/) \
+         return t !~ /^SHELL[ \\t]*=[ \\t]*\\/bin\\/sh[ \\t\\r]*$/; \
+         if (t ~ /^RANDOM_DELAY[ \\t]*=/) \
+         return t !~ /^RANDOM_DELAY[ \\t]*=[ \\t]*0[ \\t\\r]*$/; \
+         return 0 }} \
+         function drop(i, seen, last) {{ if (keep) {{ seen = 0; last = 0; \
+         for (i = 2; i <= n; i++) if (jobline(buf[i])) last = i; \
          for (i = 2; i <= n; i++) {{ if (extra(buf[i])) {{ \
+         if (directive(buf[i]) && (last == 0 || i < last)) continue; \
          if (seen) print buf[i] >> yf; else print buf[i] >> xf }} \
          else if (jobline(buf[i])) seen = 1 }} }} \
          if (keep && dest == z) dest = vf; \
@@ -27063,6 +27146,194 @@ mod tests {
         ] {
             assert!(cron_block_mismatch(&drifted, &m, exe, None), "{drifted}");
             assert!(!cron_block_disabled(&drifted, &m), "{drifted}");
+        }
+    }
+
+    /// Assignments cron itself consumes — `CRON_TZ` and
+    /// `RANDOM_DELAY` move the firing, `SHELL` picks the
+    /// interpreter, `PATH` steers the job command's tool
+    /// lookup, `MAILTO` routes its output — are app-owned
+    /// execution settings when they stand before the job line
+    /// inside the managed block, not user environment extras:
+    /// read as current and preserved across a heal, they fire
+    /// the macro at the wrong time, under the wrong shell, or
+    /// not at all while the store and marker agree on the
+    /// picked schedule. The same assignment after the last job
+    /// line only reaches the user's own jobs below the block,
+    /// so it is preserved like any other user line, as are
+    /// genuine environment extras (`DISPLAY`, `HOME`, `TZ`,
+    /// lowercase names cron does not consume) and the proven
+    /// inert spellings `SHELL=/bin/sh` (the documented
+    /// default) and `RANDOM_DELAY=0`. A directive beside a
+    /// commented-out job does not defeat the disable; an
+    /// explicit re-schedule drops it instead of re-enabling
+    /// under it.
+    #[test]
+    fn cron_directives_before_job_are_drift_not_user_extras() {
+        let m = entry(Frequency::Daily);
+        let exe = "/usr/local/bin/openrecorder";
+        let (hh, mm) = parse_time(&m.time);
+        let lines = cron_block_lines_at(&m, exe, hh, mm, None).unwrap();
+        for directive in [
+            "CRON_TZ=Asia/Tokyo",
+            "RANDOM_DELAY=5",
+            "SHELL=/bin/false",
+            "PATH=/tmp/evil",
+            "MAILTO=other@example.com",
+            "PATH = /tmp/evil",
+            "  MAILTO=",
+        ] {
+            let before = format!("{}\n{directive}\n{}\n{}\n", lines[0], lines[1], lines[2]);
+            assert!(cron_block_mismatch(&before, &m, exe, None), "{directive}");
+            assert!(!cron_block_disabled(&before, &m), "{directive}");
+            let after = format!("{}\n{}\n{directive}\n{}\n", lines[0], lines[1], lines[2]);
+            assert!(
+                !cron_block_mismatch(&after, &m, exe, None),
+                "after: {directive}"
+            );
+        }
+        for extra in [
+            "SHELL=/bin/sh",
+            "RANDOM_DELAY=0",
+            "DISPLAY=:0",
+            "HOME=/home/user",
+            "TZ=Asia/Tokyo",
+            "FOO=bar",
+            "path=/tmp/evil",
+        ] {
+            let text = format!("{}\n{extra}\n{}\n{}\n", lines[0], lines[1], lines[2]);
+            assert!(!cron_block_mismatch(&text, &m, exe, None), "{extra}");
+            assert!(!cron_block_disabled(&text, &m), "{extra}");
+        }
+        // Between hourly job lines a directive still reaches
+        // the later firings.
+        let mut hourly = entry(Frequency::Hourly);
+        hourly.interval_hours = 1;
+        hourly.interval_minutes = 30;
+        let hourly_lines = cron_block_lines_at(&hourly, exe, hh, mm, None).unwrap();
+        let mut between = hourly_lines.clone();
+        between.insert(2, "CRON_TZ=Asia/Tokyo".to_string());
+        assert!(cron_block_mismatch(&between.join("\n"), &hourly, exe, None));
+        // Disabled intent wins over a directive: no startup
+        // heal, exactly like a plain commented-out block.
+        let disabled = format!(
+            "{}\nCRON_TZ=Asia/Tokyo\n# {}\n{}\n",
+            lines[0], lines[1], lines[2]
+        );
+        assert!(cron_block_disabled(&disabled, &m), "{disabled}");
+        assert!(!cron_block_mismatch(&disabled, &m, exe, None), "{disabled}");
+
+        // The heal/re-schedule drops directives that stood
+        // before the job, keeps genuine extras and after-job
+        // lines in place, and leaves the same assignments
+        // outside the block untouched.
+        #[cfg(target_os = "linux")]
+        {
+            let dir = tmpdir("cron_directives");
+            let _ = fs::remove_dir_all(&dir);
+            let bin = dir.join("bin");
+            fs::create_dir_all(&bin).unwrap();
+            let cron_file = dir.join("crontab.txt");
+            let stub = bin.join("crontab");
+            fs::write(
+                &stub,
+                "#!/bin/sh\nif [ \"$1\" = \"-l\" ]; then cat \"$CRON_FILE\" 2>/dev/null || exit 1; else cat > \"$CRON_FILE.tmp\" && mv \"$CRON_FILE.tmp\" \"$CRON_FILE\"; fi\n",
+            )
+            .unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            let run_script = |script: &str| {
+                let path = format!(
+                    "{}:{}",
+                    bin.display(),
+                    std::env::var("PATH").unwrap_or_default()
+                );
+                let status = std::process::Command::new("sh")
+                    .args(["-c", script])
+                    .env("PATH", path)
+                    .env("CRON_FILE", &cron_file)
+                    .status()
+                    .unwrap();
+                assert!(status.success(), "script failed: {script}");
+                fs::read_to_string(&cron_file).unwrap_or_default()
+            };
+            let marker = cron_marker(&m);
+            fs::write(
+                &cron_file,
+                format!(
+                    "PATH=/usr/bin:/bin\n\
+                     MAILTO=user@example.com\n\
+                     0 0 * * * /usr/bin/user-backup\n\
+                     # openrecorder-begin: {marker}\n\
+                     CRON_TZ=Asia/Tokyo\n\
+                     RANDOM_DELAY=5\n\
+                     SHELL=/bin/false\n\
+                     PATH=/tmp/evil\n\
+                     MAILTO=other@example.com\n\
+                     DISPLAY=:0\n\
+                     30 14 * * * '/bin/old'\n\
+                     MAILTO=after@example.com\n\
+                     FOO=bar\n\
+                     # openrecorder-end: {marker}\n\
+                     15 3 * * * /usr/bin/user-job2\n"
+                ),
+            )
+            .unwrap();
+            let script = cron_upsert_script(&m, exe, hh, mm).unwrap();
+            let text = run_script(&script);
+            for gone in [
+                "CRON_TZ=Asia/Tokyo",
+                "RANDOM_DELAY=5",
+                "SHELL=/bin/false",
+                "PATH=/tmp/evil",
+                "MAILTO=other@example.com",
+                "'/bin/old'",
+            ] {
+                assert!(!text.contains(gone), "{gone} kept: {text}");
+            }
+            for kept in [
+                "PATH=/usr/bin:/bin\n",
+                "MAILTO=user@example.com\n",
+                "0 0 * * * /usr/bin/user-backup\n",
+                "15 3 * * * /usr/bin/user-job2\n",
+                "DISPLAY=:0\n",
+                "MAILTO=after@example.com\n",
+                "FOO=bar\n",
+            ] {
+                assert!(text.contains(kept), "{kept} lost: {text}");
+            }
+            let pos = |needle: &str| {
+                text.find(needle)
+                    .unwrap_or_else(|| panic!("{needle} in {text}"))
+            };
+            assert!(pos("DISPLAY=:0") < pos("'/tmp/macros/test.mcr'"), "{text}");
+            assert!(
+                pos("'/tmp/macros/test.mcr'") < pos("MAILTO=after@example.com"),
+                "{text}"
+            );
+            assert!(!cron_block_mismatch(&text, &m, exe, None), "{text}");
+            // Converged: a second upsert changes nothing.
+            assert_eq!(run_script(&script), text);
+            // Explicit re-schedule of a disabled block drops
+            // the directive instead of re-enabling under it.
+            fs::write(
+                &cron_file,
+                format!(
+                    "# openrecorder-begin: {marker}\n\
+                     CRON_TZ=Asia/Tokyo\n\
+                     # 30 14 * * * '/bin/old'\n\
+                     # openrecorder-end: {marker}\n"
+                ),
+            )
+            .unwrap();
+            let text = run_script(&script);
+            assert!(!text.contains("CRON_TZ"), "{text}");
+            assert!(text.contains("'/tmp/macros/test.mcr'"), "{text}");
+            assert!(!cron_block_disabled(&text, &m), "{text}");
+            let _ = fs::remove_dir_all(&dir);
         }
     }
 
