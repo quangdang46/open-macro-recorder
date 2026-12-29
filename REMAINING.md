@@ -8795,6 +8795,27 @@ evidence from the named platform before it is marked done.
   macOS/desktop DOC-20; maintainer decisions,
   glyph/halftone oracle.
 
+- Two more audit slices merged 2026-12-29 (merged head
+  f6e6386e, targeted green `-j1` flock on merged head:
+  app lib cron_ 35/0, engine lib warning 63/0 +1 ignored;
+  fail-first on both): systemd-cron control names before the
+  job line inside the managed crontab block (DELAY/BATCH/
+  CRON_MAIL_*/CRON_CORRECT_MAIL_HEADER, nonempty TZ/
+  CRON_BATCH_*/CRON_LOG_NAMESPACE, PERSISTENT except
+  no/auto) read as current and survived heals, changing
+  firing/mail/journal behaviour; now directive drift, with
+  inert spellings (empty TZ, PERSISTENT=no/auto,
+  START_HOURS_RANGE, CRON_INHERIT_VARIABLES,
+  CRON_UNIQUE_UNITS) pinned as extras. Linux pending-warning
+  stash/re-arms retained keys verbatim despite count caps;
+  overlong keys now hash-fold (distinct subjects stay
+  distinct, no prefix false-dedup), and the block-input
+  warning latch is hash-pair + capped instead of verbatim
+  uncapped. Residuals: above-block TZ/CRON_TZ moves firing
+  (documented), quoted inert spellings dropped on rewrite,
+  folded-key hash collision assumption, real Windows/macOS/
+  desktop DOC-20; maintainer decisions, glyph/halftone oracle.
+
 ## Hard platform limits (documented, not bugs)
 
 - Wayland: window operations, `block_input`, any-input and
