@@ -847,8 +847,9 @@ pub fn parse_commands_tolerant(text: &str) -> TolerantParseOutcome {
 #[derive(Debug, Clone)]
 pub struct CompileOutputExpectation {
     state: CompileOutputState,
-    /// Identity (device, inode) of the landing path's parent
-    /// directory when the snapshot was taken, unix only. The
+    /// Identity of the landing path's parent directory when
+    /// the snapshot was taken ((device, inode) on unix,
+    /// (volume serial, file index) on Windows). The
     /// landing spelling alone cannot see the parent directory
     /// itself being renamed away and replaced by a fresh
     /// directory at the same spelling: the spelling compares
@@ -858,30 +859,54 @@ pub struct CompileOutputExpectation {
     /// the parent identity makes that a clean refusal like a
     /// retargeted link. `None` when no snapshot path was
     /// given ([`CompileOutputExpectation::any`]), the parent
-    /// did not exist / could not be stat'ed at capture, or
-    /// the platform is not unix (behaviour there is
-    /// unchanged); the compile-start landing check in
-    /// `CompileLanding` still pins the parent from compile
-    /// start on unix.
+    /// did not exist / could not be identified at capture,
+    /// or the platform has no identity form; the
+    /// compile-start landing check in `CompileLanding`
+    /// still pins the parent from compile start where an
+    /// identity can be read.
     parent_identity: Option<(u64, u64)>,
 }
 
-/// Identity of `effective`'s parent directory, unix only
-/// (see [`CompileOutputExpectation::parent_identity`]).
+/// Identity of `effective`'s parent directory (see
+/// [`CompileOutputExpectation::parent_identity`]): (device,
+/// inode) on unix, (volume serial, file index) on Windows.
+/// Windows previously pinned nothing, so a parent directory
+/// renamed away and replaced mid-compile landed the exe in
+/// the replacement under a success message (and a confirmed
+/// file in the renamed directory could be silently
+/// "replaced" in the new one); the identity checks in
+/// `verify` / `CompileLanding` now run there too, even
+/// though the tmp/rename themselves stay spelling-based.
 fn compile_parent_identity(effective: &Path) -> Option<(u64, u64)> {
+    let parent = match effective.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        let parent = match effective.parent() {
-            Some(p) if !p.as_os_str().is_empty() => p,
-            _ => Path::new("."),
-        };
         let md = std::fs::metadata(parent).ok()?;
         md.is_dir().then_some((md.dev(), md.ino()))
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        let _ = effective;
+        // Zero desired access: identity needs no read right
+        // on the directory (a write-only parent still pins),
+        // and any failure yields `None` — the old spelling
+        // behaviour — rather than a guess. A zero file index
+        // (FAT) is likewise unknown, matching
+        // `windows_same_file`.
+        let (_handle, info) = windows_open_identity_access(parent, 0)?;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
+        if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0 {
+            return None;
+        }
+        let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+        (index != 0).then_some((u64::from(info.dwVolumeSerialNumber), index))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = parent;
         None
     }
 }
@@ -2196,6 +2221,18 @@ struct CompileTmpGuard {
     /// orphan the tmp in the renamed directory.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     at: Option<(std::fs::File, std::ffi::OsString)>,
+    /// Spelling-fallback guard: the landing path and its
+    /// pinned parent identity, when removal must go by
+    /// spelling (no parent fd). Removal by spelling after
+    /// the parent was renamed away and replaced resolves
+    /// into the replacement, deleting a same-named file the
+    /// compile never created while the real tmp orphans in
+    /// the renamed directory; when the identity no longer
+    /// matches, cleanup must not act by spelling at all
+    /// (the orphan is the stale sweep's problem, in the
+    /// directory that still has the tmp — deleting a
+    /// stranger's file is not an acceptable way to reach it).
+    spelling_parent: Option<(std::path::PathBuf, (u64, u64))>,
 }
 
 impl CompileTmpGuard {
@@ -2219,12 +2256,28 @@ impl CompileTmpGuard {
                 _ => None,
             };
         }
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        let _ = landing;
+        let fd_relative = {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            {
+                self.at.is_some()
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            {
+                false
+            }
+        };
+        self.spelling_parent = if fd_relative {
+            None
+        } else {
+            landing
+                .parent_identity
+                .map(|identity| (landing.effective.clone(), identity))
+        };
     }
 
     fn disarm(&mut self) {
         self.path = None;
+        self.spelling_parent = None;
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             self.at = None;
@@ -2238,6 +2291,11 @@ impl Drop for CompileTmpGuard {
         if let Some((dir, name)) = &self.at {
             let _ = unlinkat_compile_tmp(dir, name);
             return;
+        }
+        if let Some((effective, identity)) = &self.spelling_parent {
+            if compile_parent_identity(effective) != Some(*identity) {
+                return;
+            }
         }
         if let Some(path) = &self.path {
             let _ = std::fs::remove_file(path);
@@ -2358,12 +2416,15 @@ fn sync_parent_dir(path: &Path) {
 /// in the final window is reported as an error instead of
 /// success for a path that no longer names the exe).
 ///
-/// Fallbacks keep the old spelling-based behaviour, with
-/// the identity checks still applied on unix: a parent
-/// directory that cannot be opened (e.g. write+execute-only,
-/// where spelling-based creation works but `open` needs
-/// read), other unix platforms, and non-unix platforms
-/// (unchanged). A no-replace rename whose primitive the
+/// Fallbacks keep the spelling-based tmp/rename, with the
+/// identity checks still applied wherever a parent identity
+/// can be read (unix and Windows): a parent directory that
+/// cannot be opened even `O_PATH` (Linux) / for reading
+/// (macOS write+execute-only), other unix platforms, and
+/// Windows. Spelling cleanup there is identity-gated (see
+/// `CompileTmpGuard::spelling_parent`) so it cannot delete
+/// into a replacement directory. A no-replace rename whose
+/// primitive the
 /// filesystem rejects likewise falls back to the spelling
 /// form, as `rename_no_replace` already did.
 struct CompileLanding {
@@ -2372,7 +2433,7 @@ struct CompileLanding {
     parent: std::path::PathBuf,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     file_name: std::ffi::OsString,
-    /// Parent identity pinned at compile start (unix; `None`
+    /// Parent identity pinned at compile start (`None`
     /// when it could not be read, in which case the checks
     /// below cannot run and spelling behaviour applies).
     parent_identity: Option<(u64, u64)>,
@@ -2397,7 +2458,27 @@ impl CompileLanding {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         let dir = std::fs::File::open(&parent)
             .ok()
-            .filter(|f| f.metadata().is_ok_and(|md| md.is_dir()));
+            .filter(|f| f.metadata().is_ok_and(|md| md.is_dir()))
+            // A write+execute-only parent cannot be opened
+            // for reading, which used to drop the whole
+            // landing to spelling-based tmp/rename/cleanup.
+            // On Linux an `O_PATH` directory fd needs no read
+            // right and still anchors `openat`/`renameat`/
+            // `unlinkat` (the create/rename permission checks
+            // run against the directory as usual), so the
+            // fd-relative landing survives there too.
+            .or_else(|| {
+                #[cfg(target_os = "linux")]
+                {
+                    open_compile_parent_dir_opath(&parent)
+                        .ok()
+                        .filter(|f| f.metadata().is_ok_and(|md| md.is_dir()))
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    None
+                }
+            });
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         let parent_identity = match &dir {
             Some(dir) => {
@@ -2577,8 +2658,16 @@ impl CompileLanding {
     fn sync_parent(&self) {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         if let Some(dir) = &self.dir {
-            let _ = dir.sync_all();
-            return;
+            if dir.sync_all().is_ok() {
+                return;
+            }
+            // An `O_PATH` parent fd cannot be fsynced
+            // (EBADF); fall through to the spelling sync
+            // while the spelling still names the pinned
+            // parent.
+            if !self.parent_still_same() {
+                return;
+            }
         }
         sync_parent_dir(&self.effective);
     }
@@ -2614,6 +2703,8 @@ mod compile_at {
 
     extern "C" {
         fn openat(dirfd: c_int, path: *const c_char, flags: c_int, ...) -> c_int;
+        #[cfg(target_os = "linux")]
+        fn open(path: *const c_char, flags: c_int, ...) -> c_int;
         fn renameat(
             olddirfd: c_int,
             oldpath: *const c_char,
@@ -2672,6 +2763,28 @@ mod compile_at {
                 0o600 as c_uint,
             )
         };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: `fd` is a fresh descriptor owned by us.
+        Ok(unsafe { std::fs::File::from_raw_fd(fd) })
+    }
+
+    /// Open a parent directory `O_PATH|O_DIRECTORY`: no read
+    /// right needed (write+execute-only parents), yet usable
+    /// as the dirfd for the `*at` calls below and for
+    /// `fstat`. Not fsyncable — the caller falls back to a
+    /// spelling sync for that step.
+    #[cfg(target_os = "linux")]
+    pub(super) fn open_compile_parent_dir_opath(
+        parent: &std::path::Path,
+    ) -> std::io::Result<std::fs::File> {
+        const O_PATH: c_int = 0o10000000;
+        const O_DIRECTORY: c_int = 0o200000;
+        let c_parent = c_name(parent.as_os_str())?;
+        // SAFETY: the C string outlives the call; no mode
+        // argument without O_CREAT.
+        let fd = unsafe { open(c_parent.as_ptr(), O_PATH | O_DIRECTORY | O_CLOEXEC) };
         if fd < 0 {
             return Err(std::io::Error::last_os_error());
         }
@@ -2821,6 +2934,8 @@ mod compile_at {
     }
 }
 
+#[cfg(target_os = "linux")]
+use compile_at::open_compile_parent_dir_opath;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use compile_at::{
     openat_compile_output_read, openat_compile_tmp_exclusive, renameat_compile_tmp,
@@ -3695,8 +3810,19 @@ fn windows_open_identity(
     WindowsOwnedHandle,
     windows_sys::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION,
 )> {
+    windows_open_identity_access(path, windows_sys::Win32::Foundation::GENERIC_READ)
+}
+
+#[cfg(windows)]
+fn windows_open_identity_access(
+    path: &Path,
+    desired_access: u32,
+) -> Option<(
+    WindowsOwnedHandle,
+    windows_sys::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION,
+)> {
     use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Foundation::{GENERIC_READ, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_NORMAL,
         FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
@@ -3718,7 +3844,7 @@ fn windows_open_identity(
     let handle = unsafe {
         CreateFileW(
             wide.as_ptr(),
-            GENERIC_READ,
+            desired_access,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             std::ptr::null(),
             OPEN_EXISTING,
@@ -7761,6 +7887,107 @@ mod tests {
         assert!(landing.ensure_parent_unchanged_after_rename(&out).is_err());
         assert_no_litter(&moved);
         assert_no_litter(&parent);
+        std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    /// Spelling-fallback cleanup (parent fd unavailable:
+    /// write+execute-only parent, other unix, Windows): the
+    /// tmp guard removes by spelling, so a parent renamed
+    /// away and replaced mid-write made cleanup resolve into
+    /// the replacement — deleting a same-named file there
+    /// that the compile never created, while the real tmp
+    /// orphaned in the renamed directory. Cleanup must
+    /// refuse to act by spelling once the parent identity
+    /// no longer matches. Simulated by dropping the landing
+    /// fd, which is exactly the fallback state (this VM runs
+    /// as root, so chmod cannot force the open to fail).
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn compile_tmp_guard_spelling_fallback_spares_replacement() {
+        let tmp = std::env::temp_dir().join(format!(
+            "or_compile_guard_fallback_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let parent = tmp.join("parent");
+        let moved = tmp.join("parent-moved");
+        std::fs::create_dir_all(&parent).unwrap();
+        let out = parent.join("out.exe");
+        let mut landing = CompileLanding::open(&out, None, &out).unwrap();
+        landing.dir = None; // spelling fallback
+        let (compile_tmp, tmp_file) = landing.create_tmp().unwrap();
+        drop(tmp_file);
+        let tmp_name = compile_tmp.path.file_name().unwrap().to_os_string();
+        let mut guard = CompileTmpGuard::new_empty();
+        guard.arm(&compile_tmp, &landing);
+        std::fs::rename(&parent, &moved).unwrap();
+        std::fs::create_dir_all(&parent).unwrap();
+        std::fs::write(parent.join(&tmp_name), b"NOT-OURS").unwrap();
+        drop(guard);
+        assert_eq!(
+            std::fs::read(parent.join(&tmp_name)).unwrap(),
+            b"NOT-OURS",
+            "fallback cleanup deleted a file in the replacement directory"
+        );
+        std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    /// An `O_PATH` parent fd (the write+execute-only parent
+    /// fallback on Linux) must anchor the fd-relative tmp
+    /// creation and guard cleanup exactly like a read fd:
+    /// after a parent swap the tmp is removed inside the
+    /// renamed directory, not orphaned there.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn compile_landing_opath_parent_fd_relative_cleanup() {
+        let tmp =
+            std::env::temp_dir().join(format!("or_compile_opath_parent_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let parent = tmp.join("parent");
+        let moved = tmp.join("parent-moved");
+        std::fs::create_dir_all(&parent).unwrap();
+        let out = parent.join("out.exe");
+        let mut landing = CompileLanding::open(&out, None, &out).unwrap();
+        landing.dir = Some(open_compile_parent_dir_opath(&parent).unwrap());
+        let (compile_tmp, tmp_file) = landing.create_tmp().unwrap();
+        drop(tmp_file);
+        let mut guard = CompileTmpGuard::new_empty();
+        guard.arm(&compile_tmp, &landing);
+        std::fs::rename(&parent, &moved).unwrap();
+        std::fs::create_dir_all(&parent).unwrap();
+        drop(guard);
+        let litter: Vec<_> = std::fs::read_dir(&moved)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(litter.is_empty(), "tmp litter in moved dir: {litter:?}");
+        std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    /// Windows parent identity: a replaced parent directory
+    /// must read as a different identity (it pinned nothing
+    /// before, so the swap was invisible and the exe landed
+    /// in the replacement under success).
+    #[cfg(windows)]
+    #[test]
+    fn compile_parent_identity_windows_distinguishes_replacement() {
+        let tmp = std::env::temp_dir().join(format!(
+            "or_compile_parent_identity_win_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let parent = tmp.join("parent");
+        let moved = tmp.join("parent-moved");
+        std::fs::create_dir_all(&parent).unwrap();
+        let out = parent.join("out.exe");
+        let before = compile_parent_identity(&out);
+        assert!(before.is_some(), "parent identity must pin on Windows");
+        std::fs::rename(&parent, &moved).unwrap();
+        std::fs::create_dir_all(&parent).unwrap();
+        assert_ne!(compile_parent_identity(&out), before);
         std::fs::remove_dir_all(&tmp).ok();
     }
 
