@@ -7,6 +7,20 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-29 (merged head
+  91992284, targeted green `-j1` flock on merged head:
+  app lib launchd 12/0, engine mcr_parse 54/0; launchd
+  slice fail-first): externally added launchd UID/GID,
+  InitGroups=false and LowPriorityIO/
+  LowPriorityBackgroundIO=true read as current and
+  survived heals, changing identity/groups or I/O
+  priority; proven drift now heals, inert spellings
+  (InitGroups=true, LowPriority*=false) preserved.
+  Companion comment/blank-line .mcr round-trip audit
+  clean, pinned (payloads verbatim, endings/BOM
+  normalize once, documented drops only). Residuals:
+  real Windows/macOS/desktop DOC-20; maintainer
+  decisions, glyph/halftone oracle.
+- Two more audit slices merged 2026-12-29 (merged head
   065f5f2e, targeted green `-j1` flock on merged head:
   app lib launchd 12/0, engine lib goto_ 17/0 +
   label_goto_dialog_fields 1/0; launchd slice
