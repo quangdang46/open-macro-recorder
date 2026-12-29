@@ -9336,6 +9336,28 @@ evidence from the named platform before it is marked done.
   Windows/macOS/desktop DOC-20; maintainer decisions,
   glyph/halftone oracle.
 
+- Two more audit slices merged 2026-12-30 (merged head
+  10ef3a5b, targeted green `-j1` flock on merged head:
+  engine lib trial 20/0, ui launcher tests 34/0 Xvfb;
+  both slices fail-first): a symlinked trial leaf whose
+  target lacks owner write/execute panicked at every
+  startup (marker create/read EACCES, and the target is
+  never chmod-ed by policy); it now logs a clear warning
+  and treats the trial as expired without touching the
+  target or marker, so fixing the linked dir's
+  permissions resumes the real answer. Quoted-empty
+  launcher arguments (`'""'` in any position) reported
+  unknown argument `""` instead of the empty-argument
+  error every other surface gives; they now report in
+  empty form, quoted real paths/names stay verbatim
+  unknown. Residuals: symlinked trial target on a
+  read-only filesystem (EROFS), permission damage on
+  trial ancestors, wide-open trial ancestors, POSIX
+  ACLs, cross-host pending re-arm, app-specific
+  clipboard flavors, above-block cron directives with
+  no UI warning, real Windows/macOS/desktop DOC-20;
+  maintainer decisions, glyph/halftone oracle.
+
 ## Hard platform limits (documented, not bugs)
 
 - Wayland: window operations, `block_input`, any-input and
