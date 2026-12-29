@@ -10797,8 +10797,10 @@ fn plist_onetime_boundary(plist: &str) -> Option<NaiveDateTime> {
 // demand-activation trigger such as `RunAtLoad`/`KeepAlive`/
 // `OnDemand`/`WaitForDebugger`/`LaunchOnlyOnce`/
 // `WatchPaths`/`Sockets`/`LaunchEvents`, a load restriction
-// that can keep the agent from loading, or a throttling /
-// resource-limit key that can delay or kill the job) is
+// that can keep the agent from loading, a throttling /
+// resource-limit key that can delay or kill the job, or an
+// execution-environment key that changes its priority, stdio,
+// file-creation mask, identity or root) is
 // drift; a disabled agent is user intent; anything unparseable
 // (garbage, a binary plist, an oversized file) is unknown and
 // trusts the recorded marker.
@@ -10811,13 +10813,14 @@ const LAUNCHD_PLIST_PROBE_MAX_BYTES: usize = 4 * 1024 * 1024;
 /// Top-level keys this app owns in the LaunchAgent plist. A rewrite
 /// replaces these (plus `Disabled`, whose removal is what
 /// re-enabling means) and preserves every other top-level key.
-/// The demand-activation, load-restricting and
-/// throttling/resource keys below are the one refinement: a
+/// The demand-activation, load-restricting,
+/// throttling/resource and execution-environment keys below
+/// are the one refinement: a
 /// proven inert/default spelling of one (see
 /// [`plist_activation_or_restriction_is_inert`]) is preserved
 /// like a user key, while an activating/restricting spelling is
 /// drift and is dropped.
-const LAUNCHD_OWNED_KEYS: [&str; 26] = [
+const LAUNCHD_OWNED_KEYS: [&str; 34] = [
     "Label",
     "Program",
     "ProgramArguments",
@@ -10856,6 +10859,25 @@ const LAUNCHD_OWNED_KEYS: [&str; 26] = [
     "ProcessType",
     "SoftResourceLimits",
     "HardResourceLimits",
+    // Execution environment beside the trigger: a non-zero
+    // `Nice` changes the job's scheduling priority, the
+    // `Standard*Path` keys redirect its stdio to files,
+    // `Umask` changes the permissions of files it creates,
+    // `UserName`/`GroupName` name a different execution
+    // identity, and `RootDirectory` chroots it before
+    // running. Only `Nice` 0, the default priority, is a
+    // proven inert spelling (see
+    // [`plist_activation_or_restriction_is_inert`]); no
+    // documented default makes a stdio path, a umask value,
+    // a user/group name or a root directory provably inert.
+    "Nice",
+    "StandardInPath",
+    "StandardOutPath",
+    "StandardErrorPath",
+    "Umask",
+    "UserName",
+    "GroupName",
+    "RootDirectory",
     // Extra launch triggers: beside the canonical calendar /
     // interval trigger these fire the macro at unscheduled
     // times (a watched path changes, a queue directory becomes
@@ -10988,10 +11010,12 @@ fn plist_last_value<'a>(entries: &'a [PlistEntry], key: &str) -> Option<&'a Plis
         .map(|e| &e.value)
 }
 
-/// Whether a demand-activation, load-restricting or
-/// throttling/resource key's value is proven inert — it neither
-/// activates the job, restricts where it loads, nor delays or
-/// limits its execution — as opposed to drift. `None` for keys
+/// Whether a demand-activation, load-restricting,
+/// throttling/resource or execution-environment key's value
+/// is proven inert — it neither activates the job, restricts
+/// where it loads, delays or limits its execution, nor
+/// changes the environment it runs in — as opposed to drift.
+/// `None` for keys
 /// outside that family. Only the spellings launchd documents as
 /// advertising/restricting nothing count: `RunAtLoad`/
 /// `KeepAlive` as `false` (a `KeepAlive` condition dict
@@ -11007,7 +11031,9 @@ fn plist_last_value<'a>(entries: &'a [PlistEntry], key: &str) -> Option<&'a Plis
 /// changes the class the other way, so no other spelling is
 /// proven inert), an empty soft/hard resource-limit dict (any
 /// listed limit can kill or starve the macro, and a generous
-/// value cannot be proven generous enough), an empty `Sockets`
+/// value cannot be proven generous enough), `Nice` as 0 (the
+/// default scheduling priority; any other value reprioritises
+/// the job), an empty `Sockets`
 /// dict, a `MachServices` dict whose entries are all `false`
 /// (an entry must be true or a dict to be advertised), a
 /// `LaunchEvents` dict whose event streams are all empty
@@ -11016,7 +11042,12 @@ fn plist_last_value<'a>(entries: &'a [PlistEntry], key: &str) -> Option<&'a Plis
 /// a LaunchAgent loads in; naming another session beside it
 /// would also load the agent there), and empty
 /// `LimitLoadFrom*` exclusions. `LimitLoadToHosts` has no inert
-/// spelling (an empty list applies to no host), and a non-empty
+/// spelling (an empty list applies to no host), and neither
+/// do the stdio-path, `Umask`, `UserName`/`GroupName` or
+/// `RootDirectory` keys: no documented default makes a path
+/// (empty included — launchd would have to open or create
+/// it), a file-creation mask, a named identity or a chroot
+/// root provably the canonical registration's. A non-empty
 /// `LimitLoadToHardware` restricts to the listed hardware
 /// whether or not this machine matches — the probe cannot prove
 /// it does. Any other shape, malformed ones included, is not
@@ -11037,6 +11068,9 @@ fn plist_activation_or_restriction_is_inert(key: &str, value: &PlistValue) -> Op
         "SoftResourceLimits" | "HardResourceLimits" => {
             matches!(value, PlistValue::Dict(dict) if dict.is_empty())
         }
+        "Nice" => matches!(value, PlistValue::Int(0)),
+        "StandardInPath" | "StandardOutPath" | "StandardErrorPath" | "Umask" | "UserName"
+        | "GroupName" | "RootDirectory" => false,
         "Sockets" => matches!(value, PlistValue::Dict(dict) if dict.is_empty()),
         "MachServices" => matches!(
             value,
@@ -11105,8 +11139,9 @@ fn plist_owned_matches(entries: &[PlistEntry], canonical: &[PlistEntry]) -> bool
     {
         return false;
     }
-    // Demand activation, load restrictions and
-    // throttling/resource keys are drift the same way, unless
+    // Demand activation, load restrictions,
+    // throttling/resource and execution-environment keys are
+    // drift the same way, unless
     // the spelling is proven inert: `RunAtLoad` fires it at
     // load/login, `KeepAlive` (and its `OnDemand=false` alias)
     // respawns it after exit, `WaitForDebugger` launches it
@@ -11115,10 +11150,12 @@ fn plist_owned_matches(entries: &[PlistEntry], canonical: &[PlistEntry]) -> bool
     // `Sockets`/`MachServices` entry fires the macro on a
     // connection/lookup, a `LaunchEvents` entry on a matching
     // event, a restricting `LimitLoad*` value can keep the
-    // agent from ever loading, and a throttling
+    // agent from ever loading, a throttling
     // `ThrottleInterval`/`ProcessType` or a resource limit can
-    // delay or kill the job, all while the calendar trigger
-    // beside it reads current.
+    // delay or kill the job, and a non-zero `Nice`, a stdio
+    // path, a `Umask`, a named user/group or a
+    // `RootDirectory` changes the environment it runs in, all
+    // while the calendar trigger beside it reads current.
     if entries.iter().any(|entry| {
         plist_activation_or_restriction_is_inert(&entry.key, &entry.value) == Some(false)
     }) {
@@ -11213,10 +11250,11 @@ fn plist_calendar_matches(got: &PlistValue, want: &PlistValue) -> bool {
 /// own formatting survive). App-owned keys and `Disabled` are not
 /// preserved — the canonical registration replaces them — except
 /// a sole proven-inert demand-activation/load-restriction/
-/// throttling entry (`RunAtLoad=false`, `OnDemand=true`, an
-/// `Aqua`-only session restriction, an empty `Sockets` dict,
-/// `ProcessType=Standard`): it changes nothing about when the
-/// macro fires, so healing an unrelated drift must not delete
+/// throttling/execution-environment entry (`RunAtLoad=false`,
+/// `OnDemand=true`, an `Aqua`-only session restriction, an
+/// empty `Sockets` dict, `ProcessType=Standard`, `Nice=0`):
+/// it changes nothing about when or how the macro runs, so
+/// healing an unrelated drift must not delete
 /// it. A duplicated
 /// such key is dropped whole, like any duplicated app-owned
 /// key, so the healed plist converges instead of re-reading as
@@ -23421,6 +23459,8 @@ mod tests {
                 "empty HardResourceLimits",
                 "<key>HardResourceLimits</key><dict/>",
             ),
+            // `Nice` 0 is the default scheduling priority.
+            ("Nice zero", "<key>Nice</key><integer>0</integer>"),
             ("empty Sockets", "<key>Sockets</key><dict/>"),
             ("empty MachServices", "<key>MachServices</key><dict/>"),
             (
@@ -23690,6 +23730,113 @@ mod tests {
                 canonical.replace(
                     "</dict></plist>",
                     "<key>SoftResourceLimits</key><array/></dict></plist>",
+                ),
+            ),
+            // Execution-environment keys beside the trigger: a
+            // non-zero `Nice` changes scheduling priority, the
+            // `Standard*Path` keys redirect the job's stdio to
+            // files (stdin contents, captured output, a path
+            // launchd must create/open), `Umask` changes the
+            // permissions of files the macro creates,
+            // `UserName`/`GroupName` name a different execution
+            // identity, and `RootDirectory` chroots the job.
+            // Only `Nice` 0 (above) is a proven default: no
+            // documented default makes a stdio path (empty
+            // included), a umask value, a user/group name or a
+            // root directory provably inert.
+            (
+                "Nice positive",
+                canonical.replace(
+                    "</dict></plist>",
+                    "<key>Nice</key><integer>10</integer></dict></plist>",
+                ),
+            ),
+            (
+                "Nice negative",
+                canonical.replace(
+                    "</dict></plist>",
+                    "<key>Nice</key><integer>-5</integer></dict></plist>",
+                ),
+            ),
+            (
+                "Nice not an integer",
+                canonical.replace(
+                    "</dict></plist>",
+                    "<key>Nice</key><string>0</string></dict></plist>",
+                ),
+            ),
+            (
+                "StandardInPath",
+                canonical.replace(
+                    "</dict></plist>",
+                    "<key>StandardInPath</key><string>/tmp/in</string>\
+                     </dict></plist>",
+                ),
+            ),
+            (
+                "StandardOutPath",
+                canonical.replace(
+                    "</dict></plist>",
+                    "<key>StandardOutPath</key><string>/tmp/out</string>\
+                     </dict></plist>",
+                ),
+            ),
+            (
+                "StandardErrorPath empty",
+                canonical.replace(
+                    "</dict></plist>",
+                    "<key>StandardErrorPath</key><string></string>\
+                     </dict></plist>",
+                ),
+            ),
+            (
+                "Umask zero",
+                canonical.replace(
+                    "</dict></plist>",
+                    "<key>Umask</key><integer>0</integer></dict></plist>",
+                ),
+            ),
+            (
+                "Umask 18",
+                canonical.replace(
+                    "</dict></plist>",
+                    "<key>Umask</key><integer>18</integer></dict></plist>",
+                ),
+            ),
+            (
+                "Umask not an integer",
+                canonical.replace(
+                    "</dict></plist>",
+                    "<key>Umask</key><string>022</string></dict></plist>",
+                ),
+            ),
+            (
+                "UserName",
+                canonical.replace(
+                    "</dict></plist>",
+                    "<key>UserName</key><string>nobody</string></dict></plist>",
+                ),
+            ),
+            (
+                "GroupName",
+                canonical.replace(
+                    "</dict></plist>",
+                    "<key>GroupName</key><string>staff</string></dict></plist>",
+                ),
+            ),
+            (
+                "RootDirectory",
+                canonical.replace(
+                    "</dict></plist>",
+                    "<key>RootDirectory</key><string>/var/jail</string>\
+                     </dict></plist>",
+                ),
+            ),
+            (
+                "RootDirectory empty",
+                canonical.replace(
+                    "</dict></plist>",
+                    "<key>RootDirectory</key><string></string></dict></plist>",
                 ),
             ),
             // Demand-activation keys fire the macro when a socket
@@ -23978,6 +24125,7 @@ mod tests {
                  <key>ThrottleInterval</key><integer>10</integer>\
                  <key>ProcessType</key><string>Standard</string>\
                  <key>SoftResourceLimits</key><dict/>\
+                 <key>Nice</key><integer>0</integer>\
                  <key>LimitLoadToSessionType</key><string>Aqua</string>\
                  <key>LaunchEvents</key><dict>\
                  <key>com.apple.notifyd.matching</key><dict/></dict>\
@@ -24045,6 +24193,10 @@ mod tests {
         );
         assert!(
             healed.contains("<key>SoftResourceLimits</key><dict/>"),
+            "{healed}"
+        );
+        assert!(
+            healed.contains("<key>Nice</key><integer>0</integer>"),
             "{healed}"
         );
         assert!(
@@ -24188,6 +24340,53 @@ mod tests {
         assert!(!rehealed.contains("ThrottleInterval"), "{rehealed}");
         assert!(!rehealed.contains("ProcessType"), "{rehealed}");
         assert!(!rehealed.contains("SoftResourceLimits"), "{rehealed}");
+        assert!(
+            rehealed.contains("<key>WorkingDirectory</key><string>/tmp</string>"),
+            "{rehealed}"
+        );
+        assert_eq!(
+            launchd_plist_drift(rehealed.as_bytes(), &m, &env.exe, None),
+            LaunchdPlistDrift::Match
+        );
+
+        // Execution-environment spellings alone are proven
+        // drift the same way: a non-zero `Nice`, stdio paths,
+        // a `Umask`, a user/group identity and a chroot root
+        // change how the macro runs — the next write heals
+        // them all away instead of preserving them as user
+        // keys, while the genuine user keys survive.
+        let redirected = rehealed
+            .replace(
+                "<key>Nice</key><integer>0</integer>",
+                "<key>Nice</key><integer>10</integer>",
+            )
+            .replace(
+                "</dict></plist>",
+                "<key>StandardInPath</key><string>/tmp/in</string>\
+                 <key>StandardOutPath</key><string>/tmp/out</string>\
+                 <key>StandardErrorPath</key><string>/tmp/err</string>\
+                 <key>Umask</key><integer>0</integer>\
+                 <key>UserName</key><string>nobody</string>\
+                 <key>GroupName</key><string>staff</string>\
+                 <key>RootDirectory</key><string>/var/jail</string>\
+                 </dict></plist>",
+            );
+        assert_ne!(redirected, rehealed);
+        fs::write(&plist_path, &redirected).unwrap();
+        store.write_launchd(&m, 14, 30, &env, None, false).unwrap();
+        let rehealed = fs::read_to_string(&plist_path).unwrap();
+        for key in [
+            "Nice",
+            "StandardInPath",
+            "StandardOutPath",
+            "StandardErrorPath",
+            "Umask",
+            "UserName",
+            "GroupName",
+            "RootDirectory",
+        ] {
+            assert!(!rehealed.contains(key), "{key} survived: {rehealed}");
+        }
         assert!(
             rehealed.contains("<key>WorkingDirectory</key><string>/tmp</string>"),
             "{rehealed}"
