@@ -900,12 +900,15 @@ fn preserve_store_aside(path: &Path, reason: &'static str, log: bool) -> bool {
         }
         AsideDecision::RenameAside => {}
     }
-    let live_targets = live_store_landing_keys(path);
     let mut last_err: Option<io::Error> = None;
     for slot in 0..MAX_BAK_SLOTS {
         let bak = bak_candidate(path, slot);
+        // Live landing keys are recomputed per slot, not once
+        // before the loop: a sibling store link retargeted onto
+        // a later slot while earlier slots were tried must not
+        // have its landing file renamed over.
         if !bak_slot_is_usable(&bak)
-            || live_targets.contains(&snapshot_key(&bak))
+            || live_store_landing_keys(path).contains(&snapshot_key(&bak))
             || bak_entry_is_store_entry(path, &bak)
         {
             // A slot that is a live store's landing path (this
@@ -915,6 +918,31 @@ fn preserve_store_aside(path: &Path, reason: &'static str, log: bool) -> bool {
             // helpers): the first would unlink/replace that
             // store, the second is a no-op rename that
             // preserves nothing. A later slot still can.
+            continue;
+        }
+        // Re-judge immediately before the rename: the store
+        // entry/target judged above must still be the file
+        // being moved (a retarget/replace since the decision
+        // would move an unjudged file aside and leave the
+        // judged original for the save to destroy), and the
+        // slot must still be usable and not a live landing
+        // path. A changed store ends the preserve — the writer
+        // refuses and a retry re-judges the current file; a
+        // changed slot just moves to the next one.
+        let store_unchanged = fs::symlink_metadata(path)
+            .is_ok_and(|md| entry_identity_unchanged(&entry_md, &md))
+            && fs::metadata(path).is_ok_and(|md| entry_identity_unchanged(&target_md, &md));
+        if !store_unchanged {
+            last_err = Some(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{} changed while preserving it aside", path.display()),
+            ));
+            break;
+        }
+        if !bak_slot_is_usable(&bak)
+            || live_store_landing_keys(path).contains(&snapshot_key(&bak))
+            || bak_entry_is_store_entry(path, &bak)
+        {
             continue;
         }
         match fs::rename(path, &bak) {
@@ -978,11 +1006,14 @@ fn preserve_store_backup_bytes(path: &Path, bytes: &[u8], reason: &'static str, 
     // their backup and land credential bytes under whatever
     // sharing its mode grants); the copy goes to the first
     // usable slot of our own instead (see [`bak_slot_usable`]).
-    let live_targets = live_store_landing_keys(path);
     let mut last_err: Option<io::Error> = None;
     for slot in 0..MAX_BAK_SLOTS {
         let bak = bak_candidate(path, slot);
-        if !bak_slot_is_usable(&bak) || live_targets.contains(&snapshot_key(&bak)) {
+        // Fresh live landing keys per slot (see
+        // `preserve_store_aside`); the commit guard below
+        // re-judges again after the tmp write.
+        if !bak_slot_is_usable(&bak) || live_store_landing_keys(path).contains(&snapshot_key(&bak))
+        {
             // A live store's landing path cannot hold the copy:
             // that store's save lands there and would overwrite
             // it (see `live_store_landing_keys`). A later slot
@@ -1007,13 +1038,45 @@ fn preserve_store_backup_bytes(path: &Path, bytes: &[u8], reason: &'static str, 
             && bak_slot_is_own_copy(&bak)
             && !bak_slot_aliases_store(path, &bak)
             && read_store_bytes(&bak).is_ok_and(|existing| existing == bytes)
+            // Re-judged after the read: a slot that became a
+            // live store's landing path, another user's entry
+            // or an alias during the read no longer counts as
+            // the preserved copy (that file's next rewrite
+            // would take the match with it); it falls through
+            // to the guarded copy / next slot instead.
+            && bak_slot_is_usable(&bak)
+            && bak_slot_is_own_copy(&bak)
+            && !bak_slot_aliases_store(path, &bak)
+            && !live_store_landing_keys(path).contains(&snapshot_key(&bak))
         {
             // Already preserved in a slot of our own (an earlier
             // save, or the user freed/copied a slot by hand).
             clear_unpreserved(path);
             return true;
         }
-        match atomic_replace(&bak, bytes, 0o600, false) {
+        // The slot was judged usable and not a live store's
+        // landing path above; re-judge at the commit point,
+        // because a sibling store link retargeted onto this
+        // slot during the tmp write would otherwise have its
+        // landing file clobbered by the backup copy. A guard
+        // refusal is just another slot failure: the loop moves
+        // to the next slot with the original still in place.
+        let slot_guard = || {
+            if bak_slot_is_usable(&bak)
+                && !live_store_landing_keys(path).contains(&snapshot_key(&bak))
+            {
+                Ok(())
+            } else {
+                Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "{} changed while preserving a backup — trying the next slot",
+                        bak.display()
+                    ),
+                ))
+            }
+        };
+        match atomic_replace_guarded(&bak, bytes, 0o600, false, &slot_guard, &mut || {}) {
             Ok(()) => {
                 if log {
                     crate::err_line!(
@@ -4333,6 +4396,62 @@ fn is_other_owned(md: &fs::Metadata) -> bool {
     md.uid() != unsafe { libc::geteuid() }
 }
 
+/// Whether two metadata snapshots describe the same directory
+/// entry: same kind, and on unix same device/inode/owner. Mode
+/// and link count are deliberately not identity — a chmod
+/// mid-save changes neither what the entry is nor (for the
+/// owner-only stores) what mode the replacement lands with.
+fn entry_identity_unchanged(before: &fs::Metadata, now: &fs::Metadata) -> bool {
+    if before.file_type() != now.file_type() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        before.dev() == now.dev() && before.ino() == now.ino() && before.uid() == now.uid()
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// Refuse to commit over a destination entry that changed
+/// after it was judged: replaced, deleted, appearing where
+/// none was, or — for a singly-linked regular file — gaining
+/// a hard link the rename would strand on the old bytes. The
+/// entry-level half of the destination pin; callers whose
+/// addressed path differs from the landing entry (a symlinked
+/// store, a backup slot) pin that spelling separately (see
+/// [`ensure_destination_unchanged`]). Identity is unix
+/// dev/ino/owner; off unix presence and kind still apply.
+fn ensure_entry_unchanged(path: &Path, existing: &Option<fs::Metadata>) -> io::Result<()> {
+    let changed = || {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "{} changed while saving — save again to overwrite the current file",
+                path.display()
+            ),
+        )
+    };
+    let current = fs::symlink_metadata(path).ok();
+    match (existing, &current) {
+        (None, None) => Ok(()),
+        (Some(before), Some(now)) if entry_identity_unchanged(before, now) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if before.is_file() && before.nlink() == 1 && now.nlink() > 1 {
+                    return Err(changed());
+                }
+            }
+            Ok(())
+        }
+        _ => Err(changed()),
+    }
+}
+
 /// Replace `path` itself (never following a symlink AT `path`) with
 /// `bytes` via a UNIQUE sibling tmp file + rename — a crash
 /// mid-write leaves the previous file intact instead of a torn one.
@@ -4357,14 +4476,47 @@ fn is_other_owned(md: &fs::Metadata) -> bool {
 /// [`write_json_atomic`] handles an other-owned store itself and
 /// never reaches here with one). Our own symlink/hard link keeps
 /// the rename, which replaces the link/name itself and leaves
-/// the target / other link untouched.
+/// the target / other link untouched. An entry replaced,
+/// deleted or appearing while the tmp is staged — or gaining
+/// a hard link the rename would strand — refuses at the
+/// commit points instead of being clobbered (see
+/// [`ensure_entry_unchanged`]).
 fn atomic_replace(path: &Path, bytes: &[u8], mode: u32, preserve_attrs: bool) -> io::Result<()> {
-    atomic_replace_with_rename(path, bytes, mode, preserve_attrs, &mut |tmp, path| {
-        fs::rename(tmp, path)
-    })
+    atomic_replace_guarded(path, bytes, mode, preserve_attrs, &|| Ok(()), &mut || {})
+}
+
+/// [`atomic_replace`] with a caller guard re-checked at the
+/// commit points (before the rename and before the
+/// rename-denied in-place fallback) and a mid-write hook
+/// injected for tests: the hook runs after the tmp is staged
+/// and synced, immediately before the commit verification, so
+/// tests can swap the destination in the window a real
+/// retarget/replace would use. Production callers pass a no-op
+/// hook; the guard is how a caller whose destination identity
+/// lives outside this function (the addressed store path, a
+/// backup slot's live-store aliasing) pins it across the tmp
+/// write.
+fn atomic_replace_guarded(
+    path: &Path,
+    bytes: &[u8],
+    mode: u32,
+    preserve_attrs: bool,
+    guard: &dyn Fn() -> io::Result<()>,
+    mid_write_hook: &mut dyn FnMut(),
+) -> io::Result<()> {
+    atomic_replace_core(
+        path,
+        bytes,
+        mode,
+        preserve_attrs,
+        guard,
+        mid_write_hook,
+        &mut |tmp, path| fs::rename(tmp, path),
+    )
 }
 
 /// [`atomic_replace`] with the final rename injected for tests.
+#[cfg(test)]
 fn atomic_replace_with_rename(
     path: &Path,
     bytes: &[u8],
@@ -4372,6 +4524,42 @@ fn atomic_replace_with_rename(
     preserve_attrs: bool,
     rename_tmp: &mut dyn FnMut(&Path, &Path) -> io::Result<()>,
 ) -> io::Result<()> {
+    atomic_replace_core(
+        path,
+        bytes,
+        mode,
+        preserve_attrs,
+        &|| Ok(()),
+        &mut || {},
+        rename_tmp,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn atomic_replace_core(
+    path: &Path,
+    bytes: &[u8],
+    mode: u32,
+    preserve_attrs: bool,
+    guard: &dyn Fn() -> io::Result<()>,
+    mid_write_hook: &mut dyn FnMut(),
+    rename_tmp: &mut dyn FnMut(&Path, &Path) -> io::Result<()>,
+) -> io::Result<()> {
+    // Pin the destination ENTRY as judged at entry: an entry
+    // replaced, deleted or appearing while the tmp is staged —
+    // or a hard link added to a singly-linked regular file,
+    // which the rename would strand on the old bytes — refuses
+    // at the commit points below instead of being clobbered by
+    // a rename (or rewritten by the rename-denied fallback)
+    // that was only ever judged against its predecessor. The
+    // caller guard covers identity this function cannot see
+    // (the addressed path's link/landing, a backup slot
+    // becoming a live store's landing path).
+    let existing_entry = fs::symlink_metadata(path).ok();
+    let verify_commit = || -> io::Result<()> {
+        guard()?;
+        ensure_entry_unchanged(path, &existing_entry)
+    };
     // Other-owned entry of any kind: refuse, never rename-replace
     // or rewrite it (see `atomic_replace`). `symlink_metadata` so
     // a symlink at `path` is judged by the LINK's owner: our own
@@ -4408,6 +4596,19 @@ fn atomic_replace_with_rename(
         let _ = mode;
         opts.open(tmp)
     })?;
+    // The tmp's real location, pinned now: if a parent link is
+    // retargeted mid-write the spelled tmp path resolves into a
+    // different directory, so cleanup through the spelling would
+    // orphan the staged tmp (and could remove a same-named file
+    // elsewhere). Removal goes through the pinned directory,
+    // like the macro save.
+    let tmp_pinned = tmp
+        .parent()
+        .and_then(|dir| fs::canonicalize(dir).ok())
+        .and_then(|dir| tmp.file_name().map(|name| dir.join(name)));
+    let remove_tmp = || {
+        let _ = fs::remove_file(tmp_pinned.as_deref().unwrap_or(&tmp));
+    };
     if preserve_attrs {
         // Carry xattrs/ACL/ownership of the file being replaced
         // onto the tmp before content lands and before the rename,
@@ -4442,8 +4643,18 @@ fn atomic_replace_with_rename(
     // Any failure leaves an orphaned tmp file — remove it so repeated
     // failures can't accumulate litter in the config dir.
     if write_result.is_err() {
-        let _ = fs::remove_file(&tmp);
+        remove_tmp();
         write_result?;
+    }
+    mid_write_hook();
+    // Destination entry (or the caller's addressed path / slot
+    // aliasing) changed while the tmp was staged: refuse with
+    // the tmp removed and both the judged file and its
+    // replacement untouched, instead of renaming over a file
+    // nobody judged.
+    if let Err(e) = verify_commit() {
+        remove_tmp();
+        return Err(e);
     }
     match rename_tmp(&tmp, path) {
         Ok(()) => {
@@ -4451,8 +4662,7 @@ fn atomic_replace_with_rename(
             Ok(())
         }
         Err(e)
-            if e.kind() == io::ErrorKind::PermissionDenied
-                && rename_denied_in_place_ok(path) =>
+            if e.kind() == io::ErrorKind::PermissionDenied && rename_denied_in_place_ok(path) =>
         {
             // Rename denied after the tmp landed (directory
             // permission changed mid-save, store locked on Windows)
@@ -4465,14 +4675,19 @@ fn atomic_replace_with_rename(
             // new bytes. Space preflight first, while the tmp still
             // exists: if the growth cannot fit, fail with the old
             // store intact instead of tearing it on ENOSPC.
-            let old_len = fs::metadata(path).map(|md| md.len()).unwrap_or(0);
-            if let Err(e) =
-                ensure_space_for_in_place(path, old_len, Some(bytes.len() as u64))
-            {
-                let _ = fs::remove_file(&tmp);
+            // Same changed-destination refusal as the rename
+            // commit: the fallback must not tighten or rewrite a
+            // replacement that landed during the rename attempt.
+            if let Err(e) = verify_commit() {
+                remove_tmp();
                 return Err(e);
             }
-            let _ = fs::remove_file(&tmp);
+            let old_len = fs::metadata(path).map(|md| md.len()).unwrap_or(0);
+            if let Err(e) = ensure_space_for_in_place(path, old_len, Some(bytes.len() as u64)) {
+                remove_tmp();
+                return Err(e);
+            }
+            remove_tmp();
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
@@ -4483,7 +4698,7 @@ fn atomic_replace_with_rename(
             write_bytes_in_place(path, bytes)
         }
         Err(e) => {
-            let _ = fs::remove_file(&tmp);
+            remove_tmp();
             Err(e)
         }
     }
@@ -4531,7 +4746,11 @@ fn existing_write_decision(len: u64, readable: Option<bool>) -> ExistingWriteDec
 /// preserving — the record is per-process — so
 /// [`write_json_atomic`] follows this with its own on-disk
 /// check ([`preserve_existing_store_before_overwrite`]).
-fn refuse_unpreserved_overwrite(path: &Path, effective: &Path) -> io::Result<()> {
+/// `Ok(true)` when the retry renamed the original aside (the
+/// unreadable/over-cap case), so the writer's destination pin
+/// can tell that legitimate disappearance from a mid-save
+/// deletion; `Ok(false)` when nothing moved.
+fn refuse_unpreserved_overwrite(path: &Path, effective: &Path) -> io::Result<bool> {
     let mut keys = store_identity_keys(path);
     keys.extend(store_identity_keys(effective));
     keys.sort();
@@ -4542,7 +4761,7 @@ fn refuse_unpreserved_overwrite(path: &Path, effective: &Path) -> io::Result<()>
         .find(|e| unpreserved_matches(e, &keys, inode))
         .cloned();
     let Some(entry) = entry else {
-        return Ok(());
+        return Ok(false);
     };
     let preserved = match &entry.bytes {
         Some(bytes) => match read_store_bytes(effective) {
@@ -4553,7 +4772,7 @@ fn refuse_unpreserved_overwrite(path: &Path, effective: &Path) -> io::Result<()>
                 // Different content now: the recorded bytes are
                 // no longer what this save would destroy.
                 clear_unpreserved_matching(&entry.keys, entry.inode);
-                return Ok(());
+                return Ok(false);
             }
             Err(_) => {
                 if fs::metadata(effective).is_err() {
@@ -4562,7 +4781,7 @@ fn refuse_unpreserved_overwrite(path: &Path, effective: &Path) -> io::Result<()>
                 }
                 // Unreadable/over-cap/non-regular now: the
                 // writer's own guard refuses it below.
-                return Ok(());
+                return Ok(false);
             }
         },
         // Unreadable/over-cap at preserve time: retry the
@@ -4573,7 +4792,7 @@ fn refuse_unpreserved_overwrite(path: &Path, effective: &Path) -> io::Result<()>
         None => preserve_store_aside(&entry.slot_base, entry.reason, false),
     };
     if preserved {
-        return Ok(());
+        return Ok(entry.bytes.is_none());
     }
     // The failed retry re-recorded the failure; report its
     // freshest kind/detail.
@@ -4933,7 +5152,7 @@ fn preserve_existing_store_before_overwrite(
     // The failed preserve recorded itself; the registry path
     // retries it once (a slot may have freed in between) and
     // otherwise produces the standard refusal naming the slots.
-    refuse_unpreserved_overwrite(path, effective)
+    refuse_unpreserved_overwrite(path, effective).map(|_| ())
 }
 
 /// Whether a single path component is a reserved Windows device
@@ -5170,6 +5389,20 @@ pub fn ensure_not_mangled_windows_write_path(path: &Path) -> io::Result<()> {
 /// precisely when no backup exists. Freeing or removing one
 /// backup slot and saving again is the recovery; the retry
 /// then preserves the original and the save proceeds.
+///
+/// A destination changed after it was resolved, preserved and
+/// judged — final or parent link retargeted, existing file
+/// replaced or deleted, a file appearing where none was, a
+/// hard link added — is likewise refused at every commit
+/// point (rename, both in-place branches, the rename-denied
+/// fallback), with both targets untouched, instead of
+/// clobbering the old target or the unjudged replacement
+/// while reporting success for a path that no longer names
+/// the landed document; saving again overwrites the current
+/// destination deliberately. The backup copy is pinned the
+/// same way: a slot that becomes a live store's landing path
+/// or is replaced mid-copy is refused and the next slot is
+/// tried.
 pub fn write_json_atomic(path: &Path, json: &str) -> io::Result<()> {
     write_json_atomic_within(path, json, None)
 }
@@ -5183,6 +5416,24 @@ fn write_json_atomic_within(
     json: &str,
     store: Option<WriterStoreContext<'_>>,
 ) -> io::Result<()> {
+    write_json_atomic_within_hooked(path, json, store, &mut || {})
+}
+
+/// [`write_json_atomic_within`] with a mid-save hook injected
+/// for tests: the hook runs at the commit points — after the
+/// preserve step and the existing-file guards have judged the
+/// destination, immediately before the in-place write, the
+/// hard-link mode tightening, or the tmp staging — and again
+/// inside [`atomic_replace_guarded`] after the tmp is synced,
+/// so tests can retarget/replace the destination in exactly
+/// the window between judging and committing. Production
+/// passes a no-op.
+fn write_json_atomic_within_hooked(
+    path: &Path,
+    json: &str,
+    store: Option<WriterStoreContext<'_>>,
+    mid_save_hook: &mut dyn FnMut(),
+) -> io::Result<()> {
     // A name Windows would mangle (reserved device, alternate
     // data stream, stripped trailing space/dot) is not a store
     // file there — refuse before the preserve step can aim a
@@ -5190,11 +5441,39 @@ fn write_json_atomic_within(
     // resolved target is checked too: a link spelling can
     // hide it.
     ensure_not_mangled_windows_write_path(path)?;
-    let effective = resolve_symlink_target(path)?;
+    let mut effective = resolve_symlink_target(path)?;
     ensure_not_mangled_windows_write_path(&effective)?;
-    refuse_unpreserved_overwrite(path, &effective)?;
+    // Pin the destination as resolved/judged from here on:
+    // landing path (parent links resolved) and the existing
+    // file's identity, re-verified after the preserve steps
+    // and at every commit point below, like the macro save.
+    // Without it a link or parent link retargeted, a file
+    // replaced/deleted/appearing, or a hard link added between
+    // resolving and committing clobbered the old target or the
+    // unjudged replacement — or stranded the new hard link on
+    // stale bytes — while success was reported for a path that
+    // no longer names the landed document.
+    let mut landing = resolved_landing_path(path);
+    let mut existing = fs::metadata(&effective).ok();
+    let moved_aside = refuse_unpreserved_overwrite(path, &effective)?;
     preserve_existing_store_before_overwrite(path, &effective, json, store)?;
-    if let Ok(md) = fs::metadata(&effective) {
+    // The one legitimate disappearance: the unpreserved retry
+    // renamed an unreadable/over-cap original aside. The entry
+    // at `path` moved to the backup slot, so the save proceeds
+    // fresh at the now-missing `path` itself — re-pin there.
+    // For a symlinked store that also keeps the aside honest:
+    // the link moved and its target survives reachable through
+    // the backup link, where writing on to the old `effective`
+    // would overwrite the very bytes the aside preserved. A
+    // path recreated after the aside is not re-pinned; the
+    // verification below refuses it as changed.
+    if moved_aside && fs::symlink_metadata(path).is_err() {
+        effective = path.to_path_buf();
+        landing = resolved_landing_path(path);
+        existing = None;
+    }
+    ensure_destination_unchanged(path, &effective, &landing, &existing, true)?;
+    if let Some(md) = &existing {
         if !md.is_file() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -5240,30 +5519,58 @@ fn write_json_atomic_within(
         #[cfg(unix)]
         {
             use std::os::unix::fs::{MetadataExt, PermissionsExt};
-            if is_other_owned(&md) {
+            if is_other_owned(md) {
                 // In place, no mode tighten, no rename fallback
                 // (see the doc comment). Checked before the
                 // hard-link branch so an other-owned hard-linked
-                // store is not tightened either.
+                // store is not tightened either. Re-verify the
+                // pin first: the in-place open follows the
+                // spelled path, so a retarget/replace since
+                // judging would rewrite a file nobody judged.
+                mid_save_hook();
+                ensure_destination_unchanged(path, &effective, &landing, &existing, false)?;
                 return write_bytes_in_place(&effective, json.as_bytes());
             }
-            if md.nlink() > 1
-                && fs::set_permissions(&effective, fs::Permissions::from_mode(0o600)).is_ok()
-            {
-                // Space preflight inside write_bytes_in_place: on
-                // known-insufficient space it errors before touching
-                // the store, and the atomic replace below then fails
-                // cleanly (or lands) with the old store intact.
-                let in_place = write_bytes_in_place(&effective, json.as_bytes());
-                if in_place.is_ok() {
-                    return in_place;
+            mid_save_hook();
+            if md.nlink() > 1 {
+                // Verify before the mode tightening as well as
+                // the write: a replacement landing here must be
+                // neither tightened to owner-only nor rewritten,
+                // and a changed destination must not fall
+                // through to the rename either.
+                ensure_destination_unchanged(path, &effective, &landing, &existing, false)?;
+                if fs::set_permissions(&effective, fs::Permissions::from_mode(0o600)).is_ok() {
+                    ensure_destination_unchanged(path, &effective, &landing, &existing, false)?;
+                    // Space preflight inside write_bytes_in_place: on
+                    // known-insufficient space it errors before touching
+                    // the store, and the atomic replace below then fails
+                    // cleanly (or lands) with the old store intact.
+                    let in_place = write_bytes_in_place(&effective, json.as_bytes());
+                    if in_place.is_ok() {
+                        return in_place;
+                    }
+                    // Fall through to the atomic replace: correct
+                    // owner-only content beats preserving the link.
+                    // Its commit guard re-verifies the pin, so a
+                    // destination changed during the failed
+                    // in-place attempt refuses there instead.
                 }
-                // Fall through to the atomic replace: correct
-                // owner-only content beats preserving the link.
             }
         }
     }
-    atomic_replace(&effective, json.as_bytes(), 0o600, true)
+    // The rename commit (and its rename-denied in-place
+    // fallback) re-verifies the addressed path's pin inside
+    // `atomic_replace_guarded`, alongside that function's own
+    // entry pin on `effective`.
+    let commit_guard = || ensure_destination_unchanged(path, &effective, &landing, &existing, true);
+    atomic_replace_guarded(
+        &effective,
+        json.as_bytes(),
+        0o600,
+        true,
+        &commit_guard,
+        mid_save_hook,
+    )
 }
 
 /// Copy the extended attributes, POSIX ACL and ownership of the
@@ -6005,14 +6312,21 @@ fn ensure_destination_unchanged(
     let current = fs::metadata(effective).ok();
     match (existing, &current) {
         (None, None) => Ok(()),
-        (Some(before), Some(now)) if now.is_file() => {
+        // Identity, not kind: a non-regular destination that
+        // is still the judged node passes here and is refused
+        // by the caller's own non-regular guard with its
+        // clearer message.
+        (Some(before), Some(now)) => {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::MetadataExt;
-                if before.dev() != now.dev() || before.ino() != now.ino() {
+                if before.dev() != now.dev()
+                    || before.ino() != now.ino()
+                    || before.uid() != now.uid()
+                {
                     return Err(changed());
                 }
-                if rename_commits && before.nlink() == 1 && now.nlink() > 1 {
+                if rename_commits && before.is_file() && before.nlink() == 1 && now.nlink() > 1 {
                     return Err(changed());
                 }
             }
@@ -13532,6 +13846,333 @@ mod tests {
         );
     }
 
+    /// A store destination changed after it was resolved,
+    /// preserved and judged — final link retargeted, file
+    /// replaced, hard link added, parent link retargeted, a
+    /// file appearing where none was — must not report success
+    /// for bytes that landed on the old target (or clobber the
+    /// replacement / strand the new hard link on stale
+    /// credentials): the save refuses, every file keeps its
+    /// bytes, and no tmp is orphaned. The injected mid-save
+    /// hook performs the swap at the commit point, after the
+    /// preserve/judge steps, like the macro-save pin test.
+    #[cfg(unix)]
+    #[test]
+    fn write_json_atomic_refuses_destination_changed_mid_save() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_file("atomic-json-mid-save-change")
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let litter = |d: &Path| -> Vec<String> {
+            fs::read_dir(d)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|n| n.contains(".tmp."))
+                .collect()
+        };
+        // Run the save with `swap` executed once, at the first
+        // commit point the hook reaches.
+        let save_with_swap = |path: &Path, swap: &dyn Fn()| {
+            let swapped = std::cell::Cell::new(false);
+            let hook = &mut || {
+                if !swapped.replace(true) {
+                    swap();
+                }
+            };
+            write_json_atomic_within_hooked(path, "{\"a\":2}", None, hook)
+        };
+
+        // Symlink retargeted to another existing store mid-save:
+        // the old target is not clobbered and success is not
+        // reported for a link now naming the untouched file.
+        let a = dir.join("a.json");
+        let b = dir.join("b.json");
+        fs::write(&a, "{\"a\":1}").unwrap();
+        fs::write(&b, "{\"b\":\"keep\"}").unwrap();
+        let link = dir.join("settings.json");
+        std::os::unix::fs::symlink(&a, &link).unwrap();
+        let err = save_with_swap(&link, &|| {
+            fs::remove_file(&link).unwrap();
+            std::os::unix::fs::symlink(&b, &link).unwrap();
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("changed while saving"), "{err}");
+        assert_eq!(fs::read_to_string(&a).unwrap(), "{\"a\":1}");
+        assert_eq!(fs::read_to_string(&b).unwrap(), "{\"b\":\"keep\"}");
+        assert_eq!(fs::read_link(&link).unwrap(), b);
+
+        // Corrupt original preserved to `.bak`, then the link
+        // retargeted: the refusal leaves the corrupt original
+        // AND its backup intact, the new target untouched.
+        let corrupt = dir.join("corrupt.json");
+        fs::write(&corrupt, "not json").unwrap();
+        let link2 = dir.join("license.json");
+        std::os::unix::fs::symlink(&corrupt, &link2).unwrap();
+        let err = save_with_swap(&link2, &|| {
+            fs::remove_file(&link2).unwrap();
+            std::os::unix::fs::symlink(&b, &link2).unwrap();
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("changed while saving"), "{err}");
+        assert_eq!(fs::read_to_string(&corrupt).unwrap(), "not json");
+        assert_eq!(
+            fs::read_to_string(dir.join("license.json.bak")).unwrap(),
+            "not json"
+        );
+        assert_eq!(fs::read_to_string(&b).unwrap(), "{\"b\":\"keep\"}");
+
+        // Regular destination replaced mid-save: the replacement
+        // (never preserve-judged) is not clobbered.
+        let dest = dir.join("dest.json");
+        fs::write(&dest, "{\"a\":1}").unwrap();
+        let err = save_with_swap(&dest, &|| {
+            fs::remove_file(&dest).unwrap();
+            fs::write(&dest, "{\"r\":\"replacement\"}").unwrap();
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("changed while saving"), "{err}");
+        assert_eq!(
+            fs::read_to_string(&dest).unwrap(),
+            "{\"r\":\"replacement\"}"
+        );
+
+        // Hard link added mid-save: renaming would strand the
+        // new name on the old bytes, so refuse; a retry writes
+        // in place and both names agree owner-only.
+        let dest2 = dir.join("dest2.json");
+        let alias = dir.join("alias2.json");
+        fs::write(&dest2, "{\"a\":1}").unwrap();
+        let err = save_with_swap(&dest2, &|| {
+            fs::hard_link(&dest2, &alias).unwrap();
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("changed while saving"), "{err}");
+        assert_eq!(fs::read_to_string(&dest2).unwrap(), "{\"a\":1}");
+        assert_eq!(fs::read_to_string(&alias).unwrap(), "{\"a\":1}");
+        write_json_atomic(&dest2, "{\"a\":2}").unwrap();
+        assert_eq!(fs::read_to_string(&alias).unwrap(), "{\"a\":2}");
+        assert_eq!(
+            fs::metadata(&dest2).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        // Parent-directory link retargeted mid-save: the file
+        // in the new directory (never judged) is not clobbered,
+        // the old file is untouched, no tmp is orphaned in
+        // either directory.
+        let real1 = dir.join("real1");
+        let real2 = dir.join("real2");
+        fs::create_dir_all(&real1).unwrap();
+        fs::create_dir_all(&real2).unwrap();
+        fs::write(real1.join("settings.json"), "{\"a\":1}").unwrap();
+        fs::write(real2.join("settings.json"), "{\"b\":\"keep\"}").unwrap();
+        let linkdir = dir.join("linkdir");
+        std::os::unix::fs::symlink(&real1, &linkdir).unwrap();
+        let err = save_with_swap(&linkdir.join("settings.json"), &|| {
+            fs::remove_file(&linkdir).unwrap();
+            std::os::unix::fs::symlink(&real2, &linkdir).unwrap();
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("changed while saving"), "{err}");
+        assert_eq!(
+            fs::read_to_string(real1.join("settings.json")).unwrap(),
+            "{\"a\":1}"
+        );
+        assert_eq!(
+            fs::read_to_string(real2.join("settings.json")).unwrap(),
+            "{\"b\":\"keep\"}"
+        );
+        assert!(
+            litter(&real1).is_empty(),
+            "tmp orphaned: {:?}",
+            litter(&real1)
+        );
+        assert!(
+            litter(&real2).is_empty(),
+            "tmp litter: {:?}",
+            litter(&real2)
+        );
+
+        // A file appearing at a previously missing destination
+        // mid-save is not clobbered either.
+        let appeared = dir.join("appeared.json");
+        let err = save_with_swap(&appeared, &|| {
+            fs::write(&appeared, "{\"x\":\"someone else\"}").unwrap();
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("changed while saving"), "{err}");
+        assert_eq!(
+            fs::read_to_string(&appeared).unwrap(),
+            "{\"x\":\"someone else\"}"
+        );
+
+        // Hard-linked store replaced before the in-place write:
+        // the replacement is neither tightened to owner-only
+        // nor overwritten, and the surviving link keeps the old
+        // bytes.
+        let hard_a = dir.join("hard-a.json");
+        let hard_b = dir.join("hard-b.json");
+        fs::write(&hard_a, "{\"a\":1}").unwrap();
+        fs::hard_link(&hard_a, &hard_b).unwrap();
+        let err = save_with_swap(&hard_a, &|| {
+            fs::remove_file(&hard_a).unwrap();
+            fs::write(&hard_a, "{\"r\":\"replacement\"}").unwrap();
+            fs::set_permissions(&hard_a, fs::Permissions::from_mode(0o644)).unwrap();
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("changed while saving"), "{err}");
+        assert_eq!(
+            fs::read_to_string(&hard_a).unwrap(),
+            "{\"r\":\"replacement\"}"
+        );
+        assert_eq!(
+            fs::metadata(&hard_a).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+        assert_eq!(fs::read_to_string(&hard_b).unwrap(), "{\"a\":1}");
+        assert!(litter(&dir).is_empty(), "tmp litter: {:?}", litter(&dir));
+    }
+
+    /// The backup-slot writer itself: an entry replaced while
+    /// the tmp is staged, or a caller guard that starts failing
+    /// mid-write (a sibling store link retargeted onto the
+    /// slot, making it a live landing path), must refuse rather
+    /// than rename over the replacement — and the rename-denied
+    /// in-place fallback must not rewrite it either.
+    #[cfg(unix)]
+    #[test]
+    fn atomic_replace_refuses_entry_changed_mid_write() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_file("atomic-replace-mid-write")
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let litter = |d: &Path| -> Vec<String> {
+            fs::read_dir(d)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|n| n.contains(".tmp."))
+                .collect()
+        };
+
+        // Entry replaced while the tmp is staged.
+        let bak = dir.join("settings.json.bak");
+        fs::write(&bak, "old-bak").unwrap();
+        let swapped = std::cell::Cell::new(false);
+        let hook = &mut || {
+            if !swapped.replace(true) {
+                fs::remove_file(&bak).unwrap();
+                fs::write(&bak, "replacement").unwrap();
+            }
+        };
+        let err =
+            atomic_replace_guarded(&bak, b"new-bak", 0o600, false, &|| Ok(()), hook).unwrap_err();
+        assert!(err.to_string().contains("changed while"), "{err}");
+        assert_eq!(fs::read_to_string(&bak).unwrap(), "replacement");
+
+        // Guard starts failing mid-write: a sibling store link
+        // retargeted onto the slot makes it that store's landing
+        // path, so the copy must not land on it.
+        let slot = dir.join("recent.json.bak");
+        fs::write(&slot, "old-slot").unwrap();
+        let sibling_target = dir.join("sibling-real.json");
+        fs::write(&sibling_target, "{\"s\":1}").unwrap();
+        let sibling = dir.join("sibling.json");
+        std::os::unix::fs::symlink(&sibling_target, &sibling).unwrap();
+        let guard = || {
+            if resolve_symlink_target(&sibling).is_ok_and(|t| t == slot) {
+                Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "slot changed while preserving a backup",
+                ))
+            } else {
+                Ok(())
+            }
+        };
+        let swapped = std::cell::Cell::new(false);
+        let hook = &mut || {
+            if !swapped.replace(true) {
+                fs::remove_file(&sibling).unwrap();
+                std::os::unix::fs::symlink(&slot, &sibling).unwrap();
+            }
+        };
+        let err =
+            atomic_replace_guarded(&slot, b"new-slot", 0o600, false, &guard, hook).unwrap_err();
+        assert!(err.to_string().contains("changed while"), "{err}");
+        assert_eq!(fs::read_to_string(&slot).unwrap(), "old-slot");
+
+        // Rename denied AND entry replaced mid-write: the
+        // in-place fallback must not tighten or rewrite the
+        // replacement.
+        let dest = dir.join("dest.json");
+        fs::write(&dest, "old").unwrap();
+        let swapped = std::cell::Cell::new(false);
+        let hook = &mut || {
+            if !swapped.replace(true) {
+                fs::remove_file(&dest).unwrap();
+                fs::write(&dest, "replacement").unwrap();
+                fs::set_permissions(&dest, fs::Permissions::from_mode(0o644)).unwrap();
+            }
+        };
+        let denied = &mut |_: &Path, _: &Path| {
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "rename denied",
+            ))
+        };
+        let err =
+            atomic_replace_core(&dest, b"new", 0o600, false, &|| Ok(()), hook, denied).unwrap_err();
+        assert!(err.to_string().contains("changed while"), "{err}");
+        assert_eq!(fs::read_to_string(&dest).unwrap(), "replacement");
+        assert_eq!(
+            fs::metadata(&dest).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+        assert!(litter(&dir).is_empty(), "tmp litter: {:?}", litter(&dir));
+    }
+
+    /// Writer-retry rename-aside of a SYMLINKED over-cap store:
+    /// the aside moves the link to the backup slot, so the save
+    /// must land fresh at the addressed path — writing on to
+    /// the old resolved target would overwrite the very bytes
+    /// the backup link preserves.
+    #[cfg(unix)]
+    #[test]
+    fn write_json_atomic_aside_retry_symlinked_store_keeps_target() {
+        let dir = temp_file("atomic-json-aside-symlink")
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let target = dir.join("real-license.json");
+        let file = fs::File::create(&target).unwrap();
+        file.set_len(MAX_STORE_BYTES + 1).unwrap();
+        drop(file);
+        let link = dir.join("license.json");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        // Every backup slot blocked: the preserve fails and is
+        // recorded for the writer.
+        block_bak_slots(&link, 0..MAX_BAK_SLOTS);
+        assert!(!preserve_corrupt_store(&link, StoreShape::Object));
+        // Free one slot; a direct writer call retries the aside.
+        fs::remove_dir(bak_candidate(&link, 0)).unwrap();
+        write_json_atomic(&link, "{\"a\":2}").unwrap();
+        // Fresh regular file at the addressed path, target and
+        // backup link both still naming the preserved original.
+        assert!(!fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(fs::read_to_string(&link).unwrap(), "{\"a\":2}");
+        assert_eq!(fs::metadata(&target).unwrap().len(), MAX_STORE_BYTES + 1);
+        assert_eq!(
+            fs::read_link(bak_candidate(&link, 0)).unwrap(),
+            target
+        );
+    }
+
     /// A symlinked parent directory hides where a write lands:
     /// `linkdir/out` replaces `realdir/out`, which a prompt
     /// naming only the typed path never named.
@@ -13570,10 +14211,7 @@ mod tests {
         let link = base.join("link.exe");
         let _ = fs::remove_file(&link);
         std::os::unix::fs::symlink(linkdir.join("out.exe"), &link).unwrap();
-        assert_eq!(
-            resolved_landing_path(&link),
-            Some(realdir.join("out.exe"))
-        );
+        assert_eq!(resolved_landing_path(&link), Some(realdir.join("out.exe")));
         // Plain path and a final link within one real directory:
         // the target spelling already names the landing file.
         assert_eq!(resolved_landing_path(&realdir.join("out.exe")), None);
