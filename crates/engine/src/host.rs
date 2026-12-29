@@ -1152,8 +1152,16 @@ pub(crate) struct WarningGate {
     seen: std::collections::HashMap<(u64, u64), (u64, u64)>,
     /// Claims per identity over the gate's lifetime, retained
     /// across [`forget`](Self::forget) so a re-armed recurrence
-    /// knows its occurrence number. Bounded like `seen`: only
-    /// tracked identities are counted.
+    /// knows its occurrence number. Bounded to
+    /// [`MAX_TRACKED_WARNINGS`] like `seen` — but retention
+    /// across a re-arm means the cap needs its own enforcement:
+    /// a kind that keeps recovering and failing on a new
+    /// subject each time would otherwise add one entry per
+    /// subject forever while `seen` stays small. Past the cap,
+    /// counting a new identity evicts a forgotten identity's
+    /// count (one no longer in `seen`); that identity's next
+    /// recurrence then renders as a first claim again, the
+    /// bounded-memory trade the tracking cap already makes.
     occurrences: std::collections::HashMap<(u64, u64), usize>,
     /// Per-kind dialog counts, keyed by the kind's hash pair
     /// like `seen` — a key with no `:` makes the whole
@@ -1174,9 +1182,30 @@ impl WarningGate {
         let tracked = self.seen.len() < MAX_TRACKED_WARNINGS;
         let occurrence = if tracked {
             self.seen.insert(identity, warning_identity(key, ""));
-            let count = self.occurrences.entry(identity).or_insert(0);
-            *count += 1;
-            *count
+            // Keep the counts bounded (see the field doc): a
+            // new identity past the cap evicts a forgotten
+            // identity's count. A victim always exists here —
+            // `seen` held fewer than the cap before this
+            // insert, so a full `occurrences` cannot consist
+            // solely of identities still in `seen` — but if
+            // none is found the claim goes uncounted (0)
+            // rather than growing the map or panicking in
+            // the warning tail.
+            let counted = self.occurrences.contains_key(&identity)
+                || self.occurrences.len() < MAX_TRACKED_WARNINGS
+                || self
+                    .occurrences
+                    .keys()
+                    .find(|id| !self.seen.contains_key(id))
+                    .copied()
+                    .is_some_and(|victim| self.occurrences.remove(&victim).is_some());
+            if counted {
+                let count = self.occurrences.entry(identity).or_insert(0);
+                *count = count.saturating_add(1);
+                *count
+            } else {
+                0
+            }
         } else {
             0
         };
@@ -1469,9 +1498,9 @@ pub trait PlaybackHost: Send {
 #[cfg(test)]
 mod tests {
     use super::{
-        bounded_warning_line, warning_line, PlatformHost, WarningClaim, WarningGate,
-        MAX_WARNING_DIALOGS_PER_KIND, MAX_WARNING_DIALOGS_TOTAL, MAX_WARNING_LINE_CHARS,
-        WARNING_DIALOG_LIMIT_SUMMARY,
+        bounded_warning_line, warning_identity, warning_line, PlatformHost, WarningClaim,
+        WarningGate, MAX_TRACKED_WARNINGS, MAX_WARNING_DIALOGS_PER_KIND, MAX_WARNING_DIALOGS_TOTAL,
+        MAX_WARNING_LINE_CHARS, WARNING_DIALOG_LIMIT_SUMMARY,
     };
 
     #[test]
@@ -1792,6 +1821,67 @@ mod tests {
             }
         );
         assert_eq!(gate.summarized_kinds.len(), 1);
+    }
+
+    #[test]
+    fn warning_gate_occurrence_counts_stay_bounded_across_rearms() {
+        // A degradation that recovers re-arms its kind
+        // (`forget_key`), so the next failure claims afresh —
+        // and when each failure names a different subject (a
+        // different file that failed to open, a different OS
+        // error string), each claim is a new identity. The
+        // occurrence counts are retained across the re-arm,
+        // so without their own bound they would grow by one
+        // entry per distinct subject for the host's whole
+        // lifetime, past the tracking cap `seen` obeys.
+        let mut gate = WarningGate::default();
+        let subjects = MAX_TRACKED_WARNINGS + 100;
+        for i in 0..subjects {
+            gate.claim(
+                "open-file-failed",
+                &format!("could not open /tmp/{i}.txt: missing"),
+            );
+            gate.forget_key("open-file-failed");
+        }
+        assert!(
+            gate.occurrences.len() <= MAX_TRACKED_WARNINGS,
+            "occurrence counts grew to {} past the {MAX_TRACKED_WARNINGS} cap",
+            gate.occurrences.len()
+        );
+        // The most recent subject kept its count: its
+        // recurrence still names occurrence 2 instead of
+        // rendering as a first claim the GUI would swallow
+        // as already seen. (Dialog caps are long spent, so
+        // the claim is log-only.)
+        assert_eq!(
+            gate.claim(
+                "open-file-failed",
+                &format!("could not open /tmp/{}.txt: missing", subjects - 1),
+            ),
+            WarningClaim::Capped {
+                summary: None,
+                occurrence: 2,
+            }
+        );
+    }
+
+    #[test]
+    fn warning_gate_occurrence_count_saturates_instead_of_panicking() {
+        // The count only ever rises across re-arms; at the
+        // extreme it must saturate, never overflow-panic in
+        // the warning tail (a warning must not turn the
+        // operation it reports on into a crash).
+        let mut gate = WarningGate::default();
+        gate.occurrences.insert(
+            warning_identity("reblock-failed", "could not re-block"),
+            usize::MAX,
+        );
+        assert_eq!(
+            gate.claim("reblock-failed", "could not re-block"),
+            WarningClaim::Show {
+                occurrence: usize::MAX
+            }
+        );
     }
 
     #[test]
