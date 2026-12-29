@@ -302,6 +302,22 @@ pub const INVALID_CLIP_TEXT_MESSAGE: &str = "Enter valid text please";
 pub const INVALID_VALUE_MESSAGE: &str = "Enter a valid value please";
 pub const INVALID_SIZE_MESSAGE: &str = "Enter a valid width/height please";
 
+/// Whether `text` carries a real line break: a `\n`, or a lone
+/// `\r` not followed by the space the single-line editor
+/// substitutes for `\n` in a pasted CRLF (that artefact collapses
+/// to the one space in `single_line_text`).
+fn text_has_line_break(text: &str) -> bool {
+    let mut chars = text.chars().peekable();
+    loop {
+        match chars.next() {
+            None => break false,
+            Some('\n') => break true,
+            Some('\r') if chars.peek() != Some(&' ') => break true,
+            Some(_) => {}
+        }
+    }
+}
+
 /// Reject a window caption carrying a real line break. A title
 /// picked from the combo can contain one (the backends report
 /// titles verbatim), but the macro file is line-based and the
@@ -320,16 +336,7 @@ pub const INVALID_SIZE_MESSAGE: &str = "Enter a valid width/height please";
 /// value: that value is already stored, and refusing it would
 /// trap an unrelated edit.
 fn reject_caption_line_break(text: &str) -> Result<(), DialogReject> {
-    let mut chars = text.chars().peekable();
-    let has_line_break = loop {
-        match chars.next() {
-            None => break false,
-            Some('\n') => break true,
-            Some('\r') if chars.peek() != Some(&' ') => break true,
-            Some(_) => {}
-        }
-    };
-    if has_line_break {
+    if text_has_line_break(text) {
         return Err(DialogReject::MessageFocused {
             text: "This window title contains a line break, which the macro file format cannot store — the title would change when the macro is saved and reloaded. Please match part of the title instead, or use a regular expression with \\s for the line break.",
             focus: "windows",
@@ -1975,8 +1982,10 @@ impl TypeEnvirDraft {
         // is line-based, so that name cannot be stored exactly and
         // `single_line_text` would silently rewrite it to a
         // different, probably undefined, name. Refuse it like a
-        // window caption carrying a line break.
-        if self.var_name_text.contains('\n') {
+        // window caption carrying a line break — a lone `\r`
+        // included: only `\n` was refused, so a defined name
+        // carrying a `\r` was stored with the `\r` stripped.
+        if text_has_line_break(&self.var_name_text) {
             return Err(DialogReject::MessageFocused {
                 text: "This variable name contains a line break, which the macro file format cannot store — the name would change when the macro is saved and reloaded. Please type the name without the line break.",
                 focus: "var",
@@ -5901,7 +5910,21 @@ mod tests {
             stored("  OPENREC_DLG_MISSING_XYZ  ").unwrap(),
             "  OPENREC_DLG_MISSING_XYZ  "
         );
-        for bad in ["A=B", "OPENREC_DLG_HEAL=1", "A\nB"] {
+        // A lone `\r` is a line break too (a defined name picked
+        // from the combo can carry one): only `\n` was refused, so
+        // `single_line_text` silently stripped the `\r` and stored
+        // a different name than the one picked/typed. The
+        // pasted-CRLF artefact (`\r` + space) stays accepted
+        // (pinned in `single_line_pasted_crlf_survives_save_reload`).
+        for bad in [
+            "A=B",
+            "OPENREC_DLG_HEAL=1",
+            "A\nB",
+            "A\rB",
+            "A\r",
+            "\rA",
+            "A\r\nB",
+        ] {
             assert!(
                 matches!(
                     stored(bad),
