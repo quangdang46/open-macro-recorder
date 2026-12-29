@@ -9313,6 +9313,29 @@ evidence from the named platform before it is marked done.
   macOS/desktop DOC-20; maintainer decisions,
   glyph/halftone oracle.
 
+- Two more audit slices merged 2026-12-30 (merged head
+  d03c1b43, targeted green `-j1` flock on merged head:
+  engine lib trial 19/0, app lib quoted_empty/unknown_arg
+  4/0; both slices fail-first): a read-only trial leaf
+  dir with no marker inside made the exclusive marker
+  create fail EACCES and panicked at every startup; owner
+  write is now restored only when the marker entry is
+  truly missing, under the same guards (real owned dir,
+  uid match, never symlinks/unrelated, group/other
+  stripped, existing entry keeps leaf read-only).
+  Quoted-empty GUI arguments (`'""'` positional, extra,
+  after `--`, after `--play` file) reported unknown/
+  unexpected argument instead of the empty-argument error
+  bare empty and runner/compile/`--play '""'` already
+  give; they now report in empty form, quoted real paths
+  keep parity. Residuals: symlinked trial leaf target
+  without owner-x/write, wide-open trial ancestors,
+  POSIX ACLs, launcher quoted-empty naming, cross-host
+  pending re-arm, app-specific clipboard flavors,
+  above-block cron directives with no UI warning, real
+  Windows/macOS/desktop DOC-20; maintainer decisions,
+  glyph/halftone oracle.
+
 ## Hard platform limits (documented, not bugs)
 
 - Wayland: window operations, `block_input`, any-input and
