@@ -746,13 +746,15 @@ fn legacy_trial_dir() -> Option<PathBuf> {
 /// catch → `ExceptionForm` + exit. `panic!` routes through the same
 /// fatal boundary (`dialog_shell` installs the ExceptionForm panic
 /// path); silently granting a fresh trial on IO failure would let an
-/// unwritable config dir bypass expiry entirely. The one exception is
-/// permission damage outside the app-owned leaf — a symlinked
-/// leaf's target or an ancestor: those are never chmod-ed (the
-/// target may be an unrelated directory linked in), so that
-/// damage cannot be healed the way a real app-owned leaf's can,
-/// and the trial reads as expired instead of panicking startup
-/// on every launch — see [`trial_days_left_in`].
+/// unwritable config dir bypass expiry entirely. The exception is
+/// a failure the app cannot heal: permission damage outside the
+/// app-owned leaf — a symlinked leaf's target or an ancestor,
+/// never chmod-ed (the target may be an unrelated directory
+/// linked in), so that damage cannot be healed the way a real
+/// app-owned leaf's can — or a read-only/full filesystem, a
+/// symlink loop, an over-long path, or an I/O error. The trial
+/// then reads as expired instead of panicking startup on every
+/// launch — see [`trial_days_left_in`].
 pub fn trial_days_left(trial_days: i32) -> i32 {
     // When the primary location is unresolvable (e.g. relative
     // `HOME` but an absolute `XDG_CONFIG_HOME`), the legacy
@@ -1097,17 +1099,85 @@ fn ensure_trial_marker_with(
     ))
 }
 
-/// The degraded answer for a permission failure that the
-/// app-owned leaf's healing could not fix — a symlinked
-/// leaf's target, an ancestor, or another user's directory:
-/// an expired trial, with a warning naming the leaf (see
-/// [`trial_days_left_in`]).
-fn trial_permission_degraded(dir: &Path, file: &Path, e: &io::Error) -> i32 {
+/// Whether a trial-marker failure is an unhealable condition
+/// of the environment rather than a shape the specified
+/// behaviour treats as fatal: permission damage outside the
+/// app-owned leaf, a read-only filesystem (EROFS — a config
+/// home on a read-only mount, with the leaf or marker still
+/// to create), a full filesystem or exceeded quota
+/// (ENOSPC/EDQUOT, including the fresh marker's write/sync),
+/// a symlink loop (ELOOP), an over-long path component
+/// (ENAMETOOLONG), a stale network handle, a file-size limit,
+/// or a plain I/O error (EIO). None of these can be healed
+/// by the app; each would otherwise panic every launch
+/// with no in-app recovery — not even entering a license —
+/// and degrading grants nothing: the trial reads as
+/// expired, and fixing
+/// the condition resumes the real answer. Shape errors stay
+/// fatal, as specified: a regular file where the leaf must
+/// be (`AlreadyExists`), a non-regular marker
+/// (`InvalidInput`), a missing path (`NotFound`).
+fn trial_error_degrades(e: &io::Error) -> bool {
+    use io::ErrorKind;
+    if matches!(
+        e.kind(),
+        ErrorKind::PermissionDenied
+            | ErrorKind::ReadOnlyFilesystem
+            | ErrorKind::StorageFull
+            | ErrorKind::QuotaExceeded
+            | ErrorKind::InvalidFilename
+            | ErrorKind::StaleNetworkFileHandle
+            | ErrorKind::FileTooLarge
+    ) {
+        return true;
+    }
+    // ELOOP and EIO have no stable `ErrorKind` name to match
+    // (their kinds exist but are unstable to name), so match
+    // the raw codes on unix.
+    #[cfg(unix)]
+    if matches!(e.raw_os_error(), Some(libc::ELOOP) | Some(libc::EIO)) {
+        return true;
+    }
+    false
+}
+
+/// A leaf that is itself a symlink loop: `create_dir_all`
+/// masks the ELOOP as `AlreadyExists` (the link exists, but
+/// is not a directory), which [`trial_error_degrades`]
+/// deliberately keeps fatal for a regular file occupying the
+/// leaf. Classify the loop by what is actually there; a
+/// swap between the failed create and this check can at
+/// worst pick the expired answer over the panic, never a
+/// fresh grant.
+fn trial_leaf_is_symlink_loop(dir: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        fs::symlink_metadata(dir)
+            .map(|md| md.file_type().is_symlink())
+            .unwrap_or(false)
+            && matches!(
+                fs::metadata(dir),
+                Err(e) if e.raw_os_error() == Some(libc::ELOOP)
+            )
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        false
+    }
+}
+
+/// The degraded answer for a failure the app cannot heal
+/// (see [`trial_error_degrades`]): an expired trial, with a
+/// warning naming the leaf (see [`trial_days_left_in`]).
+fn trial_unavailable_degraded(dir: &Path, file: &Path, e: &io::Error) -> i32 {
     crate::err_line!(
-        "openrecorder: warning: trial marker {} is not accessible \
-         through the trial directory {} ({e}); treating the trial \
-         as expired — fix the permissions on the trial directory \
-         or its parents, or enter a license",
+        "openrecorder: warning: trial marker {} could not be \
+         created or reached through the trial directory {} \
+         ({e}); treating the trial as expired — fix the \
+         permissions, read-only filesystem, or free space \
+         affecting the trial directory or its parents, or \
+         enter a license",
         file.display(),
         dir.display()
     );
@@ -1130,21 +1200,24 @@ fn trial_permission_degraded(dir: &Path, file: &Path, e: &io::Error) -> i32 {
 /// failures panic (the specified behaviour throws → ExceptionForm). Timestamp
 /// reads never throw in the specified — missing/unreadable paths yield the
 /// 1601-01-01 file-time floor, i.e. a long-expired trial, never a
-/// fresh one. A permission failure the leaf healing cannot fix
-/// is the one degraded case: a symlinked leaf's target is never
-/// chmod-ed (the link is followed, a dotfiles-managed
-/// relocation, but the target may be unrelated), and neither is
-/// an ancestor — so a target or ancestor that lost owner write
-/// (no leaf/marker yet) or owner execute (leaf/marker
-/// unreachable) cannot be healed like a real app-owned leaf,
-/// and panicking would brick every launch with no in-app
-/// recovery — not even entering a license. It reads as an
-/// expired trial (the safe direction, like the timestamp floor:
-/// never a fresh grant an unwritable leaf could renew), with a
-/// warning naming the leaf; the damaged directory's mode and
-/// any existing marker are untouched, so fixing its
-/// permissions resumes the real answer. Non-permission
-/// failures keep the fatal boundary.
+/// fresh one. The degraded case is a failure the app cannot
+/// heal ([`trial_error_degrades`]): permission damage the
+/// leaf healing cannot fix — a symlinked leaf's target is
+/// never chmod-ed (the link is followed, a dotfiles-managed
+/// relocation, but the target may be unrelated), and neither
+/// is an ancestor, so a target or ancestor that lost owner
+/// write (no leaf/marker yet) or owner execute (leaf/marker
+/// unreachable) cannot be healed like a real app-owned leaf —
+/// and likewise a read-only or full filesystem, a symlink
+/// loop, an over-long path, or an I/O error while creating
+/// the leaf or marker. Panicking would brick every launch
+/// with no in-app recovery — not even entering a license.
+/// It reads as an expired trial (the safe direction, like
+/// the timestamp floor: never a fresh grant an unwritable
+/// leaf could renew), with a warning naming the leaf; modes
+/// and any existing marker are untouched, so fixing the
+/// condition resumes the real answer. Shape failures keep
+/// the fatal boundary.
 fn trial_days_left_in(dir: &Path, trial_days: i32, now: NaiveDateTime) -> i32 {
     let file = dir.join(TRIAL_MARKER_NAME);
     // `File.Exists` is false for directories — `Path::exists` is
@@ -1189,9 +1262,12 @@ fn trial_days_left_in(dir: &Path, trial_days: i32, now: NaiveDateTime) -> i32 {
         // An ancestor without owner execute makes even stat-ing
         // the leaf answer EACCES, and one without owner write
         // makes creating a missing leaf answer EACCES; neither
-        // is ours to chmod, so degrade instead of panicking.
-        if e.kind() == io::ErrorKind::PermissionDenied {
-            return trial_permission_degraded(dir, &file, &e);
+        // is ours to chmod. The same holds for a read-only or
+        // full filesystem under a missing leaf, a symlink loop
+        // at or above the leaf, and an over-long leaf path:
+        // degrade instead of panicking.
+        if trial_error_degrades(&e) || trial_leaf_is_symlink_loop(dir) {
+            return trial_unavailable_degraded(dir, &file, &e);
         }
         panic!(
             "GetTrialDaysLeft: Directory.CreateDirectory({}): {e}",
@@ -1207,11 +1283,14 @@ fn trial_days_left_in(dir: &Path, trial_days: i32, now: NaiveDateTime) -> i32 {
         mark_dir_hidden(dir);
     }
     if let Err(e) = ensure_trial_marker(dir, &file, ceiling.as_deref()) {
-        // Any permission failure left after the leaf healing —
+        // Any unhealable failure left after the leaf healing —
         // a symlinked leaf's target, an ancestor, a directory
-        // another user owns — degrades the same way.
-        if e.kind() == io::ErrorKind::PermissionDenied {
-            return trial_permission_degraded(dir, &file, &e);
+        // another user owns, a read-only or full filesystem
+        // with no marker yet, a marker symlink loop — degrades
+        // the same way. An existing marker needs no write, so
+        // it keeps answering on a read-only filesystem.
+        if trial_error_degrades(&e) {
+            return trial_unavailable_degraded(dir, &file, &e);
         }
         panic!("GetTrialDaysLeft: File.CreateText({}): {e}", file.display());
     }
@@ -2847,6 +2926,147 @@ mod tests {
             let left = trial_days_left_in(&dir, 40, Local::now().naive_local());
             assert!((39..=40).contains(&left), "{tag} recovered left={left}");
             assert_eq!(mode(&ancestor), 0o700, "{tag}: recovered ancestor chmod-ed");
+        }
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn trial_error_degrades_only_unhealable_environment_failures() {
+        // The classification seam behind the degraded trial
+        // answer: environmental failures the app cannot heal
+        // degrade, shape failures keep the fatal boundary.
+        // EROFS/ENOSPC/EDQUOT cannot be staged portably in a
+        // unit test (a read-only mount, a full filesystem), so
+        // pin them here by kind and, on unix, by raw errno —
+        // the exact values the leaf/marker creates return.
+        use io::ErrorKind;
+        for kind in [
+            ErrorKind::PermissionDenied,
+            ErrorKind::ReadOnlyFilesystem,
+            ErrorKind::StorageFull,
+            ErrorKind::QuotaExceeded,
+            ErrorKind::InvalidFilename,
+            ErrorKind::StaleNetworkFileHandle,
+            ErrorKind::FileTooLarge,
+        ] {
+            assert!(
+                trial_error_degrades(&io::Error::new(kind, "probe")),
+                "{kind:?} must degrade"
+            );
+        }
+        for kind in [
+            ErrorKind::AlreadyExists,
+            ErrorKind::InvalidInput,
+            ErrorKind::NotFound,
+            ErrorKind::NotADirectory,
+            ErrorKind::IsADirectory,
+            ErrorKind::Interrupted,
+            ErrorKind::Other,
+        ] {
+            assert!(
+                !trial_error_degrades(&io::Error::new(kind, "probe")),
+                "{kind:?} must stay fatal"
+            );
+        }
+        #[cfg(unix)]
+        for errno in [
+            libc::EACCES,
+            libc::EROFS,
+            libc::ENOSPC,
+            libc::EDQUOT,
+            libc::ELOOP,
+            libc::ENAMETOOLONG,
+            libc::EIO,
+        ] {
+            assert!(
+                trial_error_degrades(&io::Error::from_raw_os_error(errno)),
+                "errno {errno} must degrade"
+            );
+        }
+        #[cfg(unix)]
+        for errno in [libc::EEXIST, libc::ENOENT, libc::ENOTDIR, libc::EISDIR] {
+            assert!(
+                !trial_error_degrades(&io::Error::from_raw_os_error(errno)),
+                "errno {errno} must stay fatal"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn trial_symlink_loop_degrades_instead_of_panicking() {
+        // A symlink loop at the marker or at the leaf itself
+        // answers ELOOP on every launch and cannot be healed
+        // by the app (it must not delete or retarget a link it
+        // does not own). Panicking bricks startup with no
+        // in-app recovery, not even entering a license, so it
+        // reads as an expired trial like unhealable permission
+        // damage; the link is untouched, and removing it
+        // resumes the real answer.
+        let base = trial_test_dir("symlink-loop");
+        // Marker loop: `config.ini` -> itself.
+        let dir = base.join(TRIAL_APP_GUID);
+        fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join(TRIAL_MARKER_NAME);
+        std::os::unix::fs::symlink(TRIAL_MARKER_NAME, &marker).unwrap();
+        for run in 0..2 {
+            assert_eq!(
+                trial_days_left_in(&dir, 40, Local::now().naive_local()),
+                0,
+                "marker loop run {run}: expected expired trial"
+            );
+            assert_eq!(
+                fs::read_link(&marker).unwrap(),
+                Path::new(TRIAL_MARKER_NAME),
+                "marker loop run {run}: link was retargeted"
+            );
+        }
+        fs::remove_file(&marker).unwrap();
+        let left = trial_days_left_in(&dir, 40, Local::now().naive_local());
+        assert!(
+            (39..=40).contains(&left),
+            "marker loop recovered left={left}"
+        );
+        // Leaf loop: the trial dir itself -> itself.
+        let leaf_parent = base.join("leaf-loop");
+        fs::create_dir_all(&leaf_parent).unwrap();
+        let leaf = leaf_parent.join(TRIAL_DIR_NAME);
+        std::os::unix::fs::symlink(TRIAL_DIR_NAME, &leaf).unwrap();
+        for run in 0..2 {
+            assert_eq!(
+                trial_days_left_in(&leaf, 40, Local::now().naive_local()),
+                0,
+                "leaf loop run {run}: expected expired trial"
+            );
+            assert_eq!(
+                fs::read_link(&leaf).unwrap(),
+                Path::new(TRIAL_DIR_NAME),
+                "leaf loop run {run}: link was retargeted"
+            );
+        }
+        fs::remove_file(&leaf).unwrap();
+        let left = trial_days_left_in(&leaf, 40, Local::now().naive_local());
+        assert!((39..=40).contains(&left), "leaf loop recovered left={left}");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn trial_overlong_leaf_path_degrades_instead_of_panicking() {
+        // A leaf component past the filesystem's name limit
+        // (a very deep relocated config home) answers
+        // ENAMETOOLONG on every launch; nothing the app does
+        // can shorten the path, so it degrades to an expired
+        // trial instead of panicking startup.
+        let base = trial_test_dir("overlong-leaf");
+        fs::create_dir_all(&base).unwrap();
+        let dir = base.join("a".repeat(300));
+        for run in 0..2 {
+            assert_eq!(
+                trial_days_left_in(&dir, 40, Local::now().naive_local()),
+                0,
+                "overlong run {run}: expected expired trial"
+            );
         }
         let _ = fs::remove_dir_all(&base);
     }
