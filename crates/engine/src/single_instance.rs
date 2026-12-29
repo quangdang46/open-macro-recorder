@@ -374,12 +374,23 @@ impl SingleInstanceGuard {
                 )));
             }
         }
-        std::fs::create_dir_all(&lock_dir)?;
+        // Owner-only at creation: `flock(LOCK_EX)` works on a
+        // read-only fd, so a world-readable lock directory in a
+        // traversable config dir would let any other local user
+        // hold this flock and block every launch.
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true);
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(&lock_dir)?;
         for _ in 0..10 {
             let file = OpenOptions::new().read(true).open(&lock_dir)?;
             match flock_exclusive(file) {
                 Ok(guard) => {
                     if locked_file_is_current(&guard, &lock_dir) {
+                        tighten_lock_entry_mode(&guard, &lock_dir, true);
                         // Marker: makes the directory non-empty so
                         // `rmdir` under a live holder fails. Best-effort
                         // only — the flock above is the exclusion, so a
@@ -396,6 +407,7 @@ impl SingleInstanceGuard {
                                 .write(true)
                                 .create(true)
                                 .truncate(false)
+                                .mode(0o600)
                                 .custom_flags(libc::O_NONBLOCK)
                                 .open(&marker);
                         }
@@ -460,6 +472,7 @@ impl SingleInstanceGuard {
             match flock_exclusive(file) {
                 Ok(guard) => {
                     if locked_file_is_current(&guard, path) {
+                        tighten_lock_entry_mode(&guard, path, false);
                         return Ok(SingleInstanceGuard {
                             _lock: Some(guard),
                             #[cfg(unix)]
@@ -504,13 +517,17 @@ impl SingleInstanceGuard {
 /// error. Windows keeps the read/write open only: its file lock is
 /// a legacy-build detector behind the named mutex.
 fn open_lock_file(path: &Path) -> io::Result<std::fs::File> {
-    match OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(path)
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true).create(true).truncate(false);
+    // Owner-only at creation, like the lock directory: a
+    // world-readable lock file can be flocked from a read-only fd
+    // by any other local user, blocking every launch.
+    #[cfg(unix)]
     {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    match opts.open(path) {
         Ok(file) => Ok(file),
         Err(e) => {
             #[cfg(unix)]
@@ -568,6 +585,49 @@ fn locked_file_is_current(file: &std::fs::File, path: &Path) -> bool {
     {
         let _ = (file, path);
         true
+    }
+}
+
+/// Best-effort: strip group/other access from a lock entry an
+/// older build created wide-open (creation is already owner-only;
+/// see `open_lock_file` and the lock-directory creation). The
+/// owner's bits are kept, so a read-only lock file stays
+/// read-only. Only the entry itself is chmod-ed, through the
+/// locked fd: a symlink squatting the lock path is followed for
+/// the flock, but its target's mode must not change, and the
+/// fd's identity must still match the named entry. Failure
+/// (another user's entry, a read-only mount) is ignored — the
+/// flock above is the exclusion, and tightening must never turn
+/// an acquired lock into an error.
+fn tighten_lock_entry_mode(file: &std::fs::File, path: &Path, want_dir: bool) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let Ok(named) = std::fs::symlink_metadata(path) else {
+            return;
+        };
+        let entry_ok = if want_dir {
+            named.file_type().is_dir()
+        } else {
+            named.file_type().is_file()
+        };
+        if !entry_ok {
+            return;
+        }
+        let Ok(locked) = file.metadata() else {
+            return;
+        };
+        if locked.dev() != named.dev() || locked.ino() != named.ino() {
+            return;
+        }
+        let mode = locked.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            let _ = file.set_permissions(std::fs::Permissions::from_mode(mode & 0o700));
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (file, path, want_dir);
     }
 }
 
@@ -3261,6 +3321,89 @@ mod tests {
         }
         drop(g1);
         let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The lock entries must be owner-only. `flock(LOCK_EX)` works
+    /// on a read-only fd, so a world-readable lock file (or lock
+    /// directory) in a traversable config dir lets any other local
+    /// user open it and hold the flock, and every launch then
+    /// reports `AlreadyRunning` with no instance running. Fresh
+    /// entries are created owner-only, a wide-open entry left by
+    /// an older build is tightened on acquire (owner bits kept, so
+    /// a read-only lock file stays read-only), and tightening
+    /// never chmods through a symlink squatting the lock path.
+    #[cfg(unix)]
+    #[test]
+    fn guard_lock_entries_are_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |path: &Path| {
+            std::fs::symlink_metadata(path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777
+        };
+
+        // Fresh entries: no group/other access at all.
+        let dir = temp_dir("lock-owner-only-fresh");
+        let g1 = SingleInstanceGuard::try_acquire_in(InstanceKind::Recorder, &dir)
+            .expect("fresh lock must acquire");
+        assert_eq!(mode(&dir.join("recorder.instance.lock")) & 0o077, 0);
+        assert_eq!(mode(&dir.join("recorder.instance.lock.d")) & 0o077, 0);
+        assert_eq!(
+            mode(&dir.join("recorder.instance.lock.d").join("held")) & 0o077,
+            0
+        );
+        drop(g1);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Wide-open entries left by an older build are tightened,
+        // keeping the owner's bits.
+        let dir = temp_dir("lock-owner-only-wide");
+        std::fs::create_dir_all(dir.join("recorder.instance.lock.d")).unwrap();
+        std::fs::write(dir.join("recorder.instance.lock"), b"").unwrap();
+        std::fs::set_permissions(
+            dir.join("recorder.instance.lock"),
+            std::fs::Permissions::from_mode(0o666),
+        )
+        .unwrap();
+        std::fs::set_permissions(
+            dir.join("recorder.instance.lock.d"),
+            std::fs::Permissions::from_mode(0o777),
+        )
+        .unwrap();
+        let g1 = SingleInstanceGuard::try_acquire_in(InstanceKind::Recorder, &dir)
+            .expect("wide-open lock must still acquire");
+        assert_eq!(mode(&dir.join("recorder.instance.lock")), 0o600);
+        assert_eq!(mode(&dir.join("recorder.instance.lock.d")), 0o700);
+        drop(g1);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // A read-only lock file stays read-only for the owner.
+        let dir = temp_dir("lock-owner-only-readonly");
+        let path = dir.join("recorder.instance.lock");
+        std::fs::write(&path, b"").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+        let g1 = SingleInstanceGuard::try_acquire_in(InstanceKind::Recorder, &dir)
+            .expect("read-only lock file must still exclude");
+        assert_eq!(mode(&path), 0o400);
+        drop(g1);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // A symlink squatting the lock path is followed for the
+        // flock (existing behaviour), but its target's mode is
+        // never tightened through the link.
+        let dir = temp_dir("lock-owner-only-symlink");
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, b"keep").unwrap();
+        std::fs::set_permissions(&victim, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::os::unix::fs::symlink(&victim, dir.join("recorder.instance.lock")).unwrap();
+        let g1 = SingleInstanceGuard::try_acquire_in(InstanceKind::Recorder, &dir)
+            .expect("symlinked lock file must still acquire");
+        assert_eq!(mode(&victim), 0o644);
+        drop(g1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

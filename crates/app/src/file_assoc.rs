@@ -364,6 +364,436 @@ pub fn desktop_entry_text(exe: &Path, icon: Option<&Path>) -> Option<String> {
     Some(text)
 }
 
+/// Whether a desktop-entry key is a plausible one the desktop
+/// reads: an ASCII alphanumeric/`-` base with an optional
+/// `[locale]` suffix. Anything else configures nothing, so a
+/// preservation pass drops it rather than carrying it.
+#[cfg(target_os = "linux")]
+fn desktop_key_plausible(key: &str) -> bool {
+    let (base, locale) = match key.split_once('[') {
+        Some((base, rest)) => match rest.strip_suffix(']') {
+            Some(locale) => (base, Some(locale)),
+            None => return false,
+        },
+        None => (key, None),
+    };
+    !base.is_empty()
+        && base.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        && locale.is_none_or(|locale| {
+            !locale.is_empty()
+                && locale
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '@' | '-'))
+        })
+}
+
+/// Whether a raw desktop-entry value can be carried verbatim
+/// into a rewritten entry: no control characters (a raw one
+/// would corrupt the line structure) and only valid keyfile
+/// escapes. An invalid escape makes the desktop reject the
+/// whole entry, so carrying such a value would keep the
+/// rewritten entry rejected; the key is dropped instead,
+/// which loses nothing the desktop could ever have read.
+#[cfg(target_os = "linux")]
+fn desktop_value_carryable(value: &str) -> bool {
+    let mut chars = value.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => match chars.next() {
+                Some('\\' | 'n' | 't' | 'r' | 's' | ';') => {}
+                _ => return false,
+            },
+            c if c.is_control() && c != '\t' => return false,
+            _ => {}
+        }
+    }
+    true
+}
+
+/// Insert `(key, value)` keeping last-key-wins semantics: an
+/// earlier occurrence of the same key is removed, so the
+/// rewritten entry never carries a duplicate key and the
+/// value kept is the one the desktop would have used.
+#[cfg(target_os = "linux")]
+fn push_last_desktop_key(keys: &mut Vec<(String, String)>, key: String, value: String) {
+    keys.retain(|(k, _)| *k != key);
+    keys.push((key, value));
+}
+
+/// User configuration read back from an existing desktop
+/// entry for [`desktop_entry_text_merged`]: comment lines,
+/// `[Desktop Entry]` keys, extra MIME types and other groups
+/// (`[Desktop Action ...]` above all), all verbatim with
+/// last-key-wins.
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct PreservedDesktopEntry {
+    preamble_comments: Vec<String>,
+    entry_comments: Vec<String>,
+    user_keys: Vec<(String, String)>,
+    extra_mime_types: Vec<String>,
+    extra_groups: Vec<(String, Vec<(String, String)>, Vec<String>)>,
+}
+
+/// Read the user configuration out of an existing desktop
+/// entry, or `None` when it carries more than the caps below
+/// (the caller then falls back to the canonical entry rather
+/// than splicing an unbounded file into every launch's
+/// rewrite).
+///
+/// Registration runs on every launch, and this entry is
+/// exactly the file Linux menu editors customise in place —
+/// hiding it from menus (`NoDisplay`), renaming it, a custom
+/// icon/categories, desktop actions, notes — so rewriting
+/// the canonical text wholesale wiped all of that on the
+/// next launch, the same loss the `mimeapps.list` merge,
+/// the crontab block filter and the launchd plist rewrite
+/// already avoid for their shared files. Carried verbatim:
+/// every `[Desktop Entry]` key the rewrite does not own
+/// (custom/localised `Name`/`Comment`, `Icon`, `Categories`,
+/// `Terminal`, `StartupNotify`, `NoDisplay`, `OnlyShowIn`,
+/// `Actions`, `Keywords`, `X-...`, ...), extra MIME types
+/// the user associated with the entry, other groups, and
+/// `#` comment lines. Never carried, because the rewrite
+/// owns them or they would defeat it: `Type`/`Exec`
+/// (rewritten, so a moved binary heals), `Hidden` (the
+/// entry is re-registered unconditionally, like a deleted
+/// entry being recreated), `DBusActivatable` (activation
+/// would bypass the healed `Exec` entirely) and `TryExec`
+/// (a guard naming the old binary's path would make the
+/// desktop ignore the healed entry). Canonical-identical
+/// presentation values are not carried either — the rewrite
+/// re-emits them, refreshed (notably our own installed
+/// `Icon` path). Lines the desktop cannot read (implausible
+/// key, invalid escape, no `=`) configure nothing and are
+/// dropped; blank lines and key order are formatting.
+#[cfg(target_os = "linux")]
+fn preserve_desktop_entry(
+    existing: &str,
+    canonical_icon: Option<&str>,
+) -> Option<PreservedDesktopEntry> {
+    // Caps bound what a rewrite splices in at startup;
+    // exceeding one is the cannot-carry-faithfully `None`,
+    // never a silent partial drop.
+    const MAX_USER_KEYS: usize = 256;
+    const MAX_COMMENT_LINES: usize = 256;
+    const MAX_EXTRA_GROUPS: usize = 64;
+    const MAX_KEY_LEN: usize = 128;
+    const MAX_VALUE_LEN: usize = 4096;
+    const MAX_CARRIED_BYTES: usize = 64 * 1024;
+    /// Known boolean keys: a value that is neither `true` nor
+    /// `false` (GLib also accepts `1`/`0`) is not a setting
+    /// the desktop can read.
+    const BOOLEAN_KEYS: &[&str] = &[
+        "Terminal",
+        "StartupNotify",
+        "NoDisplay",
+        "PrefersNonDefaultGPU",
+        "SingleMainWindow",
+        "X-KDE-SubstituteUID",
+    ];
+    let mut preserved = PreservedDesktopEntry::default();
+    let mut carried_bytes = 0usize;
+    let mut comment_line_count = 0usize;
+    // Current group: `None` before the first header / inside
+    // a group whose header cannot be carried, `Some(None)`
+    // for `[Desktop Entry]` (a repeated header merges, like
+    // the keyfile parser), `Some(Some(index))` into
+    // `extra_groups`.
+    let mut group: Option<Option<usize>> = None;
+    for raw_line in existing.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('#') {
+            if raw_line.len() > MAX_VALUE_LEN
+                || raw_line.chars().any(|c| c.is_control() && c != '\t')
+                || comment_line_count >= MAX_COMMENT_LINES
+            {
+                return None;
+            }
+            comment_line_count += 1;
+            carried_bytes += raw_line.len() + 1;
+            if carried_bytes > MAX_CARRIED_BYTES {
+                return None;
+            }
+            match group {
+                Some(None) => preserved.entry_comments.push(raw_line.to_string()),
+                Some(Some(index)) => preserved.extra_groups[index].2.push(raw_line.to_string()),
+                // Before the first header, or inside a group
+                // whose header cannot be carried: the preamble
+                // keeps the note without inventing a group.
+                None => preserved.preamble_comments.push(raw_line.to_string()),
+            }
+            continue;
+        }
+        if line.starts_with('[') {
+            // No trimming inside the brackets: spaces are part
+            // of the group name, so `[ Desktop Entry ]` is a
+            // different, inert group the desktop does not read
+            // as this entry; carrying it verbatim keeps it
+            // exactly as inert as it was found.
+            let name = line
+                .strip_prefix('[')
+                .and_then(|rest| rest.strip_suffix(']'))
+                .filter(|name| {
+                    !name.is_empty()
+                        && name.len() <= MAX_KEY_LEN
+                        && !name
+                            .chars()
+                            .any(|c| c.is_control() || matches!(c, '[' | ']'))
+                });
+            let Some(name) = name else {
+                group = None;
+                continue;
+            };
+            if name == "Desktop Entry" {
+                group = Some(None);
+                continue;
+            }
+            group = Some(Some(
+                match preserved
+                    .extra_groups
+                    .iter()
+                    .position(|(existing, _, _)| existing == name)
+                {
+                    Some(index) => index,
+                    None => {
+                        if preserved.extra_groups.len() >= MAX_EXTRA_GROUPS {
+                            return None;
+                        }
+                        carried_bytes += name.len();
+                        if carried_bytes > MAX_CARRIED_BYTES {
+                            return None;
+                        }
+                        preserved
+                            .extra_groups
+                            .push((name.to_string(), Vec::new(), Vec::new()));
+                        preserved.extra_groups.len() - 1
+                    }
+                },
+            ));
+            continue;
+        }
+        let Some(group) = group else { continue };
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let (key, value) = (key.trim(), value.trim());
+        if key.len() > MAX_KEY_LEN || value.len() > MAX_VALUE_LEN {
+            return None;
+        }
+        if !desktop_key_plausible(key) {
+            continue;
+        }
+        if !desktop_value_carryable(value) {
+            // Last key wins even when the last occurrence is
+            // malformed: drop any earlier carried occurrence,
+            // or the rewrite would resurrect a value the user
+            // superseded.
+            match group {
+                None => preserved.user_keys.retain(|(k, _)| k != key),
+                Some(index) => preserved.extra_groups[index].1.retain(|(k, _)| k != key),
+            }
+            continue;
+        }
+        if group.is_none() {
+            // Last key wins even when the last occurrence is a
+            // form that is not carried (canonical name, empty
+            // localised string, ...): drop any earlier carried
+            // occurrence first.
+            preserved.user_keys.retain(|(k, _)| k != key);
+            let base = key.split('[').next().unwrap_or(key);
+            match key {
+                "Type" | "Exec" | "Hidden" | "DBusActivatable" | "TryExec" => continue,
+                "MimeType" => {
+                    // Extra types the user associated with this
+                    // entry survive alongside ours; implausible
+                    // tokens configure nothing and are dropped.
+                    preserved.extra_mime_types = value
+                        .split(';')
+                        .map(str::trim)
+                        .filter(|token| {
+                            !token.is_empty()
+                                && *token != MCR_MIME_TYPE
+                                && token.contains('/')
+                                && token.chars().all(|c| {
+                                    c.is_ascii_alphanumeric()
+                                        || matches!(
+                                            c,
+                                            '!' | '#'
+                                                | '$'
+                                                | '&'
+                                                | '^'
+                                                | '_'
+                                                | '.'
+                                                | '+'
+                                                | '-'
+                                                | '*'
+                                                | '/'
+                                        )
+                                })
+                        })
+                        .fold(Vec::new(), |mut types: Vec<String>, token| {
+                            if !types.iter().any(|t| t == token) {
+                                types.push(token.to_string());
+                            }
+                            types
+                        });
+                    continue;
+                }
+                "Name" if value == "OpenMacroRecorder" => continue,
+                "Comment" if value == "Play OpenMacroRecorder macros (.mcr)" => continue,
+                "Categories" if value == "Utility;" || value == "Utility" => continue,
+                "Terminal" | "StartupNotify"
+                    if value.eq_ignore_ascii_case("false") || value == "0" =>
+                {
+                    continue;
+                }
+                "Icon"
+                    if Some(value) == canonical_icon
+                        || value == MCR_ICON_NAME
+                        || value.ends_with(MCR_ICON_REL_PATH) =>
+                {
+                    continue;
+                }
+                _ => {}
+            }
+            if value.is_empty() && matches!(base, "Name" | "Comment" | "GenericName" | "Icon") {
+                continue;
+            }
+            if BOOLEAN_KEYS.contains(&base)
+                && !value.eq_ignore_ascii_case("true")
+                && !value.eq_ignore_ascii_case("false")
+                && value != "1"
+                && value != "0"
+            {
+                continue;
+            }
+            if preserved.user_keys.len() >= MAX_USER_KEYS {
+                return None;
+            }
+            carried_bytes += key.len() + value.len();
+            if carried_bytes > MAX_CARRIED_BYTES {
+                return None;
+            }
+            push_last_desktop_key(&mut preserved.user_keys, key.to_string(), value.to_string());
+        } else if let Some(index) = group {
+            let keys = &mut preserved.extra_groups[index].1;
+            if keys.len() >= MAX_USER_KEYS && !keys.iter().any(|(k, _)| k == key) {
+                return None;
+            }
+            carried_bytes += key.len() + value.len();
+            if carried_bytes > MAX_CARRIED_BYTES {
+                return None;
+            }
+            push_last_desktop_key(keys, key.to_string(), value.to_string());
+        }
+    }
+    Some(preserved)
+}
+
+/// [`desktop_entry_text`] merged over an existing entry: the
+/// canonical registration (`Type`/`Exec`/`MimeType`, plus
+/// presentation defaults the user has not customised) with
+/// the user's own keys/groups/comments preserved (see
+/// [`preserve_desktop_entry`]). Merging is idempotent — the
+/// merged text merges to itself — so re-registering an
+/// already-correct customised entry rewrites nothing. An
+/// existing entry that cannot be carried within the caps
+/// falls back to the canonical text, exactly the previous
+/// behaviour, so a moved binary's `Exec` still heals.
+#[cfg(target_os = "linux")]
+fn desktop_entry_text_merged(
+    exe: &Path,
+    icon: Option<&Path>,
+    existing: Option<&str>,
+) -> Option<String> {
+    let canonical_icon = icon.and_then(|p| p.to_str()).map(desktop_string_escape);
+    let Some(preserved) =
+        existing.and_then(|text| preserve_desktop_entry(text, canonical_icon.as_deref()))
+    else {
+        return desktop_entry_text(exe, icon);
+    };
+    // A preserved user key wins over the canonical value for
+    // the same key: emitting both would duplicate the key,
+    // and emitting only the canonical one is the loss this
+    // preservation exists to prevent.
+    let user_has = |key: &str| preserved.user_keys.iter().any(|(k, _)| k == key);
+    let mut text = String::new();
+    for comment in &preserved.preamble_comments {
+        text.push_str(comment);
+        text.push('\n');
+    }
+    text.push_str("[Desktop Entry]\n");
+    for comment in &preserved.entry_comments {
+        text.push_str(comment);
+        text.push('\n');
+    }
+    text.push_str("Type=Application\n");
+    if !user_has("Name") {
+        text.push_str("Name=OpenMacroRecorder\n");
+    }
+    if !user_has("Comment") {
+        text.push_str("Comment=Play OpenMacroRecorder macros (.mcr)\n");
+    }
+    text.push_str(&format!("Exec={}\n", desktop_exec_value(exe)?));
+    if !user_has("Icon") {
+        if let Some(icon) = &canonical_icon {
+            text.push_str(&format!("Icon={icon}\n"));
+        }
+    }
+    text.push_str(&format!("MimeType={MCR_MIME_TYPE};"));
+    for extra in &preserved.extra_mime_types {
+        text.push_str(extra);
+        text.push(';');
+    }
+    text.push('\n');
+    if !user_has("Categories") {
+        text.push_str("Categories=Utility;\n");
+    }
+    if !user_has("Terminal") {
+        text.push_str("Terminal=false\n");
+    }
+    if !user_has("StartupNotify") {
+        text.push_str("StartupNotify=false\n");
+    }
+    for (key, value) in &preserved.user_keys {
+        text.push_str(&format!("{key}={value}\n"));
+    }
+    // Extra groups last: everything above belongs to
+    // `[Desktop Entry]`, and a group header would end it.
+    for (group, keys, comments) in &preserved.extra_groups {
+        text.push_str(&format!("[{group}]\n"));
+        for comment in comments {
+            text.push_str(comment);
+            text.push('\n');
+        }
+        for (key, value) in keys {
+            text.push_str(&format!("{key}={value}\n"));
+        }
+    }
+    Some(text)
+}
+
+/// The existing desktop entry's text for preservation, when
+/// there is a plausibly-sized regular file to read. Anything
+/// else (missing, non-regular, oversize, unreadable) yields
+/// `None` and registration writes the canonical entry as
+/// before — the atomic writer still refuses a non-regular
+/// destination and errors on a read-only one, so no new
+/// failure mode is introduced here.
+#[cfg(target_os = "linux")]
+fn read_existing_desktop_entry(path: &Path) -> Option<String> {
+    const MAX_DESKTOP_ENTRY_BYTES: u64 = 256 * 1024;
+    let metadata = std::fs::metadata(path).ok()?;
+    if !metadata.is_file() || metadata.len() > MAX_DESKTOP_ENTRY_BYTES {
+        return None;
+    }
+    openrecorder_engine::read_store_text(path).ok()
+}
+
 /// Full text of the shared-mime-info package declaring `*.mcr`.
 #[cfg(target_os = "linux")]
 pub fn mime_package_text() -> String {
@@ -802,6 +1232,10 @@ fn write_mimeapps_merged_with_timeout(
 ///   (the embedded app icon; best-effort — a failed icon write omits
 ///   the `Icon` key instead of failing the whole association)
 /// - `<data_home>/applications/OpenMacroRecorder.desktop`
+///   (merged over any existing entry, so user customisation
+///   such as `NoDisplay`, a custom name/icon or desktop
+///   actions survives re-registering on every launch; see
+///   [`desktop_entry_text_merged`])
 /// - `<config_home>/mimeapps.list` (merged, other entries preserved)
 ///
 /// Then runs `update-mime-database` / `update-desktop-database`
@@ -875,13 +1309,19 @@ pub fn register_linux_association(
     let apps_dir = data_home.join("applications");
     std::fs::create_dir_all(&apps_dir)?;
     // `exe` was checked UTF-8 above, before anything was written.
-    let entry = desktop_entry_text(exe, icon).ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "executable path is not valid UTF-8",
-        )
-    })?;
-    write_if_changed(&apps_dir.join(MCR_DESKTOP_FILE), entry.as_bytes())?;
+    // Merge over the existing entry instead of replacing it
+    // wholesale: registration runs on every launch, and the
+    // entry is the file menu editors customise in place.
+    let desktop_path = apps_dir.join(MCR_DESKTOP_FILE);
+    let existing_desktop = read_existing_desktop_entry(&desktop_path);
+    let entry =
+        desktop_entry_text_merged(exe, icon, existing_desktop.as_deref()).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "executable path is not valid UTF-8",
+            )
+        })?;
+    write_if_changed(&desktop_path, entry.as_bytes())?;
 
     if let Some(parent) = mimeapps.parent() {
         std::fs::create_dir_all(parent)?;
@@ -1960,6 +2400,123 @@ mod tests {
                 mimeapps.contains("text/plain=Editor.desktop\n"),
                 "other app's default lost: {mimeapps}"
             );
+        }
+
+        #[test]
+        fn linux_reregister_preserves_user_desktop_entry_edits() {
+            // Registration runs on every launch, and the desktop
+            // entry is exactly the file Linux menu editors
+            // (MenuLibre, Alacarte, ...) customise in place:
+            // hiding it from menus (`NoDisplay`), renaming it, a
+            // custom icon/categories, desktop actions, notes.
+            // Rewriting the canonical entry wholesale wiped all
+            // of that on the next launch — the same loss the
+            // mimeapps merge, the crontab block filter and the
+            // launchd plist rewrite already avoid for their
+            // shared files. Re-registering (including from a
+            // moved binary, where `Exec` must heal) must keep
+            // the user's keys/groups/comments, keep extra MIME
+            // types they associated, and still drop keys that
+            // would disable the entry or bypass the healed
+            // `Exec` (`Hidden`, `DBusActivatable`, a stale
+            // `TryExec` guard).
+            let (dir, _guard) = tmp_dir("register-preserve-desktop");
+            let data_home = dir.join("data");
+            let config_home = dir.join("config");
+            let exe = dir.join("openrecorder");
+            std::fs::write(&exe, b"fake exe").unwrap();
+            register_linux_association(&exe, &data_home, &config_home).unwrap();
+
+            let desktop_path = data_home.join("applications").join(MCR_DESKTOP_FILE);
+            let edited = format!(
+                "# my launcher notes\n\
+                 [Desktop Entry]\n\
+                 Type=Application\n\
+                 Name=My Macros\n\
+                 Name[de]=Meine Makros\n\
+                 Comment=Play OpenMacroRecorder macros (.mcr)\n\
+                 Exec={} %f\n\
+                 Icon=my-custom-icon\n\
+                 MimeType={MCR_MIME_TYPE};text/plain;\n\
+                 Categories=Office;Utility;\n\
+                 Terminal=true\n\
+                 StartupNotify=true\n\
+                 NoDisplay=true\n\
+                 OnlyShowIn=GNOME;\n\
+                 Actions=NewMacro;\n\
+                 X-Custom=keep-me\n\
+                 Hidden=true\n\
+                 DBusActivatable=true\n\
+                 TryExec=/nonexistent/old-openrecorder\n\
+                 \n\
+                 [Desktop Action NewMacro]\n\
+                 Name=New Macro\n\
+                 Exec={} --new\n",
+                exe.display(),
+                exe.display()
+            );
+            std::fs::write(&desktop_path, &edited).unwrap();
+
+            // Same binary: nothing functional changed, so the
+            // user's entry must survive byte-for-byte in
+            // substance (no canonical rewrite).
+            register_linux_association(&exe, &data_home, &config_home).unwrap();
+            let desktop = std::fs::read_to_string(&desktop_path).unwrap();
+            for kept in [
+                "# my launcher notes\n",
+                "Name=My Macros\n",
+                "Name[de]=Meine Makros\n",
+                "Icon=my-custom-icon\n",
+                "Categories=Office;Utility;\n",
+                "Terminal=true\n",
+                "StartupNotify=true\n",
+                "NoDisplay=true\n",
+                "OnlyShowIn=GNOME;\n",
+                "Actions=NewMacro;\n",
+                "X-Custom=keep-me\n",
+                "[Desktop Action NewMacro]\n",
+                "Name=New Macro\n",
+            ] {
+                assert!(desktop.contains(kept), "user edit {kept:?} lost: {desktop}");
+            }
+            assert!(
+                desktop.contains(&format!("MimeType={MCR_MIME_TYPE};text/plain;\n")),
+                "extra MIME type lost: {desktop}"
+            );
+            for dropped in ["Hidden=", "DBusActivatable=", "TryExec="] {
+                assert!(
+                    !desktop.contains(dropped),
+                    "{dropped} must not survive re-register: {desktop}"
+                );
+            }
+            // Exactly one of each owned/presentation key: the
+            // preserved user value wins, no canonical duplicate.
+            for key in ["Name=", "Icon=", "Categories=", "Terminal=", "Exec="] {
+                assert_eq!(
+                    desktop.lines().filter(|l| l.starts_with(key)).count(),
+                    // Name/Exec also appear in the action group.
+                    if key == "Exec=" || key == "Name=" { 2 } else { 1 },
+                    "duplicate {key} in: {desktop}"
+                );
+            }
+
+            // Moved binary: Exec heals to the new path and the
+            // user configuration still survives; a further
+            // re-register is byte-stable (no rewrite churn).
+            let new_exe = dir.join("moved").join("openrecorder");
+            std::fs::create_dir_all(new_exe.parent().unwrap()).unwrap();
+            std::fs::write(&new_exe, b"fake exe").unwrap();
+            register_linux_association(&new_exe, &data_home, &config_home).unwrap();
+            let healed = std::fs::read_to_string(&desktop_path).unwrap();
+            assert!(
+                healed.contains(&format!("Exec={}\n", desktop_exec_value(&new_exe).unwrap())),
+                "Exec must heal to the moved binary: {healed}"
+            );
+            assert!(healed.contains("NoDisplay=true\n"), "{healed}");
+            assert!(healed.contains("Name=My Macros\n"), "{healed}");
+            assert!(healed.contains("[Desktop Action NewMacro]\n"), "{healed}");
+            register_linux_association(&new_exe, &data_home, &config_home).unwrap();
+            assert_eq!(std::fs::read_to_string(&desktop_path).unwrap(), healed);
         }
     }
 }
