@@ -122,4 +122,12 @@ export component EditRasForm inherits EditDialogBase {
         dlg-keys.field-focus-claimed = true;
         conn-combo.focus-input();
     }
+
+    /// Validation rejections focus the offending field — `focus-field`
+    /// maps the reject key to that control.
+    public function focus-field(key: string) {
+        if key == "connection" {
+            conn-combo.focus-input();
+        }
+    }
 }

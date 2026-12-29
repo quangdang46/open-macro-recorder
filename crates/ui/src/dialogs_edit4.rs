@@ -103,7 +103,7 @@ use crate::dialogs_edit1::impl_focus_field;
 use crate::dialogs_edit1::{
     arm_prevent_form_close, multiline_text, notify_reject_focus, path_field_text,
     preserved_path_field, preserved_single_line_field, preserved_text_field,
-    preserved_trimmed_field, reject_escaped_last_field_unrepresentable,
+    preserved_trimmed_field, reject_escaped_last_field_unrepresentable, reject_field_line_break,
     reject_if_clipboard_text_unrepresentable, reject_last_field_separator, reject_path_line_break,
     reject_repeat_prompt_unrepresentable, reject_trailing_nul, DialogOutcome, DialogReject,
     EditDialogHooks, FocusField, NotifyRequest,
@@ -121,8 +121,9 @@ use crate::{
 };
 
 // `focus-field` forwarders — the batch-4 dialogs whose `SaveCommand`
-// calls `Control.Focus()` (IF CUR ITERATION, RAS and SHUTDOWN have no
-// `.Focus()` site and get none).
+// calls `Control.Focus()` (IF CUR ITERATION and SHUTDOWN have no
+// `.Focus()` site and get none; RAS gets one for the line-break
+// rejection below).
 impl_focus_field!(
     EditCommentForm,
     EditCSharpForm,
@@ -132,6 +133,7 @@ impl_focus_field!(
     EditLabelForm,
     EditMessageBoxForm,
     EditPlayMacroForm,
+    EditRasForm,
     EditRepeatForm,
     EditURLForm,
 );
@@ -608,6 +610,13 @@ impl GotoDraft {
                 focus: "label",
             });
         }
+        if label.needs_representability_check() {
+            reject_field_line_break(
+                &self.label_name,
+                "This label name contains a line break, which the macro file format cannot store — the name would change when the macro is saved and reloaded, and this jump would no longer match its LABEL. Please remove the line break.",
+                "label",
+            )?;
+        }
         if label.needs_representability_check() && label.stored.ends_with('\0') {
             return Err(DialogReject::Message(
                 "This label cannot end with a NUL character — no LABEL can end with one, so this jump would never match when the macro plays. Please remove it.",
@@ -1069,6 +1078,11 @@ impl LabelDraft {
         // boundary the loader strips padding from (the trim
         // above can expose one from "abc\0 ").
         if label.needs_representability_check() {
+            reject_field_line_break(
+                self.label_name.trim(),
+                "This label name contains a line break, which the macro file format cannot store — the name would change when the macro is saved and reloaded, and GOTO jumps to it would no longer match. Please remove the line break.",
+                "label",
+            )?;
             reject_trailing_nul(&label.stored)?;
         }
         cmd.apply_edit_dialog_fields(&EditDialogFields::Label(LabelDialogFields {
@@ -1619,6 +1633,11 @@ impl RasDraft {
         }
         let name = preserved_text_field(&prev.connection_name, &self.connection_name);
         if name.needs_representability_check() {
+            reject_field_line_break(
+                &self.connection_name,
+                "This connection name contains a line break, which the macro file format cannot store — the name would change when the macro is saved and reloaded, dialing a different connection. Please remove the line break or choose a different connection.",
+                "connection",
+            )?;
             reject_last_field_separator(&name.stored)?;
         }
         // A NUL anywhere in the name is refused: it round-trips
@@ -1877,6 +1896,11 @@ impl RepeatDraft {
         // another effective mode.
         let prompt = preserved_text_field(&prev.prompt_text, &self.prompt_text);
         if prompt.needs_representability_check() {
+            reject_field_line_break(
+                &self.prompt_text,
+                "This prompt contains a line break, which the macro file format cannot store — the prompt would change when the macro is saved and reloaded. Please remove the line break.",
+                "prompt",
+            )?;
             reject_repeat_prompt_unrepresentable(
                 &prompt.stored,
                 random_number_repeats,
@@ -2112,6 +2136,11 @@ impl UrlDraft {
             });
         }
         if field.needs_representability_check() {
+            reject_field_line_break(
+                self.url.trim(),
+                "This address contains a line break, which the macro file format cannot store — the address would change when the macro is saved and reloaded, opening a different address. Please remove the line break.",
+                "url",
+            )?;
             reject_last_field_separator(&field.stored)?;
         }
         cmd.apply_edit_dialog_fields(&EditDialogFields::Url(UrlDialogFields {
@@ -5689,6 +5718,224 @@ mod tests {
         assert!(matches!(
             fields(&cmd),
             EditDialogFields::PlayMacro(ref f) if f.filename == "my macro.mcr"
+        ));
+    }
+
+    #[test]
+    fn single_line_fields_reject_line_breaks() {
+        // Same silent mangling as the path/caption fields, in the
+        // remaining single-line fields: a LABEL/GOTO name, RAS
+        // connection name, REPEAT prompt or URL carrying a real
+        // line break was stored with `\n` rewritten to a space and
+        // a lone `\r` stripped — a GOTO then jumped to a label
+        // that does not exist, RAS dialed a different connection,
+        // and the URL opened a different address than shown.
+        // Reject a freshly entered/picked break, leaving the
+        // command untouched; the pasted-CRLF artefact still
+        // collapses and a stored break stays verbatim untouched.
+        for bad in ["top\rloop", "top\nloop", "top\r\nloop"] {
+            let cmd = shared(LabelCommand {
+                label_name: "orig".into(),
+            });
+            assert!(
+                matches!(
+                    LabelDraft {
+                        label_name: bad.into()
+                    }
+                    .commit(&cmd),
+                    Err(DialogReject::MessageFocused { focus: "label", .. })
+                ),
+                "label {bad:?} must be rejected"
+            );
+            assert!(matches!(
+                fields(&cmd),
+                EditDialogFields::Label(ref f) if f.label_name == "orig"
+            ));
+
+            let cmd = shared(GotoCommand {
+                label_name: "orig".into(),
+            });
+            assert!(
+                matches!(
+                    GotoDraft {
+                        label_name: bad.into(),
+                        label_index: -1,
+                    }
+                    .commit(&cmd),
+                    Err(DialogReject::MessageFocused { focus: "label", .. })
+                ),
+                "goto label {bad:?} must be rejected"
+            );
+            assert!(matches!(
+                fields(&cmd),
+                EditDialogFields::Goto(ref f) if f.label_name == "orig"
+            ));
+
+            let cmd = shared(RasCommand {
+                connection_name: "orig".into(),
+            });
+            assert!(
+                matches!(
+                    RasDraft {
+                        connection_name: bad.into(),
+                        connection_index: -1,
+                    }
+                    .commit(&cmd),
+                    Err(DialogReject::MessageFocused {
+                        focus: "connection",
+                        ..
+                    })
+                ),
+                "ras name {bad:?} must be rejected"
+            );
+            assert!(matches!(
+                fields(&cmd),
+                EditDialogFields::Ras(ref f) if f.connection_name == "orig"
+            ));
+
+            let mut repeat = RepeatCommand::new();
+            repeat.prompt_text = "orig".into();
+            let cmd = shared(repeat);
+            assert!(
+                matches!(
+                    RepeatDraft {
+                        repeat_mode: 1,
+                        repeat_count: 1,
+                        repeat_count_text: "1".into(),
+                        prompt_text: bad.into(),
+                        random_upper_limit: 0,
+                        random_upper_limit_text: "0".into(),
+                    }
+                    .commit(&cmd),
+                    Err(DialogReject::MessageFocused {
+                        focus: "prompt",
+                        ..
+                    })
+                ),
+                "repeat prompt {bad:?} must be rejected"
+            );
+            assert!(matches!(
+                fields(&cmd),
+                EditDialogFields::Repeat(ref f) if f.prompt_text == "orig"
+            ));
+        }
+        for bad in [
+            "https://example.com/a\rb",
+            "https://example.com/a\nb",
+            "https://exa\rmple.com/",
+        ] {
+            let cmd = shared(UrlCommand {
+                url: "https://orig.example/".into(),
+            });
+            assert!(
+                matches!(
+                    UrlDraft { url: bad.into() }.commit(&cmd),
+                    Err(DialogReject::MessageFocused { focus: "url", .. })
+                ),
+                "url {bad:?} must be rejected"
+            );
+            assert!(matches!(
+                fields(&cmd),
+                EditDialogFields::Url(ref f) if f.url == "https://orig.example/"
+            ));
+        }
+        // Paste artefact still collapses to the one space.
+        let cmd = shared(LabelCommand {
+            label_name: "orig".into(),
+        });
+        LabelDraft {
+            label_name: "top\r loop".into(),
+        }
+        .commit(&cmd)
+        .unwrap();
+        assert!(matches!(
+            fields(&cmd),
+            EditDialogFields::Label(ref f) if f.label_name == "top loop"
+        ));
+        let cmd = shared(UrlCommand {
+            url: "https://orig.example/".into(),
+        });
+        UrlDraft {
+            url: "https://example.com/a\r b".into(),
+        }
+        .commit(&cmd)
+        .unwrap();
+        assert!(matches!(
+            fields(&cmd),
+            EditDialogFields::Url(ref f) if f.url == "https://example.com/a b"
+        ));
+        // A break at the trimmed LABEL field's end is padding the
+        // dialog already removes, like a trailing space.
+        let cmd = shared(LabelCommand {
+            label_name: "orig".into(),
+        });
+        LabelDraft {
+            label_name: "top\r".into(),
+        }
+        .commit(&cmd)
+        .unwrap();
+        assert!(matches!(
+            fields(&cmd),
+            EditDialogFields::Label(ref f) if f.label_name == "top"
+        ));
+        // Stored breaks stay verbatim on an untouched OK (the form
+        // hands an LF back as a space, CR kept).
+        let cmd = shared(GotoCommand {
+            label_name: "top\r\nloop".into(),
+        });
+        GotoDraft {
+            label_name: "top\r loop".into(),
+            label_index: -1,
+        }
+        .commit(&cmd)
+        .unwrap();
+        assert!(matches!(
+            fields(&cmd),
+            EditDialogFields::Goto(ref f) if f.label_name == "top\r\nloop"
+        ));
+        let cmd = shared(RasCommand {
+            connection_name: "Office\rVPN".into(),
+        });
+        RasDraft {
+            connection_name: "Office\rVPN".into(),
+            connection_index: -1,
+        }
+        .commit(&cmd)
+        .unwrap();
+        assert!(matches!(
+            fields(&cmd),
+            EditDialogFields::Ras(ref f) if f.connection_name == "Office\rVPN"
+        ));
+        let mut repeat = RepeatCommand::new();
+        repeat.repeat_count = 2;
+        repeat.prompt_text = "How\r\nmany?".into();
+        let cmd = shared(repeat);
+        RepeatDraft {
+            repeat_mode: 0,
+            repeat_count: 3,
+            repeat_count_text: "3".into(),
+            prompt_text: "How\r many?".into(),
+            random_upper_limit: 0,
+            random_upper_limit_text: "0".into(),
+        }
+        .commit(&cmd)
+        .unwrap();
+        assert!(matches!(
+            fields(&cmd),
+            EditDialogFields::Repeat(ref f)
+                if f.prompt_text == "How\r\nmany?" && f.repeat_count == 3
+        ));
+        let cmd = shared(UrlCommand {
+            url: "https://example.com/a\rb".into(),
+        });
+        UrlDraft {
+            url: "https://example.com/a\rb".into(),
+        }
+        .commit(&cmd)
+        .unwrap();
+        assert!(matches!(
+            fields(&cmd),
+            EditDialogFields::Url(ref f) if f.url == "https://example.com/a\rb"
         ));
     }
 

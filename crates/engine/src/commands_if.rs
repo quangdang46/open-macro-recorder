@@ -147,57 +147,178 @@ fn wildcard_match(pattern: &str, name: &str) -> bool {
 
     let p: Vec<u16> = fold_case_simple(pattern).encode_utf16().collect();
     let n: Vec<u16> = fold_case_simple(name).encode_utf16().collect();
+    let nn = n.len();
     let (qm, star, dot) = (u16::from(b'?'), u16::from(b'*'), u16::from(b'.'));
-    let mut toks: Vec<Tok> = Vec::with_capacity(p.len());
+    // Tokenise with the redundancies a long pattern can carry
+    // collapsed away. The pattern is one macro line and can be
+    // orders of magnitude longer than any file name, and this
+    // matcher runs once per directory entry: a million `*` (or
+    // `?`, or literals) must not cost a million-row table per
+    // entry (see the DP below). A run of `*` is one `*`. A run
+    // of DOS_QM longer than the name is capped at `nn + 1`: from
+    // any position such a run can only end after consuming the
+    // whole non-dot run ahead of it (the rest collapse at the
+    // dot/end), which `nn + 1` already reaches, so longer runs
+    // reach exactly the same positions. Every literal consumes
+    // one unit, so more literals than the name has units can
+    // never match.
+    let mut toks: Vec<Tok> = Vec::new();
+    let mut qm_run = 0usize;
+    let mut lit_count = 0usize;
     let mut i = 0;
     while i < p.len() {
         match p[i] {
-            c if c == qm => toks.push(Tok::DosQm),
+            c if c == qm => {
+                if qm_run <= nn {
+                    toks.push(Tok::DosQm);
+                    qm_run += 1;
+                }
+            }
             c if c == star && i + 2 == p.len() && p[i + 1] == dot => {
                 toks.push(Tok::DosStar);
+                qm_run = 0;
                 i += 1;
             }
-            c if c == star => toks.push(Tok::Star),
+            c if c == star => {
+                if toks.last() != Some(&Tok::Star) {
+                    toks.push(Tok::Star);
+                }
+                qm_run = 0;
+            }
             c if c == dot && matches!(p.get(i + 1), Some(&next) if next == qm || next == star) => {
-                toks.push(Tok::DosDot)
+                toks.push(Tok::DosDot);
+                qm_run = 0;
             }
             // Path normalisation eats one trailing period:
             // `foo?.` filters like `foo?`.
             c if c == dot && i + 1 == p.len() && i > 0 && p[i - 1] != dot => {}
-            c => toks.push(Tok::Lit(c)),
+            c => {
+                lit_count += 1;
+                if lit_count > nn {
+                    return false;
+                }
+                toks.push(Tok::Lit(c));
+                qm_run = 0;
+            }
         }
         i += 1;
     }
 
-    // DP over (token, name) suffixes; pattern and file names are
-    // short, and this keeps `*` backtracking linear in both.
-    let (tp, nn) = (toks.len(), n.len());
-    let mut dp = vec![vec![false; nn + 1]; tp + 1];
-    dp[tp][nn] = true;
-    for pi in (0..tp).rev() {
-        for ni in (0..=nn).rev() {
-            dp[pi][ni] = match toks[pi] {
-                Tok::Lit(c) => ni < nn && n[ni] == c && dp[pi + 1][ni + 1],
-                Tok::Star => dp[pi + 1][ni] || (ni < nn && dp[pi][ni + 1]),
-                Tok::DosStar => {
-                    // No extension dot in the rest of the name; one
-                    // final dot is consumed, but a dot before it
-                    // (`archive.tar.`) is still an extension dot.
-                    let rest = &n[ni..];
-                    let rest = rest.strip_suffix(&[dot]).unwrap_or(rest);
-                    dp[pi + 1][nn] && !rest.contains(&dot)
-                }
-                Tok::DosQm => {
-                    ((ni == nn || n[ni] == dot) && dp[pi + 1][ni])
-                        || (ni < nn && n[ni] != dot && dp[pi + 1][ni + 1])
-                }
-                Tok::DosDot => {
-                    (ni == nn && dp[pi + 1][ni]) || (ni < nn && n[ni] == dot && dp[pi + 1][ni + 1])
-                }
-            };
+    // DP over (token, name) suffixes, one bitset row at a time:
+    // bit `ni` of a row is "the tokens from here match the name
+    // from `ni`". Each token transition is a few word operations
+    // over the row (a real entry name is a handful of words), so
+    // the work is linear in the token count with a small
+    // constant and the memory is O(name) — the full
+    // `(tokens + 1) x (name + 1)` table this replaced hung /
+    // OOM-aborted playback on a long pattern (the stop flag is
+    // only checked between commands), once per directory entry.
+    let words = (nn + 64) / 64;
+    let set_bit = |row: &mut [u64], ni: usize| row[ni / 64] |= 1u64 << (ni % 64);
+    let mut dot_mask = vec![0u64; words];
+    let mut nondot_mask = vec![0u64; words];
+    for (ni, &unit) in n.iter().enumerate() {
+        if unit == dot {
+            set_bit(&mut dot_mask, ni);
+        } else {
+            set_bit(&mut nondot_mask, ni);
         }
     }
-    dp[0][0]
+    // DOS_STAR positions: no extension dot in the rest of the
+    // name, one final dot consumed (`archive.tar.` still has
+    // its extension dot). That is every position past the last
+    // dot before the optional final one.
+    let mut dosstar_mask = vec![0u64; words];
+    {
+        let end = if nn > 0 && n[nn - 1] == dot { nn - 1 } else { nn };
+        let last_dot = (0..end).rev().find(|&ni| n[ni] == dot);
+        for ni in last_dot.map_or(0, |d| d + 1)..=nn {
+            set_bit(&mut dosstar_mask, ni);
+        }
+    }
+    // Row for the empty token suffix: only the empty name suffix
+    // matches.
+    let mut next = vec![0u64; words];
+    set_bit(&mut next, nn);
+    let mut cur = vec![0u64; words];
+    let mut shifted = vec![0u64; words];
+    let mut lit_mask = vec![0u64; words];
+    for tok in toks.iter().rev() {
+        // `shifted[ni] = next[ni + 1]`, the row after consuming
+        // one unit.
+        for w in 0..words {
+            shifted[w] = next[w] >> 1;
+            if w + 1 < words {
+                shifted[w] |= (next[w + 1] & 1) << 63;
+            }
+        }
+        match *tok {
+            Tok::Lit(c) => {
+                // At most `nn` literals reach here (see the
+                // tokeniser), so building this mask per literal
+                // stays bounded by the name length squared.
+                lit_mask.iter_mut().for_each(|w| *w = 0);
+                for (ni, &unit) in n.iter().enumerate() {
+                    if unit == c {
+                        set_bit(&mut lit_mask, ni);
+                    }
+                }
+                for w in 0..words {
+                    cur[w] = shifted[w] & lit_mask[w];
+                }
+            }
+            // `cur[ni] = next[ni] || cur[ni + 1]`: every position
+            // up to the highest set bit of `next`.
+            Tok::Star => {
+                let highest = (0..words).rev().find_map(|w| {
+                    (next[w] != 0).then(|| w * 64 + 63 - next[w].leading_zeros() as usize)
+                });
+                cur.iter_mut().for_each(|w| *w = 0);
+                if let Some(h) = highest {
+                    for w in 0..h / 64 {
+                        cur[w] = u64::MAX;
+                    }
+                    cur[h / 64] = if h % 64 == 63 {
+                        u64::MAX
+                    } else {
+                        (1u64 << (h % 64 + 1)) - 1
+                    };
+                }
+            }
+            Tok::DosStar => {
+                if next[nn / 64] >> (nn % 64) & 1 == 1 {
+                    cur.copy_from_slice(&dosstar_mask);
+                } else {
+                    cur.iter_mut().for_each(|w| *w = 0);
+                }
+            }
+            Tok::DosQm => {
+                for w in 0..words {
+                    // Collapse at a dot / the end (`next[ni]`), or
+                    // consume one non-dot unit (`next[ni + 1]`).
+                    let collapse = next[w] & dot_mask[w];
+                    let consume = shifted[w] & nondot_mask[w];
+                    cur[w] = collapse | consume;
+                }
+                // The end position collapses too; it is in
+                // neither mask (both cover `ni < nn` only).
+                if next[nn / 64] >> (nn % 64) & 1 == 1 {
+                    set_bit(&mut cur, nn);
+                }
+            }
+            Tok::DosDot => {
+                for w in 0..words {
+                    cur[w] = shifted[w] & dot_mask[w];
+                }
+                // Or match empty at the end of the name.
+                if next[nn / 64] >> (nn % 64) & 1 == 1 {
+                    set_bit(&mut cur, nn);
+                }
+            }
+        }
+        std::mem::swap(&mut next, &mut cur);
+    }
+    next[0] & 1 == 1
 }
 
 impl IfFileExistsCommand {
@@ -4290,6 +4411,119 @@ mod tests {
             assert_eq!(c.evaluate_result(), Ok(expected), "{}", c.filename);
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A hand-edited or generated macro can carry a wildcard
+    /// pattern far longer than any file name (the pattern is one
+    /// `.mcr` line, names are bounded by the filesystem), and the
+    /// matcher runs once per directory entry. The old matcher
+    /// allocated a `(pattern + 1) x (name + 1)` bool table per
+    /// entry, so a pattern of a million `*` (or `.*` pairs) over a
+    /// directory of ordinary long names hung playback for minutes
+    /// / OOM-aborted instead of answering — the stop flag is only
+    /// checked between commands, so the run could not even be
+    /// aborted. Long patterns must answer in time/memory linear
+    /// in the pattern with a small constant, with the DOS
+    /// semantics unchanged (pinned exhaustively against a naive
+    /// reference below for short patterns/names).
+    #[test]
+    fn file_exists_wildcard_long_pattern_is_not_quadratic() {
+        let name = format!("{}.txt", "a".repeat(200));
+        assert!(wildcard_match(&"*".repeat(2_000_000), &name));
+        // A DOS_QM run consumes the non-dot run and collapses at
+        // the dot, leaving `.txt` unmatched; without a dot in
+        // the name it consumes to the end and matches.
+        assert!(!wildcard_match(&"?".repeat(2_000_000), &name));
+        assert!(wildcard_match(&"?".repeat(2_000_000), &"a".repeat(200)));
+        assert!(wildcard_match(&".*".repeat(500_000), ".txt"));
+        assert!(!wildcard_match(&".*".repeat(500_000), "txt"));
+        assert!(!wildcard_match(&"a".repeat(2_000_000), &name));
+        assert!(wildcard_match(
+            &format!("{}*.txt", "?*".repeat(500_000)),
+            &name
+        ));
+
+        // Exhaustive short-pattern/name equivalence with the naive
+        // token DP (no compression, full table).
+        fn reference(pattern: &str, name: &str) -> bool {
+            #[derive(Clone, Copy, PartialEq)]
+            enum Tok {
+                Lit(u16),
+                Star,
+                DosStar,
+                DosQm,
+                DosDot,
+            }
+            let p: Vec<u16> = fold_case_simple(pattern).encode_utf16().collect();
+            let n: Vec<u16> = fold_case_simple(name).encode_utf16().collect();
+            let (qm, star, dot) = (u16::from(b'?'), u16::from(b'*'), u16::from(b'.'));
+            let mut toks = Vec::new();
+            let mut i = 0;
+            while i < p.len() {
+                match p[i] {
+                    c if c == qm => toks.push(Tok::DosQm),
+                    c if c == star && i + 2 == p.len() && p[i + 1] == dot => {
+                        toks.push(Tok::DosStar);
+                        i += 1;
+                    }
+                    c if c == star => toks.push(Tok::Star),
+                    c if c == dot
+                        && matches!(p.get(i + 1), Some(&next) if next == qm || next == star) =>
+                    {
+                        toks.push(Tok::DosDot)
+                    }
+                    c if c == dot && i + 1 == p.len() && i > 0 && p[i - 1] != dot => {}
+                    c => toks.push(Tok::Lit(c)),
+                }
+                i += 1;
+            }
+            let (tp, nn) = (toks.len(), n.len());
+            let mut dp = vec![vec![false; nn + 1]; tp + 1];
+            dp[tp][nn] = true;
+            for pi in (0..tp).rev() {
+                for ni in (0..=nn).rev() {
+                    dp[pi][ni] = match toks[pi] {
+                        Tok::Lit(c) => ni < nn && n[ni] == c && dp[pi + 1][ni + 1],
+                        Tok::Star => dp[pi + 1][ni] || (ni < nn && dp[pi][ni + 1]),
+                        Tok::DosStar => {
+                            let rest = &n[ni..];
+                            let rest = rest.strip_suffix(&[dot]).unwrap_or(rest);
+                            dp[pi + 1][nn] && !rest.contains(&dot)
+                        }
+                        Tok::DosQm => {
+                            ((ni == nn || n[ni] == dot) && dp[pi + 1][ni])
+                                || (ni < nn && n[ni] != dot && dp[pi + 1][ni + 1])
+                        }
+                        Tok::DosDot => {
+                            (ni == nn && dp[pi + 1][ni])
+                                || (ni < nn && n[ni] == dot && dp[pi + 1][ni + 1])
+                        }
+                    };
+                }
+            }
+            dp[0][0]
+        }
+        fn all_strings(alphabet: &[char], max_len: usize) -> Vec<String> {
+            let mut out = vec![String::new()];
+            let mut cur = vec![String::new()];
+            for _ in 0..max_len {
+                cur = cur
+                    .iter()
+                    .flat_map(|s| alphabet.iter().map(move |c| format!("{s}{c}")))
+                    .collect();
+                out.extend(cur.iter().cloned());
+            }
+            out
+        }
+        for pattern in all_strings(&['a', '.', '*', '?'], 5) {
+            for name in all_strings(&['a', 'b', '.'], 4) {
+                assert_eq!(
+                    wildcard_match(&pattern, &name),
+                    reference(&pattern, &name),
+                    "pattern {pattern:?} name {name:?}"
+                );
+            }
+        }
     }
 
     /// File-vs-folder/symlink pins: `File.Exists` is false for a
