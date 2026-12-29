@@ -856,10 +856,18 @@ fn sync_dir_chain(dir: &Path, ceiling: Option<&Path>, sync_dir: &mut dyn FnMut(&
 /// swap between the check and the chmod cannot redirect it;
 /// `O_NONBLOCK` keeps a swap to a FIFO from blocking the open
 /// (the caller already proved a regular file, but only a
-/// moment ago). A marker with no owner read/write bit cannot
-/// be opened and so is left as-is. Content and timestamps are
-/// untouched: neither open mode truncates, and chmod moves
-/// neither mtime nor birth time.
+/// moment ago). A marker with no owner read/write bit (say
+/// `0066`) cannot be opened at all, so fd-only tightening
+/// would leave exactly that marker group/world-accessible
+/// forever; the owner can still chmod it by path, so that
+/// one case chmods the named entry instead — guards
+/// re-checked immediately before, identity verified after,
+/// and a swapper would need write access to the containing
+/// directory, where they could already replace the marker
+/// outright. Content and timestamps are untouched: neither
+/// open mode truncates, and chmod moves neither mtime nor
+/// birth time; the trial timestamps are read by stat, so a
+/// marker tightened to `0000` still answers on later runs.
 fn open_existing_trial_marker(target: &Path) -> Option<fs::File> {
     #[cfg(unix)]
     {
@@ -873,15 +881,48 @@ fn open_existing_trial_marker(target: &Path) -> Option<fs::File> {
             }
             opts.custom_flags(libc::O_NONBLOCK).open(target)
         };
-        // Read first (the historical sync open); a write-only
-        // marker still opens for the sync and the tightening.
-        let opened = open(false).or_else(|_| open(true)).ok()?;
-        if let Ok(named) = fs::symlink_metadata(target) {
+        // The guards every tightening path shares: a real
+        // regular file, ours, with no other name.
+        let guarded = |named: &fs::Metadata| {
             // SAFETY: geteuid has no preconditions.
-            if named.file_type().is_file()
+            named.file_type().is_file()
                 && named.uid() == unsafe { libc::geteuid() }
                 && named.nlink() == 1
-            {
+        };
+        // Read first (the historical sync open); a write-only
+        // marker still opens for the sync and the tightening.
+        let opened = match open(false).or_else(|_| open(true)) {
+            Ok(opened) => opened,
+            Err(_) => {
+                // Unopenable (no owner read/write bit, or a
+                // transient failure): no fd to sync or chmod
+                // through, but the owner can still chmod the
+                // named entry, so a `0066` marker does not
+                // stay group/world-writable forever.
+                if let Ok(named) = fs::symlink_metadata(target) {
+                    let mode = named.permissions().mode() & 0o777;
+                    if guarded(&named) && mode & 0o077 != 0 {
+                        // Re-check the named entry immediately
+                        // before the path chmod, and verify the
+                        // same file is there afterwards.
+                        if let Ok(rechecked) = fs::symlink_metadata(target) {
+                            if guarded(&rechecked)
+                                && rechecked.dev() == named.dev()
+                                && rechecked.ino() == named.ino()
+                            {
+                                let _ = fs::set_permissions(
+                                    target,
+                                    fs::Permissions::from_mode(mode & 0o700),
+                                );
+                            }
+                        }
+                    }
+                }
+                return None;
+            }
+        };
+        if let Ok(named) = fs::symlink_metadata(target) {
+            if guarded(&named) {
                 if let Ok(current) = opened.metadata() {
                     if current.dev() == named.dev()
                         && current.ino() == named.ino()
@@ -2372,6 +2413,54 @@ mod tests {
         assert!((39..=40).contains(&left), "left={left}");
         assert_eq!(mode(&hard_marker), 0o666, "hard-linked marker was chmod-ed");
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn existing_trial_marker_without_owner_access_is_still_tightened() {
+        // A marker whose owner bits were stripped (`0066`,
+        // `0044`) cannot be opened at all, so tightening that
+        // only goes through an opened fd leaves it group/world
+        // accessible forever — exactly the exposure the
+        // tightening exists to remove, and worst where the
+        // leaf directory cannot be tightened either. The
+        // owner can still chmod such a file, and the trial
+        // timestamps are read by stat, so the marker must end
+        // up owner-only (owner bits preserved: none) with the
+        // trial answer unchanged on this and later launches.
+        // Write-only (`0200`) and no-access (`0000`) markers
+        // already work and must keep their owner bits.
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let base = trial_test_dir("existing-marker-no-owner-access");
+        for (tag, before, after) in [
+            ("group-world-rw", 0o066, 0o000),
+            ("group-world-read", 0o044, 0o000),
+            ("write-only", 0o200, 0o200),
+            ("no-access", 0o000, 0o000),
+        ] {
+            let dir = base.join(tag).join(TRIAL_APP_GUID);
+            fs::create_dir_all(&dir).unwrap();
+            let marker = dir.join(TRIAL_MARKER_NAME);
+            fs::write(&marker, "existing marker").unwrap();
+            fs::set_permissions(&marker, fs::Permissions::from_mode(before)).unwrap();
+            let mtime_before = fs::metadata(&marker).unwrap().modified().unwrap();
+            for run in 0..2 {
+                let left = trial_days_left_in(&dir, 40, Local::now().naive_local());
+                assert!((39..=40).contains(&left), "{tag} run {run} left={left}");
+                assert_eq!(
+                    mode(&marker),
+                    after,
+                    "{tag} run {run}: marker mode not tightened"
+                );
+            }
+            assert_eq!(
+                fs::metadata(&marker).unwrap().modified().unwrap(),
+                mtime_before,
+                "{tag}: tightening moved the trial start"
+            );
+        }
         let _ = fs::remove_dir_all(&base);
     }
 
