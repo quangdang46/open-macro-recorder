@@ -105,8 +105,8 @@ use crate::dialogs_edit1::{
     preserved_path_field, preserved_single_line_field, preserved_text_field,
     preserved_trimmed_field, reject_escaped_last_field_unrepresentable, reject_field_line_break,
     reject_if_clipboard_text_unrepresentable, reject_last_field_separator, reject_path_line_break,
-    reject_repeat_prompt_unrepresentable, reject_trailing_nul, DialogOutcome, DialogReject,
-    EditDialogHooks, FocusField, NotifyRequest,
+    reject_repeat_prompt_unrepresentable, reject_trailing_nul, text_has_line_break, DialogOutcome,
+    DialogReject, EditDialogHooks, FocusField, NotifyRequest,
 };
 use crate::dialogs_edit2::{
     lock_command, notify_reject, string_model, INVALID_PATH_MESSAGE, INVALID_TEXT_MESSAGE,
@@ -2163,12 +2163,45 @@ impl UrlDraft {
     /// would store, so Test opens what playback will open.
     pub fn test_launch(
         &self,
-        _cmd: &SharedCommand,
+        cmd: &SharedCommand,
         host: &dyn PlatformHost,
         hooks: &EditDialogHooks,
     ) -> Option<()> {
-        let url = path_field_text(&self.url);
-        if url.is_empty() {
+        // Resolve against the stored target like OK does, without
+        // applying anything: an untouched stored spelling the field
+        // cannot hold (a CR/LF comes back with the LF as a space)
+        // is judged verbatim below instead of launching the
+        // mangled form, and a line break this Test introduces is
+        // refused like OK refuses it — `path_field_text` would
+        // otherwise launch the LF-as-space / lone-CR-stripped
+        // address, a different one than entered. The pasted-CRLF
+        // artefact (`\r` plus the substituted space) still
+        // collapses, matching what OK stores.
+        let prev = lock_command(cmd).and_then(|guard| match guard.edit_dialog_fields() {
+            Some(EditDialogFields::Url(f)) => Some(f.url),
+            _ => None,
+        });
+        let (url, preserved) = match &prev {
+            Some(prev) => {
+                let field = preserved_path_field(prev, &self.url);
+                let url = if field.preserved && field.stored.contains(['\r', '\n']) {
+                    field.stored
+                } else {
+                    field.normalized
+                };
+                (url, field.preserved)
+            }
+            None => (path_field_text(&self.url), false),
+        };
+        if url.trim().is_empty() {
+            return None;
+        }
+        if !preserved && text_has_line_break(self.url.trim()) {
+            if let Some(notify) = &hooks.notify {
+                notify(NotifyRequest::error(
+                    "Could not open the address: it contains a line break, so it would open a different address than the one entered. Please remove the line break.",
+                ));
+            }
             return None;
         }
         // Still no scheme validation, but a target carrying control
@@ -6898,6 +6931,90 @@ mod tests {
             }
         };
         assert_eq!(stored_url, "https://stored.example");
+    }
+
+    #[test]
+    fn url_test_launch_never_launches_line_break_mangled_form() {
+        // OK rejects a freshly entered line break (the single-line
+        // field would store `\n` as a space and strip a lone `\r`,
+        // opening a different address), but Test launch bypassed
+        // that check and launched the mangled spelling anyway. A
+        // break in the draft must refuse with a message instead,
+        // and an untouched stored target carrying one must be
+        // judged verbatim — refused for a web address, launched
+        // exactly for a schemeless local target, as playback does.
+        let reported = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let sink = reported.clone();
+        let hooks = EditDialogHooks {
+            notify: Some(std::rc::Rc::new(move |req| {
+                sink.borrow_mut().push(req.text);
+            })),
+            ..Default::default()
+        };
+        let host = MockHost::new();
+        let cmd = shared(UrlCommand {
+            url: "https://stored.example/".into(),
+        });
+        for bad in [
+            "https://example.com/a\nb",
+            "https://example.com/a\rb",
+            "https://exa\nmple.com/",
+        ] {
+            assert!(
+                UrlDraft { url: bad.into() }
+                    .test_launch(&cmd, &host, &hooks)
+                    .is_none(),
+                "{bad:?} should not launch"
+            );
+        }
+        assert_eq!(host.calls_named("open_url").len(), 0);
+        assert_eq!(reported.borrow().len(), 3);
+        assert!(
+            reported.borrow().iter().all(|t| t.contains("line break")),
+            "{:?}",
+            reported.borrow()
+        );
+
+        // Untouched stored web address with a break: the form hands
+        // the LF back as a space, but Test must not open that
+        // mangled address — playback refuses the stored spelling.
+        let cmd = shared(UrlCommand {
+            url: "https://example.com/a\nb".into(),
+        });
+        assert!(UrlDraft {
+            url: "https://example.com/a b".into(),
+        }
+        .test_launch(&cmd, &host, &hooks)
+        .is_none());
+        assert_eq!(host.calls_named("open_url").len(), 0);
+
+        // Untouched stored schemeless target with a break launches
+        // verbatim, not the field's space-mangled spelling.
+        let cmd = shared(UrlCommand {
+            url: "/tmp/report\nfinal.html".into(),
+        });
+        assert!(UrlDraft {
+            url: "/tmp/report final.html".into(),
+        }
+        .test_launch(&cmd, &host, &hooks)
+        .is_some());
+        let calls = host.calls_named("open_url");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].args, format!("({:?})", "/tmp/report\nfinal.html"));
+
+        // The pasted-CRLF artefact still collapses to the one space,
+        // matching what OK stores.
+        let cmd = shared(UrlCommand {
+            url: "https://stored.example/".into(),
+        });
+        assert!(UrlDraft {
+            url: "https://example.com/a\r b".into(),
+        }
+        .test_launch(&cmd, &host, &hooks)
+        .is_some());
+        let calls = host.calls_named("open_url");
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[1].args, format!("({:?})", "https://example.com/a b"));
     }
 
     #[test]
