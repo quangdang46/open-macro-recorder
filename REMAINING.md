@@ -9201,6 +9201,26 @@ evidence from the named platform before it is marked done.
   macOS/desktop DOC-20; maintainer decisions,
   glyph/halftone oracle.
 
+- Two more audit slices merged 2026-12-29 (merged head
+  2f7b9c6c, targeted green `-j1` flock on merged head:
+  app lib scheduler_writes_keep_app_config_dir_owner_only
+  1/0, engine lib trial_dir_is_owner_only 1/0; both
+  slices fail-first): scheduler-first writes in crates/app
+  (scheduled.json, applied marker, probe rotation, plus
+  marker-remove/probe-empty-delete) minted or left the
+  app config dir group/world-traversable; they now ensure
+  the OpenMacroRecorder leaf owner-only (0700 fresh,
+  legacy tightened via fd identity re-check, symlink
+  targets/unrelated parents never chmod-ed). The trial
+  marker dir (data-local GUID leaf and legacy .trial) was
+  created 0755 and never tightened, marker 0644; leaf is
+  now owner-only with ancestors capped 0755 and fresh
+  marker 0600, existing marker timestamps untouched.
+  Residuals: pre-existing wide trial ancestors, existing
+  marker mode, POSIX ACLs not stripped by chmod, culture
+  strip, real Windows/macOS/desktop DOC-20; maintainer
+  decisions, glyph/halftone oracle.
+
 ## Hard platform limits (documented, not bugs)
 
 - Wayland: window operations, `block_input`, any-input and
